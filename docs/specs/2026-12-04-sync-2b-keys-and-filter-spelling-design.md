@@ -279,7 +279,7 @@ It differs from `{"f": {"_in": [...]}}` in three ways:
 ### 9.3 Answers and limits
 
 - A `sub` with `keys` gets a `snapshot`, or a `delta` when it has `since` and the conditions of section 12 hold.
-- An answer (a `snapshot` or a `keyed`) holds at most `MAX_SNAPSHOT_ROWS` (10 000) rows; more is `too_many_rows`. There is NO cap for each value: a parent with many children gets them all, up to that limit. The client keeps answers small by sending values in chunks (section 11.2).
+- An answer (a `snapshot` or a `keyed`) holds at most `MAX_SNAPSHOT_ROWS` (10 000) rows; more is `too_many_rows`. There is NO cap for each value: a parent with many children gets them all, up to that limit. The client keeps answers small by sending values in chunks (section 11.2), and splits a chunk that the server refuses with `too_many_rows` (section 20).
 - The rows of every answer count against `MAX_CONNECTION_ROWS`, as today.
 - A key subscription counts as one of the `MAX_SUBSCRIPTIONS` (100) of the connection.
 
@@ -598,7 +598,7 @@ Each answer names the test that pins it. The client tests are in `client/tests/k
 - The connection does not read its socket while the prefetch read of a commit runs (as for the feed query of a dependent subscription). The read never waits for a permit, and its byte budget bounds it.
 - An expanded answer can pass its byte limit by 1 byte (the comma after a row is counted after the check).
 - The client tests run once with the React Native polyfills, but that run does not cover `WebSocket`, `crypto.getRandomValues` and `TextEncoder`: Node gives them.
-- A parent with more than 10 000 readable children in one answer ends in `too_many_rows` for those values. The page then shows the error of the related collection.
+- `too_many_rows` is about the rows of ONE answer (`MAX_SNAPSHOT_ROWS`, 10 000), not about one value: a chunk of 500 parents with more than 20 children each passes it. The client splits: a `keys` frame refused with `too_many_rows` goes again in two halves, down to one value; a key `sub` refused with `too_many_rows` goes again with one value, and from then on each `sub` of that key subscription carries one value and the rest go in `keys` frames (also a resumed `sub` with `since`, whose live values then go in `keys` frames with the same `since`). Only ONE value whose readable rows pass the limit alone is refused: its load rejects with `too_many_rows`, and the page shows the error of the related collection. The other values of the set stay live. (The row limit of the connection, 100 000, also gives `too_many_rows`; the split then ends in single values that are refused.)
 - A related row of a dependent collection shows one round trip after its parent.
 - Under load, and above 100 inserted rows in one commit, a new related row shows one round trip after its parent.
 - A link field with a read rule cannot be expanded, and a back-relation needs an index, as before.

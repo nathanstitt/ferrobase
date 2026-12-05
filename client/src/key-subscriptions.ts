@@ -73,8 +73,9 @@ export interface KeyHandlers {
      */
     onSent(values: string[], n: number): void
     /**
-     * The server refused the `add` of a `keys` frame for good (`invalid_keys`, `too_many_rows`, `forbidden`, or
-     * `frame_too_large` from the client): `values` are the values of that frame that the subscription still had.
+     * The server refused values for good (a `keys` frame refused with a code that is not transient, or
+     * `frame_too_large` from the client; `too_many_rows` only for a frame or a `sub` of one value, as the connection
+     * splits a larger one): `values` are the values of that frame that the subscription still had.
      * They are not on the server. The subscription stays, with its other values. `rate_limited` and `storage` do
      * not come here: the connection sends those values again. A value that is not a ULID is never sent: it comes
      * here at the end of the tick of its `change` (or of the `onReset` that gave it), with a local `invalid_keys`.
@@ -213,6 +214,9 @@ interface KeyedSubscription {
     // An answer of a `sub` came (on any socket): an error that ends the key subscription then is also reported.
     established: boolean
     ended: boolean
+    // The server refused a `sub` of this key subscription with `too_many_rows`: from then on each `sub` carries one
+    // value, and the other values go in `keys` frames (see `subRefusedForRows`).
+    oneValueSubs: boolean
 }
 
 // The wire ids of key subscriptions start with this letter. An answer to a frame of a key subscription that the
@@ -452,6 +456,14 @@ export function createKeySubscriptions(context: KeyContext): KeySubscriptions {
     // of the old wire id is void. On a resumed socket the values that were live go in the `sub` with the part's
     // number as `since`; else the `sub` takes the first group of values with one `since`.
     function startKeyPart(part: KeyPart) {
+        // A value of the old `sub` or of a void `keys` frame goes again with the `since` that it went with.
+        for (const entry of part.values.values()) {
+            if (entry.place === 'sub') {
+                entry.since ??= part.subSince
+            } else if (entry.place !== null) {
+                entry.since ??= entry.place.since
+            }
+        }
         forgetKeyFrames(part)
         if (part.wireId !== null) {
             keyPartByWireId.delete(part.wireId)
@@ -479,9 +491,9 @@ export function createKeySubscriptions(context: KeyContext): KeySubscriptions {
             return
         }
         const [subSince, firstValues] = first
-        part.subValues = firstValues.slice(0, KEY_ADD_CHUNK)
+        part.subValues = firstValues.slice(0, part.owner.oneValueSubs ? 1 : KEY_ADD_CHUNK)
         part.subSince = subSince
-        const remaining: [number | undefined, string[]][] = [[subSince, firstValues.slice(KEY_ADD_CHUNK)], ...rest]
+        const remaining: [number | undefined, string[]][] = [[subSince, firstValues.slice(part.subValues.length)], ...rest]
         for (const entry of part.values.values()) {
             entry.place = null
             entry.n = null
@@ -720,6 +732,10 @@ export function createKeySubscriptions(context: KeyContext): KeySubscriptions {
     // code ends the key subscription.
     function keyPartError(part: KeyPart, wireId: string, n: number | undefined, error: FerrobaseError) {
         if (n === undefined) {
+            if (error.code === 'too_many_rows') {
+                subRefusedForRows(part, error)
+                return
+            }
             if (!TRANSIENT_KEY_CODES.has(error.code)) {
                 // The server has ended this server subscription: it needs no `unsub`; the other parts get one.
                 part.subN = null
@@ -763,6 +779,32 @@ export function createKeySubscriptions(context: KeyContext): KeySubscriptions {
         }
     }
 
+    // The server refused the part's `sub` with `too_many_rows`: the rows of one answer pass the server's limit (2b spec
+    // section 20). That is about the answer, not the key subscription: it stays. The server holds nothing for the
+    // wire id, and the frames behind the `sub` are void. From now on each `sub` of the key subscription carries one
+    // value, and the other values go in `keys` frames, which go again in halves when they are refused for rows. When
+    // the refused `sub` carried one value, only that value is refused (`onKeysError`).
+    function subRefusedForRows(part: KeyPart, error: FerrobaseError) {
+        const owner = part.owner
+        owner.oneValueSubs = true
+        part.subN = null
+        const carried = part.subAdded.filter((value) => part.values.get(value)?.place === 'sub')
+        if (carried.length === 1) {
+            for (const value of carried) {
+                takeValue(part, value)
+            }
+            context.callHandler(() => owner.handlers.onKeysError(error, carried))
+            if (owner.ended) {
+                return
+            }
+            if (part.values.size === 0) {
+                dropKeyPart(part)
+                return
+            }
+        }
+        startKeyPart(part)
+    }
+
     // The server refused the written `keys` frame `frame` (or the client did, for a frame too large to send). After
     // `too_many_rows` and `storage` its removes are done (2b spec section 9.4); after any other code nothing
     // changed: a removed value goes in a later frame again ('wait' until the retry, for `rate_limited`). A frame that
@@ -798,7 +840,34 @@ export function createKeySubscriptions(context: KeyContext): KeySubscriptions {
             removesRefused(part, frame, pending, error)
             return
         }
+        if (error.code === 'too_many_rows' && addsInHalves(part, frame)) {
+            return
+        }
         keysFailed(part, frame, error)
+    }
+
+    // A frame refused with `too_many_rows`: the rows of its answer pass the server's limit, not the rows of each
+    // value. Its values that the part still has from it go again in two halves, with its `since`; false when it
+    // added one value or none (that value is refused for good).
+    function addsInHalves(part: KeyPart, frame: KeyFrame): boolean {
+        const values = frame.added.filter((value) => part.values.get(value)?.place === frame)
+        if (values.length <= 1) {
+            return false
+        }
+        const middle = Math.ceil(values.length / 2)
+        for (const half of [values.slice(0, middle), values.slice(middle)]) {
+            const again: KeyFrame = { adds: half, since: frame.since, n: null, added: [], removed: [] }
+            for (const value of half) {
+                const entry = part.values.get(value)
+                if (entry) {
+                    entry.place = again
+                    entry.n = null
+                }
+            }
+            queueKeysFrame(part, again)
+        }
+        scheduleKeyFlush(part.owner, part)
+        return true
     }
 
     // A frame that only removed was refused, and the server changed nothing: `pending` are its values that the caller
@@ -1065,6 +1134,7 @@ export function createKeySubscriptions(context: KeyContext): KeySubscriptions {
                 flushQueued: false,
                 established: false,
                 ended: false,
+                oneValueSubs: false,
             }
             keyed.add(owner)
             return {

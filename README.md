@@ -665,7 +665,7 @@ const { data } = useLiveQuery((q) =>
 | Values of one key subscription (`MAX_KEY_VALUES`) | 10 000 | The client opens a second key subscription; the server refuses more with `invalid_keys` |
 | Value text of one key subscription (`MAX_KEY_SET_BYTES`) | 1 MiB | As above |
 | Values in one `add` of a `keys` frame (`KEY_ADD_CHUNK`, client) | 500 | The client sends more frames |
-| Rows of one answer of a key subscription | 10 000 | `too_many_rows` for those values |
+| Rows of one answer of a key subscription | 10 000 | The client splits the values of the answer, down to one value; only a value whose rows pass the limit alone gets `too_many_rows` |
 | Rows with a prefetch, of one subscription in one commit (`MAX_PREFETCH_ROWS`) | 100 | The other rows' frames have no `expanded` (not an error) |
 | Children of one parent in a back-relation prefetch (`MAX_BACK_RELATION_ROWS`) | 1000 | The parent is listed in `capped` (not an error) |
 | Bytes of one `expanded`, and of all `expanded` of the `change` frames of one commit on one connection (`MAX_EXPANDED_BYTES`) | 16 MiB | Nodes, or later frames, have no `expanded` (not an error) |
@@ -680,7 +680,7 @@ Limits that an app can see:
 - A new related row shows one round trip after its parent when it has no prefetch: in a related collection whose read rule has `exists`, under load, and above 100 inserted rows in one commit.
 - A write of the page shows at once. When it inserts a related row whose value the page does not hold live yet (for example a new author row and a note that points to it), the related row can leave the store for one round trip when the write settles before the key subscription's answer, and then comes back.
 - No grace time: when the last query that needs a value unmounts, the client removes the value in the same tick. A query that mounts again more than 1 ms later (react-db's `gcTime`) shows an empty result for one round trip, as for every subscription.
-- A parent with more than 10 000 readable children ends in `too_many_rows` for those values. The related collection's `health` shows the error.
+- A parent with more than 10 000 readable children ends in `too_many_rows` for that value only: many values whose rows together pass the limit are split by the client into smaller answers. The related collection's `health` shows the error.
 - A re-created id (an id that is deleted and then inserted again) continues its `_version`. After the tombstone retention (7 days) it starts at 1 again; a page that kept the old row in memory through a disconnection longer than that can keep the old row.
 
 ### Errors

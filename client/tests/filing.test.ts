@@ -100,6 +100,9 @@ interface Unhandled {
 /** The query of the one pending slot: a `sub`, or the `add` of a `keys`. */
 type Pending = { kind: 'sub'; frame: Frame & { id: string } } | { kind: 'keys'; sub: string; n: number | undefined; values: string[]; since: number | undefined }
 
+// The most rows of one answer of a key subscription for more than one value (see `FakeServer.tooManyRows`).
+const ANSWER_ROWS = 2
+
 const AUTHOR_IDS = ['a0', 'a1', 'a2', 'a3', 'a4', 'a5'].map(testId)
 const NOTE_IDS = ['n0', 'n1', 'n2', 'n3', 'n4', 'n5'].map(testId)
 const COMMENT_IDS = ['c0', 'c1', 'c2', 'c3', 'c4', 'c5'].map(testId)
@@ -144,6 +147,7 @@ class FakeServer {
         aheadFull: 0,
         syncedSkips: 0,
         keyedSkips: 0,
+        rowRefusals: 0,
     }
     // The frames that the connection made and that are not on the socket yet, in groups (one answer, or one commit).
     // `read`: the newest state that the frames of the group read.
@@ -433,10 +437,15 @@ class FakeServer {
                           values: new Map(frame.keys.values.map((value) => [value, this.seq])),
                           unsettled: [],
                       }
-            this.subs.set(frame.id, sub)
             const collection = this.collectionOf(sub)
             const since = this.resumeFrom(frame.since)
             const { rows, deletes } = this.answerRows(collection, (row) => sub.kind === 'notes' || sub.values.has(String(row[sub.field])), since)
+            if (sub.kind === 'keys' && this.tooManyRows(sub.values.size, rows.length)) {
+                // The server keeps nothing for the id; the `keys` frames behind it get no answer here.
+                this.emit({ t: 'error', code: 'too_many_rows', message: 'too many rows', id: frame.id })
+                return
+            }
+            this.subs.set(frame.id, sub)
             if (since === undefined) {
                 this.emit({ t: 'snapshot', sub: frame.id, rows, seq: this.seq, ...this.expandedOf(sub, rows) }, this.seq)
             } else {
@@ -458,6 +467,11 @@ class FakeServer {
         const since = ahead ? undefined : this.resumeFrom(pending.since)
         const values = new Set(pending.values)
         const { rows, deletes } = this.answerRows(sub.collection, (row) => values.has(String(row[sub.field])), since)
+        if (this.tooManyRows(values.size, rows.length)) {
+            // The remove of the frame stays applied; no value joins.
+            this.emit({ t: 'error', code: 'too_many_rows', message: 'too many rows', id: pending.sub, n: pending.n })
+            return
+        }
         for (const value of pending.values) {
             sub.values.set(value, this.seq)
         }
@@ -468,6 +482,17 @@ class FakeServer {
             this.seen.keyedDeltas += 1
         }
         this.emit({ t: 'keyed', sub: pending.sub, n: pending.n, seq: this.seq, values: pending.values, rows, ...(full ? {} : { deletes }), full, ...this.expandedOf(sub, rows) }, this.seq)
+    }
+
+    // An answer of more than ANSWER_ROWS rows for more than one value is refused with `too_many_rows`, as the real
+    // server refuses an answer over its row limit. One value is never refused here: the model's truth has no refused
+    // value (the FakeSocket tests of key-subscriptions cover that case).
+    private tooManyRows(values: number, rows: number): boolean {
+        if (values > 1 && rows > ANSWER_ROWS) {
+            this.seen.rowRefusals += 1
+            return true
+        }
+        return false
     }
 
     /** The connection handles its oldest commit: the frames of each subscription, then the `commit` marker. */
