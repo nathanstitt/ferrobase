@@ -704,11 +704,11 @@ async fn bundle_web(inputs: &BuildInputs<'_>, warnings: &mut Vec<Diagnostic>) ->
 
 /// The error of a failed web bundle, with the error of the server module when that fails too: one run shows the
 /// errors of the two parts, the web errors first. A cancelled build is only cancelled.
-async fn with_server_errors(web: BuildError, app: &Path) -> BuildError {
+async fn with_server_errors(web: BuildError, app: &Path, inputs: crate::server_module::ServerModuleInputs<'_>) -> BuildError {
     if matches!(web, BuildError::Cancelled) {
         return web;
     }
-    match crate::server_module::build_server_module(app).await {
+    match crate::server_module::build_server_module_with(app, inputs).await {
         Ok(_) => web,
         Err(server) => BuildError::WebAndServer { web: Box::new(web), server: Box::new(server) },
     }
@@ -903,8 +903,9 @@ pub async fn build_web(app: &Path, out: &Path, options: &BuildOptions) -> Result
 }
 
 async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Result<WebOutput, BuildError> {
-    let BuildOptions { minify, env, source_maps, cancel: _ } = options;
+    let BuildOptions { minify, env, source_maps, cancel: _, server_fields_module } = options;
     let minify = *minify;
+    let server_inputs = crate::server_module::ServerModuleInputs { fields_module: server_fields_module.as_deref() };
     // Rolldown resolves the imports of a dependency against paths that must not depend on the working directory.
     let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
     let app = app.as_path();
@@ -935,7 +936,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Re
         BuildInputs { app, out, minify, source_maps, scan: &scan, tsconfig: tsconfig.as_ref(), public: &public, uniwind: uniwind.as_ref() };
     let bundled = match bundle_web(&inputs, &mut warnings).await {
         Ok(bundled) => bundled,
-        Err(web) => return Err(with_server_errors(web, app).await),
+        Err(web) => return Err(with_server_errors(web, app, server_inputs).await),
     };
     warnings.extend(bundled.env_warnings);
     warnings.extend(component_warnings(app, &scan, &bundled.output.assets));
@@ -981,7 +982,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Re
     let entry = chunk_names.iter().find(|name| name.starts_with("entry-") && name.ends_with(".js")).ok_or(BuildError::NoEntryChunk)?;
     // The server bundle (spec 5.4): in the output under the same build id, and never served (it is not in `files`).
     // It comes after the web bundle, so that a web module that imports server code gets the web guard's error.
-    let server = crate::server_module::build_server_module(app).await?;
+    let server = crate::server_module::build_server_module_with(app, server_inputs).await?;
     write_server_module(out, &server)?;
     warnings.extend(server.warnings);
     let public_env = public.pairs();

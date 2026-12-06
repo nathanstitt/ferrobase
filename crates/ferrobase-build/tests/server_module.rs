@@ -2,7 +2,7 @@
 //! rules for the npm packages of the bundle (docs/specs/2026-12-06-js-runtime-3-design.md, sections 5.1 to 5.3).
 use std::path::{Path, PathBuf};
 
-use ferrobase_build::{BuildError, ServerModule, build_server_module};
+use ferrobase_build::{BuildError, ServerModule, ServerModuleInputs, build_server_module, build_server_module_with};
 
 fn crate_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
@@ -580,4 +580,101 @@ async fn node_env_is_production_and_each_form_of_a_builtin_import_fails() {
             "{expected}: {error}"
         );
     }
+}
+
+/// The text that the field module must have in the tests of `server_fields_stale`.
+const FIELDS: &str = "export const fields = { MARK_FIELDS: 1 }\n";
+
+/// `build_server_module_with` and the expected text `FIELDS`.
+async fn build_with_fields(app: &Path) -> Result<ServerModule, BuildError> {
+    build_server_module_with(app, ServerModuleInputs { fields_module: Some(FIELDS) }).await
+}
+
+/// Each form of an import of `server/ferrobase-fields.ts`: the files of the app (with `server/ferrobase-fields.ts`
+/// left out) and a name.
+fn fields_importers() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
+    let tsconfig = ("tsconfig.json", r#"{"compilerOptions": {"baseUrl": ".", "paths": {"@server/*": ["./server/*"]}}}"#);
+    vec![
+        ("no extension", vec![("server/index.ts", "import { fields } from './ferrobase-fields'\nexport const f = fields\n")]),
+        ("the .ts extension", vec![("server/index.ts", "import { fields } from './ferrobase-fields.ts'\nexport const f = fields\n")]),
+        ("the .js extension", vec![("server/index.ts", "import { fields } from './ferrobase-fields.js'\nexport const f = fields\n")]),
+        (
+            "a file in a subdirectory",
+            vec![
+                ("server/index.ts", "export { f } from './lib/use'\n"),
+                ("server/lib/use.ts", "import { fields } from '../ferrobase-fields'\nexport const f = fields\n"),
+            ],
+        ),
+        ("an import()", vec![("server/index.ts", "export const load = () => import('./ferrobase-fields')\n")]),
+        ("a re-export", vec![("server/index.ts", "export * from './ferrobase-fields'\n")]),
+        (
+            "a tsconfig alias",
+            vec![tsconfig, ("server/index.ts", "import { fields } from '@server/ferrobase-fields'\nexport const f = fields\n")],
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn a_stale_fields_module_that_server_code_imports_fails_and_names_the_command() {
+    let importers = fields_importers();
+    assert!(!importers.is_empty());
+    for (form, files) in importers {
+        // The same text: the build passes and bundles it.
+        let dir = app(&files);
+        write(dir.path(), "server/ferrobase-fields.ts", FIELDS);
+        let module = build_with_fields(dir.path()).await.unwrap_or_else(|e| panic!("{form}: {e}"));
+        assert!(module.code.contains("MARK_FIELDS"), "{form}: {}", module.code);
+
+        // Another text, also only another line end: `differs`.
+        for stale in ["export const fields = { MARK_FIELDS: 2 }\n", "export const fields = { MARK_FIELDS: 1 }\r\n"] {
+            write(dir.path(), "server/ferrobase-fields.ts", stale);
+            let error = build_with_fields(dir.path()).await.err().unwrap_or_else(|| panic!("{form}: {stale:?} must fail"));
+            assert!(matches!(error, BuildError::ServerFieldsStale { reason: "differs" }), "{form}: {error}");
+            assert_eq!(error.code(), "server_fields_stale");
+            let message = error.to_string();
+            assert!(message.contains("ferrobase types --app") && message.contains("differs"), "{form}: {message}");
+            let diagnostics = error.diagnostics();
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(diagnostics[0].file.as_deref(), Some("server/ferrobase-fields.ts"), "{form}");
+        }
+
+        // No file: `absent`, not the unresolved import of Rolldown. Only the relative forms can say it: an alias names
+        // no file that does not exist.
+        if form != "a tsconfig alias" {
+            std::fs::remove_file(dir.path().join("server/ferrobase-fields.ts")).unwrap();
+            let error = build_with_fields(dir.path()).await.err().unwrap_or_else(|| panic!("{form}: absent must fail"));
+            assert!(matches!(error, BuildError::ServerFieldsStale { reason: "absent" }), "{form}: {error}");
+            assert!(error.to_string().contains("is absent"), "{form}: {error}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_stale_fields_module_that_no_code_imports_or_only_a_type_import_names_passes() {
+    for index in [
+        "export const one = 1\n",
+        "import type { fields } from './ferrobase-fields'\nexport type F = typeof fields\nexport const one = 1\n",
+        // A file of that name in another directory is not the module.
+        "import { fields } from './lib/ferrobase-fields'\nexport const f = fields\n",
+    ] {
+        let dir = app(&[
+            ("server/index.ts", index),
+            ("server/lib/ferrobase-fields.ts", "export const fields = 1\n"),
+            ("server/ferrobase-fields.ts", "export const fields = { STALE: 1 }\n"),
+        ]);
+        let module = build_with_fields(dir.path()).await.unwrap_or_else(|e| panic!("{index}: {e}"));
+        assert!(!module.code.contains("STALE"), "{}", module.code);
+    }
+}
+
+#[tokio::test]
+async fn with_no_expected_text_the_fields_module_is_not_checked() {
+    let dir = app(&[
+        ("server/index.ts", "import { fields } from './ferrobase-fields'\nexport const f = fields\n"),
+        ("server/ferrobase-fields.ts", "export const fields = { OTHER: 1 }\n"),
+    ]);
+    let module = build_server_module_with(dir.path(), ServerModuleInputs { fields_module: None }).await.unwrap();
+    assert!(module.code.contains("OTHER"), "{}", module.code);
+    // `build_server_module` is the form with no check.
+    assert_eq!(build(dir.path()).await, module);
 }

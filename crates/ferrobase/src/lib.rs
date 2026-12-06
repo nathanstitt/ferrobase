@@ -18,6 +18,7 @@ pub mod migrate;
 mod schema;
 pub mod schema_version;
 mod static_files;
+pub mod types_command;
 
 use std::{io::Write, path::Path, sync::Arc, time::Duration};
 
@@ -99,7 +100,13 @@ pub struct Settings {
 
 /// Web build warnings go to stderr, one line each, and do not stop anything.
 async fn build_web(app: &App, out: &Path, minify: bool, source_maps: SourceMaps) -> anyhow::Result<()> {
-    let options = BuildOptions { minify, source_maps, env: ferrobase_build::process_environment(), ..Default::default() };
+    let options = BuildOptions {
+        minify,
+        source_maps,
+        env: ferrobase_build::process_environment(),
+        server_fields_module: Some(types_command::generated_types(app)?.fields),
+        ..Default::default()
+    };
     let output = ferrobase_build::build_web(&app.dir, out, &options)
         .await
         .with_context(|| format!("the web build of {} failed", app.dir.display()))?;
@@ -299,6 +306,12 @@ pub async fn serve(
         None => None,
     };
     let app = App::load(app_dir).await?;
+    if prebuilt.is_none() {
+        // Before the build: the server code that it bundles imports the field references (spec 6.9).
+        for path in types_command::write_types(&app).context("the generated types of the server code were not written")? {
+            tracing::info!(path = %path.display(), "generated types written");
+        }
+    }
     let bundle = build_server(&app).await?;
     let migrations = migrations_of(&app)?;
     let (loaded, source) = match (prebuilt_build, prebuilt) {

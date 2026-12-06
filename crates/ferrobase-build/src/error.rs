@@ -149,6 +149,16 @@ pub enum BuildError {
         /// The import as written.
         import: String,
     },
+    /// Server code imports `server/ferrobase-fields.ts`, and the file is not the text that `ferrobase types` writes for
+    /// the schemas of the app (spec 6.9): the module is code of the bundle.
+    #[error(
+        "server/ferrobase-fields.ts {}: server code imports it, and it must be the text that `ferrobase types` writes for the schemas of the app. Run `ferrobase types --app <dir>`, with the app directory of this build as <dir>, and build again",
+        fields_state(reason)
+    )]
+    ServerFieldsStale {
+        /// `absent` (no file) or `differs` (another text).
+        reason: &'static str,
+    },
     /// Web code imports a file under `<app>/server/` or the `ferrobase:server` module.
     #[error("{importer} imports {import}: server code cannot be imported by the app (it runs on the server only)")]
     ServerCodeImported {
@@ -440,6 +450,7 @@ impl BuildError {
             BuildError::ServerNodeBuiltin { .. } => "server_node_builtin",
             BuildError::ServerNativeAddon { .. } => "server_native_addon",
             BuildError::ServerImportsSchema { .. } => "server_imports_schema",
+            BuildError::ServerFieldsStale { .. } => "server_fields_stale",
             BuildError::ServerExternalImport { .. } => "server_external_import",
             BuildError::ServerRequire { .. } => "server_require",
             BuildError::RouteConflict { .. } => "route_conflict",
@@ -532,6 +543,7 @@ impl BuildError {
             | BuildError::UnsupportedImport { importer, .. }
             | BuildError::FileRefused { importer, .. } => vec![whole(Some(importer))],
             BuildError::Public { path, .. } => vec![whole(Some(&format!("public/{path}")))],
+            BuildError::ServerFieldsStale { .. } => vec![whole(Some(crate::server_module::FIELDS_MODULE))],
             BuildError::AppDir { .. }
             | BuildError::Io { .. }
             | BuildError::Bundler(_)
@@ -555,6 +567,11 @@ impl BuildError {
             | BuildError::RouteChunk { .. } => vec![whole(None)],
         }
     }
+}
+
+/// The words of the message of `BuildError::ServerFieldsStale` for its reason.
+fn fields_state(reason: &str) -> &'static str {
+    if reason == "absent" { "is absent" } else { "differs from the text that `ferrobase types` writes" }
 }
 
 /// A closure for `map_err` that makes a `BuildError::Io`.
@@ -584,6 +601,7 @@ mod tests {
             BuildError::ServerNodeBuiltin { module: text(), package: None, chain: vec![text()] },
             BuildError::ServerNativeAddon { package: text(), check: "file", chain: vec![] },
             BuildError::ServerImportsSchema { importer: text(), import: text() },
+            BuildError::ServerFieldsStale { reason: "absent" },
             BuildError::ServerExternalImport { import: text(), chain: vec![] },
             BuildError::ServerRequire { call: text(), chain: vec![] },
             BuildError::RouteConflict { pattern: text(), first: text(), second: text() },
@@ -633,6 +651,7 @@ mod tests {
                 | BuildError::ServerNodeBuiltin { .. }
                 | BuildError::ServerNativeAddon { .. }
                 | BuildError::ServerImportsSchema { .. }
+                | BuildError::ServerFieldsStale { .. }
                 | BuildError::ServerExternalImport { .. }
                 | BuildError::ServerRequire { .. }
                 | BuildError::RouteConflict { .. }

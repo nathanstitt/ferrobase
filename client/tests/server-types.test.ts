@@ -2,12 +2,16 @@
 // (tests/fixtures/server/). tsc checks each fixture file in its own run, with the files that an app has
 // beside it: the declaration file, the field references and the schema.
 //
+// The fixture is an app: `packages/notes/schema.ts`, and the server code in `server/`. The two generated files in
+// `server/` are the output of `ferrobase types` for that schema: the test `types_of_the_client_fixture_equal_its_files`
+// of `crates/ferrobase/tests/types_command.rs` generates them again and compares them, so the two cannot drift.
+//
 // The fixture runs as an app: a copy of it in a temporary directory, with `node_modules/@ferrobase/client` linked to
 // this package. A `/// <reference types="@ferrobase/client/server" />` resolves only through `node_modules`, as in an
 // app; tsc does not resolve a type reference through the package's own name.
 
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -16,15 +20,13 @@ import { afterAll, describe, expect, it } from 'vitest'
 const client = fileURLToPath(new URL('..', import.meta.url))
 const fixture = join(client, 'tests/fixtures/server')
 const tsc = join(client, 'node_modules/.bin/tsc')
-const shared = ['ferrobase-env.d.ts', 'ferrobase-fields.ts', 'schema.ts']
+const shared = ['server/ferrobase-env.d.ts', 'server/ferrobase-fields.ts', 'packages/notes/schema.ts']
 const checked = ['good.ts', 'bad-field.ts', 'bad-order.ts', 'bad-null.ts', 'bad-collection.ts', 'bad-bare-field.ts', 'bad-other-field.ts', 'bad-user-literal.ts']
 const MARK = '// error here'
 
 const app = mkdtempSync(join(tmpdir(), 'ferrobase-server-types-'))
 afterAll(() => rmSync(app, { recursive: true, force: true }))
-for (const name of [...shared, ...checked, 'tsconfig.json']) {
-    copyFileSync(join(fixture, name), join(app, name))
-}
+cpSync(fixture, app, { recursive: true })
 mkdirSync(join(app, 'node_modules/@ferrobase'), { recursive: true })
 symlinkSync(client, join(app, 'node_modules/@ferrobase/client'), 'dir')
 
@@ -43,10 +45,10 @@ interface Check {
     output: string
 }
 
-/** One run of tsc with the fixture's tsconfig, for the shared files and `file`. */
+/** One run of tsc with the fixture's tsconfig, for the shared files and `server/<file>`. */
 function check(file: string): Check {
     const config = join(app, `${basename(file, '.ts')}.tsconfig.json`)
-    writeFileSync(config, JSON.stringify({ extends: './tsconfig.json', files: [...shared, file] }))
+    writeFileSync(config, JSON.stringify({ extends: './tsconfig.json', files: [...shared, `server/${file}`] }))
     const result = spawnSync(tsc, ['--noEmit', '--pretty', 'false', '--listFiles', '-p', config], { cwd: client, encoding: 'utf8' })
     const output = `${result.stdout}${result.stderr}`
     const diagnostics: Diagnostic[] = []
@@ -66,9 +68,9 @@ function check(file: string): Check {
     return { status: result.status, diagnostics, files, output }
 }
 
-/** The line (from 1) of the one mark in a fixture file. */
+/** The line (from 1) of the one mark in a fixture file of `server/`. */
 function markedLine(file: string): number {
-    const lines = readFileSync(join(fixture, file), 'utf8').split('\n')
+    const lines = readFileSync(join(fixture, 'server', file), 'utf8').split('\n')
     const marked = lines.flatMap((text, index) => (text.includes(MARK) ? [index + 1] : []))
     expect(marked, `${file} has one mark`).toHaveLength(1)
     return marked[0] ?? 0
@@ -76,12 +78,15 @@ function markedLine(file: string): number {
 
 describe('the declarations of ferrobase:server', () => {
     it('has exactly the fixture files that this test checks', () => {
-        expect(readdirSync(fixture).sort()).toEqual([...shared, ...checked, 'tsconfig.json'].sort())
+        const files = readdirSync(fixture, { recursive: true, withFileTypes: true })
+            .filter((entry) => entry.isFile())
+            .map((entry) => join(entry.parentPath, entry.name).slice(fixture.length + 1))
+        expect(files.sort()).toEqual([...shared, ...checked.map((file) => `server/${file}`), 'tsconfig.json'].sort())
     })
 
     it('S1 finds no error in each call form and context type', () => {
         const result = check('good.ts')
-        expect(result.files, result.output).toEqual(expect.arrayContaining(['good.ts', 'server.d.ts', 'filter.ts', ...shared]))
+        expect(result.files, result.output).toEqual(expect.arrayContaining(['good.ts', 'server.d.ts', 'filter.ts', ...shared.map((file) => basename(file))]))
         expect(result.diagnostics, result.output).toEqual([])
         expect(result.status, result.output).toBe(0)
     })

@@ -49,6 +49,18 @@ pub struct ServerModule {
     pub warnings: Vec<Diagnostic>,
 }
 
+/// The module of the field references that `ferrobase types` writes (spec 6.10), relative to the app.
+pub(crate) const FIELDS_MODULE: &str = "server/ferrobase-fields.ts";
+
+/// What the server module build checks besides the app's files.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ServerModuleInputs<'a> {
+    /// The text that `server/ferrobase-fields.ts` must have: the text that `ferrobase types` writes for the schemas of
+    /// the app. When server code imports the module and the file is absent or has another text, the build fails with
+    /// `server_fields_stale`. `None`: no check (a test of the build alone, which has no schemas).
+    pub fields_module: Option<&'a str>,
+}
+
 /// The entry of an app with no `server/index.ts`: an empty module.
 const EMPTY_ENTRY: &str = "virtual:ferrobase-server-empty";
 const EMPTY_ENTRY_RESOLVED: &str = "\0virtual:ferrobase-server-empty";
@@ -78,6 +90,8 @@ struct Seen {
     refused: Vec<(String, BuildError)>,
     /// The imports that Rolldown itself makes external (a URL): `(importer id, import as written)`.
     externals: Vec<(String, String)>,
+    /// A module imports `server/ferrobase-fields.ts` (a value import: `import type` is removed before the resolve).
+    fields_imported: bool,
 }
 
 #[derive(Debug)]
@@ -88,6 +102,31 @@ struct ServerModulePlugin {
     /// The canonical schema modules: `packages/<package>/schema.ts` and the file of `@ferrobase/client/schema`.
     schema_files: BTreeSet<PathBuf>,
     seen: Arc<Mutex<Seen>>,
+}
+
+/// The names that a relative import of the field module can end in: the file with no extension, or with the extension
+/// of the source or of its output (`tsc` maps `.js` to `.ts`).
+const FIELDS_IMPORT_NAMES: [&str; 3] = ["ferrobase-fields", "ferrobase-fields.ts", "ferrobase-fields.js"];
+
+/// True when the relative import `specifier` of the file `importer` names `<app>/server/ferrobase-fields.ts`, also when
+/// the file does not exist. The path is joined as text, with `.` and `..` removed, so a missing file is found too.
+fn names_fields_module(app: &Path, importer: &Path, specifier: &str) -> bool {
+    if !(specifier.starts_with("./") || specifier.starts_with("../")) {
+        return false;
+    }
+    let Some(dir) = importer.parent() else { return false };
+    let mut path = PathBuf::new();
+    for component in dir.join(specifier).components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                path.pop();
+            }
+            other => path.push(other),
+        }
+    }
+    let server = app.join("server");
+    path.parent() == Some(server.as_path()) && path.file_name().is_some_and(|name| FIELDS_IMPORT_NAMES.iter().any(|n| name == *n))
 }
 
 impl ServerModulePlugin {
@@ -154,6 +193,9 @@ impl Plugin for ServerModulePlugin {
             self.seen().addon_imports.insert(importer.to_string());
             return Self::external(specifier);
         }
+        if names_fields_module(&self.app, Path::new(split_query(importer).0), split_query(specifier).0) {
+            self.seen().fields_imported = true;
+        }
         let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
         let resolved = match ctx.resolve(specifier, Some(importer), Some(options)).await? {
             Ok(resolved) => resolved,
@@ -188,6 +230,10 @@ impl Plugin for ServerModulePlugin {
         };
         let canonical = checked.map_err(|refusal| self.refuse(importer, specifier, refusal))?;
         let mut seen = self.seen();
+        // By a tsconfig alias too: the resolved file is the module.
+        if canonical == self.app.join(FIELDS_MODULE) {
+            seen.fields_imported = true;
+        }
         if self.schema_files.contains(&canonical) {
             seen.schema_imports.push((module_name(&self.app, Path::new(importer_file)), specifier.to_string()));
         }
@@ -306,11 +352,26 @@ fn bundle_error<D: std::borrow::Borrow<BuildDiagnostic>>(diagnostics: &[D], app:
 ///
 /// Only bundled code counts for the built-in, addon-import and external-import rules: a module that tree-shaking
 /// drops does not.
+///
+/// This form does not check `server/ferrobase-fields.ts`: see [`build_server_module_with`].
 pub async fn build_server_module(app: &Path) -> Result<ServerModule, BuildError> {
+    build_server_module_with(app, ServerModuleInputs::default()).await
+}
+
+/// As [`build_server_module`], with the checks of `inputs`.
+///
+/// # Errors
+///
+/// Those of [`build_server_module`], and `BuildError::ServerFieldsStale` when `inputs.fields_module` is set, a module
+/// imports `server/ferrobase-fields.ts` (by a relative path, also of a file that does not exist, or by a tsconfig
+/// alias), and the file is absent or its bytes are not the text. A module that only names the file in an `import
+/// type` does not import it. This check comes before the errors of Rolldown, so an absent module is this error and
+/// not an unresolved import.
+pub async fn build_server_module_with(app: &Path, inputs: ServerModuleInputs<'_>) -> Result<ServerModule, BuildError> {
     let span =
         tracing::info_span!("server_module", app = %app.display(), duration_ms = tracing::field::Empty, warnings = tracing::field::Empty);
     let started = std::time::Instant::now();
-    let result = build_in_span(app).instrument(span.clone()).await;
+    let result = build_in_span(app, inputs).instrument(span.clone()).await;
     span.record("duration_ms", u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
     if let Ok(module) = &result {
         span.record("warnings", module.warnings.len());
@@ -318,7 +379,18 @@ pub async fn build_server_module(app: &Path) -> Result<ServerModule, BuildError>
     result
 }
 
-async fn build_in_span(app: &Path) -> Result<ServerModule, BuildError> {
+/// The check of `server/ferrobase-fields.ts` against the text that it must have.
+fn check_fields_module(app: &Path, expected: &str) -> Result<(), BuildError> {
+    let path = app.join(FIELDS_MODULE);
+    match std::fs::read(&path) {
+        Ok(bytes) if bytes == expected.as_bytes() => Ok(()),
+        Ok(_) => Err(BuildError::ServerFieldsStale { reason: "differs" }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(BuildError::ServerFieldsStale { reason: "absent" }),
+        Err(error) => Err(io("read", FIELDS_MODULE)(error)),
+    }
+}
+
+async fn build_in_span(app: &Path, inputs: ServerModuleInputs<'_>) -> Result<ServerModule, BuildError> {
     let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
     let app = app.as_path();
     let index = app.join("server/index.ts");
@@ -383,6 +455,11 @@ async fn build_in_span(app: &Path) -> Result<ServerModule, BuildError> {
     seen.schema_imports.sort();
     if let Some((importer, import)) = std::mem::take(&mut seen.schema_imports).into_iter().next() {
         return Err(BuildError::ServerImportsSchema { importer, import });
+    }
+    if let Some(expected) = inputs.fields_module
+        && seen.fields_imported
+    {
+        check_fields_module(app, expected)?;
     }
     let output = result.map_err(|errors| bundle_error(&errors.into_vec(), app))?;
     let chunks: Vec<_> = output

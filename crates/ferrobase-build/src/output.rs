@@ -188,6 +188,9 @@ pub struct BuildOptions {
     pub env: BuildEnv,
     /// Stops the build before it changes the output (see [`Cancel`]). The default token is never cancelled.
     pub cancel: Cancel,
+    /// The text that `server/ferrobase-fields.ts` must have when server code imports it (see
+    /// [`crate::ServerModuleInputs`]); `None`: no check.
+    pub server_fields_module: Option<String>,
 }
 
 /// The size and the SHA-256 of one file of the output.

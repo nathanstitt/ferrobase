@@ -5,7 +5,9 @@
 //! bundle `server/index.js` with its map `server/index.js.map`, and `build.json`), and, with
 //! `--source-maps <dir>`, the source maps of the web files in that directory. The server bundle is built, not
 //! loaded: the runtime that loads it comes later. The schemas and the hooks of `packages/*/server.ts` are built
-//! and loaded to check them; they are not written (`serve` builds its own).
+//! and loaded to check them; they are not written (`serve` builds its own). The build writes nothing in the app:
+//! it checks the generated files of `ferrobase types` (the warning `server_types_stale`, the error
+//! `server_fields_stale`).
 //!
 //! The output contract: stdout holds only the result. Progress, warnings and errors in text go to stderr.
 //! Exit 0 for a build, 1 for a failure; the exit code 2 is for a usage error and comes from the argument
@@ -314,13 +316,22 @@ async fn steps(args: BuildArgs, step: Step, cancel: Cancel) -> Result<ferrobase_
     crate::build_server(&app).await.map_err(|e| failure_of(&e, "server_code_invalid"))?;
     set_step(&step, "building the web app");
     tracing::info!("building the web app");
+    // The build writes nothing in the app: it checks the generated files of `ferrobase types` (spec 6.9). A stale
+    // declaration file is a warning (only `tsc` reads it); a stale field module that server code imports is an error
+    // of the server module build (it is code of the bundle).
+    let generated = crate::types_command::generated_types(&app).map_err(|e| failure_of(&e, "app_invalid"))?;
+    let stale_types = crate::types_command::stale_declaration_warning(&app.dir, &generated.env);
     let options = BuildOptions {
         minify: args.minify,
         source_maps: args.source_maps.clone().map_or(SourceMaps::None, SourceMaps::Directory),
         env: ferrobase_build::process_environment(),
         cancel,
+        server_fields_module: Some(generated.fields),
     };
-    ferrobase_build::build_web(&app.dir, &args.out, &options).await.map_err(|error| BuildFailure { errors: error.diagnostics() })
+    let mut output =
+        ferrobase_build::build_web(&app.dir, &args.out, &options).await.map_err(|error| BuildFailure { errors: error.diagnostics() })?;
+    output.warnings.extend(stale_types);
+    Ok(output)
 }
 
 /// The failure for an error of a step: the diagnostics of the build error in its chain, or one diagnostic

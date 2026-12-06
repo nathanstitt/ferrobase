@@ -1,7 +1,7 @@
 //! The `ferrobase` command: `build` builds an app, `build-native` builds its React Native bundle,
 //! `fingerprint` prints the runtime fingerprint of its native binary, `serve`
 //! builds, migrates and serves it; `migrate` writes, checks, lists and reverses migrations; `schema print`
-//! prints a compiled schema.
+//! prints a compiled schema; `types` writes the generated type files of the server code.
 //!
 //! Exit codes: 0 success, 1 failure, 2 a usage error (clap), 3 a change that needs a decision flag
 //! (`migrate generate`). `build` and `build-native` print their result, also a failure, by their own
@@ -185,6 +185,18 @@ enum Command {
         #[command(subcommand)]
         command: MigrateCommand,
     },
+    /// Write the generated type files of the server code: server/ferrobase-env.d.ts (the schemas for the
+    /// declarations of `ferrobase:server`) and server/ferrobase-fields.ts (the field references of each
+    /// collection). Run it after a change of a schema.ts.
+    ///
+    /// The command writes only a file whose content differs, and makes the directory server/ when it is absent.
+    /// Stdout holds each path that it wrote, one on each line; nothing when the files were current. Exit 0: done.
+    /// Exit 1: the app does not load, or a file cannot be written. Exit 2: a usage error.
+    Types {
+        /// The app directory.
+        #[arg(long)]
+        app: PathBuf,
+    },
     /// Print a compiled schema.
     Schema {
         #[command(subcommand)]
@@ -321,7 +333,11 @@ impl Command {
     fn default_log_filter(&self) -> &'static str {
         match self {
             Command::Build { .. } | Command::BuildNative { .. } | Command::Serve { .. } => "info,rolldown=warn",
-            Command::Migrate { .. } | Command::Schema { .. } | Command::Data { .. } | Command::Fingerprint { .. } => "warn",
+            Command::Migrate { .. }
+            | Command::Schema { .. }
+            | Command::Data { .. }
+            | Command::Fingerprint { .. }
+            | Command::Types { .. } => "warn",
         }
     }
 }
@@ -506,6 +522,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             MigrateCommand::Down { app, data, package, to, json } => migrate::down(&app, &data, &package, &to, json),
         },
         Command::Data { command: DataCommand::NewId { data, json } } => ferrobase::data_command::new_id(&data, json),
+        Command::Types { app } => ferrobase::types_command::run(&app).await,
         Command::Schema { command: SchemaCommand::Print { app, package, core, pretty } } => match (app, package) {
             (Some(app), Some(package)) if !core => migrate::print_schema(&app, &package, pretty).await,
             _ => Ok(migrate::print_core_schema()),

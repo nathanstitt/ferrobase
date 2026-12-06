@@ -42,7 +42,8 @@ fn prebuilt() -> &'static Path {
         for (name, bytes, _) in PUBLIC {
             std::fs::write(public.join(name), bytes).unwrap();
         }
-        std::fs::create_dir(app.path().join("server")).unwrap();
+        // The example has `server/` with the generated type files of `ferrobase types`.
+        assert!(app.path().join("server").is_dir());
         std::fs::write(app.path().join("server/index.ts"), SERVER_CODE).unwrap();
         let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("static-files-prebuilt");
         let _ = std::fs::remove_dir_all(&out);
