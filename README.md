@@ -136,6 +136,7 @@ Warning codes:
 | `route_without_component` | A route file has no component export. One renders nothing for it. |
 | `env_not_public` | App code uses an env name that does not start with `FERROBASE_PUBLIC_`. It reads as `undefined`. |
 | `style_warning` | A warning from the CSS step (Lightning CSS, Tailwind or uniwind). |
+| `native_app_name_default` | `build-native`: `package.json` has no `ferrobase.nativeAppName`, so the bundle registers the app under the package name. The native binary must start the same name, or it stops at start. |
 
 Any other warning code comes from the bundler (Rolldown's kind in lower case). Those codes are not stable.
 

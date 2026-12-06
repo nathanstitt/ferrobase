@@ -99,7 +99,8 @@ async fn run_with(args: &BuildNativeArgs, compiler: Option<HermesCompiler>) -> O
     }
 }
 
-/// The result as text: the output path, or with `--json` one object. Each warning is a `warning:` line on stderr.
+/// The result as text: the output path, or with `--json` one object (with `warnings`). Each warning is also a
+/// `warning:` line on stderr.
 fn render_output(args: &BuildNativeArgs, output: &NativeOutput) -> Outcome {
     let stderr: String = output.warnings.iter().map(|w| format!("warning: {w}\n")).collect();
     let stdout = if args.json {
@@ -108,6 +109,7 @@ fn render_output(args: &BuildNativeArgs, output: &NativeOutput) -> Outcome {
             "platform": output.manifest.platform,
             "bytecodeVersion": output.manifest.bytecode_version,
             "files": output.files,
+            "warnings": output.warnings,
         });
         format!("{value}\n")
     } else {

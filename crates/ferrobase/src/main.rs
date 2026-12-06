@@ -64,7 +64,7 @@ enum Command {
     ///
     /// The directory gets `bundle.hbc` (Hermes bytecode from the compiler that this binary embeds) or, with
     /// --plain-js, `bundle.js`; the assets; and `native.json`. Stdout holds only the result: the output path,
-    /// or with --json one JSON object `{bundleId, platform, bytecodeVersion, files}`. Warnings and errors in
+    /// or with --json one JSON object `{bundleId, platform, bytecodeVersion, files, warnings}`. Warnings and errors in
     /// text go to stderr. Exit 0: built. Exit 1: failed; with --json stdout holds `{"error": {code, message,
     /// file?, line?, column?}}` and, when there are more errors, `errors` and `omittedErrors`. Exit 2: a
     /// usage error, or bytecode asked of a binary with no Hermes compiler. The directory --out is replaced

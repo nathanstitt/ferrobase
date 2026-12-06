@@ -90,11 +90,22 @@ fn build_native_writes_bytecode() {
     let manifest = ferrobase_build::read_native_manifest(&out).unwrap();
     assert_eq!(manifest.bundle_id, value["bundleId"]);
     assert_eq!(manifest.launch, "bundle.hbc");
+    // The generated app has no ferrobase.nativeAppName: the JSON result carries the warning.
+    let warnings = value["warnings"].as_array().unwrap_or_else(|| panic!("no warnings list: {value}"));
+    let name_warning = warnings.iter().find(|w| w["code"] == "native_app_name_default");
+    let name_warning = name_warning.unwrap_or_else(|| panic!("no native_app_name_default warning: {warnings:?}"));
+    assert_eq!(name_warning["file"], "package.json");
+    assert!(name_warning["message"].as_str().unwrap().contains("ferrobase.nativeAppName"), "{name_warning}");
 
-    // Without --json, stdout holds the output path only.
+    // Without --json, stdout holds the output path only, and stderr the warning.
     let again = build_native(&app, &out, &["--platform", "android"]);
     assert!(again.status.success(), "{}", stderr(&again));
     assert_eq!(stdout(&again), format!("{}\n", out.display()));
+    assert!(
+        stderr(&again).lines().any(|line| line.starts_with("warning: ") && line.contains("ferrobase.nativeAppName")),
+        "{}",
+        stderr(&again)
+    );
 }
 
 #[test]

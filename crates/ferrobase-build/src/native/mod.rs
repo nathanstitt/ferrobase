@@ -537,24 +537,50 @@ fn native_transforms(file: &str, code: &str, is_spec: bool, flow: bool, worklets
 /// The name under which the bundle registers the app (`ONE_APP_NAME`, read by One's `createApp`). The native
 /// binary starts the component of its module name, which One's `prebuild` takes from `native.app.name` in
 /// `vite.config.ts`; Ferrobase does not read that file, so an app gives the same name in `package.json` as
-/// `"ferrobase": { "nativeAppName": "<name>" }`. Without it, the name of the web build (`package.json` `name`).
+/// `"ferrobase": { "nativeAppName": "<name>" }`. Without it, the name of the web build (`package.json` `name`),
+/// with a warning: a binary whose `native.app.name` differs stops at start ("has not been registered").
 ///
 /// # Errors
 ///
-/// A [`BuildError::NativeAppName`] when `ferrobase` is not an object or `nativeAppName` is not a text of one
-/// or more characters.
-fn native_app_name(app: &Path) -> Result<String, BuildError> {
-    let package =
-        std::fs::read_to_string(app.join("package.json")).ok().and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
-    let Some(config) = package.as_ref().and_then(|package| package.get("ferrobase")) else { return Ok(app_name(app)) };
-    let config = config.as_object().ok_or_else(|| BuildError::NativeAppName { reason: "ferrobase must be an object".into() })?;
-    match config.get("nativeAppName") {
-        None => Ok(app_name(app)),
-        Some(serde_json::Value::String(name)) if !name.is_empty() => Ok(name.clone()),
-        Some(_) => Err(BuildError::NativeAppName {
-            reason: "ferrobase.nativeAppName must be the app's native.app.name of vite.config.ts, a text of one or more characters".into(),
-        }),
+/// A [`BuildError::NativeAppName`] when `package.json` cannot be read or is not valid JSON (as for the
+/// fingerprint), when `ferrobase` is not an object, or when `nativeAppName` is not a text of one or more
+/// characters.
+fn native_app_name(app: &Path) -> Result<(String, Option<Diagnostic>), BuildError> {
+    let text = std::fs::read_to_string(app.join("package.json"))
+        .map_err(|error| BuildError::NativeAppName { reason: format!("cannot be read: {error}") })?;
+    let package: serde_json::Value =
+        serde_json::from_str(&text).map_err(|error| BuildError::NativeAppName { reason: format!("not valid JSON: {error}") })?;
+    let configured = match package.get("ferrobase") {
+        None => None,
+        Some(config) => {
+            let config = config.as_object().ok_or_else(|| BuildError::NativeAppName { reason: "ferrobase must be an object".into() })?;
+            match config.get("nativeAppName") {
+                None => None,
+                Some(serde_json::Value::String(name)) if !name.is_empty() => Some(name.clone()),
+                Some(_) => {
+                    return Err(BuildError::NativeAppName {
+                        reason:
+                            "ferrobase.nativeAppName must be the app's native.app.name of vite.config.ts, a text of one or more characters"
+                                .into(),
+                    });
+                }
+            }
+        }
+    };
+    if let Some(name) = configured {
+        return Ok((name, None));
     }
+    let name = app_name(app);
+    let warning = Diagnostic::new(
+        "native_app_name_default",
+        format!(
+            "ferrobase.nativeAppName is not set, so the bundle registers the app as {}, the package name; the native binary \
+             must start the same name (native.app.name of vite.config.ts), or it stops at start",
+            serde_json::Value::from(name.as_str())
+        ),
+    )
+    .in_file("package.json");
+    Ok((name, Some(warning)))
 }
 
 /// The package whose version the worklets transform needs.
@@ -702,7 +728,8 @@ pub(crate) async fn bundle_native(app: &Path, options: &NativeOptions) -> Result
     let scan = scan_routes_for(app, target)?;
     let tsconfig = Tsconfig::load(app)?;
     let public = PublicEnv::load(app, &options.env)?;
-    let defines = client_defines(target, &native_app_name(app)?, &public);
+    let (native_name, name_warning) = native_app_name(app)?;
+    let defines = client_defines(target, &native_name, &public);
     let entry_code = entry_module(&scan.routes);
     let worklets_version = worklets_version(app)?;
     let uniwind = Uniwind::detect(app)?;
@@ -710,6 +737,7 @@ pub(crate) async fn bundle_native(app: &Path, options: &NativeOptions) -> Result
     let styles = Arc::default();
     let resolutions = Arc::default();
     let mut warnings: Vec<Diagnostic> = scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())).collect();
+    warnings.extend(name_warning);
     let inputs = NativeInputs {
         app,
         options,
@@ -790,14 +818,40 @@ mod tests {
             std::fs::write(app.join("package.json"), package).unwrap();
             native_app_name(app)
         };
-        assert_eq!(name_with(r#"{"name": "notes", "ferrobase": {"nativeAppName": "Notes"}}"#).unwrap(), "Notes");
-        assert_eq!(name_with(r#"{"name": "notes", "ferrobase": {"nativeFiles": {}}}"#).unwrap(), "notes");
-        assert_eq!(name_with(r#"{"name": "notes"}"#).unwrap(), "notes");
-        assert_eq!(name_with("{}").unwrap(), "app");
+        let (name, warning) = name_with(r#"{"name": "notes", "ferrobase": {"nativeAppName": "Notes"}}"#).unwrap();
+        assert_eq!(name, "Notes");
+        assert!(warning.is_none(), "{warning:?}");
+        // Without the key: the package name, and a warning that names the key and the name the binary must start.
+        for (package, expected) in
+            [(r#"{"name": "notes", "ferrobase": {"nativeFiles": {}}}"#, "notes"), (r#"{"name": "notes"}"#, "notes"), ("{}", "app")]
+        {
+            let (name, warning) = name_with(package).unwrap();
+            assert_eq!(name, expected, "{package}");
+            let warning = warning.unwrap_or_else(|| panic!("no warning for {package}"));
+            assert_eq!(warning.code, "native_app_name_default");
+            assert_eq!(warning.file.as_deref(), Some("package.json"));
+            for part in ["ferrobase.nativeAppName", &format!("\"{expected}\""), "native.app.name"] {
+                assert!(warning.message.contains(part), "{part}: {}", warning.message);
+            }
+        }
         for wrong in [r#"{"ferrobase": {"nativeAppName": ""}}"#, r#"{"ferrobase": {"nativeAppName": 1}}"#, r#"{"ferrobase": []}"#] {
             let error = name_with(wrong).unwrap_err();
             assert_eq!(error.code(), "native_app_name", "{wrong}");
         }
+    }
+
+    #[test]
+    fn an_unreadable_or_invalid_package_json_is_an_error_for_the_native_app_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path();
+        let error = native_app_name(app).unwrap_err();
+        assert_eq!(error.code(), "native_app_name");
+        assert!(error.to_string().starts_with("package.json: cannot be read"), "{error}");
+        std::fs::write(app.join("package.json"), "{ not json").unwrap();
+        let error = native_app_name(app).unwrap_err();
+        assert_eq!(error.code(), "native_app_name");
+        assert!(error.to_string().starts_with("package.json: not valid JSON"), "{error}");
+        assert!(!error.to_string().contains(&app.display().to_string()), "no absolute path: {error}");
     }
 
     #[test]
