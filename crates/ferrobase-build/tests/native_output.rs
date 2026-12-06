@@ -31,6 +31,20 @@ fn png(width: u32, height: u32) -> Vec<u8> {
     bytes
 }
 
+/// A BMP file header and BITMAPINFOHEADER of `width` × `height` (a negative height is a top-down image).
+fn bmp(width: i32, height: i32) -> Vec<u8> {
+    let mut bytes = b"BM".to_vec();
+    bytes.extend(54u32.to_le_bytes());
+    bytes.extend([0; 4]);
+    bytes.extend(54u32.to_le_bytes());
+    bytes.extend(40u32.to_le_bytes());
+    bytes.extend(width.to_le_bytes());
+    bytes.extend(height.to_le_bytes());
+    bytes.extend([1, 0, 24, 0]);
+    bytes.extend([0; 24]);
+    bytes
+}
+
 /// A JPEG with an APP0 segment and then a baseline start-of-frame marker of `width` × `height`.
 fn jpeg(width: u16, height: u16) -> Vec<u8> {
     let mut bytes = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10];
@@ -277,6 +291,27 @@ async fn output_has_the_bundle_the_assets_and_the_manifest() {
             }
         }
     }
+}
+
+// Metro's default `assetExts` has `bmp`, and Metro gives a BMP its size (`isAssetTypeAnImage`). Android has no
+// BMP drawable type, so the file goes to `raw/`.
+#[tokio::test]
+async fn a_bmp_is_an_image_asset_with_a_size_that_android_puts_in_raw() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(work.path(), &[("marker", "../assets/marker.bmp")], &[("assets/marker.bmp", bmp(16, -12))]);
+    let out = work.path().join("out");
+    let (output, code) = build(&app, &out, &options(Platform::Android)).await.unwrap();
+    assert_eq!(app_assets(&output), ["raw/assets_marker.bmp"]);
+    assert_eq!(
+        registered(&code, "marker"),
+        format!(
+            "{{__packager_asset:true,name:\"marker\",type:\"bmp\",scales:[1],httpServerLocation:\"/assets/assets\",hash:\"{}\",width:16,height:12}}",
+            &sha256(&bmp(16, -12))[..16]
+        )
+    );
+    let ios = work.path().join("ios");
+    let (output, _) = build(&app, &ios, &options(Platform::Ios)).await.unwrap();
+    assert_eq!(app_assets(&output), ["assets/assets/marker.bmp"]);
 }
 
 #[tokio::test]

@@ -27,7 +27,7 @@ use rolldown::{
 use rolldown_common::{Output, ResolvedId, TsConfig};
 use rolldown_error::BuildDiagnostic;
 
-use crate::assets::{extension, is_asset_extension};
+use crate::assets::extension;
 use crate::depfix;
 use crate::diagnostic::{Diagnostic, locate_specifier};
 use crate::env::{BuildEnv, ClientTarget, DefinedNames, EnvReport, PublicEnv, client_defines, scan_env_uses};
@@ -49,7 +49,7 @@ pub(crate) mod output;
 pub(crate) mod resolve;
 pub(crate) mod swc;
 
-use assets::NativeAsset;
+use assets::{NativeAsset, is_native_asset_extension};
 use entry::{ENTRY, ENTRY_RESOLVED, entry_module};
 pub use hermes::{BYTECODE_VERSION, HERMES_COMMIT, HERMES_TAG, HermesCompiler, bytecode_version};
 pub use output::{Bytecode, NATIVE_FORMAT_VERSION, NativeManifest, NativeOutput, build_native, read_native_manifest};
@@ -245,7 +245,7 @@ impl NativePlugin {
         let Some(uniwind) = &self.uniwind else { return Ok(None) };
         let id = resolved.id.as_str();
         // Only a source file (resolvers.ts 86): not an asset, an empty module, an external or a virtual module.
-        let source_file = !resolved.external.is_external() && !id.starts_with('\0') && !is_asset_extension(&extension(id));
+        let source_file = !resolved.external.is_external() && !id.starts_with('\0') && !is_native_asset_extension(&extension(id));
         if importer.starts_with('\0') || !source_file {
             return Ok(None);
         }
@@ -403,7 +403,7 @@ impl Plugin for NativePlugin {
             return Ok(Some(HookLoadOutput { code: code.into(), module_type: Some(ModuleType::Js), ..Default::default() }));
         }
         // An asset registers itself with React Native's asset registry, as Metro's asset module does.
-        if is_asset_extension(&ext) {
+        if is_native_asset_extension(&ext) {
             return match assets::asset_module(&self.app, Path::new(file), self.platform) {
                 Ok((code, asset)) => {
                     self.assets.lock().unwrap_or_else(PoisonError::into_inner).push(asset);
@@ -455,7 +455,7 @@ impl Plugin for NativePlugin {
 /// no query.
 fn asset_file_name(specifier: &str) -> Option<&str> {
     let name = Path::new(split_query(specifier).0).file_name()?.to_str()?;
-    is_asset_extension(&extension(name)).then_some(name)
+    is_native_asset_extension(&extension(name)).then_some(name)
 }
 
 /// Whether `specifier` imports one scale of an asset (`./logo@2x.png`), which Metro does not resolve.

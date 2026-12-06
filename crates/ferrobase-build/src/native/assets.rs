@@ -43,6 +43,7 @@ use std::{
 use sha2::{Digest, Sha256};
 
 use super::Platform;
+use crate::assets::is_asset_extension;
 use crate::error::{BuildError, io};
 use crate::sources::{check_read, display, linked_package_label};
 
@@ -58,6 +59,15 @@ const DRAWABLE_TYPES: [&str; 9] = ["gif", "heic", "heif", "jpeg", "jpg", "ktx", 
 
 /// The scales that React Native's CLI copies for iOS (`ALLOWED_SCALES.ios`).
 const IOS_SCALES: [f64; 3] = [1.0, 2.0, 3.0];
+
+/// The types that a native build copies as assets beyond the web build's (`assets::ASSET_EXTENSIONS`): BMP is
+/// an image of Metro's default `assetExts` that the web list does not have.
+const NATIVE_ONLY_ASSET_EXTENSIONS: [&str; 1] = ["bmp"];
+
+/// Whether `ext` (lower case) is a type that a native build copies as an asset.
+pub(crate) fn is_native_asset_extension(ext: &str) -> bool {
+    is_asset_extension(ext) || NATIVE_ONLY_ASSET_EXTENSIONS.contains(&ext)
+}
 
 /// One asset of a native bundle: a name, a type and the files of its scales.
 #[derive(Debug, Clone, PartialEq)]
@@ -458,8 +468,8 @@ type SizeParser = fn(&[u8]) -> Option<(u32, u32)>;
 /// The width and height of an image of the type `kind` (lower case): the parser of the type first,
 /// then the others, as Metro does for a file whose extension does not match its format.
 fn image_size(kind: &str, bytes: &[u8]) -> Option<(u32, u32)> {
-    let parsers: [(&[&str], SizeParser); 4] =
-        [(&["png"], png_size), (&["jpg", "jpeg"], jpeg_size), (&["gif"], gif_size), (&["webp"], webp_size)];
+    let parsers: [(&[&str], SizeParser); 5] =
+        [(&["png"], png_size), (&["jpg", "jpeg"], jpeg_size), (&["gif"], gif_size), (&["webp"], webp_size), (&["bmp"], bmp_size)];
     let own = parsers.iter().find(|(kinds, _)| kinds.contains(&kind)).map(|(_, parse)| *parse);
     own.and_then(|parse| parse(bytes))
         .or_else(|| parsers.iter().filter(|(kinds, _)| !kinds.contains(&kind)).find_map(|(_, parse)| parse(bytes)))
@@ -501,6 +511,19 @@ fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
         }
         _ => None,
     }
+}
+
+/// BMP: the size in the DIB header after the 14-byte file header. The old BITMAPCOREHEADER (12 bytes) has 16-bit
+/// sizes; the others have a signed 32-bit width and height (a negative height is a top-down image).
+fn bmp_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if !bytes.starts_with(b"BM") {
+        return None;
+    }
+    if le32(bytes, 14)? == 12 {
+        return Some((u32::from(le16(bytes, 18)?), u32::from(le16(bytes, 20)?)));
+    }
+    let signed = |at| le32(bytes, at).map(|v| i32::from_le_bytes(v.to_le_bytes()).unsigned_abs());
+    Some((signed(18)?, signed(22)?))
 }
 
 /// GIF: the logical screen size after `GIF87a` or `GIF89a`.
@@ -656,6 +679,14 @@ mod tests {
         // A PNG file with a JPEG extension is still read.
         assert_eq!(image_size("jpg", b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x03\0\0\0\x02"), Some((3, 2)));
         assert_eq!(image_size("png", b"plain text, no image"), None);
+        // BMP: BITMAPINFOHEADER (a negative height is a top-down image) and the old BITMAPCOREHEADER.
+        let info = |w: i32, h: i32| [&b"BM"[..], &[0; 12], &40u32.to_le_bytes(), &w.to_le_bytes(), &h.to_le_bytes()].concat();
+        assert_eq!(bmp_size(&info(16, 12)), Some((16, 12)));
+        assert_eq!(bmp_size(&info(16, -12)), Some((16, 12)));
+        let core = [&b"BM"[..], &[0; 12], &12u32.to_le_bytes(), &7u16.to_le_bytes(), &5u16.to_le_bytes()].concat();
+        assert_eq!(bmp_size(&core), Some((7, 5)));
+        assert_eq!(bmp_size(&info(16, 12)[1..]), None);
+        assert_eq!(image_size("bmp", &info(3, 2)), Some((3, 2)));
         assert_eq!(js_number(4.5), "4.5");
         assert_eq!(js_number(2.0), "2");
     }
