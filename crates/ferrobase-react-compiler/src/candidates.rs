@@ -1,18 +1,23 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 // Copyright (c) 2026-present VoidZero Inc. & Contributors
 //
-// Copied from oxc_react_compiler 0.143.0 (`src/react_compiler/entrypoint/program.rs`) and changed. That
-// source is licensed under the MIT license in `LICENSE-oxc_react_compiler` at the root of this crate.
+// Copied from oxc_react_compiler as vendored from Oxc 0.158.0 (`vendor/oxc_react_compiler/src/react_compiler/
+// entrypoint/program.rs`) and changed. That source is licensed under the MIT license in
+// `LICENSE-oxc_react_compiler` at the root of this crate.
 
 //! The compile candidates of the React Compiler in mode `infer`: the functions that the compiler compiles,
 //! in source order. A candidate's body is not searched again, so two candidates never nest.
 //!
-//! The port (`oxc_react_compiler` 0.143.0) keeps its list private, so this module is a copy of its discovery
-//! (`react_compiler/entrypoint/program.rs`: `DiscoveryWalker`, `getReactFunctionType` in mode `infer`, and its
-//! helpers), with the code of the other modes removed. The test of this module compares it with what the port
-//! compiles on a table of inputs, so a change of the port fails there. Copy it again at each upgrade.
+//! The port (`oxc_react_compiler`, vendored from Oxc 0.158.0) keeps its list private, so this module is a copy
+//! of its discovery (`react_compiler/entrypoint/program.rs`: `DiscoveryWalker`, `getReactFunctionType` in mode
+//! `infer`, and its helpers), with the code of the other modes removed. The test of this module compares it
+//! with what the port compiles on a table of inputs, so a change of the port fails there. Copy it again at
+//! each upgrade.
 //!
-//! A `default` name for a nameless `export default` is this crate's addition; the port has no name there.
+//! Two names are this crate's additions; the port's name, which decides if a function is a candidate, has
+//! none there: `default` for a nameless `export default`, and the name of the variable that holds a
+//! `memo(…)` or `forwardRef(…)` call for the function in that call (the port takes such a function as a
+//! nameless callback).
 use oxc_allocator::Vec as ArenaVec;
 use oxc_ast::ast::*;
 use oxc_span::Span;
@@ -21,6 +26,12 @@ use oxc_span::Span;
 const OPT_IN_DIRECTIVES: &[&str] = &["use forget", "use memo"];
 /// Directives that opt a function out of memoization.
 pub(crate) const OPT_OUT_DIRECTIVES: &[&str] = &["use no forget", "use no memo"];
+
+/// The directive's text is one of `list`. A directive with a lone surrogate has no text, and is none of them
+/// (the port's `body_directive_values` drops it).
+pub(crate) fn directive_is(directive: &Directive<'_>, list: &[&str]) -> bool {
+    directive.expression.value.as_str().is_some_and(|value| list.contains(&value))
+}
 
 /// A function that the compiler compiles.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +129,9 @@ fn get_function_name_from_id<'ast>(id: Option<&BindingIdentifier<'ast>>) -> Opti
 /// Check if an expression is a "non-node" return value (indicating the function
 /// is not a React component). This matches the TS `isNonNode` function.
 fn is_non_node(expr: &Expression) -> bool {
+    if let Expression::ParenthesizedExpression(parenthesized) = expr {
+        return is_non_node(&parenthesized.expression);
+    }
     matches!(
         expr,
         Expression::ObjectExpression(_)
@@ -590,7 +604,7 @@ fn is_valid_props_annotation(type_annotation: Option<&TSTypeAnnotation>) -> bool
 /// the flat params list; in oxc the rest lives in `params.rest`. So the logical
 /// param count is `items.len() + rest.is_some()`.
 fn is_valid_component_params(params: &FormalParameters) -> bool {
-    let logical_len = params.items.len() + usize::from(params.rest.is_some());
+    let logical_len = params.parameters_count();
     if logical_len == 0 {
         return true;
     }
@@ -638,7 +652,7 @@ enum FnBody<'a> {
 /// directive, or a function that looks like a component or a hook.
 fn is_candidate(name: Option<&str>, params: &FormalParameters, body: &FnBody, parent_callee_name: Option<&str>) -> bool {
     if let FnBody::Block(block) = body
-        && block.directives.iter().any(|d| OPT_IN_DIRECTIVES.contains(&d.expression.value.as_str()))
+        && block.directives.iter().any(|d| directive_is(d, OPT_IN_DIRECTIVES))
     {
         return true;
     }
@@ -651,7 +665,7 @@ fn is_component_or_hook_like(name: Option<&str>, params: &FormalParameters, body
     if let Some(fn_name) = name {
         if is_component_name(fn_name) {
             // Check if it actually looks like a component
-            return calls_hooks_or_creates_jsx(params, body) && is_valid_component_params(params) && !returns_non_node_fn(body);
+            return is_valid_component_params(params) && calls_hooks_or_creates_jsx(params, body) && !returns_non_node_fn(body);
         } else if is_hook_name(fn_name) {
             // Hooks have hook invocations or JSX, but can take any # of arguments
             return calls_hooks_or_creates_jsx(params, body);
@@ -722,11 +736,20 @@ pub(crate) struct DiscoveryWalker<'ast> {
     parent_callee_stack: Vec<Option<&'ast str>>,
     /// Set while the walk is at the value of `export default`: a nameless candidate there is `default`.
     in_default_export: bool,
+    /// The crate's name for a function in a `memo(…)` or `forwardRef(…)` call that is the value of a variable:
+    /// the variable's name. It goes through nested `memo` and `forwardRef` calls, and only there.
+    wrapper_name: Option<&'ast str>,
 }
 
 impl<'b, 'ast: 'b> DiscoveryWalker<'ast> {
     pub(crate) fn new() -> Self {
-        Self { queue: Vec::new(), current_declarator_name: None, parent_callee_stack: Vec::new(), in_default_export: false }
+        Self {
+            queue: Vec::new(),
+            current_declarator_name: None,
+            parent_callee_stack: Vec::new(),
+            in_default_export: false,
+            wrapper_name: None,
+        }
     }
 
     /// Adds a candidate to the queue, and gives whether it is one. `name` is the port's name, which decides;
@@ -745,7 +768,7 @@ impl<'b, 'ast: 'b> DiscoveryWalker<'ast> {
             return false;
         }
         let name = shown.map(str::to_string).or_else(|| default_export.then(|| "default".to_string()));
-        let opts_out = directives.iter().any(|d| OPT_OUT_DIRECTIVES.contains(&d.expression.value.as_str()));
+        let opts_out = directives.iter().any(|d| directive_is(d, OPT_OUT_DIRECTIVES));
         self.queue.push(Candidate { start: span.start, end: span.end, name, opts_out });
         true
     }
@@ -879,18 +902,21 @@ impl<'b, 'ast: 'b> DiscoveryWalker<'ast> {
 
     fn walk_variable_declaration(&mut self, decl: &'b VariableDeclaration<'ast>) {
         for declarator in &decl.declarations {
-            // Only infer the declarator name when the init is a direct function
-            // expression, arrow, or call expression (for forwardRef/memo wrappers).
+            // Ignore parenthesis nodes when deciding whether the declarator name
+            // flows into a function expression.
             if let Some(init) = &declarator.init {
-                if matches!(
-                    init,
-                    Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_) | Expression::CallExpression(_)
-                ) {
-                    self.current_declarator_name = get_declarator_name(declarator);
+                match init.without_parentheses() {
+                    Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_) => {
+                        self.current_declarator_name = get_declarator_name(declarator);
+                    }
+                    // The crate's name for the function in a memo or forwardRef call (not the port's).
+                    Expression::CallExpression(_) => self.wrapper_name = get_declarator_name(declarator),
+                    _ => {}
                 }
                 self.walk_expression(init);
             }
             self.current_declarator_name = None;
+            self.wrapper_name = None;
         }
     }
 
@@ -922,6 +948,8 @@ impl<'b, 'ast: 'b> DiscoveryWalker<'ast> {
     /// when `Some`, supplies the name from the enclosing variable declarator (for
     /// function expressions); `None` means use the function's own id.
     fn walk_function(&mut self, func: &'b Function<'ast>, inferred_name: Option<&'ast str>) {
+        // The crate's name through a memo or forwardRef call; nested functions do not get it.
+        let wrapper_name = self.wrapper_name.take();
         // TS `getFunctionName` for FunctionDeclaration uses the node's own id;
         // for FunctionExpression it uses only the parent context (declarator).
         let name = match func.r#type {
@@ -929,34 +957,95 @@ impl<'b, 'ast: 'b> DiscoveryWalker<'ast> {
             _ => inferred_name,
         };
         // Bodyless functions (`declare function`, overload signatures) are never compiled.
-        let Some(body) = func.body.as_deref() else {
-            self.in_default_export = false;
-            return;
-        };
-        // The port decides by `name`; the crate shows the function's own name first, as the plugin does.
-        let shown = get_function_name_from_id(func.id.as_ref()).or(name);
-        let compiled = self.try_candidate(name, shown, &func.params, &FnBody::Block(body), &body.directives, func.span);
+        let compiled = func.body.as_deref().is_some_and(|body| {
+            // The port decides by `name`; the crate shows the function's own name first, as the plugin does.
+            let shown = get_function_name_from_id(func.id.as_ref()).or(name).or(wrapper_name);
+            self.try_candidate(name, shown, &func.params, &FnBody::Block(body), &body.directives, func.span)
+        });
+        self.in_default_export = false;
         if !compiled {
             // Babel `fn.skip()` is only called for compiled functions; other
-            // functions are descended to find nested declarations.
-            self.walk_function_body_block(body);
+            // functions are descended to find nested declarations. Parameters
+            // are visited before the body because their defaults may contain a
+            // compilable function (for example, `Wrapper = memo(() => ...)`).
+            // The enclosing call identifies only its direct function argument;
+            // nested functions must not inherit `memo` / `forwardRef` context.
+            self.parent_callee_stack.push(None);
+            self.walk_formal_parameters(&func.params);
+            if let Some(body) = &func.body {
+                self.walk_function_body_block(body);
+            }
+            self.parent_callee_stack.pop();
         }
     }
 
     fn walk_arrow(&mut self, arrow: &'b ArrowFunctionExpression<'ast>, inferred_name: Option<&'ast str>) {
+        let wrapper_name = self.wrapper_name.take();
         let (body, directives) = match (arrow.get_expression(), arrow.get_function_body()) {
             (Some(expression), _) => (FnBody::Expression(expression), &[][..]),
             (None, Some(block)) => (FnBody::Block(block), &block.directives[..]),
             (None, None) => return,
         };
-        let compiled = self.try_candidate(inferred_name, inferred_name, &arrow.params, &body, directives, arrow.span);
+        let compiled = self.try_candidate(inferred_name, inferred_name.or(wrapper_name), &arrow.params, &body, directives, arrow.span);
         if !compiled {
+            // The enclosing call identifies only its direct function argument;
+            // nested functions must not inherit `memo` / `forwardRef` context.
+            self.parent_callee_stack.push(None);
+            self.walk_formal_parameters(&arrow.params);
             if let Some(expression) = arrow.get_expression() {
                 self.walk_expression(expression);
             } else if let Some(block) = arrow.get_function_body() {
                 for stmt in &block.statements {
                     self.walk_statement(stmt);
                 }
+            }
+            self.parent_callee_stack.pop();
+        }
+    }
+
+    fn walk_formal_parameters(&mut self, params: &'b FormalParameters<'ast>) {
+        for param in &params.items {
+            for decorator in &param.decorators {
+                self.walk_expression(&decorator.expression);
+            }
+            self.walk_binding_pattern(&param.pattern);
+            if let Some(initializer) = &param.initializer {
+                self.walk_expression(initializer);
+            }
+        }
+        if let Some(rest) = &params.rest {
+            for decorator in &rest.decorators {
+                self.walk_expression(&decorator.expression);
+            }
+            self.walk_binding_pattern(&rest.rest.argument);
+        }
+    }
+
+    fn walk_binding_pattern(&mut self, pattern: &'b BindingPattern<'ast>) {
+        match pattern {
+            BindingPattern::BindingIdentifier(_) => {}
+            BindingPattern::ObjectPattern(object) => {
+                for property in &object.properties {
+                    if property.computed {
+                        self.walk_property_key(&property.key);
+                    }
+                    self.walk_binding_pattern(&property.value);
+                }
+                if let Some(rest) = &object.rest {
+                    self.walk_binding_pattern(&rest.argument);
+                }
+            }
+            BindingPattern::ArrayPattern(array) => {
+                for element in array.elements.iter().flatten() {
+                    self.walk_binding_pattern(element);
+                }
+                if let Some(rest) = &array.rest {
+                    self.walk_binding_pattern(&rest.argument);
+                }
+            }
+            BindingPattern::AssignmentPattern(assignment) => {
+                self.walk_binding_pattern(&assignment.left);
+                self.walk_expression(&assignment.right);
             }
         }
     }
@@ -980,22 +1069,32 @@ impl<'b, 'ast: 'b> DiscoveryWalker<'ast> {
             }
             Expression::CallExpression(node) => {
                 let callee_name = get_callee_name_if_react_api(&node.callee);
-                // The declarator name only flows through forwardRef/memo calls; for
-                // any other call, clear it so nested functions don't inherit it.
-                if callee_name.is_none() {
-                    self.current_declarator_name = None;
-                }
+                // Upstream `getFunctionName` only consults a function's direct parent
+                // (declarator/assignment/property), so a declarator name never names
+                // a function nested in call arguments; forwardRef/memo callbacks are
+                // detected as anonymous functions via `parent_callee_stack` instead,
+                // which skips the component-name param/return checks.
+                self.current_declarator_name = None;
+                // The crate's name goes only through forwardRef/memo calls.
+                let wrapper_name = if callee_name.is_some() { self.wrapper_name.take() } else { None };
+                self.wrapper_name = None;
                 self.parent_callee_stack.push(callee_name);
                 self.walk_expression(&node.callee);
                 for (index, arg) in node.arguments.iter().enumerate() {
                     self.in_default_export = default_export && callee_name.is_some() && index == 0;
+                    let takes_name = index == 0
+                        && matches!(
+                            arg.as_expression().map(Expression::without_parentheses),
+                            Some(
+                                Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_) | Expression::CallExpression(_)
+                            )
+                        );
+                    self.wrapper_name = if takes_name { wrapper_name } else { None };
                     self.walk_argument(arg);
                 }
                 self.in_default_export = false;
-                let was_react_api = self.parent_callee_stack.pop().flatten().is_some();
-                if was_react_api {
-                    self.current_declarator_name = None;
-                }
+                self.wrapper_name = None;
+                self.parent_callee_stack.pop();
             }
             Expression::ChainExpression(node) => self.walk_chain_element(&node.expression),
             Expression::StaticMemberExpression(node) => self.walk_expression(&node.object),
@@ -1141,10 +1240,11 @@ impl<'b, 'ast: 'b> DiscoveryWalker<'ast> {
                 // method itself; the body is the value FunctionExpression's body.
                 let is_method = p.method || matches!(p.kind, PropertyKind::Get | PropertyKind::Set);
                 if is_method {
-                    if let Expression::FunctionExpression(func) = &p.value
-                        && let Some(body) = &func.body
-                    {
-                        self.walk_function_body_block(body);
+                    if let Expression::FunctionExpression(func) = &p.value {
+                        self.walk_formal_parameters(&func.params);
+                        if let Some(body) = &func.body {
+                            self.walk_function_body_block(body);
+                        }
                     }
                 } else {
                     self.walk_expression(&p.value);
@@ -1254,9 +1354,19 @@ pub(crate) mod tests {
         ("export default interface P {}\nmemo(() => <p/>)", &[""], &[]),
         ("import { memo } from 'react'\nexport default memo(function () { return <p/> })", &["default"], &[]),
         ("import { memo } from 'react'\nexport default wrap(memo(() => <p/>))", &[""], &[]),
-        // The port skips these with no diagnostic: `using` and an inline `enum`.
+        // The port skips these with no diagnostic: `using`, and an inline `enum` in an inner block. An inline
+        // `enum` in the function's body was a silent skip in 0.143.0, and is compiled now.
         ("function useThing() { using r = useOpen(); return [r.x] }\nfunction Foo() { return <p/> }", &["useThing", "Foo"], &["useThing"]),
-        ("function Foo() { enum E { A } return <p>{E.A}</p> }", &["Foo"], &["Foo"]),
+        ("function Foo() { enum E { A } return <p>{E.A}</p> }", &["Foo"], &[]),
+        ("function Foo({ a }) { if (a) { enum E { A } return <p>{E.A}</p> } return null }", &["Foo"], &["Foo"]),
+        // The function in `memo` is a nameless callback for the port: its parameters are not checked as a
+        // component's (in 0.143.0 it had the constant's name, and three parameters made it no candidate).
+        ("import { memo } from 'react'\nconst Foo = memo((a, b, c) => <p/>)", &["Foo"], &[]),
+        // The port walks the parameters of a function that it does not compile: a default value can hold one.
+        ("import { memo } from 'react'\nfunction wrap(C = memo(() => <p/>)) { return C }", &[""], &[]),
+        ("const Foo = (() => <p/>)", &["Foo"], &[]),
+        // A returned object in parentheses is a non-node, as without them.
+        ("function Foo() { useX(); return ({ a: 1 }) }", &[], &[]),
     ];
 
     /// Compares the candidates with what the port did: each candidate that the port did not compile has a

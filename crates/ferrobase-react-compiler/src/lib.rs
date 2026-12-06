@@ -1,11 +1,13 @@
 //! React Compiler for one file: text in, text and a source map out.
 //!
-//! The crate holds its own Oxc version (the one that the compiler needs). Rolldown has another Oxc version:
-//! the two share no type, so only text crosses this interface.
+//! The compiler is `oxc_react_compiler` from the source of Oxc 0.158.0, vendored in `vendor/oxc_react_compiler`
+//! (see its `VENDORED.md`): the release on crates.io (0.143.0) gives no source places inside a compiled function.
+//! Oxc 0.158.0 is the Oxc version of Rolldown, so the build links one Oxc version. Only text crosses this
+//! interface all the same: the build does not depend on the compiler's syntax tree.
 //!
 //! # Known limits of the port
 //!
-//! The port (`oxc_react_compiler` 0.143.0) has three counters for the whole process, and none is reset:
+//! The port (vendored from Oxc 0.158.0) has three counters for the whole process, and none is reset:
 //! - `NEXT_VALUE_ID` (`infer_mutation_aliasing_effects.rs`): `ValueId::new()` adds 1 for each allocation site.
 //!   The ids of `ValueId::from_identifier` have the high bit set, so that the two kinds do not collide. After
 //!   2^31 calls of `ValueId::new()` in one process, the counter reaches the high bit, and the two kinds of id
@@ -33,24 +35,31 @@
 //! Each compile candidate (a function that the compiler takes as a component or a hook) is in exactly one of
 //! these groups: compiled (the compiler put its own body into the function; a function with no memo slot has
 //! no cache call), skipped ([`Skipped`]), or opted out (a `"use no memo"` directive, counted). The port skips
-//! some functions with no diagnostic (in 0.143.0: a function with a `using` or `await using` declaration,
-//! and a function with an inline TypeScript `enum`; the Babel plugin compiles both); such a function is
-//! skipped with the reason [`NO_REASON`]. The port does not read a file that already imports the memo cache
-//! function: such a file is [`Outcome::AlreadyCompiled`], with no group for its functions.
+//! some functions with no diagnostic (the Babel plugin compiles them): a function with a `using` or `await using`
+//! declaration, and a function with an inline TypeScript `enum` in a block that is not the function's body or
+//! whose members a nested function reads (`build_hir.rs`). Such a function is skipped with the reason
+//! [`NO_REASON`]. (The port of 0.143.0 skipped each function with an inline `enum`; this port compiles one in
+//! the function's body.) The port does not read a file that already imports the memo cache function: such a
+//! file is [`Outcome::AlreadyCompiled`], with no group for its functions.
+//!
+//! The reason of a diagnostic is `[ReactCompiler] <category>: <message>`: the port gives the category (for
+//! example `Refs`) as the diagnostic's code, and the crate puts it before the message.
 //!
 //! # Suppression comments
 //!
 //! The port skips a function that holds a Flow suppression (`$FlowFixMe[react-rule…]`, `$FlowExpectedError`,
-//! `$FlowIssue`), with a `Suppression` diagnostic at the comment. It reads ESLint suppressions of
-//! `react-hooks/exhaustive-deps` and `react-hooks/rules-of-hooks` only when one of its own checks of these
-//! rules (`validate_exhaustive_memoization_dependencies`, `validate_hooks_usage`) is off: both are on here,
-//! so an `eslint-disable` comment does not stop the compiler. Upstream made this choice in facebook/react
-//! fca172e3f3 (#35184, 2025-11-24), which is in the port's revision: with both checks on, the compiler finds
-//! wrong memo dependencies and hook calls itself, so a suppression (for example in a `useEffect`) need not
-//! stop it. The upstream fixtures of the bail-out set `@validateExhaustiveMemoizationDependencies:false`. The
-//! crate keeps the port's behaviour. The plugin build
-//! of the reference test (`babel-plugin-react-compiler` 0.0.0-experimental-a1856f3-20260507) does the same.
-//! `babel-plugin-react-compiler` 1.0.0 reads them always, and skips each function that such a comment covers.
+//! `$FlowIssue`), with a `Suppression` diagnostic at the comment. ESLint suppressions of
+//! `react-hooks/exhaustive-deps` and `react-hooks/rules-of-hooks` do not stop the compiler: the crate gives the
+//! port an empty list of ESLint rules (`eslint_suppression_rules`). The port's default is to read them always
+//! and to skip each function that such a comment covers, as `babel-plugin-react-compiler` 1.0.0 does. The crate
+//! keeps the choice of upstream React, which facebook/react fca172e3f3 made (#35184, 2025-11-24): with its own
+//! checks of memo dependencies and hook calls on (`validate_exhaustive_memoization_dependencies`,
+//! `validate_hooks_usage`, both on here), the compiler finds wrong memo dependencies and hook calls itself, so a
+//! suppression (for example in a `useEffect`) need not stop it. The plugin build of the reference test
+//! (`babel-plugin-react-compiler` 0.0.0-experimental-a1856f3-20260507) does the same.
+//!
+//! The check of an unused `useMemo` result (`validate_no_void_use_memo`) is on, as in upstream React (the port's
+//! default is off, as in 1.0.0): it gives notes, and the function is compiled all the same.
 //!
 //! # Places
 //!
@@ -71,10 +80,12 @@ use oxc_react_compiler::{CompileResult, CompilerTarget, PluginOptions};
 use oxc_semantic::SemanticBuilder;
 use oxc_span::SourceType;
 
-/// The crate that compiles, and its version. A test compares the version with Cargo.lock.
+/// The crate that compiles. It is vendored (`vendor/oxc_react_compiler`).
 pub const COMPILER_CRATE: &str = "oxc_react_compiler";
-/// The version of [`COMPILER_CRATE`].
-pub const COMPILER_VERSION: &str = "0.143.0";
+/// The version of [`COMPILER_CRATE`]: the Oxc release of its vendored source (the tag `crates_v<version>`). The
+/// vendored manifest still says 0.143.0, the last release of the crate on crates.io; this is not that code. A
+/// test compares the version with `VENDORED.md` and with the Oxc crates of Cargo.lock.
+pub const COMPILER_VERSION: &str = "0.158.0";
 /// The React version that the output is for.
 pub const REACT_TARGET: &str = "19";
 /// The module that the output imports.
@@ -87,7 +98,7 @@ pub const NO_REASON: &str = "not compiled; the compiler gave no reason";
 /// source name of the map.
 #[derive(Debug, Clone, Copy)]
 pub struct Input<'a> {
-    /// The file as the app shows it. Its extension gives the syntax.
+    /// The file as the app shows it. Its extension gives the syntax; `.js`, `.mjs` and `.cjs` are read with JSX.
     pub name: &'a str,
     /// The text of the file.
     pub source: &'a str,
@@ -167,16 +178,24 @@ pub enum Outcome {
 }
 
 fn options() -> PluginOptions {
-    let mut options = PluginOptions { target: CompilerTarget::Version(REACT_TARGET.to_string()), ..PluginOptions::default() };
+    let mut options = PluginOptions {
+        target: CompilerTarget::Version(REACT_TARGET.to_string()),
+        // ESLint suppressions do not stop the compiler: see "Suppression comments" in the crate's documentation.
+        eslint_suppression_rules: Some(Vec::new()),
+        ..PluginOptions::default()
+    };
     // As One does: the types of Reanimated's hooks, so that a shared value is not frozen.
     options.environment.enable_custom_type_definition_for_reanimated = true;
+    // The check of an unused `useMemo` result, as upstream React has it on (the port's default is off, as in
+    // `babel-plugin-react-compiler` 1.0.0). It gives notes only: the function is compiled all the same.
+    options.environment.validate_no_void_use_memo = true;
     options
 }
 
 /// The options that change the output, as one line of text: for a cache key and for an id.
 #[must_use]
 pub fn options_text() -> String {
-    format!("mode=infer target={REACT_TARGET} reanimated-types=true")
+    format!("mode=infer target={REACT_TARGET} reanimated-types=true eslint-suppressions=none void-use-memo=on")
 }
 
 /// The line and column of a byte offset of `source`, as [`CompilerDiagnostic`] states them: from 1, the column
@@ -229,8 +248,12 @@ fn parse<'a>(allocator: &'a Allocator, name: &str, source: &'a str) -> Result<Pa
     let Ok(source_type) = SourceType::from_path(name) else {
         return Err("the file name has no script extension".to_string());
     };
+    // JSX in `.js`, `.mjs` and `.cjs` too: React Native apps and packages put JSX in `.js` files, and the native
+    // build parses them so. In JavaScript, JSX only adds syntax (an expression does not start with `<`), so a
+    // file with no JSX parses the same. TypeScript stays as its extension says: `<T>x` is a cast in `.ts`.
+    let source_type = if source_type.is_javascript() { source_type.with_jsx(true) } else { source_type };
     let parsed = Parser::new(allocator, source, source_type).parse();
-    if parsed.panicked || parsed.diagnostics.has_errors() {
+    if parsed.fatal_error || parsed.diagnostics.has_errors() {
         let reason = parsed.diagnostics.errors().next().map_or_else(
             || "the parser stopped".to_string(),
             |first| {
@@ -255,6 +278,7 @@ fn compile_file(name: &str, source: &str, map: bool) -> FileResult {
     }
     // The functions are found in the program as the app wrote it, before the compiler's edit.
     let candidates = candidates::candidates(&program);
+    let bodies = compiled::bodies(&program, &candidates);
     let file_opts_out = group::file_opts_out(&program);
     let result = {
         let semantic = SemanticBuilder::new().with_build_nodes(true).build(&program).semantic;
@@ -271,7 +295,7 @@ fn compile_file(name: &str, source: &str, map: bool) -> FileResult {
     if let Some(output) = output {
         output.transform(&mut program);
     }
-    let found = compiled::find(&program, &candidates);
+    let found = compiled::find(&program, &candidates, &bodies);
     let is_compiled: Vec<bool> = found.iter().map(|f| f.compiled()).collect();
     let group::Grouped { skipped, notes, opted_out } = group::group(source, file_opts_out, &candidates, &diagnostics, &is_compiled);
     let outcome = if changed {
@@ -304,7 +328,9 @@ mod tests {
     const COMPONENT: &str =
         "export function Hello({ name }: { name: string }) {\n    const text = `Hello ${name}`\n    return <p>{text}</p>\n}\n";
 
-    /// A component that writes a ref during render (line 4) and reads it (line 5).
+    /// A component that writes a ref during render (line 4) and reads it (line 5). The port gives two
+    /// diagnostics for `renders.current += 1`: at `renders` (column 5) and at `.current` (column 12). The Babel
+    /// plugin gives only the first (a known difference of the reference test, `violation-ref.tsx`).
     const BAD: &str = "import { useRef } from 'react'\nexport function Bad() {\n    const renders = useRef(0)\n    renders.current += 1\n    return <p>{renders.current}</p>\n}\n";
 
     fn run(name: &str, source: &str) -> Outcome {
@@ -422,7 +448,7 @@ mod tests {
         // `é` is 1 UTF-16 unit (2 bytes), and the emoji is 2 units (4 bytes). The ref read is after both.
         let source = "import { useRef } from 'react'\nexport function Bad() {\n    const renders = useRef(0)\n    renders.current += 1\n    return <p>é😀{renders.current}</p>\n}\n";
         let Outcome::Unchanged { skipped, .. } = run("app/x.tsx", source) else { panic!("changed") };
-        assert_eq!(places(&skipped[0]), [(4, 5), (5, 19)], "{skipped:?}");
+        assert_eq!(places(&skipped[0]), [(4, 5), (4, 12), (5, 19)], "{skipped:?}");
     }
 
     #[test]
@@ -431,10 +457,10 @@ mod tests {
         let with_bom = "\u{feff}export function Bad() {\n    const renders = useRef(0)\nrenders.current += 1\n    return <p>{renders.current}</p>\n}\nimport { useRef } from 'react'\n";
         let Outcome::Unchanged { skipped, .. } = run("app/x.tsx", with_bom) else { panic!("changed") };
         assert_eq!((skipped[0].line, skipped[0].column), (1, 8), "{skipped:?}");
-        assert_eq!(places(&skipped[0]), [(3, 1), (4, 16)], "{skipped:?}");
+        assert_eq!(places(&skipped[0]), [(3, 1), (3, 8), (4, 16)], "{skipped:?}");
         let crlf = BAD.replace('\n', "\r\n");
         let Outcome::Unchanged { skipped, .. } = run("app/x.tsx", &crlf) else { panic!("changed") };
-        assert_eq!(places(&skipped[0]), [(4, 5), (5, 16)], "{skipped:?}");
+        assert_eq!(places(&skipped[0]), [(4, 5), (4, 12), (5, 16)], "{skipped:?}");
     }
 
     #[test]
@@ -496,9 +522,43 @@ mod tests {
             diagnostics: vec![CompilerDiagnostic { line, column, reason: NO_REASON.to_string() }],
         };
         assert_eq!(skipped, vec![no_reason(1, 8, "useThing")]);
+    }
+
+    #[test]
+    fn a_js_file_with_jsx_is_compiled() {
+        // React Native apps and packages put JSX in `.js` files, and the native build parses them with JSX.
+        let component = "function Hello({ name }) {\n    return <p>{name}</p>\n}\n";
+        let module = format!("{component}export {{ Hello }}\n");
+        let common = format!("{component}module.exports = {{ Hello }}\n");
+        for (name, source) in [("app/hello.js", &module), ("app/hello.mjs", &module), ("app/hello.cjs", &common)] {
+            let Outcome::Compiled { code, skipped, .. } = run(name, source) else { panic!("{name}: not compiled") };
+            assert!(code.contains("_c(2)") && code.contains("<p>{name}</p>"), "{name}: {code}");
+            assert_eq!(skipped, vec![], "{name}");
+        }
+    }
+
+    #[test]
+    fn a_js_file_with_no_jsx_and_no_candidate_is_unchanged_with_no_warning() {
+        let source = "function add(a, b) {\n    return a < b ? b : a\n}\nconst x = 1 < 2 > false\n";
+        let module = format!("{source}export {{ add, x }}\n");
+        let common = format!("{source}module.exports = {{ add, x }}\n");
+        for (name, source) in [("lib/add.js", &module), ("lib/add.mjs", &module), ("lib/add.cjs", &common)] {
+            assert_eq!(run(name, source), Outcome::Unchanged { skipped: vec![], notes: vec![], opted_out: 0 }, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_function_with_an_inline_enum_is_compiled() {
+        // The port of Oxc 0.143.0 skipped it with no diagnostic; this port compiles it, as the Babel plugin does.
         let enumeration = "export function Foo() {\n    enum E { A }\n    return <p>{E.A}</p>\n}\n";
-        let outcome = run("app/enum.tsx", enumeration);
-        assert_eq!(outcome, Outcome::Unchanged { skipped: vec![no_reason(1, 8, "Foo")], notes: vec![], opted_out: 0 });
+        let Outcome::Compiled { code, skipped, .. } = run("app/enum.tsx", enumeration) else { panic!("not compiled") };
+        assert!(code.contains("_c(1)") && code.contains("enum E"), "{code}");
+        assert_eq!(skipped, vec![]);
+        // An enum in an inner block is still a silent skip of the port.
+        let in_block =
+            "export function Foo({ a }) {\n    if (a) {\n        enum E { A }\n        return <p>{E.A}</p>\n    }\n    return null\n}\n";
+        let Outcome::Unchanged { skipped, .. } = run("app/enum.tsx", in_block) else { panic!("changed") };
+        assert_eq!(skipped.iter().map(|s| (s.line, s.diagnostics[0].reason.as_str())).collect::<Vec<_>>(), [(1, NO_REASON)]);
     }
 
     /// The inputs of the partition test: the candidate table, this module's sources, and the corpus.
@@ -571,7 +631,6 @@ mod tests {
     const KNOWN: &[(&str, (u64, u64), &str, &str)] = &[
         ("crates/ferrobase-react-compiler/tests/corpus/file-no-memo.tsx", (2, 8), "opted-out", "compiled"),
         ("crates/ferrobase-react-compiler/tests/corpus/file-no-memo.tsx", (5, 8), "opted-out", "compiled"),
-        ("crates/ferrobase-react-compiler/tests/corpus/inline-enum.tsx", (1, 8), "skipped", "compiled"),
         ("crates/ferrobase-react-compiler/tests/corpus/using-declaration.tsx", (7, 8), "skipped", "compiled"),
     ];
 
@@ -689,8 +748,9 @@ mod tests {
         assert!(code.contains("renders.current += 1"), "Bad stays as written: {code}");
         assert_eq!(skipped.len(), 1, "{skipped:?}");
         assert_eq!((skipped[0].name.as_deref(), skipped[0].line), (Some("Bad"), 2), "{skipped:?}");
-        assert_eq!(places(&skipped[0]), [(4, 5), (5, 16)], "{skipped:?}");
-        assert!(skipped[0].diagnostics.iter().all(|d| d.reason.contains("Refs")), "{skipped:?}");
+        assert_eq!(places(&skipped[0]), [(4, 5), (4, 12), (5, 16)], "{skipped:?}");
+        // The reason names the category of the rule: the port gives it as the diagnostic's code.
+        assert!(skipped[0].diagnostics.iter().all(|d| d.reason.starts_with("[ReactCompiler] Refs: ")), "{skipped:?}");
     }
 
     #[test]
@@ -698,7 +758,7 @@ mod tests {
         let source = format!("{BAD}{}", BAD.replace("import { useRef } from 'react'\n", "").replace("Bad", "Worse"));
         let Outcome::Unchanged { skipped, .. } = run("app/two.tsx", &source) else { panic!("changed") };
         let names: Vec<_> = skipped.iter().map(|s| (s.name.as_deref(), s.line, s.diagnostics.len())).collect();
-        assert_eq!(names, [(Some("Bad"), 2, 2), (Some("Worse"), 7, 2)], "{skipped:?}");
+        assert_eq!(names, [(Some("Bad"), 2, 3), (Some("Worse"), 7, 3)], "{skipped:?}");
     }
 
     #[test]
@@ -717,7 +777,20 @@ mod tests {
         let Outcome::Unchanged { skipped, .. } = run("app/arrow.tsx", source) else { panic!("changed") };
         assert_eq!(skipped.len(), 1, "{skipped:?}");
         assert_eq!((skipped[0].name.as_deref(), skipped[0].line), (Some("Bad"), 2), "{skipped:?}");
-        assert_eq!(places(&skipped[0]), [(4, 5), (5, 16)], "{skipped:?}");
+        assert_eq!(places(&skipped[0]), [(4, 5), (4, 12), (5, 16)], "{skipped:?}");
+    }
+
+    #[test]
+    fn a_component_in_memo_or_forward_ref_has_the_name_of_its_constant() {
+        // The port takes the function as a nameless callback of `memo`; the crate shows the constant's name.
+        for wrapped in ["memo(() => {", "memo(forwardRef((props, ref) => {"] {
+            let close = if wrapped.contains("forwardRef") { "}))" } else { "})" };
+            let source = format!(
+                "import {{ forwardRef, memo, useRef }} from 'react'\nexport const Bad = {wrapped}\n    const renders = useRef(0)\n    renders.current = 1\n    return <p/>\n{close}\n"
+            );
+            let Outcome::Unchanged { skipped, .. } = run("app/memo.tsx", &source) else { panic!("changed: {source}") };
+            assert_eq!(skipped.iter().map(|s| s.name.as_deref()).collect::<Vec<_>>(), [Some("Bad")], "{source}");
+        }
     }
 
     #[test]
@@ -742,10 +815,26 @@ mod tests {
     }
 
     #[test]
-    fn the_version_is_the_version_of_cargo_lock() {
-        let lock = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../Cargo.lock")).unwrap();
-        let entry = format!("name = \"{COMPILER_CRATE}\"\nversion = \"{COMPILER_VERSION}\"");
-        assert!(lock.contains(&entry), "Cargo.lock has another version of {COMPILER_CRATE}: change COMPILER_VERSION");
+    fn the_version_is_the_vendored_oxc_version_and_the_only_oxc_version() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../");
+        let vendored = std::fs::read_to_string(format!("{root}vendor/{COMPILER_CRATE}/VENDORED.md")).unwrap();
+        assert!(
+            vendored.contains(&format!("- Tag: `crates_v{COMPILER_VERSION}`")),
+            "VENDORED.md names another tag: change COMPILER_VERSION"
+        );
+        let lock = std::fs::read_to_string(format!("{root}Cargo.lock")).unwrap();
+        // The vendored crate is a path dependency: its entry has no source.
+        let entry = lock.split("[[package]]").find(|entry| entry.contains(&format!("name = \"{COMPILER_CRATE}\"\n"))).unwrap();
+        assert!(!entry.contains("source = "), "{COMPILER_CRATE} does not come from vendor/: {entry}");
+        // The compiler's Oxc crates have the vendored version, and no other version is in the lock.
+        for name in ["oxc_allocator", "oxc_ast", "oxc_codegen", "oxc_parser", "oxc_semantic", "oxc_span"] {
+            let versions: Vec<&str> = lock
+                .split("[[package]]")
+                .filter(|entry| entry.contains(&format!("name = \"{name}\"\n")))
+                .filter_map(|entry| entry.split("version = \"").nth(1)?.split('"').next())
+                .collect();
+            assert_eq!(versions, [COMPILER_VERSION], "Cargo.lock has these versions of {name}");
+        }
     }
 
     #[test]

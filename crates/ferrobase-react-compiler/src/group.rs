@@ -4,25 +4,38 @@
 //! The unit is a compile candidate (`candidates.rs`): a function that the compiler compiles, with the
 //! functions inside it. Two kinds of diagnostic are in the list:
 //! - The errors of a function that the compiler did not compile (a bail-out). They make a skipped entry.
-//! - The port's events: it logs them and compiles the function all the same. The only event of the port is
-//!   the category `VoidUseMemo` (`pipeline.rs`, `log_errors_as_events`; `validate_use_memo.rs` keeps these
-//!   apart from its errors). The port gives the category only in the message prefix
-//!   `[ReactCompiler] <Category>: `, which its `diagnostics.rs` states is stable for consumers. They make a
-//!   note.
+//! - The port's events: it logs them and compiles the function all the same. In the client output mode, the
+//!   only event of the port is the category `VoidUseMemo` (`pipeline.rs`, `log_errors_as_events`; its other
+//!   events are for the lint mode). The port gives the category as the diagnostic's code
+//!   (`ErrorCategory::matches`). They make a note.
+//!
+//! The reason of each diagnostic is `[ReactCompiler] <category>: <message>`: the port's message has no category
+//! in it, and the category tells the user which rule of React the function breaks.
 //!
 //! The compiler also compiles an opted-out function, to report its problems as the Babel plugin does, and
 //! leaves it as it is. An opted-out function is not a skipped function: its diagnostics are dropped.
 use oxc_ast::ast::Program;
-use oxc_diagnostics::{Diagnostics, LabeledSpan};
+use oxc_diagnostics::{Diagnostics, LabeledSpan, OxcDiagnostic};
+use oxc_react_compiler::ErrorCategory;
 
 use crate::{
     CompilerDiagnostic, NO_REASON, Note, Skipped,
-    candidates::{Candidate, OPT_OUT_DIRECTIVES},
+    candidates::{Candidate, OPT_OUT_DIRECTIVES, directive_is},
     place,
 };
 
-/// The message prefix of the port's only event category.
-const EVENT_PREFIX: &str = "[ReactCompiler] VoidUseMemo: ";
+/// The reason of a diagnostic: `[ReactCompiler] <category>: <message>` when the port gives its category (the
+/// diagnostic's code `react-compiler` / `<category>`), else the message.
+fn reason(diagnostic: &OxcDiagnostic) -> String {
+    let code = &diagnostic.code;
+    match (code.scope.as_deref(), code.number.as_deref()) {
+        (Some(CODE_SCOPE), Some(category)) => format!("[ReactCompiler] {category}: {}", diagnostic.message),
+        _ => diagnostic.message.to_string(),
+    }
+}
+
+/// The scope of the codes of the port's diagnostics (`ErrorCategory::CODE_SCOPE`, which is private).
+const CODE_SCOPE: &str = "react-compiler";
 
 /// The diagnostics of one file, by function.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -73,7 +86,7 @@ impl<'c> Entries<'c> {
 
 /// The file has an opt-out directive at its top.
 pub(crate) fn file_opts_out(program: &Program<'_>) -> bool {
-    program.directives.iter().any(|d| OPT_OUT_DIRECTIVES.contains(&d.expression.value.as_str()))
+    program.directives.iter().any(|d| directive_is(d, OPT_OUT_DIRECTIVES))
 }
 
 /// The skipped functions, the notes and the count of opted-out functions of a file. `candidates` are the
@@ -97,8 +110,8 @@ pub(crate) fn group(source: &str, file_opts_out: bool, candidates: &[Candidate],
             continue;
         }
         let (line, column) = offset.map_or((0, 0), |offset| place(source, offset));
-        let found = CompilerDiagnostic { line, column, reason: diagnostic.message.to_string() };
-        let entries = if diagnostic.message.starts_with(EVENT_PREFIX) { &mut notes } else { &mut skipped };
+        let found = CompilerDiagnostic { line, column, reason: reason(diagnostic) };
+        let entries = if ErrorCategory::VoidUseMemo.matches(diagnostic) { &mut notes } else { &mut skipped };
         entries.add(source, candidate, found);
     }
     for (index, candidate) in candidates.iter().enumerate() {
@@ -131,11 +144,17 @@ mod tests {
             OxcDiagnostic::error("in the function").with_label(Span::new(47, 50)),
             OxcDiagnostic::error("at module level").with_label(Span::new(6, 9)),
             OxcDiagnostic::error("with no place"),
-            OxcDiagnostic::warn("[ReactCompiler] VoidUseMemo: an event").with_label(Span::new(47, 50)),
+            OxcDiagnostic::warn("an event").with_error_code("react-compiler", "VoidUseMemo").with_label(Span::new(47, 50)),
+            OxcDiagnostic::error("a rule").with_error_code("react-compiler", "Refs").with_label(Span::new(47, 50)),
         ]
         .into();
         let at = |line, column, reason: &str| CompilerDiagnostic { line, column, reason: reason.to_string() };
-        let hello = |reason| Skipped { line: 2, column: 8, name: Some("Hello".to_string()), diagnostics: vec![at(3, 8, reason)] };
+        let hello = |reasons: &[&str]| Skipped {
+            line: 2,
+            column: 8,
+            name: Some("Hello".to_string()),
+            diagnostics: reasons.iter().map(|reason| at(3, 8, reason)).collect(),
+        };
         let candidates = candidates(&program);
         assert_eq!(
             group(source, file_opts_out(&program), &candidates, &diagnostics, &[false]),
@@ -143,9 +162,9 @@ mod tests {
                 skipped: vec![
                     Skipped { line: 0, column: 0, name: None, diagnostics: vec![at(0, 0, "with no place")] },
                     Skipped { line: 1, column: 7, name: None, diagnostics: vec![at(1, 7, "at module level")] },
-                    hello("in the function"),
+                    hello(&["[ReactCompiler] Refs: a rule", "in the function"]),
                 ],
-                notes: vec![hello("[ReactCompiler] VoidUseMemo: an event")],
+                notes: vec![hello(&["[ReactCompiler] VoidUseMemo: an event"])],
                 opted_out: 0,
             }
         );

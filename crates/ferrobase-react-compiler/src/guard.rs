@@ -53,8 +53,8 @@ pub(crate) fn guard<T>(work: impl FnOnce() -> T + UnwindSafe) -> Result<T, Strin
 }
 
 /// `file:line` with no absolute path: a file of a dependency starts at its crate's directory
-/// (`oxc_react_compiler-0.143.0/src/lib.rs`), another absolute file is only its name, and a relative file
-/// (a crate of this workspace) stays as it is.
+/// (`oxc_parser-0.158.0/src/lib.rs`), another absolute file is only its name, and a relative file (a crate of
+/// this workspace, or the vendored compiler: `vendor/oxc_react_compiler/src/…`) stays as it is.
 pub(crate) fn relative_place(file: &str, line: u32) -> String {
     let file = file.replace('\\', "/");
     let relative = if let Some((_, rest)) = file.split_once("/registry/src/") {
@@ -82,10 +82,13 @@ mod tests {
 
     #[test]
     fn the_place_of_a_panic_in_a_dependency_holds_no_absolute_path() {
-        let file = "/home/ci/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/oxc_react_compiler-0.143.0/src/lib.rs";
-        assert_eq!(relative_place(file, 9), "oxc_react_compiler-0.143.0/src/lib.rs:9");
+        let file = "/home/ci/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/oxc_parser-0.158.0/src/lib.rs";
+        assert_eq!(relative_place(file, 9), "oxc_parser-0.158.0/src/lib.rs:9");
         assert_eq!(relative_place("/somewhere/else/x.rs", 3), "x.rs:3");
         assert_eq!(relative_place("crates/a/src/b.rs", 4), "crates/a/src/b.rs:4");
+        // Cargo gives the vendored compiler's files as paths from the workspace root.
+        let vendored = "vendor/oxc_react_compiler/src/react_compiler/entrypoint/program.rs";
+        assert_eq!(relative_place(vendored, 5), format!("{vendored}:5"));
     }
 
     #[test]
