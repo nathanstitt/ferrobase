@@ -8,7 +8,10 @@ use ferrobase_build::{
     BuildError, ReactCompilerReport, codegen_for_tests, is_codegen_spec_for_tests, lower_block_scoping_for_tests, native_module_for_tests,
     native_source_transforms_for_tests, needs_worklets_for_tests, strip_flow_for_tests, worklets_for_tests,
 };
-use ferrobase_react_compiler::Outlining;
+use ferrobase_react_compiler::{Options, Outlining};
+
+/// The compiler's options in the native build.
+const NATIVE: Options = Options { jsx_in_js: true, outlining: Outlining::Off };
 
 /// A version of `react-native-worklets`, as its `package.json` gives it.
 const WORKLETS_VERSION: &str = "0.5.1";
@@ -321,13 +324,7 @@ fn codegen_error_names_the_file() {
 
 /// The compiler's output of `source` (named `name`); the test fails when the compiler changed nothing.
 fn compiled(name: &str, source: &str) -> String {
-    let outcome = ferrobase_react_compiler::compile(&ferrobase_react_compiler::Input {
-        name,
-        source,
-        map: false,
-        jsx_in_js: true,
-        outlining: Outlining::Off,
-    });
+    let outcome = ferrobase_react_compiler::compile(&ferrobase_react_compiler::Input { name, source, map: false, options: NATIVE });
     let ferrobase_react_compiler::Outcome::Compiled { code, .. } = outcome else { panic!("not compiled: {outcome:?}") };
     code
 }
@@ -402,8 +399,7 @@ fn a_flow_file_of_the_app_gets_the_strip_and_not_the_compiler() {
         name: "app/legacy.jsx",
         source: &stripped,
         map: false,
-        jsx_in_js: true,
-        outlining: Outlining::Off,
+        options: NATIVE,
     });
     assert!(
         matches!(outcome, ferrobase_react_compiler::Outcome::Compiled { .. }),
@@ -433,8 +429,7 @@ fn an_unmarked_flow_spec_of_the_app_is_not_compiled() {
         name: "src/specs/FooNativeComponent.js",
         source: &code,
         map: false,
-        jsx_in_js: true,
-        outlining: Outlining::Off,
+        options: NATIVE,
     });
     assert!(matches!(outcome, ferrobase_react_compiler::Outcome::Failed { .. }), "{outcome:?}");
 }

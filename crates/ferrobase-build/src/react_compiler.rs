@@ -39,7 +39,7 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
-use ferrobase_react_compiler::{COMPILER_CRATE, COMPILER_VERSION, Input, Outcome, Outlining, Skipped, compile, options_text};
+use ferrobase_react_compiler::{COMPILER_CRATE, COMPILER_VERSION, Input, Options, Outcome, Outlining, Skipped, compile, options_text};
 
 use crate::diagnostic::Diagnostic;
 use crate::error::BuildError;
@@ -134,7 +134,7 @@ impl ReactCompilerReport {
     /// The field of the web build id or of the native bundle id, for the build `build`.
     pub(crate) fn id_text(&self, build: Build) -> String {
         if self.state == "on" {
-            format!("react compiler {COMPILER_CRATE} {COMPILER_VERSION} {}", options_text(build.outlining()))
+            format!("react compiler {COMPILER_CRATE} {COMPILER_VERSION} {}", options_text(build.options()))
         } else {
             "no react compiler".into()
         }
@@ -331,19 +331,18 @@ pub(crate) enum Build {
 }
 
 impl Build {
-    /// Whether the bundler reads `.js`, `.mjs` and `.cjs` with JSX. The compiler must read a file as the bundler
-    /// does: the web build reads `.js` without JSX, so a JSX element there is Rolldown's syntax error, at the place
-    /// in the source (from the compiler's output, the place would be in the output).
-    fn jsx_in_js(self) -> bool {
-        self == Build::Native
-    }
-
-    /// Function outlining: off in the native build, where the worklets transform must find each worklet in the
-    /// place where the app wrote it (see [`Outlining`]).
-    fn outlining(self) -> Outlining {
+    /// The compiler's options in this build. The step compiles with them, and the id text names them all
+    /// ([`options_text`]), so a build id changes when an option changes.
+    ///
+    /// - `jsx_in_js`: the compiler must read a file as the bundler does. The native build reads `.js`, `.mjs` and
+    ///   `.cjs` with JSX; the web build does not, so a JSX element there is Rolldown's syntax error, at the place in
+    ///   the source (from the compiler's output, the place would be in the output).
+    /// - `outlining`: off in the native build, where the worklets transform must find each worklet in the place
+    ///   where the app wrote it (see [`Outlining`]).
+    pub(crate) fn options(self) -> Options {
         match self {
-            Build::Web => Outlining::On,
-            Build::Native => Outlining::Off,
+            Build::Web => Options { jsx_in_js: false, outlining: Outlining::On },
+            Build::Native => Options { jsx_in_js: true, outlining: Outlining::Off },
         }
     }
 }
@@ -402,8 +401,7 @@ impl Step {
         }
         let path = split_query(id).0;
         let file = self.name(Path::new(path));
-        let input =
-            Input { name: &file, source: code, map: self.map, jsx_in_js: self.build.jsx_in_js(), outlining: self.build.outlining() };
+        let input = Input { name: &file, source: code, map: self.map, options: self.build.options() };
         let outcome = compile_on_own_stack(&input);
         let mut tally = self.tally.lock().unwrap_or_else(PoisonError::into_inner);
         match outcome {
@@ -615,7 +613,7 @@ mod tests {
     fn after_the_jsx_transform_a_component_without_hooks_is_not_compiled() {
         let source = "export default function Home(props: { label?: string }) {\n    const text = `${props.label} x`\n    return <Text>{text}</Text>\n}\n";
         let transformed = "import { jsx as _jsx } from 'react/jsx-runtime'\nexport default function Home(props) {\n    const text = `${props.label} x`\n    return _jsx(Text, { children: text })\n}\n";
-        let run = |name, source| compile(&Input { name, source, map: false, jsx_in_js: true, outlining: Outlining::On });
+        let run = |name, source| compile(&Input { name, source, map: false, options: Build::Native.options() });
         assert!(matches!(run("app/index.tsx", source), Outcome::Compiled { .. }));
         assert!(matches!(run("app/index.js", transformed), Outcome::Unchanged { .. }));
     }

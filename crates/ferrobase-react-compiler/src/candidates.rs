@@ -1380,12 +1380,11 @@ pub(crate) mod tests {
             let program = Parser::new(&allocator, source, SourceType::tsx()).parse().program;
             let ours: Vec<_> = candidates(&program).into_iter().map(|c| c.name.unwrap_or_default()).collect();
             assert_eq!(ours, *names, "ours: {source}");
-            let (caches, skipped, opted_out) =
-                match compile(&Input { name: "x.tsx", source, map: false, jsx_in_js: true, outlining: crate::Outlining::On }) {
-                    Outcome::Compiled { code, skipped, opted_out, .. } => (code.matches("_c(").count(), skipped, opted_out),
-                    Outcome::Unchanged { skipped, opted_out, .. } => (0, skipped, opted_out),
-                    other => panic!("{source}: {other:?}"),
-                };
+            let (caches, skipped, opted_out) = match compile(&Input { name: "x.tsx", source, map: false, options: crate::tests::OPTIONS }) {
+                Outcome::Compiled { code, skipped, opted_out, .. } => (code.matches("_c(").count(), skipped, opted_out),
+                Outcome::Unchanged { skipped, opted_out, .. } => (0, skipped, opted_out),
+                other => panic!("{source}: {other:?}"),
+            };
             let no_reason = |entry: &&Skipped| entry.diagnostics.iter().any(|d| d.reason == NO_REASON);
             let found_silent: Vec<_> = skipped.iter().filter(no_reason).map(|s| s.name.clone().unwrap_or_default()).collect();
             assert_eq!(found_silent, *silent, "the silent skips: {source}");

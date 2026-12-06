@@ -17,7 +17,15 @@
 //! - `REF_ID_COUNTER` (`validate_no_ref_access_in_render.rs`) is a non-max `u32` index: only the one call that
 //!   gets `u32::MAX` panics (that file gives [`Outcome::Failed`]); the counter then wraps to 0, and later files
 //!   compile.
-//! - `COUNTER` (`object_shape.rs`) names generated shapes; it wraps after 2^32 calls.
+//! - `COUNTER` (`object_shape.rs`, `next_anon_id`) names generated shapes `<generated_N>`, for the shapes of the
+//!   built-in base (made one time in each process) and for the shapes that each compile adds. It is a `u32`, and it
+//!   wraps after 2^32 calls in one process. After the wrap, a shape that a compile adds can get the name of a shape
+//!   of the base. `ShapeRegistry::get` reads the compile's own shapes first, so that compile no longer sees the
+//!   built-in shape: the compiler can then infer a wrong type for a value and give wrong output (for example, a
+//!   memo that is wrong). This is a limit of the same class as `NEXT_VALUE_ID`: only a long-lived process can
+//!   reach the count. This crate does nothing about it. The `build` command ends after one build and does not
+//!   reach it. A later task that compiles in `serve` must know it and must do the same as for `NEXT_VALUE_ID`
+//!   (for example, compile in a child process, or restart after a number of files).
 //!
 //! The order in which threads take numbers from these counters does not change the output: a test compiles
 //! the same files on parallel threads and compares the bytes and the diagnostics (`tests/parallel.rs`).
@@ -98,12 +106,22 @@ pub const NO_REASON: &str = "not compiled; the compiler gave no reason";
 /// source name of the map.
 #[derive(Debug, Clone, Copy)]
 pub struct Input<'a> {
-    /// The file as the app shows it. Its extension gives the syntax (with [`Input::jsx_in_js`]).
+    /// The file as the app shows it. Its extension gives the syntax (with [`Options::jsx_in_js`]).
     pub name: &'a str,
     /// The text of the file.
     pub source: &'a str,
     /// Make a source map of the output.
     pub map: bool,
+    /// The options that a caller chooses. Each is in [`options_text`].
+    pub options: Options,
+}
+
+/// The options of [`compile`] that a caller chooses. Each one can change the outcome of a file, so
+/// [`options_text`] names each one: an id or a cache key that hashes the text sees every option. Add a field
+/// here only with its name in [`options_text`] (its destructuring fails to compile until then) and in the test
+/// `each_option_changes_the_options_text`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Options {
     /// Read `.js`, `.mjs` and `.cjs` with JSX. Set it as the bundler that reads the output does: the native build
     /// reads `.js` with JSX (React Native apps and packages put JSX in `.js` files); the web build (Rolldown's
     /// default) does not, and a JSX element there is its syntax error, which it reports at the source's place.
@@ -227,11 +245,16 @@ fn options(outlining: Outlining) -> PluginOptions {
     options
 }
 
-/// The options that change the output, as one line of text: for a cache key and for an id.
+/// The options that change the output, as one line of text: for a cache key and for an id. It holds the fixed
+/// options of the crate and each field of `options`. The file's name and text, and whether a map is made, are not
+/// in it: a cache key holds them beside it.
 #[must_use]
-pub fn options_text(outlining: Outlining) -> String {
+pub fn options_text(options: Options) -> String {
+    // No `..`: a new field of `Options` fails to compile here until the text names it.
+    let Options { jsx_in_js, outlining } = options;
+    let jsx_in_js = if jsx_in_js { "on" } else { "off" };
     format!(
-        "mode=infer target={REACT_TARGET} reanimated-types=true eslint-suppressions=none void-use-memo=on outlining={}",
+        "mode=infer target={REACT_TARGET} reanimated-types=true eslint-suppressions=none void-use-memo=on jsx-in-js={jsx_in_js} outlining={}",
         outlining.as_str()
     )
 }
@@ -305,7 +328,7 @@ fn parse<'a>(allocator: &'a Allocator, name: &str, source: &'a str, jsx_in_js: b
 }
 
 fn compile_file(input: &Input<'_>) -> FileResult {
-    let Input { name, source, map, jsx_in_js, outlining } = *input;
+    let Input { name, source, map, options: Options { jsx_in_js, outlining } } = *input;
     let allocator = Allocator::default();
     let mut program = match parse(&allocator, name, source, jsx_in_js) {
         Ok(parsed) => parsed.program,
@@ -362,7 +385,7 @@ pub fn reprint(name: &str, source: &str) -> Result<String, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const COMPONENT: &str =
@@ -373,8 +396,33 @@ mod tests {
     /// plugin gives only the first (a known difference of the reference test, `violation-ref.tsx`).
     const BAD: &str = "import { useRef } from 'react'\nexport function Bad() {\n    const renders = useRef(0)\n    renders.current += 1\n    return <p>{renders.current}</p>\n}\n";
 
+    /// The options of most tests: JSX in `.js`, outlining on.
+    pub(crate) const OPTIONS: Options = Options { jsx_in_js: true, outlining: Outlining::On };
+
     fn run(name: &str, source: &str) -> Outcome {
-        compile(&Input { name, source, map: false, jsx_in_js: true, outlining: Outlining::On })
+        compile(&Input { name, source, map: false, options: OPTIONS })
+    }
+
+    /// Each option can change the outcome, so the ids and the cache key, which hash the options text, must see
+    /// each one: two different option sets give two different texts. A new field of [`Options`] breaks the
+    /// destructuring below (and in [`options_text`]), so it cannot be left out of this test.
+    #[test]
+    fn each_option_changes_the_options_text() {
+        let mut all = Vec::new();
+        for jsx_in_js in [true, false] {
+            for outlining in [Outlining::On, Outlining::Off] {
+                all.push(Options { jsx_in_js, outlining });
+            }
+        }
+        for options in &all {
+            let Options { jsx_in_js, outlining } = *options;
+            let text = options_text(*options);
+            let jsx = if jsx_in_js { "on" } else { "off" };
+            assert!(text.contains(&format!(" jsx-in-js={jsx}")), "{text}");
+            assert!(text.contains(&format!(" outlining={}", outlining.as_str())), "{text}");
+        }
+        let texts: std::collections::BTreeSet<String> = all.iter().map(|o| options_text(*o)).collect();
+        assert_eq!(texts.len(), all.len(), "{texts:?}");
     }
 
     #[test]
@@ -575,11 +623,11 @@ mod tests {
             assert!(code.contains("_c(2)") && code.contains("<p>{name}</p>"), "{name}: {code}");
             assert_eq!(skipped, vec![], "{name}");
             // As the web build reads it: JSX is a syntax error in a `.js` file, and the bundler reports it.
-            let input = Input { name, source, map: false, jsx_in_js: false, outlining: Outlining::On };
+            let input = Input { name, source, map: false, options: Options { jsx_in_js: false, ..OPTIONS } };
             assert!(matches!(compile(&input), Outcome::Failed { reason } if reason.starts_with("cannot parse")), "{name}");
         }
         // `.jsx` and TypeScript keep the syntax of their extension.
-        let jsx = Input { name: "app/hello.jsx", source: &module, map: false, jsx_in_js: false, outlining: Outlining::On };
+        let jsx = Input { name: "app/hello.jsx", source: &module, map: false, options: Options { jsx_in_js: false, ..OPTIONS } };
         assert!(matches!(compile(&jsx), Outcome::Compiled { .. }));
     }
 
@@ -590,7 +638,7 @@ mod tests {
         let common = format!("{source}module.exports = {{ add, x }}\n");
         for (name, source) in [("lib/add.js", &module), ("lib/add.mjs", &module), ("lib/add.cjs", &common)] {
             for jsx_in_js in [true, false] {
-                let outcome = compile(&Input { name, source, map: false, jsx_in_js, outlining: Outlining::On });
+                let outcome = compile(&Input { name, source, map: false, options: Options { jsx_in_js, ..OPTIONS } });
                 assert_eq!(outcome, Outcome::Unchanged { skipped: vec![], notes: vec![], opted_out: 0 }, "{name} {jsx_in_js}");
             }
         }
@@ -633,7 +681,7 @@ mod tests {
     fn each_candidate_is_compiled_skipped_or_opted_out() {
         let mut counts = [0_usize; 3];
         for (name, source) in partition_inputs() {
-            let input = Input { name: &name, source: &source, map: false, jsx_in_js: true, outlining: Outlining::On };
+            let input = Input { name: &name, source: &source, map: false, options: OPTIONS };
             let FileResult { outcome, candidates, found } = compile_file(&input);
             let (skipped, notes, opted_out) = match outcome {
                 Outcome::Compiled { skipped, notes, opted_out, .. } | Outcome::Unchanged { skipped, notes, opted_out } => {
@@ -706,7 +754,7 @@ mod tests {
     /// The crate's groups from its result and its candidates only (not from `compiled.rs`): skipped (a named
     /// entry), opted out (a directive), or else compiled.
     fn rust_groups(name: &str, source: &str) -> Groups {
-        let input = Input { name, source, map: false, jsx_in_js: true, outlining: Outlining::On };
+        let input = Input { name, source, map: false, options: OPTIONS };
         let FileResult { outcome, candidates, .. } = compile_file(&input);
         let skipped = match outcome {
             Outcome::Compiled { skipped, .. } | Outcome::Unchanged { skipped, .. } => skipped,
@@ -853,7 +901,7 @@ mod tests {
     #[test]
     fn the_map_names_the_file_and_holds_no_absolute_path() {
         let Outcome::Compiled { map: Some(map), .. } =
-            compile(&Input { name: "app/hello.tsx", source: COMPONENT, map: true, jsx_in_js: true, outlining: Outlining::On })
+            compile(&Input { name: "app/hello.tsx", source: COMPONENT, map: true, options: OPTIONS })
         else {
             panic!("no map")
         };
@@ -863,7 +911,7 @@ mod tests {
 
     #[test]
     fn two_runs_give_equal_bytes() {
-        let input = Input { name: "app/hello.tsx", source: COMPONENT, map: true, jsx_in_js: true, outlining: Outlining::On };
+        let input = Input { name: "app/hello.tsx", source: COMPONENT, map: true, options: OPTIONS };
         assert_eq!(compile(&input), compile(&input));
     }
 

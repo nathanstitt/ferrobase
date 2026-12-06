@@ -3,10 +3,10 @@
 //! files that change and the memo cache slots that they add).
 use std::path::Path;
 
-use ferrobase_react_compiler::{Input, Outcome, Outlining, compile, options_text};
+use ferrobase_react_compiler::{Input, Options, Outcome, Outlining, compile, options_text};
 
 fn compiled(name: &str, source: &str, outlining: Outlining) -> String {
-    match compile(&Input { name, source, map: false, jsx_in_js: true, outlining }) {
+    match compile(&Input { name, source, map: false, options: Options { jsx_in_js: true, outlining } }) {
         Outcome::Compiled { code, .. } => code,
         _ => source.to_string(),
     }
@@ -45,6 +45,7 @@ fn with_outlining_off_no_function_moves_to_a_temp() {
 
 #[test]
 fn the_options_text_names_the_outlining() {
-    assert!(options_text(Outlining::On).ends_with(" outlining=on"));
-    assert!(options_text(Outlining::Off).ends_with(" outlining=off"));
+    let text = |outlining| options_text(Options { jsx_in_js: true, outlining });
+    assert!(text(Outlining::On).ends_with(" outlining=on"));
+    assert!(text(Outlining::Off).ends_with(" outlining=off"));
 }

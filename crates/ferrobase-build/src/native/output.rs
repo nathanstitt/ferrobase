@@ -383,8 +383,10 @@ mod tests {
         let off = crate::react_compiler::off_report("off (option)");
         assert_ne!(id(&on.id_text(Build::Native)), id(&off.id_text(Build::Native)));
         assert_eq!(id(&off.id_text(Build::Native)), id(&crate::react_compiler::off_report("off (package.json)").id_text(Build::Native)));
-        // The native step's options are its own (no function outlining): its text is not the web text.
-        assert!(on.id_text(Build::Native).ends_with(" outlining=off"), "{}", on.id_text(Build::Native));
+        // The native step's options are its own (JSX in `.js`, no function outlining): its text is not the web text.
+        let native = on.id_text(Build::Native);
+        assert!(native.ends_with(" jsx-in-js=on outlining=off"), "{native}");
+        assert!(on.id_text(Build::Web).ends_with(" jsx-in-js=off outlining=on"), "{}", on.id_text(Build::Web));
         assert_ne!(id(&on.id_text(Build::Native)), id(&on.id_text(Build::Web)));
     }
 

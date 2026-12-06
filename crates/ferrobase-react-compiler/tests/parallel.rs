@@ -2,8 +2,9 @@
 //! on several threads at once must give the bytes and the diagnostics that it gives alone.
 use std::{path::Path, sync::Barrier, thread};
 
-use ferrobase_react_compiler::{Input, Outcome, Outlining, compile};
+use ferrobase_react_compiler::{Input, Options, Outcome, Outlining, compile};
 
+const OPTIONS: Options = Options { jsx_in_js: true, outlining: Outlining::On };
 const THREADS: usize = 8;
 const ROUNDS: usize = 6;
 
@@ -30,8 +31,7 @@ fn files() -> Vec<(String, String)> {
 fn files_compiled_on_parallel_threads_give_their_single_thread_result() {
     let files = files();
     assert!(files.len() > 10, "the corpus is missing: {}", files.len());
-    let alone: Vec<Outcome> =
-        files.iter().map(|(name, source)| compile(&Input { name, source, map: true, jsx_in_js: true, outlining: Outlining::On })).collect();
+    let alone: Vec<Outcome> = files.iter().map(|(name, source)| compile(&Input { name, source, map: true, options: OPTIONS })).collect();
     assert!(alone.iter().any(|o| matches!(o, Outcome::Compiled { .. })), "the compiler compiled no file");
     assert!(alone.iter().any(|o| matches!(o, Outcome::Compiled { skipped, notes, .. } | Outcome::Unchanged { skipped, notes, .. } if !skipped.is_empty() || !notes.is_empty())), "no file has diagnostics");
 
@@ -48,7 +48,7 @@ fn files_compiled_on_parallel_threads_give_their_single_thread_result() {
                         for k in 0..files.len() {
                             let index = (k + thread * 3 + round) % files.len();
                             let (name, source) = &files[index];
-                            if compile(&Input { name, source, map: true, jsx_in_js: true, outlining: Outlining::On }) != alone[index] {
+                            if compile(&Input { name, source, map: true, options: OPTIONS }) != alone[index] {
                                 differences.push(format!("{name} (thread {thread}, round {round})"));
                             }
                         }
