@@ -134,6 +134,7 @@ TanStack DB accepts null in a `where`: a variable can be null when the query run
   - under an even number of `not` (also zero): false, `{"_or": []}`;
   - under an odd number of `not`: true, `{}`.
 - Reason: the filter is used only as "true or not true" (3.2). At an even depth, unknown and false both make the result "not true". At an odd depth, unknown and true both do.
+- A value that is `undefined` at run time is a null literal (decided by the owner on 2026-12-06; before, the client refused it with `unsupported_expression`). TanStack DB reads `undefined` as unknown, as null. In a comparison it folds by the rule above; in an `inArray` list it is dropped. An `inArray` whose whole list is `undefined` or null is `_in: []`: TanStack DB reads a list that is not an array as false on a value and unknown on a null field, which is the empty list (D8).
 - `inArray(f, [..., null])`: the writer drops each null from the list, at each depth. TanStack DB rc.1.6 removes the nulls of a constant list before it evaluates, so `not(inArray(f, ["x", null]))` keeps a row where `f` is `"y"`.
 - A comparison of two literals that are not null folds by the server's rules, as today (`fold.ts`).
 - `isNull(f)` and `isUndefined(f)` are `_is_null: true`. `not(isNull(f))` is `_is_null: false`. No change.

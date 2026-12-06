@@ -68,7 +68,10 @@
 //    literals needs no row: each folds (fold.ts, `constantOf`) to `and` of none (true) or `or` of none
 //    (false), by the number of `not` above it, so that the filter keeps the same rows (null spec,
 //    section 7.1). The nulls of an `inArray` list are dropped, as TanStack DB drops them. A dropped
-//    part would show wrong rows, because the filter narrows what the server sends.
+//    part would show wrong rows, because the filter narrows what the server sends. A literal that is
+//    `undefined` at run time (a variable with no value) is the null literal, in a comparison and in a
+//    list: TanStack DB reads both as unknown. An `inArray` list that is `undefined` or null is the empty
+//    list, as TanStack DB reads a list that is not an array.
 //
 // 6. How does an ordered and limited load become a window? (spec section 6, "The adapter"; the real
 //    loads are recorded in tests/facts.test.ts, facts B to E.)
@@ -177,10 +180,11 @@ function checkKinds(operator: string, a: Operand, b: Operand): void {
     }
 }
 
-/** A literal operand. */
-function literalOperand(literal: unknown, operator: string): Operand {
+/** A literal operand. A run-time `undefined` is the null literal: TanStack DB reads both as unknown. */
+function literalOperand(value: unknown, operator: string): Operand {
+    const literal = value === undefined ? null : value
     if (!isScalar(literal)) {
-        throw unsupported(`the literal of type ${literal === undefined ? 'undefined' : typeof literal} in ${operator}`)
+        throw unsupported(`the literal of type ${typeof literal} in ${operator}`)
     }
     const kind = literalKind(literal)
     return { node: { value: literal }, kind, label: kind === null ? 'null' : `a ${kind} literal` }
@@ -218,7 +222,8 @@ function translateOperand(node: Expression, operator: string, definition: Compil
 
 /**
  * `inArray(field, [...])`: a field and a literal array of at most `MAX_IN_VALUES` scalars, each of the field's kind. A
- * null item is dropped, as TanStack DB drops it.
+ * null or `undefined` item is dropped, as TanStack DB drops it. A list that is `undefined` or null is the empty list:
+ * TanStack DB reads a list that is not an array as false on a value, and as unknown on a null field.
  */
 function translateIn(args: Expression[], definition: CompiledCollection): Expr {
     const [first, second] = args
@@ -229,7 +234,7 @@ function translateIn(args: Expression[], definition: CompiledCollection): Expr {
         throw unsupported('inArray whose first argument is not a field')
     }
     const field = fieldOperand(first, definition)
-    const list: unknown = second.type === 'val' ? second.value : undefined
+    const list: unknown = second.type !== 'val' ? undefined : second.value === undefined || second.value === null ? [] : second.value
     if (!Array.isArray(list)) {
         throw unsupported('inArray with a list that is not a literal array')
     }

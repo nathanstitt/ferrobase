@@ -474,15 +474,28 @@ describe('ferrobaseCollection', () => {
         expect(shown).toEqual([])
     })
 
-    // Review Focus 1: a variable that is null at run time folds to a constant; it gives no row and no error.
-    it('a where with a variable that is null at run time gives no row, and with a value gives its rows', async () => {
+    // Review Focus 1: a variable that is null or undefined at run time folds to a constant; it gives no row and no error.
+    it('a where with a variable that is null or undefined at run time gives no row, and with a value gives its rows', async () => {
         const run = await wordsOnBoth()
-        for (const selected of [null, 'x'] as const) {
-            const { kept, fromServer, shown } = await run((word) => eq(word.value, selected))
-            expect(kept, String(selected)).toEqual(wordIds(selected === null ? [] : ['w1', 'w3']))
-            expect(fromServer, String(selected)).toEqual(kept)
-            expect(shown, String(selected)).toEqual(kept)
+        for (const selected of [null, undefined, 'x'] as const) {
+            for (const [form, where, expected] of [
+                ['eq', (word: Word) => eq(word.value, selected), selected == null ? [] : ['w1', 'w3']],
+                ['not(eq)', (word: Word) => not(eq(word.value, selected)), selected == null ? [] : ['w5', 'w6']],
+                ['inArray', (word: Word) => inArray(word.value, [selected, 'y']), selected == null ? ['w5'] : ['w1', 'w3', 'w5']],
+                ['not(inArray)', (word: Word) => not(inArray(word.value, [selected, 'y'])), selected == null ? ['w1', 'w3', 'w6'] : ['w6']],
+            ] as const) {
+                const name = `${form} with ${String(selected)}`
+                const { kept, fromServer, shown } = await run(where)
+                expect(kept, name).toEqual(wordIds([...expected]))
+                expect(fromServer, name).toEqual(kept)
+                expect(shown, name).toEqual(kept)
+            }
         }
+        // A list that is undefined is the empty list: no row, and under not each row with a value.
+        const { kept, fromServer, shown } = await run((word) => not(inArray(word.value, undefined as never)))
+        expect(kept).toEqual(wordIds(['w1', 'w3', 'w5', 'w6']))
+        expect(fromServer).toEqual(kept)
+        expect(shown).toEqual(kept)
     })
 
     it('a where that compares a field with a literal of another kind fails its load with kind_mismatch, and sends no sub', async () => {
@@ -973,7 +986,7 @@ describe('translateWhere and kinds', () => {
         expect(count).toBe(FIELD_KINDS.length * 2 * 5 * 4)
     })
 
-    it('refuses inArray when an item of the list is of another kind than the field, and accepts null items', () => {
+    it('refuses inArray when an item of the list is of another kind than the field, and accepts null and undefined items', () => {
         const error = refusalOf(call('in', ref('count'), value([1, 2, 'three'])))
         expect(error?.code).toBe('kind_mismatch')
         expect(error?.message).toContain('the number field "count"')
@@ -981,7 +994,7 @@ describe('translateWhere and kinds', () => {
         expect(error?.message).toContain('inArray')
         expect(refusalOf(call('not', call('in', ref('done'), value([true, 0]))))?.code).toBe('kind_mismatch')
         expect(refusalOf(call('in', ref('title'), value(['a', false])))?.code).toBe('kind_mismatch')
-        expect(translateWhere(call('in', ref('count'), value([1, null, 2])), things)).toEqual({ in: [{ field: 'count' }, [{ value: 1 }, { value: 2 }]] })
+        expect(translateWhere(call('in', ref('count'), value([1, null, undefined, 2])), things)).toEqual({ in: [{ field: 'count' }, [{ value: 1 }, { value: 2 }]] })
     })
 
     it('refuses two fields of two kinds, and accepts two fields of one kind (text and relation, number and date)', () => {
@@ -1029,6 +1042,56 @@ describe('translateWhere and kinds', () => {
             const error = refusalOf(where)
             expect(error?.code).toBe('unsupported_expression')
             expect(error?.message).toMatch(/"missing"|"data"/)
+        }
+    })
+})
+
+// A run-time `undefined` (a variable with no value) folds as a null literal: by the number of `not` above it.
+describe('translateWhere and undefined', () => {
+    const title: IR.BasicExpression = new IR.PropRef(['title'])
+    const owner: IR.BasicExpression = new IR.PropRef(['owner'])
+    const value = (literal: unknown) => new IR.Value(literal)
+    const call = (name: string, ...args: IR.BasicExpression[]) => new IR.Func(name, args)
+    const titleNode: Expr = { field: 'title' }
+    const notes = schema.notes.compiled
+
+    it('folds a comparison with undefined, by each operator and on each side, to false, and under not to true', () => {
+        for (const operator of ['eq', 'gt', 'gte', 'lt', 'lte']) {
+            for (const [label, where] of [
+                ['f, undefined', call(operator, title, value(undefined))],
+                ['undefined, f', call(operator, value(undefined), title)],
+                ['undefined, undefined', call(operator, value(undefined), value(undefined))],
+                ['literal, undefined', call(operator, value('x'), value(undefined))],
+                ['null, undefined', call(operator, value(null), value(undefined))],
+            ] as const) {
+                expect(translateWhere(where, notes), `${operator}(${label})`).toEqual({ or: [] })
+                expect(translateWhere(call('not', where), notes), `not(${operator}(${label}))`).toEqual({ not: { and: [] } })
+                expect(translateWhere(call('not', call('not', where)), notes), `not(not(${operator}(${label})))`).toEqual({ not: { not: { or: [] } } })
+            }
+        }
+    })
+
+    it('folds undefined inside and and or by the polarity of its place', () => {
+        const isX: Expr = { eq: [titleNode, { value: 'x' }] }
+        const cases: [string, IR.BasicExpression, Expr][] = [
+            ['and(eq(f, x), eq(g, undefined))', call('and', call('eq', title, value('x')), call('eq', owner, value(undefined))), { and: [isX, { or: [] }] }],
+            ['or(eq(f, x), eq(g, undefined))', call('or', call('eq', title, value('x')), call('eq', owner, value(undefined))), { or: [isX, { or: [] }] }],
+            ['not(and(eq(f, x), eq(g, undefined)))', call('not', call('and', call('eq', title, value('x')), call('eq', owner, value(undefined)))), { not: { and: [isX, { and: [] }] } }],
+            ['not(or(eq(f, x), gt(undefined, g)))', call('not', call('or', call('eq', title, value('x')), call('gt', value(undefined), owner))), { not: { or: [isX, { and: [] }] } }],
+            ['or(not(eq(f, undefined)), isNull(f))', call('or', call('not', call('eq', title, value(undefined))), call('isNull', title)), { or: [{ not: { and: [] } }, { isNull: titleNode }] }],
+        ]
+        for (const [name, where, expected] of cases) {
+            expect(translateWhere(where, notes), name).toEqual(expected)
+        }
+    })
+
+    it('drops an undefined item of an inArray list, and reads an undefined or null list as the empty list', () => {
+        expect(translateWhere(call('in', title, value(['x', undefined])), notes)).toEqual({ in: [titleNode, [{ value: 'x' }]] })
+        expect(translateWhere(call('not', call('in', title, value(['x', undefined, null]))), notes)).toEqual({ not: { in: [titleNode, [{ value: 'x' }]] } })
+        expect(translateWhere(call('in', title, value([undefined])), notes)).toEqual({ in: [titleNode, []] })
+        for (const list of [undefined, null]) {
+            expect(translateWhere(call('in', title, value(list)), notes), String(list)).toEqual({ in: [titleNode, []] })
+            expect(translateWhere(call('not', call('in', title, value(list))), notes), `not ${String(list)}`).toEqual({ not: { in: [titleNode, []] } })
         }
     })
 })

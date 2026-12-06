@@ -159,6 +159,7 @@ describe.each(INDEXES)('the fold of null and undefined, and strict kinds, %s', (
         // Each form of leaf is drawn (the seeds are fixed, so the counts are too; the bounds are below them).
         expect(shapes.get('in with null')).toBeGreaterThan(80)
         expect(shapes.get('empty in')).toBeGreaterThan(60)
+        expect(shapes.get('undefined list')).toBeGreaterThan(20)
         expect(shapes.get('isNull')).toBeGreaterThan(250)
         expect(shapes.get('two fields')).toBeGreaterThan(40)
         expect(shapes.get('two literals')).toBeGreaterThan(40)
@@ -170,6 +171,8 @@ describe.each(INDEXES)('the fold of null and undefined, and strict kinds, %s', (
         // the three values, and rows whose three-valued value the fold changed (unknown made true or false).
         expect(nullEven).toBeGreaterThan(150)
         expect(nullOdd).toBeGreaterThan(60)
+        expect(undefinedEven).toBeGreaterThan(50)
+        expect(undefinedOdd).toBeGreaterThan(20)
         expect(deepNot).toBeGreaterThanOrEqual(5)
         expect(truths.true).toBeGreaterThan(ROWS.length * checked * 0.1)
         expect(truths.false).toBeGreaterThan(ROWS.length * checked * 0.1)

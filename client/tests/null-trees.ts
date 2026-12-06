@@ -176,8 +176,11 @@ function buildLeaf<F extends string>(pick: () => number, kind: 'compare' | 'in' 
     // A literal of the field's kind, of another kind with the chance `twoKinds`, null, or `undefined`.
     const literalFor = (spec: FieldSpec<F>): Literal => {
         const draw = pick()
-        if (draw < 0.25) {
+        if (draw < 0.15) {
             return null
+        }
+        if (draw < 0.25) {
+            return undefined
         }
         const others = options.fields.filter((other) => other.kind !== spec.kind)
         if (others.length > 0 && pick() < options.twoKinds) {
@@ -204,6 +207,19 @@ function buildLeaf<F extends string>(pick: () => number, kind: 'compare' | 'in' 
         return { where: (row) => isNull(row[name]), raw: { isNull: ref }, text: `isNull(${name})`, twoKinds: null, shape: 'isNull', nulls: 0, undefineds: 0 }
     }
     if (kind === 'in') {
+        // The whole list is `undefined` with a chance of one in ten: TanStack DB reads a list that is not an array as the
+        // empty list (false on a value, unknown on a null field).
+        if (pick() < 0.1) {
+            return {
+                where: (row) => inArray(row[name], undefined as never),
+                raw: { in: [ref, []] },
+                text: `inArray(${name}, undefined)`,
+                twoKinds: null,
+                shape: 'undefined list',
+                nulls: 0,
+                undefineds: 1,
+            }
+        }
         const list = Array.from({ length: Math.floor(pick() * 4) }, () => literalFor(field))
         // TanStack DB drops each null and `undefined` of a constant list before it evaluates (D1): the tree before the fold
         // does the same.

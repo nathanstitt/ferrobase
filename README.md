@@ -569,6 +569,12 @@ The JSON form has no comparison of two literals. A rule that compares two litera
 
 A comparison with a null literal in the `where` of a live query is unknown for each row. The client replaces it by a constant that gives the same rows: false under an even number of `not`, true under an odd number. A `null` in the list of `inArray` is removed. So `eq(row.parent, selectedId)` gives no row while `selectedId` is null. These are the rows that TanStack DB shows for the same `where`.
 
+A value that is `undefined` at run time is the same as `null`, because TanStack DB reads both as unknown. An example is `selectedId` from `useState<string>()` before the user selects a row:
+
+- In a comparison, the client replaces it by the same constant as a null literal. `eq(row.parent, selectedId)` gives no row, and `not(eq(row.parent, selectedId))` also gives no row.
+- In the list of `inArray`, the client removes it.
+- When the whole list of `inArray` is `undefined` (or `null`), the client sends the empty list. `inArray(row.state, states)` then gives no row, and `not(inArray(row.state, states))` gives each row where `state` has a value. TanStack DB reads a list that is not an array in the same way.
+
 ### Where Ferrobase differs from Hasura
 
 Ferrobase and Hasura use the three-valued logic of SQL.
@@ -609,7 +615,6 @@ The filter of an aggregate does not get this check. Only the server computes an 
   - On a row where `f` is null, `not(isUndefined(f))` is true in TanStack DB, and the server sends no such row.
   - A field that the user cannot read: the server reads it as null. Example: `salary` has the read rule `or(eq(row.owner, user.id), isAdmin())`, and Frank does not own the row `s1`. For `isNull(row.salary)`, the server sends `s1`, and the live query does not show it. The row still counts toward the limit of the window. For `not(isNull(row.salary))`, the server does not send `s1`, but TanStack DB keeps `s1` on the rows that Frank holds.
   - For a field with a read rule, use `or(isNull(x), isUndefined(x))`, and `not(...)` of it. The client sends `{"_or": [{"x": {"_is_null": true}}, {"x": {"_is_null": true}}]}`. The server keeps a null value and a hidden value; TanStack DB keeps a null value (`isNull`) and a hidden value (`isUndefined`). Both sides keep the same rows (`isNull on a field that the user cannot read ...` in `client/tests/rules.test.ts`). A comparison on a hidden field agrees without a change: it is unknown on both sides.
-- A value that is `undefined` at run time, such as `eq(row.parent, selectedId)` with `selectedId` undefined, is refused by the client with `unsupported_expression`. TanStack DB reads it as unknown. Use `null` for "no value".
 - A `where` with no field, such as `lte('y', null)`, never reaches the server: TanStack DB keeps it in the live query. The subscription has no filter, so the server sends each row that the user can read, and these rows count toward the limit of 10 000 rows.
 - A NaN literal is refused: the client refuses it with `unsupported_expression`, and the server refuses a tree built in code with it (`ExprError::NanLiteral`, "a number literal cannot be NaN").
 - The order of two texts in `gt`, `gte`, `lt` and `lte`, also of two literals. At the first character that is not the same, when one text has a character from U+E000 to U+FFFF and the other a character above U+FFFF, the two sides do not agree. TanStack DB compares UTF-16 units, and the server compares code points (see "Ordered and limited queries").
