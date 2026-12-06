@@ -39,6 +39,19 @@ fn flow_strip_removes_imports_as_babel_does() {
     }
 }
 
+/// More import forms, each with Babel's result: a namespace import that types use only, a default import with a type
+/// import beside it, `import typeof`, a side-effect import, an unused default import, and type-only re-exports.
+#[test]
+fn flow_strip_import_forms_follow_babel() {
+    let code = "// @flow\nimport * as React from 'react';\nimport X, {type A} from './x';\nimport typeof T from './t';\nimport './side';\nimport Unused from './unused';\nexport type {E} from './e';\nexport {F} from './f';\nexport * from './all';\ntype P = React.Node;\nexport default (X: A);\n";
+    let sources = ferrobase_build::flow_strip_sources_for_tests("node_modules/react-native/f.js", code).unwrap();
+    assert_eq!(sources, ["react", "./x", "./side", "./unused", "./f", "./all"]);
+    let out = strip_flow_for_tests("node_modules/react-native/f.js", code).unwrap();
+    for kept in ["import * as React from 'react'", "import X from './x'", "import Unused from './unused'"] {
+        assert!(out.contains(kept), "{kept:?} is not in:\n{out}");
+    }
+}
+
 #[test]
 fn flow_strip_reads_match_and_component_syntax() {
     let out = strip_flow_for_tests("node_modules/react-native/c.js", "// @flow\ncomponent Foo(x: number) { return x }\n").unwrap();

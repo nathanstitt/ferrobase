@@ -187,6 +187,17 @@ pub fn strip_flow_for_tests(id: &str, code: &str) -> Result<String, BuildError> 
     native::swc::strip_flow(id, code)
 }
 
+/// The import and export-from sources that stay after the Flow strip of the native build, in order, for the tests
+/// of the crate.
+///
+/// # Errors
+///
+/// A `BuildError::NativeTransform` when `code` does not parse.
+#[doc(hidden)]
+pub fn flow_strip_sources_for_tests(id: &str, code: &str) -> Result<Vec<String>, BuildError> {
+    native::swc::flow_strip_sources(id, code)
+}
+
 /// The worklets transform of the native build, for the tests of the crate. `plugin_version` is the
 /// version of `react-native-worklets`.
 ///

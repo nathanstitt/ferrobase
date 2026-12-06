@@ -378,6 +378,82 @@ async fn bundle_of_the_fixture_contains_the_style_module() {
     }
 }
 
+/// The bundle with uniwind's redirects is the same for one app in two directories, and holds no path of either.
+#[tokio::test]
+async fn the_redirected_bundle_is_the_same_in_two_directories() {
+    let (_first_work, first) = fixture_app();
+    let (_second_work, second) = fixture_app();
+    for platform in [Platform::Ios, Platform::Android] {
+        let a = bundle(&first, platform).await.unwrap();
+        let b = bundle(&second, platform).await.unwrap();
+        assert!(a.contains("useStyle(props.className"), "{platform}: no uniwind component wrapper");
+        assert!(a == b, "{platform}: the bundles of one app in two directories differ");
+        for app in [&first, &second] {
+            let path = app.to_string_lossy();
+            assert!(!a.contains(path.as_ref()), "{platform}: the bundle has the path {path}");
+        }
+    }
+}
+
+/// A package in the app's `node_modules` that imports `source`, with its own copy of uniwind (a package named
+/// `uniwind` that exports `FAKE_NESTED_UNIWIND`) in its `node_modules`, and a screen that uses the package.
+fn add_probe_package(app: &Path, source: &str) {
+    let package = app.join("node_modules/pin-probe");
+    std::fs::create_dir_all(package.join("node_modules/uniwind")).unwrap();
+    std::fs::write(package.join("package.json"), "{\"name\": \"pin-probe\", \"version\": \"0.0.0\", \"main\": \"index.js\"}\n").unwrap();
+    std::fs::write(package.join("index.js"), format!("import * as uniwind from '{source}'\nexport const probe = ['PIN_PROBE', uniwind]\n"))
+        .unwrap();
+    let nested = package.join("node_modules/uniwind");
+    std::fs::write(nested.join("package.json"), "{\"name\": \"uniwind\", \"version\": \"0.0.0\", \"main\": \"index.js\"}\n").unwrap();
+    std::fs::write(nested.join("index.js"), "export const Uniwind = 'FAKE_NESTED_UNIWIND'\n").unwrap();
+    std::fs::write(
+        app.join("app/probe.tsx"),
+        "import { probe } from 'pin-probe'\n\nglobalThis.__probe = probe\n\nexport default function Probe() { return null }\n",
+    )
+    .unwrap();
+}
+
+/// As uniwind's Metro wrapper (metro.ts 31, 57-62): a `uniwind` import of a package resolves from the app, so the
+/// package gets the app's uniwind, not a copy in its own `node_modules`.
+#[tokio::test]
+async fn a_uniwind_import_of_a_package_resolves_from_the_app() {
+    let (_work, app) = fixture_app();
+    add_probe_package(&app, "uniwind");
+    let code = bundle(&app, Platform::Ios).await.unwrap();
+    assert!(code.contains("PIN_PROBE"), "the probe package is not in the bundle");
+    assert!(!code.contains("FAKE_NESTED_UNIWIND"), "the package got the uniwind in its own node_modules");
+}
+
+/// A `uniwind` import of a package that does not resolve from the app's uniwind fails the build, as Metro does.
+#[tokio::test]
+async fn a_uniwind_import_that_does_not_resolve_from_the_app_fails() {
+    let (_work, app) = fixture_app();
+    add_probe_package(&app, "uniwind/no-such-module");
+    let error = bundle(&app, Platform::Ios).await.unwrap_err();
+    assert!(matches!(error, BuildError::Uniwind { .. }), "{error:?}");
+    let text = error.to_string();
+    assert!(
+        text.contains(
+            "node_modules/pin-probe/index.js imports uniwind/no-such-module, which does not resolve from the app's uniwind package"
+        ),
+        "{text}"
+    );
+}
+
+/// A redirect whose uniwind module is missing (a broken uniwind install) fails the build with the import and the
+/// module.
+#[tokio::test]
+async fn a_redirect_target_that_does_not_resolve_fails() {
+    let (_work, app) = fixture_app();
+    std::fs::remove_file(app.join("node_modules/uniwind/src/components/native/View.tsx")).unwrap();
+    let error = bundle(&app, Platform::Ios).await.unwrap_err();
+    assert!(matches!(error, BuildError::Uniwind { .. }), "{error:?}");
+    let text = error.to_string();
+    for part in ["which uniwind's resolver replaces with uniwind/components/View", "does not resolve", "reinstall uniwind"] {
+        assert!(text.contains(part), "{part:?} is not in: {text}");
+    }
+}
+
 /// An app that does not list uniwind resolves as before: `react-native` is React Native, also with uniwind installed.
 #[tokio::test]
 async fn app_without_uniwind_gets_react_natives_components() {

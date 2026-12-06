@@ -152,6 +152,35 @@ mod tests {
 
     const VIEW: &str = "/w/app/node_modules/react-native/Libraries/Components/View/View.js";
 
+    /// resolvers.ts 32-40: an importer below a `node_modules/uniwind/` link is uniwind's when its real path is.
+    #[test]
+    fn a_linked_uniwind_is_internal_by_its_real_path() {
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path().canonicalize().unwrap();
+        let real = root.join("store/uniwind");
+        std::fs::create_dir_all(real.join("src")).unwrap();
+        std::fs::write(real.join("src/View.tsx"), "").unwrap();
+        let other = root.join("store/other");
+        std::fs::create_dir_all(other.join("src")).unwrap();
+        std::fs::write(other.join("src/View.tsx"), "").unwrap();
+        let modules = root.join("app/node_modules");
+        std::fs::create_dir_all(modules.join("x/node_modules")).unwrap();
+        std::os::unix::fs::symlink(&real, modules.join("uniwind")).unwrap();
+        std::os::unix::fs::symlink(&other, modules.join("x/node_modules/uniwind")).unwrap();
+        let uniwind = Uniwind { package: real.clone(), extra_themes: Vec::new() };
+        let linked = modules.join("uniwind/src/View.tsx");
+        assert!(!linked.starts_with(&real), "the test path must not be below the package");
+        assert!(uniwind.is_internal(&linked));
+        assert_eq!(uniwind.native_rule(&linked.display().to_string(), "react-native", "/x/index.js"), NativeRule::Keep);
+        // Another copy of uniwind (a link to another directory) is not the app's uniwind.
+        let copy = modules.join("x/node_modules/uniwind/src/View.tsx");
+        assert!(!uniwind.is_internal(&copy));
+        assert_eq!(
+            uniwind.native_rule(&copy.display().to_string(), "react-native", "/x/index.js"),
+            NativeRule::Redirect("uniwind/components".into())
+        );
+    }
+
     #[test]
     fn app_code_gets_the_components() {
         let rule = uniwind().native_rule("/w/app/app/index.tsx", "react-native", "/w/app/node_modules/react-native/index.js");

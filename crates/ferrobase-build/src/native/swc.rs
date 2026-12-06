@@ -269,6 +269,35 @@ pub(crate) fn strip_flow(id: &str, code: &str) -> Result<String, BuildError> {
     run(FLOW_STRIP, id, code, flow_syntax(), false, |_, unresolved, top_level| Box::new(strip_flow_types(unresolved, top_level)))
 }
 
+/// The import and export-from sources that stay after [`strip_flow`]'s pass, in order: what the Babel comparison of
+/// the tests reads (the printers of Babel and SWC differ, the sources do not).
+///
+/// # Errors
+///
+/// As [`strip_flow`].
+pub(crate) fn flow_strip_sources(id: &str, code: &str) -> Result<Vec<String>, BuildError> {
+    use swc_ecma_ast::{ModuleDecl, ModuleItem};
+    let mut sources = Vec::new();
+    transform(FLOW_STRIP, id, code, flow_syntax(), Read::Program, false, |_, program| {
+        let unresolved = Mark::new();
+        let top_level = Mark::new();
+        resolver(unresolved, top_level, true).process(program);
+        strip_flow_types(unresolved, top_level).process(program);
+        let Program::Module(module) = program else { return Ok(()) };
+        for item in &module.body {
+            let source = match item {
+                ModuleItem::ModuleDecl(ModuleDecl::Import(import)) => Some(&import.src),
+                ModuleItem::ModuleDecl(ModuleDecl::ExportAll(export)) => Some(&export.src),
+                ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(export)) => export.src.as_ref(),
+                _ => None,
+            };
+            sources.extend(source.map(|s| s.value.to_string_lossy().into_owned()));
+        }
+        Ok(())
+    })?;
+    Ok(sources)
+}
+
 /// The Flow strip of Metro's Babel (`@babel/plugin-transform-flow-strip-types`): an import goes only when it is
 /// `import type` / `import typeof`, or when each of its names is a type import. A value import stays when the file
 /// uses its names in types only, so the imported module runs as under Metro (React Native's `ScrollView.js` imports

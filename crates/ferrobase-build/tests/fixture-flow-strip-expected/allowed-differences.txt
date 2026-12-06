@@ -1,0 +1,2 @@
+# A file whose import and export-from sources differ from Babel's, and the reason SWC cannot give Babel's result:
+# <path in react-native>: <reason>

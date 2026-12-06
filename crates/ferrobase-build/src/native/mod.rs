@@ -323,8 +323,8 @@ impl Plugin for NativePlugin {
         }
         // uniwind's Metro wrapper resolves each `uniwind` request from the app (`uniwind::native_resolve`).
         let pinned = self.uniwind.is_some() && is_uniwind_request(args.specifier);
-        let pinned_origin = Uniwind::request_origin(&self.app).display().to_string();
-        let origin = if pinned { pinned_origin.as_str() } else { importer };
+        let pinned_origin = pinned.then(|| Uniwind::request_origin(&self.app).display().to_string());
+        let origin = pinned_origin.as_deref().unwrap_or(importer);
         let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
         let resolution = match ctx.resolve(args.specifier, Some(origin), Some(options)).await? {
             // As Metro: an asset with no plain file resolves to its first scaled file.
