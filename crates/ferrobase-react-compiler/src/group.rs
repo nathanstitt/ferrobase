@@ -1,133 +1,102 @@
 //! Groups the compiler's diagnostics by function. The compiler gives one flat list, with one diagnostic for
 //! each problem (a function that reads a ref two times gives two), so the list holds no function boundary.
-//! The unit of the compiler is a function at module level (a component or a hook); a function inside it
-//! belongs to it. This module finds those units in the pristine program, and it reads their opt-out
-//! directives: the compiler also compiles an opted-out function to report its problems (as the Babel
-//! plugin does), but an opted-out function is not a skipped function.
-use oxc_ast::ast::{ArrowFunctionBody, ArrowFunctionExpression, Directive, Function, Program, VariableDeclarator};
-use oxc_ast_visit::{Visit, walk};
+//!
+//! The unit is a compile candidate (`candidates.rs`): a function that the compiler compiles, with the
+//! functions inside it. Two kinds of diagnostic are in the list:
+//! - The errors of a function that the compiler did not compile (a bail-out). They make a skipped entry.
+//! - The port's events: it logs them and compiles the function all the same. The only event of the port is
+//!   the category `VoidUseMemo` (`pipeline.rs`, `log_errors_as_events`; `validate_use_memo.rs` keeps these
+//!   apart from its errors). The port gives the category only in the message prefix
+//!   `[ReactCompiler] <Category>: `, which its `diagnostics.rs` states is stable for consumers. They make a
+//!   note.
+//!
+//! The compiler also compiles an opted-out function, to report its problems as the Babel plugin does, and
+//! leaves it as it is. An opted-out function is not a skipped function: its diagnostics are dropped.
+use oxc_ast::ast::Program;
 use oxc_diagnostics::{Diagnostics, LabeledSpan};
-use oxc_semantic::ScopeFlags;
 
-use crate::{CompilerDiagnostic, Skipped, place};
+use crate::{
+    CompilerDiagnostic, Note, Skipped,
+    candidates::{Candidate, OPT_OUT_DIRECTIVES, candidates},
+    place,
+};
 
-/// The directives that stop the compiler, at the top of a file or of a function.
-const OPT_OUT: [&str; 2] = ["use no memo", "use no forget"];
+/// The message prefix of the port's only event category.
+const EVENT_PREFIX: &str = "[ReactCompiler] VoidUseMemo: ";
 
-/// A function at module level, with all the functions inside it.
-struct Unit {
-    name: Option<String>,
-    start: u32,
-    end: u32,
-    /// The function's body has an opt-out directive.
-    opts_out: bool,
+/// The diagnostics of one file, by function.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Grouped {
+    pub(crate) skipped: Vec<Skipped>,
+    pub(crate) notes: Vec<Note>,
+    pub(crate) opted_out: usize,
 }
 
-#[derive(Default)]
-struct Units {
-    units: Vec<Unit>,
-    depth: u32,
-    /// The name of the variable whose value is being visited, at module level.
-    pending_name: Option<String>,
+/// One list of entries: one for each candidate that has a diagnostic, and one for each diagnostic outside
+/// each candidate.
+struct Entries<'c> {
+    candidates: &'c [Candidate],
+    by_candidate: Vec<Option<Skipped>>,
+    loose: Vec<Skipped>,
 }
 
-impl Units {
-    fn enter(&mut self, own_name: Option<&str>, start: u32, end: u32, directives: &[Directive<'_>]) {
-        if self.depth == 0 {
-            let name = own_name.map(str::to_string).or_else(|| self.pending_name.clone());
-            self.units.push(Unit { name, start, end, opts_out: has_opt_out(directives) });
-        }
-        self.depth += 1;
-    }
-}
-
-impl<'a> Visit<'a> for Units {
-    fn visit_variable_declarator(&mut self, it: &VariableDeclarator<'a>) {
-        if self.depth > 0 {
-            walk::walk_variable_declarator(self, it);
-            return;
-        }
-        let name = it.id.get_identifier_name().map(|name| name.as_str().to_string());
-        let before = std::mem::replace(&mut self.pending_name, name);
-        walk::walk_variable_declarator(self, it);
-        self.pending_name = before;
+impl<'c> Entries<'c> {
+    fn new(candidates: &'c [Candidate]) -> Self {
+        Self { candidates, by_candidate: candidates.iter().map(|_| None).collect(), loose: Vec::new() }
     }
 
-    fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
-        let directives = it.body.as_ref().map_or(&[][..], |body| &body.directives[..]);
-        self.enter(it.id.as_ref().map(|id| id.name.as_str()), it.span.start, it.span.end, directives);
-        walk::walk_function(self, it, flags);
-        self.depth -= 1;
-    }
-
-    fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
-        let directives = match &it.body {
-            ArrowFunctionBody::FunctionBody(body) => &body.directives[..],
-            _ => &[][..],
-        };
-        self.enter(None, it.span.start, it.span.end, directives);
-        walk::walk_arrow_function_expression(self, it);
-        self.depth -= 1;
-    }
-}
-
-fn has_opt_out(directives: &[Directive<'_>]) -> bool {
-    directives.iter().any(|d| OPT_OUT.contains(&d.expression.value.as_str()))
-}
-
-/// Whether the compiler's name test takes `name` as a component (`Hello`) or a hook (`useHello`).
-fn is_component_or_hook_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    bytes.first().is_some_and(u8::is_ascii_uppercase)
-        || (name.starts_with("use") && bytes.get(3).is_some_and(|c| c.is_ascii_uppercase() || c.is_ascii_digit()))
-}
-
-/// The skipped functions in source order, and the count of opted-out functions.
-///
-/// A diagnostic in an opted-out function, or anywhere in an opted-out file, is dropped. A diagnostic
-/// outside each function, or with no place, is an entry of its own with no name. The count of opted-out
-/// functions is: each module-level function with the directive in its body, and, in a file with the
-/// directive at its top, each module-level function with a component or hook name.
-pub(crate) fn group(source: &str, program: &Program<'_>, diagnostics: &Diagnostics) -> (Vec<Skipped>, usize) {
-    let mut units = Units::default();
-    units.visit_program(program);
-    let units = units.units;
-    let file_opts_out = has_opt_out(&program.directives);
-    let opted_out =
-        units.iter().filter(|unit| unit.opts_out || (file_opts_out && unit.name.as_deref().is_some_and(is_component_or_hook_name))).count();
-    if file_opts_out {
-        return (Vec::new(), opted_out);
-    }
-
-    // One entry for each unit that has a diagnostic, by the unit's index; then the entries with no unit.
-    let mut by_unit: Vec<Option<Skipped>> = units.iter().map(|_| None).collect();
-    let mut loose: Vec<Skipped> = Vec::new();
-    for diagnostic in diagnostics.iter() {
-        let offset = diagnostic.labels.first().map(LabeledSpan::offset);
-        let (line, column) = offset.map_or((0, 0), |offset| place(source, offset));
-        let found = CompilerDiagnostic { line, column, reason: diagnostic.message.to_string() };
-        let unit = offset.and_then(|offset| units.iter().position(|unit| unit.start <= offset && offset < unit.end));
-        match unit {
-            Some(index) if units[index].opts_out => {}
+    fn add(&mut self, source: &str, candidate: Option<usize>, found: CompilerDiagnostic) {
+        match candidate {
             Some(index) => {
-                let unit = &units[index];
+                let unit = &self.candidates[index];
                 let (line, column) = place(source, unit.start);
-                by_unit[index]
+                self.by_candidate[index]
                     .get_or_insert_with(|| Skipped { line, column, name: unit.name.clone(), diagnostics: Vec::new() })
                     .diagnostics
                     .push(found);
             }
-            None => loose.push(Skipped { line, column, name: None, diagnostics: vec![found] }),
+            None => self.loose.push(Skipped { line: found.line, column: found.column, name: None, diagnostics: vec![found] }),
         }
     }
-    let mut skipped: Vec<Skipped> = by_unit.into_iter().flatten().chain(loose).collect();
-    for entry in &mut skipped {
-        entry.diagnostics.sort();
-        entry.diagnostics.dedup();
+
+    /// The entries in source order, each with its diagnostics in source order.
+    fn finish(self) -> Vec<Skipped> {
+        let mut entries: Vec<Skipped> = self.by_candidate.into_iter().flatten().chain(self.loose).collect();
+        for entry in &mut entries {
+            entry.diagnostics.sort();
+            entry.diagnostics.dedup();
+        }
+        entries.sort();
+        entries
     }
-    skipped.sort();
-    skipped.dedup();
-    (skipped, opted_out)
+}
+
+/// The skipped functions, the notes and the count of opted-out functions of `program`, the pristine program
+/// that the compiler read.
+///
+/// In a file with an opt-out directive at its top, each candidate is opted out and no diagnostic is kept.
+/// A diagnostic outside each candidate, or with no place, is an entry of its own with no name.
+pub(crate) fn group(source: &str, program: &Program<'_>, diagnostics: &Diagnostics) -> Grouped {
+    let candidates = candidates(program);
+    let file_opts_out = program.directives.iter().any(|d| OPT_OUT_DIRECTIVES.contains(&d.expression.value.as_str()));
+    if file_opts_out {
+        return Grouped { opted_out: candidates.len(), ..Grouped::default() };
+    }
+    let opted_out = candidates.iter().filter(|candidate| candidate.opts_out).count();
+
+    let (mut skipped, mut notes) = (Entries::new(&candidates), Entries::new(&candidates));
+    for diagnostic in diagnostics.iter() {
+        let offset = diagnostic.labels.first().map(LabeledSpan::offset);
+        let candidate = offset.and_then(|offset| candidates.iter().position(|unit| unit.start <= offset && offset < unit.end));
+        if candidate.is_some_and(|index| candidates[index].opts_out) {
+            continue;
+        }
+        let (line, column) = offset.map_or((0, 0), |offset| place(source, offset));
+        let found = CompilerDiagnostic { line, column, reason: diagnostic.message.to_string() };
+        let entries = if diagnostic.message.starts_with(EVENT_PREFIX) { &mut notes } else { &mut skipped };
+        entries.add(source, candidate, found);
+    }
+    Grouped { skipped: skipped.finish(), notes: notes.finish(), opted_out }
 }
 
 #[cfg(test)]
@@ -137,7 +106,7 @@ mod tests {
     use oxc_parser::Parser;
     use oxc_span::{SourceType, Span};
 
-    use super::group;
+    use super::{Grouped, group};
     use crate::{CompilerDiagnostic, Skipped};
 
     #[test]
@@ -150,19 +119,22 @@ mod tests {
             OxcDiagnostic::error("in the function").with_label(Span::new(47, 50)),
             OxcDiagnostic::error("at module level").with_label(Span::new(6, 9)),
             OxcDiagnostic::error("with no place"),
+            OxcDiagnostic::warn("[ReactCompiler] VoidUseMemo: an event").with_label(Span::new(47, 50)),
         ]
         .into();
         let at = |line, column, reason: &str| CompilerDiagnostic { line, column, reason: reason.to_string() };
+        let hello = |reason| Skipped { line: 2, column: 8, name: Some("Hello".to_string()), diagnostics: vec![at(3, 8, reason)] };
         assert_eq!(
             group(source, &program, &diagnostics),
-            (
-                vec![
+            Grouped {
+                skipped: vec![
                     Skipped { line: 0, column: 0, name: None, diagnostics: vec![at(0, 0, "with no place")] },
                     Skipped { line: 1, column: 7, name: None, diagnostics: vec![at(1, 7, "at module level")] },
-                    Skipped { line: 2, column: 8, name: Some("Hello".to_string()), diagnostics: vec![at(3, 8, "in the function")] },
+                    hello("in the function"),
                 ],
-                0
-            )
+                notes: vec![hello("[ReactCompiler] VoidUseMemo: an event")],
+                opted_out: 0,
+            }
         );
     }
 }

@@ -14,14 +14,18 @@ oxc_parser = "=0.143.0"
 oxc_semantic = "=0.143.0"
 oxc_codegen = "=0.143.0"
 oxc_span = "=0.143.0"
-# The program's functions, to group the diagnostics by function.
+# The program's compile candidates (a copy of the port's discovery), to group the diagnostics by function.
 oxc_ast = "=0.143.0"
-oxc_ast_visit = "=0.143.0"
 # The type of the compiler's diagnostics.
 oxc_diagnostics = "=0.143.0"
 
 [dev-dependencies]
 serde_json = { workspace = true }
+
+# The stack test runs its tries in child processes of its own program, so it has its own `main`.
+[[test]]
+name = "stack"
+harness = false
 
 [lints]
 workspace = true
