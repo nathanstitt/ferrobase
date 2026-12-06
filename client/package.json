@@ -5,7 +5,11 @@
     "type": "module",
     "exports": {
         ".": "./src/index.ts",
-        "./schema": "./src/schema.ts"
+        "./schema": "./src/schema.ts",
+        "./filter": "./src/filter.ts",
+        "./server": {
+            "types": "./src/server.d.ts"
+        }
     },
     "scripts": {
         "test": "vitest run",
