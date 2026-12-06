@@ -6,7 +6,10 @@ import { join, relative, resolve } from 'node:path'
 const repo = resolve(import.meta.dirname, '../..')
 const example = join(repo, 'example')
 const binary = join(repo, 'target/release/ferrobase')
-const LEFT_OUT = new Set(['node_modules', 'dist'])
+// vite.config.ts is for One's own tools; Ferrobase never reads it, and each build of an app that has it gives the
+// warning `vite_config_ignored`. Each server that a test starts builds the copy, so with the file in the copy the log
+// gets one such warning for each server start.
+const LEFT_OUT = new Set(['node_modules', 'dist', 'vite.config.ts'])
 
 // The tests serve a copy of the working tree's example app, made once for the run, so that a build
 // never writes into example/. Its dependencies are linked, not copied. The copy is removed at the end.
