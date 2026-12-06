@@ -16,11 +16,6 @@ use ferrobase_data::{Change, Collection, CollectionName, Commit, Expr, OldRow, R
 
 use crate::protocol::{Event, ServerMessage};
 
-fn visible(read_rule: Option<&Expr>, filter: Option<&Expr>, user: &User, row: &Row) -> bool {
-    // no read rule denies; a filter has no user values, so the user is passed for the rule only
-    read_rule.is_some_and(|rule| rule.eval(row, user)) && filter.is_none_or(|f| f.eval(row, user))
-}
-
 /// The `id` of a row; an empty id for a row without a text `id`, which a stored row always has.
 pub(crate) fn id_of(row: &Row) -> RowId {
     match row.get("id") {
@@ -37,12 +32,26 @@ pub(crate) fn id_of(row: &Row) -> RowId {
 /// read rule sees the real values.
 #[must_use]
 pub fn event_for(collection: &Collection, filter: Option<&Expr>, user: &User, change: &Change) -> Option<(Event, Option<Row>, RowId)> {
+    // A filter has no user values, so the user is passed for the rule only.
+    event_with(collection, user, change, |row| filter.is_none_or(|f| f.eval(row, user)))
+}
+
+/// `event_for` with the subscription's own test of a row (`member`), which is not asked for a row that
+/// the user may not read.
+pub(crate) fn event_with(
+    collection: &Collection,
+    user: &User,
+    change: &Change,
+    member: impl Fn(&Row) -> bool,
+) -> Option<(Event, Option<Row>, RowId)> {
     let read_rule = collection.rules.read.as_ref().and_then(RowRule::pure);
+    // No read rule denies.
+    let visible = |row: &Row| read_rule.is_some_and(|rule| rule.eval(row, user)) && member(row);
     let sent = |row: &Row| Some(row_as_sent(collection, user, row));
-    let after = change.new.as_ref().filter(|row| visible(read_rule, filter, user, row));
+    let after = change.new.as_ref().filter(|row| visible(row));
     let before = match &change.old {
         OldRow::Absent => false,
-        OldRow::Row(old) => visible(read_rule, filter, user, old),
+        OldRow::Row(old) => visible(old),
         OldRow::Unreadable { id } => {
             // The old row has a stored value that does not convert, so no rule can say who held it. A
             // collection with no read rule gives no rows, so nobody did. Otherwise each subscription gets
@@ -124,20 +133,20 @@ pub fn fingerprint(collection: &Collection, row: &Row) -> u64 {
     hasher.finish()
 }
 
+/// The id of the row of a change: of the new row, else of the old one.
+pub(crate) fn change_id(change: &Change) -> RowId {
+    match (&change.new, &change.old) {
+        (Some(row), _) | (None, OldRow::Row(row)) => id_of(row),
+        (None, OldRow::Unreadable { id }) => id.clone(),
+        (None, OldRow::Absent) => RowId::default(),
+    }
+}
+
 /// The ids of the rows of `collection` that `commit` changed: inserted, updated or deleted, also a row
 /// whose old values do not convert.
 #[must_use]
 pub fn changed_ids(commit: &Commit, collection: &CollectionName) -> Vec<RowId> {
-    commit
-        .changes
-        .iter()
-        .filter(|change| &change.collection == collection)
-        .map(|change| match (&change.new, &change.old) {
-            (Some(row), _) | (None, OldRow::Row(row)) => id_of(row),
-            (None, OldRow::Unreadable { id }) => id.clone(),
-            (None, OldRow::Absent) => RowId::default(),
-        })
-        .collect()
+    commit.changes.iter().filter(|change| &change.collection == collection).map(change_id).collect()
 }
 
 /// The numbers of frames that one `diff` made.
@@ -178,7 +187,7 @@ pub fn diff(
             Some(_) => continue,
         };
         *count += 1;
-        out.push(ServerMessage::Change { sub: sub.to_string(), seq, event, row: Some(row), id: None });
+        out.push(ServerMessage::Change { sub: sub.to_string(), seq, event, row: Some(row), id: None, expanded: None });
     }
     let gone: Vec<RowId> = match scope {
         None => sent.keys().filter(|id| !found.contains(*id)).cloned().collect(),
@@ -187,7 +196,7 @@ pub fn diff(
     for id in gone {
         sent.remove(&id);
         counts.deletes += 1;
-        out.push(ServerMessage::Change { sub: sub.to_string(), seq, event: Event::Delete, row: None, id: Some(id) });
+        out.push(ServerMessage::Change { sub: sub.to_string(), seq, event: Event::Delete, row: None, id: Some(id), expanded: None });
     }
     counts
 }

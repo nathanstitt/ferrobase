@@ -150,6 +150,42 @@ fn hand_built(collection: &str, field: &str) -> Schema {
 }
 
 #[test]
+fn open_refuses_a_data_directory_whose_tombstone_table_has_the_old_shape() {
+    // A data directory of an older binary: `_tombstones` has no `version` column. `CREATE TABLE IF NOT EXISTS`
+    // keeps such a table, and every delete would then fail. The open refuses it and names the cure.
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let conn = rusqlite::Connection::open(data.join("data.sqlite")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE _tombstones (
+             collection TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL,
+             PRIMARY KEY (collection, id)
+         ) STRICT, WITHOUT ROWID;",
+    )
+    .unwrap();
+    drop(conn);
+    let files = |data: &std::path::Path| -> BTreeMap<String, Vec<u8>> {
+        std::fs::read_dir(data)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name().to_string_lossy().into_owned(), std::fs::read(entry.path()).unwrap())
+            })
+            .collect()
+    };
+    let before = files(&data);
+    let error = Database::open(&data, schema(), Options::default()).err().expect("the open must fail");
+    assert!(matches!(error, ferrobase_data::OpenError::OldDataDirectory { .. }), "{error:?}");
+    // The refused directory is not changed: the check runs before any write.
+    assert!(files(&data) == before, "the open changed the refused directory: {:?}", files(&data).keys().collect::<Vec<_>>());
+    let message = error.to_string();
+    assert!(message.contains("_tombstones"), "{message}");
+    assert!(message.contains("version"), "{message}");
+    assert!(message.contains("new data directory"), "{message}");
+}
+
+#[test]
 fn open_refuses_a_hand_built_schema_with_a_bad_name() {
     let dir = tempfile::tempdir().unwrap();
     let bad_address = "notes\"; DROP TABLE x; --";
@@ -1667,7 +1703,7 @@ fn a_row_with_several_changes_in_one_commit_has_one_change() {
         ("update then update", Some("a"), vec![rename("b"), rename("c")], Some((Some("a"), Some(("c", 3))))),
         ("update then delete", Some("a"), vec![rename("b"), remove("parents", &test_id("p1"))], Some((Some("a"), None))),
         ("insert then delete", None, vec![put("a"), remove("parents", &test_id("p1"))], None),
-        ("delete then insert", Some("a"), vec![remove("parents", &test_id("p1")), put("b")], Some((Some("a"), Some(("b", 1))))),
+        ("delete then insert", Some("a"), vec![remove("parents", &test_id("p1")), put("b")], Some((Some("a"), Some(("b", 2))))),
     ];
     for (case, before, batch, expected) in cases {
         let dir = tempfile::tempdir().unwrap();

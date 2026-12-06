@@ -408,7 +408,7 @@ fn a_delta_of_more_than_10000_entries_is_refused_and_10000_is_not() {
     db.write(&alice, (1..MAX_DELTA_ENTRIES + 1).map(|i| delete(&test_id(&format!("m{i:05}")))).collect()).unwrap(); // seq 4
     assert_eq!(
         db.query_delta(&alice, &items(), None, 3).unwrap(),
-        Resume::Delta(Delta { rows: Vec::new(), deletes: deletes_of(1, MAX_DELTA_ENTRIES), seq: 4 })
+        Resume::Delta(Delta { rows: Vec::new(), deletes: deletes_of(1, MAX_DELTA_ENTRIES), seq: 4, nodes: Vec::new() })
     );
     db.write(&alice, vec![item(&test_id("z"), None, &test_id("alice"), false, None), delete(&test_id("z"))]).unwrap(); // seq 5: one more tombstone
     assert_eq!(db.query_delta(&alice, &items(), None, 3).unwrap(), Resume::Refused(ResumeRefusal::TooLarge));

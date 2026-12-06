@@ -1,0 +1,12 @@
+  A cold start 1: 88 label=A pid=53459
+  A cold start 2: 93 label=A pid=53605
+  A cold start 3: 98 label=A pid=53763
+  A cold start 4: 82 label=A pid=53887
+  A cold start 5: 86 label=A pid=54218
+  A (bytecode): median 88 ms of 5 cold starts (process start -> first marker)
+  J cold start 1: 425 label=J pid=54680
+  J cold start 2: 454 label=J pid=54809
+  J cold start 3: 402 label=J pid=54993
+  J cold start 4: 386 label=J pid=55215
+  J cold start 5: 438 label=J pid=55375
+  J (plain JS): median 425 ms of 5 cold starts (process start -> first marker)

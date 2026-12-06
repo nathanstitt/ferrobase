@@ -1,0 +1,11 @@
+run 1: 13 s pass
+run 2: 14 s pass
+run 3: 13 s pass
+run 4: 13 s pass
+run 5: 13 s pass
+run 6: 13 s pass
+run 7: 13 s pass
+run 8: 13 s pass
+run 9: 13 s pass
+run 10: 13 s pass
+passed: 10/10

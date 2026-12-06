@@ -1,0 +1,2 @@
+2026-12-01 14:05:45.245 E  Fixture[71146:2621249] [com.facebook.react.log:javascript] [spike-upd] start label=A updateId=b323c74f53316cc7d544 embedded=false createdAt=2026-12-01T20:03:30.000Z runtimeVersion=0351b02325de91f4a17a hbc=99 bundleId=b323c74f53316cc7d544
+2026-12-01 14:05:45.259 E  Fixture[71146:2621249] [com.facebook.react.log:javascript] [spike-upd] damaged b323c74f53316cc7d544

@@ -2,6 +2,8 @@ import {
     type AggregateGroup,
     checkWriteOps,
     type ClientMessage,
+    type ErrorLimit,
+    type ExpandedNode,
     type Expr,
     FerrobaseError,
     type Measure,
@@ -14,18 +16,34 @@ import {
     type UntilValue,
     type WriteOp,
 } from './protocol.ts'
+import {
+    createKeySubscriptions,
+    type KeyHandlers,
+    type KeyQuery,
+    type KeySubscription,
+    type KeyUnanswered,
+    MAX_KEY_SET_BYTES,
+    MAX_KEY_VALUES,
+    shareKeyProbe,
+} from './key-subscriptions.ts'
 import { type Condition, toWire } from './wire.ts'
 
 /**
  * What a subscription asks the server for. `orderBy` makes it an ordered subscription, a window
  * (spec section 6). `limit` (1 to 1000) is sent only with `orderBy`; the server sets the window's end
- * from it at the first snapshot.
+ * from it at the first snapshot. `expand` (1 to 16 paths) asks for the related rows of each path (2b spec
+ * sections 8 and 10): the answers and the changes carry `expanded`. Leave `expand` out for none. A key
+ * subscription is not made with this query: see {@link Connection.subscribeKeys}.
  */
 export interface SubscriptionQuery {
     where: Expr | null
     orderBy?: OrderTerm[]
     limit?: number
+    expand?: string[]
 }
+
+export { KEY_ADD_CHUNK, MAX_KEY_SET_BYTES, MAX_KEY_VALUES, STORAGE_RETRY_ATTEMPTS } from './key-subscriptions.ts'
+export type { KeyHandlers, KeyQuery, KeyRows, KeySubscription } from './key-subscriptions.ts'
 
 /**
  * The end of a window as the first snapshot gave it: its `until`, or `'open'` when it had none (fewer
@@ -46,17 +64,23 @@ export type WindowEnd = UntilValue | 'open'
 export interface SubscriptionHandlers {
     /**
      * The rows of the subscription, in full. `until` is the end of the window of an ordered
-     * subscription (spec section 6), when it has one.
+     * subscription (spec section 6), when it has one. `expanded` holds the related rows of `rows` for a
+     * subscription with `expand`, one entry for each node, in breadth-first order. `seq`: the number that the
+     * related rows include (given with `expanded`).
      */
-    onSnapshot(rows: Row[], until?: UntilValue): void
+    onSnapshot(rows: Row[], until?: UntilValue, expanded?: ExpandedNode[], seq?: number): void
     /**
      * After a reconnect, what changed since the last sequence number that the subscription applied
      * (spec section 8): upsert each row of `rows`, and remove each id of `deletes` that the subscription
-     * holds. An id that it does not hold is nothing. The store must take both in one commit.
+     * holds. An id that it does not hold is nothing. The store must take both in one commit. `expanded`:
+     * the related rows of `rows`, for a subscription with `expand`.
      */
-    onDelta(rows: Row[], deletes: string[]): void
-    onInsert(row: Row): void
-    onUpdate(row: Row): void
+    onDelta(rows: Row[], deletes: string[], expanded?: ExpandedNode[], seq?: number): void
+    /** A row that joined the subscription. `expanded`: its related rows, when the server computed them, as of `seq`. */
+    onInsert(row: Row, expanded?: ExpandedNode[], seq?: number): void
+    /** A row of the subscription that changed. `expanded`: its related rows, when the server computed them, as of `seq`. */
+    onUpdate(row: Row, expanded?: ExpandedNode[], seq?: number): void
+    /** A row that left the subscription. */
     onDelete(id: string): void
     /**
      * The server refused the `sub` (for example an unknown collection or a bad filter), or ended it later
@@ -117,6 +141,28 @@ export interface Connection {
      * (`offline` after `close()`), and nothing is sent. The same holds for `aggregate`.
      */
     subscribe(collection: string, query: SubscriptionQuery, handlers: SubscriptionHandlers): () => void
+    /**
+     * Starts a key subscription of a collection (2b spec section 9) with no values; the caller adds them with
+     * {@link KeySubscription.change}. The first change of the set goes out as a `sub` with `keys` (at most
+     * {@link KEY_ADD_CHUNK} values; the rest in `keys` frames after it). On a connection that is closed for good it
+     * fails at once: `onError` gets the error, and nothing is sent.
+     */
+    subscribeKeys(collection: string, query: KeyQuery, handlers: KeyHandlers): KeySubscription
+    /**
+     * Calls `listener` at each `ready` of a socket (`resumed` as the frame gave it), after the subscriptions are sent
+     * again; the result ends the listening. Optional, so that a wrapper of a connection can leave it out.
+     */
+    onReady?(listener: (resumed: boolean) => void): () => void
+    /**
+     * Calls `listener` once when the app closes the connection (`close()`): no frame comes after it. The result ends
+     * the listening. Optional, so that a wrapper of a connection can leave it out.
+     */
+    onClose?(listener: () => void): () => void
+    /**
+     * Reports an error as the connection reports a protocol error (`onProtocolError`, else `globalThis.reportError`).
+     * Optional, so that a wrapper of a connection can leave it out.
+     */
+    reportError?(error: FerrobaseError): void
     /**
      * Starts a live aggregate of a collection (added in protocol 2); the result ends it and tells the server (`unsub`). The `agg`
      * frame goes through the paced send queue as a `sub` does, and after every reconnect the connection sends it again with
@@ -180,6 +226,12 @@ export interface ConnectOptions {
     random?: () => number
     /** The time in ms for the pacing of frames. `Date.now` when left out. A test seam. */
     now?: () => number
+    /**
+     * The limits of one key subscription: `values` ({@link MAX_KEY_VALUES}) and `bytes` ({@link MAX_KEY_SET_BYTES}).
+     * A key set that would pass one gets another key subscription. A test seam: left out, the client uses
+     * `ready.limits.keyValues` and `keySetBytes` when the server tells them, else the two constants.
+     */
+    keyLimits?: { values?: number; bytes?: number }
 }
 
 interface Subscription {
@@ -279,11 +331,10 @@ interface SendBucket {
     last: number
 }
 
-// A frame that waits for a token. `prepare` runs just before the send: false when the frame is no longer
-// wanted (its subscription ended, its write settled); then it is dropped and takes no token.
+// A frame that waits for a token. `prepare` runs just before the send and gives the text: null when the frame is
+// no longer wanted (its subscription ended, its write settled); then it is dropped and takes no token.
 interface QueuedFrame {
-    text: string
-    prepare(): boolean
+    prepare(): string | null
     // The write of a `write` frame: it waits while an earlier write waits to be sent again.
     write?: PendingWrite
 }
@@ -308,9 +359,40 @@ function writeWhere(where: Expr | null): { where: Condition | null; error: Ferro
     }
 }
 
+/** What a connection holds back from the wire: frames that wait for a token, and the timers that send later. */
+export interface SendState {
+    /** The `sub`, `agg` and `write` frames in the send queue (they wait for a token of the message rate). */
+    queued: number
+    /** The armed timers that send a frame later: the send queue's, the waits after `rate_limited`, the reconnect. */
+    timers: number
+    /** The handler calls that wait for the end of a call of the caller (see `entered`). */
+    deferred: number
+    /** The parts of the key subscriptions that the connection holds. */
+    keyParts: number
+}
+
+const sendStates = new WeakMap<Connection, () => SendState>()
+
+// One encoder for every connection (it holds no state), made at its first use: an import must not need TextEncoder.
+let utf8: TextEncoder | null = null
+
+/**
+ * The send state of a connection that `connect` made (for the tests: a client is settled only when nothing waits to be
+ * sent). Not exported from the package.
+ */
+export function sendStateOf(connection: Connection): SendState {
+    const state = sendStates.get(connection)
+    if (state === undefined) {
+        throw new Error('sendStateOf: a connection that connect() did not make')
+    }
+    return state()
+}
+
 export function connect(options: ConnectOptions): Connection {
     let socket: WebSocket | null = null
     let state: ConnectionStatus = 'connecting'
+    const readyListeners = new Set<(resumed: boolean) => void>()
+    const closeListeners = new Set<() => void>()
     let isReady = false
     // The `ready` of the current socket had `resumed: true`: its `sub` frames can carry `since`.
     let resumed = false
@@ -336,7 +418,11 @@ export function connect(options: ConnectOptions): Connection {
     // The `sub` and `write` frames that the current socket carries and the server has not answered, in the
     // order of sending, by wire id. After a close 1009 the first of them is the frame that the server
     // refused to read (spec section 10): it is the one that must not be sent again.
-    const unanswered = new Map<string, { sub: Subscription } | { write: PendingWrite } | { agg: LiveAggregate }>()
+    // A `keys` frame is there under `<wire id>#<n>` until its answer, or the answer of a later frame of its part.
+    const unanswered = new Map<
+        string,
+        { sub: Subscription } | { write: PendingWrite } | { agg: LiveAggregate } | KeyUnanswered
+    >()
     const random = options.random ?? Math.random
     // Set when the server refused the user or the protocol version for good: retrying cannot help, so the connection never reopens.
     let permanentFailure: FerrobaseError | null = null
@@ -358,6 +444,10 @@ export function connect(options: ConnectOptions): Connection {
     const aggs = new Map<number, LiveAggregate>()
     const aggByWireId = new Map<string, LiveAggregate>()
     const writes = new Map<string, PendingWrite>()
+    // The `seq` of the `ready` of the current socket, and the highest `seq` of its frames: a `since` in this range
+    // came from a frame of this socket (2b spec section 12).
+    let readySeq = 0
+    let socketSeq = 0
 
     function newId(prefix: string): string {
         return `${prefix}${nextId++}`
@@ -438,13 +528,14 @@ export function connect(options: ConnectOptions): Connection {
                 }
             }
             outbox.splice(index, 1)
-            if (!frame.prepare()) {
+            const text = frame.prepare()
+            if (text === null) {
                 continue
             }
             if (bucket !== null) {
                 bucket.tokens -= 1
             }
-            ws.send(frame.text)
+            ws.send(text)
         }
     }
 
@@ -474,11 +565,12 @@ export function connect(options: ConnectOptions): Connection {
     }
 
     // Runs `then` after RATE_RETRY_MS, unless the socket closes first.
-    function afterRateRetry(then: () => void) {
+    // `retries`: how many times the frame went again before; each one doubles the wait.
+    function afterRateRetry(then: () => void, retries = 0) {
         const timer = setTimeout(() => {
             retryTimers.delete(timer)
             then()
-        }, RATE_RETRY_MS)
+        }, RATE_RETRY_MS * 2 ** retries)
         retryTimers.add(timer)
     }
 
@@ -488,7 +580,7 @@ export function connect(options: ConnectOptions): Connection {
         if (text.length > maxFrameBytes) {
             return true
         }
-        return text.length * 3 > maxFrameBytes && new TextEncoder().encode(text).length > maxFrameBytes
+        return text.length * 3 > maxFrameBytes && (utf8 ??= new TextEncoder()).encode(text).length > maxFrameBytes
     }
 
     function frameTooLarge(what: string): FerrobaseError {
@@ -508,13 +600,15 @@ export function connect(options: ConnectOptions): Connection {
         sub.wireId = wireId
         subByWireId.set(wireId, sub)
         awaitedSnapshots.add(wireId)
-        sendPaced({ text, prepare: () => {
-            if (subByWireId.get(wireId) !== sub) {
-                return false
-            }
-            unanswered.set(wireId, { sub })
-            return true
-        } })
+        sendPaced({
+            prepare: () => {
+                if (subByWireId.get(wireId) !== sub) {
+                    return null
+                }
+                unanswered.set(wireId, { sub })
+                return text
+            },
+        })
     }
 
     // The `agg` of an aggregate. It has no `since`: after a reconnect the server answers with all the groups.
@@ -535,13 +629,12 @@ export function connect(options: ConnectOptions): Connection {
         agg.answered = false
         aggByWireId.set(wireId, agg)
         sendPaced({
-            text,
             prepare: () => {
                 if (aggByWireId.get(wireId) !== agg) {
-                    return false
+                    return null
                 }
                 unanswered.set(wireId, { agg })
-                return true
+                return text
             },
         })
     }
@@ -550,7 +643,7 @@ export function connect(options: ConnectOptions): Connection {
     // On a resumed socket, a subscription with a known number adds `since` (spec section 8). An absent
     // field is left out: the server refuses an explicit null.
     function subMessage(wireId: string, sub: Subscription): ClientMessage {
-        const { orderBy, limit } = sub.query
+        const { orderBy, limit, expand } = sub.query
         const message: ClientMessage & { t: 'sub' } = { t: 'sub', id: wireId, collection: sub.collection, where: sub.where }
         if (orderBy !== undefined) {
             message.orderBy = orderBy
@@ -562,8 +655,12 @@ export function connect(options: ConnectOptions): Connection {
                 message.until = sub.end
             }
         }
+        if (expand !== undefined && expand.length > 0) {
+            message.expand = expand
+        }
         // A window whose end is not known yet sends its `limit`; the server answers a `limit` with
-        // `since` by a snapshot, so it gets no `since`. Such a window has no number either.
+        // `since` by a snapshot, so it gets no `since`. Such a window has no number either. A sub with
+        // `expand` resumes as any other (2b spec section 12): its delta carries `expanded` for its rows.
         if (resumed && sub.appliedSeq !== null && message.limit === undefined) {
             message.since = sub.appliedSeq
         }
@@ -581,14 +678,14 @@ export function connect(options: ConnectOptions): Connection {
         }
         const prepare = () => {
             if (writes.get(wireId) !== write || write.seq !== null) {
-                return false
+                return null
             }
             write.resent = write.firstSentAt !== null
             write.firstSentAt ??= now()
             unanswered.set(wireId, { write })
-            return true
+            return text
         }
-        sendPaced({ text, prepare, write })
+        sendPaced({ prepare, write })
     }
 
     function endWait(write: PendingWrite) {
@@ -670,6 +767,47 @@ export function connect(options: ConnectOptions): Connection {
     // Sub ids of the new connection whose first snapshot has not come yet.
     const awaitedSnapshots = new Set<string>()
 
+    // The key limits that the last `ready` told (optional fields).
+    let serverKeyLimits: { values: number | undefined; bytes: number | undefined } = { values: undefined, bytes: undefined }
+
+    const keys = createKeySubscriptions({
+        sendPaced: (prepare) => sendPaced({ prepare }),
+        send,
+        unanswered,
+        awaitedSnapshots,
+        snapshotNoLongerAwaited,
+        settleCarriedWrites,
+        callHandler,
+        report,
+        tooLarge,
+        frameTooLarge,
+        newId,
+        afterRateRetry,
+        socket: {
+            get isReady() {
+                return isReady
+            },
+            get resumed() {
+                return resumed
+            },
+            get readySeq() {
+                return readySeq
+            },
+            get socketSeq() {
+                return socketSeq
+            },
+        },
+        // The app's limits (a test seam), else those of the last `ready`, else the protocol's.
+        keyLimits: {
+            get values() {
+                return options.keyLimits?.values ?? serverKeyLimits.values ?? MAX_KEY_VALUES
+            },
+            get bytes() {
+                return options.keyLimits?.bytes ?? serverKeyLimits.bytes ?? MAX_KEY_SET_BYTES
+            },
+        },
+    })
+
     // The only way out of `awaitedSnapshots`: every exit can empty the set, so each one settles.
     function snapshotNoLongerAwaited(wireId: string) {
         awaitedSnapshots.delete(wireId)
@@ -699,6 +837,10 @@ export function connect(options: ConnectOptions): Connection {
     // Reports a problem that has no caller to throw to. It never throws: a failing reporter falls
     // back to the default one, and a failing default does nothing more.
     function report(error: FerrobaseError) {
+        if (callDepth > 0) {
+            later(() => report(error))
+            return
+        }
         try {
             if (options.onProtocolError) {
                 options.onProtocolError(error)
@@ -821,6 +963,10 @@ export function connect(options: ConnectOptions): Connection {
                     pending.sub,
                     new FerrobaseError('frame_too_large', 'The server closed the connection because this subscription was larger than it takes in one frame')
                 )
+            } else if ('keyPart' in pending || 'keyFrame' in pending) {
+                if (!keys.refusedFrame(wireId, pending)) {
+                    continue
+                }
             } else {
                 if (aggByWireId.get(wireId) !== pending.agg) {
                     continue
@@ -834,9 +980,61 @@ export function connect(options: ConnectOptions): Connection {
         }
     }
 
+    // RULE: the connection never calls a handler (or `onProtocolError`) inside a call that the app or a collection
+    // made into it (`subscribe`, `subscribeKeys` with its `change` and `end`, `aggregate`, `write`, and the end
+    // functions that they return). The caller can be in a store write (TanStack DB starts and ends loads while a
+    // collection writes), and a handler that writes to the store there would write inside that write. Each such call
+    // runs in `entered`; a handler or a report inside it waits in `deferred` and runs in a microtask after the call, in
+    // order. Only `onSent` of a key subscription runs at once (see its doc comment).
+    let callDepth = 0
+    const deferred: (() => void)[] = []
+
+    function runDeferred() {
+        for (let call = deferred.shift(); call !== undefined; call = deferred.shift()) {
+            call()
+        }
+    }
+
+    function later(call: () => void) {
+        deferred.push(call)
+        if (deferred.length === 1) {
+            queueMicrotask(runDeferred)
+        }
+    }
+
+    function entered<A extends unknown[], R>(call: (...args: A) => R): (...args: A) => R {
+        return (...args) => {
+            callDepth += 1
+            try {
+                return call(...args)
+            } finally {
+                callDepth -= 1
+            }
+        }
+    }
+
+    // A failure that is known when the caller starts a subscription or an aggregate: its handler runs after the call
+    // returns (see the rule above), and not at all when the caller ends it first. Returns the end function of the call.
+    function failLater(onError: ((error: FerrobaseError) => void) | undefined, failure: FerrobaseError): () => void {
+        let ended = false
+        later(() => {
+            if (!ended && onError) {
+                callHandler(() => onError(failure))
+            }
+        })
+        return () => {
+            ended = true
+        }
+    }
+
     // A handler is the caller's code: its failure must not stop the message loop or the bookkeeping.
-    // Returns false when it threw.
-    function callHandler(call: () => void): boolean {
+    // Returns false when it threw. Inside a call of the caller it runs later (see the rule above) and returns true,
+    // unless `now`.
+    function callHandler(call: () => void, now = false): boolean {
+        if (callDepth > 0 && !now) {
+            later(() => callHandler(call))
+            return true
+        }
         try {
             call()
             return true
@@ -844,14 +1042,6 @@ export function connect(options: ConnectOptions): Connection {
             const detail = cause instanceof Error ? cause.message : String(cause)
             report(new FerrobaseError('handler_failed', `A handler of a subscription or an aggregate threw: ${detail}`))
             return false
-        }
-    }
-
-    // A row handler of a subscription. When it throws, the store may not hold the subscription's rows:
-    // it has no number any more, and its next `sub` asks for a snapshot.
-    function callRowHandler(sub: Subscription, call: () => void) {
-        if (!callHandler(call)) {
-            sub.appliedSeq = null
         }
     }
 
@@ -866,6 +1056,7 @@ export function connect(options: ConnectOptions): Connection {
             }
         }
     }
+
 
     function open() {
         state = 'connecting'
@@ -935,6 +1126,8 @@ export function connect(options: ConnectOptions): Connection {
             sub.wireId = null
             sub.answered = false
         }
+        // A key part keeps its values, which of them were live, and its `appliedSeq`, for the next `ready`.
+        keys.close()
         awaitedSnapshots.clear()
         // An aggregate keeps its groups for the next socket: its `agg` goes out again at the next `ready`.
         aggByWireId.clear()
@@ -966,7 +1159,49 @@ export function connect(options: ConnectOptions): Connection {
             report(new FerrobaseError('invalid_message', `The server sent a frame that is not valid: ${text.slice(0, 200)}`))
             return
         }
+        if ('seq' in message && message.t !== 'ready') {
+            socketSeq = Math.max(socketSeq, message.seq)
+        }
+        settleRemoveOnlyFrames(message)
         handleMessage(message)
+    }
+
+    // The key of `unanswered` that a server frame answers, or null.
+    function answeredKey(message: ServerMessage): string | null {
+        switch (message.t) {
+            case 'snapshot':
+            case 'delta':
+                return message.sub
+            case 'keyed':
+                return `${message.sub}#${message.n}`
+            case 'writeResult':
+                return message.id
+            case 'aggSnapshot':
+                return message.agg
+            case 'error':
+                return message.id === undefined ? null : message.n === undefined ? message.id : `${message.id}#${message.n}`
+            default:
+                return null
+        }
+    }
+
+    // A `keys` frame that only removes has no answer when the server takes it. The server reads the frames of a socket
+    // in order, so an answer to a frame written after it shows that the server read it: it leaves `unanswered`, and a
+    // close 1009 cannot blame it. (A refusal of it comes before such an answer, because the server refuses a frame
+    // when it reads it.)
+    function settleRemoveOnlyFrames(message: ServerMessage) {
+        const key = answeredKey(message)
+        if (key === null || !unanswered.has(key)) {
+            return
+        }
+        for (const [earlier, entry] of [...unanswered]) {
+            if (earlier === key) {
+                return
+            }
+            if ('keyFrame' in entry && entry.keyFrame.n !== null && entry.keyFrame.added.length === 0) {
+                unanswered.delete(earlier)
+            }
+        }
     }
 
     function handleMessage(message: ServerMessage) {
@@ -975,6 +1210,7 @@ export function connect(options: ConnectOptions): Connection {
                 // A restarted server can have a lower number; this is the new base.
                 settledSeq = message.seq
                 maxFrameBytes = message.limits.maxFrameBytes
+                serverKeyLimits = { values: message.limits.keyValues, bytes: message.limits.keySetBytes }
                 {
                     // `hello` took one token of the server's bucket.
                     const capacity = Math.max(1, Math.floor(message.limits.rateBurst * RATE_MARGIN))
@@ -982,18 +1218,31 @@ export function connect(options: ConnectOptions): Connection {
                 }
                 lastSession = message.session
                 resumed = message.resumed
+                readySeq = message.seq
+                socketSeq = message.seq
                 reportRefusal()
                 isReady = true
                 state = 'open'
                 attempt = 0
                 reportedTooManyConnections = false
-                for (const sub of subs.values()) {
-                    // Another session (database, schema, user or role): the old numbers mean nothing
-                    // here, also on a later socket that resumes this new session.
-                    if (!resumed) {
-                        sub.appliedSeq = null
+                // A subscription with `expand` goes first (2b spec section 12): the related rows of its answer
+                // come before the key subscriptions of the same rows ask for them.
+                for (const expanding of [true, false]) {
+                    for (const sub of [...subs.values()]) {
+                        if ((sub.query.expand !== undefined && sub.query.expand.length > 0) !== expanding) {
+                            continue
+                        }
+                        // Another session (database, schema, user or role): the old numbers mean nothing
+                        // here, also on a later socket that resumes this new session.
+                        if (!resumed) {
+                            sub.appliedSeq = null
+                        }
+                        sendSub(sub)
                     }
-                    sendSub(sub)
+                    keys.ready(expanding)
+                }
+                for (const listener of [...readyListeners]) {
+                    callHandler(() => listener(resumed))
                 }
                 // An aggregate has no number to resume from, resumed or not: it is asked for again, and the
                 // answer replaces its groups.
@@ -1009,8 +1258,10 @@ export function connect(options: ConnectOptions): Connection {
                 }
                 settleCarriedWrites()
                 break
-            case 'snapshot':
-            {
+            case 'snapshot': {
+                if (keys.answerSub(message.sub, { rows: message.rows, full: true, seq: message.seq, expanded: message.expanded })) {
+                    break
+                }
                 const sub = subByWireId.get(message.sub)
                 if (sub) {
                     if (!sub.established && sub.query.orderBy !== undefined) {
@@ -1020,39 +1271,63 @@ export function connect(options: ConnectOptions): Connection {
                     sub.answered = true
                     unanswered.delete(message.sub)
                     // The rows replace the subscription's rows: the number is the snapshot's.
-                    sub.appliedSeq = callHandler(() => sub.handlers.onSnapshot(message.rows, message.until)) ? message.seq : null
+                    const expanded = message.expanded
+                    sub.appliedSeq = callHandler(() =>
+                        expanded === undefined ? sub.handlers.onSnapshot(message.rows, message.until) : sub.handlers.onSnapshot(message.rows, message.until, expanded, message.seq)
+                    )
+                        ? message.seq
+                        : null
                     snapshotNoLongerAwaited(message.sub)
                 }
                 break
             }
             case 'delta': {
+                if (keys.answerSub(message.sub, { rows: message.rows, deletes: message.deletes, full: false, seq: message.seq, expanded: message.expanded })) {
+                    break
+                }
                 const sub = subByWireId.get(message.sub)
                 if (sub) {
                     sub.answered = true
                     unanswered.delete(message.sub)
-                    sub.appliedSeq = callHandler(() => sub.handlers.onDelta(message.rows, message.deletes)) ? message.seq : null
+                    const expanded = message.expanded
+                    sub.appliedSeq = callHandler(() =>
+                        expanded === undefined ? sub.handlers.onDelta(message.rows, message.deletes) : sub.handlers.onDelta(message.rows, message.deletes, expanded, message.seq)
+                    )
+                        ? message.seq
+                        : null
                     snapshotNoLongerAwaited(message.sub)
                 }
                 break
             }
+            case 'keyed':
+                keys.keyed(message)
+                break
             case 'change': {
-                const sub = subByWireId.get(message.sub)
-                if (!sub) {
+                const part = keys.part(message.sub)
+                const target = part ?? subByWireId.get(message.sub)
+                if (!target) {
                     break
                 }
-                if (message.event === 'insert') {
-                    callRowHandler(sub, () => sub.handlers.onInsert(message.row))
-                } else if (message.event === 'update') {
-                    callRowHandler(sub, () => sub.handlers.onUpdate(message.row))
+                const handlers: SubscriptionHandlers | KeyHandlers = part ? part.owner.handlers : (target as Subscription).handlers
+                const call = (run: () => void) => {
+                    if (!callHandler(run)) {
+                        target.appliedSeq = null
+                    }
+                }
+                if (message.event === 'delete') {
+                    call(() => handlers.onDelete(message.id, message.seq))
                 } else {
-                    callRowHandler(sub, () => sub.handlers.onDelete(message.id))
+                    const { row, expanded } = message
+                    const handler = message.event === 'insert' ? handlers.onInsert : handlers.onUpdate
+                    // A key part always gets the commit number: its live delete rule reads it (filing.ts).
+                    call(() => (part === undefined && expanded === undefined ? handler(row) : handler(row, expanded, message.seq)))
                 }
                 break
             }
             case 'commit':
                 settledSeq = Math.max(settledSeq, message.seq)
                 // Every change of this commit came before this frame (see `Subscription.appliedSeq`).
-                for (const sub of subs.values()) {
+                for (const sub of [...subs.values(), ...keys.parts()]) {
                     if (sub.answered && sub.appliedSeq !== null) {
                         sub.appliedSeq = Math.max(sub.appliedSeq, message.seq)
                     }
@@ -1172,6 +1447,7 @@ export function connect(options: ConnectOptions): Connection {
                 callHandler(() => onError(error))
             }
         }
+        keys.fail(error)
         const failedAggs = [...aggs.values()]
         aggs.clear()
         aggByWireId.clear()
@@ -1194,8 +1470,8 @@ export function connect(options: ConnectOptions): Connection {
         }
     }
 
-    function handleError(message: { code: string; message: string; id?: string }) {
-        const error = new FerrobaseError(message.code, message.message)
+    function handleError(message: { code: string; message: string; id?: string; n?: number; limit?: ErrorLimit }) {
+        const error = new FerrobaseError(message.code, message.message, message.limit)
         if (message.code === 'unknown_user' || message.code === 'unsupported_protocol') {
             failPermanently(error)
             return
@@ -1215,6 +1491,9 @@ export function connect(options: ConnectOptions): Connection {
         }
         if (agg) {
             endAggregate(agg, error)
+            return
+        }
+        if (message.id !== undefined && keys.error(message.id, message.n, error)) {
             return
         }
         const sub = message.id === undefined ? undefined : subByWireId.get(message.id)
@@ -1266,18 +1545,29 @@ export function connect(options: ConnectOptions): Connection {
 
     open()
 
-    return {
-        subscribe(collection, query, handlers) {
+    const made: Connection = {
+        reportError(error) {
+            report(error)
+        },
+        onReady(listener) {
+            readyListeners.add(listener)
+            return () => {
+                readyListeners.delete(listener)
+            }
+        },
+        onClose(listener) {
+            closeListeners.add(listener)
+            return () => {
+                closeListeners.delete(listener)
+            }
+        },
+        subscribe: entered((collection, query, handlers) => {
             // Closed for good (by the server's refusal, or by the app): no socket will ever carry it. It fails at
-            // once, as a write does, so that a load does not wait for ever.
+            // once (after the call returns, see `failLater`), as a write does, so that a load does not wait for ever.
             const written = writeWhere(query.where)
             const failure = permanentFailure ?? (stopped ? new FerrobaseError('offline', 'The connection is closed') : null) ?? written.error
             if (failure) {
-                const onError = handlers.onError
-                if (onError) {
-                    callHandler(() => onError(failure))
-                }
-                return () => {}
+                return failLater(handlers.onError, failure)
             }
             const key = nextId++
             const sub: Subscription = { collection, query, where: written.where, end: null, handlers, wireId: null, established: false, appliedSeq: null, answered: false }
@@ -1285,7 +1575,7 @@ export function connect(options: ConnectOptions): Connection {
             if (isReady) {
                 sendSub(sub)
             }
-            return () => {
+            return entered(() => {
                 if (!subs.delete(key)) {
                     return
                 }
@@ -1300,20 +1590,28 @@ export function connect(options: ConnectOptions): Connection {
                     }
                     sub.wireId = null
                 }
-            }
-        },
+            })
+        }),
 
-        aggregate(collection, query, handlers) {
+        subscribeKeys: entered((collection, query, handlers) => {
+            const failure = permanentFailure ?? (stopped ? new FerrobaseError('offline', 'The connection is closed') : null)
+            if (failure) {
+                const end = failLater((error) => handlers.onError(error), failure)
+                return { change: () => {}, end }
+            }
+            const made = keys.subscribe(collection, query, handlers)
+            const wrapper = { change: entered(made.change), end: entered(made.end) }
+            shareKeyProbe(wrapper, made)
+            return wrapper
+        }),
+
+        aggregate: entered((collection, query, handlers) => {
             // Closed for good (by the server's refusal, or by the app): no socket will ever carry it. It fails at
-            // once, as a write does, so that a load does not wait for ever.
+            // once (after the call returns, see `failLater`), as a write does, so that a load does not wait for ever.
             const written = writeWhere(query.where)
             const failure = permanentFailure ?? (stopped ? new FerrobaseError('offline', 'The connection is closed') : null) ?? written.error
             if (failure) {
-                const onError = handlers.onError
-                if (onError) {
-                    callHandler(() => onError(failure))
-                }
-                return () => {}
+                return failLater(handlers.onError, failure)
             }
             const key = nextId++
             const agg: LiveAggregate = { collection, query, where: written.where, handlers, wireId: null, established: false, answered: false }
@@ -1321,7 +1619,7 @@ export function connect(options: ConnectOptions): Connection {
             if (isReady) {
                 sendAgg(agg)
             }
-            return () => {
+            return entered(() => {
                 if (!aggs.delete(key)) {
                     return
                 }
@@ -1336,10 +1634,10 @@ export function connect(options: ConnectOptions): Connection {
                         send({ t: 'unsub', id: wireId })
                     }
                 }
-            }
-        },
+            })
+        }),
 
-        write(ops, options) {
+        write: entered((ops, options) => {
             if (ops.length === 0) {
                 return Promise.resolve()
             }
@@ -1388,15 +1686,54 @@ export function connect(options: ConnectOptions): Connection {
                     sendWrite(wireId, write)
                 }
             })
-        },
+        }),
 
         status() {
             return state
         },
 
-        close() {
+        // The app can call close() inside a callback of TanStack DB (a store commit): every handler that it calls runs
+        // in a later microtask (the rule of `entered`), so that no handler writes to a store inside that write.
+        close: entered(() => {
             stopped = true
             stopKeepalive()
+            // A subscription or an aggregate that has no answer yet, and every key subscription, can never be answered
+            // now: they end with `offline`, so that their loads do not wait for ever. A subscription or an aggregate
+            // that has its snapshot keeps its rows and gets no error.
+            const offline = new FerrobaseError('offline', 'The connection is closed')
+            for (const [id, sub] of [...subs]) {
+                if (sub.established) {
+                    continue
+                }
+                subs.delete(id)
+                if (sub.wireId !== null) {
+                    subByWireId.delete(sub.wireId)
+                    sub.wireId = null
+                }
+                const onError = sub.handlers.onError
+                if (onError) {
+                    callHandler(() => onError(offline))
+                }
+            }
+            for (const [id, agg] of [...aggs]) {
+                if (agg.established) {
+                    continue
+                }
+                aggs.delete(id)
+                if (agg.wireId !== null) {
+                    aggByWireId.delete(agg.wireId)
+                    agg.wireId = null
+                }
+                const onError = agg.handlers.onError
+                if (onError) {
+                    callHandler(() => onError(offline))
+                }
+            }
+            keys.fail(offline)
+            for (const listener of [...closeListeners]) {
+                callHandler(listener)
+            }
+            closeListeners.clear()
             state = 'closed'
             if (reconnectTimer !== null) {
                 clearTimeout(reconnectTimer)
@@ -1409,6 +1746,13 @@ export function connect(options: ConnectOptions): Connection {
             } else {
                 resolveWritesOnClose()
             }
-        },
+        }),
     }
+    sendStates.set(made, () => ({
+        queued: outbox.length,
+        timers: (outboxTimer === null ? 0 : 1) + retryTimers.size + (reconnectTimer === null ? 0 : 1),
+        deferred: deferred.length,
+        keyParts: keys.parts().length,
+    }))
+    return made
 }

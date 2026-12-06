@@ -1,0 +1,4 @@
+# fixture-phone-tls.apk (network_security_config.xml: cleartextTrafficPermitted=false), Android emulator, deep link fixture:///?server=http://10.20.50.120:6443
+12-05 10:21:01.337 14619 14661 E ReactNativeJS: [spike-upd] start label=v1 updateId=3d5cac90-fd98-4b2a-b113-c76dd0e42103 embedded=true createdAt=2026-12-01T22:37:37.819Z runtimeVersion=8890d8c248c7a62e336b hbc=99 bundleId=
+12-05 10:21:01.357 14619 14661 E ReactNativeJS: [spike-upd] check-start url=http://10.20.50.120:6443/hbc-99
+12-05 10:21:01.550 14619 14661 E ReactNativeJS: [spike-upd] error Network request failed: CLEARTEXT communication to 10.20.50.120 not permitted by network security policy

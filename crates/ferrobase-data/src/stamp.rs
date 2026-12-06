@@ -9,13 +9,13 @@
 //! so the tombstone writes and the stamping updates of this pass add nothing that it must read again.
 //! A stamping update is captured as a change of its row, and `to_changes` merges it into that row's
 //! one change.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use rusqlite::Connection;
 
 use crate::{
     capture::{Stored, id_in},
-    database::{Feed, WriteError},
+    database::{Feed, WriteError, deleted_version},
     names::CollectionName,
 };
 
@@ -25,8 +25,8 @@ pub(crate) const SEQ: &str = "_seq";
 /// What the capture says about the rows of a batch.
 #[derive(Default)]
 struct Touched {
-    /// Each collection row that the batch deleted, at least once.
-    deleted: BTreeSet<(CollectionName, String)>,
+    /// Each collection row that the batch deleted, at least once, with the highest `_version` it had then.
+    deleted: BTreeMap<(CollectionName, String), i64>,
     /// Each collection row that exists after the batch, with its `_seq` after its last change.
     present: BTreeMap<(CollectionName, String), Option<i64>>,
 }
@@ -69,7 +69,9 @@ fn collect(feed: &Feed<'_>) -> Result<Touched, WriteError> {
         if let Some(old_id) = old_id.filter(|old_id| Some(*old_id) != new_id) {
             let key = (name.clone(), old_id.to_string());
             touched.present.remove(&key);
-            touched.deleted.insert(key);
+            let version = change.old.as_deref().map_or(1, |values| deleted_version(values, columns));
+            let entry = touched.deleted.entry(key).or_insert(version);
+            *entry = (*entry).max(version);
         }
         if let (Some(id), Some(values)) = (new_id, change.new.as_deref()) {
             let seq = columns.iter().position(|column| column == SEQ).and_then(|index| match values.get(index) {
@@ -122,13 +124,13 @@ pub(crate) fn stamp(conn: &Connection, feed: &Feed<'_>, seq: i64, at: i64) -> Re
     }
     let mut tombstone = conn
         .prepare_cached(
-            "INSERT INTO _tombstones (collection, id, seq, at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (collection, id) DO UPDATE SET seq = excluded.seq, at = excluded.at",
+            "INSERT INTO _tombstones (collection, id, seq, at, version) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (collection, id) DO UPDATE SET seq = excluded.seq, at = excluded.at, version = max(version, excluded.version)",
         )
         .map_err(|e| WriteError::Storage(format!("the tombstone statement cannot be prepared: {e}")))?;
-    for (name, id) in &touched.deleted {
+    for ((name, id), version) in &touched.deleted {
         tombstone
-            .execute(rusqlite::params![name.to_string(), id, seq, at])
+            .execute(rusqlite::params![name.to_string(), id, seq, at, version])
             .map_err(|e| WriteError::Storage(format!("collection \"{name}\": a tombstone cannot be written: {e}")))?;
     }
     Ok(Stamped { stamped, tombstones: touched.deleted.len() })

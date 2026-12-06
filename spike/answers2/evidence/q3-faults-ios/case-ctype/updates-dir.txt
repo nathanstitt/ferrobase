@@ -1,0 +1,5 @@
+total 8
+drwxr-xr-x  4 nas  staff   128 Dec  1 14:49 .
+drwxr-xr-x  3 nas  staff    96 Dec  1 14:48 ..
+drwxr-xr-x  4 nas  staff   128 Dec  1 14:48 4a874748-c83b-456b-a80f-b25fcded2314
+-rw-r--r--  1 nas  staff  1614 Dec  1 14:49 state.json

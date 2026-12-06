@@ -1,0 +1,4 @@
+# spike-build hermes --bytecode-version 98, bundle put in the bytecode-99 release binaries
+(React) [com.facebook.react.log:native] Unhandled JS Exception: [runtime not ready]: Error: Non-JS exception: Compiling JS failed: Wrong bytecode version. Expected 99 but got 98, sourceURL: /Users/nas
+[OneUpdates] Fatal error after launch: Unhandled JS Exception: [runtime not ready]: Error: Non-JS exception: Compiling JS failed: Wrong bytecode version. Expected 99 but got 98, sourceURL: /Users/nas/
+12-01 12:55:51.080 16118 16140 I HermesVM: Compiling JS failed: Wrong bytecode version. Expected 99 but got 98, sourceURL: index.android.bundle

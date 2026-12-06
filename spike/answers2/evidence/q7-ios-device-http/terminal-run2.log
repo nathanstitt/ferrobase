@@ -1,0 +1,47 @@
+== t8-phone ios target=device transport=http part=updates,refusal,starttime 2026-12-05T16:50:58Z IP=10.20.50.120 fingerprint=8890d8c248c7a62e336b binary=/Users/nas/code/ferrobase/spike/reference/bin/Fixture-phone.app
+== device: 00008150-001069A92E61401C
+bytecode version of A: 99; J starts with: function _type_of(c){"@swc/helpers - typ
+== servers: http://10.20.50.120:4443 (server 1), http://10.20.50.120:4444 (server 2), page http://10.20.50.120:8080/
+  ok   1-A: runs A (labels: A )
+  FAIL 1-A: A's bundle downloaded from server 1 over HTTP
+  ok   2-B: runs B (labels: A B )
+  ok   2-B: B's bundle downloaded
+  ok   3-rollback: runs A, older than B (labels: B A )
+  ok   3-rollback: no asset downloaded (A kept on disk)
+  ok   4-C: runs C, older than A and the embedded bundle (labels: A C )
+  ok   4-C: C's bundle downloaded from server 2
+  ok   5-back: runs A (labels: C A )
+  ok   5-back: server 1: manifest requests only, no asset
+  ok   5-back: server 1: the manifest was asked
+  ok   6-same: runs A (labels: A )
+  ok   6-same: check none, no fetch, no reload
+  ok   6-same: no asset downloaded
+  ok   7-down: runs A with server 1 down (labels: A )
+  ok   7-down: an error line
+  ok   7-down: no crash
+  ok   refusal: the report: GET /hbc-99/ios/8890d8c248c7a62e336b/manifest.json answered 426
+  ok   refusal: no asset requested
+  ok   refusal: app log: update-app status=426 error=update-app
+  ok   refusal: A keeps running (labels: A )
+  ok   refusal: no crash
+
+>>> PERSON: Does the iPhone show the text 'This server has no bundle for this app binary...' (the Update the app screen)? [y/n] y
+  ok   refusal: the screen shows 'Update the app' (seen by the person)
+  A cold start 1: 244 label=A pid=8688
+  A cold start 2: 229 label=A pid=8689
+  A cold start 3: 177 label=A pid=8690
+  A cold start 4: 218 label=A pid=8691
+  A cold start 5: 176 label=A pid=8692
+  A (bytecode): median 218 ms of 5 cold starts (process start -> first marker)
+  ok   starttime: A: 5 of 5 cold starts measured
+  ok   take-J: J (plain JS) downloaded and running (labels: A J )
+  J cold start 1: 528 label=J pid=8695
+  J cold start 2: 510 label=J pid=8696
+  J cold start 3: 523 label=J pid=8697
+  J cold start 4: 562 label=J pid=8698
+  J cold start 5: 518 label=J pid=8699
+  J (plain JS): median 523 ms of 5 cold starts (process start -> first marker)
+  ok   starttime: J: 5 of 5 cold starts measured
+== ios (device, HTTP): 1 failed assertion(s); results in /tmp/spike2-t8-ios-device/result.txt
+
+[exit 1]

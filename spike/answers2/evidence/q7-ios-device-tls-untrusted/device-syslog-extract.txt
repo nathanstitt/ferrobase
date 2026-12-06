@@ -1,0 +1,8 @@
+# extract of steps/refusal.app.log.full (idevicesyslog, first attempt, refusal step, 10:11 local = 16:11Z); line numbers of that file
+987:Dec  5 10:11:12.528392 Fixture(React)[8405] <Error>: [spike-upd] start label=v1 updateId=328a5ba6-8a47-4ca6-afda-700fea91e3c2 embedded=true createdAt=2026-12-05T16:00:13.601Z runtimeVersion=8890d8c248c7a62e336b hbc=99 bundleId=
+1275:Dec  5 10:11:12.536414 Fixture(React)[8405] <Error>: [spike-upd] check-start url=https://10.20.50.120:4443/hbc-99
+1501:Dec  5 10:11:12.566957 Fixture(libboringssl.dylib)[8405] <Notice>: boringssl_context_info_handler(2940) [C1.1.1:2][0x112be79e0] Client handshake state: TLS 1.3 client read_server_certificate
+1522:Dec  5 10:11:12.567406 Fixture(libboringssl.dylib)[8405] <Info>: boringssl_session_handshake_incomplete(273) [C1.1.1:2][0x112be79e0] Handshake incomplete: certificate evaluation result pending [16]
+1588:Dec  5 10:11:12.571305 Fixture(CoreFoundation)[8405] <Debug>: Bundle: <private>, key: Root certificate is not trusted., value: Root certificate is not trusted., table: SecCertificate, localizationNames: (null), result: <same as key>
+1627:Dec  5 10:11:12.572048 Fixture(CFNetwork)[8405] <Error>: Task <CADD4748-0F16-42A2-955D-E693B88B0C7B>.<1> HTTP load failed, 0/0 bytes (error code: -1202 [3:-9813])
+1774:Dec  5 10:11:12.573915 Fixture(React)[8405] <Error>: [spike-upd] error Network request failed: The certificate for this server is invalid. You might be connecting to a server that is pretending to be “10.20.50.120” which could put your confidential information at risk.

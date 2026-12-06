@@ -1,0 +1,32 @@
+  ok   install: clean install of Fixture-phone.app
+  FAIL prime: the app's log has the start marker (log mode syslog)
+  ok   prime: the HTTPS server got the app's report: GET /hbc-99/ios/8890d8c248c7a62e336b/manifest.json 426
+  ok   prime: no TLS failure in the server log (the device trusts the dev CA)
+  FAIL prime: app log: update-app status=426
+  FAIL 1-A: runs A (labels: )
+  ok   1-A: A's bundle downloaded from server 1 over HTTPS
+  ok   1-A: no TLS failure
+  FAIL 2-B: runs B (labels: )
+  ok   2-B: B's bundle downloaded
+  FAIL 3-rollback: runs A, older than B (labels: )
+  ok   3-rollback: no asset downloaded (A kept on disk)
+  FAIL 4-C: runs C, older than A and the embedded bundle (labels: )
+  ok   4-C: C's bundle downloaded from server 2
+  FAIL 5-back: runs A (labels: )
+  ok   5-back: server 1: manifest requests only, no asset
+  ok   5-back: server 1: the manifest was asked
+  FAIL 6-same: runs A (labels: )
+  FAIL 6-same: check none, no fetch, no reload
+  ok   6-same: no asset downloaded
+  FAIL 7-down: runs A with server 1 down (labels: )
+  FAIL 7-down: an error line
+  ok   7-down: no crash
+  ok   refusal: the report: GET /hbc-99/ios/8890d8c248c7a62e336b/manifest.json answered 426
+  ok   refusal: no asset requested
+  FAIL refusal: app log: update-app status=426 error=update-app
+  FAIL refusal: A keeps running (labels: )
+  ok   refusal: no crash
+  FAIL refusal: the screen shows 'Update the app' (seen by the person)
+  FAIL starttime: A: 5 of 5 cold starts measured
+  FAIL take-J: J (plain JS) downloaded and running (labels: )
+  FAIL starttime: J: 5 of 5 cold starts measured

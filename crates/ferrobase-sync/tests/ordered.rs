@@ -2,8 +2,6 @@
 //! "Limits of queries"). A window is the range of the first order term's value up to a fixed end value,
 //! ties included: after the snapshot, a row that enters the range is an `insert`, a row that leaves it is
 //! a `delete`, a row that changes inside it is an `update`, and the server never sends a fill row.
-use std::time::Duration;
-
 use ferrobase_data::{Hooks, HooksFactory, MAX_SNAPSHOT_ROWS, NoHooks, User};
 use ferrobase_sync::{
     server::MAX_CONNECTION_ROWS,
@@ -461,6 +459,11 @@ fn refused(id: &str, code: &str, message: &str) -> Value {
     json!({"t": "error", "code": code, "message": message, "id": id})
 }
 
+/// A `too_many_rows` refusal or end of `id`, which names its `limit`.
+fn too_many_rows(id: &str, message: &str, limit: &str) -> Value {
+    json!({"t": "error", "code": "too_many_rows", "message": message, "id": id, "limit": limit})
+}
+
 #[tokio::test]
 async fn each_cause_of_invalid_order_is_refused_with_the_sub_id_and_nothing_is_kept() {
     let server = serve().await;
@@ -535,7 +538,7 @@ async fn a_snapshot_above_the_row_limit_and_a_tie_that_passes_it_are_too_many_ro
     write(&server, json!([note(&test_id("a1"), json!("a"), 0)]));
     let mut client = Client::connect(server.port, &test_id("alice")).await;
     let message = "the result has more than 10000 rows; a filter or a limit must narrow it";
-    assert_eq!(sub(&mut client, "plain", NOTES, json!({})).await, refused("plain", "too_many_rows", message));
+    assert_eq!(sub(&mut client, "plain", NOTES, json!({})).await, too_many_rows("plain", message, "answer"));
     let one = sub(&mut client, "one", NOTES, json!({"orderBy": asc_last("title"), "limit": 1})).await;
     // A full query of the collection has too many rows: the expected row comes from the window query.
     let window = server.window_rows_of(&alice(), NOTES, &Value::Null, &asc_last("title"), Some(&json!("a"))).unwrap();
@@ -543,7 +546,7 @@ async fn a_snapshot_above_the_row_limit_and_a_tie_that_passes_it_are_too_many_ro
     assert_eq!(one, json!({"t": "snapshot", "sub": "one", "rows": window, "seq": 2, "until": {"value": "a"}}));
     assert_eq!(
         sub(&mut client, "tie", NOTES, json!({"orderBy": asc_last("title"), "limit": 2})).await,
-        refused("tie", "too_many_rows", message)
+        too_many_rows("tie", message, "answer")
     );
 }
 
@@ -567,10 +570,10 @@ async fn the_subscriptions_of_a_connection_hold_at_most_the_connection_rows_and_
     // 100 000 rows are held: one row more is refused, and nothing is kept.
     let message = "the subscriptions of a connection hold at most 100000 snapshot rows; send unsub for one first";
     let small = json!({"orderBy": asc_last("title"), "limit": 1, "where": {"id": {"_eq": test_id("m00000")}}});
-    assert_eq!(sub(&mut client, "x", NOTES, small.clone()).await, refused("x", "too_many_rows", message));
+    assert_eq!(sub(&mut client, "x", NOTES, small.clone()).await, too_many_rows("x", message, "connection"));
     // At the limit, a sub is refused before its query runs: also one whose snapshot has no row.
     let none = json!({"where": {"id": {"_eq": test_id("nothing")}}});
-    assert_eq!(sub(&mut client, "empty", NOTES, none).await, refused("empty", "too_many_rows", message));
+    assert_eq!(sub(&mut client, "empty", NOTES, none).await, too_many_rows("empty", message, "connection"));
     // A dependent subscription that grows past the snapshot limit ends, and frees its count.
     let seq = write(&server, json!([task(&test_id("t99999"), &test_id("p1"), "t")]));
     let mut ended = None;
@@ -584,15 +587,18 @@ async fn the_subscriptions_of_a_connection_hold_at_most_the_connection_rows_and_
             ended = Some(frame);
         }
     }
-    assert_eq!(ended, Some(refused("dep", "too_many_rows", "the result has more than 10000 rows; a filter or a limit must narrow it")));
+    assert_eq!(
+        ended,
+        Some(too_many_rows("dep", "the result has more than 10000 rows; a filter or a limit must narrow it", "subscription"))
+    );
     let snapshot = sub(&mut client, "x", NOTES, small.clone()).await;
     assert_eq!(snapshot["t"], "snapshot", "{snapshot}");
     // 90 001 rows: 10 000 more do not fit, until an unsub frees 10 000.
-    assert_eq!(sub(&mut client, "big", NOTES, json!({})).await, refused("big", "too_many_rows", message));
+    assert_eq!(sub(&mut client, "big", NOTES, json!({})).await, too_many_rows("big", message, "connection"));
     client.send(json!({"t": "unsub", "id": "s0"})).await;
     let snapshot = sub(&mut client, "big", NOTES, json!({})).await;
     assert_eq!(snapshot["rows"].as_array().map(Vec::len), Some(MAX_SNAPSHOT_ROWS));
-    client.expect_none(Duration::from_millis(100)).await;
+    client.expect_nothing_before_pong().await;
 }
 
 // ---- The property: the client's window equals a fresh window query with the same end ----

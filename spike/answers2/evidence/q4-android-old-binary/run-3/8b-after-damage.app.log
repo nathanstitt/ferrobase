@@ -1,0 +1,8 @@
+12-01 14:18:23.297 E/ReactNativeJS( 6378): [spike-upd] start label=v1 updateId=89291cfd-95ca-4136-b4da-3a62357dc277 embedded=true createdAt=2026-12-01T20:02:48.837Z runtimeVersion=0351b02325de91f4a17a hbc=99 bundleId=
+12-01 14:18:23.299 E/unknown:ReactNative( 6378): console.error: [spike-upd] start label=v1 updateId=89291cfd-95ca-4136-b4da-3a62357dc277 embedded=true createdAt=2026-12-01T20:02:48.837Z runtimeVersion=0351b02325de91f4a17a hbc=99 bundleId=, stack:
+12-01 14:18:23.328 E/ReactNativeJS( 6378): [spike-upd] check-start url=http://localhost:4180/hbc-99
+12-01 14:18:23.328 E/unknown:ReactNative( 6378): console.error: [spike-upd] check-start url=http://localhost:4180/hbc-99, stack:
+12-01 14:18:23.551 E/ReactNativeJS( 6378): [spike-upd] check available id=29e24dca59165b0f5e3f
+12-01 14:18:23.556 E/unknown:ReactNative( 6378): console.error: [spike-upd] check available id=29e24dca59165b0f5e3f, stack:
+12-01 14:18:23.586 E/ReactNativeJS( 6378): [spike-upd] error E_UPDATES_FETCH Updates.fetch: a downloaded file failed its hash check.
+12-01 14:18:23.586 E/unknown:ReactNative( 6378): console.error: [spike-upd] error E_UPDATES_FETCH Updates.fetch: a downloaded file failed its hash check., stack:

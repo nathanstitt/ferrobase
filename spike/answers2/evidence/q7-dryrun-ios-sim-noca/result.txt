@@ -1,0 +1,5 @@
+  ok   install: clean install of Fixture-phone-sim.app
+  ok   prime: the app's log has the start marker (log mode sim)
+  FAIL prime: the HTTPS server got the app's report: GET /hbc-99/ios/8890d8c248c7a62e336b/manifest.json 426
+  FAIL prime: no TLS failure in the server log (the device trusts the dev CA)
+  FAIL prime: app log: update-app status=426

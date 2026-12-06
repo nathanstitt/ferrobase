@@ -1,0 +1,8 @@
+2026-12-05 10:19:09.350 E  Fixture[95541:e4b758] [com.facebook.react.log:javascript] [spike-upd] start label=A updateId=109319fc439d0946da04 embedded=false createdAt=2026-12-05T16:17:27.000Z runtimeVersion=8890d8c248c7a62e336b hbc=99 bundleId=109319fc439d0946da04
+2026-12-05 10:19:09.374 E  Fixture[95541:e4b758] [com.facebook.react.log:javascript] [spike-upd] check-start url=http://10.20.50.120:5444/hbc-99
+2026-12-05 10:19:09.397 E  Fixture[95541:e4b758] [com.facebook.react.log:javascript] [spike-upd] check available id=5733ec1eab0c35933b5d
+2026-12-05 10:19:09.419 E  Fixture[95541:e4b758] [com.facebook.react.log:javascript] [spike-upd] fetch fetched id=5733ec1eab0c35933b5d
+2026-12-05 10:19:09.420 E  Fixture[95541:e4b758] [com.facebook.react.log:javascript] [spike-upd] reload
+2026-12-05 10:19:09.466 E  Fixture[95541:e4b796] [com.facebook.react.log:javascript] [spike-upd] start label=C updateId=5733ec1eab0c35933b5d embedded=false createdAt=2020-01-01T00:00:00.000Z runtimeVersion=8890d8c248c7a62e336b hbc=99 bundleId=5733ec1eab0c35933b5d
+2026-12-05 10:19:09.531 E  Fixture[95541:e4b796] [com.facebook.react.log:javascript] [spike-upd] check-start url=http://10.20.50.120:5444/hbc-99
+2026-12-05 10:19:09.541 E  Fixture[95541:e4b796] [com.facebook.react.log:javascript] [spike-upd] check none

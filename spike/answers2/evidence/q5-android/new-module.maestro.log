@@ -1,0 +1,4 @@
+Running on Medium_Phone
+ > Flow update-app
+Assert that "Update the app.*" is visible... COMPLETED
+Take screenshot update-app... COMPLETED

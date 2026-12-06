@@ -41,6 +41,9 @@ pub struct Update<'a> {
     /// A directory whose files go in the update with their relative paths (the native build's asset output).
     pub assets_dir: Option<&'a Path>,
     pub bundle_id: &'a str,
+    /// Spike 2: the manifest id (default: a UUID from the content hash and the time) and createdAt (default: now).
+    pub id: Option<&'a str>,
+    pub created_at: Option<&'a str>,
 }
 
 pub fn publish(out_root: &Path, update: &Update) -> anyhow::Result<String> {
@@ -62,10 +65,10 @@ pub fn publish(out_root: &Path, update: &Update) -> anyhow::Result<String> {
     // an id in UUID form, made from the content hash and the time
     let seed = Sha256::digest(format!("{launch_hash}{}", iso_now()).as_bytes());
     let hex: String = seed.iter().take(16).map(|b| format!("{b:02x}")).collect();
-    let id = format!("{}-{}-4{}-a{}-{}", &hex[0..8], &hex[8..12], &hex[13..16], &hex[17..20], &hex[20..32]);
+    let id = update.id.map(String::from).unwrap_or_else(|| format!("{}-{}-4{}-a{}-{}", &hex[0..8], &hex[8..12], &hex[13..16], &hex[17..20], &hex[20..32]));
     let manifest = serde_json::json!({
         "id": id,
-        "createdAt": iso_now(),
+        "createdAt": update.created_at.map(String::from).unwrap_or_else(iso_now),
         "runtimeVersion": update.runtime_version,
         "launchAsset": { "hash": launch_hash, "url": format!("assets/{launch_hash}"), "path": "main.jsbundle" },
         "assets": assets,

@@ -11,9 +11,10 @@ const CORE: [(&str, &str); 3] = [
     ("0003_seq.sql", "902da430241e81e650cb5fa294eb1d3e174a9be67d5b69435dd52dc3c4e86a2f"),
 ];
 
-const EXAMPLE: [(&str, &str); 2] = [
+const EXAMPLE: [(&str, &str); 3] = [
     ("0001_init.sql", "1187cd10ee56bb3d86558effd4a613543ba901293b3bd6fb5e01a5a5accc890b"),
     ("0002_seq.sql", "549bada1a6ea93ffba3c33fb4825e1cef7eea3e14e4c6beff6a9f728607fba81"),
+    ("0003_authors.sql", "152c8a2f6a74eb06c73935daf69ba4b05efc9973a87bae45c571d234ec5b7ee6"),
 ];
 
 fn hashes(dir: &Path) -> BTreeMap<String, String> {

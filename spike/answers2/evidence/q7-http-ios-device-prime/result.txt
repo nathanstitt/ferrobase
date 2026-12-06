@@ -1,0 +1,3 @@
+  FAIL prime: the app's log has the start marker (log mode syslog)
+  ok   prime: the server got the app's request over HTTP: GET /hbc-99/ios/8890d8c248c7a62e336b/manifest.json 426
+  ok   prime: app log: update-app status=426

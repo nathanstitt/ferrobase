@@ -317,6 +317,100 @@ fn a_delete_and_a_later_insert_of_one_id_keep_the_tombstone_and_a_later_delete_r
     assert_eq!(tombstones(&db), BTreeMap::from([(key("parents", "p1"), (4, 9_000))]));
 }
 
+// ---- The `_version` of an id that is deleted and inserted again ----
+
+/// The `_version` of each row of `collection`, by id.
+fn versions(db: &Database, collection: &str) -> BTreeMap<String, i64> {
+    let sql = format!("SELECT id, _version FROM \"{}\"", name(collection).table());
+    db.with_writer(move |conn| {
+        conn.prepare(&sql).unwrap().query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<BTreeMap<_, _>, _>>().unwrap()
+    })
+    .unwrap()
+}
+
+/// The `_version` of the row `id` of `parents`.
+fn version_of(db: &Database, id: &str) -> Option<i64> {
+    versions(db, "parents").get(&test_id(id)).copied()
+}
+
+/// The `_version` that the tombstone of `id` of `parents` keeps.
+fn tombstone_version(db: &Database, id: &str) -> Option<i64> {
+    let id = test_id(id);
+    db.with_writer(move |conn| {
+        conn.query_row("SELECT version FROM _tombstones WHERE collection = 'app/parents' AND id = ?1", [id], |r| r.get(0))
+            .optional()
+            .unwrap()
+    })
+    .unwrap()
+}
+
+/// A client applies "the higher `_version` wins" to every row it gets, so the version of an id never goes
+/// down while the server remembers the id: the tombstone keeps the version of the deleted row, and an insert
+/// of the id starts above it.
+#[test]
+fn an_id_that_is_deleted_and_inserted_again_continues_its_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
+    let user = alice();
+    db.write(&user, vec![parent("p1"), parent("p2")]).unwrap();
+    assert_eq!((version_of(&db, "p1"), version_of(&db, "p2")), (Some(1), Some(1)), "a fresh id starts at 1");
+    db.write(&user, vec![update("parents", "p1", "a"), update("parents", "p1", "b")]).unwrap();
+    assert_eq!(version_of(&db, "p1"), Some(3));
+    db.write(&user, vec![delete("parents", "p1")]).unwrap();
+    assert_eq!(tombstone_version(&db, "p1"), Some(3), "the tombstone keeps the deleted row's version");
+    db.write(&user, vec![parent("p1")]).unwrap();
+    assert_eq!(version_of(&db, "p1"), Some(4));
+    // Update, delete, insert: the version goes on rising.
+    db.write(&user, vec![update("parents", "p1", "c")]).unwrap();
+    db.write(&user, vec![delete("parents", "p1")]).unwrap();
+    assert_eq!(tombstone_version(&db, "p1"), Some(5));
+    db.write(&user, vec![parent("p1")]).unwrap();
+    assert_eq!(version_of(&db, "p1"), Some(6));
+    assert_eq!(version_of(&db, "p2"), Some(1), "another id is not touched");
+}
+
+/// A delete and an insert of one id in one commit, also several in turn and with a cascade: the insert
+/// starts above the version of the row that the same commit deleted.
+#[test]
+fn a_delete_and_an_insert_of_one_id_in_one_commit_continue_its_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _clock, _commits) = open_clocked(dir.path(), 1_000);
+    let user = alice();
+    db.write(&user, vec![parent("p1"), child("c1", "p1")]).unwrap();
+    db.write(&user, vec![update("parents", "p1", "a")]).unwrap();
+    db.write(&user, vec![delete("parents", "p1"), parent("p1")]).unwrap();
+    assert_eq!(version_of(&db, "p1"), Some(3));
+    assert_eq!(tombstone_version(&db, "p1"), Some(2));
+    // Twice in one commit, after an update in it.
+    db.write(&user, vec![update("parents", "p1", "b"), delete("parents", "p1"), parent("p1"), delete("parents", "p1"), parent("p1")])
+        .unwrap();
+    assert_eq!(version_of(&db, "p1"), Some(6));
+    assert_eq!(tombstone_version(&db, "p1"), Some(5));
+    // A row that a cascade of the same commit deleted (c1 went with p1 above; its tombstone holds 1).
+    db.write(&user, vec![child("c1", "p1")]).unwrap();
+    assert_eq!(versions(&db, "children").get(&test_id("c1")), Some(&2));
+    db.write(&user, vec![parent("p2"), child("c2", "p2")]).unwrap();
+    db.write(&user, vec![delete("parents", "p2"), parent("p2"), child("c2", "p2")]).unwrap();
+    assert_eq!(versions(&db, "children").get(&test_id("c2")), Some(&2), "the cascade's delete counts too");
+}
+
+/// The trim removes a tombstone after its retention: then the server no longer knows the id, and an insert
+/// of it starts at 1 again. This is the known limit of spec section 20: the horizon then refuses a delta from
+/// before the delete.
+#[test]
+fn after_the_trim_of_its_tombstone_an_id_starts_at_version_1_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, clock, _commits) = open_clocked(dir.path(), 10 * DAY_MS);
+    let user = alice();
+    db.write(&user, vec![parent("p1")]).unwrap();
+    db.write(&user, vec![update("parents", "p1", "a")]).unwrap();
+    db.write(&user, vec![delete("parents", "p1")]).unwrap();
+    clock.set(20 * DAY_MS);
+    assert_eq!(db.trim_now().unwrap().tombstones, 1);
+    db.write(&user, vec![parent("p1")]).unwrap();
+    assert_eq!(version_of(&db, "p1"), Some(1));
+}
+
 /// Records the rows that the hooks get.
 struct RecordingHooks(Arc<Mutex<Vec<Row>>>);
 

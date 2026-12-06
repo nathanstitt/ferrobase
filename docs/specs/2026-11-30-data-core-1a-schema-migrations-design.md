@@ -93,7 +93,7 @@ Field options:
 - `unique: true` gives a unique index on that one field.
 - `relation` has `onDelete`: `restrict` (the default), `cascade` or `setNull`. `setNull` is refused on a required field.
 
-Every collection gets two columns that `schema.ts` does not declare: `id TEXT PRIMARY KEY`, which the client generates, and `_version INTEGER NOT NULL DEFAULT 1`. There are no automatic `created` or `updated` columns.
+Every collection gets two columns that `schema.ts` does not declare: `id TEXT PRIMARY KEY`, which the client generates, and `_version INTEGER NOT NULL DEFAULT 1`. There are no automatic `created` or `updated` columns. (The write path sets `_version` on each insert: 1 for a new id, and 1 above the version of the deleted row for an id that the server remembers as deleted; spec 2b, section 11.4.)
 
 ### Names
 

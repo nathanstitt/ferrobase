@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from 'vitest'
-import { type AggregateGroup, type Connection, connect, FerrobaseError, RATE_RETRY_MS, RECONNECT_DELAYS_MS, type Row } from '../src/index.ts'
+import { type AggregateGroup, type Connection, connect, type ExpandedNode, type Expr, FerrobaseError, RATE_RETRY_MS, RECONNECT_DELAYS_MS, type Row } from '../src/index.ts'
 import { type FakeSocket, fakeSockets, LIMITS, ready } from './fake-socket.ts'
 import { note, testId, waitFor } from './helpers.ts'
 import { Gate } from './sockets.ts'
@@ -464,6 +464,7 @@ describe('reconnect by sequence number on a fake socket', () => {
         limit?: number
         until?: unknown
         since?: number
+        expand?: string[]
     }
 
     // `random` is the jitter source; 0.5 gives each back-off its exact list value.
@@ -594,6 +595,68 @@ describe('reconnect by sequence number on a fake socket', () => {
         second.receive({ t: 'delta', sub: 'nope', since: 1, seq: 5, rows: [row('x')], deletes: [] })
         second.receive({ t: 'delta', sub: subs(second)[0]?.id, since: 1, seq: 5, rows: [row('n2')], deletes: [testId('n1')] })
         expect(deltas).toEqual([[[row('n2')], [testId('n1')]]])
+    })
+
+    // A subscription with expand that records what reaches its handlers.
+    function expandSub(connection: Connection, socket: FakeSocket, expand: string[]) {
+        const seen: { frame: string; rows: Row[]; expanded: ExpandedNode[] | undefined }[] = []
+        const query = expand.length > 0 ? { where: null, expand } : { where: null }
+        connection.subscribe('notes/notes', query, {
+            ...collector().handlers,
+            onSnapshot: (rows, _until, expanded) => seen.push({ frame: 'snapshot', rows, expanded }),
+            onDelta: (rows, _deletes, expanded) => seen.push({ frame: 'delta', rows, expanded }),
+            onInsert: (inserted, expanded) => seen.push({ frame: 'insert', rows: [inserted], expanded }),
+            onUpdate: (updated, expanded) => seen.push({ frame: 'update', rows: [updated], expanded }),
+        })
+        const sub = subs(socket).at(-1)
+        if (!sub) throw new Error('no sub')
+        return { sub, seen }
+    }
+
+    it('a sub with expand sends its paths, and since after a resumed ready as a plain sub does (protocol 4)', () => {
+        const { connection, socket } = openFake()
+        const plain = plainSub(connection, socket(0))
+        const { sub } = expandSub(connection, socket(0), ['author', 'comments_via_note.author'])
+        expect(sub).toEqual({ t: 'sub', id: sub.id, collection: 'notes/notes', where: null, expand: ['author', 'comments_via_note.author'] })
+        socket(0).receive({ t: 'snapshot', sub: plain.sub.id, rows: [], seq: 3 })
+        socket(0).receive({ t: 'snapshot', sub: sub.id, rows: [], seq: 3, expanded: [] })
+        socket(0).receive({ t: 'commit', seq: 4 })
+        const resent = subs(reconnect(socket, 0))
+        const resentExpand = resent.find((frame) => frame.expand !== undefined)
+        expect(resent.find((frame) => frame.expand === undefined)?.since).toBe(4)
+        expect(resentExpand).toEqual({ t: 'sub', id: resentExpand?.id, collection: 'notes/notes', where: null, expand: ['author', 'comments_via_note.author'], since: 4 })
+        expect(subs(reconnect(socket, 1, false)).every((frame) => frame.since === undefined)).toBe(true)
+    })
+
+    it('an ordered sub with expand sends its stored until and since after a reconnect', () => {
+        const { connection, socket } = openFake()
+        connection.subscribe('notes/notes', { where: null, orderBy: [...ORDER], limit: 5, expand: ['author'] }, collector().handlers)
+        const first = subs(socket(0))[0]
+        expect(first).toEqual({ t: 'sub', id: first?.id, collection: 'notes/notes', where: null, orderBy: ORDER, limit: 5, expand: ['author'] })
+        socket(0).receive({ t: 'snapshot', sub: first?.id, rows: [], seq: 4, until: { value: 'e' }, expanded: [] })
+        const resent = subs(reconnect(socket, 0))[0]
+        expect(resent).toEqual({ t: 'sub', id: resent?.id, collection: 'notes/notes', where: null, orderBy: ORDER, until: { value: 'e' }, expand: ['author'], since: 4 })
+    })
+
+    it('gives the expanded of a snapshot, a delta, an insert and an update to the handlers (2b spec section 8)', () => {
+        const { connection, socket } = openFake()
+        const { sub, seen } = expandSub(connection, socket(0), ['author'])
+        const expanded = [{ path: 'author', collection: 'notes/authors', rows: [{ id: testId('bob'), name: 'Bob', _version: 1 }] }]
+        socket(0).receive({ t: 'snapshot', sub: sub.id, rows: [row('n1')], seq: 3, expanded })
+        socket(0).receive({ t: 'change', sub: sub.id, seq: 4, event: 'insert', row: row('n2'), expanded })
+        socket(0).receive({ t: 'change', sub: sub.id, seq: 4, event: 'update', row: row('n1'), expanded: [] })
+        socket(0).receive({ t: 'change', sub: sub.id, seq: 4, event: 'update', row: row('n2') })
+        socket(0).receive({ t: 'commit', seq: 4 })
+        const second = reconnect(socket, 0)
+        const resent = subs(second)[0]
+        second.receive({ t: 'delta', sub: resent?.id, since: 4, seq: 6, rows: [row('n3')], deletes: [], expanded })
+        expect(seen).toEqual([
+            { frame: 'snapshot', rows: [row('n1')], expanded },
+            { frame: 'insert', rows: [row('n2')], expanded },
+            { frame: 'update', rows: [row('n1')], expanded: [] },
+            { frame: 'update', rows: [row('n2')], expanded: undefined },
+            { frame: 'delta', rows: [row('n3')], expanded },
+        ])
     })
 
     it('the back-off is 250, 500, 1000, 2000, 5000, then 10 000 ms, each within ±20 %, and the last repeats', () => {
@@ -835,18 +898,32 @@ describe('aggregate on a fake socket', () => {
         expect(reports).toEqual([])
     })
 
-    it('aggregate and subscribe after close() fail at once with offline, as a write does, and send nothing', async () => {
+    it('aggregate and subscribe after close() fail with offline, as a write does, and send nothing; the handler runs after the call returns', async () => {
         const { connection, socket } = openFake()
         socket(0).fireOpen()
         socket(0).receive(ready(0, SESSION))
         connection.close()
         socket(0).fireClose()
         const { handlers, seen } = record()
+        // A handler never runs inside the call that starts it: the caller can be in a store write (a load that TanStack DB
+        // starts while the collection writes), and a handler that writes inside it would nest.
         connection.aggregate('notes/notes', QUERY, handlers)
-        expect(seen.errors.map((error) => [error.code, error.message])).toEqual([['offline', 'The connection is closed']])
+        expect(seen.errors).toEqual([])
         const subErrors: FerrobaseError[] = []
-        connection.subscribe('notes/notes', { where: null }, { onSnapshot: () => {}, onDelta: () => {}, onInsert: () => {}, onUpdate: () => {}, onDelete: () => {}, onError: (error) => subErrors.push(error) })
+        const handlersOfSub = { onSnapshot: () => {}, onDelta: () => {}, onInsert: () => {}, onUpdate: () => {}, onDelete: () => {}, onError: (error: FerrobaseError) => subErrors.push(error) }
+        connection.subscribe('notes/notes', { where: null }, handlersOfSub)
+        const keyErrors: FerrobaseError[] = []
+        connection.subscribeKeys('notes/notes', { field: 'id' }, { onRows: () => {}, onInsert: () => {}, onUpdate: () => {}, onDelete: () => {}, onSent: () => {}, onKeysError: () => {}, onReset: () => [], onError: (error) => keyErrors.push(error) })
+        expect(subErrors).toEqual([])
+        expect(keyErrors).toEqual([])
+        // A subscription that the caller ends first gets no error.
+        const endedErrors: FerrobaseError[] = []
+        connection.subscribe('notes/notes', { where: null }, { ...handlersOfSub, onError: (error) => endedErrors.push(error) })()
+        await Promise.resolve()
+        expect(seen.errors.map((error) => [error.code, error.message])).toEqual([['offline', 'The connection is closed']])
         expect(subErrors.map((error) => error.code)).toEqual(['offline'])
+        expect(keyErrors.map((error) => error.code)).toEqual(['offline'])
+        expect(endedErrors).toEqual([])
         await expect(connection.write([{ op: 'delete', collection: 'notes/notes', id: testId('n1') }])).rejects.toMatchObject({ code: 'offline', message: 'The connection is closed' })
         vi.advanceTimersByTime(60_000)
         expect(socket(0).frames().filter((frame) => frame.t === 'agg' || frame.t === 'sub')).toEqual([])
@@ -1025,14 +1102,37 @@ describe('aggregate on a fake socket', () => {
         expect(waiting.socket(0).frames().map((item) => item.t)).toEqual(['hello'])
     })
 
-    it('an aggregate that is too large for the server fails with frame_too_large and is not sent', () => {
+    it('an aggregate that is too large for the server fails with frame_too_large after the call returns, and is not sent', async () => {
         const { connection, socket } = openFake()
         const { handlers, seen } = record()
         socket(0).fireOpen()
         socket(0).receive(ready(0, SESSION, false, { ...LIMITS, maxFrameBytes: 100 }))
         connection.aggregate('notes/notes', { where: null, groupBy: [], measures: [{ fn: 'count', as: 'x'.repeat(200) }] }, handlers)
+        // Not inside the call: the caller can be in a store write.
+        expect(seen.errors).toEqual([])
+        await Promise.resolve()
         expect(seen.errors.map((error) => error.code)).toEqual(['frame_too_large'])
         expect(aggs(socket(0))).toEqual([])
+    })
+
+    it('a subscription that is too large for the server fails with frame_too_large after the call returns, once, and is not sent', async () => {
+        const { connection, socket } = openFake()
+        socket(0).fireOpen()
+        socket(0).receive(ready(0, SESSION, false, { ...LIMITS, maxFrameBytes: 300 }))
+        const errors: string[] = []
+        const where: Expr = { in: [{ field: 'id' }, Array.from({ length: 30 }, (_, index) => ({ value: testId(`n${index}`) }))] }
+        connection.subscribe('notes/notes', { where }, {
+            onSnapshot: () => {},
+            onDelta: () => {},
+            onInsert: () => {},
+            onUpdate: () => {},
+            onDelete: () => {},
+            onError: (error) => errors.push(error.code),
+        })
+        expect(errors).toEqual([])
+        await Promise.resolve()
+        expect(errors).toEqual(['frame_too_large'])
+        expect(socket(0).frames().filter((frame) => frame.t === 'sub')).toEqual([])
     })
 
     it('a close 1009 ends the first agg that the server did not answer with frame_too_large', () => {
@@ -1049,7 +1149,7 @@ describe('aggregate on a fake socket', () => {
         expect(aggs(socket(1))).toEqual([])
     })
 
-    it('an unsupported_protocol error ends every aggregate with that error, and a later aggregate gets it at once', () => {
+    it('an unsupported_protocol error ends every aggregate with that error, and a later aggregate gets it at once (after the call returns)', async () => {
         const { connection, socket } = openFake()
         const { handlers, seen } = record()
         connection.aggregate('notes/notes', QUERY, handlers)
@@ -1058,6 +1158,7 @@ describe('aggregate on a fake socket', () => {
         expect(seen.errors.map((error) => error.code)).toEqual(['unsupported_protocol'])
         const later = record()
         connection.aggregate('notes/notes', QUERY, later.handlers)
+        await Promise.resolve()
         expect(later.seen.errors.map((error) => error.code)).toEqual(['unsupported_protocol'])
     })
 

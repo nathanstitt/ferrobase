@@ -1,25 +1,106 @@
 name: ci
+# A push to main, or a pull request: a branch with an open pull request runs once for each commit, not twice.
 on:
     push:
+        branches: [main]
     pull_request:
+# A new commit on a pull request cancels the run of the commit before it; every commit of main runs to its end.
+concurrency:
+    group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+# Independent parts run at the same time: the Rust tests in two parts, the release build, and the build numbers. The
+# client and browser tests take the release binary of their platform from the `release` job (an artifact), so that it
+# is built once for each platform.
 jobs:
     rust:
         strategy:
             fail-fast: false
             matrix:
                 os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+                # The tests of ferrobase-sync (its property tests run for minutes), and the tests of every other crate.
+                part: [sync, rest]
         runs-on: ${{ matrix.os }}
-        timeout-minutes: 90
+        timeout-minutes: 60
+        env:
+            # File and line in a backtrace, no variable info: the test binaries link about a third faster, and the
+            # cache is about half the size.
+            CARGO_PROFILE_DEV_DEBUG: line-tables-only
+            CARGO_PROFILE_TEST_DEBUG: line-tables-only
         steps:
             - uses: actions/checkout@v4
             - name: Install the pinned Rust toolchain
               run: rustup show
             - uses: Swatinem/rust-cache@v2
+              with:
+                  key: ${{ matrix.part }}
             - run: cargo fmt --all --check
+              if: matrix.part == 'rest'
             # build.warnings (Rust 1.97+) fails on a lint warning from this workspace only, not from a dependency.
             - run: cargo clippy --workspace --all-targets
+              if: matrix.part == 'rest'
               env:
                   CARGO_BUILD_WARNINGS: deny
+            - uses: pnpm/action-setup@v4
+              if: matrix.part == 'rest'
+              with:
+                  version: 12
+            - uses: actions/setup-node@v4
+              if: matrix.part == 'rest'
+              with:
+                  node-version: 22
+            # The build tests read the client's schema module, the example app and the uniwind fixture (uniwind and
+            # Tailwind for the uniwind adapter check in crates/ferrobase-build/tests/tailwind.rs).
+            - run: pnpm install --frozen-lockfile
+              if: matrix.part == 'rest'
+              working-directory: client
+            - run: pnpm install --frozen-lockfile
+              if: matrix.part == 'rest'
+              working-directory: example
+            - run: pnpm install --frozen-lockfile
+              if: matrix.part == 'rest'
+              working-directory: crates/ferrobase-build/tests/fixture-uniwind
+            - run: cargo test -p ferrobase-sync
+              if: matrix.part == 'sync'
+            - run: cargo test --workspace --exclude ferrobase-sync
+              if: matrix.part == 'rest'
+    release:
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 60
+        steps:
+            - uses: actions/checkout@v4
+            - name: Install the pinned Rust toolchain
+              run: rustup show
+            # One cache for the release dependencies, saved by build-numbers (its test build needs a few more).
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  shared-key: release
+                  save-if: false
+            - run: cargo build --release -p ferrobase
+            # The binary of the product, for the client and browser tests of this platform.
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: ferrobase-${{ matrix.os }}
+                  path: target/release/ferrobase
+                  retention-days: 1
+                  if-no-files-found: error
+    build-numbers:
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 60
+        steps:
+            - uses: actions/checkout@v4
+            - name: Install the pinned Rust toolchain
+              run: rustup show
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  shared-key: release
             - uses: pnpm/action-setup@v4
               with:
                   version: 12
@@ -27,16 +108,9 @@ jobs:
               with:
                   node-version: 22
             - run: pnpm install --frozen-lockfile
-              working-directory: client
-            - run: pnpm install --frozen-lockfile
               working-directory: example
             - run: pnpm install --frozen-lockfile
-              working-directory: e2e
-            # uniwind and Tailwind for the uniwind adapter check in crates/ferrobase-build/tests/tailwind.rs (and its browser test).
-            - run: pnpm install --frozen-lockfile
               working-directory: crates/ferrobase-build/tests/fixture-uniwind
-            - run: cargo test --workspace
-            - run: cargo build --release -p ferrobase
             # The web build of a generated app of 300 routes (new process for each build): prints the times, the peak memory
             # and the sizes; fails on an error (a failed build, or two builds with different bytes), never on a number.
             # It needs the node_modules of example/ and of the uniwind fixture (installed above).
@@ -51,6 +125,32 @@ jobs:
               with:
                   name: build-id-${{ matrix.os }}
                   path: build-id.txt
+    client:
+        needs: release
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 45
+        steps:
+            - uses: actions/checkout@v4
+            - uses: actions/download-artifact@v4
+              with:
+                  name: ferrobase-${{ matrix.os }}
+                  path: target/release
+            # An artifact does not keep the mode bits.
+            - run: chmod +x target/release/ferrobase
+            - uses: pnpm/action-setup@v4
+              with:
+                  version: 12
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 22
+            - run: pnpm install --frozen-lockfile
+              working-directory: client
+            - run: pnpm install --frozen-lockfile
+              working-directory: example
             # The migration files of each package of the example must give the tables that its schema.ts wants.
             - run: ./target/release/ferrobase migrate check --app example
             - run: pnpm exec tsc --noEmit
@@ -59,6 +159,76 @@ jobs:
               working-directory: example
             - run: pnpm exec vitest run
               working-directory: client
+            # The frame log of each failing seed of the keys property, and the junit results.
+            - uses: actions/upload-artifact@v4
+              if: failure()
+              with:
+                  name: client-vitest-${{ matrix.os }}
+                  path: |
+                      client/.vitest/keys-property-*.txt
+                      client/.vitest/*.xml
+                  if-no-files-found: ignore
+    # The client suite again with the globals of React Native (client/tests/react-native-globals.ts). It shows that the
+    # client uses no global that React Native lacks, which does not depend on the platform: one platform runs it.
+    react-native:
+        needs: release
+        runs-on: ubuntu-24.04
+        timeout-minutes: 45
+        steps:
+            - uses: actions/checkout@v4
+            - uses: actions/download-artifact@v4
+              with:
+                  name: ferrobase-ubuntu-24.04
+                  path: target/release
+            - run: chmod +x target/release/ferrobase
+            - uses: pnpm/action-setup@v4
+              with:
+                  version: 12
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 22
+            - run: pnpm install --frozen-lockfile
+              working-directory: client
+            - run: pnpm install --frozen-lockfile
+              working-directory: example
+            - run: pnpm run test:react-native
+              working-directory: client
+            - uses: actions/upload-artifact@v4
+              if: failure()
+              with:
+                  name: client-vitest-react-native
+                  path: |
+                      client/.vitest/keys-property-*.txt
+                      client/.vitest/*.xml
+                  if-no-files-found: ignore
+    e2e:
+        needs: release
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        runs-on: ${{ matrix.os }}
+        timeout-minutes: 45
+        steps:
+            - uses: actions/checkout@v4
+            - uses: actions/download-artifact@v4
+              with:
+                  name: ferrobase-${{ matrix.os }}
+                  path: target/release
+            - run: chmod +x target/release/ferrobase
+            - uses: pnpm/action-setup@v4
+              with:
+                  version: 12
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: 22
+            - run: pnpm install --frozen-lockfile
+              working-directory: example
+            - run: pnpm install --frozen-lockfile
+              working-directory: e2e
+            # uniwind and Tailwind for the browser test of the uniwind adapter.
+            - run: pnpm install --frozen-lockfile
+              working-directory: crates/ferrobase-build/tests/fixture-uniwind
             # The download hung once for the 90 minutes of the job limit. A hang now fails after 10 minutes.
             - run: pnpm exec playwright install --with-deps chromium
               working-directory: e2e
@@ -76,7 +246,7 @@ jobs:
                   if-no-files-found: ignore
     build-id-agree:
         # The output is deterministic: the same app gives the same build id on every target.
-        needs: rust
+        needs: build-numbers
         runs-on: ubuntu-24.04
         steps:
             - uses: actions/download-artifact@v4

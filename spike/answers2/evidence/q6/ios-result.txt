@@ -1,0 +1,75 @@
+  boot id 433086784
+  ok   open: line /^Q6 theme light adaptive=true boot=433086784/ -> Q6 theme light adaptive=true boot=433086784 renders=1
+  ok   open: root [light] backgroundColor = "#ffffff" (want "#ffffff")
+  ok   open: root [light] paddingTop = 64 (want 64)
+  ok   open: root [light] gap = 12 (want 12)
+  ok   open: title [light] fontSize = 24 (want 24)
+  ok   open: title [light] fontWeight = 700 (want 700)
+  ok   open: title [light] color = "#111827" (want "#111827")
+  ok   open: sub [light] color = "#6a7282" (want "#6a7282")
+  ok   open: sub [light] fontStyle = "italic" (want "italic")
+  ok   open: card [light] borderColor = "#2563eb" (want "#2563eb")
+  ok   open: card [light] borderWidth = 2 (want 2)
+  ok   open: card [light] backgroundColor = "#ffffff" (want "#ffffff")
+  ok   open: card [light] borderRadius = 16 (want 16)
+  ok   open: boxA [light] opacity = 0.75 (want 0.75)
+  ok   open: boxA [light] backgroundColor = "#fb2c36" (want "#fb2c36")
+  ok   open: boxB [light] transform = [{"rotateZ": "45deg"}] (want [{"rotateZ": "45deg"}])
+  ok   open: boxC [light] transform = [{"scaleX": 1.1}, {"scaleY": 1.1}] (want [{"scaleX": 1.1}, {"scaleY": 1.1}])
+  ok   open: boxC [light] borderRadius = 99999 (want 99999)
+  ok   open: badge [light] position = "absolute" (want "absolute")
+  ok   open: badgeText [light] textTransform = "uppercase" (want "uppercase")
+  ok   open: body [light] textDecorationLine = "underline" (want "underline")
+  ok   open: body [light] textAlign = "center" (want "center")
+  ok   open: body [light] lineHeight = 24 (want 24)
+  ok   open: border [light] borderStyle = "dashed" (want "dashed")
+  ok   open: themeRow [light] flexWrap = "wrap" (want "wrap")
+  ok   open: bp [light] width = 80 (want 80)
+  ok   open: bp [light] backgroundColor = "#f6339a" (want "#f6339a")
+  ok   open: layout boxA w=64 h=64 (seen: boxA w=64 h=64)
+  ok   open: layout boxB w=48 h=48 (seen: boxB w=48 h=48)
+  ok   open: layout boxC w=40 h=40 (seen: boxC w=40 h=40)
+  ok   open: layout bp w=80 h=32 (seen: bp w=80 h=32)
+  ok   open: layout press w=160 h=48 (seen: press w=160 h=48)
+  ok   open: layout disabled w=128 h=48 (seen: disabled w=128 h=48)
+  ok   sysdark: line /^Q6 theme dark adaptive=true boot=433086784/ -> Q6 theme dark adaptive=true boot=433086784 renders=2
+  ok   sysdark: no line /^Q6 boot/
+  ok   sysdark: root [dark] backgroundColor = "#0b1120" (want "#0b1120")
+  ok   sysdark: card [dark] backgroundColor = "#1d293d" (want "#1d293d")
+  ok   sysdark: card [dark] borderColor = "#60a5fa" (want "#60a5fa")
+  ok   sysdark: sub [dark] color = "#99a1af" (want "#99a1af")
+  ok   sysdark: body [dark] color = "#f9fafb" (want "#f9fafb")
+  ok   sysdark: themeBtn [dark] backgroundColor = "#364153" (want "#364153")
+  ok   syslight: line /^Q6 theme light adaptive=true boot=433086784/ -> Q6 theme light adaptive=true boot=433086784 renders=3
+  ok   syslight: no line /^Q6 boot/
+  ok   ocean: line /^Q6 theme ocean adaptive=false boot=433086784/ -> Q6 theme ocean adaptive=false boot=433086784 renders=4
+  ok   ocean: no line /^Q6 boot/
+  ok   ocean: root [ocean] backgroundColor = "#cffafe" (want "#cffafe")
+  ok   ocean: card [ocean] borderColor = "#0891b2" (want "#0891b2")
+  ok   ocean: title [ocean] color = "#164e63" (want "#164e63")
+  ok   ocean: card [ocean] backgroundColor = "#ffffff" (want "#ffffff")
+  ok   ocean-sysdark: no line /^Q6 theme /
+  ok   ocean-sysdark: no line /^Q6 boot/
+  ok   sunset: line /^Q6 theme sunset adaptive=false boot=433086784/ -> Q6 theme sunset adaptive=false boot=433086784 renders=7
+  ok   sunset: no line /^Q6 boot/
+  ok   sunset: root [sunset] backgroundColor = "#ffedd5" (want "#ffedd5")
+  ok   sunset: card [sunset] borderColor = "#ea580c" (want "#ea580c")
+  ok   sunset: title [sunset] color = "#7c2d12" (want "#7c2d12")
+  ok   dark: line /^Q6 theme dark adaptive=false boot=433086784/ -> Q6 theme dark adaptive=false boot=433086784 renders=8
+  ok   dark: root [dark] backgroundColor = "#0b1120" (want "#0b1120")
+  ok   dark: no line /^Q6 boot/
+  ok   system: line /^Q6 theme light adaptive=true boot=433086784/ -> Q6 theme light adaptive=true boot=433086784 renders=11
+  ok   system: no line /^Q6 boot/
+  ok   hold: order ^Q6 press in|^Q6 layout press w=224 h=48|^Q6 press out|^Q6 layout press w=160 h=48
+  ok   hold: no line /^Q6 boot/
+  ok   disabled: no line /^Q6 press/
+  ok   disabled: no line /^Q6 boot/
+  ok   landscape: line /^Q6 window w=(7[7-9][0-9]|[89][0-9][0-9]|1[0-9]{3}) / -> Q6 window w=956 h=440
+  ok   landscape: last-layout bp w=256 (seen: bp w=256 h=32)
+  ok   landscape: bp [light] width = 256 (want 256)
+  ok   landscape: bp [light] backgroundColor = "#7f22fe" (want "#7f22fe")
+  ok   landscape: no line /^Q6 boot/
+  ok   portrait: last-layout bp w=80 (seen: bp w=80 h=32)
+  ok   portrait: bp [light] width = 80 (want 80)
+  ok   portrait: no line /^Q6 boot/
+ios: 73 checks ok, 0 failed

@@ -1,0 +1,10 @@
+android nowait: pass cold=v2 end=[reload, stack:] crash=0 later-good-update=- bundle-complete-200=1 requests=7
+android ok: pass cold=v2 end=[reload, stack:] crash=0 later-good-update=- bundle-complete-200=1 requests=7
+android slow: pass cold=v2 end=[reload, stack:] crash=0 later-good-update=- bundle-complete-200=1 requests=7
+android manifest-delay-35: pass cold=v2 end=[reload, stack:] crash=0 later-good-update=- bundle-complete-200=1 requests=7
+android ctype: pass cold=v2 end=[reload, stack:] crash=0 later-good-update=- bundle-complete-200=1 requests=7
+android corrupt: pass cold=v1 end=[error E_UPDATES_FETCH Updates.fetch: a downloaded file failed its hash check., stack:] crash=0 later-good-update=v2 bundle-complete-200=2 requests=10
+android cut: pass cold=v1 end=[error E_UPDATES_CHECK Updates.fetch: the update server could not be reached., stack:] crash=0 later-good-update=v2 bundle-complete-200=1 requests=10
+android kill: pass cold=v1 end=[check available id=e7643fb8-b4ca-4104-af6b-be5f3bbd7265, stack:] crash=0 later-good-update=v2 bundle-complete-200=1 requests=10
+android swap-delete: pass cold=v2 end=[reload, stack:] crash=0 later-good-update=- bundle-complete-200=1 requests=7
+android server-late: pass cold=v1 end=[error E_UPDATES_CHECK Updates.check: the update server could not be reached., stack:] crash=0 later-good-update=v2 bundle-complete-200=1 requests=7

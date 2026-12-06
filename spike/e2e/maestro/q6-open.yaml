@@ -1,0 +1,15 @@
+# Spike 2, Q6: start the app (clean state) and open the uniwind screen.
+appId: ${APP_ID}
+---
+- launchApp:
+    clearState: true
+- extendedWaitUntil:
+    visible:
+      id: "go-q6"
+    timeout: 20000
+- tapOn:
+    id: "go-q6"
+- extendedWaitUntil:
+    visible:
+      id: "q6-title"
+    timeout: 10000

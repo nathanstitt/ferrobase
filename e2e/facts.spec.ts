@@ -13,6 +13,8 @@ interface Frame {
     id?: string
     sub?: string
     since?: number
+    expand?: string[]
+    keys?: { field: string; values: string[] }
 }
 
 /** Each frame of a socket, in order, as the page sent (`out`) or received (`in`) it. */
@@ -43,11 +45,13 @@ const allTitles = (page: Page) => page.locator('[data-testid^="note-row-"] [data
 
 /**
  * The page is done loading: the full list has loaded (`notes-count`), the count has its server answer
- * (`public-count`), and the "First five" window shows the first five titles of the full list (by bytes). Each of
- * these needs the answer of its query, so after it the page sends no `sub` of its first load.
+ * (`public-count`), the user's author row has loaded (the "Your name" field, `author-name`), and the "First five"
+ * window shows the first five titles of the full list (by bytes). Each of these needs the answer of its query, so
+ * after it the page sends no `sub` of its first load.
  */
 async function doneLoading(page: Page): Promise<boolean> {
-    if (!(await page.getByTestId('notes-count').isVisible()) || !(await page.getByTestId('public-count').isVisible())) return false
+    const loaded = ['notes-count', 'public-count', 'author-name'].map((testId) => page.getByTestId(testId).isVisible())
+    if (!(await Promise.all(loaded)).every(Boolean)) return false
     const expected = (await allTitles(page)).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))).slice(0, 5)
     return JSON.stringify(await firstFive(page)) === JSON.stringify(expected)
 }
@@ -73,14 +77,25 @@ test('a cut of the proxy closes the page\'s WebSocket, and after the release a n
 
     await page.goto(`http://127.0.0.1:${proxy.port}/?user=${testId('alice')}`)
     // What the fact is, whatever the data: once the page is done loading, every `sub` that it sent on the first
-    // socket has exactly one answer, a snapshot.
+    // socket has exactly one answer. It is a snapshot, except for a key subscription whose values a prefetch brought
+    // (a `sub` with `keys` and `since`, spec 2b revised section 11.4): its answer is a delta.
     await expect.poll(async () => (await doneLoading(page)) && sockets[0] !== undefined && subsOf(sockets[0].frames).answered).toBe(true)
     const first = sockets[0]
     if (!first) throw new Error('no first socket')
     expect(new URL(first.socket.url()).port).toBe(String(proxy.port))
     expectEachAnsweredOnce(first.frames)
-    expect(subsOf(first.frames).answers.every((answer) => answer.t === 'snapshot')).toBe(true)
-    const subscriptions = subsOf(first.frames).sent.length
+    for (const sub of subsOf(first.frames).sent) {
+        const answered = subsOf(first.frames).answers.filter((answer) => answer.sub === sub.id).map((answer) => answer.t)
+        if (sub.since === undefined) {
+            expect(answered, `the sub ${sub.id}`).toEqual(['snapshot'])
+        } else {
+            expect(sub.keys, `the sub ${sub.id} with since`).toBeDefined()
+            expect(answered, `the sub ${sub.id} with since`).toEqual(['delta'])
+        }
+    }
+    // The live subscriptions: a `sub` that the page ended itself (`unsub`) does not go out again.
+    const ended = new Set(first.frames.out.filter((frame) => frame.t === 'unsub').map((frame) => frame.id))
+    const subscriptions = subsOf(first.frames).sent.filter((sub) => !ended.has(sub.id)).length
 
     proxy.hold()
     const second = page.waitForEvent('websocket')
@@ -102,12 +117,14 @@ test('a cut of the proxy closes the page\'s WebSocket, and after the release a n
     expect(sockets).toHaveLength(2)
     const again = sockets[1]
     if (!again) throw new Error('no second socket')
-    // The new socket says hello, gets ready, and, as the session resumes (spec section 8), each `sub` carries
-    // `since` and has exactly one answer, a delta, and no snapshot.
+    // The new socket says hello, gets ready, and each `sub` has exactly one answer. As the session resumes (2a spec
+    // section 8), every `sub` carries `since` and its answer is a delta: also the `sub` with `expand` (the notes list
+    // reads its authors through one) and the key subscription of the authors (spec 2b revised, section 12).
     expect(again.frames.out[0]?.t).toBe('hello')
     expect(again.frames.in[0]?.t).toBe('ready')
     expectEachAnsweredOnce(again.frames)
     const { sent, answers } = subsOf(again.frames)
+    expect(sent.filter((sub) => sub.expand !== undefined)).toHaveLength(1)
     for (const sub of sent) {
         expect(sub.since, `the sub ${sub.id} resumes`).toBeDefined()
         expect(answers.filter((answer) => answer.sub === sub.id).map((answer) => answer.t)).toEqual(['delta'])

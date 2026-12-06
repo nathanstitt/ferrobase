@@ -1,12 +1,31 @@
-import { bool, collection, defineSchema, eq, or, relation, text, user } from '@ferrobase/client/schema'
+import { and, bool, collection, defineSchema, eq, or, relation, text, user } from '@ferrobase/client/schema'
 
 export default defineSchema({
+    // The name that the notes of a user show. The core `users` row is readable only by its own user and has no
+    // name, so the other users read the name from here. The page makes the row with the user's id as its id.
+    authors: collection({
+        fields: {
+            name: text({ required: true }),
+            // One author row for each user; deleting the user deletes it.
+            user: relation('users', { required: true, unique: true, onDelete: 'cascade' }),
+        },
+        rules: {
+            // Every signed-in user reads every name.
+            read: () => and(),
+            create: (author) => eq(author.user, user.id),
+            update: (author) => eq(author.user, user.id),
+            delete: (author) => eq(author.user, user.id),
+        },
+    }),
     notes: collection({
         fields: {
             title: text({ required: true }),
             private: bool({ required: true }),
             // The user who owns the note; deleting the user deletes the notes.
             owner: relation('users', { required: true, onDelete: 'cascade' }),
+            // The author whose name the note shows; null when the owner had no author row. Deleting the author
+            // keeps the note.
+            author: relation('authors', { onDelete: 'setNull' }),
         },
         rules: {
             read: (note) => or(eq(note.private, false), eq(note.owner, user.id)),

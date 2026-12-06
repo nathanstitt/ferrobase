@@ -13,14 +13,14 @@ use std::{
 /// A fixed ULID for a short name: the id of a row or a user in a test.
 pub use ferrobase_data::test_id;
 use ferrobase_data::{
-    Clock, CollectionName, Database, Expr, Extent, Group, HooksFactory, Op, Options, OrderTerm, PackageName, QueryError, Scalar, Schema,
-    SystemClock, User, WriteError, condition_from_str,
+    Clock, CollectionName, Database, ExpandLimits, Expr, Extent, Group, HooksFactory, Op, Options, OrderTerm, PackageName, QueryError,
+    Scalar, Schema, SystemClock, User, WriteError, condition_from_str,
 };
 use ferrobase_migrate::{create_statements, run_statements};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config, tungstenite::Message};
 
 use crate::{
     limits::{HubConfig, Limits},
@@ -28,7 +28,11 @@ use crate::{
     server::{Hub, router},
 };
 
-const TIME_LIMIT: Duration = Duration::from_secs(2);
+/// The longest time that a test waits for an event of the server (a frame, a close, the end of the
+/// connections before a restart) before it fails. It is a guard against a hang only, not an assertion about
+/// speed: a test never relies on it for a result. A check that nothing comes uses an event: a `ping` whose
+/// `pong` is the next message (`Client::expect_nothing_before_pong`).
+pub const HANG_GUARD: Duration = Duration::from_secs(60);
 
 /// The name that [`test_id`] made `id` of: the bytes of the hex digits after the first `0`, up to the padding.
 ///
@@ -455,6 +459,144 @@ impl Held {
     }
 }
 
+/// The rows that a client gets for ONE subscription with `expand` (spec sections 10.3 and 10.4): the root rows,
+/// and for each node (by `path`) the rows and the capped parents of the last `expanded` of a `snapshot`. It is
+/// built from the server's frames: a `snapshot` replaces the root and every node; a `change` changes the root.
+/// The nodes are a prefetch, not live: the server keeps no node, so after a `change` they are the nodes of the
+/// last snapshot, and only the root follows the commits.
+///
+/// [`ExpandModel::fresh`] gives a new evaluation (`Database::query_expanded`) for the user: the root equals the
+/// held root after each `commit` frame, and the whole model equals the model of a snapshot at the current
+/// sequence number.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExpandModel {
+    /// The root rows, as JSON by `id`.
+    pub root: BTreeMap<String, Value>,
+    /// The nodes, by path.
+    pub nodes: BTreeMap<String, ModelNode>,
+}
+
+/// The rows of one node of an [`ExpandModel`] and its capped parents.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelNode {
+    /// The rows, as JSON by `id`.
+    pub rows: BTreeMap<String, Value>,
+    /// The capped parents (always empty for a forward node).
+    pub capped: BTreeSet<String>,
+}
+
+impl ExpandModel {
+    /// Applies one frame of the server, when it is for `sub`; other frames are ignored.
+    ///
+    /// # Panics
+    ///
+    /// When a `snapshot` has no `expanded`, or a `change` has an unknown event.
+    pub fn apply(&mut self, sub: &str, frame: &Value) {
+        // An `error` names its subscription in `id`; every other frame of a subscription in `sub`.
+        let named = if frame["t"] == "error" { &frame["id"] } else { &frame["sub"] };
+        if named != sub {
+            return;
+        }
+        match frame["t"].as_str() {
+            Some("snapshot") => {
+                let by_id = |rows: &Value| -> BTreeMap<String, Value> {
+                    rows.as_array().expect("rows are a list").iter().map(|row| (id_of(row), row.clone())).collect()
+                };
+                self.root = by_id(&frame["rows"]);
+                self.nodes = frame["expanded"]
+                    .as_array()
+                    .expect("a snapshot of a sub with expand has expanded")
+                    .iter()
+                    .map(|node| {
+                        let capped = node.get("capped").map_or_else(BTreeSet::new, |capped| {
+                            capped.as_array().expect("capped is a list").iter().map(|id| id.as_str().expect("an id").to_string()).collect()
+                        });
+                        (node["path"].as_str().expect("a node has a path").to_string(), ModelNode { rows: by_id(&node["rows"]), capped })
+                    })
+                    .collect();
+            }
+            Some("change") => match frame["event"].as_str() {
+                Some("insert" | "update") => {
+                    let row = &frame["row"];
+                    self.root.insert(id_of(row), row.clone());
+                }
+                Some("delete") => {
+                    self.root.remove(frame["id"].as_str().expect("a delete has an id"));
+                }
+                _ => panic!("an unknown event: {frame}"),
+            },
+            Some("error") => {
+                *self = ExpandModel::default();
+            }
+            _ => {}
+        }
+    }
+
+    /// What a snapshot gives for a subscription of `address` for `user` with the JSON `filter`, the optional
+    /// ordered window (`orderBy` JSON and the `Extent` that its snapshot fixed), the `expand` paths and the
+    /// cap of a back node: a new `Database::query_expanded`, keyed as the model is.
+    ///
+    /// # Panics
+    ///
+    /// When an argument does not parse or the query fails.
+    #[must_use]
+    pub fn fresh(
+        database: &Database,
+        user: &User,
+        address: &str,
+        filter: &Value,
+        window: Option<(&Value, Extent)>,
+        paths: &[&str],
+        cap: usize,
+    ) -> ExpandModel {
+        ExpandModel::try_fresh(database, user, address, filter, window, paths, cap).unwrap()
+    }
+
+    /// As [`ExpandModel::fresh`], with the query's refusal (such as `too_many_rows`) as the error.
+    ///
+    /// # Panics
+    ///
+    /// When an argument does not parse or a path is refused.
+    ///
+    /// # Errors
+    ///
+    /// The error of `Database::query_expanded`.
+    pub fn try_fresh(
+        database: &Database,
+        user: &User,
+        address: &str,
+        filter: &Value,
+        window: Option<(&Value, Extent)>,
+        paths: &[&str],
+        cap: usize,
+    ) -> Result<ExpandModel, QueryError> {
+        let collection = CollectionName::parse(address).unwrap();
+        let filter = filter_of(filter);
+        let paths: Vec<String> = paths.iter().map(ToString::to_string).collect();
+        let plan = database.schema().expand_plan(&collection, &paths).unwrap();
+        let order: Option<(Vec<OrderTerm>, Extent)> =
+            window.map(|(order, extent)| (serde_json::from_value(order.clone()).unwrap(), extent));
+        let order_ref = order.as_ref().map(|(terms, extent)| (terms.as_slice(), extent));
+        let limits = ExpandLimits { back_relation_rows: cap, ..ExpandLimits::default() };
+        let answer = database.query_expanded(user, &collection, filter.as_ref(), order_ref, &plan, limits)?;
+        let by_id = |rows: &[ferrobase_data::Row]| -> BTreeMap<String, Value> {
+            rows.iter().map(|row| (id_of(&row_json(row)), row_json(row))).collect()
+        };
+        Ok(ExpandModel {
+            root: by_id(&answer.rows),
+            // A node that the answer left out (spec section 10.4) has no entry, as in the snapshot frame.
+            nodes: answer
+                .nodes
+                .iter()
+                .map(|rows| {
+                    let capped = rows.capped.iter().map(ToString::to_string).collect();
+                    (plan.nodes()[rows.node].path.clone(), ModelNode { rows: by_id(&rows.rows), capped })
+                })
+                .collect(),
+        })
+    }
+}
+
 /// The groups that one connection holds for each of its live aggregates, built from the server's frames as
 /// the client's `ferrobaseAggregate` builds them: an `aggSnapshot` replaces the groups of its aggregate, an
 /// `aggChange` upserts its groups and removes the keys of its deletes, and an `error` with an aggregate's id
@@ -614,6 +756,13 @@ pub async fn start_with_aggregate_interval(schema_json: &str, hooks: HooksFactor
     start_with_config(schema_json, hooks, HubConfig { limits, ..HubConfig::default() }).await
 }
 
+/// Like `start`, with a hub whose back-relation nodes keep at most `cap` children for each parent
+/// (`Limits::expand`).
+pub async fn start_with_back_relation_rows(schema_json: &str, hooks: HooksFactory, cap: usize) -> TestServer {
+    let limits = Limits { expand: ExpandLimits { back_relation_rows: cap, ..ExpandLimits::default() }, ..Limits::default() };
+    start_with_config(schema_json, hooks, HubConfig { limits, ..HubConfig::default() }).await
+}
+
 /// Like `start`, with the writer's clock `clock` and the tombstone retention `tombstone_retention`, for a
 /// test of the trim. [`TestServer::restart`] opens the database again with the same settings.
 pub async fn start_with_clock(schema_json: &str, hooks: HooksFactory, clock: TestClock, tombstone_retention: Duration) -> TestServer {
@@ -637,7 +786,7 @@ fn test_schema(schema_json: &str) -> Schema {
 async fn listen(hub: &Arc<Hub>) -> (u16, tokio::task::JoinHandle<std::io::Result<()>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    (port, tokio::spawn(axum::serve(listener, router(hub.clone())).into_future()))
+    (port, tokio::spawn(axum::serve(crate::server::listener(listener), router(hub.clone())).into_future()))
 }
 
 async fn start_with_options(
@@ -651,7 +800,10 @@ async fn start_with_options(
 ) -> TestServer {
     let dir = tempfile::tempdir().unwrap();
     let tombstone_retention = tombstone_retention.unwrap_or(ferrobase_data::DEFAULT_TOMBSTONE_RETENTION);
-    let options = Options { hooks, on_commit: hub.on_commit(), write_key_retention, tombstone_retention, clock: clock.clone() };
+    // The commits do not wait for the disk: a test that races its writer against the change feed (dependent_stress.rs)
+    // needs the commit rate of the code, not of the machine's disk (an ARM runner's disk gave it about 1 in 20 of it).
+    let options =
+        Options { hooks, on_commit: hub.on_commit(), write_key_retention, tombstone_retention, clock: clock.clone(), wait_for_disk: false };
     let schema = test_schema(schema_json);
     let mut statements = Vec::new();
     for name in schema.collections.keys() {
@@ -715,8 +867,8 @@ impl TestServer {
     ///
     /// # Panics
     ///
-    /// For a server of `serve_again`, when a connection does not end in 5 seconds, or when the database
-    /// does not open again.
+    /// For a server of `serve_again`, when a connection does not end within `HANG_GUARD`, or when the
+    /// database does not open again.
     pub async fn restart(self, schema_version: &str, restore: Option<PathBuf>) -> TestServer {
         let TestServer { hub, database, serve, reopen, _dir: dir, .. } = self;
         let reopen = reopen.expect("restart a server of start, not of serve_again");
@@ -725,8 +877,9 @@ impl TestServer {
         let _ = serve.await;
         drop(hub);
         // The tasks of the connections end when their clients have gone; the last one drops the database.
+        // Nothing signals the last drop, so the loop gives the runtime its turn until it comes.
         let mut database = Some(database);
-        let database = tokio::time::timeout(Duration::from_secs(5), async {
+        let database = tokio::time::timeout(HANG_GUARD, async {
             loop {
                 match Arc::try_unwrap(database.take().expect("the loop keeps the database")) {
                     Ok(database) => break database,
@@ -752,6 +905,7 @@ impl TestServer {
             on_commit: hub.on_commit(),
             tombstone_retention: reopen.tombstone_retention,
             clock: reopen.clock.clone(),
+            wait_for_disk: false,
             ..Options::default()
         };
         let database = Arc::new(Database::open(&data, test_schema(&reopen.schema_json), options).unwrap());
@@ -773,10 +927,34 @@ pub struct Client {
     backlog: VecDeque<Value>,
 }
 
+/// A client that goes away ends its side of the TCP connection with a FIN before the socket closes.
+///
+/// A socket that closes with unread bytes ends with a reset (RST) and no FIN. A reset is sent once and is never
+/// sent again, and the server's kernel can refuse it: on macOS, a reset that follows a frame of the client
+/// that the server has not acknowledged yet, after the client's kernel acknowledged the last server frame
+/// with a delay, is refused. Then the server sees the close only when it writes again (its ping, 30 seconds
+/// later), and `TestServer::restart` finds a connection that still holds the database. The FIN goes in
+/// order after the client's last frame, and TCP sends it again until the server acknowledges it.
+/// A dropped client sends a FIN before its socket closes. A client that goes away with frames of the server
+/// that it did not read, just after a send of its own, otherwise ends with a reset on macOS that the server's
+/// side does not take: only the server's next ping (30 seconds later) ended the connection, and a restart
+/// waited for it. Every restart of `keys_property` runs this path.
+impl Drop for Client {
+    fn drop(&mut self) {
+        if let MaybeTlsStream::Plain(stream) = self.socket.get_ref()
+            && let Ok(socket) = std::os::fd::AsFd::as_fd(stream).try_clone_to_owned()
+        {
+            // A failed shutdown means the connection has ended already.
+            let _ = std::net::TcpStream::from(socket).shutdown(std::net::Shutdown::Write);
+        }
+    }
+}
+
 impl Client {
-    /// Opens the socket and sends nothing.
+    /// Opens the socket and sends nothing. The socket has `TCP_NODELAY`, as the sockets of browsers and of Node have:
+    /// with Nagle's algorithm a frame can wait for the server's delayed acknowledgement of the one before it.
     pub async fn connect_raw(port: u16) -> Client {
-        let (socket, _) = connect_async(format!("ws://127.0.0.1:{port}/ws")).await.unwrap();
+        let (socket, _) = connect_async_with_config(format!("ws://127.0.0.1:{port}/ws"), None, true).await.unwrap();
         Client { socket, backlog: VecDeque::new() }
     }
 
@@ -796,7 +974,7 @@ impl Client {
         if let Some(origin) = origin {
             request.headers_mut().insert("Origin", origin.parse().unwrap());
         }
-        match connect_async(request).await {
+        match connect_async_with_config(request, None, true).await {
             Ok((socket, _)) => Ok(Client { socket, backlog: VecDeque::new() }),
             Err(Error::Http(response)) => Err(response.status().as_u16()),
             Err(other) => panic!("unexpected error {other:?}"),
@@ -853,15 +1031,15 @@ impl Client {
         self.socket.send(Message::text(text)).await.is_ok()
     }
 
-    /// The next message. Panics when none comes in 2 seconds or the socket is closed.
+    /// The next message. Panics when the socket is closed, or when none comes within `HANG_GUARD` (a hang).
     pub async fn next(&mut self) -> Value {
         if let Some(message) = self.backlog.pop_front() {
             return message;
         }
         loop {
-            let frame = tokio::time::timeout(TIME_LIMIT, self.socket.next())
+            let frame = tokio::time::timeout(HANG_GUARD, self.socket.next())
                 .await
-                .expect("no message in 2 seconds")
+                .expect("no message within the hang guard")
                 .expect("the socket closed")
                 .unwrap();
             match frame {
@@ -890,11 +1068,11 @@ impl Client {
 
     /// Reads the next frame, which must be a close frame, and returns its code (`None` for a close frame
     /// with no code). Panics when a message comes first, the socket ends with no close frame, or nothing
-    /// comes in 2 seconds.
+    /// comes within `HANG_GUARD`.
     pub async fn close_code(&mut self) -> Option<u16> {
         assert!(self.backlog.is_empty(), "unexpected messages {:?}", self.backlog);
         loop {
-            match tokio::time::timeout(TIME_LIMIT, self.socket.next()).await.expect("no frame in 2 seconds") {
+            match tokio::time::timeout(HANG_GUARD, self.socket.next()).await.expect("no frame within the hang guard") {
                 Some(Ok(Message::Close(frame))) => return frame.map(|frame| u16::from(frame.code)),
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
                 other => panic!("expected a close frame, got {other:?}"),
@@ -922,11 +1100,11 @@ impl Client {
     }
 
     /// Reads, and drops what is not a close frame, until the close frame, and returns its code and
-    /// reason (`None` when the socket ends with no close frame). Panics when nothing comes for 2 seconds.
+    /// reason (`None` when the socket ends with no close frame). Panics when nothing comes within `HANG_GUARD`.
     pub async fn read_close(&mut self) -> Option<(u16, String)> {
         self.backlog.clear();
         loop {
-            match tokio::time::timeout(TIME_LIMIT, self.socket.next()).await.expect("no close frame in 2 seconds") {
+            match tokio::time::timeout(HANG_GUARD, self.socket.next()).await.expect("no close frame within the hang guard") {
                 None | Some(Err(_)) => return None,
                 Some(Ok(Message::Close(frame))) => return frame.map(|frame| (u16::from(frame.code), frame.reason.to_string())),
                 Some(Ok(_)) => {}
@@ -935,11 +1113,11 @@ impl Client {
     }
 
     /// Reads until the server closes the socket and returns the number of messages read before it.
-    /// Panics when nothing comes for 2 seconds.
+    /// Panics when nothing comes within `HANG_GUARD`.
     pub async fn read_until_closed(&mut self) -> usize {
         let mut count = std::mem::take(&mut self.backlog).len();
         loop {
-            match tokio::time::timeout(TIME_LIMIT, self.socket.next()).await.expect("the socket did not close in 2 seconds") {
+            match tokio::time::timeout(HANG_GUARD, self.socket.next()).await.expect("the socket did not close within the hang guard") {
                 None | Some(Err(_) | Ok(Message::Close(_))) => return count,
                 Some(Ok(Message::Text(_))) => count += 1,
                 Some(Ok(_)) => {}
@@ -947,7 +1125,17 @@ impl Client {
         }
     }
 
-    /// Panics when a message comes during `wait`.
+    /// Sends a `ping` and asserts that its `pong` is the next message: the server sent nothing before it. The
+    /// server answers a `ping` in its turn, also while a query waits, so this checks that nothing came for
+    /// what the server handled before the `ping`, with no wait of a fixed time.
+    pub async fn expect_nothing_before_pong(&mut self) {
+        assert!(self.backlog.is_empty(), "unexpected messages {:?}", self.backlog);
+        self.send(json!({"t": "ping"})).await;
+        assert_eq!(self.next().await, json!({"t": "pong"}), "a message came before the pong");
+    }
+
+    /// Panics when a message comes during `wait`. Only for a test of time itself (the idle time): any other
+    /// check that nothing comes uses `expect_nothing_before_pong`.
     pub async fn expect_none(&mut self, wait: Duration) {
         assert!(self.backlog.is_empty(), "unexpected messages {:?}", self.backlog);
         if let Ok(frame) = tokio::time::timeout(wait, self.socket.next()).await {
@@ -990,6 +1178,809 @@ impl Client {
                 return message;
             }
             earlier.push(message);
+        }
+    }
+}
+
+/// The shared harness of the property tests of expand and of key subscriptions (`tests/expand_property.rs`,
+/// `tests/keys_property.rs`): the schema of the package `notes` with forward and back relations and dependent
+/// targets, the writes of a case and their JSON, the ids that exist now, and the paths. The generators of these
+/// values (proptest) are in `tests/support/notes_strategies.rs`.
+///
+/// The collections:
+/// - `notes`: `author` (required, `cascade`) to `authors`, `parent` (nullable, `setNull`) to `notes` (a
+///   self-relation), `label` (nullable, `setNull`) to `labels`; indexes on `author` and `parent`.
+/// - `comments`: `note` (nullable, `cascade`) to `notes` and `author` (nullable, `setNull`) to `authors`, both
+///   indexed: a back-relation from `notes` and from `authors`, and a forward link to a third collection.
+/// - `authors`: a field read rule on `secret` (a field that is no link).
+/// - `notes`, `comments` and `authors` hide the private rows of other users (a row rule for each user).
+/// - `labels` (forward) and `tasks` (back, `note` indexed, `cascade`) are dependent: a user reads them for the
+///   projects that a `members` row of the user names.
+///
+/// An insert always gets an id that no row of the case had before ([`Fresh`]). A row is never deleted and
+/// inserted again with the same id: a real client makes a new ULID for each row, and the version rule of the
+/// client (spec 2b, section 11.4) cannot tell a new row from an old copy of the deleted one.
+pub mod notes_harness {
+    use std::collections::BTreeMap;
+
+    use serde_json::{Value, json};
+
+    use super::{TestServer, name_of, test_id};
+
+    /// The compiled schema of the package `notes` (see the module).
+    pub const SCHEMA: &str = r#"{
+    "formatVersion": 3,
+    "collections": {
+        "authors": {
+            "fields": {
+                "name": { "type": "text", "required": false },
+                "user": { "type": "text", "required": true },
+                "private": { "type": "bool", "required": true },
+                "secret": { "type": "text", "required": false, "read": { "user": { "_eq": { "_user": "id" } } } }
+            },
+            "indexes": [],
+            "rules": {
+                "read": { "_or": [{ "private": { "_eq": false } }, { "user": { "_eq": { "_user": "id" } } }] },
+                "create": {}, "update": {}, "delete": {}
+            }
+        },
+        "notes": {
+            "fields": {
+                "title": { "type": "text", "required": false },
+                "rank": { "type": "int", "required": false },
+                "owner": { "type": "text", "required": true },
+                "private": { "type": "bool", "required": true },
+                "author": { "type": "relation", "target": "authors", "onDelete": "cascade", "required": true },
+                "parent": { "type": "relation", "target": "notes", "onDelete": "setNull", "required": false },
+                "label": { "type": "relation", "target": "labels", "onDelete": "setNull", "required": false }
+            },
+            "indexes": [{ "fields": ["author"], "unique": false }, { "fields": ["parent"], "unique": false }],
+            "rules": {
+                "read": { "_or": [{ "private": { "_eq": false } }, { "owner": { "_eq": { "_user": "id" } } }] },
+                "create": {}, "update": {}, "delete": {}
+            }
+        },
+        "comments": {
+            "fields": {
+                "note": { "type": "relation", "target": "notes", "onDelete": "cascade", "required": false },
+                "author": { "type": "relation", "target": "authors", "onDelete": "setNull", "required": false },
+                "owner": { "type": "text", "required": true },
+                "private": { "type": "bool", "required": true },
+                "body": { "type": "text", "required": false }
+            },
+            "indexes": [{ "fields": ["note"], "unique": false }, { "fields": ["author"], "unique": false }],
+            "rules": {
+                "read": { "_or": [{ "private": { "_eq": false } }, { "owner": { "_eq": { "_user": "id" } } }] },
+                "create": {}, "update": {}, "delete": {}
+            }
+        },
+        "members": {
+            "fields": { "project": { "type": "text", "required": true }, "user": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": { "user": { "_eq": { "_user": "id" } } }, "create": {}, "update": {}, "delete": {} }
+        },
+        "labels": {
+            "fields": { "project": { "type": "text", "required": true }, "name": { "type": "text", "required": false } },
+            "indexes": [],
+            "rules": {
+                "read": { "_exists": { "_collection": "members", "_on": { "project": { "_field": "project" }, "user": { "_user": "id" } } } },
+                "create": {}, "update": {}, "delete": {}
+            }
+        },
+        "tasks": {
+            "fields": {
+                "note": { "type": "relation", "target": "notes", "onDelete": "cascade", "required": true },
+                "project": { "type": "text", "required": true },
+                "title": { "type": "text", "required": false }
+            },
+            "indexes": [{ "fields": ["note"], "unique": false }],
+            "rules": {
+                "read": { "_exists": { "_collection": "members", "_on": { "project": { "_field": "project" }, "user": { "_user": "id" } } } },
+                "create": {}, "update": {}, "delete": {}
+            }
+        }
+    }
+}"#;
+
+    /// The address of `notes`.
+    pub const NOTES: &str = "notes/notes";
+    /// The address of `authors`.
+    pub const AUTHORS: &str = "notes/authors";
+    /// The address of `comments`.
+    pub const COMMENTS: &str = "notes/comments";
+    /// The address of `tasks`.
+    pub const TASKS: &str = "notes/tasks";
+    /// The address of `labels`.
+    pub const LABELS: &str = "notes/labels";
+    /// The address of `members`.
+    pub const MEMBERS: &str = "notes/members";
+
+    /// The users of a case; connection `i` is of `USERS[i]`.
+    pub const USERS: [&str; 3] = ["alice", "bob", "carol"];
+    /// The projects of `labels`, `tasks` and `members`.
+    pub const PROJECTS: [&str; 2] = ["p0", "p1"];
+    /// The titles of notes.
+    pub const TITLES: [&str; 3] = ["a", "b", "c"];
+    /// The names of authors.
+    pub const NAMES: [&str; 3] = ["x", "y", "z"];
+    /// The values of the hidden field `secret`.
+    pub const SECRETS: [&str; 2] = ["s0", "s1"];
+    /// The note seeds of a generated write.
+    pub const NOTE_IDS: usize = 6;
+    /// The author seeds of a generated write.
+    pub const AUTHOR_IDS: usize = 3;
+    /// The comment seeds of a generated write.
+    pub const COMMENT_IDS: usize = 10;
+    /// The task seeds of a generated write.
+    pub const TASK_IDS: usize = 5;
+    /// The label seeds of a generated write.
+    pub const LABEL_IDS: usize = 2;
+
+    /// A change of a note.
+    #[derive(Debug, Clone)]
+    pub enum NoteSet {
+        /// The title, an index into [`TITLES`].
+        Title(usize),
+        /// The rank.
+        Rank(Option<i64>),
+        /// The owner, an index into [`USERS`].
+        Owner(usize),
+        /// The rule field.
+        Private(bool),
+        /// A link: the author.
+        Author(usize),
+        /// A link: the parent note (a self-relation).
+        Parent(Option<usize>),
+        /// A link: the label (a dependent target).
+        Label(Option<usize>),
+    }
+
+    /// A change of an author.
+    #[derive(Debug, Clone)]
+    pub enum AuthorSet {
+        /// The name, an index into [`NAMES`].
+        Name(usize),
+        /// The rule field.
+        Private(bool),
+        /// The field that only the author's own user reads.
+        Secret(Option<usize>),
+        /// The user, an index into [`USERS`].
+        User(usize),
+    }
+
+    /// A change of a comment.
+    #[derive(Debug, Clone)]
+    pub enum CommentSet {
+        /// A move between parents (or to none).
+        Note(Option<usize>),
+        /// A link: the author.
+        Author(Option<usize>),
+        /// The rule field.
+        Private(bool),
+        /// The owner, an index into [`USERS`].
+        Owner(usize),
+    }
+
+    /// One write. Each number of a row is a seed until [`fit`] moves it to a row that exists (for an insert,
+    /// to a new id); each other number is an index into the lists of this module.
+    #[derive(Debug, Clone)]
+    pub enum Op {
+        /// A new note.
+        NoteInsert {
+            /// The note.
+            note: usize,
+            /// The title.
+            title: usize,
+            /// The rank.
+            rank: Option<i64>,
+            /// The owner.
+            owner: usize,
+            /// The rule field.
+            private: bool,
+            /// The author (a link).
+            author: usize,
+            /// The parent note (a link).
+            parent: Option<usize>,
+            /// The label (a link).
+            label: Option<usize>,
+        },
+        /// A change of a note.
+        NoteSet {
+            /// The note.
+            note: usize,
+            /// The change.
+            set: NoteSet,
+        },
+        /// Cascades to the note's comments and tasks; sets the `parent` of its children to null.
+        NoteDelete {
+            /// The note.
+            note: usize,
+        },
+        /// A new author.
+        AuthorInsert {
+            /// The author.
+            author: usize,
+            /// The user.
+            user: usize,
+            /// The rule field.
+            private: bool,
+            /// The hidden field.
+            secret: Option<usize>,
+        },
+        /// A change of an author.
+        AuthorSet {
+            /// The author.
+            author: usize,
+            /// The change.
+            set: AuthorSet,
+        },
+        /// Cascades to the author's notes (and their comments and tasks); sets `comments.author` to null.
+        AuthorDelete {
+            /// The author.
+            author: usize,
+        },
+        /// A new comment.
+        CommentInsert {
+            /// The comment.
+            comment: usize,
+            /// The note (a link).
+            note: Option<usize>,
+            /// The author (a link).
+            author: Option<usize>,
+            /// The owner.
+            owner: usize,
+            /// The rule field.
+            private: bool,
+        },
+        /// A change of a comment.
+        CommentSet {
+            /// The comment.
+            comment: usize,
+            /// The change.
+            set: CommentSet,
+        },
+        /// A delete of a comment.
+        CommentDelete {
+            /// The comment.
+            comment: usize,
+        },
+        /// A new task.
+        TaskInsert {
+            /// The task.
+            task: usize,
+            /// The note (a link).
+            note: usize,
+            /// The project.
+            project: usize,
+        },
+        /// A task moves to another note.
+        TaskMove {
+            /// The task.
+            task: usize,
+            /// The note.
+            note: usize,
+        },
+        /// A change of a task's project (who may read it).
+        TaskProject {
+            /// The task.
+            task: usize,
+            /// The project.
+            project: usize,
+        },
+        /// A delete of a task.
+        TaskDelete {
+            /// The task.
+            task: usize,
+        },
+        /// A new label.
+        LabelInsert {
+            /// The label.
+            label: usize,
+            /// The project.
+            project: usize,
+        },
+        /// A change of a label's project (who may read it).
+        LabelProject {
+            /// The label.
+            label: usize,
+            /// The project.
+            project: usize,
+        },
+        /// Sets the `label` of its notes to null.
+        LabelDelete {
+            /// The label.
+            label: usize,
+        },
+        /// A membership: the user reads the labels and tasks of the project.
+        MemberInsert {
+            /// The project.
+            project: usize,
+            /// The user.
+            user: usize,
+        },
+        /// The end of a membership.
+        MemberDelete {
+            /// The project.
+            project: usize,
+            /// The user.
+            user: usize,
+        },
+    }
+
+    impl Op {
+        /// The kind of the write, for the coverage counts.
+        #[must_use]
+        pub fn kind(&self) -> &'static str {
+            match self {
+                Op::NoteInsert { .. } => "note insert",
+                Op::NoteSet { set: NoteSet::Author(_) | NoteSet::Parent(_) | NoteSet::Label(_), .. } => "note link update",
+                Op::NoteSet { set: NoteSet::Title(_) | NoteSet::Rank(_), .. } => "note filter or window update",
+                Op::NoteSet { set: NoteSet::Owner(_) | NoteSet::Private(_), .. } => "note rule update",
+                Op::NoteDelete { .. } => "note delete (cascade, setNull)",
+                Op::AuthorInsert { .. } => "author insert",
+                Op::AuthorSet { set: AuthorSet::Secret(_), .. } => "hidden field update",
+                Op::AuthorSet { set: AuthorSet::Name(_), .. } => "author content update",
+                Op::AuthorSet { set: AuthorSet::Private(_) | AuthorSet::User(_), .. } => "author rule update",
+                Op::AuthorDelete { .. } => "author delete (cascade, setNull)",
+                Op::CommentInsert { .. } => "comment insert",
+                Op::CommentSet { set: CommentSet::Note(_), .. } => "comment move",
+                Op::CommentSet { set: CommentSet::Author(_), .. } => "comment link update",
+                Op::CommentSet { set: CommentSet::Private(_) | CommentSet::Owner(_), .. } => "comment rule update",
+                Op::CommentDelete { .. } => "comment delete",
+                Op::TaskInsert { .. } => "task insert",
+                Op::TaskMove { .. } => "task move",
+                Op::TaskProject { .. } => "task project update",
+                Op::TaskDelete { .. } => "task delete",
+                Op::LabelInsert { .. } => "label insert",
+                Op::LabelProject { .. } => "label project update",
+                Op::LabelDelete { .. } => "label delete (setNull)",
+                Op::MemberInsert { .. } => "member insert",
+                Op::MemberDelete { .. } => "member delete",
+            }
+        }
+    }
+
+    /// The id of the note of index `index`.
+    #[must_use]
+    pub fn note_id(index: usize) -> String {
+        test_id(&format!("n{index}"))
+    }
+
+    /// The id of the author of index `index`.
+    #[must_use]
+    pub fn author_id(index: usize) -> String {
+        test_id(&format!("a{index}"))
+    }
+
+    /// The id of the comment of index `index`.
+    #[must_use]
+    pub fn comment_id(index: usize) -> String {
+        test_id(&format!("c{index}"))
+    }
+
+    /// The id of the task of index `index`.
+    #[must_use]
+    pub fn task_id(index: usize) -> String {
+        test_id(&format!("t{index}"))
+    }
+
+    /// The id of the label of index `index`.
+    #[must_use]
+    pub fn label_id(index: usize) -> String {
+        test_id(&format!("l{index}"))
+    }
+
+    /// The id of the membership of the user `user` in the project `project`.
+    #[must_use]
+    pub fn member_id(project: usize, user: usize) -> String {
+        test_id(&format!("m{project}{user}"))
+    }
+
+    /// The id of the user `USERS[index]`.
+    #[must_use]
+    pub fn user_id(index: usize) -> String {
+        test_id(USERS[index])
+    }
+
+    fn optional(value: Option<usize>, id: impl FnOnce(usize) -> String) -> Value {
+        value.map_or(Value::Null, |value| json!(id(value)))
+    }
+
+    /// The JSON of `op`, as an element of the `ops` of a `write` frame.
+    #[must_use]
+    pub fn op_json(op: &Op) -> Value {
+        let update = |collection: &str, id: String, set: Value| json!({"op": "update", "collection": collection, "id": id, "set": set});
+        let delete = |collection: &str, id: String| json!({"op": "delete", "collection": collection, "id": id});
+        let insert = |collection: &str, row: Value| json!({"op": "insert", "collection": collection, "row": row});
+        match op {
+            Op::NoteInsert { note, title, rank, owner, private, author, parent, label } => insert(
+                NOTES,
+                json!({"id": note_id(*note), "title": TITLES[*title], "rank": rank, "owner": user_id(*owner), "private": private,
+                       "author": author_id(*author), "parent": optional(*parent, note_id), "label": optional(*label, label_id)}),
+            ),
+            Op::NoteSet { note, set } => {
+                let set = match set {
+                    NoteSet::Title(title) => json!({"title": TITLES[*title]}),
+                    NoteSet::Rank(rank) => json!({"rank": rank}),
+                    NoteSet::Owner(owner) => json!({"owner": user_id(*owner)}),
+                    NoteSet::Private(private) => json!({"private": private}),
+                    NoteSet::Author(author) => json!({"author": author_id(*author)}),
+                    NoteSet::Parent(parent) => json!({"parent": optional(*parent, note_id)}),
+                    NoteSet::Label(label) => json!({"label": optional(*label, label_id)}),
+                };
+                update(NOTES, note_id(*note), set)
+            }
+            Op::NoteDelete { note } => delete(NOTES, note_id(*note)),
+            Op::AuthorInsert { author, user, private, secret } => insert(
+                AUTHORS,
+                json!({"id": author_id(*author), "name": NAMES[0], "user": user_id(*user), "private": private,
+                       "secret": secret.map_or(Value::Null, |secret| json!(SECRETS[secret]))}),
+            ),
+            Op::AuthorSet { author, set } => {
+                let set = match set {
+                    AuthorSet::Name(name) => json!({"name": NAMES[*name]}),
+                    AuthorSet::Private(private) => json!({"private": private}),
+                    AuthorSet::Secret(secret) => json!({"secret": secret.map_or(Value::Null, |secret| json!(SECRETS[secret]))}),
+                    AuthorSet::User(user) => json!({"user": user_id(*user)}),
+                };
+                update(AUTHORS, author_id(*author), set)
+            }
+            Op::AuthorDelete { author } => delete(AUTHORS, author_id(*author)),
+            Op::CommentInsert { comment, note, author, owner, private } => insert(
+                COMMENTS,
+                json!({"id": comment_id(*comment), "note": optional(*note, note_id), "author": optional(*author, author_id),
+                       "owner": user_id(*owner), "private": private, "body": "b"}),
+            ),
+            Op::CommentSet { comment, set } => {
+                let set = match set {
+                    CommentSet::Note(note) => json!({"note": optional(*note, note_id)}),
+                    CommentSet::Author(author) => json!({"author": optional(*author, author_id)}),
+                    CommentSet::Private(private) => json!({"private": private}),
+                    CommentSet::Owner(owner) => json!({"owner": user_id(*owner)}),
+                };
+                update(COMMENTS, comment_id(*comment), set)
+            }
+            Op::CommentDelete { comment } => delete(COMMENTS, comment_id(*comment)),
+            Op::TaskInsert { task, note, project } => {
+                insert(TASKS, json!({"id": task_id(*task), "note": note_id(*note), "project": PROJECTS[*project], "title": "t"}))
+            }
+            Op::TaskMove { task, note } => update(TASKS, task_id(*task), json!({"note": note_id(*note)})),
+            Op::TaskProject { task, project } => update(TASKS, task_id(*task), json!({"project": PROJECTS[*project]})),
+            Op::TaskDelete { task } => delete(TASKS, task_id(*task)),
+            Op::LabelInsert { label, project } => {
+                insert(LABELS, json!({"id": label_id(*label), "project": PROJECTS[*project], "name": "l"}))
+            }
+            Op::LabelProject { label, project } => update(LABELS, label_id(*label), json!({"project": PROJECTS[*project]})),
+            Op::LabelDelete { label } => delete(LABELS, label_id(*label)),
+            Op::MemberInsert { project, user } => {
+                insert(MEMBERS, json!({"id": member_id(*project, *user), "project": PROJECTS[*project], "user": user_id(*user)}))
+            }
+            Op::MemberDelete { project, user } => delete(MEMBERS, member_id(*project, *user)),
+        }
+    }
+
+    /// The ids that exist now, read with SQL, as indexes (rows whose name is not a letter and a number, such as
+    /// the flood of the expand property, are left out).
+    #[derive(Debug, Default, Clone)]
+    pub struct Stored {
+        /// The notes.
+        pub notes: Vec<usize>,
+        /// The authors.
+        pub authors: Vec<usize>,
+        /// The comments.
+        pub comments: Vec<usize>,
+        /// The tasks.
+        pub tasks: Vec<usize>,
+        /// The labels.
+        pub labels: Vec<usize>,
+        /// The memberships: (project, user).
+        pub members: Vec<(usize, usize)>,
+    }
+
+    fn add_index(list: &mut Vec<usize>, index: usize) {
+        if !list.contains(&index) {
+            list.push(index);
+        }
+    }
+
+    impl Stored {
+        /// The ids after `op`, so that the next op of the same batch fits too. A cascade is left out: an op that
+        /// names a row that a cascade deleted fails its batch, which is a case too.
+        pub fn after(&mut self, op: &Op) {
+            match op {
+                Op::NoteInsert { note, .. } => add_index(&mut self.notes, *note),
+                Op::NoteDelete { note } => self.notes.retain(|index| index != note),
+                Op::AuthorInsert { author, .. } => add_index(&mut self.authors, *author),
+                Op::AuthorDelete { author } => self.authors.retain(|index| index != author),
+                Op::CommentInsert { comment, .. } => add_index(&mut self.comments, *comment),
+                Op::CommentDelete { comment } => self.comments.retain(|index| index != comment),
+                Op::TaskInsert { task, .. } => add_index(&mut self.tasks, *task),
+                Op::TaskDelete { task } => self.tasks.retain(|index| index != task),
+                Op::LabelInsert { label, .. } => add_index(&mut self.labels, *label),
+                Op::LabelDelete { label } => self.labels.retain(|index| index != label),
+                Op::MemberInsert { project, user } => {
+                    if !self.members.contains(&(*project, *user)) {
+                        self.members.push((*project, *user));
+                    }
+                }
+                Op::MemberDelete { project, user } => self.members.retain(|pair| *pair != (*project, *user)),
+                _ => {}
+            }
+        }
+    }
+
+    /// The ids of the rows of `sql` (one text column), with an optional bound value.
+    ///
+    /// # Panics
+    ///
+    /// When the statement fails.
+    #[must_use]
+    pub fn ids(server: &TestServer, sql: &'static str, parameter: Option<String>) -> Vec<String> {
+        server
+            .database
+            .with_writer(move |conn| {
+                let mut statement = conn.prepare(sql).unwrap();
+                let values: Vec<String> = match parameter {
+                    Some(value) => statement.query_map([value], |row| row.get::<_, String>(0)).unwrap().map(Result::unwrap).collect(),
+                    None => statement.query_map([], |row| row.get::<_, String>(0)).unwrap().map(Result::unwrap).collect(),
+                };
+                drop(statement);
+                values
+            })
+            .unwrap()
+    }
+
+    /// The ids that exist now.
+    ///
+    /// # Panics
+    ///
+    /// When a read fails.
+    #[must_use]
+    pub fn stored(server: &TestServer) -> Stored {
+        // Each id is the `test_id` of a letter and an index ("n3"); other names are not counted.
+        let names = |sql: &'static str| -> Vec<String> { ids(server, sql, None).iter().map(|id| name_of(id)).collect() };
+        let indexes = |sql: &'static str, letter: char| -> Vec<usize> {
+            names(sql).iter().filter_map(|name| name.strip_prefix(letter)?.parse().ok()).collect()
+        };
+        Stored {
+            notes: indexes("SELECT id FROM notes_notes ORDER BY id", 'n'),
+            authors: indexes("SELECT id FROM notes_authors ORDER BY id", 'a'),
+            comments: indexes("SELECT id FROM notes_comments ORDER BY id", 'c'),
+            tasks: indexes("SELECT id FROM notes_tasks ORDER BY id", 't'),
+            labels: indexes("SELECT id FROM notes_labels ORDER BY id", 'l'),
+            members: names("SELECT id FROM notes_members ORDER BY id")
+                .iter()
+                .map(|name| (name[1..2].parse().unwrap(), name[2..3].parse().unwrap()))
+                .collect(),
+        }
+    }
+
+    /// The next new index of each kind of row: an insert never takes an id that a row of the case had before.
+    #[derive(Debug, Default, Clone)]
+    pub struct Fresh(BTreeMap<char, usize>);
+
+    impl Fresh {
+        /// The indexes above every index of `now`.
+        #[must_use]
+        pub fn above(now: &Stored) -> Fresh {
+            let next = |list: &[usize]| list.iter().max().map_or(0, |max| max + 1);
+            Fresh(BTreeMap::from([
+                ('n', next(&now.notes)),
+                ('a', next(&now.authors)),
+                ('c', next(&now.comments)),
+                ('t', next(&now.tasks)),
+                ('l', next(&now.labels)),
+            ]))
+        }
+
+        /// A new index for a row whose name starts with `letter` (`n` for a note, `a`, `c`, `t`, `l`).
+        pub fn take(&mut self, letter: char) -> usize {
+            let next = self.0.entry(letter).or_default();
+            *next += 1;
+            *next - 1
+        }
+    }
+
+    /// The element of `list` that `seed` picks, or none when `list` is empty.
+    #[must_use]
+    pub fn pick(list: &[usize], seed: usize) -> Option<usize> {
+        (!list.is_empty()).then(|| list[seed % list.len()])
+    }
+
+    /// `op` moved to ids that exist (an update, a delete) or to a new id (an insert), and to link values that
+    /// exist, when there are such ids: without it most batches fail.
+    #[must_use]
+    pub fn fit(op: &Op, now: &Stored, fresh: &mut Fresh) -> Op {
+        let existing = |list: &[usize], seed: usize| pick(list, seed).unwrap_or(seed);
+        let link = |list: &[usize], seed: Option<usize>| seed.and_then(|seed| pick(list, seed));
+        let mut fitted = op.clone();
+        match &mut fitted {
+            Op::NoteInsert { note, author, parent, label, .. } => {
+                *note = fresh.take('n');
+                *author = existing(&now.authors, *author);
+                *parent = link(&now.notes, *parent);
+                *label = link(&now.labels, *label);
+            }
+            Op::NoteSet { note, set } => {
+                *note = existing(&now.notes, *note);
+                match set {
+                    NoteSet::Author(author) => *author = existing(&now.authors, *author),
+                    NoteSet::Parent(parent) => *parent = link(&now.notes, *parent),
+                    NoteSet::Label(label) => *label = link(&now.labels, *label),
+                    _ => {}
+                }
+            }
+            Op::NoteDelete { note } => *note = existing(&now.notes, *note),
+            Op::AuthorInsert { author, .. } => *author = fresh.take('a'),
+            Op::AuthorSet { author, .. } | Op::AuthorDelete { author } => *author = existing(&now.authors, *author),
+            Op::CommentInsert { comment, note, author, .. } => {
+                *comment = fresh.take('c');
+                *note = link(&now.notes, *note);
+                *author = link(&now.authors, *author);
+            }
+            Op::CommentSet { comment, set } => {
+                *comment = existing(&now.comments, *comment);
+                match set {
+                    CommentSet::Note(note) => *note = link(&now.notes, *note),
+                    CommentSet::Author(author) => *author = link(&now.authors, *author),
+                    _ => {}
+                }
+            }
+            Op::CommentDelete { comment } => *comment = existing(&now.comments, *comment),
+            Op::TaskInsert { task, note, .. } => {
+                *task = fresh.take('t');
+                *note = existing(&now.notes, *note);
+            }
+            Op::TaskMove { task, note } => {
+                *task = existing(&now.tasks, *task);
+                *note = existing(&now.notes, *note);
+            }
+            Op::TaskProject { task, .. } | Op::TaskDelete { task } => *task = existing(&now.tasks, *task),
+            Op::LabelInsert { label, .. } => *label = fresh.take('l'),
+            Op::LabelProject { label, .. } | Op::LabelDelete { label } => *label = existing(&now.labels, *label),
+            Op::MemberInsert { project, user } => {
+                let absent: Vec<(usize, usize)> = (0..PROJECTS.len())
+                    .flat_map(|p| (0..USERS.len()).map(move |u| (p, u)))
+                    .filter(|pair| !now.members.contains(pair))
+                    .collect();
+                if !absent.is_empty() {
+                    (*project, *user) = absent[(*project * USERS.len() + *user) % absent.len()];
+                }
+            }
+            Op::MemberDelete { project, user } => {
+                if !now.members.is_empty() {
+                    (*project, *user) = now.members[(*project * USERS.len() + *user) % now.members.len()];
+                }
+            }
+        }
+        fitted
+    }
+
+    /// The segments of a path from each collection (by short name): (segment, target collection's short name).
+    #[must_use]
+    pub fn segments(collection: &str) -> &'static [(&'static str, &'static str)] {
+        match collection {
+            "notes" => &[
+                ("author", "authors"),
+                ("parent", "notes"),
+                ("label", "labels"),
+                ("comments_via_note", "comments"),
+                ("tasks_via_note", "tasks"),
+                ("notes_via_parent", "notes"),
+            ],
+            "authors" => &[("notes_via_author", "notes"), ("comments_via_author", "comments")],
+            "comments" => &[("note", "notes"), ("author", "authors")],
+            "tasks" => &[("note", "notes")],
+            _ => &[],
+        }
+    }
+
+    /// Paths from `notes` that random walks reach less often: back, forward, back and the other shapes of
+    /// depth 3.
+    pub const FIXED_PATHS: [&str; 8] = [
+        "comments_via_note.author.notes_via_author",
+        "author.notes_via_author.comments_via_note",
+        "comments_via_note.author",
+        "notes_via_parent.comments_via_note.author",
+        "parent.parent.author",
+        "tasks_via_note",
+        "label",
+        "author.comments_via_author.note",
+    ];
+
+    /// How a path of a subscription of `notes` is made.
+    #[derive(Debug, Clone)]
+    pub enum PathKind {
+        /// A random walk: its depth seed, then one seed for each segment.
+        Walk(usize, [usize; 3]),
+        /// One of [`FIXED_PATHS`].
+        Fixed(usize),
+    }
+
+    /// The path of `kind`, from `notes`.
+    #[must_use]
+    pub fn path_of(kind: &PathKind) -> String {
+        match kind {
+            PathKind::Fixed(index) => FIXED_PATHS[index % FIXED_PATHS.len()].to_string(),
+            PathKind::Walk(depth, seeds) => {
+                let mut collection = "notes";
+                let mut path: Vec<&str> = Vec::new();
+                for seed in seeds.iter().take(1 + depth % 3) {
+                    let choices = segments(collection);
+                    if choices.is_empty() {
+                        break;
+                    }
+                    let (segment, target) = choices[seed % choices.len()];
+                    path.push(segment);
+                    collection = target;
+                }
+                path.join(".")
+            }
+        }
+    }
+
+    /// The segments of a path from `notes`: (from, segment, to), by short collection names.
+    ///
+    /// # Panics
+    ///
+    /// When a segment is not one of [`segments`].
+    #[must_use]
+    pub fn walk(path: &str) -> Vec<(&'static str, &'static str, &'static str)> {
+        let mut collection = "notes";
+        let mut out = Vec::new();
+        for segment in path.split('.') {
+            let &(name, target) = segments(collection).iter().find(|(name, _)| *name == segment).expect("a generated segment");
+            out.push((collection, name, target));
+            collection = target;
+        }
+        out
+    }
+
+    /// The shape of a path: `F` for a forward segment, `B` for a back one.
+    #[must_use]
+    pub fn shape(path: &str) -> String {
+        walk(path).iter().map(|(_, segment, _)| if segment.contains("_via_") { 'B' } else { 'F' }).collect()
+    }
+
+    /// The first rows of a case, one commit: the authors, the labels, notes of each author (a chain of parents),
+    /// three comments of n0 and one of n1, two tasks, and memberships, so that every node has rows from the start.
+    #[must_use]
+    pub fn first_rows() -> Vec<Op> {
+        let mut first: Vec<Op> =
+            (0..AUTHOR_IDS).map(|author| Op::AuthorInsert { author, user: author, private: author == 2, secret: Some(0) }).collect();
+        first.extend((0..LABEL_IDS).map(|label| Op::LabelInsert { label, project: label }));
+        first.extend((0..4).map(|note| Op::NoteInsert {
+            note,
+            title: note % TITLES.len(),
+            rank: Some(i64::try_from(note).expect("a small index") - 1),
+            owner: note % USERS.len(),
+            private: note == 3,
+            author: note % AUTHOR_IDS,
+            parent: note.checked_sub(1),
+            label: Some(note % LABEL_IDS),
+        }));
+        first.extend([0, 0, 0, 1].into_iter().enumerate().map(|(comment, note)| Op::CommentInsert {
+            comment: comment * 2 + 1,
+            note: Some(note),
+            author: Some(comment % AUTHOR_IDS),
+            owner: comment % USERS.len(),
+            private: comment == 2,
+        }));
+        first.extend([Op::TaskInsert { task: 0, note: 0, project: 0 }, Op::TaskInsert { task: 1, note: 1, project: 1 }]);
+        first.extend([Op::MemberInsert { project: 0, user: 0 }, Op::MemberInsert { project: 1, user: 1 }]);
+        first
+    }
+
+    /// The filters of a root of `notes`: none, on the rule fields, on the window fields, and on a link.
+    #[must_use]
+    pub fn filter_json(index: usize) -> Value {
+        match index {
+            0 => Value::Null,
+            1 => json!({"private": {"_eq": false}}),
+            2 => json!({"rank": {"_gte": 0}}),
+            3 => json!({"title": {"_in": ["a", "b"]}}),
+            4 => json!({"owner": {"_eq": user_id(1)}}),
+            _ => json!({"author": {"_eq": author_id(0)}}),
         }
     }
 }

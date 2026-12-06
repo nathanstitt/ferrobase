@@ -1,0 +1,46 @@
+# scripts/q1-codegen-trace.sh ios   (no codegen step)
+uniwind in QuickJS: bundle 64 ms, total 132 ms
+wrote /tmp/s2-trace-ios/bundle.js (46 warnings)
+flow smoke: 10 steps completed, 0 failed
+flow location-ios: 5 steps completed, 0 failed
+flow styled: 5 steps completed, 0 failed
+flow native-views: 4 steps completed, 1 failed
+--- components built at run time from the native view config (count of log lines):
+   1 spike-codegen-fallback] ActivityIndicatorView
+   5 spike-codegen-fallback] AndroidHorizontalScrollContentView
+   1 spike-codegen-fallback] AndroidSwipeRefreshLayout
+   1 spike-codegen-fallback] AndroidSwitch
+   1 spike-codegen-fallback] ModalHostView
+   1 spike-codegen-fallback] PullToRefreshView
+   1 spike-codegen-fallback] RNSFullWindowOverlay
+   1 spike-codegen-fallback] RNSModalScreen
+   1 spike-codegen-fallback] RNSSafeAreaView
+   1 spike-codegen-fallback] RNSScreen
+   1 spike-codegen-fallback] RNSScreenContainer
+   1 spike-codegen-fallback] RNSScreenContentWrapper
+   1 spike-codegen-fallback] RNSScreenFooter
+   1 spike-codegen-fallback] RNSScreenNavigationContainer
+   1 spike-codegen-fallback] RNSScreenStack
+   1 spike-codegen-fallback] RNSScreenStackHeaderConfig
+   1 spike-codegen-fallback] RNSScreenStackHeaderSubview
+   1 spike-codegen-fallback] RNSSearchBar
+   1 spike-codegen-fallback] RNSTabsBottomAccessory
+   1 spike-codegen-fallback] RNSTabsBottomAccessoryContent
+   1 spike-codegen-fallback] RNSTabsHostIOS
+   1 spike-codegen-fallback] RNSTabsScreenIOS
+   1 spike-codegen-fallback] SafeAreaView
+   1 spike-codegen-fallback] Switch
+--- view-config errors:
+   1 [spike-native-views] err:modal-open: View config not found for component `ModalHostView`
+   1 [spike-native-views] err:refresh: View config not found for component `PullToRefreshView`
+   1 [spike-native-views] err:safearea: View config not found for component `SafeAreaView`
+   1 [spike-native-views] err:screens: View config not found for component `RNSScreenContainer`
+   1 [spike-native-views] err:spinner: View config not found for component `ActivityIndicatorView`
+   1 [spike-native-views] err:switch: View config not found for component `RCTSwitch`
+ios: exit 1
+--- native-views flow:
+Launch app "${APP_ID}" with clear state... COMPLETED
+Tap on id: go-native-views... COMPLETED
+Assert that "(ok|err):switch" is visible... COMPLETED
+Take screenshot native-views... COMPLETED
+Assert that "ok:switch" is visible... FAILED

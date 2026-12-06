@@ -1,0 +1,16 @@
+# iOS simulator (iOS 26.5), Fixture-phone-sim.app (NSAllowsLocalNetworking=true, NSAllowsArbitraryLoads=false), deep link fixture:///?server=<url>; log show, process Fixture
+# a public name and a public IP over http are refused by ATS (-1022) before any connection; a .local name passes ATS (nothing listens on port 5999: 'Could not connect').
+# the private LAN address over http passes: see ../q7-http-dryrun-ios-sim/ (simulator) and ../q7-http-ios-device-prime/ (real iPhone)
+== deep link server=http://example.com
+2026-12-05 10:27:30.007 E  Fixture[15953:e8b5c8] [com.facebook.react.log:javascript] [spike-upd] check-start url=http://example.com/hbc-99
+2026-12-05 10:27:30.017 E  Fixture[15953:e8b5b2] [com.apple.CFNetwork:Default] Cannot start load of Task <449F8DFE-7DBF-4ECC-A433-A387D2064E02>.<1> since it does not conform to ATS policy
+2026-12-05 10:27:30.021 E  Fixture[15953:e8b5b2] [com.apple.CFNetwork:Default] Task <449F8DFE-7DBF-4ECC-A433-A387D2064E02>.<1> finished with error [-1022] Error Domain=NSURLErrorDomain Code=-1022 "The resource could not be loaded because the App Transport Security policy requires the use of a secure connection." UserInfo={NSLoca
+2026-12-05 10:27:30.021 E  Fixture[15953:e8b5c8] [com.facebook.react.log:javascript] [spike-upd] error Network request failed: The resource could not be loaded because the App Transport Security policy requires the use of a secure connection.
+== deep link server=http://93.184.215.14
+2026-12-05 10:27:42.448 E  Fixture[16148:e8c13c] [com.facebook.react.log:javascript] [spike-upd] check-start url=http://93.184.215.14/hbc-99
+2026-12-05 10:27:42.456 E  Fixture[16148:e8c123] [com.apple.CFNetwork:Default] Cannot start load of Task <E57180C1-C93A-4E4A-B7FD-7A561395CA35>.<1> since it does not conform to ATS policy
+2026-12-05 10:27:42.457 E  Fixture[16148:e8c121] [com.apple.CFNetwork:Default] Task <E57180C1-C93A-4E4A-B7FD-7A561395CA35>.<1> finished with error [-1022] Error Domain=NSURLErrorDomain Code=-1022 "The resource could not be loaded because the App Transport Security policy requires the use of a secure connection." UserInfo={NSLoca
+2026-12-05 10:27:42.457 E  Fixture[16148:e8c13c] [com.facebook.react.log:javascript] [spike-upd] error Network request failed: The resource could not be loaded because the App Transport Security policy requires the use of a secure connection.
+== deep link server=http://charlie-brown.local:5999
+2026-12-05 10:27:54.588 E  Fixture[16318:e8cb49] [com.facebook.react.log:javascript] [spike-upd] check-start url=http://charlie-brown.local:5999/hbc-99
+2026-12-05 10:27:54.658 E  Fixture[16318:e8cb49] [com.facebook.react.log:javascript] [spike-upd] error Network request failed: Could not connect to the server.

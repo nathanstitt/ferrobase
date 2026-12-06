@@ -398,17 +398,29 @@ export function json(options?: FieldOptions<unknown>): AnySpec {
     return spec(withDefault({ type: 'json', required: options?.required === true }, options), options?.unique)
 }
 
-export function relation<O extends FieldOptions<string> & { onDelete?: OnDelete } = {}>(
-    target: string,
+declare const relationTarget: unique symbol
+
+/**
+ * The target of a relation field, for the type system only (no run-time value). `relation('authors')` is a
+ * `RelationSpec<'authors'>`: the expand paths of a collection (`ExpandPath`) are read from it.
+ */
+export interface RelationSpec<T extends string> {
+    readonly [relationTarget]: T
+}
+
+/** A link to a row of `target`: a collection of this schema by its name, else a core collection (`'users'`). */
+export function relation<const T extends string, O extends FieldOptions<string> & { onDelete?: OnDelete } = {}>(
+    target: T,
     options?: O
-): FieldSpec<string, IsRequired<O>, HasDefault<O>, 'equality'> {
+): FieldSpec<string, IsRequired<O>, HasDefault<O>, 'equality'> & RelationSpec<T> {
     const compiled: CompiledField = {
         type: 'relation',
         target,
         onDelete: options?.onDelete ?? 'restrict',
         required: options?.required === true,
     }
-    return spec(withDefault(compiled, options), options?.unique)
+    // `spec` gives the same plain object as for every field: the target is a phantom type, as the value type is.
+    return spec(withDefault(compiled, options), options?.unique) as FieldSpec<string, IsRequired<O>, HasDefault<O>, 'equality'> & RelationSpec<T>
 }
 
 // ---- Collections ----
@@ -475,12 +487,26 @@ export interface CollectionDefinition<F extends FieldMap = FieldMap, H extends P
 
 export type SchemaDefinition = Record<string, CollectionDefinition<FieldMap, PropertyKey, never>>
 
-/** A collection in the result of `defineSchema`: its name and compiled definition, and its row type for the type system. */
-export interface CollectionHandle<F extends FieldMap = FieldMap, H extends PropertyKey = PropertyKey> {
+declare const nameType: unique symbol
+declare const schemaType: unique symbol
+
+/**
+ * A collection in the result of `defineSchema`: its name and compiled definition, and its row type for the type
+ * system. The type parameters have no run-time value: `F` is the fields, `H` the fields that have a read rule, `N`
+ * the collection's name and `S` the definitions of its schema (for the back-relations of `ExpandPath`). A handle
+ * of an unknown collection (`CollectionHandle` with no arguments) has no expand paths.
+ *
+ * @example
+ * const schema = defineSchema({ notes: collection({ fields: { title: text() } }) })
+ * // typeof schema.notes is CollectionHandle<{ title: ... }, never, 'notes', { notes: ... }>
+ */
+export interface CollectionHandle<F extends FieldMap = FieldMap, H extends PropertyKey = PropertyKey, N extends string = string, S = unknown> {
     readonly name: string
     readonly compiled: CompiledCollection
     readonly [fieldsType]: F
     readonly [readRulesType]: H
+    readonly [nameType]: N
+    readonly [schemaType]: S
 }
 
 const ORDERINGS: readonly string[] = ['lt', 'lte', 'gt', 'gte']
@@ -804,6 +830,66 @@ export type InferInsert<C extends { readonly [fieldsType]: FieldMap }> = Simplif
     }
 >
 
+// ---- Expand paths ----
+//
+// The types are not recursive: a recursive alias with a depth counter fails with TS2589 (fact X6). `Graph` is
+// built once for each schema; then each depth is its own alias over the one before it.
+
+/** The target of a relation spec; never for a field that is not a relation. */
+type TargetOf<Spec> = Spec extends { readonly [relationTarget]: infer T extends string } ? T : never
+
+/**
+ * The forward segment of field `K` with target `T`, as `[segment, next collection]`. The next collection of the
+ * core `users` (a target that the schema does not have) is never: core has no relations. A field that has a read
+ * rule (in `H`) is no segment: the expansion would tell which row the hidden value names.
+ */
+type ForwardSegment<S, K extends string, T, H> = K extends H ? never : [T] extends [never] ? never : T extends keyof S ? [K, T] : T extends 'users' ? [K, never] : never
+
+type ForwardSegments<S, D> = { [K in keyof FieldsOf<D> & string]: ForwardSegment<S, K, TargetOf<FieldsOf<D>[K]>, ReadRulesOf<D>> }[keyof FieldsOf<D> & string]
+
+/**
+ * A relation field `K` of collection `M` with target `T`, as `[target, back segment, child]`. A field that is
+ * not a relation (target never) is no link: the guard `[T] extends [never]` drops it here, because
+ * `BackSegments` tests `L[0] extends N`, and `never extends N` is true (fact X6: without the guard every field
+ * of every collection is a back segment, and 50 collections take 79 s). A field that has a read rule (in `H`)
+ * is no link either.
+ */
+type BackLink<M extends string, K extends string, T, H> = K extends H ? never : [T] extends [never] ? never : [T, `${M}_via_${K}`, M]
+
+/** Every back link of schema `S`, once for each schema (not once for each collection). */
+type BackLinks<S> = {
+    [M in keyof S & string]: { [K in keyof FieldsOf<S[M]> & string]: BackLink<M, K, TargetOf<FieldsOf<S[M]>[K]>, ReadRulesOf<S[M]>> }[keyof FieldsOf<S[M]> & string]
+}[keyof S & string]
+
+/** The back segments of collection `N`, as `[segment, child]`: the back links `L` whose target is `N`. */
+type BackSegments<L, N> = L extends [unknown, string, string] ? (L[0] extends N ? [L[1], L[2]] : never) : never
+
+/** For each collection of schema `S`: each segment and the collection that it leads to. */
+type Graph<S> = { [N in keyof S & string]: { [P in ForwardSegments<S, S[N]> | BackSegments<BackLinks<S>, N> as P[0]]: P[1] } }
+
+type Depth1<G> = { [N in keyof G]: keyof G[N] & string }
+type Depth2<G> = { [N in keyof G]: { [K in keyof G[N] & string]: K | `${K}.${Depth1<G>[G[N][K] & keyof G]}` }[keyof G[N] & string] }
+type Depth3<G> = { [N in keyof G]: { [K in keyof G[N] & string]: K | `${K}.${Depth2<G>[G[N][K] & keyof G]}` }[keyof G[N] & string] }
+
+type PathsOf<D, N> = N extends keyof D ? D[N] : never
+
+/**
+ * Every expand path of a collection handle, to depth 3 (the server's `MAX_EXPAND_DEPTH`): segments joined with
+ * `.`. A segment is a forward relation field of the collection (`author`), or a back-relation
+ * `<collection>_via_<field>` for a relation field of a collection of the same schema that targets it
+ * (`comments_via_note`). A link field with a read rule is no segment. A core collection has no segments, and a
+ * relation to `users` ends the path. The types cannot see two rules of the server: a back field needs an index,
+ * and a segment that more than one relation could name (a name with `_via_` in it) is refused.
+ *
+ * @example
+ * const schema = defineSchema({
+ *     notes: collection({ fields: { author: relation('authors') } }),
+ *     authors: collection({ fields: { name: text() } }),
+ * })
+ * type P = ExpandPath<typeof schema.authors> // 'notes_via_author' | 'notes_via_author.author' | 'notes_via_author.author.notes_via_author'
+ */
+export type ExpandPath<C extends CollectionHandle> = PathsOf<Depth3<Graph<C[typeof schemaType]>>, C[typeof nameType]>
+
 // ---- Filters of aggregates ----
 
 /**
@@ -963,7 +1049,7 @@ export function compileFilter<C extends CollectionHandle>(handle: C, where: (row
 // ---- defineSchema ----
 
 type Handles<S extends SchemaDefinition> = {
-    readonly [K in keyof S & string]: S[K] extends CollectionDefinition<infer F> ? CollectionHandle<F, S[K][typeof readRulesType]> : never
+    readonly [K in keyof S & string]: S[K] extends CollectionDefinition<infer F> ? CollectionHandle<F, S[K][typeof readRulesType], K, S> : never
 }
 
 export type Schema<S extends SchemaDefinition> = Handles<S> & {

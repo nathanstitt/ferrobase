@@ -1,0 +1,11 @@
+2026-12-01 14:50:20.152 E  Fixture[14676:266d25e] [com.facebook.react.log:javascript] [spike-upd] start label=v1 updateId=f39e9a85-0e70-431f-a659-855779162bfb embedded=true createdAt=2026-12-01T18:30:14.684Z runtimeVersion=spike-1 hbc=99 bundleId=
+2026-12-01 14:50:37.943 E  Fixture[15010:266de58] [com.facebook.react.log:javascript] [spike-upd] start label=v1 updateId=f39e9a85-0e70-431f-a659-855779162bfb embedded=true createdAt=2026-12-01T18:30:14.684Z runtimeVersion=spike-1 hbc=99 bundleId=
+2026-12-01 14:50:40.039 E  Fixture[15010:266de58] [com.facebook.react.log:javascript] [spike-upd] check-start (button)
+2026-12-01 14:50:40.058 E  Fixture[15010:266de58] [com.facebook.react.log:javascript] [spike-upd] check available id=4a874748-c83b-456b-a80f-b25fcded2314
+2026-12-01 14:50:40.107 E  Fixture[15010:266de58] [com.facebook.react.log:javascript] [spike-upd] fetch fetched
+2026-12-01 14:50:40.107 E  Fixture[15010:266de58] [com.facebook.react.log:javascript] [spike-upd] reload
+2026-12-01 14:50:40.140 E  Fixture[15010:266dfee] [com.facebook.react.log:javascript] [spike-upd] start label=v2 updateId=4a874748-c83b-456b-a80f-b25fcded2314 embedded=false createdAt=2026-12-01T20:44:16.000Z runtimeVersion=spike-1 hbc=99 bundleId=fixture-v2
+2026-12-01 14:50:10.830 E  Fixture[14556:266ccfa] [com.facebook.react.log:javascript] [spike-upd] start label=v1 updateId=f39e9a85-0e70-431f-a659-855779162bfb embedded=true createdAt=2026-12-01T18:30:14.684Z runtimeVersion=spike-1 hbc=99 bundleId=
+2026-12-01 14:50:12.789 E  Fixture[14556:266ccfa] [com.facebook.react.log:javascript] [spike-upd] check-start (button)
+2026-12-01 14:50:12.805 E  Fixture[14556:266ccfa] [com.facebook.react.log:javascript] [spike-upd] check available id=4a874748-c83b-456b-a80f-b25fcded2314
+2026-12-01 14:50:12.820 E  Fixture[14556:266ccfa] [com.facebook.react.log:javascript] [spike-upd] error E_UPDATES_CHECK Updates.fetch: the update server could not be reached.

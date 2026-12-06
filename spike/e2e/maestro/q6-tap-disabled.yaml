@@ -1,0 +1,5 @@
+# Spike 2, Q6: tap the disabled button (a disabled Pressable gets no press).
+appId: ${APP_ID}
+---
+- tapOn:
+    id: "q6-disabled"

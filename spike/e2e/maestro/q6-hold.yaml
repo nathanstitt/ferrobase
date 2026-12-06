@@ -1,0 +1,5 @@
+# Spike 2, Q6: press and hold the q6-press button (active: while pressed).
+appId: ${APP_ID}
+---
+- longPressOn:
+    id: "q6-press"

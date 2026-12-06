@@ -1,0 +1,6 @@
+12-01 14:12:36.349 E/ReactNativeJS( 4275): [spike-upd] start label=A updateId=29e24dca59165b0f5e3f embedded=false createdAt=2026-12-01T20:10:59.000Z runtimeVersion=0351b02325de91f4a17a hbc=99 bundleId=29e24dca59165b0f5e3f
+12-01 14:12:36.350 E/unknown:ReactNative( 4275): console.error: [spike-upd] start label=A updateId=29e24dca59165b0f5e3f embedded=false createdAt=2026-12-01T20:10:59.000Z runtimeVersion=0351b02325de91f4a17a hbc=99 bundleId=29e24dca59165b0f5e3f, stack:
+12-01 14:12:36.389 E/ReactNativeJS( 4275): [spike-upd] check-start url=http://localhost:4180/hbc-99
+12-01 14:12:36.398 E/unknown:ReactNative( 4275): console.error: [spike-upd] check-start url=http://localhost:4180/hbc-99, stack:
+12-01 14:12:36.861 E/ReactNativeJS( 4275): [spike-upd] check none
+12-01 14:12:36.862 E/unknown:ReactNative( 4275): console.error: [spike-upd] check none, stack:

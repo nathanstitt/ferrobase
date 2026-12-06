@@ -1,0 +1,9 @@
+# Spike 2, Q2: a URL parse in react-native-url-polyfill 2 (whatwg-url-without-unicode) gives the expected text.
+# Run: maestro test -e APP_ID=org.ferrobase.spike.fixture spike/e2e/maestro/depfix.yaml
+appId: ${APP_ID}
+---
+- launchApp:
+    clearState: true
+- tapOn:
+    id: "go-depfix"
+- assertVisible: "url:/%C3%A9:1"

@@ -1,0 +1,16 @@
+12-01 14:16:30.440 E/ReactNativeJS( 5770): [spike-upd] start label=A updateId=29e24dca59165b0f5e3f embedded=false createdAt=2026-12-01T20:10:59.000Z runtimeVersion=0351b02325de91f4a17a hbc=99 bundleId=29e24dca59165b0f5e3f
+12-01 14:16:30.441 E/unknown:ReactNative( 5770): console.error: [spike-upd] start label=A updateId=29e24dca59165b0f5e3f embedded=false createdAt=2026-12-01T20:10:59.000Z runtimeVersion=0351b02325de91f4a17a hbc=99 bundleId=29e24dca59165b0f5e3f, stack:
+12-01 14:16:30.466 E/ReactNativeJS( 5770): [spike-upd] check-start url=http://localhost:4180/hbc-99
+12-01 14:16:30.467 E/unknown:ReactNative( 5770): console.error: [spike-upd] check-start url=http://localhost:4180/hbc-99, stack:
+12-01 14:16:30.641 E/ReactNativeJS( 5770): [spike-upd] check available id=15a2150c73f36f3e4975
+12-01 14:16:30.642 E/unknown:ReactNative( 5770): console.error: [spike-upd] check available id=15a2150c73f36f3e4975, stack:
+12-01 14:16:30.701 E/ReactNativeJS( 5770): [spike-upd] fetch fetched id=15a2150c73f36f3e4975
+12-01 14:16:30.701 E/ReactNativeJS( 5770): [spike-upd] reload
+12-01 14:16:30.701 E/unknown:ReactNative( 5770): console.error: [spike-upd] fetch fetched id=15a2150c73f36f3e4975, stack:
+12-01 14:16:30.701 E/unknown:ReactNative( 5770): console.error: [spike-upd] reload, stack:
+12-01 14:16:31.145 E/ReactNativeJS( 5770): [spike-upd] start label=B updateId=15a2150c73f36f3e4975 embedded=false createdAt=2026-12-01T21:10:59.000Z runtimeVersion=0351b02325de91f4a17a hbc=99 bundleId=15a2150c73f36f3e4975
+12-01 14:16:31.146 E/unknown:ReactNative( 5770): console.error: [spike-upd] start label=B updateId=15a2150c73f36f3e4975 embedded=false createdAt=2026-12-01T21:10:59.000Z runtimeVersion=0351b02325de91f4a17a hbc=99 bundleId=15a2150c73f36f3e4975, stack:
+12-01 14:16:31.178 E/ReactNativeJS( 5770): [spike-upd] check-start url=http://localhost:4180/hbc-99
+12-01 14:16:31.178 E/unknown:ReactNative( 5770): console.error: [spike-upd] check-start url=http://localhost:4180/hbc-99, stack:
+12-01 14:16:31.199 E/ReactNativeJS( 5770): [spike-upd] check none
+12-01 14:16:31.199 E/unknown:ReactNative( 5770): console.error: [spike-upd] check none, stack:

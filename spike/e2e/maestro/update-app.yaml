@@ -1,0 +1,7 @@
+# Spike 2, Task 6: the app is running (started by the script with a deep link); the server answered "update the app".
+appId: ${APP_ID}
+---
+- extendedWaitUntil:
+    visible: "Update the app.*"
+    timeout: 20000
+- takeScreenshot: update-app

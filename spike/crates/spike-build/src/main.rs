@@ -1,13 +1,16 @@
+mod bundle_id;
 mod compiler_bench;
 mod dev;
 mod hermes;
 mod native;
+mod depfix;
 mod publish;
 mod serve;
 mod swcx;
 mod tailwind_probe;
 mod tailwind_rust_probe;
 mod uniwind_probe;
+mod uniwind_native;
 mod web;
 
 use std::path::PathBuf;
@@ -44,6 +47,14 @@ async fn main() -> anyhow::Result<()> {
             };
             native::build(&app, &platform, &out, !flag("--no-minify"), !flag("--no-lower-loops"), css_module, flag("--react-compiler")).await
         }
+        Some("codegen") => {
+            // Q1 (spike 2): `codegen --in <spec> [--reprint]`. Without --reprint: runs swc_react_native_codegen.
+            // With --reprint: only parses and prints, to put Babel's output in the same printed form.
+            let input = PathBuf::from(required(&args, "--in")?);
+            let code = std::fs::read_to_string(&input)?;
+            print!("{}", swcx::codegen(&input.display().to_string(), &code, args.iter().any(|a| a == "--reprint"))?);
+            Ok(())
+        }
         Some("hermes") => {
             if args.iter().any(|a| a == "--list") {
                 for version in hermes::versions() {
@@ -72,6 +83,12 @@ async fn main() -> anyhow::Result<()> {
             let app = PathBuf::from(required(&args, "--app")?).canonicalize()?;
             dev::hmr_probe(&app, &PathBuf::from("/tmp/spike-hmr")).await
         }
+        Some("bundle-id") => {
+            let app = PathBuf::from(required(&args, "--app")?).canonicalize()?;
+            let version: u32 = required(&args, "--bytecode-version")?.parse()?;
+            println!("{}", bundle_id::compute(&app, &required(&args, "--platform")?, version)?);
+            Ok(())
+        }
         Some("publish") => {
             let assets_dir = arg(&args, "--assets-dir").map(PathBuf::from);
             let id = publish::publish(
@@ -82,6 +99,8 @@ async fn main() -> anyhow::Result<()> {
                     bundle: &PathBuf::from(required(&args, "--bundle")?),
                     assets_dir: assets_dir.as_deref(),
                     bundle_id: &arg(&args, "--bundle-id").unwrap_or_default(),
+                    id: arg(&args, "--id").as_deref(),
+                    created_at: arg(&args, "--created-at").as_deref(),
                 },
             )?;
             println!("{id}");
@@ -102,6 +121,35 @@ async fn main() -> anyhow::Result<()> {
             let (code, themes) = (value["code"].as_str().unwrap_or(""), value["themes"].as_str().unwrap_or("[]"));
             let module = format!("const {{ Uniwind }} = require('uniwind');Uniwind.__reinit(rt => {code}, {themes}, 'spike');");
             std::fs::write(required(&args, "--out")?, module)?;
+            Ok(())
+        }
+        Some("uniwind-native") => {
+            // Q6 (spike 2): uniwind's native style module, as its Metro transformer writes it, with no Node.
+            // --debug-dir <dir> also writes the artifact, Tailwind's CSS and uniwind's console lines.
+            let app = PathBuf::from(required(&args, "--app")?).canonicalize()?;
+            let platform = required(&args, "--platform")?;
+            let styles = uniwind_native::build(&app, &platform, "./global.css").await?;
+            std::fs::write(required(&args, "--out")?, &styles.module)?;
+            if let Some(dir) = arg(&args, "--debug-dir") {
+                let dir = PathBuf::from(dir);
+                std::fs::create_dir_all(&dir)?;
+                std::fs::write(dir.join("uniwind.css"), &styles.artifact)?;
+                std::fs::write(dir.join(format!("{platform}.tailwind.css")), &styles.tailwind_css)?;
+                std::fs::write(dir.join(format!("{platform}.log.txt")), styles.log.join("\n"))?;
+            }
+            eprintln!(
+                "uniwind native ({platform}): {} bytes, {} candidates, Tailwind {}; {}; {} console lines",
+                styles.module.len(),
+                styles.candidates,
+                styles.tailwind_version,
+                styles.timings,
+                styles.log.len()
+            );
+            Ok(())
+        }
+        Some("css-ast") => {
+            // Q6: the Lightning CSS crate's AST as the adapter gives it to uniwind's code (JSON).
+            print!("{}", uniwind_native::parse_css(&std::fs::read_to_string(args.get(1).ok_or_else(|| anyhow::anyhow!("missing file"))?)?));
             Ok(())
         }
         Some("tailwind-rust-probe") => {

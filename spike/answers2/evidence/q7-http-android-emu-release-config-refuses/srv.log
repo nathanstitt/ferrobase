@@ -1,0 +1,2 @@
+# the HTTP server's request log: only the Mac's own readiness probe (GET /), no request from the emulator
+2026-12-05T16:20:58.558Z GET / 404 0 0ms

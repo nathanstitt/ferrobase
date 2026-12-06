@@ -1,0 +1,26 @@
+# One's applyBuiltInPatches (Node, reference) on the probe app: files patched per package
+   4 @react-native-masked-view/masked-view
+ 192 @sentry/react-native
+   1 react-native
+   2 react-native-gesture-handler
+  11 react-native-maps
+  70 react-native-vector-icons
+   1 react-native-web
+  16 react-native-webview
+   1 whatwg-url-without-unicode
+# warnings printed by One
+  ⚠ Patch transform failed for react-native-vector-icons in ./lib/NativeRNVectorIcons.js, skipping non-critical patch: Error: Flow is not supported
+[vxrn] patch for whatwg-url-without-unicode matched nothing in ./webidl2js-wrapper.js — it is stale and is no longer protecting anything
+[vxrn] patch for whatwg-url-without-unicode matched nothing in ./index.js — it is stale and is no longer protecting anything
+[vxrn] patch for whatwg-url-without-unicode matched nothing in ./lib/URL-impl.js — it is stale and is no longer protecting anything
+[vxrn] patch for whatwg-url-without-unicode matched nothing in ./lib/URL.js — it is stale and is no longer protecting anything
+[vxrn] patch for whatwg-url-without-unicode matched nothing in ./lib/URLSearchParams-impl.js — it is stale and is no longer protecting anything
+[vxrn] patch for whatwg-url-without-unicode matched nothing in ./lib/URLSearchParams.js — it is stale and is no longer protecting anything
+[vxrn] patch for whatwg-url-without-unicode matched nothing in ./lib/infra.js — it is stale and is no longer protecting anything
+[vxrn] patch for whatwg-url-without-unicode matched nothing in ./lib/utils.js — it is stale and is no longer protecting anything
+[vxrn] patch for whatwg-url-without-unicode matched nothing in ./lib/urlencoded.js — it is stale and is no longer protecting anything
+# fixture bundles: patched node_modules (after one prebuild) vs clean install
+8dcb0478319a5bf1a6f3caf0a2cb0d342cd1b2fda9f3b377ca2294e06d5544f4  fixture-ios/bundle.js
+8dcb0478319a5bf1a6f3caf0a2cb0d342cd1b2fda9f3b377ca2294e06d5544f4  fixture-pristine-ios/bundle.js
+bcd9d21c9e33433925a2e1f09ead5854fd58ce1cb5b5d4b8e3b0aca451302081  fixture-android/bundle.js
+bcd9d21c9e33433925a2e1f09ead5854fd58ce1cb5b5d4b8e3b0aca451302081  fixture-pristine-android/bundle.js

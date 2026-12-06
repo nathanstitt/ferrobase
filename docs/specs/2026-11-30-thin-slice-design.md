@@ -86,7 +86,7 @@ Crate boundaries: `ferrobase-data` knows nothing about the network or JS. `ferro
 ```
 
 - Field types: `text`, `int`, `real`, `bool`. Each collection has a `text` primary key `id`, made by the client.
-- Each collection's table has one column that is not a field: `_version` (integer, +1 on each write). The package's migration declares it (`_version INTEGER NOT NULL DEFAULT 1`); the server does not add it.
+- Each collection's table has one column that is not a field: `_version` (integer, +1 on each write). The package's migration declares it (`_version INTEGER NOT NULL DEFAULT 1`); the server does not add it. (Later, spec 2b section 11.4: an insert of an id that the server remembers as deleted starts above the deleted row's version.)
 - A rule that is absent denies the operation.
 - At start, after the migrations, the server checks each collection of the schema: it must have a table, a column for each field, and `_version`. If one is missing, the server stops with an error that names the collection and the column.
 

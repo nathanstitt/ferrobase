@@ -188,15 +188,15 @@ Part 1b built this section; its spec is `docs/specs/2026-12-01-data-core-1b-rule
 - One WebSocket for each client. It carries queries, changes, writes, RPC, channels, and Yjs updates, multiplexed by channel.
 - File upload and download use plain HTTP.
 - Auth: the client sends its access token in the first message, with its bundle id and schema version.
-- The first message also carries the protocol version. A server serves a range of versions and refuses another version with a stable error code (part 2a).
+- The first message also carries the protocol version. A server serves one version (now 4) and refuses another version with a stable error code (`unsupported_protocol`, part 2a).
 
 ### Queries
 
 - The client sends a structured query: one collection, a `where` expression tree, `orderBy`, `limit`, `offset`, and a cursor. This matches TanStack DB on-demand sync (`loadSubset`).
 - Ordered and limited queries are built (part 2a): `orderBy` on up to 3 fields and `limit` up to 1000. The server serves an ordered query as a window: every matching row from the start of the order up to a fixed end value of the first order field. The adapter folds a cursor and an `offset` into this form.
-- Related rows can be requested as in the `expand` of PocketBase and pbtsdb (part 2b, decided): the pbtsdb names `fetchRelations` and `alwaysFetchRelations`; the relations come from the schema; forward relations and back-relations (`x_via_y`); a depth of 3 at most; at most 1000 rows for each back-relation. The adapter copies each expanded row into its own TanStack DB collection, as pbtsdb does. Each expanded row is under its own read rule and field rules. A change of an expanded row reaches the client.
+- Related rows are built (part 2b-2, revised by the keys spec of 2026-12-04, Part B), with the pbtsdb names `fetchRelations` and `alwaysFetchRelations`: forward relations and back-relations (`x_via_y`), to a depth of 3. The client owns the membership: it files the link values of the rows that it holds into key sets and keeps the related rows live through key subscriptions (a `sub` with `keys`, changed by `keys` frames and answered by `keyed`), one for each target collection, field and set of paths. The server keeps no membership. `expand` on a `sub` is only a prefetch: the server sends the related rows of an answer's rows (`expanded`), under each collection's own read rule and field rules, at most 1000 children of one parent, and forgets them. The adapter files each row into its own TanStack DB collection, and the lazy loads of a join or an include go to the same key subscriptions, with no limit of 100 keys. A subscription with `expand` resumes with a delta, as any other.
 - Counts and aggregates are a separate live aggregate query (part 2b-1, built): count, sum, avg, min and max; one collection; a `where`; at most 2 `groupBy` fields. The read rule applies, and a field that has a read rule cannot be aggregated. The result is a small live collection. The server runs a dirty aggregate again at most once every 250 ms, so a count can lag a list for a moment.
-- The protocol version is 3: a `where` and a rule are JSON in the spelling of Hasura (`{"owner": {"_eq": {"_user": "id"}}}`), see the 2b revised spec, section 5.
+- The protocol version is 4: a `where` and a rule are JSON in the spelling of Hasura (`{"owner": {"_eq": {"_user": "id"}}}`), see the 2b revised spec, section 5; version 4 adds key subscriptions (sections 8 and 9 of that spec).
 - The server converts the tree to SQL with bound values and adds the access rules, also for expanded rows.
 
 ### Subscriptions
@@ -237,7 +237,7 @@ A rule can read other tables (for example, "the user is a member of this project
 
 - There is no change log. The client keeps one number for each subscription: the last commit sequence number that it applied. After a reconnect it sends that number (part 2a).
 - Each row has a system column `_seq`: the number of the commit that last changed it. A delete leaves a tombstone (the collection, the id and the number; no field). The trim removes old tombstones and raises the horizon: the number below which a reconnect is not complete.
-- The server answers with a delta (the rows changed after the number, and deletes) when the session is the same (database, schema, user and role), the number is at or above the horizon and not above the current number, the read rule of the collection has no `exists`, and the delta has at most 10 000 entries. Else it sends a full snapshot.
+- The server answers with a delta (the rows changed after the number, and deletes) when the session is the same (database, schema, user and role), the number is at or above the horizon and not above the current number, the read rule of the collection has no `exists`, and the delta has at most 10 000 entries. Else it sends a full snapshot. A subscription with `expand` and a key subscription also resume with a delta (keys spec, section 12).
 - The accepted cost: the server cannot know which rows the client held, so the delta has a delete for each row that changed and does not match now, and for each row that was deleted. A client can learn that a row with such an id exists or existed; no field is sent.
 
 ### Yjs
@@ -370,7 +370,8 @@ The Ferrobase client shell, the client code of the installed packages, and the d
 5. Run the React Native transforms with Rust crates (spike Q2):
    - Flow strip of `react-native` and `@react-native` with SWC's Flow parser.
    - Worklets (Reanimated) with a worklets crate. TypeScript is stripped before it.
-   - View-config codegen with a codegen crate (not yet proved).
+   - View-config codegen with the `swc_react_native_codegen` crate, before the Flow strip, with a Babel snapshot test (spike 2 Q1).
+   - Three in-memory transforms that replace One's in-place patches of `node_modules`, each with an anchor check, plus a drift check against One's patch list (spike 2 Q2).
 6. Compile styles (see Styling).
 7. Hash and copy assets (images, fonts).
 8. For native: lower block scoping on the final chunk with SWC, including Rolldown's own runtime. Hermes gives a loop one binding, and a bundle without this step stops at start (spike Q2).
@@ -434,16 +435,25 @@ Hermes bytecode is a firm requirement.
 ### OTA
 
 - Wire format: One.Updates (`manifest.json` plus assets named by SHA-256).
-- **Runtime version:** a fingerprint of the native modules and the Hermes bytecode version of the app binary. The Ferrobase CLI computes it, and the app binary build writes it as the One.Updates `runtimeVersion`.
-- **Bundle id:** a hash of the build inputs (package set, versions, the Ferrobase build-pipeline version, platform, fingerprint). Two builds on different machines with the same inputs have the same id. The app compares the id of its bundle with the server's; equal ids mean no download. The id is in the manifest's `metadata`; the comparison is not built yet.
+- **Runtime version:** a fingerprint of the native modules and the Hermes bytecode version of the app binary. The Ferrobase CLI computes it, and the app binary build writes it as the One.Updates `runtimeVersion`. The fingerprint is computed for each platform. It covers the native modules and their native files, the app's native config (also files that One's config cannot express, such as Android's network security config) and the bytecode version.
+- **Bundle id:** a hash of the build inputs (package set, versions, the Ferrobase build-pipeline version, platform, fingerprint). Two builds on different machines with the same inputs have the same id. The app compares the id of its bundle with the server's; equal ids mean no download. The id is in the manifest's `metadata`; the patched launcher compares it (spike 2 Q4). The id must not depend on the build directory or the machine. The same id on Linux is not proved.
 - **Update URL:** the app sets it at run time from the server URL that the user typed. One.Updates has no run-time URL; the method is a small patch of One's two native launchers, which read the URL from a file that the app writes (spike Q6). An upstream option in One would replace the patch.
-- **Update selection: the connected server's bundle wins.** One.Updates takes a bundle only if it is newer than the running one. Ferrobase replaces that rule: the app runs the bundle that its server names, also when it is older (a change of server, a roll back). This is a second change to One's launcher, and it is not built yet.
+- **Update selection: the connected server's bundle wins.** One.Updates takes a bundle only if it is newer than the running one. Ferrobase replaces that rule: the app runs the bundle that its server names, also when it is older (a change of server, a roll back). This is a second change to One's launcher; spike 2 built it as a patch of One's two launchers, about 35 lines each [simulator and emulator], and it also passed on a real iPhone (spike 2 Q7).
 - **Bundles for each fingerprint:** the server builds a native bundle for each (platform, fingerprint) on first request and caches it.
 - Packages declare their native modules in the manifest. A binary that lacks one gets "update the app". The admin API reports that a new store binary is necessary.
 - Channels (production, staging), in the URL path.
 - The last N updates are kept for rollback.
-- No manifest signing. Trust is TLS to the server, plus the asset hashes.
-- Ferrobase carries patches of One's native code. Each One release needs them applied again.
+- No manifest signing. In production, trust is public HTTPS to the server, plus the asset hashes.
+- **Development transport: plain HTTP on the local network.** The app gets `http://<LAN address of the dev machine>:<port>` (an IP address), so the phone needs no certificate and no setting. Accepted cost: on a hostile network a device can send another manifest in development (spike 2 Q7).
+- iOS: ATS permits this with `NSAllowsLocalNetworking = true` (`NSAllowsArbitraryLoads` stays false). It permits local IP addresses and `.local` names. A public name or a public IP over HTTP is refused [the refusals: simulator only]. The binary needs `NSLocalNetworkUsageDescription`, and the user allows local network access once.
+- Android: the debug build type has a network security config with `cleartextTrafficPermitted="true"`. The release build type has clear text off [emulator only; the decision waits for a run on a real Android phone].
+- Dev TLS with a private CA is an opt-in: a CA profile plus the full-trust switch on iOS; a user-CA install plus a binary that trusts user CAs on Android.
+- **Refusal:** a server with no bundle for (bytecode version, fingerprint) answers 426. A patch of One's native `check()` gives the status and the body to JS, and the app shows "Update the app". It downloads nothing and keeps its bundle. (Spike 2 read the status with a JS request before One's check; the `check()` patch is not built.)
+- A failed check looks like "no server" to JS. The client logs the error code and tries again at the next start. iOS stops a request after 30 s, Android after 120 s, so the manifest answer must be fast (static, cached) (spike 2 Q3).
+- An update bundle is built by Ferrobase, not by One. It gets the same transforms as the bundle in the binary (view-config codegen, the in-memory patches). The native e2e flows run on an update bundle before it is published (spike 2 Q1, Q2).
+- The bundle in the app binary gets its calculated bundle id in the embedded manifest, so that a server can name it.
+- Each app builds its own development binary. Ferrobase does not ship a "dev client" binary.
+- Ferrobase carries patches of One's native code (the run-time URL, the server's bundle wins, the `stage()` hash fix, `check()`). Each One release needs them applied again. A later decision can replace the patches with a fork or an own build.
 - Accepted risk: App Store review of an app that downloads code after install and changes its update server.
 
 ### Out of scope
@@ -578,7 +588,7 @@ Sub-project 2 is built in four parts (2b is built in two plans). Each part has i
 | Part | Contents | Depends on | State |
 |---|---|---|---|
 | 2a | Protocol version, ordered and limited queries, reconnect by sequence number, idempotent writes, connection and frame limits, TanStack DB 1.0 | 1b | built |
-| 2b | Expand and aggregates, in two plans: 2b-1 aggregates, 2b-2 expand | 2a | 2b-1 (aggregates) built; 2b-2 (expand) planned |
+| 2b | Expand and aggregates, in two plans: 2b-1 aggregates, 2b-2 expand | 2a | built (2b-1 aggregates; 2b-2 expand) |
 | 2c | Offline write queue and local persistence | 2a | |
 | 2d | RPC, channels, Yjs | 2a, sub-project 3 | |
 

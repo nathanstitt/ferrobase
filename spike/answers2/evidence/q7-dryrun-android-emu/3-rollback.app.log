@@ -1,0 +1,10 @@
+12-01 16:57:43.327   639   667 I ActivityManager: Start proc 5072:org.ferrobase.spike.fixture/u0a464 for next-top-activity {org.ferrobase.spike.fixture/org.ferrobase.spike.fixture.MainActivity}
+12-01 16:57:43.480  5072  5099 E ReactNativeJS: [spike-upd] start label=B updateId=d2f3935b63e86f7be9c4 embedded=false createdAt=2026-12-01T23:56:41.000Z runtimeVersion=8890d8c248c7a62e336b hbc=99 bundleId=d2f3935b63e86f7be9c4
+12-01 16:57:43.491  5072  5099 E ReactNativeJS: [spike-upd] check-start url=https://10.10.50.159:4443/hbc-99
+12-01 16:57:45.331  5072  5099 E ReactNativeJS: [spike-upd] check available id=189b90d764a607b66656
+12-01 16:57:45.334  5072  5135 I OneUpdates: ferrobase: 189b90d764a607b66656 is on disk, selected with no download
+12-01 16:57:45.335  5072  5099 E ReactNativeJS: [spike-upd] fetch fetched id=189b90d764a607b66656
+12-01 16:57:45.335  5072  5099 E ReactNativeJS: [spike-upd] reload
+12-01 16:57:45.378  5072  5137 E ReactNativeJS: [spike-upd] start label=A updateId=189b90d764a607b66656 embedded=false createdAt=2026-12-01T22:56:41.000Z runtimeVersion=8890d8c248c7a62e336b hbc=99 bundleId=189b90d764a607b66656
+12-01 16:57:45.383  5072  5137 E ReactNativeJS: [spike-upd] check-start url=https://10.10.50.159:4443/hbc-99
+12-01 16:57:46.336  5072  5137 E ReactNativeJS: [spike-upd] check none

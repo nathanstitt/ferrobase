@@ -1,0 +1,179 @@
+// Tests of the frame gate (tests/frame-gate.ts) on the real server.
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest'
+import { type Connection, connect, type Row, type SubscriptionHandlers } from '../src/index.ts'
+import { FrameGate } from './frame-gate.ts'
+import { note, testId } from './helpers.ts'
+import { startServer, type TestServer } from './server.ts'
+
+// The snapshots that reach a plain subscription, as lists of ids.
+function snapshots(): { handlers: SubscriptionHandlers; seen: string[][] } {
+    const seen: string[][] = []
+    return {
+        seen,
+        handlers: {
+            onSnapshot: (rows: Row[]) => seen.push(rows.map((row) => String(row.id))),
+            onDelta: () => {},
+            onInsert: () => {},
+            onUpdate: () => {},
+            onDelete: () => {},
+        },
+    }
+}
+
+const isType = (t: string) => (frame: Record<string, unknown>) => frame.t === t
+
+describe('the frame gate', () => {
+    let server: TestServer
+    const connections: Connection[] = []
+
+    beforeAll(async () => {
+        server = await startServer()
+    })
+
+    afterAll(async () => {
+        await server.stop()
+    })
+
+    afterEach(() => {
+        for (const connection of connections.splice(0)) {
+            connection.close()
+        }
+    })
+
+    // A connection with no gate, to write the rows of a test.
+    function direct(): Connection {
+        const connection = connect({ url: server.wsUrl, userId: testId('alice') })
+        connections.push(connection)
+        return connection
+    }
+
+    function open(gate: FrameGate): Connection {
+        const connection = connect({ url: server.wsUrl, userId: testId('alice'), webSocketFactory: gate.factory })
+        connections.push(connection)
+        return connection
+    }
+
+    it('holds each server frame until it is released: the connection opens only when its ready is released', async () => {
+        const gate = new FrameGate()
+        const connection = open(gate)
+        const ready = await gate.next(isType('ready'))
+        expect(ready.socket).toBe(0)
+        expect(connection.status()).toBe('connecting')
+        expect(gate.held().map((held) => held.frame.t)).toEqual(['ready'])
+        expect(gate.releaseNext().frame.t).toBe('ready')
+        expect(connection.status()).toBe('open')
+        expect(gate.held()).toEqual([])
+    })
+
+    it('passes the frames of the client at once: a write reaches the server while its answer waits in the gate', async () => {
+        const gate = new FrameGate()
+        const connection = open(gate)
+        await gate.next(isType('ready'))
+        gate.releaseAll()
+        let settled = false
+        const written = connection.write([{ op: 'insert', collection: 'notes/notes', row: note('gate1', 'alice') }]).then(() => {
+            settled = true
+        })
+        const result = await gate.next(isType('writeResult'))
+        expect(result.frame.ok).toBe(true)
+        const commit = await gate.next((frame) => frame.t === 'commit' && frame.seq === result.frame.seq)
+        expect(settled).toBe(false)
+        gate.releaseUntil((frame) => frame === commit.frame)
+        await written
+        expect(settled).toBe(true)
+    })
+
+    it('releases frames one at a time, by count, up to a predicate, or all, in their order of arrival', async () => {
+        const gate = new FrameGate()
+        const connection = open(gate)
+        await gate.next(isType('ready'))
+        gate.releaseNext()
+        const subscriptions = [snapshots(), snapshots(), snapshots(), snapshots()]
+        for (const subscription of subscriptions) {
+            connection.subscribe('notes/notes', { where: null }, subscription.handlers)
+        }
+        // The four answers wait, in the order of the subs.
+        await gate.heldAtLeast(4)
+        const order = gate.held().map((held) => held.frame.sub)
+        const counts = () => subscriptions.map((subscription) => subscription.seen.length)
+        expect(gate.held().map((held) => held.frame.t)).toEqual(['snapshot', 'snapshot', 'snapshot', 'snapshot'])
+        expect(gate.releaseNext().frame.sub).toBe(order[0])
+        expect(counts()).toEqual([1, 0, 0, 0])
+        expect(gate.release(1).map((held) => held.frame.sub)).toEqual([order[1]])
+        expect(counts()).toEqual([1, 1, 0, 0])
+        expect(gate.releaseUntil((frame) => frame.sub === order[2]).map((held) => held.frame.sub)).toEqual([order[2]])
+        expect(counts()).toEqual([1, 1, 1, 0])
+        expect(gate.releaseAll().map((held) => held.frame.sub)).toEqual([order[3]])
+        expect(counts()).toEqual([1, 1, 1, 1])
+        expect(gate.delivered.map((held) => held.frame.t)).toEqual(['ready', 'snapshot', 'snapshot', 'snapshot', 'snapshot'])
+        expect(() => gate.releaseNext()).toThrow('the gate holds no frame')
+        expect(() => gate.release(1)).toThrow('the gate holds 0 frames, not 1')
+        expect(() => gate.releaseUntil(() => true)).toThrow('no held frame matches')
+    })
+
+    it('transform changes or strips a field of a frame as it is released, and null drops the frame', async () => {
+        await direct().write([{ op: 'insert', collection: 'notes/notes', row: note('gate2', 'alice') }])
+        const gate = new FrameGate()
+        const connection = open(gate)
+        await gate.next(isType('ready'))
+        gate.releaseNext()
+        const changed = snapshots()
+        const dropped = snapshots()
+        connection.subscribe('notes/notes', { where: null }, changed.handlers)
+        await gate.heldAtLeast(1)
+        connection.subscribe('notes/notes', { where: null }, dropped.handlers)
+        await gate.heldAtLeast(2)
+        const [first, second] = gate.held()
+        gate.transform = (frame) => {
+            if (frame.sub === second?.frame.sub) {
+                return null
+            }
+            // Strips `rows` and puts an empty list in its place.
+            const { rows: _rows, ...rest } = frame
+            return { ...rest, rows: [] }
+        }
+        gate.releaseAll()
+        expect(changed.seen).toEqual([[]])
+        expect(dropped.seen).toEqual([])
+        expect(gate.delivered.map((held) => held.frame.sub)).toEqual([undefined, first?.frame.sub])
+        // The held frame stays as the server sent it.
+        expect(first?.frame.rows).toContainEqual(expect.objectContaining({ id: testId('gate2') }))
+    })
+
+    it('a pass predicate lets a frame through at once only when nothing of its socket waits; drop closes the socket and the connection reconnects', async () => {
+        const gate = new FrameGate({ pass: isType('ready') })
+        const connection = open(gate)
+        const subscription = snapshots()
+        connection.subscribe('notes/notes', { where: null }, subscription.handlers)
+        // The ready passed by itself, so the sub went out; its answer waits.
+        await gate.next(isType('snapshot'))
+        expect(connection.status()).toBe('open')
+        expect(gate.held().map((held) => held.frame.t)).toEqual(['snapshot'])
+        gate.releaseAll()
+        gate.drop()
+        // The next socket's ready passes too; the answer of the sub that goes again waits.
+        await gate.next((frame, socket) => socket === 1 && (frame.t === 'snapshot' || frame.t === 'delta'))
+        expect(gate.delivered.filter((held) => held.frame.t === 'ready').map((held) => held.socket)).toEqual([0, 1])
+        expect(gate.held().map((held) => held.socket)).toEqual([1])
+    })
+
+    it('holds a close of the server in the same queue as the frames: it reaches the client after the frames before it', async () => {
+        const gate = new FrameGate()
+        const ws = gate.factory(server.wsUrl)
+        const seen: string[] = []
+        ws.addEventListener('message', (event) => seen.push(`message ${String(JSON.parse(String(event.data)).t)}`))
+        ws.addEventListener('close', (event) => seen.push(`close ${event.code}`))
+        ws.addEventListener('open', () => ws.send(JSON.stringify({ t: 'hello', protocol: 999, userId: testId('alice') })))
+        // The server refuses the protocol with an error, then closes with 4001.
+        await gate.next((frame) => frame.t === 'close')
+        expect(gate.held().map((held) => [held.frame.t, held.frame.code])).toEqual([
+            ['error', 'unsupported_protocol'],
+            ['close', 4001],
+        ])
+        expect(seen).toEqual([])
+        gate.releaseNext()
+        expect(seen).toEqual(['message error'])
+        gate.releaseNext()
+        expect(seen).toEqual(['message error', 'close 4001'])
+    })
+})

@@ -1,0 +1,3 @@
+== t8-phone ios target=device part=all 2026-12-05T16:05:57Z IP=10.20.50.120 fingerprint=8890d8c248c7a62e336b binary=/Users/nas/code/ferrobase/spike/reference/bin/Fixture-phone.app
+== device: 00008150-001069A92E61401C
+== servers: https://10.20.50.120:4443 (server 1), https://10.20.50.120:4444 (server 2), CA page http://10.20.50.120:8080/

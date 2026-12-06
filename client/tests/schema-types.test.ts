@@ -23,6 +23,7 @@ import {
     ne,
     or,
     relation,
+    type RelationSpec,
     type RuleExpr,
     text,
     user,
@@ -130,6 +131,14 @@ describe('InferRow and InferInsert of more fields', () => {
             both?: string
             may?: string | null
         }>()
+    })
+})
+
+describe('relation', () => {
+    it('keeps its target as a literal type; the row type of the field stays string', () => {
+        expectTypeOf(relation('authors')).toExtend<RelationSpec<'authors'>>()
+        expectTypeOf(relation('authors')).not.toExtend<RelationSpec<'notes'>>()
+        expectTypeOf<InferRow<typeof schema.notes>['owner']>().toEqualTypeOf<string>()
     })
 })
 

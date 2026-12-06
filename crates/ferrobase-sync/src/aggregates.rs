@@ -11,8 +11,8 @@ use sha2::{Digest, Sha256};
 use tracing::{Span, field::Empty};
 
 use crate::{
-    protocol::ServerMessage,
-    server::{AggResult, Connection, Counters, Ended, RERUN_COUNTS, end_with, error, permitted_query},
+    protocol::{Limit, ServerMessage},
+    server::{AggResult, Connection, Counters, Ended, RERUN_COUNTS, end_with, error, permitted_query, query_limit, with_limit},
 };
 
 /// The key of a group: the values of the group fields. A group field is never a real or json, so the key
@@ -312,20 +312,20 @@ impl Connection {
             tracing::debug!("the answer of a re-run whose aggregate ended is dropped");
             return Vec::new();
         };
-        let (code, message) = match result {
+        let (code, message, limit) = match result {
             Some(Ok(Ok(snapshot))) => return apply_rerun(aggregate, id, snapshot),
-            None => ("storage", "the permits of the aggregate re-runs are closed".to_string()),
-            Some(Err(failure)) => ("storage", failure.to_string()),
-            Some(Ok(Err(failure))) => (failure.code(), failure.to_string()),
+            None => ("storage", "the permits of the aggregate re-runs are closed".to_string(), None),
+            Some(Err(failure)) => ("storage", failure.to_string(), None),
+            Some(Ok(Err(failure))) => (failure.code(), failure.to_string(), query_limit(&failure, Limit::Subscription)),
         };
-        let Ended { code, message } = end_with(&aggregate.collection, "aggregate", code, message);
+        let Ended { code, message, limit } = end_with(&aggregate.collection, "aggregate", code, message, limit);
         Span::current().record("code", code);
         if code == "storage" {
             self.closing = true;
             return Vec::new();
         }
         session.remove(&id);
-        vec![error(code, message, Some(id))]
+        vec![with_limit(error(code, message, Some(id)), limit)]
     }
 }
 

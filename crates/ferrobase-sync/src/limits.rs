@@ -1,6 +1,7 @@
 //! The limits of the sync server: the size of a frame, the number of connections, the rate of messages,
-//! and the time of a silent connection (spec section 10), and the settings that a hub takes
-//! ([`HubConfig`]), with the origins that may open a socket.
+//! and the time of a silent connection (spec 2a, section 10); the bounds of the prefetch and of key
+//! subscriptions (spec 2b, sections 9.5, 10.3 and 14); and the settings that a hub takes ([`HubConfig`]),
+//! with the origins that may open a socket.
 use std::time::Duration;
 
 /// The largest text frame that a client can send: 1 MiB. The WebSocket layer checks it before it reads
@@ -39,6 +40,20 @@ pub const PRE_HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// The binary's hidden test flag `--aggregate-interval-ms` changes it.
 pub const AGGREGATE_INTERVAL: Duration = Duration::from_millis(250);
 
+/// The most values in the set of one key subscription (spec section 9.2). A value given twice counts once.
+pub const MAX_KEY_VALUES: usize = 10_000;
+
+/// The most bytes of value text in the set of one key subscription (spec section 9.2): 1 MiB.
+pub const MAX_KEY_SET_BYTES: usize = 1_048_576;
+
+/// The most key values of all key subscriptions of one connection (spec section 9.5). A value with no rows
+/// counts too.
+pub const MAX_CONNECTION_KEY_VALUES: usize = 100_000;
+
+/// The most rows of one subscription that get an `expanded` in one commit (spec section 10.3); the `change`
+/// frames of the other rows go out without.
+pub const MAX_PREFETCH_ROWS: usize = 100;
+
 /// What a hub bounds. `Limits::default()` has the values of the spec; the binary changes the two
 /// connection limits, and with hidden test flags the keepalive times and the aggregate interval; only
 /// tests change the others.
@@ -71,6 +86,25 @@ pub struct Limits {
     /// The least time between two queries of one live aggregate ([`AGGREGATE_INTERVAL`]). Zero runs a
     /// dirty aggregate at the first free turn of its connection's loop.
     pub aggregate_interval: Duration,
+    /// The bounds of one `expanded` (spec section 10.4): the most children of one parent in a back node
+    /// ([`ferrobase_data::MAX_BACK_RELATION_ROWS`]), the most rows of one node and the most bytes of all nodes
+    /// ([`ferrobase_data::ExpandLimits::default`]). A node above a bound is left out. Tests use small bounds.
+    pub expand: ferrobase_data::ExpandLimits,
+    /// When false, no frame has `expanded`: the server reads no related rows, and the client gets them
+    /// through its key subscriptions. The paths of a `sub` are still checked.
+    pub prefetch: bool,
+    /// The most rows of one subscription that get an `expanded` in one commit ([`MAX_PREFETCH_ROWS`]).
+    pub prefetch_rows: usize,
+    /// The most values in the set of one key subscription ([`MAX_KEY_VALUES`]).
+    pub key_values: usize,
+    /// The most bytes of value text in the set of one key subscription ([`MAX_KEY_SET_BYTES`]).
+    pub key_set_bytes: usize,
+    /// The most key values of all key subscriptions of one connection ([`MAX_CONNECTION_KEY_VALUES`]).
+    pub connection_key_values: usize,
+    /// The most rows that one subscription of a dependent collection holds
+    /// ([`ferrobase_data::MAX_SNAPSHOT_ROWS`]): the rows of its snapshot, and the rows that its `keyed`
+    /// answers and its change feed add. Tests use a small limit.
+    pub queried_rows: usize,
 }
 
 impl Default for Limits {
@@ -89,6 +123,13 @@ impl Default for Limits {
             sub_queries: crate::server::SUB_QUERY_PERMITS,
             aggregate_queries: crate::server::AGGREGATE_QUERY_PERMITS,
             aggregate_interval: AGGREGATE_INTERVAL,
+            expand: ferrobase_data::ExpandLimits::default(),
+            prefetch: true,
+            prefetch_rows: MAX_PREFETCH_ROWS,
+            key_values: MAX_KEY_VALUES,
+            key_set_bytes: MAX_KEY_SET_BYTES,
+            connection_key_values: MAX_CONNECTION_KEY_VALUES,
+            queried_rows: ferrobase_data::MAX_SNAPSHOT_ROWS,
         }
     }
 }

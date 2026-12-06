@@ -1,0 +1,17 @@
+12-01 14:14:47.363 E/ReactNativeJS( 5113): [spike-upd] start label=C updateId=0256a80cb6e7c8f8a9d1 embedded=false createdAt=2020-01-01T00:00:00.000Z runtimeVersion=0351b02325de91f4a17a hbc=99 bundleId=0256a80cb6e7c8f8a9d1
+12-01 14:14:47.400 E/unknown:ReactNative( 5113): console.error: [spike-upd] start label=C updateId=0256a80cb6e7c8f8a9d1 embedded=false createdAt=2020-01-01T00:00:00.000Z runtimeVersion=0351b02325de91f4a17a hbc=99 bundleId=0256a80cb6e7c8f8a9d1, stack:
+12-01 14:14:47.504 E/ReactNativeJS( 5113): [spike-upd] check-start url=http://localhost:4180/hbc-99
+12-01 14:14:47.504 E/unknown:ReactNative( 5113): console.error: [spike-upd] check-start url=http://localhost:4180/hbc-99, stack:
+12-01 14:14:47.760 E/ReactNativeJS( 5113): [spike-upd] check available id=29e24dca59165b0f5e3f
+12-01 14:14:47.781 E/unknown:ReactNative( 5113): console.error: [spike-upd] check available id=29e24dca59165b0f5e3f, stack:
+12-01 14:14:47.890 I/OneUpdates( 5113): ferrobase: 29e24dca59165b0f5e3f is on disk, selected with no download
+12-01 14:14:47.891 E/ReactNativeJS( 5113): [spike-upd] fetch fetched id=29e24dca59165b0f5e3f
+12-01 14:14:47.891 E/ReactNativeJS( 5113): [spike-upd] reload
+12-01 14:14:47.892 E/unknown:ReactNative( 5113): console.error: [spike-upd] fetch fetched id=29e24dca59165b0f5e3f, stack:
+12-01 14:14:47.892 E/unknown:ReactNative( 5113): console.error: [spike-upd] reload, stack:
+12-01 14:14:48.565 E/ReactNativeJS( 5113): [spike-upd] start label=A updateId=29e24dca59165b0f5e3f embedded=false createdAt=2026-12-01T20:10:59.000Z runtimeVersion=0351b02325de91f4a17a hbc=99 bundleId=29e24dca59165b0f5e3f
+12-01 14:14:48.566 E/unknown:ReactNative( 5113): console.error: [spike-upd] start label=A updateId=29e24dca59165b0f5e3f embedded=false createdAt=2026-12-01T20:10:59.000Z runtimeVersion=0351b02325de91f4a17a hbc=99 bundleId=29e24dca59165b0f5e3f, stack:
+12-01 14:14:48.604 E/ReactNativeJS( 5113): [spike-upd] check-start url=http://localhost:4180/hbc-99
+12-01 14:14:48.605 E/unknown:ReactNative( 5113): console.error: [spike-upd] check-start url=http://localhost:4180/hbc-99, stack:
+12-01 14:14:48.626 E/ReactNativeJS( 5113): [spike-upd] check none
+12-01 14:14:48.627 E/unknown:ReactNative( 5113): console.error: [spike-upd] check none, stack:
