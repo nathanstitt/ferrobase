@@ -1380,7 +1380,7 @@ pub(crate) mod tests {
             let program = Parser::new(&allocator, source, SourceType::tsx()).parse().program;
             let ours: Vec<_> = candidates(&program).into_iter().map(|c| c.name.unwrap_or_default()).collect();
             assert_eq!(ours, *names, "ours: {source}");
-            let (caches, skipped, opted_out) = match compile(&Input { name: "x.tsx", source, map: false }) {
+            let (caches, skipped, opted_out) = match compile(&Input { name: "x.tsx", source, map: false, jsx_in_js: true }) {
                 Outcome::Compiled { code, skipped, opted_out, .. } => (code.matches("_c(").count(), skipped, opted_out),
                 Outcome::Unchanged { skipped, opted_out, .. } => (0, skipped, opted_out),
                 other => panic!("{source}: {other:?}"),

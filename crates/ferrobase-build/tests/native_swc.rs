@@ -317,7 +317,7 @@ fn codegen_error_names_the_file() {
 
 /// The compiler's output of `source` (named `name`); the test fails when the compiler changed nothing.
 fn compiled(name: &str, source: &str) -> String {
-    let outcome = ferrobase_react_compiler::compile(&ferrobase_react_compiler::Input { name, source, map: false });
+    let outcome = ferrobase_react_compiler::compile(&ferrobase_react_compiler::Input { name, source, map: false, jsx_in_js: true });
     let ferrobase_react_compiler::Outcome::Compiled { code, .. } = outcome else { panic!("not compiled: {outcome:?}") };
     code
 }
@@ -388,8 +388,12 @@ fn a_flow_file_of_the_app_gets_the_strip_and_not_the_compiler() {
     assert!(!out.contains("_c(") && !out.contains("{|"), "{out}");
     let stripped = strip_flow_for_tests("app/legacy.jsx", source).unwrap();
     assert!(!stripped.contains("@flow"), "the test needs a strip output with no @flow comment");
-    let outcome =
-        ferrobase_react_compiler::compile(&ferrobase_react_compiler::Input { name: "app/legacy.jsx", source: &stripped, map: false });
+    let outcome = ferrobase_react_compiler::compile(&ferrobase_react_compiler::Input {
+        name: "app/legacy.jsx",
+        source: &stripped,
+        map: false,
+        jsx_in_js: true,
+    });
     assert!(
         matches!(outcome, ferrobase_react_compiler::Outcome::Compiled { .. }),
         "the wrong order would compile it: {outcome:?}\n{stripped}"
@@ -418,6 +422,7 @@ fn an_unmarked_flow_spec_of_the_app_is_not_compiled() {
         name: "src/specs/FooNativeComponent.js",
         source: &code,
         map: false,
+        jsx_in_js: true,
     });
     assert!(matches!(outcome, ferrobase_react_compiler::Outcome::Failed { .. }), "{outcome:?}");
 }

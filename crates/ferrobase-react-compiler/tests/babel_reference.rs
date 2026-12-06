@@ -512,7 +512,8 @@ fn each_file_is_in_one_class_and_the_counts_are_the_recorded_counts() {
         let record = known.get(file.as_str()).cloned().unwrap_or(Value::Null);
         let reason_ok = record["reason"].as_str().is_some_and(|reason| !reason.is_empty());
         let source = read(&repo().join(file));
-        let ours = compile(&Input { name: file, source: &source, map: false });
+        // A `.js` file with JSX, as Babel's JSX syntax plugin reads it.
+        let ours = compile(&Input { name: file, source: &source, map: false, jsx_in_js: true });
 
         // The functions.
         let babel_events = events[file.as_str()]

@@ -30,7 +30,7 @@ fn files() -> Vec<(String, String)> {
 fn files_compiled_on_parallel_threads_give_their_single_thread_result() {
     let files = files();
     assert!(files.len() > 10, "the corpus is missing: {}", files.len());
-    let alone: Vec<Outcome> = files.iter().map(|(name, source)| compile(&Input { name, source, map: true })).collect();
+    let alone: Vec<Outcome> = files.iter().map(|(name, source)| compile(&Input { name, source, map: true, jsx_in_js: true })).collect();
     assert!(alone.iter().any(|o| matches!(o, Outcome::Compiled { .. })), "the compiler compiled no file");
     assert!(alone.iter().any(|o| matches!(o, Outcome::Compiled { skipped, notes, .. } | Outcome::Unchanged { skipped, notes, .. } if !skipped.is_empty() || !notes.is_empty())), "no file has diagnostics");
 
@@ -47,7 +47,7 @@ fn files_compiled_on_parallel_threads_give_their_single_thread_result() {
                         for k in 0..files.len() {
                             let index = (k + thread * 3 + round) % files.len();
                             let (name, source) = &files[index];
-                            if compile(&Input { name, source, map: true }) != alone[index] {
+                            if compile(&Input { name, source, map: true, jsx_in_js: true }) != alone[index] {
                                 differences.push(format!("{name} (thread {thread}, round {round})"));
                             }
                         }

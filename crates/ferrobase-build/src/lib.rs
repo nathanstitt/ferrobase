@@ -175,7 +175,7 @@ pub fn native_source_transforms_for_tests(
     code: &str,
     worklets_version: Option<&str>,
 ) -> Result<(Option<String>, ReactCompilerReport), BuildError> {
-    let step = react_compiler::Step::new(app, false)?;
+    let step = react_compiler::Step::new(app, false, true)?;
     let code = native::source_transforms(Some(&step), id, code, worklets_version, || id.to_string())?;
     Ok((code, step.finish().0))
 }
@@ -268,7 +268,7 @@ pub fn lower_block_scoping_for_tests(code: &str, minify: bool) -> Result<String,
 #[doc(hidden)]
 pub fn react_compiler_wants_for_tests(app: &std::path::Path, id: &str) -> Result<bool, BuildError> {
     let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
-    let step = react_compiler::Step::new(&app, false)?;
+    let step = react_compiler::Step::new(&app, false, false)?;
     let file = web::split_query(id).0;
     let code = std::fs::read_to_string(file).map_err(error::io("read", file))?;
     Ok(step.wants(id, &code))

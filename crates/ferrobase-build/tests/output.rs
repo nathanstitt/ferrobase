@@ -747,18 +747,107 @@ async fn the_sources_of_a_map_are_the_apps_files_and_its_packages_with_their_con
     let (source, line, column) = source_of_marker(&out, &result.manifest, "MARKER_RULE_LITERAL");
     assert_eq!(source, "packages/notes/schema.ts");
     assert_eq!((line, column), position(&schema, literal), "the literal does not map to its own place");
-    // A known limit of React Compiler 0.143.0 (`oxc_react_compiler`): its map has no place inside a compiled
-    // function, so each token there maps to the line on which the function starts, in the right file.
+    // Code inside a function that React Compiler compiled keeps its exact place too (the compiler gives source
+    // places inside a compiled function since Oxc 0.158.0). The marker is JSX text: its place is the text's.
     let page = std::fs::read_to_string(app.join("app/notes/[id].tsx")).unwrap();
-    let function_line = position(&page, page.find("export default function NotePage").unwrap()).0;
-    let (source, line, _) = source_of_marker(&out, &result.manifest, "MARKER_NOTE_PAGE");
+    let (source, line, column) = source_of_marker(&out, &result.manifest, "MARKER_NOTE_PAGE");
     assert_eq!(source, "app/notes/[id].tsx");
-    assert_eq!(
-        line, function_line,
-        "the marker inside the compiled NotePage maps to line {line}, not to the function's first line \
-         {function_line}: if the compiler now gives exact places inside a compiled function, update this test \
-         and the documented limit"
-    );
+    assert_eq!((line, column), position(&page, page.find("MARKER_NOTE_PAGE").unwrap()), "the marker in NotePage");
+}
+
+/// A page with each kind of code that React Compiler writes: memo blocks, JSX, a hook call, an outlined
+/// `_temp` function, and code after the compiled function.
+const MAPS_PAGE: &str = "import { useState } from 'react'
+import { Text, View } from 'react-native'
+
+export default function MapsPage({ title }: { title: string }) {
+    const [count, setCount] = useState(0)
+    const label = `MARKER_LABEL ${count}`
+    return (
+        <View>
+            <Text onPress={() => setCount((c) => c + 1)}>{label}</Text>
+            <Text>MARKER_IN_SCOPE {title}</Text>
+        </View>
+    )
+}
+
+export const after = 'MARKER_AFTER_COMPILED'
+";
+
+/// The line and column (from 0) in `code` of the first of `texts` that `code` holds.
+fn find_in(code: &str, texts: &[&str]) -> (u32, u32) {
+    let offset = texts.iter().find_map(|text| code.find(text)).unwrap_or_else(|| panic!("none of {texts:?} in:\n{code}"));
+    position(code, offset)
+}
+
+#[tokio::test]
+async fn code_inside_a_compiled_function_maps_to_its_exact_place() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    fixture_app("fixture-routes", &app);
+    write(&app, "app/maps.tsx", MAPS_PAGE);
+    let out = root.path().join("out");
+    let result = ferrobase_build::build_web(&app, &out, &options(false, SourceMaps::Served)).await.unwrap();
+    assert_eq!(result.react_compiler.state, "on");
+    let chunk = &result.manifest.routes["/maps"];
+    let code = std::fs::read_to_string(out.join(chunk)).unwrap();
+    assert!(code.contains("import_compiler_runtime.c)(8)"), "MapsPage is not compiled:\n{code}");
+    let map_text = std::fs::read_to_string(out.join(format!("{chunk}.map"))).unwrap();
+    let sourcemap = oxc_sourcemap::SourceMap::from_json_string(&map_text).unwrap();
+    let table = sourcemap.generate_lookup_table();
+    // The place (from 0) in the page to which the chunk's code at `at` maps, or `None` for no source.
+    let source_at = |(line, column): (u32, u32)| {
+        let token = sourcemap.lookup_token(&table, line, column)?;
+        // The lookup gives the last token at or before the place: one on an earlier line is not this code's.
+        if token.get_dst_line() != line {
+            return None;
+        }
+        let source = sourcemap.get_source(token.get_source_id()?)?;
+        Some((source.to_string(), token.get_src_line(), token.get_src_col()))
+    };
+    let page = |text: &str| {
+        let (line, column) = position(MAPS_PAGE, MAPS_PAGE.find(text).unwrap_or_else(|| panic!("{text}")));
+        Some(("app/maps.tsx".to_string(), line, column))
+    };
+    let cases: [(&str, &[&str], _); 7] = [
+        // JSX text in a memo block (`if ($[3] !== title) { t3 = <Text>MARKER_IN_SCOPE {title}</Text> }`).
+        ("a marker in a memo block", &["\"MARKER_IN_SCOPE"], page("MARKER_IN_SCOPE")),
+        // The JSX element `<Text onPress=…>`, which Rolldown made a `jsx(Text, …)` call.
+        ("a JSX element", &["(0, import_jsx_runtime.jsx)(Text, {\n\t\t\tonPress"], page("<Text onPress")),
+        // Rolldown writes the import `useState` as `(0, import_react.useState)`: the name maps to the hook's name.
+        ("a hook call", &["import_react.useState)(0)"], page("useState(0)")),
+        ("a statement", &["const label = `MARKER_LABEL"], page("const label")),
+        // Rolldown moves the `export` to the end: the declaration maps to the start of the export statement.
+        ("code after the compiled function", &["const after = \"MARKER_AFTER_COMPILED\""], page("export const after")),
+        // The outlined `(c) => c + 1` maps into the function where the app wrote it.
+        ("an outlined _temp function", &["function _temp(c)"], page("(c) => c + 1")),
+        // The arrow's body `c + 1`: the `return` before it is the compiler's (the arrow had no `return`).
+        ("the body of _temp", &["c + 1;\n}"], page("c + 1")),
+    ];
+    for (what, texts, expected) in cases {
+        assert_eq!(source_at(find_in(&code, texts)), expected, "{what} ({texts:?})");
+    }
+    // Code in a file that the compiler leaves as it is keeps its exact place (see the test above).
+    let schema = std::fs::read_to_string(app.join("packages/notes/schema.ts")).unwrap();
+    let literal = position(&schema, schema.find("'MARKER_RULE_LITERAL'").unwrap());
+    let (source, line, column) = source_of_marker(&out, &result.manifest, "MARKER_RULE_LITERAL");
+    assert_eq!((source.as_str(), (line, column)), ("packages/notes/schema.ts", literal));
+    // The code that the compiler writes itself has no source: the memo cache call, the test of a memo slot, the
+    // store into a slot, and the `else` that reads a slot.
+    let scaffolding = [
+        "const $ = (0, import_compiler_runtime.c)(8)",
+        "if ($[3] !== title)",
+        "$[4] = t3;",
+        "else t3 = $[4];",
+        "if ($[0] === Symbol.for(\"react.memo_cache_sentinel\"))",
+        "return c + 1",
+    ];
+    for text in scaffolding {
+        assert_eq!(source_at(find_in(&code, &[text])), None, "{text}");
+    }
+    // A name that a test of a slot reads has the place of the code that uses it: `title` of `{title}`.
+    let (line, column) = find_in(&code, &["if ($[3] !== title)"]);
+    assert_eq!(source_at((line, column + 13)), page("title}</Text>"), "the dependency `title`");
 }
 
 /// The source, line and column (from 0) to which the map of the chunk that holds `marker` maps the marker.

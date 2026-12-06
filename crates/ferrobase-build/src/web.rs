@@ -722,7 +722,8 @@ async fn bundle(inputs: &BuildInputs<'_>, shim: bool) -> Result<Result<Bundled, 
     clear_output(out)?;
     // The step, or the state of the report when the setting is off.
     let step = match react_compiler {
-        Setting::On => Ok(Arc::new(Step::new(app, !matches!(inputs.source_maps, SourceMaps::None))?)),
+        // Rolldown reads `.js` without JSX on the web (no `module_types` entry for it).
+        Setting::On => Ok(Arc::new(Step::new(app, !matches!(inputs.source_maps, SourceMaps::None), false)?)),
         Setting::Off(state) => Err(state),
     };
     let assets = Arc::new(AssetSink::new(out));

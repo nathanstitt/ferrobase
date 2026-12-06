@@ -22,7 +22,7 @@ fn nested(depth: usize) -> String {
 fn child(depth: usize) {
     let source = nested(depth);
     let worker = std::thread::Builder::new().stack_size(STACK).spawn(move || {
-        let _ = compile(&Input { name: "app/deep.tsx", source: &source, map: false });
+        let _ = compile(&Input { name: "app/deep.tsx", source: &source, map: false, jsx_in_js: true });
     });
     match worker.map(std::thread::JoinHandle::join) {
         Ok(Ok(())) => std::process::exit(0),

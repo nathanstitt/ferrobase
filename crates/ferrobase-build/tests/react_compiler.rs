@@ -89,7 +89,7 @@ async fn the_lab_page_is_compiled_and_the_report_counts_it() {
     let output = build_web(&app, &root.path().join("out"), &plain()).await.unwrap();
     let report = &output.react_compiler;
     assert_eq!(report.state, "on");
-    assert_eq!(report.compiler.as_deref(), Some("oxc_react_compiler 0.143.0"));
+    assert_eq!(report.compiler.as_deref(), Some("oxc_react_compiler 0.158.0"));
     // _layout, index, memo are compiled; render-log has no component.
     assert_eq!((report.compiled_files, report.unchanged_files, report.failed_files), (3, 1, 0), "{report:?}");
     assert_eq!(report.opted_out_functions, 1, "OptedOut has 'use no memo': {report:?}");
@@ -308,7 +308,7 @@ async fn deeply_nested_jsx_is_compiled_on_the_steps_own_stack() {
 
 /// A file that already imports the memo cache function is counted as already compiled, not as unchanged, and
 /// none of its functions is in the report. A function that the port skips with no diagnostic (an inline
-/// `enum`) is in `skipped` with the reason `NO_REASON`.
+/// `enum` in an inner block) is in `skipped` with the reason `NO_REASON`.
 #[tokio::test]
 async fn an_already_compiled_file_and_a_silent_skip_are_in_the_report() {
     let root = tempfile::tempdir().unwrap();
@@ -322,7 +322,7 @@ async fn an_already_compiled_file_and_a_silent_skip_are_in_the_report() {
     write(
         &app,
         "app/tones.tsx",
-        "import { Text } from 'react-native'\n\nexport default function Tones() {\n    enum Tone {\n        Plain = 'MARKER_TONE',\n    }\n    return <Text>{Tone.Plain}</Text>\n}\n",
+        "import { Text } from 'react-native'\n\nexport default function Tones({ plain }: { plain: boolean }) {\n    if (plain) {\n        enum Tone {\n            Plain = 'MARKER_TONE',\n        }\n        return <Text>{Tone.Plain}</Text>\n    }\n    return null\n}\n",
     );
     let output = build_web(&app, &root.path().join("out"), &plain()).await.unwrap();
     let report = &output.react_compiler;
@@ -341,7 +341,59 @@ async fn an_already_compiled_file_and_a_silent_skip_are_in_the_report() {
     assert!(code.contains("MARKER_PRECOMPILED") && code.contains("MARKER_TONE"));
 }
 
+/// A `.js` component with JSX, as React Native apps write it, and a page (a route is a `.ts` or `.tsx` file)
+/// that shows it.
+fn js_component_app(app: &Path) {
+    fixture_app("fixture-react-compiler", app);
+    write(
+        app,
+        "lib/js-label.js",
+        "import { Text } from 'react-native'\n\nexport default function JsLabel({ label }) {\n    return <Text>{label} MARKER_JS_LABEL</Text>\n}\n",
+    );
+    write(
+        app,
+        "app/js-host.tsx",
+        "import JsLabel from '../lib/js-label'\n\nexport default function JsHost() {\n    return <JsLabel label=\"x\" />\n}\n",
+    );
+}
+
+/// The web build reads `.js` without JSX (Rolldown's default), so JSX there is Rolldown's syntax error, at its
+/// place in the source: the compiler reads the file as Rolldown does and leaves it as it is.
+#[tokio::test]
+async fn a_js_file_with_jsx_is_the_web_builds_syntax_error_at_its_place() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    js_component_app(&app);
+    let Err(ferrobase_build::BuildError::Web(errors)) = build_web(&app, &root.path().join("out"), &plain()).await else {
+        panic!("the web build read JSX in a .js file")
+    };
+    let places: Vec<_> = errors.iter().map(|e| (e.code.as_str(), e.file.as_deref(), e.line, e.column)).collect();
+    assert_eq!(places, [("syntax_error", Some("lib/js-label.js"), Some(4), Some(12))]);
+    // A `.js` file with no JSX is compiled on the web: a hook.
+    write(
+        &app,
+        "lib/js-label.js",
+        "import { useState } from 'react'\n\nexport function useLabel(label) {\n    const [shown] = useState(label)\n    return { shown }\n}\nexport default function JsLabel() { return null }\n",
+    );
+    let output = build_web(&app, &root.path().join("out"), &plain()).await.unwrap();
+    let report = &output.react_compiler;
+    // _layout, index, memo, js-host and js-label are compiled.
+    assert_eq!((report.compiled_files, report.unchanged_files, report.failed_files), (5, 1, 0), "{report:?}");
+}
+
 // The native build.
+
+#[tokio::test]
+async fn a_js_file_with_jsx_is_compiled_in_the_native_build() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    js_component_app(&app);
+    let output = build_native(&app, &root.path().join("out"), &native_options(Platform::Android, ReactCompiler::FromApp)).await.unwrap();
+    let report = &output.react_compiler;
+    assert_eq!((report.compiled_files, report.unchanged_files, report.failed_files), (5, 1, 0), "{report:?}");
+    assert!(output.warnings.iter().all(|w| !w.code.starts_with("react_compiler")), "{:?}", output.warnings);
+    assert!(std::fs::read_to_string(root.path().join("out/bundle.js")).unwrap().contains("MARKER_JS_LABEL"));
+}
 
 #[tokio::test]
 async fn the_native_bundle_is_compiled_for_each_platform_and_the_id_follows_the_option() {

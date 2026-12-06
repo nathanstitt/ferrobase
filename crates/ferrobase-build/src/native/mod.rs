@@ -720,7 +720,8 @@ async fn run(inputs: &NativeInputs<'_>, shim: bool) -> Result<Result<Bundled, Ve
     let app = inputs.app;
     // The step, or the state of the report when the setting is off. A native bundle has no source map.
     let step = match inputs.react_compiler {
-        Setting::On => Ok(Arc::new(Step::new(app, false)?)),
+        // The bundle reads `.js` with JSX (`module_types` in the bundler options), as React Native apps write it.
+        Setting::On => Ok(Arc::new(Step::new(app, false, true)?)),
         Setting::Off(state) => Err(state),
     };
     let errors = Arc::new(Mutex::new(Vec::new()));

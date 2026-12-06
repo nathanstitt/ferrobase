@@ -9,7 +9,9 @@
 //! **The files.** App source and package source: a `.ts`, `.tsx`, `.js` or `.jsx` file that is app code
 //! (`web::is_app_code`), or that is below the canonical directory of a package of the app (`<app>/packages/*`,
 //! also through a link) with no `node_modules` below that directory. A file whose text holds `@flow` is not
-//! compiled. No file of `node_modules` is compiled.
+//! compiled. No file of `node_modules` is compiled. The compiler reads a file as the bundler does: a `.js` file
+//! with JSX in the native build, without JSX in the web build (where JSX in a `.js` file is Rolldown's syntax
+//! error).
 //!
 //! **The order.** The plugin calls [`Step::run`] first on the module's text, before Rolldown removes
 //! TypeScript and JSX: the compiler finds a component by its JSX and its hooks. Its output keeps TypeScript
@@ -60,7 +62,7 @@ const FIRST_REACT: u64 = 19;
 pub struct ReactCompilerReport {
     /// `on`, `off (option)`, `off (package.json)` or `off (no react)`.
     pub state: String,
-    /// `oxc_react_compiler 0.143.0` when the state is `on`.
+    /// `oxc_react_compiler 0.158.0` when the state is `on`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compiler: Option<String>,
     /// The files that the compiler changed.
@@ -251,32 +253,34 @@ pub(crate) struct Module {
 /// The compiler's map (JSON) of `compiled` as Rolldown reads it: its one source is the module `id` (the
 /// compiler names it as the app shows it), with `source` as its content.
 ///
-/// Function-level maps: `oxc_react_compiler` 0.143.0 gives no place inside a compiled function (its new nodes
-/// have no span), so the lines of a compiled function have no token. Each line of `compiled` with no token gets
-/// one at column 0 with the place of the last token before it: the start of the compiled function. Code that the
-/// compiler does not change keeps its exact places. Without this, the final map has no source for that code.
+/// Places inside a compiled function: the compiler (vendored from Oxc 0.158.0) gives each statement, call, JSX
+/// element and name that it took from the source the place of that source, also in an outlined `_temp`
+/// function (the place where the app wrote it). The code that it writes itself (the memo cache call
+/// `const $ = _c(n)`, the test of a slot `if ($[0] !== x)`, the stores `$[0] = x`, `} else {`) has no source.
+/// The compiler gives it no token, so the step gives it one with no source: at the first character of each line
+/// whose code starts before the line's first token (a line with no token, or `if ($[0] !== x)`, whose first
+/// token is the dependency `x`). Without it, a lookup at that code gives the token before it or the next token
+/// on its line, which is the place of other code: `const $ = _c(n)` mapped to the function's `{`, and
+/// `if ($[0] !== x)` to `x`. A name that the scaffolding reads (the `x` of `$[0] !== x`) keeps the place that
+/// the compiler gives it: the place of the source code that uses it.
 fn module_map(json: &str, id: &str, source: &str, compiled: &str) -> Result<oxc_sourcemap::SourceMap<'static>, String> {
     let map = oxc_sourcemap::SourceMap::from_json_string(json).map_err(|e| format!("the compiler's source map cannot be read: {e}"))?;
     let mut tokens: Vec<oxc_sourcemap::Token> = map.get_tokens().collect();
     tokens.sort_by_key(|t| (t.get_dst_line(), t.get_dst_col()));
     let mut builder = oxc_sourcemap::SourceMapBuilder::default();
     let source_id = builder.set_source_and_content(id, source);
-    let lines = u32::try_from(compiled.split('\n').count()).unwrap_or(u32::MAX);
     let mut next = tokens.iter().peekable();
-    let mut last: Option<(u32, u32)> = None;
-    for line in 0..lines {
-        let mut found = false;
+    for (line, text) in (0..).zip(compiled.split('\n')) {
+        // The column of the line's first character that is not white space (the compiler indents with tabs).
+        let code_start = u32::try_from(text.len() - text.trim_start().len()).unwrap_or(u32::MAX);
+        let first = next.peek().filter(|t| t.get_dst_line() == line).map(|t| t.get_dst_col());
+        if !text.trim().is_empty() && first.is_none_or(|column| column > code_start) {
+            builder.add_token(line, code_start, 0, 0, None, None);
+        }
         while let Some(token) = next.next_if(|t| t.get_dst_line() == line) {
-            found = true;
             let name = token.get_name_id().and_then(|n| map.get_name(n)).map(|n| builder.add_name(n));
             let src = token.get_source_id().map(|_| source_id);
             builder.add_token(line, token.get_dst_col(), token.get_src_line(), token.get_src_col(), src, name);
-            if src.is_some() {
-                last = Some((token.get_src_line(), token.get_src_col()));
-            }
-        }
-        if !found && let Some((src_line, src_col)) = last {
-            builder.add_token(line, 0, src_line, src_col, Some(source_id), None);
         }
     }
     Ok(builder.into_sourcemap().into_owned())
@@ -312,23 +316,28 @@ pub(crate) struct Step {
     packages: BTreeMap<PathBuf, String>,
     /// Make a source map of each compiled module.
     map: bool,
+    /// The bundler reads `.js`, `.mjs` and `.cjs` with JSX (the native build): the compiler reads them so too.
+    jsx_in_js: bool,
     tally: Mutex<Tally>,
 }
 
 impl Step {
-    /// The step for the app `app` (a canonical directory); `map` when the build makes source maps.
+    /// The step for the app `app` (a canonical directory); `map` when the build makes source maps; `jsx_in_js`
+    /// when the bundler reads `.js`, `.mjs` and `.cjs` with JSX. The compiler must read a file as the bundler
+    /// does: the web build reads `.js` without JSX, so a JSX element there is Rolldown's syntax error, at the
+    /// place in the source (from the compiler's output, the place would be in the output).
     ///
     /// # Errors
     ///
     /// A [`BuildError::Io`] when `<app>/packages` cannot be read.
-    pub(crate) fn new(app: &Path, map: bool) -> Result<Self, BuildError> {
+    pub(crate) fn new(app: &Path, map: bool, jsx_in_js: bool) -> Result<Self, BuildError> {
         let mut packages = BTreeMap::new();
         for (name, dir) in crate::server_bundle::package_dirs(app)? {
             if let Ok(root) = dir.canonicalize() {
                 packages.entry(root).or_insert_with(|| format!("packages/{name}"));
             }
         }
-        Ok(Self { app: app.to_path_buf(), packages, map, tally: Mutex::new(Tally::default()) })
+        Ok(Self { app: app.to_path_buf(), packages, map, jsx_in_js, tally: Mutex::new(Tally::default()) })
     }
 
     /// The package root that holds `file` with no `node_modules` below it.
@@ -368,7 +377,7 @@ impl Step {
         }
         let path = split_query(id).0;
         let file = self.name(Path::new(path));
-        let outcome = compile_on_own_stack(&Input { name: &file, source: code, map: self.map });
+        let outcome = compile_on_own_stack(&Input { name: &file, source: code, map: self.map, jsx_in_js: self.jsx_in_js });
         let mut tally = self.tally.lock().unwrap_or_else(PoisonError::into_inner);
         match outcome {
             Outcome::Compiled { code: compiled, map, skipped, notes, opted_out } => {
@@ -556,7 +565,7 @@ mod tests {
     fn a_failed_file_is_in_the_report_and_is_one_warning() {
         let dir = app();
         let root = dir.path().canonicalize().unwrap();
-        let step = Step::new(&root, true).unwrap();
+        let step = Step::new(&root, true, false).unwrap();
         let broken = root.join("app/b.tsx").display().to_string();
         let other = root.join("app/a.tsx").display().to_string();
         assert!(step.run(&broken, "export const = 1\n").is_none());
@@ -579,7 +588,7 @@ mod tests {
     fn after_the_jsx_transform_a_component_without_hooks_is_not_compiled() {
         let source = "export default function Home(props: { label?: string }) {\n    const text = `${props.label} x`\n    return <Text>{text}</Text>\n}\n";
         let transformed = "import { jsx as _jsx } from 'react/jsx-runtime'\nexport default function Home(props) {\n    const text = `${props.label} x`\n    return _jsx(Text, { children: text })\n}\n";
-        let run = |name, source| compile(&Input { name, source, map: false });
+        let run = |name, source| compile(&Input { name, source, map: false, jsx_in_js: true });
         assert!(matches!(run("app/index.tsx", source), Outcome::Compiled { .. }));
         assert!(matches!(run("app/index.js", transformed), Outcome::Unchanged { .. }));
     }
@@ -592,7 +601,7 @@ mod tests {
         std::fs::create_dir_all(app.join("packages")).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         std::os::unix::fs::symlink(&outside, app.join("packages/widgets")).unwrap();
-        let step = Step::new(&app, false).unwrap();
+        let step = Step::new(&app, false, false).unwrap();
         let id = outside.join("ui/button.tsx").display().to_string();
         let file = "export function Button() {\n    const ref = useRef(0)\n    ref.current = 1\n    return <p>{ref.current}</p>\n}\n";
         assert!(step.run(&id, file).is_none());
@@ -608,7 +617,7 @@ mod tests {
         let dir = app();
         let root = dir.path().canonicalize().unwrap();
         std::fs::create_dir_all(root.join("packages/notes")).unwrap();
-        let step = Step::new(&root, false).unwrap();
+        let step = Step::new(&root, false, false).unwrap();
         let id = |path: &str| root.join(path).display().to_string();
         assert!(step.wants(&id("app/index.tsx"), ""));
         assert!(step.wants(&id("lib/x.js"), ""));

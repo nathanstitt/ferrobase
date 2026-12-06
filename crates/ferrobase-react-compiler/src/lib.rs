@@ -98,12 +98,16 @@ pub const NO_REASON: &str = "not compiled; the compiler gave no reason";
 /// source name of the map.
 #[derive(Debug, Clone, Copy)]
 pub struct Input<'a> {
-    /// The file as the app shows it. Its extension gives the syntax; `.js`, `.mjs` and `.cjs` are read with JSX.
+    /// The file as the app shows it. Its extension gives the syntax (with [`Input::jsx_in_js`]).
     pub name: &'a str,
     /// The text of the file.
     pub source: &'a str,
     /// Make a source map of the output.
     pub map: bool,
+    /// Read `.js`, `.mjs` and `.cjs` with JSX. Set it as the bundler that reads the output does: the native build
+    /// reads `.js` with JSX (React Native apps and packages put JSX in `.js` files); the web build (Rolldown's
+    /// default) does not, and a JSX element there is its syntax error, which it reports at the source's place.
+    pub jsx_in_js: bool,
 }
 
 /// A function that the compiler did not compile: a function that the compiler takes as a component or a
@@ -227,8 +231,8 @@ fn place_of(source: &str, diagnostic: &OxcDiagnostic) -> (u32, u32) {
 /// Compiles one file. A panic of the compiler is caught and becomes [`Outcome::Failed`].
 #[must_use]
 pub fn compile(input: &Input<'_>) -> Outcome {
-    let (name, source, map) = (input.name, input.source, input.map);
-    guard::guard(move || compile_file(name, source, map).outcome)
+    let Input { name, source, map, jsx_in_js } = *input;
+    guard::guard(move || compile_file(name, source, map, jsx_in_js).outcome)
         .unwrap_or_else(|message| Outcome::Failed { reason: format!("the compiler stopped: {message}") })
 }
 
@@ -244,14 +248,14 @@ struct FileResult {
 }
 
 /// Parses `source`, or gives the reason (with the place of the first error) why it cannot.
-fn parse<'a>(allocator: &'a Allocator, name: &str, source: &'a str) -> Result<ParserReturn<'a>, String> {
+fn parse<'a>(allocator: &'a Allocator, name: &str, source: &'a str, jsx_in_js: bool) -> Result<ParserReturn<'a>, String> {
     let Ok(source_type) = SourceType::from_path(name) else {
         return Err("the file name has no script extension".to_string());
     };
-    // JSX in `.js`, `.mjs` and `.cjs` too: React Native apps and packages put JSX in `.js` files, and the native
-    // build parses them so. In JavaScript, JSX only adds syntax (an expression does not start with `<`), so a
-    // file with no JSX parses the same. TypeScript stays as its extension says: `<T>x` is a cast in `.ts`.
-    let source_type = if source_type.is_javascript() { source_type.with_jsx(true) } else { source_type };
+    // With `jsx_in_js`, JSX in `.js`, `.mjs` and `.cjs` too. In JavaScript, JSX only adds syntax (an expression does
+    // not start with `<`), so a file with no JSX parses the same. TypeScript stays as its extension says: `<T>x`
+    // is a cast in `.ts`.
+    let source_type = if jsx_in_js && source_type.is_javascript() { source_type.with_jsx(true) } else { source_type };
     let parsed = Parser::new(allocator, source, source_type).parse();
     if parsed.fatal_error || parsed.diagnostics.has_errors() {
         let reason = parsed.diagnostics.errors().next().map_or_else(
@@ -266,9 +270,9 @@ fn parse<'a>(allocator: &'a Allocator, name: &str, source: &'a str) -> Result<Pa
     Ok(parsed)
 }
 
-fn compile_file(name: &str, source: &str, map: bool) -> FileResult {
+fn compile_file(name: &str, source: &str, map: bool, jsx_in_js: bool) -> FileResult {
     let allocator = Allocator::default();
-    let mut program = match parse(&allocator, name, source) {
+    let mut program = match parse(&allocator, name, source, jsx_in_js) {
         Ok(parsed) => parsed.program,
         Err(reason) => return FileResult { outcome: Outcome::Failed { reason }, candidates: Vec::new(), found: Vec::new() },
     };
@@ -309,14 +313,15 @@ fn compile_file(name: &str, source: &str, map: bool) -> FileResult {
     FileResult { outcome, candidates, found }
 }
 
-/// Parses and prints `source` with the printer of [`compile`], with no comments. For the reference test.
+/// Parses and prints `source` with the printer of [`compile`], with no comments. For the reference test: a
+/// `.js` file is read with JSX.
 ///
 /// # Errors
 ///
 /// The parse reason, when `source` does not parse.
 pub fn reprint(name: &str, source: &str) -> Result<String, String> {
     let allocator = Allocator::default();
-    let program = parse(&allocator, name, source)?.program;
+    let program = parse(&allocator, name, source, true)?.program;
     let options = CodegenOptions { comments: CommentOptions::disabled(), ..CodegenOptions::default() };
     Ok(Codegen::new().with_options(options).build(&program).code)
 }
@@ -334,7 +339,7 @@ mod tests {
     const BAD: &str = "import { useRef } from 'react'\nexport function Bad() {\n    const renders = useRef(0)\n    renders.current += 1\n    return <p>{renders.current}</p>\n}\n";
 
     fn run(name: &str, source: &str) -> Outcome {
-        compile(&Input { name, source, map: false })
+        compile(&Input { name, source, map: false, jsx_in_js: true })
     }
 
     #[test]
@@ -534,7 +539,13 @@ mod tests {
             let Outcome::Compiled { code, skipped, .. } = run(name, source) else { panic!("{name}: not compiled") };
             assert!(code.contains("_c(2)") && code.contains("<p>{name}</p>"), "{name}: {code}");
             assert_eq!(skipped, vec![], "{name}");
+            // As the web build reads it: JSX is a syntax error in a `.js` file, and the bundler reports it.
+            let input = Input { name, source, map: false, jsx_in_js: false };
+            assert!(matches!(compile(&input), Outcome::Failed { reason } if reason.starts_with("cannot parse")), "{name}");
         }
+        // `.jsx` and TypeScript keep the syntax of their extension.
+        let jsx = Input { name: "app/hello.jsx", source: &module, map: false, jsx_in_js: false };
+        assert!(matches!(compile(&jsx), Outcome::Compiled { .. }));
     }
 
     #[test]
@@ -543,7 +554,10 @@ mod tests {
         let module = format!("{source}export {{ add, x }}\n");
         let common = format!("{source}module.exports = {{ add, x }}\n");
         for (name, source) in [("lib/add.js", &module), ("lib/add.mjs", &module), ("lib/add.cjs", &common)] {
-            assert_eq!(run(name, source), Outcome::Unchanged { skipped: vec![], notes: vec![], opted_out: 0 }, "{name}");
+            for jsx_in_js in [true, false] {
+                let outcome = compile(&Input { name, source, map: false, jsx_in_js });
+                assert_eq!(outcome, Outcome::Unchanged { skipped: vec![], notes: vec![], opted_out: 0 }, "{name} {jsx_in_js}");
+            }
         }
     }
 
@@ -584,7 +598,7 @@ mod tests {
     fn each_candidate_is_compiled_skipped_or_opted_out() {
         let mut counts = [0_usize; 3];
         for (name, source) in partition_inputs() {
-            let FileResult { outcome, candidates, found } = compile_file(&name, &source, false);
+            let FileResult { outcome, candidates, found } = compile_file(&name, &source, false, true);
             let (skipped, notes, opted_out) = match outcome {
                 Outcome::Compiled { skipped, notes, opted_out, .. } | Outcome::Unchanged { skipped, notes, opted_out } => {
                     (skipped, notes, opted_out)
@@ -656,7 +670,7 @@ mod tests {
     /// The crate's groups from its result and its candidates only (not from `compiled.rs`): skipped (a named
     /// entry), opted out (a directive), or else compiled.
     fn rust_groups(name: &str, source: &str) -> Groups {
-        let FileResult { outcome, candidates, .. } = compile_file(name, source, false);
+        let FileResult { outcome, candidates, .. } = compile_file(name, source, false, true);
         let skipped = match outcome {
             Outcome::Compiled { skipped, .. } | Outcome::Unchanged { skipped, .. } => skipped,
             other => panic!("{name}: {other:?}"),
@@ -801,7 +815,9 @@ mod tests {
 
     #[test]
     fn the_map_names_the_file_and_holds_no_absolute_path() {
-        let Outcome::Compiled { map: Some(map), .. } = compile(&Input { name: "app/hello.tsx", source: COMPONENT, map: true }) else {
+        let Outcome::Compiled { map: Some(map), .. } =
+            compile(&Input { name: "app/hello.tsx", source: COMPONENT, map: true, jsx_in_js: true })
+        else {
             panic!("no map")
         };
         assert!(map.contains("\"app/hello.tsx\""), "{map}");
@@ -810,7 +826,7 @@ mod tests {
 
     #[test]
     fn two_runs_give_equal_bytes() {
-        let input = Input { name: "app/hello.tsx", source: COMPONENT, map: true };
+        let input = Input { name: "app/hello.tsx", source: COMPONENT, map: true, jsx_in_js: true };
         assert_eq!(compile(&input), compile(&input));
     }
 
