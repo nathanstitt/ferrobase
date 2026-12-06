@@ -338,14 +338,24 @@ describe('ferrobaseCollection', () => {
                     },
                 }),
         }
-        return async (where: WordWhere) => {
+        // The ids that TanStack DB keeps on the local copy; `null` (no `where`) keeps each row.
+        const keep = async (where: WordWhere | null) => {
+            if (where === null) {
+                return ids(rows)
+            }
             const kept = createLiveQueryCollection((q) => q.from({ word: local }).where(({ word }) => where(word as never)))
             await kept.preload()
+            return ids(kept.toArray)
+        }
+        // `pushed` is the part of `where` that TanStack DB gives the collection; `keptPushed` is what it keeps on the local copy.
+        return async (where: WordWhere, pushed: WordWhere | null = where) => {
+            const kept = await keep(where)
+            const keptPushed = pushed === where ? kept : await keep(pushed)
             const fresh = createCollection(ferrobaseCollection({ connection: recording, package: 'kinds', collection: kinds.words }))
             const view = createLiveQueryCollection((q) => q.from({ word: fresh }).where(({ word }) => where(word as never)))
             const before = sent.length
             await view.preload()
-            return { kept: ids(kept.toArray), fromServer: ids(sent.slice(before).flat()), shown: ids(view.toArray) }
+            return { kept, keptPushed, fromServer: ids(sent.slice(before).flat()), shown: ids(view.toArray) }
         }
     }
 
@@ -406,28 +416,44 @@ describe('ferrobaseCollection', () => {
     })
 
     // Proofs 1 and 4 of the null design on the real server: random trees with null literals at each polarity
-    // (`null-trees.ts`). A tree with no field (only literals) stays in the run, but TanStack DB does not push it to the
-    // collection: its optimizer keeps a `where` that touches no source in the live query (`groupWhereClauses`). So the
-    // subscription has no filter and the server sends each row; the live query shows the rows that TanStack DB keeps.
+    // (`null-trees.ts`). TanStack DB splits a top `and` into its parts (`splitAndClausesRecursive`) and gives the
+    // collection only the parts that touch it (`groupWhereClauses`); a part with no field (only literals) stays in the
+    // live query. So the server gets the parts with a field (none: no filter, and each row), and the live query shows the
+    // rows that TanStack DB keeps for the whole `where`.
     it('for 40 random where trees with null literals, the server sends exactly the rows that TanStack DB keeps', async () => {
         const run = await wordsOnBoth()
-        const everyRow = ['w1', 'w2', 'w3', 'w4', 'w5', 'w6'].map((key) => testId(key)).sort()
         let notEmpty = 0
         let withNull = 0
-        let noField = 0
+        let partly = 0
         for (let seed = 1; seed <= 40; seed++) {
-            const { where, text, raw, nullEven, nullOdd } = buildWordWhere(random(seed), 3)
-            const { kept, fromServer, shown } = await run(where)
-            const pushed = JSON.stringify(raw).includes('"field"')
-            expect(fromServer, `seed ${seed}: ${text}`).toEqual(pushed ? kept : everyRow)
+            const { where, text, conjuncts, nullEven, nullOdd } = buildWordWhere(random(seed), 3)
+            const touching = conjuncts.filter((part) => JSON.stringify(part.raw).includes('"field"'))
+            const [first, second, ...rest] = touching
+            const joined: WordWhere | null =
+                first === undefined ? null : second === undefined ? first.where : (word) => and(first.where(word), second.where(word), ...rest.map((part) => part.where(word)))
+            const { kept, keptPushed, fromServer, shown } = await run(where, touching.length === conjuncts.length ? where : joined)
+            expect(fromServer, `seed ${seed}: ${text}`).toEqual(keptPushed)
             expect(shown, `seed ${seed}: ${text}`).toEqual(kept)
             notEmpty += kept.length > 0 ? 1 : 0
             withNull += nullEven + nullOdd > 0 ? 1 : 0
-            noField += pushed ? 0 : 1
+            partly += touching.length === conjuncts.length ? 0 : 1
         }
         expect(notEmpty).toBeGreaterThan(10)
         expect(withNull).toBeGreaterThan(5)
-        expect(noField).toBeLessThan(10)
+        expect(partly).toBeLessThan(10)
+    })
+
+    // A top `and` with a part that has no field: TanStack DB gives the server only `eq(user, 'ann')`, and keeps the
+    // folded part (`gte('x', null)`, unknown) in the live query, which then shows no row.
+    it('and(gte("x", null), eq(user, "ann")): the server gets only the part with a field', async () => {
+        const run = await wordsOnBoth()
+        const { kept, fromServer, shown } = await run(
+            (word) => and(gte('x' as never, null as never), eq(word.user, 'ann')),
+            (word) => eq(word.user, 'ann')
+        )
+        expect(fromServer).toEqual(wordIds(['w1', 'w2']))
+        expect(kept).toEqual([])
+        expect(shown).toEqual([])
     })
 
     // Review Focus 1: a variable that is null at run time folds to a constant; it gives no row and no error.

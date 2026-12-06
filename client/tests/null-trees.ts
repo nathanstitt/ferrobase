@@ -36,7 +36,12 @@ export interface Leaf<F extends string> {
     text: string
     /** For a leaf that compares values of two kinds (decision D11), the kinds, as `boolean and number`; else null. */
     twoKinds: string | null
+    /** The form of the leaf, for the coverage counts of a test. */
+    shape: 'field and literal' | 'two literals' | 'two fields' | 'in' | 'in with null' | 'empty in' | 'isNull'
 }
+
+/** A three-valued value: `null` is unknown. */
+export type Truth = boolean | null
 
 /** A random tree: the `where`, the client tree before the fold, a text that names it, and its leaves. */
 export interface Tree<F extends string> {
@@ -44,6 +49,10 @@ export interface Tree<F extends string> {
     raw: Expr
     text: string
     leaves: Leaf<F>[]
+    /** The three-valued value of the tree (spec 3.1), with the value of each leaf from `of`. */
+    truth: (of: (leaf: Leaf<F>) => Truth) => Truth
+    /** The parts of the top `and`, nested `and`s split, as TanStack DB splits a `where` (`splitAndClausesRecursive`). */
+    conjuncts: Tree<F>[]
     /** Null literals under an even number of `not` (also zero), and under an odd number. */
     nullEven: number
     nullOdd: number
@@ -89,30 +98,56 @@ export function build<F extends string>(pick: () => number, depth: number, optio
             const [second, ...rest] = tail.map((part) => part.where(row))
             return second === undefined ? head.where(row) : join(head.where(row), second, ...rest)
         }
-        return {
+        const truth = (of: (leaf: Leaf<F>) => Truth): Truth => {
+            const values = parts.map((part) => part.truth(of))
+            const [decides, other] = kind === 'and' ? [false, true] : [true, false]
+            return values.includes(decides) ? decides : values.includes(null) ? null : other
+        }
+        const tree: Tree<F> = {
             where,
             raw: tail.length === 0 ? head.raw : ({ [kind]: parts.map((part) => part.raw) } as Expr),
             text: `${kind}(${parts.map((part) => part.text).join(', ')})`,
             leaves: parts.flatMap((part) => part.leaves),
+            truth,
+            conjuncts: [],
             nullEven: parts.reduce((sum, part) => sum + part.nullEven, 0),
             nullOdd: parts.reduce((sum, part) => sum + part.nullOdd, 0),
             notDepth: Math.max(0, ...parts.map((part) => part.notDepth)),
         }
+        tree.conjuncts = kind === 'and' ? parts.flatMap((part) => part.conjuncts) : tail.length === 0 ? head.conjuncts : [tree]
+        return tree
     }
     if (kind === 'not') {
         const inner = build(pick, depth - 1, options, !negated)
-        return { ...inner, where: (row) => not(inner.where(row)), raw: { not: inner.raw }, text: `not(${inner.text})`, notDepth: inner.notDepth + 1 }
+        const tree: Tree<F> = {
+            ...inner,
+            where: (row) => not(inner.where(row)),
+            raw: { not: inner.raw },
+            text: `not(${inner.text})`,
+            truth: (of) => {
+                const value = inner.truth(of)
+                return value === null ? null : !value
+            },
+            conjuncts: [],
+            notDepth: inner.notDepth + 1,
+        }
+        tree.conjuncts = [tree]
+        return tree
     }
-    const leaf = buildLeaf(pick, kind, options)
-    return {
+    const { nulls, ...leaf } = buildLeaf(pick, kind, options)
+    const tree: Tree<F> = {
         where: leaf.where,
         raw: leaf.raw,
         text: leaf.text,
         leaves: [leaf],
-        nullEven: negated ? 0 : leaf.nulls,
-        nullOdd: negated ? leaf.nulls : 0,
+        truth: (of) => of(leaf),
+        conjuncts: [],
+        nullEven: negated ? 0 : nulls,
+        nullOdd: negated ? nulls : 0,
         notDepth: 0,
     }
+    tree.conjuncts = [tree]
+    return tree
 }
 
 function buildLeaf<F extends string>(pick: () => number, kind: 'compare' | 'in' | 'isNull', options: TreeOptions<F>): Leaf<F> & { nulls: number } {
@@ -142,7 +177,7 @@ function buildLeaf<F extends string>(pick: () => number, kind: 'compare' | 'in' 
         return kinds.size > 1 ? [...kinds].sort().join(' and ') : null
     }
     if (kind === 'isNull') {
-        return { where: (row) => isNull(row[name]), raw: { isNull: ref }, text: `isNull(${name})`, twoKinds: null, nulls: 0 }
+        return { where: (row) => isNull(row[name]), raw: { isNull: ref }, text: `isNull(${name})`, twoKinds: null, shape: 'isNull', nulls: 0 }
     }
     if (kind === 'in') {
         const list = Array.from({ length: Math.floor(pick() * 4) }, () => literalFor(field))
@@ -153,6 +188,7 @@ function buildLeaf<F extends string>(pick: () => number, kind: 'compare' | 'in' 
             raw,
             text: `inArray(${name}, ${JSON.stringify(list)})`,
             twoKinds: kindsOf([field, ...list]),
+            shape: list.length === 0 ? 'empty in' : list.includes(null) ? 'in with null' : 'in',
             nulls: list.filter((value) => value === null).length,
         }
     }
@@ -166,6 +202,7 @@ function buildLeaf<F extends string>(pick: () => number, kind: 'compare' | 'in' 
             raw: { [operatorName]: [ref, { field: other }] } as Expr,
             text: `${operatorName}(${name}, ${other})`,
             twoKinds: null,
+            shape: 'two fields',
             nulls: 0,
         }
     }
@@ -177,6 +214,7 @@ function buildLeaf<F extends string>(pick: () => number, kind: 'compare' | 'in' 
             raw: { [operatorName]: [{ value: first }, { value: second }] } as Expr,
             text: `${operatorName}(${show(first)}, ${show(second)})`,
             twoKinds: kindsOf([first, second]),
+            shape: 'two literals',
             nulls: Number(first === null) + Number(second === null),
         }
     }
@@ -187,6 +225,7 @@ function buildLeaf<F extends string>(pick: () => number, kind: 'compare' | 'in' 
         raw: { [operatorName]: left ? [{ value: literal }, ref] : [ref, { value: literal }] } as Expr,
         text: left ? `${operatorName}(${show(literal)}, ${name})` : `${operatorName}(${name}, ${show(literal)})`,
         twoKinds: literal === null ? null : kindsOf([field, literal]),
+        shape: 'field and literal',
         nulls: Number(literal === null),
     }
 }
