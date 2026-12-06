@@ -126,6 +126,11 @@ A server that builds at start needs about 160 MB of memory for an app of this si
 | `io_error`, `app_dir_unreadable`, `random_source_failed` | A file operation or the operating system failed. |
 | `schema_bundle_failed`, `server_bundle_failed`, `app_invalid`, `server_code_invalid` | A schema or the server code of a package fails to build, to evaluate or to load. |
 | `time_limit`, `memory_limit`, `memory_limit_unsupported` | A limit. |
+| `native_build_failed`, `native_transform` | `build-native`: Rolldown or the build's checks of the imports found errors in the native bundle; an SWC step (view-config codegen, Flow strip, worklets, block scoping) cannot read a file. |
+| `stale_patch`, `patch_package` | `build-native`: one of One's dependency patches no longer applies to its package, or the version of that package cannot be read. |
+| `native_asset` | `build-native`: an asset that cannot be registered or written (an image whose size cannot be read, an import of one scale such as `logo@2x.png`, two Android resources with one name). |
+| `hermes` | `build-native`: the Hermes compiler did not start, failed, wrote no file, or wrote another bytecode version. |
+| `fingerprint`, `native_app_name` | The fingerprint cannot be computed (`fingerprint`, `build-native`); `ferrobase.nativeAppName` of `package.json` has a wrong form (`build-native`). |
 
 Warning codes:
 
@@ -139,6 +144,22 @@ Warning codes:
 | `native_app_name_default` | `build-native`: `package.json` has no `ferrobase.nativeAppName`, so the bundle registers the app under the package name. The native binary must start the same name, or it stops at start. |
 
 Any other warning code comes from the bundler (Rolldown's kind in lower case). Those codes are not stable.
+
+## Serve a prebuilt build
+
+```bash
+./target/release/ferrobase serve --app example --data ./data --port 8080 --insecure-dev-auth --prebuilt dist-web
+```
+
+`--prebuilt <dir>` serves the web app from a directory that `ferrobase build` made. The server builds no web app at start, so a start is fast and cannot fail on a build. `--app` is still read, for the schemas and the server code.
+
+- At start the server checks the directory against its `build.json`: every listed file must exist with its size and SHA-256, and no other file may be there. If one check fails, the server does not start, and the error names the file. The server writes nothing into the directory. `--source-maps` is a usage error with `--prebuilt`.
+- The ready line on stdout holds the `buildId` of the build that is served.
+- Files under `assets/` have `Cache-Control: public, max-age=31536000, immutable`. `index.html` and the files of `public/` have `no-cache`. Every file has a strong `ETag`, `If-None-Match` gives 304, and `HEAD` works. Every response has `X-Content-Type-Options: nosniff`.
+- A path that is not a file of the build gets the app (`index.html`), so that client routes load by a direct URL. There are two exceptions. A path under `assets/`, and a path whose last part has an extension of a known static type (`/x.js`, `/x.JS`, `/logo.png`), get 404. A path with any other extension, or none (`/users/john.doe`, `/.env`), gets the app. A request that does not accept HTML (an `Accept` of `image/png`, for example) gets 404, not the app.
+- One's client asks for small preload files under `/assets/` when a pointer moves towards a link. The server answers those requests itself, as One's own server does.
+
+Without `--prebuilt`, `serve` builds the web app at start with the same code as `ferrobase build`, but it does not minify (a development build, as the design says). Use `ferrobase build` and `--prebuilt` for a minified build.
 
 ## Build a native bundle
 
@@ -166,6 +187,7 @@ cargo build --release -p ferrobase
 - Exit `2`: a usage error, or bytecode from a binary that has no Hermes compiler. Then the message tells you to run `tools/build-hermesc.sh` or to use `--plain-js`.
 - `native.json` holds `bundleId`, `bytecodeVersion`, `files` (each with its size and SHA-256), `fingerprint`, `formatVersion`, `launch` (`bundle.hbc` or `bundle.js`) and `platform`.
 - The bundle id is a SHA-256 of the build options, the Hermes version, the fingerprint, the assets and the plain JavaScript of the bundle. It is not a hash of the bytecode. Thus the same app gives the same bundle id on each machine, also when two compilers write different bytes.
+- An import of an asset gives an asset of the bundle. The accepted types are the asset types of the web build (`png jpg jpeg gif webp avif svg ico`, `woff woff2 ttf otf eot`, `mp4 webm mp3 wav ogg` and `pdf`) and `bmp`, as Metro accepts it. The bundle records the width and height of a PNG, JPEG, GIF, WebP or BMP image. iOS gets `assets/<path>` with the scales 1, 2 and 3. Android gets `drawable-<density>/` for a type that Android loads as a drawable, and `raw/` for another type. An asset that the build cannot read or write is the error `native_asset`.
 
 ### The Hermes compiler
 
@@ -180,29 +202,9 @@ cargo build --release -p ferrobase
 
 ### What CI proves
 
-CI builds the Hermes compiler with the script on Linux x64, Linux arm64 and macOS (the compiler is cached). On each of the three targets it builds the generated app of 300 routes (see "Numbers") for iOS and Android as bytecode, with `cargo test --release -p ferrobase --test native_numbers -- --ignored --nocapture`. The job `native-id-agree` fails when the bundle id of a platform is not the same on the three targets. It also prints whether `bundle.hbc` has the same SHA-256 on the three targets. It does not fail on that.
+CI builds the Hermes compiler with the script on Linux x64, Linux arm64 and macOS (the compiler is cached). On each of the three targets the job `build-numbers` builds the generated app of 300 routes (see "Numbers") for iOS and Android as bytecode, with `cargo test --release -p ferrobase --test native_numbers -- --ignored --nocapture`. The job `native-id-agree` fails when the bundle id of a platform is not the same on the three targets. It also prints whether `bundle.hbc` has the same SHA-256 on the three targets. It does not fail on that.
 
 Result of the first full run: the bytecode is byte-equal on the three targets. The compiler binaries are different on each target, but `bundle.hbc` has the same SHA-256 on Linux x64, Linux arm64 and macOS arm64, for iOS and for Android.
-
-## Serve a prebuilt build
-
-```bash
-./target/release/ferrobase serve --app example --data ./data --port 8080 --insecure-dev-auth --prebuilt dist-web
-```
-
-`--prebuilt <dir>` serves the web app from a directory that `ferrobase build` made. The server builds no web app at start, so a start is fast and cannot fail on a build. `--app` is still read, for the schemas and the server code.
-
-- At start the server checks the directory against its `build.json`: every listed file must exist with its size and SHA-256, and no other file may be there. If one check fails, the server does not start, and the error names the file. The server writes nothing into the directory. `--source-maps` is a usage error with `--prebuilt`.
-- The ready line on stdout holds the `buildId` of the build that is served.
-- Files under `assets/` have `Cache-Control: public, max-age=31536000, immutable`. `index.html` and the files of `public/` have `no-cache`. Every file has a strong `ETag`, `If-None-Match` gives 304, and `HEAD` works. Every response has `X-Content-Type-Options: nosniff`.
-- A path that is not a file of the build gets the app (`index.html`), so that client routes load by a direct URL. There are two exceptions. A path under `assets/`, and a path whose last part has an extension of a known static type (`/x.js`, `/x.JS`, `/logo.png`), get 404. A path with any other extension, or none (`/users/john.doe`, `/.env`), gets the app. A request that does not accept HTML (an `Accept` of `image/png`, for example) gets 404, not the app.
-- One's client asks for small preload files under `/assets/` when a pointer moves towards a link. The server answers those requests itself, as One's own server does.
-
-Without `--prebuilt`, `serve` builds the web app at start with the same code as `ferrobase build`, but it does not minify (a development build, as the design says). Use `ferrobase build` and `--prebuilt` for a minified build.
-
-## Native fingerprint, app name, styles and e2e
-
-This section adds to "Build a native bundle".
 
 ### The fingerprint
 
@@ -227,25 +229,9 @@ The inputs, one line each:
 - each package that React Native links for the platform: the app's `dependencies`, `peerDependencies` and `devDependencies`, and One's `bundledNativePackages`. A package has native code for iOS when it has a root `*.podspec`, for Android when it has `android/build.gradle` or `.kts`. Its line holds its name, its version and a hash of its native files and root build files;
 - the app's `package.json` key `op-sqlite`, and the files below `c_sources/` when that key sets `tokenizers`;
 - each pnpm patch (`patchedDependencies`) of React Native or of a package with native code, from the app and from the pnpm workspace root above it;
-- each file that the app lists in `package.json`:
-
-```json
-{ "ferrobase": { "nativeFiles": { "ios": ["ios-extra/Config.plist"], "android": ["android-extra"] } } }
-```
-
-A path is a file or a directory in the app. A listed directory adds each file below it. Use this key for native config that One's config cannot express (for example Android's network security config). A listed path that does not exist is an error.
+- each file that the app lists in `ferrobase.nativeFiles` of `package.json` (see "The `ferrobase` key of `package.json`").
 
 Not read: a package's own `react-native.config.js` (it is JavaScript, and the build runs none). On Android, `c_sources/tokenizers.h` is an input when it exists: commit it, or the value differs before and after the first `pod install`.
-
-### The native app name
-
-The bundle registers the app under the name in `package.json`:
-
-```json
-{ "ferrobase": { "nativeAppName": "Fixture" } }
-```
-
-The name must be `native.app.name` of `vite.config.ts`: the native binary starts the component of that name. Ferrobase does not read `vite.config.ts`. Without the key, the bundle uses the package name, and `build-native` gives the warning `native_app_name_default`; a binary that starts another name stops at start. A key of a wrong form, and a `package.json` that is missing or not valid JSON, are the error `native_app_name`. `build-native --json` also has `warnings`.
 
 ### Styles on native
 
@@ -255,6 +241,16 @@ With uniwind, `build-native` makes the CSS entry into uniwind's native style mod
 - Every other `.css` file is an empty module. An app without uniwind gets an empty module for each CSS file.
 - A CSS form that uniwind's Lightning CSS (1.30.1) rejects is a build error that names the rule. Move such a rule into a CSS file that only the web build loads.
 - uniwind's build code runs in QuickJS. It gets a `Function` constructor: a body runs in a second sandbox with no host function, no clock and no random source, and gives back only a JSON value. The limit is 64 MiB for each of the two sandboxes, and one time limit for both.
+
+### The `ferrobase` key of `package.json`
+
+```json
+{ "ferrobase": { "nativeAppName": "Fixture", "nativeFiles": { "ios": ["ios-extra/Config.plist"], "android": ["android-extra"] } } }
+```
+
+`nativeAppName` is the name under which the bundle registers the app. The name must be `native.app.name` of `vite.config.ts`: the native binary starts the component of that name. Ferrobase does not read `vite.config.ts`. Without the key, the bundle uses the package name, and `build-native` gives the warning `native_app_name_default`; a binary that starts another name stops at start. A key of a wrong form, and a `package.json` that is missing or not valid JSON, are the error `native_app_name`. `build-native --json` also has `warnings`.
+
+`nativeFiles` lists, for each platform, files that are inputs of the fingerprint. A path is a file or a directory in the app. A listed directory adds each file below it. Use this key for native config that One's config cannot express (for example Android's network security config). A listed path that does not exist is the error `fingerprint`.
 
 ### Native e2e (local)
 
@@ -915,9 +911,9 @@ cargo build --release -p ferrobase
 (cd e2e && pnpm exec playwright test)
 ```
 
-Run `pnpm install` in `client`, `example` and `e2e` first. The client tests and the end-to-end tests need the release binary. The Rust tests of the binary need `example/node_modules`.
+Run `pnpm install --frozen-lockfile` in `client`, `example`, `e2e`, `crates/ferrobase-build/tests/fixture-uniwind` and `e2e-native/fixture` first. The client tests and the end-to-end tests need the release binary. The Rust tests need the `node_modules` of `example`, of the uniwind fixture and of the native e2e fixture.
 
-The Rust tests of the binary also need the Hermes compiler: run `tools/build-hermesc.sh` first.
+The Rust tests of the native build also need the Hermes compiler: run `tools/build-hermesc.sh` first.
 
 CI runs all checks on Linux x64, Linux arm64 and macOS. On macOS it also fails when the linker warns "`__eh_frame` section too large" (see `.cargo/config.toml`).
 
@@ -931,7 +927,7 @@ crates/
     ferrobase-migrate/        # table shapes, canonical DDL, migration files, generator, runner, shape check
     ferrobase-js/             # QuickJS runtime: hooks and the pure schema evaluation
     ferrobase-sync/           # protocol types, subscription matching, WebSocket server
-    ferrobase-build/          # web SPA build, server-code bundle and schema bundle
+    ferrobase-build/          # web SPA build, native bundle, fingerprint, server-code bundle and schema bundle
     ferrobase/                # the binary: CLI, HTTP server, start-up
 client/                       # @ferrobase/client (TypeScript)
 example/                      # the example One app

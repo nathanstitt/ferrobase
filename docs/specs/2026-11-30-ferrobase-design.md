@@ -550,6 +550,7 @@ Agents in scope for v1: (a) a coding agent that builds an app or a package, and 
 - The test server serves the native bundle for the test binary's fingerprint.
 - The control endpoints work the same as for web tests.
 - The app project builds a debug binary one time with its own tools. `ferrobase test native` only installs and starts it. Ferrobase does not call Xcode or Gradle.
+- Built in part 5b: a local runner, `e2e-native/run.sh`. It is not `ferrobase test native` and not a CI job, and it has no test server. It builds the bundle with `build-native` and no Node on `PATH`. It puts the bundle into a copy of the release binary of the fixture app (`e2e-native/fixture`; `e2e-native/build-binaries.sh` builds the binary one time with Xcode or Gradle). Then it runs Maestro flows on the iOS simulator and the Android emulator, and reads the app's log. It stops when the binary is stale (its runtime version is not the current fingerprint). It proves that a bundle of `build-native` starts and runs in a release binary: codegen components, gesture-handler, uniwind styles, assets, One's dependency patches and deep links. 21 flows passed three times in a row on each platform. Not proved: a real phone, and the stale check with a real stale binary.
 
 ### Dev TLS
 
