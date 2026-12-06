@@ -442,6 +442,43 @@ fn the_spec_call_check_finds_each_form() {
     assert!(!has_spec_call("function codegenNativeComponent(componentName, options) {"));
 }
 
+/// The hard case of a layout animation callback in compiled code: the result of the worklet factory `factory` is
+/// assigned to a temporary (`t2 = function <factory>(…`), the temporary is stored in a cache slot (`$[4] = t2;`),
+/// and `.withCallback(` takes the temporary by name (`.withCallback(t2)`). Gives the temporary, or what is missing.
+fn callback_in_memo_temporary(code: &str, factory: &str) -> Result<String, String> {
+    let at = code.find(&format!(" = function {factory}(")).ok_or("no assignment of the factory's result")?;
+    let line = &code[code[..at].rfind('\n').map_or(0, |n| n + 1)..at];
+    let temporary = line.trim_start().trim_start_matches("var ").trim_start_matches("let ");
+    if temporary.is_empty() || !temporary.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$') {
+        return Err(format!("the factory's result is assigned to `{temporary}`, not to a name"));
+    }
+    let stored = code.match_indices(&format!("] = {temporary};")).any(|(i, _)| {
+        let slot = &code[..i];
+        slot.rfind("$[").is_some_and(|open| slot[open + 2..].chars().all(|c| c.is_ascii_digit()) && open + 2 < slot.len())
+    });
+    if !stored {
+        return Err(format!("`{temporary}` is not stored in a cache slot"));
+    }
+    if !code.contains(&format!(".withCallback({temporary})")) {
+        return Err(format!("withCallback does not take `{temporary}`"));
+    }
+    Ok(temporary.to_owned())
+}
+
+/// The shape check of `fixture_bundle_builds_for_each_platform` refuses an output that keeps the factory inline,
+/// a temporary that no cache slot holds, and a withCallback that does not take the temporary.
+#[test]
+fn the_memo_temporary_check_refuses_other_shapes() {
+    let memoised = "var t2;\nif ($[3] !== onDone) {\n    t2 = function workletTsx2Factory([a, b]) {\n    }([a, b]);\n    $[3] = onDone;\n    $[4] = t2;\n} else t2 = $[4];\nt1 = FadeIn.duration(ms).withCallback(t2);\n";
+    assert_eq!(callback_in_memo_temporary(memoised, "workletTsx2Factory"), Ok("t2".to_owned()));
+    let inline = "if ($[0] !== ms) {\n    t1 = FadeIn.duration(ms).withCallback(function workletTsx2Factory([a, b]) {\n    }([a, b]));\n    $[2] = t1;\n}\n";
+    assert!(callback_in_memo_temporary(inline, "workletTsx2Factory").is_err());
+    let not_stored = memoised.replace("    $[4] = t2;\n", "");
+    assert!(callback_in_memo_temporary(&not_stored, "workletTsx2Factory").is_err());
+    let other_argument = memoised.replace(".withCallback(t2)", ".withCallback(t3)");
+    assert!(callback_in_memo_temporary(&other_argument, "workletTsx2Factory").is_err());
+}
+
 #[tokio::test]
 async fn fixture_bundle_builds_for_each_platform() {
     let app = fixture();
@@ -504,7 +541,11 @@ async fn fixture_bundle_builds_for_each_platform() {
             assert!(text.contains("import_compiler_runtime") && text.contains(".c)("), "{name}: {component} is not compiled: {text}");
         }
         assert!(boxed.contains("useAnimatedStyle(function workletTsx1Factory("), "{name}: {boxed}");
-        assert!(entering.contains("function workletTsx2Factory(") && entering.contains(".withCallback("), "{name}: {entering}");
+        if let Err(problem) = callback_in_memo_temporary(entering, "workletTsx2Factory") {
+            panic!("{name}: the withCallback worklet of Entering is not in a memo temporary ({problem}): {entering}");
+        }
+        // A negative control on the same output: Box passes its factory inline, so the check refuses it.
+        assert!(callback_in_memo_temporary(boxed, "workletTsx1Factory").is_err(), "{name}: the shape check accepts an inline factory");
         for closure in [
             "(function workletTsx1() {\\n    const [size, scale] = this.__closure;",
             "(function workletTsx2(finished) {\\n    const [runOnJS, onDone] = this.__closure;",

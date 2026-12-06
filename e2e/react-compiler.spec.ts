@@ -114,8 +114,10 @@ test('a compiled parent does not render a child with equal props again', async (
 })
 
 test('a parent with "use no memo" renders as plain React does', async ({ page }) => {
+    const errors = errorsOf(page)
     await page.goto(`http://127.0.0.1:${base + 7}/memo`)
     expect(await lab(page, 'opted-out')).toEqual(['opted-out fixed=4 changing=4', 'opted-out fixed=6 changing=6'])
+    expect(errors).toEqual([])
 })
 
 test('a parent that breaks a rule of React is not compiled and works as written', async ({ page }) => {
@@ -126,12 +128,16 @@ test('a parent that breaks a rule of React is not compiled and works as written'
 })
 
 test('with the key off, the compiled parent renders as plain React does', async ({ page }) => {
+    const errors = errorsOf(page)
     await page.goto(`http://127.0.0.1:${base + 8}/memo`)
     expect(await lab(page, 'compiled')).toEqual(['compiled fixed=4 changing=4', 'compiled fixed=6 changing=6'])
+    expect(errors).toEqual([])
 })
 
 test('the example app of the other suites is built with the compiler on', async ({ page }) => {
+    const errors = errorsOf(page)
     // baseURL is the server of start-server.sh: the build that every other spec of this directory uses.
     await page.goto('/memo')
     expect(await lab(page, 'compiled')).toEqual(['compiled fixed=1 changing=4', 'compiled fixed=1 changing=5'])
+    expect(errors).toEqual([])
 })
