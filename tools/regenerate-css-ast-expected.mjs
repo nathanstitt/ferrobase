@@ -213,7 +213,10 @@ const skipped = ['@position-try --p { top: anchor(bottom); left: 0 }', '.a { col
 writeFileSync(join(out, 'skipped.json'), `[\n${skipped.map((css) => `    ${json({ css, npm: parse(css).rules })}`).join(',\n')}\n]\n`)
 
 const sha256 = (name) => createHash('sha256').update(readFileSync(join(out, name))).digest('hex')
-const tailwindNode = join(uniwind, 'node_modules/@tailwindcss/node')
+// uniwind's own @tailwindcss/node: in its node_modules, else beside it (the package manager decides).
+const tailwindNode = [join(uniwind, 'node_modules/@tailwindcss/node'), join(uniwind, '../@tailwindcss/node')].find((dir) =>
+    existsSync(join(dir, 'package.json'))
+)
 writeFileSync(
     join(out, 'versions.json'),
     `${JSON.stringify(

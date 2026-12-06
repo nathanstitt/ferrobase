@@ -255,9 +255,16 @@ fn native_versions_json_is_the_fixture_install() {
     };
     let uniwind = modules.join("uniwind");
     assert_eq!(versions["uniwind"], version(&uniwind), "{rerun}");
-    assert_eq!(versions["lightningcss (of uniwind)"], version(&uniwind.join("node_modules/lightningcss")), "{rerun}");
+    // uniwind's own packages: in its node_modules, else beside it (the package manager decides).
+    let own = |name: &str| {
+        [uniwind.join("node_modules").join(name), modules.join(name)]
+            .into_iter()
+            .find(|dir| dir.join("package.json").is_file())
+            .unwrap_or_else(|| panic!("uniwind's {name} is not installed"))
+    };
+    assert_eq!(versions["lightningcss (of uniwind)"], version(&own("lightningcss")), "{rerun}");
     let node: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(uniwind.join("node_modules/@tailwindcss/node/package.json")).unwrap()).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(own("@tailwindcss/node").join("package.json")).unwrap()).unwrap();
     assert_eq!(versions["tailwindcss (of uniwind's @tailwindcss/node)"], node["dependencies"]["tailwindcss"], "{rerun}");
     for name in ["metro", "@react-native/metro-config", "react-native"] {
         assert_eq!(versions[name], version(&modules.join(name)), "{name}: {rerun}");

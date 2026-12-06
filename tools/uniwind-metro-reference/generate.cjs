@@ -131,7 +131,9 @@ async function main() {
     if (JSON.stringify(inputs()) !== JSON.stringify(before)) throw new Error('the Metro run changed a file of the fixture')
     fs.copyFileSync(path.join(fixture, 'node_modules/uniwind/uniwind.css'), path.join(expected, 'native.uniwind.css'))
     const uniwind = path.join(fixture, 'node_modules/uniwind')
-    const nested = (name) => path.join(uniwind, 'node_modules', name)
+    // uniwind's own packages: in its node_modules, else beside it (the package manager decides).
+    const nested = (name) =>
+        [path.join(uniwind, 'node_modules', name), path.join(uniwind, '..', name)].find((dir) => fs.existsSync(path.join(dir, 'package.json')))
     const versions = {
         uniwind: version(uniwind),
         'lightningcss (of uniwind)': version(nested('lightningcss')),

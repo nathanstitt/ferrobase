@@ -435,15 +435,17 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Adds `node_modules` to the app at `app`: a link to each package of the example's `node_modules` (react,
 /// react-native-web, one), a copy of uniwind (its real path must be inside the app, so that its `react` and
-/// `react-native-web` resolve from the app) with a link to uniwind's own `node_modules` (its `@tailwindcss/node`
-/// gives the Tailwind version of the native styles), and links to Tailwind and `culori` from the uniwind fixture.
-/// Both must be installed (`pnpm install --frozen-lockfile` in `example/` and in
-/// `crates/ferrobase-build/tests/fixture-uniwind/`). The read rule of the build is not changed: the links
-/// are judged on their canonical paths, as for any app.
+/// `react-native-web` resolve from the app) with a link to uniwind's own `node_modules`, and links to Tailwind
+/// and to each dependency of uniwind that the uniwind fixture has beside uniwind, not in uniwind's own
+/// `node_modules`. The package manager decides where a dependency goes: `culori` and the `@tailwindcss/node`
+/// of uniwind (it gives the Tailwind version of the native styles) can be in either place. Both must be
+/// installed (`pnpm install --frozen-lockfile` in `example/` and in `crates/ferrobase-build/tests/fixture-uniwind/`).
+/// The read rule of the build is not changed: the links are judged on their canonical paths, as for any app.
 ///
 /// # Errors
 ///
-/// A missing installed package or a file that cannot be written.
+/// A missing installed package, a `package.json` of uniwind that cannot be read, or a file that cannot be
+/// written.
 pub fn link_node_modules(app: &Path, repo_root: &Path) -> io::Result<()> {
     let modules = app.join("node_modules");
     std::fs::create_dir_all(&modules)?;
@@ -452,10 +454,28 @@ pub fn link_node_modules(app: &Path, repo_root: &Path) -> io::Result<()> {
         std::os::unix::fs::symlink(entry.path(), modules.join(entry.file_name()))?;
     }
     let fixture: PathBuf = repo_root.join("crates/ferrobase-build/tests/fixture-uniwind/node_modules");
-    copy_tree(&fixture.join("uniwind"), &modules.join("uniwind"))?;
-    std::os::unix::fs::symlink(fixture.join("uniwind/node_modules"), modules.join("uniwind/node_modules"))?;
-    for name in ["tailwindcss", "culori"] {
-        std::os::unix::fs::symlink(fixture.join(name), modules.join(name))?;
+    let uniwind = fixture.join("uniwind");
+    copy_tree(&uniwind, &modules.join("uniwind"))?;
+    std::os::unix::fs::symlink(uniwind.join("node_modules"), modules.join("uniwind/node_modules"))?;
+    let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(uniwind.join("package.json"))?)?;
+    let dependencies = manifest["dependencies"].as_object().into_iter().flat_map(|map| map.keys().cloned());
+    let beside = dependencies.filter(|name| !uniwind.join("node_modules").join(name).exists());
+    for name in std::iter::once("tailwindcss".to_string()).chain(beside) {
+        let link = modules.join(&name);
+        if link.exists() {
+            continue;
+        }
+        if !fixture.join(&name).exists() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("{} is not installed", fixture.join(&name).display())));
+        }
+        if let Some(scope) = link.parent().filter(|dir| *dir != modules) {
+            if scope.is_symlink() {
+                // A link into the scope directory would write into the example's `node_modules`.
+                return Err(io::Error::other(format!("{} is a link from example/node_modules; cannot add {name}", scope.display())));
+            }
+            std::fs::create_dir_all(scope)?;
+        }
+        std::os::unix::fs::symlink(fixture.join(&name), link)?;
     }
     Ok(())
 }

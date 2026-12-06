@@ -368,14 +368,15 @@ fn versions_json_is_the_fixture_install() {
     };
     let rerun = "run `node tools/regenerate-css-ast-expected.mjs`";
     assert_eq!(versions["uniwind"], version(&uniwind), "the fixture's uniwind changed: {rerun}");
-    // uniwind's own lightningcss: in its node_modules, else beside it.
-    let lightningcss = [uniwind.join("node_modules/lightningcss"), uniwind.join("../lightningcss")]
-        .into_iter()
-        .find(|dir| dir.join("package.json").is_file())
-        .unwrap();
-    assert_eq!(versions["lightningcss"], version(&lightningcss), "uniwind's lightningcss changed: {rerun}");
-    let node: Value =
-        serde_json::from_str(&std::fs::read_to_string(uniwind.join("node_modules/@tailwindcss/node/package.json")).unwrap()).unwrap();
+    // uniwind's own packages: in its node_modules, else beside it (the package manager decides).
+    let own = |name: &str| {
+        [uniwind.join("node_modules").join(name), uniwind.join("..").join(name)]
+            .into_iter()
+            .find(|dir| dir.join("package.json").is_file())
+            .unwrap_or_else(|| panic!("uniwind's {name} is not installed"))
+    };
+    assert_eq!(versions["lightningcss"], version(&own("lightningcss")), "uniwind's lightningcss changed: {rerun}");
+    let node: Value = serde_json::from_str(&std::fs::read_to_string(own("@tailwindcss/node").join("package.json")).unwrap()).unwrap();
     assert_eq!(versions["tailwindcss (of uniwind's @tailwindcss/node)"], node["dependencies"]["tailwindcss"], "{rerun}");
     let tailwind = uniwind_fixture().join("node_modules/tailwindcss");
     assert_eq!(versions["tailwindcss (theme.css of the class list)"], version(&tailwind), "{rerun}");
