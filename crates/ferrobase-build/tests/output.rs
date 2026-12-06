@@ -267,6 +267,24 @@ async fn the_manifest_has_format_version_2_and_lists_the_server_files_apart() {
     assert_eq!(&read_manifest(&out).unwrap(), manifest);
 }
 
+/// The README tells the user that `server/` holds the server code, not minified, and that its map holds no source
+/// text. A minified build, with maps served, keeps both facts.
+#[tokio::test]
+async fn the_server_map_holds_no_source_text_and_the_server_code_is_not_minified() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    server_app(&app);
+    let out = root.path().join("out");
+    ferrobase_build::build_web(&app, &out, &options(true, SourceMaps::Served)).await.unwrap();
+    let map: serde_json::Value = serde_json::from_slice(&std::fs::read(out.join("server/index.js.map")).unwrap()).unwrap();
+    let sources = map["sources"].as_array().unwrap();
+    assert!(sources.iter().any(|s| s.as_str() == Some("server/index.ts")), "{map}");
+    assert!(map.get("sourcesContent").is_none_or(serde_json::Value::is_null), "the server map holds source text: {map}");
+    // A minifier gives the parameter `record` a short name.
+    let code = std::fs::read_to_string(out.join("server/index.js")).unwrap();
+    assert!(code.contains("record.title = "), "{code}");
+}
+
 #[tokio::test]
 async fn an_app_with_no_server_code_gets_the_two_files_of_an_empty_module() {
     let root = tempfile::tempdir().unwrap();
@@ -366,6 +384,14 @@ async fn a_manifest_that_lists_a_server_file_as_served_or_names_a_server_file_th
     });
     let error = read_manifest(&dir).unwrap_err();
     assert!(matches!(&error, ManifestError::BadPath { path, .. } if path == "Server/x.js"), "{error}");
+    // U+017F (long s) folds to `s` in Unicode case folding, as APFS and NTFS compare names: it is `server/` too.
+    let (_root, dir, _) = built_copy().await;
+    rewrite_manifest(&dir, |m| {
+        let entry = m["files"]["index.html"].clone();
+        m["files"]["\u{17f}erver/x.js"] = entry;
+    });
+    let error = read_manifest(&dir).unwrap_err();
+    assert!(matches!(&error, ManifestError::BadPath { path, .. } if path == "\u{17f}erver/x.js"), "{error}");
     // A file of `server.files` outside server/.
     let (_root, dir, _) = built_copy().await;
     rewrite_manifest(&dir, |m| {
@@ -394,6 +420,29 @@ async fn a_public_file_under_server_is_refused() {
     write(&app, "public/SERVER/x.txt", "x");
     let error = ferrobase_build::build_web(&app, &root.path().join("out"), &options(true, SourceMaps::None)).await.unwrap_err();
     assert!(matches!(&error, BuildError::Public { .. }), "{error}");
+    // U+017F (long s) folds to `s`: `ſerver/` is `server/` on a case-insensitive file system.
+    std::fs::remove_dir_all(app.join("public/SERVER")).unwrap();
+    write(&app, "public/\u{17f}erver/x.txt", "x");
+    let error = ferrobase_build::build_web(&app, &root.path().join("out"), &options(true, SourceMaps::None)).await.unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Public { path, reason } if path == "\u{17f}erver/x.txt" && reason.contains("server bundle")),
+        "{error}"
+    );
+}
+
+/// Two names that are one name under Unicode case folding are one file on a case-insensitive file system (APFS,
+/// NTFS), also when only a non-ASCII letter makes them differ: U+017F (long s) folds to `s`. Only the manifest is
+/// tested: on such a file system the two files of `public/` cannot both exist.
+#[tokio::test]
+async fn names_that_differ_only_by_a_non_ascii_case_form_are_twins() {
+    let (_root, dir, _) = built_copy().await;
+    rewrite_manifest(&dir, |m| {
+        let entry = m["files"]["index.html"].clone();
+        m["files"]["as.txt"] = entry.clone();
+        m["files"]["a\u{17f}.txt"] = entry;
+    });
+    let error = read_manifest(&dir).unwrap_err();
+    assert!(matches!(&error, ManifestError::BadPath { reason, .. } if reason.contains("letter case")), "{error}");
 }
 
 #[tokio::test]

@@ -429,6 +429,24 @@ async fn importing_server_code_from_the_app_is_a_build_error_that_names_the_impo
     }
 }
 
+/// When the web build fails and the server module fails too, the error has the errors of both, the web errors
+/// first: the user sees all the errors of one build in one run.
+#[tokio::test]
+async fn a_web_error_and_a_server_module_error_are_reported_together_web_first() {
+    let app = app_with(&[
+        ("app/index.tsx", "import hooks from '../server/index'\nexport default function Page() { return String(hooks) }\n"),
+        ("server/index.ts", "import { readFileSync } from 'node:fs'\nexport default { notes: {}, read: readFileSync }\n"),
+    ]);
+    let out = tempfile::tempdir().unwrap();
+    let error = ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
+        .await
+        .unwrap_err();
+    let codes: Vec<String> = error.diagnostics().into_iter().map(|d| d.code).collect();
+    assert_eq!(codes, ["server_code_imported", "server_node_builtin"], "{error}");
+    assert!(error.to_string().contains("server code cannot be imported by the app"), "{error}");
+    assert!(error.to_string().contains("node:fs"), "{error}");
+}
+
 /// An app whose `node_modules` is a real directory with a link to each entry of the example's, so that a test can add a package.
 fn app_with_modules(files: &[(&str, &str)]) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
@@ -521,10 +539,13 @@ async fn server_code_reached_through_a_link_is_refused() {
     std::os::unix::fs::symlink(&shared, app.path().join("node_modules/@acme/notes")).unwrap();
     let out = tempfile::tempdir().unwrap();
     let error = ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions::default()).await.unwrap_err();
+    // The server module refuses `server/`, a link out of the app, so the error has the two parts, the web part first.
+    let BuildError::WebAndServer { web, server } = &error else { panic!("{error}") };
     assert!(
-        matches!(&error, BuildError::ServerCodeImported { importer, import } if importer == "app/index.tsx" && import == "@acme/notes"),
+        matches!(&**web, BuildError::ServerCodeImported { importer, import } if importer == "app/index.tsx" && import == "@acme/notes"),
         "{error}"
     );
+    assert_eq!(server.code(), "file_refused", "{error}");
     assert!(read_all(out.path()).iter().all(|(_, code)| !code.contains("MARKER_DB")));
 }
 

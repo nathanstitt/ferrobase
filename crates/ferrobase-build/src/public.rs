@@ -10,16 +10,19 @@
 //! - A file that the build itself writes is an error, with both sides named: `assets/` (all of it),
 //!   `index.html`, `build.json`, `maps/` and `server/` (the server bundle).
 //! - Two paths that differ only by case are an error: they would be one file on a case-insensitive
-//!   file system.
+//!   file system. Case is compared with `output::fold_case`, which also folds non-ASCII forms (`ſ` is `s`).
 use std::{
     collections::BTreeMap,
     path::{Component, Path},
 };
 
-use crate::error::{BuildError, io};
+use crate::{
+    error::{BuildError, io},
+    output::fold_case,
+};
 
 /// The names in the output root that the build owns. A public path whose first component matches one
-/// of them (ignoring case) collides with it.
+/// of them (ignoring case, as `output::fold_case` compares it) collides with it.
 const RESERVED: &[(&str, &str)] = &[
     ("assets", "the hashed files of the build under assets/"),
     ("index.html", "the build's index.html"),
@@ -79,11 +82,11 @@ pub(crate) fn copy_public(app: &Path, out: &Path) -> Result<Vec<String>, BuildEr
             _ => None,
         });
         if let Some(first) = first
-            && let Some((_, what)) = RESERVED.iter().find(|(name, _)| name.eq_ignore_ascii_case(first))
+            && let Some((_, what)) = RESERVED.iter().find(|(name, _)| *name == fold_case(first))
         {
             return Err(refuse(rel, format!("collides with {what}; move or rename it")));
         }
-        if let Some(other) = seen.insert(rel.to_lowercase(), rel.clone()) {
+        if let Some(other) = seen.insert(fold_case(rel), rel.clone()) {
             return Err(refuse(
                 rel,
                 format!("differs from public/{other} only by case; the two are one file on a case-insensitive file system"),

@@ -235,10 +235,22 @@ pub struct BuildManifest {
     pub styles: Vec<String>,
 }
 
-/// Whether `path` (relative, with `/`) is under the server directory, in any letter case: on a file system that
-/// ignores case, `Server/x` is a file of `server/`.
+/// Whether `path` (relative, with `/`) is under the server directory, in any letter case (see [`fold_case`]): on a
+/// file system that ignores case, `Server/x` and `ſerver/x` (U+017F, long s) are files of `server/`.
 pub(crate) fn is_server_path(path: &str) -> bool {
-    path.split_once('/').is_some_and(|(first, _)| first.eq_ignore_ascii_case(SERVER_DIR))
+    path.split_once('/').is_some_and(|(first, _)| fold_case(first) == SERVER_DIR)
+}
+
+/// `name` with its letter case removed, as a case-insensitive file system compares names: each character to its
+/// upper case, then that to its lower case (`char::to_uppercase`, `char::to_lowercase`; Unicode's full mappings).
+/// Thus `S`, `s` and `ſ` (U+017F) all give `s`, `K` (U+212A, Kelvin) gives `k`, and `ß` gives `ss`.
+///
+/// The limit: this is close to Unicode case folding, not equal to it for every character, and it does no Unicode
+/// normalization (a letter with a combining mark stays two characters). APFS and NTFS also compare case only, by
+/// their own tables, so a name that this function keeps apart can still be one name on such a system. A name
+/// that it folds together is one name on both.
+pub(crate) fn fold_case(name: &str) -> String {
+    name.chars().flat_map(char::to_uppercase).flat_map(char::to_lowercase).collect()
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -484,6 +496,14 @@ impl Destination {
                 ));
             }
             if let Some(unexpected) = first_unexpected(&destination.path, kind)? {
+                if let Some(found) = kind.older_format(&destination.path) {
+                    return Err(BuildError::OutputOlderFormat {
+                        path: destination.path.clone(),
+                        manifest: kind.manifest_name(),
+                        found,
+                        current: kind.format_version(),
+                    });
+                }
                 return Err(BuildError::OutputNotABuild { path: destination.path.clone(), unexpected });
             }
         } else if app.starts_with(&destination.path) {
@@ -667,6 +687,29 @@ impl OutputKind {
             OutputKind::Web => MANIFEST_NAME,
             OutputKind::Native => crate::native::output::NATIVE_MANIFEST_NAME,
         }
+    }
+
+    /// The `formatVersion` that this crate writes into the manifest of this kind.
+    fn format_version(self) -> u32 {
+        match self {
+            OutputKind::Web => FORMAT_VERSION,
+            OutputKind::Native => crate::native::output::NATIVE_FORMAT_VERSION,
+        }
+    }
+
+    /// The `formatVersion` of the manifest of `dir`, when the manifest is one of an older Ferrobase: it has a
+    /// `buildId` and a whole `formatVersion` from 1 to below the one that this crate writes. A manifest of another
+    /// tool, with no such fields, is not one.
+    fn older_format(self, dir: &Path) -> Option<u64> {
+        let path = dir.join(self.manifest_name());
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > MANIFEST_LIMIT {
+            return None;
+        }
+        let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+        value.get("buildId")?.as_str()?;
+        let found = value.get("formatVersion")?.as_u64()?;
+        (1..u64::from(self.format_version())).contains(&found).then_some(found)
     }
 
     /// The files that the manifest of `dir` lists, when `dir` has a manifest of this kind that this crate reads.
@@ -1010,12 +1053,12 @@ impl ManifestReader<'_> {
         serde_json::from_value(value).map_err(|e| invalid(e.to_string()))
     }
 
-    /// Checks the list of files: clean paths, no two that differ only by letter case, hashes of 64
+    /// Checks the list of files: clean paths, no two that differ only by letter case ([`fold_case`]), hashes of 64
     /// lower-case hex characters.
     pub(crate) fn check_files(&self, files: &BTreeMap<String, FileEntry>) -> Result<(), ManifestError> {
         let mut lower: BTreeMap<String, &str> = BTreeMap::new();
         for path in files.keys() {
-            if let Some(other) = lower.insert(path.to_ascii_lowercase(), path) {
+            if let Some(other) = lower.insert(fold_case(path), path) {
                 return Err(ManifestError::BadPath {
                     manifest: self.name,
                     path: path.clone(),
@@ -1107,6 +1150,24 @@ fn verify_file(manifest: &'static str, dir: &Path, path: &str, entry: &FileEntry
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fold_case_removes_ascii_and_unicode_case_and_nothing_else() {
+        for (name, folded) in [
+            ("Server", "server"),
+            ("SERVER", "server"),
+            ("\u{17f}erver", "server"),
+            ("\u{212a}ey", "key"),
+            ("Stra\u{df}e", "strasse"),
+            ("\u{c9}t\u{e9}", "\u{e9}t\u{e9}"),
+            ("\u{ff53}erver", "\u{ff53}erver"),
+        ] {
+            assert_eq!(fold_case(name), folded, "{name}");
+        }
+        assert!(is_server_path("\u{17f}ERVER/index.js"));
+        assert!(!is_server_path("\u{ff53}erver/index.js"));
+        assert!(!is_server_path("servers/index.js"));
+    }
 
     #[test]
     fn a_token_is_won_by_one_side_only() {

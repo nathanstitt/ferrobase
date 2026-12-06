@@ -402,6 +402,26 @@ fn the_codes_of_the_server_module_are_in_the_readme() {
     }
 }
 
+/// The output holds the server code in full text, so the README tells the user not to put it on a static host,
+/// and tells what the server map holds (the test `the_server_map_holds_no_source_text...` of ferrobase-build pins it).
+#[test]
+fn the_readme_tells_that_the_server_bundle_is_not_for_a_static_host() {
+    let readme = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md")).unwrap();
+    let paragraph = readme
+        .split("\n\n")
+        .find(|p| p.starts_with("The server bundle is the app's server code"))
+        .unwrap_or_else(|| panic!("README.md has no paragraph on the server bundle"));
+    for words in [
+        "never minified",
+        "all of the source text of the server code",
+        "Do not upload or publish the output directory as it is to a static host or a CDN",
+        "`ferrobase serve --prebuilt`",
+        "no source text (no `sourcesContent`)",
+    ] {
+        assert!(paragraph.contains(words), "the paragraph does not say \"{words}\": {paragraph}");
+    }
+}
+
 #[test]
 fn a_directory_that_is_not_a_build_is_refused_and_the_stray_path_is_named() {
     let out = tempfile::tempdir().unwrap();
@@ -412,6 +432,25 @@ fn a_directory_that_is_not_a_build_is_refused_and_the_stray_path_is_named() {
     assert_eq!(error["code"], "output_not_a_build", "{error}");
     assert!(error["message"].as_str().unwrap().contains("precious.txt"), "{error}");
     assert_eq!(std::fs::read_to_string(out.path().join("precious.txt")).unwrap(), "keep");
+}
+
+/// A build of format 1 (before the server bundle) is a build, but the build cannot read its manifest: the message
+/// says that, and tells the user to delete the directory. The directory stays as it was.
+#[test]
+fn a_build_of_an_older_format_in_the_output_is_refused_with_a_delete_remedy() {
+    let out = tempfile::tempdir().unwrap();
+    let manifest = r#"{"buildId": "x", "entry": "assets/entry-a.js", "files": {}, "formatVersion": 1, "routes": {}, "styles": []}"#;
+    std::fs::write(out.path().join("build.json"), manifest).unwrap();
+    std::fs::write(out.path().join("index.html"), "<!doctype html>").unwrap();
+    let output = build(Path::new(EXAMPLE), out.path(), &["--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let error = json(&output)["error"].clone();
+    assert_eq!(error["code"], "output_older_format", "{error}");
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("holds a build of an older format"), "{message}");
+    assert!(message.contains("formatVersion 1"), "{message}");
+    assert!(message.contains("delete the directory"), "{message}");
+    assert_eq!(std::fs::read_to_string(out.path().join("build.json")).unwrap(), manifest);
 }
 
 #[test]

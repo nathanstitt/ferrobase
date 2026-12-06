@@ -34,6 +34,15 @@ pub enum BuildError {
     /// does not resolve, a missing export. Each one has its code, file, line and column.
     #[error("web build failed: {}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
     Web(Vec<Diagnostic>),
+    /// The web bundle failed and the server module failed too. The diagnostics are those of `web`, then those
+    /// of `server`, so that one run shows the errors of the two parts.
+    #[error("{web}; {server}")]
+    WebAndServer {
+        /// The error of the web bundle.
+        web: Box<BuildError>,
+        /// The error of the server module.
+        server: Box<BuildError>,
+    },
     /// The caller cancelled the build (`BuildOptions::cancel`) before it changed the output. The output is as it was.
     #[error("the build was cancelled; the output is as it was")]
     Cancelled,
@@ -288,6 +297,22 @@ pub enum BuildError {
         /// The first path (relative to the directory) that is not part of a Ferrobase build.
         unexpected: String,
     },
+    /// The output directory holds a build that an older version of Ferrobase wrote, in a format that this version
+    /// cannot read. The build does not know the files of that format, so it does not replace the directory.
+    #[error(
+        "the output directory {} holds a build of an older format ({manifest} has formatVersion {found}; this version writes {current}); delete the directory and build again, or choose another directory",
+        path.display()
+    )]
+    OutputOlderFormat {
+        /// The output directory.
+        path: PathBuf,
+        /// The name of the manifest: `build.json` or `native.json`.
+        manifest: &'static str,
+        /// The `formatVersion` of the manifest in the directory.
+        found: u64,
+        /// The `formatVersion` that this version writes.
+        current: u32,
+    },
     /// The output directory cannot be used: a file, a symlink, or a directory that holds or is the app.
     #[error("cannot use {} as the output directory: {reason}", path.display())]
     OutputDir {
@@ -408,6 +433,7 @@ impl BuildError {
             BuildError::Io { .. } => "io_error",
             BuildError::Bundler(_) => "bundler_setup_failed",
             BuildError::Web(_) => "web_build_failed",
+            BuildError::WebAndServer { .. } => "web_and_server_failed",
             BuildError::NoEntryChunk => "no_entry_chunk",
             BuildError::Cancelled => "cancelled",
             BuildError::ServerBundle(_) => "server_bundle_failed",
@@ -434,6 +460,7 @@ impl BuildError {
             BuildError::BuildScript { .. } => "build_script_failed",
             BuildError::Public { .. } => "public_file_error",
             BuildError::OutputNotABuild { .. } => "output_not_a_build",
+            BuildError::OutputOlderFormat { .. } => "output_older_format",
             BuildError::OutputDir { .. } => "output_dir_invalid",
             BuildError::SourceMapsDir { .. } => "source_maps_dir_invalid",
             BuildError::Random { .. } => "random_source_failed",
@@ -471,6 +498,7 @@ impl BuildError {
         match self {
             // A failed web build always names at least one message; an empty list still gives the error's code.
             BuildError::Web(all) | BuildError::ServerBundle(all) | BuildError::Native(all) if !all.is_empty() => all.clone(),
+            BuildError::WebAndServer { web, server } => web.diagnostics().into_iter().chain(server.diagnostics()).collect(),
             BuildError::Css { file, line, column, message } => {
                 vec![Diagnostic::new(self.code(), message.clone()).in_file(file.clone()).at(*line, *column)]
             }
@@ -517,6 +545,7 @@ impl BuildError {
             | BuildError::NativeAppName { .. }
             | BuildError::BuildScript { .. }
             | BuildError::OutputNotABuild { .. }
+            | BuildError::OutputOlderFormat { .. }
             | BuildError::OutputDir { .. }
             | BuildError::SourceMapsDir { .. }
             | BuildError::Random { .. }
@@ -548,6 +577,7 @@ mod tests {
             BuildError::Io { action: "read", path: "a".into(), source: io() },
             BuildError::Bundler(BatchedBuildDiagnostic::new(vec![])),
             BuildError::Web(vec![]),
+            BuildError::WebAndServer { web: Box::new(BuildError::Web(vec![])), server: Box::new(BuildError::ServerBundle(vec![])) },
             BuildError::NoEntryChunk,
             BuildError::Cancelled,
             BuildError::ServerBundle(vec![]),
@@ -574,6 +604,7 @@ mod tests {
             BuildError::BuildScript { step: "x", source: crate::ScriptError::Thrown(text()) },
             BuildError::Public { path: text(), reason: text() },
             BuildError::OutputNotABuild { path: "a".into(), unexpected: text() },
+            BuildError::OutputOlderFormat { path: "a".into(), manifest: "build.json", found: 1, current: 2 },
             BuildError::OutputDir { path: "a".into(), reason: text() },
             BuildError::SourceMapsDir { path: "a".into(), reason: text() },
             BuildError::Random { source: getrandom::Error::UNSUPPORTED },
@@ -595,6 +626,7 @@ mod tests {
                 | BuildError::Io { .. }
                 | BuildError::Bundler(_)
                 | BuildError::Web(_)
+                | BuildError::WebAndServer { .. }
                 | BuildError::NoEntryChunk
                 | BuildError::Cancelled
                 | BuildError::ServerBundle(_)
@@ -621,6 +653,7 @@ mod tests {
                 | BuildError::BuildScript { .. }
                 | BuildError::Public { .. }
                 | BuildError::OutputNotABuild { .. }
+                | BuildError::OutputOlderFormat { .. }
                 | BuildError::OutputDir { .. }
                 | BuildError::SourceMapsDir { .. }
                 | BuildError::Random { .. }
@@ -662,7 +695,7 @@ mod tests {
     fn the_diagnostics_of_an_error_carry_its_code_and_a_relative_file() {
         for error in one_of_each() {
             for diagnostic in error.diagnostics() {
-                if !matches!(error, BuildError::Web(_) | BuildError::Native(_)) {
+                if !matches!(error, BuildError::Web(_) | BuildError::Native(_) | BuildError::WebAndServer { .. }) {
                     assert_eq!(diagnostic.code, error.code());
                 }
                 assert!(!diagnostic.file.as_deref().is_some_and(|f| f.starts_with('/')), "{diagnostic:?}");
@@ -673,5 +706,8 @@ mod tests {
         let conflict = BuildError::RouteConflict { pattern: "/a".into(), first: "app/a.ts".into(), second: "app/a.tsx".into() };
         assert_eq!(conflict.diagnostics()[0].file.as_deref(), Some("app/a.ts"));
         assert!(conflict.diagnostics()[0].message.contains("app/a.tsx"));
+        let both = BuildError::WebAndServer { web: Box::new(css), server: Box::new(BuildError::ServerBundle(vec![])) };
+        let codes: Vec<String> = both.diagnostics().into_iter().map(|d| d.code).collect();
+        assert_eq!(codes, ["css_error", "server_bundle_failed"]);
     }
 }

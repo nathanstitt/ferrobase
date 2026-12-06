@@ -671,6 +671,49 @@ fn failure(diagnostics: &[BuildDiagnostic], app: &Path) -> BuildError {
     BuildError::Web(diagnostics.iter().map(|d| Diagnostic::from_rolldown(d, app)).collect())
 }
 
+/// The web bundle, with a second run that shims the missing exports of libraries, and its warnings sorted:
+/// an unresolved import is an error, the others go to `warnings`.
+async fn bundle_web(inputs: &BuildInputs<'_>, warnings: &mut Vec<Diagnostic>) -> Result<Bundled, BuildError> {
+    let app = inputs.app;
+    let bundled = match bundle(inputs, false).await? {
+        Ok(bundled) => bundled,
+        Err(errors) if errors.iter().all(|d| is_dependency_missing_export(d, app)) => {
+            warnings.extend(errors.iter().map(|d| Diagnostic::from_rolldown(d, app)));
+            bundle(inputs, true).await?.map_err(|errors| failure(&errors, app))?
+        }
+        Err(errors) => return Err(failure(&errors, app)),
+    };
+    let mut fatal = Vec::new();
+    for warning in &bundled.output.warnings {
+        match warning.kind().to_string().as_str() {
+            // "use client" directives have no effect in an SPA bundle; each shim is a MISSING_EXPORT warning already.
+            "MODULE_LEVEL_DIRECTIVE" | "SHIMMED_EXPORT" => {}
+            // The plugin edits the text of two modules (One's server-only import, uniwind's `config.js`) and
+            // gives no map for the edit; Rolldown warns for each such file. The maps of those two files are
+            // right everywhere except on the edited line, so the warning is no news for the user.
+            "SOURCEMAP_BROKEN" => {}
+            "UNRESOLVED_IMPORT" => fatal.push(warning),
+            _ => warnings.push(Diagnostic::from_rolldown(warning, app)),
+        }
+    }
+    if !fatal.is_empty() {
+        return Err(BuildError::Web(fatal.into_iter().map(|d| Diagnostic::from_rolldown(d, app)).collect()));
+    }
+    Ok(bundled)
+}
+
+/// The error of a failed web bundle, with the error of the server module when that fails too: one run shows the
+/// errors of the two parts, the web errors first. A cancelled build is only cancelled.
+async fn with_server_errors(web: BuildError, app: &Path) -> BuildError {
+    if matches!(web, BuildError::Cancelled) {
+        return web;
+    }
+    match crate::server_module::build_server_module(app).await {
+        Ok(_) => web,
+        Err(server) => BuildError::WebAndServer { web: Box::new(web), server: Box::new(server) },
+    }
+}
+
 struct Bundled {
     output: rolldown::BundleOutput,
     /// The assets that code imported.
@@ -890,30 +933,10 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Re
     let out = stage.path();
     let inputs =
         BuildInputs { app, out, minify, source_maps, scan: &scan, tsconfig: tsconfig.as_ref(), public: &public, uniwind: uniwind.as_ref() };
-    let bundled = match bundle(&inputs, false).await? {
+    let bundled = match bundle_web(&inputs, &mut warnings).await {
         Ok(bundled) => bundled,
-        Err(errors) if errors.iter().all(|d| is_dependency_missing_export(d, app)) => {
-            warnings.extend(errors.iter().map(|d| Diagnostic::from_rolldown(d, app)));
-            bundle(&inputs, true).await?.map_err(|errors| failure(&errors, app))?
-        }
-        Err(errors) => return Err(failure(&errors, app)),
+        Err(web) => return Err(with_server_errors(web, app).await),
     };
-    let mut fatal = Vec::new();
-    for warning in bundled.output.warnings {
-        match warning.kind().to_string().as_str() {
-            // "use client" directives have no effect in an SPA bundle; each shim is a MISSING_EXPORT warning already.
-            "MODULE_LEVEL_DIRECTIVE" | "SHIMMED_EXPORT" => {}
-            // The plugin edits the text of two modules (One's server-only import, uniwind's `config.js`) and
-            // gives no map for the edit; Rolldown warns for each such file. The maps of those two files are
-            // right everywhere except on the edited line, so the warning is no news for the user.
-            "SOURCEMAP_BROKEN" => {}
-            "UNRESOLVED_IMPORT" => fatal.push(warning),
-            _ => warnings.push(Diagnostic::from_rolldown(&warning, app)),
-        }
-    }
-    if !fatal.is_empty() {
-        return Err(failure(&fatal, app));
-    }
     warnings.extend(bundled.env_warnings);
     warnings.extend(component_warnings(app, &scan, &bundled.output.assets));
     // The chunks that the page loads, the entry among them; a source map is no chunk.
