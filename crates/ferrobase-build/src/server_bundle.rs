@@ -26,7 +26,8 @@ const SERVER_MODULE_RESOLVED: &str = "\0ferrobase:server";
 const SERVER_MODULE_CODE: &str = "export const defineHooks = (hooks) => hooks\n";
 
 /// The directories of `<app>/packages`, in name order, as `(package name, directory)`. A link to a directory counts as
-/// a package. This is the one list of packages: the server bundle and the server module's schema check both use it.
+/// a package. This is the one list of packages: the server bundle, the guard of the web and native builds, and the
+/// server module's schema check use it.
 pub(crate) fn package_dirs(app: &Path) -> Result<Vec<(String, PathBuf)>, BuildError> {
     let dir = app.join("packages");
     let mut found = Vec::new();
@@ -44,19 +45,33 @@ pub(crate) fn package_dirs(app: &Path) -> Result<Vec<(String, PathBuf)>, BuildEr
     Ok(found)
 }
 
-/// The canonical directory of the app's server code, `<app>/server/` (spec 5.1); `None` when the app has none. When
-/// `server` is a link, this is its real directory, wherever it is: a file is server code by this directory, not by
-/// where its path points.
-pub(crate) fn server_root(app: &Path) -> Option<PathBuf> {
-    let dir = app.join("server");
-    if dir.is_dir() { dir.canonicalize().ok() } else { None }
+/// The server code of an app, by canonical path, for the guard of the web and native builds. Each path here is the
+/// real directory, wherever it is, so a file is server code by these directories, not by where its import points.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ServerCode {
+    /// The canonical `<app>/server/` (spec 5.1); `None` when the app has none. Each file under it is server code.
+    root: Option<PathBuf>,
+    /// The canonical directory of each package of the app: a file in one of them with the stem `server` is the
+    /// server code of the old hook path. This rule goes with that path (plan decision D3).
+    package_roots: std::collections::BTreeSet<PathBuf>,
 }
 
-/// Whether `canonical` (a canonical path) is server code of the app: a file under the canonical `<app>/server/`
-/// (`server_root`). The canonical path has the case on disk, so an import with other letter case is judged by the
-/// real file.
-pub(crate) fn is_server_code(server_root: Option<&Path>, canonical: &Path) -> bool {
-    server_root.is_some_and(|root| canonical.starts_with(root))
+impl ServerCode {
+    pub(crate) fn load(app: &Path) -> Result<Self, BuildError> {
+        let dir = app.join("server");
+        let root = if dir.is_dir() { dir.canonicalize().ok() } else { None };
+        let package_roots = package_dirs(app)?.into_iter().filter_map(|(_, dir)| dir.canonicalize().ok()).collect();
+        Ok(Self { root, package_roots })
+    }
+
+    /// Whether `canonical` (a canonical path) is server code: a file under `<app>/server/`, or a package's file with
+    /// the stem `server` (ASCII case-blind), whatever the extension. The canonical path has the case on disk, so an
+    /// import with other letter case is judged by the real file.
+    pub(crate) fn contains(&self, canonical: &Path) -> bool {
+        self.root.as_ref().is_some_and(|root| canonical.starts_with(root))
+            || (canonical.parent().is_some_and(|parent| self.package_roots.contains(parent))
+                && canonical.file_stem().is_some_and(|stem| stem.to_string_lossy().eq_ignore_ascii_case("server")))
+    }
 }
 
 /// The `<app>/packages/*/server.ts` files, in package-name order, as `(package name, file)`.

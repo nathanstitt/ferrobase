@@ -108,8 +108,8 @@ pub(crate) fn app_name(app: &Path) -> String {
 #[derive(Debug)]
 struct OneEntryPlugin {
     app: PathBuf,
-    /// The canonical `<app>/server/`: each file under it is server code (`crate::server_bundle::server_root`).
-    server_root: Option<PathBuf>,
+    /// The app's server code by canonical path (`crate::server_bundle::ServerCode`).
+    server_code: crate::server_bundle::ServerCode,
     /// The app's uniwind setup, when it lists uniwind: its resolver rule and its `config.js` suffix apply.
     uniwind: Option<Uniwind>,
     /// The source of `virtual:one-entry`: One's route table and `createApp`.
@@ -264,15 +264,15 @@ impl OneEntryPlugin {
         Ok(if query.is_empty() { id } else { format!("{id}?{query}") })
     }
 
-    /// A file of the app's server code: under the canonical `<app>/server/`.
+    /// A file of the app's server code: under the canonical `<app>/server/`, or a package's `server.<ext>`.
     ///
-    /// The id is made canonical first: a link to a file or a directory of `server/` leads to its real path, and
-    /// on a file system that ignores case, the resolver can return the path as the import wrote it
-    /// (`Server/index`), and the canonical path has the case on disk.
+    /// The id is made canonical first: a link to a file or a directory leads to its real path, and on a file system
+    /// that ignores case, the resolver can return the path as the import wrote it (`Server/index`), and the
+    /// canonical path has the case on disk.
     fn is_server_file(&self, id: &str) -> bool {
         let (file, _) = split_query(id);
         let canonical = Path::new(file).canonicalize().unwrap_or_else(|_| PathBuf::from(file));
-        crate::server_bundle::is_server_code(self.server_root.as_deref(), &canonical)
+        self.server_code.contains(&canonical)
     }
 }
 
@@ -321,7 +321,8 @@ impl Plugin for OneEntryPlugin {
     }
 
     /// The entry; the route files that the entry imports, by their path relative to the app; and the
-    /// refusal of server code: `ferrobase:server`, or a file under `<app>/server/`, imported by any module.
+    /// refusal of server code: `ferrobase:server`, a file under `<app>/server/`, or a package's `server.*`,
+    /// imported by any module.
     async fn resolve_id(&self, ctx: &PluginContext, args: &HookResolveIdArgs<'_>) -> HookResolveIdReturn {
         if args.specifier == ENTRY {
             return Ok(Some(HookResolveIdOutput::from_id(ENTRY_RESOLVED)));
@@ -713,7 +714,7 @@ async fn bundle(inputs: &BuildInputs<'_>, shim: bool) -> Result<Result<Bundled, 
     let defines = client_defines(ClientTarget::Web, &app_name(app), public);
     let plugin = Pluginable::new(OneEntryPlugin {
         app: app.to_path_buf(),
-        server_root: crate::server_bundle::server_root(app),
+        server_code: crate::server_bundle::ServerCode::load(app)?,
         uniwind: uniwind.cloned(),
         entry_code: route_table_module(&scan.routes),
         assets: assets.clone(),

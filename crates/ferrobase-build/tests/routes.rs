@@ -737,3 +737,161 @@ async fn an_app_below_a_node_modules_directory_builds() {
     // Put the directory back for the temp guard.
     std::fs::rename(&moved, app.path()).unwrap();
 }
+
+// The guard of the thin slice's layout, beside the guard of `server/`: a package's `server.ts` is server code until
+// the old hook path is removed (plan decision D3).
+
+#[tokio::test]
+async fn importing_a_package_server_file_from_the_app_is_a_build_error_that_names_the_importer() {
+    let page = |import: &str| format!("import hooks from '{import}'\nexport default function Page() {{ return String(hooks) }}\n");
+    let server = "export default { notes: {} }\n";
+    for (importer, import, files) in [
+        (
+            "app/index.tsx",
+            "../packages/notes/server",
+            vec![("app/index.tsx", page("../packages/notes/server")), ("packages/notes/server.ts", server.into())],
+        ),
+        (
+            "lib/helper.ts",
+            "../packages/notes/server.ts",
+            vec![
+                ("app/index.tsx", page("../lib/helper")),
+                ("lib/helper.ts", "export { default } from '../packages/notes/server.ts'\n".into()),
+                ("packages/notes/server.ts", server.into()),
+            ],
+        ),
+    ] {
+        let files: Vec<(&str, &str)> = files.iter().map(|(n, s)| (*n, s.as_str())).collect();
+        let app = app_with(&files);
+        let out = tempfile::tempdir().unwrap();
+        let error =
+            ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(&error, BuildError::ServerCodeImported { importer: i, import: s } if i == importer && s == import),
+            "{import}: {error}"
+        );
+        assert!(error.to_string().contains("server code cannot be imported by the app"), "{error}");
+    }
+}
+
+/// The guard judges the imported file: a library (installed, or linked from outside the app) that
+/// imports a package's server file is refused as app code is, with no `ferrobase:server` import in it.
+#[tokio::test]
+async fn a_library_that_imports_a_package_server_file_is_refused_whether_installed_or_linked() {
+    for linked in [false, true] {
+        let app = app_with_modules(&[
+            ("app/index.tsx", PAGE_OF_SHARED),
+            ("packages/notes/server.ts", SERVER_WITH_SECRET),
+            ("package.json", "{\"name\": \"t\", \"type\": \"module\"}"),
+        ]);
+        let canonical = app.path().canonicalize().unwrap();
+        let library_source = format!("export * from '{}/packages/notes/server'\n", canonical.display());
+        let package = r#"{"name": "shared", "version": "1.0.0", "type": "module", "main": "index.ts"}"#;
+        let outside = tempfile::tempdir().unwrap();
+        let library = if linked {
+            let dir = outside.path().join("shared");
+            std::fs::create_dir(&dir).unwrap();
+            dir
+        } else {
+            let dir = app.path().join("node_modules/shared");
+            std::fs::create_dir(&dir).unwrap();
+            dir
+        };
+        std::fs::write(library.join("package.json"), package).unwrap();
+        std::fs::write(library.join("index.ts"), &library_source).unwrap();
+        if linked {
+            std::os::unix::fs::symlink(&library, app.path().join("node_modules/shared")).unwrap();
+        }
+        let out = tempfile::tempdir().unwrap();
+        let error =
+            ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
+                .await
+                .unwrap_err();
+        let expected = if linked { "shared/index.ts" } else { "node_modules/shared/index.ts" };
+        assert!(
+            matches!(&error, BuildError::ServerCodeImported { importer, import } if importer.ends_with(expected) && import.ends_with("packages/notes/server")),
+            "linked {linked}: {error}"
+        );
+        assert!(!out.path().join("assets").exists() || read_all(out.path()).iter().all(|(_, code)| !code.contains("MARKER_DB")));
+    }
+}
+
+/// A package that is a link (`packages/notes` and `node_modules/@acme/notes` both lead to one directory
+/// outside the app) has its `server.ts` judged by the real directory: it is server code and is refused.
+#[tokio::test]
+async fn server_code_of_a_package_reached_through_a_link_is_refused() {
+    let app = app_with_modules(&[
+        ("app/index.tsx", "import { DB } from '@acme/notes'\nexport default function Page() { return String(DB) }\n"),
+        ("package.json", "{\"name\": \"t\", \"type\": \"module\"}"),
+    ]);
+    let outside = tempfile::tempdir().unwrap();
+    let shared = outside.path().join("notes");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::write(shared.join("package.json"), r#"{"name": "@acme/notes", "version": "1.0.0", "type": "module", "main": "index.ts"}"#)
+        .unwrap();
+    std::fs::write(shared.join("index.ts"), "export const DB = 'public'\nexport * from './server'\n").unwrap();
+    std::fs::write(shared.join("server.ts"), SERVER_WITH_SECRET).unwrap();
+    std::fs::create_dir_all(app.path().join("packages")).unwrap();
+    std::os::unix::fs::symlink(&shared, app.path().join("packages/notes")).unwrap();
+    std::fs::create_dir_all(app.path().join("node_modules/@acme")).unwrap();
+    std::os::unix::fs::symlink(&shared, app.path().join("node_modules/@acme/notes")).unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let error = ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions::default()).await.unwrap_err();
+    assert!(matches!(&error, BuildError::ServerCodeImported { import, .. } if import.contains("server")), "{error}");
+    assert!(read_all(out.path()).iter().all(|(_, code)| !code.contains("MARKER_DB")));
+    // The server bundle finds the same package.
+    let bundle = ferrobase_build::build_server_bundle(app.path()).await.unwrap();
+    assert!(bundle.contains("\"notes\""), "the server bundle holds the package");
+}
+
+/// The guard judges the resolved path, so a tsconfig alias, a dynamic import and a `.ts` extension do not get round it.
+#[tokio::test]
+async fn a_package_server_file_behind_an_alias_or_a_dynamic_import_is_the_same_error() {
+    let server = "export default { notes: {} }\nexport const MARKER_SERVER_ONLY = 'x'\n";
+    let tsconfig = r#"{"compilerOptions": {"baseUrl": ".", "paths": {"~/*": ["./*"], "@server": ["./packages/notes/server.ts"]}}}"#;
+    for (import, source) in [
+        (
+            "~/packages/notes/server",
+            "import hooks from '~/packages/notes/server'\nexport default function Page() { return String(hooks) }\n",
+        ),
+        ("@server", "import hooks from '@server'\nexport default function Page() { return String(hooks) }\n"),
+        ("../packages/notes/server", "export default function Page() { return import('../packages/notes/server') }\n"),
+    ] {
+        let app = app_with(&[("app/index.tsx", source), ("packages/notes/server.ts", server), ("tsconfig.json", tsconfig)]);
+        let out = tempfile::tempdir().unwrap();
+        let error =
+            ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
+                .await
+                .unwrap_err();
+        assert!(
+            matches!(&error, BuildError::ServerCodeImported { importer, import: i } if importer == "app/index.tsx" && i == import),
+            "{import}: {error}"
+        );
+    }
+}
+
+/// On a file system that ignores case (macOS, Windows), `../packages/notes/Server` opens `server.ts`:
+/// the guard judges the file on disk, not the case of the import. On a file system that keeps case
+/// apart, the import does not resolve. Either way the build fails and the server marker is in no file.
+#[tokio::test]
+async fn a_package_server_file_imported_with_other_letter_case_is_refused() {
+    let server = "export default { notes: {} }\nexport const MARKER_SERVER_ONLY = 'x'\n";
+    for import in ["../packages/notes/Server", "../packages/notes/SERVER.ts", "../Packages/notes/server"] {
+        let source = format!("import hooks from '{import}'\nexport default function Page() {{ return String(hooks) }}\n");
+        let app = app_with(&[("app/index.tsx", source.as_str()), ("packages/notes/server.ts", server)]);
+        let out = tempfile::tempdir().unwrap();
+        let result =
+            ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
+                .await;
+        // A file system that ignores case: the guard's error. One that keeps case apart: an unresolved import.
+        assert!(
+            matches!(&result, Err(BuildError::ServerCodeImported { .. } | BuildError::Web(_))),
+            "{import}: the build must fail: {:?}",
+            result.map(|o| o.files)
+        );
+        let files = read_all(out.path());
+        assert!(files.iter().all(|(_, code)| !code.contains("MARKER_SERVER_ONLY")), "{import}: the marker is in an output file");
+    }
+}

@@ -7,6 +7,13 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
+use oxc::{
+    allocator::Allocator,
+    ast::ast::{ExportAllDeclaration, ExportFromDeclaration, Expression, ImportDeclaration, ImportExpression},
+    ast_visit::{Visit, walk},
+    parser::Parser,
+    span::SourceType,
+};
 use rolldown::{
     Bundler, BundlerOptions, BundlerTransformOptions, InputItem, OutputFormat, Platform, RawMinifyOptions, ResolveOptions, SourceMapType,
     plugin::{
@@ -14,13 +21,14 @@ use rolldown::{
         HookUsage, Plugin, PluginContext, PluginContextResolveOptions, SharedLoadPluginContext,
     },
 };
-use rolldown_common::{Output, ResolvedExternal};
+use rolldown_common::{Output, ResolvedExternal, TsConfig};
 use rolldown_error::BuildDiagnostic;
 use tracing::Instrument;
 
 use crate::{
     diagnostic::Diagnostic,
     error::{BuildError, io},
+    resolve::Tsconfig,
     server_npm::{NODE_BUILTINS, Package, is_node_builtin, package_root},
     sources::{Refusal, check_app_read, check_read, check_script, display, linked_package_label, node_package_root, path_from},
     web::{SERVER_MODULE, is_script, map_path_transform, split_query},
@@ -64,11 +72,15 @@ struct Seen {
     schema_imports: Vec<(String, String)>,
     /// The imports that the read rule refused, with a key to sort them by.
     refused: Vec<(String, BuildError)>,
+    /// The imports that Rolldown itself makes external (a URL): `(importer id, import as written)`.
+    externals: Vec<(String, String)>,
 }
 
 #[derive(Debug)]
 struct ServerModulePlugin {
     app: PathBuf,
+    /// The app's own tsconfig, for the read rule of a `paths` alias.
+    tsconfig: Option<Tsconfig>,
     /// The canonical schema modules: `packages/<package>/schema.ts` and the file of `@ferrobase/client/schema`.
     schema_files: BTreeSet<PathBuf>,
     seen: Arc<Mutex<Seen>>,
@@ -131,7 +143,12 @@ impl Plugin for ServerModulePlugin {
             Err(_) => return Ok(None),
         };
         let id = resolved.id.to_string();
-        if id.starts_with('\0') || resolved.external.is_external() {
+        if resolved.external.is_external() {
+            // A URL: Rolldown keeps it as an import of the output. The runtime loads no module but `ferrobase:server`.
+            self.seen().externals.push((importer.to_string(), specifier.to_string()));
+            return Self::external(specifier);
+        }
+        if id.starts_with('\0') {
             return Ok(None);
         }
         let (file, _) = split_query(&id);
@@ -141,7 +158,8 @@ impl Plugin for ServerModulePlugin {
         }
         let (importer_file, _) = split_query(importer);
         let checked = if is_script(&id) {
-            check_script(&self.app, Path::new(importer_file), split_query(specifier).0, false, Path::new(file))
+            let by_alias = self.tsconfig.as_ref().is_some_and(|t| t.has_alias(specifier));
+            check_script(&self.app, Path::new(importer_file), split_query(specifier).0, by_alias, Path::new(file))
         } else {
             check_read(&self.app, Path::new(importer_file), split_query(specifier).0, Path::new(file))
         };
@@ -243,6 +261,10 @@ fn bundle_error<D: std::borrow::Borrow<BuildDiagnostic>>(diagnostics: &[D], app:
 ///   `node_modules`).
 /// - `BuildError::ServerNativeAddon`: a package of the bundle has a native addon (the five checks of spec 5.3).
 /// - `BuildError::ServerNodeBuiltin`: bundled code imports a Node built-in.
+/// - `BuildError::ServerExternalImport`: the module would import a module other than `ferrobase:server` (a URL).
+///
+/// Only bundled code counts for the built-in, addon-import and external-import rules: a module that tree-shaking
+/// drops does not.
 pub async fn build_server_module(app: &Path) -> Result<ServerModule, BuildError> {
     let span =
         tracing::info_span!("server_module", app = %app.display(), duration_ms = tracing::field::Empty, warnings = tracing::field::Empty);
@@ -271,8 +293,13 @@ async fn build_in_span(app: &Path) -> Result<ServerModule, BuildError> {
         EMPTY_ENTRY.to_string()
     };
     let seen = Arc::new(Mutex::new(Seen::default()));
-    let plugin = ServerModulePlugin { app: app.to_path_buf(), schema_files: schema_files(app)?, seen: seen.clone() };
+    let tsconfig = Tsconfig::load(app)?;
+    let tsconfig_option = tsconfig.as_ref().map_or(TsConfig::Auto(false), |t| TsConfig::Manual(t.file().to_path_buf()));
+    let plugin = ServerModulePlugin { app: app.to_path_buf(), tsconfig, schema_files: schema_files(app)?, seen: seen.clone() };
     let options = BundlerOptions {
+        // Only the app's own tsconfig (as in the web build): none above the app, so that the bytes do not depend on
+        // the directories around the app. Its `paths` apply to server code, as `tsc` reads them (spec 5.2).
+        tsconfig: Some(tsconfig_option),
         input: Some(vec![InputItem { name: Some("index".into()), import: entry.clone() }]),
         cwd: Some(app.to_path_buf()),
         dir: Some(app.join(OUTPUT_DIR).display().to_string()),
@@ -332,11 +359,17 @@ async fn build_in_span(app: &Path) -> Result<ServerModule, BuildError> {
         )]));
     };
 
-    let warnings = npm_checks(app, &entry, &seen, chunk.module_ids.iter().map(ToString::to_string))?;
+    // Only the code in the bundle counts: an import of a module that tree-shaking dropped is no import of the module.
+    let bundled: BTreeSet<String> = chunk.module_ids.iter().map(ToString::to_string).collect();
+    seen.builtins.retain(|(importer, _)| bundled.contains(importer));
+    seen.addon_imports.retain(|importer| bundled.contains(importer));
+    seen.externals.retain(|(importer, _)| bundled.contains(importer));
+    let warnings = npm_checks(app, &entry, &seen, &bundled)?;
     let (fatal, other): (Vec<_>, Vec<_>) = output.warnings.iter().partition(|w| FATAL_WARNINGS.contains(&w.kind().to_string().as_str()));
     if !fatal.is_empty() {
         return Err(bundle_error(&fatal, app));
     }
+    external_imports(app, &entry, &seen, &chunk.code)?;
     let map = match &chunk.map {
         Some(map) => map.to_json_string(),
         // Rolldown makes no map for a module with no mapped source; the empty entry still gets its map (spec 5.4).
@@ -353,12 +386,75 @@ async fn build_in_span(app: &Path) -> Result<ServerModule, BuildError> {
     Ok(ServerModule { code: chunk.code.clone(), map, warnings: all })
 }
 
-/// The rules for the npm packages of the bundle (spec 5.3), on the packages of `module_ids`: a native addon, then a
+/// The import specifiers of a module text: of each import and export declaration, and of each `import()`. An
+/// `import()` of a value that is not a string literal (or a string with a lone surrogate) is `None`: the build cannot
+/// tell what it loads.
+#[derive(Default)]
+struct ImportScan {
+    specifiers: Vec<Option<String>>,
+}
+
+impl<'a> Visit<'a> for ImportScan {
+    fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
+        self.specifiers.push(it.source.value.as_str().map(String::from));
+    }
+
+    fn visit_export_all_declaration(&mut self, it: &ExportAllDeclaration<'a>) {
+        self.specifiers.push(it.source.value.as_str().map(String::from));
+    }
+
+    fn visit_export_from_declaration(&mut self, it: &ExportFromDeclaration<'a>) {
+        self.specifiers.push(it.source.value.as_str().map(String::from));
+    }
+
+    fn visit_import_expression(&mut self, it: &ImportExpression<'a>) {
+        let specifier = match &it.source {
+            Expression::StringLiteral(literal) => literal.value.as_str().map(String::from),
+            _ => None,
+        };
+        self.specifiers.push(specifier);
+        walk::walk_import_expression(self, it);
+    }
+}
+
+/// The positive rule of the output: the only module that the server module may import is `ferrobase:server`, the
+/// one that the runtime gives. An import that Rolldown made external (a URL) fails with its import chain; the scan
+/// of the module text then finds each other import, in whatever way it got there.
+fn external_imports(app: &Path, entry: &str, seen: &Seen, code: &str) -> Result<(), BuildError> {
+    let mut externals: Vec<(String, &str, &str)> = seen
+        .externals
+        .iter()
+        .map(|(importer, import)| (module_name(app, Path::new(importer)), importer.as_str(), import.as_str()))
+        .collect();
+    externals.sort_unstable();
+    if let Some((_, importer, import)) = externals.first() {
+        let chain = import_chain(app, &seen.edges, entry, |id| id == *importer);
+        return Err(BuildError::ServerExternalImport { import: (*import).to_string(), chain });
+    }
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, code, SourceType::mjs()).parse();
+    if let Some(error) = parsed.diagnostics.first() {
+        return Err(BuildError::ServerBundle(vec![Diagnostic::new(
+            "server_bundle_failed",
+            format!("the server module that Rolldown made does not parse: {error}"),
+        )]));
+    }
+    let mut scan = ImportScan::default();
+    scan.visit_program(&parsed.program);
+    match scan.specifiers.into_iter().find(|specifier| specifier.as_deref() != Some(SERVER_MODULE)) {
+        Some(specifier) => Err(BuildError::ServerExternalImport {
+            import: specifier.unwrap_or_else(|| "import() of a computed value".to_string()),
+            chain: Vec::new(),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// The rules for the npm packages of the bundle (spec 5.3), on the packages of `bundled`: a native addon, then a
 /// Node built-in, are errors; the install scripts of a package with no addon are the warnings that this returns.
-fn npm_checks(app: &Path, entry: &str, seen: &Seen, module_ids: impl Iterator<Item = String>) -> Result<Vec<Diagnostic>, BuildError> {
-    let ids: Vec<String> = module_ids.filter(|id| !id.starts_with('\0')).collect();
+fn npm_checks(app: &Path, entry: &str, seen: &Seen, bundled: &BTreeSet<String>) -> Result<Vec<Diagnostic>, BuildError> {
     let root_of = |id: &str| package_root(app, Path::new(split_query(id).0));
-    let roots: BTreeSet<PathBuf> = ids.iter().chain(&seen.addon_imports).filter_map(|id| root_of(id)).collect();
+    let roots: BTreeSet<PathBuf> = bundled.iter().filter(|id| !id.starts_with('\0')).filter_map(|id| root_of(id)).collect();
     let mut packages = roots.iter().map(|root| Package::read(root)).collect::<Result<Vec<_>, _>>()?;
     packages.sort_by_cached_key(|p| (p.name.clone(), p.manifest_name(app)));
 
@@ -389,4 +485,33 @@ fn npm_checks(app: &Path, entry: &str, seen: &Seen, module_ids: impl Iterator<It
         return Err(BuildError::ServerNodeBuiltin { module: (*module).to_string(), package, chain });
     }
     Ok(warnings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scan(code: &str) -> Result<(), BuildError> {
+        external_imports(Path::new("/app"), "/app/server/index.ts", &Seen::default(), code)
+    }
+
+    /// The scan of the output finds each form of an import, also one that no resolve hook saw.
+    #[test]
+    fn the_output_may_import_only_ferrobase_server() {
+        scan("import { db } from \"ferrobase:server\";\nexport * from \"ferrobase:server\";\nexport { x } from \"ferrobase:server\";\nconst m = () => import(\"ferrobase:server\");\n").unwrap();
+        for (code, expected) in [
+            ("import \"other\";\n", "other"),
+            ("import x from \"ferrobase:server\";\nimport y from \"node:fs\";\n", "node:fs"),
+            ("export * from \"https://cdn.example/a.js\";\n", "https://cdn.example/a.js"),
+            ("export { a } from \"./a.js\";\n", "./a.js"),
+            ("const m = () => import(\"//cdn.example/b.js\");\n", "//cdn.example/b.js"),
+            ("const m = (name) => import(name);\n", "import() of a computed value"),
+        ] {
+            let error = scan(code).unwrap_err();
+            assert!(
+                matches!(&error, BuildError::ServerExternalImport { import, chain } if import == expected && chain.is_empty()),
+                "{code}: {error}"
+            );
+        }
+    }
 }

@@ -195,17 +195,33 @@ impl Package {
     }
 
     /// Check 2: a file of the package's directory, outside its own `node_modules`, has a name that ends in `.node`.
+    /// The walk follows links (a prebuild tool or pnpm can link a directory of binaries into the package). A link
+    /// back to a directory above it is a loop: the walk does not go into it again. A link to nothing counts by its
+    /// own name.
     fn holds_addon_file(&self) -> Result<bool, BuildError> {
+        let is_addon = |name: &std::ffi::OsStr| name.to_string_lossy().ends_with(".node");
         let walk = walkdir::WalkDir::new(&self.root)
-            .follow_links(false)
+            .follow_links(true)
             .into_iter()
             .filter_entry(|entry| !(entry.depth() > 0 && entry.file_type().is_dir() && entry.file_name() == "node_modules"));
         for entry in walk {
-            let entry = entry.map_err(|e| {
-                let path = e.path().map_or_else(|| self.root.clone(), Path::to_path_buf);
-                io("read", path)(std::io::Error::other(e.to_string()))
-            })?;
-            if !entry.file_type().is_dir() && entry.file_name().to_string_lossy().ends_with(".node") {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if error.loop_ancestor().is_some() => continue,
+                Err(error) => {
+                    let path = error.path().map_or_else(|| self.root.clone(), Path::to_path_buf);
+                    let dangling = error.io_error().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                        && path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink());
+                    if dangling {
+                        if path.file_name().is_some_and(is_addon) {
+                            return Ok(true);
+                        }
+                        continue;
+                    }
+                    return Err(io("read", path)(std::io::Error::other(error.to_string())));
+                }
+            };
+            if !entry.file_type().is_dir() && is_addon(entry.file_name()) {
                 return Ok(true);
             }
         }

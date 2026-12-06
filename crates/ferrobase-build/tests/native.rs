@@ -389,6 +389,34 @@ async fn typed_js_spec_without_flow_comment_builds_in_an_app_with_worklets() {
     assert_eq!(code.matches("__workletHash").count(), 1);
 }
 
+/// The guard of server code in the native bundle, as in the web build: a file under the canonical `<app>/server/`,
+/// `ferrobase:server`, and (until the old hook path goes) a package's `server.ts` are refused with their code.
+#[tokio::test]
+async fn native_bundle_refuses_server_code() {
+    let cases = [
+        ("../server/lib/secret", "server/lib/secret.ts"),
+        ("ferrobase:server", "server/index.ts"),
+        ("../packages/notes/server", "packages/notes/server.ts"),
+    ];
+    for (import, server_file) in cases {
+        let (_work, app) = app();
+        let server = app.join(server_file);
+        std::fs::create_dir_all(server.parent().unwrap()).unwrap();
+        std::fs::write(&server, "export const secret = 'MARKER_SERVER_ONLY'\n").unwrap();
+        std::fs::write(
+            app.join("app/srv.tsx"),
+            format!("import * as server from '{import}'\n\nexport default function Srv() {{ return String(server) }}\n"),
+        )
+        .unwrap();
+        let Err(error) = bundle(&app, &options(Platform::Ios)).await else { panic!("{import}: the native bundle built") };
+        assert_eq!(error.code(), "server_code_imported", "{import}: {error}");
+        assert!(
+            matches!(&error, BuildError::ServerCodeImported { importer, import: i } if importer == "app/srv.tsx" && i == import),
+            "{import}: {error}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn web_only_condition_is_not_used() {
     let (_work, app) = app();

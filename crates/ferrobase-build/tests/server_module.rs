@@ -317,3 +317,176 @@ async fn the_read_rule_applies_to_server_code() {
     let error = build_error(dir.path()).await;
     assert!(matches!(&error, BuildError::FileRefused { importer, .. } if importer == "server/index.ts"), "{error}");
 }
+
+// Fix round 1.
+
+/// Nothing but `ferrobase:server` may stay an import of the module: the server has no network and loads no other
+/// module. A URL that Rolldown makes external by itself, and every other way to an external import, fails.
+#[tokio::test]
+async fn an_import_that_would_stay_external_fails_with_its_chain() {
+    let imports = ["https://cdn.example/x.js", "http://cdn.example/x.js", "//cdn.example/x.js"];
+    for import in imports {
+        let source = format!("import x from '{import}'\nexport const v = x\n");
+        let dir = app(&[("server/index.ts", source.as_str())]);
+        let error = build_error(dir.path()).await;
+        assert!(
+            matches!(&error, BuildError::ServerExternalImport { import: i, chain } if i == import && chain == &["server/index.ts"]),
+            "{import}: {error}"
+        );
+        assert_eq!(error.code(), "server_external_import");
+    }
+    // The same from a package, and from a dynamic import.
+    let dir = app(&[
+        ("server/index.ts", "import { y } from 'remote'\nexport const v = y\n"),
+        ("node_modules/remote/package.json", "{\"name\": \"remote\", \"type\": \"module\", \"main\": \"index.js\"}"),
+        ("node_modules/remote/index.js", "export const y = () => import('https://cdn.example/y.js')\n"),
+    ]);
+    let error = build_error(dir.path()).await;
+    assert!(
+        matches!(&error, BuildError::ServerExternalImport { import, chain }
+            if import == "https://cdn.example/y.js" && chain == &["server/index.ts", "node_modules/remote/index.js"]),
+        "{error}"
+    );
+    // A `data:` module of JavaScript is no import of the output: Rolldown bundles its text, which is in the app's own
+    // file, so it gets no rule of its own. The positive rule of the output still holds.
+    let dir = app(&[("server/index.ts", "import x from 'data:text/javascript,export default 1'\nexport const v = x\n")]);
+    let module = build(dir.path()).await;
+    assert!(!module.code.contains("import"), "{}", module.code);
+    // `file:` and an unknown `ferrobase:` module do not resolve: an error of the bundle that names the import.
+    for import in ["file:///etc/hosts.js", "ferrobase:other"] {
+        let source = format!("import x from '{import}'\nexport const v = x\n");
+        let dir = app(&[("server/index.ts", source.as_str())]);
+        let error = build_error(dir.path()).await;
+        assert_eq!(error.code(), "server_bundle_failed", "{import}: {error}");
+        assert!(error.to_string().contains(&format!("Could not resolve '{import}' in server/index.ts")), "{error}");
+    }
+}
+
+/// The app's own tsconfig is the only one (as for the web build): a `tsconfig.json` above the app does not change
+/// the bytes, and the `paths` of the app's own tsconfig apply to server code, as `tsc` reads them.
+#[tokio::test]
+async fn a_tsconfig_above_the_app_does_not_change_the_bytes() {
+    let source = "import { label } from '@lib/label'\nclass Note { title = 'x'; declare kind: string }\nexport const make = (): Note => new Note()\nexport const tag = label\n";
+    let files = [
+        ("server/index.ts", source),
+        ("lib/label.ts", "export const label = 'MARKER_LABEL'\n"),
+        ("tsconfig.json", r#"{"compilerOptions": {"baseUrl": ".", "paths": {"@lib/*": ["./lib/*"]}}}"#),
+    ];
+    let plain = tempfile::tempdir().unwrap();
+    let with_parent = tempfile::tempdir().unwrap();
+    for root in [plain.path(), with_parent.path()] {
+        for (relative, text) in files {
+            write(&root.join("app"), relative, text);
+        }
+    }
+    write(
+        with_parent.path(),
+        "tsconfig.json",
+        r#"{"compilerOptions": {"useDefineForClassFields": false, "experimentalDecorators": true, "jsx": "preserve", "baseUrl": ".", "paths": {"@lib/*": ["./elsewhere/*"]}}}"#,
+    );
+    let one = build(&plain.path().join("app")).await;
+    let two = build(&with_parent.path().join("app")).await;
+    assert_eq!(one.code, two.code);
+    assert_eq!(one.map, two.map);
+    assert!(one.code.contains("MARKER_LABEL"), "the app's own paths apply: {}", one.code);
+
+    // An app with no tsconfig of its own: the one above it is not read either (Rolldown's default looks up the
+    // directories for the nearest one).
+    for root in [plain.path(), with_parent.path()] {
+        std::fs::remove_file(root.join("app/tsconfig.json")).unwrap();
+        write(
+            &root.join("app"),
+            "server/index.ts",
+            "class Note { title = 'x'; declare kind: string }\nexport const make = (): Note => new Note()\n",
+        );
+    }
+    let one = build(&plain.path().join("app")).await;
+    let two = build(&with_parent.path().join("app")).await;
+    assert_eq!(one.code, two.code);
+}
+
+/// An inline `type` keeps a bare import of the module (only `import type` is removed), so the schema module would
+/// still run on the server: it is refused, and the message names the form that is allowed.
+#[tokio::test]
+async fn an_inline_type_import_of_a_schema_is_refused_with_the_form_that_passes() {
+    let dir = app(&[
+        ("packages/notes/schema.ts", "export default { notes: {} }\nexport type Note = { title: string }\n"),
+        (
+            "server/index.ts",
+            "import { type Note } from '../packages/notes/schema'\nexport const make = (title: string): Note => ({ title })\n",
+        ),
+    ]);
+    let error = build_error(dir.path()).await;
+    assert!(matches!(&error, BuildError::ServerImportsSchema { .. }), "{error}");
+    assert!(error.to_string().contains("import type { … }"), "{error}");
+}
+
+/// Only bundled code counts: a module of a package that tree-shaking drops may import a built-in; a module that is
+/// in the bundle fails, and the error names its package.
+#[tokio::test]
+async fn a_builtin_counts_only_in_bundled_code() {
+    let package = [
+        ("node_modules/split/package.json", "{\"name\": \"split\", \"type\": \"module\", \"main\": \"index.js\", \"sideEffects\": false}"),
+        ("node_modules/split/index.js", "export { pure } from './pure.js'\nexport { reads } from './reads.js'\n"),
+        ("node_modules/split/pure.js", "export const pure = (text) => text.trim()\n"),
+        ("node_modules/split/reads.js", "import { readFileSync } from 'node:fs'\nexport const reads = () => readFileSync('x')\n"),
+    ];
+    let mut files = vec![("server/index.ts", "import { pure } from 'split'\nexport const p = pure\n")];
+    files.extend(package);
+    let dir = app(&files);
+    let module = build(dir.path()).await;
+    assert!(module.code.contains("text.trim()") && !module.code.contains("node:fs"), "{}", module.code);
+
+    let mut files = vec![("server/index.ts", "import { reads } from 'split'\nexport const r = reads\n")];
+    files.extend(package);
+    let dir = app(&files);
+    let error = build_error(dir.path()).await;
+    assert!(
+        matches!(&error, BuildError::ServerNodeBuiltin { module, package: Some(p), chain }
+            if module == "node:fs" && p == "split" && chain.last().map(String::as_str) == Some("node_modules/split/reads.js")),
+        "{error}"
+    );
+}
+
+/// Check 2 follows a link to a directory inside the package (pnpm and prebuild tools use links), and a link that
+/// makes a loop ends the walk of that branch.
+#[tokio::test]
+async fn the_addon_file_check_follows_a_linked_directory() {
+    let outside = tempfile::tempdir().unwrap();
+    write(outside.path(), "darwin-arm64/addon.node", "not a real addon\n");
+    let dir = app(&[
+        ("server/index.ts", "import value from 'linked-prebuilds'\nexport const v = value\n"),
+        ("node_modules/linked-prebuilds/package.json", "{\"name\": \"linked-prebuilds\", \"main\": \"index.js\"}"),
+        ("node_modules/linked-prebuilds/index.js", "module.exports = 1\n"),
+    ]);
+    let root = dir.path().join("node_modules/linked-prebuilds");
+    std::os::unix::fs::symlink(&root, root.join("loop")).unwrap();
+    std::os::unix::fs::symlink(outside.path(), root.join("prebuilds")).unwrap();
+    let error = build_error(dir.path()).await;
+    assert!(matches!(&error, BuildError::ServerNativeAddon { package, check: "file", .. } if package == "linked-prebuilds"), "{error}");
+
+    // The loop alone: no addon, and the walk ends.
+    std::fs::remove_file(root.join("prebuilds")).unwrap();
+    let module = build(dir.path()).await;
+    assert!(module.warnings.is_empty(), "{:?}", module.warnings);
+}
+
+#[tokio::test]
+async fn node_env_is_production_and_each_form_of_a_builtin_import_fails() {
+    let dir = app(&[("server/index.ts", "export const mode = process.env.NODE_ENV\n")]);
+    let module = build(dir.path()).await;
+    assert!(module.code.contains("\"production\"") && !module.code.contains("process.env"), "{}", module.code);
+
+    for (source, expected) in [
+        ("export const load = () => import('node:fs')\n", "node:fs"),
+        ("import { ReadableStream } from 'node:stream/web'\nexport const s = ReadableStream\n", "node:stream/web"),
+        ("import { ReadableStream } from 'stream/web'\nexport const s = ReadableStream\n", "stream/web"),
+    ] {
+        let dir = app(&[("server/index.ts", source)]);
+        let error = build_error(dir.path()).await;
+        assert!(
+            matches!(&error, BuildError::ServerNodeBuiltin { module, package: None, chain } if module == expected && chain == &["server/index.ts"]),
+            "{expected}: {error}"
+        );
+    }
+}

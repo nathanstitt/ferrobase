@@ -102,10 +102,24 @@ pub enum BuildError {
         /// The first import chain: from the entry file of the app to the first module of the package.
         chain: Vec<String>,
     },
-    /// A module of the server bundle imports a value from a schema module (`@ferrobase/client/schema` or a
-    /// `packages/<package>/schema.ts`).
+    /// An import that would stay in the server module as an import of another module: a URL, or any specifier but
+    /// `ferrobase:server`. The runtime loads no other module and the server has no network.
     #[error(
-        "{importer} imports {import}: server code cannot import a value from a schema module; import the filter builders from @ferrobase/client/filter, and use `import type` for the types of a schema"
+        "the server bundle imports {import} (import chain: {}), which would stay an import of the server module; the runtime gives only ferrobase:server, so bundle the code from a file of the app or of node_modules",
+        chain.join(" > ")
+    )]
+    ServerExternalImport {
+        /// The import as written.
+        import: String,
+        /// The first import chain: from the entry file of the app to the importing module; empty when the build cannot
+        /// name the importer.
+        chain: Vec<String>,
+    },
+    /// A module of the server bundle imports a value from a schema module (`@ferrobase/client/schema` or a
+    /// `packages/<package>/schema.ts`). Only the form `import type { … }` is removed before the check: an inline
+    /// `import { type X }` keeps a bare import of the module (`only_remove_type_imports`), so it is refused too.
+    #[error(
+        "{importer} imports {import}: server code cannot import a value from a schema module; import the filter builders from @ferrobase/client/filter, and import the types of a schema with `import type {{ … }} from`, not with `import {{ type … }}`"
     )]
     ServerImportsSchema {
         /// The importing file, as an error names it.
@@ -387,6 +401,7 @@ impl BuildError {
             BuildError::ServerNodeBuiltin { .. } => "server_node_builtin",
             BuildError::ServerNativeAddon { .. } => "server_native_addon",
             BuildError::ServerImportsSchema { .. } => "server_imports_schema",
+            BuildError::ServerExternalImport { .. } => "server_external_import",
             BuildError::RouteConflict { .. } => "route_conflict",
             BuildError::InvalidRouteFile { .. } => "invalid_route_file",
             BuildError::MissingPlatformFallback { .. } => "missing_platform_fallback",
@@ -464,7 +479,9 @@ impl BuildError {
             | BuildError::StalePatch { file, .. }
             | BuildError::PatchPackage { file, .. }
             | BuildError::NativeAsset { file, .. } => vec![whole(Some(file))],
-            BuildError::ServerNodeBuiltin { chain, .. } | BuildError::ServerNativeAddon { chain, .. } => {
+            BuildError::ServerNodeBuiltin { chain, .. }
+            | BuildError::ServerNativeAddon { chain, .. }
+            | BuildError::ServerExternalImport { chain, .. } => {
                 vec![whole(chain.first().map(String::as_str))]
             }
             BuildError::ServerCodeImported { importer, .. }
@@ -522,6 +539,7 @@ mod tests {
             BuildError::ServerNodeBuiltin { module: text(), package: None, chain: vec![text()] },
             BuildError::ServerNativeAddon { package: text(), check: "file", chain: vec![] },
             BuildError::ServerImportsSchema { importer: text(), import: text() },
+            BuildError::ServerExternalImport { import: text(), chain: vec![] },
             BuildError::RouteConflict { pattern: text(), first: text(), second: text() },
             BuildError::InvalidRouteFile { file: text(), reason: text() },
             BuildError::MissingPlatformFallback { file: text(), fallback: text() },
@@ -567,6 +585,7 @@ mod tests {
                 | BuildError::ServerNodeBuiltin { .. }
                 | BuildError::ServerNativeAddon { .. }
                 | BuildError::ServerImportsSchema { .. }
+                | BuildError::ServerExternalImport { .. }
                 | BuildError::RouteConflict { .. }
                 | BuildError::InvalidRouteFile { .. }
                 | BuildError::MissingPlatformFallback { .. }
