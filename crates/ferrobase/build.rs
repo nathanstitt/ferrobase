@@ -38,8 +38,8 @@ fn main() {
     // Cargo runs this script again when the file changes or goes away. A watch on a missing file makes
     // Cargo run the script, and build the binary again, on every build; so a missing compiler has no
     // watch, and the stamp tells Cargo that `tools/build-hermesc.sh` installed one. Cargo compares
-    // modification times only: a compiler that is put there by hand is not seen until the compiler
-    // script runs again (it writes the stamp when it installs a compiler).
+    // modification times only: a compiler put there by hand is seen when a compiler was there at the
+    // last run of this script and the new file is newer; else only after the compiler script runs.
     if source.is_file() {
         println!("cargo::rerun-if-changed={}", source.display());
         embed(&source);
