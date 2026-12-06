@@ -620,11 +620,11 @@ const NO_RULES: &str = r#""rules":{"read":null,"create":null,"update":null,"dele
 fn sample_schema() -> Schema {
     let mut schema = Schema::from_compiled(
         &PackageName::core(),
-        &format!(r#"{{"formatVersion":3,"collections":{{"users":{{"fields":{{}},"indexes":[],{NO_RULES}}}}}}}"#),
+        &format!(r#"{{"formatVersion":4,"collections":{{"users":{{"fields":{{}},"indexes":[],{NO_RULES}}}}}}}"#),
     )
     .expect("core");
     let notes_json = format!(
-        r#"{{"formatVersion":3,"collections":{{"notes":{{"fields":{{"title":{{"type":"text","required":true}},"owner":{{"type":"relation","target":"users","onDelete":"cascade","required":true}}}},"indexes":[{{"fields":["owner"],"unique":false}}],{NO_RULES}}}}}}}"#
+        r#"{{"formatVersion":4,"collections":{{"notes":{{"fields":{{"title":{{"type":"text","required":true}},"owner":{{"type":"relation","target":"users","onDelete":"cascade","required":true}}}},"indexes":[{{"fields":["owner"],"unique":false}}],{NO_RULES}}}}}}}"#
     );
     schema.merge(Schema::from_compiled(&notes_package(), &notes_json).expect("notes")).expect("merge");
     schema.validate().expect("valid");
@@ -743,7 +743,7 @@ fn a_file_that_writes_its_own_ledger_row_fails_up_and_changes_nothing() {
 #[test]
 fn after_up_through_the_writer_foreign_keys_are_on_and_a_delete_cascades() {
     use ferrobase_data::{Database, Op, Options, User, Value};
-    let schema_json = r#"{"formatVersion":3,"collections":{
+    let schema_json = r#"{"formatVersion":4,"collections":{
         "parents":{"fields":{},"indexes":[],"rules":{"read":{},"create":{},"update":{},"delete":{}}},
         "kids":{"fields":{"parent":{"type":"relation","target":"parents","onDelete":"cascade","required":true}},"indexes":[],"rules":{"read":{},"create":{},"update":null,"delete":null}}}}"#;
     let schema = Schema::from_compiled(&notes_package(), schema_json).expect("schema");

@@ -15,8 +15,9 @@ use crate::{
     wire::{Json, shown_key},
 };
 
-/// The `formatVersion` of the compiled schema that this crate reads.
-pub const FORMAT_VERSION: u64 = 3;
+/// The `formatVersion` of the compiled schema that this crate reads. Format 4 reads a rule with three
+/// values for null and refuses a null literal. Format 3 used two values for null.
+pub const FORMAT_VERSION: u64 = 4;
 
 /// The keywords of SQLite 3.50 (<https://www.sqlite.org/lang_keywords.html>), in upper case. A name
 /// of a collection, a field or a table must not be one of them. A test compares the list with what SQLite parses.
@@ -308,7 +309,8 @@ impl Collection {
     }
 
     /// The names of the fields that `user` may read in `row`: `id`, each field without a read rule, and each
-    /// field whose read rule is true. A rule sees the whole `row`, also the fields that it hides from `user`.
+    /// field whose read rule is true. A read rule that is false or unknown hides the field (spec 3.2). A rule
+    /// sees the whole `row`, also the fields that it hides from `user`.
     /// Give it the full row: a field that the row lacks reads as null, as in `Expr::eval`.
     #[must_use]
     pub fn visible_fields(&self, row: &Row, user: &User) -> BTreeSet<&str> {
@@ -342,8 +344,8 @@ impl Collection {
     }
 
     /// The filter as it must run for a client: each reference to a field with a read rule becomes an
-    /// `Expr::Masked` operand, which reads the field when its rule is true for the row and the user, and
-    /// null when it is not. So a filter never sees a hidden value, in memory and in its inline SQL. A
+    /// `Expr::Masked` operand, which reads the field when its read rule is true for the row and the user, and
+    /// null when the rule is false or unknown. So a filter never sees a hidden value, in memory and in its inline SQL. A
     /// query runs `filter_sql` instead, which gives the same answer with each rule in the SQL once. The read rule
     /// itself is not masked: it sees the real values. A filter that names no field with a read rule comes
     /// back unchanged. Give it a filter that `check_filter` accepted.
@@ -367,7 +369,8 @@ impl Collection {
     /// When the filter names no field with a read rule, the source is the table, aliased [`ROW_ALIAS`],
     /// and the condition is the filter's SQL. Else the source is a derived table that has every column of
     /// the table and, for each such field `f` that the filter names, the masked value as the column
-    /// `"__m_f"` (`CASE WHEN <read rule of f> THEN "f" ELSE NULL END`); the condition reads `"__m_f"`
+    /// `"__m_f"` (`CASE WHEN <read rule of f> THEN "f" ELSE NULL END`: the value only when its read rule is
+    /// true, and NULL when the rule is 0 or NULL); the condition reads `"__m_f"`
     /// where the filter names `f`. So the rule is evaluated once per row, and its values are bound once,
     /// however often the filter names the field: the SQL of a comparison repeats its operands. A schema
     /// name matches `^[a-z]`, so no field is named `__m_...`.
@@ -519,6 +522,7 @@ fn replace_fields(expr: &Expr, replace: &dyn Fn(&str) -> Option<Expr>) -> Expr {
         Expr::And(items) => Expr::And(items.iter().map(|item| replace_fields(item, replace)).collect()),
         Expr::Or(items) => Expr::Or(items.iter().map(|item| replace_fields(item, replace)).collect()),
         Expr::Not(inner) => Expr::Not(boxed(inner)),
+        Expr::IsNull(a) => Expr::IsNull(boxed(a)),
     }
 }
 

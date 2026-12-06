@@ -2,7 +2,7 @@ import { and, createCollection, createLiveQueryCollection, eq, inArray, isNull, 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { compileFilter, type Connection, connect, ferrobaseAggregate, ferrobaseCollection, type RowRefs } from '../src/index.ts'
 import { checkWriteOps, type Expr, FerrobaseError, parseServerMessage, PROTOCOL_VERSION, type WriteOp } from '../src/protocol.ts'
-import { bool, collection, defineSchema, and as ruleAnd, eq as ruleEq, isNull as ruleIsNull, lt as ruleLt, ne as ruleNe, not as ruleNot, or as ruleOr, inList, type RuleExpr, text } from '../src/schema.ts'
+import { bool, collection, defineSchema, and as ruleAnd, eq as ruleEq, isNull as ruleIsNull, lt as ruleLt, not as ruleNot, or as ruleOr, inList, type RuleExpr, text } from '../src/schema.ts'
 import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
 import { testId } from './helpers.ts'
 
@@ -191,8 +191,8 @@ describe('parseServerMessage', () => {
 describe('aggregate frames (protocol 2)', () => {
     const group = { key: [testId('alice')], values: { notes: 3, last: 'c', none: null, flag: true } }
 
-    it('speaks protocol 4', () => {
-        expect(PROTOCOL_VERSION).toBe(4)
+    it('speaks protocol 5', () => {
+        expect(PROTOCOL_VERSION).toBe(5)
     })
 
     it('reads an aggSnapshot and an aggChange, with a key of any scalar kind and an empty key', () => {
@@ -361,11 +361,11 @@ describe('the filter of each frame that leaves the client', () => {
 
     const flush = () => vi.advanceTimersByTimeAsync(0)
 
-    it('hello sends protocol 4', async () => {
+    it('hello sends protocol 5', async () => {
         const { socket } = openFake()
         socket(0).fireOpen()
         await flush()
-        expect(socket(0).frames()[0]).toMatchObject({ t: 'hello', protocol: 4 })
+        expect(socket(0).frames()[0]).toMatchObject({ t: 'hello', protocol: 5 })
     })
 
     it('a live query sends its where in the JSON form: _and, _eq and _is_null', async () => {
@@ -378,7 +378,7 @@ describe('the filter of each frame that leaves the client', () => {
         expect(frames(0, 'sub').map((frame) => frame.where)).toEqual([{ _and: [{ private: { _eq: false } }, { author: { _is_null: true } }] }])
     })
 
-    it('not(isNull), not(isUndefined) and not(eq(.., null)) send _is_null false; inArray sends _in and not(inArray) _nin', async () => {
+    it('not(isNull) and not(isUndefined) send _is_null false; not(eq(.., null)) folds to _not of {}; inArray sends _in without null and not(inArray) _nin', async () => {
         const { connection, socket, frames, notes } = openFake()
         // A collection shares a sub among loads with the same tree, so each spelling of "is not null" gets its own collection.
         const own = () => createCollection(ferrobaseCollection({ connection, package: 'app', collection: fakeApp.notes }))
@@ -397,8 +397,8 @@ describe('the filter of each frame that leaves the client', () => {
         expect(frames(0, 'sub').map((frame) => frame.where)).toEqual([
             { author: { _is_null: false } },
             { author: { _is_null: false } },
-            { author: { _is_null: false } },
-            { author: { _in: ['ann', null] } },
+            { _not: {} },
+            { author: { _in: ['ann'] } },
             { author: { _nin: ['ann', 'bea'] } },
         ])
     })
@@ -416,7 +416,7 @@ describe('the filter of each frame that leaves the client', () => {
         filtered.subscribeChanges(() => {}, { includeInitialState: true })
         window.subscribeChanges(() => {}, { includeInitialState: true })
         const groups = createCollection(
-            ferrobaseAggregate({ connection, package: 'app', collection: fakeApp.notes, where: (n) => ruleNe(n.author, null), measures: [{ fn: 'count', as: 'notes' }] })
+            ferrobaseAggregate({ connection, package: 'app', collection: fakeApp.notes, where: (n) => ruleNot(ruleIsNull(n.author)), measures: [{ fn: 'count', as: 'notes' }] })
         )
         groups.subscribeChanges(() => {}, { includeInitialState: true })
         socket(0).fireOpen()
@@ -517,7 +517,8 @@ describe('the filter of each frame that leaves the client', () => {
     it('an aggregate filter sends _in, _nin, _not and _is_null', async () => {
         const { connection, socket, frames } = openFake()
         const wheres: ((n: RowRefs<typeof fakeApp.notes>) => RuleExpr)[] = [
-            (n) => inList(n.author, ['ann', null]),
+            // The type refuses null in the list; a JavaScript caller can still give it, and the filter drops it.
+            (n) => inList(n.author, ['ann', null] as never),
             (n) => ruleNot(inList(n.author, ['ann'])),
             (n) => ruleNot(ruleEq(n.title, 'x')),
             (n) => ruleIsNull(n.author),
@@ -531,7 +532,7 @@ describe('the filter of each frame that leaves the client', () => {
         socket(0).receive(ready(0, FILTER_SESSION))
         await flush()
         expect(frames(0, 'agg').map((frame) => frame.where)).toEqual([
-            { author: { _in: ['ann', null] } },
+            { author: { _in: ['ann'] } },
             { author: { _nin: ['ann'] } },
             { _not: { title: { _eq: 'x' } } },
             { author: { _is_null: true } },

@@ -38,7 +38,7 @@ fn notes_package() -> Value {
     let mut uniques = collection(json!({ "unique_note": rel("notes"), "owner": text() }), &[]);
     uniques["indexes"] = json!([{ "fields": ["unique_note", "owner"], "unique": true }]);
     json!({
-        "formatVersion": 3,
+        "formatVersion": 4,
         "collections": {
             "authors": collection(json!({
                 "name": text(), "owner": text(), "team": rel("teams"), "last_note": rel("notes"),
@@ -66,13 +66,13 @@ fn notes_package() -> Value {
 /// Package `blog`, which has a `reviews` collection that no collection of `notes` may reach.
 fn blog_package() -> Value {
     json!({
-        "formatVersion": 3,
+        "formatVersion": 4,
         "collections": { "reviews": collection(json!({ "note": text(), "who": rel("users") }), &[&["who"]]) }
     })
 }
 
 fn core_package() -> Value {
-    json!({ "formatVersion": 3, "collections": { "users": collection(json!({ "name": text() }), &[]) } })
+    json!({ "formatVersion": 4, "collections": { "users": collection(json!({ "name": text() }), &[]) } })
 }
 
 fn schema_of(notes: &Value) -> Schema {

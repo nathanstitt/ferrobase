@@ -1,6 +1,7 @@
-import { createCollection, createLiveQueryCollection, inArray } from '@tanstack/db'
+import { createCollection, createLiveQueryCollection, gt, type IR, inArray, isNull, isUndefined, localOnlyCollectionOptions, not, or } from '@tanstack/db'
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it } from 'vitest'
-import { type Connection, connect, type Expr, ferrobaseCollection, FerrobaseError, type FerrobaseRow, type WriteOp } from '../src/index.ts'
+import { type Connection, connect, type Expr, ferrobaseCollection, FerrobaseError, type FerrobaseRow, type Row, type WriteOp } from '../src/index.ts'
+import { toWire } from '../src/wire.ts'
 import rules from './fixtures/rules/schema.ts'
 import { testId, waitFor } from './helpers.ts'
 import { startServer, type TestServer } from './server.ts'
@@ -229,5 +230,75 @@ describe('rules', () => {
         }).when('settled')
         await waitFor(() => open.toArray.length === 1 && all.toArray.length === 2, 'the ticket that goes back to draft to leave frank')
         expect(all.toArray.map((row) => row.id).sort()).toEqual([testId('k1'), testId('k3')])
+    })
+
+    // Section 4 of the null design, through the builder: `not(eq(row.locked, true))` is unknown for a row where
+    // `locked` is null, so the update is denied; the rewritten rule `or(isNull(row.locked), eq(row.locked, false))` allows it.
+    it('an update rule not(eq(locked, true)) denies a row whose locked is null, and the rewritten rule allows it', async () => {
+        const erin = connectionFor('erin')
+        const retitle = (collection: string): WriteOp => ({ op: 'update', collection, id: testId('l1'), set: { title: 'new' } })
+        for (const collection of ['rules/locks', 'rules/locks2']) {
+            await erin.write([{ op: 'insert', collection, row: { id: testId('l1'), title: 'old' } }])
+        }
+        await expect(erin.write([retitle('rules/locks')])).rejects.toSatisfy(isDenied())
+        await erin.write([retitle('rules/locks2')])
+    })
+
+    // A known limit (README, "Known limits"): the server reads a field that the user cannot read as null, but the
+    // client's row has no key for it, and TanStack DB's `isNull` is true only for null. So `isNull` and `not(isNull)` on
+    // such a field differ between the server and the live query. `or(isNull(x), isUndefined(x))` agrees on each row.
+    it('isNull on a field that the user cannot read: the server and TanStack DB differ; or(isNull, isUndefined) agrees', async () => {
+        const dave = staffFor('dave').rows
+        await createLiveQueryCollection((q) => q.from({ row: dave })).preload()
+        // For frank: s1 hides its salary (erin owns it), s2 shows null, s3 shows 300.
+        await dave.insert({ id: testId('s1'), title: 'Hidden', owner: testId('erin'), salary: 5000 }).when('settled')
+        await dave.insert({ id: testId('s2'), title: 'Null', owner: testId('frank'), salary: null }).when('settled')
+        await dave.insert({ id: testId('s3'), title: 'Shown', owner: testId('frank'), salary: 300 }).when('settled')
+
+        const sent: Row[][] = []
+        const real = connectionFor('frank')
+        const recording: Connection = {
+            ...real,
+            subscribe: (address, query, handlers) =>
+                real.subscribe(address, query, {
+                    ...handlers,
+                    onSnapshot: (snapshot, until, expanded, seq) => {
+                        sent.push(snapshot)
+                        handlers.onSnapshot(snapshot, until, expanded, seq)
+                    },
+                }),
+        }
+        const ids = (rows: readonly object[]) => rows.map((row) => String((row as { id?: unknown }).id)).sort()
+        const franks = createLiveQueryCollection((q) => q.from({ row: createCollection(ferrobaseCollection({ connection: recording, package: 'rules', collection: rules.staff })) }))
+        await franks.preload()
+        expect(ids(franks.toArray)).toEqual([testId('s1'), testId('s2'), testId('s3')])
+        expect('salary' in (franks.toArray.find((row) => row.id === testId('s1')) ?? {})).toBe(false)
+        // A local copy of the rows that frank reads, without TanStack DB's virtual keys.
+        const rows = franks.toArray.map((row) => Object.fromEntries(Object.entries(row).filter(([key]) => !key.startsWith('$'))) as { id: string })
+        const local = createCollection(localOnlyCollectionOptions({ getKey: (row: { id: string }) => row.id, initialData: rows }))
+
+        type Salary = { salary: never }
+        const run = async (where: (row: Salary) => IR.BasicExpression<boolean>) => {
+            const kept = createLiveQueryCollection((q) => q.from({ row: local }).where(({ row }) => where(row as never)))
+            await kept.preload()
+            const fresh = createCollection(ferrobaseCollection({ connection: recording, package: 'rules', collection: rules.staff }))
+            const view = createLiveQueryCollection((q) => q.from({ row: fresh }).where(({ row }) => where(row as never)))
+            const before = sent.length
+            await view.preload()
+            return { fromServer: ids(sent.slice(before).flat()), kept: ids(kept.toArray), shown: ids(view.toArray) }
+        }
+        const [s1, s2, s3] = [testId('s1'), testId('s2'), testId('s3')]
+        // isNull: the server sends s1, which the live query does not show, and the row counts toward a limit.
+        expect(await run((row) => isNull(row.salary))).toEqual({ fromServer: [s1, s2], kept: [s2], shown: [s2] })
+        // not(isNull): the server does not send s1, which TanStack DB keeps on the rows that frank holds.
+        expect(await run((row) => not(isNull(row.salary)))).toEqual({ fromServer: [s3], kept: [s1, s3], shown: [s3] })
+        // The form for a field with a read rule: each side keeps the same rows, and so does its `not`.
+        expect(await run((row) => or(isNull(row.salary), isUndefined(row.salary)))).toEqual({ fromServer: [s1, s2], kept: [s1, s2], shown: [s1, s2] })
+        const sentWhere = subscribed.at(-1)?.where
+        expect(sentWhere).toEqual({ or: [{ isNull: { field: 'salary' } }, { isNull: { field: 'salary' } }] })
+        expect(sentWhere ? toWire(sentWhere) : null).toEqual({ _or: [{ salary: { _is_null: true } }, { salary: { _is_null: true } }] })
+        expect(await run((row) => not(or(isNull(row.salary), isUndefined(row.salary))))).toEqual({ fromServer: [s3], kept: [s3], shown: [s3] })
+        // A comparison agrees: a hidden value is unknown on both sides.
+        expect(await run((row) => not(gt(row.salary, 100)))).toEqual({ fromServer: [], kept: [], shown: [] })
     })
 })

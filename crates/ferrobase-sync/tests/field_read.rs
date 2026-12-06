@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 /// `staff`: every row is readable and writable. `salary` is readable by the row's owner; `grade` by an
 /// admin. `docs` is dependent: a doc is readable by a member of its project, and its `secret` by its owner.
 const SCHEMA: &str = r#"{
-    "formatVersion": 3,
+    "formatVersion": 4,
     "collections": {
         "staff": {
             "fields": {
@@ -277,10 +277,9 @@ async fn a_dependent_collection_with_a_filter_on_a_row_dependent_hidden_field_se
         )
         .unwrap();
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
-    // null, then 99 texts: a large filter that matches a null secret
-    let mut literals = vec![json!(null)];
-    literals.extend((0..99).map(|i| json!(format!("t{i}"))));
-    let filter = json!({"secret": {"_in": literals}});
+    // is null, or one of 99 texts: a large filter that matches a null secret
+    let literals: Vec<Value> = (0..99).map(|i| json!(format!("t{i}"))).collect();
+    let filter = json!({"_or": [{"secret": {"_is_null": true}}, {"secret": {"_in": literals}}]});
     let snapshot = subscribe(&mut alice, "d", "docs", filter).await;
     let ids = |rows: &Value| rows.as_array().unwrap().iter().map(|row| row["id"].clone()).collect::<Vec<_>>();
     assert_eq!(ids(&snapshot["rows"]), [json!(test_id("d2"))], "d1's secret is alice's and not null; d2's is hidden: {snapshot}");

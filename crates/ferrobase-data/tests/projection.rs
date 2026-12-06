@@ -30,7 +30,7 @@ fn compile(salary: &str, bonus: &str, note: &str) -> Result<Collection, ferrobas
         field("text", note)
     );
     let json = format!(
-        r#"{{"formatVersion":3,"collections":{{"people":{{"fields":{{{fields}}},"indexes":[],"rules":{{"read":null,"create":null,"update":null,"delete":null}}}}}}}}"#
+        r#"{{"formatVersion":4,"collections":{{"people":{{"fields":{{{fields}}},"indexes":[],"rules":{{"read":null,"create":null,"update":null,"delete":null}}}}}}}}"#
     );
     let schema = Schema::from_compiled(&PackageName::parse("notes").unwrap(), &json)?;
     Ok(schema.collections[&CollectionName::parse("notes/people").unwrap()].clone())
@@ -190,7 +190,7 @@ fn rule_texts() -> [String; 6] {
         ADMIN.to_string(),
         OWNER.to_string(),
         r#"{"name":{"_neq":"Ann"}}"#.to_string(),
-        format!(r#"{{"owner":{{"_nin":["{u1}",null]}}}}"#),
+        format!(r#"{{"_and":[{{"owner":{{"_nin":["{u1}"]}}}},{{"owner":{{"_is_null":false}}}}]}}"#),
         format!(r#"{{"id":{{"_eq":"{r1}"}}}}"#),
         format!(r#"{{"_or":[{{"owner":{{"_eq":{{"_field":"name"}}}}}},{{"_user":{{"id":{{"_eq":"{u1}"}}}}}}]}}"#),
     ]

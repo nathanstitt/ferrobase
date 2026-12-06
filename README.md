@@ -457,27 +457,71 @@ When the server ends a live subscription after its first rows (`too_many_rows` w
 
 The adapter syncs on demand: a collection that no live query reads holds no rows, so an update or a delete through it finds no row. Write through a collection that a live query is reading, or call `preload()` on a live query of it first.
 
+### Rules and null
+
+A condition is true, false or unknown. A rule allows only when its condition is true. A filter keeps a row only when its condition is true. Unknown allows nothing and keeps nothing.
+
+- A comparison (`eq`, `ne`, `lt`, `lte`, `gt`, `gte`) with a field that is null is unknown.
+- `inList` on a field that is null is unknown.
+- `not` of unknown is unknown. `and` is false when a part is false, else unknown when a part is unknown. `or` is true when a part is true, else unknown when a part is unknown.
+- `isNull(x)` is the only test for null. It is never unknown. `not(isNull(x))` is true when `x` has a value.
+
+So these rules deny a row where the field is null. Write the last column to keep the result of before:
+
+| Rule | Before, on a null field | Now, on a null field | Builder form of the rewrite | Write this to keep the result of before |
+|---|---|---|---|---|
+| `ne(row.owner, user.id)` | allow | deny | `or(isNull(row.owner), ne(row.owner, user.id))` | `{"_or": [{"owner": {"_is_null": true}}, {"owner": {"_neq": {"_user": "id"}}}]}` |
+| `not(eq(row.locked, true))` | allow | deny | `or(isNull(row.locked), eq(row.locked, false))` | `{"_or": [{"locked": {"_is_null": true}}, {"locked": {"_eq": false}}]}` |
+| `not(inList(row.state, ['done']))` | allow | deny | `or(isNull(row.state), not(inList(row.state, ['done'])))` | `{"_or": [{"state": {"_is_null": true}}, {"state": {"_nin": ["done"]}}]}` |
+| `eq(row.a, row.b)`, both null | allow | deny | `or(eq(row.a, row.b), and(isNull(row.a), isNull(row.b)))` | `{"_or": [{"a": {"_eq": {"_field": "b"}}}, {"_and": [{"a": {"_is_null": true}}, {"b": {"_is_null": true}}]}]}` |
+| `eq(row.owner, user.id)` | deny | deny | no change | no change |
+
+The four rewritten rules in the builder:
+
+<!-- test: readme-rules -->
+```ts
+const tasks = collection({
+    fields: { owner: text(), locked: bool(), state: enumOf(['open', 'done']), a: text(), b: text() },
+    rules: {
+        read: (row) => or(isNull(row.owner), ne(row.owner, user.id)),
+        create: (row) => or(isNull(row.locked), eq(row.locked, false)),
+        update: (row) => or(isNull(row.state), not(inList(row.state, ['done']))),
+        delete: (row) => or(eq(row.a, row.b), and(isNull(row.a), isNull(row.b))),
+    },
+})
+```
+
+- A field with `required: true` is never null, so a rule on such a field does not change.
+- A field that the user cannot read is null to the server in a filter. So `ne`, `not(inList(...))` and `not(gt(...))` on such a field keep no row. The client's row has no such field, so `isNull` on it does not give the same rows on the server and in the live query (see "Known limits" in "Filters and rules as JSON"). For such a field, use `or(isNull(x), isUndefined(x))`.
+- A rule cannot hold a `null` literal. `defineSchema` refuses `eq(x, null)`, each other comparison with `null`, and `inList` with `null` in its list, with the hint `use isNull(x), or not(isNull(x))`. The server refuses the same JSON forms (see "Filters and rules as JSON").
+
+`exists` is never unknown: it is true when a row of the other collection matches, else false. A pair of `exists` is null-safe: a null matches a null, and a null does not match a value. So a pair does not mean the same as `eq`. The reason: `not(exists(...))` is true when no row matches. If a pair with a null stopped matching, `not(exists(...))` would allow more. Example: the create rule of `bookings` is `not(exists(bookings, (b) => and(eq(b.room, booking.room), eq(b.hour, booking.hour))))`, and a stored row is `{room: 'A', hour: null}`. A second row `{room: 'A', hour: null}` is denied, because the pair `hour` matches null with null (`bookings_with_a_null_hour_stay_denied` in `crates/ferrobase-data/tests/exists.rs`).
+
+The change to three values never allows more. For each row rule, each field rule and each value that is shown: when a rule is true now, it was also true with two values. A rule can deny more; it cannot allow more. A field is shown only when its read rule is true, so no hidden value is shown. `a_tree_that_is_true_now_was_true_before` (`crates/ferrobase-data/tests/expr_differential.rs`) and `a_rule_with_exists_never_allows_more` (`crates/ferrobase-data/tests/exists.rs`) prove it on random rules.
+
+A filter on a field with a read rule is outside this claim. Such a filter can match more of the rows that the user can already read, and the value stays hidden. Example: the read rule of `secret` is `ne(row.owner, user.id)`, and `owner` is null. With two values the rule was true, and the user saw `secret`. Now the rule is unknown, `secret` is hidden, and on the server the filter `isNull(row.secret)` keeps the row (the live query does not show it: see "Known limits"). The row rule already lets the user read that row. `a_filter_on_a_masked_field_can_match_more_and_shows_no_value` (`crates/ferrobase-data/tests/expr_differential.rs`) pins this.
+
 ## Filters and rules as JSON
 
 The builders write each rule, and each `where` of a live query, as JSON in the spelling of Hasura. You see this form in `ferrobase schema print`, in the compiled schema, and in the `where` of a `sub` or `agg` frame. The full grammar is in [spec 2b revised, section 5](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#5-the-format).
 
-A condition is a JSON object. The object is true when ALL its entries are true. `{}` is true.
+A condition is a JSON object. Its value is true, false or unknown (see "Rules and null"). A filter keeps a row, and a rule allows, only when the value is true. The object is true when ALL its entries are true. `{}` is true.
 
 | Key | Value | Meaning |
 |---|---|---|
 | `<field>` | an object of operators | each operator holds for the field |
-| `_and` | a list of conditions | all hold; `[]` is true |
-| `_or` | a list of conditions | at least one holds; `[]` is false |
-| `_not` | a condition | the condition does not hold |
+| `_and` | a list of conditions | false when a part is false; else unknown when a part is unknown; else true. `[]` is true |
+| `_or` | a list of conditions | true when a part is true; else unknown when a part is unknown; else false. `[]` is false |
+| `_not` | a condition | true becomes false, false becomes true, unknown stays unknown |
 | `_user` | `{"id": {operators}}`, `{"role": {operators}}`, or both | the operators hold for that value of the user. Rules only. |
 | `_exists` | `{"_collection": ..., "_on": {...}}` | at least one row of the other collection matches. Row rules only. |
 
 | Operator | Value | Meaning |
 |---|---|---|
-| `_eq`, `_neq` | an operand | equal; not equal |
-| `_gt`, `_gte`, `_lt`, `_lte` | an operand | greater; greater or equal; less; less or equal |
-| `_in`, `_nin` | a list of at most 100 literals | in the list; not in the list |
-| `_is_null` | `true` or `false` | the field is null; the field is not null |
+| `_eq`, `_neq` | an operand | equal; not equal. Unknown when an operand is null |
+| `_gt`, `_gte`, `_lt`, `_lte` | an operand | greater; greater or equal; less; less or equal. Unknown when an operand is null |
+| `_in`, `_nin` | a list of at most 100 literals, none of them `null` | in the list; not in the list. Unknown on a field that is null |
+| `_is_null` | `true` or `false` | the field is null; the field is not null. Never unknown; the only test for null |
 
 A field with two or more operators means "all of them". An operand is a literal (text, a number or a boolean), `{"_field": "<name>"}` (another field of the same row), or `{"_user": "id"}` or `{"_user": "role"}` (a value of the user; rules only).
 
@@ -492,7 +536,7 @@ Examples:
 {"starts": {"_lt": {"_field": "ends"}}}
 ```
 
-`_exists` in a row rule: the key of each entry of `_on` is a field of the other collection. The value is an operand; `null` is also permitted. Each entry is an equality, and all entries must hold. `_collection` is a collection of the same package, or `core/users`. `_on` has 1 to 8 entries. The read rule of the other collection does not apply.
+`_exists` in a row rule: the key of each entry of `_on` is a field of the other collection. The value is an operand; a value is never a `null` literal. When the value of the row's field is null, the pair matches a null of the other collection. Each entry is an equality, and all entries must hold. `_exists` is never unknown. `_collection` is a collection of the same package, or `core/users`. `_on` has 1 to 8 entries. The read rule of the other collection does not apply.
 
 ```json
 {"_exists": {"_collection": "members", "_on": {"project": {"_field": "project"}, "user": {"_user": "id"}}}}
@@ -510,7 +554,8 @@ The builder writes `and()` as `{}` and `or()` as `{"_or": []}`. A missing rule a
 The server refuses these forms. The message names the key:
 
 - A key that is two times in one object. So an `_exists` names a field of the other collection only one time in `_on`. For two conditions on one field, use two `_exists` in an `_and`.
-- `{"_eq": null}`, and each other comparison with `null`. Use `{"_is_null": true}`. A list of `_in` or `_nin` can hold `null`.
+- `{"_eq": null}`, and each other comparison with `null`. Use `{"_is_null": true}`.
+- `null` in a list of `_in` or `_nin` (`a list cannot hold null: use "_is_null"`), and `null` as a value of `_on` (`a pair of "_on" cannot hold a null literal: compare with a field of the row or a user value`).
 - A field with no operator: `{"a": {}}`.
 - `_in` and `_nin` under `_user`.
 - A field name that does not match `^[a-z][a-z0-9_]*$`, and a key that starts with `_` and is not in the tables above.
@@ -522,39 +567,37 @@ A number that is not finite, such as `1e400`, fails before the server reads the 
 
 The JSON form has no comparison of two literals. A rule that compares two literals, such as `eq(1, 1)`, is refused when the schema is compiled ("compare a field or a value of the user"). In the `where` of a live query, the client computes such a comparison before it sends the filter: true becomes `{}`, and false becomes `{"_or": []}`.
 
+A comparison with a null literal in the `where` of a live query is unknown for each row. The client replaces it by a constant that gives the same rows: false under an even number of `not`, true under an odd number. A `null` in the list of `inArray` is removed. So `eq(row.parent, selectedId)` gives no row while `selectedId` is null. These are the rows that TanStack DB shows for the same `where`.
+
 ### Where Ferrobase differs from Hasura
 
-Hasura uses the three-valued logic of SQL. Ferrobase uses two values: a comparison with null is false, and `_not` of false is true.
+Ferrobase and Hasura use the three-valued logic of SQL.
 
 | Case | Ferrobase | Hasura |
 |---|---|---|
-| `_neq` on a field that is null | true | no match |
-| `_nin` on a field that is null (null is not in the list) | true | no match |
-| `_in` with `null` in the list, and the field is null | true | no match |
-| `_eq` of two fields that are both null | true | no match |
-| An ordering with null, or of values of two kinds | false | no match, or a cast |
+| An ordering of values of two kinds | false | no match, or a cast |
 | `_eq: null` | refused | refused |
+| `null` in an `_in` list | refused | accepted, and can never match |
 | A field compared with a field | `{"_eq": {"_field": "b"}}` | `_ceq: "b"` |
 | A value of the user | `{"_user": "id"}` | the text `"X-Hasura-User-Id"` |
 
-**Known limit.** TanStack DB 1.0.0-rc.1.6 uses the three-valued logic of SQL: a comparison with null is unknown, and `not`, `and` and `or` of unknown can stay unknown. TanStack DB shows a row only when its `where` is true. The server uses two values (see the table above). So the general rule is: when the `where` of a live query is unknown for a row in TanStack DB and true on the server, the server sends that row and the query does not show it. The server sends more rows, never fewer. Examples, each on a field that is null:
+**Null.** The server gives the same rows as TanStack DB 1.0.0-rc.1.6 for each `where`, also when a value is null, except in the known limits below. `client/tests/collection.test.ts`, `client/tests/null-fold.test.ts` and the shared vectors (`the_vectors_file_holds_what_eval_and_sqlite_give` in `crates/ferrobase-data/tests/expr_differential.rs`) prove it.
 
-- `eq(f, null)`. This is also `eq(row.parent, selectedId)` when the variable `selectedId` is null at run time.
-- `not(eq(f, null))` and `not(eq(f, v))`.
-- `eq(f, g)` when both fields are null.
-- `inArray(f, [v, null])` and `not(inArray(f, [...]))`.
-- `not(gt(f, v))`, and `not` of each other ordering.
-- `not(and(...))` and `not(or(...))` when a part is unknown.
+**Known limits.** In these cases the server and TanStack DB do not agree. The live query shows the rows of TanStack DB. The server can send rows that the query does not show, or not send rows that it would show.
 
-The effects:
+- Values of two kinds. TanStack DB compares with JavaScript's rules; the server does not convert a value to another kind. Which side changes, if any, is open for the owner.
+  - A boolean and a number: on a row where `flag` is `true`, `eq(row.flag, 1)` is true on the server (a boolean is 0 or 1) and false in TanStack DB (`===`).
+  - A number and a text: on a row where `title` is `'1'`, `gt(row.title, 0)` is false on the server and true in TanStack DB (`'1' > 0`). `gte(0, 'a')` is false on the server and true in TanStack DB.
+  - A boolean and a text: `gt(true, '')` is false by the server's rule (the client folds two literals by that rule) and true in TanStack DB.
+- `isUndefined(f)` and `isNull(f)` send the same filter (`_is_null`). On the server a field is never left out: a value is null or not null. In the client's row, a field can be absent. This occurs for a field with a read rule that the user cannot read (the server does not send its key). It also occurs for a short time when an optimistic update sets a field to `undefined`. (An optimistic insert gets null for each field that it leaves out.) TanStack DB's `isNull` is true only for null, and its `isUndefined` only for an absent value. So:
+  - On a row where `f` is null, `not(isUndefined(f))` is true in TanStack DB, and the server sends no such row.
+  - A field that the user cannot read: the server reads it as null. Example: `salary` has the read rule `or(eq(row.owner, user.id), isAdmin())`, and Frank does not own the row `s1`. For `isNull(row.salary)`, the server sends `s1`, and the live query does not show it. The row still counts toward the limit of the window. For `not(isNull(row.salary))`, the server does not send `s1`, but TanStack DB keeps `s1` on the rows that Frank holds.
+  - For a field with a read rule, use `or(isNull(x), isUndefined(x))`, and `not(...)` of it. The client sends `{"_or": [{"x": {"_is_null": true}}, {"x": {"_is_null": true}}]}`. The server keeps a null value and a hidden value; TanStack DB keeps a null value (`isNull`) and a hidden value (`isUndefined`). Both sides keep the same rows (`isNull on a field that the user cannot read ...` in `client/tests/rules.test.ts`). A comparison on a hidden field agrees without a change: it is unknown on both sides.
+- A value that is `undefined` at run time, such as `eq(row.parent, selectedId)` with `selectedId` undefined, is refused by the client with `unsupported_expression`. TanStack DB reads it as unknown. Use `null` for "no value".
+- A `where` with no field, such as `lte('y', null)`, never reaches the server: TanStack DB keeps it in the live query. The subscription has no filter, so the server sends each row that the user can read, and these rows count toward the limit of 10 000 rows.
+- A NaN literal is refused: the client refuses it with `unsupported_expression`, and the server refuses a tree built in code with it (`ExprError::NanLiteral`, "a number literal cannot be NaN").
 
-- The result of the live query is the result of TanStack DB.
-- The collection can hold rows that the query does not show.
-- A query with a `limit` can show fewer rows than its limit.
-- A live aggregate counts by the rule of the server. Its count can be larger than the number of rows that the query shows.
-- The extra rows count toward the limit of 10 000 rows of a subscription (`too_many_rows`). So the server can refuse a query that shows few rows.
-
-To prevent these effects, test for null with `isNull(f)` and `not(isNull(f))`. Do not use `eq` with a variable that can be null. `client/tests/collection.test.ts` asserts each example above as a known limit. Which side changes, if any, is the decision of the owner. It is open.
+Compare a field only with a value of its own kind.
 
 ## Ordered and limited queries
 
@@ -585,7 +628,7 @@ When the socket closes, the client connects again with a back-off: 250 ms, 500 m
 
 An aggregate is a live count, sum, average, minimum or maximum of one collection. The server computes it in SQL and sends a small collection: one row for each group. Use it for a number that a list cannot give, such as the count of all public notes when the list holds only some of them.
 
-This client and server speak protocol 4 (see "Sync protocol").
+This client and server speak protocol 5 (see "Sync protocol").
 
 ```ts
 import { connect, ferrobaseAggregate } from '@ferrobase/client'
@@ -624,7 +667,7 @@ const byOwner = createCollection(
 
 - **Measures.** `count` (with no field: every row; with a field: the rows where it is not null), `sum` and `avg` (an `int` or `real` field), `min` and `max` (`id`, text, enum, relation, `int`, `real`, `date` or `bool`). Each measure has a name, `as`, that is unique. `count` is a number. `sum`, `avg`, `min` and `max` are `null` when no row has a value.
 - **A row.** `key` is the JSON text of the group's values and is the collection's key. Then come the group fields and the measures. The types follow the schema. A group field with no `groupBy` is not there, and the result is always one row, also on an empty collection (`count` is 0).
-- **`where`.** Write it with the filter builder of `@ferrobase/client/schema` (`eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `and`, `or`, `not`, `inList`, `isNull`). `user` and `exists` are not allowed in it.
+- **`where`.** Write it with the filter builder of `@ferrobase/client/schema` (`eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `and`, `or`, `not`, `inList`, `isNull`). `user` and `exists` are not allowed in it. The filter follows the same three values: a row is counted only when the filter is true for it (see "Rules and null").
 - **The collection is read-only.** An insert, update or delete on it throws.
 
 ### What the server computes, and when
@@ -829,14 +872,14 @@ Limits that an app can see:
 
 The client and the server speak JSON frames on one WebSocket at `/ws`. The full protocol is in [spec 2a, section 5](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md#5-wire-protocol). Spec 2a shows `where` in the old form; [spec 2b revised, section 5](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#5-the-format) gives the form of version 3.
 
-The protocol version is 4. Version 3 writes each `where` in the JSON form of "Filters and rules as JSON", and has `expand` in `sub`. Version 4 adds key subscriptions (a `sub` with `keys`, the `keys` message and its `keyed` answer, [spec 2b revised, sections 8 and 9](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#8-wire-protocol-version-4)), and a `sub` has exactly one of `where` and `keys`. In version 4 `expand` is a prefetch: `delta`, `keyed` and `change` can carry `expanded`, the frame `cap` and the field `change.path` are gone, and the client keeps related rows live (see "Related rows"). The server refuses a `hello` with protocol 1, 2 or 3: it sends `unsupported_protocol` ("this server speaks protocol 4 to 4; the client sent protocol 3") and closes the socket with 4001. Upgrade the server and the clients together.
+The protocol version is 5. Version 3 writes each `where` in the JSON form of "Filters and rules as JSON", and has `expand` in `sub`. Version 4 adds key subscriptions (a `sub` with `keys`, the `keys` message and its `keyed` answer, [spec 2b revised, sections 8 and 9](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#8-wire-protocol-version-4)), and a `sub` has exactly one of `where` and `keys`. In version 4 `expand` is a prefetch: `delta`, `keyed` and `change` can carry `expanded`, the frame `cap` and the field `change.path` are gone, and the client keeps related rows live (see "Related rows"). Version 5 reads each `where` with three values: a comparison with a field that is null is unknown, and `_is_null` is the only test for null (see "Rules and null"). The server refuses a `hello` with protocol 1, 2, 3 or 4: it sends `unsupported_protocol` ("this server speaks protocol 5 to 5; the client sent protocol 4") and closes the socket with 4001. Upgrade the server and the clients together.
 
 Upgrade notes for a wrapper of a client `Connection`:
 
 - `Connection.subscribeKeys` is now a required member. A wrapper must pass it through.
 - `Connection.onReady` and `Connection.onClose` stay optional. A wrapper without them loses retry and recovery of related rows: a key set that the server ended does not subscribe again at the next `ready`, and a recovery does not end at a close. The client reports this once, with the code `incomplete_connection`.
 
-The compiled schema has `formatVersion` 3. A server refuses a compiled schema of an older format ("... has formatVersion 2; this server reads formatVersion 3 ..."): build the app again with the current `@ferrobase/client`. A compiled schema that names a collection, or a field of one collection, two times is also refused.
+The compiled schema has `formatVersion` 4. Format 4 reads a rule with three values for null (see "Rules and null"). A server refuses a compiled schema of an older format ("... has formatVersion 3; this server reads formatVersion 4 ..."): build the app again with the current `@ferrobase/client`. A compiled schema that names a collection, or a field of one collection, two times is also refused.
 
 | Client to server | What it does |
 |---|---|

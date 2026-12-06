@@ -1,11 +1,13 @@
 // The order and the equality of two values, by the rules of the server's `eval`
 // (crates/ferrobase-data/src/expr.rs: `kind`, `compare`, `equal`). This is the one place in the client that
-// orders as the server does. A filter folds a comparison of two literals with it before it is sent, because the
-// JSON form of a filter has none (spec section 6), and `holds` evaluates the adapter's window ranges with it.
+// orders as the server does. A filter folds a comparison of two literals, and a comparison with a null literal, with
+// it before it is sent, because the JSON form of a filter has neither (spec section 6 of the sync spec, and section
+// 7.1 of the null spec). `holds` evaluates the adapter's window ranges with it. A comparison with null is unknown
+// (`null`): the logic has three values.
 //
 // The schema is compiled in QuickJS, so this module is pure ES2023, with only type imports.
 
-import type { Scalar } from './protocol.ts'
+import type { Expr, Scalar } from './protocol.ts'
 
 export type ComparisonOperator = 'eq' | 'ne' | 'lt' | 'lte' | 'gt' | 'gte'
 
@@ -50,31 +52,43 @@ export function compareAsServer(a: Scalar, b: Scalar): number | null {
     return null
 }
 
-/** The server's `equal`: null equals null; else the two values are of one kind and compare equal. */
+/** The server's `_eq` for two values that are not null: of one kind, and equal. */
 export function equalAsServer(a: Scalar, b: Scalar): boolean {
-    return (a === null && b === null) || compareAsServer(a, b) === 0
+    return compareAsServer(a, b) === 0
 }
 
-/** The value of `operator(a, b)` for two literals: `ne` is not `eq`; an ordering is false with null or with two kinds. */
-export function foldComparison(operator: ComparisonOperator, a: Scalar, b: Scalar): boolean {
-    switch (operator) {
-        case 'eq':
-            return equalAsServer(a, b)
-        case 'ne':
-            return !equalAsServer(a, b)
+/** The value of `operator(a, b)` for two literals, by the server's rules: null (unknown) when one is null. */
+export function foldComparison(operator: ComparisonOperator, a: Scalar, b: Scalar): boolean | null {
+    if (a === null || b === null) {
+        return null
     }
     const order = compareAsServer(a, b)
-    if (order === null) {
-        return false
-    }
     switch (operator) {
+        case 'eq':
+            return order === 0
+        case 'ne':
+            return order !== 0
         case 'lt':
-            return order < 0
+            return order !== null && order < 0
         case 'lte':
-            return order <= 0
+            return order !== null && order <= 0
         case 'gt':
-            return order > 0
+            return order !== null && order > 0
         case 'gte':
-            return order >= 0
+            return order !== null && order >= 0
     }
+}
+
+/**
+ * The constant that stands for a part with no row in it (spec section 7.1). The wire has no constant for unknown.
+ * A filter is used only as "true or not true": under an even number of `not`, unknown and false both give
+ * "not true"; under an odd number, unknown and true both do.
+ */
+export function constantOf(value: boolean | null, negated: boolean): Expr {
+    return (value ?? negated) ? { and: [] } : { or: [] }
+}
+
+/** The literals of an `in` list without the nulls: TanStack DB removes them, and a null can never equal a value. */
+export function foldList(literals: readonly Scalar[]): Scalar[] {
+    return literals.filter((literal) => literal !== null)
 }

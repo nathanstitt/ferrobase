@@ -17,6 +17,7 @@ import {
     type InferRow,
     inList,
     int,
+    isNull,
     json,
     lt,
     lte,
@@ -195,7 +196,7 @@ describe('what must not type-check', () => {
         void unused
     })
 
-    it('accepts eq and ne on every field type but json, null with eq, and ordering on text, number, date and id', () => {
+    it('accepts eq and ne on every field type but json, isNull, and ordering on text, number, date and id', () => {
         const ok = defineSchema({
             n: collection({
                 fields: { title: text(), private: bool(), state: enumOf(['a', 'b']), owner: relation('users'), due: date(), n: int() },
@@ -205,7 +206,7 @@ describe('what must not type-check', () => {
                             eq(note.private, true),
                             ne(note.state, 'a'),
                             eq(note.owner, user.id),
-                            eq(note.due, null),
+                            isNull(note.due),
                             lt(note.title, 'm'),
                             gte(note.n, 1),
                             gt(note.due, 0),
@@ -330,9 +331,11 @@ describe('part 1b: field rules, inList and exists', () => {
         const unused = () => {
             const fields = { state: enumOf(['draft', 'done']), n: int(), data: json() }
             defineSchema({
-                a: collection({ fields, rules: { read: (note) => inList(note.state, ['draft', 'done', null]) } }),
+                a: collection({ fields, rules: { read: (note) => inList(note.state, ['draft', 'done']) } }),
                 b: collection({ fields, rules: { read: (note) => inList(note.n, [1, 2]) } }),
-                t: collection({ fields: { title: text(), flag: bool() }, rules: { read: (row) => and(inList(row.title, ['a', null]), inList(row.flag, [true])) } }),
+                t: collection({ fields: { title: text(), flag: bool() }, rules: { read: (row) => and(inList(row.title, ['a']), inList(row.flag, [true])) } }),
+                // @ts-expect-error a list of inList cannot hold null
+                w: collection({ fields: { title: text() }, rules: { read: (row) => inList(row.title, ['a', null]) } }),
                 // @ts-expect-error a number is not a text value
                 u: collection({ fields: { title: text() }, rules: { read: (row) => inList(row.title, [1]) } }),
                 // @ts-expect-error a string is not a bool value

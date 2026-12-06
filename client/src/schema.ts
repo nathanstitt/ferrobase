@@ -6,7 +6,7 @@
 // So this module is pure ES2023: it imports no Node module and reads no clock or random number.
 
 import { type Expr, FerrobaseError, type Scalar } from './protocol.ts'
-import { type ComparisonOperator, foldComparison } from './fold.ts'
+import { type ComparisonOperator, constantOf, foldComparison } from './fold.ts'
 import { type Condition, ruleToWire, toWire } from './wire.ts'
 
 // ---- The compiled schema (the JSON) ----
@@ -32,6 +32,7 @@ export type RuleExpr =
     | { and: RuleExpr[] }
     | { or: RuleExpr[] }
     | { not: RuleExpr }
+    | { isNull: RuleExpr }
     | { exists: { collection: string; where: [RuleExpr, RuleExpr][] } }
 
 /** A field of the compiled schema. `read` and `write`, its field rules, are in the JSON form (spec section 5). */
@@ -60,7 +61,7 @@ export interface CompiledCollection {
 }
 
 export interface CompiledSchema {
-    formatVersion: 3
+    formatVersion: 4
     collections: Record<string, CompiledCollection>
 }
 
@@ -196,8 +197,11 @@ export function not(expr: RuleExpr): RuleExpr {
 /** The most literals that one `inList` can have. */
 const IN_LIST_LIMIT = 100
 
-/** The field equals one of the literals. An empty list is always false; a `null` in the list matches a null field. */
-export function inList<V>(field: FieldRef<'ordered' | 'equality', V>, values: readonly NoInfer<V | null>[]): RuleExpr {
+/**
+ * The field equals one of the literals. An empty list is always false. The list cannot hold null: to test for null,
+ * use `isNull(x)`. A rule with a null in the list is refused when the schema is compiled.
+ */
+export function inList<V>(field: FieldRef<'ordered' | 'equality', V>, values: readonly NoInfer<V>[]): RuleExpr {
     if (typeof field !== 'object' || field === null || !madeOperands.has(field) || !('field' in field)) {
         throw new Error(`${inRule('inList')}the first argument must be a field of the row (not a literal, a user value or a field of the other collection of an exists)`)
     }
@@ -217,9 +221,13 @@ export function inList<V>(field: FieldRef<'ordered' | 'equality', V>, values: re
     return made({ in: [field, list] })
 }
 
-/** The operand is null: `eq(x, null)`. */
+/**
+ * The operand is null. It is never unknown. This is the only test for null: a rule that compares with a null literal
+ * is refused when the schema is compiled, and in a filter such a comparison matches no row. `not(isNull(x))` is
+ * "x is not null".
+ */
 export function isNull(x: Operand): RuleExpr {
-    return eq(x, null)
+    return made({ isNull: operand('isNull', x) })
 }
 
 function containsExists(expr: RuleExpr): boolean {
@@ -228,6 +236,9 @@ function containsExists(expr: RuleExpr): boolean {
     }
     if ('and' in expr || 'or' in expr) {
         return ('and' in expr ? expr.and : expr.or).some(containsExists)
+    }
+    if ('isNull' in expr) {
+        return containsExists(expr.isNull)
     }
     return 'not' in expr && containsExists(expr.not)
 }
@@ -530,9 +541,10 @@ interface RuleWalk extends RuleScope {
 
 /**
  * Copies a rule tree into its compiled form, resolves the collection of each `exists`, and refuses what the
- * server refuses at start: an ordering operator on a bool, enum or relation field or with a null literal; a json
- * field in any comparison; a field of the other collection outside its `exists`; `exists` in a field rule.
- * The types refuse the same where they know the field.
+ * server refuses at start: an ordering operator on a bool, enum or relation field; a null literal in a comparison,
+ * in the list of `inList` or in a pair of `exists`; a json field in any comparison; a field of the other collection
+ * outside its `exists`; `exists` in a field rule. The types refuse the same where they know the field. The builder
+ * functions accept a null literal, because a filter of an aggregate folds it (`compileFilter`).
  */
 function finishRule(walk: RuleWalk, expr: RuleExpr): RuleExpr {
     const fail = (problem: string): never => {
@@ -555,8 +567,12 @@ function finishRule(walk: RuleWalk, expr: RuleExpr): RuleExpr {
             if (ORDERINGS.includes(operator) && (type === 'bool' || type === 'enum' || type === 'relation')) {
                 fail(`compares the ${type} field "${item.field}" with "${operator}"; a bool, enum or relation field has eq and ne only`)
             }
-        } else if (ORDERINGS.includes(operator) && 'value' in item && item.value === null) {
-            fail(`compares null with "${operator}"; use eq or ne`)
+        } else if ('value' in item && item.value === null) {
+            fail(
+                operator === 'in'
+                    ? 'uses inList: the list holds null; use isNull(x), or not(isNull(x))'
+                    : `compares null with "${operator}"; use isNull(x), or not(isNull(x))`
+            )
         }
     }
     if ('field' in expr) {
@@ -583,6 +599,9 @@ function finishRule(walk: RuleWalk, expr: RuleExpr): RuleExpr {
     if ('in' in expr) {
         const [field, list] = expr.in
         checkField(field, 'in')
+        for (const item of Array.from(list)) {
+            checkField(item, 'in')
+        }
         return { in: [finishRule(walk, field), each(list)] }
     }
     if ('exists' in expr) {
@@ -608,10 +627,25 @@ function finishRule(walk: RuleWalk, expr: RuleExpr): RuleExpr {
             if (otherFields[otherName]?.compiled.type === 'json') {
                 fail(`compares the json field "${otherName}" of the other collection with "eq" in exists; a json field cannot be compared`)
             }
+            if ('value' in value && value.value === null) {
+                fail('uses exists: a pair cannot hold a null literal: compare with a field of the row or a user value')
+            }
             checkField(value, 'eq')
             return [{ other: otherName }, finishRule(walk, value)]
         })
         return { exists: { collection: name, where } }
+    }
+    if ('isNull' in expr) {
+        const operand = expr.isNull
+        if (typeof operand !== 'object' || operand === null) {
+            return fail('has a part that is not an expression')
+        }
+        // Before `checkField`: `isNull(null)` is refused as a literal operand, not as a comparison with null.
+        if (!('field' in operand) && !('user' in operand)) {
+            fail('uses isNull of a value that is not a field or a user value')
+        }
+        checkField(operand, 'isNull')
+        return { isNull: finishRule(walk, operand) }
     }
     const [operator, operands] = Object.entries(expr)[0] as [string, [RuleExpr, RuleExpr]]
     const sides = Array.from(operands)
@@ -698,6 +732,9 @@ function ruleFields(expr: RuleExpr): string[] {
     }
     if ('in' in expr) {
         return ruleFields(expr.in[0])
+    }
+    if ('isNull' in expr) {
+        return ruleFields(expr.isNull)
     }
     if ('exists' in expr) {
         return expr.exists.where.flatMap(([, value]) => ruleFields(value))
@@ -925,6 +962,9 @@ function filterNodes(expr: Expr): number {
     if ('not' in expr) {
         return 1 + filterNodes(expr.not)
     }
+    if ('isNull' in expr) {
+        return 1 + filterNodes(expr.isNull)
+    }
     if ('in' in expr) {
         return 1 + filterNodes(expr.in[0]) + expr.in[1].length
     }
@@ -963,7 +1003,7 @@ function filterOperand(handle: CollectionHandle, operator: string, item: RuleExp
 
 // `Array.from`, not `.map`: a made expression is not frozen, so a list of it can have a hole, which `.map` keeps.
 // `Array.from` gives `undefined` for it, which is refused as a part that is not an expression.
-function filterCondition(handle: CollectionHandle, expr: RuleExpr): Expr {
+function filterCondition(handle: CollectionHandle, expr: RuleExpr, negated = false): Expr {
     if (typeof expr !== 'object' || expr === null) {
         throw invalidFilter(`collection "${handle.name}": the filter has a part that is not an expression`)
     }
@@ -971,20 +1011,30 @@ function filterCondition(handle: CollectionHandle, expr: RuleExpr): Expr {
         throw unsupportedInFilter('exists')
     }
     if ('and' in expr) {
-        return { and: Array.from(expr.and, (item) => filterCondition(handle, item)) }
+        return { and: Array.from(expr.and, (item) => filterCondition(handle, item, negated)) }
     }
     if ('or' in expr) {
-        return { or: Array.from(expr.or, (item) => filterCondition(handle, item)) }
+        return { or: Array.from(expr.or, (item) => filterCondition(handle, item, negated)) }
     }
     if ('not' in expr) {
-        return { not: filterCondition(handle, expr.not) }
+        return { not: filterCondition(handle, expr.not, !negated) }
+    }
+    if ('isNull' in expr) {
+        const operand = filterOperand(handle, 'isNull', expr.isNull)
+        if ('value' in operand) {
+            throw invalidFilter(`collection "${handle.name}": the filter has a part that is not an expression`)
+        }
+        return { isNull: operand }
     }
     if ('in' in expr) {
         const [field, list] = Array.from(expr.in)
         if (field === undefined || Array.isArray(field) || !Array.isArray(list)) {
             throw invalidFilter(`collection "${handle.name}": the filter has a part that is not an expression`)
         }
-        return { in: [filterOperand(handle, 'in', field), Array.from(list, (item: RuleExpr) => filterOperand(handle, 'in', item))] }
+        // The nulls of the list are dropped, as in the live query (fold.ts, `foldList`). An item that is not a literal
+        // stays, so that `toWire` refuses it.
+        const items = Array.from(list, (item: RuleExpr) => filterOperand(handle, 'in', item)).filter((item) => !('value' in item) || item.value !== null)
+        return { in: [filterOperand(handle, 'in', field), items] }
     }
     if ('field' in expr || 'user' in expr || 'value' in expr || 'other' in expr) {
         throw invalidFilter(`collection "${handle.name}": a filter must be a comparison, inList, and, or or not`)
@@ -994,14 +1044,14 @@ function filterCondition(handle: CollectionHandle, expr: RuleExpr): Expr {
     if (a === undefined || b === undefined) {
         throw invalidFilter(`collection "${handle.name}": the filter has a part that is not an expression`)
     }
-    // A comparison of two literals needs no row: it folds by the rules of the server, to an `and` of none (true) or
-    // an `or` of none (false). An ordering with null is false for every row, as the server evaluates it. The JSON
-    // form has neither, and the live query's adapter folds both the same way (collection.ts, `translateNode`).
-    if ('value' in a && 'value' in b) {
-        return foldComparison(operator as ComparisonOperator, a.value, b.value) ? { and: [] } : { or: [] }
+    // A comparison with a null literal is unknown for each row, and a comparison of two literals needs no row. The JSON
+    // form has neither: each becomes the constant that gives the same rows (fold.ts, `constantOf`). The live query's
+    // adapter folds both the same way (collection.ts, `translateNode`).
+    if (('value' in a && a.value === null) || ('value' in b && b.value === null)) {
+        return constantOf(null, negated)
     }
-    if (ORDERINGS.includes(operator) && (('value' in a && a.value === null) || ('value' in b && b.value === null))) {
-        return { or: [] }
+    if ('value' in a && 'value' in b) {
+        return constantOf(foldComparison(operator as ComparisonOperator, a.value, b.value), negated)
     }
     return { [operator]: [a, b] } as Expr
 }
@@ -1012,8 +1062,10 @@ function filterCondition(handle: CollectionHandle, expr: RuleExpr): Expr {
  * typed row of the collection. A client filter reads only the fields of the row: `user` and `exists` throw a
  * `FerrobaseError` with the code `unsupported_expression`. Else it refuses what the server refuses, with the code
  * `invalid_expression`: an unknown field, a json field, an ordering of a bool, enum or relation field, a tree of
- * more than 256 nodes, an expression that this module did not make. A comparison of two literals and an ordering
- * with null fold by the server's rules, as in the live query: true is an `and` of none, false an `or` of none. A field with a read rule is allowed:
+ * more than 256 nodes, an expression that this module did not make. A comparison of two literals and a comparison
+ * with a null literal fold as in the live query (null spec, section 7.1): two literals by the server's rules; a null
+ * literal to false under an even number of `not` and to true under an odd number. True is an `and` of none, false an
+ * `or` of none. A null of an `inList` is dropped. A field with a read rule is allowed:
  * the server reads a hidden value as null.
  */
 export function compileFilter<C extends CollectionHandle>(handle: C, where: (row: RowRefs<C>) => RuleExpr): Expr {
@@ -1076,7 +1128,7 @@ export function isSchema(value: unknown): boolean {
 }
 
 export function defineSchema<const S extends SchemaDefinition>(definitions: S): Schema<S> {
-    const compiled: CompiledSchema = { formatVersion: 3, collections: {} }
+    const compiled: CompiledSchema = { formatVersion: 4, collections: {} }
     const handles: Record<string, CollectionHandle> = {}
     // An exists names a collection of this schema by its name, and a core collection that is not in it as `core/<name>`.
     const names = new Map<object, string>()

@@ -74,6 +74,7 @@ fn tree_of(json: &serde_json::Value) -> Expr {
             let literals = literals.as_array().unwrap().iter().map(|literal| tree_scalar(&literal["value"])).collect();
             Expr::In(Box::new(tree_of(field)), literals)
         }
+        "isNull" => Expr::IsNull(Box::new(tree_of(body))),
         "and" => Expr::And(list()),
         "or" => Expr::Or(list()),
         "not" => Expr::Not(Box::new(tree_of(body))),
@@ -125,9 +126,11 @@ fn the_reader_builds_the_named_tree() {
             r#"{"user":{"_eq":"_field"},"value":{"_in":["id"]}}"#,
             Expr::And(vec![Expr::Eq(field("user"), text("_field")), Expr::In(field("value"), vec![Scalar::Text("id".into())])]),
         ),
-        (r#"{"a":{"_nin":[null,1]}}"#, Expr::Not(Box::new(Expr::In(field("a"), vec![Scalar::Null, Scalar::Int(1)])))),
-        (r#"{"a":{"_is_null":true}}"#, Expr::Eq(field("a"), Box::new(Expr::Value(Scalar::Null)))),
-        (r#"{"a":{"_is_null":false}}"#, Expr::Ne(field("a"), Box::new(Expr::Value(Scalar::Null)))),
+        (r#"{"a":{"_nin":[2,1]}}"#, Expr::Not(Box::new(Expr::In(field("a"), vec![Scalar::Int(2), Scalar::Int(1)])))),
+        (r#"{"a":{"_is_null":true}}"#, Expr::IsNull(field("a"))),
+        (r#"{"a":{"_is_null":false}}"#, Expr::Not(bx(Expr::IsNull(field("a"))))),
+        (r#"{"_not":{"a":{"_is_null":true}}}"#, Expr::Not(bx(Expr::IsNull(field("a"))))),
+        (r#"{"_user":{"id":{"_is_null":true}}}"#, Expr::IsNull(user("id"))),
         (r#"{"_not":{}}"#, Expr::Not(Box::new(Expr::And(vec![])))),
         (r#"{"a":{"_eq":{"_user":"role"}}}"#, Expr::Eq(field("a"), user("role"))),
         (
@@ -245,6 +248,9 @@ fn each_refusal_has_its_message() {
     for json in [r#"{"a":{"_in":1}}"#, r#"{"a":{"_in":[{"_field":"b"}]}}"#, r#"{"a":{"_nin":[[1]]}}"#, r#"{"a":{"_in":{}}}"#] {
         assert_refused(json, "takes a list of literals");
     }
+    for json in [r#"{"a":{"_in":[1,null]}}"#, r#"{"a":{"_nin":[null]}}"#] {
+        assert_refused(json, r#"a list cannot hold null: use "_is_null""#);
+    }
     let too_many = format!(r#"{{"a":{{"_in":[{}]}}}}"#, (0..=100).map(|n| n.to_string()).collect::<Vec<_>>().join(","));
     assert_refused(&too_many, r#""_in" takes at most 100 literals"#);
     for json in [r#"{"a":{"_is_null":1}}"#, r#"{"a":{"_is_null":null}}"#, r#"{"a":{"_is_null":"true"}}"#] {
@@ -319,16 +325,24 @@ fn write_refuses_what_has_no_form() {
     assert_eq!(write_condition(&Expr::Eq(int(1), int(1))), Err(two_literals.into()));
     assert_eq!(write_condition(&Expr::Ne(null(), text("x"))), Err(two_literals.into()));
     assert_eq!(write_condition(&Expr::Lt(int(1), int(2))), Err(two_literals.into()));
-    let null_ordering = "an ordering with null has no JSON form";
-    for ordering in [Expr::Lt, Expr::Lte, Expr::Gt, Expr::Gte] {
-        assert_eq!(write_condition(&ordering(field("a"), null())), Err(null_ordering.into()));
-        assert_eq!(write_condition(&ordering(null(), user("id"))), Err(null_ordering.into()));
+    let null_comparison = "a comparison with null has no JSON form";
+    for comparison in [Expr::Eq, Expr::Ne, Expr::Lt, Expr::Lte, Expr::Gt, Expr::Gte] {
+        assert_eq!(write_condition(&comparison(field("a"), null())), Err(null_comparison.into()));
+        assert_eq!(write_condition(&comparison(null(), user("id"))), Err(null_comparison.into()));
     }
+    assert_eq!(write_condition(&Expr::Eq(field("a"), null())), Err(null_comparison.into()));
+    assert_eq!(write_condition(&Expr::Ne(null(), field("a"))), Err(null_comparison.into()));
+    assert_eq!(write_condition(&Expr::Lt(field("a"), null())), Err(null_comparison.into()));
+    let null_list = Err("a list with null has no JSON form".to_string());
+    assert_eq!(write_condition(&Expr::In(field("a"), vec![Scalar::Null])), null_list);
+    assert_eq!(write_condition(&Expr::Not(bx(Expr::In(field("a"), vec![Scalar::Int(1), Scalar::Null])))), null_list);
     let masked = || bx(Expr::Masked { field: "a".into(), rule: bx(Expr::And(vec![])) });
     let masked_error = Err("a masked operand has no JSON form".to_string());
     assert_eq!(write_condition(&Expr::Eq(masked(), int(1))), masked_error);
     assert_eq!(write_condition(&Expr::Or(vec![Expr::Ne(field("b"), masked())])), masked_error);
     assert_eq!(write_condition(&Expr::In(masked(), vec![])), masked_error);
+    assert_eq!(write_condition(&Expr::IsNull(masked())), masked_error);
+    assert_eq!(write_condition(&Expr::Not(bx(Expr::IsNull(masked())))), masked_error);
     let not_finite = Err("a number that is not finite has no JSON form".to_string());
     for number in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let real = || bx(Expr::Value(Scalar::Real(number)));
@@ -352,6 +366,11 @@ fn write_refuses_what_has_no_form() {
         Expr::Eq(user("name"), int(1)),
         Expr::Eq(field("Bad"), int(1)),
         Expr::Eq(field("a"), field("_b")),
+        Expr::IsNull(int(1)),
+        Expr::IsNull(condition()),
+        Expr::Not(bx(Expr::IsNull(int(1)))),
+        Expr::IsNull(field("Bad")),
+        Expr::IsNull(user("name")),
     ] {
         assert_eq!(write_condition(&bad), not_valid, "{bad:?}");
     }
@@ -392,15 +411,17 @@ fn compare(op: u8, a: Expr, b: Expr) -> Expr {
 }
 
 /// A comparison in the canonical shape: a field on the left (or a user value when the right is no field),
-/// never two literals, and null only with `eq` or `ne`.
+/// never two literals, and no null literal. An is-null test is `IsNull` or `Not(IsNull)` of a field or a user value.
 fn canonical_comparison() -> impl Strategy<Value = Expr> {
     let right_of_field = prop_oneof![a_field(), a_user(), literal().prop_map(Expr::Value)];
     let right_of_user = prop_oneof![a_user(), literal().prop_map(Expr::Value)];
     let with_field = (a_field(), right_of_field, 0u8..6).prop_map(|(a, b, op)| compare(op, a, b));
     let with_user = (a_user(), right_of_user, 0u8..6).prop_map(|(a, b, op)| compare(op, a, b));
-    let is_null = (prop_oneof![a_field(), a_user()], 0u8..2).prop_map(|(a, op)| compare(op, a, Expr::Value(Scalar::Null)));
-    let in_list = (a_field(), proptest::collection::vec(prop_oneof![literal(), Just(Scalar::Null)], 0..5))
-        .prop_map(|(a, literals)| Expr::In(Box::new(a), literals));
+    let is_null = (prop_oneof![a_field(), a_user()], any::<bool>()).prop_map(|(a, negated)| {
+        let is_null = Expr::IsNull(Box::new(a));
+        if negated { Expr::Not(Box::new(is_null)) } else { is_null }
+    });
+    let in_list = (a_field(), proptest::collection::vec(literal(), 0..5)).prop_map(|(a, literals)| Expr::In(Box::new(a), literals));
     prop_oneof![3 => with_field, 2 => with_user, 1 => is_null, 1 => in_list]
 }
 
@@ -414,12 +435,10 @@ fn canonical_tree() -> impl Strategy<Value = Expr> {
     })
 }
 
-/// A comparison with the field on the right and a literal or a user value on the left; no ordering with null.
+/// A comparison with the field on the right and a literal or a user value on the left; no null literal.
 fn turned_comparison() -> impl Strategy<Value = Expr> {
-    let left = prop_oneof![a_user(), literal().prop_map(Expr::Value), Just(Expr::Value(Scalar::Null))];
-    (left, a_field(), 0u8..6)
-        .prop_filter("an ordering with null has no JSON form", |(left, _, op)| *op < 2 || *left != Expr::Value(Scalar::Null))
-        .prop_map(|(a, b, op)| compare(op, a, b))
+    let left = prop_oneof![a_user(), literal().prop_map(Expr::Value)];
+    (left, a_field(), 0u8..6).prop_map(|(a, b, op)| compare(op, a, b))
 }
 
 /// A value of the row: null, a number, a boolean or text, with texts that equal a user's id or role.
@@ -442,6 +461,14 @@ fn row() -> impl Strategy<Value = Row> {
 fn the_user() -> impl Strategy<Value = User> {
     (proptest::sample::select(vec!["alice", "bob"]), proptest::sample::select(vec!["member", "admin", "x"]))
         .prop_map(|(id, role)| User { id: test_id(id).as_str().into(), role: role.into() })
+}
+
+#[test]
+fn a_double_negation_of_is_null_reads_back_as_itself() {
+    let tree = Expr::Not(bx(Expr::Not(bx(Expr::IsNull(field("a"))))));
+    let wire = write_condition(&tree).unwrap();
+    assert_eq!(wire, serde_json::json!({"_not": {"a": {"_is_null": false}}}));
+    assert_eq!(condition_from_str(&wire.to_string()), Ok(tree));
 }
 
 proptest! {

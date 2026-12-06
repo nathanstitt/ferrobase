@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 /// writes, and the read rule of `notes` OR an `exists`: a `members` row whose `project` is the row's owner
 /// and whose `user` is the reader (the owner shares the private rows), so it is dependent.
 const SCHEMA: &str = r#"{
-    "formatVersion": 3,
+    "formatVersion": 4,
     "collections": {
         "notes": {
             "fields": {
