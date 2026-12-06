@@ -230,4 +230,16 @@ describe('rules', () => {
         await waitFor(() => open.toArray.length === 1 && all.toArray.length === 2, 'the ticket that goes back to draft to leave frank')
         expect(all.toArray.map((row) => row.id).sort()).toEqual([testId('k1'), testId('k3')])
     })
+
+    // Section 4 of the null design, through the builder: `not(eq(row.locked, true))` is unknown for a row where
+    // `locked` is null, so the update is denied; the rewritten rule `or(isNull(row.locked), eq(row.locked, false))` allows it.
+    it('an update rule not(eq(locked, true)) denies a row whose locked is null, and the rewritten rule allows it', async () => {
+        const erin = connectionFor('erin')
+        const retitle = (collection: string): WriteOp => ({ op: 'update', collection, id: testId('l1'), set: { title: 'new' } })
+        for (const collection of ['rules/locks', 'rules/locks2']) {
+            await erin.write([{ op: 'insert', collection, row: { id: testId('l1'), title: 'old' } }])
+        }
+        await expect(erin.write([retitle('rules/locks')])).rejects.toSatisfy(isDenied())
+        await erin.write([retitle('rules/locks2')])
+    })
 })

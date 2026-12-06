@@ -143,6 +143,10 @@ pub enum ExprError {
     /// A literal `null` in the list of an `In`.
     #[error("a list cannot hold null: use \"_is_null\"")]
     NullInList,
+    /// A real literal that is NaN, in a comparison or in the list of an `In`. JSON has no NaN; this is the guard
+    /// for a tree built in code. SQLite binds a NaN as NULL, so `eval` and the SQL would not agree on it.
+    #[error("a number literal cannot be NaN")]
+    NanLiteral,
     /// An `IsNull` whose operand is a literal or a condition.
     #[error("\"_is_null\" needs a field or a user value")]
     IsNullNeedsAnOperand,
@@ -189,6 +193,11 @@ fn kind(value: &Scalar) -> Kind {
         Scalar::Bool(_) | Scalar::Int(_) | Scalar::Real(_) => Kind::Number,
         Scalar::Text(_) => Kind::Text,
     }
+}
+
+/// True for a real literal that is NaN, which the shape check refuses (`ExprError::NanLiteral`).
+pub(crate) fn is_nan(value: &Scalar) -> bool {
+    matches!(value, Scalar::Real(real) if real.is_nan())
 }
 
 /// Compares an integer with a real by their mathematical values, as SQLite does. `None` for NaN.
@@ -454,6 +463,9 @@ impl Expr {
                 if literals.len() > MAX_LITERALS {
                     return Err(ExprError::TooManyLiterals(literals.len()));
                 }
+                if literals.iter().any(is_nan) {
+                    return Err(ExprError::NanLiteral);
+                }
                 Ok(())
             }
             Expr::IsNull(a) => {
@@ -472,6 +484,7 @@ impl Expr {
     fn check_operand(&self) -> Result<(), ExprError> {
         match self {
             Expr::User(key) if !USER_KEYS.contains(&key.as_str()) => Err(ExprError::UnknownUserValue(key.clone())),
+            Expr::Value(value) if is_nan(value) => Err(ExprError::NanLiteral),
             Expr::Masked { rule, .. } => rule.check_condition(),
             _ => Ok(()),
         }
@@ -816,6 +829,8 @@ mod tests {
             Expr::Eq(field(), Box::new(Expr::Value(Scalar::Int(1)))),
             Expr::Lt(field(), Box::new(Expr::Value(Scalar::Int(1)))),
             Expr::IsNull(field()),
+            Expr::In(field(), vec![Scalar::Int(1)]),
+            Expr::In(field(), vec![]),
         ];
         assert!(!conditions.is_empty());
         for condition in conditions {
@@ -823,6 +838,29 @@ mod tests {
             for depth in 0..3 {
                 assert!(!wrapped.eval(&data, &user()), "{depth}: {wrapped:?}");
                 wrapped = Expr::Not(Box::new(wrapped));
+            }
+        }
+    }
+
+    /// SQLite binds a NaN as NULL, and `compare` gives no order for it: `eval` and the SQL would not agree.
+    /// The shape check refuses a NaN literal, so `check` refuses it, and `eval` and `to_sql` both fail closed.
+    #[test]
+    fn a_nan_literal_is_refused_and_fails_closed_in_eval_and_in_sql() {
+        let nan = || Box::new(Expr::Value(Scalar::Real(f64::NAN)));
+        let field = || Box::new(Expr::Field("r".into()));
+        let trees = [
+            Expr::Ne(field(), nan()),
+            Expr::Eq(nan(), field()),
+            Expr::Lt(field(), nan()),
+            Expr::In(field(), vec![Scalar::Int(1), Scalar::Real(f64::NAN)]),
+        ];
+        assert!(!trees.is_empty());
+        let row = row(&[("r", Scalar::Real(1.0))]);
+        for tree in trees {
+            assert_eq!(tree.check(&typed_fields(), true), Err(ExprError::NanLiteral), "{tree:?}");
+            for wrapped in [tree.clone(), Expr::Not(Box::new(tree.clone()))] {
+                assert!(!wrapped.eval(&row, &user()), "{wrapped:?}");
+                assert_eq!(wrapped.to_sql(&user()), ("(0)".to_string(), vec![]), "{wrapped:?}");
             }
         }
     }

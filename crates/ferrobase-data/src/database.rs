@@ -701,8 +701,9 @@ fn rule_passes(
                 .map_err(write_storage)?;
             match value {
                 Some(1) => Ok(true),
-                Some(0) => Ok(false),
-                other => Err(WriteError::Storage(format!("a rule condition gave {other:?}, not 0 or 1"))),
+                // 0 is false and NULL is unknown: both are "not true", so the rule denies.
+                Some(0) | None => Ok(false),
+                Some(other) => Err(WriteError::Storage(format!("a rule condition gave {other}, not 0, 1 or NULL"))),
             }
         }
     }
@@ -1969,7 +1970,7 @@ enum RootRead<'a> {
 }
 
 /// The statement of the changed rows of a delta and its bound values: the columns of the collection,
-/// `_version`, and whether the row matches now (the condition, as the column `__visible`), of each row
+/// `_version`, and whether the row matches now (the condition, as the column `__visible`: 1, 0 or NULL), of each row
 /// whose `_seq` is above `since`, in id order, at most `limit` rows. The condition is in the select list,
 /// before the source, so its values come first: the condition's, the source's, `since`, `limit`.
 ///
@@ -1992,7 +1993,8 @@ fn delta_statement(condition: &Condition<'_>, since: u64, limit: usize) -> Resul
 }
 
 /// The changed rows of a delta (`delta_statement`): the rows that match, read whole, and the ids of the
-/// rows that do not; no field of a row that does not match is read.
+/// rows that do not; no field of a row that does not match is read. A row matches only when `__visible` is
+/// 1: 0 (false) and NULL (unknown) are "not visible", so the row goes in the deletes (spec 3.2).
 fn changed_rows(
     conn: &Connection,
     name: &CollectionName,
@@ -2009,6 +2011,7 @@ fn changed_rows(
     let (mut matching, mut other) = (Vec::new(), Vec::new());
     while let Some(raw) = rows.next().map_err(storage)? {
         let visible: Option<i64> = raw.get(visible_index).map_err(storage)?;
+        // NULL is unknown, which is "not visible", as 0 is.
         if visible.unwrap_or(0) == 0 {
             let index = id_index.ok_or_else(|| storage(format!("collection \"{name}\" has no id column")))?;
             let id: String = raw.get(index).map_err(storage)?;

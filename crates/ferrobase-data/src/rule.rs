@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    expr::{Expr, ExprError, MAX_NODES},
+    expr::{Expr, ExprError, MAX_NODES, is_nan},
     names::CollectionName,
     scalar::Scalar,
     schema::{Field, FieldType},
@@ -48,7 +48,10 @@ pub enum Operand {
 }
 
 /// At least one row of `collection` has, for each pair, the field (the first part) equal to the
-/// operand (the second part), by the rule of `Expr::Eq`. The other collection's read rule is not applied.
+/// operand (the second part). The other collection's read rule is not applied. An exists is true or false,
+/// never unknown. A pair is null-safe: a null matches a null, and a null does not match a value. A pair does
+/// not mean the same as `_eq`; a null literal in a pair is refused. Two values that are not null compare as
+/// in `Expr::Eq`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Exists {
     /// The other collection.
@@ -192,6 +195,7 @@ impl RowRule {
                     Operand::Field(name) => check_field(fields, name, None)?,
                     // A row field that is null at run time is not refused: it matches a null of the other table.
                     Operand::Value(Scalar::Null) => return Err(NULL_PAIR.into()),
+                    Operand::Value(value) if is_nan(value) => return Err(ExprError::NanLiteral.to_string()),
                     Operand::User(_) | Operand::Value(_) => {}
                 }
             }

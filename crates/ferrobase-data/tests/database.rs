@@ -2025,6 +2025,26 @@ fn a_create_rule_with_exists_allows_a_member_and_denies_another_user_or_another_
     assert!(team_row(&db, "notes", &test_id("n2")).is_none() && team_row(&db, "notes", &test_id("n3")).is_none());
 }
 
+/// A create rule with `_exists` whose other part is unknown for the new row (its SQL is NULL) denies the write
+/// with the normal rule error, not a storage error (spec 3.2, decision D9).
+#[test]
+fn a_create_rule_with_exists_that_is_unknown_for_the_row_is_denied_with_the_rule_error() {
+    let member = r#"{"_exists":{"_collection":"members","_on":{"user":{"_user":"id"}}}}"#;
+    let json = format!(
+        r#"{{"formatVersion":3,"collections":{{
+            "members":{{"fields":{{"user":{{"type":"text","required":true}}}},"indexes":[],"rules":{{"read":{{}},"create":{{}}}}}},
+            "notes":{{"fields":{{"state":{{"type":"text","required":false}}}},"indexes":[],
+                "rules":{{"read":{{}},"create":{{"_and":[{member},{{"state":{{"_neq":"done"}}}}]}}}}}}}}}}"#
+    );
+    let schema = Schema::from_compiled(&PackageName::parse("team").unwrap(), &json).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("data"), schema.clone(), Options::default()).unwrap();
+    create_tables(&db, &support::ddl(&schema));
+    db.write(&alice(), vec![team_add("members", &test_id("m1"), &[("user", &test_id("alice"))])]).unwrap();
+    assert_denied(db.write(&alice(), vec![team_add("notes", &test_id("n1"), &[])]), "notes", "create");
+    db.write(&alice(), vec![team_add("notes", &test_id("n2"), &[("state", "open")])]).unwrap();
+}
+
 #[test]
 fn a_member_inserted_earlier_in_the_batch_lets_the_note_in() {
     let dir = tempfile::tempdir().unwrap();

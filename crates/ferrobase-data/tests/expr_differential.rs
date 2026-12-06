@@ -524,7 +524,7 @@ proptest! {
 // For each tree with no null literal, each row and each user: when the new result is true, the two-valued
 // result of before is true. So a filter only loses rows, and an access rule can deny more and cannot allow more.
 // This is the proof for a pure tree: a row rule without `_exists`, and each field rule. `tests/exists.rs` has
-// the proof for a rule with `_exists`. A filter on a field with a read rule is outside the claim (spec 3.3).
+// the proof for a rule with `_exists` (`a_rule_with_exists_never_allows_more`). A filter on a field with a read rule is outside the claim (spec 3.3).
 
 /// True when the tree holds a null literal, which `check` refuses.
 fn has_null_literal(expr: &Expr) -> bool {

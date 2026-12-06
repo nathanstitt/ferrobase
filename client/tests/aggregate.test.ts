@@ -3,11 +3,29 @@
 // the real server. Each wait is on a frame, a row or a status, never on a time; the fake clock is for the
 // behaviours that are a time (pacing, the garbage collection of a collection).
 
-import { createCollection, MissingDeleteHandlerError, MissingInsertHandlerError, MissingUpdateHandlerError } from '@tanstack/db'
+import {
+    createCollection,
+    createLiveQueryCollection,
+    eq as dbEq,
+    MissingDeleteHandlerError,
+    MissingInsertHandlerError,
+    MissingUpdateHandlerError,
+    not as dbNot,
+} from '@tanstack/db'
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
 import schema from '../../example/packages/notes/schema.ts'
 import { type Proxy, startProxy } from '../../e2e/proxy.ts'
-import { type AggregateGroup, type Connection, compileFilter, connect, type Expr, ferrobaseAggregate, FerrobaseError, RECONNECT_DELAYS_MS } from '../src/index.ts'
+import {
+    type AggregateGroup,
+    type Connection,
+    compileFilter,
+    connect,
+    type Expr,
+    ferrobaseAggregate,
+    ferrobaseCollection,
+    FerrobaseError,
+    RECONNECT_DELAYS_MS,
+} from '../src/index.ts'
 import { and, collection, core, defineSchema, eq, exists, gt, gte, inList, isNull, lt, lte, ne, not, or, text, user } from '../src/schema.ts'
 import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
 import kinds from './fixtures/kinds/schema.ts'
@@ -929,6 +947,30 @@ describe('ferrobaseAggregate against the real server', () => {
         await withFalse.preload()
         expect(withTrue.toArray.map(plain)).toEqual([{ key: '[]', notes: 2 }])
         expect(withFalse.toArray.map(plain)).toEqual([{ key: '[]', notes: 0 }])
+    })
+
+    // Spec 9.8: the count of a filter with `not` over rows where the field is null equals the length of the live
+    // query's result. A comparison with null is unknown, and `not` of unknown is unknown: the row is not counted.
+    it('the count of not(eq(value, x)) over rows with null equals the rows of the same live query', async () => {
+        const alice = open('alice')
+        const rows = [
+            { id: testId('w1'), user: 'ann', value: 'x' },
+            { id: testId('w2'), user: 'ann', value: null },
+            { id: testId('w3'), user: null, value: 'x' },
+            { id: testId('w4'), user: null, value: null },
+            { id: testId('w5'), user: 'bea', value: 'y' },
+            { id: testId('w6'), user: 'cat', value: '' },
+        ]
+        await alice.write(rows.map((row) => ({ op: 'insert' as const, collection: 'kinds/words', row })))
+        const counted = createCollection(
+            ferrobaseAggregate({ connection: alice, package: 'kinds', collection: kinds.words, where: (word) => not(eq(word.value, 'x')), measures: [{ fn: 'count', as: 'words' }] })
+        )
+        const words = createCollection(ferrobaseCollection({ connection: alice, package: 'kinds', collection: kinds.words }))
+        const view = createLiveQueryCollection((q) => q.from({ word: words }).where(({ word }) => dbNot(dbEq(word.value, 'x'))))
+        await counted.preload()
+        await view.preload()
+        expect(view.toArray.length).toBe(2)
+        expect(counted.toArray.map(plain)).toEqual([{ key: '[]', words: view.toArray.length }])
     })
 
     it('groups by owner with a count and the last title: a group appears, changes, and leaves with its last row', async () => {

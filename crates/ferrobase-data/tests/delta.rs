@@ -289,6 +289,29 @@ fn a_filter_and_a_window_make_a_row_that_leaves_them_a_delete_and_a_row_that_ent
     assert_eq!((ids(&all.rows), deleted(&all)), (vec![test_id("a"), test_id("b"), test_id("d")], Vec::<String>::new()));
 }
 
+/// The `__visible` column of a changed row is NULL when its condition is unknown: the row does not match, so
+/// it is an id in `deletes` and no field of it is sent (spec 3.2).
+#[test]
+fn a_changed_row_whose_condition_is_unknown_is_not_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let alice = user(&test_id("alice"));
+    db.write(
+        &alice,
+        vec![
+            item(&test_id("a"), Some("y"), &test_id("alice"), false, None),
+            item(&test_id("b"), Some("y"), &test_id("alice"), false, None),
+        ],
+    )
+    .unwrap();
+    let n = db.seq().unwrap();
+    db.write(&alice, vec![set(&test_id("a"), &[("title", Value::Null)]), set(&test_id("b"), &[("rank", Value::Int(1))])]).unwrap();
+    let not_x = Expr::Not(Box::new(Expr::Eq(Box::new(Expr::Field("title".into())), Box::new(Expr::Value(Scalar::Text("x".into()))))));
+    let changed = delta(db.query_delta(&alice, &items(), Some(&not_x), n).unwrap());
+    assert_eq!(ids(&changed.rows), [test_id("b")], "the row whose title is null does not match");
+    assert_eq!(deleted(&changed), [test_id("a")], "its id is in the deletes");
+}
+
 #[test]
 fn a_window_on_a_bool_first_term_takes_a_delta_with_its_range() {
     let dir = tempfile::tempdir().unwrap();

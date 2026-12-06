@@ -12,6 +12,8 @@ use proptest::prelude::*;
 use rusqlite::Connection;
 
 mod support;
+#[path = "support/two_valued.rs"]
+mod two_valued;
 
 const SCHEMA: &str = r#"{
     "formatVersion": 3,
@@ -248,6 +250,23 @@ fn null_equals_null_on_either_side_and_on_both() {
     // a null on the row side only: n3's owner is null, and every member with a null user (m3) matches it
     let same_user = rule(exists("members", vec![("user", field("owner"))]));
     assert_eq!(matching(&conn, &schema, &same_user, &alice()), ids(&["n1", "n2", "n3"]));
+}
+
+/// SQLite binds a NaN as NULL, so a NaN literal in a pair would match a null column: `RowRule::check` refuses
+/// it, and the SQL fails closed for a tree built in code.
+#[test]
+fn a_nan_literal_in_a_pair_is_refused_and_fails_closed() {
+    let (schema, conn) = fixture();
+    let nan = || exists("members", vec![("score", literal(Scalar::Real(f64::NAN)))]);
+    let mut refused = schema.clone();
+    let notes_collection = refused.collections.get_mut(&notes()).expect("the notes collection");
+    notes_collection.rules.read = Some(RowRule::new(nan()));
+    let error = refused.validate().unwrap_err().to_string();
+    assert!(error.contains("a number literal cannot be NaN"), "{error}");
+    for tree in [nan(), RuleTree::Not(Box::new(nan()))] {
+        assert_eq!(rule(tree.clone()).to_sql(&schema, &notes(), &alice()), ("(0)".to_string(), vec![]), "{tree:?}");
+        assert_eq!(matching(&conn, &schema, &rule(tree), &alice()), ids(&[]));
+    }
 }
 
 #[test]
@@ -804,52 +823,73 @@ fn to_row(cells: &Cells) -> Row {
     cells.iter().map(|(name, value)| (name.clone(), Value::from(value.clone()))).collect()
 }
 
-/// The model: an exists scans the other table's rows in Rust. A condition is true, false or unknown
-/// (`None`), read through the public `eval` of it and of its negation; an exists is never unknown.
-fn model(tree: &RuleTree, row: &Cells, tables: &BTreeMap<&str, &[Cells]>, user: &User) -> Option<bool> {
+/// The model: an exists scans the other table's rows in Rust. `None` is unknown. `condition` gives the value of
+/// a pure condition. An exists is never unknown, and its pairs are null-safe (`same`).
+fn model_with(
+    tree: &RuleTree,
+    row: &Cells,
+    tables: &BTreeMap<&str, &[Cells]>,
+    user: &User,
+    condition: &dyn Fn(&Expr, &Row, &User) -> Option<bool>,
+) -> Option<bool> {
+    let part = |item: &RuleTree| model_with(item, row, tables, user, condition);
     match tree {
-        RuleTree::Condition(expr) => {
-            let row = to_row(row);
-            match (expr.eval(&row, user), Expr::Not(Box::new(expr.clone())).eval(&row, user)) {
-                (true, false) => Some(true),
-                (false, true) => Some(false),
-                (false, false) => None,
-                (true, true) => panic!("a condition and its negation are both true: {expr:?}"),
-            }
-        }
-        RuleTree::Exists(node) => Some({
+        RuleTree::Condition(expr) => condition(expr, &to_row(row), user),
+        RuleTree::Exists(node) => {
             let operand = |operand: &Operand| match operand {
                 Operand::Field(name) => row.get(name).cloned().unwrap_or(Scalar::Null),
                 Operand::User(UserValue::Id) => text(user.id.as_str()),
                 Operand::User(UserValue::Role) => text(&user.role),
                 Operand::Value(value) => value.clone(),
             };
-            tables[node.collection.short()]
-                .iter()
-                .any(|other| node.pairs.iter().all(|(column, op)| same(other.get(column).unwrap_or(&Scalar::Null), &operand(op), user)))
-        }),
+            Some(
+                tables[node.collection.short()].iter().any(|other| {
+                    node.pairs.iter().all(|(column, op)| same(other.get(column).unwrap_or(&Scalar::Null), &operand(op), user))
+                }),
+            )
+        }
         RuleTree::And(items) => {
-            let values: Vec<Option<bool>> = items.iter().map(|item| model(item, row, tables, user)).collect();
-            if values.contains(&Some(false)) {
+            let parts: Vec<_> = items.iter().map(part).collect();
+            if parts.contains(&Some(false)) {
                 Some(false)
-            } else if values.contains(&None) {
+            } else if parts.contains(&None) {
                 None
             } else {
                 Some(true)
             }
         }
         RuleTree::Or(items) => {
-            let values: Vec<Option<bool>> = items.iter().map(|item| model(item, row, tables, user)).collect();
-            if values.contains(&Some(true)) {
+            let parts: Vec<_> = items.iter().map(part).collect();
+            if parts.contains(&Some(true)) {
                 Some(true)
-            } else if values.contains(&None) {
+            } else if parts.contains(&None) {
                 None
             } else {
                 Some(false)
             }
         }
-        RuleTree::Not(inner) => model(inner, row, tables, user).map(|value| !value),
+        RuleTree::Not(inner) => part(inner).map(|value| !value),
     }
+}
+
+/// The three values of a pure condition, read through the public `eval`.
+fn truth(expr: &Expr, row: &Row, user: &User) -> Option<bool> {
+    match (expr.eval(row, user), Expr::Not(Box::new(expr.clone())).eval(row, user)) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        (false, false) => None,
+        (true, true) => panic!("a condition and its negation are both true: {expr:?}"),
+    }
+}
+
+/// The rule's value with three-valued conditions: what the server gives now.
+fn model(tree: &RuleTree, row: &Cells, tables: &BTreeMap<&str, &[Cells]>, user: &User) -> Option<bool> {
+    model_with(tree, row, tables, user, &truth)
+}
+
+/// The rule's value before the change: two-valued conditions, and the same exists.
+fn model_before(tree: &RuleTree, row: &Cells, tables: &BTreeMap<&str, &[Cells]>, user: &User) -> bool {
+    model_with(tree, row, tables, user, &|expr, row, user| Some(two_valued::eval_two_valued(expr, row, user))) == Some(true)
 }
 
 fn store(conn: &Connection, collection: &str, table: &[Cells]) {
@@ -938,6 +978,135 @@ proptest! {
         let tables = BTreeMap::from([("members", members.as_slice()), ("notes", notes.as_slice()), ("projects", projects.as_slice())]);
         prop_assert_eq!(answer, model(&tree, &cells, &tables, &user), "tree: {:?}, row: {:?}", tree, cells);
     }
+
+    /// Spec 3.3 for a row rule with `_exists`, and with `_not` over `_exists`: each note that the rule lets the
+    /// user read now, it let the user read before. So does the candidate form, for a new row.
+    #[test]
+    fn a_rule_with_exists_never_allows_more(
+        tree in rule_tree(&["members", "projects"]),
+        user in calling_user(),
+        members in table("members", "m", 0..=4),
+        notes in table("notes", "n", 1..=4),
+        projects in table("projects", "p", 0..=2),
+        new in cells("notes"),
+    ) {
+        let (schema, conn) = populated(&members, &notes, &projects);
+        let rule = rule(tree.clone());
+        let tables = BTreeMap::from([("members", members.as_slice()), ("notes", notes.as_slice()), ("projects", projects.as_slice())]);
+        let allowed_before: Vec<String> = notes
+            .iter()
+            .filter(|row| model_before(&tree, row, &tables, &user))
+            .map(|row| match &row["id"] { Scalar::Text(id) => id.clone(), other => panic!("{other:?}") })
+            .collect();
+        for id in matching(&conn, &schema, &rule, &user) {
+            prop_assert!(allowed_before.contains(&id), "allowed only after the change: {} by {:?}", id, tree);
+        }
+        let mut cells = BTreeMap::from([("id".to_string(), text(&test_id("c")))]);
+        cells.extend(NOTE_COLUMNS[1..].iter().map(ToString::to_string).zip(new));
+        if candidate(&conn, &schema, &rule, &user, &to_row(&cells)) {
+            prop_assert!(model_before(&tree, &cells, &tables, &user), "a new row allowed only after the change: {:?}", tree);
+        }
+    }
+}
+
+/// True when a `Not` of `tree` has an `Exists` below it.
+fn has_not_over_exists(tree: &RuleTree) -> bool {
+    match tree {
+        RuleTree::Condition(_) | RuleTree::Exists(_) => false,
+        RuleTree::And(items) | RuleTree::Or(items) => items.iter().any(has_not_over_exists),
+        RuleTree::Not(inner) => !exists_of(inner).is_empty(),
+    }
+}
+
+/// True when a pair of an exists of `tree` compares a null field of `row` with a null column of a row of the
+/// other table: the null-safe match that the pair keeps.
+fn has_null_pair(tree: &RuleTree, row: &Cells, tables: &BTreeMap<&str, &[Cells]>) -> bool {
+    exists_of(tree).iter().any(|node| {
+        node.pairs.iter().any(|(column, operand)| {
+            let Operand::Field(name) = operand else { return false };
+            row.get(name).is_none_or(|value| *value == Scalar::Null)
+                && tables[node.collection.short()].iter().any(|other| other.get(column).is_none_or(|value| *value == Scalar::Null))
+        })
+    })
+}
+
+/// The draws of `a_rule_with_exists_never_allows_more` reach the cases of spec 3.3: `_not` over `_exists`, a
+/// pair whose two values are null, and a rule that is unknown now and was true before.
+#[test]
+fn the_exists_proof_reaches_not_over_exists_and_null_pairs() {
+    use proptest::strategy::ValueTree;
+    let mut runner = proptest::test_runner::TestRunner::deterministic();
+    let strategy = (
+        rule_tree(&["members", "projects"]),
+        calling_user(),
+        table("members", "m", 0..=4),
+        table("notes", "n", 1..=4),
+        table("projects", "p", 0..=2),
+    );
+    let (mut negated, mut null_pairs, mut lost) = (0_usize, 0_usize, 0_usize);
+    for _ in 0..500 {
+        let (tree, user, members, notes, projects) = strategy.new_tree(&mut runner).unwrap().current();
+        let tables = BTreeMap::from([("members", members.as_slice()), ("notes", notes.as_slice()), ("projects", projects.as_slice())]);
+        negated += usize::from(has_not_over_exists(&tree));
+        null_pairs += usize::from(notes.iter().any(|row| has_null_pair(&tree, row, &tables)));
+        lost +=
+            usize::from(notes.iter().any(|row| model(&tree, row, &tables, &user).is_none() && model_before(&tree, row, &tables, &user)));
+    }
+    eprintln!("in 500 draws: {negated} with not over exists, {null_pairs} with a null pair, {lost} unknown now and true before");
+    assert!(negated >= 10 && null_pairs >= 10 && lost >= 10, "{negated} not over exists, {null_pairs} null pairs, {lost} lost");
+}
+
+/// The bookings example of spec 3.3: the create rule "no stored row has the same room and hour", as
+/// `not(exists(members, _on {project, level}))` with `project` as the room and `level` (`rank` of the note) as
+/// the hour. A stored row with a null hour denies a second row with the same room and a null hour, before
+/// the change and after it: a pair stays null-safe.
+#[test]
+fn bookings_with_a_null_hour_stay_denied() {
+    let free = RuleTree::Not(Box::new(exists("members", vec![("project", field("project")), ("level", field("rank"))])));
+    let stored = BTreeMap::from([
+        ("id".to_string(), text(&test_id("m1"))),
+        ("project".to_string(), text(&test_id("p1"))),
+        ("level".to_string(), Scalar::Null),
+    ]);
+    let members = vec![stored];
+    let (schema, conn) = populated(&members, &[], &[]);
+    let tables = BTreeMap::from([("members", members.as_slice()), ("notes", &[][..]), ("projects", &[][..])]);
+    let booking = |rank: Scalar| {
+        BTreeMap::from([("id".to_string(), text(&test_id("c"))), ("project".to_string(), text(&test_id("p1"))), ("rank".to_string(), rank)])
+    };
+    let same_hour = booking(Scalar::Null);
+    assert!(!candidate(&conn, &schema, &rule(free.clone()), &alice(), &to_row(&same_hour)), "denied after the change");
+    assert!(!model_before(&free, &same_hour, &tables, &alice()), "denied before the change");
+    let other_hour = booking(Scalar::Int(2));
+    assert!(candidate(&conn, &schema, &rule(free.clone()), &alice(), &to_row(&other_hour)));
+    assert!(model_before(&free, &other_hour, &tables, &alice()));
+}
+
+/// The ban list of spec section 9: the read rule "the user has no ban for the note's project", as
+/// `not(exists(members, _on {user, project}))`. A ban with a null project denies the note with a null project,
+/// before the change and after it.
+#[test]
+fn a_ban_with_a_null_pair_value_denies_before_and_after() {
+    let not_banned =
+        RuleTree::Not(Box::new(exists("members", vec![("user", Operand::User(UserValue::Id)), ("project", field("project"))])));
+    let ban = BTreeMap::from([
+        ("id".to_string(), text(&test_id("m1"))),
+        ("user".to_string(), text(&test_id("alice"))),
+        ("project".to_string(), Scalar::Null),
+    ]);
+    let note = |id: &str, project: Scalar| BTreeMap::from([("id".to_string(), text(&test_id(id))), ("project".to_string(), project)]);
+    let (null_note, p1_note) = (note("n1", Scalar::Null), note("n2", text(&test_id("p1"))));
+    let members = vec![ban];
+    let notes = vec![null_note.clone(), p1_note.clone()];
+    let (schema, conn) = populated(&members, &notes, &[]);
+    let tables = BTreeMap::from([("members", members.as_slice()), ("notes", notes.as_slice()), ("projects", &[][..])]);
+    let banned = rule(not_banned.clone());
+    assert_eq!(matching(&conn, &schema, &banned, &alice()), ids(&["n2"]));
+    assert!(!model_before(&not_banned, &null_note, &tables, &alice()), "denied before the change");
+    assert!(model_before(&not_banned, &p1_note, &tables, &alice()));
+    let mut both = ids(&["n1", "n2"]);
+    both.sort();
+    assert_eq!(matching(&conn, &schema, &banned, &user(&test_id("bob"), "member")), both);
 }
 
 /// A candidate row of the collection whose values are, for a quarter of the fields, any scalar: often

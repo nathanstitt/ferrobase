@@ -1,9 +1,14 @@
 //! The SQL of a row rule, also of one with `exists`: for a query over the collection's table, and for one
 //! candidate row whose fields are bound values.
 //!
-//! A pair of an `exists` has the semantics of `Expr::Eq`: null equals null, values of different kinds
-//! are never equal, an int equals a real of the same value, a bool is the number 0 or 1, and text
-//! compares by bytes. It has one of three forms:
+//! A pair is null-safe: a null matches a null (`IS`), and a null does not match a value. A pair does not
+//! mean the same as `Expr::Eq`, which is unknown for a null: `_exists` is never unknown, so `_not` of it is
+//! true when no row matches, and a pair with a null that stopped matching would let `_not` allow more
+//! (spec 3.3). For two values that are not null a pair is `Expr::Eq`: values of different kinds are never
+//! equal, an int equals a real of the same value, a bool is the number 0 or 1, and text compares by bytes.
+//!
+//! A condition part of the tree is 1, 0 or NULL (unknown); an exists part is 1 or 0. A pair has one of
+//! three forms:
 //!
 //! - Plain, `(o."f" COLLATE BINARY IS <operand>)`, when the operand has the column's storage class or is
 //!   null: a row column of the same class (the tables are `STRICT`, so a column holds only its class or
@@ -18,7 +23,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    expr::{Columns, Expr, MAX_NODES, Sql, pair_equal_sql},
+    expr::{Columns, Expr, MAX_NODES, Sql, is_nan, pair_equal_sql},
     names::{CollectionName, RowId},
     rule::{Exists, MAX_EXISTS, MAX_PAIRS, Operand, ROW_ALIAS, RowRule, RuleTree, UserValue},
     scalar::{Row, Scalar, User},
@@ -31,8 +36,8 @@ fn fails_closed() -> (String, Vec<Scalar>) {
 }
 
 impl RowRule {
-    /// SQL for a query over the table of `collection`, the rule's own collection: a condition that is 0 or 1, never NULL, and the
-    /// values to bind, in the order of the `?` marks. The query must name the table with the alias
+    /// SQL for a query over the table of `collection`, the rule's own collection: a condition that is 1, 0 or NULL (unknown;
+    /// only 1 is true), and the values to bind, in the order of the `?` marks. The query must name the table with the alias
     /// [`ROW_ALIAS`] (`SELECT ... FROM "<table>" AS r WHERE <condition>`), so that an `exists` on the same
     /// table can tell the row from the rows that it scans.
     ///
@@ -54,7 +59,7 @@ impl RowRule {
 
     /// SQL for one candidate row, which is not in the table or whose stored version does not count:
     /// the condition of `to_sql`, where each field of the row is a bound value from `row` and not a
-    /// column. Run it as `SELECT <condition>`; it is 0 or 1. A key that `row` lacks, and `Value::Null`,
+    /// column. Run it as `SELECT <condition>`; it is 1, 0 or NULL (unknown; only 1 is true). A key that `row` lacks, and `Value::Null`,
     /// bind null; a bool binds as the integer 0 or 1 that a stored bool is. So for a rule whose `exists`
     /// read other tables, the answer is the answer of `to_sql` for the row once it is stored. An `exists`
     /// on the rule's own table reads the table as it is: it does not see the candidate.
@@ -144,7 +149,9 @@ fn compiles(tree: &RuleTree, schema: &Schema, own: &Collection) -> bool {
             let Some(other) = schema.collections.get(&exists.collection) else { return false };
             (1..=MAX_PAIRS).contains(&exists.pairs.len())
                 && exists.pairs.iter().all(|(name, operand)| {
-                    comparable(&other.fields, name) && !matches!(operand, Operand::Field(field) if !comparable(&own.fields, field))
+                    comparable(&other.fields, name)
+                        && !matches!(operand, Operand::Field(field) if !comparable(&own.fields, field))
+                        && !matches!(operand, Operand::Value(value) if is_nan(value))
                 })
         })
 }
