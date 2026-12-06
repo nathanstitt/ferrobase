@@ -8,7 +8,7 @@ import { expect, test, type Page } from '@playwright/test'
 // Tailwind v4 with uniwind in the production web build (docs/specs/2026-12-01-build-5a-web-build-design.md,
 // section 5 step 5): `ferrobase serve` (the release binary) builds a copy of
 // crates/ferrobase-build/tests/fixture-uniwind, a One app whose CSS entry has uniwind's light and dark
-// themes and two of its own (ocean, forest). Its node_modules: the example's, a copy of uniwind (its real
+// themes and two of its own (ocean, sunset). Its node_modules: the example's, a copy of uniwind (its real
 // path must be in the app, so that its `react` and `react-native-web` resolve from the app) and links to
 // the fixture's tailwindcss and culori (`pnpm install --frozen-lockfile` in the fixture first).
 
@@ -75,7 +75,7 @@ function watch(page: Page): string[] {
 }
 
 // The theme colours of global.css.
-const surface = { light: 'rgb(255, 255, 255)', dark: 'rgb(11, 15, 25)', ocean: 'rgb(10, 61, 98)', forest: 'rgb(20, 83, 45)' }
+const surface = { light: 'rgb(255, 255, 255)', dark: 'rgb(11, 17, 32)', ocean: 'rgb(207, 250, 254)', sunset: 'rgb(255, 237, 213)' }
 const inkLight = 'rgb(17, 24, 39)'
 
 test('Tailwind classes apply, and the theme changes at run time through uniwind with no reload', async ({ page }) => {
@@ -95,8 +95,8 @@ test('Tailwind classes apply, and the theme changes at run time through uniwind 
     await page.getByTestId('theme-ocean').click()
     await expect(box).toHaveCSS('background-color', surface.ocean)
     await expect(title).toHaveCSS('text-decoration-line', 'underline')
-    await page.getByTestId('theme-forest').click()
-    await expect(box).toHaveCSS('background-color', surface.forest)
+    await page.getByTestId('theme-sunset').click()
+    await expect(box).toHaveCSS('background-color', surface.sunset)
     await expect(title).toHaveCSS('font-style', 'italic')
     // The `dark:` variant applies when the theme is dark.
     await page.getByTestId('theme-dark').click()
