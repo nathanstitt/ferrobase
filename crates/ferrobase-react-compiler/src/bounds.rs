@@ -1,51 +1,59 @@
 //! The safe range of a process: see "Known limits of the port" in the crate's documentation.
-use std::sync::atomic::{AtomicU64, Ordering};
 
-/// The charge of a compile of `len` bytes of source: the length, but at least [`MIN_CHARGE`].
+/// The values of the port's three counters for the whole process. The vendored copy has one recorded local change
+/// that makes them readable (`vendor/oxc_react_compiler/VENDORED.md`, "Local changes").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Counters {
+    /// `NEXT_VALUE_ID` (`infer_mutation_aliasing_effects.rs`): it must stay below 2^31.
+    pub value: u32,
+    /// The counter of `next_anon_id` (`object_shape.rs`): it wraps at 2^32.
+    pub shape: u32,
+    /// `REF_ID_COUNTER` (`validate_no_ref_access_in_render.rs`): it wraps at 2^32.
+    pub reference: u32,
+}
+
+/// The values of the three counters now. On other threads, compiles can move them at the same time.
 #[must_use]
-pub fn charge_of(len: usize) -> u64 {
-    u64::try_from(len).unwrap_or(u64::MAX).max(MIN_CHARGE)
+pub fn counters() -> Counters {
+    Counters {
+        value: oxc_react_compiler::next_value_id(),
+        shape: oxc_react_compiler::shape_counter(),
+        reference: oxc_react_compiler::ref_id_counter(),
+    }
 }
 
-/// The least charge of a compile: a small file still has the fixed work of a compile.
-pub const MIN_CHARGE: u64 = 4096;
+/// A bound for each counter: the process is inside its safe range while each counter is below its bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bounds {
+    limits: Counters,
+}
 
-/// The charges that one process may use: see "Known limits of the port" for its derivation.
-pub const SAFE_BUDGET: u64 = 1 << 30;
+impl Bounds {
+    /// The bounds of the process: half of the range of each counter below its wrap point (2^30 of the 2^31 values of
+    /// `NEXT_VALUE_ID`, 2^31 of the 2^32 values of the two others). The other half is the margin for the compiles
+    /// that were inside the range when they started.
+    pub const SAFE: Bounds = Bounds::new(Counters { value: 1 << 30, shape: 1 << 31, reference: 1 << 31 });
 
-/// The start of the reason of an [`crate::Outcome::Failed`] of a compile that the budget refused. The file was not
-/// compiled; a cache must not keep the outcome.
+    /// Bounds with the limits `limits` (a test gives low ones).
+    #[must_use]
+    pub const fn new(limits: Counters) -> Self {
+        Self { limits }
+    }
+
+    /// The limit of each counter.
+    #[must_use]
+    pub const fn limits(&self) -> Counters {
+        self.limits
+    }
+
+    /// Whether each counter of `counters` is below its bound.
+    #[must_use]
+    pub fn hold(&self, counters: Counters) -> bool {
+        counters.value < self.limits.value && counters.shape < self.limits.shape && counters.reference < self.limits.reference
+    }
+}
+
+/// The start of the reason of an [`crate::Outcome::Failed`] of a compile outside the safe range: it was refused
+/// before it ran, or its result was discarded. The file was not compiled; a cache must not keep the outcome.
 pub const LIMIT_REASON: &str =
-    "not compiled: this process has compiled as much source as React Compiler can safely compile in one process; ";
-
-/// A budget of charges ([`charge_of`]): the process has one ([`SAFE_BUDGET`]); a test makes a small one.
-#[derive(Debug)]
-pub struct Budget {
-    used: AtomicU64,
-    limit: u64,
-}
-
-impl Budget {
-    /// A budget of `limit` charges, none used.
-    #[must_use]
-    pub const fn new(limit: u64) -> Self {
-        Self { used: AtomicU64::new(0), limit }
-    }
-
-    /// Whether the budget has charges left: the process is inside its safe range.
-    #[must_use]
-    pub fn is_inside(&self) -> bool {
-        self.used.load(Ordering::Relaxed) < self.limit
-    }
-
-    /// Takes the charge of a compile of `len` bytes; `false` (and nothing taken) when it does not fit.
-    pub(crate) fn take(&self, len: usize) -> bool {
-        let charge = charge_of(len);
-        self.used
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| used.checked_add(charge).filter(|after| *after <= self.limit))
-            .is_ok()
-    }
-}
-
-/// The budget of this process, which [`crate::compile`] uses.
-pub(crate) static PROCESS: Budget = Budget::new(SAFE_BUDGET);
+    "not compiled: this process has used as much of React Compiler's counters as it can safely use in one process; ";

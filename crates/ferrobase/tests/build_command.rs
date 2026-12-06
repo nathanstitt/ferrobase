@@ -806,7 +806,8 @@ fn more_than_20_skipped_functions_are_counted() {
         let place = format!("{}:{}:{}", skipped["file"].as_str().unwrap(), skipped["line"], skipped["column"]);
         assert!(line.starts_with(&format!("React Compiler: not compiled: {place}: {}: ", skipped["name"].as_str().unwrap())), "{line}");
     }
-    assert_eq!(lines[21], "React Compiler: … and 6 more (use --json for all)", "{text}");
+    // The JSON also lists only 20, so the line does not send the reader to it for the others.
+    assert_eq!(lines[21], "React Compiler: … and 6 more functions not compiled", "{text}");
 }
 
 #[test]

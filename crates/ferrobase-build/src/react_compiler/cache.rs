@@ -28,7 +28,7 @@
 //! gives the bytes, the id and the report of a build without it (but for the two cache counts). A failure of the
 //! compiler (a parse error or a fatal result) is stored: it is a function of the key. A caught panic is not (its
 //! reason has the place that the process's panic hook gives, and the port has counters for the whole process), nor
-//! a compile that the process's budget refused (`LIMIT_REASON`: outside its safe range a process writes no entry); a
+//! a compile outside the process's safe range (`LIMIT_REASON`: refused, or discarded after it ran); a
 //! failure to start or to join the compiler's thread, and a map that the step cannot read, are not results of the
 //! compiler and never get here. A Flow file is decided before the key (a test of its text): it is no entry.
 //!
@@ -37,9 +37,11 @@
 //! of another key is a miss with no warning; the next write replaces it. Any other read error is a miss and a
 //! warning. A write goes to a temporary file in the entry's directory and is renamed onto the name, so a reader
 //! (also of another build at the same time) never sees part of an entry, and a build that is killed during a write
-//! leaves only a temporary file (`.tmp-…`), which is never read. The writer holds a lock on its temporary file
-//! (tried, never waited on); a later write into the same directory removes a temporary file that has bytes and no
-//! lock, because only a dead writer leaves one so. A write that fails is a warning, never an error of the build.
+//! leaves only a temporary file (`.tmp-<pid>-…`), which is never read. The writer holds a lock on its temporary file
+//! (tried, never waited on); a later write into the same directory removes a temporary file of another process that
+//! has bytes and no lock, because only a dead writer leaves one so. A process never removes its own temporary files
+//! (locks can be for each process). On a file system with no lock support a write goes on with no lock, and the
+//! cache then removes no temporary file. A write that fails is a warning, never an error of the build.
 //!
 //! **The directory** is checked before the build writes anything ([`Cache::new`]), created, checked again, and
 //! tagged with `CACHEDIR.TAG`. It may be inside the app root (`<app>/.cache`): each scan of an app skips a tagged
@@ -53,7 +55,10 @@ use std::{
     collections::BTreeSet,
     io::Write,
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use ferrobase_react_compiler::{CompilerDiagnostic, LIMIT_REASON, Outcome, PANIC_REASON, Skipped};
@@ -71,7 +76,7 @@ pub(crate) const CACHE_FORMAT: u32 = 1;
 /// `react_compiler.rs`, this file and `native/worklet_sites.rs`. The test `the_step_version_follows_the_source_of_the_step`
 /// (`tests/react_compiler_cache.rs`) records the hash of these files for each version, and fails when they change and
 /// this number does not.
-pub(crate) const STEP_VERSION: u32 = 3;
+pub(crate) const STEP_VERSION: u32 = 4;
 
 /// The start of the name of a temporary file of a write.
 const TEMP_PREFIX: &str = ".tmp-";
@@ -274,6 +279,8 @@ pub(crate) struct Cache {
     error: Mutex<Option<String>>,
     /// The keys that this build compiled: an entry of such a key is no hit in a later run of the build.
     compiled: Mutex<BTreeSet<String>>,
+    /// A lock of a temporary file found no lock support: then the cache removes no temporary file.
+    no_locks: AtomicBool,
 }
 
 impl Cache {
@@ -314,7 +321,7 @@ impl Cache {
 
     /// The cache in `dir` (absolute), with no check; `shown` names it in the warning.
     pub(crate) fn at(dir: PathBuf, shown: String) -> Self {
-        Self { dir, shown, error: Mutex::default(), compiled: Mutex::default() }
+        Self { dir, shown, error: Mutex::default(), compiled: Mutex::default(), no_locks: AtomicBool::new(false) }
     }
 
     /// The file of `key`.
@@ -346,22 +353,34 @@ impl Cache {
 
     /// Writes `entry`; an error is recorded for the warning.
     pub(crate) fn put(&self, entry: &Entry) {
-        self.put_with(entry, Write::write_all);
+        self.put_with(entry, std::fs::File::try_lock, Write::write_all);
     }
 
-    /// [`Cache::put`] with `write` as the write of the bytes into the temporary file (a test gives a write that
-    /// fails).
-    pub(crate) fn put_with(&self, entry: &Entry, write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>) {
+    /// [`Cache::put`] with `lock` as the lock of the temporary file and `write` as the write of the bytes into it (a
+    /// test gives a lock with no support, or a write that fails).
+    pub(crate) fn put_with(
+        &self,
+        entry: &Entry,
+        lock: impl FnOnce(&std::fs::File) -> Result<(), std::fs::TryLockError>,
+        write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+    ) {
         let path = self.file(&entry.key);
         let result = (|| {
             let text = cache_text(entry).map_err(std::io::Error::other)?;
             let dir = path.parent().unwrap_or(&self.dir);
             std::fs::create_dir_all(dir)?;
-            remove_leftovers(dir);
-            let mut temp = tempfile::Builder::new().prefix(TEMP_PREFIX).tempfile_in(dir)?;
+            if !self.no_locks.load(Ordering::Relaxed) {
+                remove_leftovers(dir);
+            }
+            let mut temp = tempfile::Builder::new().prefix(&own_temp_prefix()).tempfile_in(dir)?;
             // The lock tells `remove_leftovers` of another build that this file is in use. Only a file with bytes is
-            // locked by another, so this lock is free; it is tried, never waited on.
-            temp.as_file().try_lock().map_err(|error| std::io::Error::other(error.to_string()))?;
+            // locked by another, so this lock is free; it is tried, never waited on. With no lock support, the write
+            // goes on unlocked, and this cache removes no temporary file after it: an unlocked file can be a live one.
+            match lock(temp.as_file()) {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::Error(error)) if has_no_lock_support(&error) => self.no_locks.store(true, Ordering::Relaxed),
+                Err(error) => return Err(std::io::Error::other(error.to_string())),
+            }
             write(temp.as_file_mut(), text.as_bytes())?;
             temp.persist(&path).map_err(|error| error.error)?;
             Ok::<(), std::io::Error>(())
@@ -417,9 +436,9 @@ fn check_place(dir: &Path, outputs: &[&Path], app: &Path) -> Result<(), String> 
     Ok(())
 }
 
-/// `path` as the system finds it: absolute, each part that exists with its links resolved, a `..` applied to the
-/// resolved part before it (so `l/..` with `l` a link is the parent of the link's target), and the parts that do not
-/// exist added as they are.
+/// `path` as the system finds it: absolute, each part that exists with its links resolved and with its name on disk
+/// (on a file system that ignores case, the case of the name on disk), a `..` applied to the resolved part before it
+/// (so `l/..` with `l` a link is the parent of the link's target), and the parts that do not exist added as they are.
 ///
 /// # Errors
 ///
@@ -464,7 +483,10 @@ fn resolve(path: &Path) -> Result<PathBuf, String> {
                             return Err(format!("{} is a link to a file, not to a directory", next.display()));
                         }
                     }
-                    Ok(meta) if meta.is_dir() => resolved = next,
+                    // The name on disk: on a file system that ignores case, `APP` is the directory `app`.
+                    Ok(meta) if meta.is_dir() => {
+                        resolved = next.canonicalize().map_err(|error| format!("cannot read {}: {error}", next.display()))?;
+                    }
                     Ok(_) if last => return Err("it is a file, not a directory".into()),
                     Ok(_) => return Err(format!("a part of it, {}, is a file", next.display())),
                 }
@@ -495,14 +517,33 @@ pub(crate) fn is_tagged(dir: &Path) -> bool {
     std::fs::File::open(dir.join(TAG_NAME)).and_then(|mut file| file.read_exact(&mut start)).is_ok_and(|()| &start == TAG_SIGNATURE)
 }
 
+/// The start of the name of a temporary file of this process: [`TEMP_PREFIX`], the process id and `-`.
+fn own_temp_prefix() -> String {
+    format!("{TEMP_PREFIX}{}-", std::process::id())
+}
+
+/// Whether the lock error `error` tells that the file system has no lock support (`EOPNOTSUPP`, `ENOTSUP`, `ENOLCK`,
+/// or a system with no locks).
+fn has_no_lock_support(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    if error.raw_os_error().is_some_and(|code| [libc::EOPNOTSUPP, libc::ENOTSUP, libc::ENOLCK].contains(&code)) {
+        return true;
+    }
+    error.kind() == std::io::ErrorKind::Unsupported
+}
+
 /// Removes the temporary files that killed writes left in `dir`. A writer locks its temporary file before it writes
 /// a byte and holds the lock until the rename; the system drops the lock when the writer's process ends. So a
 /// temporary file that has bytes and that no one locks is a write that stopped: no writer uses it. An empty one can
 /// be a writer between the creation and the lock, and stays. The lock is only tried (`try_lock`), never waited on.
+/// A file of this process stays too ([`own_temp_prefix`]): where locks are for each process (Linux NFS emulates
+/// `flock` with `fcntl` locks), the live write of another thread of this process does not stop its `try_lock`.
 fn remove_leftovers(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let own = own_temp_prefix();
     for entry in entries.flatten() {
-        if !entry.file_name().to_string_lossy().starts_with(TEMP_PREFIX) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with(TEMP_PREFIX) || name.starts_with(&own) {
             continue;
         }
         let path = entry.path();
@@ -627,9 +668,10 @@ mod tests {
         assert_eq!(Entry::new(&some_key("x"), &panic), None);
     }
 
-    /// A compile that the budget of the process refused did not run: it is no result of the compiler.
+    /// A compile outside the safe range of the process did not run, or its result was discarded: it is no result of
+    /// the compiler.
     #[test]
-    fn a_refusal_of_the_budget_is_not_stored() {
+    fn an_outcome_outside_the_safe_range_is_not_stored() {
         let refused = Outcome::Failed { reason: format!("{}restart the process", ferrobase_react_compiler::LIMIT_REASON) };
         assert_eq!(Entry::new(&some_key("x"), &refused), None);
     }
@@ -712,7 +754,7 @@ mod tests {
         let cache = test_cache(dir.path());
         let k = some_key("x");
         let entry = Entry::new(&k, &compiled()).unwrap();
-        cache.put_with(&entry, |file, bytes| {
+        cache.put_with(&entry, std::fs::File::try_lock, |file, bytes| {
             file.write_all(&bytes[..bytes.len() / 2])?;
             Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
         });
@@ -807,6 +849,61 @@ mod tests {
         assert!(cache.warning().is_none());
     }
 
+    /// A temporary file with bytes and no lock in `dir`, named as a write of the process `pid` names it.
+    fn unlocked_temp(dir: &Path, pid: u32) -> PathBuf {
+        let path = dir.join(format!("{TEMP_PREFIX}{pid}-left"));
+        std::fs::write(&path, "half of an entry").unwrap();
+        path
+    }
+
+    /// A file system with no lock support (the lock gives `EOPNOTSUPP`, `ENOTSUP` or `ENOLCK`): the write goes on
+    /// with no lock and no warning. Then no write of this cache removes a temporary file, because a writer with no
+    /// lock looks like a dead one. A lock that is refused for another reason is a failed write, as before.
+    #[test]
+    fn with_no_lock_support_a_write_goes_on_and_no_temporary_file_is_removed() {
+        for errno in [libc::EOPNOTSUPP, libc::ENOTSUP, libc::ENOLCK] {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = test_cache(dir.path());
+            let k = some_key("x");
+            let entry = Entry::new(&k, &compiled()).unwrap();
+            let no_locks = |_: &std::fs::File| Err(std::fs::TryLockError::Error(std::io::Error::from_raw_os_error(errno)));
+            cache.put_with(&entry, no_locks, Write::write_all);
+            assert_eq!(cache.get(&k), Some(entry.clone()), "errno {errno}");
+            assert!(cache.warning().is_none(), "errno {errno}: {:?}", cache.warning());
+            // A writer of another process with no lock: the next write leaves its file.
+            let parent = cache.file(&k).parent().unwrap().to_path_buf();
+            let other = unlocked_temp(&parent, 0);
+            cache.put(&entry);
+            assert!(other.is_file(), "errno {errno}: a temporary file was removed on a file system with no lock support");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cache = test_cache(dir.path());
+        let k = some_key("x");
+        let entry = Entry::new(&k, &compiled()).unwrap();
+        cache.put_with(&entry, |_| Err(std::fs::TryLockError::WouldBlock), Write::write_all);
+        assert_eq!(cache.get(&k), None);
+        assert!(cache.warning().is_some_and(|w| w.message.contains("cannot write")), "{:?}", cache.warning());
+    }
+
+    /// A process never removes a temporary file of its own: where the system's locks are for each process (Linux
+    /// NFS emulates `flock` with `fcntl` locks), its own lock does not stop its own `try_lock`, so a live write of
+    /// another thread would look dead. The name of a temporary file holds the process id.
+    #[test]
+    fn a_process_never_removes_its_own_temporary_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = test_cache(dir.path());
+        let k = some_key("x");
+        let entry = Entry::new(&k, &compiled()).unwrap();
+        let parent = cache.file(&k).parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&parent).unwrap();
+        let own = unlocked_temp(&parent, std::process::id());
+        let other = unlocked_temp(&parent, 0);
+        cache.put(&entry);
+        assert!(own.is_file(), "a temporary file of this process was removed");
+        assert!(!other.exists(), "the temporary file of a dead writer stayed");
+        assert_eq!(cache.get(&k), Some(entry));
+    }
+
     #[test]
     fn a_cache_directory_is_refused_in_the_output_the_maps_or_the_sources() {
         let root = tempfile::tempdir().unwrap();
@@ -885,5 +982,39 @@ mod tests {
         std::os::unix::fs::symlink(root.join("real"), root.join("w/to-real")).unwrap();
         let cache = Cache::new(&root.join("w/to-real/c"), &outputs, &app).unwrap();
         assert_eq!(cache.dir, root.join("real/c"));
+    }
+
+    /// On a file system that ignores the case of names (macOS), a path with another case is the same directory. The
+    /// path is resolved to the names on disk before the check, so a path into the sources, the output or the app with
+    /// another case is refused, and nothing is created.
+    #[test]
+    fn a_cache_path_with_another_case_is_refused_before_anything_is_created() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let app = root.join("w/app");
+        std::fs::create_dir_all(app.join("app")).unwrap();
+        std::fs::write(app.join("package.json"), "{}").unwrap();
+        let out = root.join("w/o/out");
+        std::fs::create_dir_all(&out).unwrap();
+        let outputs = [out.as_path()];
+        if !root.join("W").is_dir() {
+            eprintln!("SKIPPED: this file system keeps names of another case apart (case-sensitive), so another case is another path");
+            return;
+        }
+        let refused = [
+            (app.join("APP/c"), "inside the app's sources"),
+            (root.join("W/O/OUT/c"), "inside the output"),
+            (root.join("W/App"), "the app"),
+            (root.join("W"), "around the app"),
+        ];
+        for (dir, what) in refused {
+            let error = Cache::new(&dir, &outputs, &app).err().unwrap_or_else(|| panic!("{what}: {} was accepted", dir.display()));
+            assert_eq!(error.code(), "cache_dir_invalid", "{what}");
+        }
+        assert!(!app.join("app/c").exists(), "the build made a directory in the app's sources");
+        assert!(!out.join("c").exists(), "the build made a directory in the output");
+        // An allowed path with another case: the cache is at the names on disk.
+        let cache = Cache::new(&root.join("W/c"), &outputs, &app).unwrap();
+        assert_eq!(cache.dir, root.join("w/c"));
     }
 }

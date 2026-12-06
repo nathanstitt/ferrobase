@@ -410,6 +410,9 @@ const STEP_RECORDED: &[(u32, &str)] = &[
     (1, "b47c3e6cdbed01fc445d9aa23827ba2e4f40645f033195742988ec70a88a17b7"),
     (2, "3d67d5da097dd7921df199adbd53b464f90b27cd8bae414ee6f1f0a055e9c1b6"),
     (3, "a5ccaa32c52972aa663a43bbe05474d2bffcb71bf6aafb25d6e5349f5224cc15"),
+    // 4: the bounds of the real counters in place of the byte budget; a cache path with the names on disk; no lock
+    // support and own temporary files; tests of `original_column`.
+    (4, "c814a6d6099b9191ee3b2cd1d2a817658729c442b8152b5341ece430221ad4f8"),
 ];
 
 /// SHA-256 over, for each file of [`STEP_FILES`] below `root`, its path and a line end, then the SHA-256 of its bytes

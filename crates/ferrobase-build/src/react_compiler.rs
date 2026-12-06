@@ -55,8 +55,7 @@ use std::{
 
 use cache::{Cache, Entry};
 use ferrobase_react_compiler::{
-    Budget, COMPILER_CRATE, COMPILER_VERSION, Input, LIMIT_REASON, Options, Outcome, Outlining, Skipped, compile_within, options_text,
-    process_budget,
+    Bounds, COMPILER_CRATE, COMPILER_VERSION, Input, LIMIT_REASON, Options, Outcome, Outlining, Skipped, compile_within, options_text,
 };
 use oxc::{
     allocator::Allocator,
@@ -722,8 +721,8 @@ pub(crate) struct Step {
     react_of_dir: Mutex<BTreeMap<PathBuf, Option<PathBuf>>>,
     /// The cache of the build, when it has one.
     cache: Option<Arc<Cache>>,
-    /// The budget of the compiler's counters: the process's ([`process_budget`]); a test gives a small one.
-    budget: &'static Budget,
+    /// The bounds of the compiler's counters: [`Bounds::SAFE`]; a test gives low ones.
+    bounds: Bounds,
     tally: Mutex<Tally>,
 }
 
@@ -783,15 +782,15 @@ impl Step {
             react,
             react_of_dir: Mutex::new(BTreeMap::new()),
             cache,
-            budget: process_budget(),
+            bounds: Bounds::SAFE,
             tally: Mutex::new(Tally::default()),
         })
     }
 
-    /// The step with the budget `budget` in place of the process's.
+    /// The step with the bounds `bounds` in place of [`Bounds::SAFE`].
     #[cfg(test)]
-    fn with_budget(self, budget: &'static Budget) -> Self {
-        Self { budget, ..self }
+    fn with_bounds(self, bounds: Bounds) -> Self {
+        Self { bounds, ..self }
     }
 
     /// The package root that holds `file` with no `node_modules` below it.
@@ -937,7 +936,7 @@ impl Step {
     /// it has the entry, else from the compiler (and then into the cache). See [`cache`] for what an entry holds.
     fn outcome(&self, file: &str, code: &str) -> Outcome {
         let input = Input { name: file, source: code, map: self.map, options: self.build.options() };
-        let compile = || compile_on_own_stack(self.budget, &input).unwrap_or_else(|reason| Outcome::Failed { reason });
+        let compile = || compile_on_own_stack(&self.bounds, &input).unwrap_or_else(|reason| Outcome::Failed { reason });
         let Some(cache) = &self.cache else { return compile() };
         let key = cache::key(&cache::VERSIONS, &self.build.key_text(), file, self.map, code);
         if let Some(outcome) = cache.get(&key).and_then(Entry::outcome) {
@@ -951,8 +950,8 @@ impl Step {
         }
         self.tally.lock().unwrap_or_else(PoisonError::into_inner).cache_misses += 1;
         cache.compiled(&key);
-        match compile_on_own_stack(self.budget, &input) {
-            // `Entry::new` keeps no refusal of the budget: outside its safe range the process writes no entry.
+        match compile_on_own_stack(&self.bounds, &input) {
+            // `Entry::new` keeps no outcome outside the safe range (`LIMIT_REASON`): the process writes no entry.
             Ok(outcome) => {
                 if let Some(entry) = Entry::new(&key, &outcome) {
                     cache.put(&entry);
@@ -974,14 +973,13 @@ impl Step {
         notes.sort();
         failed.sort();
         let limited = failed.iter().filter(|f| f.reason.starts_with(LIMIT_REASON)).count();
-        // The files that the budget refused get one warning for the operator, not one for each file.
+        // The files outside the safe range get one warning for the operator, not one for each file.
         let restart = (limited > 0).then(|| {
             Diagnostic::new(
                 "react_compiler_restart",
                 format!(
-                    "React Compiler did not compile {limited} files, so they are built as they are: this process has compiled as much \
-                     source as React Compiler can safely compile in one process (the limits of its counters for the whole process). \
-                     Restart the process."
+                    "React Compiler did not compile {limited} files, so they are built as they are: a counter of React Compiler for \
+                     the whole process is at half of its range, and past its limit a compile can be wrong. Restart the process."
                 ),
             )
         });
@@ -1021,12 +1019,12 @@ impl Step {
 
 /// Runs the compiler on a thread with a stack of [`COMPILE_STACK`] bytes, and waits for it. An error when the thread
 /// did not start or did not end: that is no result of the compiler (the cache does not keep it).
-fn compile_on_own_stack(budget: &Budget, input: &Input<'_>) -> Result<Outcome, String> {
+fn compile_on_own_stack(bounds: &Bounds, input: &Input<'_>) -> Result<Outcome, String> {
     std::thread::scope(|scope| {
         let worker = std::thread::Builder::new()
             .name("react-compiler".into())
             .stack_size(COMPILE_STACK)
-            .spawn_scoped(scope, || compile_within(budget, input));
+            .spawn_scoped(scope, || compile_within(bounds, input));
         match worker {
             // The compiler's guard catches a panic, so the thread ends with an outcome.
             Ok(handle) => handle.join().map_err(|_| "the compiler thread stopped".to_string()),
@@ -1122,6 +1120,7 @@ fn char_column(source: &str, line: u32, column: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferrobase_react_compiler::Counters;
 
     fn app() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
@@ -1544,8 +1543,8 @@ export const after = 'AFTER'
         }
     }
 
-    /// A process outside its safe range (the budget of the compiler's counters is used up) does not compile and does
-    /// not write a cache entry: the file is built as it is, and the build gives the warning `react_compiler_restart`.
+    /// A process outside its safe range (a counter of the compiler is at its bound) does not compile and does not
+    /// write a cache entry: the file is built as it is, and the build gives the warning `react_compiler_restart`.
     #[test]
     fn a_process_outside_its_safe_range_does_not_compile_or_write_the_cache_and_says_restart() {
         let dir = app();
@@ -1555,18 +1554,21 @@ export const after = 'AFTER'
             |name: &str| format!("export function {name}({{ n }}: {{ n: number }}) {{\n    const t = [n]\n    return <p>{{t}}</p>\n}}\n");
         let (a, b) = (component("A"), component("B"));
         let new_cache = || Arc::new(Cache::at(cache_dir.path().to_path_buf(), "cache".into()));
-        // A budget for one compile.
-        let budget: &'static Budget = Box::leak(Box::new(Budget::new(ferrobase_react_compiler::MIN_CHARGE)));
-        let step = Step::new(&root, false, Build::Web, Some(new_cache())).unwrap().with_budget(budget);
+        // The file `a` compiles inside the range and has an entry.
+        let step = Step::new(&root, false, Build::Web, Some(new_cache())).unwrap();
+        assert!(step.run(&root.join("app/a.tsx").display().to_string(), &a).unwrap().is_some());
+        // Bounds at zero: each counter is at its bound, so `b` does not compile; `a` is still a hit.
+        let none = Counters { value: 0, shape: 0, reference: 0 };
+        let step = Step::new(&root, false, Build::Web, Some(new_cache())).unwrap().with_bounds(Bounds::new(none));
         assert!(step.run(&root.join("app/a.tsx").display().to_string(), &a).unwrap().is_some());
         assert!(step.run(&root.join("app/b.tsx").display().to_string(), &b).unwrap().is_none(), "compiled outside the safe range");
         let (report, warnings) = step.finish();
-        assert_eq!((report.compiled_files, report.failed_files), (1, 1), "{report:?}");
+        assert_eq!((report.compiled_files, report.failed_files, report.cache_hits), (1, 1, 1), "{report:?}");
         assert!(report.failed[0].reason.starts_with(ferrobase_react_compiler::LIMIT_REASON), "{:?}", report.failed);
         let codes: Vec<&str> = warnings.iter().map(|w| w.code.as_str()).collect();
         assert_eq!(codes, ["react_compiler_restart"], "{warnings:?}");
         assert!(warnings[0].message.contains("Restart"), "{}", warnings[0].message);
-        // Only the compiled file has an entry: the next process (a new budget) compiles the other file.
+        // The refused file has no entry: the next process (inside its range) compiles it.
         let step = Step::new(&root, false, Build::Web, Some(new_cache())).unwrap();
         assert!(step.run(&root.join("app/a.tsx").display().to_string(), &a).unwrap().is_some());
         assert!(step.run(&root.join("app/b.tsx").display().to_string(), &b).unwrap().is_some());
@@ -1612,5 +1614,47 @@ export const after = 'AFTER'
         assert!(!step.wants(&id("packages/notes/node_modules/pkg/index.js"), ""));
         assert!(!step.wants("\0virtual:one-entry", ""));
         assert!(!step.wants("/elsewhere/index.tsx", ""));
+    }
+
+    /// The columns of the text with the `'worklet'` directives go back to the text that the app wrote: a column at an
+    /// insertion and a column inside its text are the place of the insertion, and a column after the `}` that the
+    /// pass adds after a multi-line arrow's expression body moves back by one.
+    #[test]
+    fn a_column_at_inside_or_after_an_insertion_is_a_column_of_the_app_text() {
+        let code = "import { useAnimatedStyle } from 'react-native-reanimated'\nexport function A() {\n    const s = useAnimatedStyle(() => ({\n        x: 1,\n    }), [])\n    return s\n}\n";
+        let (marked, insertions) = crate::native::swc::worklet_directives("app/a.tsx", "/app/a.tsx", code).unwrap().unwrap();
+        let line = |text: &str, n: usize| text.lines().nth(n - 1).unwrap().to_string();
+        let column = |text: &str, n: usize, part: &str| u32::try_from(line(text, n).find(part).unwrap() + 1).unwrap();
+        assert_eq!(line(&marked, 3), "    const s = useAnimatedStyle(() => {'worklet';return ({");
+        assert_eq!(line(&marked, 5), "    })}, [])");
+        let open = Insertion { line: 3, column: column(code, 3, "({"), len: 18 };
+        let close = Insertion { line: 5, column: column(code, 5, ", ["), len: 1 };
+        assert_eq!(insertions, Insertions::new(vec![open, close]));
+
+        // At an insertion, and inside its text: the place of the insertion.
+        assert_eq!(insertions.original_column(3, open.column), open.column);
+        assert_eq!(insertions.original_column(3, open.column + 5), open.column);
+        assert_eq!(insertions.original_column(3, open.column + open.len - 1), open.column);
+        // The first character after it: the character that was at the insertion.
+        assert_eq!(insertions.original_column(3, column(&marked, 3, "({")), column(code, 3, "({"));
+        // The added `}` and the text after it on its line.
+        assert_eq!(insertions.original_column(5, column(&marked, 5, "}, [")), close.column);
+        assert_eq!(insertions.original_column(5, column(&marked, 5, "[")), column(code, 5, "["));
+        assert_eq!(insertions.original_column(5, column(&marked, 5, "})")), column(code, 5, "})"));
+        // Each character that the app wrote, on each line, goes back to its own column.
+        for n in 1..=code.lines().count() {
+            let app = line(code, n);
+            let with: Vec<char> = line(&marked, n).chars().collect();
+            let back = |at: usize| insertions.original_column(u32::try_from(n).unwrap(), u32::try_from(at + 1).unwrap());
+            let mut at = 0;
+            for (i, ch) in app.chars().enumerate() {
+                // The next character of the marked line that is this one, after the inserted text.
+                while with[at] != ch || back(at) != u32::try_from(i + 1).unwrap() {
+                    at += 1;
+                    assert!(at < with.len(), "line {n}: column {} of the app text is lost", i + 1);
+                }
+                at += 1;
+            }
+        }
     }
 }

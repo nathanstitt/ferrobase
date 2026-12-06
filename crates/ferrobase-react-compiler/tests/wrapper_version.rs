@@ -13,6 +13,9 @@ use sha2::{Digest, Sha256};
 const RECORDED: &[(u32, &str)] = &[
     (1, "0259e184cdc3cc79d92c84a4411853b3b7b25b9312f6c2db50954da31b999a3d"),
     (2, "ace58dd1cd23e45ec840515e9612f6379a1b07091df8566dbf7e20f2a6a974b7"),
+    // 3: the safe range reads the real counters of the compiler before and after each compile (`bounds.rs`); the
+    // budget of source bytes is removed.
+    (3, "5c2216a82ededb410c7c5551936bee79c1d747d8170207c29a7934d064a79fb0"),
 ];
 
 fn crate_dir() -> PathBuf {

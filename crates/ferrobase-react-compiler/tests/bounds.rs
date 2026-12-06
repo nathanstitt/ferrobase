@@ -1,9 +1,11 @@
-//! The safe range of a process ([`Budget`]): the port's counters for the whole process are never reset, and past
-//! their limits a compile can be wrong with no panic. A budget charges each compile before it runs, and refuses a
-//! compile that would leave the range, with [`LIMIT_REASON`] and without compiling.
-use ferrobase_react_compiler::{
-    Budget, Input, LIMIT_REASON, MIN_CHARGE, Options, Outcome, Outlining, SAFE_BUDGET, charge_of, compile_within,
-};
+//! The safe range of a process ([`Bounds`]): the port's three counters for the whole process are never reset, and
+//! past their limits a compile can be wrong with no panic. The crate reads the real counters ([`counters`]) before
+//! and after each compile: a compile that starts at or above a bound is refused and not run; a compile that ends at
+//! or above a bound is discarded. Both are [`Outcome::Failed`] with [`LIMIT_REASON`].
+//!
+//! This file has one test function: the test functions of one binary run on parallel threads, and a compile on
+//! another thread would move the counters between the reads of a test.
+use ferrobase_react_compiler::{Bounds, Counters, Input, LIMIT_REASON, Options, Outcome, Outlining, compile_within, counters};
 
 const OPTIONS: Options = Options { jsx_in_js: false, outlining: Outlining::On };
 const COMPONENT: &str = "export function A({ x }) {\n    const y = [x]\n    return <p>{y}</p>\n}\n";
@@ -12,43 +14,69 @@ fn input(source: &str) -> Input<'_> {
     Input { name: "app/a.tsx", source, map: false, options: OPTIONS }
 }
 
-#[test]
-fn a_compile_is_charged_its_size_with_a_minimum() {
-    assert_eq!(charge_of(0), MIN_CHARGE);
-    assert_eq!(charge_of(10), MIN_CHARGE);
-    assert_eq!(charge_of(100_000), 100_000);
+/// A component with `k` locals and an arrow nested `n` deep whose innermost body reads all `k`: each level of the
+/// nest captures each local, so the value counter takes about `k × n` steps for about `k × 22` bytes.
+fn locals_in_nested_arrows(k: usize, n: usize) -> String {
+    let locals: String = (0..k).map(|i| format!("    const v{i} = g({i})\n")).collect();
+    let reads: Vec<String> = (0..k).map(|i| format!("v{i}")).collect();
+    format!(
+        "export function C({{ g }}) {{\n{locals}    const f = {}[{}]\n    return <p onClick={{f}}>x</p>\n}}\n",
+        "() => ".repeat(n),
+        reads.join(", ")
+    )
 }
 
-#[test]
-fn a_compile_past_the_budget_is_refused_and_not_run() {
-    let budget = Budget::new(2 * MIN_CHARGE);
-    assert!(budget.is_inside());
-    for _ in 0..2 {
-        assert!(matches!(compile_within(&budget, &input(COMPONENT)), Outcome::Compiled { .. }));
-    }
-    assert!(!budget.is_inside(), "the budget is used up");
-    let Outcome::Failed { reason } = compile_within(&budget, &input(COMPONENT)) else { panic!("compiled past the budget") };
+fn limited(outcome: Outcome) -> String {
+    let Outcome::Failed { reason } = outcome else { panic!("not refused: {outcome:?}") };
     assert!(reason.starts_with(LIMIT_REASON), "{reason}");
     assert!(reason.contains("restart"), "{reason}");
-    // A refused compile is not charged.
-    assert!(!budget.is_inside());
+    reason
 }
 
 #[test]
-fn a_big_file_that_does_not_fit_is_refused_while_a_small_one_fits() {
-    let budget = Budget::new(3 * MIN_CHARGE);
-    let big = format!("{COMPONENT}{}", " ".repeat(usize::try_from(3 * MIN_CHARGE).unwrap()));
-    assert!(matches!(compile_within(&budget, &input(COMPONENT)), Outcome::Compiled { .. }));
-    let Outcome::Failed { reason } = compile_within(&budget, &input(&big)) else { panic!("compiled past the budget") };
-    assert!(reason.starts_with(LIMIT_REASON), "{reason}");
-    assert!(budget.is_inside());
-    assert!(matches!(compile_within(&budget, &input(COMPONENT)), Outcome::Compiled { .. }));
-}
+fn the_real_counters_bound_each_compile_before_and_after() {
+    // The safe bounds hold half of the range of each counter below its wrap point.
+    assert_eq!(Bounds::SAFE, Bounds::new(Counters { value: 1 << 30, shape: 1 << 31, reference: 1 << 31 }));
+    assert!(Bounds::SAFE.hold(counters()));
 
-#[test]
-fn the_process_budget_holds_a_build_with_a_wide_margin() {
-    // The derivation in the crate's documentation: 2^30 charged bytes, at most 0.0785 steps of the value counter for
-    // each charged byte on the corpus, is about 8.4e7 steps, against its limit of 2^31.
-    assert_eq!(SAFE_BUDGET, 1 << 30);
-    assert_eq!(MIN_CHARGE, 4096);
+    // The real counters move with a compile: the value counter for each captured value, the shape counter for the
+    // shapes of the compile.
+    let before = counters();
+    assert!(matches!(compile_within(&Bounds::SAFE, &input(COMPONENT)), Outcome::Compiled { .. }));
+    let after = counters();
+    assert!(after.value > before.value && after.shape > before.shape, "{before:?} -> {after:?}");
+
+    // A counter at its bound before the compile: the compile is refused and not run (the counters do not move).
+    for at in [
+        Counters { value: after.value, ..Bounds::SAFE.limits() },
+        Counters { shape: after.shape, ..Bounds::SAFE.limits() },
+        Counters { reference: after.reference, ..Bounds::SAFE.limits() },
+    ] {
+        let reason = limited(compile_within(&Bounds::new(at), &input(COMPONENT)));
+        assert!(reason.contains("refused"), "{reason}");
+        assert_eq!(counters(), after, "a refused compile ran");
+    }
+
+    // A compile that crosses the bound of the value counter: it runs, and its result is discarded.
+    let start = counters();
+    let crossing = Bounds::new(Counters { value: start.value + 1, ..Bounds::SAFE.limits() });
+    let reason = limited(compile_within(&crossing, &input(COMPONENT)));
+    assert!(reason.contains("discarded"), "{reason}");
+    assert!(counters().value > start.value + 1);
+
+    // The input that no estimate from the size of the source can bound: K locals that arrows nested N deep capture.
+    // Its steps of the value counter are counted. (A measured file of the corpus took at most 0.0785 steps for each
+    // byte; this one takes about 0.45, six times more, and the rate grows with N.)
+    let source = locals_in_nested_arrows(200, 10);
+    let start = counters();
+    assert!(matches!(compile_within(&Bounds::SAFE, &input(&source)), Outcome::Compiled { .. }));
+    let steps = counters().value - start.value;
+    let bytes = u32::try_from(source.len()).unwrap();
+    assert!(steps >= 2000, "{steps} steps of the value counter for {bytes} bytes");
+    assert!(steps * 4 > bytes, "{steps} steps for {bytes} bytes: more than 3 times the most of the corpus");
+    // The same input crosses a bound that its size would not reach: it is discarded.
+    let start = counters();
+    let crossing = Bounds::new(Counters { value: start.value + 1000, ..Bounds::SAFE.limits() });
+    let reason = limited(compile_within(&crossing, &input(&source)));
+    assert!(reason.contains("discarded"), "{reason}");
 }

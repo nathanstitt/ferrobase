@@ -67,7 +67,7 @@ The build does not use Rolldown's module cache. `--cache` is only for the output
 - The cache directory is trusted input. A person who can write it can put any code into the build. Each entry has a check line, but the check finds only damage, not an attack. Keep the directory private to the user that builds. Restoring a cache in CI (for example from an earlier job) is a trust decision: restore only a cache that your own builds wrote.
 - Nothing removes old entries. The directory grows until you delete it.
 - The build tags the directory with `CACHEDIR.TAG`. No scan of the build (the Tailwind and uniwind class scan, the fingerprint) reads a tagged directory, so the directory can be in the app root (for example `<app>/.cache`). It cannot be in `app/`, `lib/`, `packages/`, `public/` or `node_modules/`, or in or around the output.
-- A process that compiles a very large amount of source (2^30 bytes, about 1 GB; a `build` never comes near it) stops compiling, because the compiler's counters for the whole process have limits. The build then gives the warning `react_compiler_restart`: restart the process. The build gives this warning one time, not one time for each file. `serve` writes it as one line of its log at the level `warn` (`code=react_compiler_restart`); then restart the server. The files that the process did not compile get no cache entry, so the next process compiles them.
+- The compiler has three counters for the whole process, and each has a limit. Before and after each compile, the build reads the counters. When a counter is at half of its range (2^30 or 2^31 steps; one compile uses some hundreds, and a `build` never comes near it), the process stops compiling, and it discards the result of a compile that went past that point. The build then gives the warning `react_compiler_restart`: restart the process. The build gives this warning one time, not one time for each file. `serve` writes it as one line of its log at the level `warn` (`code=react_compiler_restart`); then restart the server. The files that the process did not compile get no cache entry, so the next process compiles them.
 
 ### What `build.json` holds
 
@@ -129,7 +129,7 @@ React Compiler: 3 files compiled, 1 unchanged, 0 failed, 1 functions not compile
 React Compiler: not compiled: app/memo.tsx:62:1: Violator: [ReactCompiler] Refs: Cannot access refs during render
 ```
 
-The first line gives the counts. Each next line is a function that the compiler did not compile: the file, the line and the column of the function, its name (when it has one) and the first reason of the compiler. There are at most 20 such lines; then one line `React Compiler: … and N more (use --json for all)`. A function that the compiler does not compile is not a warning, and it does not change the exit code. Such a function works, but React does not memoize it.
+The first line gives the counts. Each next line is a function that the compiler did not compile: the file, the line and the column of the function, its name (when it has one) and the first reason of the compiler. There are at most 20 such lines; then one line `React Compiler: … and N more functions not compiled`. The JSON also lists only the first 20 (`omittedSkipped` counts the others). The text has no line for a note or for a failed file: each failed file is a warning `react_compiler_failed`. A function that the compiler does not compile is not a warning, and it does not change the exit code. Such a function works, but React does not memoize it.
 
 With `--json`, the object `reactCompiler` has these 14 fields, and a 15th when it is necessary:
 
@@ -145,8 +145,8 @@ With `--json`, the object `reactCompiler` has these 14 fields, and a 15th when i
 | `skippedFunctions` | The functions that the compiler did not compile (all of them, also those that `skipped` leaves out). |
 | `optedOutFunctions` | The functions that `"use no memo"` keeps from the compiler. |
 | `skipped` | The first 20 functions that the compiler did not compile, sorted by file, line and column: `{ file, line, column, reason, name?, diagnostics: [{ line, column, reason }] }`. |
-| `notes` | The functions with notes of the compiler that do not stop it, in the form of `skipped`. |
-| `failed` | Each file that the compiler cannot compile: `{ file, reason }`. |
+| `notes` | The functions with notes of the compiler that do not stop it, in the form of `skipped`. All of them: `notes` has no limit. |
+| `failed` | Each file that the compiler cannot compile: `{ file, reason }`. All of them: `failed` has no limit. |
 | `cacheHits` | The files whose result came from the cache (`0` with no cache). |
 | `cacheMisses` | The files that the build compiled with a cache (`0` with no cache). |
 | `omittedSkipped` | The number of functions that `skipped` leaves out. Only when there are more than 20. |
@@ -201,7 +201,7 @@ Warning codes:
 | `style_warning` | A warning from the CSS step (Lightning CSS, Tailwind or uniwind). |
 | `react_compiler_failed` | `build`: React Compiler cannot compile a file as a whole (its parser does not read the file, or the compiler stopped). The build uses the file as it is. |
 | `react_compiler_cache` | The React Compiler cache cannot read or write a file (a read-only directory, a full disk). The message gives the first error. The build compiles the files itself, and its output is the same. |
-| `react_compiler_restart` | This process has compiled as much source as React Compiler can safely compile in one process (2^30 bytes). The files that it did not compile are built as they are. Restart the process. |
+| `react_compiler_restart` | A counter of React Compiler for the whole process is at half of its range, so this process does not compile more files. The files that it did not compile are built as they are. Restart the process. |
 | `native_app_name_default` | `build-native`: `package.json` has no `ferrobase.nativeAppName`, so the bundle registers the app under the package name. The native binary must start the same name, or it stops at start. |
 
 Any other warning code comes from the bundler (Rolldown's kind in lower case). Those codes are not stable.

@@ -131,7 +131,7 @@ pub(crate) fn react_compiler_text(report: &ReactCompilerReport) -> String {
     }
     let omitted = report.skipped.len().saturating_sub(MAX_SKIPPED);
     if omitted > 0 {
-        text.push_str(&format!("React Compiler: … and {omitted} more (use --json for all)\n"));
+        text.push_str(&format!("React Compiler: … and {omitted} more functions not compiled\n"));
     }
     text
 }
