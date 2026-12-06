@@ -5,8 +5,9 @@
 //   Q6 style <probe> theme=<name> <json>    the style that uniwind's runtime resolves for the probe's classes
 //   Q6 layout <probe> w=<w> h=<h>           onLayout of the element (a class that changes size shows here)
 //   Q6 window w=<w> h=<h>                   the window size (the breakpoint md: is 768)
+// The texts `scheme:<light|dark>` and `md:<yes|no>` let a flow wait until the app has a new system setting.
 import { useEffect, useRef } from 'react'
-import { type LayoutChangeEvent, Pressable, Text, useWindowDimensions, View } from 'react-native'
+import { type LayoutChangeEvent, Pressable, Text, useColorScheme, useWindowDimensions, View } from 'react-native'
 import { Uniwind, useResolveClassNames, useUniwind } from 'uniwind'
 
 const g = globalThis as { __q6boot?: number }
@@ -31,6 +32,11 @@ const C = {
     pressText: 'text-white font-medium',
     disabled: 'w-40 h-12 items-center justify-center rounded-xl bg-blue-600 disabled:bg-gray-400 disabled:opacity-40 disabled:w-32',
     bp: 'w-20 h-8 bg-pink-500 md:w-64 md:bg-violet-600',
+    probeRow: 'flex-row gap-2',
+    // a platform variant: 48 wide on iOS, 56 on Android
+    plat: 'w-10 h-6 bg-teal-500 ios:w-12 android:w-14',
+    // calc() with units: 2rem + 6px = 38
+    calc: 'h-6 w-[calc(2rem+6px)] bg-orange-500',
     border: 'self-start border border-dashed border-gray-300 ml-3 pl-3 pr-4 py-1',
     themeRow: 'flex-row flex-wrap gap-2',
     themeBtn: 'px-3 py-2 rounded-md bg-gray-200 dark:bg-gray-700 border border-gray-400',
@@ -60,6 +66,8 @@ export default function Q6() {
     const renders = useRef(0)
     renders.current += 1
     const { width, height } = useWindowDimensions()
+    // The device's colour scheme, shown so that a flow can wait until the app has the new system setting.
+    const scheme = useColorScheme()
     useEffect(() => {
         log(`theme ${theme} adaptive=${hasAdaptiveThemes} boot=${BOOT} renders=${renders.current}`)
     }, [theme, hasAdaptiveThemes])
@@ -75,7 +83,13 @@ export default function Q6() {
                 uniwind on native
             </Text>
             <Text testID="q6-sub" className={C.sub}>{`theme: ${theme}`}</Text>
+            <Text testID="q6-scheme">{`scheme:${String(scheme)}`}</Text>
+            <Text testID="q6-md">{`md:${width >= 768 ? 'yes' : 'no'}`}</Text>
             <View testID="q6-bp" className={C.bp} onLayout={onLayout('bp')} />
+            <View className={C.probeRow}>
+                <View testID="q6-plat" className={C.plat} onLayout={onLayout('plat')} />
+                <View testID="q6-calc" className={C.calc} onLayout={onLayout('calc')} />
+            </View>
             <View testID="q6-card" className={C.card} onLayout={onLayout('card')}>
                 <View className={C.badge}>
                     <Text className={C.badgeText}>badge</Text>

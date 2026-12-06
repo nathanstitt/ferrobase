@@ -1,6 +1,8 @@
-// react-native-gesture-handler 3 on a device: a tap gesture of the legacy API (`Gesture.Tap()`) goes through
-// `getShadowNodeFromRef`, the function that Ferrobase's in-memory patch guards. The probe shows `ok:gesture` after
-// its first render, or `err:gesture` when the detector throws; each tap shows `tap:<n>`.
+// react-native-gesture-handler 3 on a device: a tap gesture of the legacy API (`Gesture.Tap()`) through the native
+// module and the JS of the bundle. It does not prove Ferrobase's in-memory patch of `getShadowNodeFromRef`: in 3.5.0
+// the only caller of that function is under `__DEV__`, so a release bundle does not call it (the patch matters in
+// dev mode). The probe shows `ok:gesture` after its first render, or `err:gesture` when the detector throws; each
+// tap shows `tap:<n>`.
 import { Component, type ReactNode, useState } from 'react'
 import { Text, View } from 'react-native'
 import { Gesture, GestureDetector, GestureHandlerRootView } from 'react-native-gesture-handler'

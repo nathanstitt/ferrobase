@@ -3,7 +3,7 @@ import { Link } from 'one'
 import { useState } from 'react'
 import { Image, type ImageSourcePropType, Pressable, Text, View } from 'react-native'
 import logo from '../assets/logo.png'
-import { bytecodeVersion } from '../lib/app-log'
+import { bytecodeVersion, unsetEnv } from '../lib/app-log'
 import { buildLabel } from '../lib/build-label'
 import { platformName } from '../lib/platform'
 
@@ -28,6 +28,7 @@ export default function Home() {
             </Pressable>
             <Text testID="lazy-result">{lazy}</Text>
             <Text testID="build-label">{`build:${buildLabel}`}</Text>
+            <Text testID="env-result">{`env:${unsetEnv}`}</Text>
             <Link testID="go-second" href="/second">
                 <Text>Second</Text>
             </Link>
@@ -42,6 +43,9 @@ export default function Home() {
             </Link>
             <Link testID="go-gesture" href="/gesture">
                 <Text>Gesture</Text>
+            </Link>
+            <Link testID="go-assets" href="/assets">
+                <Text>Assets</Text>
             </Link>
             <Link testID="go-depfix" href="/depfix">
                 <Text>Depfix</Text>

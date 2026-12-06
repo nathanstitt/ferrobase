@@ -64,6 +64,8 @@ export default function NativeViews() {
             </Probe>
             <Probe name="modal-open">
                 <Text>{shown ? 'modal:onShow' : 'modal:notShown'}</Text>
+                {/* the open modal takes the touches; a flow waits for this text before it taps */}
+                <Text>{modalOpen ? 'modal-state:open' : 'modal-state:closed'}</Text>
                 <Modal visible={modalOpen} transparent animationType="none" onShow={() => setShown(true)}>
                     <View style={{ marginTop: 600, alignItems: 'center' }}>
                         <Text>modal:shown</Text>

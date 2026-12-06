@@ -7,6 +7,10 @@ export const bytecodeVersion = (globalThis as HermesGlobal).HermesInternal?.getR
 
 export const log = (message: string) => console.error(`[fixture] ${message}`)
 
+// A name that no build defines: the native build's fallback define (`process.env` → `{}`) makes it `undefined`,
+// where a missing `process` would throw. Ferrobase warns about it (`env_not_public`); the runner expects that warning.
+export const unsetEnv = String(process.env.FIXTURE_NOT_SET)
+
 let started = false
 // One line at each start of a JS context. On an embedded launch, updateId is the `id` of the embedded manifest,
 // which build-binaries.sh sets to the bundle id of `ferrobase build-native`.
@@ -18,4 +22,5 @@ export function logStart() {
         `start updateId=${String(u.updateId)} embedded=${String(u.isEmbeddedLaunch)} ` +
             `runtimeVersion=${String(u.runtimeVersion)} hbc=${String(bytecodeVersion)}`,
     )
+    log(`env FIXTURE_NOT_SET=${unsetEnv}`)
 }

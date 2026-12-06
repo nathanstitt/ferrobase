@@ -1,0 +1,7 @@
+# Q6: the screen is open; tap the theme button ${THEME} (Uniwind.setTheme at run time).
+appId: ${APP_ID}
+---
+- tapOn:
+    id: "q6-theme-${THEME}"
+- assertVisible: "theme: ${EXPECT}"
+- runFlow: mark.yaml

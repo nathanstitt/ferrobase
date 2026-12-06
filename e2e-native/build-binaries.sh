@@ -1,6 +1,13 @@
 #!/bin/bash
 # build-binaries.sh <ios|android> — the release binary of the native e2e fixture (e2e-native/fixture).
 #
+# Usage (macOS, from any directory; run the two platforms one after the other, not at the same time):
+#   CARGO_HOME=... e2e-native/build-binaries.sh ios
+#   JAVA_HOME=<JDK 17> ANDROID_HOME=<Android SDK> e2e-native/build-binaries.sh android
+# Then run the flows with e2e-native/run.sh <ios|android>. Build the binary again when run.sh says that it is
+# missing or stale: after a change of the fixture's native side (its fingerprint) or, on Android, of its images and
+# other assets (they are resources of the APK).
+#
 # The binary embeds the bundle of `ferrobase build-native` (Hermes bytecode), not One's Metro bundle:
 #   iOS      bin/Fixture-release.app   (simulator, arm64 and x86_64; main.jsbundle = bundle.hbc)
 #   Android  bin/fixture-release.apk   (four ABIs, signed with the generated project's debug keystore)
@@ -31,6 +38,9 @@ LOGS="$HERE/out/logs"
 FERROBASE="$REPO/target/debug/ferrobase"
 NEED_GB=18
 
+# macOS only: the iOS build needs Xcode, and the commands below use the macOS forms (df -g, plutil, codesign).
+# The Android half could run on Linux, but it is not tested there, so the script stops.
+[ "$(uname -s)" = Darwin ] || { echo "error: build-binaries.sh runs on macOS only (Xcode, df -g, plutil)" >&2; exit 1; }
 FREE_GB=$(df -g "$HERE" | awk 'NR == 2 { print $4 }')
 echo "free disk: ${FREE_GB} GB (a native build needs about ${NEED_GB} GB)"
 if [ "$FREE_GB" -lt "$NEED_GB" ]; then
@@ -39,6 +49,11 @@ if [ "$FREE_GB" -lt "$NEED_GB" ]; then
 fi
 if [ "$PLATFORM" = android ]; then
     [ -n "${JAVA_HOME:-}" ] || { echo "error: set JAVA_HOME to a JDK 17 (Gradle)" >&2; exit 1; }
+    JAVA_RELEASE=$(sed -n 's/^JAVA_VERSION="\(.*\)"$/\1/p' "$JAVA_HOME/release" 2>/dev/null || true)
+    case "$JAVA_RELEASE" in
+        17 | 17.*) ;;
+        *) echo "error: JAVA_HOME ($JAVA_HOME) is not a JDK 17 (its release file says '${JAVA_RELEASE:-nothing}')" >&2; exit 1 ;;
+    esac
     [ -n "${ANDROID_HOME:-}" ] || { echo "error: set ANDROID_HOME to the Android SDK" >&2; exit 1; }
 fi
 mkdir -p "$BIN" "$LOGS"
@@ -54,6 +69,21 @@ step "clean install of the fixture"
 cd "$FIXTURE"
 rm -rf node_modules
 pnpm install --frozen-lockfile
+# From here on, node_modules can be changed: `one prebuild` writes One's dependency patches into it (each patched
+# file keeps a `*.vxrn.original` copy), and Gradle writes `android/build` and `.cxx` directories into the native
+# packages. When the script stops before its own clean install at the end, the trap makes the clean install, so
+# that the Rust tests and the next run read the packages as pnpm installed them.
+restore_node_modules() {
+    status=$?
+    if [ "$status" != 0 ]; then
+        echo "== the script failed (exit $status): restore a clean install of the fixture" >&2
+        (cd "$FIXTURE" && rm -rf node_modules && pnpm install --frozen-lockfile > /dev/null) \
+            || echo "error: the clean install failed; run 'rm -rf node_modules && pnpm install --frozen-lockfile' in $FIXTURE" >&2
+    fi
+    exit "$status"
+}
+trap restore_node_modules EXIT
+trap 'exit 130' INT TERM
 
 step "fingerprint and bundle (no Node in the build: PATH has only the system directories)"
 RV=$(env PATH=/usr/bin:/bin "$FERROBASE" fingerprint --app "$FIXTURE" --platform "$PLATFORM")
@@ -96,8 +126,11 @@ if [ "$PLATFORM" = ios ]; then
     cmp "$OUT/bundle.hbc" "$DST/main.jsbundle"
     [ "$(plutil -extract OneUpdatesRuntimeVersion raw "$DST/Info.plist")" = "$RV" ] \
         || { echo "error: Info.plist OneUpdatesRuntimeVersion is not $RV" >&2; exit 1; }
-    ! plutil -extract OneUpdatesURL raw "$DST/Info.plist" > /dev/null 2>&1 \
-        || { echo "error: the app has an update URL" >&2; exit 1; }
+    # The whole plist first (a plutil failure stops the script), then the test of its text.
+    PLIST_JSON=$(plutil -convert json -o - "$DST/Info.plist")
+    case "$PLIST_JSON" in
+        *'"OneUpdatesURL"'*) echo "error: the app has an update URL" >&2; exit 1 ;;
+    esac
     codesign --verify "$DST"
 else
     step "gradle (assembleRelease)"
@@ -119,7 +152,8 @@ GRADLE
     mkdir -p "$ASSETS"
     cp "$OUT/bundle.hbc" "$ASSETS/index.android.bundle"
     printf '%s' "$EMBEDDED" > "$ASSETS/one-updates-embedded.json"
-    for dir in "$OUT"/drawable-*; do
+    # The assets of build-native are Android resources: images in drawable-<density>/, other types in raw/.
+    for dir in "$OUT"/drawable-* "$OUT"/raw; do
         [ -d "$dir" ] || continue
         mkdir -p "app/src/main/res/$(basename "$dir")"
         cp "$dir"/* "app/src/main/res/$(basename "$dir")/"
@@ -135,16 +169,24 @@ GRADLE
     unzip -p "$DST" assets/index.android.bundle | cmp - "$OUT/bundle.hbc"
     [ "$(unzip -p "$DST" assets/one-updates-embedded.json)" = "$EMBEDDED" ] \
         || { echo "error: the APK's embedded manifest is not the one of this script" >&2; exit 1; }
-    AAPT2=$(ls -d "$ANDROID_HOME"/build-tools/*/aapt2 | tail -1)
+    # The newest build-tools by version order (a text sort puts 9.0.0 after 36.0.0).
+    BUILD_TOOLS=$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)
+    AAPT2="$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2"
     "$AAPT2" dump resources "$DST" > "$LOGS/android-resources.txt"
     grep -A1 "string/one_updates_runtime_version" "$LOGS/android-resources.txt" | grep -q "\"$RV\"" \
         || { echo "error: the APK's runtime version is not $RV" >&2; exit 1; }
-    for image in "$OUT"/drawable-*/*; do
-        grep -q " drawable/$(basename "${image%.*}")$" "$LOGS/android-resources.txt" \
-            || { echo "error: the APK has no resource for $image" >&2; exit 1; }
+    for asset in "$OUT"/drawable-*/* "$OUT"/raw/*; do
+        [ -e "$asset" ] || continue
+        kind=drawable
+        [ "$(basename "$(dirname "$asset")")" = raw ] && kind=raw
+        grep -q " $kind/$(basename "${asset%.*}")$" "$LOGS/android-resources.txt" \
+            || { echo "error: the APK has no $kind resource for $asset" >&2; exit 1; }
     done
-    ! "$AAPT2" dump xmltree --file AndroidManifest.xml "$DST" | grep -q "dev.onejs.updates.url" \
-        || { echo "error: the APK has an update URL" >&2; exit 1; }
+    # The manifest first (an aapt2 failure stops the script), then the test of its text.
+    MANIFEST_TREE=$("$AAPT2" dump xmltree --file AndroidManifest.xml "$DST")
+    case "$MANIFEST_TREE" in
+        *dev.onejs.updates.url*) echo "error: the APK has an update URL" >&2; exit 1 ;;
+    esac
 fi
 echo "native build: $(( $(date +%s) - START )) s"
 
