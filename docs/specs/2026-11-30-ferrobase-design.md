@@ -602,6 +602,14 @@ Sub-project 1 is built in five parts. Each part has its own spec, plan and build
 | 1d | FTS5 behind the engine interface | 1a | |
 | 1e | Other services: files, email, push, jobs, backups, ACME, configuration, secrets | 1a, 1c | |
 
+Sub-project 3 is built in three parts. Each part has its own spec, plan and build. The spec of the shape of all three and of part 3a is `docs/specs/2026-12-06-js-runtime-3-design.md`.
+
+| Part | Contents | Depends on | State |
+|---|---|---|---|
+| 3a | Runtime pool, the server bundle, limits, the database primitive, record hooks (`guard`, `before`, `beforeCommit`, `after`), jobs, `log` | 1b, 5a | |
+| 3b | HTTP routes (also public routes with a token or a one-time code, upload and download), `fetch` and the other WinterTC globals, KV, cron, the test harness | 3a; 1c for the caller of a route; 1e for files | |
+| 3c | Registries and listeners | 3a, 3b | |
+
 ### Spike results (sub-project 0)
 
 The spike built a small One app with a Rust tool and no Node, and ran it on web, an iOS simulator and an Android emulator. The answers are in `spike/answers/` on the branch `spike`.
