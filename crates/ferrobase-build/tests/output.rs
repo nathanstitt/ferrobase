@@ -259,6 +259,57 @@ async fn assert_deterministic(what: &str, make: impl Fn(&Path), source_maps: Sou
     assert!(a.contains_key("build.json"));
 }
 
+/// An app with `count` components, each in its own file under `lib/cards/`, that React Compiler compiles (a
+/// memo block, an outlined callback, a skipped function in each tenth file), and a page that uses them all.
+fn many_components_app(app: &Path, count: usize) {
+    fixture_app("fixture-routes", app);
+    let mut imports = String::new();
+    let mut uses = String::new();
+    for n in 0..count {
+        let skipped = if n % 10 == 0 { "    const renders = useRef(0)\n    renders.current += 1\n" } else { "" };
+        write(
+            app,
+            &format!("lib/cards/card{n}.tsx"),
+            format!(
+                "import {{ useRef, useState }} from 'react'\nimport {{ Text }} from 'react-native'\n\nexport function Card{n}({{ title }}: {{ title: string }}) {{\n{skipped}    const [count, setCount] = useState({n})\n    const label = `MARKER_CARD_{n} ${{title}}`\n    return <Text onPress={{() => setCount((c) => c + {n})}}>{{label}} {{count}}</Text>\n}}\n"
+            ),
+        );
+        imports.push_str(&format!("import {{ Card{n} }} from '../lib/cards/card{n}'\n"));
+        uses.push_str(&format!("            <Card{n} title=\"{n}\" />\n"));
+    }
+    write(
+        app,
+        "app/cards.tsx",
+        format!(
+            "{imports}import {{ View }} from 'react-native'\n\nexport default function Cards() {{\n    return (\n        <View>\n{uses}        </View>\n    )\n}}\n"
+        ),
+    );
+}
+
+/// React Compiler on 41 files that Rolldown transforms in parallel: two builds give the same bytes (the code, the
+/// maps and `build.json`) and the same report.
+#[tokio::test]
+async fn two_builds_with_react_compiler_on_many_files_are_byte_identical_with_one_report() {
+    const COUNT: usize = 40;
+    let first_root = tempfile::tempdir().unwrap();
+    let second_root = tempfile::tempdir().unwrap();
+    let (first_app, second_app) = (first_root.path().join("app"), second_root.path().join("deeper/other-app"));
+    many_components_app(&first_app, COUNT);
+    many_components_app(&second_app, COUNT);
+    let options = options(true, SourceMaps::Served);
+    let first = ferrobase_build::build_web(&first_app, &first_root.path().join("out"), &options).await.unwrap();
+    let second = ferrobase_build::build_web(&second_app, &second_root.path().join("out"), &options).await.unwrap();
+    let report = &first.react_compiler;
+    assert!(report.compiled_files > u64::try_from(COUNT).unwrap(), "the cards are not compiled: {report:?}");
+    assert_eq!(report.skipped_functions, 4, "{report:?}");
+    let (a, b) = (walk(&first_root.path().join("out")), walk(&second_root.path().join("out")));
+    assert!(a.keys().filter(|n| n.ends_with(".js.map")).count() > 3, "the build wrote no maps");
+    assert_same_trees("react compiler", &a, &b);
+    assert_eq!(first.manifest, second.manifest);
+    assert_eq!(first.react_compiler, second.react_compiler);
+    assert_eq!(first.warnings, second.warnings);
+}
+
 /// The recorded build id of the routes fixture, minified, with served source maps.
 const RECORDED_BUILD_ID: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixture-routes-build-id.txt");
 
@@ -848,6 +899,85 @@ async fn code_inside_a_compiled_function_maps_to_its_exact_place() {
     // A name that a test of a slot reads has the place of the code that uses it: `title` of `{title}`.
     let (line, column) = find_in(&code, &["if ($[3] !== title)"]);
     assert_eq!(source_at((line, column + 13)), page("title}</Text>"), "the dependency `title`");
+}
+
+/// Two components that are no function declarations, each with a callback that the web build outlines, a memo
+/// block with two dependencies, and code after it.
+const ARROWS_PAGE: &str = "import { memo, useState } from 'react'
+import { Text, View } from 'react-native'
+
+export const ArrowCard = ({ title }: { title: string }) => {
+    const [count, setCount] = useState(0)
+    return <Text onPress={() => setCount((c) => c + 1)}>MARKER_ARROW {title} {count}</Text>
+}
+
+export const afterArrow = 'MARKER_AFTER_ARROW'
+
+export const MemoCard = memo(({ title }: { title: string }) => {
+    const [count, setCount] = useState(0)
+    return <Text onPress={() => setCount((c) => c * 2)}>MARKER_MEMO {title} {count}</Text>
+})
+
+export const afterMemo = 'MARKER_AFTER_MEMO'
+
+export default function ArrowsPage() {
+    return (
+        <View>
+            <ArrowCard title=\"a\" />
+            <MemoCard title=\"b\" />
+        </View>
+    )
+}
+";
+
+/// In a `const` arrow component and an arrow in `memo`: code after the compiled function maps exactly again, an
+/// outlined `_temp` maps into the function where the app wrote the callback (line and column), and the compiler's
+/// test of a second memo slot has no source (it does not get the place of the first dependency).
+#[tokio::test]
+async fn an_arrow_component_and_a_memo_component_map_exactly_with_their_outlined_callbacks() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    fixture_app("fixture-routes", &app);
+    write(&app, "app/arrows.tsx", ARROWS_PAGE);
+    let out = root.path().join("out");
+    let result = ferrobase_build::build_web(&app, &out, &options(false, SourceMaps::Served)).await.unwrap();
+    let chunk = &result.manifest.routes["/arrows"];
+    let code = std::fs::read_to_string(out.join(chunk)).unwrap();
+    assert_eq!(code.matches("import_compiler_runtime.c)(").count(), 3, "the three components are not compiled:\n{code}");
+    let map_text = std::fs::read_to_string(out.join(format!("{chunk}.map"))).unwrap();
+    let sourcemap = oxc_sourcemap::SourceMap::from_json_string(&map_text).unwrap();
+    let table = sourcemap.generate_lookup_table();
+    // A consumer's lookup in the bundle's map: the last token at or before the place on its line.
+    let source_at = |(line, column): (u32, u32)| {
+        let token = sourcemap.lookup_token(&table, line, column)?;
+        let source = sourcemap.get_source(token.get_source_id()?)?;
+        Some((source.to_string(), token.get_src_line(), token.get_src_col()))
+    };
+    let page = |text: &str| {
+        let (line, column) = position(ARROWS_PAGE, ARROWS_PAGE.find(text).unwrap_or_else(|| panic!("{text}")));
+        Some(("app/arrows.tsx".to_string(), line, column))
+    };
+    let cases: [(&str, &[&str], _); 8] = [
+        ("the arrow's marker", &["\"MARKER_ARROW"], page("MARKER_ARROW")),
+        ("code after the arrow", &["const afterArrow = \"MARKER_AFTER_ARROW\""], page("export const afterArrow")),
+        ("the memo's marker", &["\"MARKER_MEMO"], page("MARKER_MEMO")),
+        ("code after the memo", &["const afterMemo = \"MARKER_AFTER_MEMO\""], page("export const afterMemo")),
+        ("the arrow's outlined callback", &["function _temp(c)"], page("(c) => c + 1")),
+        ("the body of the arrow's callback", &["c + 1;\n}"], page("c + 1")),
+        ("the memo's outlined callback", &["function _temp2(c)"], page("(c) => c * 2")),
+        ("the body of the memo's callback", &["c * 2;\n}"], page("c * 2")),
+    ];
+    for (what, texts, expected) in cases {
+        assert_eq!(source_at(find_in(&code, texts)), expected, "{what} ({texts:?})");
+    }
+    // The test of the second slot, `$[k] !== title` after `$[j] !== count ||`: no source, in each component.
+    let mut tests = 0;
+    for (offset, _) in code.match_indices(" || $[") {
+        let (line, column) = position(&code, offset + 4);
+        assert_eq!(source_at((line, column)), None, "the second slot test at {line}:{column}");
+        tests += 1;
+    }
+    assert!(tests >= 2, "no test of two memo slots:\n{code}");
 }
 
 /// The source, line and column (from 0) to which the map of the chunk that holds `marker` maps the marker.

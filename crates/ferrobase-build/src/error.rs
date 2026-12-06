@@ -336,13 +336,30 @@ pub enum BuildError {
         /// What is wrong, with the file first (`package.json: …`).
         reason: String,
     },
-    /// React Compiler is on and the app's React is older than 19, which has no `react/compiler-runtime`.
+    /// React Compiler is on and the app's React cannot run its output: React older than 19, or a React with no
+    /// `react/compiler-runtime` that exports `c`.
     #[error(
-        "React Compiler needs React 19 or later (the module react/compiler-runtime); the app has React {version}. Use React 19, or turn the compiler off: \"ferrobase\": {{ \"reactCompiler\": false }} in package.json, or --no-react-compiler"
+        "React Compiler needs React 19 or later, with the module react/compiler-runtime and its export `c`; the app has React {version}, which {problem}. Use React 19, or turn the compiler off: \"ferrobase\": {{ \"reactCompiler\": false }} in package.json, or --no-react-compiler"
     )]
     ReactCompilerReact {
         /// The `version` of the app's `react` package.
         version: String,
+        /// What is wrong with it, as the end of a sentence (`is older than 19`).
+        problem: String,
+    },
+    /// React Compiler compiled a file whose directory finds another `react` package than the app's: the file's
+    /// import of `react/compiler-runtime` resolves from that directory.
+    #[error(
+        "React Compiler compiled {file}, which imports react/compiler-runtime from its own directory, where react is {other}; the app's react is {app_react}. A build has one copy of React: let the package use the app's react (make react a peer dependency of the package and install again), or turn the compiler off: \"ferrobase\": {{ \"reactCompiler\": false }} in package.json, or --no-react-compiler"
+    )]
+    ReactCompilerOtherReact {
+        /// The compiled file, as the report names it.
+        file: String,
+        /// The `react` package of the file's directory: `React <version> at <path from the app>`, or
+        /// `not installed`.
+        other: String,
+        /// The app's `react` package, in the same form.
+        app_react: String,
     },
 }
 
@@ -394,6 +411,7 @@ impl BuildError {
             BuildError::NativeAppName { .. } => "native_app_name",
             BuildError::ReactCompilerConfig { .. } => "react_compiler_config",
             BuildError::ReactCompilerReact { .. } => "react_compiler_react_version",
+            BuildError::ReactCompilerOtherReact { .. } => "react_compiler_other_react",
         }
     }
 
@@ -439,7 +457,8 @@ impl BuildError {
             | BuildError::NativeTransform { file, .. }
             | BuildError::StalePatch { file, .. }
             | BuildError::PatchPackage { file, .. }
-            | BuildError::NativeAsset { file, .. } => vec![whole(Some(file))],
+            | BuildError::NativeAsset { file, .. }
+            | BuildError::ReactCompilerOtherReact { file, .. } => vec![whole(Some(file))],
             BuildError::ServerCodeImported { importer, .. }
             | BuildError::UnsupportedImport { importer, .. }
             | BuildError::FileRefused { importer, .. } => vec![whole(Some(importer))],
@@ -525,7 +544,8 @@ mod tests {
             BuildError::Fingerprint { reason: text() },
             BuildError::NativeAppName { reason: text() },
             BuildError::ReactCompilerConfig { reason: text() },
-            BuildError::ReactCompilerReact { version: text() },
+            BuildError::ReactCompilerReact { version: text(), problem: text() },
+            BuildError::ReactCompilerOtherReact { file: text(), other: text(), app_react: text() },
         ];
         // Compile-time check that the list is complete: this match names every variant.
         for error in &all {
@@ -569,7 +589,8 @@ mod tests {
                 | BuildError::Fingerprint { .. }
                 | BuildError::NativeAppName { .. }
                 | BuildError::ReactCompilerConfig { .. }
-                | BuildError::ReactCompilerReact { .. } => {}
+                | BuildError::ReactCompilerReact { .. }
+                | BuildError::ReactCompilerOtherReact { .. } => {}
             }
         }
         all

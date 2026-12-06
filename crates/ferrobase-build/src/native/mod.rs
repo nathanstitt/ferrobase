@@ -515,16 +515,16 @@ struct NativeInputs<'a> {
 /// on the compiler's output.
 ///
 /// The compiler runs first, on the module as the app wrote it: it finds a component by its JSX and hooks, and
-/// it must read a worklet before the worklets transform makes it a factory. It does not read a module that the
-/// native build reads as Flow ([`is_flow_module`]): with a `@flow` comment (also the step's own test) or a Flow
-/// spec with no comment, whose types the compiler's parser refuses. A spec in TypeScript is read; the compiler
-/// keeps the props interface and the `codegenNativeComponent` call, which are outside each function, so the
-/// codegen reads them after it. One's patches and uniwind's edits are for files of `node_modules`, which the
-/// compiler never reads.
+/// it must read a worklet before the worklets transform makes it a factory. It does not read a Flow file: the
+/// step itself does not read a file with a Flow pragma and counts it, as on the web; and a Flow spec with no
+/// pragma (the codegen reads a spec that is not TypeScript as Flow) does not get to the step, because the
+/// compiler's parser refuses its types. A spec in TypeScript is read; the compiler keeps the props interface and
+/// the `codegenNativeComponent` call, which are outside each function, so the codegen reads them after it. One's
+/// patches and uniwind's edits are for files of `node_modules`, which the compiler never reads.
 ///
 /// # Errors
 ///
-/// A [`BuildError::NativeTransform`] of the SWC step that failed.
+/// A [`BuildError::NativeTransform`] of the SWC step that failed, or the error of [`Step::run`].
 pub(crate) fn source_transforms(
     step: Option<&Step>,
     id: &str,
@@ -532,7 +532,8 @@ pub(crate) fn source_transforms(
     worklets_version: Option<&str>,
     file: impl FnOnce() -> String,
 ) -> Result<Option<String>, BuildError> {
-    let compiled = step.filter(|_| !is_flow_module(id, code)).and_then(|step| step.run(id, code));
+    let flow_spec = swc::is_codegen_spec(id, code) && swc::is_flow_spec(id);
+    let compiled = step.filter(|_| !flow_spec).map(|step| step.run(id, code)).transpose()?.flatten();
     let code = compiled.as_ref().map_or(code, |module| module.code.as_str());
     match module_transforms(id, code, worklets_version, file)? {
         Some(code) => Ok(Some(code)),

@@ -485,7 +485,16 @@ impl Plugin for OneEntryPlugin {
                 self.env_report.lock().unwrap_or_else(std::sync::PoisonError::into_inner).add(&file, &uses, &self.defined);
             }
         }
-        if let Some(module) = self.react_compiler.as_ref().and_then(|step| step.run(args.id, code)) {
+        let compiled = match self.react_compiler.as_ref().map(|step| step.run(args.id, code)).transpose() {
+            Ok(compiled) => compiled.flatten(),
+            Err(error) => {
+                let message = error.to_string();
+                let key = display_name(&self.app, Path::new(args.id));
+                self.unsupported.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, error));
+                return Err(anyhow::anyhow!(message));
+            }
+        };
+        if let Some(module) = compiled {
             let map = module.map.map_or(HookTransformOutputMap::Null, Into::into);
             return Ok(Some(HookTransformOutput { code: Some(module.code), map, ..Default::default() }));
         }

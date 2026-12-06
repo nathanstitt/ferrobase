@@ -2,7 +2,7 @@
 //! the step compiles, its place before Rolldown's TypeScript and JSX transform, and the report.
 use std::path::{Path, PathBuf};
 
-use ferrobase_build::{BuildOptions, Bytecode, Cancel, NativeOptions, Platform, ReactCompiler, build_native, build_web};
+use ferrobase_build::{BuildOptions, Bytecode, Cancel, NativeOptions, Platform, ReactCompiler, SourceMaps, build_native, build_web};
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
@@ -573,4 +573,160 @@ async fn the_native_step_reads_app_and_package_source_only() {
     for marker in ["MARKER_PACKAGE", "MARKER_LINKED_ONLY", "MARKER_DEPENDENCY"] {
         assert!(bundle.contains(marker), "{marker} is not in the bundle");
     }
+}
+
+// Source maps.
+
+fn map_of(out: &Path, name: &str) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(out.join(format!("{name}.map"))).unwrap()).unwrap()
+}
+
+fn sources_of(map: &serde_json::Value) -> Vec<String> {
+    map["sources"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect()
+}
+
+/// The line and the column (bytes), from 0, of the byte `offset` of `text`.
+fn position(text: &str, offset: usize) -> (u32, u32) {
+    let line = text[..offset].matches('\n').count();
+    let column = offset - text[..offset].rfind('\n').map_or(0, |n| n + 1);
+    (u32::try_from(line).unwrap(), u32::try_from(column).unwrap())
+}
+
+/// The source and the source line (from 1) that the map gives for the first place of `marker` in the chunk that
+/// holds it.
+fn source_line_of(out: &Path, marker: &str) -> (String, u32) {
+    let chunk = walkdir::WalkDir::new(out.join("assets"))
+        .sort_by_file_name()
+        .into_iter()
+        .filter_map(Result::ok)
+        .find(|e| e.path().extension().is_some_and(|x| x == "js") && std::fs::read_to_string(e.path()).unwrap().contains(marker))
+        .unwrap_or_else(|| panic!("no chunk holds {marker}"));
+    let code = std::fs::read_to_string(chunk.path()).unwrap();
+    let (line, column) = position(&code, code.find(marker).unwrap());
+    let map_text = std::fs::read_to_string(format!("{}.map", chunk.path().display())).unwrap();
+    let map = oxc_sourcemap::SourceMap::from_json_string(&map_text).unwrap();
+    let table = map.generate_lookup_table();
+    let token = map.lookup_token(&table, line, column).unwrap_or_else(|| panic!("no token at {marker}"));
+    let source = token.get_source_id().unwrap_or_else(|| panic!("the token at {marker} has no source"));
+    (map.get_source(source).unwrap().to_string(), token.get_src_line() + 1)
+}
+
+fn line_in(source: &str, marker: &str) -> u32 {
+    u32::try_from(source.lines().position(|l| l.contains(marker)).unwrap()).unwrap() + 1
+}
+
+/// The minified web build with maps: code of a compiled file maps to the file that the developer wrote, outside a
+/// component, inside a memo block of a compiled component and inside a function that the compiler left as it is.
+#[tokio::test]
+async fn the_map_of_a_compiled_file_points_at_the_source() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    fixture_app("fixture-react-compiler", &app);
+    let out = root.path().join("out");
+    let options = BuildOptions { minify: true, source_maps: SourceMaps::Served, ..Default::default() };
+    let output = build_web(&app, &out, &options).await.unwrap();
+    assert_eq!(output.react_compiler.compiled_files, 3, "the files must be compiled, or this test proves nothing");
+    let index = std::fs::read_to_string(app.join("app/index.tsx")).unwrap();
+    let memo = std::fs::read_to_string(app.join("app/memo.tsx")).unwrap();
+    // Outside a component: the compiler only prints this line again.
+    assert_eq!(
+        source_line_of(&out, "lab-marker-outside-a-component"),
+        ("app/index.tsx".to_string(), line_in(&index, "lab-marker-outside-a-component"))
+    );
+    // Inside a memo block of a compiled component.
+    assert_eq!(source_line_of(&out, "compiled-fixed"), ("app/memo.tsx".to_string(), line_in(&memo, "\"compiled-fixed\"")));
+    // Inside a function that the compiler left as it is.
+    assert_eq!(source_line_of(&out, "violator-fixed"), ("app/memo.tsx".to_string(), line_in(&memo, "\"violator-fixed\"")));
+    // The map holds the source that the developer wrote, not the compiler's output.
+    let mut found = 0;
+    for name in output.manifest.files.keys().filter(|name| name.ends_with(".js.map")) {
+        let map = map_of(&out, &name[..name.len() - 4]);
+        for (at, source) in sources_of(&map).iter().enumerate() {
+            if source == "app/memo.tsx" {
+                assert_eq!(map["sourcesContent"][at].as_str().unwrap(), memo);
+                found += 1;
+            }
+        }
+    }
+    assert!(found > 0, "no map names app/memo.tsx");
+}
+
+// Flow.
+
+/// Only a `@flow` or `@noflow` pragma in the comments before the first code keeps a file from the compiler, and
+/// the report counts those files, on the web and in the native build. The text `@flow` elsewhere (a string, a
+/// comment after code) does not.
+#[tokio::test]
+async fn a_flow_pragma_keeps_a_file_from_the_compiler_and_the_report_counts_it() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    fixture_app("fixture-react-compiler", &app);
+    let component = |name: &str| {
+        format!(
+            "import {{ useState }} from 'react'\nimport {{ Text }} from 'react-native'\n\nexport default function {name}() {{\n    const [n] = useState(0)\n    return <Text>{{`{name} ${{n}}`}}</Text>\n}}\n"
+        )
+    };
+    write(&app, "app/flow.tsx", format!("/**\n * A licence.\n */\n// @flow strict\n{}", component("Flow")));
+    write(&app, "app/noflow.tsx", format!("/* @noflow */\n{}", component("NoFlow")));
+    write(
+        &app,
+        "app/text.tsx",
+        format!("// See the docs of @flowtype.\n{}\nexport const note = 'a @flow file'\n// @flow\n", component("Text2")),
+    );
+    let web = build_web(&app, &root.path().join("web"), &plain()).await.unwrap().react_compiler;
+    // The fixture's 3 compiled files and `app/text.tsx`; `lib/render-log.ts` is unchanged.
+    assert_eq!((web.compiled_files, web.unchanged_files, web.flow_files), (4, 1, 2), "{web:?}");
+    let ios =
+        build_native(&app, &root.path().join("ios"), &native_options(Platform::Ios, ReactCompiler::FromApp)).await.unwrap().react_compiler;
+    assert_eq!(web, ios);
+}
+
+// The React of a package.
+
+/// A package that the app links from outside, with its own `node_modules/react` (React 18): the compiled file
+/// imports `react/compiler-runtime`, which resolves from the package's directory to another copy of React. The
+/// build refuses it with an error that names the package and the two copies.
+#[tokio::test]
+async fn a_package_with_its_own_react_is_an_error_that_names_it() {
+    let root = tempfile::tempdir().unwrap();
+    let root_path = root.path().canonicalize().unwrap();
+    let app = root_path.join("app");
+    let modules = example_modules();
+    copy_tree(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-react-compiler"), &app);
+    std::fs::create_dir_all(app.join("node_modules")).unwrap();
+    for entry in std::fs::read_dir(&modules).unwrap() {
+        let entry = entry.unwrap();
+        std::os::unix::fs::symlink(entry.path(), app.join("node_modules").join(entry.file_name())).unwrap();
+    }
+    std::os::unix::fs::symlink(&modules, root_path.join("node_modules")).unwrap();
+    let widgets = root_path.join("outside/widgets");
+    write(&widgets, "package.json", r#"{"name": "fixture-widgets", "type": "module", "main": "index.tsx"}"#);
+    write(
+        &widgets,
+        "index.tsx",
+        "import { useState } from 'react'\nimport { Text } from 'react-native'\n\nexport function Widget({ label }: { label: string }) {\n    const [n] = useState(0)\n    return <Text>{`${label} ${n}`}</Text>\n}\n",
+    );
+    // The package's own React 18: no `react/compiler-runtime`.
+    write(&widgets, "node_modules/react/package.json", r#"{"name": "react", "version": "18.3.1", "main": "index.js"}"#);
+    write(&widgets, "node_modules/react/index.js", "exports.useState = function (v) { return [v, function () {}] }\n");
+    std::fs::create_dir_all(app.join("packages")).unwrap();
+    std::os::unix::fs::symlink(&widgets, app.join("packages/widgets")).unwrap();
+    std::os::unix::fs::symlink(&widgets, app.join("node_modules/fixture-widgets")).unwrap();
+    write(
+        &app,
+        "app/index.tsx",
+        "import { Widget } from 'fixture-widgets'\n\nexport default function Home() {\n    return <Widget label=\"home\" />\n}\n",
+    );
+    let check = |error: ferrobase_build::BuildError| {
+        assert_eq!(error.code(), "react_compiler_other_react", "{error}");
+        let message = error.to_string();
+        for part in ["packages/widgets/index.tsx", "18.3.1", "19.3.0", "one copy of React"] {
+            assert!(message.contains(part), "{part} is not in: {message}");
+        }
+    };
+    check(build_web(&app, &root_path.join("web"), &plain()).await.unwrap_err());
+    check(build_native(&app, &root_path.join("ios"), &native_options(Platform::Ios, ReactCompiler::FromApp)).await.unwrap_err());
+    // With the compiler off, nothing imports the runtime.
+    let off = BuildOptions { react_compiler: ReactCompiler::Off, ..plain() };
+    build_web(&app, &root_path.join("off"), &off).await.unwrap();
 }

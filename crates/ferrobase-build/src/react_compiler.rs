@@ -3,15 +3,22 @@
 //!
 //! **The setting.** The option [`ReactCompiler::Off`] turns the step off. Else the app's `package.json` can
 //! turn it off with `"ferrobase": { "reactCompiler": false }`. An app with no `react` package has the step
-//! off. An app whose React is older than 19 is an error: the output imports `react/compiler-runtime`, which
-//! React 19 has.
+//! off. The output imports the function `c` of `react/compiler-runtime`, so the app's React must have that
+//! module with that export, and must be React 19 or later (or a prerelease build `0.0.0-…`); else the build
+//! stops with an error that names the version and what is missing.
 //!
 //! **The files.** App source and package source: a `.ts`, `.tsx`, `.js` or `.jsx` file that is app code
 //! (`web::is_app_code`), or that is below the canonical directory of a package of the app (`<app>/packages/*`,
-//! also through a link) with no `node_modules` below that directory. A file whose text holds `@flow` is not
-//! compiled. No file of `node_modules` is compiled. The compiler reads a file as the bundler does: a `.js` file
-//! with JSX in the native build, without JSX in the web build (where JSX in a `.js` file is Rolldown's syntax
-//! error).
+//! also through a link) with no `node_modules` below that directory. A Flow file is not compiled and the
+//! report counts it: a file with a `@flow` or `@noflow` pragma in the comments before its first code
+//! ([`has_flow_pragma`]). No file of `node_modules` is compiled. The compiler reads a file as the bundler does:
+//! a `.js` file with JSX in the native build, without JSX in the web build (where JSX in a `.js` file is
+//! Rolldown's syntax error).
+//!
+//! **One React.** A compiled file imports `react/compiler-runtime`, which the bundler resolves from the file's
+//! directory. When the `react` package that the file's directory finds is not the app's (a linked package with
+//! its own `node_modules/react`), the build stops with an error that names the file and the two copies: the
+//! runtime would come from another copy of React than the app's, or from none.
 //!
 //! **The order.** The plugin calls [`Step::run`] first on the module's text, before Rolldown removes
 //! TypeScript and JSX: the compiler finds a component by its JSX and its hooks. Its output keeps TypeScript
@@ -44,7 +51,7 @@ use ferrobase_react_compiler::{COMPILER_CRATE, COMPILER_VERSION, Input, Options,
 use crate::diagnostic::Diagnostic;
 use crate::error::BuildError;
 use crate::output::ReactCompiler;
-use crate::sources::{display, node_package_root};
+use crate::sources::{display, node_package_root, path_from};
 use crate::web::{is_app_code, split_query};
 
 /// The stack size of the thread of one compile: 64 MiB, room for about 8,000 levels of nested JSX in a debug
@@ -74,6 +81,9 @@ pub struct ReactCompilerReport {
     pub already_compiled_files: u64,
     /// The files on which the compiler failed as a whole; each one is built as it is and is a warning.
     pub failed_files: u64,
+    /// The app and package files that the compiler does not read because they are Flow files: a `@flow` or
+    /// `@noflow` pragma in the comments before their first code.
+    pub flow_files: u64,
     /// The functions that the compiler did not compile: the length of `skipped`.
     pub skipped_functions: u64,
     /// The functions that a `"use no memo"` directive (of the function or of its file) kept from the compiler.
@@ -161,8 +171,9 @@ pub(crate) enum Setting {
 ///
 /// [`BuildError::ReactCompilerConfig`] when the app's `package.json` is not JSON, its `ferrobase` is not an
 /// object, or `ferrobase.reactCompiler` is not `true` or `false`, or when the app's `react` has no valid
-/// `version`; [`BuildError::ReactCompilerReact`] when the app's React is older than 19; [`BuildError::Io`]
-/// when a file cannot be read.
+/// `version`; [`BuildError::ReactCompilerReact`] when the app's React is older than 19, or has no
+/// `react/compiler-runtime` with the export `c` ([`react_problem`]); [`BuildError::Io`] when a file cannot be
+/// read.
 pub(crate) fn setting(app: &Path, option: ReactCompiler) -> Result<Setting, BuildError> {
     if option == ReactCompiler::Off {
         return Ok(Setting::Off("off (option)"));
@@ -184,16 +195,112 @@ pub(crate) fn setting(app: &Path, option: ReactCompiler) -> Result<Setting, Buil
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(source) => return Err(BuildError::Io { action: "read", path, source }),
     }
-    let version = package_version(app, "react").map_err(|error| match error {
+    let version_error = |error| match error {
         VersionError::Read { path, source } => BuildError::Io { action: "read", path, source },
         VersionError::Invalid { path, reason } => BuildError::ReactCompilerConfig { reason: format!("{}: {reason}", display(app, &path)) },
-    })?;
-    let Some(version) = version else { return Ok(Setting::Off("off (no react)")) };
-    if major(&version).is_some_and(|major| major >= FIRST_REACT) {
-        Ok(Setting::On)
-    } else {
-        Err(BuildError::ReactCompilerReact { version })
+    };
+    let root = node_package_root(app, "react").map_err(|(path, source)| BuildError::Io { action: "read", path, source })?;
+    let Some(root) = root else { return Ok(Setting::Off("off (no react)")) };
+    let version = root_version(&root, "react").map_err(version_error)?;
+    match react_problem(&root, &version)? {
+        None => Ok(Setting::On),
+        Some(problem) => Err(BuildError::ReactCompilerReact { version, problem: problem.to_string() }),
     }
+}
+
+/// Why the React at `root`, of the version `version`, cannot run the compiler's output; `None` when it can.
+/// The output calls the function `c` of `react/compiler-runtime`. The test is that module itself (the
+/// prerelease builds of React 19 before the runtime have no such module), and the version: React 19 or later,
+/// or a prerelease build `0.0.0-…` (`0.0.0-experimental-…`), whose version names no release.
+///
+/// # Errors
+///
+/// A [`BuildError::Io`] when a file of the package cannot be read.
+fn react_problem(root: &Path, version: &str) -> Result<Option<&'static str>, BuildError> {
+    match major(version) {
+        Some(0) if version.starts_with("0.0.0-") => {}
+        Some(major) if major >= FIRST_REACT => {}
+        Some(_) => return Ok(Some("is older than 19")),
+        None => return Ok(Some("is not a version of React 19 or later")),
+    }
+    let Some(entry) = compiler_runtime(root)? else {
+        return Ok(Some("has no module react/compiler-runtime (an early prerelease of React 19)"));
+    };
+    let read =
+        |path: &Path| std::fs::read_to_string(path).map_err(|source| BuildError::Io { action: "read", path: path.to_path_buf(), source });
+    let text = read(&entry)?;
+    // React's module chooses a build of the runtime with `require('./cjs/…')`; each one must define `c`.
+    let mut texts = vec![text.clone()];
+    if let Some(dir) = entry.parent() {
+        for target in relative_requires(&text) {
+            let path = dir.join(target);
+            if path.is_file() {
+                texts.push(read(&path)?);
+            }
+        }
+    }
+    if texts.iter().any(|text| has_c_export(text)) { Ok(None) } else { Ok(Some("has a module react/compiler-runtime with no export `c`")) }
+}
+
+/// The file of `react/compiler-runtime` in the React package at `root`: the target of `./compiler-runtime` in
+/// its `exports` map (the `default` condition, else the first file), or `compiler-runtime.js` when the package
+/// has no `exports` map. `None` when the package has no such module.
+///
+/// # Errors
+///
+/// A [`BuildError::Io`] when `package.json` cannot be read; a `package.json` that is not JSON is no module.
+fn compiler_runtime(root: &Path) -> Result<Option<PathBuf>, BuildError> {
+    let path = root.join("package.json");
+    let text = std::fs::read_to_string(&path).map_err(|source| BuildError::Io { action: "read", path: path.clone(), source })?;
+    let package: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+    let file = match package.get("exports") {
+        Some(exports) => {
+            let mut target = exports.get("./compiler-runtime");
+            while let Some(serde_json::Value::Object(conditions)) = target {
+                target = conditions.get("default").or_else(|| conditions.values().next());
+            }
+            match target.and_then(serde_json::Value::as_str) {
+                Some(file) => root.join(file),
+                None => return Ok(None),
+            }
+        }
+        None => root.join("compiler-runtime.js"),
+    };
+    Ok(file.is_file().then_some(file))
+}
+
+/// The relative targets of `require('./…')` in `text`, with `.js` added to a target with no extension.
+fn relative_requires(text: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    for (at, _) in text.match_indices("require(") {
+        let rest = &text[at + "require(".len()..];
+        let Some(quote) = rest.chars().next().filter(|c| matches!(c, '\'' | '"')) else { continue };
+        let Some(end) = rest[1..].find(quote) else { continue };
+        let target = &rest[1..=end];
+        if target.starts_with("./") {
+            let has_extension = Path::new(target).extension().is_some();
+            targets.push(if has_extension { target.to_string() } else { format!("{target}.js") });
+        }
+    }
+    targets
+}
+
+/// Whether the module text `text` exports a binding `c`: `exports.c =` (CommonJS, as React ships it),
+/// `export function c`, `export const c`/`let`/`var`, or `c` in an `export { … }` list.
+fn has_c_export(text: &str) -> bool {
+    let compact: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.contains("exports.c =") || compact.contains("exports.c=") {
+        return true;
+    }
+    for head in ["export function c(", "export function c (", "export const c ", "export const c=", "export let c ", "export var c "] {
+        if compact.contains(head) {
+            return true;
+        }
+    }
+    compact.match_indices("export {").any(|(at, _)| {
+        let list = compact[at + "export {".len()..].split('}').next().unwrap_or("");
+        list.split(',').map(str::trim).any(|item| item == "c" || item.ends_with(" as c"))
+    })
 }
 
 /// The first number of a version (`19` of `19.3.0`), or `None` when the version does not start with a number.
@@ -230,12 +337,21 @@ pub(crate) enum VersionError {
 pub(crate) fn package_version(app: &Path, name: &str) -> Result<Option<String>, VersionError> {
     let root = node_package_root(app, name).map_err(|(path, source)| VersionError::Read { path, source })?;
     let Some(root) = root else { return Ok(None) };
+    root_version(&root, name).map(Some)
+}
+
+/// The `version` of the package `name` whose root is `root`.
+///
+/// # Errors
+///
+/// As [`package_version`].
+fn root_version(root: &Path, name: &str) -> Result<String, VersionError> {
     let path = root.join("package.json");
     let text = std::fs::read_to_string(&path).map_err(|source| VersionError::Read { path: path.clone(), source })?;
     let invalid = |reason: String| VersionError::Invalid { path: path.clone(), reason };
     let package: serde_json::Value = serde_json::from_str(&text).map_err(|e| invalid(format!("is not JSON: {e}")))?;
     match package.get("version").and_then(serde_json::Value::as_str) {
-        Some(version) => Ok(Some(version.to_string())),
+        Some(version) => Ok(version.to_string()),
         None => Err(invalid(format!("has no version; reinstall {name}"))),
     }
 }
@@ -253,37 +369,153 @@ pub(crate) struct Module {
 /// The compiler's map (JSON) of `compiled` as Rolldown reads it: its one source is the module `id` (the
 /// compiler names it as the app shows it), with `source` as its content.
 ///
-/// Places inside a compiled function: the compiler (vendored from Oxc 0.158.0) gives each statement, call, JSX
-/// element and name that it took from the source the place of that source, also in an outlined `_temp`
-/// function (the place where the app wrote it). The code that it writes itself (the memo cache call
-/// `const $ = _c(n)`, the test of a slot `if ($[0] !== x)`, the stores `$[0] = x`, `} else {`) has no source.
-/// The compiler gives it no token, so the step gives it one with no source: at the first character of each line
-/// whose code starts before the line's first token (a line with no token, or `if ($[0] !== x)`, whose first
-/// token is the dependency `x`). Without it, a lookup at that code gives the token before it or the next token
-/// on its line, which is the place of other code: `const $ = _c(n)` mapped to the function's `{`, and
-/// `if ($[0] !== x)` to `x`. A name that the scaffolding reads (the `x` of `$[0] !== x`) keeps the place that
-/// the compiler gives it: the place of the source code that uses it.
+/// The compiler (vendored from Oxc 0.158.0) gives a token to each place of its output that it took from the
+/// source, with the place of that source: each statement, call, JSX element and name inside a compiled function,
+/// all code of a function that it did not compile, and the code of an outlined `_temp` function (the place in
+/// the function where the app wrote the callback). The code that it writes itself has no token: the import of
+/// `react/compiler-runtime` at the top of the file, the memo cache call `const $ = _c(n)`, the tests of the
+/// slots `if ($[0] !== x || $[1] !== y)`, the stores `$[0] = x`, `} else {`, and the `return` and the `}` of an
+/// outlined arrow function.
+///
+/// Only Rolldown reads this map: it joins it to the maps of its later steps. Its lookup (`TokenLookup` of
+/// `rolldown_sourcemap`) gives a place the token at that place, else the last token before it on its line, else
+/// the first token of the line. A line with no token stays with no source. On a line with tokens, the code of
+/// the compiler would get the place of other code: the code before the first token gets the place of that token,
+/// and code after a token gets the place of that token. So the step adds a token with no source, and changes no
+/// token of the compiler:
+/// - at the first character of each line whose first token is after it (`if ($[0] !== x)`, whose first token
+///   is the dependency `x`);
+/// - at each read or write of a memo cache (`$[1]` in `$[0] !== x || $[1] !== y`) that has no token of its own,
+///   so that it does not get the place of the dependency `x` before it. A memo cache is the name that a line
+///   `const <name> = <c>(<n>);` declares, where `<c>` is the local name of the import of `c` from
+///   `react/compiler-runtime`.
+///
+/// A name that the compiler's code reads (the `x` of `$[0] !== x`) keeps the place that the compiler gives it:
+/// the place of the source code that uses it.
 fn module_map(json: &str, id: &str, source: &str, compiled: &str) -> Result<oxc_sourcemap::SourceMap<'static>, String> {
     let map = oxc_sourcemap::SourceMap::from_json_string(json).map_err(|e| format!("the compiler's source map cannot be read: {e}"))?;
     let mut tokens: Vec<oxc_sourcemap::Token> = map.get_tokens().collect();
     tokens.sort_by_key(|t| (t.get_dst_line(), t.get_dst_col()));
+    let caches = memo_caches(compiled);
     let mut builder = oxc_sourcemap::SourceMapBuilder::default();
     let source_id = builder.set_source_and_content(id, source);
     let mut next = tokens.iter().peekable();
     for (line, text) in (0..).zip(compiled.split('\n')) {
-        // The column of the line's first character that is not white space (the compiler indents with tabs).
-        let code_start = u32::try_from(text.len() - text.trim_start().len()).unwrap_or(u32::MAX);
-        let first = next.peek().filter(|t| t.get_dst_line() == line).map(|t| t.get_dst_col());
-        if !text.trim().is_empty() && first.is_none_or(|column| column > code_start) {
-            builder.add_token(line, code_start, 0, 0, None, None);
-        }
+        let mut line_tokens: Vec<&oxc_sourcemap::Token> = Vec::new();
         while let Some(token) = next.next_if(|t| t.get_dst_line() == line) {
+            line_tokens.push(token);
+        }
+        // The columns of the code that has no source: the line's code start (the compiler indents with tabs, so
+        // the byte count of the white space is its UTF-16 count), and each use of a memo cache.
+        let code_start = u32::try_from(text.len() - text.trim_start().len()).unwrap_or(u32::MAX);
+        let mut no_source: Vec<u32> = cache_uses(text, &caches);
+        if line_tokens.first().is_some_and(|t| t.get_dst_col() > code_start) {
+            no_source.push(code_start);
+        }
+        no_source.retain(|column| line_tokens.iter().all(|t| t.get_dst_col() != *column));
+        no_source.sort_unstable();
+        no_source.dedup();
+        let mut extra = no_source.into_iter().peekable();
+        for token in line_tokens {
+            while let Some(column) = extra.next_if(|column| *column < token.get_dst_col()) {
+                builder.add_token(line, column, 0, 0, None, None);
+            }
             let name = token.get_name_id().and_then(|n| map.get_name(n)).map(|n| builder.add_name(n));
             let src = token.get_source_id().map(|_| source_id);
             builder.add_token(line, token.get_dst_col(), token.get_src_line(), token.get_src_col(), src, name);
         }
+        for column in extra {
+            builder.add_token(line, column, 0, 0, None, None);
+        }
     }
     Ok(builder.into_sourcemap().into_owned())
+}
+
+/// Whether `code` is a Flow file: a `@flow` or `@noflow` pragma (`@flow strict` too) in a comment before the
+/// first code, as Flow reads its pragma. A BOM and a `#!` line come first. The text `@flow` in a string, in an
+/// import (`@flowjs/flow.js`) or in a comment after code is no pragma.
+///
+/// The native build's Flow strip keeps a wider test (`@flow` anywhere in a `.js` file): to strip a file that
+/// has no Flow types changes nothing, and a Flow file that the strip did not read is a syntax error.
+pub(crate) fn has_flow_pragma(code: &str) -> bool {
+    let mut rest = code.strip_prefix('\u{feff}').unwrap_or(code);
+    if rest.starts_with("#!") {
+        rest = rest.find('\n').map_or("", |end| &rest[end..]);
+    }
+    loop {
+        rest = rest.trim_start();
+        let (comment, after) = if let Some(body) = rest.strip_prefix("//") {
+            let end = body.find('\n').unwrap_or(body.len());
+            (&body[..end], &body[end..])
+        } else if let Some(body) = rest.strip_prefix("/*") {
+            // A comment with no end is a syntax error, which the bundler reports.
+            let Some(end) = body.find("*/") else { return false };
+            (&body[..end], &body[end + 2..])
+        } else {
+            return false;
+        };
+        if names_flow(comment) {
+            return true;
+        }
+        rest = after;
+    }
+}
+
+/// Whether the comment text `comment` holds the word `@flow` or `@noflow` after a space, a `*` or its start.
+fn names_flow(comment: &str) -> bool {
+    comment.match_indices('@').any(|(at, _)| {
+        let before = comment[..at].chars().next_back();
+        let word: String = comment[at + 1..].chars().take_while(|c| is_name_char(*c) || *c == '-').collect();
+        before.is_none_or(|c| c.is_whitespace() || c == '*') && matches!(word.as_str(), "flow" | "noflow")
+    })
+}
+
+/// Whether `c` can be part of a JavaScript name.
+fn is_name_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// The names of the memo caches of the compiled text `compiled`: each `<name>` of a line
+/// `const <name> = <c>(<n>);`, where `<c>` is the local name of `c` in the compiler's import of
+/// `react/compiler-runtime` (`import { c as _c } from "react/compiler-runtime";`).
+fn memo_caches(compiled: &str) -> Vec<&str> {
+    let Some(import) = compiled.lines().find(|l| l.starts_with("import {") && l.contains("\"react/compiler-runtime\"")) else {
+        return Vec::new();
+    };
+    let specifiers = import.split_once('{').and_then(|(_, rest)| rest.split_once('}')).map_or("", |(inside, _)| inside);
+    let local = specifiers.split(',').map(str::trim).find_map(|s| match s.split_once(" as ") {
+        Some(("c", local)) => Some(local.trim()),
+        None if s == "c" => Some("c"),
+        _ => None,
+    });
+    let Some(local) = local else { return Vec::new() };
+    let mut caches: Vec<&str> = compiled
+        .lines()
+        .filter_map(|l| {
+            let (name, call) = l.trim().strip_prefix("const ")?.split_once(" = ")?;
+            let size = call.strip_prefix(local)?.strip_prefix('(')?.strip_suffix(");")?;
+            (name.chars().all(is_name_char) && !size.is_empty() && size.chars().all(|c| c.is_ascii_digit())).then_some(name)
+        })
+        .collect();
+    caches.sort_unstable();
+    caches.dedup();
+    caches
+}
+
+/// The columns (UTF-16 units, from 0) of each `<cache>[` on the line `text`, for each name of `caches`.
+fn cache_uses(text: &str, caches: &[&str]) -> Vec<u32> {
+    let mut columns = Vec::new();
+    for cache in caches {
+        let pattern = format!("{cache}[");
+        for (at, _) in text.match_indices(&pattern) {
+            if text[..at].chars().next_back().is_some_and(is_name_char) {
+                continue;
+            }
+            let column = text[..at].encode_utf16().count();
+            columns.push(u32::try_from(column).unwrap_or(u32::MAX));
+        }
+    }
+    columns
 }
 
 /// What the step found, file by file, in the order in which Rolldown called the hook.
@@ -293,6 +525,7 @@ struct Tally {
     unchanged: u64,
     already_compiled: u64,
     opted_out: u64,
+    flow: u64,
     skipped: Vec<SkippedFunction>,
     notes: Vec<SkippedFunction>,
     failed: Vec<FailedFile>,
@@ -318,6 +551,10 @@ pub(crate) struct Step {
     map: bool,
     /// The build that the step is for.
     build: Build,
+    /// The canonical root of the app's `react` package.
+    react: Option<PathBuf>,
+    /// The canonical root of the `react` package that each directory of a compiled file finds.
+    react_of_dir: Mutex<BTreeMap<PathBuf, Option<PathBuf>>>,
     tally: Mutex<Tally>,
 }
 
@@ -353,7 +590,7 @@ impl Step {
     ///
     /// # Errors
     ///
-    /// A [`BuildError::Io`] when `<app>/packages` cannot be read.
+    /// A [`BuildError::Io`] when `<app>/packages` or the app's `node_modules` cannot be read.
     pub(crate) fn new(app: &Path, map: bool, build: Build) -> Result<Self, BuildError> {
         let mut packages = BTreeMap::new();
         for (name, dir) in crate::server_bundle::package_dirs(app)? {
@@ -361,7 +598,16 @@ impl Step {
                 packages.entry(root).or_insert_with(|| format!("packages/{name}"));
             }
         }
-        Ok(Self { app: app.to_path_buf(), packages, map, build, tally: Mutex::new(Tally::default()) })
+        let react = node_package_root(app, "react").map_err(|(path, source)| BuildError::Io { action: "read", path, source })?;
+        Ok(Self {
+            app: app.to_path_buf(),
+            packages,
+            map,
+            build,
+            react,
+            react_of_dir: Mutex::new(BTreeMap::new()),
+            tally: Mutex::new(Tally::default()),
+        })
     }
 
     /// The package root that holds `file` with no `node_modules` below it.
@@ -371,14 +617,50 @@ impl Step {
             .find(|(root, _)| file.strip_prefix(root).is_ok_and(|rest| !rest.components().any(|c| c.as_os_str() == "node_modules")))
     }
 
-    /// Whether the module `id` is app or package source that the compiler reads (see the module documentation).
-    pub(crate) fn wants(&self, id: &str, code: &str) -> bool {
+    /// Whether the module `id` is a script of app or package source (see the module documentation).
+    fn is_source(&self, id: &str) -> bool {
         if id.contains('\0') {
             return false;
         }
         let path = split_query(id).0;
         let script = Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|ext| matches!(ext, "ts" | "tsx" | "js" | "jsx"));
-        script && !code.contains("@flow") && (is_app_code(&self.app, path) || self.package_of(Path::new(path)).is_some())
+        script && (is_app_code(&self.app, path) || self.package_of(Path::new(path)).is_some())
+    }
+
+    /// Whether the compiler reads the module `id` with the text `code`: app or package source that is no Flow
+    /// file.
+    pub(crate) fn wants(&self, id: &str, code: &str) -> bool {
+        self.is_source(id) && !has_flow_pragma(code)
+    }
+
+    /// Fails when the `react` package that the directory of the compiled file `path` finds is not the app's:
+    /// the file's import of `react/compiler-runtime` resolves from that directory.
+    ///
+    /// # Errors
+    ///
+    /// [`BuildError::ReactCompilerOtherReact`], or [`BuildError::Io`] when a directory cannot be read.
+    fn check_one_react(&self, path: &Path, file: &str) -> Result<(), BuildError> {
+        let dir = path.parent().unwrap_or(path);
+        let cached = self.react_of_dir.lock().unwrap_or_else(PoisonError::into_inner).get(dir).cloned();
+        let found = match cached {
+            Some(found) => found,
+            None => {
+                let found = node_package_root(dir, "react").map_err(|(path, source)| BuildError::Io { action: "read", path, source })?;
+                self.react_of_dir.lock().unwrap_or_else(PoisonError::into_inner).insert(dir.to_path_buf(), found.clone());
+                found
+            }
+        };
+        if found == self.react {
+            return Ok(());
+        }
+        let describe = |root: &Option<PathBuf>| match root {
+            Some(root) => {
+                let version = root_version(root, "react").unwrap_or_else(|_| "with no version".into());
+                format!("React {version} at {}", path_from(&self.app, root))
+            }
+            None => "not installed".into(),
+        };
+        Err(BuildError::ReactCompilerOtherReact { file: file.to_string(), other: describe(&found), app_react: describe(&self.react) })
     }
 
     /// The name of `file` in the report and for the compiler: as errors name it; a file of a package that the
@@ -393,16 +675,28 @@ impl Step {
         display(&self.app, file)
     }
 
-    /// Compiles the module `id`. `None`: the step does not read the module, or the compiler changed nothing,
-    /// or failed (the caller keeps `code`).
-    pub(crate) fn run(&self, id: &str, code: &str) -> Option<Module> {
-        if !self.wants(id, code) {
-            return None;
+    /// Compiles the module `id`. `None`: the step does not read the module (a Flow file is counted), or the
+    /// compiler changed nothing, or failed (the caller keeps `code`).
+    ///
+    /// # Errors
+    ///
+    /// [`BuildError::ReactCompilerOtherReact`] when the compiled module would import the runtime of another
+    /// copy of React than the app's ([`Step::check_one_react`]).
+    pub(crate) fn run(&self, id: &str, code: &str) -> Result<Option<Module>, BuildError> {
+        if !self.is_source(id) {
+            return Ok(None);
+        }
+        if has_flow_pragma(code) {
+            self.tally.lock().unwrap_or_else(PoisonError::into_inner).flow += 1;
+            return Ok(None);
         }
         let path = split_query(id).0;
         let file = self.name(Path::new(path));
         let input = Input { name: &file, source: code, map: self.map, options: self.build.options() };
         let outcome = compile_on_own_stack(&input);
+        if matches!(outcome, Outcome::Compiled { .. }) {
+            self.check_one_react(Path::new(path), &file)?;
+        }
         let mut tally = self.tally.lock().unwrap_or_else(PoisonError::into_inner);
         match outcome {
             Outcome::Compiled { code: compiled, map, skipped, notes, opted_out } => {
@@ -410,25 +704,25 @@ impl Step {
                     Ok(map) => map,
                     Err(reason) => {
                         tally.failed.push(FailedFile { file, reason });
-                        return None;
+                        return Ok(None);
                     }
                 };
                 tally.compiled += 1;
                 tally.add(&file, code, skipped, notes, opted_out);
-                Some(Module { code: compiled, map })
+                Ok(Some(Module { code: compiled, map }))
             }
             Outcome::Unchanged { skipped, notes, opted_out } => {
                 tally.unchanged += 1;
                 tally.add(&file, code, skipped, notes, opted_out);
-                None
+                Ok(None)
             }
             Outcome::AlreadyCompiled => {
                 tally.already_compiled += 1;
-                None
+                Ok(None)
             }
             Outcome::Failed { reason } => {
                 tally.failed.push(FailedFile { file, reason });
-                None
+                Ok(None)
             }
         }
     }
@@ -436,7 +730,7 @@ impl Step {
     /// The report, and one warning `react_compiler_failed` for each failed file, sorted by file.
     pub(crate) fn finish(&self) -> (ReactCompilerReport, Vec<Diagnostic>) {
         let tally = std::mem::take(&mut *self.tally.lock().unwrap_or_else(PoisonError::into_inner));
-        let Tally { compiled, unchanged, already_compiled, opted_out, mut skipped, mut notes, mut failed } = tally;
+        let Tally { compiled, unchanged, already_compiled, opted_out, flow, mut skipped, mut notes, mut failed } = tally;
         skipped.sort();
         notes.sort();
         failed.sort();
@@ -458,6 +752,7 @@ impl Step {
             unchanged_files: unchanged,
             already_compiled_files: already_compiled,
             failed_files: count(failed.len()),
+            flow_files: flow,
             skipped_functions: count(skipped.len()),
             opted_out_functions: opted_out,
             skipped,
@@ -538,6 +833,96 @@ mod tests {
         tempfile::tempdir().unwrap()
     }
 
+    /// Two components that are no function declarations (a `const` arrow and an arrow in `memo`), each with a
+    /// callback that the web build outlines and a memo block with two dependencies, then code that the compiler
+    /// does not compile.
+    const MAPPED: &str = "import { memo, useState } from 'react'
+
+export const Arrow = ({ title }: { title: string }) => {
+    const [n, setN] = useState(0)
+    return <p onClick={() => setN((c) => c + 1)}>{title}{n}</p>
+}
+
+export const Memoed = memo(({ title }: { title: string }) => {
+    const [n, setN] = useState(0)
+    return <p onClick={() => setN((c) => c * 2)}>{title}{n}</p>
+})
+
+function plain(a: number) {
+    return a + 1
+}
+
+export const after = 'AFTER'
+";
+
+    /// The line and the column (UTF-16 units; all of the text here is ASCII), from 0, of the `nth` (from 0)
+    /// `text` of `code`.
+    fn place(code: &str, text: &str, nth: usize) -> (u32, u32) {
+        let offset = code.match_indices(text).nth(nth).unwrap_or_else(|| panic!("no {nth}. {text:?} in:\n{code}")).0;
+        let line = code[..offset].matches('\n').count();
+        let column = offset - code[..offset].rfind('\n').map_or(0, |n| n + 1);
+        (u32::try_from(line).unwrap(), u32::try_from(column).unwrap())
+    }
+
+    /// Each place of the compiled text maps to the place of the source that it came from, or to no source when
+    /// the compiler wrote it. The lookup is the one of Rolldown when it joins this map to its own
+    /// (`rolldown_sourcemap`'s `TokenLookup`, as `lookup_token_approx`): the token at the place, else the last
+    /// token before it on its line, else the first token of the line; nothing on a line with no token.
+    #[test]
+    fn the_steps_map_gives_the_place_of_the_source_or_no_source() {
+        let outcome = compile(&Input { name: "app/x.tsx", source: MAPPED, map: true, options: Build::Web.options() });
+        let Outcome::Compiled { code, map: Some(json), .. } = outcome else { panic!("{outcome:?}") };
+        assert!(code.contains("function _temp(c)") && code.contains("function _temp2(c)"), "the callbacks are not outlined:\n{code}");
+        let map = module_map(&json, "/app/app/x.tsx", MAPPED, &code).unwrap();
+        assert_eq!(map.get_sources().collect::<Vec<_>>(), ["/app/app/x.tsx"]);
+        assert_eq!(map.get_source_contents().collect::<Vec<_>>(), [Some(MAPPED)]);
+        let table = map.generate_lookup_table();
+        let lookup = |(line, column): (u32, u32)| {
+            let token = map.lookup_token_approx(&table, line, column)?;
+            token.get_source_id()?;
+            Some((token.get_src_line(), token.get_src_col()))
+        };
+        let source = |text: &str, nth: usize| Some(place(MAPPED, text, nth));
+        // What, the text of the compiled code and which one of it (from 0), and the expected place.
+        type Case<'a> = (&'a str, &'a str, usize, Option<(u32, u32)>);
+        let cases: [Case<'_>; 22] = [
+            // The import of the runtime, which the compiler adds at the top of the file.
+            ("the runtime import", "import { c as _c }", 0, None),
+            ("the import of the app", "import { memo, useState }", 0, source("import { memo", 0)),
+            // The `const` arrow component.
+            ("the arrow's declaration", "export const Arrow", 0, source("export const Arrow", 0)),
+            ("the arrow's memo cache", "const $ = _c(4)", 0, None),
+            ("the arrow's hook call", "const [n, setN] = useState(0)", 0, source("const [n, setN]", 0)),
+            ("the arrow's first slot test", "if ($[0] === Symbol", 0, None),
+            ("the arrow's second slot test", "if ($[1] !== n", 0, None),
+            ("the arrow's dependency `n`", "n || $[2]", 0, source("n}</p>", 0)),
+            ("the arrow's second dependency's slot", "$[2] !== title", 0, None),
+            ("the arrow's dependency `title`", "title) {", 0, source("title}{n}", 0)),
+            ("the arrow's slot store", "$[1] = n", 0, None),
+            ("the arrow's `else`", "} else {", 0, None),
+            // The arrow in `memo`.
+            ("the memo's declaration", "export const Memoed", 0, source("export const Memoed", 0)),
+            ("the memo's memo cache", "const $ = _c(4)", 1, None),
+            ("the memo's hook call", "const [n, setN] = useState(0)", 1, source("const [n, setN]", 1)),
+            ("the memo's second dependency's slot", "$[2] !== title", 1, None),
+            // Code after the compiled functions, which the compiler did not compile.
+            ("an uncompiled function", "function plain", 0, source("function plain", 0)),
+            ("its body", "return a + 1", 0, source("return a + 1", 0)),
+            ("code after the compiled functions", "export const after", 0, source("export const after", 0)),
+            // The outlined callbacks map into the function where the app wrote them.
+            ("the arrow's outlined callback", "function _temp(c)", 0, source("(c) => c + 1", 0)),
+            ("the memo's outlined callback", "function _temp2(c)", 0, source("(c) => c * 2", 0)),
+            ("the memo's callback's body", "c * 2", 0, source("c * 2", 0)),
+        ];
+        for (what, text, nth, expected) in cases {
+            assert_eq!(lookup(place(&code, text, nth)), expected, "{what}: {text:?} in\n{code}");
+        }
+        // The `return` that the compiler adds to the outlined arrow, and the function's end.
+        let (line, _) = place(&code, "return c * 2", 0);
+        assert_eq!(lookup((line, 1)), None, "the `return` of _temp2");
+        assert_eq!(lookup((line + 1, 0)), None, "the `}}` of _temp2");
+    }
+
     #[test]
     fn the_major_version_is_the_first_number() {
         assert_eq!(major("19.3.0"), Some(19));
@@ -571,6 +956,7 @@ mod tests {
         assert_eq!(setting(&root, ReactCompiler::Off).unwrap(), Setting::Off("off (option)"));
         assert_eq!(setting(&root, ReactCompiler::FromApp).unwrap(), Setting::Off("off (no react)"));
         write("node_modules/react/package.json", r#"{"version": "19.3.0"}"#);
+        write("node_modules/react/compiler-runtime.js", "exports.c = function (size) {}\n");
         assert_eq!(setting(&root, ReactCompiler::FromApp).unwrap(), Setting::On);
         write("package.json", r#"{"ferrobase": {"reactCompiler": true}}"#);
         assert_eq!(setting(&root, ReactCompiler::FromApp).unwrap(), Setting::On);
@@ -586,6 +972,121 @@ mod tests {
         assert_eq!(setting(&root, ReactCompiler::FromApp).unwrap_err().code(), "react_compiler_react_version");
     }
 
+    /// The React of the app in a temporary directory: `package.json` with `version` (and `exports`, when given),
+    /// and each file of `files`.
+    fn react_app(version: &str, exports: Option<&str>, files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
+        let dir = app();
+        let root = dir.path().canonicalize().unwrap();
+        let react = root.join("node_modules/react");
+        std::fs::create_dir_all(react.join("cjs")).unwrap();
+        let exports = exports.map_or(String::new(), |e| format!(", \"exports\": {e}"));
+        std::fs::write(react.join("package.json"), format!("{{\"name\": \"react\", \"version\": \"{version}\"{exports}}}")).unwrap();
+        for (name, text) in files {
+            std::fs::write(react.join(name), text).unwrap();
+        }
+        (dir, root)
+    }
+
+    /// React 19's `exports` map and files: `compiler-runtime.js` chooses a build in `cjs/`, which defines `c`.
+    const REACT_19_EXPORTS: &str =
+        r#"{".": "./index.js", "./compiler-runtime": {"react-server": "./compiler-runtime.js", "default": "./compiler-runtime.js"}}"#;
+    const RUNTIME_ENTRY: &str = "'use strict';\nif (process.env.NODE_ENV === 'production') {\n  module.exports = require('./cjs/react-compiler-runtime.production.js');\n} else {\n  module.exports = require('./cjs/react-compiler-runtime.development.js');\n}\n";
+    const RUNTIME_BUILD: &str = "'use strict';\nvar ReactSharedInternals = require('react').__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE;\nexports.c = function (size) {\n  return ReactSharedInternals.H.useMemoCache(size);\n};\n";
+
+    /// The check is that the runtime exists with the export `c`, and the version: 18 is refused, 19 and an
+    /// experimental build with the runtime are accepted, a prerelease of 19 without the runtime is refused with a
+    /// message that names the runtime.
+    #[test]
+    fn the_react_check_reads_the_runtime_and_the_version() {
+        let runtime = [
+            ("compiler-runtime.js", RUNTIME_ENTRY),
+            ("cjs/react-compiler-runtime.production.js", RUNTIME_BUILD),
+            ("cjs/react-compiler-runtime.development.js", RUNTIME_BUILD),
+        ];
+        let check = |version: &str, exports: Option<&str>, files: &[(&str, &str)]| {
+            let (_dir, root) = react_app(version, exports, files);
+            setting(&root, ReactCompiler::FromApp).map_err(|error| (error.code(), error.to_string()))
+        };
+        assert_eq!(check("19.3.0", Some(REACT_19_EXPORTS), &runtime), Ok(Setting::On));
+        assert_eq!(check("0.0.0-experimental-a1856f3-20260507", Some(REACT_19_EXPORTS), &runtime), Ok(Setting::On));
+        assert_eq!(check("19.0.0-rc-3edc000d-20240926", Some(REACT_19_EXPORTS), &runtime), Ok(Setting::On));
+        // A runtime that is an ES module.
+        assert_eq!(check("19.1.0", None, &[("compiler-runtime.js", "export { c, other as d }\n")]), Ok(Setting::On));
+        let refused = |result: Result<Setting, (&'static str, String)>, words: &[&str]| {
+            let (code, message) = result.expect_err("the check must refuse");
+            assert_eq!(code, "react_compiler_react_version");
+            for word in words {
+                assert!(message.contains(word), "{word} is not in: {message}");
+            }
+        };
+        refused(check("18.3.1", None, &[]), &["React 18.3.1", "is older than 19"]);
+        // React 18 with a runtime module (none exists): still older than 19.
+        refused(check("18.3.1", Some(REACT_19_EXPORTS), &runtime), &["is older than 19"]);
+        // An early prerelease of 19: no `./compiler-runtime` in `exports`.
+        let early = r#"{".": "./index.js", "./jsx-runtime": "./jsx-runtime.js"}"#;
+        refused(
+            check("19.0.0-beta-26f2496093-20240514", Some(early), &[]),
+            &["19.0.0-beta-26f2496093-20240514", "has no module react/compiler-runtime"],
+        );
+        // An experimental build without the runtime.
+        refused(check("0.0.0-experimental-1", None, &[]), &["has no module react/compiler-runtime"]);
+        // The module is in `exports` but its file is missing.
+        refused(check("19.0.0", Some(REACT_19_EXPORTS), &[]), &["has no module react/compiler-runtime"]);
+        // A runtime with no `c`.
+        let no_c = [("compiler-runtime.js", RUNTIME_ENTRY), ("cjs/react-compiler-runtime.production.js", "exports.d = 1\n")];
+        refused(check("19.0.0", Some(REACT_19_EXPORTS), &no_c), &["no export `c`"]);
+        refused(check("next", None, &[]), &["is not a version of React 19 or later"]);
+    }
+
+    #[test]
+    fn an_export_c_is_found_in_each_form() {
+        for text in [
+            "exports.c = function () {}",
+            "exports.c=f",
+            "export function c(size) {}",
+            "export const c = f",
+            "export { a, c }",
+            "export { b as c }",
+        ] {
+            assert!(has_c_export(text), "{text}");
+        }
+        for text in ["exports.cache = 1", "export function cache() {}", "export { cc, d }", "export { c as d }", "const c = 1"] {
+            assert!(!has_c_export(text), "{text}");
+        }
+        assert_eq!(
+            relative_requires(RUNTIME_ENTRY),
+            ["./cjs/react-compiler-runtime.production.js", "./cjs/react-compiler-runtime.development.js"]
+        );
+        assert_eq!(relative_requires("require('react'); require(\"./x\")"), ["./x.js"]);
+    }
+
+    #[test]
+    fn only_a_pragma_in_the_first_comments_makes_a_flow_file() {
+        for code in [
+            "// @flow\nexport const a = 1",
+            "/** @flow strict */\nexport const a = 1",
+            "/**\n * Copyright.\n */\n\n// @flow\nexport const a = 1",
+            "/* @noflow */\nexport const a = 1",
+            "#!/usr/bin/env node\n// @flow\nx",
+            "\u{feff}/*\n * @flow\n */\nx",
+            "// a\n/*b*/ // @flow\nx",
+        ] {
+            assert!(has_flow_pragma(code), "{code:?}");
+        }
+        for code in [
+            "export const note = '@flow'\n",
+            "import x from '@flowjs/flow.js'\n",
+            "export const a = 1\n// @flow\n",
+            "'use strict'\n// @flow\n",
+            "// @flowtype\nx",
+            "// mail a@flow.org\nx",
+            "/* @flow",
+            "",
+        ] {
+            assert!(!has_flow_pragma(code), "{code:?}");
+        }
+    }
+
     #[test]
     fn a_failed_file_is_in_the_report_and_is_one_warning() {
         let dir = app();
@@ -593,13 +1094,18 @@ mod tests {
         let step = Step::new(&root, true, Build::Web).unwrap();
         let broken = root.join("app/b.tsx").display().to_string();
         let other = root.join("app/a.tsx").display().to_string();
-        assert!(step.run(&broken, "export const = 1\n").is_none());
-        let module = step.run(&other, "export function A() {\n    return <p>a</p>\n}\n").unwrap();
+        assert!(step.run(&broken, "export const = 1\n").unwrap().is_none());
+        let module = step.run(&other, "export function A() {\n    return <p>a</p>\n}\n").unwrap().unwrap();
         let map = module.map.unwrap();
         assert_eq!(map.get_sources().collect::<Vec<_>>(), [other.as_str()]);
-        assert!(step.run(&root.join("app/c.ts").display().to_string(), "export const c = 1\n").is_none());
+        assert!(step.run(&root.join("app/c.ts").display().to_string(), "export const c = 1\n").unwrap().is_none());
+        assert!(
+            step.run(&root.join("app/d.tsx").display().to_string(), "// @flow\nexport function D() {\n    return <p>d</p>\n}\n")
+                .unwrap()
+                .is_none()
+        );
         let (report, warnings) = step.finish();
-        assert_eq!((report.compiled_files, report.unchanged_files, report.failed_files), (1, 1, 1));
+        assert_eq!((report.compiled_files, report.unchanged_files, report.failed_files, report.flow_files), (1, 1, 1, 1));
         assert_eq!(report.failed[0].file, "app/b.tsx");
         assert!(report.failed[0].reason.starts_with("cannot parse"), "{:?}", report.failed);
         assert_eq!(warnings.len(), 1);
@@ -629,7 +1135,7 @@ mod tests {
         let step = Step::new(&app, false, Build::Web).unwrap();
         let id = outside.join("ui/button.tsx").display().to_string();
         let file = "export function Button() {\n    const ref = useRef(0)\n    ref.current = 1\n    return <p>{ref.current}</p>\n}\n";
-        assert!(step.run(&id, file).is_none());
+        assert!(step.run(&id, file).unwrap().is_none());
         let (report, _) = step.finish();
         assert_eq!(report.unchanged_files, 1, "{report:?}");
         assert_eq!(report.skipped.len(), 1, "{report:?}");
