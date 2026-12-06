@@ -4,9 +4,9 @@
 
 **Goal:** `ferrobase build`, `ferrobase build-native` and the build that `ferrobase serve` does at start run React Compiler on app and package source, through the Rust crate `oxc_react_compiler`, with no Babel in the product.
 
-**Architecture:** A new crate, `crates/ferrobase-react-compiler`, holds Oxc 0.143 and the compiler. It takes the text of one file and gives text, a source map as JSON, and the list of functions that the compiler did not compile. `crates/ferrobase-build` calls it first in the `transform` hook of the web plugin and of the native plugin, before each other transform, and gives its output to Rolldown (web) or to the SWC passes (native). A cache on disk, a report, an option to turn the step off, and the two ids follow from that one call.
+**Architecture:** A new crate, `crates/ferrobase-react-compiler`, holds the compiler (vendored from Oxc 0.158.0 since Task 3b, D1). It takes the text of one file and gives text, a source map as JSON, and the list of functions that the compiler did not compile. `crates/ferrobase-build` calls it first in the `transform` hook of the web plugin and of the native plugin, before each other transform, and gives its output to Rolldown (web) or to the SWC passes (native). A cache on disk, a report, an option to turn the step off, and the two ids follow from that one call.
 
-**Tech Stack:** Rust 1.100.1, rolldown =1.3.2 (Oxc 0.158), `oxc_react_compiler` =0.143.0 with `oxc_parser`, `oxc_semantic`, `oxc_codegen`, `oxc_allocator`, `oxc_span`, `oxc_diagnostics` =0.143.0, `oxc_sourcemap` =9.0.0 (Rolldown's), React 19.3.0, `babel-plugin-react-compiler` 1.0.0 (a developer tool only), Playwright, Maestro 2.6.1, pnpm.
+**Tech Stack:** Rust 1.100.1, rolldown =1.3.2 (Oxc 0.158), `oxc_react_compiler` from the Oxc tag `crates_v0.158.0` (vendored in `vendor/oxc_react_compiler`, a path dependency; Tasks 1 to 3 used =0.143.0 from crates.io) with `oxc_parser`, `oxc_semantic`, `oxc_codegen`, `oxc_allocator`, `oxc_span`, `oxc_diagnostics` =0.158.0 (Rolldown's), `oxc_sourcemap` =9.0.0 (Rolldown's), React 19.3.0, `babel-plugin-react-compiler` 1.0.0 (a developer tool only), Playwright, Maestro 2.6.1, pnpm.
 
 **Spec:** `docs/specs/2026-11-30-ferrobase-design.md` section 8 (step 4 of "Steps") and section 12; `spike/answers/Q4-react-compiler.md` (the proof of the crate, and its "Not checked" list); `docs/specs/2026-12-01-build-5a-web-build-design.md` (the rules of the web build that stay true: the read rule, the safe write, no absolute path in an id); `docs/plans/2026-12-05-build-5b-native-bundles.md` Task 3 (the pattern of a Babel reference test).
 
@@ -16,7 +16,7 @@
 - Each Cargo command is `CARGO_HOME=$HOME/code/vendor/cargo cargo …`. Do not set `RUSTFLAGS`.
 - pnpm only. Never Bun. No Docker. No Node, Bun or Deno in the build path. Node is only a developer tool that writes expected files (`tools/*.mjs`). No Babel in the product: Babel runs only in such a tool.
 - Playwright runs with `FERROBASE_E2E_PORT=4400`.
-- Pin each new crate with `=`. The Oxc 0.143 crates are dependencies of `crates/ferrobase-react-compiler` only. No other crate of the workspace names them.
+- Pin each new crate with `=`. The compiler (`oxc_react_compiler`, the vendored path dependency) is a dependency of `crates/ferrobase-react-compiler` only. No other crate of the workspace names it. The Oxc crates are at Rolldown's version (0.158.0): the build links one Oxc version.
 - Workspace lints stay: `unsafe_code = "forbid"`, `missing_docs`, pedantic clippy. `cargo fmt --all --check` and `cargo clippy --workspace --all-targets` with `CARGO_BUILD_WARNINGS=deny` must pass.
 - Each new `BuildError` variant gets a code in `BuildError::code` (no catch-all arm) and a row in the README table.
 - The build writes nothing into `node_modules` and nothing outside its output directory, its temporary directory and the cache directory that the caller names.
@@ -38,6 +38,7 @@ Each fact was read in the files on 2026-12-06. A fact that was not proved is in 
 
 - `oxc_react_compiler` has one version on crates.io, 0.143.0 (`cargo info oxc_react_compiler`). It needs the Oxc crates at 0.143. Rolldown 1.3.2 needs Oxc 0.158 (`Cargo.lock`). No version of the compiler agrees with Rolldown's Oxc.
 - Cargo accepts the two Oxc versions in one build: `spike/Cargo.lock` holds `oxc_allocator` 0.143.0 and 0.158.0, and `oxc_sourcemap` 8.1.2 and 9.0.0. It is not a hard conflict. The cost is binary size and compile time.
+- Since Task 3b the two facts above are history: the compiler is vendored from the Oxc tag `crates_v0.158.0` (D1), it uses Oxc 0.158.0 as Rolldown does, and `cargo tree -d` shows no second Oxc version. The call below is the same in the vendored source.
 - The call (`oxc_react_compiler-0.143.0/src/lib.rs`): `compile(&program, &semantic, &allocator, PluginOptions) -> CompileResult`; then `output.transform(&mut program)`; then Oxc's printer. It "must run first, on the pristine AST". The default `PanicThreshold` is `None`: the compiler leaves a function that it cannot compile as it is, and gives a diagnostic.
 - The runtime module is `react/compiler-runtime` for the target `"19"`, and the package `react-compiler-runtime` for `"17"` and `"18"` (`entrypoint/imports.rs`). React 19.3.0 (the example and the native fixture) has `react/compiler-runtime`.
 - `compile` changes nothing in a file that already imports the runtime module.
@@ -56,8 +57,8 @@ Each fact was read in the files on 2026-12-06. A fact that was not proved is in 
 - That each diagnostic of a successful compile is one function that was not compiled. Task 1 pins this for one violation.
 - That the Rust port reports a ref that is written during render (the violation of the lab page). Task 1 finds out.
 - That `enable_custom_type_definition_for_reanimated` has the effect in the Rust port that it has in the Babel plugin. The native `smoke` and `gesture` flows are the proof.
-- The size and the compile time that the second Oxc version adds to the `ferrobase` binary. Task 1 measures them.
-- That the printer of Oxc 0.143 and Babel's printer give equal text after one more print. Task 2 counts it.
+- The size and the compile time that the second Oxc version adds to the `ferrobase` binary. Task 1 measures them. (Task 3b removed the second Oxc version.)
+- That the printer of the crate's Oxc (0.143 in Task 2, 0.158.0 since Task 3b) and Babel's printer give equal text after one more print. Task 2 counts it, and Task 3b counts it again.
 - The exact numbers of checks of `e2e-native/run.sh` after the new step (Task 8 gives the sum; the script itself is the judge).
 
 ## Decisions of this plan
@@ -74,11 +75,11 @@ Each decision is the owner's to overturn. "Cost" is the effect if the decision i
 | D6 | A function that the compiler cannot compile stays as it is, and the build goes on. It is counted, and `--json` lists the first 20 with file, line, column and reason. It is not a warning: the Babel plugin is silent too, and TinyCld has 1,106. A file on which the compiler fails as a whole (its parser rejects the file, the result is `Fatal`, or the crate panics) stays as it is, and the build gives one warning `react_compiler_failed` for the file. A panic is caught and does not end the build. | The behaviour of the Babel plugin with `panicThreshold: none`. A warning for each skipped function would hide the other warnings. A file failure is rare and is a tool defect, so it is loud. | A developer does not see that a component lost its memoisation unless they read the JSON. An ESLint rule is the right tool; it is out of this part. A stack overflow is not a panic and still ends the process. |
 | D7 | The option is on by default. Off: the key `"ferrobase": { "reactCompiler": false }` in the app's `package.json` (for `build`, `build-native` and `serve`), or the flag `--no-react-compiler` of `build` and `build-native`. There is no flag that turns it on against the key. `serve` has no flag. | The owner asked for an option to turn it off. The key is a fact of the app, so each command reads it. The flag is for one build. | An app that breaks under the compiler needs one line in `package.json`. |
 | D8 | The build id and the native bundle id hash one more field: `no react compiler`, or the compiler's name, version, target and options text. `PIPELINE_VERSION` becomes 2. The manifests (`build.json`, `native.json`) do not change. | An app in which the compiler changes no file must still get another id when the option or the version changes. The format of a manifest stays, so its readers stay. | A reader of `build.json` cannot see if the compiler was on. The command's JSON has it. |
-| D9 | The cache is on disk, off by default, in the directory of `--cache <dir>` (`build`, `build-native`). `serve` uses `<data>/cache`. One entry for each file: `<dir>/react-compiler/<2 hex>/<64 hex>.json`. The key is a SHA-256 over the cache format, the compiler's name and version, the options text (the React target is in it), map or no map, the file's name as the app shows it, and the file's text. The platform is not in the key: the compiler does not read it, so a web build warms the native build. A failed file is not cached. An entry that cannot be read is a miss. A cache that cannot be written gives one warning `react_compiler_cache`, and the build goes on. Nothing deletes old entries. | `build` has no data directory, and the build must not write into `node_modules`. The compiler's output is a function of exactly the key's fields. | The saving is small (the spike: 389 ms to 63 ms for 3,955 files). The directory grows until the user deletes it. Who can write the cache directory can change the output: the README says to protect it as source. |
+| D9 | The cache is on disk, off by default, in the directory of `--cache <dir>` (`build`, `build-native`). `serve` uses `<data>/cache`. One entry for each file: `<dir>/react-compiler/<2 hex>/<64 hex>.json`. The key is a SHA-256 over the cache format, the compiler's name and version, the options text, map or no map, the file's name as the app shows it, and the file's text. The options text is `ferrobase_react_compiler::options_text(Options)`: it names the fixed options of the crate (mode, React target, Reanimated types, ESLint suppressions, the unused-`useMemo` check) and each field of `Options`, so each input of `compile` that can change the outcome is in the key (`Input` has `name`, `source`, `map` and `options`, and the key has each). Since Tasks 3b and 5 the two builds give other options (`Build::options()`): the web build `jsx-in-js=off outlining=on`, the native build `jsx-in-js=on outlining=off`. So the build kind is in the key through the options, and a web build does not warm the native build. iOS and Android have the same options, so they share entries. A failed file is not cached. An entry that cannot be read is a miss. A cache that cannot be written gives one warning `react_compiler_cache`, and the build goes on. Nothing deletes old entries. | `build` has no data directory, and the build must not write into `node_modules`. The compiler's output is a function of exactly the key's fields. A unit test of the crate (`each_option_changes_the_options_text`) fails when two different `Options` give one text, and `options_text` destructures `Options` with no `..`, so a new option cannot be left out of the key. | The saving is small (the spike: 389 ms to 63 ms for 3,955 files). The directory grows until the user deletes it. Who can write the cache directory can change the output: the README says to protect it as source. |
 | D10 | Proof of the cache: a cold build with a cache, a second build from the cache and a build with no cache give byte-equal output and one id. The test asserts the hit and miss counts, so a build that did not use the cache fails. | The owner's rule. | None. |
 | D11 | Determinism: the two numbers tests assert that the compiler was on and changed files, so the ids that `build-id-agree` and `native-id-agree` compare are ids of a build with the compiler on. Each test prints the number of changed files, and the jobs compare that number too. | The id hashes each output byte. Equal ids on three targets are equal bytes. | None. |
 | D12 | Web source maps: the compiler step makes a map of its print (Oxc `source_map_path`) only when the build makes maps, and gives it to Rolldown as JSON read by `oxc_sourcemap`. Rolldown joins the chain. Native has no maps (part 5b), so the native step makes none. Since Task 3b each statement, call, hook call, JSX element and name inside a compiled function maps to its exact place, and an outlined `_temp` function maps to the place where the app wrote it. The code that the compiler writes itself (`const $ = _c(n)`, the test and the stores of a memo slot, `else`, the `return` of an arrow with an expression body) maps to no source: the step gives it a token with no source. A name that this code reads (the `x` of `$[0] !== x`) maps to the code that uses it. Before Task 3b (0.143.0) a line inside a compiled function mapped to the first line of the function. | Without the map, each line of a compiled file points at a wrong source line. Rolldown's `SOURCEMAP_BROKEN` warning is already silenced for two other edits, so a test must prove the chain. A token with no source keeps a lookup from the place of other code. | A debugger shows no source line for the compiler's own code. |
-| D13 | Equality with the Babel plugin is by class. For each file of the corpus, the two outputs are printed again by one printer (Oxc 0.143, no comments). Class `equal`: the two texts are equal. Class `same-caches`: the ordered list of memo cache sizes (`_c(<n>)`) is equal. Class `known-difference`: the number of caches is equal, a size differs, and the file is in a reviewed list with its two lists. Class `unchanged`: the two compilers change nothing. Any other file fails the test. | Two printers and a newer compiler source give other text for the same result (the spike: 13 of 300 files with a larger cache). The number of memoised functions never differed. | The class `same-caches` does not compare the code in a memo block. The behaviour test (D14) and the e2e suites cover behaviour. |
+| D13 | Equality with the Babel plugin is by class. For each file of the corpus, the two outputs are printed again by one printer (the crate's Oxc codegen, no comments: Oxc 0.143 in Task 2, Oxc 0.158.0 since Task 3b; `reprint` in `crates/ferrobase-react-compiler/src/lib.rs`). Class `equal`: the two texts are equal. Class `same-caches`: the ordered list of memo cache sizes (`_c(<n>)`) is equal. Class `known-difference`: the number of caches is equal, a size differs, and the file is in a reviewed list with its two lists. Class `unchanged`: the two compilers change nothing. Any other file fails the test. | Two printers and a newer compiler source give other text for the same result (the spike: 13 of 300 files with a larger cache). The number of memoised functions never differed. | The class `same-caches` does not compare the code in a memo block. The behaviour test (D14) and the e2e suites cover behaviour. |
 | D14 | Behaviour proof: one lab page, the same file in the web fixture, the example app and the native fixture. Three parent components each render a child with fixed props and a child with a changing prop; the children count their commits. The compiled parent must give `fixed=1`; the parent with `"use no memo"` and the parent that breaks a rule of React must give the count of a plain React render. The web spec also runs the page with the option off, where the compiled parent gives the plain count. | The same page proves that memoisation happens, that it is not "never render again", that the directive works, that a violation gets the documented behaviour, and that the test can tell on from off. | None. |
 | D15 | The big corpus: CI has the generated app of 300 routes, the reference corpus and the apps of the e2e suites. A local command runs the step and the Babel comparison on every file of a large app (TinyCld). It is a required step of each upgrade of the crate, and the README records its last result. | TinyCld is not in CI. | A defect that only a large real app shows is found at the next local run, not in CI. |
 | D16 | Not in this plan: dev mode and Fast Refresh with the compiler (part 5e), an ESLint rule, a debugger or a view of the compiled code, the options `compilationMode`, `sources` and `gating`, React 17 and 18, source maps of native bundles, removal of old cache entries, a `serve` flag. | Each is a part of its own, or has no user yet. | None. |
@@ -99,7 +100,8 @@ Each line names an input that the spec implies and that no proof in the owner's 
 
 | File | Responsibility |
 |---|---|
-| `crates/ferrobase-react-compiler/Cargo.toml`, `src/lib.rs` | The compiler for one file: text in, text and map out. Holds Oxc 0.143. |
+| `crates/ferrobase-react-compiler/Cargo.toml`, `src/lib.rs` | The compiler for one file: text in, text and map out. Uses the vendored `oxc_react_compiler` and Oxc 0.158.0 (Rolldown's version) since Task 3b. |
+| `vendor/oxc_react_compiler/` (`VENDORED.md`), `vendor/Cargo.toml`, `vendor/.rustfmt.toml` | The vendored compiler of the Oxc tag `crates_v0.158.0`, an exact copy, and its workspace (Task 3b). |
 | `crates/ferrobase-react-compiler/src/guard.rs` | Catches a panic of the compiler and keeps it off stderr. |
 | `crates/ferrobase-react-compiler/tests/babel_reference.rs`, `tests/corpus/`, `tests/fixture-babel-expected/` | The reference test against the Babel plugin. |
 | `crates/ferrobase-react-compiler/examples/corpus.rs` | The local run on a large app. |
@@ -115,6 +117,14 @@ Each line names an input that the spec implies and that no proof in the owner's 
 ---
 
 ### Task 1: The compiler crate
+
+> **Done (4742fb4).** The code of this task is the code of Oxc 0.143.0 from crates.io, as Task 1 wrote it. Later tasks changed the interface. Its state since Task 3b's fix round 1, for Tasks 4, 6, 7, 8 and 9:
+>
+> - `COMPILER_VERSION` is `"0.158.0"` (the Oxc tag of the vendored source).
+> - `Input { name, source, map, options: Options }`, and `Options { jsx_in_js: bool, outlining: Outlining }` with `Outlining::{On, Off}`.
+> - `Outcome::{Compiled { code, map, skipped, notes, opted_out }, Unchanged { skipped, notes, opted_out }, AlreadyCompiled, Failed { reason }}`. `Skipped { line, column, name, diagnostics: Vec<CompilerDiagnostic> }`, and `Note` is the same type.
+> - `options_text(options: Options) -> String`, for example `"mode=infer target=19 reanimated-types=true eslint-suppressions=none void-use-memo=on jsx-in-js=off outlining=on"` (the web build). It names each field of `Options`.
+> - In `crates/ferrobase-build/src/react_compiler.rs`: `Build::{Web, Native}`, `Build::options()` (web: `jsx_in_js: false, outlining: On`; native: `jsx_in_js: true, outlining: Off`), `Step::new(app: &Path, map: bool, build: Build) -> Result<Step, BuildError>`, `ReactCompilerReport::id_text(&self, build: Build) -> String`, and `Module { code: String, map: Option<oxc_sourcemap::SourceMap<'static>> }`.
 
 **Files:**
 - Create: `crates/ferrobase-react-compiler/Cargo.toml`, `crates/ferrobase-react-compiler/src/lib.rs`, `crates/ferrobase-react-compiler/src/guard.rs`
@@ -746,6 +756,8 @@ The commit message gives the count of each class.
 
 ### Task 3: The option, the file test, and the step in the web build
 
+> **Done (fc65c72).** Changes since then, for the tasks that consume this one: `Step::new(app: &Path, map: bool, build: Build) -> Result<Step, BuildError>` (no package roots parameter: the step reads `<app>/packages` itself); `ReactCompilerReport::id_text(&self, build: Build)`, which gives `"react compiler oxc_react_compiler 0.158.0 " + options_text(build.options())`; the report's `compiler` is `"oxc_react_compiler 0.158.0"`. The text in the code below names 0.143.0 and the options text of Task 1.
+
 **Files:**
 - Create: `crates/ferrobase-build/src/react_compiler.rs`
 - Modify: `crates/ferrobase-build/Cargo.toml`, `src/lib.rs`, `src/output.rs`, `src/web.rs`, `src/error.rs`, `src/native/mod.rs` (only: `worklets_version` uses the shared `package_version`; each `NativeOptions {` literal gets the new field)
@@ -1140,7 +1152,7 @@ git add -A && git commit -m "build: React Compiler on app and package source in 
 `oxc_react_compiler` 0.143.0 (the last release on crates.io) gives no source place inside a compiled function, so a source map points each line of a compiled function at the function's first line (D12). Oxc 0.145.0 added the places (PR 25462 "Preserve source spans"), but Oxc did not publish the crate again. This task copies the crate's source from the Oxc release of Rolldown's Oxc version, so that the build links one Oxc version (D1) and its maps are exact.
 
 **Files:**
-- Create: `vendor/oxc_react_compiler/` (an exact copy of the publish set: `Cargo.toml`, `LICENSE`, `README.md`, `CHANGELOG.md`, `src/`, `examples/`), `vendor/oxc_react_compiler/VENDORED.md`, `vendor/Cargo.toml` (the inherited fields and versions of Oxc's workspace), `vendor/.rustfmt.toml` (Oxc's)
+- Create: `vendor/oxc_react_compiler/` (an exact copy of the publish set: `Cargo.toml`, `LICENSE`, `README.md`, `CHANGELOG.md`, `src/`, `examples/`), `vendor/oxc_react_compiler/VENDORED.md`, `vendor/Cargo.toml` (the inherited fields and versions of Oxc's workspace), `vendor/.rustfmt.toml` (Oxc's; since fix round 1 `disable_all_formatting = true`, and the hash covers all of `vendor/`)
 - Modify: `Cargo.toml` (`exclude` gets `vendor`), `.gitattributes` (the copy keeps its bytes), `Cargo.lock`
 - Modify: `crates/ferrobase-react-compiler/` (`Cargo.toml`, `src/lib.rs`, `src/candidates.rs`, `src/compiled.rs`, `src/group.rs`, `src/guard.rs`); create `tests/vendored.rs`
 - Modify: `tools/regenerate-react-compiler-expected.mjs`, `tools/react-compiler-reference/package.json` and its lock file, `tests/fixture-babel-expected/`, `tests/corpus/` (three `.js`/`.jsx` files)
@@ -1150,9 +1162,9 @@ git add -A && git commit -m "build: React Compiler on app and package source in 
 
 - [ ] **Step 2: Vendor the crate.** Copy the publish set with one `rsync`, unchanged. Write `VENDORED.md`: the source, the tag, the commit, the licence, the reason, the copy command, the local changes (none), and the hash of the copy with the command that makes it. Commit the copy alone.
 
-- [ ] **Step 3: Move the crate.** The crate takes `oxc_react_compiler` by path and the Oxc crates at `=0.158.0`. Copy the compile candidates again from the vendored `program.rs`. Keep the earlier behaviour with explicit options: ESLint suppressions do not stop the compiler (`eslint_suppression_rules: Some(vec![])`), and `validate_no_void_use_memo` is on. `options_text()` names both. `COMPILER_VERSION` is `0.158.0`. A test checks that `VENDORED.md` names the tag and that Cargo.lock has one version of each Oxc crate. `tests/vendored.rs` checks the hash. Check each "Known limits of the port" in the crate's documentation against the vendored code.
+- [ ] **Step 3: Move the crate.** The crate takes `oxc_react_compiler` by path and the Oxc crates at `=0.158.0`. Copy the compile candidates again from the vendored `program.rs`. Keep the earlier behaviour with explicit options: ESLint suppressions do not stop the compiler (`eslint_suppression_rules: Some(vec![])`), and `validate_no_void_use_memo` is on. `options_text` names both (since fix round 1 it is `options_text(Options)`, and it names each field of `Options` too). `COMPILER_VERSION` is `0.158.0`. A test checks that `VENDORED.md` names the tag and that Cargo.lock has one version of each Oxc crate. `tests/vendored.rs` checks the hash. Check each "Known limits of the port" in the crate's documentation against the vendored code.
 
-- [ ] **Step 4: JSX in `.js`.** `Input` gets `jsx_in_js`: read `.js`, `.mjs` and `.cjs` with JSX. The native step sets it (the native bundle reads `.js` with JSX), and the web step does not (Rolldown reads `.js` without JSX on the web, so JSX there is its syntax error at the source's place). Tests: a `.js` component with JSX is compiled; a `.js` file with no JSX is unchanged with no warning; one build test on the web and one in the native build.
+- [ ] **Step 4: JSX in `.js`.** `Input` gets `jsx_in_js` (since fix round 1 a field of `Options`, and in the options text as `jsx-in-js=on|off`): read `.js`, `.mjs` and `.cjs` with JSX. The native step sets it (the native bundle reads `.js` with JSX), and the web step does not (Rolldown reads `.js` without JSX on the web, so JSX there is its syntax error at the source's place). Tests: a `.js` component with JSX is compiled; a `.js` file with no JSX is unchanged with no warning; one build test on the web and one in the native build.
 
 - [ ] **Step 5: The reference records.** The upstream revision stays `facebook/react` 560db51408f4 (the tag has no later vendor commit; the changes of Oxc 0.144.0 to 0.158.0 are Oxc's own). No Babel build is newer than `0.0.0-experimental-a1856f3-20260507`, so the pin stays. Add `.js` and `.jsx` files to the corpus (the tool reads them with `@babel/plugin-syntax-jsx`), run the tool with `--scan`, and review each new or gone difference with its smallest input and whether a stale value is possible. Write `counts.json` again.
 
@@ -1167,24 +1179,20 @@ git add -A && git commit -m "build: React Compiler on app and package source in 
 ### Task 4: Source maps of the web build
 
 **Files:**
-- Modify: `crates/ferrobase-build/Cargo.toml` (`oxc_sourcemap.workspace = true` moves from `[dev-dependencies]` to `[dependencies]`), `src/web.rs`
+- Modify: `src/web.rs` (`oxc_sourcemap.workspace = true` is already in `[dependencies]` of `crates/ferrobase-build/Cargo.toml` since Task 3)
 - Test: `crates/ferrobase-build/tests/react_compiler.rs`
 
 **Interfaces:**
-- Consumes: `Step::new(app, roots, map)`, `Module { code, map }` of Task 3.
-- Produces: no new item. `bundle()` gives `map = !matches!(source_maps, SourceMaps::None)` to `Step::new`, and the hook gives the map to Rolldown:
+- Consumes: `Step::new(app: &Path, map: bool, build: Build) -> Result<Step, BuildError>` (`Build::{Web, Native}`, Task 5's fix round), and `Module { code: String, map: Option<oxc_sourcemap::SourceMap<'static>> }` of Task 3. Since Task 3b, `Step::run` reads the compiler's JSON map with `module_map` (one source: the module id, with the module's text as its content; a token with no source for the compiler's own code), so `Module::map` is a parsed map, not JSON.
+- Produces: no new item. `bundle()` gives `map = !matches!(source_maps, SourceMaps::None)` and `Build::Web` to `Step::new`, and the hook gives the map to Rolldown. Since Task 3b, `web.rs` has this code:
 
 ```rust
 if let Some(module) = self.react_compiler.as_ref().and_then(|step| step.run(args.id, code)) {
-    let map = match module.map.as_deref().map(oxc_sourcemap::SourceMap::from_json_string) {
-        Some(Ok(map)) => HookTransformOutputMap::Sourcemap(Box::new(map.into_owned())),
-        Some(Err(error)) => return Err(anyhow::anyhow!("the source map of React Compiler for {} cannot be read: {error}", args.id)),
-        None => HookTransformOutputMap::Omitted,
-    };
+    let map = module.map.map_or(HookTransformOutputMap::Null, Into::into);
     return Ok(Some(HookTransformOutput { code: Some(module.code), map, ..Default::default() }));
 }
 ```
-`HookTransformOutputMap` is in `rolldown::plugin` (`rolldown_plugin-1.3.2/src/types/hook_transform_output.rs`).
+`HookTransformOutputMap` is in `rolldown::plugin` (`rolldown_plugin-1.3.2/src/types/hook_transform_output.rs`). Task 3b's `code_inside_a_compiled_function_maps_to_its_exact_place` (`tests/output.rs`) already asserts exact places in a web map. Step 2 below can therefore pass at once: then show that the test fails when the hook gives `HookTransformOutputMap::Null`, and put the code back.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -1263,6 +1271,8 @@ git add -A && git commit -m "build: the source map of a file that React Compiler
 ---
 
 ### Task 5: The native build
+
+> **Done (14a388b, fix round 006ddf9).** The fix round replaced the `jsx_in_js` flag of `Step::new` with `Build::{Web, Native}`, and turned function outlining off in the native build (`Outlining::Off`). Since Task 3b's fix round 1, `Input` takes `options: Options` (`Build::Native.options()` in the native step), so `Input { name, source, map: false }` in the code below is now `Input { name, source, map: false, options }`.
 
 **Files:**
 - Modify: `crates/ferrobase-build/src/native/mod.rs`, `src/native/output.rs`
@@ -1375,7 +1385,8 @@ git add -A && git commit -m "build-native: React Compiler before the view-config
 - Test: `crates/ferrobase-build/tests/react_compiler_cache.rs`, unit tests in `cache.rs`
 
 **Interfaces:**
-- Consumes: `Step` of Task 3.
+- Consumes: `Step` of Task 3, with `Build` and `Build::options()` of Task 5's fix round, and `options_text(Options)` (Task 3b fix round 1).
+- Facts since Task 2: a non-failed `Outcome` also has `notes`, `opted_out` and the case `AlreadyCompiled`, and `Skipped` has `name` and `diagnostics`. An `Entry` must give `Step::run` each of them, so that a hit gives the same tally and report as a compile. The `Entry` below shows the first design; give it these fields too.
 - Produces:
 
 ```rust
@@ -1401,11 +1412,11 @@ impl Cache {
     pub(crate) fn warning(&self) -> Option<Diagnostic>;
 }
 // react_compiler.rs
-impl Step { pub(crate) fn new(app: &Path, package_roots: BTreeSet<PathBuf>, map: bool, cache: Option<Arc<Cache>>) -> Self; }
+impl Step { pub(crate) fn new(app: &Path, map: bool, build: Build, cache: Option<Arc<Cache>>) -> Result<Self, BuildError>; }
 ```
 
 **Rules:**
-- `key`: SHA-256 with `output::put` over, in this order: `ferrobase react compiler cache`, `CACHE_FORMAT`, `COMPILER_CRATE`, the version, the options text, `map` or `no map`, the name, the source. The version and the options are parameters so that a unit test can change them; `Step` gives `COMPILER_VERSION` and `options_text()`.
+- `key`: SHA-256 with `output::put` over, in this order: `ferrobase react compiler cache`, `CACHE_FORMAT`, `COMPILER_CRATE`, the version, the options text, `map` or `no map`, the name, the source. The version and the options are parameters so that a unit test can change them; `Step` gives `COMPILER_VERSION` and `options_text(self.build.options())`. The options text names each field of `Options` (D9), so the key of the web build and the key of the native build differ: a web build does not warm the native build, and iOS and Android share entries.
 - The file of a key: `<dir>/react-compiler/<first 2 hex>/<key>.json`, the `Entry` as JSON.
 - `get`: no file → `None`, and no error. A file that is not JSON, or whose `format` is not `CACHE_FORMAT`, or whose `key` is not the key asked for → `None`, and no error (the next `put` replaces it). Any other read error → `None`, and the error is recorded.
 - `put`: create the two directories, write a `tempfile::NamedTempFile` in the entry's directory, and `persist` it onto the name (a rename: a reader never sees half a file). An error is recorded and is not returned.
@@ -1421,27 +1432,31 @@ Unit tests in `cache.rs`:
 ```rust
 #[test]
 fn the_key_changes_with_each_field_and_has_no_other_input() {
-    let base = key("0.143.0", "mode=infer", "app/a.tsx", false, "x");
-    assert_eq!(base, key("0.143.0", "mode=infer", "app/a.tsx", false, "x"));
+    let base = key("0.158.0", "mode=infer", "app/a.tsx", false, "x");
+    assert_eq!(base, key("0.158.0", "mode=infer", "app/a.tsx", false, "x"));
     assert_eq!(base.len(), 64);
     for other in [
-        key("0.144.0", "mode=infer", "app/a.tsx", false, "x"),
-        key("0.143.0", "mode=all", "app/a.tsx", false, "x"),
-        key("0.143.0", "mode=infer", "app/b.tsx", false, "x"),
-        key("0.143.0", "mode=infer", "app/a.tsx", true, "x"),
-        key("0.143.0", "mode=infer", "app/a.tsx", false, "y"),
+        key("0.159.0", "mode=infer", "app/a.tsx", false, "x"),
+        key("0.158.0", "mode=all", "app/a.tsx", false, "x"),
+        key("0.158.0", "mode=infer", "app/b.tsx", false, "x"),
+        key("0.158.0", "mode=infer", "app/a.tsx", true, "x"),
+        key("0.158.0", "mode=infer", "app/a.tsx", false, "y"),
     ] {
         assert_ne!(base, other);
     }
     // Two fields cannot run together: ("ab", "c") is not ("a", "bc").
-    assert_ne!(key("0.143.0", "ab", "c", false, "x"), key("0.143.0", "a", "bc", false, "x"));
+    assert_ne!(key("0.158.0", "ab", "c", false, "x"), key("0.158.0", "a", "bc", false, "x"));
+    // The web and the native options give two keys.
+    let web = options_text(Build::Web.options());
+    let native = options_text(Build::Native.options());
+    assert_ne!(key("0.158.0", &web, "app/a.tsx", false, "x"), key("0.158.0", &native, "app/a.tsx", false, "x"));
 }
 
 #[test]
 fn an_entry_comes_back_and_a_damaged_one_is_a_miss_with_no_error() {
     let dir = tempfile::tempdir().unwrap();
     let cache = Cache { dir: dir.path().to_path_buf(), error: Mutex::default() };
-    let k = key("0.143.0", "o", "app/a.tsx", false, "x");
+    let k = key("0.158.0", "o", "app/a.tsx", false, "x");
     assert_eq!(cache.get(&k), None);
     let entry = Entry { format: CACHE_FORMAT, key: k.clone(), code: Some("y".into()), map: None, skipped: vec![(1, 2, "r".into())] };
     cache.put(&entry);
@@ -1486,17 +1501,24 @@ async fn a_cold_build_a_cached_build_and_a_build_with_no_cache_give_equal_bytes(
 }
 
 #[tokio::test]
-async fn the_native_build_uses_the_entries_of_the_web_build_and_gives_the_bytes_of_no_cache() {
+async fn the_native_build_does_not_use_the_entries_of_the_web_build_and_gives_the_bytes_of_no_cache() {
     let root = tempfile::tempdir().unwrap();
     let app = root.path().join("app");
     fixture_app("fixture-react-compiler", &app);
     let cache = root.path().join("cache");
-    // No maps: the key of the web build is then the key of the native build.
+    let entries = || walkdir::WalkDir::new(&cache).into_iter().filter_map(Result::ok).filter(|e| e.file_type().is_file()).count();
+    // The options of the two builds differ (D9), so the web entries are not the native entries. (The report counts
+    // only the last bundle run of a native build, which reads the entries of the first run: count the files.)
     let web = BuildOptions { cache: Some(cache.clone()), ..Default::default() };
     assert_eq!(build_web(&app, &root.path().join("web"), &web).await.unwrap().react_compiler.cache_misses, 4);
-    let cached = build_native(&app, &root.path().join("a"), &native_options(Platform::Ios, Some(&cache))).await.unwrap();
-    let plain = build_native(&app, &root.path().join("b"), &native_options(Platform::Ios, None)).await.unwrap();
+    assert_eq!(entries(), 4);
+    build_native(&app, &root.path().join("c"), &native_options(Platform::Ios, Some(&cache))).await.unwrap();
+    assert_eq!(entries(), 8, "the native build used the entries of the web build");
+    // Android has the options of iOS: it uses the entries of the iOS build and adds none.
+    let cached = build_native(&app, &root.path().join("a"), &native_options(Platform::Android, Some(&cache))).await.unwrap();
+    let plain = build_native(&app, &root.path().join("b"), &native_options(Platform::Android, None)).await.unwrap();
     assert_eq!((cached.react_compiler.cache_hits, cached.react_compiler.cache_misses), (4, 0));
+    assert_eq!(entries(), 8);
     assert_eq!(read_tree(&root.path().join("a")), read_tree(&root.path().join("b")));
     assert_eq!(cached.manifest.bundle_id, plain.manifest.bundle_id);
 }
@@ -1598,7 +1620,7 @@ git add -A && git commit -m "build: a cache on disk for React Compiler, proved b
 - Produces:
   - `ferrobase build … [--no-react-compiler] [--cache <dir>]` and `ferrobase build-native … [--no-react-compiler] [--cache <dir>]`.
   - `BuildArgs` and `BuildNativeArgs` get `pub react_compiler: bool` (false with the flag) and `pub cache: Option<PathBuf>`.
-  - The `--json` object of each command gets `"reactCompiler"`: the report as JSON (`state`, `compiler`, `compiledFiles`, `unchangedFiles`, `failedFiles`, `skippedFunctions`, `skipped`, `cacheHits`, `cacheMisses`) with at most 20 entries in `skipped` and, when some were left out, `"omittedSkipped": <n>` in the same object.
+  - The `--json` object of each command gets `"reactCompiler"`: the report as JSON (since Tasks 2 to 3b its fields are `state`, `compiler`, `compiledFiles`, `unchangedFiles`, `alreadyCompiledFiles`, `failedFiles`, `skippedFunctions`, `optedOutFunctions`, `skipped`, `notes`, `failed`, `cacheHits`, `cacheMisses`; `compiler` is `"oxc_react_compiler 0.158.0"`) with at most 20 entries in `skipped` and, when some were left out, `"omittedSkipped": <n>` in the same object.
   - Without `--json`, each command writes one line to stderr when the state is `on`: `React Compiler: <c> files compiled, <u> unchanged, <f> failed, <s> functions not compiled`. With another state: `React Compiler: <state>`.
   - `ferrobase serve` gives `cache: Some(<data>/cache)` to its web build and logs `tracing::info!(state, compiled_files, skipped_functions, "react compiler")`.
 
@@ -1888,7 +1910,7 @@ The commit message gives the result line of each run, and says which runs were n
 - Test: `crates/ferrobase/tests/readme.rs`
 
 **Interfaces:**
-- Consumes: `compile`, `Input`, `Outcome`.
+- Consumes: `compile`, `Input { name, source, map, options }`, `Options`, `Outlining`, `Outcome` (see the note at Task 1). The example compiles with `Options { jsx_in_js: false, outlining: Outlining::On }`, the options of the web build and of the Babel plugin's default, so that the Babel comparison compares the same options.
 - Produces:
   - `cargo run --release -p ferrobase-react-compiler --example corpus -- <dir> [--report <file>]`: compiles every `.ts` and `.tsx` file under `<dir>`, without `.d.ts`, `*.test.*`, `*.spec.*`, and without the directories `node_modules`, `dist`, `build`, `ios`, `android`, `generated`, `tests`, `e2e`, `__tests__`, `pb_data`, `Pods` and each directory whose name starts with a dot (the file set of the spike, `spike/crates/spike-build/src/compiler_bench.rs`). It uses `std::thread::scope` with one thread for each CPU. Stdout: one JSON line `{"files", "compiled", "unchanged", "failed", "panics", "skippedFunctions", "wallMs"}`. The report file: for each compiled file its list of cache sizes; the list of unchanged `.tsx` files; the list of failed files with the reason. Exit 1 when `panics` is not 0 or `files` is 0; a parse failure is counted and is not an exit 1 (TinyCld has template files that are not TypeScript).
   - `node tools/react-compiler-corpus-compare.mjs <report.json> <node_modules with Babel>`: runs the Babel plugin (the options of the Task 2 tool) on every compiled file and every unchanged `.tsx` file of the report, not on a sample. Stdout: `{"compiled", "sameCaches", "otherSize", "otherCount", "unchanged", "babelOnly", "babelErrors"}` and the paths of the `otherCount` and `babelOnly` files. Exit 1 when `otherCount` or `babelOnly` is not 0, apart from files that Babel cannot parse.
@@ -1910,7 +1932,7 @@ Expected: `panics` is 0. The numbers are near the spike's (3,955 files, 2,017 co
 - "Build for production", the options table: rows `--no-react-compiler` and `--cache <dir>` with the texts of Task 7. The same two rows in the table of "Build a native bundle".
 - A new section "### React Compiler" after "### Source maps", in this order: what runs (the crate and its version, on app and package source, first in the transform order); the files (D3) and the directive `"use no memo"`; React 19 (D5); what happens to a function that breaks a rule of React, and how to list them (`--json`, `reactCompiler.skipped`) (D6); how to turn it off (D7); the cache, with the sentence that the directory is an input of the build (D9); source maps (D12); the ids (D8).
 - "### What CI proves": the ids of the 300-route app are ids of a build with the compiler on; the reference test with the count of each class from `counts.json`; the lab page on web. And what CI does not prove: a large real app (the local command and its last result, with the date, the commit of TinyCld and the two JSON lines), and the native lab flow (a local command).
-- "### Numbers": the size of the release binary before and after (Task 1), the build time of the 300-route app with the compiler on and off and with a warm cache (Task 7's test printed the first; run `build --no-react-compiler` and two builds with `--cache` for the others). Numbers, with the machine.
+- "### Numbers": the size of the release binary before and after (Task 1, and Task 3b: 70,746,752 to 70,157,888 bytes when the second Oxc version went), the build time of the 300-route app with the compiler on and off and with a warm cache (Task 7's test printed the first; run `build --no-react-compiler` and two builds with `--cache` for the others). Numbers, with the machine.
 - "### The `ferrobase` key of `package.json`": the example gets `"reactCompiler": false`, and one paragraph says what it does.
 - "### Error codes": the rows `react_compiler_config`, `react_compiler_react_version`, `cache_dir_invalid`. The warnings table: `react_compiler_failed`, `react_compiler_cache`. The sentence that lists the codes of `build-native` gets the three codes.
 - "### Not supported in this version": the list of D16.
@@ -1937,7 +1959,7 @@ Run it before Step 3 (FAIL), and after (PASS).
 
 - [ ] **Step 5: The design**
 
-- Section 8, step 4: replace "Not built: parts 5a and 5b do not have it. It is a small part of its own after 5b, for web and native in one change (decision of 2026-12-06)." with what was built: the crate `ferrobase-react-compiler`, the order, the file set, the option, the cache, the reference test, and the limit (two Oxc versions until a compiler version for Rolldown's Oxc exists).
+- Section 8, step 4: replace "Not built: parts 5a and 5b do not have it. It is a small part of its own after 5b, for web and native in one change (decision of 2026-12-06)." with what was built: the crate `ferrobase-react-compiler`, the order, the file set, the option, the cache, the reference test, and the vendored compiler (the Oxc tag `crates_v0.158.0`, one Oxc version with Rolldown, until Oxc publishes the crate again; `vendor/oxc_react_compiler/VENDORED.md`).
 - The paragraph "Part 5b did not build": take React Compiler out of the list.
 - Section 12: the row of spike question 4 keeps its text; add one sentence under the table: source maps through the compiler step are proved by a test, and a full run of TinyCld with the compiler's output is still not proved.
 
@@ -1958,11 +1980,11 @@ git add -A && git commit -m "docs: React Compiler in the build; a local run on a
 
 **Coverage of what the plan had to decide.** The order and the files: D2, D3, D4. The runtime import and an older React: D5. A compile failure and a panic: D6, Task 1 (`guard`), Task 3 (the report). The option and the ids: D7, D8, Tasks 3, 5, 7. The cache and its proof: D9, D10, Task 6. Determinism on macOS and Linux: D11, Task 7 Step 4. Source maps: D12, Task 4. Proof (1): D13, Task 2. Proof (2): D14, Task 8. Proof (3): Task 8 Steps 4 and 6. Proof (4): Task 1 (`a_broken_rule…`), Task 3 (`the_violation_is_reported…`), Task 8 (the `violator` parent). Proof (5): D15, Task 9. What is out: D16.
 
-**Two Oxc versions.** Checked: no hard conflict (the spike's lock file has the two versions). The plan keeps the old version in one crate (D1) and measures the cost (Task 1 Step 7).
+**One Oxc version.** Tasks 1 to 3 used two Oxc versions (0.143 for the compiler, 0.158 for Rolldown): no hard conflict, and Task 1 Step 7 measured the cost. Task 3b vendored the compiler from the Oxc tag `crates_v0.158.0` (D1): the build links one Oxc version, and `cargo tree -d` shows no Oxc crate in two versions.
 
-**Type consistency.** `Outcome::{Compiled, Unchanged, Failed}`, `Input { name, source, map }` and `Skipped` are used with these names in Tasks 1, 2, 5 and 9. `ReactCompilerReport` has the same nine fields in Tasks 3, 5, 6 and 7, and its JSON names are the camelCase of those fields. `Step::new` has three parameters in Task 3 and four from Task 6 on: Task 6 changes each call. `ReactCompiler::{FromApp, Off}` is the option in each task. `BuildOptions` gets `react_compiler` in Task 3 and `cache` in Task 6; `NativeOptions` the same.
+**Type consistency.** `Outcome::{Compiled, Unchanged, AlreadyCompiled, Failed}`, `Input { name, source, map, options }`, `Options { jsx_in_js, outlining }`, `Outlining::{On, Off}` and `Skipped` are used with these names in Tasks 1, 2, 5 and 9 (the code of Tasks 1, 2 and 5 is older: see the notes at Tasks 1 and 5). `options_text(Options)` gives the options text of the ids (D8) and of the cache key (D9). `ReactCompilerReport` has the same thirteen fields in Tasks 3, 5, 6 and 7, and its JSON names are the camelCase of those fields. `Build::{Web, Native}` is the build kind of the step from Task 5's fix round on. `Step::new(app, map, build)` has three parameters in Tasks 3 to 5 and four from Task 6 on (`cache`): Task 6 changes each call. `ReactCompiler::{FromApp, Off}` is the option in each task. `BuildOptions` gets `react_compiler` in Task 3 and `cache` in Task 6; `NativeOptions` the same.
 
-**Placeholders.** The Rust code of Task 1 Step 5 was written against the 0.143.0 sources and was not compiled (this plan builds nothing): the compiler is the judge of each name. The three prose tests of Task 3 and the tests of Task 7 name their inputs and each assertion.
+**Placeholders.** The Rust code of Task 1 Step 5 was written against the 0.143.0 sources and was not compiled (this plan builds nothing): the compiler is the judge of each name. Since Task 3b the code builds against the vendored 0.158.0 source. The three prose tests of Task 3 and the tests of Task 7 name their inputs and each assertion.
 
 **Test rules.** No test of this plan has an elapsed-time bound or a poll. The Playwright spec waits on texts; the Maestro flow waits on texts; the runner reads the log after its end marker, as today. Each proof asserts that the compiler ran: `compiled_files`, `state`, the cache counts, or a number of the lab page that only a compiled parent gives. The lab page runs with the option off too, so the test is known to tell on from off.
 
