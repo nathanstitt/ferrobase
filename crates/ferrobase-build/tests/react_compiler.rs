@@ -681,6 +681,40 @@ async fn a_flow_pragma_keeps_a_file_from_the_compiler_and_the_report_counts_it()
     assert_eq!(web, ios);
 }
 
+/// On native, a module that the build reads as Flow (the Flow strip's own test: a `.js` file with `@flow` in its
+/// text) does not go to the compiler, and the report counts it: a `'use strict'` before the pragma, and Flow types
+/// with the text `@flow` after code, give no `react_compiler_failed` warning.
+#[tokio::test]
+async fn a_module_that_the_native_build_reads_as_flow_is_not_compiled_and_is_counted() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    fixture_app("fixture-react-compiler", &app);
+    write(
+        &app,
+        "lib/strict-flow.js",
+        "'use strict'\n// @flow\nimport { useState } from 'react'\n\nexport function useStrictCount(start: number): number {\n    const [n] = useState(start)\n    return n\n}\n",
+    );
+    write(
+        &app,
+        "lib/late-flow.js",
+        "import { useState } from 'react'\n\n// Types as in @flow files.\nexport function useLate(start: string): string {\n    const [text] = useState(start)\n    return text\n}\n",
+    );
+    write(
+        &app,
+        "app/flowy.tsx",
+        "import { Text } from 'react-native'\nimport { useStrictCount } from '../lib/strict-flow'\nimport { useLate } from '../lib/late-flow'\n\nexport default function Flowy() {\n    return <Text>{`${useStrictCount(1)} ${useLate('a')}`}</Text>\n}\n",
+    );
+    for platform in [Platform::Ios, Platform::Android] {
+        let output =
+            build_native(&app, &root.path().join(platform.as_str()), &native_options(platform, ReactCompiler::FromApp)).await.unwrap();
+        let failed: Vec<_> = output.warnings.iter().filter(|w| w.code == "react_compiler_failed").collect();
+        assert!(failed.is_empty(), "{platform}: {failed:?}");
+        let report = &output.react_compiler;
+        // The fixture's 3 compiled files and `app/flowy.tsx`; `lib/render-log.ts` is unchanged; the two Flow modules.
+        assert_eq!((report.compiled_files, report.unchanged_files, report.failed_files, report.flow_files), (4, 1, 0, 2), "{report:?}");
+    }
+}
+
 // The React of a package.
 
 /// A package that the app links from outside, with its own `node_modules/react` (React 18): the compiled file

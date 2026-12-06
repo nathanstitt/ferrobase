@@ -516,10 +516,10 @@ struct NativeInputs<'a> {
 /// `'worklet'` directives that it reads), then [`module_transforms`] on the compiler's output.
 ///
 /// The compiler runs first, on the module as the app wrote it: it finds a component by its JSX and hooks, and
-/// it must read a worklet before the worklets transform makes it a factory. It does not read a Flow file: the
-/// step itself does not read a file with a Flow pragma and counts it, as on the web; and a Flow spec with no
-/// pragma (the codegen reads a spec that is not TypeScript as Flow) does not get to the step, because the
-/// compiler's parser refuses its types. A spec in TypeScript is read; the compiler keeps the props interface and
+/// it must read a worklet before the worklets transform makes it a factory. It does not read a module that the
+/// build reads as Flow ([`is_flow_module`]: the Flow strip's test, `@flow` anywhere in a `.js` file, or a spec that is
+/// not TypeScript), because the compiler's parser refuses Flow; the report counts such a module of app or package
+/// source as a Flow file. A spec in TypeScript is read; the compiler keeps the props interface and
 /// the `codegenNativeComponent` call, which are outside each function, so the codegen reads them after it. One's
 /// patches and uniwind's edits are for files of `node_modules`, which the compiler never reads.
 ///
@@ -562,13 +562,12 @@ pub(crate) fn compile(
     worklets_version: Option<&str>,
     file: impl FnOnce() -> String,
 ) -> Result<Option<crate::react_compiler::Module>, BuildError> {
-    let flow_spec = swc::is_codegen_spec(id, code) && swc::is_flow_spec(id);
-    let Some(step) = step.filter(|_| !flow_spec) else { return Ok(None) };
-    let marks = step.build().worklet_directives()
-        && worklets_version.is_some()
-        && !is_flow_module(id, code)
-        && swc::needs_worklets(id, code)
-        && step.wants(id, code);
+    let Some(step) = step else { return Ok(None) };
+    if is_flow_module(id, code) {
+        step.flow(id);
+        return Ok(None);
+    }
+    let marks = step.build().worklet_directives() && worklets_version.is_some() && swc::needs_worklets(id, code) && step.wants(id, code);
     let marked = if marks { swc::worklet_directives(&file(), id, code)? } else { None };
     step.run(id, marked.as_deref().unwrap_or(code))
 }

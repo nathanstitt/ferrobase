@@ -41,12 +41,20 @@
 //! The tally is sorted at the end, so the report does not depend on the order in which Rolldown calls
 //! the hook.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
 };
 
 use ferrobase_react_compiler::{COMPILER_CRATE, COMPILER_VERSION, Input, Options, Outcome, Outlining, Skipped, compile, options_text};
+use oxc::{
+    allocator::Allocator,
+    ast::ast::{Argument, AssignmentExpression, CallExpression},
+    ast_visit::{Visit, walk},
+    parser::Parser,
+    span::SourceType,
+    syntax::module_record::{ExportExportName, ExportImportName},
+};
 
 use crate::diagnostic::Diagnostic;
 use crate::error::BuildError;
@@ -207,7 +215,7 @@ pub(crate) fn setting(app: &Path, option: ReactCompiler) -> Result<Setting, Buil
     let version = root_version(&root, "react").map_err(version_error)?;
     match react_problem(&root, &version)? {
         None => Ok(Setting::On),
-        Some(problem) => Err(BuildError::ReactCompilerReact { version, problem: problem.to_string() }),
+        Some(problem) => Err(BuildError::ReactCompilerReact { version, problem }),
     }
 }
 
@@ -219,30 +227,55 @@ pub(crate) fn setting(app: &Path, option: ReactCompiler) -> Result<Setting, Buil
 /// # Errors
 ///
 /// A [`BuildError::Io`] when a file of the package cannot be read.
-fn react_problem(root: &Path, version: &str) -> Result<Option<&'static str>, BuildError> {
+fn react_problem(root: &Path, version: &str) -> Result<Option<String>, BuildError> {
     match major(version) {
         Some(0) if version.starts_with("0.0.0-") => {}
         Some(major) if major >= FIRST_REACT => {}
-        Some(_) => return Ok(Some("is older than 19")),
-        None => return Ok(Some("is not a version of React 19 or later")),
+        Some(_) => return Ok(Some("is older than 19".into())),
+        None => return Ok(Some("is not a version of React 19 or later".into())),
     }
     let Some(entry) = compiler_runtime(root)? else {
-        return Ok(Some("has no module react/compiler-runtime (an early prerelease of React 19)"));
+        return Ok(Some("has no module react/compiler-runtime (an early prerelease of React 19)".into()));
     };
+    runtime_problem(root, &entry)
+}
+
+/// Why the module `entry` of `react/compiler-runtime` (in the React package at `root`) does not give the export `c`;
+/// `None` when it does. The module gives `c` when it defines `c` itself. Else it must name other modules: React's
+/// module chooses a build of the runtime with `require('./cjs/…')`, and an ES module can re-export
+/// (`export * from './…'`, `export { … } from './…'`). Each module that it names must then define the name that it
+/// takes from it: each build that it can choose must work. Only one level is followed. The check reads the
+/// syntax of each module ([`runtime_module`]), so a comment or a string is no export.
+///
+/// # Errors
+///
+/// A [`BuildError::Io`] when a module cannot be read.
+fn runtime_problem(root: &Path, entry: &Path) -> Result<Option<String>, BuildError> {
     let read =
         |path: &Path| std::fs::read_to_string(path).map_err(|source| BuildError::Io { action: "read", path: path.to_path_buf(), source });
-    let text = read(&entry)?;
-    // React's module chooses a build of the runtime with `require('./cjs/…')`; each one must define `c`.
-    let mut texts = vec![text.clone()];
-    if let Some(dir) = entry.parent() {
-        for target in relative_requires(&text) {
-            let path = dir.join(target);
-            if path.is_file() {
-                texts.push(read(&path)?);
-            }
+    let no_c = |file: &Path| format!("has a module react/compiler-runtime with no export `c` ({})", path_from(root, file));
+    let module = runtime_module(&read(entry)?);
+    if module.exports.contains("c") {
+        return Ok(None);
+    }
+    if module.follows.is_empty() {
+        return Ok(Some(no_c(entry)));
+    }
+    let dir = entry.parent().unwrap_or(root);
+    for Follow { target, name } in &module.follows {
+        let Some(file) =
+            [dir.join(target), dir.join(format!("{target}.js")), dir.join(target).join("index.js")].into_iter().find(|f| f.is_file())
+        else {
+            return Ok(Some(format!(
+                "has a module react/compiler-runtime ({}) that names {target}, which is not a file",
+                path_from(root, entry)
+            )));
+        };
+        if !runtime_module(&read(&file)?).exports.contains(name.as_str()) {
+            return Ok(Some(no_c(&file)));
         }
     }
-    if texts.iter().any(|text| has_c_export(text)) { Ok(None) } else { Ok(Some("has a module react/compiler-runtime with no export `c`")) }
+    Ok(None)
 }
 
 /// The file of `react/compiler-runtime` in the React package at `root`: the target of `./compiler-runtime` in
@@ -272,38 +305,90 @@ fn compiler_runtime(root: &Path) -> Result<Option<PathBuf>, BuildError> {
     Ok(file.is_file().then_some(file))
 }
 
-/// The relative targets of `require('./…')` in `text`, with `.js` added to a target with no extension.
-fn relative_requires(text: &str) -> Vec<String> {
-    let mut targets = Vec::new();
-    for (at, _) in text.match_indices("require(") {
-        let rest = &text[at + "require(".len()..];
-        let Some(quote) = rest.chars().next().filter(|c| matches!(c, '\'' | '"')) else { continue };
-        let Some(end) = rest[1..].find(quote) else { continue };
-        let target = &rest[1..=end];
-        if target.starts_with("./") {
-            let has_extension = Path::new(target).extension().is_some();
-            targets.push(if has_extension { target.to_string() } else { format!("{target}.js") });
-        }
-    }
-    targets
+/// What [`runtime_module`] reads of a module of `react/compiler-runtime`.
+#[derive(Debug, Default)]
+struct RuntimeModule {
+    /// The names that the module defines as exports: `exports.<name> =` or `module.exports.<name> =` (CommonJS, as
+    /// React ships it, also inside a function), and the local exports of an ES module.
+    exports: BTreeSet<String>,
+    /// The relative modules that the module takes `c` from, in source order: each `require('./…')` (with `.js`
+    /// added to a target with no extension) and each `export * from './…'`, and each `export { … } from './…'` that
+    /// exports `c`.
+    follows: Vec<Follow>,
 }
 
-/// Whether the module text `text` exports a binding `c`: `exports.c =` (CommonJS, as React ships it),
-/// `export function c`, `export const c`/`let`/`var`, or `c` in an `export { … }` list.
-fn has_c_export(text: &str) -> bool {
-    let compact: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if compact.contains("exports.c =") || compact.contains("exports.c=") {
-        return true;
+/// A relative module that a runtime module takes `c` from, and the name that it takes.
+#[derive(Debug, PartialEq, Eq)]
+struct Follow {
+    target: String,
+    name: String,
+}
+
+/// Reads the syntax of the module text `text` (as JavaScript, an ES module or a script by its syntax): a comment or
+/// a string is not read. A text that does not parse defines and names nothing.
+fn runtime_module(text: &str) -> RuntimeModule {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, text, SourceType::unambiguous()).parse();
+    let mut module = RuntimeModule::default();
+    if parsed.fatal_error || parsed.diagnostics.has_errors() {
+        return module;
     }
-    for head in ["export function c(", "export function c (", "export const c ", "export const c=", "export let c ", "export var c "] {
-        if compact.contains(head) {
-            return true;
+    let record = &parsed.module_record;
+    let relative = |target: &str| (target.starts_with("./") || target.starts_with("../")).then(|| target.to_string());
+    for entry in &record.local_export_entries {
+        if let ExportExportName::Name(name) = &entry.export_name {
+            module.exports.insert(name.name.to_string());
         }
     }
-    compact.match_indices("export {").any(|(at, _)| {
-        let list = compact[at + "export {".len()..].split('}').next().unwrap_or("");
-        list.split(',').map(str::trim).any(|item| item == "c" || item.ends_with(" as c"))
-    })
+    for entry in record.star_export_entries.iter().filter(|e| e.export_name.is_null()) {
+        if let Some(target) = entry.module_request.as_ref().and_then(|r| relative(r.name.as_str())) {
+            module.follows.push(Follow { target, name: "c".into() });
+        }
+    }
+    for entry in &record.indirect_export_entries {
+        let exports_c = matches!(&entry.export_name, ExportExportName::Name(name) if name.name == "c");
+        let target = entry.module_request.as_ref().and_then(|r| relative(r.name.as_str()));
+        if let (true, Some(target), ExportImportName::Name(name)) = (exports_c, target, &entry.import_name) {
+            module.follows.push(Follow { target, name: name.name.to_string() });
+        }
+    }
+    let mut scan = CommonJsScan::default();
+    scan.visit_program(&parsed.program);
+    module.exports.extend(scan.exports);
+    for target in scan.requires.iter().filter_map(|t| relative(t)) {
+        let target = if Path::new(&target).extension().is_some() { target } else { format!("{target}.js") };
+        module.follows.push(Follow { target, name: "c".into() });
+    }
+    module
+}
+
+/// The CommonJS exports (`exports.<name> =`, `module.exports.<name> =`) and the targets of `require('…')` of a
+/// program, in source order.
+#[derive(Default)]
+struct CommonJsScan {
+    exports: Vec<String>,
+    requires: Vec<String>,
+}
+
+impl<'a> Visit<'a> for CommonJsScan {
+    fn visit_assignment_expression(&mut self, it: &AssignmentExpression<'a>) {
+        if let Some(member) = it.left.as_member_expression()
+            && let Some(name) = member.static_property_name()
+            && (member.object().is_specific_id("exports") || member.object().is_specific_member_access("module", "exports"))
+        {
+            self.exports.extend(name.as_str().map(String::from));
+        }
+        walk::walk_assignment_expression(self, it);
+    }
+
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        if it.callee.is_specific_id("require")
+            && let [Argument::StringLiteral(target)] = it.arguments.as_slice()
+        {
+            self.requires.extend(target.value.as_str().map(String::from));
+        }
+        walk::walk_call_expression(self, it);
+    }
 }
 
 /// The first number of a version (`19` of `19.3.0`), or `None` when the version does not start with a number.
@@ -435,11 +520,14 @@ fn module_map(json: &str, id: &str, source: &str, compiled: &str) -> Result<oxc_
 }
 
 /// Whether `code` is a Flow file: a `@flow` or `@noflow` pragma (`@flow strict` too) in a comment before the
-/// first code, as Flow reads its pragma. A BOM and a `#!` line come first. The text `@flow` in a string, in an
-/// import (`@flowjs/flow.js`) or in a comment after code is no pragma.
+/// first code, as Flow reads its pragma. A BOM and a `#!` line come first, and the directives of the prologue
+/// (`'use strict'`) are no code. The text `@flow` in a string, in an import (`@flowjs/flow.js`) or in a comment
+/// after code is no pragma.
 ///
 /// The native build's Flow strip keeps a wider test (`@flow` anywhere in a `.js` file): to strip a file that
-/// has no Flow types changes nothing, and a Flow file that the strip did not read is a syntax error.
+/// has no Flow types changes nothing, and a Flow file that the strip did not read is a syntax error. The native
+/// build does not give the compiler a module that the strip reads either (`native::compile`): it counts it as a
+/// Flow file ([`Step::flow`]).
 pub(crate) fn has_flow_pragma(code: &str) -> bool {
     let mut rest = code.strip_prefix('\u{feff}').unwrap_or(code);
     if rest.starts_with("#!") {
@@ -447,6 +535,10 @@ pub(crate) fn has_flow_pragma(code: &str) -> bool {
     }
     loop {
         rest = rest.trim_start();
+        if let Some(after) = skip_directive(rest) {
+            rest = after;
+            continue;
+        }
         let (comment, after) = if let Some(body) = rest.strip_prefix("//") {
             let end = body.find('\n').unwrap_or(body.len());
             (&body[..end], &body[end..])
@@ -462,6 +554,34 @@ pub(crate) fn has_flow_pragma(code: &str) -> bool {
         }
         rest = after;
     }
+}
+
+/// The text after a directive of the prologue at the start of `text` (`'use strict'`, `"use strict";`): a string
+/// literal that ends the statement, with a `;`, a line end, a comment, or the end of the text. `None` when `text`
+/// does not start with one (a string that more code follows, as `'a' + b`, is code).
+fn skip_directive(text: &str) -> Option<&str> {
+    let quote = text.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+    let mut escaped = false;
+    let end = text[1..].char_indices().find_map(|(at, c)| match c {
+        '\n' | '\r' => Some(None),
+        _ if escaped => {
+            escaped = false;
+            None
+        }
+        '\\' => {
+            escaped = true;
+            None
+        }
+        _ if c == quote => Some(Some(at + 2)),
+        _ => None,
+    })??;
+    let after = &text[end..];
+    let line = after.trim_start_matches([' ', '\t']);
+    if let Some(after_semicolon) = line.strip_prefix(';') {
+        return Some(after_semicolon);
+    }
+    let ends = line.is_empty() || line.starts_with(['\n', '\r']) || line.starts_with("//") || line.starts_with("/*");
+    ends.then_some(line)
 }
 
 /// Whether the comment text `comment` holds the word `@flow` or `@noflow` after a space, a `*` or its start.
@@ -646,6 +766,14 @@ impl Step {
     /// file.
     pub(crate) fn wants(&self, id: &str, code: &str) -> bool {
         self.is_source(id) && !has_flow_pragma(code)
+    }
+
+    /// The build reads the module `id` as Flow (the native build's Flow strip), so the compiler does not read it:
+    /// when it is app or package source, the report counts it as a Flow file.
+    pub(crate) fn flow(&self, id: &str) {
+        if self.is_source(id) {
+            self.tally.lock().unwrap_or_else(PoisonError::into_inner).flow += 1;
+        }
     }
 
     /// Fails when the `react` package that the directory of the compiled file `path` finds is not the app's:
@@ -1050,7 +1178,46 @@ export const after = 'AFTER'
         // A runtime with no `c`.
         let no_c = [("compiler-runtime.js", RUNTIME_ENTRY), ("cjs/react-compiler-runtime.production.js", "exports.d = 1\n")];
         refused(check("19.0.0", Some(REACT_19_EXPORTS), &no_c), &["no export `c`"]);
+        // Each build that the entry chooses must define `c`: a production build with `c` and a development build
+        // without it is refused, and the message names the build without it.
+        let half = [
+            ("compiler-runtime.js", RUNTIME_ENTRY),
+            ("cjs/react-compiler-runtime.production.js", RUNTIME_BUILD),
+            ("cjs/react-compiler-runtime.development.js", "'use strict';\nexports.d = 1\n"),
+        ];
+        refused(check("19.0.0", Some(REACT_19_EXPORTS), &half), &["no export `c`", "cjs/react-compiler-runtime.development.js"]);
         refused(check("next", None, &[]), &["is not a version of React 19 or later"]);
+    }
+
+    /// The check reads the runtime's syntax, not its text: an `exports.c =` in a comment is no export, and an
+    /// `export * from './…'` (one level) gives the exports of the module that it names.
+    #[test]
+    fn the_runtime_check_follows_a_re_export_and_does_not_read_comments() {
+        let check = |files: &[(&str, &str)]| {
+            let (_dir, root) = react_app("19.3.0", None, files);
+            setting(&root, ReactCompiler::FromApp).map_err(|error| error.to_string())
+        };
+        let on = Ok(Setting::On);
+        assert_eq!(check(&[("compiler-runtime.js", "export * from './impl.js'\n"), ("impl.js", "export function c(size) {}\n")]), on);
+        assert_eq!(check(&[("compiler-runtime.js", "export { c } from './impl.js'\n"), ("impl.js", "export const c = 1\n")]), on);
+        assert_eq!(check(&[("compiler-runtime.js", "export { d as c } from './impl'\n"), ("impl.js", "export const d = 1\n")]), on);
+        let refused = |result: Result<Setting, String>, file: &str| {
+            let message = result.expect_err("the check must refuse");
+            assert!(message.contains("no export `c`") && message.contains(file), "{message}");
+        };
+        refused(check(&[("compiler-runtime.js", "// exports.c = function () {}\nexports.d = 1\n")]), "compiler-runtime.js");
+        refused(check(&[("compiler-runtime.js", "/* exports.c = f */\nmodule.exports.d = 1\n")]), "compiler-runtime.js");
+        refused(check(&[("compiler-runtime.js", "const text = 'exports.c = f'\n")]), "compiler-runtime.js");
+        // The module that a re-export names must define `c`; only one level is followed.
+        refused(check(&[("compiler-runtime.js", "export * from './impl.js'\n"), ("impl.js", "export const d = 1\n")]), "impl.js");
+        refused(
+            check(&[
+                ("compiler-runtime.js", "export * from './one.js'\n"),
+                ("one.js", "export * from './two.js'\n"),
+                ("two.js", "export const c = 1\n"),
+            ]),
+            "one.js",
+        );
     }
 
     #[test]
@@ -1058,21 +1225,34 @@ export const after = 'AFTER'
         for text in [
             "exports.c = function () {}",
             "exports.c=f",
+            "module.exports.c = f",
+            "'use strict'; 'production' !== process.env.NODE_ENV && (function () { exports.c = function (size) {} })();",
             "export function c(size) {}",
             "export const c = f",
-            "export { a, c }",
-            "export { b as c }",
+            "const a = 1, b = 2; export { a, b as c }",
         ] {
-            assert!(has_c_export(text), "{text}");
+            assert!(runtime_module(text).exports.contains("c"), "{text}");
         }
-        for text in ["exports.cache = 1", "export function cache() {}", "export { cc, d }", "export { c as d }", "const c = 1"] {
-            assert!(!has_c_export(text), "{text}");
+        for text in [
+            "exports.cache = 1",
+            "export function cache() {}",
+            "const cc = 1, d = 2; export { cc, d }",
+            "const c = 1; export { c as d }",
+            "const c = 1",
+            "// exports.c = 1",
+            "",
+        ] {
+            assert!(!runtime_module(text).exports.contains("c"), "{text}");
         }
+        let targets = |text: &str| runtime_module(text).follows.into_iter().map(|f| (f.target, f.name)).collect::<Vec<_>>();
+        let c = |target: &str| (target.to_string(), "c".to_string());
         assert_eq!(
-            relative_requires(RUNTIME_ENTRY),
-            ["./cjs/react-compiler-runtime.production.js", "./cjs/react-compiler-runtime.development.js"]
+            targets(RUNTIME_ENTRY),
+            [c("./cjs/react-compiler-runtime.production.js"), c("./cjs/react-compiler-runtime.development.js")]
         );
-        assert_eq!(relative_requires("require('react'); require(\"./x\")"), ["./x.js"]);
+        assert_eq!(targets("require('react'); require(\"./x\"); // require('./y')"), [c("./x.js")]);
+        assert_eq!(targets("export * from 'pkg'; export * as ns from './ns.js'; export * from '../up.js'"), [c("../up.js")]);
+        assert_eq!(targets("export { d as c, e } from './impl.js'"), [("./impl.js".to_string(), "d".to_string())]);
     }
 
     #[test]
@@ -1085,6 +1265,11 @@ export const after = 'AFTER'
             "#!/usr/bin/env node\n// @flow\nx",
             "\u{feff}/*\n * @flow\n */\nx",
             "// a\n/*b*/ // @flow\nx",
+            // A directive prologue comes before the pragma (as React Native's own files have it).
+            "'use strict'\n// @flow\n",
+            "\"use strict\";\n/**\n * @flow strict-local\n */\nx",
+            "'use strict'; 'other'\n/* @flow */",
+            "'a\\'b' // @flow\nx",
         ] {
             assert!(has_flow_pragma(code), "{code:?}");
         }
@@ -1092,7 +1277,10 @@ export const after = 'AFTER'
             "export const note = '@flow'\n",
             "import x from '@flowjs/flow.js'\n",
             "export const a = 1\n// @flow\n",
-            "'use strict'\n// @flow\n",
+            // A string that is not a directive is code.
+            "'use strict' + x\n// @flow\n",
+            "'use strict'.length\n// @flow\n",
+            "'no end\n// @flow\n",
             "// @flowtype\nx",
             "// mail a@flow.org\nx",
             "/* @flow",
