@@ -19,7 +19,7 @@ fn alice() -> User {
 /// One collection, `things`, whose fields can all be null. Each user creates; `rule` is the read rule and the update rule.
 fn schema(rule: &str) -> String {
     format!(
-        r#"{{"formatVersion":3,"collections":{{"things":{{"fields":{{
+        r#"{{"formatVersion":4,"collections":{{"things":{{"fields":{{
             "owner":{{"type":"text","required":false}},"locked":{{"type":"bool","required":false}},
             "state":{{"type":"text","required":false}},"a":{{"type":"text","required":false}},
             "b":{{"type":"text","required":false}},"title":{{"type":"text","required":false}}}},
@@ -123,7 +123,7 @@ fn row_ids(rows: &Value) -> Vec<String> {
 // ---- A rule with `_exists` and an unknown part, for a new row (Review Focus 3) ----
 
 const TASKS: &str = r#"{
-    "formatVersion": 3,
+    "formatVersion": 4,
     "collections": {
         "members": {
             "fields": { "project": { "type": "text", "required": true }, "user": { "type": "text", "required": true } },
@@ -159,7 +159,7 @@ async fn a_rule_with_exists_and_an_unknown_part_denies_a_new_row_with_rule_denie
 // ---- A field write rule on a null field (Review Focus 5) ----
 
 const DOCS: &str = r#"{
-    "formatVersion": 3,
+    "formatVersion": 4,
     "collections": {
         "docs": {
             "fields": {
@@ -187,7 +187,7 @@ async fn a_field_write_rule_on_a_null_field_denies_a_change_of_the_field() {
 
 /// `staff` of `field_read.rs`: `salary` is readable by the row's owner.
 const STAFF: &str = r#"{
-    "formatVersion": 3,
+    "formatVersion": 4,
     "collections": {
         "staff": {
             "fields": {
@@ -236,7 +236,7 @@ async fn a_hidden_field_under_not_gives_no_row() {
 
 /// `papers`: the row read rule is "the team is a"; `secret` is readable when the owner is not the user.
 const PAPERS: &str = r#"{
-    "formatVersion": 3,
+    "formatVersion": 4,
     "collections": {
         "papers": {
             "fields": {
@@ -285,7 +285,7 @@ async fn is_null_on_a_field_hidden_by_an_unknown_rule_matches_only_rows_of_the_r
 // ---- The bookings example of spec 3.3 ----
 
 const BOOKINGS: &str = r#"{
-    "formatVersion": 3,
+    "formatVersion": 4,
     "collections": {
         "bookings": {
             "fields": { "room": { "type": "text", "required": false }, "hour": { "type": "int", "required": false } },
@@ -312,7 +312,7 @@ async fn a_second_booking_with_a_null_hour_is_denied() {
 // ---- A live aggregate (spec 9.8) ----
 
 const ITEMS: &str = r#"{
-    "formatVersion": 3,
+    "formatVersion": 4,
     "collections": {
         "items": {
             "fields": { "f": { "type": "text", "required": false } },
@@ -449,7 +449,7 @@ async fn the_same_for_a_dependent_collection() {
 /// and `delete` are the rules of those operations.
 fn owned(update: &str, delete: &str) -> String {
     format!(
-        r#"{{"formatVersion":3,"collections":{{"things":{{"fields":{{
+        r#"{{"formatVersion":4,"collections":{{"things":{{"fields":{{
             "owner":{{"type":"text","required":false}},"team":{{"type":"text","required":false}},
             "title":{{"type":"text","required":false}}}},
             "indexes":[],"rules":{{"read":{{}},"create":{{}},"update":{update},"delete":{delete}}}}}}}}}"#

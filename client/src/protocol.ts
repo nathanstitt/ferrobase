@@ -9,9 +9,10 @@ import type { Condition } from './wire.ts'
  * spec section 5 (`{"owner": {"_eq": "x"}}`); the server reads no other form. Version 3 also has expand
  * (the `expand` of `sub`). Version 4 adds key subscriptions (a `sub` with `keys`, the `keys` message and its
  * `keyed` answer, the `n` of an error that answers a `keys`), puts `expanded` on `delta`, `change` and `keyed`,
- * and removes `cap` and the `path` of `change` (2b spec section 8).
+ * and removes `cap` and the `path` of `change` (2b spec section 8). Version 5 reads a `where` with three
+ * values: a comparison with a field that is null is unknown, and `_is_null` is the only test for null.
  */
-export const PROTOCOL_VERSION = 4
+export const PROTOCOL_VERSION = 5
 
 export type Scalar = string | number | boolean | null
 /** The value of a `json` field: any value that JSON can carry. */

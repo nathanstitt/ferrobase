@@ -3149,7 +3149,7 @@ mod tests {
         let synchronous = |options: Options| {
             let dir = tempfile::tempdir().unwrap();
             let schema =
-                Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":3,"collections":{}}"#).unwrap();
+                Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":4,"collections":{}}"#).unwrap();
             let db = Database::open(dir.path(), schema, options).unwrap();
             db.with_writer(|conn| conn.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0)).unwrap()).unwrap()
         };
@@ -3169,7 +3169,7 @@ mod tests {
     #[test]
     fn after_open_the_writer_and_a_pooled_reader_enforce_foreign_keys() {
         let dir = tempfile::tempdir().unwrap();
-        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":3,"collections":{}}"#).unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":4,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         let read = |conn: &Connection| conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0));
         assert_eq!(db.with_writer(move |conn| read(conn).unwrap()).unwrap(), 1);
@@ -3182,7 +3182,7 @@ mod tests {
     fn after_a_burst_of_50_concurrent_reads_the_pool_keeps_at_most_the_bound() {
         const BURST: usize = 50;
         let dir = tempfile::tempdir().unwrap();
-        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":3,"collections":{}}"#).unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":4,"collections":{}}"#).unwrap();
         let db = Database::open(dir.path(), schema, Options::default()).unwrap();
         // Every read waits until all 50 hold a reader, so 50 readers are open at once.
         let all_open = std::sync::Barrier::new(BURST);
@@ -3242,7 +3242,7 @@ mod tests {
 
     /// `items`: an indexed `title`, an unindexed `rank`, an enum `state`, and `secret`, readable by the
     /// row's owner. Its table in the canonical form of the migration generator, with the index on `title`.
-    const WINDOW_SCHEMA: &str = r#"{"formatVersion":3,"collections":{"items":{
+    const WINDOW_SCHEMA: &str = r#"{"formatVersion":4,"collections":{"items":{
         "fields":{
             "title":{"type":"text","required":false},
             "rank":{"type":"int","required":false},
@@ -3336,7 +3336,7 @@ mod tests {
 
     /// `authors`, readable when public or own, with a field that only its owner reads; `comments`, with
     /// the same rules and an index on `note`; `loose`, with no index on `note`.
-    const EXPAND_SCHEMA: &str = r#"{"formatVersion":3,"collections":{
+    const EXPAND_SCHEMA: &str = r#"{"formatVersion":4,"collections":{
         "notes":{"fields":{},"indexes":[],"rules":{"read":{}}},
         "authors":{"fields":{
             "owner":{"type":"text","required":true},
@@ -3471,7 +3471,7 @@ mod tests {
     /// searches the other table's primary key. No scan of either table.
     #[test]
     fn a_key_read_on_a_dependent_collection_searches_by_the_key_and_the_exists_by_primary_key() {
-        const SCHEMA: &str = r#"{"formatVersion":3,"collections":{
+        const SCHEMA: &str = r#"{"formatVersion":4,"collections":{
             "notes":{"fields":{"private":{"type":"bool","required":true}},"indexes":[],"rules":{"read":{}}},
             "tasks":{"fields":{
                 "note":{"type":"relation","target":"notes","onDelete":"cascade","required":true}},

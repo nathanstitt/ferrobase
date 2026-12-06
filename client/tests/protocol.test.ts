@@ -191,8 +191,8 @@ describe('parseServerMessage', () => {
 describe('aggregate frames (protocol 2)', () => {
     const group = { key: [testId('alice')], values: { notes: 3, last: 'c', none: null, flag: true } }
 
-    it('speaks protocol 4', () => {
-        expect(PROTOCOL_VERSION).toBe(4)
+    it('speaks protocol 5', () => {
+        expect(PROTOCOL_VERSION).toBe(5)
     })
 
     it('reads an aggSnapshot and an aggChange, with a key of any scalar kind and an empty key', () => {
@@ -361,11 +361,11 @@ describe('the filter of each frame that leaves the client', () => {
 
     const flush = () => vi.advanceTimersByTimeAsync(0)
 
-    it('hello sends protocol 4', async () => {
+    it('hello sends protocol 5', async () => {
         const { socket } = openFake()
         socket(0).fireOpen()
         await flush()
-        expect(socket(0).frames()[0]).toMatchObject({ t: 'hello', protocol: 4 })
+        expect(socket(0).frames()[0]).toMatchObject({ t: 'hello', protocol: 5 })
     })
 
     it('a live query sends its where in the JSON form: _and, _eq and _is_null', async () => {

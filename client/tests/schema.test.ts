@@ -53,7 +53,7 @@ const notes = () =>
 describe('compiled schema', () => {
     it('compiles the example of the spec, with the keys in a fixed order', () => {
         const expected = {
-            formatVersion: 3,
+            formatVersion: 4,
             collections: {
                 notes: {
                     fields: {
@@ -626,7 +626,7 @@ describe('exists', () => {
         const app = defineSchema({ n: collection({ fields: {}, rules: { read: () => exists(core.users, (u) => eq(u.id, user.id)) } }) })
         expect(app.compiled.collections.n?.rules.read).toEqual({ _exists: { _collection: 'core/users', _on: { id: { _user: 'id' } } } })
         const expected = {
-            formatVersion: 3,
+            formatVersion: 4,
             collections: {
                 users: {
                     fields: { role: { type: 'text', required: true, default: 'member' } },
@@ -907,7 +907,7 @@ describe('the same bytes on two evaluations', () => {
     })
 })
 
-describe('the JSON form of the compiled schema (format 3)', () => {
+describe('the JSON form of the compiled schema (format 4)', () => {
     it('writes a row rule in the Hasura spelling: _or, _eq, a value of the user, and a user value on the left', () => {
         const { compiled } = defineSchema({
             notes: collection({
@@ -915,7 +915,7 @@ describe('the JSON form of the compiled schema (format 3)', () => {
                 rules: { read: (row) => or(eq(row.owner, user.id), eq(user.role, 'admin')) },
             }),
         })
-        expect(compiled.formatVersion).toBe(3)
+        expect(compiled.formatVersion).toBe(4)
         expect(compiled.collections.notes?.rules.read).toEqual({ _or: [{ owner: { _eq: { _user: 'id' } } }, { _user: { role: { _eq: 'admin' } } }] })
     })
 
@@ -933,9 +933,9 @@ describe('the JSON form of the compiled schema (format 3)', () => {
         expect(compiled.collections.docs?.fields.body?.read).toEqual({ owner: { _is_null: false } })
     })
 
-    it('the core schema has format 3 and its read rule in the JSON form', () => {
+    it('the core schema has format 4 and its read rule in the JSON form', () => {
         expect(coreSchema.compiled).toEqual({
-            formatVersion: 3,
+            formatVersion: 4,
             collections: { users: { fields: { role: { type: 'text', required: true, default: 'member' } }, indexes: [], rules: { read: { id: { _eq: { _user: 'id' } } }, create: null, update: null, delete: null } } },
         })
     })

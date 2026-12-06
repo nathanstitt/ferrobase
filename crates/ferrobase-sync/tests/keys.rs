@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 /// indexed relation, `loose` a relation with no index. `members`: a user reads the own rows. `tasks` is
 /// dependent: a user reads a task of a team of which the user is a member; `team` is an indexed relation.
 const SCHEMA: &str = r#"{
-    "formatVersion": 3,
+    "formatVersion": 4,
     "collections": {
         "teams": {
             "fields": { "name": { "type": "text", "required": false } },

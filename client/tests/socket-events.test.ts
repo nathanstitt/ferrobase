@@ -162,19 +162,19 @@ describe('connection events on a fake socket', () => {
         expect(reports).toHaveLength(1)
     })
 
-    it('hello carries protocol 4 and no resume on the first socket, and the session of the last ready after a reconnect', () => {
+    it('hello carries protocol 5 and no resume on the first socket, and the session of the last ready after a reconnect', () => {
         vi.useFakeTimers()
         const { sockets } = openFake()
         const old = first(sockets)
         old.fireOpen()
-        expect(old.frames()[0]).toEqual({ t: 'hello', protocol: 4, userId: testId('alice') })
+        expect(old.frames()[0]).toEqual({ t: 'hello', protocol: 5, userId: testId('alice') })
         old.receive(ready(0, 'f'.repeat(32)))
         old.fireClose()
         vi.advanceTimersByTime(FIRST_BACKOFF_MS)
         const second = sockets[1]
         if (!second) throw new Error('no second socket')
         second.fireOpen()
-        expect(second.frames()[0]).toEqual({ t: 'hello', protocol: 4, userId: testId('alice'), resume: 'f'.repeat(32) })
+        expect(second.frames()[0]).toEqual({ t: 'hello', protocol: 5, userId: testId('alice'), resume: 'f'.repeat(32) })
         // The next ready brings a new session (another role, say): the third hello sends that one.
         second.receive(ready(0, 'e'.repeat(32)))
         second.fireClose()
@@ -182,7 +182,7 @@ describe('connection events on a fake socket', () => {
         const third = sockets[2]
         if (!third) throw new Error('no third socket')
         third.fireOpen()
-        expect(third.frames()[0]).toEqual({ t: 'hello', protocol: 4, userId: testId('alice'), resume: 'e'.repeat(32) })
+        expect(third.frames()[0]).toEqual({ t: 'hello', protocol: 5, userId: testId('alice'), resume: 'e'.repeat(32) })
     })
 
     it('a connection that never got a ready sends no resume', () => {
@@ -194,7 +194,7 @@ describe('connection events on a fake socket', () => {
         const second = sockets[1]
         if (!second) throw new Error('no second socket')
         second.fireOpen()
-        expect(second.frames()[0]).toEqual({ t: 'hello', protocol: 4, userId: testId('alice') })
+        expect(second.frames()[0]).toEqual({ t: 'hello', protocol: 5, userId: testId('alice') })
     })
 
     it('an unsupported_protocol error closes the connection for good: no reconnect, one report, every pending call rejected', async () => {
@@ -226,7 +226,7 @@ describe('connection events on a fake socket', () => {
         socket.receive({
             t: 'error',
             code: 'unsupported_protocol',
-            message: 'this server speaks protocol 4 to 4; the client sent 3',
+            message: 'this server speaks protocol 4 to 4; the client sent protocol 5',
             supported: { min: 4, max: 4 },
         })
         await rejection

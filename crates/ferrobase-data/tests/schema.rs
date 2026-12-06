@@ -7,7 +7,7 @@ use ferrobase_data::{
 
 /// The compiled JSON of the spec's example, as `client/tests/schema.test.ts` gives it.
 const EXAMPLE: &str = r#"{
-    "formatVersion": 3,
+    "formatVersion": 4,
     "collections": {
         "notes": {
             "fields": {
@@ -42,7 +42,7 @@ fn address(text: &str) -> CollectionName {
 /// A compiled schema with one collection `things` that has the given fields, indexes and read rule.
 fn one(fields: &str, indexes: &str, read: &str) -> String {
     format!(
-        r#"{{"formatVersion":3,"collections":{{"things":{{"fields":{{{fields}}},"indexes":[{indexes}],"rules":{{"read":{read},"create":null,"update":null,"delete":null}}}}}}}}"#
+        r#"{{"formatVersion":4,"collections":{{"things":{{"fields":{{{fields}}},"indexes":[{indexes}],"rules":{{"read":{read},"create":null,"update":null,"delete":null}}}}}}}}"#
     )
 }
 
@@ -75,7 +75,7 @@ fn refused_field(fields: &str, field: &str, what: &str) {
 
 /// The core schema with `users`, as Task 9 will compile it.
 fn core_users() -> Schema {
-    let json = r#"{"formatVersion":3,"collections":{"users":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+    let json = r#"{"formatVersion":4,"collections":{"users":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
     Schema::from_compiled(&PackageName::core(), json).unwrap()
 }
 
@@ -130,7 +130,7 @@ fn a_relation_to_a_collection_of_another_package_is_refused_by_validate() {
 
 #[test]
 fn a_relation_target_resolves_to_the_same_package_first_then_to_core() {
-    let json = r#"{"formatVersion":3,"collections":{
+    let json = r#"{"formatVersion":4,"collections":{
         "users":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}},
         "tags":{"fields":{"user":{"type":"relation","target":"users","onDelete":"restrict","required":false},
                           "member":{"type":"relation","target":"members","onDelete":"setNull","required":false}},
@@ -144,12 +144,12 @@ fn a_relation_target_resolves_to_the_same_package_first_then_to_core() {
 #[test]
 fn an_unknown_format_version_is_refused_and_the_message_names_the_supported_one() {
     let error = refused(r#"{"formatVersion":1,"collections":{}}"#);
-    assert!(error.contains("formatVersion 1") && error.contains("formatVersion 3"), "{error}");
+    assert!(error.contains("formatVersion 1") && error.contains("formatVersion 4"), "{error}");
     assert!(error.contains("package \"notes\""), "the message names the package whose schema has another version: {error}");
-    let error = refused(r#"{"formatVersion":4,"collections":{}}"#);
-    assert!(error.contains('4') && error.contains("formatVersion 3"), "{error}");
+    let error = refused(r#"{"formatVersion":5,"collections":{}}"#);
+    assert!(error.contains('5') && error.contains("formatVersion 4"), "{error}");
     let error = refused(r#"{"collections":{}}"#);
-    assert!(error.contains("formatVersion 3"), "{error}");
+    assert!(error.contains("formatVersion 4"), "{error}");
 }
 
 #[test]
@@ -161,7 +161,7 @@ fn an_unknown_type_is_refused() {
 fn an_unknown_key_is_refused() {
     let error = refused(&one(r#""size":{"type":"int","required":false,"min":0}"#, "", "null"));
     assert!(error.contains("min"), "{error}");
-    let error = refused(r#"{"formatVersion":3,"collections":{},"extra":1}"#);
+    let error = refused(r#"{"formatVersion":4,"collections":{},"extra":1}"#);
     assert!(error.contains("extra"), "{error}");
 }
 
@@ -176,7 +176,7 @@ fn a_bad_field_name_is_refused() {
 fn a_bad_collection_name_is_refused() {
     for bad in ["Things", "_things", "sqlite_things", "table", "a-b"] {
         let json = format!(
-            r#"{{"formatVersion":3,"collections":{{"{bad}":{{"fields":{{}},"indexes":[],"rules":{{"read":null,"create":null,"update":null,"delete":null}}}}}}}}"#
+            r#"{{"formatVersion":4,"collections":{{"{bad}":{{"fields":{{}},"indexes":[],"rules":{{"read":null,"create":null,"update":null,"delete":null}}}}}}}}"#
         );
         let error = refused(&json);
         assert!(error.contains(bad), "{error}");
@@ -472,7 +472,7 @@ fn json_rule(kind: &str, rule: &str) -> String {
         .map(|name| format!(r#""{name}":{}"#, if *name == kind { rule } else { "null" }))
         .collect();
     format!(
-        r#"{{"formatVersion":3,"collections":{{"things":{{"fields":{{"data":{{"type":"json","required":false}},"title":{{"type":"text","required":false}}}},"indexes":[],"rules":{{{}}}}}}}}}"#,
+        r#"{{"formatVersion":4,"collections":{{"things":{{"fields":{{"data":{{"type":"json","required":false}},"title":{{"type":"text","required":false}}}},"indexes":[],"rules":{{{}}}}}}}}}"#,
         rules.join(",")
     )
 }
@@ -497,9 +497,9 @@ fn a_rule_with_a_user_value_other_than_id_or_role_is_refused() {
 
 #[test]
 fn validate_refuses_two_collections_with_one_table_name() {
-    let core = r#"{"formatVersion":3,"collections":{"x_y":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+    let core = r#"{"formatVersion":4,"collections":{"x_y":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
     let mut merged = Schema::from_compiled(&PackageName::core(), core).unwrap();
-    let package_y = r#"{"formatVersion":3,"collections":{"y":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
+    let package_y = r#"{"formatVersion":4,"collections":{"y":{"fields":{},"indexes":[],"rules":{"read":null,"create":null,"update":null,"delete":null}}}}"#;
     merged.merge(Schema::from_compiled(&package("x"), package_y).unwrap()).unwrap();
     let error = chain(&merged.validate().unwrap_err());
     assert!(error.contains("\"x/y\"") && error.contains("\"x_y\"") && error.contains("table"), "{error}");
@@ -561,7 +561,7 @@ fn keys_of_another_type_and_bad_relations_are_refused() {
 #[test]
 fn unknown_keys_at_the_collection_rules_and_index_level_are_refused() {
     let rules = r#""rules":{"read":null,"create":null,"update":null,"delete":null}"#;
-    let collection = |body: &str| format!(r#"{{"formatVersion":3,"collections":{{"things":{{{body}}}}}}}"#);
+    let collection = |body: &str| format!(r#"{{"formatVersion":4,"collections":{{"things":{{{body}}}}}}}"#);
     let error = refused(&collection(&format!(r#""fields":{{}},"indexes":[],{rules},"hooks":{{}}"#)));
     assert!(error.contains("hooks"), "{error}");
     let error =
@@ -580,10 +580,10 @@ fn with_rules(fields: &str, [read, create, update, delete]: [&str; 4]) -> String
     format!(r#"{{"fields":{{{fields}}},"indexes":[],"rules":{{"read":{read},"create":{create},"update":{update},"delete":{delete}}}}}"#)
 }
 
-/// A compiled schema of format 3 with these collections (`"name": {...}` pairs).
+/// A compiled schema of format 4 with these collections (`"name": {...}` pairs).
 fn compiled(collections: &[(&str, String)]) -> String {
     let body: Vec<String> = collections.iter().map(|(name, collection)| format!(r#""{name}":{collection}"#)).collect();
-    format!(r#"{{"formatVersion":3,"collections":{{{}}}}}"#, body.join(","))
+    format!(r#"{{"formatVersion":4,"collections":{{{}}}}}"#, body.join(","))
 }
 
 /// The fields of `members` in `client/tests/schema.test.ts`, with text in place of the relations.
@@ -949,7 +949,16 @@ fn dependents_of_is_right_for_a_merged_schema_that_was_not_validated_and_after_a
 #[test]
 fn a_compiled_schema_of_format_2_is_refused_with_the_version_message() {
     let error = refused(r#"{"formatVersion":2,"collections":{}}"#);
-    assert!(error.contains("formatVersion 2") && error.contains("formatVersion 3"), "{error}");
+    assert!(error.contains("formatVersion 2") && error.contains("formatVersion 4"), "{error}");
+    assert!(error.contains("package \"notes\""), "{error}");
+}
+
+/// Format 3 read a comparison with null in a rule as false. Format 4 refuses a null literal and reads a
+/// null field as unknown. This crate has no reader of format 3.
+#[test]
+fn a_compiled_schema_of_format_3_is_refused_with_the_version_message() {
+    let error = refused(r#"{"formatVersion":3,"collections":{}}"#);
+    assert!(error.contains("formatVersion 3") && error.contains("formatVersion 4"), "{error}");
     assert!(error.contains("package \"notes\""), "{error}");
 }
 
@@ -1021,7 +1030,7 @@ fn a_name_given_twice_is_cut_and_escaped_in_the_message() {
 fn a_key_of_a_struct_given_twice_is_refused() {
     let field = r#""a":{"type":"text","required":false}"#;
     let cases = [
-        r#"{"formatVersion":3,"collections":{},"collections":{}}"#.to_string(),
+        r#"{"formatVersion":4,"collections":{},"collections":{}}"#.to_string(),
         compiled(&[(
             "t",
             format!(

@@ -23,7 +23,7 @@ const ALL: &str = r#"{ "read": {}, "create": {}, "update": {}, "delete": {} }"#;
 fn schema_json() -> String {
     format!(
         r#"{{
-        "formatVersion": 3,
+        "formatVersion": 4,
         "collections": {{
             "parents": {{ "fields": {{ "title": {{ "type": "text", "required": true }} }}, "indexes": [], "rules": {ALL} }},
             "children": {{

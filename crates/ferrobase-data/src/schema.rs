@@ -15,8 +15,9 @@ use crate::{
     wire::{Json, shown_key},
 };
 
-/// The `formatVersion` of the compiled schema that this crate reads.
-pub const FORMAT_VERSION: u64 = 3;
+/// The `formatVersion` of the compiled schema that this crate reads. Format 4 reads a rule with three
+/// values for null and refuses a null literal. Format 3 used two values for null.
+pub const FORMAT_VERSION: u64 = 4;
 
 /// The keywords of SQLite 3.50 (<https://www.sqlite.org/lang_keywords.html>), in upper case. A name
 /// of a collection, a field or a table must not be one of them. A test compares the list with what SQLite parses.

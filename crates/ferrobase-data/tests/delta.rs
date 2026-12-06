@@ -31,7 +31,7 @@ const ALL: &str = r#""create": {}, "update": {}, "delete": {}"#;
 fn schema_json() -> String {
     format!(
         r#"{{
-        "formatVersion": 3,
+        "formatVersion": 4,
         "collections": {{
             "items": {{
                 "fields": {{
@@ -663,7 +663,7 @@ fn the_rows_at_n_with_the_delta_applied_equal_a_snapshot_at_the_delta_seq() {
 fn shelf_schema() -> Schema {
     let schema = format!(
         r#"{{
-        "formatVersion": 3,
+        "formatVersion": 4,
         "collections": {{
             "shelf": {{
                 "fields": {{
@@ -744,7 +744,7 @@ fn every_bound_value_of_the_delta_statement_is_in_its_place() {
 fn family_schema() -> Schema {
     let schema = format!(
         r#"{{
-        "formatVersion": 3,
+        "formatVersion": 4,
         "collections": {{
             "parents": {{ "fields": {{ "label": {{ "type": "text", "required": false }} }}, "indexes": [], "rules": {{ "read": {{}}, {ALL} }} }},
             "kids": {{

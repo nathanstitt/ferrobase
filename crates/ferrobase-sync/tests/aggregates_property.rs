@@ -57,7 +57,7 @@ mod aggregate_model;
 use aggregate_model::{ModelGroup, compare_values, model, same};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 3,
+    "formatVersion": 4,
     "collections": {
         "projects": {
             "fields": { "name": { "type": "text", "required": false } },
