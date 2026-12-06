@@ -1,0 +1,5 @@
+bin/
+fixture/ios/
+fixture/android/
+fixture/node_modules/
+out/

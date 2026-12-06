@@ -1,0 +1,66 @@
+/* One rule for each shape that Lightning CSS 1.0.0-alpha.72 (npm 1.33.0) writes otherwise than npm 1.30.1 and that
+   the build converts to the 1.30.1 form: the differences of the two packages' node/ast.d.ts. Each rule has a class
+   that names the difference. A shape that the build refuses is in errors.json, not here. */
+@font-face {
+    font-family: "Brand Sans";
+    src: url(brand.woff2) format("woff2"), local("Brand Sans");
+    font-weight: 100 900;
+    font-display: swap;
+}
+
+/* Rotate: "none" in 1.33.0, {x, y, z, angle} in 1.30.1. */
+.rotate-none { rotate: none; }
+.rotate-zero { rotate: 0deg; }
+.rotate-axis { rotate: x 10deg; }
+
+/* mix-blend-mode: a parsed property in 1.33.0, a custom property in 1.30.1. */
+.blend-keyword { mix-blend-mode: multiply; }
+.blend-new-keyword { mix-blend-mode: plus-darker; }
+.blend-var { mix-blend-mode: var(--blend); }
+.blend-important { mix-blend-mode: screen !important; rotate: none !important; }
+
+/* print-color-adjust: a parsed property with a vendor prefix in 1.33.0, a custom property in 1.30.1. */
+.print-keyword { print-color-adjust: exact; -webkit-print-color-adjust: economy; }
+.print-var { print-color-adjust: var(--print); -webkit-print-color-adjust: var(--print); }
+
+/* A property id with a vendor prefix: `vendor_prefix` in 1.33.0, a custom name in 1.30.1. */
+.property-ids { transition-property: print-color-adjust, -webkit-print-color-adjust, mix-blend-mode, -webkit-transform, opacity; }
+.property-ids-shorthand { transition: print-color-adjust 1s, -webkit-print-color-adjust 2s ease-in, mix-blend-mode 3s; }
+@supports (print-color-adjust: exact) { .supports-print { color: red; } }
+@supports (-webkit-print-color-adjust: exact) { .supports-print-prefixed { color: red; } }
+@supports (mix-blend-mode: multiply) { .supports-blend { color: red; } }
+
+/* container-type: scroll-state: a parsed value in 1.33.0, an unparsed property in 1.30.1. */
+.container-scroll-state { container-type: scroll-state; }
+
+/* The container shorthand with scroll-state: a parsed value in 1.33.0, an unparsed property in 1.30.1. */
+.container-shorthand-scroll { container: card / scroll-state; }
+.container-shorthand-names { container: a  b/scroll-state; }
+.container-shorthand-none { container: none / scroll-state !important; }
+.container-shorthand-size { container: card / size; }
+.container-shorthand-two-types { container: card / size scroll-state; }
+.container-size { container-type: inline-size; }
+
+/* Pseudo-classes and pseudo-elements that 1.33.0 parses and 1.30.1 gives as custom ones. */
+.state:state(open) { color: red; }
+.state-not:not(:state(closed)) { color: red; }
+.state-is:is(:state(open), .x) { color: red; }
+.highlight::highlight(mark) { color: red; }
+.search::search-text { color: red; }
+.grammar::grammar-error { color: red; }
+.spelling::spelling-error { color: red; }
+/* Pseudo-elements that both versions write in the same form. */
+.target:target-current { color: red; }
+.picker::picker(select) { color: red; }
+.picker-icon::picker-icon { color: red; }
+.checkmark::checkmark { color: red; }
+
+@starting-style {
+    .starting { opacity: 0; }
+}
+@container (width > 400px) {
+    .container-query { color: red; }
+}
+@container card (min-width: 20rem) and style(--wide: 1) {
+    .container-named { color: red; }
+}

@@ -1,0 +1,496 @@
+//! The native bundle of the generated proof app, for iOS and Android, built in process.
+#[path = "support/generate_app.rs"]
+mod generate_app;
+
+use std::path::{Path, PathBuf};
+
+use ferrobase_build::{
+    BYTECODE_VERSION, BuildError, Bytecode, Cancel, HermesCompiler, NativeOptions, Platform, build_native, bytecode_version,
+};
+use generate_app::{KIND_ROUTES, Spec, generate_app as write_app, link_node_modules};
+
+/// The first line of the prelude (`src/native/prelude.js`).
+const PRELUDE_FIRST_LINE: &str = include_str!("../src/native/prelude.js");
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// A generated app with its `node_modules`, in a new temporary directory.
+fn app() -> (tempfile::TempDir, PathBuf) {
+    let work = tempfile::tempdir().unwrap();
+    let app = work.path().join("app");
+    write_app(&app, &Spec { routes: KIND_ROUTES, seed: 1 }).unwrap();
+    link_node_modules(&app, &repo_root()).unwrap_or_else(|e| {
+        panic!("cannot link node_modules ({e}); run `pnpm install --frozen-lockfile` in example/ and in crates/ferrobase-build/tests/fixture-uniwind/")
+    });
+    (work, app)
+}
+
+fn options(platform: Platform) -> NativeOptions {
+    NativeOptions {
+        platform,
+        minify: false,
+        bytecode: Bytecode::PlainJs,
+        fingerprint: None,
+        env: ferrobase_build::BuildEnv::new(),
+        cancel: Cancel::new(),
+    }
+}
+
+/// The plain JavaScript of the native bundle of `app`: `bundle.js` of a build into a new directory.
+async fn bundle(app: &Path, options: &NativeOptions) -> Result<String, BuildError> {
+    let out = tempfile::tempdir().unwrap();
+    let dir = out.path().join("native");
+    build_native(app, &dir, options).await?;
+    Ok(std::fs::read_to_string(dir.join("bundle.js")).unwrap())
+}
+
+/// A package in the app's `node_modules`, as a real directory: `files` are `(path in the package, text)`.
+fn add_package(app: &Path, name: &str, files: &[(&str, &str)]) {
+    let root = app.join("node_modules").join(name);
+    for (path, text) in files {
+        let file = root.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+}
+
+/// Whether `code` has a `for` loop whose head declares its binding with `let` or `const`
+/// (the regular expression `for\s*\(\s*(let|const)\b`).
+fn has_block_scoped_loop(code: &str) -> bool {
+    let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+    code.match_indices("for").any(|(at, _)| {
+        let rest = code[at + 3..].trim_start();
+        let Some(rest) = rest.strip_prefix('(') else { return false };
+        let rest = rest.trim_start();
+        ["let", "const"].iter().any(|word| rest.strip_prefix(word).is_some_and(|after| !after.starts_with(is_ident)))
+    })
+}
+
+#[test]
+fn the_loop_check_finds_what_the_expression_finds() {
+    assert!(has_block_scoped_loop("for (let i = 0;;) {}"));
+    assert!(has_block_scoped_loop("for(\n const x of y) {}"));
+    assert!(!has_block_scoped_loop("for (var i = 0;;) {}"));
+    assert!(!has_block_scoped_loop("for (letter of y) {}"));
+}
+
+#[tokio::test]
+async fn native_bundle_builds_for_each_platform() {
+    let (_work, app) = app();
+    // App code reads the platform names; the define list replaces them with the platform's name.
+    std::fs::write(
+        app.join("app/platform-env.tsx"),
+        "export default function PlatformEnv() { return ['MARKER_ENV', process.env.ONE_PLATFORM, process.env.EXPO_OS].join(':') }\n",
+    )
+    .unwrap();
+    let first_line = PRELUDE_FIRST_LINE.lines().next().unwrap();
+    for platform in [Platform::Ios, Platform::Android] {
+        let code = bundle(&app, &options(platform)).await.unwrap();
+        let name = platform.as_str();
+        assert!(code.starts_with(first_line), "{name}: the bundle starts with {:?}", &code[..code.len().min(200)]);
+        // The prelude runs before any module of the app.
+        let prelude = code.find("var __BUNDLE_START_TIME__").expect("the prelude is in the bundle");
+        assert!(prelude < code.find("MARKER_ROOT_LAYOUT").unwrap(), "{name}: the prelude comes after app code");
+        let at = code.find("\"MARKER_ENV\"").expect("the platform-env route is in the bundle");
+        let array: String = code[at..].split(']').next().unwrap().chars().filter(|c| !c.is_whitespace()).collect();
+        assert_eq!(array, format!("\"MARKER_ENV\",\"{name}\",\"{name}\""), "{name}: the define did not replace the platform names");
+        assert!(code.contains("MARKER_PLATFORM_NATIVE"), "{name}: no native platform file");
+        assert!(!code.contains("MARKER_PLATFORM_WEB"), "{name}: the web platform file is in the bundle");
+        assert!(!code.contains("MARKER_PLATFORM_DEFAULT"), "{name}: the plain platform file is in the bundle");
+    }
+}
+
+#[tokio::test]
+async fn native_bundle_has_no_block_scoped_loop() {
+    let (_work, app) = app();
+    let code = bundle(&app, &options(Platform::Ios)).await.unwrap();
+    // The check ran on a real bundle: React Native and One are in it.
+    assert!(code.len() > 100_000, "the bundle has {} bytes", code.len());
+    assert!(!has_block_scoped_loop(&code));
+}
+
+#[tokio::test]
+async fn native_bundle_has_the_view_configs_of_react_natives_components() {
+    let (_work, app) = app();
+    let code = bundle(&app, &options(Platform::Ios)).await.unwrap();
+    // The codegen ran: the specs of `Switch` and `Modal` have their static view configs. Without it,
+    // the call `codegenNativeComponent('RCTSwitch')` stays and the render fails on iOS (`View config not
+    // found for component`).
+    for name in ["\"RCTSwitch\"", "\"ModalHostView\""] {
+        assert!(code.contains(&format!("uiViewClassName: {name}")), "no view config for {name}");
+        assert!(!code.contains(&format!("({name})")), "the spec of {name} kept its call");
+    }
+}
+
+#[tokio::test]
+async fn native_bundle_is_the_same_twice_and_in_another_directory() {
+    let (_first_work, first) = app();
+    let (_second_work, second) = app();
+    let a = bundle(&first, &options(Platform::Android)).await.unwrap();
+    let again = bundle(&first, &options(Platform::Android)).await.unwrap();
+    let b = bundle(&second, &options(Platform::Android)).await.unwrap();
+    assert!(a == again, "two builds of one app differ");
+    assert!(a == b, "two apps with the same source in two directories differ");
+    for part in [
+        first.to_string_lossy().into_owned(),
+        second.to_string_lossy().into_owned(),
+        repo_root().canonicalize().unwrap().to_string_lossy().into_owned(),
+    ] {
+        assert!(!a.contains(&part), "the bundle has the path {part}");
+    }
+}
+
+#[tokio::test]
+async fn flow_file_outside_react_native_without_flow_comment_fails_with_its_name() {
+    let (_work, app) = app();
+    add_package(
+        &app,
+        "typed",
+        &[
+            ("package.json", "{\"name\": \"typed\", \"version\": \"1.0.0\", \"main\": \"index.js\"}"),
+            ("index.js", "export const a: number = 1\n"),
+        ],
+    );
+    std::fs::write(app.join("app/typed.tsx"), "import { a } from 'typed'\n\nexport default function Typed() { return String(a) }\n")
+        .unwrap();
+    let error = bundle(&app, &options(Platform::Ios)).await.unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("node_modules/typed/index.js"), "{text}");
+    assert_eq!(error.code(), "native_build_failed", "{error:?}");
+}
+
+#[tokio::test]
+async fn flow_file_that_does_not_parse_fails_in_the_flow_strip_with_its_name() {
+    let (_work, app) = app();
+    add_package(
+        &app,
+        "broken",
+        &[
+            ("package.json", "{\"name\": \"broken\", \"version\": \"1.0.0\", \"main\": \"index.js\"}"),
+            ("index.js", "// @flow\nexport const a: number = ;\n"),
+        ],
+    );
+    std::fs::write(app.join("app/broken.tsx"), "import { a } from 'broken'\n\nexport default function Broken() { return String(a) }\n")
+        .unwrap();
+    let error = bundle(&app, &options(Platform::Android)).await.unwrap_err();
+    match &error {
+        BuildError::NativeTransform { step, file, reason } => {
+            assert_eq!(*step, "flow-strip");
+            assert_eq!(file, "node_modules/broken/index.js");
+            assert!(reason.starts_with("line 2, column"), "{reason}");
+        }
+        other => panic!("expected NativeTransform, got {other:?}"),
+    }
+}
+
+/// A route with a worklet function, and the package `other` with one.
+fn add_worklet_code(app: &Path) {
+    add_package(
+        app,
+        "other",
+        &[
+            ("package.json", "{\"name\": \"other\", \"version\": \"1.0.0\", \"main\": \"index.js\"}"),
+            ("index.js", "export function otherWorklet() { 'worklet'; return 'MARKER_OTHER_WORKLET' }\n"),
+        ],
+    );
+    std::fs::write(
+        app.join("app/worklet.tsx"),
+        "import { otherWorklet } from 'other'\n\nfunction appWorklet(x: number) {\n  'worklet'\n  return x + 1\n}\n\nexport default function Worklet() { return String(appWorklet(1)) + otherWorklet() }\n",
+    )
+    .unwrap();
+}
+
+/// The worklets package with `version` in the app's `node_modules`.
+fn add_worklets_package(app: &Path, version: &str) {
+    let package = format!("{{\"name\": \"react-native-worklets\", \"version\": \"{version}\", \"main\": \"index.js\"}}");
+    add_package(app, "react-native-worklets", &[("package.json", package.as_str()), ("index.js", "export {}\n")]);
+}
+
+#[tokio::test]
+async fn app_without_reanimated_builds_with_no_worklets_pass() {
+    let (_work, app) = app();
+    assert!(
+        !app.join("node_modules/react-native-worklets").exists() && !app.join("node_modules/react-native-reanimated").exists(),
+        "the generated app has no Reanimated"
+    );
+    add_worklet_code(&app);
+    let code = bundle(&app, &options(Platform::Ios)).await.unwrap();
+    // The worklet is in the bundle, as written.
+    assert!(code.contains("function appWorklet("), "the route with the worklet is not in the bundle");
+    assert!(!code.contains("__workletHash"));
+    assert!(!code.contains("__initData"));
+}
+
+#[tokio::test]
+async fn app_with_worklets_gets_the_worklets_pass_for_app_code_only() {
+    let (_work, app) = app();
+    add_worklet_code(&app);
+    add_worklets_package(&app, "0.5.1");
+    let code = bundle(&app, &options(Platform::Android)).await.unwrap();
+    assert_eq!(code.matches("__workletHash").count(), 1, "only the app's worklet is workletized");
+    // The worklet's code is in its init data; the package's worklet stays as written.
+    assert!(code.contains("function otherWorklet()"));
+}
+
+/// A hoisted layout: `react-native-worklets` is in the `node_modules` of a directory above the app (a
+/// workspace root), where the bundler also finds it. The worklets transform gets its version.
+#[tokio::test]
+async fn worklets_package_in_a_directory_above_the_app_gets_the_worklets_pass() {
+    let (work, app) = app();
+    add_worklet_code(&app);
+    add_worklets_package(work.path(), "0.5.1");
+    assert!(!app.join("node_modules/react-native-worklets").exists());
+    let code = bundle(&app, &options(Platform::Ios)).await.unwrap();
+    assert_eq!(code.matches("__workletHash").count(), 1, "the app's worklet is workletized");
+}
+
+/// Reanimated's code needs the worklets transform. With no `react-native-worklets` in the app's
+/// `node_modules` or in one above it, the build stops and names the places that it searched.
+#[tokio::test]
+async fn reanimated_code_with_no_worklets_package_is_an_error() {
+    let (_work, app) = app();
+    add_package(
+        &app,
+        "react-native-reanimated",
+        &[
+            ("package.json", "{\"name\": \"react-native-reanimated\", \"version\": \"4.1.0\", \"main\": \"index.js\"}"),
+            ("index.js", "export function useAnimated() { 'worklet'; return 1 }\n"),
+        ],
+    );
+    std::fs::write(
+        app.join("app/animated.tsx"),
+        "import { useAnimated } from 'react-native-reanimated'\n\nexport default function Animated() { return String(useAnimated()) }\n",
+    )
+    .unwrap();
+    let error = bundle(&app, &options(Platform::Android)).await.unwrap_err();
+    match &error {
+        BuildError::NativeTransform { step, file, reason } => {
+            assert_eq!(*step, "worklets");
+            assert_eq!(file, "node_modules/react-native-reanimated/index.js");
+            for part in ["react-native-worklets", "node_modules, ../node_modules"] {
+                assert!(reason.contains(part), "{reason}");
+            }
+        }
+        other => panic!("expected NativeTransform, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn worklets_package_without_a_version_fails_with_its_name() {
+    let (_work, app) = app();
+    add_worklet_code(&app);
+    add_package(&app, "react-native-worklets", &[("package.json", "{\"name\": \"react-native-worklets\"}")]);
+    let error = bundle(&app, &options(Platform::Ios)).await.unwrap_err();
+    match &error {
+        BuildError::NativeTransform { step, file, .. } => {
+            assert_eq!(*step, "worklets");
+            assert_eq!(file, "node_modules/react-native-worklets/package.json");
+        }
+        other => panic!("expected NativeTransform, got {other:?}"),
+    }
+}
+
+/// The installed `react-native-worklets` version reaches the transform. Worklets 0.4 to 0.8 leave a
+/// module-level `WorkletsError` out of the worklet's closure (the name is registered on the UI
+/// runtime); 0.9.1 and later keep it.
+#[tokio::test]
+async fn the_installed_worklets_version_reaches_the_transform() {
+    for (version, has_closure) in [("0.5.1", false), ("0.13.0", true)] {
+        let (_work, app) = app();
+        add_worklets_package(&app, version);
+        std::fs::write(
+            app.join("app/bound.tsx"),
+            "const WorkletsError = function (m: string) { return new Error(m) }\n\nfunction boundWorklet() {\n  'worklet'\n  throw WorkletsError('MARKER_BOUND')\n}\n\nexport default function Bound() { return String(boundWorklet) }\n",
+        )
+        .unwrap();
+        let code = bundle(&app, &options(Platform::Ios)).await.unwrap();
+        assert_eq!(code.matches("__workletHash").count(), 1, "{version}: the worklet is workletized");
+        assert_eq!(code.contains("__closure"), has_closure, "{version}");
+    }
+}
+
+#[tokio::test]
+async fn malformed_worklets_package_file_fails_with_its_name() {
+    let (_work, app) = app();
+    add_worklet_code(&app);
+    add_package(&app, "react-native-worklets", &[("package.json", "{")]);
+    let error = bundle(&app, &options(Platform::Android)).await.unwrap_err();
+    match &error {
+        BuildError::NativeTransform { step, file, .. } => {
+            assert_eq!(*step, "worklets");
+            assert_eq!(file, "node_modules/react-native-worklets/package.json");
+        }
+        other => panic!("expected NativeTransform, got {other:?}"),
+    }
+}
+
+/// A file that gets the Flow strip gets no worklets pass, also in an app with the worklets package.
+#[tokio::test]
+async fn flow_file_gets_no_worklets_pass() {
+    let (_work, app) = app();
+    add_worklet_code(&app);
+    add_worklets_package(&app, "0.5.1");
+    std::fs::create_dir_all(app.join("lib")).unwrap();
+    std::fs::write(
+        app.join("lib/flow-worklet.js"),
+        "// @flow\nexport function flowWorklet(x: number): string {\n  'worklet';\n  return 'MARKER_FLOW_WORKLET' + x;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("app/flow.tsx"),
+        "import { flowWorklet } from '../lib/flow-worklet'\n\nexport default function Flow() { return flowWorklet(1) }\n",
+    )
+    .unwrap();
+    let code = bundle(&app, &options(Platform::Ios)).await.unwrap();
+    // The Flow file is in the bundle with its types removed and as written; only the app's TypeScript
+    // worklet (`add_worklet_code`) is workletized, so the worklets pass did run in this build.
+    assert!(code.contains("function flowWorklet(x)"), "the Flow file is not in the bundle as written");
+    assert_eq!(code.matches("__workletHash").count(), 1, "only the TypeScript worklet is workletized");
+}
+
+/// A stand-in package `foo` whose entry is a typed `.js` spec with no `@flow` comment, and a route
+/// that renders it.
+fn add_unmarked_flow_spec(app: &Path) {
+    add_package(
+        app,
+        "foo",
+        &[
+            ("package.json", "{\"name\": \"foo\", \"version\": \"1.0.0\", \"main\": \"src/specs/FooSwitchNativeComponent.js\"}"),
+            (
+                "src/specs/FooSwitchNativeComponent.js",
+                "import type {ViewProps} from 'react-native/Libraries/Components/View/ViewPropTypes';\nimport type {HostComponent} from 'react-native';\nimport codegenNativeComponent from 'react-native/Libraries/Utilities/codegenNativeComponent';\n\ntype NativeProps = $ReadOnly<{|\n  ...ViewProps,\n  value?: boolean,\n|}>;\n\nexport default (codegenNativeComponent<NativeProps>('FooSwitch'): HostComponent<NativeProps>);\n",
+            ),
+        ],
+    );
+    std::fs::write(app.join("app/foo.tsx"), "import FooSwitch from 'foo'\n\nexport default function Foo() { return <FooSwitch /> }\n")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn typed_js_spec_without_flow_comment_gets_its_view_config() {
+    let (_work, app) = app();
+    add_unmarked_flow_spec(&app);
+    let code = bundle(&app, &options(Platform::Ios)).await.unwrap();
+    assert!(code.contains("uiViewClassName: \"FooSwitch\""), "no view config for FooSwitch");
+    assert!(!code.contains("(\"FooSwitch\")"), "the spec kept its call");
+}
+
+#[tokio::test]
+async fn typed_js_spec_without_flow_comment_builds_in_an_app_with_worklets() {
+    let (_work, app) = app();
+    add_unmarked_flow_spec(&app);
+    add_worklet_code(&app);
+    add_worklets_package(&app, "0.5.1");
+    let code = bundle(&app, &options(Platform::Android)).await.unwrap();
+    assert!(code.contains("uiViewClassName: \"FooSwitch\""), "no view config for FooSwitch");
+    // The worklets pass ran in this build.
+    assert_eq!(code.matches("__workletHash").count(), 1);
+}
+
+#[tokio::test]
+async fn web_only_condition_is_not_used() {
+    let (_work, app) = app();
+    add_package(
+        &app,
+        "cond",
+        &[
+            (
+                "package.json",
+                "{\"name\": \"cond\", \"version\": \"1.0.0\", \"exports\": { \"browser\": \"./web.js\", \"react-native\": \"./native.js\", \"default\": \"./web.js\" }}",
+            ),
+            ("web.js", "export const where = 'MARKER_COND_WEB'\n"),
+            ("native.js", "export const where = 'MARKER_COND_NATIVE'\n"),
+        ],
+    );
+    std::fs::write(app.join("app/cond.tsx"), "import { where } from 'cond'\n\nexport default function Cond() { return where }\n").unwrap();
+    let code = bundle(&app, &options(Platform::Ios)).await.unwrap();
+    assert!(code.contains("MARKER_COND_NATIVE"));
+    assert!(!code.contains("MARKER_COND_WEB"));
+}
+
+/// The native e2e fixture (`e2e-native/fixture`), with the `node_modules` of a clean install.
+fn fixture() -> PathBuf {
+    let app = repo_root().join("e2e-native/fixture");
+    assert!(
+        app.join("node_modules/react-native-gesture-handler/package.json").is_file(),
+        "the native fixture has no node_modules; run `pnpm install --frozen-lockfile` in e2e-native/fixture/"
+    );
+    app
+}
+
+/// Whether `code` still calls `codegenNativeComponent` with a component name: the call of a spec file
+/// that did not get its static view config (`codegenNativeComponent("X")` or
+/// `(0, codegenNativeComponent_default)("X")`).
+fn has_spec_call(code: &str) -> bool {
+    code.match_indices("codegenNativeComponent").any(|(at, word)| {
+        let rest = code[at + word.len()..].trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+        let rest = rest.strip_prefix(')').unwrap_or(rest);
+        rest.strip_prefix('(').is_some_and(|args| args.trim_start().starts_with(['"', '\'', '`']))
+    })
+}
+
+#[test]
+fn the_spec_call_check_finds_each_form() {
+    assert!(has_spec_call("codegenNativeComponent(\"RCTSwitch\")"));
+    assert!(has_spec_call("(0, codegenNativeComponent_default)( 'RNSScreen', {})"));
+    assert!(!has_spec_call("init_codegenNativeComponent();"));
+    assert!(!has_spec_call("function codegenNativeComponent(componentName, options) {"));
+}
+
+#[tokio::test]
+async fn fixture_bundle_builds_for_each_platform() {
+    let app = fixture();
+    // One's `prebuild` and its native bundle phases patch files in node_modules in place and keep the old
+    // file as `*.vxrn.original`. The build must not depend on them: this test reads a clean install.
+    let patched: Vec<_> = walkdir::WalkDir::new(app.join("node_modules"))
+        .into_iter()
+        .map(Result::unwrap)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".vxrn.original"))
+        .map(|e| e.path().display().to_string())
+        .collect();
+    assert!(
+        patched.is_empty(),
+        "e2e-native/fixture/node_modules is not a clean install (remove it and run `pnpm install --frozen-lockfile`): {patched:?}"
+    );
+    let hermesc = repo_root().join("target/hermesc/hermesc");
+    assert!(hermesc.is_file(), "no Hermes compiler at {}; run tools/build-hermesc.sh", hermesc.display());
+    // `ferrobase.nativeAppName` of package.json must be the native app name that One's prebuild reads.
+    let vite_config = std::fs::read_to_string(app.join("vite.config.ts")).unwrap();
+    assert!(vite_config.contains("name: 'Fixture',"), "vite.config.ts: native.app.name is not 'Fixture'");
+    for platform in [Platform::Ios, Platform::Android] {
+        let name = platform.as_str();
+        let work = tempfile::tempdir().unwrap();
+        let hbc = work.path().join("hbc");
+        let hermes =
+            NativeOptions { minify: true, bytecode: Bytecode::Hermes(HermesCompiler { path: hermesc.clone() }), ..options(platform) };
+        let output = build_native(&app, &hbc, &hermes).await.unwrap();
+        assert_eq!(output.manifest.bytecode_version, Some(BYTECODE_VERSION), "{name}");
+        assert_eq!(bytecode_version(&hbc.join("bundle.hbc")).unwrap(), BYTECODE_VERSION, "{name}");
+
+        let code = bundle(&app, &options(platform)).await.unwrap();
+        // The codegen ran on the specs of React Native, react-native-screens and gesture-handler, and no spec
+        // kept its call. gesture-handler's root view is a native component on Android only.
+        let gesture_spec = if platform == Platform::Ios { "RNGestureHandlerDetector" } else { "RNGestureHandlerRootView" };
+        for spec in ["RCTSwitch", "RNSScreen", "RNGestureHandlerButton", gesture_spec] {
+            assert!(code.contains(&format!("uiViewClassName: \"{spec}\"")), "{name}: no view config for {spec}");
+        }
+        assert!(!has_spec_call(&code), "{name}: a spec file kept its codegenNativeComponent call");
+        // uniwind's native style module of global.css.
+        assert!(code.contains("Uniwind.__reinit("), "{name}: no uniwind style module");
+        // gesture-handler's `getShadowNodeFromRef` went through the build (a stale anchor fails it). Its only
+        // caller in 3.5.0 runs under `__DEV__`, so a release bundle drops the function body; the guard itself
+        // is checked on the installed file below.
+        assert!(code.contains("init_getShadowNodeFromRef"), "{name}: gesture-handler's getShadowNodeFromRef is not in the bundle");
+        assert!(code.contains("\"gesture-box\""), "{name}: the gesture screen is not in the bundle");
+        // The binary starts the component of its module name, `native.app.name` of vite.config.ts.
+        assert!(code.contains("registerComponent(\"Fixture\","), "{name}: the app is not registered as Fixture");
+    }
+    let file = app.join("node_modules/react-native-gesture-handler/src/getShadowNodeFromRef.ts");
+    let source = std::fs::read_to_string(&file).unwrap();
+    let patched = ferrobase_build::depfix_for_tests(true, &file.to_string_lossy(), &source)
+        .unwrap()
+        .expect("the installed getShadowNodeFromRef.ts gets the guard");
+    assert!(patched.contains("if (internalHandle === null || internalHandle === undefined) {"));
+}

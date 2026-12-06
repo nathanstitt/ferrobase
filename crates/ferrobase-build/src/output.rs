@@ -1,5 +1,7 @@
 //! The output of the web build as a product: the options, the manifest `build.json`, the safe write of
-//! the output directory, and the reader that verifies a prebuilt directory.
+//! the output directory, and the reader that verifies a prebuilt directory. The native build
+//! (`native::output`) uses the same safe write and reader steps with its own manifest, `native.json`;
+//! a build of one kind never replaces a directory of the other.
 //!
 //! **Safe write.** A build never writes into the output directory. It writes into a new directory beside
 //! it (`.<name>.building-<pid>-<n>`, the same parent, so that the last step is a rename on one file
@@ -91,8 +93,18 @@ pub enum SourceMaps {
 /// first, in the same section of code ([`Cancel::commit`]). Either the caller wins ([`Cancel::cancel`] returns
 /// `true`: the swap never happens and the build ends with `BuildError::Cancelled`), or the build wins (`cancel`
 /// returns `false`: the output is in place and the build is done). Nothing is both.
+///
+/// A step that waits on something outside the process (the Hermes compiler) also waits on
+/// [`Cancel::cancelled`], so a cancel stops it at once.
 #[derive(Debug, Clone, Default)]
-pub struct Cancel(Arc<AtomicU8>);
+pub struct Cancel(Arc<CancelState>);
+
+#[derive(Debug, Default)]
+struct CancelState {
+    state: AtomicU8,
+    /// Wakes the steps that wait in [`Cancel::cancelled`].
+    wake: tokio::sync::Notify,
+}
 
 const RUNNING: u8 = 0;
 const CANCELLED: u8 = 1;
@@ -109,8 +121,11 @@ impl Cancel {
     /// `false` when the build had already begun to swap the output in: it is done, and the caller should take its result.
     #[must_use]
     pub fn cancel(&self) -> bool {
-        match self.0.compare_exchange(RUNNING, CANCELLED, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => true,
+        match self.0.state.compare_exchange(RUNNING, CANCELLED, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => {
+                self.0.wake.notify_waiters();
+                true
+            }
             Err(state) => state == CANCELLED,
         }
     }
@@ -118,13 +133,27 @@ impl Cancel {
     /// Whether the token was cancelled.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::SeqCst) == CANCELLED
+        self.0.state.load(Ordering::SeqCst) == CANCELLED
+    }
+
+    /// Ends when the token is cancelled (at once when it already is); never for a token that is not.
+    pub(crate) async fn cancelled(&self) {
+        loop {
+            let woken = self.0.wake.notified();
+            let mut woken = std::pin::pin!(woken);
+            // Registered before the check, so a cancel between the check and the wait still wakes this.
+            woken.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            woken.await;
+        }
     }
 
     /// Called by the build right before the swap: `false` when the caller has cancelled. A token that was
     /// committed already (a second build with the same token) is committed again.
     pub(crate) fn commit(&self) -> bool {
-        match self.0.compare_exchange(RUNNING, COMMITTED, Ordering::SeqCst, Ordering::SeqCst) {
+        match self.0.state.compare_exchange(RUNNING, COMMITTED, Ordering::SeqCst, Ordering::SeqCst) {
             Ok(_) => true,
             Err(state) => state == COMMITTED,
         }
@@ -178,12 +207,12 @@ pub struct BuildManifest {
     pub styles: Vec<String>,
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The size and hash of the file at `path`, read in blocks.
-fn digest_file(path: &Path) -> std::io::Result<FileEntry> {
+pub(crate) fn digest_file(path: &Path) -> std::io::Result<FileEntry> {
     let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 64 * 1024];
@@ -200,7 +229,7 @@ fn digest_file(path: &Path) -> std::io::Result<FileEntry> {
 }
 
 /// Adds one field to a hash, with its length first, so that no two lists of fields give one input.
-fn put(hasher: &mut Sha256, field: &str) {
+pub(crate) fn put(hasher: &mut Sha256, field: &str) {
     hasher.update((field.len() as u64).to_be_bytes());
     hasher.update(field.as_bytes());
 }
@@ -244,6 +273,28 @@ pub(crate) struct ManifestParts<'a> {
 
 /// Hashes every file under `dir`, makes the manifest and writes `build.json` into `dir`, last.
 pub(crate) fn write_manifest(dir: &Path, parts: ManifestParts<'_>) -> Result<BuildManifest, BuildError> {
+    let files = digest_tree(dir)?;
+    let manifest = BuildManifest {
+        build_id: build_id(parts.options, parts.public_env, &files),
+        entry: parts.entry,
+        files,
+        format_version: FORMAT_VERSION,
+        routes: parts.routes,
+        styles: parts.styles,
+    };
+    write_json(&dir.join(MANIFEST_NAME), &manifest)?;
+    Ok(manifest)
+}
+
+/// Writes `value` to `path` as pretty JSON with a final newline.
+pub(crate) fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<(), BuildError> {
+    let text = serde_json::to_string_pretty(value).map_err(|e| io("write", path)(std::io::Error::other(e)))? + "\n";
+    std::fs::write(path, text).map_err(io("write", path))
+}
+
+/// The size and SHA-256 of every file under `dir`, by relative path with `/`. Anything that is not a
+/// regular file or a directory is an error.
+pub(crate) fn digest_tree(dir: &Path) -> Result<BTreeMap<String, FileEntry>, BuildError> {
     let mut files = BTreeMap::new();
     for entry in walkdir::WalkDir::new(dir).follow_links(false).sort_by_file_name() {
         let entry = entry.map_err(|e| {
@@ -260,17 +311,7 @@ pub(crate) fn write_manifest(dir: &Path, parts: ManifestParts<'_>) -> Result<Bui
         }
         files.insert(name.replace('\\', "/"), digest_file(entry.path()).map_err(io("read", entry.path()))?);
     }
-    let manifest = BuildManifest {
-        build_id: build_id(parts.options, parts.public_env, &files),
-        entry: parts.entry,
-        files,
-        format_version: FORMAT_VERSION,
-        routes: parts.routes,
-        styles: parts.styles,
-    };
-    let text = serde_json::to_string_pretty(&manifest).map_err(|e| io("write", dir.join(MANIFEST_NAME))(std::io::Error::other(e)))? + "\n";
-    std::fs::write(dir.join(MANIFEST_NAME), text).map_err(io("write", dir.join(MANIFEST_NAME)))?;
-    Ok(manifest)
+    Ok(files)
 }
 
 // The safe write.
@@ -362,6 +403,20 @@ impl Destination {
     /// A file, a symlink, a directory around the app, or a directory that is not empty and holds no
     /// Ferrobase build.
     pub(crate) fn output(path: &Path, app: &Path) -> Result<Self, BuildError> {
+        Self::output_of(path, app, OutputKind::Web)
+    }
+
+    /// The output directory `path` of a native build for an app at `app` (canonical): as
+    /// [`Destination::output`], with `native.json` as the manifest that makes a directory a build.
+    ///
+    /// # Errors
+    ///
+    /// As [`Destination::output`].
+    pub(crate) fn native_output(path: &Path, app: &Path) -> Result<Self, BuildError> {
+        Self::output_of(path, app, OutputKind::Native)
+    }
+
+    fn output_of(path: &Path, app: &Path, kind: OutputKind) -> Result<Self, BuildError> {
         let destination = Self::at(path)?;
         let refuse = |reason: &str| BuildError::OutputDir { path: destination.path.clone(), reason: reason.into() };
         if let Some(dir) = SOURCE_DIRS.iter().find(|dir| destination.path.starts_with(app.join(dir))) {
@@ -380,7 +435,7 @@ impl Destination {
                     "it holds the app directory (or is it); the build replaces the whole output directory and would delete the app",
                 ));
             }
-            if let Some(unexpected) = first_unexpected(&destination.path)? {
+            if let Some(unexpected) = first_unexpected(&destination.path, kind)? {
                 return Err(BuildError::OutputNotABuild { path: destination.path.clone(), unexpected });
             }
         } else if app.starts_with(&destination.path) {
@@ -548,10 +603,37 @@ fn known_manifest(dir: &Path) -> Option<BuildManifest> {
     serde_json::from_value(value).ok()
 }
 
+/// The kind of output directory that a build replaces: each kind has its own manifest, and a build of
+/// one kind never replaces a directory of the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputKind {
+    /// `build.json`; the output of the thin slice counts too.
+    Web,
+    /// `native.json`.
+    Native,
+}
+
+impl OutputKind {
+    fn manifest_name(self) -> &'static str {
+        match self {
+            OutputKind::Web => MANIFEST_NAME,
+            OutputKind::Native => crate::native::output::NATIVE_MANIFEST_NAME,
+        }
+    }
+
+    /// The files that the manifest of `dir` lists, when `dir` has a manifest of this kind that this crate reads.
+    fn listed_files(self, dir: &Path) -> Option<Vec<String>> {
+        match self {
+            OutputKind::Web => known_manifest(dir).map(|m| m.files.into_keys().collect()),
+            OutputKind::Native => crate::native::output::known_native_manifest(dir).map(|m| m.files.into_keys().collect()),
+        }
+    }
+}
+
 /// `None` when the build may replace `dir`: it is empty, a build of this format with nothing in it that the
-/// manifest does not list, or the output of the thin slice. Else the first path that is not the build's own
-/// (relative, with `/`; for a directory with no known manifest, its first entry by name).
-fn first_unexpected(dir: &Path) -> Result<Option<String>, BuildError> {
+/// manifest does not list, or (for the web) the output of the thin slice. Else the first path that is not
+/// the build's own (relative, with `/`; for a directory with no known manifest, its first entry by name).
+fn first_unexpected(dir: &Path, kind: OutputKind) -> Result<Option<String>, BuildError> {
     let walk = |dir: &Path| walkdir::WalkDir::new(dir).follow_links(false).sort_by_file_name().min_depth(1).into_iter();
     let relative = |entry: &walkdir::DirEntry| entry.path().strip_prefix(dir).unwrap_or(entry.path()).to_string_lossy().replace('\\', "/");
     let read_error = |e: walkdir::Error| {
@@ -563,9 +645,10 @@ fn first_unexpected(dir: &Path) -> Result<Option<String>, BuildError> {
         top.push(entry.map_err(read_error)?);
     }
     let Some(first) = top.first() else { return Ok(None) };
-    if let Some(manifest) = known_manifest(dir) {
+    if let Some(listed) = kind.listed_files(dir) {
+        let listed: std::collections::BTreeSet<String> = listed.into_iter().collect();
         let mut parents = std::collections::BTreeSet::new();
-        for file in manifest.files.keys() {
+        for file in &listed {
             for (at, _) in file.match_indices('/') {
                 parents.insert(file[..at].to_string());
             }
@@ -576,13 +659,16 @@ fn first_unexpected(dir: &Path) -> Result<Option<String>, BuildError> {
             let own = if entry.file_type().is_dir() {
                 parents.contains(&name)
             } else {
-                entry.file_type().is_file() && (name == MANIFEST_NAME || manifest.files.contains_key(&name))
+                entry.file_type().is_file() && (name == kind.manifest_name() || listed.contains(&name))
             };
             if !own {
                 return Ok(Some(name));
             }
         }
         return Ok(None);
+    }
+    if kind == OutputKind::Native {
+        return Ok(Some(first.file_name().to_string_lossy().into_owned()));
     }
     let index = dir.join("index.html");
     let names: Vec<String> = top.iter().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
@@ -602,11 +688,12 @@ fn first_unexpected(dir: &Path) -> Result<Option<String>, BuildError> {
 
 // The reader.
 
-/// Why `read_manifest` refused a directory. Each variant names the file.
+/// Why `read_manifest` (or `read_native_manifest`) refused a directory. Each variant names the file;
+/// `manifest` is the manifest's name, `build.json` or `native.json`.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ManifestError {
-    /// A file cannot be read (`build.json` first of all).
+    /// A file cannot be read (the manifest first of all).
     #[error("cannot read {file}: {source}")]
     Read {
         /// The file, relative to the directory.
@@ -614,39 +701,50 @@ pub enum ManifestError {
         /// The cause.
         source: std::io::Error,
     },
-    /// `build.json` is no valid manifest: no JSON, an unknown or missing key, a wrong type.
-    #[error("build.json is not a valid manifest: {reason}")]
+    /// The manifest is no valid manifest: no JSON, an unknown or missing key, a wrong type or value.
+    #[error("{manifest} is not a valid manifest: {reason}")]
     Invalid {
+        /// The manifest.
+        manifest: &'static str,
         /// Why.
         reason: String,
     },
-    /// `build.json` has a `formatVersion` that this version does not know.
-    #[error("build.json has formatVersion {found}; this version supports formatVersion {supported} only")]
+    /// The manifest has a `formatVersion` that this version does not know.
+    #[error("{manifest} has formatVersion {found}; this version supports formatVersion {supported} only")]
     UnsupportedVersion {
+        /// The manifest.
+        manifest: &'static str,
         /// The value found, as JSON text.
         found: String,
         /// The version that this crate reads.
         supported: u32,
     },
-    /// A path in `build.json` that could leave the directory or is not a clean relative path.
-    #[error("build.json lists the path {path:?}: {reason}")]
+    /// A path in the manifest that could leave the directory or is not a clean relative path.
+    #[error("{manifest} lists the path {path:?}: {reason}")]
     BadPath {
+        /// The manifest.
+        manifest: &'static str,
         /// The path as written.
         path: String,
         /// Why.
         reason: String,
     },
-    /// A path that `entry`, `styles` or `routes` names, or the index, is not in `files`.
-    #[error("build.json names {path} as {role}, but does not list it under files")]
+    /// A path that the manifest names in a role (the entry, a style, a route, the index, the launch
+    /// file) is not in `files`.
+    #[error("{manifest} names {path} as {role}, but does not list it under files")]
     NotListed {
+        /// The manifest.
+        manifest: &'static str,
         /// The path.
         path: String,
-        /// `the entry`, `a style`, `a route` or `the index`.
+        /// `the entry`, `a style`, `a route`, `the index` or `the launch file`.
         role: String,
     },
     /// A listed file does not exist.
-    #[error("{file} is listed in build.json but does not exist")]
+    #[error("{file} is listed in {manifest} but does not exist")]
     Missing {
+        /// The manifest.
+        manifest: &'static str,
         /// The file.
         file: String,
     },
@@ -658,16 +756,20 @@ pub enum ManifestError {
         file: String,
     },
     /// A listed file has another size or hash than the manifest says.
-    #[error("{file} does not match build.json: {reason}")]
+    #[error("{file} does not match {manifest}: {reason}")]
     Mismatch {
+        /// The manifest.
+        manifest: &'static str,
         /// The file.
         file: String,
         /// The listed and the real size or hash.
         reason: String,
     },
     /// A file in the directory that the manifest does not list.
-    #[error("{file} is in the output directory but build.json does not list it")]
+    #[error("{file} is in the output directory but {manifest} does not list it")]
     Unlisted {
+        /// The manifest.
+        manifest: &'static str,
         /// The file.
         file: String,
     },
@@ -743,8 +845,8 @@ fn no_duplicate_keys(text: &str) -> Result<(), serde_json::Error> {
 
 /// Checks that `path` is a clean relative path: forward slashes, no empty, `.` or `..` part, no
 /// drive letter, no NUL byte, and not the manifest itself.
-fn check_path(path: &str) -> Result<(), ManifestError> {
-    let bad = |reason: &str| Err(ManifestError::BadPath { path: path.to_string(), reason: reason.into() });
+fn check_path(manifest: &'static str, path: &str) -> Result<(), ManifestError> {
+    let bad = |reason: &str| Err(ManifestError::BadPath { manifest, path: path.to_string(), reason: reason.into() });
     if path.is_empty() {
         return bad("the path is empty");
     }
@@ -763,16 +865,16 @@ fn check_path(path: &str) -> Result<(), ManifestError> {
             return bad("the path has an empty, `.` or `..` part; it must be a clean path below the output directory");
         }
     }
-    if path == MANIFEST_NAME {
+    if path == manifest {
         return bad("the manifest does not list itself");
     }
     Ok(())
 }
 
-fn read_error(file: &str) -> impl FnOnce(std::io::Error) -> ManifestError + '_ {
+fn read_error<'a>(manifest: &'static str, file: &'a str) -> impl FnOnce(std::io::Error) -> ManifestError + 'a {
     move |source| {
         if source.kind() == std::io::ErrorKind::NotFound {
-            ManifestError::Missing { file: file.to_string() }
+            ManifestError::Missing { manifest, file: file.to_string() }
         } else {
             ManifestError::Read { file: file.to_string(), source }
         }
@@ -794,113 +896,148 @@ fn read_error(file: &str) -> impl FnOnce(std::io::Error) -> ManifestError + '_ {
 ///
 /// See [`ManifestError`].
 pub fn read_manifest(dir: &Path) -> Result<BuildManifest, ManifestError> {
-    let manifest_path = dir.join(MANIFEST_NAME);
-    match std::fs::symlink_metadata(&manifest_path) {
-        Ok(meta) if !meta.is_file() => return Err(ManifestError::NotAFile { file: MANIFEST_NAME.into() }),
-        Ok(_) => {}
-        Err(source) => return Err(ManifestError::Read { file: MANIFEST_NAME.into(), source }),
-    }
-    let size = std::fs::metadata(&manifest_path).map_err(|source| ManifestError::Read { file: MANIFEST_NAME.into(), source })?.len();
-    if size > MANIFEST_LIMIT {
-        return Err(ManifestError::Invalid { reason: format!("the file has {size} bytes; the limit is 16 MiB") });
-    }
-    let text = std::fs::read_to_string(&manifest_path).map_err(|source| ManifestError::Read { file: MANIFEST_NAME.into(), source })?;
-    no_duplicate_keys(&text).map_err(|e| ManifestError::Invalid { reason: e.to_string() })?;
-    let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| ManifestError::Invalid { reason: e.to_string() })?;
-    match value.get("formatVersion") {
-        Some(version) if *version == serde_json::json!(FORMAT_VERSION) => {}
-        Some(version) => return Err(ManifestError::UnsupportedVersion { found: version.to_string(), supported: FORMAT_VERSION }),
-        None => return Err(ManifestError::Invalid { reason: "missing field `formatVersion`".into() }),
-    }
-    let manifest: BuildManifest = serde_json::from_value(value).map_err(|e| ManifestError::Invalid { reason: e.to_string() })?;
-
-    let mut lower: BTreeMap<String, &str> = BTreeMap::new();
-    for path in manifest.files.keys() {
-        if let Some(other) = lower.insert(path.to_ascii_lowercase(), path) {
-            return Err(ManifestError::BadPath {
-                path: path.clone(),
-                reason: format!("it differs from {other:?} only by letter case; both would be one file on a case-insensitive file system"),
-            });
-        }
-    }
-    for (path, entry) in &manifest.files {
-        check_path(path)?;
-        if entry.sha256.len() != 64 || !entry.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-            return Err(ManifestError::Invalid { reason: format!("the sha256 of {path:?} is not 64 lower-case hex characters") });
-        }
-    }
-    let listed = |path: &str, role: &str| -> Result<(), ManifestError> {
-        check_path(path)?;
-        if manifest.files.contains_key(path) {
-            Ok(())
-        } else {
-            Err(ManifestError::NotListed { path: path.to_string(), role: role.to_string() })
-        }
-    };
-    listed(&manifest.entry, "the entry")?;
+    let reader = ManifestReader { dir, name: MANIFEST_NAME };
+    let manifest: BuildManifest = reader.parse(FORMAT_VERSION)?;
+    reader.check_files(&manifest.files)?;
+    reader.listed(&manifest.files, &manifest.entry, "the entry")?;
     for style in &manifest.styles {
-        listed(style, "a style")?;
+        reader.listed(&manifest.files, style, "a style")?;
     }
     for chunk in manifest.routes.values() {
-        listed(chunk, "a route")?;
+        reader.listed(&manifest.files, chunk, "a route")?;
     }
     if !manifest.files.contains_key("index.html") {
-        return Err(ManifestError::NotListed { path: "index.html".into(), role: "the index".into() });
+        return Err(ManifestError::NotListed { manifest: MANIFEST_NAME, path: "index.html".into(), role: "the index".into() });
+    }
+    reader.verify(&manifest.files)?;
+    Ok(manifest)
+}
+
+/// The steps of a manifest reader that the web and the native manifest share: `name` is the manifest
+/// file in `dir`.
+pub(crate) struct ManifestReader<'a> {
+    pub(crate) dir: &'a Path,
+    pub(crate) name: &'static str,
+}
+
+impl ManifestReader<'_> {
+    /// Reads the manifest: a regular file of at most 16 MiB, JSON with no key twice, the `formatVersion`
+    /// `version`, and the keys of `T` and no other.
+    pub(crate) fn parse<T: serde::de::DeserializeOwned>(&self, version: u32) -> Result<T, ManifestError> {
+        let name = self.name;
+        let manifest_path = self.dir.join(name);
+        let read = |source| ManifestError::Read { file: name.into(), source };
+        let invalid = |reason: String| ManifestError::Invalid { manifest: name, reason };
+        match std::fs::symlink_metadata(&manifest_path) {
+            Ok(meta) if !meta.is_file() => return Err(ManifestError::NotAFile { file: name.into() }),
+            Ok(_) => {}
+            Err(source) => return Err(read(source)),
+        }
+        let size = std::fs::metadata(&manifest_path).map_err(read)?.len();
+        if size > MANIFEST_LIMIT {
+            return Err(invalid(format!("the file has {size} bytes; the limit is 16 MiB")));
+        }
+        let text = std::fs::read_to_string(&manifest_path).map_err(read)?;
+        no_duplicate_keys(&text).map_err(|e| invalid(e.to_string()))?;
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| invalid(e.to_string()))?;
+        match value.get("formatVersion") {
+            Some(found) if *found == serde_json::json!(version) => {}
+            Some(found) => return Err(ManifestError::UnsupportedVersion { manifest: name, found: found.to_string(), supported: version }),
+            None => return Err(invalid("missing field `formatVersion`".into())),
+        }
+        serde_json::from_value(value).map_err(|e| invalid(e.to_string()))
     }
 
-    for (path, entry) in &manifest.files {
-        verify_file(dir, path, entry)?;
+    /// Checks the list of files: clean paths, no two that differ only by letter case, hashes of 64
+    /// lower-case hex characters.
+    pub(crate) fn check_files(&self, files: &BTreeMap<String, FileEntry>) -> Result<(), ManifestError> {
+        let mut lower: BTreeMap<String, &str> = BTreeMap::new();
+        for path in files.keys() {
+            if let Some(other) = lower.insert(path.to_ascii_lowercase(), path) {
+                return Err(ManifestError::BadPath {
+                    manifest: self.name,
+                    path: path.clone(),
+                    reason: format!(
+                        "it differs from {other:?} only by letter case; both would be one file on a case-insensitive file system"
+                    ),
+                });
+            }
+        }
+        for (path, entry) in files {
+            check_path(self.name, path)?;
+            if entry.sha256.len() != 64 || !entry.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+                return Err(ManifestError::Invalid {
+                    manifest: self.name,
+                    reason: format!("the sha256 of {path:?} is not 64 lower-case hex characters"),
+                });
+            }
+        }
+        Ok(())
     }
-    for found in walkdir::WalkDir::new(dir).follow_links(false).sort_by_file_name().min_depth(1) {
-        let found = found.map_err(|e| {
-            let file = e.path().and_then(|p| p.strip_prefix(dir).ok()).map_or_else(String::new, |p| p.to_string_lossy().into_owned());
-            ManifestError::Read { file, source: e.into_io_error().unwrap_or_else(|| std::io::Error::other("cannot walk the directory")) }
-        })?;
-        let relative = found.path().strip_prefix(dir).unwrap_or(found.path()).to_string_lossy().replace('\\', "/");
-        if found.file_type().is_dir() || relative == MANIFEST_NAME {
-            continue;
-        }
-        if !found.file_type().is_file() {
-            return Err(ManifestError::NotAFile { file: relative });
-        }
-        if !manifest.files.contains_key(&relative) {
-            return Err(ManifestError::Unlisted { file: relative });
+
+    /// Checks that `path`, which the manifest names as `role`, is a clean path that `files` lists.
+    pub(crate) fn listed(&self, files: &BTreeMap<String, FileEntry>, path: &str, role: &str) -> Result<(), ManifestError> {
+        check_path(self.name, path)?;
+        if files.contains_key(path) {
+            Ok(())
+        } else {
+            Err(ManifestError::NotListed { manifest: self.name, path: path.to_string(), role: role.to_string() })
         }
     }
-    Ok(manifest)
+
+    /// Checks every listed file against the disk, and that the directory holds no other file than
+    /// these and the manifest.
+    pub(crate) fn verify(&self, files: &BTreeMap<String, FileEntry>) -> Result<(), ManifestError> {
+        let dir = self.dir;
+        for (path, entry) in files {
+            verify_file(self.name, dir, path, entry)?;
+        }
+        for found in walkdir::WalkDir::new(dir).follow_links(false).sort_by_file_name().min_depth(1) {
+            let found = found.map_err(|e| {
+                let file = e.path().and_then(|p| p.strip_prefix(dir).ok()).map_or_else(String::new, |p| p.to_string_lossy().into_owned());
+                ManifestError::Read {
+                    file,
+                    source: e.into_io_error().unwrap_or_else(|| std::io::Error::other("cannot walk the directory")),
+                }
+            })?;
+            let relative = found.path().strip_prefix(dir).unwrap_or(found.path()).to_string_lossy().replace('\\', "/");
+            if found.file_type().is_dir() || relative == self.name {
+                continue;
+            }
+            if !found.file_type().is_file() {
+                return Err(ManifestError::NotAFile { file: relative });
+            }
+            if !files.contains_key(&relative) {
+                return Err(ManifestError::Unlisted { manifest: self.name, file: relative });
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Checks that `path` (clean, relative) is a regular file with `entry`'s size and hash. No component
 /// above it may be a symlink: a link could lead out of the directory.
-fn verify_file(dir: &Path, path: &str, entry: &FileEntry) -> Result<(), ManifestError> {
+fn verify_file(manifest: &'static str, dir: &Path, path: &str, entry: &FileEntry) -> Result<(), ManifestError> {
+    let mismatch = |reason: String| ManifestError::Mismatch { manifest, file: path.to_string(), reason };
     let mut current = dir.to_path_buf();
     let parts: Vec<&str> = path.split('/').collect();
     for (index, part) in parts.iter().enumerate() {
         current.push(part);
-        let meta = std::fs::symlink_metadata(&current).map_err(read_error(path))?;
+        let meta = std::fs::symlink_metadata(&current).map_err(read_error(manifest, path))?;
         let last = index + 1 == parts.len();
         if meta.file_type().is_symlink() || (last && !meta.is_file()) || (!last && !meta.is_dir()) {
             return Err(ManifestError::NotAFile { file: path.to_string() });
         }
         if last && meta.len() != entry.bytes {
-            return Err(ManifestError::Mismatch {
-                file: path.to_string(),
-                reason: format!("its size is {} bytes, and build.json says {}", meta.len(), entry.bytes),
-            });
+            return Err(mismatch(format!("its size is {} bytes, and {manifest} says {}", meta.len(), entry.bytes)));
         }
     }
-    let actual = digest_file(&current).map_err(read_error(path))?;
+    let actual = digest_file(&current).map_err(read_error(manifest, path))?;
     if actual.bytes != entry.bytes {
-        return Err(ManifestError::Mismatch {
-            file: path.to_string(),
-            reason: format!("its size is {} bytes, and build.json says {}", actual.bytes, entry.bytes),
-        });
+        return Err(mismatch(format!("its size is {} bytes, and {manifest} says {}", actual.bytes, entry.bytes)));
     }
     if actual.sha256 != entry.sha256 {
-        return Err(ManifestError::Mismatch {
-            file: path.to_string(),
-            reason: format!("its sha256 is {}, and build.json says {}", actual.sha256, entry.sha256),
-        });
+        return Err(mismatch(format!("its sha256 is {}, and {manifest} says {}", actual.sha256, entry.sha256)));
     }
     Ok(())
 }
@@ -974,10 +1111,10 @@ mod tests {
     #[test]
     fn paths_of_a_manifest_are_clean_relative_paths() {
         for ok in ["index.html", "assets/a.js", ".well-known/x", "a b/c.txt"] {
-            assert!(check_path(ok).is_ok(), "{ok}");
+            assert!(check_path(MANIFEST_NAME, ok).is_ok(), "{ok}");
         }
         for bad in ["", "/a", "a/", "a//b", "./a", "a/./b", "../a", "a/../b", "a\\b", "c:/x", "a\0b", "build.json"] {
-            assert!(check_path(bad).is_err(), "{bad:?}");
+            assert!(check_path(MANIFEST_NAME, bad).is_err(), "{bad:?}");
         }
     }
 }

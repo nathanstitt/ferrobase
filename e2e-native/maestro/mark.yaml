@@ -1,0 +1,7 @@
+# The step mark of e2e-native/run.sh: tap the layout's mark button and wait until it shows the mark number that the
+# runner expects (${MARK}). The app then writes `[fixture] mark ${MARK}` after every line of the step.
+appId: ${APP_ID}
+---
+- tapOn:
+    id: "log-mark"
+- assertVisible: "mark:${MARK}"

@@ -1,0 +1,8 @@
+# Q6: set the device orientation to ${ORIENTATION} and wait until the screen has the new width (md: is 768 wide).
+appId: ${APP_ID}
+---
+- setOrientation: ${ORIENTATION}
+- extendedWaitUntil:
+    visible: "md:${MD}"
+    timeout: 15000
+- runFlow: mark.yaml

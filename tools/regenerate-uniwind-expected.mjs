@@ -6,9 +6,12 @@
 // Tailwind version: `node tools/regenerate-uniwind-expected.mjs`. It writes two files beside the fixture:
 //   web.css             a production `vite build` as an app gets it (minified, Vite's default CSS targets)
 //   web.unminified.css  the same build with `build.cssMinify: false`
+//   classes/<case>.css, classes/<case>.unminified.css (or classes/<case>.error)
+//                       the same two builds of the fixture whose screen has only the classes of a case of
+//                       classes/cases.json
 // uniwind's plugin also rewrites `node_modules/uniwind/uniwind.css` in the fixture (its theme artifact);
 // the check does not read that file, because the adapter makes the artifact itself.
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
+import { cpSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -42,6 +45,50 @@ for (const [file, cssMinify] of [['web.css', true], ['web.unminified.css', false
     if (css.length !== 1) throw new Error(`expected one CSS file, found ${css.join(', ')}`)
     writeFileSync(join(expected, file), readFileSync(join(assets, css[0])))
     rmSync(outDir, { recursive: true, force: true })
+}
+// The class cases (`tests/tailwind.rs`, `uniwinds_web_visitor_gives_the_css_of_vite_for_theme_rules_with_unusual_numbers`):
+// the fixture with a screen that uses only the case's classes. Each build is in a copy of the fixture with a copy of
+// uniwind, because the plugin rewrites `uniwind.css` in its package. A case that Vite refuses writes `<case>.error`.
+const cases = JSON.parse(readFileSync(join(expected, 'classes/cases.json'), 'utf8'))
+for (const [name, classes] of Object.entries(cases)) {
+    const work = mkdtempSync(join(tmpdir(), 'uniwind-case-'))
+    cpSync(fixture, work, { recursive: true, filter: (path) => !path.startsWith(join(fixture, 'node_modules')) })
+    mkdirSync(join(work, 'node_modules'))
+    for (const entry of readdirSync(join(fixture, 'node_modules'))) {
+        if (entry !== 'uniwind') symlinkSync(join(fixture, 'node_modules', entry), join(work, 'node_modules', entry))
+    }
+    const uniwindDir = join(fixture, 'node_modules/uniwind')
+    cpSync(uniwindDir, join(work, 'node_modules/uniwind'), { recursive: true, filter: (path) => path !== join(uniwindDir, 'node_modules') })
+    symlinkSync(join(uniwindDir, 'node_modules'), join(work, 'node_modules/uniwind/node_modules'))
+    // The only screen is the case's (the test's `fixture_with_classes` makes the same app).
+    for (const screen of readdirSync(join(work, 'app')).filter((file) => file !== '_layout.tsx')) rmSync(join(work, 'app', screen))
+    writeFileSync(join(work, 'app/index.tsx'), `export const classes = '${classes}'\n`)
+    process.chdir(work)
+    const caseUniwind = (await import(pathToFileURL(join(work, 'node_modules/uniwind/dist/vite/index.mjs')).href)).uniwind
+    for (const file of readdirSync(join(expected, 'classes')).filter((file) => file.startsWith(`${name}.`))) {
+        rmSync(join(expected, 'classes', file))
+    }
+    try {
+        for (const [suffix, cssMinify] of [['css', true], ['unminified.css', false]]) {
+            const outDir = join(work, `out-${suffix}`)
+            await build({
+                root: work,
+                configFile: false,
+                logLevel: 'silent',
+                plugins: [tailwindcss(), caseUniwind({ cssEntryFile: './global.css', extraThemes, dtsFile: join(work, 'uniwind-types.d.ts') })],
+                build: { outDir, emptyOutDir: true, cssMinify },
+            })
+            const assets = join(outDir, 'assets')
+            const css = readdirSync(assets).filter((file) => file.endsWith('.css'))
+            if (css.length !== 1) throw new Error(`expected one CSS file, found ${css.join(', ')}`)
+            writeFileSync(join(expected, 'classes', `${name}.${suffix}`), readFileSync(join(assets, css[0])))
+        }
+    } catch (error) {
+        const message = /\[lightningcss\] ([^\n]*)/.exec(String(error?.message ?? error))
+        if (!message) throw error
+        writeFileSync(join(expected, 'classes', `${name}.error`), `${message[1]}\n`)
+    }
+    rmSync(work, { recursive: true, force: true })
 }
 writeFileSync(
     join(expected, 'versions.json'),

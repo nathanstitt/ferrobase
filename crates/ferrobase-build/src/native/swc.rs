@@ -1,0 +1,428 @@
+//! The SWC passes of the native build: the view-config codegen (the work of
+//! `@react-native/babel-plugin-codegen`), the Flow strip (React Native ships Flow source), the
+//! Reanimated worklets transform, and the lowering of block scoping (Hermes gives a loop one binding
+//! for all its turns).
+//!
+//! Each pass parses the text, runs its transform and prints the result. SWC reports through a
+//! thread-local handler; here it prints nothing, and the first error that it records fails the pass
+//! with its message and place. A parse error, also one that the parser recovered from, is a
+//! [`BuildError::NativeTransform`] that names the step and the file.
+use std::sync::{Arc, Mutex, PoisonError};
+
+use swc_common::{
+    BytePos, FileName, GLOBALS, Globals, Mark, SourceMap, Span,
+    errors::{DiagnosticBuilder, HANDLER, Handler},
+    sync::Lrc,
+};
+use swc_ecma_ast::{EsVersion, Pass, Program};
+use swc_ecma_codegen::{Emitter, text_writer::JsWriter};
+use swc_ecma_parser::{EsSyntax, FlowSyntax, Syntax, TsSyntax, parse_file_as_module, parse_file_as_program};
+use swc_ecma_transforms_base::{
+    fixer::fixer,
+    helpers::{HELPERS, Helpers, inject_helpers},
+    hygiene::hygiene,
+    resolver,
+};
+use swc_ecma_visit::VisitMutWith;
+
+use crate::error::BuildError;
+
+/// The step names of [`BuildError::NativeTransform`].
+const CODEGEN: &str = "codegen";
+const FLOW_STRIP: &str = "flow-strip";
+const BLOCK_SCOPING: &str = "block-scoping";
+const WORKLETS: &str = "worklets";
+
+/// The name of the final chunk in an error of the block-scoping step.
+const BUNDLE_NAME: &str = "bundle.js";
+
+/// Where a span starts, as `line L, column C` (both from 1).
+fn place(cm: &SourceMap, span: Span) -> String {
+    if span.lo == BytePos(0) && span.hi == BytePos(0) {
+        return String::new();
+    }
+    let at = cm.lookup_char_pos(span.lo);
+    format!("line {}, column {}: ", at.line, at.col_display + 1)
+}
+
+/// The errors that SWC's handler receives, each with its place, in place of text on stderr.
+#[derive(Clone, Default)]
+struct Collected(Arc<Mutex<Vec<(Span, String)>>>);
+
+impl swc_common::errors::Emitter for Collected {
+    fn emit(&mut self, diagnostic: &mut DiagnosticBuilder<'_>) {
+        if diagnostic.is_error() {
+            let span = diagnostic.span.primary_span().unwrap_or_default();
+            self.0.lock().unwrap_or_else(PoisonError::into_inner).push((span, diagnostic.message()));
+        }
+    }
+}
+
+/// How a pass reads the text: as a script or a module, as the text shows (most passes), or always as a
+/// module, as Babel reads a spec for the codegen plugin.
+#[derive(Clone, Copy)]
+enum Read {
+    Program,
+    Module,
+}
+
+/// Parses `code`, runs `pass` between SWC's resolver and its hygiene and fixer passes, and prints the program.
+///
+/// `file` is the file as the app shows it (`crate::sources::display`); it names the file in an error.
+fn run(
+    step: &'static str,
+    file: &str,
+    code: &str,
+    syntax: Syntax,
+    minify: bool,
+    pass: impl FnOnce(Lrc<SourceMap>, Mark, Mark) -> Box<dyn Pass>,
+) -> Result<String, BuildError> {
+    transform(step, file, code, syntax, Read::Program, minify, |cm, program| {
+        let unresolved = Mark::new();
+        let top_level = Mark::new();
+        resolver(unresolved, top_level, matches!(syntax, Syntax::Flow(_))).process(program);
+        pass(cm, unresolved, top_level).process(program);
+        inject_helpers(unresolved).process(program);
+        hygiene().process(program);
+        fixer(None).process(program);
+        Ok(())
+    })
+}
+
+/// Parses `code`, runs `work` on the program, and prints it. An `Err` of `work` is the reason of the error.
+fn transform(
+    step: &'static str,
+    file: &str,
+    code: &str,
+    syntax: Syntax,
+    read: Read,
+    minify: bool,
+    work: impl FnOnce(Lrc<SourceMap>, &mut Program) -> Result<(), String>,
+) -> Result<String, BuildError> {
+    let failed = |reason: String| BuildError::NativeTransform { step, file: file.to_string(), reason };
+    // SWC's parser and passes read thread-local state (marks, the error handler, the helpers), so all
+    // the work runs inside the three scopes.
+    GLOBALS.set(&Globals::new(), || {
+        let cm: Lrc<SourceMap> = Lrc::default();
+        let collected = Collected::default();
+        let handler = Handler::with_emitter(true, false, Box::new(collected.clone()));
+        let helpers = Helpers::new(false);
+        HANDLER.set(&handler, || {
+            HELPERS.set(&helpers, || {
+                let source = cm.new_source_file(FileName::Custom(file.to_string()).into(), code.to_string());
+                let mut recovered = Vec::new();
+                let parsed = match read {
+                    Read::Program => parse_file_as_program(&source, syntax, EsVersion::latest(), None, &mut recovered),
+                    Read::Module => parse_file_as_module(&source, syntax, EsVersion::latest(), None, &mut recovered).map(Program::Module),
+                };
+                let mut program = parsed.map_err(|e| failed(format!("{}{}", place(&cm, swc_common::Spanned::span(&e)), e.kind().msg())))?;
+                if let Some(e) = recovered.first() {
+                    return Err(failed(format!("{}{}", place(&cm, swc_common::Spanned::span(e)), e.kind().msg())));
+                }
+                work(cm.clone(), &mut program).map_err(failed)?;
+                if handler.has_errors() {
+                    let errors = collected.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    let reason = errors.first().map_or_else(
+                        || "the transform reported an error".to_string(),
+                        |(span, message)| format!("{}{message}", place(&cm, *span)),
+                    );
+                    return Err(failed(reason));
+                }
+                let mut out = Vec::new();
+                {
+                    let mut emitter = Emitter {
+                        cfg: swc_ecma_codegen::Config::default().with_minify(minify),
+                        cm: cm.clone(),
+                        comments: None,
+                        wr: JsWriter::new(cm.clone(), "\n", &mut out, None),
+                    };
+                    emitter.emit_program(&program).map_err(|e| failed(format!("cannot print the result: {e}")))?;
+                }
+                String::from_utf8(out).map_err(|e| failed(format!("the result is not UTF-8: {e}")))
+            })
+        })
+    })
+}
+
+/// The extension of a script as One's codegen filter takes it (`\.[cm]?[jt]sx?$`), without the dot.
+fn script_extension(path: &str) -> Option<&str> {
+    let (_, ext) = path.rsplit_once('.')?;
+    let rest = ext.strip_prefix(['c', 'm']).unwrap_or(ext);
+    let rest = rest.strip_prefix(['j', 't'])?;
+    matches!(rest, "s" | "sx").then_some(ext)
+}
+
+/// Whether a module is a component spec for the view-config codegen, by One's test
+/// (`@vxrn/compiler`'s `isReactNativeCodegenSpec` behind the filter `\.[cm]?[jt]sx?$`): a script whose
+/// path matches `NativeComponent\.[cm]?[jt]sx?$` or has a `spec` or `specs` directory, and whose code
+/// matches `codegenNativeComponent\s*[<(]`. Babel's preset takes any file with the name in it, so a
+/// spec with another file name gets codegen from Metro but not here.
+pub(crate) fn is_codegen_spec(id: &str, code: &str) -> bool {
+    let path = id.split_once('?').map_or(id, |(path, _)| path).replace('\\', "/");
+    let Some(ext) = script_extension(&path) else { return false };
+    let named = path[..path.len() - ext.len() - 1].ends_with("NativeComponent");
+    let in_spec_dir = path.contains("/spec/") || path.contains("/specs/");
+    (named || in_spec_dir) && has_codegen_call(code)
+}
+
+/// `codegenNativeComponent\s*[<(]`: the name, any white space (line breaks too), then `<` or `(`.
+fn has_codegen_call(code: &str) -> bool {
+    const NAME: &str = "codegenNativeComponent";
+    code.match_indices(NAME)
+        .any(|(at, _)| code[at + NAME.len()..].trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}').starts_with(['<', '(']))
+}
+
+/// Whether a spec is TypeScript (`.ts`, `.tsx`, `.mts`, `.cts`); every other spec is Flow (React
+/// Native's own specs, and the form that Babel's preset reads a `.js` file in).
+fn spec_is_typescript(id: &str) -> bool {
+    script_extension(id).is_some_and(|ext| ext.contains('t'))
+}
+
+/// The syntax of a spec, by [`spec_is_typescript`].
+fn spec_syntax(id: &str) -> Syntax {
+    if spec_is_typescript(id) { Syntax::Typescript(TsSyntax { tsx: id.ends_with('x'), ..Default::default() }) } else { flow_syntax() }
+}
+
+/// Whether the native build gives a spec the codegen and the Flow strip in one pass: a spec whose
+/// syntax is Flow, with or without a `@flow` comment (Metro builds both).
+pub(crate) fn is_flow_spec(id: &str) -> bool {
+    !spec_is_typescript(id)
+}
+
+/// Replaces the default export `codegenNativeComponent<Props>(…)` of a spec with its static view config
+/// (`NativeComponentRegistry.get(…)`), as `@react-native/babel-plugin-codegen` does, with the Rust port
+/// `swc_react_native_codegen`. Types stay in the output: the Flow strip, or Rolldown for TypeScript,
+/// removes them afterwards. The file is read as a module, as Babel reads it.
+///
+/// # Errors
+///
+/// A [`BuildError::NativeTransform`] with the step `codegen` when `code` does not parse, or the spec
+/// has no view config (React Native's generator fails on it too).
+pub(crate) fn codegen(id: &str, code: &str) -> Result<String, BuildError> {
+    transform(CODEGEN, id, code, spec_syntax(id), Read::Module, false, |cm, program| generate_view_config(id, cm, program))
+}
+
+/// [`codegen`] and the Flow strip in one pass, for a Flow spec. SWC prints Flow types in a form that
+/// its Flow parser does not always read again (an inexact object type `{...}` becomes a member
+/// `__flow_spread;` with no type, as in React Native's `codegenNativeComponent.js`), so the codegen's
+/// output is never parsed a second time.
+///
+/// # Errors
+///
+/// As [`codegen`].
+pub(crate) fn codegen_and_strip_flow(id: &str, code: &str) -> Result<String, BuildError> {
+    transform(CODEGEN, id, code, flow_syntax(), Read::Module, false, |cm, program| {
+        generate_view_config(id, cm, program)?;
+        let unresolved = Mark::new();
+        let top_level = Mark::new();
+        resolver(unresolved, top_level, true).process(program);
+        strip_flow_types(unresolved, top_level).process(program);
+        inject_helpers(unresolved).process(program);
+        hygiene().process(program);
+        fixer(None).process(program);
+        Ok(())
+    })
+}
+
+/// Runs `swc_react_native_codegen`'s visitor on a parsed spec. The crate picks its schema parser by the
+/// name's extension and knows only `.js`, `.ts` and `.tsx`, so it gets the name with the extension of
+/// the spec's syntax: `.mjs`, `.cjs` and `.jsx` as `.js`, `.mts` and `.cts` as `.ts` (React Native's
+/// Babel plugin reads a name that ends in `js` as Flow and one that ends in `ts` as TypeScript).
+fn generate_view_config(id: &str, cm: Lrc<SourceMap>, program: &mut Program) -> Result<(), String> {
+    let stem = script_extension(id).map_or(id, |ext| &id[..id.len() - ext.len() - 1]);
+    let ext = match (spec_is_typescript(id), id.ends_with('x')) {
+        (true, true) => "tsx",
+        (true, false) => "ts",
+        (false, _) => "js",
+    };
+    let options = swc_react_native_codegen::CodegenOptions { filename: format!("{stem}.{ext}") };
+    let mut visitor = swc_react_native_codegen::CodegenVisitor::new(cm, options);
+    program.visit_mut_with(&mut visitor);
+    visitor.into_result().map_err(|e| format!("{e:#}"))
+}
+
+/// Parses a spec as [`codegen`] does and prints it with the same printer, with no transform: the two
+/// outputs that the codegen test compares go through it.
+///
+/// # Errors
+///
+/// A [`BuildError::NativeTransform`] with the step `codegen` when `code` does not parse.
+pub(crate) fn reprint(id: &str, code: &str) -> Result<String, BuildError> {
+    transform(CODEGEN, id, code, spec_syntax(id), Read::Module, false, |_, _| Ok(()))
+}
+
+/// Whether the native build strips Flow types from a module: a `.js` or `.jsx` file of React Native
+/// (`react-native`, `@react-native/*`), which ship Flow source, or one that has a `@flow` comment.
+pub(crate) fn needs_flow_strip(id: &str, code: &str) -> bool {
+    let id = id.replace('\\', "/");
+    let is_js = id.ends_with(".js") || id.ends_with(".jsx");
+    let in_react_native = id.contains("/node_modules/react-native/") || id.contains("/node_modules/@react-native/");
+    is_js && (in_react_native || code.contains("@flow"))
+}
+
+/// Removes Flow types, with Flow's match and component syntax. JSX stays; Rolldown transforms it afterwards.
+///
+/// # Errors
+///
+/// A [`BuildError::NativeTransform`] with the step `flow-strip` when `code` does not parse.
+pub(crate) fn strip_flow(id: &str, code: &str) -> Result<String, BuildError> {
+    run(FLOW_STRIP, id, code, flow_syntax(), false, |_, unresolved, top_level| Box::new(strip_flow_types(unresolved, top_level)))
+}
+
+/// The import and export-from sources that stay after [`strip_flow`]'s pass, in order: what the Babel comparison of
+/// the tests reads (the printers of Babel and SWC differ, the sources do not).
+///
+/// # Errors
+///
+/// As [`strip_flow`].
+pub(crate) fn flow_strip_sources(id: &str, code: &str) -> Result<Vec<String>, BuildError> {
+    use swc_ecma_ast::{ModuleDecl, ModuleItem};
+    let mut sources = Vec::new();
+    transform(FLOW_STRIP, id, code, flow_syntax(), Read::Program, false, |_, program| {
+        let unresolved = Mark::new();
+        let top_level = Mark::new();
+        resolver(unresolved, top_level, true).process(program);
+        strip_flow_types(unresolved, top_level).process(program);
+        let Program::Module(module) = program else { return Ok(()) };
+        for item in &module.body {
+            let source = match item {
+                ModuleItem::ModuleDecl(ModuleDecl::Import(import)) => Some(&import.src),
+                ModuleItem::ModuleDecl(ModuleDecl::ExportAll(export)) => Some(&export.src),
+                ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(export)) => export.src.as_ref(),
+                _ => None,
+            };
+            sources.extend(source.map(|s| s.value.to_string_lossy().into_owned()));
+        }
+        Ok(())
+    })?;
+    Ok(sources)
+}
+
+/// The Flow strip of Metro's Babel (`@babel/plugin-transform-flow-strip-types`): an import goes only when it is
+/// `import type` / `import typeof`, or when each of its names is a type import. A value import stays when the file
+/// uses its names in types only, so the imported module runs as under Metro (React Native's `ScrollView.js` imports
+/// `View` for a type). SWC's type strip alone would drop such an import, as TypeScript does.
+fn strip_flow_types(unresolved: Mark, top_level: Mark) -> impl Pass {
+    let config = swc_ecma_transforms_typescript::Config { no_empty_export: true, verbatim_module_syntax: true, ..Default::default() };
+    (swc_ecma_visit::visit_mut_pass(BabelFlowImports), swc_ecma_transforms_typescript::typescript(config, unresolved, top_level))
+}
+
+/// Removes the imports that Babel's Flow strip removes (its `ImportDeclaration` visitor and `Flow` node removal).
+struct BabelFlowImports;
+
+impl swc_ecma_visit::VisitMut for BabelFlowImports {
+    fn visit_mut_module_items(&mut self, items: &mut Vec<swc_ecma_ast::ModuleItem>) {
+        use swc_ecma_ast::{ImportSpecifier, ModuleDecl, ModuleItem};
+        items.retain(|item| {
+            let ModuleItem::ModuleDecl(ModuleDecl::Import(import)) = item else { return true };
+            let all_types = !import.specifiers.is_empty()
+                && import.specifiers.iter().all(|s| matches!(s, ImportSpecifier::Named(named) if named.is_type_only));
+            !import.type_only && !all_types
+        });
+    }
+}
+
+/// Flow with JSX and Flow's enum, component and match syntax.
+fn flow_syntax() -> Syntax {
+    Syntax::Flow(FlowSyntax { jsx: true, all: true, enums: true, components: true, pattern_matching: true, ..Default::default() })
+}
+
+/// SWC's type strip. `no_empty_export`: SWC otherwise adds `export {}` when it removes the last type
+/// import, and that turns a CommonJS file (react-native/index.js) into an ES module.
+fn strip_types(unresolved: Mark, top_level: Mark) -> impl Pass {
+    let config = swc_ecma_transforms_typescript::Config { no_empty_export: true, ..Default::default() };
+    swc_ecma_transforms_typescript::typescript(config, unresolved, top_level)
+}
+
+/// Whether the native build runs the worklets transform on a module: a script of the app, or of
+/// `react-native-reanimated` or `react-native-worklets` (they ship source that the transform must
+/// see), that names worklets or one of the two packages. Other packages ship transformed code.
+pub(crate) fn needs_worklets(id: &str, code: &str) -> bool {
+    let id = id.replace('\\', "/");
+    let is_source = [".ts", ".tsx", ".js", ".jsx"].iter().any(|ext| id.ends_with(ext));
+    let in_other_package = id.contains("/node_modules/")
+        && !id.contains("/node_modules/react-native-reanimated/")
+        && !id.contains("/node_modules/react-native-worklets/");
+    is_source
+        && !in_other_package
+        && (code.contains("worklet") || code.contains("react-native-reanimated") || code.contains("react-native-worklets"))
+}
+
+/// Runs the Reanimated worklets transform (`swc_react_native_worklets`, a Rust port of the official
+/// plugin) in release mode. `plugin_version` is the version of the installed `react-native-worklets`.
+/// A TypeScript file loses its types first: the transform stops at a TypeScript node. JSX stays.
+///
+/// # Errors
+///
+/// A [`BuildError::NativeTransform`] with the step `worklets` when `code` does not parse or the
+/// transform reports an error.
+pub(crate) fn worklets(id: &str, code: &str, plugin_version: &str) -> Result<String, BuildError> {
+    use swc_react_native_worklets::{CommonOptions, Options, WorkletsOptions};
+    let is_ts = id.ends_with(".ts") || id.ends_with(".tsx");
+    let syntax = if is_ts {
+        Syntax::Typescript(TsSyntax { tsx: id.ends_with(".tsx"), ..Default::default() })
+    } else {
+        Syntax::Es(EsSyntax { jsx: true, ..Default::default() })
+    };
+    // Release mode leaves out the source location and the version; with no bundle mode and no relative
+    // locations the transform reads no working directory and writes no file.
+    let options = Options::Worklets(WorkletsOptions {
+        common: CommonOptions { filename: Some(id.to_string()), is_release: true, ..Default::default() },
+        plugin_version: plugin_version.to_string(),
+        ..Default::default()
+    });
+    run(WORKLETS, id, code, syntax, false, |cm, unresolved, top_level| {
+        let worklets = swc_react_native_worklets::worklets(cm, options);
+        if is_ts { Box::new((strip_types(unresolved, top_level), worklets)) } else { Box::new(worklets) }
+    })
+}
+
+/// Lowers `let` and `const` to `var`, with a function for each loop turn where a closure captures the
+/// binding. Hermes gives a loop one binding, so a closure made in a loop would read the last value.
+///
+/// # Errors
+///
+/// A [`BuildError::NativeTransform`] with the step `block-scoping` when `code` does not parse.
+pub(crate) fn lower_block_scoping(code: &str, minify: bool) -> Result<String, BuildError> {
+    run(BLOCK_SCOPING, BUNDLE_NAME, code, Syntax::Es(EsSyntax::default()), minify, |_, unresolved, _| {
+        Box::new(swc_ecma_transforms_compat::es2015::block_scoping(unresolved))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_flow_strip_takes_react_native_files_and_files_with_a_flow_comment() {
+        assert!(needs_flow_strip("/a/node_modules/react-native/index.js", ""));
+        assert!(needs_flow_strip("/a/node_modules/@react-native/virtualized-lists/x.jsx", ""));
+        assert!(needs_flow_strip("/a/node_modules/other/x.js", "/* @flow */"));
+        assert!(!needs_flow_strip("/a/node_modules/other/x.js", "export const a = 1"));
+        // TypeScript is Rolldown's to strip.
+        assert!(!needs_flow_strip("/a/node_modules/react-native/x.ts", "// @flow"));
+        assert!(!needs_flow_strip("/a/node_modules/react-native-web/x.js", ""));
+    }
+
+    #[test]
+    fn a_parse_error_has_its_place() {
+        let error = strip_flow("app/x.js", "const a = 1;\nconst = ;").unwrap_err();
+        assert!(error.to_string().contains("line 2"), "{error}");
+    }
+
+    /// The form of React Native's `codegenNativeComponent.js`: it passes the file test but has no view
+    /// config, and its inexact object type would not parse again after SWC printed it.
+    #[test]
+    fn a_flow_spec_with_an_inexact_object_type_gets_codegen_and_the_strip_in_one_pass() {
+        let code = "// @flow\nexport type T<P extends {...}> = P;\nfunction codegenNativeComponent<Props extends {...}>(name: string): Props { return (name: any) }\nexport default codegenNativeComponent;\n";
+        let id = "node_modules/react-native/Libraries/Utilities/codegenNativeComponent.js";
+        assert!(is_codegen_spec(id, code));
+        assert!(
+            strip_flow(id, &codegen(id, code).unwrap()).is_err(),
+            "SWC reads its printed `{{...}}` now: the one pass is no longer needed"
+        );
+        let out = codegen_and_strip_flow(id, code).unwrap();
+        assert!(out.contains("function codegenNativeComponent(name)"), "{out}");
+        assert!(!out.contains("__flow_spread"), "{out}");
+    }
+}
