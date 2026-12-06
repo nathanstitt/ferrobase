@@ -21,6 +21,8 @@ oxc_diagnostics = "=0.143.0"
 
 [dev-dependencies]
 serde_json = { workspace = true }
+# The reference test's normalisation walks the syntax tree (the compiler already needs this crate).
+oxc_ast_visit = "=0.143.0"
 
 # The stack test runs its tries in child processes of its own program, so it has its own `main`.
 [[test]]

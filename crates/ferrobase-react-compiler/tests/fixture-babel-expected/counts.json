@@ -1,6 +1,12 @@
 {
-    "equal": 35,
-    "known-difference": 3,
-    "normalised": 2,
-    "unchanged": 14
+    "text": {
+        "equal": 47,
+        "known-difference": 3,
+        "normalised": 2,
+        "unchanged": 17
+    },
+    "events": {
+        "equal": 68,
+        "known-difference": 1
+    }
 }

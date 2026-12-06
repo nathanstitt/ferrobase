@@ -1,20 +1,31 @@
 import { c as _c } from "react/compiler-runtime";
-import { createContext, useContext } from 'react';
-const Theme = createContext('light');
-export function Themed(t0) {
-  const $ = _c(3);
+import type { ReactNode } from 'react';
+export function Frame(t0) {
+  const $ = _c(5);
   const {
-    label
+    children,
+    wide
   } = t0;
-  const theme = useContext(Theme);
-  let t1;
-  if ($[0] !== label || $[1] !== theme) {
-    t1 = <p className={theme}>{label}</p>;
-    $[0] = label;
-    $[1] = theme;
-    $[2] = t1;
+  const t1 = wide ? 400 : 200;
+  let t2;
+  if ($[0] !== t1) {
+    t2 = {
+      width: t1
+    };
+    $[0] = t1;
+    $[1] = t2;
   } else {
-    t1 = $[2];
+    t2 = $[1];
   }
-  return t1;
+  const style = t2;
+  let t3;
+  if ($[2] !== children || $[3] !== style) {
+    t3 = <div style={style}>{children}</div>;
+    $[2] = children;
+    $[3] = style;
+    $[4] = t3;
+  } else {
+    t3 = $[4];
+  }
+  return t3;
 }

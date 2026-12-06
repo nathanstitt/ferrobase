@@ -1,13 +1,17 @@
 import { c as _c } from "react/compiler-runtime";
-import { Text, View } from 'react-native';
-export default function Styled() {
-  const $ = _c(1);
-  let t0;
-  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = <View className="flex-1 items-center justify-center"><View testID="styled-box" className="h-24 w-24 rounded-xl bg-red-500" /><Text testID="styled-text" className="text-lg font-bold">Styled</Text></View>;
-    $[0] = t0;
+import { useMemo } from 'react';
+export function Unused(t0) {
+  const $ = _c(2);
+  const {
+    x
+  } = t0;
+  let t1;
+  if ($[0] !== x) {
+    t1 = <p>{x}</p>;
+    $[0] = x;
+    $[1] = t1;
   } else {
-    t0 = $[0];
+    t1 = $[1];
   }
-  return t0;
+  return t1;
 }

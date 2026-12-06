@@ -1,11 +1,32 @@
-import { useSyncExternalStore } from 'react';
-export function useOnline() {
-  return useSyncExternalStore(_temp2, _temp3);
+import { c as _c } from "react/compiler-runtime";
+export function Greeting(t0) {
+  const $ = _c(5);
+  const {
+    name: t1,
+    tags: t2
+  } = t0;
+  const name = t1 === undefined ? "guest" : t1;
+  let t3;
+  if ($[0] !== t2) {
+    t3 = t2 === undefined ? [] : t2;
+    $[0] = t2;
+    $[1] = t3;
+  } else {
+    t3 = $[1];
+  }
+  const tags = t3;
+  const {
+    length: t4
+  } = tags;
+  const length = t4 === undefined ? 0 : t4;
+  let t5;
+  if ($[2] !== length || $[3] !== name) {
+    t5 = <p>{name} {length}</p>;
+    $[2] = length;
+    $[3] = name;
+    $[4] = t5;
+  } else {
+    t5 = $[4];
+  }
+  return t5;
 }
-function _temp3() {
-  return true;
-}
-function _temp2() {
-  return _temp;
-}
-function _temp() {}

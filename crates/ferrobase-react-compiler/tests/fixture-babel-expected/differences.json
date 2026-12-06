@@ -1,45 +1,72 @@
 {
-    "crates/ferrobase-build/tests/fixture-routes/app/files/[...rest].tsx": {
-        "reason": "The crate memoises the conditional value `rest ?? []` in a scope of its own, and Babel memoises it in the scope of the array method call that reads it (smallest input: `export function P({ a }) { return <p>{[a ?? []].map(String)}</p> }`, Rust _c(4), Babel _c(2)); the two recompute on the same changes of `rest`.",
-        "rust": [6],
-        "babel": [4],
-        "lines": [
-            "rust: const $ = _c(6);",
-            "babel: const $ = _c(4);",
-            "rust: t0 = rest ?? [];",
-            "babel: t0 = [rest ?? []].flat().join(\"/\");",
-            "rust: t1 = [t0].flat().join(\"/\");",
-            "babel: t1 = <Text>MARKER_FILES_PAGE rest={t0}</Text>;",
-            "rust: let t2;",
-            "rust: if ($[4] !== t1) {",
-            "rust: t2 = <Text>MARKER_FILES_PAGE rest={t1}</Text>;",
-            "rust: $[4] = t1;",
-            "rust: $[5] = t2;",
-            "rust: } else {",
-            "rust: t2 = $[5];",
-            "rust: }",
-            "rust: return t2;",
-            "babel: return t1;"
-        ]
+    "crates/ferrobase-react-compiler/tests/corpus/file-no-memo.tsx": {
+        "reason": "A file-level 'use no memo': the two outputs are the source, but Babel's plugin gives no opt-out event (it compiles each function, logs CompileSuccess, and then keeps the file), and the crate counts the 2 functions as opted out. Not a version gap: babel-plugin-react-compiler 1.0.0 gives the same events.",
+        "events": {
+            "rust": { "opted_out": 2, "skipped": [], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [], "notes": [] }
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/loops.tsx": {
+        "reason": "The port memoises the `while` loop that reassigns `total` in a scope of its own. This is facebook/react 0ca9d20 (a loop reassignment counts as the enclosing scope reassigning the variable), which is in the port's revision and is after the plugin's build: the plugin with 0ca9d20 applied gives the port's cache sizes.",
+        "text": {
+            "rust": [6],
+            "babel": [5],
+            "lines": [
+                "rust: const $ = _c(6);",
+                "babel: const $ = _c(5);",
+                "rust: let total;",
+                "rust: total = 0;",
+                "rust: let k = 0;",
+                "rust: while (k < squares.length) {",
+                "rust: total = total + squares[k];",
+                "rust: k++;",
+                "rust: }",
+                "rust: $[2] = total;",
+                "rust: total = $[2];",
+                "babel: let total = 0;",
+                "babel: let k = 0;",
+                "babel: while (k < squares.length) {",
+                "babel: total = total + squares[k];",
+                "babel: k++;",
+                "babel: }",
+                "rust: if ($[3] !== t1 || $[4] !== total) {",
+                "babel: if ($[2] !== t1 || $[3] !== total) {",
+                "rust: $[3] = t1;",
+                "rust: $[4] = total;",
+                "rust: $[5] = t2;",
+                "babel: $[2] = t1;",
+                "babel: $[3] = total;",
+                "babel: $[4] = t2;",
+                "rust: t2 = $[5];",
+                "babel: t2 = $[4];"
+            ],
+            "rust_hash": "730400f06535ec32"
+        }
     },
     "crates/ferrobase-react-compiler/tests/corpus/outlined-callback.ts": {
-        "reason": "In a compiled function with no memo cache (the compiler only moves its callbacks out), the crate keeps the return type annotation and Babel removes it; the type has no effect at run time.",
-        "rust": [],
-        "babel": [],
-        "lines": [
-            "rust: export function useOnline(): boolean {",
-            "babel: export function useOnline() {"
-        ]
+        "reason": "In a compiled function with no memo cache (the compiler only moves its callbacks out), the crate keeps the return type annotation and Babel removes it; the type has no effect at run time. Not a version gap.",
+        "text": {
+            "rust": [],
+            "babel": [],
+            "lines": [
+                "rust: export function useOnline(): boolean {",
+                "babel: export function useOnline() {"
+            ],
+            "rust_hash": "5df428a2e4366075"
+        }
     },
     "example/app/index.tsx": {
-        "reason": "In a compiled function with no memo cache (the compiler only moves its callbacks out), the crate keeps the return type annotation and Babel removes it; the type has no effect at run time.",
-        "rust": [2, 12, 18, 5, 38, 3, 6, 4, 13, 3, 2, 2, 2, 3, 2, 60],
-        "babel": [2, 12, 18, 5, 38, 3, 6, 4, 13, 3, 2, 2, 2, 3, 2, 60],
-        "lines": [
-            "rust: function useSyncProblem(): string {",
-            "babel: function useSyncProblem() {",
-            "rust: function useCountProblem(): string {",
-            "babel: function useCountProblem() {"
-        ]
+        "reason": "In a compiled function with no memo cache (the compiler only moves its callbacks out), the crate keeps the return type annotation and Babel removes it; the type has no effect at run time. Not a version gap.",
+        "text": {
+            "rust": [2, 12, 18, 5, 38, 3, 6, 4, 13, 3, 2, 2, 2, 3, 2, 60],
+            "babel": [2, 12, 18, 5, 38, 3, 6, 4, 13, 3, 2, 2, 2, 3, 2, 60],
+            "lines": [
+                "rust: function useSyncProblem(): string {",
+                "babel: function useSyncProblem() {",
+                "rust: function useCountProblem(): string {",
+                "babel: function useCountProblem() {"
+            ],
+            "rust_hash": "f55456804d0e0f7b"
+        }
     }
 }

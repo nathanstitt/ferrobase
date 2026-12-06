@@ -1,40 +1,43 @@
 import { c as _c } from "react/compiler-runtime";
-// react-native-url-polyfill 2 uses whatwg-url-without-unicode, which One patches in
-// node_modules (punycode.ucs2.decode). Each URL parse runs the patched line.
-import { Text, View } from 'react-native';
-import { URL } from 'react-native-url-polyfill';
-export default function Depfix() {
-  const $ = _c(3);
-  let text;
-  ;
-  try {
-    let t1;
-    let t2;
-    if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-      const url = new URL("https://example.com/\xE9?b=1");
-      t1 = url.pathname;
-      t2 = url.searchParams.get("b");
-      $[0] = t1;
-      $[1] = t2;
-    } else {
-      t1 = $[0];
-      t2 = $[1];
+export function Summary(t0) {
+  const $ = _c(8);
+  const {
+    a,
+    b
+  } = t0;
+  let parts;
+  if ($[0] !== a || $[1] !== b) {
+    parts = [];
+    parts.push(a);
+    if (b) {
+      parts.push(b);
     }
-    text = `url:${t1}:${t2}`;
-  } catch (t0) {
-    const error = t0;
-    text = `url-error:${String(error)}`;
-  }
-  let t1;
-  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
-    t1 = <View style={{
-      flex: 1,
-      alignItems: "center",
-      justifyContent: "center"
-    }}><Text testID="depfix-url">{text}</Text></View>;
-    $[2] = t1;
+    $[0] = a;
+    $[1] = b;
+    $[2] = parts;
   } else {
-    t1 = $[2];
+    parts = $[2];
   }
-  return t1;
+  let info;
+  if ($[3] !== parts.length) {
+    info = {
+      count: 0
+    };
+    info.count = parts.length;
+    $[3] = parts.length;
+    $[4] = info;
+  } else {
+    info = $[4];
+  }
+  const t1 = parts.join(" ");
+  let t2;
+  if ($[5] !== info.count || $[6] !== t1) {
+    t2 = <p title={t1}>{info.count}</p>;
+    $[5] = info.count;
+    $[6] = t1;
+    $[7] = t2;
+  } else {
+    t2 = $[7];
+  }
+  return t2;
 }

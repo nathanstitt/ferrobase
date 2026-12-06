@@ -1,12 +1,21 @@
-// Writes the output of React Compiler's Babel plugin (`babel-plugin-react-compiler`) for each file of a
-// corpus, the reference of the Rust port in the build (`cargo test -p ferrobase-react-compiler --test
+// Writes the output and the events of React Compiler's Babel plugin (`babel-plugin-react-compiler`) for each
+// file of a corpus, the reference of the Rust port in the build (`cargo test -p ferrobase-react-compiler --test
 // babel_reference`).
 //
 // The pair of versions that this reference is for:
-//   babel-plugin-react-compiler 1.0.0   (pinned in tools/react-compiler-reference/package.json)
-//   oxc_react_compiler 0.143.0          (pinned in crates/ferrobase-react-compiler/Cargo.toml)
-// The test compares the two versions with versions.json, and versions.json with the pins. After a change
-// of either pin, change this header and OXC_REACT_COMPILER below, then run the tool again.
+//   oxc_react_compiler 0.143.0
+//       pinned in crates/ferrobase-react-compiler/Cargo.toml; published 2026-08-03. Its compiler core is
+//       vendored from oxc-project/forked-react-compiler, whose last vendor commit (0473869, 2026-06-18) takes
+//       React's Rust port from facebook/react main @ 560db51408f4 (2026-06-17), plus one fork commit
+//       (58d13c6, tagged templates with interpolation).
+//   babel-plugin-react-compiler 0.0.0-experimental-a1856f3-20260507
+//       pinned in tools/react-compiler-reference/package.json. The last build that React published before the
+//       port's revision (no build is published after 2026-05-08). It is built from facebook/react @
+//       d5736f098ede (2026-05-07), an ancestor of 560db51408f4 by 40 commits. Three of the 40 change the
+//       plugin's source: 008a6d4 (no runtime import for discarded functions), 03e7755 (the Rust port and its
+//       debug printers), 0ca9d20 (a loop reassignment counts as a reassignment of the enclosing scope).
+// The test compares the two versions with versions.json, and versions.json with the pins and the lockfile.
+// After a change of either pin, change this header and the constants below, then run the tool again.
 //
 // A developer tool: it needs Node and its own packages (`pnpm install --frozen-lockfile` in
 // tools/react-compiler-reference/), and no build or test runs it. Run it from anywhere:
@@ -17,7 +26,9 @@
 //   <n>.expected.txt        Babel's output for the file on line n (TypeScript and JSX stay, as in the input)
 //   <n>.expected.unchanged  in its place, an empty marker when the compiler plugin changes nothing
 //   <n>.expected.err        in its place, the first line of Babel's error
-//   versions.json           the installed versions of the Babel packages, and OXC_REACT_COMPILER
+//   events.json             for each file, the plugin's logger events (see `event` below)
+//   versions.json           the versions of the Babel packages that made the files, the Rust crate, and the
+//                           revisions above
 // It does not write counts.json or differences.json: the test owns them.
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -25,6 +36,11 @@ import { dirname, join, relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const OXC_REACT_COMPILER = '0.143.0'
+const REVISIONS = {
+    port: 'facebook/react 560db51408f4c186016ccdd8062af75a77c22104 (2026-06-17), through oxc-project/forked-react-compiler 0473869 and 58d13c6',
+    plugin: 'facebook/react d5736f098edee62c44f27b053e6e48f5fa443803 (2026-05-07)',
+    gap: '40 commits; 3 change the plugin source: 008a6d4, 03e7755, 0ca9d20',
+}
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), '..')
 const tool = join(repo, 'tools/react-compiler-reference')
@@ -35,8 +51,11 @@ if (!existsSync(modules)) {
     process.exit(1)
 }
 const require = createRequire(join(tool, 'package.json'))
-const version = (name) => JSON.parse(readFileSync(join(modules, name, 'package.json'), 'utf8')).version
+// The packages that make the records: the direct ones, and Babel's own parser, traverse, types and generator.
+const fromCore = createRequire(require.resolve('@babel/core'))
+const version = (from, name) => from(`${name}/package.json`).version
 
+// The test walks the same roots with the same filter (`babel_reference.rs`, `ROOTS`).
 const ROOTS = [
     'crates/ferrobase-react-compiler/tests/corpus',
     'example/app',
@@ -65,6 +84,43 @@ function scan() {
     return files.sort()
 }
 
+// A place as [line, column], both from 1; the column in UTF-16 code units, as the crate gives it.
+const place = (loc) => (loc && typeof loc === 'object' && loc.start ? [loc.start.line, loc.start.column + 1] : null)
+
+// The places of a diagnostic: its own `loc`, and the `loc` of each detail of the kind `error`.
+function places(options) {
+    const found = [place(options.loc), ...(options.details ?? []).filter((d) => d.kind === 'error').map((d) => place(d.loc))]
+    return found.filter(Boolean)
+}
+
+// One logger event in a stable form. `function` is the place of the function (null when the plugin gives
+// none). An event of a kind that this tool does not know is kept with its kind only, and the test fails on it.
+function event(e) {
+    const at = place(e.fnLoc)
+    switch (e.kind) {
+        case 'CompileSuccess':
+            return { kind: 'compiled', function: at, name: e.fnName ?? null, memoSlots: e.memoSlots }
+        case 'CompileError':
+        case 'CompileDiagnostic': {
+            const options = e.detail?.options ?? e.detail ?? {}
+            return {
+                kind: e.kind === 'CompileError' ? 'error' : 'diagnostic',
+                function: at,
+                category: options.category ?? null,
+                reason: options.reason ?? null,
+                places: places(options),
+            }
+        }
+        case 'CompileSkip':
+            return { kind: 'opted-out', function: at, reason: e.reason }
+        case 'PipelineError':
+        case 'CompileUnexpectedThrow':
+            return { kind: 'pipeline-error', function: at, reason: String(e.data).split('\n')[0] }
+        default:
+            return { kind: e.kind }
+    }
+}
+
 mkdirSync(expected, { recursive: true })
 const filesFile = join(expected, 'files.txt')
 const files = process.argv.includes('--scan') ? scan() : readFileSync(filesFile, 'utf8').split('\n').filter(Boolean)
@@ -73,15 +129,21 @@ if (process.argv.includes('--scan')) writeFileSync(filesFile, `${files.join('\n'
 const babel = require('@babel/core')
 const compiler = require.resolve('babel-plugin-react-compiler')
 const typescript = require.resolve('@babel/plugin-syntax-typescript')
-// The options of the crate (`ferrobase_react_compiler::options_text`): mode infer, target 19, Reanimated's types.
-const options = { target: '19', environment: { enableCustomTypeDefinitionForReanimated: true } }
 
 for (const name of readdirSync(expected).filter((n) => /\.expected\.(txt|err|unchanged)$/.test(n))) rmSync(join(expected, name))
 const counts = { compiled: 0, unchanged: 0, error: 0 }
+const events = {}
 files.forEach((file, index) => {
     const filename = join(repo, file)
     const source = readFileSync(filename, 'utf8')
     const out = join(expected, `${index + 1}.expected`)
+    const logged = []
+    // The options of the crate (`ferrobase_react_compiler::options_text`): mode infer, target 19, Reanimated's types.
+    const options = {
+        target: '19',
+        environment: { enableCustomTypeDefinitionForReanimated: true },
+        logger: { logEvent: (_, e) => e.kind !== 'Timing' && logged.push(event(e)) },
+    }
     // The syntax plugin only reads: the output keeps TypeScript and JSX, as the crate's output does.
     const syntax = [typescript, { isTSX: file.endsWith('x') }]
     const run = (plugins) => babel.transformSync(source, { filename, babelrc: false, configFile: false, plugins }).code
@@ -93,6 +155,8 @@ files.forEach((file, index) => {
         writeFileSync(`${out}.err`, `${String(error.message).split('\n')[0].replace(`${filename}: `, '')}\n`)
         counts.error++
         return
+    } finally {
+        events[file] = logged
     }
     // The plugin changed nothing. A file with no runtime import can still be changed: the compiler moves the
     // callbacks of a hook with no memo cache out to `_temp` functions.
@@ -104,8 +168,13 @@ files.forEach((file, index) => {
     writeFileSync(`${out}.txt`, `${code}\n`)
     counts.compiled++
 })
+writeFileSync(join(expected, 'events.json'), `${JSON.stringify(events, null, 4)}\n`)
 
-const packages = ['@babel/core', '@babel/plugin-syntax-typescript', 'babel-plugin-react-compiler']
-const versions = { ...Object.fromEntries(packages.map((p) => [p, version(p)])), oxc_react_compiler: OXC_REACT_COMPILER }
+const direct = ['@babel/core', '@babel/plugin-syntax-typescript', 'babel-plugin-react-compiler']
+const ofCore = ['@babel/generator', '@babel/parser', '@babel/traverse', '@babel/types']
+const babelVersions = Object.fromEntries(
+    [...direct.map((p) => [p, version(require, p)]), ...ofCore.map((p) => [p, version(fromCore, p)])].sort(([a], [b]) => a.localeCompare(b))
+)
+const versions = { babel: babelVersions, rust: { oxc_react_compiler: OXC_REACT_COMPILER }, revisions: REVISIONS }
 writeFileSync(join(expected, 'versions.json'), `${JSON.stringify(versions, null, 4)}\n`)
 console.log(`wrote ${files.length} files (${JSON.stringify(counts)}) to ${expected}`)

@@ -1,25 +1,31 @@
 import { c as _c } from "react/compiler-runtime";
-import Animated, { useAnimatedStyle, useSharedValue } from 'react-native-reanimated';
-export function Box(t0) {
-  const $ = _c(2);
+export function List(t0) {
+  const $ = _c(4);
   const {
-    size
+    items
   } = t0;
-  const width = useSharedValue(size);
-  const style = useAnimatedStyle(() => {
-    "worklet";
-
-    return {
-      width: width.value
-    };
-  });
   let t1;
-  if ($[0] !== style) {
-    t1 = <Animated.View style={style} />;
-    $[0] = style;
+  if ($[0] !== items) {
+    const visible = items.filter(_temp);
+    t1 = visible.map(_temp2);
+    $[0] = items;
     $[1] = t1;
   } else {
     t1 = $[1];
   }
-  return t1;
+  let t2;
+  if ($[2] !== t1) {
+    t2 = <ul>{t1}</ul>;
+    $[2] = t1;
+    $[3] = t2;
+  } else {
+    t2 = $[3];
+  }
+  return t2;
+}
+function _temp2(item_0) {
+  return <li key={item_0.id}>{item_0.label}</li>;
+}
+function _temp(item) {
+  return item.label !== "";
 }
