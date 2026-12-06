@@ -80,9 +80,9 @@ The first users are new (greenfield) apps of the same kind as tinycld. tinycld d
 
 One binary contains these parts:
 
-1. **Data core:** SQLite, collections, migrations, access rules, auth, FTS, files, email, push notifications, cron and jobs, backups.
+1. **Data core:** SQLite, collections, migrations, access rules, auth, FTS, files, email, push notifications, backups.
 2. **Sync:** the WebSocket protocol, query subscriptions, writes, RPC, channels, and the Yjs server.
-3. **JS runtime:** a pool of QuickJS-ng runtimes that run package server code.
+3. **JS runtime:** a pool of QuickJS-ng runtimes that run package server code, with jobs and cron.
 4. **Rust primitives** that JS calls: database, FTS, files, email, push, KV, Yjs documents, MIME, images, document parsing, TLS listeners.
 5. **Package system:** install, upgrade, downgrade, uninstall, seed.
 6. **Build pipeline:** Rolldown and Oxc crates, with One's build logic in Rust.
@@ -97,14 +97,14 @@ One data directory holds the databases, files, bundles, the dependency store, th
 ### Storage
 
 - SQLite in WAL mode. One writer task and a pool of reader connections. All writes go through the writer, so the change feed has one order.
-- Logs and jobs are in a separate SQLite file, so they do not slow down data writes.
+- Logs are in a separate SQLite file, so they do not slow down data writes. The job table is in the main database, so that an enqueue is part of the transaction of its write (part 3a).
 
 ### Row ids
 
 The spec is `docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md`, sections 4a to 4e.
 
 - The `id` of every row, and so every user id, is a ULID: 26 characters of Crockford base 32 in upper case, the first one `0` to `7` (`^[0-7][0-9A-HJKMNP-TV-Z]{25}$`): 48 bits of time in milliseconds, then 80 random bits.
-- The client makes the id: `newId()` of `@ferrobase/client`. Inside one millisecond it raises the random part by one, so the ids of one client sort in the order of creation. The server makes no id.
+- The client makes the id: `newId()` of `@ferrobase/client`. Inside one millisecond it raises the random part by one, so the ids of one client sort in the order of creation. The server makes no id for a client's write: the write brings its own id. Server code makes an id with `newId()` of `ferrobase:server`, in the same form (part 3a).
 - The server refuses another text: an insert gets `invalid_row` ("the id must be a ULID (26 characters, upper case)"), a `hello` gets `invalid_message`. A lower-case ULID is refused. An update or a delete of a row that exists is not checked again; a literal in a filter or a rule and the SQL of a migration are not checked. A relation value needs no check: its foreign key needs a row whose id passed the check.
 - The storage does not change: `"id" TEXT PRIMARY KEY`, relation fields `TEXT`.
 - Ids sort by creation time. An id shows its creation time to each user who sees the id: a client that gets the id of a row that it cannot read (see "Reconnect") can learn when that row was made.
@@ -126,7 +126,7 @@ Part 1a built this section; its spec is `docs/specs/2026-11-30-data-core-1a-sche
 - The server stores a SHA-256 checksum of each applied migration file and refuses to start when an applied file changed, is gone, or a new file sorts before it.
 - After the migrations, the server compares the tables with the schema and refuses to start when they disagree.
 - A cascaded delete and a `setNull` update reach subscribers as normal changes in the same commit.
-- Client types are inferred from the TypeScript schema directly. There are no generated type files.
+- Client types are inferred from the TypeScript schema directly. There are no generated type files for the client. Server code has one generated declaration file, `<app>/server/ferrobase-env.d.ts`, which lists the app's schemas, with a companion module of field references for filters; the row types are still inferred (part 3a).
 - A package owns only its own tables. The runner refuses a package migration that changes a core table. To extend a core table (for example `users`), a package makes its own table with a foreign key.
 - A package can reference (foreign key) core tables and its own tables. References to the tables of packages in its `peerVersions` wait for sub-project 4.
 - The TypeScript data step of a migration and the guard that rejects DDL outside a migration wait for sub-project 3, which adds the database primitive.
@@ -147,6 +147,7 @@ Part 1b built this section; its spec is `docs/specs/2026-12-01-data-core-1b-rule
 ### Validation
 
 - The server validates each record-API write against the schema, in this order: the row rule, the field write rules, the types and required fields, then the hook. A field write rule passes a field whose value is unchanged, so a client can send back a row that it read.
+- A `guard` hook (part 3a) runs before the transaction of the write, and so before the row rule.
 
 ### Change capture
 
@@ -175,7 +176,7 @@ Part 1b built this section; its spec is `docs/specs/2026-12-01-data-core-1b-rule
 - **Files:** local disk or S3, signed URLs for protected files, thumbnails. Files are content-addressed and immutable.
 - **Email:** SMTP out through `lettre`, with templates.
 - **Push notifications:** APNs and FCM from Rust, with a core device-token table.
-- **Cron and jobs:** a persistent job table, retries, a time limit for each job.
+- **Cron and jobs:** a persistent job table, retries, a time limit for each job. They are built in sub-project 3: jobs in part 3a, cron in part 3b.
 - **Backups:** SQLite online backup, to local disk or S3. The backup before a migration is database-only. Scheduled backups include files and Yjs data.
 - **TLS:** built-in ACME for HTTPS and for listener certificates.
 - **Configuration:** a file and env.
@@ -256,8 +257,8 @@ A rule can read other tables (for example, "the user is a member of this project
 
 ### Runtime pool
 
-- A pool of QuickJS-ng runtimes, about one for each CPU core. Each runtime loads the server code of all packages as ES modules.
-- Async through `rquickjs` with tokio. Each Rust primitive returns a Promise.
+- A pool of QuickJS-ng runtimes, about one for each CPU core. Each runtime loads the server code of all packages as ES modules. Until sub-project 4 there is one directory of server code, `<app>/server/`, treated as one package (part 3a).
+- Async through `rquickjs` with tokio. Each Rust primitive returns a Promise. A runtime runs one call at a time or many calls at a time: the first task of part 3a measures the two models, and the owner then chooses (the 3a spec, section 7.8).
 - Each call has a time limit, enforced by the QuickJS interrupt handler.
 - Each runtime has a memory limit. A runtime that hits it is recreated.
 - JS memory is not shared between runtimes. Shared state goes in SQLite or in the KV primitive.
@@ -265,9 +266,10 @@ A rule can read other tables (for example, "the user is a member of this project
 
 ### Package server code
 
-- The build pipeline bundles each package's server code into one ES module. If possible, a package can use npm modules. If that is too difficult, a package cannot have dependencies. Sub-project 3 confirms which.
-- Globals: the WinterTC minimum common API (`fetch`, `URL`, `TextEncoder`/`TextDecoder`, `crypto.getRandomValues`, `crypto.subtle`, timers, `Request`/`Response`, `AbortController`). No Node APIs.
-- A server dependency that needs Node built-ins, install scripts, or native addons does not work. The build gives a clear error. There are no Node polyfills.
+- The build pipeline bundles each package's server code into one ES module. A package can use npm modules that are pure JavaScript (sub-project 3 confirmed this).
+- `ferrobase build` writes the server bundle into the build output, under the same build id as the web build, and `serve --prebuilt` loads it from there (part 3a; part 5a wrote and loaded the web output only).
+- Globals: the WinterTC minimum common API (`fetch`, `URL`, `TextEncoder`/`TextDecoder`, `crypto.getRandomValues`, `crypto.subtle`, timers, `Request`/`Response`, `AbortController`). No Node APIs. The globals come in part 3b; part 3a has `TextEncoder`/`TextDecoder` and `crypto.getRandomValues`, and has `fetch` and the timers as functions that throw. `fetch` and the timers always throw while a transaction is open.
+- A server dependency that needs Node built-ins or native addons does not work: the build gives a clear error. A dependency that has an install script and no native addon gets a build warning; the build runs no install script. There are no Node polyfills.
 
 ### Extension points
 
@@ -275,25 +277,26 @@ A rule can read other tables (for example, "the user is a member of this project
   - A "before" hook runs inside the write transaction. It can change or reject the write. It holds the single writer, so it has a short time limit (default 100 ms).
   - Slow work goes in an "after" hook or a job.
   - A write made inside a hook fires hooks too, with a depth limit of 8.
-  - A batch runs hooks for each record under one time budget for the batch.
+  - A batch runs hooks for each record under a time limit for each record (default 100 ms) and a larger limit for all hooks of the transaction (default 5 s).
+  - A hook rejects a write with `reject(code, message, { field })`; the client gets the code `rejected`. A plain throw is a server error: the client gets no detail, and the full error goes to the log. The thin slice's code `hook_rejected` is removed (part 3a).
 - **Routes:** HTTP handlers under `/api/<package>/`, with the caller's auth.
 - **RPC functions and channels:** see section 5.
-- **Jobs and cron:** declared in the manifest. Persistent, with retries.
+- **Jobs and cron:** registered by calls while the server entry loads, as hooks and routes are; not declared in the manifest. Persistent, with retries.
 - **Registries:** the core declares named extension points (search sources, quota, offboard, audit, OAuth scopes). Packages implement them. The core never names a package.
 - **Listeners:** a package can ask for a TCP/TLS port (for example IMAP on 993). Rust accepts the connection, does TLS, and splits lines or frames. JS handles each command.
-  - A connection is pinned to one runtime and keeps its state in JS memory.
+  - A connection is pinned to one runtime and keeps its state in JS memory. This is a question for part 3c: in the pool of part 3a, a runtime can be recreated because of another call (the 3a spec, section 20).
   - On a pool swap, the old pool drains with a deadline (30 s), then closes its connections. Clients reconnect.
 
 ### Primitives
 
-- **Database:** the same query shape as the client, raw SQL with bound values, batches, transactions.
+- **Database:** the same query shape as the client, with the same builder functions for a filter (`eq`, `and`, `isNull`), raw SQL with bound values, batches, transactions.
   - Raw SQL writes skip record hooks and validation. They feed subscriptions and FTS.
 - **FTS, files, email, push, KV, Yjs documents.**
 - **MIME** (`mail-parser`, `mail-builder`), **images**, **document parsing** (a Rust port of omnidoc).
 
 ### Logging, debugging, and tests
 
-- A `log` API that writes structured logs and sends warnings and errors to Sentry.
+- A `log` API that writes structured logs and sends warnings and errors to Sentry. Part 3a writes `tracing` events to stderr; Sentry and the log table in SQLite come with part 1e.
 - Logs show source-mapped stack traces. There is no debugger in v1.
 - A test harness that starts the server in-process with a temporary database, so a package can test its hooks and routes.
 
@@ -517,8 +520,8 @@ Agents in scope for v1: (a) a coding agent that builds an app or a package, and 
 ### Operations
 
 - One binary and one data directory.
-- Structured logs to stderr and to SQLite.
-- Sentry for warnings and errors.
+- Structured logs to stderr and to SQLite (SQLite: part 1e).
+- Sentry for warnings and errors (part 1e).
 - A health endpoint and Prometheus metrics.
 
 ## 11. Testing
@@ -608,7 +611,7 @@ Sub-project 1 is built in five parts. Each part has its own spec, plan and build
 | 1b | Full rules and validation: `inList`, `user.role`, `exists` on other tables, field read and write rules (`@request` moves to 1c) | 1a | built |
 | 1c | Auth: password, tokens, refresh, flows, MFA, OAuth, API tokens, first-run setup | 1a, 1b | |
 | 1d | FTS5 behind the engine interface | 1a | |
-| 1e | Other services: files, email, push, jobs, backups, ACME, configuration, secrets | 1a, 1c | |
+| 1e | Other services: files, email, push, backups, ACME, configuration, secrets, and the delivery of logs to SQLite and to Sentry (jobs are in part 3a, cron is in part 3b) | 1a, 1c | |
 
 Sub-project 3 is built in three parts. Each part has its own spec, plan and build. The spec of the shape of all three and of part 3a is `docs/specs/2026-12-06-js-runtime-3-design.md`.
 
