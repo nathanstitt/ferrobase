@@ -11,8 +11,11 @@
 //! the row first.
 use std::collections::BTreeMap;
 
-use ferrobase_data::{Collection, CollectionName, Expr, Field, FieldType, OnDelete, Row, Rules, Scalar, User, Value, test_id};
+use ferrobase_data::{
+    Collection, CollectionName, Expr, Field, FieldType, OnDelete, Row, Rules, Scalar, User, Value, test_id, write_condition,
+};
 use proptest::prelude::*;
+use serde_json::json;
 
 #[path = "support/two_valued.rs"]
 mod two_valued;
@@ -621,4 +624,90 @@ fn a_filter_on_a_masked_field_can_match_more_and_shows_no_value() {
     let db = rusqlite::Connection::open_in_memory().unwrap();
     db.execute_batch("CREATE TABLE x (owner TEXT, secret TEXT) STRICT; INSERT INTO x VALUES (NULL, 's');").unwrap();
     assert_eq!(from_query_sql(&db, &collection, &filter, &user), Some(true));
+}
+
+// ---- The shared vectors of the three evaluators (null design, section 9, proof 2) ----
+//
+// `Expr::eval`, the SQL of `Expr::to_sql` in SQLite, and the client's `holds`. The test makes 400 vectors from
+// a deterministic generator, checks that `eval` and SQLite agree on each, and compares them with the file that
+// the client reads (`client/tests/null-vectors.test.ts`). To write the file after a change of the generator:
+// `FERROBASE_WRITE_VECTORS=1 cargo test -p ferrobase-data --test expr_differential the_vectors_file`.
+
+const FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/null_vectors.json");
+const VECTORS: usize = 400;
+
+/// The largest integer that a JavaScript number holds exactly.
+const MAX_SAFE: i64 = 9_007_199_254_740_991;
+
+/// True for a literal that the client's number holds exactly, so that the client evaluates the same value.
+fn client_safe(value: &Scalar) -> bool {
+    match value {
+        Scalar::Int(int) => (-MAX_SAFE..=MAX_SAFE).contains(int),
+        Scalar::Real(real) => real.is_finite(),
+        Scalar::Null | Scalar::Bool(_) | Scalar::Text(_) => true,
+    }
+}
+
+/// The tree in the client's form (`client/src/protocol.ts`, `Expr`); `None` for a tree that the client cannot hold.
+fn client_tree(expr: &Expr) -> Option<serde_json::Value> {
+    let pair = |name: &str, a: &Expr, b: &Expr| Some(json!({ name: [client_tree(a)?, client_tree(b)?] }));
+    let list = |items: &[Expr]| items.iter().map(client_tree).collect::<Option<Vec<_>>>();
+    match expr {
+        Expr::Field(name) => Some(json!({ "field": name })),
+        Expr::Value(value) if client_safe(value) => Some(json!({ "value": value })),
+        Expr::Value(_) | Expr::User(_) | Expr::Masked { .. } => None,
+        Expr::Eq(a, b) => pair("eq", a, b),
+        Expr::Ne(a, b) => pair("ne", a, b),
+        Expr::Lt(a, b) => pair("lt", a, b),
+        Expr::Lte(a, b) => pair("lte", a, b),
+        Expr::Gt(a, b) => pair("gt", a, b),
+        Expr::Gte(a, b) => pair("gte", a, b),
+        Expr::In(a, literals) if literals.iter().all(client_safe) => {
+            Some(json!({ "in": [client_tree(a)?, literals.iter().map(|literal| json!({ "value": literal })).collect::<Vec<_>>()] }))
+        }
+        Expr::In(..) => None,
+        Expr::IsNull(a) => Some(json!({ "isNull": client_tree(a)? })),
+        Expr::And(items) => Some(json!({ "and": list(items)? })),
+        Expr::Or(items) => Some(json!({ "or": list(items)? })),
+        Expr::Not(inner) => Some(json!({ "not": client_tree(inner)? })),
+    }
+}
+
+#[test]
+fn the_vectors_file_holds_what_eval_and_sqlite_give() {
+    use proptest::strategy::ValueTree;
+    let mut runner = proptest::test_runner::TestRunner::deterministic();
+    let mut vectors = Vec::new();
+    let mut counts = [0usize; 3];
+    while vectors.len() < VECTORS {
+        // A filter: no user value. A tree with a null literal or with two literals has no wire form; it is left out.
+        let expr = tree(false).new_tree(&mut runner).unwrap().current();
+        let table = table().new_tree(&mut runner).unwrap().current();
+        let (Some(client), Ok(wire)) = (client_tree(&expr), write_condition(&expr)) else { continue };
+        let (db, row) = stored(&table);
+        let user = user_of(&table);
+        let row_json = serde_json::to_value(&row).unwrap();
+        // The client's row holds numbers: leave out a row with an integer that a JavaScript number cannot hold.
+        if row.values().any(|value| Scalar::try_from(value).is_ok_and(|scalar| !client_safe(&scalar))) {
+            continue;
+        }
+        let value = truth(&expr, &row, &user);
+        assert_eq!(from_sqlite(&db, &expr, &user), value, "{expr:?}");
+        counts[match value {
+            Some(true) => 0,
+            Some(false) => 1,
+            None => 2,
+        }] += 1;
+        vectors.push(json!({ "tree": client, "wire": wire, "row": row_json, "truth": value }));
+    }
+    assert!(counts.iter().all(|count| *count >= 40), "true, false, unknown: {counts:?}");
+    let text = serde_json::to_string_pretty(&vectors).unwrap() + "\n";
+    if std::env::var_os("FERROBASE_WRITE_VECTORS").is_some() {
+        std::fs::write(FILE, &text).unwrap();
+    }
+    let on_disk = std::fs::read_to_string(FILE).unwrap_or_default();
+    assert!(
+        on_disk == text,
+        "tests/fixtures/null_vectors.json is not what the generator gives; write it with FERROBASE_WRITE_VECTORS=1 and commit it"
+    );
 }

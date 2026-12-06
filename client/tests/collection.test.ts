@@ -9,6 +9,7 @@ import type { Condition } from '../src/wire.ts'
 import { fakeSockets, ready } from './fake-socket.ts'
 import kinds from './fixtures/kinds/schema.ts'
 import { testId, waitFor } from './helpers.ts'
+import { buildWordWhere, random } from './null-trees.ts'
 import { Gate } from './sockets.ts'
 import { startServer, type TestServer } from './server.ts'
 
@@ -402,6 +403,31 @@ describe('ferrobaseCollection', () => {
             expect(fromServer, name).toEqual(kept)
             expect(shown, name).toEqual(kept)
         }
+    })
+
+    // Proofs 1 and 4 of the null design on the real server: random trees with null literals at each polarity
+    // (`null-trees.ts`). A tree with no field (only literals) stays in the run, but TanStack DB does not push it to the
+    // collection: its optimizer keeps a `where` that touches no source in the live query (`groupWhereClauses`). So the
+    // subscription has no filter and the server sends each row; the live query shows the rows that TanStack DB keeps.
+    it('for 40 random where trees with null literals, the server sends exactly the rows that TanStack DB keeps', async () => {
+        const run = await wordsOnBoth()
+        const everyRow = ['w1', 'w2', 'w3', 'w4', 'w5', 'w6'].map((key) => testId(key)).sort()
+        let notEmpty = 0
+        let withNull = 0
+        let noField = 0
+        for (let seed = 1; seed <= 40; seed++) {
+            const { where, text, raw, nullEven, nullOdd } = buildWordWhere(random(seed), 3)
+            const { kept, fromServer, shown } = await run(where)
+            const pushed = JSON.stringify(raw).includes('"field"')
+            expect(fromServer, `seed ${seed}: ${text}`).toEqual(pushed ? kept : everyRow)
+            expect(shown, `seed ${seed}: ${text}`).toEqual(kept)
+            notEmpty += kept.length > 0 ? 1 : 0
+            withNull += nullEven + nullOdd > 0 ? 1 : 0
+            noField += pushed ? 0 : 1
+        }
+        expect(notEmpty).toBeGreaterThan(10)
+        expect(withNull).toBeGreaterThan(5)
+        expect(noField).toBeLessThan(10)
     })
 
     // Review Focus 1: a variable that is null at run time folds to a constant; it gives no row and no error.
