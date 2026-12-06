@@ -517,7 +517,8 @@ describe('the filter of each frame that leaves the client', () => {
     it('an aggregate filter sends _in, _nin, _not and _is_null', async () => {
         const { connection, socket, frames } = openFake()
         const wheres: ((n: RowRefs<typeof fakeApp.notes>) => RuleExpr)[] = [
-            (n) => inList(n.author, ['ann', null]),
+            // The type refuses null in the list; a JavaScript caller can still give it, and the filter drops it.
+            (n) => inList(n.author, ['ann', null] as never),
             (n) => ruleNot(inList(n.author, ['ann'])),
             (n) => ruleNot(ruleEq(n.title, 'x')),
             (n) => ruleIsNull(n.author),

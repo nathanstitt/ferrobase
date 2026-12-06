@@ -197,8 +197,11 @@ export function not(expr: RuleExpr): RuleExpr {
 /** The most literals that one `inList` can have. */
 const IN_LIST_LIMIT = 100
 
-/** The field equals one of the literals. An empty list is always false; a `null` in the list matches a null field. */
-export function inList<V>(field: FieldRef<'ordered' | 'equality', V>, values: readonly NoInfer<V | null>[]): RuleExpr {
+/**
+ * The field equals one of the literals. An empty list is always false. The list cannot hold null: to test for null,
+ * use `isNull(x)`. A rule with a null in the list is refused when the schema is compiled.
+ */
+export function inList<V>(field: FieldRef<'ordered' | 'equality', V>, values: readonly NoInfer<V>[]): RuleExpr {
     if (typeof field !== 'object' || field === null || !madeOperands.has(field) || !('field' in field)) {
         throw new Error(`${inRule('inList')}the first argument must be a field of the row (not a literal, a user value or a field of the other collection of an exists)`)
     }
@@ -218,7 +221,11 @@ export function inList<V>(field: FieldRef<'ordered' | 'equality', V>, values: re
     return made({ in: [field, list] })
 }
 
-/** The operand is null. It is never unknown. */
+/**
+ * The operand is null. It is never unknown. This is the only test for null: a rule that compares with a null literal
+ * is refused when the schema is compiled, and in a filter such a comparison matches no row. `not(isNull(x))` is
+ * "x is not null".
+ */
 export function isNull(x: Operand): RuleExpr {
     return made({ isNull: operand('isNull', x) })
 }
@@ -534,9 +541,10 @@ interface RuleWalk extends RuleScope {
 
 /**
  * Copies a rule tree into its compiled form, resolves the collection of each `exists`, and refuses what the
- * server refuses at start: an ordering operator on a bool, enum or relation field or with a null literal; a json
- * field in any comparison; a field of the other collection outside its `exists`; `exists` in a field rule.
- * The types refuse the same where they know the field.
+ * server refuses at start: an ordering operator on a bool, enum or relation field; a null literal in a comparison,
+ * in the list of `inList` or in a pair of `exists`; a json field in any comparison; a field of the other collection
+ * outside its `exists`; `exists` in a field rule. The types refuse the same where they know the field. The builder
+ * functions accept a null literal, because a filter of an aggregate folds it (`compileFilter`).
  */
 function finishRule(walk: RuleWalk, expr: RuleExpr): RuleExpr {
     const fail = (problem: string): never => {
@@ -559,8 +567,12 @@ function finishRule(walk: RuleWalk, expr: RuleExpr): RuleExpr {
             if (ORDERINGS.includes(operator) && (type === 'bool' || type === 'enum' || type === 'relation')) {
                 fail(`compares the ${type} field "${item.field}" with "${operator}"; a bool, enum or relation field has eq and ne only`)
             }
-        } else if (ORDERINGS.includes(operator) && 'value' in item && item.value === null) {
-            fail(`compares null with "${operator}"; use eq or ne`)
+        } else if ('value' in item && item.value === null) {
+            fail(
+                operator === 'in'
+                    ? 'uses inList: the list holds null; use isNull(x), or not(isNull(x))'
+                    : `compares null with "${operator}"; use isNull(x), or not(isNull(x))`
+            )
         }
     }
     if ('field' in expr) {
@@ -587,6 +599,9 @@ function finishRule(walk: RuleWalk, expr: RuleExpr): RuleExpr {
     if ('in' in expr) {
         const [field, list] = expr.in
         checkField(field, 'in')
+        for (const item of Array.from(list)) {
+            checkField(item, 'in')
+        }
         return { in: [finishRule(walk, field), each(list)] }
     }
     if ('exists' in expr) {
@@ -612,6 +627,9 @@ function finishRule(walk: RuleWalk, expr: RuleExpr): RuleExpr {
             if (otherFields[otherName]?.compiled.type === 'json') {
                 fail(`compares the json field "${otherName}" of the other collection with "eq" in exists; a json field cannot be compared`)
             }
+            if ('value' in value && value.value === null) {
+                fail('uses exists: a pair cannot hold a null literal: compare with a field of the row or a user value')
+            }
             checkField(value, 'eq')
             return [{ other: otherName }, finishRule(walk, value)]
         })
@@ -619,10 +637,14 @@ function finishRule(walk: RuleWalk, expr: RuleExpr): RuleExpr {
     }
     if ('isNull' in expr) {
         const operand = expr.isNull
-        checkField(operand, 'isNull')
+        if (typeof operand !== 'object' || operand === null) {
+            return fail('has a part that is not an expression')
+        }
+        // Before `checkField`: `isNull(null)` is refused as a literal operand, not as a comparison with null.
         if (!('field' in operand) && !('user' in operand)) {
             fail('uses isNull of a value that is not a field or a user value')
         }
+        checkField(operand, 'isNull')
         return { isNull: finishRule(walk, operand) }
     }
     const [operator, operands] = Object.entries(expr)[0] as [string, [RuleExpr, RuleExpr]]
