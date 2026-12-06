@@ -122,7 +122,7 @@ pub(crate) fn package_name(specifier: &str) -> Option<&str> {
 
 /// The package root of a package file (canonical): below its last `node_modules` component, else the
 /// nearest directory above it whose `package.json` has a `name` (a linked package).
-fn own_package_root(file: &Path) -> Option<PathBuf> {
+pub(crate) fn own_package_root(file: &Path) -> Option<PathBuf> {
     let parts: Vec<Component<'_>> = file.components().collect();
     if let Some(at) = parts.iter().rposition(|c| c.as_os_str() == "node_modules") {
         let scoped = parts.get(at + 1).is_some_and(|c| c.as_os_str().to_string_lossy().starts_with('@'));

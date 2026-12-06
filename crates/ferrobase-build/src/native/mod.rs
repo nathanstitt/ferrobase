@@ -7,7 +7,7 @@
 //! else runs the Reanimated worklets transform (only when the app has `react-native-worklets`), and it
 //! lowers block scoping in the final chunk (`render_chunk`), because Hermes
 //! gives a loop one binding for all its turns. The guards of the web build stay: the read rule
-//! (`crate::sources`), and the refusal of server code (`ferrobase:server` and a package's `server.*`).
+//! (`crate::sources`), and the refusal of server code (`ferrobase:server` and a file under `<app>/server/`).
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
@@ -141,8 +141,8 @@ struct NativePlugin {
     minify: bool,
     /// The assets that the build loaded (`assets::asset_module`).
     assets: Arc<Mutex<Vec<NativeAsset>>>,
-    /// The canonical directories of the app's packages: a file in one of them with the stem `server` is server code.
-    package_roots: BTreeSet<PathBuf>,
+    /// The canonical `<app>/server/`: each file under it is server code (`crate::server_bundle::server_root`).
+    server_root: Option<PathBuf>,
     /// The source of `virtual:one-entry-native`.
     entry_code: String,
     /// The app's tsconfig, for the read rule of an alias and the message of an import that does not resolve.
@@ -194,7 +194,7 @@ impl NativePlugin {
     fn is_server_file(&self, id: &str) -> bool {
         let (file, _) = split_query(id);
         let canonical = Path::new(file).canonicalize().unwrap_or_else(|_| PathBuf::from(file));
-        crate::server_bundle::is_server_code(&self.package_roots, &canonical)
+        crate::server_bundle::is_server_code(self.server_root.as_deref(), &canonical)
     }
 
     /// The module of the CSS file `file`: uniwind's native style module when the file has `@import "uniwind"` and the
@@ -682,7 +682,7 @@ async fn run(inputs: &NativeInputs<'_>, shim: bool) -> Result<Result<Bundled, Ve
         platform: inputs.options.platform,
         minify: inputs.options.minify,
         assets: assets.clone(),
-        package_roots: crate::server_bundle::package_roots(app)?,
+        server_root: crate::server_bundle::server_root(app),
         entry_code: inputs.entry_code.to_string(),
         tsconfig: inputs.tsconfig.cloned(),
         errors: errors.clone(),

@@ -267,3 +267,71 @@ async fn a_type_only_import_of_the_schema_leaves_the_builder_out_of_the_server_b
         assert!(!bundle.contains(builder_name), "the server bundle must not contain the builder ({builder_name})");
     }
 }
+
+// The web guard (spec 5.1): a web module must not import a file under the canonical `<app>/server/` or `ferrobase:server`.
+
+const SERVER_SECRET: &str = "export const secret = 'MARKER_SERVER_ONLY'\n";
+
+fn write_file(app: &Path, relative: &str, text: &str) {
+    let file = app.join(relative);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, text).unwrap();
+}
+
+/// The web build of `app` fails with `ServerCodeImported`; gives the importer and the import, and asserts that the
+/// server marker is in no output file.
+async fn refused_web_build(app: &Path) -> (String, String) {
+    let out = tempfile::tempdir().unwrap();
+    let result = ferrobase_build::build_web(app, out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() }).await;
+    let Err(error) = result else { panic!("the web build must refuse the import of server code") };
+    assert_eq!(error.code(), "server_code_imported", "{error}");
+    for entry in walkdir::WalkDir::new(out.path()).into_iter().map(Result::unwrap).filter(|e| e.file_type().is_file()) {
+        let text = std::fs::read(entry.path()).unwrap();
+        assert!(!String::from_utf8_lossy(&text).contains("MARKER_SERVER_ONLY"), "{}", entry.path().display());
+    }
+    match error {
+        ferrobase_build::BuildError::ServerCodeImported { importer, import } => (importer, import),
+        other => panic!("{other}"),
+    }
+}
+
+#[tokio::test]
+async fn a_web_module_that_imports_a_file_of_the_server_directory_is_refused() {
+    let imports = ["../server/lib/secret", "../server/index", "ferrobase:server"];
+    for import in imports {
+        let app =
+            tiny_web_app(&format!("import * as server from '{import}'\nexport default function Page() {{ return String(server) }}\n"));
+        write_file(app.path(), "server/index.ts", "export * from './lib/secret'\n");
+        write_file(app.path(), "server/lib/secret.ts", SERVER_SECRET);
+        assert_eq!(refused_web_build(app.path()).await, ("app/index.tsx".to_string(), import.to_string()), "{import}");
+    }
+    // A file of the app outside `server/` is no server code, also with `server` in its name.
+    let app = tiny_web_app("import { known } from '../lib/server'\nexport default function Page() { return known }\n");
+    write_file(app.path(), "lib/server.ts", "export const known = 1\n");
+    write_file(app.path(), "server/lib/secret.ts", SERVER_SECRET);
+    let out = tempfile::tempdir().unwrap();
+    ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_web_module_that_imports_a_file_of_the_server_directory_through_a_symlink_is_refused() {
+    // A link to a file of `server/`, and a link to the directory: the guard judges the canonical path.
+    let app = tiny_web_app("import { secret } from '../lib/alias'\nexport default function Page() { return secret }\n");
+    write_file(app.path(), "server/lib/secret.ts", SERVER_SECRET);
+    std::os::unix::fs::symlink(app.path().join("server/lib/secret.ts"), app.path().join("lib/alias.ts")).unwrap();
+    assert_eq!(refused_web_build(app.path()).await, ("app/index.tsx".to_string(), "../lib/alias".to_string()));
+
+    let app = tiny_web_app("import { secret } from '../lib/linked/lib/secret'\nexport default function Page() { return secret }\n");
+    write_file(app.path(), "server/lib/secret.ts", SERVER_SECRET);
+    std::os::unix::fs::symlink(app.path().join("server"), app.path().join("lib/linked")).unwrap();
+    assert_eq!(refused_web_build(app.path()).await, ("app/index.tsx".to_string(), "../lib/linked/lib/secret".to_string()));
+
+    // `server/` itself a link to a directory outside the app: its real files are server code.
+    let outside = tempfile::tempdir().unwrap();
+    write_file(outside.path(), "lib/secret.ts", SERVER_SECRET);
+    let app = tiny_web_app("import { secret } from '../server/lib/secret'\nexport default function Page() { return secret }\n");
+    std::os::unix::fs::symlink(outside.path(), app.path().join("server")).unwrap();
+    assert_eq!(refused_web_build(app.path()).await, ("app/index.tsx".to_string(), "../server/lib/secret".to_string()));
+}

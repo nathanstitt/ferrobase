@@ -74,7 +74,46 @@ pub enum BuildError {
         /// The file that must exist, relative to the app.
         fallback: String,
     },
-    /// Web code imports a package's `server.ts` or the `ferrobase:server` module.
+    /// Bundled server code imports a Node built-in module (spec 5.3): a specifier that starts with `node:`, or a
+    /// name of Node's built-in list that no package of `node_modules` has.
+    #[error(
+        "the server bundle imports the Node built-in module {module}{} (import chain: {}); server code runs in Ferrobase's runtime, which has no Node built-ins and no polyfills",
+        package.as_ref().map(|p| format!(" in the package {p}")).unwrap_or_default(),
+        chain.join(" > ")
+    )]
+    ServerNodeBuiltin {
+        /// The import as written (`node:fs`, `fs`).
+        module: String,
+        /// The npm package of the importing module; `None` when app code imports it.
+        package: Option<String>,
+        /// The first import chain: from the entry file of the app to the importing module, each file as an error names it.
+        chain: Vec<String>,
+    },
+    /// A package of the server bundle has a native addon (spec 5.3): one of the five checks found it.
+    #[error(
+        "the package {package} of the server bundle has a native addon (check: {check}; import chain: {}); server code runs in Ferrobase's runtime, which cannot load a native addon",
+        chain.join(" > ")
+    )]
+    ServerNativeAddon {
+        /// The npm package (`app` for app code that imports a `.node` file).
+        package: String,
+        /// The check that found the addon: `import`, `file`, `binding.gyp`, `gypfile` or `dependency:<name>`.
+        check: &'static str,
+        /// The first import chain: from the entry file of the app to the first module of the package.
+        chain: Vec<String>,
+    },
+    /// A module of the server bundle imports a value from a schema module (`@ferrobase/client/schema` or a
+    /// `packages/<package>/schema.ts`).
+    #[error(
+        "{importer} imports {import}: server code cannot import a value from a schema module; import the filter builders from @ferrobase/client/filter, and use `import type` for the types of a schema"
+    )]
+    ServerImportsSchema {
+        /// The importing file, as an error names it.
+        importer: String,
+        /// The import as written.
+        import: String,
+    },
+    /// Web code imports a file under `<app>/server/` or the `ferrobase:server` module.
     #[error("{importer} imports {import}: server code cannot be imported by the app (it runs on the server only)")]
     ServerCodeImported {
         /// The importing file, relative to the app.
@@ -345,6 +384,9 @@ impl BuildError {
             BuildError::NoEntryChunk => "no_entry_chunk",
             BuildError::Cancelled => "cancelled",
             BuildError::ServerBundle(_) => "server_bundle_failed",
+            BuildError::ServerNodeBuiltin { .. } => "server_node_builtin",
+            BuildError::ServerNativeAddon { .. } => "server_native_addon",
+            BuildError::ServerImportsSchema { .. } => "server_imports_schema",
             BuildError::RouteConflict { .. } => "route_conflict",
             BuildError::InvalidRouteFile { .. } => "invalid_route_file",
             BuildError::MissingPlatformFallback { .. } => "missing_platform_fallback",
@@ -422,7 +464,11 @@ impl BuildError {
             | BuildError::StalePatch { file, .. }
             | BuildError::PatchPackage { file, .. }
             | BuildError::NativeAsset { file, .. } => vec![whole(Some(file))],
+            BuildError::ServerNodeBuiltin { chain, .. } | BuildError::ServerNativeAddon { chain, .. } => {
+                vec![whole(chain.first().map(String::as_str))]
+            }
             BuildError::ServerCodeImported { importer, .. }
+            | BuildError::ServerImportsSchema { importer, .. }
             | BuildError::UnsupportedImport { importer, .. }
             | BuildError::FileRefused { importer, .. } => vec![whole(Some(importer))],
             BuildError::Public { path, .. } => vec![whole(Some(&format!("public/{path}")))],
@@ -473,6 +519,9 @@ mod tests {
             BuildError::NoEntryChunk,
             BuildError::Cancelled,
             BuildError::ServerBundle(vec![]),
+            BuildError::ServerNodeBuiltin { module: text(), package: None, chain: vec![text()] },
+            BuildError::ServerNativeAddon { package: text(), check: "file", chain: vec![] },
+            BuildError::ServerImportsSchema { importer: text(), import: text() },
             BuildError::RouteConflict { pattern: text(), first: text(), second: text() },
             BuildError::InvalidRouteFile { file: text(), reason: text() },
             BuildError::MissingPlatformFallback { file: text(), fallback: text() },
@@ -515,6 +564,9 @@ mod tests {
                 | BuildError::NoEntryChunk
                 | BuildError::Cancelled
                 | BuildError::ServerBundle(_)
+                | BuildError::ServerNodeBuiltin { .. }
+                | BuildError::ServerNativeAddon { .. }
+                | BuildError::ServerImportsSchema { .. }
                 | BuildError::RouteConflict { .. }
                 | BuildError::InvalidRouteFile { .. }
                 | BuildError::MissingPlatformFallback { .. }

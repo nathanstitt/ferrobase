@@ -1103,7 +1103,7 @@ async fn a_served_map_holds_the_client_sources_and_never_a_server_only_file() {
         &app,
         &[
             ("app/index.tsx", "export default function Page() { return 'MARKER_CLIENT_SOURCE' }\n"),
-            ("packages/notes/server.ts", "export default { hooks: 'MARKER_SERVER_ONLY' }\n"),
+            ("server/index.ts", "export default { hooks: 'MARKER_SERVER_ONLY' }\n"),
             ("packages/notes/schema.ts", "export default 'MARKER_SCHEMA_ONLY'\n"),
         ],
     );

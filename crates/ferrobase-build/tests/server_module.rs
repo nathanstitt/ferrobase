@@ -1,0 +1,318 @@
+//! The server module of the build: `<app>/server/index.ts` bundled into one ES module with its source map, and the
+//! rules for the npm packages of the bundle (docs/specs/2026-12-06-js-runtime-3-design.md, sections 5.1 to 5.3).
+use std::path::{Path, PathBuf};
+
+use ferrobase_build::{BuildError, ServerModule, build_server_module};
+
+fn crate_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
+}
+
+fn repo() -> PathBuf {
+    crate_dir().join("../..").canonicalize().unwrap()
+}
+
+fn fixture(name: &str) -> PathBuf {
+    let dir = crate_dir().join("tests").join(name);
+    assert!(dir.join("server/index.ts").is_file(), "the fixture {name} has no server/index.ts");
+    dir
+}
+
+fn write(app: &Path, relative: &str, text: &str) {
+    let file = app.join(relative);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, text).unwrap();
+}
+
+/// An app in a temporary directory with the files `files` (path relative to the app, text).
+fn app(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for (relative, text) in files {
+        write(dir.path(), relative, text);
+    }
+    dir
+}
+
+/// As `app`, and `node_modules/@ferrobase/client` links to the repository's client, as `tests/schema.rs` links it.
+fn app_with_client(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = app(files);
+    std::fs::create_dir_all(dir.path().join("node_modules/@ferrobase")).unwrap();
+    std::os::unix::fs::symlink(repo().join("client"), dir.path().join("node_modules/@ferrobase/client")).unwrap();
+    dir
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// The `sources` of a source map.
+fn sources(map: &str) -> Vec<String> {
+    let map: serde_json::Value = serde_json::from_str(map).unwrap();
+    map["sources"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect()
+}
+
+async fn build(app: &Path) -> ServerModule {
+    match build_server_module(app).await {
+        Ok(module) => module,
+        Err(error) => panic!("the build of {} failed: {error}", app.display()),
+    }
+}
+
+async fn build_error(app: &Path) -> BuildError {
+    match build_server_module(app).await {
+        Ok(module) => panic!("the build of {} must fail; code:\n{}", app.display(), module.code),
+        Err(error) => error,
+    }
+}
+
+#[tokio::test]
+async fn the_server_module_is_one_es_module_that_keeps_the_import_of_ferrobase_server() {
+    let dir = app(&[
+        (
+            "server/index.ts",
+            "import { hooks } from 'ferrobase:server'\nimport { tag } from './lib/tag'\nhooks.before('notes/notes', 'create', ({ record }: { record: { title: string } }) => { record.title = tag(record.title) })\n",
+        ),
+        ("server/lib/tag.ts", "export const tag = (text: string): string => `[${text}]`\n"),
+    ]);
+    let module = build_server_module(dir.path()).await.unwrap();
+    assert!(module.code.contains("from \"ferrobase:server\"") || module.code.contains("from 'ferrobase:server'"), "{}", module.code);
+    assert!(!module.code.contains(": string"), "the types are removed");
+    let map: serde_json::Value = serde_json::from_str(&module.map).unwrap();
+    let sources: Vec<&str> = map["sources"].as_array().unwrap().iter().map(|s| s.as_str().unwrap()).collect();
+    assert_eq!(sources, ["server/lib/tag.ts", "server/index.ts"]);
+    assert!(map.get("sourcesContent").is_none());
+    assert_eq!(map["version"], 3);
+    assert!(module.warnings.is_empty(), "{:?}", module.warnings);
+}
+
+#[tokio::test]
+async fn an_app_with_no_server_directory_gives_an_empty_module() {
+    let dir = app(&[("app/index.tsx", "export default function Page() { return null }\n")]);
+    let module = build(dir.path()).await;
+    assert!(!module.code.contains("import"), "{}", module.code);
+    assert!(!module.code.contains('('), "no call: {}", module.code);
+    let map: serde_json::Value = serde_json::from_str(&module.map).unwrap();
+    assert_eq!(map["version"], 3);
+    assert!(map.get("sourcesContent").is_none());
+}
+
+/// Risk 7 of the spec: the bundle and its map, with `node_modules` in them, have the same bytes wherever the app is.
+#[tokio::test]
+async fn the_module_has_the_same_bytes_in_two_directories() {
+    let root = tempfile::tempdir().unwrap();
+    let first = root.path().join("a");
+    let second = root.path().join("another/place/b");
+    copy_tree(&fixture("fixture-server-pure"), &first);
+    copy_tree(&fixture("fixture-server-pure"), &second);
+    let one = build(&first).await;
+    let two = build(&second).await;
+    assert_eq!(one.code, two.code);
+    assert_eq!(one.map, two.map);
+    assert!(one.code.contains("note-"), "the CommonJS module is bundled: {}", one.code);
+    assert!(one.code.contains("toLowerCase"), "the ES module is bundled: {}", one.code);
+    assert!(!one.code.contains("not require"), "the `import` condition of the exports map is taken: {}", one.code);
+    assert_eq!(
+        sources(&one.map),
+        ["node_modules/pure-esm/lib/index.mjs", "node_modules/pure-cjs/index.js", "server/index.ts"],
+        "the order of execution, relative to the app"
+    );
+    let canonical = root.path().canonicalize().unwrap();
+    for text in [&one.code, &one.map] {
+        assert!(!text.contains(&*canonical.to_string_lossy()) && !text.contains(&*root.path().to_string_lossy()), "{text}");
+    }
+
+    // A package that the app links from outside it (the client, as the example links it), from two depths.
+    let source = "import { eq } from '@ferrobase/client/filter'\nexport const open = eq('done', false)\n";
+    let near = app_with_client(&[("server/index.ts", source)]);
+    let far_root = tempfile::tempdir().unwrap();
+    let far = far_root.path().join("one/two/three/app");
+    copy_tree(near.path().join("server").as_path(), &far.join("server"));
+    std::fs::create_dir_all(far.join("node_modules/@ferrobase")).unwrap();
+    std::os::unix::fs::symlink(repo().join("client"), far.join("node_modules/@ferrobase/client")).unwrap();
+    let one = build(near.path()).await;
+    let two = build(&far).await;
+    assert_eq!(one.code, two.code);
+    assert_eq!(one.map, two.map);
+    assert!(!one.code.contains(&*repo().to_string_lossy()) && !one.code.contains("../"), "{}", one.code);
+}
+
+#[tokio::test]
+async fn a_node_builtin_fails_and_names_the_module_and_the_chain() {
+    let error = build_error(&fixture("fixture-server-builtin")).await;
+    let BuildError::ServerNodeBuiltin { module, package, chain } = &error else { panic!("{error}") };
+    assert_eq!(module, "node:fs");
+    assert_eq!(package.as_deref(), Some("reads-fs"));
+    assert_eq!(chain, &["server/index.ts", "node_modules/reads-fs/index.js"]);
+    assert_eq!(chain[0], "server/index.ts");
+    assert_eq!(error.code(), "server_node_builtin");
+    let text = error.to_string();
+    assert!(text.contains("node:fs") && text.contains("reads-fs") && text.contains("server/index.ts"), "{text}");
+
+    // A bare name of the list with no such package: a built-in, imported by app code.
+    let dir = app(&[("server/index.ts", "import { readFileSync } from 'fs'\nexport const read = readFileSync\n")]);
+    let error = build_error(dir.path()).await;
+    assert!(
+        matches!(&error, BuildError::ServerNodeBuiltin { module, package: None, chain } if module == "fs" && chain == &["server/index.ts"]),
+        "{error}"
+    );
+    // A `require()` in a CommonJS module of a package.
+    let dir = app(&[
+        ("server/index.ts", "import cp from 'spawns'\nexport const run = cp\n"),
+        ("node_modules/spawns/package.json", "{\"name\": \"spawns\", \"main\": \"index.js\"}"),
+        ("node_modules/spawns/index.js", "module.exports = require('child_process')\n"),
+    ]);
+    let error = build_error(dir.path()).await;
+    assert!(
+        matches!(&error, BuildError::ServerNodeBuiltin { module, package: Some(p), .. } if module == "child_process" && p == "spawns"),
+        "{error}"
+    );
+
+    // A bare name of the list with a package of that name in node_modules: the package, no error.
+    let dir = app(&[
+        ("server/index.ts", "import { EventEmitter } from 'events'\nexport const emitter = new EventEmitter()\n"),
+        ("node_modules/events/package.json", "{\"name\": \"events\", \"version\": \"3.3.0\", \"main\": \"events.js\"}"),
+        ("node_modules/events/events.js", "module.exports.EventEmitter = function EventEmitter() { this.listeners = [] }\n"),
+    ]);
+    let module = build(dir.path()).await;
+    assert!(module.code.contains("this.listeners"), "the package events is bundled: {}", module.code);
+    assert!(sources(&module.map).contains(&"node_modules/events/events.js".to_string()), "{:?}", sources(&module.map));
+}
+
+#[tokio::test]
+async fn each_of_the_five_addon_checks_fails_with_its_name() {
+    let cases = [
+        ("fixture-server-addon-1", "import"),
+        ("fixture-server-addon-2", "file"),
+        ("fixture-server-addon-3", "binding.gyp"),
+        ("fixture-server-addon-4", "gypfile"),
+        ("fixture-server-addon-5", "dependency:node-gyp-build"),
+    ];
+    assert_eq!(cases.len(), 5);
+    let mut checked = 0;
+    for (index, (name, expected)) in cases.into_iter().enumerate() {
+        let error = build_error(&fixture(name)).await;
+        let BuildError::ServerNativeAddon { package, check, chain } = &error else { panic!("{name}: {error}") };
+        assert_eq!(*check, expected, "{name}");
+        assert_eq!(package, &format!("addon-{}", index + 1), "{name}");
+        assert_eq!(chain.first().map(String::as_str), Some("server/index.ts"), "{name}");
+        assert_eq!(chain.last(), Some(&format!("node_modules/addon-{}/index.js", index + 1)), "{name}");
+        assert_eq!(error.code(), "server_native_addon");
+        assert!(error.to_string().contains(expected), "{name}: {error}");
+        checked += 1;
+    }
+    assert_eq!(checked, 5);
+}
+
+#[tokio::test]
+async fn an_install_script_alone_is_a_warning_with_the_script_text() {
+    let fixture = fixture("fixture-server-install-script");
+    let marker = fixture.join("node_modules/has-postinstall/postinstall-ran.txt");
+    assert!(!marker.exists(), "a marker of an earlier run is left at {}", marker.display());
+    let module = build(&fixture).await;
+    assert!(module.code.contains("(stamped)"), "{}", module.code);
+    assert_eq!(module.warnings.len(), 1, "{:?}", module.warnings);
+    let warning = &module.warnings[0];
+    assert_eq!(warning.code, "server_install_script");
+    assert_eq!(warning.file.as_deref(), Some("node_modules/has-postinstall/package.json"));
+    for part in ["has-postinstall", "postinstall", "node write-marker.js", "Ferrobase did not run this script"] {
+        assert!(warning.message.contains(part), "{part}: {}", warning.message);
+    }
+    assert!(!warning.message.contains("node test.js"), "only the install scripts: {}", warning.message);
+    assert!(!marker.exists(), "the build ran the postinstall script");
+
+    // A package with an install script and a native addon gets only the error.
+    let dir = app(&[
+        ("server/index.ts", "import value from 'both'\nexport const v = value\n"),
+        (
+            "node_modules/both/package.json",
+            "{\"name\": \"both\", \"main\": \"index.js\", \"scripts\": {\"install\": \"node-gyp rebuild\"}}",
+        ),
+        ("node_modules/both/index.js", "module.exports = 1\n"),
+        ("node_modules/both/binding.gyp", "{}\n"),
+    ]);
+    let error = build_error(dir.path()).await;
+    assert!(matches!(&error, BuildError::ServerNativeAddon { package, check: "binding.gyp", .. } if package == "both"), "{error}");
+}
+
+#[tokio::test]
+async fn a_value_import_of_a_schema_fails_and_a_type_import_passes() {
+    let error = build_error(&fixture("fixture-server-imports-schema")).await;
+    assert!(
+        matches!(&error, BuildError::ServerImportsSchema { importer, import } if importer == "server/index.ts" && import == "../packages/notes/schema"),
+        "{error}"
+    );
+    assert_eq!(error.code(), "server_imports_schema");
+
+    let dir = app(&[
+        ("packages/notes/schema.ts", "export default { notes: { title: 'MARKER_SCHEMA_VALUE' } }\nexport type Note = { title: string }\n"),
+        (
+            "server/index.ts",
+            "import type { Note } from '../packages/notes/schema'\nexport const make = (title: string): Note => ({ title })\n",
+        ),
+    ]);
+    let module = build(dir.path()).await;
+    assert!(!module.code.contains("MARKER_SCHEMA_VALUE"), "{}", module.code);
+    assert!(!sources(&module.map).iter().any(|s| s.ends_with("schema.ts")), "{:?}", sources(&module.map));
+
+    // The builder module of the client is a schema module too.
+    let dir = app_with_client(&[("server/index.ts", "import { text } from '@ferrobase/client/schema'\nexport const field = text()\n")]);
+    let error = build_error(dir.path()).await;
+    assert!(
+        matches!(&error, BuildError::ServerImportsSchema { importer, import } if importer == "server/index.ts" && import == "@ferrobase/client/schema"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_missing_export_in_node_modules_is_an_error() {
+    let dir = app(&[
+        ("server/index.ts", "import { value } from 'thirdparty'\nexport const v = value\n"),
+        ("node_modules/thirdparty/package.json", "{\"name\": \"thirdparty\", \"type\": \"module\", \"main\": \"index.js\"}"),
+        ("node_modules/thirdparty/index.js", "import { notThere } from './other.js'\nexport const value = typeof notThere\n"),
+        ("node_modules/thirdparty/other.js", "export const here = 1\n"),
+    ]);
+    let error = build_error(dir.path()).await;
+    let BuildError::ServerBundle(diagnostics) = &error else { panic!("{error}") };
+    assert!(diagnostics.iter().any(|d| d.code == "missing_export" && d.message.contains("notThere")), "{diagnostics:?}");
+
+    // An unresolved import in node_modules is an error too: no shim, no external.
+    let dir = app(&[
+        ("server/index.ts", "import { value } from 'needs-more'\nexport const v = value\n"),
+        ("node_modules/needs-more/package.json", "{\"name\": \"needs-more\", \"type\": \"module\", \"main\": \"index.js\"}"),
+        ("node_modules/needs-more/index.js", "import helper from 'not-installed'\nexport const value = helper\n"),
+    ]);
+    let error = build_error(dir.path()).await;
+    assert!(matches!(&error, BuildError::ServerBundle(d) if d.iter().any(|d| d.message.contains("not-installed"))), "{error}");
+}
+
+#[tokio::test]
+async fn the_filter_module_and_no_schema_module_are_in_the_bundle() {
+    let dir = app_with_client(&[(
+        "server/index.ts",
+        "import { hooks } from 'ferrobase:server'\nimport { eq } from '@ferrobase/client/filter'\nexport const open = eq('done', false)\nhooks.before('notes/notes', 'create', () => {})\n",
+    )]);
+    let module = build(dir.path()).await;
+    let sources = sources(&module.map);
+    assert!(sources.iter().any(|s| s.ends_with("filter.ts")), "{sources:?}");
+    assert!(!sources.iter().any(|s| s.ends_with("schema.ts")), "{sources:?}");
+    assert!(sources.iter().all(|s| !s.starts_with('/') && !s.starts_with("..")), "{sources:?}");
+}
+
+#[tokio::test]
+async fn the_read_rule_applies_to_server_code() {
+    let dir = app(&[
+        ("server/index.ts", "import { key } from '../.private/key.js'\nexport const k = key\n"),
+        (".private/key.js", "export const key = 'MARKER_PRIVATE'\n"),
+    ]);
+    let error = build_error(dir.path()).await;
+    assert!(matches!(&error, BuildError::FileRefused { importer, .. } if importer == "server/index.ts"), "{error}");
+}
