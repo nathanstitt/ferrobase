@@ -1032,12 +1032,14 @@ impl Client {
     }
 
     /// The next message. Panics when the socket is closed, or when none comes within `HANG_GUARD` (a hang).
+    /// The guard runs from the call: a ping or a pong of the keepalive does not start it again.
     pub async fn next(&mut self) -> Value {
         if let Some(message) = self.backlog.pop_front() {
             return message;
         }
+        let end = tokio::time::Instant::now() + HANG_GUARD;
         loop {
-            let frame = tokio::time::timeout(HANG_GUARD, self.socket.next())
+            let frame = tokio::time::timeout_at(end, self.socket.next())
                 .await
                 .expect("no message within the hang guard")
                 .expect("the socket closed")

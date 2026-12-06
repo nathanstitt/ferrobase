@@ -810,12 +810,13 @@ fn calling_user() -> impl Strategy<Value = User> {
     (proptest::sample::select(user_ids()), proptest::sample::select(roles())).prop_map(|(id, role)| user(&id, &role))
 }
 
-/// The equality of a pair: null-safe. Two nulls are the same; else the crate's `eq` on the two literals.
-/// The model shares only this `eq` with the implementation.
+/// The equality of a pair: null-safe. Two nulls are the same; else `eq` of the two literals by the two-valued
+/// evaluator of before the change (`support/two_valued.rs`), which is apart from the code under test: so
+/// `model_before` does not follow a change of `Expr::eval`.
 fn same(a: &Scalar, b: &Scalar, user: &User) -> bool {
     match (a, b) {
         (Scalar::Null, Scalar::Null) => true,
-        _ => eq(Expr::Value(a.clone()), Expr::Value(b.clone())).eval(&Row::new(), user),
+        _ => two_valued::eval_two_valued(&eq(Expr::Value(a.clone()), Expr::Value(b.clone())), &Row::new(), user),
     }
 }
 
@@ -980,10 +981,12 @@ proptest! {
     }
 
     /// Spec 3.3 for a row rule with `_exists`, and with `_not` over `_exists`: each note that the rule lets the
-    /// user read now, it let the user read before. So does the candidate form, for a new row.
+    /// user read now, it let the user read before. So does the candidate form, for a new row, and for a stored row
+    /// with its own id left out (the two checks of an update): an exists on `notes`, the rule's own collection, is
+    /// the bookings shape, and it then sees only the other notes.
     #[test]
     fn a_rule_with_exists_never_allows_more(
-        tree in rule_tree(&["members", "projects"]),
+        tree in rule_tree(&["members", "notes", "projects"]),
         user in calling_user(),
         members in table("members", "m", 0..=4),
         notes in table("notes", "n", 1..=4),
@@ -1006,7 +1009,32 @@ proptest! {
         if candidate(&conn, &schema, &rule, &user, &to_row(&cells)) {
             prop_assert!(model_before(&tree, &cells, &tables, &user), "a new row allowed only after the change: {:?}", tree);
         }
+        for row in &notes {
+            let others: Vec<Cells> = notes.iter().filter(|other| other["id"] != row["id"]).cloned().collect();
+            let without = BTreeMap::from([("members", members.as_slice()), ("notes", others.as_slice()), ("projects", projects.as_slice())]);
+            let now = excluded_truth(&conn, &schema, &rule, &user, row);
+            prop_assert_eq!(now, model(&tree, row, &without, &user), "tree: {:?}, row: {:?}", tree, row);
+            if now == Some(true) {
+                prop_assert!(model_before(&tree, row, &without, &user), "an update allowed only after the change: {:?}", tree);
+            }
+        }
     }
+}
+
+/// The rule's candidate SQL for the stored note `row` with its own id left out, as the two checks of an update
+/// run it: true, false or unknown (`None`).
+fn excluded_truth(conn: &Connection, schema: &Schema, rule: &RowRule, user: &User, row: &Cells) -> Option<bool> {
+    let Some(Scalar::Text(id)) = row.get("id") else { panic!("a stored note has a text id: {row:?}") };
+    let id = ferrobase_data::RowId::from(id.as_str());
+    let (condition, params) = rule.to_candidate_sql(schema, &notes(), user, &to_row(row), Some(&id));
+    let value: Option<i64> =
+        conn.query_row(&format!("SELECT {condition}"), rusqlite::params_from_iter(params.iter()), |r| r.get(0)).unwrap();
+    sql_truth(value, &condition)
+}
+
+/// True when an exists of `tree` reads `notes`, the rule's own collection.
+fn has_self_exists(tree: &RuleTree) -> bool {
+    exists_of(tree).iter().any(|node| node.collection.short() == "notes")
 }
 
 /// True when a `Not` of `tree` has an `Exists` below it.
@@ -1031,19 +1059,20 @@ fn has_null_pair(tree: &RuleTree, row: &Cells, tables: &BTreeMap<&str, &[Cells]>
 }
 
 /// The draws of `a_rule_with_exists_never_allows_more` reach the cases of spec 3.3: `_not` over `_exists`, a
-/// pair whose two values are null, and a rule that is unknown now and was true before.
+/// pair whose two values are null, a rule that is unknown now and was true before, an exists on the rule's own
+/// collection, and a stored row whose result changes when its own id is left out (the update checks).
 #[test]
 fn the_exists_proof_reaches_not_over_exists_and_null_pairs() {
     use proptest::strategy::ValueTree;
     let mut runner = proptest::test_runner::TestRunner::deterministic();
     let strategy = (
-        rule_tree(&["members", "projects"]),
+        rule_tree(&["members", "notes", "projects"]),
         calling_user(),
         table("members", "m", 0..=4),
         table("notes", "n", 1..=4),
         table("projects", "p", 0..=2),
     );
-    let (mut negated, mut null_pairs, mut lost) = (0_usize, 0_usize, 0_usize);
+    let (mut negated, mut null_pairs, mut lost, mut own, mut excluded) = (0_usize, 0_usize, 0_usize, 0_usize, 0_usize);
     for _ in 0..500 {
         let (tree, user, members, notes, projects) = strategy.new_tree(&mut runner).unwrap().current();
         let tables = BTreeMap::from([("members", members.as_slice()), ("notes", notes.as_slice()), ("projects", projects.as_slice())]);
@@ -1051,9 +1080,22 @@ fn the_exists_proof_reaches_not_over_exists_and_null_pairs() {
         null_pairs += usize::from(notes.iter().any(|row| has_null_pair(&tree, row, &tables)));
         lost +=
             usize::from(notes.iter().any(|row| model(&tree, row, &tables, &user).is_none() && model_before(&tree, row, &tables, &user)));
+        own += usize::from(has_self_exists(&tree));
+        excluded += usize::from(notes.iter().any(|row| {
+            let others: Vec<Cells> = notes.iter().filter(|other| other["id"] != row["id"]).cloned().collect();
+            let without =
+                BTreeMap::from([("members", members.as_slice()), ("notes", others.as_slice()), ("projects", projects.as_slice())]);
+            model(&tree, row, &without, &user) != model(&tree, row, &tables, &user)
+        }));
     }
-    eprintln!("in 500 draws: {negated} with not over exists, {null_pairs} with a null pair, {lost} unknown now and true before");
-    assert!(negated >= 10 && null_pairs >= 10 && lost >= 10, "{negated} not over exists, {null_pairs} null pairs, {lost} lost");
+    eprintln!(
+        "in 500 draws: {negated} with not over exists, {null_pairs} with a null pair, {lost} unknown now and true before, \
+         {own} with an exists on notes, {excluded} where leaving the row out changes the result"
+    );
+    assert!(
+        negated >= 10 && null_pairs >= 10 && lost >= 10 && own >= 50 && excluded >= 10,
+        "{negated} not over exists, {null_pairs} null pairs, {lost} lost, {own} own, {excluded} excluded"
+    );
 }
 
 /// The bookings example of spec 3.3: the create rule "no stored row has the same room and hour", as

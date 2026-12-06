@@ -442,3 +442,125 @@ async fn the_same_for_a_dependent_collection() {
     server.write_as(&alice(), insert("deps", json!({"id": test_id("d1"), "project": "p1", "f": "y"}))).unwrap();
     leaves_and_comes_back(&server, "deps", &test_id("d1")).await;
 }
+
+// ---- A rule that becomes unknown: the write paths, the read rule of a live row, and an aggregate ----
+
+/// `things` with the fields `owner`, `team` and `title`, which can be null. Each user reads and creates; `update`
+/// and `delete` are the rules of those operations.
+fn owned(update: &str, delete: &str) -> String {
+    format!(
+        r#"{{"formatVersion":3,"collections":{{"things":{{"fields":{{
+            "owner":{{"type":"text","required":false}},"team":{{"type":"text","required":false}},
+            "title":{{"type":"text","required":false}}}},
+            "indexes":[],"rules":{{"read":{{}},"create":{{}},"update":{update},"delete":{delete}}}}}}}}}"#
+    )
+}
+
+const NOT_MINE: &str = r#"{"owner":{"_neq":{"_user":"id"}}}"#;
+
+/// `NOT_MINE`, and another row of the same team: an `_exists` on the rule's own collection. An update checks it with
+/// the row itself left out (`exclude`), so only the other row can match.
+const NOT_MINE_IN_A_TEAM: &str =
+    r#"{"_and":[{"_exists":{"_collection":"things","_on":{"team":{"_field":"team"}}}},{"owner":{"_neq":{"_user":"id"}}}]}"#;
+
+/// The stored row is allowed (owner `bob`), and the new row is unknown (owner null): the update is denied.
+async fn update_to_unknown_is_denied(rule: &str) {
+    let server = start(&owned(rule, "{}"), no_hooks()).await;
+    let thing = |id: &str| json!({"id": test_id(id), "owner": test_id("bob"), "team": "a"});
+    server.write_as(&alice(), insert("things", thing("t1"))).unwrap();
+    server.write_as(&alice(), insert("things", thing("t2"))).unwrap();
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    denied(&client.write("w1", update("things", &test_id("t1"), json!({"owner": null}))).await);
+    // The stored row and a new row that is true are allowed: only the unknown new row is denied.
+    accepted(&client.write("w2", update("things", &test_id("t1"), json!({"title": "new"}))).await);
+}
+
+#[tokio::test]
+async fn an_update_whose_new_row_makes_a_pure_rule_unknown_is_denied() {
+    update_to_unknown_is_denied(NOT_MINE).await;
+}
+
+#[tokio::test]
+async fn an_update_whose_new_row_makes_a_rule_with_exists_unknown_is_denied() {
+    update_to_unknown_is_denied(NOT_MINE_IN_A_TEAM).await;
+}
+
+/// A delete is judged on the stored row: unknown (owner null) is denied, and true (owner `bob`) is allowed.
+#[tokio::test]
+async fn a_delete_whose_rule_is_unknown_for_the_stored_row_is_denied() {
+    let server = start(&owned("{}", NOT_MINE), no_hooks()).await;
+    server.write_as(&alice(), insert("things", json!({"id": test_id("t1")}))).unwrap();
+    server.write_as(&alice(), insert("things", json!({"id": test_id("t2"), "owner": test_id("bob")}))).unwrap();
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    denied(&client.write("w1", json!([{"op": "delete", "collection": "notes/things", "id": test_id("t1")}])).await);
+    accepted(&client.write("w2", json!([{"op": "delete", "collection": "notes/things", "id": test_id("t2")}])).await);
+}
+
+/// `things` whose READ rule is `NOT_MINE`; each user writes.
+fn read_not_mine() -> String {
+    schema(NOT_MINE).replace(r#""update":{"owner":{"_neq":{"_user":"id"}}}"#, r#""update":{}"#)
+}
+
+/// A row leaves a live subscription with no filter when its read rule goes from true to unknown.
+#[tokio::test]
+async fn a_row_whose_read_rule_becomes_unknown_leaves_a_live_subscription() {
+    let server = start(&read_not_mine(), no_hooks()).await;
+    let id = test_id("t1");
+    server.write_as(&alice(), insert("things", json!({"id": id, "owner": test_id("bob")}))).unwrap();
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    let snapshot = subscribe(&mut client, "s1", "things", Value::Null).await;
+    assert_eq!(row_ids(&snapshot["rows"]), std::slice::from_ref(&id), "{snapshot}");
+    let seq = server.write_as(&alice(), update("things", &id, json!({"owner": null}))).unwrap();
+    let left = changes_until_commit(&mut client, seq).await;
+    assert_eq!(left, [json!({"t": "change", "sub": "s1", "seq": seq, "event": "delete", "id": id})], "{left:?}");
+}
+
+/// The same after a resume: the delta puts the row whose read rule became unknown in `deletes`.
+#[tokio::test]
+async fn a_delta_puts_a_row_whose_read_rule_became_unknown_in_deletes() {
+    let server = start(&read_not_mine(), no_hooks()).await;
+    let id = test_id("t1");
+    server.write_as(&alice(), insert("things", json!({"id": id, "owner": test_id("bob")}))).unwrap();
+    let (first, ready) = Client::connect_resuming(server.port, &test_id("alice"), None).await;
+    let session = ready["session"].as_str().expect("a session").to_string();
+    drop(first);
+    let mut held = Client::connect(server.port, &test_id("alice")).await;
+    let snapshot = subscribe(&mut held, "s1", "things", Value::Null).await;
+    assert_eq!(row_ids(&snapshot["rows"]), std::slice::from_ref(&id), "{snapshot}");
+    let since = snapshot["seq"].as_u64().expect("a seq");
+    drop(held);
+    server.write_as(&alice(), update("things", &id, json!({"owner": null}))).unwrap();
+    let (mut client, ready) = Client::connect_resuming(server.port, &test_id("alice"), Some(&session)).await;
+    assert_eq!(ready["resumed"], true, "{ready}");
+    client.send(json!({"t": "sub", "id": "s1", "collection": "notes/things", "where": null, "since": since})).await;
+    let delta = client.next().await;
+    assert_eq!(delta["t"], "delta", "{delta}");
+    assert_eq!(delta["deletes"], json!([id]), "{delta}");
+    assert_eq!(delta["rows"], json!([]), "{delta}");
+}
+
+/// A row leaves the count of a live aggregate when its condition goes from true to unknown ("y" to null). The count
+/// is grouped by `f`, so that a row that stays counted by mistake makes a group of its own: the change then shows it.
+#[tokio::test]
+async fn a_row_whose_condition_becomes_unknown_leaves_a_live_count() {
+    let server = start_with_aggregate_interval(ITEMS, no_hooks(), Duration::ZERO).await;
+    let item = |id: &str, f: &str| json!({"op": "insert", "collection": "notes/items", "row": {"id": test_id(id), "f": f}});
+    server.write_as(&alice(), json!([item("i1", "x"), item("i2", "y"), item("i3", "y")])).unwrap();
+    let mut counter = Client::connect(server.port, &test_id("alice")).await;
+    let not_x = json!({"_not": {"f": {"_eq": "x"}}});
+    counter
+        .send(json!({"t": "agg", "id": "a1", "collection": "notes/items", "where": not_x, "groupBy": ["f"], "measures": [{"fn": "count", "as": "n"}]}))
+        .await;
+    let snapshot = counter.next().await;
+    assert_eq!(snapshot["groups"], json!([{"key": ["y"], "values": {"n": 2}}]), "{snapshot}");
+    let seq = server.write_as(&alice(), update("items", &test_id("i3"), json!({"f": null}))).unwrap();
+    let change = loop {
+        let frame = counter.next().await;
+        if frame["t"] == "aggChange" {
+            break frame;
+        }
+        assert_eq!(frame, json!({"t": "commit", "seq": seq}));
+    };
+    assert_eq!(change["seq"].as_u64(), Some(seq), "{change}");
+    assert_eq!(change["upserts"], json!([{"key": ["y"], "values": {"n": 1}}]), "{change}");
+}
