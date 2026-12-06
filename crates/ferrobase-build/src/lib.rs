@@ -6,7 +6,7 @@ mod depfix;
 mod diagnostic;
 mod env;
 mod error;
-#[doc(hidden)]
+#[cfg(feature = "test-support")]
 pub mod module_order;
 mod native;
 mod output;

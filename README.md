@@ -171,9 +171,10 @@ cargo build --release -p ferrobase
 `tools/build-hermesc.sh` builds the Hermes compiler from source into `target/hermesc/hermesc`. The next `cargo build` of `ferrobase` embeds it.
 
 - The script needs git, CMake, Ninja and a C++ compiler. It works on macOS and Linux.
-- When the compiler is present and writes bytecode version 99, the script does nothing. Then the next `cargo build` does not build `ferrobase` again.
+- When the compiler is present, writes bytecode version 99 and matches the stamp, the script changes nothing. Then the next `cargo build` does not build `ferrobase` again.
 - The compiler is in `target/`. Thus `cargo clean` deletes it. After a `cargo clean`, run the script again.
-- Cargo sees a new compiler through the stamp `target/hermesc/hermesc.stamp`, which the script writes. Cargo compares modification times only. If you put a compiler at `target/hermesc/hermesc` by hand (for example with an old modification time, `cp -p`), Cargo does not see it. Run the script after you do this.
+- Cargo sees a new compiler through the stamp `target/hermesc/hermesc.stamp`. The script writes the stamp when it installs a compiler, or when the stamp does not match the compiler that is there. Then the next `cargo build` builds `ferrobase` again and embeds the compiler.
+- If you put a compiler at `target/hermesc/hermesc` by hand, Cargo sees it only after the script runs. Run the script after you do this.
 - `FERROBASE_HERMESC=<path>` at build time embeds that file, not `target/hermesc/hermesc`. A relative path is relative to the workspace root. A path that is not a file stops the build.
 
 ### What CI proves

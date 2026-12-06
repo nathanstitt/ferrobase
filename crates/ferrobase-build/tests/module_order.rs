@@ -218,8 +218,12 @@ async fn the_web_build_of_a_one_app_with_uniwind_does_not_depend_on_the_order_of
     }
 }
 
-/// The native build (one chunk) of the generated proof app: every forced order of route files that share
-/// components and packages gives the same bytes.
+/// The native build (one chunk) of the generated proof app, for iOS and Android: every forced order of
+/// route files that share components and packages gives the same bytes.
+///
+/// A guard: today no native resolution of a module has other facts than another resolution of it (the
+/// native `resolve_id` gives its own output only for the entry, the route files of the entry and scaled
+/// assets, the same output for every importer). The test fails when a change adds such a resolution.
 #[tokio::test]
 async fn the_native_build_does_not_depend_on_the_order_of_its_modules() {
     let work = tempfile::tempdir().unwrap();
@@ -227,22 +231,92 @@ async fn the_native_build_does_not_depend_on_the_order_of_its_modules() {
     generate_app::generate_app(&app, &generate_app::Spec { routes: generate_app::KIND_ROUTES, seed: 1 }).unwrap();
     generate_app::link_node_modules(&app, &manifest_dir().join("../..")).unwrap();
     let routes = ["app/users/index.tsx", "app/docs/index.tsx", "app/media.tsx", "app/pkg.tsx", "app/styled.tsx"];
-    let options = NativeOptions {
-        platform: Platform::Android,
-        minify: false,
-        bytecode: Bytecode::PlainJs,
-        fingerprint: None,
-        env: ferrobase_build::BuildEnv::new(),
-        cancel: Cancel::new(),
-    };
-    let mut outputs = Vec::new();
-    for order in orders(&routes) {
-        let _order = force_module_order(&order);
-        let out = tempfile::tempdir().unwrap();
-        build_native(&app, &out.path().join("native"), &options).await.unwrap_or_else(|e| panic!("{e}"));
-        outputs.push((order, read_all(out.path())));
+    for platform in [Platform::Ios, Platform::Android] {
+        let options = NativeOptions {
+            platform,
+            minify: false,
+            bytecode: Bytecode::PlainJs,
+            fingerprint: None,
+            env: ferrobase_build::BuildEnv::new(),
+            cancel: Cancel::new(),
+        };
+        let mut outputs = Vec::new();
+        for order in orders(&routes) {
+            let _order = force_module_order(&order);
+            let out = tempfile::tempdir().unwrap();
+            build_native(&app, &out.path().join("native"), &options).await.unwrap_or_else(|e| panic!("{e}"));
+            outputs.push((order, read_all(out.path())));
+        }
+        for (order, files) in &outputs[1..] {
+            assert!(*files == outputs[0].1, "{platform:?}: the order {order:?} gives another output than {:?}", outputs[0].0);
+        }
     }
-    for (order, files) in &outputs[1..] {
-        assert!(*files == outputs[0].1, "the order {order:?} gives another output than {:?}", outputs[0].0);
+}
+
+// The forced order itself: a wait cannot block a build for ever, and a wrong order is a test failure.
+
+/// A small app with no uniwind: a stand-in `one` package and the given files.
+fn small_app(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app");
+    write(&app, "package.json", "{\"name\": \"small\", \"type\": \"module\"}");
+    write(&app, "node_modules/one/package.json", "{\"name\": \"one\", \"main\": \"index.js\"}");
+    write(&app, "node_modules/one/index.js", "export function createApp() {}\nexport function registerPreloadedRoute() {}\n");
+    for (name, text) in files {
+        write(&app, name, text);
     }
+    dir
+}
+
+const PAGE: &str = "export default function P() { return null }\n";
+
+async fn try_build_web(app: &Path) -> Result<(), ferrobase_build::BuildError> {
+    let out = tempfile::tempdir().unwrap();
+    ferrobase_build::build_web(app, out.path(), &ferrobase_build::BuildOptions::default()).await.map(drop)
+}
+
+/// A listed suffix that no module of the build has: the module after it is released when nothing else
+/// runs, the build ends, and the guard reports the stall and the missing suffix.
+#[tokio::test]
+async fn a_suffix_that_no_module_has_releases_the_waits_and_is_a_problem() {
+    let dir = small_app(&[("app/index.tsx", PAGE), ("app/about.tsx", PAGE)]);
+    let order = force_module_order(&["app/missing.tsx", "app/about.tsx"]);
+    try_build_web(&dir.path().join("app")).await.unwrap_or_else(|e| panic!("{e}"));
+    let problems = order.take_problems();
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    assert!(problems[0].contains("stalled") && problems[0].contains("app/missing.tsx"), "{problems:?}");
+    assert!(problems[1].contains("no module of the build ends with app/missing.tsx"), "{problems:?}");
+}
+
+/// A listed module that fails to parse never gets to the hook: the module after it is released, the
+/// build fails with the parse error, and the guard reports the stall.
+#[tokio::test]
+async fn a_listed_module_that_fails_to_load_releases_the_waits_and_is_a_problem() {
+    let dir = small_app(&[("app/index.tsx", PAGE), ("app/broken.tsx", "export default function (\n"), ("app/about.tsx", PAGE)]);
+    let order = force_module_order(&["app/broken.tsx", "app/about.tsx"]);
+    let error = try_build_web(&dir.path().join("app")).await.unwrap_err();
+    assert!(error.to_string().contains("broken.tsx"), "{error}");
+    let problems = order.take_problems();
+    assert!(problems.iter().any(|p| p.contains("stalled") && p.contains("app/broken.tsx")), "{problems:?}");
+}
+
+/// A suffix that matches two modules fails the build with both ids, and the guard reports it.
+#[tokio::test]
+async fn a_suffix_that_matches_two_modules_fails_the_build_with_both_ids() {
+    let dir = small_app(&[("app/index.tsx", PAGE), ("app/users/index.tsx", PAGE)]);
+    let order = force_module_order(&["index.tsx"]);
+    let error = try_build_web(&dir.path().join("app")).await.unwrap_err();
+    assert!(error.to_string().contains("matches two modules"), "{error}");
+    let problems = order.take_problems();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("app/index.tsx") && problems[0].contains("app/users/index.tsx"), "{problems:?}");
+}
+
+/// A problem that the test does not take fails the test when the guard drops.
+#[tokio::test]
+#[should_panic(expected = "the forced module order failed: ")]
+async fn a_problem_that_the_test_does_not_take_fails_the_test() {
+    let dir = small_app(&[("app/index.tsx", PAGE)]);
+    let _order = force_module_order(&["app/missing.tsx"]);
+    try_build_web(&dir.path().join("app")).await.unwrap_or_else(|e| panic!("{e}"));
 }

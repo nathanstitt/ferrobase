@@ -730,7 +730,9 @@ async fn bundle(inputs: &BuildInputs<'_>, shim: bool) -> Result<Result<Bundled, 
         env_report: env_report.clone(),
     });
     let route_chunks = Arc::new(route_chunk_names(app, scan));
-    let plugins = std::iter::once(Arc::new(plugin)).chain(crate::module_order::plugin()).collect();
+    let plugins = vec![Arc::new(plugin)];
+    #[cfg(feature = "test-support")]
+    let plugins = plugins.into_iter().chain(crate::module_order::plugin()).collect();
     let mut bundler = Bundler::with_plugins(options(inputs, shim, route_chunks, defines), plugins).map_err(BuildError::Bundler)?;
     let result = bundler.write().await;
     let mut refused = refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();

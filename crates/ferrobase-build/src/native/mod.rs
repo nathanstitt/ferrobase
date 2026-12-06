@@ -508,7 +508,9 @@ async fn run(inputs: &NativeInputs<'_>, shim: bool) -> Result<Result<Bundled, Ve
         env_report: env_report.clone(),
         worklets_version: inputs.worklets_version.map(String::from),
     });
-    let plugins = std::iter::once(Arc::new(plugin)).chain(crate::module_order::plugin()).collect();
+    let plugins = vec![Arc::new(plugin)];
+    #[cfg(feature = "test-support")]
+    let plugins = plugins.into_iter().chain(crate::module_order::plugin()).collect();
     let mut bundler = Bundler::with_plugins(bundler_options(inputs, shim), plugins).map_err(BuildError::Bundler)?;
     let result = bundler.generate().await;
     let mut refused = take(&refused);
