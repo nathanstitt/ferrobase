@@ -17,8 +17,8 @@ use std::{
 use ferrobase_build::{Bytecode, Cancel, Diagnostic, HermesCompiler, NativeOptions, NativeOutput, Platform};
 
 use crate::build_command::{
-    BuildFailure, Interrupt, Limits, Step, react_compiler_json, react_compiler_option, react_compiler_text, render_failure, run_limited,
-    time_limit,
+    BuildFailure, Interrupt, Limits, Step, diagnostic_line, json_line, react_compiler_json, react_compiler_option, react_compiler_text,
+    render_failure, run_limited, time_limit,
 };
 use crate::{hermesc, migrate::Outcome};
 
@@ -118,7 +118,7 @@ async fn run_with(args: &BuildNativeArgs, compiler: Option<HermesCompiler>, inte
 /// The result as text: the output path, or with `--json` one object (with `warnings` and `reactCompiler`). Each
 /// warning is also a `warning:` line on stderr; without `--json` the React Compiler lines follow them, as for `build`.
 fn render_output(args: &BuildNativeArgs, output: &NativeOutput) -> Outcome {
-    let mut stderr: String = output.warnings.iter().map(|w| format!("warning: {w}\n")).collect();
+    let mut stderr: String = output.warnings.iter().map(|w| diagnostic_line("warning", w)).collect();
     if !args.json {
         stderr.push_str(&react_compiler_text(&output.react_compiler));
     }
@@ -131,7 +131,7 @@ fn render_output(args: &BuildNativeArgs, output: &NativeOutput) -> Outcome {
             "warnings": output.warnings,
             "reactCompiler": react_compiler_json(&output.react_compiler),
         });
-        format!("{value}\n")
+        json_line(&value)
     } else {
         format!("{}\n", args.out.display())
     };

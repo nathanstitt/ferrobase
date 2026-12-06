@@ -1,6 +1,8 @@
 //! Builds with Rolldown, with no Node: the server-code bundle, each package's schema bundle, the web SPA
 //! and the React Native bundle; and the runtime fingerprint of an app binary for each platform.
 mod assets;
+#[cfg(feature = "test-support")]
+pub mod compiler_bounds;
 mod css;
 mod depfix;
 mod diagnostic;
@@ -74,7 +76,7 @@ pub async fn uniwind_native_module_for_tests(app: &std::path::Path, platform: Pl
         react_compiler: ReactCompiler::FromApp,
         cache: None,
     };
-    native::bundle_native(app, &options, None, &mut error::Collected::default())
+    native::bundle_native(app, &options, &[], &mut error::Collected::default())
         .await?
         .styles
         .ok_or_else(|| BuildError::Uniwind { reason: "the app has no uniwind style module: its package.json does not list uniwind".into() })
@@ -112,7 +114,7 @@ pub async fn uniwind_resolutions_for_tests(
         react_compiler,
         cache: None,
     };
-    Ok(native::bundle_native(app, &options, None, &mut error::Collected::default()).await?.uniwind_resolutions)
+    Ok(native::bundle_native(app, &options, &[], &mut error::Collected::default()).await?.uniwind_resolutions)
 }
 
 /// The Lightning CSS AST of `code` as JSON in the form of uniwind's `lightningcss` npm package, as uniwind's native

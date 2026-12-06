@@ -113,6 +113,41 @@ pub(crate) fn react_compiler_json(report: &ReactCompilerReport) -> serde_json::V
     value
 }
 
+/// `text` with each control character (C0, DEL and C1) escaped as Rust writes it (`\r`, `\u{1b}`): a text line of
+/// the commands holds names and messages from the app's files, which must not move the cursor or change the terminal.
+pub(crate) fn printable(text: &str) -> String {
+    text.chars().fold(String::with_capacity(text.len()), |mut out, c| {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+        out
+    })
+}
+
+/// `value` as one line of JSON. The serialiser escapes the C0 characters in a string; this line also escapes DEL and
+/// the C1 characters (`\u007f`, `\u009b`), which JSON lets pass, so that no control character of the build data
+/// reaches the terminal. A parser reads the same text.
+pub(crate) fn json_line(value: &serde_json::Value) -> String {
+    // Outside its strings, the serialiser writes no control character, so each one here is inside a string.
+    let mut line = value.to_string().chars().fold(String::new(), |mut out, c| {
+        if c.is_control() {
+            out.push_str(&format!("\\u{:04x}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+        out
+    });
+    line.push('\n');
+    line
+}
+
+/// The line `{kind}: {diagnostic}` of a warning or an error, with [`printable`] text.
+pub(crate) fn diagnostic_line(kind: &str, diagnostic: &Diagnostic) -> String {
+    format!("{kind}: {}\n", printable(&diagnostic.to_string()))
+}
+
 /// The React Compiler report as text for a person, one line each: the counts, then each function that the compiler
 /// did not compile with its place, name and reason (at most [`MAX_SKIPPED`]; then the number of the others). Nothing
 /// when the compiler was off.
@@ -125,9 +160,10 @@ pub(crate) fn react_compiler_text(report: &ReactCompilerReport) -> String {
         report.compiled_files, report.unchanged_files, report.failed_files, report.skipped_functions
     );
     for function in report.skipped.iter().take(MAX_SKIPPED) {
-        let name = function.name.as_deref().map(|name| format!("{name}: ")).unwrap_or_default();
-        let reason = function.reason.replace('\n', " ");
-        text.push_str(&format!("React Compiler: not compiled: {}:{}:{}: {name}{reason}\n", function.file, function.line, function.column));
+        let name = function.name.as_deref().map(|name| format!("{}: ", printable(name))).unwrap_or_default();
+        let reason = printable(&function.reason.replace('\n', " "));
+        let file = printable(&function.file);
+        text.push_str(&format!("React Compiler: not compiled: {file}:{}:{}: {name}{reason}\n", function.line, function.column));
     }
     let omitted = report.skipped.len().saturating_sub(MAX_SKIPPED);
     if omitted > 0 {
@@ -405,7 +441,7 @@ fn failure_of(error: &anyhow::Error, fallback_code: &str) -> BuildFailure {
 /// manifest's fields, then `out`, `durationMs`, `peakMemoryBytes` (left out when the platform gives none),
 /// `warnings` and `reactCompiler` ([`react_compiler_json`]); stderr has the warnings.
 fn render_report(args: &BuildArgs, report: &BuildReport) -> Outcome {
-    let mut stderr: String = report.warnings.iter().map(|w| format!("warning: {w}\n")).collect();
+    let mut stderr: String = report.warnings.iter().map(|w| diagnostic_line("warning", w)).collect();
     if !args.json {
         stderr.push_str(&react_compiler_text(&report.react_compiler));
     }
@@ -421,7 +457,7 @@ fn render_report(args: &BuildArgs, report: &BuildReport) -> Outcome {
         }
         object.insert("warnings".into(), serde_json::to_value(&report.warnings).unwrap_or_default());
         object.insert("reactCompiler".into(), react_compiler_json(&report.react_compiler));
-        format!("{}\n", serde_json::Value::Object(object))
+        json_line(&serde_json::Value::Object(object))
     } else {
         format!("{}\n", report.out.display())
     };
@@ -440,11 +476,11 @@ pub(crate) fn render_failure(json: bool, failure: &BuildFailure) -> Outcome {
     let all = if failure.errors.is_empty() { &fallback[..] } else { &failure.errors[..] };
     let shown = &all[..all.len().min(MAX_ERRORS)];
     let omitted = all.len() - shown.len();
-    let mut stderr: String = failure.warnings.iter().map(|w| format!("warning: {w}\n")).collect();
+    let mut stderr: String = failure.warnings.iter().map(|w| diagnostic_line("warning", w)).collect();
     if let (false, Some(report)) = (json, &failure.react_compiler) {
         stderr.push_str(&react_compiler_text(report));
     }
-    stderr.extend(shown.iter().map(|e| format!("error: {e}\n")));
+    stderr.extend(shown.iter().map(|e| diagnostic_line("error", e)));
     if omitted > 0 {
         stderr.push_str(&format!("error: and {omitted} more\n"));
     }
@@ -463,7 +499,7 @@ pub(crate) fn render_failure(json: bool, failure: &BuildFailure) -> Outcome {
         if let Some(report) = &failure.react_compiler {
             object.insert("reactCompiler".into(), react_compiler_json(report));
         }
-        format!("{}\n", serde_json::Value::Object(object))
+        json_line(&serde_json::Value::Object(object))
     } else {
         String::new()
     };
@@ -528,5 +564,60 @@ mod tests {
         assert!(many.stderr.ends_with("error: and 3 more\n"));
         assert_eq!(many.code, 1);
         assert!(render_failure(false, &failure(2)).stdout.is_empty());
+    }
+
+    /// A report with the compiler on and the functions `skipped`.
+    fn report_with(skipped: Vec<ferrobase_build::SkippedFunction>) -> ReactCompilerReport {
+        ReactCompilerReport { state: "on".into(), skipped_functions: skipped.len() as u64, skipped, ..ReactCompilerReport::default() }
+    }
+
+    fn skipped(file: &str, name: Option<&str>, reason: &str) -> ferrobase_build::SkippedFunction {
+        ferrobase_build::SkippedFunction {
+            file: file.into(),
+            line: 3,
+            column: 1,
+            reason: reason.into(),
+            name: name.map(Into::into),
+            diagnostics: Vec::new(),
+        }
+    }
+
+    /// A function with no name (a diagnostic outside each function) has the line `file:line:column: reason`.
+    #[test]
+    fn a_skipped_function_with_no_name_has_the_place_and_the_reason() {
+        let text = react_compiler_text(&report_with(vec![skipped("app/a.tsx", None, "a reason")]));
+        assert_eq!(text.lines().nth(1), Some("React Compiler: not compiled: app/a.tsx:3:1: a reason"), "{text}");
+    }
+
+    /// The control characters (C0, DEL, C1) of the file, the name and the reason of a function, and of a warning or
+    /// an error, are escaped in the text, so that a file name cannot write to the terminal of the operator. In the JSON
+    /// the serialiser escapes the C0 characters and [`json_line`] escapes DEL and C1; a parser reads the text as it is.
+    #[test]
+    fn control_characters_of_build_data_are_escaped_in_the_text_and_kept_in_the_json() {
+        let bad = "x\u{1b}[2J\r\t\u{7f}\u{9b}y";
+        let report = report_with(vec![skipped(&format!("app/{bad}.tsx"), Some(bad), &format!("line one\n{bad}"))]);
+        let escaped = r"x\u{1b}[2J\r\t\u{7f}\u{9b}y";
+        let text = react_compiler_text(&report);
+        assert_eq!(
+            text.lines().nth(1),
+            Some(format!("React Compiler: not compiled: app/{escaped}.tsx:3:1: {escaped}: line one {escaped}").as_str()),
+            "{text}"
+        );
+        let warning = Diagnostic::new("w", format!("warned {bad}")).in_file(format!("app/{bad}.tsx")).at(1, 2);
+        let error = Diagnostic::new("e", format!("failed {bad}")).in_file(format!("app/{bad}.tsx"));
+        let failure = BuildFailure { errors: vec![error], warnings: vec![warning], react_compiler: Some(Box::new(report.clone())) };
+        let outcome = render_failure(false, &failure);
+        for line in outcome.stderr.lines() {
+            assert!(!line.chars().any(char::is_control), "a control character in {line:?}");
+        }
+        assert!(outcome.stderr.starts_with(&format!("warning: app/{escaped}.tsx:1:2: warned {escaped}\n")), "{}", outcome.stderr);
+        assert!(outcome.stderr.ends_with(&format!("error: app/{escaped}.tsx: failed {escaped}\n")), "{}", outcome.stderr);
+        let json = render_failure(true, &failure).stdout;
+        assert!(!json.trim_end().chars().any(char::is_control), "{json:?}");
+        assert!(json.contains(r#""name":"x\u001b[2J\r\t\u007f\u009by""#), "{json}");
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["reactCompiler"]["skipped"][0]["name"], bad);
+        assert_eq!(value["warnings"][0]["file"], format!("app/{bad}.tsx"));
+        assert_eq!(value["error"]["message"], format!("failed {bad}"));
     }
 }

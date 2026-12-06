@@ -927,7 +927,8 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
             SourceMaps::None | SourceMaps::Served => None,
         })
         .collect();
-    let cache = cache.as_deref().map(|dir| Cache::new(dir, &outputs, app)).transpose()?.map(Arc::new);
+    let react_compiler = crate::react_compiler::setting(app, *react_compiler)?;
+    let cache = Cache::open(react_compiler, cache.as_deref(), &outputs, app)?;
     let scan = scan_routes(app)?;
     let tsconfig = Tsconfig::load(app)?;
     let public = PublicEnv::load(app, env)?;
@@ -935,7 +936,6 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
     collected.warnings.extend(scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
     collected.warnings.extend(vite_config_warning(app));
     let uniwind = Uniwind::detect(app)?;
-    let react_compiler = crate::react_compiler::setting(app, *react_compiler)?;
     // The build writes into these directories, beside the destinations; a failure deletes them.
     let stage = destination.stage()?;
     let maps_stage = maps_destination.as_ref().map(Destination::stage).transpose()?;

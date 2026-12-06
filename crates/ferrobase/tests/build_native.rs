@@ -387,6 +387,41 @@ fn the_cache_flag_fills_the_cache_and_the_second_build_reads_it() {
     assert_eq!(strip(cold), strip(warm));
 }
 
+/// With the compiler off, by the flag or by the key of `package.json`, the build does not touch the `--cache`
+/// directory: it does not check it, create it or tag it. With both, the state is the one of the flag.
+#[test]
+fn with_the_compiler_off_the_cache_is_not_touched() {
+    let work = tempfile::tempdir().unwrap();
+    let app = compiler_fixture(work.path());
+    let out = work.path().join("native");
+    // A file is a place that the build refuses with the compiler on.
+    let file = work.path().join("file");
+    std::fs::write(&file, "not a directory").unwrap();
+    let file = file.to_str().unwrap();
+    let refused = build_native(&app, &out, &["--platform", "ios", "--plain-js", "--json", "--cache", file]);
+    assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+    assert_eq!(json(&refused)["error"]["code"], "cache_dir_invalid", "{}", stdout(&refused));
+    let new = work.path().join("new");
+    let new = new.to_str().unwrap();
+    for cache in [file, new] {
+        let off = built_plain(&app, &out, &["--no-react-compiler", "--cache", cache]);
+        assert_eq!(off["reactCompiler"]["state"], "off (option)", "{off}");
+    }
+    assert!(!work.path().join("new").exists());
+    let package = app.join("package.json");
+    let mut value: Value = serde_json::from_str(&std::fs::read_to_string(&package).unwrap()).unwrap();
+    value["ferrobase"] = serde_json::json!({ "reactCompiler": false });
+    std::fs::write(&package, value.to_string()).unwrap();
+    for cache in [file, new] {
+        let off = built_plain(&app, &out, &["--cache", cache]);
+        assert_eq!(off["reactCompiler"]["state"], "off (package.json)", "{off}");
+    }
+    assert!(!work.path().join("new").exists());
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "not a directory");
+    let both = built_plain(&app, &out, &["--no-react-compiler"]);
+    assert_eq!(both["reactCompiler"]["state"], "off (option)", "{both}");
+}
+
 /// A bundle step that fails after React Compiler ran keeps the report and the warnings in the JSON error.
 #[test]
 fn a_failed_build_keeps_the_react_compiler_report_and_the_warnings() {

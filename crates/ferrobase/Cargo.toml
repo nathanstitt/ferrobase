@@ -39,6 +39,8 @@ ureq = { version = "2", default-features = false }
 ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
 # `test_id`: the fixed ULIDs of the test rows and users.
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
+# `compiler_bounds`: React Compiler's bounds at zero, for the test of the restart warning of `serve`.
+ferrobase-build = { path = "../ferrobase-build", features = ["test-support"] }
 
 [lints]
 workspace = true

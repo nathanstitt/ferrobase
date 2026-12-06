@@ -857,13 +857,14 @@ fn failure(diagnostics: &[BuildDiagnostic], app: &Path) -> BuildError {
 /// rule refuses, an SWC error (`BuildError::NativeTransform`), Rolldown errors (`BuildError::Native`),
 /// or a cancelled build (`BuildError::Cancelled`).
 ///
-/// `cache` is the React Compiler cache that the caller checked against its output ([`Cache::new`]);
-/// `options.cache` is not read here. The warnings go to `collected`, with the React Compiler report of the last
-/// bundle run, so that the caller has them also after an error.
+/// The React Compiler cache is `options.cache`, checked against `outputs`, the directories that the caller replaces
+/// ([`Cache::open`]: with React Compiler off it is not touched); a refused cache is an error before any other work.
+/// The warnings go to `collected`, with the React Compiler report of the last bundle run, so that the caller has them
+/// also after an error.
 pub(crate) async fn bundle_native(
     app: &Path,
     options: &NativeOptions,
-    cache: Option<Arc<Cache>>,
+    outputs: &[&Path],
     collected: &mut Collected,
 ) -> Result<NativeBundle, BuildError> {
     if options.cancel.is_cancelled() {
@@ -871,6 +872,8 @@ pub(crate) async fn bundle_native(
     }
     let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
     let app = app.as_path();
+    let react_compiler = crate::react_compiler::setting(app, options.react_compiler)?;
+    let cache = Cache::open(react_compiler, options.cache.as_deref(), outputs, app)?;
     let target = ClientTarget::Native(options.platform);
     let scan = scan_routes_for(app, target)?;
     let tsconfig = Tsconfig::load(app)?;
@@ -879,7 +882,6 @@ pub(crate) async fn bundle_native(
     let defines = client_defines(target, &native_name, &public);
     let entry_code = entry_module(&scan.routes);
     let worklets_version = worklets_version(app)?;
-    let react_compiler = crate::react_compiler::setting(app, options.react_compiler)?;
     let uniwind = Uniwind::detect(app)?;
     let css_entries = Arc::default();
     let styles = Arc::default();

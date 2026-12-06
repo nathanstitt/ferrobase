@@ -44,7 +44,7 @@
 //! cache then removes no temporary file. A write that fails is a warning, never an error of the build.
 //!
 //! **The directory** is checked before the build writes anything ([`Cache::new`]), created, checked again, and
-//! tagged with `CACHEDIR.TAG`. It may be inside the app root (`<app>/.cache`): each scan of an app skips a tagged
+//! tagged with `CACHEDIR.TAG`. A build with React Compiler off does not touch it ([`Cache::open`]). It may be inside the app root (`<app>/.cache`): each scan of an app skips a tagged
 //! directory, so no entry becomes an input of the class scan or of the fingerprint.
 //!
 //! **Size.** Nothing removes old entries: the directory grows until the user deletes it (D9).
@@ -56,7 +56,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        Mutex, PoisonError,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -64,6 +64,7 @@ use std::{
 use ferrobase_react_compiler::{CompilerDiagnostic, LIMIT_REASON, Outcome, PANIC_REASON, Skipped};
 use sha2::{Digest, Sha256};
 
+use super::Setting;
 use crate::diagnostic::Diagnostic;
 use crate::error::BuildError;
 use crate::output::{hex, put as put_field};
@@ -76,7 +77,7 @@ pub(crate) const CACHE_FORMAT: u32 = 1;
 /// `react_compiler.rs`, this file and `native/worklet_sites.rs`. The test `the_step_version_follows_the_source_of_the_step`
 /// (`tests/react_compiler_cache.rs`) records the hash of these files for each version, and fails when they change and
 /// this number does not.
-pub(crate) const STEP_VERSION: u32 = 4;
+pub(crate) const STEP_VERSION: u32 = 5;
 
 /// The start of the name of a temporary file of a write.
 const TEMP_PREFIX: &str = ".tmp-";
@@ -284,6 +285,19 @@ pub(crate) struct Cache {
 }
 
 impl Cache {
+    /// The cache of a build with the setting `setting` and the cache directory `dir` (none for no cache): with React
+    /// Compiler off there is no cache, and `dir` is not checked, created or tagged; else [`Cache::new`].
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Cache::new`].
+    pub(crate) fn open(setting: Setting, dir: Option<&Path>, outputs: &[&Path], app: &Path) -> Result<Option<Arc<Self>>, BuildError> {
+        match (setting, dir) {
+            (Setting::On, Some(dir)) => Ok(Some(Arc::new(Self::new(dir, outputs, app)?))),
+            (Setting::Off(_), _) | (_, None) => Ok(None),
+        }
+    }
+
     /// The cache in `dir` for the build of the app `app` (canonical) whose outputs are `outputs` (the output
     /// directory, and the source map directory when there is one). Checks the directory, creates it, checks it again
     /// and tags it ([`TAG_NAME`]), so that no scan of a build reads it ([`is_tagged`]). A directory that cannot be

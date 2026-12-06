@@ -13,7 +13,6 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
 use sha2::{Digest, Sha256};
@@ -30,7 +29,7 @@ use crate::error::{BuildError, Collected, FailedBuild, io};
 use crate::output::{
     Destination, FileEntry, MANIFEST_LIMIT, ManifestError, ManifestReader, PIPELINE_VERSION, digest_tree, hex, put, write_json,
 };
-use crate::react_compiler::{Build, ReactCompilerReport, cache::Cache};
+use crate::react_compiler::{Build, ReactCompilerReport};
 
 /// The `formatVersion` of `native.json` that this crate writes and reads.
 pub const NATIVE_FORMAT_VERSION: u32 = 1;
@@ -198,10 +197,9 @@ async fn build_native_in_span(
     collected: &mut Collected,
 ) -> Result<NativeOutput, BuildError> {
     let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
-    // The destination and the cache are refused before any work.
+    // The destination is refused before any work; `bundle_native` refuses the cache first.
     let destination = Destination::native_output(out, &app)?;
-    let cache = options.cache.as_deref().map(|dir| Cache::new(dir, &[out], &app)).transpose()?.map(Arc::new);
-    let bundle = bundle_native(&app, options, cache, collected).await?;
+    let bundle = bundle_native(&app, options, &[out], collected).await?;
     let launch = options.bytecode.launch();
     let copies = asset_copies(&bundle.assets, options.platform)?;
     // A failed step deletes the stage, so the output stays as it was. The one await from here on is the

@@ -949,6 +949,55 @@ fn serve_fills_the_cache_of_its_data_directory() {
     assert!(line.contains("cache_hits=4") && line.contains("cache_misses=0"), "{line}");
 }
 
+/// A copy of the React Compiler fixture of the build crate in `app`, with the example's `node_modules`.
+fn compiler_app_in(app: &Path) {
+    copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../ferrobase-build/tests/fixture-react-compiler"), app);
+    std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.join("node_modules")).unwrap();
+}
+
+/// The `WARN` lines of a log.
+fn warnings_of(log: &str) -> Vec<&str> {
+    log.lines().filter(|l| l.contains(" WARN ")).collect()
+}
+
+/// Asserts that `log` has one warning, the refused cache with its code and its reason, and that the build ran with
+/// no cache (the compiler on, no entry read or written).
+fn assert_one_cache_warning(log: &str, reason: &str) {
+    let warnings = warnings_of(log);
+    assert_eq!(warnings.len(), 1, "{log}");
+    assert!(warnings[0].contains("code=cache_dir_invalid") && warnings[0].contains(reason), "{log}");
+    let line = log.lines().find(|l| l.contains("react compiler")).unwrap_or_else(|| panic!("no log line of the compiler: {log}"));
+    for field in ["state=on", "compiled_files=3", "cache_hits=0", "cache_misses=0"] {
+        assert!(line.contains(field), "{field} is not in: {line}");
+    }
+}
+
+/// A file at `<data>/cache` does not stop `serve`: one warning, and the build runs with no cache.
+#[test]
+fn serve_starts_with_no_cache_when_a_file_is_at_the_cache_place() {
+    let app = tempfile::tempdir().unwrap();
+    compiler_app_in(app.path());
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(data.path().join("cache"), "a file").unwrap();
+    let log = log_of_a_start(app.path(), data.path());
+    assert_one_cache_warning(&log, "it is a file, not a directory");
+    assert_eq!(std::fs::read_to_string(data.path().join("cache")).unwrap(), "a file");
+}
+
+/// A data directory whose `cache` is a place that the cache check refuses and the output check does not (the app
+/// directory itself: `--app <dir>/cache --data <dir>`) does not stop `serve`: one warning, and the build runs with no
+/// cache, so nothing is written into the app. (A data directory inside a source directory of the app, as `public/`
+/// or `node_modules/`, is refused for the web output `<data>/web` before the cache, as before the cache existed.)
+#[test]
+fn serve_starts_with_no_cache_when_the_cache_place_is_refused() {
+    let data = tempfile::tempdir().unwrap();
+    let app = data.path().join("cache");
+    compiler_app_in(&app);
+    let log = log_of_a_start(&app, data.path());
+    assert_one_cache_warning(&log, "it is the app directory or around it");
+    assert!(!app.join("react-compiler").exists() && !app.join("CACHEDIR.TAG").exists(), "{log}");
+}
+
 /// The `ready` of a `hello` from alice.
 async fn ready_of_alice(server: &Server) -> serde_json::Value {
     let mut client = Client::connect_raw(server.port()).await;

@@ -55,8 +55,8 @@ The server binds to 127.0.0.1. The build of the web app runs inside the binary, 
 | `--time-limit <s>` | Stop after this many seconds (a decimal is allowed; `0` is no limit; default 600). |
 | `--max-memory <MB>` | A soft memory limit (see below). Default: none. |
 | `--json` | Print the result as one JSON object. |
-| `--no-react-compiler` | Do not run React Compiler. The key `"ferrobase": { "reactCompiler": false }` of `package.json` does the same for each command. Default: React Compiler runs. |
-| `--cache <dir>` | Keep the output of React Compiler for each file in this directory, and read it in the next build. Default: no cache. See "The React Compiler cache" below. |
+| `--no-react-compiler` | Do not run React Compiler. The key `"ferrobase": { "reactCompiler": false }` of `package.json` does the same for each command. With the flag and the key, the state is `off (option)`. Default: React Compiler runs. |
+| `--cache <dir>` | Keep the output of React Compiler for each file in this directory, and read it in the next build. A relative path starts at the current directory, not at `--app`. Default: no cache. See "The React Compiler cache" below. |
 
 The command reads no environment variable for React Compiler or for its cache.
 
@@ -66,6 +66,7 @@ The build does not use Rolldown's module cache. `--cache` is only for the output
 
 - The cache directory is trusted input. A person who can write it can put any code into the build. Each entry has a check line, but the check finds only damage, not an attack. Keep the directory private to the user that builds. Restoring a cache in CI (for example from an earlier job) is a trust decision: restore only a cache that your own builds wrote.
 - Nothing removes old entries. The directory grows until you delete it.
+- When React Compiler is off (the flag or the key of `package.json`), the build does not use the directory: it does not check it, create it or tag it.
 - The build tags the directory with `CACHEDIR.TAG`. No scan of the build (the Tailwind and uniwind class scan, the fingerprint) reads a tagged directory, so the directory can be in the app root (for example `<app>/.cache`). It cannot be in `app/`, `lib/`, `packages/`, `public/` or `node_modules/`, or in or around the output.
 - The compiler has three counters for the whole process, and each has a limit. Before and after each compile, the build reads the counters. When a counter is at half of its range (2^30 or 2^31 steps; one compile uses some hundreds, and a `build` never comes near it), the process stops compiling, and it discards the result of a compile that went past that point. The build then gives the warning `react_compiler_restart`: restart the process. The build gives this warning one time, not one time for each file. `serve` writes it as one line of its log at the level `warn` (`code=react_compiler_restart`); then restart the server. The files that the process did not compile get no cache entry, so the next process compiles them.
 
@@ -950,7 +951,7 @@ Flags of `serve`:
 
 The server has no limit for each client address. Put that limit in the reverse proxy in front of the server.
 
-`serve` has no flag for React Compiler. It reads the key `"ferrobase": { "reactCompiler": false }` of `package.json`. When `serve` builds the web app (not with `--prebuilt`), it writes the output to `<data>/web` and keeps the React Compiler cache in `<data>/cache`. The next start reads the cache. The log has one line `react compiler` at the level `info` with `state`, `compiled_files`, `skipped_functions`, `failed_files`, `cache_hits` and `cache_misses`. Each warning of the build is one line at the level `warn`. Only the web build reads `<data>/cache`: the database is in `<data>/db`. You can delete `<data>/cache` while the server is stopped; the next start compiles each file again. The cache directory is trusted input, as for `build`: keep the data directory private.
+`serve` has no flag for React Compiler. It reads the key `"ferrobase": { "reactCompiler": false }` of `package.json`. When `serve` builds the web app (not with `--prebuilt`), it writes the output to `<data>/web` and keeps the React Compiler cache in `<data>/cache`. The next start reads the cache. The log has one line `react compiler` at the level `info` with `state`, `compiled_files`, `skipped_functions`, `failed_files`, `cache_hits` and `cache_misses`. Each warning of the build is one line at the level `warn`. Only the web build reads `<data>/cache`: the database is in `<data>/db`. You can delete `<data>/cache` while the server is stopped; the next start compiles each file again. The cache directory is trusted input, as for `build`: keep the data directory private. When the build refuses `<data>/cache` (`cache_dir_invalid`: for example, a file has that name, or the app directory is `<data>/cache`), the server starts all the same: the log has one line at the level `warn` with `code=cache_dir_invalid` and the reason, and the build runs with no cache.
 
 ## Restore a data directory: `ferrobase data new-id`
 
@@ -961,6 +962,8 @@ ferrobase data new-id --data <dir>
 Run it after you restore a data directory from a backup by hand (a copy of the files), before the server starts again. It writes a new random database id. Every session then changes, and every client takes full snapshots at its next connect.
 
 Without it, the commit numbers of the restored database go back, and a client that reconnects can get a delta that misses changes: it keeps stale rows, and it does not learn that they are stale. The command refuses a data directory that a server holds. `--json` prints the old and the new id as one JSON document.
+
+A restored data directory also holds `<data>/cache`, the React Compiler cache. It is trusted input: who wrote it can put any code into the next build. If you restore from a copy that you do not trust, delete `<data>/cache` before the server starts. The next start compiles each file again.
 
 ## Sync errors
 

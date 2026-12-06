@@ -785,6 +785,56 @@ fn a_cache_directory_inside_the_output_is_refused_before_the_build_writes() {
     assert!(!target.exists());
 }
 
+/// With the compiler off, by the flag or by the key of `package.json`, the build does not touch the `--cache`
+/// directory: it does not check it, create it or tag it.
+#[test]
+fn with_the_compiler_off_the_cache_is_not_touched() {
+    let app = compiler_fixture();
+    let work = tempfile::tempdir().unwrap();
+    let target = work.path().join("web");
+    // A file is a place that the build refuses with the compiler on.
+    let file = work.path().join("file");
+    std::fs::write(&file, "not a directory").unwrap();
+    let file = file.to_str().unwrap();
+    let refused = build(app.path(), &target, &["--json", "--cache", file]);
+    assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+    assert_eq!(json(&refused)["error"]["code"], "cache_dir_invalid", "{}", stdout(&refused));
+    let new = work.path().join("new");
+    let new = new.to_str().unwrap();
+    for cache in [file, new] {
+        let off = built(app.path(), &target, &["--no-react-compiler", "--cache", cache]);
+        assert_eq!(off["reactCompiler"]["state"], "off (option)", "{off}");
+    }
+    assert!(!work.path().join("new").exists());
+    set_react_compiler_key(app.path(), false);
+    for cache in [file, new] {
+        let off = built(app.path(), &target, &["--cache", cache]);
+        assert_eq!(off["reactCompiler"]["state"], "off (package.json)", "{off}");
+    }
+    assert!(!work.path().join("new").exists());
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "not a directory");
+}
+
+/// Sets `"ferrobase": { "reactCompiler": on }` in the `package.json` of `app`.
+fn set_react_compiler_key(app: &Path, on: bool) {
+    let package = app.join("package.json");
+    let mut value: Value = serde_json::from_str(&std::fs::read_to_string(&package).unwrap()).unwrap();
+    value["ferrobase"] = serde_json::json!({ "reactCompiler": on });
+    std::fs::write(&package, value.to_string()).unwrap();
+}
+
+/// With the flag and the key of `package.json` both off, the state is the one of the flag: `off (option)`.
+#[test]
+fn the_flag_and_the_key_both_off_give_the_state_of_the_flag() {
+    let app = compiler_fixture();
+    set_react_compiler_key(app.path(), false);
+    let out = tempfile::tempdir().unwrap();
+    let key = built(app.path(), &out.path().join("key"), &[]);
+    assert_eq!(key["reactCompiler"]["state"], "off (package.json)", "{key}");
+    let both = built(app.path(), &out.path().join("both"), &["--no-react-compiler"]);
+    assert_eq!(both["reactCompiler"]["state"], "off (option)", "{both}");
+}
+
 #[test]
 fn more_than_20_skipped_functions_are_counted() {
     let app = compiler_fixture();
@@ -872,7 +922,7 @@ fn the_help_of_build_and_build_native_names_the_react_compiler_flags() {
           Do not run React Compiler. The key \"ferrobase\": { \"reactCompiler\": false } of package.json does the same for each command
 ";
     let cache = "      --cache <DIR>
-          Keep the output of React Compiler for each file in this directory, and read it in the next build. The directory must be outside --out and outside the app's sources. Protect it as you protect the source
+          Keep the output of React Compiler for each file in this directory, and read it in the next build. The directory must be outside --out and outside the app's sources. Protect it as you protect the source. A relative path starts at the current directory, not at --app
 ";
     for command in ["build", "build-native"] {
         assert_eq!(help_lines(command, "--no-react-compiler"), no_compiler, "{command}");

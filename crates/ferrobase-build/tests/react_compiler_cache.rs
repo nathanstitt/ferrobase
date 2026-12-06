@@ -413,6 +413,9 @@ const STEP_RECORDED: &[(u32, &str)] = &[
     // 4: the bounds of the real counters in place of the byte budget; a cache path with the names on disk; no lock
     // support and own temporary files; tests of `original_column`.
     (4, "c814a6d6099b9191ee3b2cd1d2a817658729c442b8152b5341ece430221ad4f8"),
+    // 5: no cache when React Compiler is off (`Cache::open`); the bounds of a step from `compiler_bounds` with the
+    // feature `test-support`.
+    (5, "260c9cfd253600e025ccbae909a978a425c3c7225cd751956fe2bd1f38990463"),
 ];
 
 /// SHA-256 over, for each file of [`STEP_FILES`] below `root`, its path and a line end, then the SHA-256 of its bytes

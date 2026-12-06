@@ -66,7 +66,8 @@ enum Command {
         #[arg(long)]
         no_react_compiler: bool,
         /// Keep the output of React Compiler for each file in this directory, and read it in the next build. The
-        /// directory must be outside --out and outside the app's sources. Protect it as you protect the source.
+        /// directory must be outside --out and outside the app's sources. Protect it as you protect the source. A
+        /// relative path starts at the current directory, not at --app.
         #[arg(long, value_name = "DIR")]
         cache: Option<PathBuf>,
     },
@@ -115,7 +116,8 @@ enum Command {
         #[arg(long)]
         no_react_compiler: bool,
         /// Keep the output of React Compiler for each file in this directory, and read it in the next build. The
-        /// directory must be outside --out and outside the app's sources. Protect it as you protect the source.
+        /// directory must be outside --out and outside the app's sources. Protect it as you protect the source. A
+        /// relative path starts at the current directory, not at --app.
         #[arg(long, value_name = "DIR")]
         cache: Option<PathBuf>,
     },

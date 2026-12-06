@@ -774,6 +774,11 @@ impl Step {
             }
         }
         let react = node_package_root(app, "react").map_err(|(path, source)| BuildError::Io { action: "read", path, source })?;
+        // A test of a whole build sets the bounds of its thread to zero (`compiler_bounds`, feature `test-support`).
+        #[cfg(feature = "test-support")]
+        let bounds = crate::compiler_bounds::current();
+        #[cfg(not(feature = "test-support"))]
+        let bounds = Bounds::SAFE;
         Ok(Self {
             app: app.to_path_buf(),
             packages,
@@ -782,7 +787,7 @@ impl Step {
             react,
             react_of_dir: Mutex::new(BTreeMap::new()),
             cache,
-            bounds: Bounds::SAFE,
+            bounds,
             tally: Mutex::new(Tally::default()),
         })
     }
