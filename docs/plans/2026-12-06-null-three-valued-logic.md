@@ -36,12 +36,12 @@ Each decision is the owner's to overturn. "Cost" is the effect if the decision i
 
 | # | Decision | Reason | Cost if wrong |
 |---|---|---|---|
-| D1 | The client removes a null literal from the list of `inArray` at each depth. The spec (7.1) says: at an odd depth the whole `inArray` becomes true. | TanStack DB rc.1.6 removes null items from a constant list before it evaluates (`query/compiler/evaluators.ts`, case `in`). So `not(inArray(f, ['x', null]))` keeps a row where `f` is `'y'`. With the rule of the spec the server sends no such row, and proof 4 of spec section 9 fails. Task 1 pins this fact in a test. | If a later version of TanStack DB changes the fact, the fact test of Task 1 fails and names the line to change (`foldList` in `fold.ts`). |
-| D2 | The proof of spec 3.3 ("never allows more") covers trees with no `Masked` operand and no `_exists`. | The statement of 3.3 is false for two forms. (a) `IsNull(Masked)`: a field read rule that is true today and unknown tomorrow hides the field, so `_is_null: true` on it starts to match. No value leaks: the field is hidden. (b) `_not` of `_exists`: a pair "null equals null" matches today and not tomorrow, so `not(exists(..))` becomes true. The spec (3.1) fixes `_exists` as two-valued, so the plan follows 3.1. Task 5 and Task 6 pin (a) and (b) in tests, and the README states (b). | A rule `not(exists(..))` whose pair compares two fields that can be null allows more than today. Task 1 lists each rule of the repository; none has this form. |
+| D1 | The client removes a null literal from the list of `inArray` at each depth. The owner approved this, and spec 7.1 now says the same. | TanStack DB rc.1.6 removes null items from a constant list before it evaluates (`query/compiler/evaluators.ts`, case `in`). So `not(inArray(f, ['x', null]))` keeps a row where `f` is `'y'`. A fold to "true" at an odd depth would send no such row, and proof 4 of spec section 9 would fail. Task 1 pins this fact in a test. | If a later version of TanStack DB changes the fact, the fact test of Task 1 fails and names the line to change (`foldList` in `fold.ts`). |
+| D2 | The owner's ruling (spec 3.1, 3.3, section 5): a pair of `_on` keeps the null-safe comparison of today, so `_exists` gives the result of today. The proof of 3.3 has two tests: pure trees (row rules without `_exists`, and field rules, which are always pure) in Task 5; rule trees with `_exists`, and `_not` over `_exists`, in Task 6. A filter on a field with a read rule (`Masked`) is outside the claim: Task 5 pins its stated behavior in a test. | A pair that used the equality of `_eq` would make `not(exists(..))` allow more (the bookings example of spec 3.3). | The pair has its own SQL (`pair_equal_sql`), apart from `equal_sql`. If one changes and the other must follow, the property test of `tests/exists.rs` fails. |
 | D3 | The client's trees (`Expr` in `protocol.ts`, `RuleExpr` in `schema.ts`) get the node `{ isNull: operand }`. | Section 7.1 gives `isNull(f)` and `eq(f, null)` two meanings. Today the two are one tree. | None: the tree is internal. |
 | D4 | The fold of section 7.1 is in `translateWhere` and `compileFilter`, where the fold of two literals is today. `toWire` refuses a tree that holds a null literal. | `holds` reads the same tree as `toWire`. One tree with one meaning needs no second fold. | None seen. |
 | D5 | The three-valued type `Truth` stays private in `expr.rs`. A test reads the three values through the public `eval`: true is `eval(e)`, false is `eval(Not(e))`, unknown is neither. | The spec says "No other type changes". | A tree at exactly `MAX_NODES` cannot be wrapped in `Not`. The generators make small trees. |
-| D6 | `ExprError::NullOrdering` becomes `ExprError::NullLiteral { operator }` for the six comparisons, with today's message. A new `ExprError::NullInList` has the message `a list cannot hold null: use "_is_null"`. A null in an `_exists` pair is refused by `RowRule::check` with `a pair of "_on" cannot hold null: use "_is_null"`. | The spec says "one error for each operator"; the operator is the field of one variant. | A caller that matches on `NullOrdering` does not compile. There is none outside the crate's tests. |
+| D6 | `ExprError::NullOrdering` becomes `ExprError::NullLiteral { operator }` for the six comparisons, with today's message. A new `ExprError::NullInList` has the message `a list cannot hold null: use "_is_null"`. A null literal in an `_exists` pair is refused by the reader and by `RowRule::check` with `a pair of "_on" cannot hold a null literal: compare with a field of the row or a user value`. | The spec says "one error for each operator"; the operator is the field of one variant. | A caller that matches on `NullOrdering` does not compile. There is none outside the crate's tests. |
 | D7 | A tree built in Rust that holds `Value(Null)` and did not go through `check` gets the plain three-valued result: the comparison is unknown. The tree does not fail closed as a whole. | A comparison with null is unknown by the rule of 3.1, and unknown is "not true" at the top. `eval` and `to_sql` agree with no special case. | `Or(Eq(f, null), Eq(g, 1))` in an unchecked tree is true when `g` is 1. `check` refuses the tree first on each path that takes input. |
 | D8 | `_in` with an empty list on a null field is unknown. On a field that is not null it is false. | The table of 3.1 puts "the field is null" first, and TanStack DB does the same. | `not(inArray(f, []))` shows no row where `f` is null. That is TanStack DB's result. |
 | D9 | `rule_passes` (the SQL path of a write rule with `_exists`) reads `NULL` as "denied". Today `NULL` is a `storage` error. | Section 3.2. | None. |
@@ -71,7 +71,7 @@ Each line names an input that the spec implies and that no proof of spec section
 | 3 | — | `client/src/schema.ts`, `client/tests/schema.test.ts`, `schema-types.test.ts`, `readme-rules.test.ts` (only if a README block uses a null literal) |
 | 4 | — | `crates/ferrobase-data/src/expr.rs`, `wire.rs`, `rule.rs`, `order.rs`, `schema.rs` (`replace_fields`); `tests/wire.rs`, `tests/order.rs`, `tests/schema.rs`, `tests/expr_differential.rs`, each Rust fixture with a null in a list or in `_on` |
 | 5 | `crates/ferrobase-data/tests/support/two_valued.rs` | `crates/ferrobase-data/src/expr.rs`; `tests/expr_differential.rs`; `client/tests/collection.test.ts` |
-| 6 | `crates/ferrobase-sync/tests/null_rules.rs` | `crates/ferrobase-data/src/rule_sql.rs`, `database.rs` (`rule_passes`, the doc of `delta_statement`), `schema.rs` (doc comments); `tests/exists.rs`, `tests/delta.rs`, `tests/masked_query.rs`; `client/tests/aggregate.test.ts`, `client/tests/rules.test.ts` |
+| 6 | `crates/ferrobase-sync/tests/null_rules.rs` | `crates/ferrobase-data/src/rule_sql.rs` (doc comments), `database.rs` (`rule_passes`, the doc of `delta_statement`), `schema.rs` (doc comments); `tests/exists.rs`, `tests/delta.rs`, `tests/masked_query.rs`; `client/tests/aggregate.test.ts`, `client/tests/rules.test.ts` |
 | 7 | `crates/ferrobase-data/tests/fixtures/null_vectors.json`, `client/tests/null-vectors.test.ts`, `client/tests/null-fold.test.ts`, `client/tests/null-trees.ts` | `crates/ferrobase-data/tests/expr_differential.rs`, `client/tests/collection.test.ts` |
 | 8 | — | `crates/ferrobase-sync/src/protocol.rs`, `crates/ferrobase-data/src/schema.rs`, `client/src/protocol.ts`, `client/src/schema.ts`, `crates/ferrobase/core/schema.compiled.json`, each fixture with `"formatVersion": 3` or protocol `4` |
 | 9 | — | `README.md`, the two specs, `crates/ferrobase/tests/readme.rs` |
@@ -112,7 +112,7 @@ This task answers spec section 10. The plan's author already read the code; the 
 |---|---|
 | 1. Places that put a condition into SQL | `Collection::query_sql` (`schema.rs`): the filter in a `WHERE`, and each read rule of a masked field in `CASE WHEN <rule> THEN <column> ELSE NULL END`. `Expr::operand_sql` (`expr.rs`): the same `CASE WHEN` for a `Masked` operand. `Database::condition` (`database.rs`): `(<read rule>) AND (<filter>)` in a `WHERE`. `select_statement`, `end_value_statement`, the id-chunk statement, the `ROW_NUMBER` statement of an expansion, the key read (`AND r."f" IN (SELECT value FROM json_each(?))`) and `CheckedAggregate::statement` (`aggregate.rs`): each puts that text in a `WHERE`. `delta_statement`: `(<condition>) AS "__visible"` in the select list; `changed_rows` reads it with `visible.unwrap_or(0) == 0`, so `NULL` is "not visible" today. `rule_passes`: `SELECT <condition>`; `NULL` is a `storage` error today (D9). `rule_sql.rs`: `tree_sql` (`AND`, `OR`, `NOT` over parts), `exists_sql` (pairs in the `WHERE` of the subquery). |
 | 2. Places that negate a condition outside the engine | In SQL: none. `NOT` is only in `Expr::condition_sql` (`Ne`, `Not`) and `tree_sql` (`Not`). In Rust: `check_field_writes` (`!rule.eval(..)`), `Collection::statically_hidden` (`!rule.eval(..)`), `changed_rows` (above). Each negates the `bool` of `eval`, which is "not true". `event_with` (`matching.rs`) compares "visible before" with "visible after", both `bool`. |
-| 3. Callers of `equal_sql`, `compare`, `equal` | `equal_sql`: `rule_sql.rs`, `pair_sql` (a rule; it does not need "null equals null"). `compare`: `order.rs`, `compare_term` and `compare_rows` (a sort; null is handled before the call, so it needs nothing from `equal`). `equal`: only `expr.rs`. |
+| 3. Callers of `equal_sql`, `compare`, `equal` | `equal_sql`: `rule_sql.rs`, `pair_sql` (a pair of `_on`; it needs "null equals null": decision D2, so Task 5 gives it `pair_equal_sql`). `compare`: `order.rs`, `compare_term` and `compare_rows` (a sort; null is handled before the call, so it needs nothing from `equal`). `equal`: only `expr.rs`. |
 | 4. Rules of the repository | `crates/ferrobase/core/schema.ts`, `example/packages/notes/schema.ts`, `client/tests/fixtures/*/schema.ts`, `crates/ferrobase-sync/src/test_support.rs`: no rule uses `ne`, `not` or a field against a field. `tickets.read` uses `inList(ticket.state, ['open', 'closed'])` with no `not`: no change. Each `exists` pair compares a required field. List each rule with "before" and "after" in the facts file; search again, do not copy this line. |
 | 5. Values of two kinds in TanStack DB | See the test below. |
 | 6. Range conditions | D15. |
@@ -573,7 +573,7 @@ A compiled schema never holds `null` in an `_in` list or in `_on`. Task 4 makes 
 |---|---|
 | `eq`, `ne`, `lt`, `lte`, `gt`, `gte` with `null` on a side | `compares null with "<operator>"; use isNull(x), or not(isNull(x))` |
 | `inList(f, [.., null])` | `inList: the list holds null; use isNull(x), or not(isNull(x))` |
-| `exists(other, (o) => eq(o.kind, null))` | `exists: a pair compares with null; use isNull(x), or not(isNull(x))` |
+| `exists(other, (o) => eq(o.kind, null))` | `exists: a pair cannot hold a null literal: compare with a field of the row or a user value` |
 
 The builder functions `eq` and `ne` still accept `null` when they are called: `compileFilter` uses the same functions, and a filter folds a null (Task 2). `finishRule` makes the refusal for a rule. The type of `inList` refuses `null` at compile time; the run-time check is for JavaScript callers.
 
@@ -589,12 +589,13 @@ The builder functions `eq` and `ne` still accept `null` when they are called: `c
         expect(() => schemaWith(rule)).toThrow(`compares null with "${operator}"; use isNull(x), or not(isNull(x))`)
     })
 
-    it('a rule with inList and null, and an exists pair with null, are refused with the isNull hint', () => {
+    it('a rule with inList and null, and an exists pair with null, are refused, each with its hint', () => {
         expect(() => schemaWith((row: { title: never }) => inList(row.title, ['a', null] as never))).toThrow(
             'inList: the list holds null; use isNull(x), or not(isNull(x))'
         )
+        // A pair has no test for null, so its hint does not name isNull.
         expect(() => schemaWithExists((other: { kind: never }) => eq(other.kind, null))).toThrow(
-            'exists: a pair compares with null; use isNull(x), or not(isNull(x))'
+            'exists: a pair cannot hold a null literal: compare with a field of the row or a user value'
         )
     })
 
@@ -624,7 +625,7 @@ Expected: FAIL. `eq(row.title, null)` compiles to `_is_null: true`; the `@ts-exp
         }
 ```
 
-and call `checkField(item, 'in')` for each item of an `in` list. In the `exists` branch of `finishRule`, before `checkField(value, 'eq')`: `if ('value' in value && value.value === null) fail('uses exists: a pair compares with null; use isNull(x), or not(isNull(x))')`. The full messages are `collection "<name>": the <rule> rule uses inList: the list holds null; …` and `… rule uses exists: a pair compares with null; …`; the tests match the part of the table with `toThrow(substring)`. Change the type and the doc of `inList` (`An empty list is always false.`). The test that asserts `compares null with "lt"; use eq or ne` changes to the new text.
+and call `checkField(item, 'in')` for each item of an `in` list. In the `exists` branch of `finishRule`, before `checkField(value, 'eq')`: `if ('value' in value && value.value === null) fail('uses exists: a pair cannot hold a null literal: compare with a field of the row or a user value')`. The full messages are `collection "<name>": the <rule> rule uses inList: the list holds null; …` and `… rule uses exists: a pair cannot hold a null literal: …`; the tests match the part of the table with `toThrow(substring)`. Change the type and the doc of `inList` (`An empty list is always false.`). The test that asserts `compares null with "lt"; use eq or ne` changes to the new text.
 
 - [ ] **Step 4: Run** `cd /Users/nas/code/ferrobase-null/client && pnpm exec vitest run && pnpm exec tsc --noEmit && cd ../example && pnpm exec tsc --noEmit`
 Expected: PASS. `grep -rn "null" /Users/nas/code/ferrobase-null/client/tests/fixtures/*/schema.ts /Users/nas/code/ferrobase-null/example/packages/*/schema.ts /Users/nas/code/ferrobase-null/crates/ferrobase/core/schema.ts` shows no rule with a null literal (say what each hit is).
@@ -682,14 +683,14 @@ pub enum ExprError {
 |---|---|
 | Reader, `_is_null: true` / `false` | `IsNull(left)` / `Not(IsNull(left))`, for a field and for a user value |
 | Reader, `_in` / `_nin` list with `null` | refused: `a list cannot hold null: use "_is_null"` |
-| Reader, `_on` pair with `null` | refused: `a pair of "_on" cannot hold null: use "_is_null"` |
+| Reader, `_on` pair with `null` | refused: `a pair of "_on" cannot hold a null literal: compare with a field of the row or a user value` |
 | Writer, `IsNull(x)` / `Not(IsNull(x))` | `_is_null: true` / `false` |
 | Writer, a comparison with `Value(Null)` | error `a comparison with null has no JSON form` (replaces `an ordering with null has no JSON form`; `Eq` and `Ne` with null no longer write `_is_null`) |
 | Writer, `In` with `Null` in the list | error `a list with null has no JSON form` |
 | Writer, `IsNull` of a `Masked` | error `a masked operand has no JSON form`; of another node: `the tree is not valid` |
 | `check_condition` | `IsNull(a)`: `a` must be `Field`, `User` or `Masked` (else `IsNullNeedsAnOperand`), then `a.check_operand()` |
 | `check_names` | `Value(Null)` as an operand of each of the six comparisons: `NullLiteral { operator }`. A `Null` in the list of `In`: `NullInList`. `IsNull(a)`: `a.check_names(..)` (a `json` field is refused, as today for `_is_null`) |
-| `RowRule::check` | a pair with `Operand::Value(Scalar::Null)`: `a pair of "_on" cannot hold null: use "_is_null"` |
+| `RowRule::check` | a pair with `Operand::Value(Scalar::Null)`: the same message as the reader. A pair whose row field is null at run time is not refused: it matches a null of the other table, as today (D2) |
 | `window_range` | `is_null` is `Expr::IsNull(field())` |
 | `replace_fields` | `Expr::IsNull(a) => Expr::IsNull(boxed(a))` |
 | `node_count` | `IsNull(a)`: `1 + a.node_count()` |
@@ -700,7 +701,9 @@ pub enum ExprError {
 `crates/ferrobase-data/tests/wire.rs`:
 - table R, new rows, each asserted as an exact `Expr`: `{"a":{"_is_null":true}}` → `IsNull(Field(a))`; `{"a":{"_is_null":false}}` → `Not(IsNull(Field(a)))`; `{"_not":{"a":{"_is_null":true}}}` → `Not(IsNull(Field(a)))`; `{"_user":{"id":{"_is_null":true}}}` → `IsNull(User(id))`. Change the row `{"a":{"_nin":[null,1]}}` to `{"a":{"_nin":[2,1]}}` → `Not(In(Field(a),[2,1]))`.
 - table X, new rows: `{"a":{"_in":[1,null]}}`, `{"a":{"_nin":[null]}}` → `a list cannot hold null: use "_is_null"`.
-- `exists_is_read`: the case `_on` with `{"kind": null}` becomes a refusal: `a pair of "_on" cannot hold null: use "_is_null"`.
+- `exists_is_read`: the case `_on` with `{"kind": null}` becomes a refusal: `a pair of "_on" cannot hold a null literal: compare with a field of the row or a user value`.
+
+`crates/ferrobase-data/tests/exists.rs`, `null_equals_null_on_either_side_and_on_both`: the three cases with a field of the row stay as they are (a pair is null-safe). The case `("admin", literal(Scalar::Null))` becomes a refusal: `RowRule::check` of that rule gives an error whose text contains `a pair of "_on" cannot hold a null literal` (if the helper `rule()` calls `check` and unwraps, build the `RowRule` in the test without the helper). The generators of the file (`operand`, `pure`) make no null literal after this task: filter `Scalar::Null` out of the literals, and keep null cells in the tables.
 - `write_refuses_what_has_no_form`: `Eq(Field(a), Value(Null))`, `Ne(Value(Null), Field(a))`, `Lt(Field(a), Value(Null))` → `a comparison with null has no JSON form`; `In(Field(a), [Null])` → `a list with null has no JSON form`; `IsNull(Value(Int(1)))` → `the tree is not valid`.
 - the generator of `a_canonical_tree_survives_write_then_read`: no `Null` literal; add `IsNull(Field)` and `Not(IsNull(Field))` leaves, and write `Not(IsNull(..))` only as that pair (a `Not(Not(IsNull))` reads back as itself: assert it in one fixed case).
 
@@ -745,7 +748,7 @@ Change the other unit tests that build `Eq(x, Value(Null))` as "is null" to `IsN
 
 `crates/ferrobase-data/tests/order.rs`: `window_range` for `asc`/`first` with an end value is `Or([IsNull(Field(f)), Lte(Field(f), Value(end))])`, and with a null end is `IsNull(Field(f))` (change the asserted trees; the guard of Task 1 stays as it is).
 
-`crates/ferrobase-data/tests/schema.rs`: a compiled schema whose rule holds `{"state":{"_in":["a",null]}}` is refused, and the message names the collection, the rule and `a list cannot hold null`; a row rule whose `_on` holds `{"kind": null}` is refused, and the message names the collection, the rule and `a pair of "_on" cannot hold null`.
+`crates/ferrobase-data/tests/schema.rs`: a compiled schema whose rule holds `{"state":{"_in":["a",null]}}` is refused, and the message names the collection, the rule and `a list cannot hold null`; a row rule whose `_on` holds `{"kind": null}` is refused, and the message names the collection, the rule and `a pair of "_on" cannot hold a null literal`.
 
 `crates/ferrobase-data/tests/expr_differential.rs`: add `IsNull` to the generator, so that the next task has it:
 
@@ -793,7 +796,7 @@ Expected: it does not compile: `Expr::IsNull`, `ExprError::NullLiteral` are not 
         .collect()
 ```
 
-`read_exists`: `Expr::Value(Scalar::Null) => return Err(r#"a pair of "_on" cannot hold null: use "_is_null""#.into()),` before the arm for `Expr::Value(literal)`.
+`read_exists`: `Expr::Value(Scalar::Null) => return Err(NULL_PAIR.into()),` before the arm for `Expr::Value(literal)`, with `pub(crate) const NULL_PAIR: &str = r#"a pair of "_on" cannot hold a null literal: compare with a field of the row or a user value"#;` in `rule.rs`, which `RowRule::check` also uses.
 
 `write_condition`:
 
@@ -853,14 +856,16 @@ git commit -m "feat(data): IsNull node; null is refused as a literal in a list, 
 ### Task 5: The engine: three-valued `eval` and `to_sql`, and the proofs
 
 **Files:**
-- Modify: `crates/ferrobase-data/src/expr.rs` (`Truth`, `eval`, `eval_condition`, `operand`, `Sql::kind`, `equal_sql`, `comparison_sql`, `condition_sql`, the doc comments of the enum; the unit tests; `equal` is removed)
+- Modify: `crates/ferrobase-data/src/expr.rs` (`Truth`, `eval`, `eval_condition`, `operand`, `Sql::kind`, `equal_sql`, `comparison_sql`, `condition_sql`, the doc comments of the enum; the unit tests; `equal` is removed; the new `pair_equal_sql`)
+- Modify: `crates/ferrobase-data/src/rule_sql.rs` (`pair_sql` calls `pair_equal_sql`; no other change)
+- Modify: `crates/ferrobase-data/tests/exists.rs` (the model's `same` is null-safe by its own code)
 - Create: `crates/ferrobase-data/tests/support/two_valued.rs`
 - Modify: `crates/ferrobase-data/tests/expr_differential.rs` (the three-valued properties, and the proof "never allows more"; it stays one file, because the proof needs its generators, and a shared module would have items that one test crate does not use)
 - Modify: `client/tests/collection.test.ts` (the known-limit test becomes the agreement test)
 
 **Interfaces:**
 - Consumes: Task 4's `Expr::IsNull` and the `is_null` generator.
-- Produces: `pub fn eval(&self, row: &Row, user: &User) -> bool` (unchanged signature; true only for true); `pub fn to_sql(&self, user: &User) -> (String, Vec<Scalar>)` (unchanged signature; the SQL is `1`, `0` or `NULL`); `pub(crate) fn equal_sql(left: &Sql, right: &Sql) -> Sql` (unchanged signature; `NULL` when a side is null). Test helpers: `truth` and `eval_two_valued` (table "Names that the tasks share").
+- Produces: `pub fn eval(&self, row: &Row, user: &User) -> bool` (unchanged signature; true only for true); `pub fn to_sql(&self, user: &User) -> (String, Vec<Scalar>)` (unchanged signature; the SQL is `1`, `0` or `NULL`); `pub(crate) fn equal_sql(left: &Sql, right: &Sql) -> Sql` (unchanged signature; `NULL` when a side is null); `pub(crate) fn pair_equal_sql(left: &Sql, right: &Sql) -> Sql` (the null-safe equality of an `_on` pair: `1` or `0`, never `NULL`; the result of today's `equal_sql`). Test helpers: `truth` and `eval_two_valued` (table "Names that the tasks share").
 
 **The engine (spec 3.1 and section 5):**
 
@@ -1116,7 +1121,8 @@ The proof of spec 3.3 goes at the end of `crates/ferrobase-data/tests/expr_diffe
 //
 // For each tree with no null literal, each row and each user: when the new result is true, the two-valued
 // result of before is true. So a filter only loses rows, and an access rule can deny more and cannot allow more.
-// The statement is about a pure tree: no `Masked` operand and no `_exists` (plan, decision D2).
+// This is the proof for a pure tree: a row rule without `_exists`, and each field rule. `tests/exists.rs` has
+// the proof for a rule with `_exists`. A filter on a field with a read rule is outside the claim (spec 3.3).
 
 /// True when the tree holds a null literal, which `check` refuses.
 fn has_null_literal(expr: &Expr) -> bool {
@@ -1191,9 +1197,42 @@ fn the_generator_of_the_proof_reaches_each_case() {
 
 If proptest stops `checked_tree` for too many rejected trees, add a generator that makes no null literal (a copy of `operand` and `in_list` without `Scalar::Null`) and use it in `checked_tree`; do not lower the number of cases. If `the_generator_of_the_proof_reaches_each_case` does not reach a count, write the four counts in the report and change the generator's weights, not the assertion; a count of zero is a defect of the generator.
 
-Then two fixed tests in the same file (decision D2):
-- `is_null_of_a_masked_field_can_match_only_after_the_change`: a collection with `owner` (text, can be null) and `secret` whose read rule is `Ne(Field("owner"), User("id"))`; the row `{owner: null, secret: "s"}`; the filter `IsNull(Field("secret"))`. Assert: `collection.visible_fields(&row, &user)` does not contain `secret`; `collection.masked_filter(&filter).eval(&row, &user)` is `true`; `collection.project(&row, &user)` has no key `secret`. The comment says: before the change the rule was true, the field was shown and the filter was false; the row matches now because the field is hidden, and no value of it is sent.
-- The `_exists` case is in Task 6, test E3.
+Then one fixed test in the same file, for the behavior that spec 3.3 states for a filter on a field with a read rule: `a_filter_on_a_masked_field_can_match_more_and_shows_no_value`. A collection with `owner` (text, can be null) and `secret`, whose read rule is `Ne(Field("owner"), User("id"))`; the row `{owner: null, secret: "s"}`; the filter `IsNull(Field("secret"))`. Assert:
+- `two_valued::eval_two_valued(&rule, &row, &user)` is `true` and `rule.eval(&row, &user)` is `false`: the field was shown before and is hidden now;
+- `collection.visible_fields(&row, &user)` does not contain `secret`, and `collection.project(&row, &user)` has no key `secret`: the value is hidden;
+- `collection.masked_filter(&filter).eval(&row, &user)` is `true`: the filter matches now;
+- the same filter through `collection.query_sql` (the helper `from_query_sql`) gives `Some(true)`: SQL agrees.
+
+The comment says: this is not an access gain; the row rule decides which rows the user reads, and Task 6 (test M3) shows on a real server that no row outside the read rule appears.
+
+`pair_equal_sql` and its tests. In `expr.rs`, beside `equal_sql`:
+
+```rust
+/// The equality of a pair of `_on` in an `_exists`: 1 or 0, never NULL. Two nulls are equal, and a null does not
+/// equal a value; values that are not null compare as in `equal_sql`. A pair does not mean the same as `_eq`:
+/// `_exists` is never unknown, so `_not` of it must not become true because a pair with a null stopped matching.
+pub(crate) fn pair_equal_sql(left: &Sql, right: &Sql) -> Sql {
+    comparison_sql(left, right, "({} IS {} AND {} IS {})")
+}
+```
+
+The kind of a null operand is `NULL` after this task, and `NULL IS NULL` is `1`, so the result is today's result of `equal_sql` (`'null' = 'null' AND NULL IS NULL`). In `rule_sql.rs`, `pair_sql`: the last arm becomes `_ => pair_equal_sql(other, &value),` and the `use` line imports `pair_equal_sql` in place of `equal_sql`. `plain` and the `Side::Null` arm keep `IS`.
+
+Failing tests for it, written before the code:
+- unit test in `expr.rs`, `pair_equal_sql_is_null_safe_and_never_null`: for the pairs of bound values (null, null), (null, `1`), (`"a"`, null), (`1`, `1.0`), (`"a"`, `"a"`), (`"a"`, `1`), (`true`, `1`), run `SELECT <sql>` in `rusqlite::Connection::open_in_memory()` with the values bound; expect `1, 0, 0, 1, 1, 0, 1`, each read as `i64` (a `NULL` fails the read).
+- `tests/exists.rs`: the fixed tests `null_equals_null_on_either_side_and_on_both`, `a_pair_of_one_storage_class_is_plain_is_and_another_pair_is_guarded_or_false` and the property test of the file must pass with no change of an expected row. Change only the model: `same` must not depend on `_eq`, which is unknown for a null now:
+
+```rust
+/// The equality of a pair: null-safe. Two nulls are the same; else the crate's `eq` on the two literals.
+fn same(a: &Scalar, b: &Scalar, user: &User) -> bool {
+    match (a, b) {
+        (Scalar::Null, Scalar::Null) => true,
+        _ => eq(Expr::Value(a.clone()), Expr::Value(b.clone())).eval(&Row::new(), user),
+    }
+}
+```
+
+  The model's `RuleTree::Condition` arm keeps `expr.eval(..)`; Task 6 makes the model three-valued.
 
 `crates/ferrobase-data/src/expr.rs`, unit tests: replace `eq_and_ne_are_null_safe`, `ordering_with_null_is_false`, `null_is_two_valued` and the null lines of `in_is_true_when_the_field_equals_a_literal_by_the_rule_of_eq` by tests that state the three-valued meaning on fixed rows: each row of the table of spec section 2 (`Not(Eq(f, "x"))`, `Not(In(f, ["x", "y"]))`, `Eq(f, g)` with two nulls, `Not(Gt(f, 1))`, `Not(And([Eq(f, "x"), Eq(g, 1)]))` with `g` 1, `Not(Or([Eq(f, "x"), Eq(g, 2)]))` with `g` 1) is `false` on a row where `f` is null, and its SQL in a one-row table (use `rusqlite::Connection::open_in_memory`, as `tests/expr_differential.rs` does, or assert only `eval` here and let the differential test hold the SQL). `a_comparison_with_a_json_value_is_false` becomes `a_condition_on_a_json_value_is_not_true_under_each_number_of_not`: for `Eq`, `Lt`, `IsNull` of the json field and for `Not` of each, `eval` is `false` (D13). `in_sql_binds_each_literal_and_an_empty_list_is_false`: the empty list is `("(CASE WHEN \"t\" IS NULL THEN NULL ELSE 0 END)", [])`. `eval_and_to_sql_fail_closed_on_a_tree_that_check_rejects` stays as it is.
 
@@ -1243,7 +1282,7 @@ Expected: FAIL. `the_rules_of_section_3_1_hold_in_both_evaluators` fails: a comp
 - [ ] **Step 4: Run the tests and see them pass**
 
 Run: `cd /Users/nas/code/ferrobase-null && CARGO_HOME=$HOME/code/vendor/cargo cargo test -p ferrobase-data`
-Expected: `expr_differential` and the unit tests of `expr.rs` pass. Other tests of the crate can fail now, because their expected rows follow the two-valued meaning (`tests/exists.rs`, `tests/database.rs`, `tests/order_differential.rs`, `tests/aggregate_differential.rs`, `tests/dependent.rs`, `tests/delta.rs`, `tests/masked_query.rs`). For each failure decide by the spec: when the test's model computes the filter with its own two-valued code, change the model to use `Expr::eval`; when the expected rows are a literal list, compute the new list by the table of spec 3.1 and say so in a comment. A failure in `tests/exists.rs` that comes from a pair with a null belongs to Task 6: leave the pair logic, and fix there only what the pure conditions need (the model's `Not` over a `Condition` must be three-valued: make `model` return `Option<bool>` in this task; the pair change is Task 6). Do the same for `crates/ferrobase-sync/tests` and `crates/ferrobase/tests`. List each changed expectation in the report, with the reason. The number of tests and assertions of each file does not go down.
+Expected: `expr_differential` and the unit tests of `expr.rs` pass. Other tests of the crate can fail now, because their expected rows follow the two-valued meaning (`tests/exists.rs`, `tests/database.rs`, `tests/order_differential.rs`, `tests/aggregate_differential.rs`, `tests/dependent.rs`, `tests/delta.rs`, `tests/masked_query.rs`). For each failure decide by the spec: when the test's model computes the filter with its own two-valued code, change the model to use `Expr::eval`; when the expected rows are a literal list, compute the new list by the table of spec 3.1 and say so in a comment. `tests/exists.rs` must pass with only the change of `same` above: a failure there that comes from a pair is a defect of `pair_equal_sql` or of `pair_sql`, not an expectation to change. If its property test fails because the model's `Not` over a `Condition` is two-valued (`!model(..)` of an unknown condition), make `model` return `Option<bool>` in this task, as Task 6, E1 describes. Do the same for `crates/ferrobase-sync/tests` and `crates/ferrobase/tests`. List each changed expectation in the report, with the reason. The number of tests and assertions of each file does not go down.
 
 - [ ] **Step 5: Run every check**
 
@@ -1259,28 +1298,28 @@ git commit -m "feat(data): a condition is true, false or unknown in eval and in 
 
 ---
 
-### Task 6: `_exists`, the rule SQL, and each place outside the engine
+### Task 6: Rules with `_exists`, and each place outside the engine
 
 **Files:**
-- Modify: `crates/ferrobase-data/src/rule_sql.rs` (`pair_sql`, `plain`, the module doc, the docs of `to_sql` and `to_candidate_sql`)
+- Modify: `crates/ferrobase-data/src/rule_sql.rs` (doc comments only: the module doc, the docs of `to_sql` and `to_candidate_sql`)
 - Modify: `crates/ferrobase-data/src/database.rs` (`rule_passes`; the doc of `delta_statement` and `changed_rows`)
 - Modify: `crates/ferrobase-data/src/schema.rs` (the docs of `masked_filter`, `filter_sql`, `visible_fields`: "when its read rule is true")
-- Modify: `crates/ferrobase-data/src/rule.rs` (the doc of `Exists`: "A pair matches only when it is true: a null on a side does not match")
+- Modify: `crates/ferrobase-data/src/rule.rs` (the doc of `Exists`: "A pair is null-safe: a null matches a null, and a null does not match a value. A pair does not mean the same as `_eq`; a null literal in a pair is refused")
 - Create: `crates/ferrobase-sync/tests/null_rules.rs`
 - Test: `crates/ferrobase-data/tests/exists.rs`, `tests/delta.rs`, `tests/masked_query.rs`; `client/tests/aggregate.test.ts`, `client/tests/rules.test.ts`
 
 **Interfaces:**
-- Consumes: Task 5's engine and `equal_sql`.
+- Consumes: Task 5's engine, `pair_equal_sql`, and `eval_two_valued` of `tests/support/two_valued.rs`.
 - Produces: no new name. `RowRule::to_sql` and `to_candidate_sql` keep their signatures; their SQL is `1`, `0` or `NULL` (the doc says so; today it says "0 or 1, never NULL").
 
 **Rules (spec 3.1 `_exists`, 3.2, section 5):**
 
 | Place | Today | New |
 |---|---|---|
-| `plain` (a pair whose two sides have one storage class) | `(o."f" COLLATE BINARY IS <operand>)` | `(o."f" COLLATE BINARY = <operand>)`: a null on a side gives `NULL`, and the row of the other table does not match |
-| `pair_sql`, `Side::Null` (a bound null: a candidate's field that is null) | `plain` | `(0)` with no values |
-| `pair_sql`, guarded | `equal_sql` (two-valued) | `equal_sql` of Task 5 (no change of this file) |
-| `exists_sql` | `(EXISTS (SELECT 1 …))` | no change: `EXISTS` is `1` or `0`; a pair that is `NULL` keeps no row in the `WHERE` |
+| `plain` (a pair whose two sides have one storage class) | `(o."f" COLLATE BINARY IS <operand>)` | no change: null-safe (D2) |
+| `pair_sql`, `Side::Null` (a bound null: a candidate's field that is null) | `plain` | no change: it matches a null of the other table |
+| `pair_sql`, guarded | `equal_sql` (two-valued) | `pair_equal_sql` (done in Task 5): the result of today |
+| `exists_sql` | `(EXISTS (SELECT 1 …))` | no change: `EXISTS` is `1` or `0`, and a pair is `1` or `0` |
 | `exists_sql`, `exclude` | `o."id" IS NOT ?` | no change: an id is never null, and this is not a condition of the tree |
 | `tree_sql` | `AND`, `OR`, `NOT` | no change of text: a `Condition` part can be `NULL`, an `Exists` part cannot |
 | `rule_passes` | `Some(1)` true, `Some(0)` false, else a `storage` error | `Some(1)` true; `Some(0)` and `None` false; another value a `storage` error (D9) |
@@ -1294,10 +1333,107 @@ A place that needs "not true" writes `(condition) IS NOT 1`, never `NOT (conditi
 - [ ] **Step 1: Write the failing tests**
 
 `crates/ferrobase-data/tests/exists.rs`:
-- E1, the model: `same` already reads the engine (`eq` of two literals through `eval`), so a null on a side is "no match" after Task 5. `model` returns `Option<bool>` (Task 5); an `Exists` part is `Some(..)`, never `None`. The property `the_sql_of_exists_agrees_with_a_model_that_scans_the_other_table` compares the SQL value (`SELECT <condition>` gives `Option<i64>`: map `None` to unknown) with the model on each of three values. Make sure that the generator of the tables makes null cells in the pair columns of both tables, and assert it with a fixed case.
-- E2, fixed: members `[{project: null, user: U}]`, a note `{project: null}`, the rule `Exists(members, [(project, Field(project)), (user, User(Id))])`: `to_sql` gives no row for the note (today it gives the note). The same with `to_candidate_sql` for a candidate `{project: null}`: the value is `0`. With `project` `"p1"` on both sides: `1`.
-- E3, fixed (decision D2, case b): the same tables, the rule `Not(Exists(..))`: the note is readable now. The comment says: before the change the pair "null equals null" matched and the rule was false; `_exists` is two-valued (spec 3.1), so `_not` of it is true; this is the one form where the change allows more, and the README says so.
-- E4: the plan of an `exists` whose pair is plain still searches the index of the other table. If the file has a test with `EXPLAIN QUERY PLAN` for a pair, it must pass with `=`; if it has none, add one for `members(project)` with an index on `project`: the plan line contains `SEARCH o0 USING` and the index name.
+Add `#[path = "support/two_valued.rs"] mod two_valued;` at the top of the file.
+
+- E1, the model becomes three-valued, and a second model gives the result of before:
+
+```rust
+/// The model: an exists scans the other table's rows in Rust. `None` is unknown. `condition` gives the value of
+/// a pure condition. An exists is never unknown, and its pairs are null-safe (`same`).
+fn model_with(
+    tree: &RuleTree,
+    row: &Cells,
+    tables: &BTreeMap<&str, &[Cells]>,
+    user: &User,
+    condition: &dyn Fn(&Expr, &Row, &User) -> Option<bool>,
+) -> Option<bool> {
+    let part = |item: &RuleTree| model_with(item, row, tables, user, condition);
+    match tree {
+        RuleTree::Condition(expr) => condition(expr, &to_row(row), user),
+        RuleTree::Exists(node) => {
+            let operand = |operand: &Operand| match operand {
+                Operand::Field(name) => row.get(name).cloned().unwrap_or(Scalar::Null),
+                Operand::User(UserValue::Id) => text(user.id.as_str()),
+                Operand::User(UserValue::Role) => text(&user.role),
+                Operand::Value(value) => value.clone(),
+            };
+            Some(
+                tables[node.collection.short()]
+                    .iter()
+                    .any(|other| node.pairs.iter().all(|(column, op)| same(other.get(column).unwrap_or(&Scalar::Null), &operand(op), user))),
+            )
+        }
+        RuleTree::And(items) => {
+            let parts: Vec<_> = items.iter().map(part).collect();
+            if parts.contains(&Some(false)) { Some(false) } else if parts.contains(&None) { None } else { Some(true) }
+        }
+        RuleTree::Or(items) => {
+            let parts: Vec<_> = items.iter().map(part).collect();
+            if parts.contains(&Some(true)) { Some(true) } else if parts.contains(&None) { None } else { Some(false) }
+        }
+        RuleTree::Not(inner) => part(inner).map(|value| !value),
+    }
+}
+
+/// The three values of a pure condition, read through the public `eval`.
+fn truth(expr: &Expr, row: &Row, user: &User) -> Option<bool> {
+    match (expr.eval(row, user), Expr::Not(Box::new(expr.clone())).eval(row, user)) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        (false, false) => None,
+        (true, true) => panic!("a condition and its negation are both true: {expr:?}"),
+    }
+}
+
+/// The rule's value with three-valued conditions: what the server gives now.
+fn model(tree: &RuleTree, row: &Cells, tables: &BTreeMap<&str, &[Cells]>, user: &User) -> Option<bool> {
+    model_with(tree, row, tables, user, &truth)
+}
+
+/// The rule's value before the change: two-valued conditions, and the same exists.
+fn model_before(tree: &RuleTree, row: &Cells, tables: &BTreeMap<&str, &[Cells]>, user: &User) -> bool {
+    model_with(tree, row, tables, user, &|expr, row, user| Some(two_valued::eval_two_valued(expr, row, user))) == Some(true)
+}
+```
+
+  The two property tests of the file keep their statements; `filter(|row| model(..))` becomes `filter(|row| model(..) == Some(true))`, and the candidate test compares with `== Some(true)` the same way.
+- E2, the proof of spec 3.3 for a rule with `_exists` (new property in the same `proptest!` block; `rule_tree` already puts `Not` over an exists and over a pure condition, with weights of its own: read it, and if `Not` over an exists is not made, add that case to the generator):
+
+```rust
+    /// Spec 3.3 for a row rule with `_exists`, and with `_not` over `_exists`: each note that the rule lets the
+    /// user read now, it let the user read before. So does the candidate form, for a new row.
+    #[test]
+    fn a_rule_with_exists_never_allows_more(
+        tree in rule_tree(&["members", "projects"]),
+        user in calling_user(),
+        members in table("members", "m", 0..=4),
+        notes in table("notes", "n", 1..=4),
+        projects in table("projects", "p", 0..=2),
+        new in cells("notes"),
+    ) {
+        let (schema, conn) = populated(&members, &notes, &projects);
+        let rule = rule(tree.clone());
+        let tables = BTreeMap::from([("members", members.as_slice()), ("notes", notes.as_slice()), ("projects", projects.as_slice())]);
+        let allowed_before: Vec<String> = notes
+            .iter()
+            .filter(|row| model_before(&tree, row, &tables, &user))
+            .map(|row| match &row["id"] { Scalar::Text(id) => id.clone(), other => panic!("{other:?}") })
+            .collect();
+        for id in matching(&conn, &schema, &rule, &user) {
+            prop_assert!(allowed_before.contains(&id), "allowed only after the change: {} by {:?}", id, tree);
+        }
+        let mut cells = BTreeMap::from([("id".to_string(), text(&test_id("c")))]);
+        cells.extend(NOTE_COLUMNS[1..].iter().map(ToString::to_string).zip(new));
+        if candidate(&conn, &schema, &rule, &user, &to_row(&cells)) {
+            prop_assert!(model_before(&tree, &cells, &tables, &user), "a new row allowed only after the change: {:?}", tree);
+        }
+    }
+```
+
+  And a fixed test that the generator reaches the cases, `the_exists_proof_reaches_not_over_exists_and_null_pairs`: with `TestRunner::deterministic()`, draw 500 trees and tables as the property does; count the draws where the tree holds `Not` over an `Exists`, the draws where a pair's two values are both null for some note and some other row, and the draws where `model` is `None` while `model_before` is true. Assert each count is at least 10. If a count is lower, change the generator's weights, not the assertion.
+- E3, fixed, the bookings example of spec 3.3: `bookings_with_a_null_hour_stay_denied`. Use the tables of the file: the rule `Not(Exists(members, [(project, Field(project)), (level, Field(rank))]))` as "no stored row has the same room and hour", with `project` as the room and `level`/`rank` as the hour. Stored member `{project: p1, level: null}`. The candidate note `{project: p1, rank: null}`: `candidate(..)` is `false` (denied), and `model_before` is `false`. The candidate `{project: p1, rank: 2}`: `true`. The comment names the example and spec 3.3.
+- E4, fixed, the ban list: `a_ban_with_a_null_pair_value_denies_before_and_after`. The read rule `Not(Exists(members, [(user, User(Id)), (project, Field(project))]))` as "the user has no ban for the note's project". Stored member `{user: alice, project: null}`; notes `{project: null}` and `{project: p1}`. `matching(..)` for alice is the note of `p1` only; `model_before` is `false` for the null note and `true` for the other; for bob, `matching(..)` is the two notes.
+- E5: `null_equals_null_on_either_side_and_on_both`, the plain-pair test and the index test (`a_plain_pair_lets_the_exists_use_an_index_of_the_other_table`) pass with no change. Do not change an expected row or an expected SQL text of a pair in this task.
 
 `crates/ferrobase-sync/tests/null_rules.rs` (real server, `test_support`). The file starts a server for each rule; `schema(rule)` builds the compiled schema text from constant parts and the rule's JSON text:
 
@@ -1400,6 +1536,8 @@ More tests in the same file. Each uses a schema constant of its own, written as 
 | R4 (Review Focus 5) `a_field_write_rule_on_a_null_field_denies_a_change_of_the_field` | `docs(state, title)` with `title.write: {"state":{"_neq":"locked"}}`; a doc with `state` null | an update of `title` gets `rule_denied`, and the message names the field `title`; after an update of `state` to `"open"` the same update of `title` passes |
 | M1 (spec 9.9) `a_filter_on_a_hidden_field_matches_only_with_is_null` | `staff` of `field_read.rs` (`salary` readable by the owner) with two rows | for bob, a `sub` of `{"salary":{"_neq":10}}` gets no row of alice; `{"salary":{"_is_null":true}}` gets alice's row, with no key `salary`; for alice, `{"salary":{"_neq":5}}` gets her row |
 | M2 (Review Focus 4) `a_hidden_field_under_not_gives_no_row` | the same | for bob: `{"_not":{"salary":{"_gt":5}}}`, `{"salary":{"_nin":[1]}}` and `{"_not":{"salary":{"_eq":10}}}` each get no row of alice |
+| M3 (spec 3.3, the filter on a masked field) `is_null_on_a_field_hidden_by_an_unknown_rule_matches_only_rows_of_the_read_rule` | `papers(owner, team, secret)`; row read rule `{"team":{"_eq":"a"}}`; `secret.read: {"owner":{"_neq":{"_user":"id"}}}`; rows `r1 {team: a, owner: null, secret: s1}`, `r2 {team: b, owner: null, secret: s2}`, `r3 {team: a, owner: bob, secret: s3}` | for alice, a `sub` with `{"secret":{"_is_null":true}}` gets `r1` only (before the change: no row); the row of `r1` has no key `secret`; `r2` is not sent (the read rule); a `sub` with no filter gets `r1` without `secret` and `r3` with `secret` |
+| B1 (spec 3.3, bookings) `a_second_booking_with_a_null_hour_is_denied` | `bookings(room, hour)` with `create: {"_not":{"_exists":{"_collection":"bookings","_on":{"room":{"_field":"room"},"hour":{"_field":"hour"}}}}}`; a stored booking `{room: "A"}` (hour null) | an insert of `{room: "A"}` over the wire gets `rule_denied`; an insert of `{room: "A", hour: 9}` gets `ok: true`, and a second `{room: "A", hour: 9}` gets `rule_denied` |
 | A1 (spec 9.8) `a_live_aggregate_counts_by_the_three_valued_filter` | `items(f)` with 5 rows: `f` is `"x"`, `"y"`, `"y"`, null, null | an `agg` with `where: {"_not":{"f":{"_eq":"x"}}}` and `count` gives 2; a `sub` with the same `where` gets 2 rows; after an update of one null row to `"z"`, the aggregate's next frame gives 3 (wait on the `aggChange` frame, as `tests/aggregates.rs` does) |
 | C1 (Review Focus 2) `a_row_whose_field_becomes_null_leaves_a_live_subscription_and_comes_back` | `items(f)`; a `sub` with `{"f":{"_neq":"x"}}`; a row with `f` `"y"` | an update to `f: null` sends `change` with `event: "delete"` and the row's id, then `commit`; an update to `f: "y"` sends `event: "insert"` |
 | C2 (Review Focus 2) `a_delta_after_a_reconnect_puts_a_row_whose_filter_became_unknown_in_deletes` | the same; the client disconnects, the row gets `f: null`, the client sends `hello` with `resume` and the `sub` with `since` | the `delta` frame has the id in `deletes` and not in `rows` (use the helpers of `tests/reconnect.rs`) |
@@ -1414,29 +1552,9 @@ More tests in the same file. Each uses a schema constant of its own, written as 
 - [ ] **Step 2: Run the tests and see them fail**
 
 Run: `cd /Users/nas/code/ferrobase-null && CARGO_HOME=$HOME/code/vendor/cargo cargo test -p ferrobase-data --test exists --test delta && CARGO_HOME=$HOME/code/vendor/cargo cargo test -p ferrobase-sync --test null_rules`
-Expected: E2 fails (the pair null/null matches); R3 fails with the code `storage` (`a rule condition gave None, not 0 or 1`). The tests of the table of section 4, M1, M2, A1, C1, C2 and `delta.rs` pass already after Task 5: say so in the report (they pin places that need no change of code). E3 fails until the pair changes.
+Expected: R3 fails with the code `storage` (`a rule condition gave None, not 0 or 1`); the property tests of `exists.rs` do not compile until the model changes. The other tests (the table of section 4, E2 to E5, M1 to M3, B1, A1, C1, C2, `delta.rs`) pass already after Task 5: say so in the report. They pin places that need no change of code, and the pair semantics that must not change.
 
-- [ ] **Step 3: Write the code** (the table "Rules"). In `rule_sql.rs`:
-
-```rust
-fn pair_sql(other: &Sql, class: Option<Class>, operand: &Operand, context: &Context<'_>) -> Sql {
-    let value = operand_expr(operand).operand_sql(context.user, context.columns);
-    let numeric = |a: Class, b: Class| matches!((a, b), (Class::Integer, Class::Real) | (Class::Real, Class::Integer));
-    match (class, side(operand, context)) {
-        // A null never equals a value or a null: the pair matches no row.
-        (_, Side::Null) => Sql::new("(0)", vec![]),
-        (Some(column), Side::Value(found) | Side::Column(found)) if column == found => plain(other, &value),
-        (Some(column), Side::Value(found)) if !numeric(column, found) => Sql::new("(0)", vec![]),
-        _ => equal_sql(other, &value),
-    }
-}
-
-fn plain(other: &Sql, value: &Sql) -> Sql {
-    Sql::new(format!("({} COLLATE BINARY = {})", other.text, value.text), [other.params.clone(), value.params.clone()].concat())
-}
-```
-
-Rewrite the module doc: "A pair has the semantics of `Expr::Eq`: unknown when a side is null, so a null matches no row" and the three forms with `=`. In `database.rs`, `rule_passes`:
+- [ ] **Step 3: Write the code** (the table "Rules"). `rule_sql.rs` gets no change of code. Its module doc says: "A pair is null-safe: a null matches a null (`IS`). A pair does not mean the same as `Expr::Eq`, which is unknown for a null. A condition part of the tree is 1, 0 or NULL; an exists part is 1 or 0." In `database.rs`, `rule_passes`:
 
 ```rust
             match value {
@@ -1450,7 +1568,7 @@ Rewrite the module doc: "A pair has the semantics of `Expr::Eq`: unknown when a 
 - [ ] **Step 4: Run the tests and see them pass**
 
 Run: `cd /Users/nas/code/ferrobase-null && CARGO_HOME=$HOME/code/vendor/cargo cargo test --workspace --no-fail-fast`
-Expected: PASS. Fix an expectation of another test by the rule of Task 5, Step 4 (a pair with a null no longer matches); list each one.
+Expected: PASS. No expectation about a pair changes in this task. A test that fails because a pair with a null stopped matching shows a defect of the code: fix the code.
 
 - [ ] **Step 5: Run every check**
 
@@ -1462,7 +1580,7 @@ Expected: all pass. The grep finds a `NOT` of a condition only in `expr.rs` (`Ne
 
 ```bash
 git add crates client/tests
-git commit -m "feat(data): an exists pair with null matches no row; an unknown rule denies on each path"
+git commit -m "feat(data): an unknown rule denies on each path; an exists pair stays null-safe"
 ```
 
 ---
@@ -1824,14 +1942,14 @@ Expected: FAIL: the README has no such table and no such block.
 
 - [ ] **Step 2: Write the README.**
 
-- "Rules": a new part, "Rules and null". It says: a condition is true, false or unknown; a rule allows only when it is true; a comparison with a field that is null is unknown, and `not` of unknown is unknown. Then the table of spec section 4 (rule, result on a null field, what to write), with the builder form and the JSON form of each rewritten rule. Then: a field with `required: true` is never null; a field that the user cannot read is null in a filter. Then the one case where the change allows more (decision D2): `not(exists(..))` when a pair compares two values that can be null: a null on a side matches no row of the other collection, so the `exists` is false and its `not` is true.
-- "Filters and rules as JSON": the tables of keys and operators get the meaning of spec 3.1 (`_not`: "true becomes false, false becomes true, unknown stays unknown"; `_in`: "unknown on a field that is null"; `_is_null`: "never unknown; the only test for null"). The `_exists` paragraph: remove "`null` is also permitted"; say "a value is never `null`: a null matches no row". The list of refused forms: "A list of `_in` or `_nin` can hold `null`" becomes "`null` in a list of `_in` or `_nin`, and `null` as a value of `_on`: `a list cannot hold null: use \"_is_null\"`". The last paragraph (two literals) gets: "A comparison with a null literal in the `where` of a live query is unknown for each row. The client replaces it by a constant that gives the same rows: false under an even number of `not`, true under an odd number. A `null` in the list of `inArray` is removed. So `eq(row.parent, selectedId)` gives no row while `selectedId` is null."
+- "Rules": a new part, "Rules and null". It says: a condition is true, false or unknown; a rule allows only when it is true; a comparison with a field that is null is unknown, and `not` of unknown is unknown. Then the table of spec section 4 (rule, result on a null field, what to write), with the builder form and the JSON form of each rewritten rule. Then: a field with `required: true` is never null; a field that the user cannot read is null in a filter. Then `exists`: it is never unknown, and a pair is null-safe (a null matches a null), so a pair does not mean the same as `eq`; the bookings example of spec 3.3 shows why. Then the filter on a field with a read rule (spec 3.3): it can match more of the rows that the user can already read, and the value stays hidden.
+- "Filters and rules as JSON": the tables of keys and operators get the meaning of spec 3.1 (`_not`: "true becomes false, false becomes true, unknown stays unknown"; `_in`: "unknown on a field that is null"; `_is_null`: "never unknown; the only test for null"). The `_exists` paragraph: remove "`null` is also permitted"; say "a value is never a `null` literal. When the value of the row's field is null, the pair matches a null of the other collection". The list of refused forms: "A list of `_in` or `_nin` can hold `null`" becomes "`null` in a list of `_in` or `_nin` (`a list cannot hold null: use \"_is_null\"`), and `null` as a value of `_on` (`a pair of \"_on\" cannot hold a null literal: compare with a field of the row or a user value`)". The last paragraph (two literals) gets: "A comparison with a null literal in the `where` of a live query is unknown for each row. The client replaces it by a constant that gives the same rows: false under an even number of `not`, true under an odd number. A `null` in the list of `inArray` is removed. So `eq(row.parent, selectedId)` gives no row while `selectedId` is null."
 - "Where Ferrobase differs from Hasura": the first sentence becomes "Ferrobase and Hasura use the three-valued logic of SQL." Remove the five rows about null from the table, and keep the rows `_eq: null`, the field against a field and the user value. Add the row "`null` in an `_in` list: refused | accepted, and can never match".
 - Replace the paragraph "**Known limit.**" and its two lists by "**Null.** The server gives the same rows as TanStack DB 1.0.0-rc.1.6 for each `where`, also when a value is null. `client/tests/collection.test.ts`, `client/tests/null-fold.test.ts` and the shared vectors (`the_vectors_file_holds_what_eval_and_sqlite_give` in `crates/ferrobase-data/tests/expr_differential.rs`) prove it." Then "**Known limits.**" with the differences for values of two kinds from the facts file of Task 1 (one line each: the `where`, the server's rows, TanStack DB's rows), and: "Compare a field only with a value of its own kind."
 - "Aggregates", `where`: "The filter follows the same three values: a row is counted only when the filter is true for it."
 - "Sync protocol": version 5.
 
-- [ ] **Step 3: Change the specs.** In `2026-12-04-sync-2b-keys-and-filter-spelling-design.md`: section 5.5 gets a first line "Replaced by `2026-12-04-null-three-valued-logic-design.md` (protocol 5). The text below is the meaning of protocol 4." and section 20's bullet about three-valued logic gets the same line; do not delete the old text. In the null spec: the status line becomes "built on the branch `null-logic`"; a new section 13 lists the decisions D1, D2, D8 and D13 of this plan as changes made during the build, each with its reason in one or two sentences, and corrects two sentences in place with a note "(changed during the build, see 13)": 7.1's rule for `inArray` at an odd depth, and 3.3's "For each tree" (it holds for a tree with no `Masked` and no `_exists`).
+- [ ] **Step 3: Change the specs.** In `2026-12-04-sync-2b-keys-and-filter-spelling-design.md`: section 5.5 gets a first line "Replaced by `2026-12-04-null-three-valued-logic-design.md` (protocol 5). The text below is the meaning of protocol 4." and section 20's bullet about three-valued logic gets the same line; do not delete the old text. In the null spec: the status line becomes "built on the branch `null-logic`"; a new section 13, "Details fixed during the build", lists the decisions D7, D8, D9 and D13 of this plan, each with its reason in one or two sentences. The spec already agrees with D1 and D2 (the owner's rulings); do not change sections 3.3, 7.1 and 7.2.
 
 - [ ] **Step 4: Run the checks**
 
@@ -1853,9 +1971,9 @@ git commit -m "docs: three-valued null logic in the README and the specs"
 | Spec | Task |
 |---|---|
 | 1, 2 (the goal; each form of the table) | 5 (agreement test), 7 (random trees) |
-| 3.1 values | 5 (engine, `the_rules_of_section_3_1…`, `and_or_and_not…`), 2 (`holds`), 6 (`_exists`) |
+| 3.1 values | 5 (engine, `the_rules_of_section_3_1…`, `and_or_and_not…`, `pair_equal_sql`), 2 (`holds`), 6 (`_exists`: E1 to E5) |
 | 3.2 where a result is used | 5 (`a_where_keeps_the_row…`, the masked property), 6 (rule paths, aggregate, feed, delta) |
-| 3.3 never allows more | 5 (`a_tree_that_is_true_now_was_true_before` in `tests/expr_differential.rs`), 6 (E3), D2 |
+| 3.3 never allows more | 5 (`a_tree_that_is_true_now_was_true_before`: pure row rules and field rules; `a_filter_on_a_masked_field_can_match_more_and_shows_no_value`), 6 (`a_rule_with_exists_never_allows_more`, E3 bookings, E4 ban list, M3, B1), D2 |
 | 3.4 null is never a literal | 4 (reader, `check`, `RowRule::check`), 3 (rule builder), 5 (unchecked tree: D7) |
 | 4 effects on rules; the README table | 6 (`null_rules.rs`, `rules.test.ts`), 9 |
 | 5 the tree and the engine | 4, 5, 6 |
@@ -1871,4 +1989,4 @@ git commit -m "docs: three-valued null logic in the README and the specs"
 
 ## After the last task
 
-A whole-branch review (the most capable model) with the Review Focus list and decision D2 in front of the reviewer, one fix pass, a scoped second review, then push, CI, and a pull request against `main`. The pull request text names decisions D1 and D2 first: the owner must see them.
+A whole-branch review (the most capable model) with the Review Focus list and decision D2 in front of the reviewer, one fix pass, a scoped second review, then push, CI, and a pull request against `main`. The pull request text names decision D2 (a pair of `_on` is null-safe) first.

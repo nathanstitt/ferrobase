@@ -48,7 +48,7 @@ A condition is **true**, **false** or **unknown**.
 | `_and` | false when a part is false; else unknown when a part is unknown; else true. `[]` is true. |
 | `_or` | true when a part is true; else unknown when a part is unknown; else false. `[]` is false. |
 | `_not` | true becomes false, false becomes true, unknown stays unknown |
-| `_exists` | true or false, never unknown. A pair of `_on` matches only when it is true. |
+| `_exists` | true or false, never unknown. The result is that of today. A pair of `_on` is null-safe: a null matches a null, and a null does not match a value. |
 
 ### 3.2 Where a result is used
 
@@ -57,14 +57,19 @@ A result is used only as "true" or "not true". Unknown is "not true" in each of 
 - a filter: the row matches;
 - a row rule and a field rule: the user is allowed;
 - a field with a read rule (`Masked`): the value is shown;
-- a pair of `_exists`: the other row matches;
 - an aggregate's filter: the row is counted.
 
 ### 3.3 The change never allows more
 
-For each tree, each row and each user: when the new result is true, the result of today is also true. Proof: the new result is definite only when it does not depend on an unknown part, and the two engines agree on each part that is not unknown. Thus the change only removes matches. An access rule can deny more; it cannot allow more.
+The claim is about access: row rules, field rules, and each value that is shown.
 
-A test proves this on random trees and rows (section 9).
+For each rule, each row and each user: when the new result of the rule is true, the result of today is also true. Proof: the new result is definite only when it does not depend on an unknown part, the two engines agree on each comparison that is not unknown, and `_exists` gives the result of today. Thus an access rule can deny more; it cannot allow more. A field is shown only when its read rule is true, so no value is shown that is hidden today.
+
+A pair of `_on` does not mean the same as `_eq`: it keeps the null-safe comparison of today. Reason: `_exists` is never unknown, so `_not` of it is true when no row matches. If a pair with a null stopped matching, `_not` of `_exists` would allow more. Example: the create rule `not(exists(bookings, ..))` with the pairs `room` and `hour`, and a stored row `{room: A, hour: null}`. A second row `{room: A, hour: null}` is denied today, and it must stay denied.
+
+The claim is not about a filter on a field with a read rule. Such a filter can match more of the rows that the user can already read. Example: the read rule of `secret` is `ne(row.owner, user.id)`, and `owner` is null. Today the rule is true and the field is shown. With three values the rule is unknown, the field is hidden, and the filter `secret: {_is_null: true}` starts to match the row. The row rule already lets the user read that row, and the value stays hidden.
+
+A test proves the claim on random rules (also with `_exists`, and with `_not` over `_exists`), rows and users (section 9).
 
 ### 3.4 Null is never a literal
 
@@ -74,7 +79,7 @@ A test proves this on random trees and rows (section 9).
 |---|---|---|
 | `{"_eq": null}` and each other comparison | refused | refused (no change) |
 | a list of `_in` or `_nin` | allowed | refused: `a list cannot hold null: use "_is_null"` |
-| a pair of `_on` in `_exists` | allowed | refused, with the same hint |
+| a pair of `_on` in `_exists` | allowed | refused: `a pair of "_on" cannot hold a null literal: compare with a field of the row or a user value`. A pair has no test for null. It matches a null only when the value of the row's field is null. |
 | a tree built in Rust: `Value(Null)` as an operand or in an `In` | `Eq` and `Ne` allowed | refused by `check`; `eval` and `to_sql` give "not true" for it |
 
 Reason: with three values, a null literal can never match. To accept it would hide an error.
@@ -103,9 +108,9 @@ The README gets this table.
 - `check` refuses `Value(Null)` in each position (3.4). The error `NullOrdering` becomes one error for each operator.
 - `eval`: the inner function gives one of three values. The public `eval` gives `bool`: true only for true. Its signature does not change.
 - `to_sql`: a condition is `1`, `0` or `NULL`. The kind of a null operand is `NULL` (today it is the text `'null'`), so a comparison with a null operand is `NULL` without a special case. `AND`, `OR` and `NOT` are SQLite's own. `IsNull` is `(operand IS NULL)`.
-- `_exists`: `EXISTS (...)` is `1` or `0`. A pair uses the same equality, so a null on one side does not match. Today a null matches a null.
+- `_exists`: `EXISTS (...)` is `1` or `0`. A pair keeps the null-safe comparison of today (`IS`), so a null matches a null (3.3). A pair does not use the equality of `_eq`.
 - Each place outside the engine that puts a condition into SQL uses it as "true" only: a `WHERE`, a `CASE WHEN`, the filter of an aggregate. A place that needs "not true" writes `(condition) IS NOT 1`, never `NOT (condition)`.
-- `RuleTree` and `rule_sql.rs` follow the same rule. No other type changes.
+- `RuleTree` and `rule_sql.rs`: a condition part is `1`, `0` or `NULL`; an `_exists` part is `1` or `0`. No other type changes.
 
 ## 6. The wire form
 
@@ -129,18 +134,18 @@ TanStack DB accepts null in a `where`: a variable can be null when the query run
   - under an even number of `not` (also zero): false, `{"_or": []}`;
   - under an odd number of `not`: true, `{}`.
 - Reason: the filter is used only as "true or not true" (3.2). At an even depth, unknown and false both make the result "not true". At an odd depth, unknown and true both do.
-- `inArray(f, [..., null])`: the null literal is such a part. At an even depth the writer drops the null from the list. At an odd depth the whole `inArray` becomes true, `{}`.
+- `inArray(f, [..., null])`: the writer drops each null from the list, at each depth. TanStack DB rc.1.6 removes the nulls of a constant list before it evaluates, so `not(inArray(f, ["x", null]))` keeps a row where `f` is `"y"`.
 - A comparison of two literals that are not null folds by the server's rules, as today (`fold.ts`).
 - `isNull(f)` and `isUndefined(f)` are `_is_null: true`. `not(isNull(f))` is `_is_null: false`. No change.
 - `not(eq(f, null))` is no longer `_is_null: false`. It folds by the rule above and gives no rows, as in TanStack DB.
 
 ### 7.2 Rules (`schema.ts`)
 
-A rule is written one time, by the developer. A null literal in a rule is an error, so the builder refuses it when the schema is compiled:
+A rule is written one time, by the developer. A null literal in a rule is an error. The refusal is made when the schema is compiled (`defineSchema`), not when a builder function is called: the same builder functions make the filter of an aggregate, where a null folds (7.1).
 
 - `eq`, `ne`, `lt`, `lte`, `gt`, `gte` with `null`: `use isNull(x), or not(isNull(x))`;
 - `inList` with `null` in the list: the same hint. The type of the list becomes `V[]` (today `(V | null)[]`);
-- `exists` with a pair whose value is `null`: the same hint.
+- `exists` with a pair whose value is `null`: `a pair cannot hold a null literal: compare with a field of the row or a user value`.
 
 ### 7.3 `holds`
 
@@ -162,7 +167,7 @@ The client builds range conditions for a window (`windowRange`, the `from` of a 
 
 1. **Agreement with TanStack DB.** The "known limit" test of `client/tests/collection.test.ts` becomes an agreement test: for each form of section 2, and for `isNull`, `not(isNull)`, a field against a field and a nested `not`, the rows of the subscription's snapshot equal the rows that TanStack DB keeps. It runs against the real server.
 2. **Three evaluators agree.** A property test on random trees and random rows (with nulls): `eval`, the SQL of `to_sql` run in SQLite, and the client's `holds` give the same "true or not true". The Rust pair is one test; the client reads shared vectors that the Rust test writes.
-3. **Never allows more (3.3).** A property test keeps a copy of today's two-valued `eval` as a test helper. For each random tree without a null literal and each row: new true implies old true.
+3. **Never allows more (3.3).** A property test keeps a copy of today's two-valued `eval` as a test helper. For each random rule without a null literal (also with `_exists`, and with `_not` over `_exists`), each row and each user: new true implies old true. Fixed tests: the bookings rule of 3.3 denies the second row; a read rule `not(exists(bans, ..))` with a null pair value denies before and after. A separate test pins the stated behavior of a filter on a field with a read rule: the filter can match more, the value is hidden, and no row outside the read rule appears.
 4. **Polarity fold (7.1).** For random trees with null literals, the folded filter and TanStack DB's own evaluation keep the same rows.
 5. **Each row of the table in section 4**, as a rule on the real server: the write or the read is denied, and the rewritten rule allows it.
 6. **Refusals of 3.4**, in the wire reader, in `check` and in the rule builder, each with its message.
@@ -190,6 +195,7 @@ Each is the owner's to overturn.
 4. No constant for unknown on the wire; the client folds by the number of `not` above (7.1).
 5. This part is built after Part B, on its own branch. The files that the two parts change overlap little (`expr.rs`, `wire.rs`, `fold.ts`, `holds` here; the session, the subscriptions and the collection there).
 6. The ruling of Part A, "an ordering of a field with a null literal in a filter folds to false", is replaced by 7.1.
+7. A pair of `_on` stays null-safe, so that `_exists` gives the result of today and the claim of 3.3 holds. The owner decided this after the review of the plan, with 3.3, 7.1 (`inArray`) and 7.2 (the time of the refusal).
 
 ## 12. Not in this spec
 
