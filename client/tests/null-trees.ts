@@ -1,7 +1,8 @@
-// Random `where` trees with null literals, for the proofs of the null design (spec section 9, proofs 1 and 4):
-// `null-fold.test.ts` (the fold against TanStack DB's evaluator) and `collection.test.ts` (against the real server).
-// Each tree comes with its own client tree before the fold (`raw`), its leaves, and counts of the hard cases, so that a
-// test can assert that the generator makes them.
+// Random `where` trees with null and `undefined` literals, for the proofs of the null design (spec section 9, proofs 1
+// and 4): `null-fold.test.ts` (the fold against TanStack DB's evaluator) and `collection.test.ts` (against the real
+// server). Each tree comes with its own client tree before the fold (`raw`), its leaves, and counts of the hard cases, so
+// that a test can assert that the generator makes them. An `undefined` literal is a variable with no value at run time
+// (`useState<string>()`): TanStack DB reads it as unknown, as a null, so its raw tree is the null literal.
 import { and, eq, gt, gte, inArray, isNull, lt, lte, not, or } from '@tanstack/db'
 import type { IR } from '@tanstack/db'
 import type { Expr, Scalar } from '../src/protocol.ts'
@@ -29,15 +30,21 @@ export interface FieldSpec<F extends string> {
 export type Refs<F extends string> = Record<F, never>
 export type Where<F extends string> = (row: Refs<F>) => IR.BasicExpression<boolean>
 
+/** A literal of a `where`: a scalar, or `undefined` (a variable with no value). */
+type Literal = Scalar | undefined
+
 /** One leaf of a tree: a comparison, `inArray` or `isNull`. */
 export interface Leaf<F extends string> {
     where: Where<F>
     raw: Expr
     text: string
-    /** For a leaf that compares values of two kinds (decision D11), the kinds, as `boolean and number`; else null. */
+    /**
+     * For a leaf that compares values of two kinds, the kinds, as `boolean and number`; else null. The client refuses
+     * such a leaf (`kind_mismatch`).
+     */
     twoKinds: string | null
     /** The form of the leaf, for the coverage counts of a test. */
-    shape: 'field and literal' | 'two literals' | 'two fields' | 'in' | 'in with null' | 'empty in' | 'isNull'
+    shape: 'field and literal' | 'two literals' | 'two fields' | 'in' | 'in with null' | 'empty in' | 'undefined list' | 'isNull'
 }
 
 /** A three-valued value: `null` is unknown. */
@@ -53,14 +60,17 @@ export interface Tree<F extends string> {
     truth: (of: (leaf: Leaf<F>) => Truth) => Truth
     /** The parts of the top `and`, nested `and`s split, as TanStack DB splits a `where` (`splitAndClausesRecursive`). */
     conjuncts: Tree<F>[]
-    /** Null literals under an even number of `not` (also zero), and under an odd number. */
+    /** Null and `undefined` literals under an even number of `not` (also zero), and under an odd number. */
     nullEven: number
     nullOdd: number
+    /** Of those, the `undefined` literals (an `undefined` list counts as one). */
+    undefinedEven: number
+    undefinedOdd: number
     /** The most `not` on one path. */
     notDepth: number
 }
 
-/** How the generator draws: the fields, and the chance that a literal of a comparison is of another kind. */
+/** How the generator draws: the fields, and the chance that an operand of a comparison is of another kind. */
 export interface TreeOptions<F extends string> {
     fields: readonly FieldSpec<F>[]
     twoKinds: number
@@ -75,12 +85,14 @@ const OPERATORS: readonly [Operator, 'eq' | 'gt' | 'gte' | 'lt' | 'lte'][] = [
     [lte, 'lte'],
 ]
 
-const show = (value: Scalar) => JSON.stringify(value)
+const show = (value: Literal): string => (value === undefined ? 'undefined' : JSON.stringify(value))
+const showList = (list: readonly Literal[] | undefined): string => (list === undefined ? 'undefined' : `[${list.map(show).join(', ')}]`)
+const isUnknownLiteral = (value: Literal): boolean => value === null || value === undefined
 
 /**
- * A random `where` of depth at most `depth`, with null literals at each polarity and `not` at each level. A comparison
- * has a field against a literal (on either side), a field against another field of its kind, or two literals. A
- * literal is null with a chance of one in four.
+ * A random `where` of depth at most `depth`, with null and `undefined` literals at each polarity and `not` at each level.
+ * A comparison has a field against a literal (on either side), a field against another field, or two literals. A
+ * literal is null or `undefined` with a chance of one in four.
  */
 export function build<F extends string>(pick: () => number, depth: number, options: TreeOptions<F>, negated = false): Tree<F> {
     const choose = <T>(items: readonly T[]): T => items[Math.floor(pick() * items.length)] as T
@@ -103,6 +115,7 @@ export function build<F extends string>(pick: () => number, depth: number, optio
             const [decides, other] = kind === 'and' ? [false, true] : [true, false]
             return values.includes(decides) ? decides : values.includes(null) ? null : other
         }
+        const sum = (count: (part: Tree<F>) => number) => parts.reduce((total, part) => total + count(part), 0)
         const tree: Tree<F> = {
             where,
             raw: tail.length === 0 ? head.raw : ({ [kind]: parts.map((part) => part.raw) } as Expr),
@@ -110,8 +123,10 @@ export function build<F extends string>(pick: () => number, depth: number, optio
             leaves: parts.flatMap((part) => part.leaves),
             truth,
             conjuncts: [],
-            nullEven: parts.reduce((sum, part) => sum + part.nullEven, 0),
-            nullOdd: parts.reduce((sum, part) => sum + part.nullOdd, 0),
+            nullEven: sum((part) => part.nullEven),
+            nullOdd: sum((part) => part.nullOdd),
+            undefinedEven: sum((part) => part.undefinedEven),
+            undefinedOdd: sum((part) => part.undefinedOdd),
             notDepth: Math.max(0, ...parts.map((part) => part.notDepth)),
         }
         tree.conjuncts = kind === 'and' ? parts.flatMap((part) => part.conjuncts) : tail.length === 0 ? head.conjuncts : [tree]
@@ -134,7 +149,7 @@ export function build<F extends string>(pick: () => number, depth: number, optio
         tree.conjuncts = [tree]
         return tree
     }
-    const { nulls, ...leaf } = buildLeaf(pick, kind, options)
+    const { nulls, undefineds, ...leaf } = buildLeaf(pick, kind, options)
     const tree: Tree<F> = {
         where: leaf.where,
         raw: leaf.raw,
@@ -144,20 +159,24 @@ export function build<F extends string>(pick: () => number, depth: number, optio
         conjuncts: [],
         nullEven: negated ? 0 : nulls,
         nullOdd: negated ? nulls : 0,
+        undefinedEven: negated ? 0 : undefineds,
+        undefinedOdd: negated ? undefineds : 0,
         notDepth: 0,
     }
     tree.conjuncts = [tree]
     return tree
 }
 
-function buildLeaf<F extends string>(pick: () => number, kind: 'compare' | 'in' | 'isNull', options: TreeOptions<F>): Leaf<F> & { nulls: number } {
+function buildLeaf<F extends string>(pick: () => number, kind: 'compare' | 'in' | 'isNull', options: TreeOptions<F>): Leaf<F> & { nulls: number; undefineds: number } {
     const choose = <T>(items: readonly T[]): T => items[Math.floor(pick() * items.length)] as T
     const field = choose(options.fields)
     const name = field.name
     const ref: Expr = { field: name }
-    // A literal of the field's kind, of another kind (D11) with the chance `twoKinds`, or null.
-    const literalFor = (spec: FieldSpec<F>): Scalar => {
-        if (pick() < 0.25) {
+    const otherKinds = options.fields.filter((other) => other.kind !== field.kind)
+    // A literal of the field's kind, of another kind with the chance `twoKinds`, null, or `undefined`.
+    const literalFor = (spec: FieldSpec<F>): Literal => {
+        const draw = pick()
+        if (draw < 0.25) {
             return null
         }
         const others = options.fields.filter((other) => other.kind !== spec.kind)
@@ -166,44 +185,55 @@ function buildLeaf<F extends string>(pick: () => number, kind: 'compare' | 'in' 
         }
         return choose(spec.literals)
     }
-    // The kinds of the values that a leaf compares; null for one kind.
-    const kindsOf = (values: readonly (Scalar | FieldSpec<F>)[]): string | null => {
+    // The kinds of the values that a leaf compares; null for one kind. A null or `undefined` literal has no kind.
+    const kindsOf = (values: readonly (Literal | FieldSpec<F>)[]): string | null => {
         const kinds = new Set<string>()
         for (const value of values) {
-            if (value !== null) {
-                kinds.add(typeof value === 'object' ? (value.kind === 'text' ? 'string' : value.kind) : typeof value)
+            if (!isUnknownLiteral(value as Literal)) {
+                kinds.add(typeof value === 'object' && value !== null ? (value.kind === 'text' ? 'string' : value.kind) : typeof value)
             }
         }
         return kinds.size > 1 ? [...kinds].sort().join(' and ') : null
     }
+    const literalNode = (value: Literal): Expr => ({ value: value ?? null })
+    const count = (values: readonly Literal[]) => ({
+        nulls: values.filter(isUnknownLiteral).length,
+        undefineds: values.filter((value) => value === undefined).length,
+    })
     if (kind === 'isNull') {
-        return { where: (row) => isNull(row[name]), raw: { isNull: ref }, text: `isNull(${name})`, twoKinds: null, shape: 'isNull', nulls: 0 }
+        return { where: (row) => isNull(row[name]), raw: { isNull: ref }, text: `isNull(${name})`, twoKinds: null, shape: 'isNull', nulls: 0, undefineds: 0 }
     }
     if (kind === 'in') {
         const list = Array.from({ length: Math.floor(pick() * 4) }, () => literalFor(field))
-        // TanStack DB drops each null of a constant list before it evaluates (D1): the tree before the fold does the same.
-        const raw: Expr = { in: [ref, list.filter((value) => value !== null).map((value): Expr => ({ value }))] }
+        // TanStack DB drops each null and `undefined` of a constant list before it evaluates (D1): the tree before the fold
+        // does the same.
+        const raw: Expr = { in: [ref, list.filter((value) => !isUnknownLiteral(value)).map(literalNode)] }
         return {
             where: (row) => inArray(row[name], list as never),
             raw,
-            text: `inArray(${name}, ${JSON.stringify(list)})`,
+            text: `inArray(${name}, ${showList(list)})`,
             twoKinds: kindsOf([field, ...list]),
-            shape: list.length === 0 ? 'empty in' : list.includes(null) ? 'in with null' : 'in',
-            nulls: list.filter((value) => value === null).length,
+            shape: list.length === 0 ? 'empty in' : list.some(isUnknownLiteral) ? 'in with null' : 'in',
+            ...count(list),
         }
     }
     const [operator, operatorName] = choose(OPERATORS)
     const shape = pick()
     const sameKind = options.fields.filter((other) => other.kind === field.kind && other.name !== name)
-    if (shape < 0.2 && sameKind.length > 0) {
-        const other = choose(sameKind).name
+    // A field of another kind with the chance `twoKinds`, else a field of the same kind if there is one.
+    const twoFieldKinds = shape < 0.2 && otherKinds.length > 0 && pick() < options.twoKinds
+    const fieldPool = twoFieldKinds ? otherKinds : sameKind
+    if (shape < 0.2 && fieldPool.length > 0) {
+        const twoKinds = twoFieldKinds
+        const other = choose(fieldPool)
         return {
-            where: (row) => operator(row[name], row[other]),
-            raw: { [operatorName]: [ref, { field: other }] } as Expr,
-            text: `${operatorName}(${name}, ${other})`,
-            twoKinds: null,
+            where: (row) => operator(row[name], row[other.name]),
+            raw: { [operatorName]: [ref, { field: other.name }] } as Expr,
+            text: `${operatorName}(${name}, ${other.name})`,
+            twoKinds: twoKinds ? kindsOf([field, other]) : null,
             shape: 'two fields',
             nulls: 0,
+            undefineds: 0,
         }
     }
     if (shape < 0.3) {
@@ -211,22 +241,22 @@ function buildLeaf<F extends string>(pick: () => number, kind: 'compare' | 'in' 
         const second = literalFor(field)
         return {
             where: () => operator(first as never, second as never),
-            raw: { [operatorName]: [{ value: first }, { value: second }] } as Expr,
+            raw: { [operatorName]: [literalNode(first), literalNode(second)] } as Expr,
             text: `${operatorName}(${show(first)}, ${show(second)})`,
             twoKinds: kindsOf([first, second]),
             shape: 'two literals',
-            nulls: Number(first === null) + Number(second === null),
+            ...count([first, second]),
         }
     }
     const literal = literalFor(field)
     const left = shape < 0.45
     return {
         where: (row) => (left ? operator(literal as never, row[name]) : operator(row[name], literal as never)),
-        raw: { [operatorName]: left ? [{ value: literal }, ref] : [ref, { value: literal }] } as Expr,
+        raw: { [operatorName]: left ? [literalNode(literal), ref] : [ref, literalNode(literal)] } as Expr,
         text: left ? `${operatorName}(${show(literal)}, ${name})` : `${operatorName}(${name}, ${show(literal)})`,
-        twoKinds: literal === null ? null : kindsOf([field, literal]),
+        twoKinds: isUnknownLiteral(literal) ? null : kindsOf([field, literal]),
         shape: 'field and literal',
-        nulls: Number(literal === null),
+        ...count([literal]),
     }
 }
 

@@ -565,7 +565,7 @@ A message shows a key of the input as JSON text, cut to 64 characters.
 
 A number that is not finite, such as `1e400`, fails before the server reads the keys, and the message names no key. In a frame, the whole frame fails with `invalid_message`. In a compiled schema, the whole parse of the schema fails.
 
-The JSON form has no comparison of two literals. A rule that compares two literals, such as `eq(1, 1)`, is refused when the schema is compiled ("compare a field or a value of the user"). In the `where` of a live query, the client computes such a comparison before it sends the filter: true becomes `{}`, and false becomes `{"_or": []}`.
+The JSON form has no comparison of two literals. A rule that compares two literals, such as `eq(1, 1)`, is refused when the schema is compiled ("compare a field or a value of the user"). In the `where` of a live query, the client computes such a comparison by the server's rules before it sends the filter: true becomes `{}`, and false becomes `{"_or": []}`. The two literals must be of one kind (see "Kinds" below).
 
 A comparison with a null literal in the `where` of a live query is unknown for each row. The client replaces it by a constant that gives the same rows: false under an even number of `not`, true under an odd number. A `null` in the list of `inArray` is removed. So `eq(row.parent, selectedId)` gives no row while `selectedId` is null. These are the rows that TanStack DB shows for the same `where`.
 
@@ -583,12 +583,28 @@ Ferrobase and Hasura use the three-valued logic of SQL.
 
 **Null.** The server gives the same rows as TanStack DB 1.0.0-rc.1.6 for each `where`, also when a value is null, except in the known limits below. `client/tests/collection.test.ts`, `client/tests/null-fold.test.ts` and the shared vectors (`the_vectors_file_holds_what_eval_and_sqlite_give` in `crates/ferrobase-data/tests/expr_differential.rs`) prove it.
 
+**Kinds.** In the `where` of a live query, each value has a kind: text, number or boolean.
+
+| Field type | Kind |
+|---|---|
+| `text`, `enumOf`, `relation`, and `id` | text |
+| `int`, `real`, `date` | number |
+| `bool` | boolean |
+| `json` | none: the field cannot be in a filter |
+
+A literal has the kind of its JavaScript type. A `null` literal has no kind, so it goes with each kind. TanStack DB compares values of two kinds with JavaScript's rules, which change a value to another kind (`'1' > 0` is true). The server does not change the kind of a value, but it reads a boolean as the number 0 or 1. So the two sides do not agree on two kinds, and the client refuses each comparison of two kinds before it sends a `sub`:
+
+- a field and a literal, on each side: `eq(row.flag, 1)`, `gt(row.title, 0)`;
+- two fields: `lt(row.title, row.count)`;
+- two literals: `gt(true, '')`, `gte(0, 'a')`;
+- a field and an item of its `inArray` list: `inArray(row.count, [1, 'two'])`.
+
+The load of the live query fails with a `FerrobaseError`. Its code is `kind_mismatch`, and its message names the operator and the two operands, for example `the number field "count"` and `a text literal`. The client also refuses a field that the schema of the collection does not have, and a `json` field, with `unsupported_expression`. Compare a field only with a value of its own kind.
+
+The filter of an aggregate does not get this check. Only the server computes an aggregate, so the client has no second result that can differ.
+
 **Known limits.** In these cases the server and TanStack DB do not agree. The live query shows the rows of TanStack DB. The server can send rows that the query does not show, or not send rows that it would show.
 
-- Values of two kinds. TanStack DB compares with JavaScript's rules; the server does not convert a value to another kind. Which side changes, if any, is open for the owner.
-  - A boolean and a number: on a row where `flag` is `true`, `eq(row.flag, 1)` is true on the server (a boolean is 0 or 1) and false in TanStack DB (`===`).
-  - A number and a text: on a row where `title` is `'1'`, `gt(row.title, 0)` is false on the server and true in TanStack DB (`'1' > 0`). `gte(0, 'a')` is false on the server and true in TanStack DB.
-  - A boolean and a text: `gt(true, '')` is false by the server's rule (the client folds two literals by that rule) and true in TanStack DB.
 - `isUndefined(f)` and `isNull(f)` send the same filter (`_is_null`). On the server a field is never left out: a value is null or not null. In the client's row, a field can be absent. This occurs for a field with a read rule that the user cannot read (the server does not send its key). It also occurs for a short time when an optimistic update sets a field to `undefined`. (An optimistic insert gets null for each field that it leaves out.) TanStack DB's `isNull` is true only for null, and its `isUndefined` only for an absent value. So:
   - On a row where `f` is null, `not(isUndefined(f))` is true in TanStack DB, and the server sends no such row.
   - A field that the user cannot read: the server reads it as null. Example: `salary` has the read rule `or(eq(row.owner, user.id), isAdmin())`, and Frank does not own the row `s1`. For `isNull(row.salary)`, the server sends `s1`, and the live query does not show it. The row still counts toward the limit of the window. For `not(isNull(row.salary))`, the server does not send `s1`, but TanStack DB keeps `s1` on the rows that Frank holds.
@@ -596,8 +612,7 @@ Ferrobase and Hasura use the three-valued logic of SQL.
 - A value that is `undefined` at run time, such as `eq(row.parent, selectedId)` with `selectedId` undefined, is refused by the client with `unsupported_expression`. TanStack DB reads it as unknown. Use `null` for "no value".
 - A `where` with no field, such as `lte('y', null)`, never reaches the server: TanStack DB keeps it in the live query. The subscription has no filter, so the server sends each row that the user can read, and these rows count toward the limit of 10 000 rows.
 - A NaN literal is refused: the client refuses it with `unsupported_expression`, and the server refuses a tree built in code with it (`ExprError::NanLiteral`, "a number literal cannot be NaN").
-
-Compare a field only with a value of its own kind.
+- The order of two texts in `gt`, `gte`, `lt` and `lte`, also of two literals. At the first character that is not the same, when one text has a character from U+E000 to U+FFFF and the other a character above U+FFFF, the two sides do not agree. TanStack DB compares UTF-16 units, and the server compares code points (see "Ordered and limited queries").
 
 ## Ordered and limited queries
 

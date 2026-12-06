@@ -1,21 +1,23 @@
-// Proof 4 of the null design (spec section 9): for random `where` trees with null literals, the rows that `holds` keeps
-// for the folded filter (`translateWhere`) are the rows that TanStack DB keeps for the `where` itself. TanStack DB
+// Proof 4 of the null design (spec section 9), with strict kinds: for random `where` trees with null and `undefined`
+// literals and with comparisons of values of two kinds, `translateWhere` either refuses the tree, or gives a folded filter
+// whose rows (by `holds`, the server's rules) are the rows that TanStack DB keeps for the `where` itself. TanStack DB
 // evaluates each `where` by its real path, a live query over a local collection, with no index and with the eager
 // BasicIndex of `ferrobaseCollection`.
 //
-// Two checks on each row, with no exception:
-// - the fold: the folded filter keeps the row exactly when the tree before the fold is true (`holds`);
-// - TanStack DB: it keeps the row exactly when the tree before the fold is true with each leaf of two kinds at TanStack
-//   DB's own value for that leaf on that row (the rows of the leaf and of its `not`, from its real evaluator).
-// Decision D11 is the one known limit: a comparison of values of two kinds (a boolean, a number and a text against each
-// other) can differ between the server's rule and TanStack DB's. The second check takes it into account leaf by leaf,
-// and the test counts each leaf of two kinds whose value alone changes the tree's result. A leaf of one kind must agree
-// with the server on each row.
+// For each tree:
+// - a tree with a leaf that compares values of two kinds is refused with `kind_mismatch`, and the error names the kinds
+//   of the first such leaf. A tree with no such leaf is not refused.
+// - for a tree that is not refused, on each row, with no exception:
+//   - the fold: the folded filter keeps the row exactly when the tree before the fold is true (`holds`);
+//   - each leaf: TanStack DB's three values (the rows of the leaf and of its `not`) are the server's;
+//   - the whole tree: TanStack DB keeps the row exactly when the tree before the fold is true by the server's rules.
+// An `undefined` literal (a variable with no value) folds as a null literal; an `undefined` list is the empty list.
 // The rows hold `null` for no value, as the server's rows do; a field left out (`undefined`) is not in this domain.
 import { BasicIndex, createCollection, createLiveQueryCollection, IR, localOnlyCollectionOptions, not } from '@tanstack/db'
 import { describe, expect, it } from 'vitest'
 import { holds, translateWhere } from '../src/collection.ts'
-import type { Expr, Scalar } from '../src/protocol.ts'
+import { type Expr, FerrobaseError, type Scalar } from '../src/protocol.ts'
+import { bool, collection, defineSchema, int, text } from '../src/schema.ts'
 import { build, type FieldSpec, type Leaf, random, type Refs, type TreeOptions, type Truth, type Where } from './null-trees.ts'
 
 type Name = 'a' | 'b' | 'n' | 'f'
@@ -28,6 +30,9 @@ const FIELDS: readonly FieldSpec<Name>[] = [
     { name: 'f', kind: 'boolean', literals: [true, false] },
 ]
 const OPTIONS: TreeOptions<Name> = { fields: FIELDS, twoKinds: 0.1 }
+
+/** The schema of the rows, which `translateWhere` reads for the kind of each field. */
+const DEFINITION = defineSchema({ rows: collection({ fields: { a: text(), b: text(), n: int(), f: bool() } }) }).rows.compiled
 
 // Each combination of the values of the four fields, null among them: 5 * 5 * 4 * 3 rows.
 const valuesOf = (spec: FieldSpec<Name>): Scalar[] => [null, ...spec.literals]
@@ -45,8 +50,20 @@ function truthOf(tree: Expr, row: Item): Truth {
     return holds(tree, row) ? true : holds({ not: tree }, row) ? false : null
 }
 
-describe.each(INDEXES)('the fold of a null literal, %s', (index) => {
-    it(`keeps the rows that TanStack DB keeps, for ${SEEDS} random trees with null literals`, async () => {
+/** The error of `translateWhere`, or the folded filter. */
+function translated(where: IR.BasicExpression): { folded: Expr | null; error: unknown } {
+    try {
+        return { folded: translateWhere(where, DEFINITION), error: null }
+    } catch (error) {
+        return { folded: null, error }
+    }
+}
+
+/** The kinds of a leaf as the error names them: `string` of the generator is `text`. */
+const kindWords = (twoKinds: string) => twoKinds.split(' and ').map((kind) => (kind === 'string' ? 'text' : kind))
+
+describe.each(INDEXES)('the fold of null and undefined, and strict kinds, %s', (index) => {
+    it(`refuses each tree with values of two kinds and keeps the rows that TanStack DB keeps for every other tree, for ${SEEDS} random trees`, async () => {
         const indexOptions = index === 'eager BasicIndex' ? { autoIndex: 'eager' as const, defaultIndexType: BasicIndex } : {}
         const local = createCollection(localOnlyCollectionOptions({ getKey: (row: Item) => row.id, initialData: ROWS, ...indexOptions }))
         const keptBy = async (where: Where<Name>): Promise<Set<string>> => {
@@ -71,90 +88,92 @@ describe.each(INDEXES)('the fold of a null literal, %s', (index) => {
         }
 
         const failures: string[] = []
-        const exceptions = new Map<string, number>()
         const truths = { true: 0, false: 0, unknown: 0 }
         const shapes = new Map<string, number>()
+        const refusedKinds = new Set<string>()
+        let refused = 0
+        let checked = 0
         let foldChanged = 0
         let nullEven = 0
         let nullOdd = 0
+        let undefinedEven = 0
+        let undefinedOdd = 0
         let deepNot = 0
-        let leavesOfTwoKinds = 0
         for (let seed = 1; seed <= SEEDS; seed++) {
             const tree = build(random(seed), 3, OPTIONS)
-            const kept = await keptBy(tree.where)
-            const folded = translateWhere(tree.where(REFS))
-            expect(folded, tree.text).not.toBeNull()
-            if (folded === null) {
+            const { folded, error } = translated(tree.where(REFS))
+            const firstOfTwoKinds = tree.leaves.find((leaf) => leaf.twoKinds !== null)
+            for (const leaf of tree.leaves) {
+                shapes.set(leaf.shape, (shapes.get(leaf.shape) ?? 0) + 1)
+            }
+            if (firstOfTwoKinds?.twoKinds) {
+                refused += 1
+                refusedKinds.add(firstOfTwoKinds.twoKinds)
+                // The error names two of the leaf's kinds (an `inArray` list can hold a third).
+                const words = kindWords(firstOfTwoKinds.twoKinds)
+                const named = error instanceof FerrobaseError && error.code === 'kind_mismatch' && words.filter((word) => error.message.includes(`${word} `)).length >= 2
+                if (!named) {
+                    failures.push(`seed ${seed}: ${tree.text} is not refused with kind_mismatch for ${words.join(' and ')} (${error instanceof Error ? error.message : JSON.stringify(folded)})`)
+                }
                 continue
             }
+            if (folded === null) {
+                failures.push(`seed ${seed}: ${tree.text} is refused: ${error instanceof Error ? error.message : String(error)}`)
+                continue
+            }
+            checked += 1
             nullEven += Number(tree.nullEven > 0)
             nullOdd += Number(tree.nullOdd > 0)
+            undefinedEven += Number(tree.undefinedEven > 0)
+            undefinedOdd += Number(tree.undefinedOdd > 0)
             deepNot += Number(tree.notDepth >= 3)
+            const kept = await keptBy(tree.where)
             const tanstack = new Map<Leaf<Name>, Map<string, Truth>>()
             for (const leaf of tree.leaves) {
                 tanstack.set(leaf, await tanstackTruthOf(leaf.text, leaf.where))
-                shapes.set(leaf.shape, (shapes.get(leaf.shape) ?? 0) + 1)
             }
-            leavesOfTwoKinds += tree.leaves.filter((leaf) => leaf.twoKinds !== null).length
             for (const row of ROWS) {
                 const where = `seed ${seed}: ${tree.text} on the row ${row.id}`
                 const server = (leaf: Leaf<Name>) => truthOf(leaf.raw, row)
-                const inTanstack = (leaf: Leaf<Name>) => tanstack.get(leaf)?.get(row.id) ?? null
                 const raw = truthOf(tree.raw, row)
                 if (tree.truth(server) !== raw) {
                     failures.push(`${where}: the generator's three values differ from holds`)
                 }
                 truths[raw === null ? 'unknown' : raw ? 'true' : 'false'] += 1
                 foldChanged += Number(truthOf(folded, row) !== raw)
-                // The fold theorem, with no exception: the folded filter keeps a row exactly when the tree before the fold is true.
+                // The fold theorem: the folded filter keeps a row exactly when the tree before the fold is true.
                 if (holds(folded, row) !== (raw === true)) {
                     failures.push(`${where}: the fold ${holds(folded, row) ? 'keeps' : 'drops'} it`)
                 }
-                // Each leaf of one kind: TanStack DB's three values are the server's.
-                for (const leaf of tree.leaves.filter((leaf) => leaf.twoKinds === null && inTanstack(leaf) !== server(leaf))) {
+                // Each leaf: TanStack DB's three values are the server's.
+                for (const leaf of tree.leaves.filter((leaf) => tanstack.get(leaf)?.get(row.id) !== server(leaf))) {
                     failures.push(`seed ${seed}: the leaf ${leaf.text} differs on the row ${row.id}`)
                 }
-                // TanStack DB keeps the row exactly when the tree is true with each leaf of two kinds at TanStack DB's own value.
-                const mixed = tree.truth((leaf) => (leaf.twoKinds === null ? server(leaf) : inTanstack(leaf)))
-                if ((mixed === true) !== kept.has(row.id)) {
+                // The whole tree: TanStack DB keeps the row exactly when the server's value is true.
+                if (kept.has(row.id) !== (raw === true)) {
                     failures.push(`${where}: TanStack DB ${kept.has(row.id) ? 'keeps' : 'drops'} it`)
-                }
-                if ((mixed === true) === (raw === true)) {
-                    continue
-                }
-                // D11: count each leaf of two kinds whose value alone changes the tree's result.
-                for (const limit of tree.leaves.filter((leaf) => leaf.twoKinds !== null && inTanstack(leaf) !== server(leaf))) {
-                    const alone = tree.truth((leaf) => (leaf === limit ? inTanstack(leaf) : server(leaf)))
-                    if ((alone === true) !== (raw === true)) {
-                        const kinds = limit.twoKinds ?? ''
-                        exceptions.set(kinds, (exceptions.get(kinds) ?? 0) + 1)
-                    }
                 }
             }
         }
         expect(failures.slice(0, 20)).toEqual([])
-        // The leaves of each form (1000 seeds: 139 `inArray` with a null item, 102 with an empty list, 415 `isNull`, 75 of
-        // a field against a field).
+        // Each form of leaf is drawn (the seeds are fixed, so the counts are too; the bounds are below them).
         expect(shapes.get('in with null')).toBeGreaterThan(80)
         expect(shapes.get('empty in')).toBeGreaterThan(60)
         expect(shapes.get('isNull')).toBeGreaterThan(250)
         expect(shapes.get('two fields')).toBeGreaterThan(40)
-        // The generator reaches each hard case: null literals at each polarity, `not` to depth 3, each of the three values,
-        // and rows whose three-valued value the fold changed (unknown made true or false) while the kept rows stay the same.
-        // The seeds are fixed, so the counts are too (1000 seeds: 209 trees with a null at an even depth, 96 at an odd
-        // depth, 10 with `not` at depth 3, 34269 rows that the fold changed); the bounds are below them.
+        expect(shapes.get('two literals')).toBeGreaterThan(40)
+        // Each pair of kinds is refused, and most trees are checked.
+        expect([...refusedKinds]).toEqual(expect.arrayContaining(['boolean and number', 'boolean and string', 'number and string']))
+        expect(refused).toBeGreaterThan(100)
+        expect(checked).toBeGreaterThan(SEEDS / 2)
+        // The checked trees reach each hard case: null and `undefined` literals at each polarity, `not` to depth 3, each of
+        // the three values, and rows whose three-valued value the fold changed (unknown made true or false).
         expect(nullEven).toBeGreaterThan(150)
         expect(nullOdd).toBeGreaterThan(60)
         expect(deepNot).toBeGreaterThanOrEqual(5)
-        expect(truths.true).toBeGreaterThan(ROWS.length * SEEDS * 0.1)
-        expect(truths.false).toBeGreaterThan(ROWS.length * SEEDS * 0.1)
-        expect(truths.unknown).toBeGreaterThan(ROWS.length * SEEDS * 0.1)
-        expect(foldChanged).toBeGreaterThan(20_000)
-        // D11, the one known limit, is reached and counted; it is the only reason for a different row. TanStack DB orders
-        // two kinds with JavaScript's `<` and `>` (`'' < 1`, `true > 0`), gives true for `gte` and `lte` of two values that
-        // JavaScript cannot order (`gte(0, 'a')`), and keeps `eq(true, 1)` false. The server gives false for an ordering of
-        // two kinds and true for `eq(true, 1)`.
-        expect(leavesOfTwoKinds).toBeGreaterThan(50)
-        expect([...exceptions.keys()].sort()).toEqual(['boolean and number', 'boolean and string', 'number and string'])
+        expect(truths.true).toBeGreaterThan(ROWS.length * checked * 0.1)
+        expect(truths.false).toBeGreaterThan(ROWS.length * checked * 0.1)
+        expect(truths.unknown).toBeGreaterThan(ROWS.length * checked * 0.1)
+        expect(foldChanged).toBeGreaterThan(10_000)
     })
 })
