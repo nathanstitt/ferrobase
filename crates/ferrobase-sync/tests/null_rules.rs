@@ -227,10 +227,15 @@ async fn a_filter_on_a_hidden_field_matches_only_with_is_null() {
 async fn a_hidden_field_under_not_gives_no_row() {
     let server = serve_staff().await;
     let mut bob = Client::connect(server.port, &test_id("bob")).await;
-    let filters = [json!({"_not": {"salary": {"_gt": 5}}}), json!({"salary": {"_nin": [1]}}), json!({"_not": {"salary": {"_eq": 10}}})];
-    for (index, filter) in filters.into_iter().enumerate() {
+    // Bob reads his own salary (s2: 100) and not alice's (s1): s1 is never sent, and s2 is sent where its value matches.
+    let filters = [
+        (json!({"_not": {"salary": {"_gt": 5}}}), vec![]),
+        (json!({"salary": {"_nin": [1]}}), vec![test_id("s2")]),
+        (json!({"_not": {"salary": {"_eq": 10}}}), vec![test_id("s2")]),
+    ];
+    for (index, (filter, expected)) in filters.into_iter().enumerate() {
         let snapshot = subscribe(&mut bob, &format!("s{index}"), "staff", filter.clone()).await;
-        assert!(!row_ids(&snapshot["rows"]).contains(&test_id("s1")), "{filter}: {snapshot}");
+        assert_eq!(row_ids(&snapshot["rows"]), expected, "{filter}: {snapshot}");
     }
 }
 

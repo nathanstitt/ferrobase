@@ -18,6 +18,7 @@ const NOT_VALID = 'the tree is not valid'
 const TWO_LITERALS = 'a comparison of two literals has no JSON form'
 const NULL_COMPARISON = 'a comparison with null has no JSON form'
 const NULL_LIST = 'a list with null has no JSON form'
+const NULL_PAIR = 'a pair of exists with null has no JSON form'
 
 const field = (name: string): Expr => ({ field: name })
 const user = (key: string): Expr => ({ user: key })
@@ -224,13 +225,23 @@ describe('ruleToWire', () => {
         expect(JSON.stringify(ruleToWire(rule))).toBe('{"_exists":{"_collection":"members","_on":{"user":{"_user":"id"},"project":{"_field":"project"}}}}')
     })
 
-    it('writes a literal of a pair, null included', () => {
+    it('writes a literal of a pair', () => {
         const rule = members([
-            [{ other: 'kind' }, { value: null }],
+            [{ other: 'kind' }, { value: 'a' }],
             [{ other: 'rank' }, { value: 2 }],
             [{ other: 'role' }, { user: 'role' }],
         ])
-        expectWire(ruleToWire(rule), { _exists: { _collection: 'members', _on: { kind: null, rank: 2, role: { _user: 'role' } } } })
+        expectWire(ruleToWire(rule), { _exists: { _collection: 'members', _on: { kind: 'a', rank: 2, role: { _user: 'role' } } } })
+    })
+
+    // The server refuses a null literal in a pair of `_on` (null spec, section 3.4); the writer refuses it as it refuses
+    // null in an `_in` list.
+    it('refuses a null literal in a pair', () => {
+        const rule = members([
+            [{ other: 'rank' }, { value: 2 }],
+            [{ other: 'kind' }, { value: null }],
+        ])
+        expect(() => ruleToWire(rule)).toThrow(new Error(NULL_PAIR))
     })
 
     it('writes the or of a condition and an exists', () => {

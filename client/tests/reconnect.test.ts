@@ -35,6 +35,24 @@ interface Collectable {
 interface SocketLog {
     sent: Frame[]
     received: Frame[]
+    /** Called after each received frame (`untilReceived`). */
+    listeners: Set<() => void>
+}
+
+/** Resolves when `check` is true: at once, or after the received frame of `log` that makes it true. */
+function untilReceived(log: SocketLog, check: () => boolean): Promise<void> {
+    if (check()) {
+        return Promise.resolve()
+    }
+    return new Promise((resolve) => {
+        const listener = () => {
+            if (check()) {
+                log.listeners.delete(listener)
+                resolve()
+            }
+        }
+        log.listeners.add(listener)
+    })
 }
 
 /** 20 public notes named `n00` to `n19` with the titles `t` down to `a`, owned by bob. */
@@ -108,7 +126,7 @@ describe('reconnect by sequence number on the real server', () => {
     function recording(make: (url: string) => WebSocket = (url) => new WebSocket(url)): (url: string) => WebSocket {
         return (url) => {
             const socket = make(url)
-            const log: SocketLog = { sent: [], received: [] }
+            const log: SocketLog = { sent: [], received: [], listeners: new Set() }
             sockets.push(log)
             const send = socket.send.bind(socket)
             socket.send = (data) => {
@@ -120,6 +138,9 @@ describe('reconnect by sequence number on the real server', () => {
             socket.addEventListener('message', (event) => {
                 if (typeof event.data === 'string') {
                     log.received.push(JSON.parse(event.data) as Frame)
+                    for (const listener of [...log.listeners]) {
+                        listener()
+                    }
                 }
             })
             return socket
@@ -305,9 +326,14 @@ describe('reconnect by sequence number on the real server', () => {
         await waitFor(() => bob.status() === 'open', 'bob to reconnect')
         await bob.write([{ op: 'delete', collection: 'notes/notes', id: testId('n18') }])
         await bob.write(insertOps([note('x1', 'bob', { title: 'aa' })]))
-        // The gap lasts until TanStack DB could have collected each view (a view with no subscriber goes `gcTime` after
-        // its preload): a slow restart makes a gap that long, and a view that goes in the gap is not resumed.
-        await untilNoneCollectable([mine.all, mine.publicNotes, mine.firstFive])
+        // A slow restart can make a gap longer than `gcTime`: TanStack DB collects a view with no subscriber then, and a
+        // view that goes in the gap is not resumed. Each view here is mounted, so none can be collected in the gap.
+        const shownViews = [mine.all, mine.publicNotes, mine.firstFive]
+        expect(shownViews.map((view) => view.subscriberCount > 0)).toEqual([true, true, true])
+        // The forced form of a long gap: the gap lasts until no view can still be collected. With the views mounted, this
+        // returns at once. Without `mounted`, it holds the gap until TanStack DB collects each view, and the check of the
+        // resumed subs below fails (0 of 3), as before commit c6f3dad.
+        await untilNoneCollectable(shownViews)
         const resumedReady = nextReady(alice)
         proxy.release()
 
@@ -316,7 +342,8 @@ describe('reconnect by sequence number on the real server', () => {
         if (!last) throw new Error('no socket')
         // The connection sends every `sub` of the ready before it calls the ready's listeners.
         expect(resumedAnswers(last).length, frames()).toBe(liveSubs)
-        await waitFor(() => resumedAnswers(last).every(({ answer }) => answer !== undefined), () => `the answers of the resumed subscriptions: ${frames()}`)
+        // The answers are frames that the socket receives: wait on them.
+        await untilReceived(last, () => resumedAnswers(last).every(({ answer }) => answer !== undefined))
         expect(resumedAnswers(last).map(({ answer }) => answer)).toEqual(resumedAnswers(last).map(() => 'delta'))
         await waitFor(() => mine.shown().firstFive.join(' ') === 'a aa c d e', `the window to show "a aa c d e" (it shows "${mine.shown().firstFive.join(' ')}")`)
         await waitFor(() => !mine.notes.isLoadingSubset, 'the loads to settle')
@@ -353,7 +380,7 @@ describe('reconnect by sequence number on the real server', () => {
         const last = sockets.at(-1)
         // The resent write got the stored answer, and the resumed subscriptions got deltas.
         expect(last?.sent.filter((frame) => frame.t === 'write')).toHaveLength(1)
-        expect(resumedAnswers(last ?? { sent: [], received: [] }).every(({ answer }) => answer === 'delta')).toBe(true)
+        expect(resumedAnswers(last ?? { sent: [], received: [], listeners: new Set() }).every(({ answer }) => answer === 'delta')).toBe(true)
         await waitFor(() => !mine.notes.isLoadingSubset, 'the loads to settle')
         expect(mine.shown().all.filter((row) => row.startsWith(`${testId('w1')}:`))).toEqual([`${testId('w1')}:written:false`])
         expect((await freshShown()).all.filter((row) => row.startsWith(`${testId('w1')}:`))).toEqual([`${testId('w1')}:written:false`])

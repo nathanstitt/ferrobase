@@ -14,9 +14,10 @@
 //   `isLiteral` accepts (text, a boolean, a finite number or null), or a plain object or array that this
 //   module builds from those. Keys are operators of this module or names that match FIELD_NAME, so no key
 //   is `__proto__`.
-// - A null literal is written only as a value of `_on`. The node `isNull` is `_is_null: true`, and `not` of it
-//   `_is_null: false`. A null beside a comparison operator or in an `_in` list has no JSON form: the client folds
-//   it before it writes (null spec, section 7.1).
+// - A null literal is never written. The node `isNull` is `_is_null: true`, and `not` of it `_is_null: false`. A null
+//   beside a comparison operator, in an `_in` list or in a pair of `_on` has no JSON form, and the server refuses each
+//   (null spec, section 3.4). A filter folds a null before it is written (section 7.1); `defineSchema` refuses a null in
+//   a rule (section 7.2).
 
 import type { Expr, Scalar } from './protocol.ts'
 import type { RuleExpr } from './schema.ts'
@@ -36,6 +37,7 @@ const NOT_VALID = 'the tree is not valid'
 const TWO_LITERALS = 'a comparison of two literals has no JSON form'
 const NULL_COMPARISON = 'a comparison with null has no JSON form'
 const NULL_LIST = 'a list with null has no JSON form'
+const NULL_PAIR = 'a pair of exists with null has no JSON form'
 
 const FIELD_NAME = /^[a-z][a-z0-9_]*$/
 const USER_KEYS: readonly string[] = ['id', 'role']
@@ -257,7 +259,11 @@ function writeExists(body: unknown): Json {
         if (Object.hasOwn(on, name)) {
             throw new Error(`an exists names the field "${name}" of the other collection twice`)
         }
-        on[name] = operand(sideOf(pair[1]))
+        const side = sideOf(pair[1])
+        if (side.kind === 'value' && side.literal === null) {
+            throw new Error(NULL_PAIR)
+        }
+        on[name] = operand(side)
     }
     return { _exists: { _collection: collection, _on: on } }
 }
