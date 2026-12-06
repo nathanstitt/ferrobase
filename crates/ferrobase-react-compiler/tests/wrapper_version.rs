@@ -10,7 +10,10 @@ use sha2::{Digest, Sha256};
 
 /// Each version of the wrapper and the hash of its source ([`hash`]), oldest first. Add a line for each new
 /// version; do not change a line.
-const RECORDED: &[(u32, &str)] = &[(1, "0259e184cdc3cc79d92c84a4411853b3b7b25b9312f6c2db50954da31b999a3d")];
+const RECORDED: &[(u32, &str)] = &[
+    (1, "0259e184cdc3cc79d92c84a4411853b3b7b25b9312f6c2db50954da31b999a3d"),
+    (2, "ace58dd1cd23e45ec840515e9612f6379a1b07091df8566dbf7e20f2a6a974b7"),
+];
 
 fn crate_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
@@ -69,6 +72,16 @@ fn the_wrapper_version_follows_the_source_of_the_crate() {
         version + 1,
         version + 1
     );
+}
+
+/// The hash is over exact bytes, so a checkout must not change line ends of the covered files: `.gitattributes`
+/// gives them `-text`.
+#[test]
+fn a_checkout_keeps_the_bytes_of_the_covered_files() {
+    let attributes = std::fs::read_to_string(crate_dir().join("../../.gitattributes")).unwrap_or_else(|e| panic!("{e}"));
+    for line in ["crates/ferrobase-react-compiler/src/** -text", "crates/ferrobase-react-compiler/Cargo.toml -text"] {
+        assert!(attributes.lines().any(|l| l == line), ".gitattributes has no line `{line}`");
+    }
 }
 
 #[test]

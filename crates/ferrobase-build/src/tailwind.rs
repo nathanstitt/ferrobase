@@ -258,15 +258,17 @@ fn scan_sources(
         }
     }
     // The output of an earlier build in the app is no source: its bundle would add class names, and the next
-    // build would differ from a build of a clean copy.
+    // build would differ from a build of a clean copy. A cache directory is none either: an entry holds the code of
+    // an older text of a file, so a class that the app no longer uses would come back.
     for output in build_outputs(app).map_err(|error| BuildError::Tailwind { file: file.to_string(), reason: error })? {
         add(output.display().to_string(), "**/*".into(), true)?;
     }
     Ok(entries)
 }
 
-/// The directories in the app that hold a Ferrobase build at their top (`native.json` or `build.json`), not
-/// below `node_modules` or `.git`. The search does not go into such a directory, and follows no link.
+/// The directories in the app that hold a Ferrobase build at their top (`native.json` or `build.json`) or that are a
+/// tagged cache directory (`CACHEDIR.TAG`), not below `node_modules` or `.git`. The search does not go into such a
+/// directory, and follows no link.
 fn build_outputs(app: &Path) -> Result<Vec<PathBuf>, String> {
     let mut found = Vec::new();
     let mut walker = walkdir::WalkDir::new(app).follow_links(false).sort_by_file_name().into_iter();
@@ -281,7 +283,10 @@ fn build_outputs(app: &Path) -> Result<Vec<PathBuf>, String> {
             continue;
         }
         let path = entry.path();
-        if entry.depth() > 0 && ["native.json", "build.json"].iter().any(|manifest| path.join(manifest).is_file()) {
+        if entry.depth() > 0
+            && (["native.json", "build.json"].iter().any(|manifest| path.join(manifest).is_file())
+                || crate::react_compiler::cache::is_tagged(path))
+        {
             found.push(path.to_path_buf());
             walker.skip_current_dir();
         }

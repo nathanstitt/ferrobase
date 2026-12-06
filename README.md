@@ -56,7 +56,14 @@ The server binds to 127.0.0.1. The build of the web app runs inside the binary, 
 | `--max-memory <MB>` | A soft memory limit (see below). Default: none. |
 | `--json` | Print the result as one JSON object. |
 
-There is no module cache and no `--cache` flag. A build is fast without one: see "Numbers" below, and the design, section 6.
+The build does not use Rolldown's module cache, and there is no `--cache` flag. A build is fast without one: see "Numbers" below, and the design, section 6.
+
+**The React Compiler cache.** A program that calls the library can give a cache directory (`BuildOptions::cache`, `NativeOptions::cache`). The build then keeps the result of React Compiler for each file there, and reads it in a later build. The output is the same as without the cache.
+
+- The cache directory is trusted input. A person who can write it can put any code into the build. Each entry has a check line, but the check finds only damage, not an attack. Keep the directory private to the user that builds. Restoring a cache in CI (for example from an earlier job) is a trust decision: restore only a cache that your own builds wrote.
+- Nothing removes old entries. The directory grows until you delete it.
+- The build tags the directory with `CACHEDIR.TAG`. No scan of the build (the Tailwind and uniwind class scan, the fingerprint) reads a tagged directory, so the directory can be in the app root (for example `<app>/.cache`). It cannot be in `app/`, `lib/`, `packages/`, `public/` or `node_modules/`, or in or around the output.
+- A process that compiles a very large amount of source (2^30 bytes, about 1 GB; a `build` never comes near it) stops compiling, because the compiler's counters for the whole process have limits. The build then gives the warning `react_compiler_restart`: restart the process.
 
 ### What `build.json` holds
 
@@ -140,7 +147,7 @@ A server that builds at start needs about 160 MB of memory for an app of this si
 | `react_compiler_config` | `build`: the setting of React Compiler cannot be read. `package.json` is not valid JSON, its `ferrobase` is not an object, or `ferrobase.reactCompiler` is not `true` or `false`; or the `package.json` of the app's `react` has no `version`. |
 | `react_compiler_react_version` | `build`: React Compiler is on and the app's React cannot run its output. The React is older than 19, or it has no module `react/compiler-runtime` with the export `c` (an early prerelease of 19). A prerelease build `0.0.0-…` with that module is accepted. Use React 19, or set `"ferrobase": { "reactCompiler": false }` in `package.json`. |
 | `react_compiler_other_react` | `build`: React Compiler compiled a file of a package that finds another `react` package than the app's (for example, the package has its own `node_modules/react`). The compiled file imports `react/compiler-runtime` from that copy, or from none. A build has one copy of React. Make `react` a peer dependency of the package and install again, or turn the compiler off. |
-| `cache_dir_invalid` | The React Compiler cache directory is refused before the build writes: it is a file, it is the output or the source map directory (or inside or around one), or it is inside the `app/`, `lib/`, `packages/`, `public/` or `node_modules/` directory of the app. |
+| `cache_dir_invalid` | The React Compiler cache directory is refused before the build writes: it is a file or below a file, a part of it is a link to a missing target, it is the app directory or around it, it is the output or the source map directory (or inside or around one), or it is inside the `app/`, `lib/`, `packages/`, `public/` or `node_modules/` directory of the app. Links are resolved as the system resolves them, and the check is done again after the build creates the directory. |
 
 `build-native` can give these error codes: `native_build_failed`, `native_transform`, `unresolved_import` (and the other Rolldown kinds), `stale_patch`, `patch_package`, `native_asset`, `hermes`, `native_app_name`, `no_hermes_compiler`, `hermes_install_failed`, `interrupted`, `time_limit`, `server_code_imported`, `file_refused`, `uniwind_error`, `tailwind_error`, `package_missing`, `unsupported_version`, `build_script_failed`, `bundler_setup_failed`, `no_entry_chunk`, `output_not_a_build`, `output_dir_invalid`, `app_dir_unreadable`, `io_error`, `cancelled` and `build_task_failed`. `fingerprint` can give `fingerprint`, `native_app_name`, `file_refused` and `app_dir_unreadable`.
 
@@ -155,6 +162,7 @@ Warning codes:
 | `style_warning` | A warning from the CSS step (Lightning CSS, Tailwind or uniwind). |
 | `react_compiler_failed` | `build`: React Compiler cannot compile a file as a whole (its parser does not read the file, or the compiler stopped). The build uses the file as it is. |
 | `react_compiler_cache` | The React Compiler cache cannot read or write a file (a read-only directory, a full disk). The message gives the first error. The build compiles the files itself, and its output is the same. |
+| `react_compiler_restart` | This process has compiled as much source as React Compiler can safely compile in one process (2^30 bytes). The files that it did not compile are built as they are. Restart the process. |
 | `native_app_name_default` | `build-native`: `package.json` has no `ferrobase.nativeAppName`, so the bundle registers the app under the package name. The native binary must start the same name, or it stops at start. |
 
 Any other warning code comes from the bundler (Rolldown's kind in lower case). Those codes are not stable.

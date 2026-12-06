@@ -54,7 +54,10 @@ use std::{
 };
 
 use cache::{Cache, Entry};
-use ferrobase_react_compiler::{COMPILER_CRATE, COMPILER_VERSION, Input, Options, Outcome, Outlining, Skipped, compile, options_text};
+use ferrobase_react_compiler::{
+    Budget, COMPILER_CRATE, COMPILER_VERSION, Input, LIMIT_REASON, Options, Outcome, Outlining, Skipped, compile_within, options_text,
+    process_budget,
+};
 use oxc::{
     allocator::Allocator,
     ast::ast::{Argument, AssignmentExpression, CallExpression},
@@ -274,7 +277,13 @@ fn runtime_problem(root: &Path, entry: &Path) -> Result<Option<String>, BuildErr
     let read =
         |path: &Path| std::fs::read_to_string(path).map_err(|source| BuildError::Io { action: "read", path: path.to_path_buf(), source });
     let no_c = |file: &Path| format!("has a module react/compiler-runtime with no export `c` ({})", path_from(root, file));
-    let module = runtime_module(&read(entry)?);
+    let unparsed = |file: &Path, reason: String| {
+        format!("has a module react/compiler-runtime ({}) that cannot be parsed: {reason}", path_from(root, file))
+    };
+    let module = match runtime_module(&read(entry)?) {
+        Ok(module) => module,
+        Err(reason) => return Ok(Some(unparsed(entry, reason))),
+    };
     if module.exports.contains("c") {
         return Ok(None);
     }
@@ -291,8 +300,10 @@ fn runtime_problem(root: &Path, entry: &Path) -> Result<Option<String>, BuildErr
                 path_from(root, entry)
             )));
         };
-        if !runtime_module(&read(&file)?).exports.contains(name.as_str()) {
-            return Ok(Some(no_c(&file)));
+        match runtime_module(&read(&file)?) {
+            Err(reason) => return Ok(Some(unparsed(&file, reason))),
+            Ok(module) if !module.exports.contains(name.as_str()) => return Ok(Some(no_c(&file))),
+            Ok(_) => {}
         }
     }
     Ok(None)
@@ -345,13 +356,22 @@ struct Follow {
 }
 
 /// Reads the syntax of the module text `text` (as JavaScript, an ES module or a script by its syntax): a comment or
-/// a string is not read. A text that does not parse defines and names nothing.
-fn runtime_module(text: &str) -> RuntimeModule {
+/// a string is not read.
+///
+/// # Errors
+///
+/// The parser's first error with its place (`line L, column C: message`, from 1) when the text does not parse.
+fn runtime_module(text: &str) -> Result<RuntimeModule, String> {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, text, SourceType::unambiguous()).parse();
     let mut module = RuntimeModule::default();
     if parsed.fatal_error || parsed.diagnostics.has_errors() {
-        return module;
+        let Some(error) = parsed.diagnostics.errors().next() else { return Err("the parser stopped".into()) };
+        let offset = error.labels.first().map_or(0, oxc::diagnostics::LabeledSpan::offset);
+        let before = usize::try_from(offset).ok().and_then(|offset| text.get(..offset)).unwrap_or(text);
+        let line = before.matches('\n').count() + 1;
+        let column = before.rsplit('\n').next().map_or(0, |last| last.chars().count()) + 1;
+        return Err(format!("line {line}, column {column}: {}", error.message));
     }
     let record = &parsed.module_record;
     let relative = |target: &str| (target.starts_with("./") || target.starts_with("../")).then(|| target.to_string());
@@ -379,7 +399,7 @@ fn runtime_module(text: &str) -> RuntimeModule {
         let target = if Path::new(&target).extension().is_some() { target } else { format!("{target}.js") };
         module.follows.push(Follow { target, name: "c".into() });
     }
-    module
+    Ok(module)
 }
 
 /// The CommonJS exports (`exports.<name> =`, `module.exports.<name> =`) and the targets of `require('…')` of a
@@ -702,6 +722,8 @@ pub(crate) struct Step {
     react_of_dir: Mutex<BTreeMap<PathBuf, Option<PathBuf>>>,
     /// The cache of the build, when it has one.
     cache: Option<Arc<Cache>>,
+    /// The budget of the compiler's counters: the process's ([`process_budget`]); a test gives a small one.
+    budget: &'static Budget,
     tally: Mutex<Tally>,
 }
 
@@ -761,8 +783,15 @@ impl Step {
             react,
             react_of_dir: Mutex::new(BTreeMap::new()),
             cache,
+            budget: process_budget(),
             tally: Mutex::new(Tally::default()),
         })
+    }
+
+    /// The step with the budget `budget` in place of the process's.
+    #[cfg(test)]
+    fn with_budget(self, budget: &'static Budget) -> Self {
+        Self { budget, ..self }
     }
 
     /// The package root that holds `file` with no `node_modules` below it.
@@ -908,7 +937,7 @@ impl Step {
     /// it has the entry, else from the compiler (and then into the cache). See [`cache`] for what an entry holds.
     fn outcome(&self, file: &str, code: &str) -> Outcome {
         let input = Input { name: file, source: code, map: self.map, options: self.build.options() };
-        let compile = || compile_on_own_stack(&input).unwrap_or_else(|reason| Outcome::Failed { reason });
+        let compile = || compile_on_own_stack(self.budget, &input).unwrap_or_else(|reason| Outcome::Failed { reason });
         let Some(cache) = &self.cache else { return compile() };
         let key = cache::key(&cache::VERSIONS, &self.build.key_text(), file, self.map, code);
         if let Some(outcome) = cache.get(&key).and_then(Entry::outcome) {
@@ -922,7 +951,8 @@ impl Step {
         }
         self.tally.lock().unwrap_or_else(PoisonError::into_inner).cache_misses += 1;
         cache.compiled(&key);
-        match compile_on_own_stack(&input) {
+        match compile_on_own_stack(self.budget, &input) {
+            // `Entry::new` keeps no refusal of the budget: outside its safe range the process writes no entry.
             Ok(outcome) => {
                 if let Some(entry) = Entry::new(&key, &outcome) {
                     cache.put(&entry);
@@ -943,8 +973,21 @@ impl Step {
         skipped.sort();
         notes.sort();
         failed.sort();
+        let limited = failed.iter().filter(|f| f.reason.starts_with(LIMIT_REASON)).count();
+        // The files that the budget refused get one warning for the operator, not one for each file.
+        let restart = (limited > 0).then(|| {
+            Diagnostic::new(
+                "react_compiler_restart",
+                format!(
+                    "React Compiler did not compile {limited} files, so they are built as they are: this process has compiled as much \
+                     source as React Compiler can safely compile in one process (the limits of its counters for the whole process). \
+                     Restart the process."
+                ),
+            )
+        });
         let warnings = failed
             .iter()
+            .filter(|f| !f.reason.starts_with(LIMIT_REASON))
             .map(|f| {
                 Diagnostic::new(
                     "react_compiler_failed",
@@ -952,6 +995,7 @@ impl Step {
                 )
                 .in_file(f.file.clone())
             })
+            .chain(restart)
             .chain(self.cache.as_ref().and_then(|cache| cache.warning()))
             .collect();
         let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
@@ -977,10 +1021,12 @@ impl Step {
 
 /// Runs the compiler on a thread with a stack of [`COMPILE_STACK`] bytes, and waits for it. An error when the thread
 /// did not start or did not end: that is no result of the compiler (the cache does not keep it).
-fn compile_on_own_stack(input: &Input<'_>) -> Result<Outcome, String> {
+fn compile_on_own_stack(budget: &Budget, input: &Input<'_>) -> Result<Outcome, String> {
     std::thread::scope(|scope| {
-        let worker =
-            std::thread::Builder::new().name("react-compiler".into()).stack_size(COMPILE_STACK).spawn_scoped(scope, || compile(input));
+        let worker = std::thread::Builder::new()
+            .name("react-compiler".into())
+            .stack_size(COMPILE_STACK)
+            .spawn_scoped(scope, || compile_within(budget, input));
         match worker {
             // The compiler's guard catches a panic, so the thread ends with an outcome.
             Ok(handle) => handle.join().map_err(|_| "the compiler thread stopped".to_string()),
@@ -1118,7 +1164,8 @@ export const after = 'AFTER'
     /// token before it on its line, else the first token of the line; nothing on a line with no token.
     #[test]
     fn the_steps_map_gives_the_place_of_the_source_or_no_source() {
-        let outcome = compile(&Input { name: "app/x.tsx", source: MAPPED, map: true, options: Build::Web.options() });
+        let outcome =
+            ferrobase_react_compiler::compile(&Input { name: "app/x.tsx", source: MAPPED, map: true, options: Build::Web.options() });
         let Outcome::Compiled { code, map: Some(json), .. } = outcome else { panic!("{outcome:?}") };
         assert!(code.contains("function _temp(c)") && code.contains("function _temp2(c)"), "the callbacks are not outlined:\n{code}");
         let map = module_map(&json, "/app/app/x.tsx", MAPPED, &code).unwrap();
@@ -1325,6 +1372,24 @@ export const after = 'AFTER'
         );
     }
 
+    /// A runtime module that does not parse is named with the parser's message and place, not as a module with no
+    /// export `c`: the entry and a module that it names.
+    #[test]
+    fn a_runtime_module_that_does_not_parse_is_named_with_the_parser_message() {
+        let check = |files: &[(&str, &str)]| {
+            let (_dir, root) = react_app("19.3.0", None, files);
+            setting(&root, ReactCompiler::FromApp).map_err(|error| error.to_string())
+        };
+        for (files, file) in [
+            (&[("compiler-runtime.js", "exports.c = function (\n")][..], "compiler-runtime.js"),
+            (&[("compiler-runtime.js", "export * from './impl.js'\n"), ("impl.js", "export const = 1\n")][..], "impl.js"),
+        ] {
+            let message = check(files).expect_err("the check must refuse");
+            assert!(message.contains("cannot be parsed") && message.contains(file) && message.contains("line "), "{message}");
+            assert!(!message.contains("no export `c`"), "{message}");
+        }
+    }
+
     #[test]
     fn an_export_c_is_found_in_each_form() {
         for text in [
@@ -1336,7 +1401,7 @@ export const after = 'AFTER'
             "export const c = f",
             "const a = 1, b = 2; export { a, b as c }",
         ] {
-            assert!(runtime_module(text).exports.contains("c"), "{text}");
+            assert!(runtime_module(text).unwrap().exports.contains("c"), "{text}");
         }
         for text in [
             "exports.cache = 1",
@@ -1347,9 +1412,9 @@ export const after = 'AFTER'
             "// exports.c = 1",
             "",
         ] {
-            assert!(!runtime_module(text).exports.contains("c"), "{text}");
+            assert!(!runtime_module(text).unwrap().exports.contains("c"), "{text}");
         }
-        let targets = |text: &str| runtime_module(text).follows.into_iter().map(|f| (f.target, f.name)).collect::<Vec<_>>();
+        let targets = |text: &str| runtime_module(text).unwrap().follows.into_iter().map(|f| (f.target, f.name)).collect::<Vec<_>>();
         let c = |target: &str| (target.to_string(), "c".to_string());
         assert_eq!(
             targets(RUNTIME_ENTRY),
@@ -1427,7 +1492,7 @@ export const after = 'AFTER'
     fn after_the_jsx_transform_a_component_without_hooks_is_not_compiled() {
         let source = "export default function Home(props: { label?: string }) {\n    const text = `${props.label} x`\n    return <Text>{text}</Text>\n}\n";
         let transformed = "import { jsx as _jsx } from 'react/jsx-runtime'\nexport default function Home(props) {\n    const text = `${props.label} x`\n    return _jsx(Text, { children: text })\n}\n";
-        let run = |name, source| compile(&Input { name, source, map: false, options: Build::Native.options() });
+        let run = |name, source| ferrobase_react_compiler::compile(&Input { name, source, map: false, options: Build::Native.options() });
         assert!(matches!(run("app/index.tsx", source), Outcome::Compiled { .. }));
         assert!(matches!(run("app/index.js", transformed), Outcome::Unchanged { .. }));
     }
@@ -1477,6 +1542,37 @@ export const after = 'AFTER'
             assert_eq!(strip(&report), plain, "{what}");
             assert_eq!(cached_warnings, warnings, "{what}");
         }
+    }
+
+    /// A process outside its safe range (the budget of the compiler's counters is used up) does not compile and does
+    /// not write a cache entry: the file is built as it is, and the build gives the warning `react_compiler_restart`.
+    #[test]
+    fn a_process_outside_its_safe_range_does_not_compile_or_write_the_cache_and_says_restart() {
+        let dir = app();
+        let root = dir.path().canonicalize().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let component =
+            |name: &str| format!("export function {name}({{ n }}: {{ n: number }}) {{\n    const t = [n]\n    return <p>{{t}}</p>\n}}\n");
+        let (a, b) = (component("A"), component("B"));
+        let new_cache = || Arc::new(Cache::at(cache_dir.path().to_path_buf(), "cache".into()));
+        // A budget for one compile.
+        let budget: &'static Budget = Box::leak(Box::new(Budget::new(ferrobase_react_compiler::MIN_CHARGE)));
+        let step = Step::new(&root, false, Build::Web, Some(new_cache())).unwrap().with_budget(budget);
+        assert!(step.run(&root.join("app/a.tsx").display().to_string(), &a).unwrap().is_some());
+        assert!(step.run(&root.join("app/b.tsx").display().to_string(), &b).unwrap().is_none(), "compiled outside the safe range");
+        let (report, warnings) = step.finish();
+        assert_eq!((report.compiled_files, report.failed_files), (1, 1), "{report:?}");
+        assert!(report.failed[0].reason.starts_with(ferrobase_react_compiler::LIMIT_REASON), "{:?}", report.failed);
+        let codes: Vec<&str> = warnings.iter().map(|w| w.code.as_str()).collect();
+        assert_eq!(codes, ["react_compiler_restart"], "{warnings:?}");
+        assert!(warnings[0].message.contains("Restart"), "{}", warnings[0].message);
+        // Only the compiled file has an entry: the next process (a new budget) compiles the other file.
+        let step = Step::new(&root, false, Build::Web, Some(new_cache())).unwrap();
+        assert!(step.run(&root.join("app/a.tsx").display().to_string(), &a).unwrap().is_some());
+        assert!(step.run(&root.join("app/b.tsx").display().to_string(), &b).unwrap().is_some());
+        let (report, warnings) = step.finish();
+        assert_eq!((report.cache_hits, report.cache_misses, report.failed_files), (1, 1, 0), "{report:?}");
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 
     #[test]

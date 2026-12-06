@@ -4,7 +4,9 @@
 //! **The key** is a SHA-256 ([`key`]) over each value that selects the compiler's result for one file:
 //! - the cache's own format ([`CACHE_FORMAT`]);
 //! - the compiler: its crate and version, and the hash of the vendored copy (`VENDORED_HASH`, the record of
-//!   `VENDORED.md`), so that a local change of the copy is another key;
+//!   `VENDORED.md`), so that a local change of the copy is another key, and the resolved version of each crate in
+//!   the closure of its dependencies (`DEPENDENCIES`, which a build script reads from `Cargo.lock`), so that a
+//!   `cargo update` of `indexmap`, `rustc-hash` or another crate of the compiler is another key;
 //! - the code around it: the version of the crate's wrapper (`WRAPPER_VERSION`) and of this step
 //!   ([`STEP_VERSION`]). A test of each records the hash of the source files that its version covers and fails
 //!   when they change and the version does not;
@@ -25,7 +27,8 @@
 //! The step makes the report and the map of a hit with the same code as for a compile, so a build from the cache
 //! gives the bytes, the id and the report of a build without it (but for the two cache counts). A failure of the
 //! compiler (a parse error or a fatal result) is stored: it is a function of the key. A caught panic is not (its
-//! reason has the place that the process's panic hook gives, and the port has counters for the whole process); a
+//! reason has the place that the process's panic hook gives, and the port has counters for the whole process), nor
+//! a compile that the process's budget refused (`LIMIT_REASON`: outside its safe range a process writes no entry); a
 //! failure to start or to join the compiler's thread, and a map that the step cannot read, are not results of the
 //! compiler and never get here. A Flow file is decided before the key (a test of its text): it is no entry.
 //!
@@ -34,13 +37,18 @@
 //! of another key is a miss with no warning; the next write replaces it. Any other read error is a miss and a
 //! warning. A write goes to a temporary file in the entry's directory and is renamed onto the name, so a reader
 //! (also of another build at the same time) never sees part of an entry, and a build that is killed during a write
-//! leaves only a temporary file (`.tmp-…`), which is never read. A write that fails is a warning, never an error of
-//! the build. Nothing locks a file.
+//! leaves only a temporary file (`.tmp-…`), which is never read. The writer holds a lock on its temporary file
+//! (tried, never waited on); a later write into the same directory removes a temporary file that has bytes and no
+//! lock, because only a dead writer leaves one so. A write that fails is a warning, never an error of the build.
+//!
+//! **The directory** is checked before the build writes anything ([`Cache::new`]), created, checked again, and
+//! tagged with `CACHEDIR.TAG`. It may be inside the app root (`<app>/.cache`): each scan of an app skips a tagged
+//! directory, so no entry becomes an input of the class scan or of the fingerprint.
 //!
 //! **Size.** Nothing removes old entries: the directory grows until the user deletes it (D9).
 //!
-//! **Trust.** The cache is an input of the build: who can write the directory can change the output. The check line
-//! finds damage, not an attack.
+//! **Trust.** The cache is an input of the build: who can write the directory can put any code into the build. The
+//! check line finds damage, not an attack.
 use std::{
     collections::BTreeSet,
     io::Write,
@@ -48,7 +56,7 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
-use ferrobase_react_compiler::{CompilerDiagnostic, Outcome, PANIC_REASON, Skipped};
+use ferrobase_react_compiler::{CompilerDiagnostic, LIMIT_REASON, Outcome, PANIC_REASON, Skipped};
 use sha2::{Digest, Sha256};
 
 use crate::diagnostic::Diagnostic;
@@ -63,7 +71,7 @@ pub(crate) const CACHE_FORMAT: u32 = 1;
 /// `react_compiler.rs`, this file and `native/worklet_sites.rs`. The test `the_step_version_follows_the_source_of_the_step`
 /// (`tests/react_compiler_cache.rs`) records the hash of these files for each version, and fails when they change and
 /// this number does not.
-pub(crate) const STEP_VERSION: u32 = 2;
+pub(crate) const STEP_VERSION: u32 = 3;
 
 /// The start of the name of a temporary file of a write.
 const TEMP_PREFIX: &str = ".tmp-";
@@ -79,6 +87,8 @@ pub(crate) struct Versions<'a> {
     pub(crate) version: &'a str,
     /// The hash of the vendored copy of the compiler.
     pub(crate) vendored: &'a str,
+    /// The resolved version of each crate that the compiler's output can depend on (`Cargo.lock`).
+    pub(crate) dependencies: &'a str,
     /// The version of the crate's wrapper.
     pub(crate) wrapper: u32,
     /// [`STEP_VERSION`].
@@ -91,6 +101,7 @@ pub(crate) const VERSIONS: Versions<'static> = Versions {
     compiler: ferrobase_react_compiler::COMPILER_CRATE,
     version: ferrobase_react_compiler::COMPILER_VERSION,
     vendored: ferrobase_react_compiler::VENDORED_HASH,
+    dependencies: ferrobase_react_compiler::DEPENDENCIES,
     wrapper: ferrobase_react_compiler::WRAPPER_VERSION,
     step: STEP_VERSION,
 };
@@ -98,7 +109,7 @@ pub(crate) const VERSIONS: Versions<'static> = Versions {
 /// The key of one compile: 64 lower-case hex characters (see the module documentation). `options` is the options
 /// text of the build, `name` the file as the compiler sees it, `source` the text that the compiler reads.
 pub(crate) fn key(versions: &Versions<'_>, options: &str, name: &str, map: bool, source: &str) -> String {
-    let Versions { format, compiler, version, vendored, wrapper, step } = *versions;
+    let Versions { format, compiler, version, vendored, dependencies, wrapper, step } = *versions;
     let mut hasher = Sha256::new();
     for field in [
         "ferrobase react compiler cache",
@@ -106,6 +117,7 @@ pub(crate) fn key(versions: &Versions<'_>, options: &str, name: &str, map: bool,
         compiler,
         version,
         vendored,
+        dependencies,
         &wrapper.to_string(),
         &step.to_string(),
         options,
@@ -212,7 +224,7 @@ impl Entry {
                 Stored::Unchanged { skipped: functions(skipped), notes: functions(notes), opted_out: count(*opted_out) }
             }
             Outcome::AlreadyCompiled => Stored::AlreadyCompiled,
-            Outcome::Failed { reason } if reason.starts_with(PANIC_REASON) => return None,
+            Outcome::Failed { reason } if reason.starts_with(PANIC_REASON) || reason.starts_with(LIMIT_REASON) => return None,
             Outcome::Failed { reason } => Stored::Failed { reason: reason.clone() },
         };
         Some(Self { format: CACHE_FORMAT, key: key.to_string(), outcome })
@@ -266,38 +278,38 @@ pub(crate) struct Cache {
 
 impl Cache {
     /// The cache in `dir` for the build of the app `app` (canonical) whose outputs are `outputs` (the output
-    /// directory, and the source map directory when there is one). Checks the directory, and does not create it.
+    /// directory, and the source map directory when there is one). Checks the directory, creates it, checks it again
+    /// and tags it ([`TAG_NAME`]), so that no scan of a build reads it ([`is_tagged`]). A directory that cannot be
+    /// created or tagged is the warning `react_compiler_cache` (as a write that fails), not an error.
     ///
     /// # Errors
     ///
-    /// [`BuildError::CacheDir`] when `dir` exists and is no directory, or it is one of `outputs`, inside one or
-    /// around one (the build replaces them as a whole), or inside the `app/`, `lib/`, `packages/`, `public/` or
-    /// `node_modules/` directory of the app. The paths are compared absolute, with `.` and `..` removed and the links
-    /// of the parts that exist resolved. [`BuildError::Io`] when the working directory cannot be read.
+    /// [`BuildError::CacheDir`] when `dir` is no directory, a part of it is a file or a link to a missing target, a
+    /// `..` follows a part that does not exist, or it is one of `outputs`, inside one or around one (the build
+    /// replaces them as a whole), or inside the `app/`, `lib/`, `packages/`, `public/` or `node_modules/` directory
+    /// of the app. The path is resolved part by part as the system does (each link is resolved before a `..` that
+    /// follows it), and again after the directory is created.
     pub(crate) fn new(dir: &Path, outputs: &[&Path], app: &Path) -> Result<Self, BuildError> {
-        let resolved = resolve(dir)?;
         let refuse = |reason: String| BuildError::CacheDir { path: dir.to_path_buf(), reason };
-        if std::fs::metadata(&resolved).is_ok_and(|meta| !meta.is_dir()) {
-            return Err(refuse("it is a file, not a directory".into()));
+        let resolved = resolve(dir).map_err(refuse)?;
+        check_place(&resolved, outputs, app).map_err(refuse)?;
+        let cache = Self::at(resolved.clone(), path_from(app, &resolved));
+        if let Err(error) = std::fs::create_dir_all(&resolved) {
+            cache.record(format!("cannot create {}: {error}", cache.shown));
+            return Ok(cache);
         }
-        for output in outputs {
-            let output = resolve(output)?;
-            if resolved.starts_with(&output) || output.starts_with(&resolved) {
-                return Err(refuse(format!(
-                    "it is {} or is inside it or around it; the build replaces that directory as a whole, so the cache must be outside",
-                    path_from(app, &output)
-                )));
-            }
+        // A link that took the place of a part between the check and the creation.
+        let created = resolved.canonicalize().map_err(|error| refuse(format!("cannot read it after the build created it: {error}")))?;
+        if created != resolved {
+            return Err(refuse(format!("it is {} after the build created it", path_from(app, &created))));
         }
-        for source in ["app", "lib", "packages", "public", "node_modules"] {
-            let raw = app.join(source);
-            let canonical = raw.canonicalize().unwrap_or_else(|_| raw.clone());
-            if resolved.starts_with(&raw) || resolved.starts_with(&canonical) {
-                return Err(refuse(format!("it is inside the {source}/ directory of the app, which holds sources")));
-            }
+        check_place(&created, outputs, app).map_err(refuse)?;
+        if !is_tagged(&created)
+            && let Err(error) = std::fs::write(created.join(TAG_NAME), TAG_TEXT)
+        {
+            cache.record(format!("cannot write {}/{TAG_NAME}: {error}", cache.shown));
         }
-        let shown = path_from(app, &resolved);
-        Ok(Self::at(resolved, shown))
+        Ok(cache)
     }
 
     /// The cache in `dir` (absolute), with no check; `shown` names it in the warning.
@@ -345,7 +357,11 @@ impl Cache {
             let text = cache_text(entry).map_err(std::io::Error::other)?;
             let dir = path.parent().unwrap_or(&self.dir);
             std::fs::create_dir_all(dir)?;
+            remove_leftovers(dir);
             let mut temp = tempfile::Builder::new().prefix(TEMP_PREFIX).tempfile_in(dir)?;
+            // The lock tells `remove_leftovers` of another build that this file is in use. Only a file with bytes is
+            // locked by another, so this lock is free; it is tried, never waited on.
+            temp.as_file().try_lock().map_err(|error| std::io::Error::other(error.to_string()))?;
             write(temp.as_file_mut(), text.as_bytes())?;
             temp.persist(&path).map_err(|error| error.error)?;
             Ok::<(), std::io::Error>(())
@@ -375,25 +391,127 @@ impl Cache {
     }
 }
 
-/// `path` as an absolute path with `.` and `..` removed and the links of its parts that exist resolved.
+/// The reason why the cache may not be at `dir` (resolved), if any: see [`Cache::new`].
+fn check_place(dir: &Path, outputs: &[&Path], app: &Path) -> Result<(), String> {
+    if app.starts_with(dir) {
+        return Err("it is the app directory or around it".into());
+    }
+    for output in outputs {
+        // An output that cannot be resolved was refused by the checks of the output before.
+        let absolute = std::path::absolute(output).unwrap_or_else(|_| output.to_path_buf());
+        let output = resolve(output).unwrap_or_else(|_| normalize(&absolute));
+        if dir.starts_with(&output) || output.starts_with(dir) {
+            return Err(format!(
+                "it is {} or is inside it or around it; the build replaces that directory as a whole, so the cache must be outside",
+                path_from(app, &output)
+            ));
+        }
+    }
+    for source in ["app", "lib", "packages", "public", "node_modules"] {
+        let raw = app.join(source);
+        let canonical = raw.canonicalize().unwrap_or_else(|_| raw.clone());
+        if dir.starts_with(&raw) || dir.starts_with(&canonical) {
+            return Err(format!("it is inside the {source}/ directory of the app, which holds sources"));
+        }
+    }
+    Ok(())
+}
+
+/// `path` as the system finds it: absolute, each part that exists with its links resolved, a `..` applied to the
+/// resolved part before it (so `l/..` with `l` a link is the parent of the link's target), and the parts that do not
+/// exist added as they are.
 ///
 /// # Errors
 ///
-/// [`BuildError::Io`] when the working directory cannot be read.
-fn resolve(path: &Path) -> Result<PathBuf, BuildError> {
-    let absolute = normalize(&std::path::absolute(path).map_err(crate::error::io("read", path))?);
-    let mut existing = absolute.clone();
-    let mut missing = Vec::new();
-    while existing.canonicalize().is_err() {
-        match existing.file_name().map(std::ffi::OsStr::to_os_string) {
-            Some(part) => missing.push(part),
-            None => return Ok(absolute),
+/// The reason when the working directory cannot be read, a part that exists is a file (or the last part is one), a
+/// part is a link to a missing target (the directory would be made where the link points), a `..` follows a part
+/// that does not exist, or a part cannot be read.
+fn resolve(path: &Path) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let absolute = std::path::absolute(path).map_err(|error| format!("cannot read the working directory: {error}"))?;
+    let mut resolved = PathBuf::new();
+    // The first part that does not exist; after it, nothing more is read.
+    let mut missing = false;
+    let parts: Vec<Component<'_>> = absolute.components().collect();
+    for (n, part) in parts.iter().enumerate() {
+        let last = n + 1 == parts.len();
+        match part {
+            Component::Prefix(_) | Component::RootDir => resolved.push(part.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir if missing => {
+                return Err(format!("a .. follows {}, which does not exist", resolved.display()));
+            }
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(name) if missing => resolved.push(name),
+            Component::Normal(name) => {
+                let next = resolved.join(name);
+                match std::fs::symlink_metadata(&next) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        missing = true;
+                        resolved = next;
+                    }
+                    Err(error) => return Err(format!("cannot read {}: {error}", next.display())),
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        resolved = next.canonicalize().map_err(|error| {
+                            format!(
+                                "{} is a link to a missing target ({error}); the build would create the directory where it points",
+                                next.display()
+                            )
+                        })?;
+                        if !resolved.is_dir() {
+                            return Err(format!("{} is a link to a file, not to a directory", next.display()));
+                        }
+                    }
+                    Ok(meta) if meta.is_dir() => resolved = next,
+                    Ok(_) if last => return Err("it is a file, not a directory".into()),
+                    Ok(_) => return Err(format!("a part of it, {}, is a file", next.display())),
+                }
+            }
         }
-        existing.pop();
     }
-    let mut resolved = existing.canonicalize().map_err(crate::error::io("read", &existing))?;
-    resolved.extend(missing.iter().rev());
     Ok(resolved)
+}
+
+/// The name of the file that tags the cache directory: the Cache Directory Tagging Specification
+/// (<https://bford.info/cachedir/>). Each scan of an app (the class scan of Tailwind and uniwind, the fingerprint)
+/// skips a tagged directory, so an entry, which holds the code of an older text of a file, never becomes an input
+/// of a build, wherever the cache directory is.
+pub(crate) const TAG_NAME: &str = "CACHEDIR.TAG";
+
+/// The start of the tag file that the specification sets.
+const TAG_SIGNATURE: &[u8; 43] = b"Signature: 8a477f597d28d172789f06886806bc55";
+
+/// The text of the tag file.
+const TAG_TEXT: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
+# This file is a cache directory tag created by Ferrobase (the React Compiler cache).\n\
+# For information about cache directory tags, see: https://bford.info/cachedir/\n";
+
+/// Whether `dir` holds a tag file of the specification ([`TAG_NAME`]): a cache directory that no scan reads.
+pub(crate) fn is_tagged(dir: &Path) -> bool {
+    use std::io::Read;
+    let mut start = [0_u8; 43];
+    std::fs::File::open(dir.join(TAG_NAME)).and_then(|mut file| file.read_exact(&mut start)).is_ok_and(|()| &start == TAG_SIGNATURE)
+}
+
+/// Removes the temporary files that killed writes left in `dir`. A writer locks its temporary file before it writes
+/// a byte and holds the lock until the rename; the system drops the lock when the writer's process ends. So a
+/// temporary file that has bytes and that no one locks is a write that stopped: no writer uses it. An empty one can
+/// be a writer between the creation and the lock, and stays. The lock is only tried (`try_lock`), never waited on.
+fn remove_leftovers(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with(TEMP_PREFIX) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(file) = std::fs::File::open(&path) else { continue };
+        if file.metadata().is_ok_and(|meta| meta.is_file() && meta.len() > 0) && file.try_lock().is_ok() {
+            // After a rename by its writer the name is gone, and this removes nothing.
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -443,6 +561,7 @@ mod tests {
             Versions { compiler: "other_compiler", ..VERSIONS },
             Versions { version: "0.159.0", ..VERSIONS },
             Versions { vendored: "0", ..VERSIONS },
+            Versions { dependencies: "indexmap 0.0.0\n", ..VERSIONS },
             Versions { wrapper: VERSIONS.wrapper + 1, ..VERSIONS },
             Versions { step: VERSIONS.step + 1, ..VERSIONS },
         ];
@@ -472,6 +591,7 @@ mod tests {
         assert_eq!(VERSIONS.compiler, ferrobase_react_compiler::COMPILER_CRATE);
         assert_eq!(VERSIONS.version, ferrobase_react_compiler::COMPILER_VERSION);
         assert_eq!(VERSIONS.vendored, ferrobase_react_compiler::VENDORED_HASH);
+        assert_eq!(VERSIONS.dependencies, ferrobase_react_compiler::DEPENDENCIES);
         assert_eq!(VERSIONS.wrapper, ferrobase_react_compiler::WRAPPER_VERSION);
         assert_eq!((VERSIONS.format, VERSIONS.step), (CACHE_FORMAT, STEP_VERSION));
     }
@@ -505,6 +625,13 @@ mod tests {
     fn a_panic_is_not_stored() {
         let panic = Outcome::Failed { reason: format!("{PANIC_REASON}index out of bounds (at x.rs:1)") };
         assert_eq!(Entry::new(&some_key("x"), &panic), None);
+    }
+
+    /// A compile that the budget of the process refused did not run: it is no result of the compiler.
+    #[test]
+    fn a_refusal_of_the_budget_is_not_stored() {
+        let refused = Outcome::Failed { reason: format!("{}restart the process", ferrobase_react_compiler::LIMIT_REASON) };
+        assert_eq!(Entry::new(&some_key("x"), &refused), None);
     }
 
     #[test]
@@ -554,18 +681,24 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let cache = test_cache(dir.path());
-        let k = some_key("x");
-        cache.put(&Entry::new(&k, &compiled()).unwrap());
-        std::fs::set_permissions(cache.file(&k), std::fs::Permissions::from_mode(0o000)).unwrap();
-        assert_eq!(cache.get(&k), None);
-        std::fs::set_permissions(cache.file(&k), std::fs::Permissions::from_mode(0o644)).unwrap();
+        // A directory at the entry's name: a read error for each user, also root.
+        let other = some_key("y");
+        std::fs::create_dir_all(cache.file(&other)).unwrap();
+        assert_eq!(cache.get(&other), None);
         let warning = cache.warning().expect("a read error is a warning");
         assert_eq!(warning.code, "react_compiler_cache");
         assert!(warning.message.contains("cannot read") && warning.message.contains("cache/react-compiler/"), "{}", warning.message);
         assert!(!warning.message.contains(&dir.path().display().to_string()), "an absolute path: {}", warning.message);
-        let other = some_key("y");
-        std::fs::create_dir_all(cache.file(&other)).unwrap();
-        assert_eq!(cache.get(&other), None);
+        // No read permission: a fault only for a user without the privilege to read any file.
+        let k = some_key("x");
+        cache.put(&Entry::new(&k, &compiled()).unwrap());
+        std::fs::set_permissions(cache.file(&k), std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(cache.file(&k)).is_ok() {
+            eprintln!("SKIPPED (part): a file with mode 000 is readable for this user (root), so no read error can be made by mode");
+        } else {
+            assert_eq!(cache.get(&k), None);
+        }
+        std::fs::set_permissions(cache.file(&k), std::fs::Permissions::from_mode(0o644)).unwrap();
         // Only the first error is the warning.
         assert!(cache.warning().is_some_and(|w| w.message == warning.message));
     }
@@ -592,6 +725,10 @@ mod tests {
 
         let read_only = tempfile::tempdir().unwrap();
         std::fs::set_permissions(read_only.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::create_dir(read_only.path().join("probe")).is_ok() {
+            eprintln!("SKIPPED (part): this user (root) can write a directory with mode 555, so it is not read-only");
+            return;
+        }
         let cache = test_cache(read_only.path());
         cache.put(&entry);
         std::fs::set_permissions(read_only.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -638,9 +775,11 @@ mod tests {
     }
 
     /// A build that is killed while it writes leaves its temporary file, never a part of an entry: the entry's name
-    /// gets the file only by the rename after the whole write. The temporary file is no entry.
+    /// gets the file only by the rename after the whole write. The temporary file is no entry, and the next write into
+    /// its directory removes it. The temporary file of a live writer (locked) stays, and so does an empty one (a
+    /// writer between the creation and the lock).
     #[test]
-    fn the_temporary_file_of_a_killed_write_is_no_entry() {
+    fn the_temporary_file_of_a_killed_write_is_no_entry_and_a_later_write_removes_it() {
         let dir = tempfile::tempdir().unwrap();
         let cache = test_cache(dir.path());
         let k = some_key("x");
@@ -648,14 +787,23 @@ mod tests {
         let parent = cache.file(&k).parent().unwrap().to_path_buf();
         std::fs::create_dir_all(&parent).unwrap();
         let text = cache_text(&entry).unwrap();
-        // What a write that stops after half of the bytes leaves.
-        let partial = tempfile::Builder::new().prefix(TEMP_PREFIX).tempfile_in(&parent).unwrap();
-        std::fs::write(partial.path(), &text.as_bytes()[..text.len() / 2]).unwrap();
-        let (_, partial) = partial.keep().unwrap();
+        let half = &text.as_bytes()[..text.len() / 2];
+        // What a write that stops after half of the bytes leaves: its process is gone, so is its lock.
+        let leftover = tempfile::Builder::new().prefix(TEMP_PREFIX).tempfile_in(&parent).unwrap();
+        std::fs::write(leftover.path(), half).unwrap();
+        let (_, leftover) = leftover.keep().unwrap();
+        // A live writer of another build: it holds the lock on its own open file.
+        let live = tempfile::Builder::new().prefix(TEMP_PREFIX).tempfile_in(&parent).unwrap();
+        std::fs::write(live.path(), half).unwrap();
+        live.as_file().try_lock().unwrap();
+        // A writer that has created its file and not yet locked it.
+        let (_, empty) = tempfile::Builder::new().prefix(TEMP_PREFIX).tempfile_in(&parent).unwrap().keep().unwrap();
         assert_eq!(cache.get(&k), None);
         cache.put(&entry);
         assert_eq!(cache.get(&k), Some(entry));
-        assert!(partial.is_file());
+        assert!(!leftover.exists(), "the temporary file of a killed write stayed");
+        assert!(live.path().is_file(), "the temporary file of a live writer was removed");
+        assert!(empty.is_file(), "an empty temporary file was removed");
         assert!(cache.warning().is_none());
     }
 
@@ -691,8 +839,51 @@ mod tests {
         }
         for dir in [root.join("cache"), app.join(".cache"), root.join("o/cache")] {
             let cache = Cache::new(&dir, &outputs, &app).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
-            assert!(!dir.exists(), "the check made {}", dir.display());
             assert_eq!(cache.dir, dir);
+            assert!(is_tagged(&dir), "{} has no tag", dir.display());
+            assert!(cache.warning().is_none(), "{:?}", cache.warning());
+            // A second build keeps the tag.
+            Cache::new(&dir, &outputs, &app).unwrap();
+            assert_eq!(std::fs::read_to_string(dir.join(TAG_NAME)).unwrap(), TAG_TEXT);
         }
+    }
+
+    /// The path is resolved as the system finds it: a link before a `..` is resolved first, a link to a missing
+    /// target is refused (the directory would be made where it points), and so is a path below a file, the app
+    /// directory, and a directory around the app. Nothing is created for a refused path.
+    #[test]
+    fn a_cache_path_through_a_link_a_file_or_the_app_is_refused_as_the_system_finds_it() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let app = root.join("w/app");
+        std::fs::create_dir_all(app.join("app")).unwrap();
+        std::fs::write(app.join("package.json"), "{}").unwrap();
+        let out = root.join("w/o/out");
+        std::fs::create_dir_all(out.join("sub")).unwrap();
+        let outputs = [out.as_path()];
+        // `l/..` is `out/`, not `w/`: the cache would be `out/c`, inside the output.
+        std::os::unix::fs::symlink(out.join("sub"), root.join("w/l")).unwrap();
+        // A link to a directory that the build would create inside the app's sources.
+        std::os::unix::fs::symlink(app.join("app/new"), root.join("dangling")).unwrap();
+        let refused = [
+            (root.join("w/l/../c"), "inside the output"),
+            (root.join("dangling"), "a link to a missing target"),
+            (root.join("dangling/x"), "a link to a missing target"),
+            (app.join("package.json/x"), "below a file"),
+            (root.join("w/missing/../c"), "a .. after a missing part"),
+            (app.clone(), "the app"),
+            (root.join("w"), "around the app"),
+        ];
+        for (dir, what) in refused {
+            let error = Cache::new(&dir, &outputs, &app).err().unwrap_or_else(|| panic!("{what}: {} was accepted", dir.display()));
+            assert_eq!(error.code(), "cache_dir_invalid", "{what}");
+        }
+        assert!(!app.join("app/new").exists(), "the build made a directory in the app's sources");
+        assert!(!out.join("c").exists() && !root.join("w/c").exists());
+        // A link to a directory outside is resolved, and the cache is at its target.
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("w/to-real")).unwrap();
+        let cache = Cache::new(&root.join("w/to-real/c"), &outputs, &app).unwrap();
+        assert_eq!(cache.dir, root.join("real/c"));
     }
 }

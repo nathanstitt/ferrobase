@@ -11,9 +11,8 @@
 //! - `NEXT_VALUE_ID` (`infer_mutation_aliasing_effects.rs`): `ValueId::new()` adds 1 for each allocation site.
 //!   The ids of `ValueId::from_identifier` have the high bit set, so that the two kinds do not collide. After
 //!   2^31 calls of `ValueId::new()` in one process, the counter reaches the high bit, and the two kinds of id
-//!   can be equal: the compiler can then join two values that are different. A long-lived process (the
-//!   `serve` command) can reach this count. This crate does nothing about it; a later task that compiles in
-//!   `serve` must know it (for example, compile in a child process, or restart after a number of files).
+//!   can be equal: the compiler can then join two values that are different, with no panic. A long-lived process
+//!   (the `serve` command) could reach this count; the budget below stops it before that.
 //! - `REF_ID_COUNTER` (`validate_no_ref_access_in_render.rs`) is a non-max `u32` index: only the one call that
 //!   gets `u32::MAX` panics (that file gives [`Outcome::Failed`]); the counter then wraps to 0, and later files
 //!   compile.
@@ -23,9 +22,25 @@
 //!   of the base. `ShapeRegistry::get` reads the compile's own shapes first, so that compile no longer sees the
 //!   built-in shape: the compiler can then infer a wrong type for a value and give wrong output (for example, a
 //!   memo that is wrong). This is a limit of the same class as `NEXT_VALUE_ID`: only a long-lived process can
-//!   reach the count. This crate does nothing about it. The `build` command ends after one build and does not
-//!   reach it. A later task that compiles in `serve` must know it and must do the same as for `NEXT_VALUE_ID`
-//!   (for example, compile in a child process, or restart after a number of files).
+//!   reach the count.
+//!
+//! **The safe range.** The vendored code does not expose these counters, so the crate counts for them: each
+//! [`compile`] charges [`charge_of`] its source (its length in bytes, at least [`MIN_CHARGE`] = 4096) to the
+//! process's [`Budget`] of [`SAFE_BUDGET`] = 2^30 charges before it runs. A compile that does not fit is not run:
+//! it is [`Outcome::Failed`] with [`LIMIT_REASON`], which tells the operator to restart the process.
+//! [`process_is_inside_safe_range`] tells whether charges are left. A cache must not keep such a failure.
+//!
+//! The bound comes from a measurement (2026-12-06): a copy of the vendored code with the three counters made
+//! readable compiled 462 files with the web and the native options (924 compiles, 1.6 MB): this crate's corpus, the
+//! `.tsx` files of the example app and of the build's fixtures, and the `.js` files of `expo-router`,
+//! `@react-navigation/*`, `react-native-reanimated`, `react-native-gesture-handler`, `react-native-screens`,
+//! `react-native-safe-area-context` and `expo`. The most steps of a counter for one charge were 0.0785
+//! (`NEXT_VALUE_ID`, `useNavigationCache.js` of `@react-navigation/core`: 359 steps for 4573 bytes), 0.0234 (`COUNTER`)
+//! and 0.0031 (`REF_ID_COUNTER`); the most for one compile were 1662, 304 and 18. The base shapes take 130 steps of
+//! `COUNTER` one time. At the end of the budget `NEXT_VALUE_ID` is at most about 2^30 × 0.0785 ≈ 8.4 × 10^7, which is
+//! 25 times below its limit of 2^31; `COUNTER` is 170 times below 2^32. The margin is for files that use more steps
+//! for each byte than the measured ones. A `build` process compiles one app and never comes near the budget (the
+//! example app is about 0.1 % of it); only a long-lived process (`serve`) can use it up.
 //!
 //! The order in which threads take numbers from these counters does not change the output: a test compiles
 //! the same files on parallel threads and compares the bytes and the diagnostics (`tests/parallel.rs`).
@@ -73,10 +88,13 @@
 //!
 //! A line or a column in this crate is from 1. A column counts UTF-16 code units (as editors and source maps
 //! do). A line ends at LF, CRLF or CR. A byte-order mark at the start of the file is not counted.
+mod budget;
 mod candidates;
 mod compiled;
 mod group;
 mod guard;
+
+pub use budget::{Budget, LIMIT_REASON, MIN_CHARGE, SAFE_BUDGET, charge_of};
 
 use std::path::PathBuf;
 
@@ -113,7 +131,12 @@ pub const VENDORED_HASH: &str = recorded_hash(include_str!("../../../vendor/oxc_
 /// Oxc parser and printer). A cache key holds it: a change of that code can change the result for a file while
 /// [`COMPILER_VERSION`] and [`VENDORED_HASH`] stay. The test `tests/wrapper_version.rs` records the hash of those files
 /// for each version, and fails when they change and this number does not.
-pub const WRAPPER_VERSION: u32 = 1;
+pub const WRAPPER_VERSION: u32 = 2;
+/// The `name version` of each package that the output of [`compile`] can depend on, one on each line, sorted: the
+/// closure of this crate's dependencies in `Cargo.lock`, which the build script reads (`build.rs`). A cache key holds
+/// it, so a `cargo update` that changes a crate of the compiler (for example `indexmap` or `rustc-hash`, which can
+/// change an iteration order) is another key.
+pub const DEPENDENCIES: &str = include_str!(concat!(env!("OUT_DIR"), "/dependencies.txt"));
 
 /// The 64 characters after the first line start `hash: ` of `record`. A record with no such line does not compile.
 const fn recorded_hash(record: &'static str) -> &'static str {
@@ -321,12 +344,40 @@ fn place_of(source: &str, diagnostic: &OxcDiagnostic) -> (u32, u32) {
     diagnostic.labels.first().map_or((0, 0), |label| place(source, label.offset()))
 }
 
-/// Compiles one file. A panic of the compiler is caught and becomes [`Outcome::Failed`].
+/// Compiles one file within the budget of the process ([`process_is_inside_safe_range`]). A panic of the compiler is
+/// caught and becomes [`Outcome::Failed`]; a compile that the budget refuses is [`Outcome::Failed`] with
+/// [`LIMIT_REASON`], and is not run.
 #[must_use]
 pub fn compile(input: &Input<'_>) -> Outcome {
+    compile_within(&budget::PROCESS, input)
+}
+
+/// [`compile`] with the budget `budget` in place of the process's budget (a test gives a small one).
+#[must_use]
+pub fn compile_within(budget: &Budget, input: &Input<'_>) -> Outcome {
+    if !budget.take(input.source.len()) {
+        return Outcome::Failed {
+            reason: format!(
+                "{LIMIT_REASON}restart the process to compile again (the limits of the compiler's counters for the whole process)"
+            ),
+        };
+    }
     let input = *input;
     guard::guard(move || compile_file(&input).outcome)
         .unwrap_or_else(|message| Outcome::Failed { reason: format!("{PANIC_REASON}{message}") })
+}
+
+/// Whether this process is still inside its safe range: [`compile`] has charges left (see "Known limits of the
+/// port").
+#[must_use]
+pub fn process_is_inside_safe_range() -> bool {
+    budget::PROCESS.is_inside()
+}
+
+/// The budget of this process, which [`compile`] uses: give it to [`compile_within`] to compile as [`compile`] does.
+#[must_use]
+pub fn process_budget() -> &'static Budget {
+    &budget::PROCESS
 }
 
 /// The result of one file, with what the crate found for each compile candidate.

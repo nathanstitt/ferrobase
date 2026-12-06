@@ -14,6 +14,10 @@ use ferrobase_build::{
 };
 use sha2::{Digest, Sha256};
 
+#[path = "support/generate_app.rs"]
+#[expect(dead_code, reason = "these tests take only link_node_modules of the proof app's support")]
+mod generate_app;
+
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
 }
@@ -68,9 +72,9 @@ fn read_tree(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     files
 }
 
-/// The number of files below `dir` (0 when it does not exist).
-fn entries(dir: &Path) -> usize {
-    walkdir::WalkDir::new(dir).into_iter().filter_map(Result::ok).filter(|e| e.file_type().is_file()).count()
+/// The number of entry files of the cache `cache` (0 when it does not exist): the files below `react-compiler/`.
+fn entries(cache: &Path) -> usize {
+    walkdir::WalkDir::new(cache.join("react-compiler")).into_iter().filter_map(Result::ok).filter(|e| e.file_type().is_file()).count()
 }
 
 fn with_cache(cache: &Path) -> BuildOptions {
@@ -212,6 +216,55 @@ async fn the_native_build_gives_equal_bytes_and_reports_and_shares_entries_only_
     }
 }
 
+/// A copy of the uniwind fixture (its `global.css` is at the app root, so uniwind's class scan reads the app root),
+/// with its `node_modules` linked.
+fn uniwind_app(to: &Path) {
+    let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-uniwind");
+    assert!(from.join("node_modules/uniwind").is_dir(), "run pnpm install --frozen-lockfile in {}", from.display());
+    copy_tree(&from, to);
+    generate_app::link_node_modules(to, &repo()).unwrap_or_else(|e| panic!("cannot link node_modules: {e}"));
+}
+
+/// D10 with the cache inside the app root (`<app>/.cache`), where a class scan of the app root could read it: a
+/// class that the app no longer uses must not come back from an old entry. On native (uniwind scans the directory of
+/// `global.css`, the app root) and on the web, the build from the warm cache after the class went away gives the
+/// bytes of a build with no cache.
+#[tokio::test]
+async fn a_cache_inside_the_app_root_is_no_input_of_a_class_scan() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    uniwind_app(&app);
+    let index = std::fs::read_to_string(app.join("app/index.tsx")).unwrap();
+    let marked = index.replace("className=\"text-white\"", "className=\"text-white tracking-[0.37em]\"");
+    assert_ne!(marked, index);
+    std::fs::write(app.join("app/index.tsx"), &marked).unwrap();
+    // The web build scans `app/`, `lib/` and `packages/` by default; this rule makes it scan the app root too.
+    let css = std::fs::read_to_string(app.join("global.css")).unwrap();
+    std::fs::write(app.join("global.css"), css.replacen("@import 'uniwind';", "@import 'uniwind';\n@source './';", 1)).unwrap();
+    let cache = app.join(".cache");
+    let out = |name: &str| root.path().join(name);
+    for platform in [Platform::Ios, Platform::Android] {
+        build_native(&app, &out(&format!("{platform}-a")), &native_options(platform, Some(&cache))).await.unwrap();
+    }
+    build_web(&app, &out("web-a"), &with_cache(&cache)).await.unwrap();
+    assert!(entries(&cache) > 0, "the builds wrote no entry");
+    assert!(cache.join("CACHEDIR.TAG").is_file(), "the cache directory has no tag");
+    std::fs::write(app.join("app/index.tsx"), &index).unwrap();
+    let cached = build_web(&app, &out("web-b"), &with_cache(&cache)).await.unwrap();
+    assert!(cached.react_compiler.cache_hits > 0, "web: {:?}", cached.react_compiler);
+    let fresh = build_web(&app, &out("web-c"), &no_cache()).await.unwrap();
+    assert_eq!(web_result(&cached, &out("web-b")), web_result(&fresh, &out("web-c")), "web");
+    for platform in [Platform::Ios, Platform::Android] {
+        let (cached_dir, fresh_dir) = (out(&format!("{platform}-b")), out(&format!("{platform}-c")));
+        let cached = build_native(&app, &cached_dir, &native_options(platform, Some(&cache))).await.unwrap();
+        assert!(cached.react_compiler.cache_hits > 0, "{platform}: {:?}", cached.react_compiler);
+        let fresh = build_native(&app, &fresh_dir, &native_options(platform, None)).await.unwrap();
+        let bundle = String::from_utf8(read_tree(&cached_dir).remove("bundle.js").unwrap_or_default()).unwrap_or_default();
+        assert!(!bundle.contains("0.37em"), "{platform}: the class came back from an old entry");
+        assert_eq!(native_result(&cached, &cached_dir), native_result(&fresh, &fresh_dir), "{platform}");
+    }
+}
+
 /// A damaged entry is a miss with no warning, and the build gives the bytes of a build with no cache; the next
 /// build replaces it.
 #[tokio::test]
@@ -221,7 +274,7 @@ async fn damaged_entries_are_misses_and_the_bytes_are_those_of_no_cache() {
     fixture_app("fixture-react-compiler", &app);
     let cache = root.path().join("cache");
     build_web(&app, &root.path().join("a"), &with_cache(&cache)).await.unwrap();
-    let files: Vec<PathBuf> = walkdir::WalkDir::new(&cache)
+    let files: Vec<PathBuf> = walkdir::WalkDir::new(cache.join("react-compiler"))
         .sort_by_file_name()
         .into_iter()
         .filter_map(Result::ok)
@@ -289,6 +342,11 @@ async fn a_read_only_cache_gives_one_warning_and_its_entries_are_still_read() {
         }
     };
     mode(0o555);
+    if std::fs::create_dir(cache.join("probe")).is_ok() {
+        mode(0o755);
+        eprintln!("SKIPPED: this user (root) can write a directory with mode 555, so the cache is not read-only");
+        return;
+    }
     let output = build_web(&app, &root.path().join("b"), &with_cache(&cache)).await;
     mode(0o755);
     let output = output.unwrap();
@@ -351,6 +409,7 @@ const STEP_FILES: [&str; 3] = ["src/react_compiler.rs", "src/react_compiler/cach
 const STEP_RECORDED: &[(u32, &str)] = &[
     (1, "b47c3e6cdbed01fc445d9aa23827ba2e4f40645f033195742988ec70a88a17b7"),
     (2, "3d67d5da097dd7921df199adbd53b464f90b27cd8bae414ee6f1f0a055e9c1b6"),
+    (3, "a5ccaa32c52972aa663a43bbe05474d2bffcb71bf6aafb25d6e5349f5224cc15"),
 ];
 
 /// SHA-256 over, for each file of [`STEP_FILES`] below `root`, its path and a line end, then the SHA-256 of its bytes
@@ -380,6 +439,17 @@ fn the_step_version_follows_the_source_of_the_step() {
         version + 1,
         version + 1
     );
+}
+
+/// The hash is over exact bytes, so a checkout must not change line ends of the step files: `.gitattributes` gives
+/// each `-text`.
+#[test]
+fn a_checkout_keeps_the_bytes_of_the_step_files() {
+    let attributes = std::fs::read_to_string(repo().join(".gitattributes")).unwrap();
+    for path in STEP_FILES {
+        let line = format!("crates/ferrobase-build/{path} -text");
+        assert!(attributes.lines().any(|l| l == line), ".gitattributes has no line `{line}`");
+    }
 }
 
 #[test]
