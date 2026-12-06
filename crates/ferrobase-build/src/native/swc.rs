@@ -32,6 +32,7 @@ const CODEGEN: &str = "codegen";
 const FLOW_STRIP: &str = "flow-strip";
 const BLOCK_SCOPING: &str = "block-scoping";
 const WORKLETS: &str = "worklets";
+const WORKLET_DIRECTIVES: &str = "worklet-directives";
 
 /// The name of the final chunk in an error of the block-scoping step.
 const BUNDLE_NAME: &str = "bundle.js";
@@ -358,12 +359,7 @@ pub(crate) fn needs_worklets(id: &str, code: &str) -> bool {
 /// transform reports an error.
 pub(crate) fn worklets(id: &str, code: &str, plugin_version: &str) -> Result<String, BuildError> {
     use swc_react_native_worklets::{CommonOptions, Options, WorkletsOptions};
-    let is_ts = id.ends_with(".ts") || id.ends_with(".tsx");
-    let syntax = if is_ts {
-        Syntax::Typescript(TsSyntax { tsx: id.ends_with(".tsx"), ..Default::default() })
-    } else {
-        Syntax::Es(EsSyntax { jsx: true, ..Default::default() })
-    };
+    let (syntax, is_ts) = worklets_syntax(id);
     // Release mode leaves out the source location and the version; with no bundle mode and no relative
     // locations the transform reads no working directory and writes no file.
     let options = Options::Worklets(WorkletsOptions {
@@ -375,6 +371,67 @@ pub(crate) fn worklets(id: &str, code: &str, plugin_version: &str) -> Result<Str
         let worklets = swc_react_native_worklets::worklets(cm, options);
         if is_ts { Box::new((strip_types(unresolved, top_level), worklets)) } else { Box::new(worklets) }
     })
+}
+
+/// The syntax in which the worklets transform reads the module `id`, and whether it is TypeScript.
+fn worklets_syntax(id: &str) -> (Syntax, bool) {
+    let is_ts = id.ends_with(".ts") || id.ends_with(".tsx");
+    let syntax = if is_ts {
+        Syntax::Typescript(TsSyntax { tsx: id.ends_with(".tsx"), ..Default::default() })
+    } else {
+        Syntax::Es(EsSyntax { jsx: true, ..Default::default() })
+    };
+    (syntax, is_ts)
+}
+
+/// Writes a `'worklet'` directive into each function of `code` (the module `id`) that sits in an auto-worklet
+/// position of the worklets transform, before React Compiler reads the module (see `worklet_sites`). The text is
+/// otherwise unchanged: each edit is an insertion at the start of a function body (or a block around an arrow's
+/// expression body). `None` when no function needs one. `file` names the module in an error.
+///
+/// # Errors
+///
+/// A [`BuildError::NativeTransform`] with the step `worklet-directives` when `code` does not parse (the worklets
+/// transform would refuse it too).
+pub(crate) fn worklet_directives(file: &str, id: &str, code: &str) -> Result<Option<String>, BuildError> {
+    let failed = |reason: String| BuildError::NativeTransform { step: WORKLET_DIRECTIVES, file: file.to_string(), reason };
+    let (syntax, is_ts) = worklets_syntax(id);
+    let edits = GLOBALS.set(&Globals::new(), || {
+        let cm: Lrc<SourceMap> = Lrc::default();
+        let handler = Handler::with_emitter(true, false, Box::new(Collected::default()));
+        let helpers = Helpers::new(false);
+        HANDLER.set(&handler, || {
+            HELPERS.set(&helpers, || {
+                let source = cm.new_source_file(FileName::Custom(file.to_string()).into(), code.to_string());
+                let mut recovered = Vec::new();
+                let parsed = parse_file_as_program(&source, syntax, EsVersion::latest(), None, &mut recovered)
+                    .map_err(|e| failed(format!("{}{}", place(&cm, swc_common::Spanned::span(&e)), e.kind().msg())))?;
+                if let Some(e) = recovered.first() {
+                    return Err(failed(format!("{}{}", place(&cm, swc_common::Spanned::span(e)), e.kind().msg())));
+                }
+                // As the worklets step reads the module: resolved, then with no TypeScript.
+                let mut read = parsed.clone();
+                let (unresolved, top_level) = (Mark::new(), Mark::new());
+                resolver(unresolved, top_level, false).process(&mut read);
+                if is_ts {
+                    strip_types(unresolved, top_level).process(&mut read);
+                }
+                Ok(super::worklet_sites::directive_edits(&read, &parsed, source.start_pos))
+            })
+        })
+    })?;
+    if edits.is_empty() {
+        return Ok(None);
+    }
+    let mut out = String::with_capacity(code.len() + edits.len() * 16);
+    let mut last = 0;
+    for (at, text) in edits {
+        out.push_str(code.get(last..at).ok_or_else(|| failed(format!("no character boundary at byte {at}")))?);
+        out.push_str(text);
+        last = at;
+    }
+    out.push_str(&code[last..]);
+    Ok(Some(out))
 }
 
 /// Lowers `let` and `const` to `var`, with a function for each loop turn where a closure captures the

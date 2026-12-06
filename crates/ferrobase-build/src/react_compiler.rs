@@ -141,10 +141,13 @@ pub struct FailedFile {
 }
 
 impl ReactCompilerReport {
-    /// The field of the web build id or of the native bundle id, for the build `build`.
+    /// The field of the web build id or of the native bundle id, for the build `build`: the compiler, its options,
+    /// and `worklet-directives=on` when the build writes the directives before the compiler
+    /// ([`Build::worklet_directives`]; the web build does not, and its text names no such pass).
     pub(crate) fn id_text(&self, build: Build) -> String {
         if self.state == "on" {
-            format!("react compiler {COMPILER_CRATE} {COMPILER_VERSION} {}", options_text(build.options()))
+            let directives = if build.worklet_directives() { " worklet-directives=on" } else { "" };
+            format!("react compiler {COMPILER_CRATE} {COMPILER_VERSION} {}{directives}", options_text(build.options()))
         } else {
             "no react compiler".into()
         }
@@ -582,6 +585,13 @@ impl Build {
             Build::Native => Options { jsx_in_js: true, outlining: Outlining::Off },
         }
     }
+
+    /// Whether the build writes a `'worklet'` directive into each function of an auto-worklet position before the
+    /// compiler reads a module that the worklets transform reads after it (`native::compile`): the native build.
+    /// The id text names it, because it changes the text that the compiler reads.
+    pub(crate) fn worklet_directives(self) -> bool {
+        self == Build::Native
+    }
 }
 
 impl Step {
@@ -625,6 +635,11 @@ impl Step {
         let path = split_query(id).0;
         let script = Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|ext| matches!(ext, "ts" | "tsx" | "js" | "jsx"));
         script && (is_app_code(&self.app, path) || self.package_of(Path::new(path)).is_some())
+    }
+
+    /// The build that the step is for.
+    pub(crate) fn build(&self) -> Build {
+        self.build
     }
 
     /// Whether the compiler reads the module `id` with the text `code`: app or package source that is no Flow

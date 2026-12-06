@@ -51,6 +51,7 @@ pub(crate) mod hermes;
 pub(crate) mod output;
 pub(crate) mod resolve;
 pub(crate) mod swc;
+mod worklet_sites;
 
 use assets::{NativeAsset, is_native_asset_extension};
 use entry::{ENTRY, ENTRY_RESOLVED, entry_module};
@@ -511,8 +512,8 @@ struct NativeInputs<'a> {
 }
 
 /// The transforms of the native build on the source of the module `id` (after One's patches and the env scan),
-/// or `None` when none changed it: React Compiler (`step`, when the setting is on), then [`module_transforms`]
-/// on the compiler's output.
+/// or `None` when none changed it: React Compiler (`step`, when the setting is on; see [`compile`] for the
+/// `'worklet'` directives that it reads), then [`module_transforms`] on the compiler's output.
 ///
 /// The compiler runs first, on the module as the app wrote it: it finds a component by its JSX and hooks, and
 /// it must read a worklet before the worklets transform makes it a factory. It does not read a Flow file: the
@@ -532,13 +533,44 @@ pub(crate) fn source_transforms(
     worklets_version: Option<&str>,
     file: impl FnOnce() -> String,
 ) -> Result<Option<String>, BuildError> {
-    let flow_spec = swc::is_codegen_spec(id, code) && swc::is_flow_spec(id);
-    let compiled = step.filter(|_| !flow_spec).map(|step| step.run(id, code)).transpose()?.flatten();
+    let file = std::cell::LazyCell::new(file);
+    let compiled = compile(step, id, code, worklets_version, || file.clone())?;
     let code = compiled.as_ref().map_or(code, |module| module.code.as_str());
-    match module_transforms(id, code, worklets_version, file)? {
+    match module_transforms(id, code, worklets_version, || file.clone())? {
         Some(code) => Ok(Some(code)),
         None => Ok(compiled.map(|module| module.code)),
     }
+}
+
+/// The compiler stage of [`source_transforms`]: the compiler's output of the module `id`, or `None` when the step is
+/// off, does not read the module, or changed nothing.
+///
+/// When the worklets transform runs on the module after the compiler, the compiler reads the module with a
+/// `'worklet'` directive in each function of an auto-worklet position (`swc::worklet_directives`). The compiler
+/// can move such a function (into a memo temporary, or out of the component), and the transform does not follow
+/// the move in every position (not in a layout animation's `withCallback`); with the directive, the function is a
+/// worklet wherever it goes. The directive changes nothing else: when the compiler changes nothing, the module
+/// goes on as the app wrote it, and the worklets transform adds the same directives itself.
+///
+/// # Errors
+///
+/// A [`BuildError::NativeTransform`] of the directive step, or the error of [`Step::run`].
+pub(crate) fn compile(
+    step: Option<&Step>,
+    id: &str,
+    code: &str,
+    worklets_version: Option<&str>,
+    file: impl FnOnce() -> String,
+) -> Result<Option<crate::react_compiler::Module>, BuildError> {
+    let flow_spec = swc::is_codegen_spec(id, code) && swc::is_flow_spec(id);
+    let Some(step) = step.filter(|_| !flow_spec) else { return Ok(None) };
+    let marks = step.build().worklet_directives()
+        && worklets_version.is_some()
+        && !is_flow_module(id, code)
+        && swc::needs_worklets(id, code)
+        && step.wants(id, code);
+    let marked = if marks { swc::worklet_directives(&file(), id, code)? } else { None };
+    step.run(id, marked.as_deref().unwrap_or(code))
 }
 
 /// Whether the native build reads the module `id` as Flow: the Flow strip's test, or a spec that is not

@@ -180,6 +180,36 @@ pub fn native_source_transforms_for_tests(
     Ok((code, step.finish().0))
 }
 
+/// The compiler stage of the native build alone (the `'worklet'` directives when `worklets_version` is given, then
+/// React Compiler) on the module `id` of the app `app` (a canonical directory), and the step's report. `None` when
+/// the compiler changed nothing. For the tests of the crate.
+///
+/// # Errors
+///
+/// A `BuildError::NativeTransform` of the directive step, and a `BuildError::Io` when `<app>/packages` cannot be
+/// read.
+#[doc(hidden)]
+pub fn native_compile_for_tests(
+    app: &std::path::Path,
+    id: &str,
+    code: &str,
+    worklets_version: Option<&str>,
+) -> Result<(Option<String>, ReactCompilerReport), BuildError> {
+    let step = react_compiler::Step::new(app, false, react_compiler::Build::Native)?;
+    let module = native::compile(Some(&step), id, code, worklets_version, || id.to_string())?;
+    Ok((module.map(|module| module.code), step.finish().0))
+}
+
+/// The `'worklet'` directives that the native build writes before React Compiler, for the tests of the crate.
+///
+/// # Errors
+///
+/// A `BuildError::NativeTransform` when `code` does not parse.
+#[doc(hidden)]
+pub fn worklet_directives_for_tests(id: &str, code: &str) -> Result<Option<String>, BuildError> {
+    native::swc::worklet_directives(id, id, code)
+}
+
 /// The view-config codegen of the native build, for the tests of the crate. `id` names the file in an
 /// error, and its extension gives the syntax (TypeScript, else Flow).
 ///

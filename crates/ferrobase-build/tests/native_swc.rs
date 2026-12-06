@@ -5,8 +5,9 @@
 mod worklets;
 
 use ferrobase_build::{
-    BuildError, ReactCompilerReport, codegen_for_tests, is_codegen_spec_for_tests, lower_block_scoping_for_tests, native_module_for_tests,
-    native_source_transforms_for_tests, needs_worklets_for_tests, strip_flow_for_tests, worklets_for_tests,
+    BuildError, ReactCompilerReport, codegen_for_tests, is_codegen_spec_for_tests, lower_block_scoping_for_tests, native_compile_for_tests,
+    native_module_for_tests, native_source_transforms_for_tests, needs_worklets_for_tests, strip_flow_for_tests,
+    worklet_directives_for_tests, worklets_for_tests,
 };
 use ferrobase_react_compiler::{Options, Outlining};
 
@@ -480,12 +481,16 @@ fn no_file_of_node_modules_reaches_the_compiler() {
 /// The version of `react-native-worklets` of the e2e fixture (`e2e-native/fixture`).
 const FIXTURE_WORKLETS: &str = "0.13.1";
 
-/// The output of the whole hook for `source` (`app/<name>`): the compiler compiled the file and skipped no function,
-/// each `'worklet'` directive of its output is the first statement of its function, and the worklets transform made
-/// `worklets` worklets, each closure name bound where its factory is called, with no directive left over.
+/// The output of the whole hook for `source` (`app/<name>`): the compiler (after the `'worklet'` directives of the
+/// native build) compiled the file and skipped no function, each `'worklet'` directive of its output is the first
+/// statement of its function, and the worklets transform made `worklets` worklets, each closure name bound where
+/// its factory is called, with no directive left over.
 fn worklet_shape(name: &str, source: &str, worklets: usize) -> String {
     let file = format!("app/{name}");
-    let (compiled, report) = hook(&file, source, None);
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().canonicalize().unwrap();
+    let id = app.join(&file).display().to_string();
+    let (compiled, report) = native_compile_for_tests(&app, &id, source, Some(FIXTURE_WORKLETS)).unwrap();
     let compiled = compiled.unwrap_or_else(|| panic!("{name}: the compiler changed nothing"));
     assert_eq!((report.compiled_files, report.skipped_functions), (1, 0), "{name}: {report:?}");
     let misplaced = worklets::misplaced_directives(&compiled);
@@ -512,6 +517,129 @@ fn a_layout_animation_callback_stays_a_worklet() {
     let out = worklet_shape("enter.tsx", closed, 1);
     let closures = worklets::check(&out).closures;
     assert!(closures.len() == 1 && closures[0].iter().any(|name| name == "onDone"), "{closures:?}\n{out}");
+}
+
+/// The copy of the transform's auto-worklet detection (`src/native/worklet_sites.rs`) against the real transform:
+/// for each input, the number of functions that the pass marks, and the transform's output on the marked text is
+/// its output on the source (the transform marks the same functions itself). A case that the pass marks wrongly
+/// gives another output: a function that the transform would not make a worklet becomes one, or the reverse.
+#[test]
+fn worklet_directives_match_the_transform() {
+    let head = "import { useAnimatedStyle, useDerivedValue, useAnimatedReaction, useAnimatedScrollHandler, withTiming, runOnUI, FadeIn } from 'react-native-reanimated'\nimport { Gesture } from 'react-native-gesture-handler'\n";
+    let cases: &[(&str, &str, usize)] = &[
+        ("hook, block", "useAnimatedStyle(() => { return { w: sv.value } })", 1),
+        ("hook, expression", "useAnimatedStyle(() => ({ w: sv.value }))", 1),
+        ("hook, function expression", "useAnimatedStyle(function () { return {} })", 1),
+        ("hook, const", "const s = () => { return {} }\nuseAnimatedStyle(s)", 1),
+        ("hook, typed const", "const s: (x?: number) => object = (x) => { return {} }\nuseAnimatedStyle(s)", 1),
+        ("hook, function declaration", "function s() { return 1 }\nuseDerivedValue(s)", 1),
+        ("hook, rebound", "let s\ns = () => { return {} }\nuseAnimatedStyle(s)", 1),
+        ("hook, rebound twice", "let s\ns = () => { return 1 }\ns = () => { return 2 }\nuseAnimatedStyle(s)", 1),
+        ("hook, hand-written worklet", "const s = () => { return {} }\ns.__workletHash = 1\nuseAnimatedStyle(s)", 0),
+        ("hook, optional chain", "api?.useAnimatedStyle(() => { return {} })", 0),
+        ("hook, member", "R.useAnimatedStyle(() => { return {} })", 1),
+        ("hook, TypeScript assertion", "useDerivedValue(() => sv.value as number)", 1),
+        ("hook, nested", "useAnimatedStyle(() => { runOnUI(() => { go() })(); return {} })", 2),
+        ("hook, directive already", "useAnimatedStyle(() => { 'worklet'; return {} })", 0),
+        ("withTiming, callback position", "withTiming(1, {}, (done) => { go(done) })", 1),
+        ("withTiming, not a callback position", "withTiming(1, (done) => { go(done) })", 0),
+        ("reaction, two positions", "useAnimatedReaction(() => sv.value, (v) => { go(v) })", 2),
+        ("object hook", "useAnimatedScrollHandler({ onScroll: (e) => { go(e) }, onBeginDrag(e) { go(e) } })", 2),
+        ("object hook, shorthand", "const onScroll = (e) => { go(e) }\nuseAnimatedScrollHandler({ onScroll })", 1),
+        ("gesture", "Gesture.Pan().onUpdate((e) => { go(e) }).onEnd(function (e) { go(e) })", 2),
+        ("gesture, const", "const end = () => { go() }\nGesture.Tap().onEnd(end)", 1),
+        ("gesture, not a gesture", "Other.Pan().onUpdate((e) => { go(e) })", 0),
+        ("layout animation", "FadeIn.duration(ms).withCallback((f) => { go(f) })", 1),
+        ("layout animation, new", "new FadeIn().withCallback((f) => go(f))", 1),
+        ("layout animation, const (no follow)", "const cb = (f) => { go(f) }\nFadeIn.withCallback(cb)", 0),
+        ("layout animation, not an animation", "Other.withCallback((f) => { go(f) })", 0),
+        ("no position", "const f = () => { go() }\nf()", 0),
+    ];
+    for (what, body, marks) in cases {
+        for name in ["app/case.tsx", "app/case.js"] {
+            // The two TypeScript cases are not JavaScript.
+            if name.ends_with(".js") && (what.contains("typed") || what.contains("TypeScript")) {
+                continue;
+            }
+            let source = format!("{head}{body}\n");
+            let marked = worklet_directives_for_tests(name, &source).unwrap();
+            let Some(marked) = marked else {
+                assert_eq!(*marks, 0, "{what} ({name}): the pass marked nothing");
+                continue;
+            };
+            assert_eq!(marked.matches("'worklet';").count(), *marks, "{what} ({name}):\n{marked}");
+            let transformed = worklets_for_tests(name, &source, FIXTURE_WORKLETS).unwrap();
+            let after_marks = worklets_for_tests(name, &marked, FIXTURE_WORKLETS).unwrap();
+            assert_eq!(after_marks, transformed, "{what} ({name}):\n{marked}");
+            assert_eq!(after_marks.matches("__workletHash =").count(), transformed.matches("__workletHash =").count());
+        }
+    }
+}
+
+/// With the directives, a callback that the compiler outlines (function outlining on, as the web build has it) is a
+/// module-level worklet with no closure. The native build keeps outlining off all the same (see the report of fix
+/// round 2): this test records what the transform makes of an outlined worklet.
+#[test]
+fn an_outlined_callback_with_its_directive_is_a_worklet() {
+    let source = layout_component(
+        "<Animated.View entering={FadeIn.withCallback((f) => {\n            console.log(f)\n        })}>\n            {label}\n        </Animated.View>",
+    );
+    let marked = worklet_directives_for_tests("app/enter.tsx", &source).unwrap().expect("the callback is marked");
+    let options = Options { outlining: Outlining::On, ..NATIVE };
+    let outcome =
+        ferrobase_react_compiler::compile(&ferrobase_react_compiler::Input { name: "app/enter.tsx", source: &marked, map: false, options });
+    let ferrobase_react_compiler::Outcome::Compiled { code, .. } = outcome else { panic!("{outcome:?}") };
+    assert!(code.contains("withCallback(_temp)"), "the compiler did not outline the callback: {code}");
+    assert!(worklets::misplaced_directives(&code).is_empty(), "{code}");
+    let out = worklets_for_tests("app/enter.tsx", &code, FIXTURE_WORKLETS).unwrap();
+    let found = worklets::check(&out);
+    assert!(found.problems.is_empty(), "{:?}\n{out}", found.problems);
+    assert_eq!(found.worklets, 1, "{out}");
+    println!("{out}");
+}
+
+/// A layout-animation component of `jsx` (the props `ms`, `wait` and `onDone`).
+fn layout_component(jsx: &str) -> String {
+    format!(
+        "import Animated, {{ FadeIn, FadeOut, LinearTransition }} from 'react-native-reanimated'\nexport function Enter({{ ms, wait, onDone, label }}: {{ ms: number; wait: number; onDone: (f: boolean) => void; label: string }}) {{\n    return (\n        {jsx}\n    )\n}}\n"
+    )
+}
+
+/// Fix round 2 of the review: the layout-animation callback where the compiler gives the callback its own memo
+/// scope (its closure is not the dependency of the call), so that it prints `t0 = (f) => …` and then
+/// `….withCallback(t0)`. The worklets transform does not follow a name in a `withCallback` argument. Each
+/// `withCallback` position: an animation name, a chain of builder calls, `new`, and `entering`, `exiting` and
+/// `layout`.
+#[test]
+fn a_layout_animation_callback_in_its_own_memo_scope_stays_a_worklet() {
+    let cases = [
+        // The review's input: the callback's dependency is `onDone`, the call's is `ms`.
+        ("entering={FadeIn.duration(ms).withCallback((f) => {\n            onDone(f)\n        })}", vec!["onDone"]),
+        // Two chained builder calls with two other props.
+        ("entering={FadeIn.duration(ms).delay(wait).withCallback((f) => {\n            onDone(f)\n        })}", vec!["onDone"]),
+        // No closure, and the call has a dependency.
+        ("entering={FadeIn.duration(ms).withCallback((f) => {\n            console.log(f)\n        })}", vec![]),
+        ("exiting={FadeOut.duration(ms).withCallback((f) => {\n            onDone(f)\n        })}", vec!["onDone"]),
+        ("layout={LinearTransition.duration(ms).withCallback((f) => {\n            onDone(f)\n        })}", vec!["onDone"]),
+        ("entering={new FadeIn().duration(ms).withCallback((f) => {\n            onDone(f)\n        })}", vec!["onDone"]),
+        // An expression body.
+        ("entering={FadeIn.duration(ms).withCallback((f) => onDone(f))}", vec!["onDone"]),
+    ];
+    // Each case runs; the test lists every case that fails.
+    let failed: Vec<&str> = cases
+        .iter()
+        .filter(|(props, names)| {
+            let source = layout_component(&format!("<Animated.View {props}>\n            {{label}}\n        </Animated.View>"));
+            let run = std::panic::catch_unwind(|| {
+                let out = worklet_shape("enter.tsx", &source, 1);
+                let closures = worklets::check(&out).closures;
+                assert!(names.iter().all(|name| closures[0].iter().any(|c| c == name)), "{props}: {closures:?}\n{out}");
+            });
+            run.is_err()
+        })
+        .map(|(props, _)| *props)
+        .collect();
+    assert!(failed.is_empty(), "{} of {} cases fail: {failed:#?}", failed.len(), cases.len());
 }
 
 #[test]
