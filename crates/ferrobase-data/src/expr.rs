@@ -200,6 +200,12 @@ pub(crate) fn is_nan(value: &Scalar) -> bool {
     matches!(value, Scalar::Real(real) if real.is_nan())
 }
 
+/// The double nearest to `int` (ties to even), as SQLite's `CAST(int AS REAL)` gives it.
+#[expect(clippy::cast_precision_loss, reason = "the nearest double is the point: a real field compares in its own domain")]
+fn nearest_double(int: i64) -> f64 {
+    int as f64
+}
+
 /// Compares an integer with a real by their mathematical values, as SQLite does. `None` for NaN.
 fn compare_int_real(i: i64, r: f64) -> Option<Ordering> {
     if r.is_nan() {
@@ -588,6 +594,32 @@ impl Expr {
         }
     }
 
+    /// The value of this operand in a comparison with `other`, whose value is `other_value`. An integer literal
+    /// compared with a field that holds a real is the nearest double of the integer: a field compares in the
+    /// domain of its own values. A JavaScript client has one kind of number, and it writes a double at or above
+    /// 2^53 with no fraction (`4611686018427390976` goes as `4611686018427391000`), which reads as an integer:
+    /// its nearest double is the client's number again. Every other operand keeps its value, so an int field, a
+    /// real literal and two literals compare exactly. `literal_sql` gives the same value in SQL.
+    fn compared_value(&self, value: &Scalar, other: &Expr, other_value: &Scalar) -> Scalar {
+        match (self, other, other_value) {
+            (Expr::Value(Scalar::Int(int)), Expr::Field(_) | Expr::Masked { .. }, Scalar::Real(_)) => Scalar::Real(nearest_double(*int)),
+            _ => value.clone(),
+        }
+    }
+
+    /// The SQL of this operand in a comparison with `other`, whose SQL is `other_sql`: `operand` itself, but for an
+    /// integer literal against a field, the literal's nearest double when the field's value is a real (see
+    /// `compared_value`). Both values are bound; the text names only the other operand.
+    fn literal_sql(&self, operand: Sql, other: &Expr, other_sql: &Sql) -> Sql {
+        match (self, other) {
+            (Expr::Value(Scalar::Int(int)), Expr::Field(_) | Expr::Masked { .. }) => Sql::new(
+                format!("(CASE WHEN typeof({}) = 'real' THEN ? ELSE ? END)", other_sql.text),
+                [other_sql.params.clone(), vec![Scalar::Real(nearest_double(*int)), Scalar::Int(*int)]].concat(),
+            ),
+            _ => operand,
+        }
+    }
+
     /// True only when the condition is true: unknown is "not true". A tree that `check` rejects for its
     /// shape or size is not true: it fails closed.
     #[must_use]
@@ -598,7 +630,9 @@ impl Expr {
     fn eval_condition(&self, row: &Row, user: &User) -> Truth {
         // The two values of a comparison; `None` when one is null, or is a json value (which `check` refuses).
         let operands = |a: &Expr, b: &Expr| match (a.operand(row, user), b.operand(row, user)) {
-            (Some(x), Some(y)) if !matches!(x, Scalar::Null) && !matches!(y, Scalar::Null) => Some((x, y)),
+            (Some(x), Some(y)) if !matches!(x, Scalar::Null) && !matches!(y, Scalar::Null) => {
+                Some((a.compared_value(&x, b, &y), b.compared_value(&y, a, &x)))
+            }
             _ => None,
         };
         let compared = |a: &Expr, b: &Expr, accept: fn(Option<Ordering>) -> bool| {
@@ -615,7 +649,10 @@ impl Expr {
                 None | Some(Scalar::Null) => Truth::Unknown,
                 Some(x) => Truth::any(literals.iter().map(|literal| match literal {
                     Scalar::Null => Truth::Unknown,
-                    literal => Truth::of(compare(&x, literal) == Some(Ordering::Equal)),
+                    literal => {
+                        let literal = Expr::Value(literal.clone()).compared_value(literal, a, &x);
+                        Truth::of(compare(&x, &literal) == Some(Ordering::Equal))
+                    }
                 })),
             },
             Expr::IsNull(a) => a.operand(row, user).map_or(Truth::Unknown, |x| Truth::of(matches!(x, Scalar::Null))),
@@ -661,7 +698,11 @@ impl Expr {
     /// pass `check_shape`. A null operand has the kind NULL, so a comparison with it is NULL; `AND`, `OR` and
     /// `NOT` are SQLite's own three-valued operators.
     pub(crate) fn condition_sql(&self, user: &User, columns: &Columns<'_>) -> Sql {
-        let operands = |a: &Expr, b: &Expr| (a.operand_sql(user, columns), b.operand_sql(user, columns));
+        let operands = |a: &Expr, b: &Expr| {
+            let (left, right) = (a.operand_sql(user, columns), b.operand_sql(user, columns));
+            let left_value = a.literal_sql(Sql::new(left.text.clone(), left.params.clone()), b, &right);
+            (left_value, b.literal_sql(right, a, &left))
+        };
         let ordered = |a: &Expr, b: &Expr, op: &str| {
             let template = format!("({{}} = {{}} AND {{}} {op} {{}})");
             let (left, right) = operands(a, b);
@@ -1107,6 +1148,56 @@ mod tests {
         assert!(!eq(big(9007199254740993), big(9007199254740992)).eval(&Row::new(), &user()));
         let real = Expr::Value(Scalar::Real(9007199254740992.0));
         assert!(Expr::Gt(Box::new(big(9007199254740993)), Box::new(real)).eval(&Row::new(), &user()));
+    }
+
+    /// The truth of `expr` in `eval` and in SQLite, on a row whose real field `r` and int field `n` hold the values.
+    fn real_and_int(expr: &Expr, r: f64, n: i64) -> (bool, Option<i64>) {
+        let row = row(&[("r", Scalar::Real(r)), ("n", Scalar::Int(n))]);
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE x (r REAL, n INTEGER) STRICT").unwrap();
+        db.execute("INSERT INTO x VALUES (?, ?)", rusqlite::params![r, n]).unwrap();
+        let (sql, params) = expr.to_sql(&user());
+        let answer = db.query_row(&format!("SELECT {sql} FROM x"), rusqlite::params_from_iter(params.iter()), |r| r.get(0)).unwrap();
+        (expr.eval(&row, &user()), answer)
+    }
+
+    /// A JavaScript client writes the number 4611686018427390976 (a double) as `4611686018427391000`, which reads as an
+    /// integer. Against a real field, an integer literal compares as its nearest double: the client's number.
+    #[test]
+    fn an_integer_literal_compares_with_a_real_field_as_its_nearest_double() {
+        let stored = 4_611_686_018_427_390_976.0;
+        let written = || Box::new(Expr::Value(Scalar::Int(4_611_686_018_427_391_000)));
+        let r = || Box::new(field("r"));
+        let cases = [
+            (Expr::Eq(r(), written()), true),
+            (Expr::Eq(written(), r()), true),
+            (Expr::Ne(r(), written()), false),
+            (Expr::Lt(r(), written()), false),
+            (Expr::Gt(written(), r()), false),
+            (Expr::Lte(r(), written()), true),
+            (Expr::Gte(written(), r()), true),
+            (is_in("r", vec![Scalar::Int(4_611_686_018_427_391_000)]), true),
+            // 2^53 + 1 is not a double: its nearest is 2^53 (ties to even).
+            (Expr::Eq(r(), Box::new(Expr::Value(Scalar::Int(9_007_199_254_740_993)))), false),
+        ];
+        for (expr, expected) in cases {
+            assert_eq!(real_and_int(&expr, stored, 0), (expected, Some(i64::from(expected))), "{expr:?}");
+        }
+        let at_2_pow_53 = Expr::Eq(r(), Box::new(Expr::Value(Scalar::Int(9_007_199_254_740_993))));
+        assert_eq!(real_and_int(&at_2_pow_53, 9_007_199_254_740_992.0, 0), (true, Some(1)));
+        // An int field compares exactly: 2^53 + 1 is not 2^53.
+        let n = || Box::new(field("n"));
+        let exact = [
+            (Expr::Eq(n(), Box::new(Expr::Value(Scalar::Int(9_007_199_254_740_993)))), false),
+            (Expr::Lt(n(), Box::new(Expr::Value(Scalar::Int(9_007_199_254_740_993)))), true),
+            (is_in("n", vec![Scalar::Int(9_007_199_254_740_993)]), false),
+        ];
+        for (expr, expected) in exact {
+            assert_eq!(real_and_int(&expr, 0.0, 9_007_199_254_740_992), (expected, Some(i64::from(expected))), "{expr:?}");
+        }
+        // A real literal against an int field, and two literals, stay exact.
+        let real_literal = Expr::Gt(Box::new(Expr::Value(Scalar::Real(9_007_199_254_740_992.0))), n());
+        assert_eq!(real_and_int(&real_literal, 0.0, 9_007_199_254_740_991), (true, Some(1)));
     }
 
     fn is_in(field_name: &str, literals: Vec<Scalar>) -> Expr {

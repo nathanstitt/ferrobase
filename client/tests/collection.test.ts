@@ -511,6 +511,65 @@ describe('ferrobaseCollection', () => {
         expect(subscribed).toEqual([])
     })
 
+    // A number at or above 2^53 is a whole number, and JSON.stringify writes it with no fraction and no exponent:
+    // `4611686018427390976` goes as `4611686018427391000`, which the server reads as an integer. For a real field the
+    // server must compare it as the nearest double (the client's number); an int or a date field holds only safe
+    // integers, so every comparison with such a literal agrees on both sides.
+    it('a whole number at or above 2^53 against a real, an int and a date field: the server sends the rows that TanStack DB keeps', async () => {
+        const big = 4611686018427390976
+        const things = thingsFor('alice')
+        await mounted(createLiveQueryCollection((q) => q.from({ thing: things }))).preload()
+        const rows = [
+            { id: testId('t1'), title: 'big', owner: testId('alice'), score: big, count: 9007199254740991, due: 8_640_000_000_000_000 },
+            { id: testId('t2'), title: 'small', owner: testId('alice'), score: 1.5, count: -9007199254740991, due: -8_640_000_000_000_000 },
+        ]
+        for (const row of rows) {
+            await things.insert(row).when('settled')
+        }
+        const local = createCollection(localOnlyCollectionOptions({ getKey: (row: (typeof rows)[number]) => row.id, initialData: rows }))
+        const sent: Row[][] = []
+        const real = connect({ url: server.wsUrl, userId: testId('alice') })
+        connections.push(real)
+        const recording: Connection = {
+            ...real,
+            subscribe: (address, query, handlers) =>
+                real.subscribe(address, query, {
+                    ...handlers,
+                    onSnapshot: (snapshot, until, expanded, seq) => {
+                        sent.push(snapshot)
+                        handlers.onSnapshot(snapshot, until, expanded, seq)
+                    },
+                }),
+        }
+        type Thing = { score: never; count: never; due: never }
+        const run = async (where: (thing: Thing) => IR.BasicExpression<boolean>) => {
+            const kept = createLiveQueryCollection((q) => q.from({ thing: local }).where(({ thing }) => where(thing as never)))
+            await kept.preload()
+            const fresh = createCollection(ferrobaseCollection({ connection: recording, package: 'kinds', collection: kinds.things }))
+            const view = createLiveQueryCollection((q) => q.from({ thing: fresh }).where(({ thing }) => where(thing as never)))
+            const before = sent.length
+            await view.preload()
+            return { fromServer: ids(sent.slice(before).flat()), kept: ids(kept.toArray) }
+        }
+        const both = [testId('t1'), testId('t2')].sort()
+        const cases: [string, (thing: Thing) => IR.BasicExpression<boolean>, string[]][] = [
+            ['eq real', (thing) => eq(thing.score, big), [testId('t1')]],
+            ['lt real', (thing) => lt(thing.score, big), [testId('t2')]],
+            ['gte real', (thing) => gte(thing.score, big), [testId('t1')]],
+            ['gt real', (thing) => gt(thing.score, big), []],
+            ['inArray real', (thing) => inArray(thing.score, [big]), [testId('t1')]],
+            ['not eq real', (thing) => not(eq(thing.score, big)), [testId('t2')]],
+            ['eq int', (thing) => eq(thing.count, 2 ** 60), []],
+            ['lt int', (thing) => lt(thing.count, 2 ** 53), both],
+            ['gt int', (thing) => gt(thing.count, -(2 ** 60)), both],
+            ['inArray int', (thing) => inArray(thing.count, [2 ** 53, big]), []],
+            ['lt date', (thing) => lt(thing.due, 2 ** 60), both],
+        ]
+        for (const [name, where, expected] of cases) {
+            expect(await run(where), name).toEqual({ fromServer: expected, kept: expected })
+        }
+    })
+
     // A comparison of two literals in a filter folds by the server's rules (true: `{}`, false: `{ _or: [] }`).
     it('a live query with a comparison of two literals gets the rows of its other condition, or none', async () => {
         const alice = notesFor('alice')

@@ -607,6 +607,11 @@ A literal has the kind of its JavaScript type. A `null` literal has no kind, so 
 
 The load of the live query fails with a `FerrobaseError`. Its code is `kind_mismatch`, and its message names the operator and the two operands, for example `the number field "count"` and `a text literal`. The client also refuses a field that the schema of the collection does not have, and a `json` field, with `unsupported_expression`. Compare a field only with a value of its own kind.
 
+**Large numbers.** A JavaScript number at or above 2^53 is a whole number, and JSON writes it with no fraction: `4611686018427390976` goes to the server as `4611686018427391000`, and the server reads an integer. The two sides still agree:
+
+- A `real` field compares an integer literal as the nearest double of the integer. That is the client's number again, so `eq(row.score, 4611686018427390976)` keeps the row whose `score` is that number, on both sides. In the server's evaluator and in its SQL, the rule is the same. A real literal, and an integer literal against an `int` field, compare exactly.
+- An `int` field holds only integers from −(2^53 − 1) to 2^53 − 1, and a `date` field holds less. A literal outside that range is above or below every value of the field on both sides, and it is never equal to one. So the client accepts the literal, and the server and TanStack DB keep the same rows.
+
 The filter of an aggregate does not get this check. Only the server computes an aggregate, so the client has no second result that can differ.
 
 **Known limits.** In these cases the server and TanStack DB do not agree. The live query shows the rows of TanStack DB. The server can send rows that the query does not show, or not send rows that it would show.

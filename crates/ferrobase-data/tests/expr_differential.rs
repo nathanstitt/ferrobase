@@ -529,23 +529,37 @@ proptest! {
 // This is the proof for a pure tree: a row rule without `_exists`, and each field rule. `tests/exists.rs` has
 // the proof for a rule with `_exists` (`a_rule_with_exists_never_allows_more`). A filter on a field with a read rule is outside the claim (spec 3.3).
 
-/// True when the tree holds a null literal, which `check` refuses.
-fn has_null_literal(expr: &Expr) -> bool {
+/// True when the tree holds a literal for which `test` is true.
+fn has_literal(expr: &Expr, test: &dyn Fn(&Scalar) -> bool) -> bool {
     match expr {
-        Expr::Value(value) => matches!(value, Scalar::Null),
+        Expr::Value(value) => test(value),
         Expr::Field(_) | Expr::User(_) | Expr::Masked { .. } | Expr::IsNull(_) => false,
         Expr::Eq(a, b) | Expr::Ne(a, b) | Expr::Lt(a, b) | Expr::Lte(a, b) | Expr::Gt(a, b) | Expr::Gte(a, b) => {
-            has_null_literal(a) || has_null_literal(b)
+            has_literal(a, test) || has_literal(b, test)
         }
-        Expr::In(_, literals) => literals.iter().any(|literal| matches!(literal, Scalar::Null)),
-        Expr::And(items) | Expr::Or(items) => items.iter().any(has_null_literal),
-        Expr::Not(inner) => has_null_literal(inner),
+        Expr::In(_, literals) => literals.iter().any(test),
+        Expr::And(items) | Expr::Or(items) => items.iter().any(|item| has_literal(item, test)),
+        Expr::Not(inner) => has_literal(inner, test),
     }
 }
 
-/// A rule tree (with user values) that holds no null literal.
+/// True when the tree holds a null literal, which `check` refuses.
+fn has_null_literal(expr: &Expr) -> bool {
+    has_literal(expr, &|value| matches!(value, Scalar::Null))
+}
+
+/// True for an integer that no double holds. Against a real field, such a literal compares as its nearest double
+/// (`Expr::eval`); the two-valued reference of the proof is older than that rule and compares it exactly.
+#[expect(clippy::cast_precision_loss, clippy::cast_possible_truncation, reason = "the round trip tests whether a double holds the integer")]
+fn not_a_double(value: &Scalar) -> bool {
+    matches!(value, Scalar::Int(int) if (*int as f64) as i64 != *int || *int == i64::MAX)
+}
+
+/// A rule tree (with user values) that holds no null literal, and no integer literal that a double cannot hold.
 fn checked_tree() -> impl Strategy<Value = Expr> {
-    tree(true).prop_filter("no null literal", |expr| !has_null_literal(expr))
+    tree(true).prop_filter("no null literal, no integer that a double cannot hold", |expr| {
+        !has_null_literal(expr) && !has_literal(expr, &not_a_double)
+    })
 }
 
 proptest! {
@@ -629,7 +643,7 @@ fn a_filter_on_a_masked_field_can_match_more_and_shows_no_value() {
 // ---- The shared vectors of the three evaluators (null design, section 9, proof 2) ----
 //
 // `Expr::eval`, the SQL of `Expr::to_sql` in SQLite, and the client's `holds`. The test makes 400 vectors from
-// a deterministic generator, checks that `eval` and SQLite agree on each, and compares them with the file that
+// a deterministic generator and 36 written out (integers that no double holds, against a real field), checks that `eval` and SQLite agree on each, and compares them with the file that
 // the client reads (`client/tests/null-vectors.test.ts`). To write the file after a change of the generator:
 // `FERROBASE_WRITE_VECTORS=1 cargo test -p ferrobase-data --test expr_differential the_vectors_file`.
 
@@ -648,13 +662,20 @@ fn client_safe(value: &Scalar) -> bool {
     }
 }
 
+/// True for a literal of a vector's tree. An integer that a JavaScript number does not hold is in: the client reads
+/// it as its nearest double. The row's fields hold safe integers, and a real field compares an integer literal as its
+/// nearest double, so the client and the server agree on it.
+fn literal_fits(value: &Scalar) -> bool {
+    matches!(value, Scalar::Int(_)) || client_safe(value)
+}
+
 /// The tree in the client's form (`client/src/protocol.ts`, `Expr`); `None` for a tree that the client cannot hold.
 fn client_tree(expr: &Expr) -> Option<serde_json::Value> {
     let pair = |name: &str, a: &Expr, b: &Expr| Some(json!({ name: [client_tree(a)?, client_tree(b)?] }));
     let list = |items: &[Expr]| items.iter().map(client_tree).collect::<Option<Vec<_>>>();
     match expr {
         Expr::Field(name) => Some(json!({ "field": name })),
-        Expr::Value(value) if client_safe(value) => Some(json!({ "value": value })),
+        Expr::Value(value) if literal_fits(value) => Some(json!({ "value": value })),
         Expr::Value(_) | Expr::User(_) | Expr::Masked { .. } => None,
         Expr::Eq(a, b) => pair("eq", a, b),
         Expr::Ne(a, b) => pair("ne", a, b),
@@ -662,7 +683,7 @@ fn client_tree(expr: &Expr) -> Option<serde_json::Value> {
         Expr::Lte(a, b) => pair("lte", a, b),
         Expr::Gt(a, b) => pair("gt", a, b),
         Expr::Gte(a, b) => pair("gte", a, b),
-        Expr::In(a, literals) if literals.iter().all(client_safe) => {
+        Expr::In(a, literals) if literals.iter().all(literal_fits) => {
             Some(json!({ "in": [client_tree(a)?, literals.iter().map(|literal| json!({ "value": literal })).collect::<Vec<_>>()] }))
         }
         Expr::In(..) => None,
@@ -679,6 +700,9 @@ fn the_vectors_file_holds_what_eval_and_sqlite_give() {
     let mut runner = proptest::test_runner::TestRunner::deterministic();
     let mut vectors = Vec::new();
     let mut counts = [0usize; 3];
+    // Vectors whose tree compares an integer that no double holds with the real field `r`, and whose row holds a real
+    // in it: the case where the nearest double and the exact integer can differ.
+    let mut inexact_against_real = 0usize;
     while vectors.len() < VECTORS {
         // A filter: no user value. A tree with a null literal or with two literals has no wire form; it is left out.
         let expr = tree(false).new_tree(&mut runner).unwrap().current();
@@ -698,9 +722,43 @@ fn the_vectors_file_holds_what_eval_and_sqlite_give() {
             Some(false) => 1,
             None => 2,
         }] += 1;
+        inexact_against_real += usize::from(
+            has_literal(&expr, &not_a_double) && expr.row_fields().contains("r") && matches!(row.get("r"), Some(Value::Real(_))),
+        );
         vectors.push(json!({ "tree": client, "wire": wire, "row": row_json, "truth": value }));
     }
+    // Written out: integers that no double holds (as a JavaScript client writes `4611686018427390976`) against reals
+    // at and near their nearest doubles, by `eq`, `lt` and `in`.
+    let reals = [4_611_686_018_427_390_976.0, 9_007_199_254_740_992.0, 9_007_199_254_740_994.0, 9_223_372_036_854_775_807.0];
+    let integers = [4_611_686_018_427_391_000, 9_007_199_254_740_993, i64::MAX];
+    for real in reals {
+        for int in integers {
+            let r = || Box::new(Expr::Field("r".into()));
+            let literal = || Box::new(Expr::Value(Scalar::Int(int)));
+            for expr in [Expr::Eq(r(), literal()), Expr::Lt(r(), literal()), Expr::In(r(), vec![Scalar::Int(int)])] {
+                let cells = vec![
+                    Scalar::Text("a".into()),
+                    Scalar::Int(1),
+                    Scalar::Real(real),
+                    Scalar::Bool(true),
+                    Scalar::Int(0),
+                    Scalar::Text("a".into()),
+                    Scalar::Text(parent_ids()[0].clone()),
+                    Scalar::Text(parent_ids()[0].clone()),
+                ];
+                let table = Table { nullable: vec![false; FIELDS.len()], cells, user: user_ids()[0].clone(), role: ROLES[0].into() };
+                let (db, row) = stored(&table);
+                let user = user_of(&table);
+                let value = truth(&expr, &row, &user);
+                assert_eq!(from_sqlite(&db, &expr, &user), value, "{expr:?}");
+                inexact_against_real += 1;
+                let (client, wire) = (client_tree(&expr).unwrap(), write_condition(&expr).unwrap());
+                vectors.push(json!({ "tree": client, "wire": wire, "row": serde_json::to_value(&row).unwrap(), "truth": value }));
+            }
+        }
+    }
     assert!(counts.iter().all(|count| *count >= 40), "true, false, unknown: {counts:?}");
+    assert!(inexact_against_real >= 10, "vectors with an integer that no double holds, against a real: {inexact_against_real}");
     let text = serde_json::to_string_pretty(&vectors).unwrap() + "\n";
     if std::env::var_os("FERROBASE_WRITE_VECTORS").is_some() {
         std::fs::write(FILE, &text).unwrap();
