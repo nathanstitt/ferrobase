@@ -8,7 +8,7 @@
 //! - A symlink anywhere under `public/` (also `public` itself) is an error: it could copy a file from
 //!   outside the app into the output.
 //! - A file that the build itself writes is an error, with both sides named: `assets/` (all of it),
-//!   `index.html`, `build.json` and `maps/`.
+//!   `index.html`, `build.json`, `maps/` and `server/` (the server bundle).
 //! - Two paths that differ only by case are an error: they would be one file on a case-insensitive
 //!   file system.
 use std::{
@@ -25,6 +25,7 @@ const RESERVED: &[(&str, &str)] = &[
     ("index.html", "the build's index.html"),
     ("build.json", "the build's build.json"),
     ("maps", "the source maps of the build under maps/"),
+    ("server", "the server bundle of the build under server/, which is never served"),
 ];
 
 fn refuse(path: &str, reason: impl Into<String>) -> BuildError {

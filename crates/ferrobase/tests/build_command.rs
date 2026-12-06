@@ -24,7 +24,9 @@ fn ferrobase(args: &[&str]) -> Command {
     command
 }
 
-/// A copy of the example app but its `node_modules` (a link to the example's) and its build output.
+/// A copy of the example app but its `node_modules` (a link to the example's), its build output and its
+/// `vite.config.ts`. Ferrobase does not read that file, and with it each build of the copy gives the warning
+/// `vite_config_ignored`; the test of that warning uses the example itself.
 fn example_copy() -> tempfile::TempDir {
     fn copy(from: &Path, to: &Path) {
         std::fs::create_dir_all(to).unwrap();
@@ -42,7 +44,7 @@ fn example_copy() -> tempfile::TempDir {
     for entry in std::fs::read_dir(EXAMPLE).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name();
-        if name == "node_modules" || name == "dist" {
+        if name == "node_modules" || name == "dist" || name == "vite.config.ts" {
             continue;
         }
         if entry.path().is_dir() {
@@ -115,9 +117,12 @@ fn json_success_has_the_manifest_the_out_path_the_times_and_the_warnings() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let result = json(&output);
     let manifest: Value = serde_json::from_slice(&std::fs::read(target.join("build.json")).unwrap()).unwrap();
-    for key in ["buildId", "entry", "styles", "routes", "files", "formatVersion"] {
+    for key in ["buildId", "entry", "styles", "routes", "files", "formatVersion", "server"] {
         assert_eq!(result[key], manifest[key], "{key}");
     }
+    assert_eq!(result["formatVersion"], 2);
+    assert_eq!(result["server"]["entry"], "server/index.js");
+    assert!(target.join("server/index.js").is_file() && target.join("server/index.js.map").is_file());
     assert_eq!(result["out"], target.to_str().unwrap());
     assert!(result["durationMs"].is_u64(), "{result}");
     assert!(result["peakMemoryBytes"].as_u64().unwrap() > 1_000_000, "{result}");
@@ -144,7 +149,7 @@ fn warnings_go_to_stderr_and_also_into_the_json() {
 fn a_vite_config_gives_exactly_one_warning_and_no_config_gives_none() {
     let app = example_copy();
     let out = tempfile::tempdir().unwrap();
-    std::fs::remove_file(app.path().join("vite.config.ts")).unwrap();
+    assert!(Path::new(EXAMPLE).join("vite.config.ts").is_file() && !app.path().join("vite.config.ts").exists());
     let none = build(app.path(), &out.path().join("a"), &["--json"]);
     assert_eq!(json(&none)["warnings"], serde_json::json!([]), "{}", stderr(&none));
     for name in ["vite.config.js", "vite.config.mjs"] {
@@ -304,6 +309,91 @@ fn a_server_code_error_has_a_code_and_the_file() {
     assert!(result["error"]["message"].as_str().unwrap().contains("nowhere"), "{result}");
 }
 
+/// A copy of the example with the server code and the npm packages of the build crate's fixture `name`: its
+/// `node_modules` is a directory with a link to each package of the example's, and a copy of each fixture package.
+fn example_with_server_fixture(name: &str) -> tempfile::TempDir {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ferrobase-build/tests").join(name);
+    let app = example_copy();
+    let modules = app.path().join("node_modules");
+    std::fs::remove_file(&modules).unwrap();
+    std::fs::create_dir(&modules).unwrap();
+    for entry in std::fs::read_dir(Path::new(EXAMPLE).join("node_modules")).unwrap() {
+        let entry = entry.unwrap();
+        std::os::unix::fs::symlink(entry.path().canonicalize().unwrap(), modules.join(entry.file_name())).unwrap();
+    }
+    let mut packages = 0;
+    for entry in std::fs::read_dir(fixture.join("node_modules")).unwrap() {
+        let entry = entry.unwrap();
+        for file in std::fs::read_dir(entry.path()).unwrap() {
+            let file = file.unwrap();
+            assert!(file.file_type().unwrap().is_file(), "{}: a fixture package is flat", file.path().display());
+            write(
+                app.path(),
+                &format!("node_modules/{}/{}", entry.file_name().to_string_lossy(), file.file_name().to_string_lossy()),
+                &std::fs::read_to_string(file.path()).unwrap(),
+            );
+        }
+        packages += 1;
+    }
+    assert!(packages > 0, "the fixture {name} has no package");
+    write(app.path(), "server/index.ts", &std::fs::read_to_string(fixture.join("server/index.ts")).unwrap());
+    app
+}
+
+#[test]
+fn a_server_module_error_reaches_the_command_in_json_and_in_text() {
+    let app = example_with_server_fixture("fixture-server-builtin");
+    let out = tempfile::tempdir().unwrap();
+    let (result, output) = failure(app.path());
+    assert_eq!(result["error"]["code"], "server_node_builtin", "{result}");
+    let message = result["error"]["message"].as_str().unwrap();
+    assert!(message.contains("reads-fs") && message.contains("server/index.ts"), "{message}");
+    assert!(stderr(&output).lines().any(|l| l.starts_with("error: ") && l.contains("reads-fs")), "{}", stderr(&output));
+    let text = build(app.path(), &out.path().join("text"), &[]);
+    assert_eq!(text.status.code(), Some(1));
+    assert!(text.stdout.is_empty(), "{}", stdout(&text));
+    assert!(stderr(&text).lines().any(|l| l.starts_with("error: ") && l.contains("reads-fs")), "{}", stderr(&text));
+}
+
+#[test]
+fn the_install_script_warning_of_the_server_module_reaches_the_command_in_json_and_in_text() {
+    let app = example_with_server_fixture("fixture-server-install-script");
+    let out = tempfile::tempdir().unwrap();
+    let with_json = build(app.path(), &out.path().join("json"), &["--json"]);
+    assert_eq!(with_json.status.code(), Some(0), "{}", stderr(&with_json));
+    let result = json(&with_json);
+    let warnings = result["warnings"].as_array().unwrap().clone();
+    let codes: Vec<&str> = warnings.iter().map(|w| w["code"].as_str().unwrap()).collect();
+    assert_eq!(codes, ["server_install_script"], "{warnings:?}");
+    assert!(warnings[0]["message"].as_str().unwrap().contains("has-postinstall"), "{warnings:?}");
+    let code = std::fs::read_to_string(out.path().join("json/server/index.js")).unwrap();
+    assert!(code.contains("ferrobase:server"), "{code}");
+    let text = build(app.path(), &out.path().join("text"), &[]);
+    assert_eq!(text.status.code(), Some(0), "{}", stderr(&text));
+    assert_eq!(stdout(&text), format!("{}\n", out.path().join("text").display()));
+    let text_stderr = stderr(&text);
+    let lines: Vec<&str> = text_stderr.lines().filter(|l| l.starts_with("warning: ")).collect();
+    assert_eq!(lines.len(), 1, "{text_stderr}");
+    assert!(lines[0].contains("has-postinstall"), "{}", lines[0]);
+}
+
+/// Each error and warning code of the server module has its row in the tables of README.md, with a cause and a
+/// remedy.
+#[test]
+fn the_codes_of_the_server_module_are_in_the_readme() {
+    let readme = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md")).unwrap();
+    let codes = ["server_node_builtin", "server_native_addon", "server_imports_schema", "server_external_import", "server_install_script"];
+    for code in codes {
+        let row = readme
+            .lines()
+            .find(|l| l.starts_with(&format!("| `{code}` |")))
+            .unwrap_or_else(|| panic!("README.md has no table row for {code}"));
+        let cells: Vec<&str> = row.split(" | ").collect();
+        assert_eq!(cells.len(), 3, "{code}: a row has the code, the cause and the remedy: {row}");
+        assert!(cells[1].len() > 10 && cells[2].len() > 10, "{row}");
+    }
+}
+
 #[test]
 fn a_directory_that_is_not_a_build_is_refused_and_the_stray_path_is_named() {
     let out = tempfile::tempdir().unwrap();
@@ -358,16 +448,20 @@ fn a_source_map_directory_gets_the_maps_and_the_output_has_none() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let in_maps: Vec<_> = walk(&maps).into_iter().filter(|p| p.extension().is_some_and(|e| e == "map")).collect();
     assert!(!in_maps.is_empty(), "no map in {}", maps.display());
+    // The server bundle has its own map in the output (it is never served), whatever the flag says.
+    let server_map = target.join("server/index.js.map");
+    assert!(server_map.is_file());
     for file in walk(&target) {
-        assert!(file.extension().is_none_or(|e| e != "map"), "{} is in the output", file.display());
+        assert!(file == server_map || file.extension().is_none_or(|e| e != "map"), "{} is in the output", file.display());
         if file.extension().is_some_and(|e| e == "js") {
             assert!(!std::fs::read_to_string(&file).unwrap().contains("sourceMappingURL"), "{}", file.display());
         }
     }
-    // Without the flag, no map is written anywhere.
+    // Without the flag, no map of a web file is written anywhere.
     let plain = out.path().join("plain");
     assert_eq!(build(Path::new(EXAMPLE), &plain, &[]).status.code(), Some(0));
-    assert!(walk(&plain).iter().all(|p| p.extension().is_none_or(|e| e != "map")));
+    let server_map = plain.join("server/index.js.map");
+    assert!(walk(&plain).iter().all(|p| *p == server_map || p.extension().is_none_or(|e| e != "map")));
 }
 
 #[test]

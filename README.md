@@ -44,13 +44,15 @@ The server binds to 127.0.0.1. The build of the web app runs inside the binary, 
 ./target/release/ferrobase build --app example --out dist-web
 ```
 
-`build` writes a complete web build to `--out`: `index.html`, `assets/` (hashed names, one chunk for each route), the files of `public/`, and `build.json`, which lists every file with its size and SHA-256. It also builds and loads the schemas and the server code of the packages, to check them; it does not write those. No Node runs. Serve the result with `ferrobase serve --prebuilt dist-web ...`.
+`build` writes a complete build to `--out`: `index.html`, `assets/` (hashed names, one chunk for each route), the files of `public/`, the server bundle in `server/` (see below), and `build.json`, which lists every file with its size and SHA-256. It also builds and loads the schemas and the hooks of `packages/*/server.ts`, to check them; it does not write those. No Node runs. Serve the result with `ferrobase serve --prebuilt dist-web ...`.
+
+The server bundle is the app's server code, `<app>/server/index.ts` and what it imports, as one ES module: `server/index.js`, with its source map `server/index.js.map` (no `sourcesContent`). An app with no `server/index.ts` gets the same two files, from an empty module. The server never serves these two files: the static handler serves only the files that `files` of `build.json` lists, and the server bundle is not in `files`. A file of `public/` under `server/` is a build error (`public_file_error`). In this version `serve` loads the server bundle and does not run it; the hooks of `packages/*/server.ts` still run.
 
 | Flag | Meaning |
 |---|---|
 | `--app <dir>` | The app directory. |
 | `--out <dir>` | The output directory. It must be absent, empty, or an earlier Ferrobase build; it is replaced only when the build succeeds. |
-| `--source-maps <dir>` | Write the source maps to this directory. The output has none, and no `sourceMappingURL`. Default: no maps. |
+| `--source-maps <dir>` | Write the source maps of the web files to this directory. The output then has no map of a web file, and no `sourceMappingURL`. Default: no maps. The server bundle always has its map, `server/index.js.map`, which is never served. |
 | `--no-minify` | Do not minify. |
 | `--time-limit <s>` | Stop after this many seconds (a decimal is allowed; `0` is no limit; default 600). |
 | `--max-memory <MB>` | A soft memory limit (see below). Default: none. |
@@ -60,7 +62,7 @@ There is no module cache and no `--cache` flag. A build is fast without one: see
 
 ### What `build.json` holds
 
-`build.json` is the manifest of the output. Its fields, in this order: `buildId`, `entry` (the entry chunk), `files` (every file except `build.json`, with `bytes` and `sha256`), `formatVersion`, `routes` (One's route key to the chunk of that route) and `styles` (the stylesheets, in link order). The `buildId` is a hash of the output, of the options that change the output and of the public env values. The same app, options and public values give the same bytes and the same `buildId`, on any machine.
+`build.json` is the manifest of the output. Its fields, in this order: `buildId`, `entry` (the entry chunk), `files` (every file that a client can get: all files except `build.json` and the server bundle, with `bytes` and `sha256`), `formatVersion` (2), `routes` (One's route key to the chunk of that route), `server` and `styles` (the stylesheets, in link order). `server` is `{ "entry": "server/index.js", "files": { ... }, "map": "server/index.js.map" }`; its `files` lists the two files of the server bundle with `bytes` and `sha256`. The `buildId` is a hash of the output (the files of `files` and of `server.files`), of the options that change the output and of the public env values. Thus one `buildId` names the client code and the server code that go together, and a change of server code alone changes it. The same app, options and public values give the same bytes and the same `buildId`, on any machine. A `build.json` of `formatVersion` 1 is refused: build again.
 
 ### Env values
 
@@ -68,7 +70,7 @@ Only a name with the prefix `FERROBASE_PUBLIC_` reaches a client file. The build
 
 ### Source maps
 
-By default the build writes no source map, and no file has a `sourceMappingURL` comment. `--source-maps <dir>` writes one map for each `.js` and `.css` file into `<dir>`, outside `--out`. `ferrobase serve` also publishes no map by default. `ferrobase serve --source-maps` (a build at start, not `--prebuilt`) serves the maps at `/assets/<file>.map`. A map holds the source text of every client module that the bundle contains. Whoever can reach the server can then read that source. Use the flag for debugging only.
+By default the build writes no source map of a web file, and no file has a `sourceMappingURL` comment. (The server bundle always has its map, `server/index.js.map`. It holds no source text, and it is never served.) `--source-maps <dir>` writes one map for each `.js` and `.css` file into `<dir>`, outside `--out`. `ferrobase serve` also publishes no map by default. `ferrobase serve --source-maps` (a build at start, not `--prebuilt`) serves the maps at `/assets/<file>.map`. A map holds the source text of every client module that the bundle contains. Whoever can reach the server can then read that source. Use the flag for debugging only.
 
 ### Not supported in this version
 
@@ -99,7 +101,7 @@ A server that builds at start needs about 160 MB of memory for an app of this si
 ### Output contract
 
 - Stdout has only the result. Progress, warnings and errors in text go to stderr. The command asks nothing.
-- Exit `0`: built. Stdout is the output path, or with `--json` one object: the fields of `build.json` (`buildId`, `entry`, `styles`, `routes`, `files`, `formatVersion`) and `out`, `durationMs`, `peakMemoryBytes` (the peak resident size of the process; left out where the platform gives none) and `warnings`.
+- Exit `0`: built. Stdout is the output path, or with `--json` one object: the fields of `build.json` (`buildId`, `entry`, `styles`, `routes`, `files`, `formatVersion`, `server`) and `out`, `durationMs`, `peakMemoryBytes` (the peak resident size of the process; left out where the platform gives none) and `warnings`.
 - Exit `1`: failed. Stderr has one `error:` line for each error, with `file:line:column:` first when it is known (the file is relative to the app). `line` and `column` both count from 1. `column` counts characters (Unicode scalar values), not bytes. With `--json`, stdout is `{"error": {...}}`, with `code`, `message` and, when known, `file`, `line`, `column`. When there is more than one error, `errors` has all of them and `error` is the first one. The build reports at most 20 errors; `omittedErrors` counts the others, and stderr says `and N more`.
 - Exit `2`: a usage error (from the argument parser). Nothing is built.
 - A warning is `{ "code", "message", "file"?, "line"?, "column"? }`, on stderr as `warning: ...` and in the JSON. A `vite.config.ts`, `.js` or `.mjs` in the app gives one warning, `vite_config_ignored`: Ferrobase does not read it. The warning codes are in the table below.
@@ -136,6 +138,16 @@ A server that builds at start needs about 160 MB of memory for an app of this si
 | `hermes_install_failed` | `build-native`: the embedded Hermes compiler cannot be written to a temporary directory. |
 | `interrupted` | `build-native`: the process got SIGINT or SIGTERM. The output stays as it was, a running Hermes compiler is killed, and the temporary compiler is deleted. |
 
+The server bundle (`<app>/server/index.ts` and what it imports) has these codes. Each message names the npm package or the file, and the first import chain from `server/index.ts`. A warning does not stop the build.
+
+| Code | Cause | Remedy |
+|---|---|---|
+| `server_node_builtin` | Bundled server code imports a Node built-in module (`node:fs`, `fs`, `child_process`, and the other names of Node's list), and no package of `node_modules` has that name. The runtime of the server has no Node built-ins and no polyfills. | Remove the import, or use a package that does not need Node. When a package does it, the message names the package: replace the package. |
+| `server_native_addon` | A package of the server bundle has a native addon. The message names the check that found it: `import` (a `.node` file is imported), `file` (the package holds a `.node` file), `binding.gyp`, `gypfile`, or `dependency:<name>` (a loader or builder of addons in its dependencies). The runtime cannot load native code. | Use a package in plain JavaScript in its place. |
+| `server_imports_schema` | Server code imports a value from a schema module (`@ferrobase/client/schema` or a `packages/<package>/schema.ts`). An inline `import { type X }` counts as a value import. | Import the filter builders from `@ferrobase/client/filter`. Import the types of a schema with `import type { ... } from`. |
+| `server_external_import` | An import would stay in the server module as an import of another module: a URL, or a module that the build cannot bundle. The runtime gives only the module `ferrobase:server`. | Bundle the code: import a file of the app or a package of `node_modules`. Server code has no network, so code from a URL cannot load. |
+| `server_install_script` | A warning, not an error. A package of the server bundle has a `preinstall`, `install` or `postinstall` script, and no native addon. Ferrobase never runs an install script. The message gives the script and its text. | If the package needs the result of the script, it does not work on the server: use another package. Else no action is necessary. |
+
 `build-native` can give these error codes: `native_build_failed`, `native_transform`, `unresolved_import` (and the other Rolldown kinds), `stale_patch`, `patch_package`, `native_asset`, `hermes`, `native_app_name`, `no_hermes_compiler`, `hermes_install_failed`, `interrupted`, `time_limit`, `server_code_imported`, `file_refused`, `uniwind_error`, `tailwind_error`, `package_missing`, `unsupported_version`, `build_script_failed`, `bundler_setup_failed`, `no_entry_chunk`, `output_not_a_build`, `output_dir_invalid`, `app_dir_unreadable`, `io_error`, `cancelled` and `build_task_failed`. `fingerprint` can give `fingerprint`, `native_app_name`, `file_refused` and `app_dir_unreadable`.
 
 Warning codes:
@@ -147,6 +159,7 @@ Warning codes:
 | `route_without_component` | A route file has no component export. One renders nothing for it. |
 | `env_not_public` | App code uses an env name that does not start with `FERROBASE_PUBLIC_`. It reads as `undefined`. |
 | `style_warning` | A warning from the CSS step (Lightning CSS, Tailwind or uniwind). |
+| `server_install_script` | A package of the server bundle has an install script, which Ferrobase does not run. See the table of the server bundle above. |
 | `native_app_name_default` | `build-native`: `package.json` has no `ferrobase.nativeAppName`, so the bundle registers the app under the package name. The native binary must start the same name, or it stops at start. |
 
 Any other warning code comes from the bundler (Rolldown's kind in lower case). Those codes are not stable.
@@ -157,15 +170,16 @@ Any other warning code comes from the bundler (Rolldown's kind in lower case). T
 ./target/release/ferrobase serve --app example --data ./data --port 8080 --insecure-dev-auth --prebuilt dist-web
 ```
 
-`--prebuilt <dir>` serves the web app from a directory that `ferrobase build` made. The server builds no web app at start, so a start is fast and cannot fail on a build. `--app` is still read, for the schemas and the server code.
+`--prebuilt <dir>` serves the web app and loads the server bundle from a directory that `ferrobase build` made. The server builds nothing into it at start, so a start is fast and cannot fail on a web build. `--app` is still read, for the schemas, the migrations and the hooks of `packages/*/server.ts`.
 
 - At start the server checks the directory against its `build.json`: every listed file must exist with its size and SHA-256, and no other file may be there. If one check fails, the server does not start, and the error names the file. The server writes nothing into the directory. `--source-maps` is a usage error with `--prebuilt`.
 - The ready line on stdout holds the `buildId` of the build that is served.
+- The server bundle (`server/index.js` and its map) is never served. A request for it gets the answer of a path that is not a file of the build (404).
 - Files under `assets/` have `Cache-Control: public, max-age=31536000, immutable`. `index.html` and the files of `public/` have `no-cache`. Every file has a strong `ETag`, `If-None-Match` gives 304, and `HEAD` works. Every response has `X-Content-Type-Options: nosniff`.
 - A path that is not a file of the build gets the app (`index.html`), so that client routes load by a direct URL. There are two exceptions. A path under `assets/`, and a path whose last part has an extension of a known static type (`/x.js`, `/x.JS`, `/logo.png`), get 404. A path with any other extension, or none (`/users/john.doe`, `/.env`), gets the app. A request that does not accept HTML (an `Accept` of `image/png`, for example) gets 404, not the app.
 - One's client asks for small preload files under `/assets/` when a pointer moves towards a link. The server answers those requests itself, as One's own server does.
 
-Without `--prebuilt`, `serve` builds the web app at start with the same code as `ferrobase build`, but it does not minify (a development build, as the design says). Use `ferrobase build` and `--prebuilt` for a minified build.
+Without `--prebuilt`, `serve` builds the web app and the server bundle at start into `<data>/build`, with the same code as `ferrobase build`, but it does not minify (a development build, as the design says). Use `ferrobase build` and `--prebuilt` for a minified build.
 
 ## Build a native bundle
 

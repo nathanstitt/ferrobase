@@ -1,10 +1,11 @@
 //! `ferrobase build`: builds the web app into a directory, builds and checks the schemas and the server
 //! code, and reports in a form that a script or an agent can read.
 //!
-//! What `build` produces: the web output in `--out` (`index.html`, `assets/`, the files of `public/`, and
-//! `build.json`), and, with `--source-maps <dir>`, the source maps in that directory. The schemas and the
-//! server code of the packages are built and loaded to check them; they are not written (`serve` builds
-//! its own).
+//! What `build` produces: the output in `--out` (`index.html`, `assets/`, the files of `public/`, the server
+//! bundle `server/index.js` with its map `server/index.js.map`, and `build.json`), and, with
+//! `--source-maps <dir>`, the source maps of the web files in that directory. The server bundle is built, not
+//! loaded: the runtime that loads it comes later. The schemas and the hooks of `packages/*/server.ts` are built
+//! and loaded to check them; they are not written (`serve` builds its own).
 //!
 //! The output contract: stdout holds only the result. Progress, warnings and errors in text go to stderr.
 //! Exit 0 for a build, 1 for a failure; the exit code 2 is for a usage error and comes from the argument

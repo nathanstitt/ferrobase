@@ -29,7 +29,7 @@ pub use env::{BuildEnv, PUBLIC_PREFIX, process_environment};
 pub use error::BuildError;
 pub use fingerprint::{Fingerprint, NativePackage, fingerprint};
 pub use output::{
-    BuildManifest, BuildOptions, Cancel, FORMAT_VERSION, FileEntry, ManifestError, PIPELINE_VERSION, SourceMaps, read_manifest,
+    BuildManifest, BuildOptions, Cancel, FORMAT_VERSION, FileEntry, ManifestError, PIPELINE_VERSION, ServerFiles, SourceMaps, read_manifest,
 };
 pub use quickjs::{MEMORY_LIMIT, ScriptError};
 pub use routes::{Route, RouteKind, RouteScan, route_table_module, scan_routes};

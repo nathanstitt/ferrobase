@@ -25,8 +25,10 @@
 //! leftovers, so that a build that fails still leaves the last good output.
 //!
 //! **Build id.** SHA-256 over the pipeline version, the version of this crate, the options that change the
-//! output (`minify`, the source map mode but not the directory), the public env pairs, and the sorted list
-//! of the path and SHA-256 of every output file except `build.json`. The id follows the content of the
+//! output (`minify`, the source map mode but not the directory), the public env pairs, the sorted list of the
+//! path and SHA-256 of every file of `files`, the text `server`, and the same list for the files of the server
+//! bundle (`server.files`). So a change of server code alone changes the id: one id names the client code and
+//! the server code that go together (spec 5.4). The id follows the content of the
 //! output, which is exact by construction: a list of input files would have to name every file that a
 //! build reads (a source, a lock file, a package of `node_modules`, a `.env`, a font) and one that it
 //! misses would give two different builds one id. Equal outputs have equal ids; the id depends on no
@@ -52,8 +54,18 @@ use crate::{
 /// the output for the same input must change this number.
 pub const PIPELINE_VERSION: u32 = 1;
 
-/// The `formatVersion` that this crate writes and reads.
-pub const FORMAT_VERSION: u32 = 1;
+/// The `formatVersion` that this crate writes and reads. Version 2 has the key `server` (spec 5.4).
+pub const FORMAT_VERSION: u32 = 2;
+
+/// The directory of the output that holds the server bundle. The static handler serves only `files`, and no path
+/// of `files` is under it.
+pub(crate) const SERVER_DIR: &str = "server";
+
+/// The server module in the output.
+pub(crate) const SERVER_ENTRY: &str = "server/index.js";
+
+/// The source map of the server module in the output.
+pub(crate) const SERVER_MAP: &str = "server/index.js.map";
 
 /// The size above which a `build.json` is no manifest: 16 MiB (the 300-route output has about 100 KB).
 pub(crate) const MANIFEST_LIMIT: u64 = 16 * 1024 * 1024;
@@ -188,23 +200,45 @@ pub struct FileEntry {
     pub sha256: String,
 }
 
+/// The server bundle of an output directory (spec 5.4): the server module and its source map, under `server/`.
+/// These files are never served: the static handler serves only [`BuildManifest::files`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerFiles {
+    /// The server module, relative to the output: `server/index.js`.
+    pub entry: String,
+    /// Every file under `server/`, by relative path with `/`: the module and its map.
+    pub files: BTreeMap<String, FileEntry>,
+    /// The source map of the module, relative to the output: `server/index.js.map`.
+    pub map: String,
+}
+
 /// The manifest of an output directory: `build.json`. The fields are in the order of the file, which is
 /// the order of their names.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct BuildManifest {
-    /// A hash of the build pipeline, the options and the content of the output.
+    /// A hash of the build pipeline, the options and the content of the output, the server bundle included.
     pub build_id: String,
     /// The entry chunk, relative to the output.
     pub entry: String,
-    /// Every file of the output except `build.json`, by relative path with `/`.
+    /// Every file of the output that a client can get, by relative path with `/`: all files except
+    /// `build.json` and the server bundle.
     pub files: BTreeMap<String, FileEntry>,
     /// The version of this format: [`FORMAT_VERSION`].
     pub format_version: u32,
     /// One's route key (`/(tabs)/home`, `/notes/[id]`) to the chunk of the route, layouts included.
     pub routes: BTreeMap<String, String>,
+    /// The server bundle, which is never served.
+    pub server: ServerFiles,
     /// The stylesheets in link order.
     pub styles: Vec<String>,
+}
+
+/// Whether `path` (relative, with `/`) is under the server directory, in any letter case: on a file system that
+/// ignores case, `Server/x` is a file of `server/`.
+pub(crate) fn is_server_path(path: &str) -> bool {
+    path.split_once('/').is_some_and(|(first, _)| first.eq_ignore_ascii_case(SERVER_DIR))
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
@@ -234,8 +268,14 @@ pub(crate) fn put(hasher: &mut Sha256, field: &str) {
     hasher.update(field.as_bytes());
 }
 
-/// The build id: see the module documentation.
-fn build_id(options: &BuildOptions, public_env: &[(String, String)], files: &BTreeMap<String, FileEntry>) -> String {
+/// The build id: see the module documentation. The files of `files` come first, then the text `server`, then the
+/// files of `server`: one id names the client code and the server code that go together.
+fn build_id(
+    options: &BuildOptions,
+    public_env: &[(String, String)],
+    files: &BTreeMap<String, FileEntry>,
+    server: &BTreeMap<String, FileEntry>,
+) -> String {
     let mut hasher = Sha256::new();
     put(&mut hasher, "ferrobase build id");
     put(&mut hasher, &PIPELINE_VERSION.to_string());
@@ -259,6 +299,12 @@ fn build_id(options: &BuildOptions, public_env: &[(String, String)], files: &BTr
         put(&mut hasher, path);
         put(&mut hasher, &entry.sha256);
     }
+    put(&mut hasher, SERVER_DIR);
+    put(&mut hasher, &server.len().to_string());
+    for (path, entry) in server {
+        put(&mut hasher, path);
+        put(&mut hasher, &entry.sha256);
+    }
     hex(&hasher.finalize())
 }
 
@@ -271,15 +317,17 @@ pub(crate) struct ManifestParts<'a> {
     pub(crate) routes: BTreeMap<String, String>,
 }
 
-/// Hashes every file under `dir`, makes the manifest and writes `build.json` into `dir`, last.
+/// Hashes every file under `dir`, makes the manifest and writes `build.json` into `dir`, last. The files under
+/// `server/` go to `server.files`, and every other file to `files`.
 pub(crate) fn write_manifest(dir: &Path, parts: ManifestParts<'_>) -> Result<BuildManifest, BuildError> {
-    let files = digest_tree(dir)?;
+    let (server, files): (BTreeMap<_, _>, BTreeMap<_, _>) = digest_tree(dir)?.into_iter().partition(|(path, _)| is_server_path(path));
     let manifest = BuildManifest {
-        build_id: build_id(parts.options, parts.public_env, &files),
+        build_id: build_id(parts.options, parts.public_env, &files, &server),
         entry: parts.entry,
         files,
         format_version: FORMAT_VERSION,
         routes: parts.routes,
+        server: ServerFiles { entry: SERVER_ENTRY.to_string(), files: server, map: SERVER_MAP.to_string() },
         styles: parts.styles,
     };
     write_json(&dir.join(MANIFEST_NAME), &manifest)?;
@@ -624,7 +672,7 @@ impl OutputKind {
     /// The files that the manifest of `dir` lists, when `dir` has a manifest of this kind that this crate reads.
     fn listed_files(self, dir: &Path) -> Option<Vec<String>> {
         match self {
-            OutputKind::Web => known_manifest(dir).map(|m| m.files.into_keys().collect()),
+            OutputKind::Web => known_manifest(dir).map(|m| m.files.into_keys().chain(m.server.files.into_keys()).collect()),
             OutputKind::Native => crate::native::output::known_native_manifest(dir).map(|m| m.files.into_keys().collect()),
         }
     }
@@ -730,14 +778,15 @@ pub enum ManifestError {
         reason: String,
     },
     /// A path that the manifest names in a role (the entry, a style, a route, the index, the launch
-    /// file) is not in `files`.
+    /// file, the server entry, the server map) is not in its list of files (`files`, or `server.files` for the
+    /// server bundle).
     #[error("{manifest} names {path} as {role}, but does not list it under files")]
     NotListed {
         /// The manifest.
         manifest: &'static str,
         /// The path.
         path: String,
-        /// `the entry`, `a style`, `a route`, `the index` or `the launch file`.
+        /// `the entry`, `a style`, `a route`, `the index`, `the launch file`, `the server entry` or `the server map`.
         role: String,
     },
     /// A listed file does not exist.
@@ -884,11 +933,13 @@ fn read_error<'a>(manifest: &'static str, file: &'a str) -> impl FnOnce(std::io:
 /// Reads `<dir>/build.json` and verifies the directory against it.
 ///
 /// The checks: the manifest has the keys of [`BuildManifest`] and no other, and a `formatVersion` that
-/// this version reads; every path is a clean relative path below the directory (no `..`, no leading `/`,
-/// no backslash); `entry`, each style and each route are listed files, and `index.html` is listed; every
-/// listed file exists, is a regular file with no symlink above it, and has the listed size and SHA-256;
-/// and no other file is in the directory (a directory of the build is replaced as a whole, so a file that
-/// the build did not write was added after it). Every error names the file.
+/// this version reads (a manifest of version 1 has no server bundle and is refused); every path is a clean
+/// relative path below the directory (no `..`, no leading `/`, no backslash); no path of `files` is under
+/// `server/` (in any letter case), and every path of `server.files` is; `entry`, each style and each route are
+/// listed files, `index.html` is listed, and `server.entry` and `server.map` are listed server files; every
+/// listed file (of `files` and of `server.files`) exists, is a regular file with no symlink above it, and has
+/// the listed size and SHA-256; and no other file is in the directory (a directory of the build is replaced as
+/// a whole, so a file that the build did not write was added after it). Every error names the file.
 ///
 /// The cost is one read and one SHA-256 of every file of the output.
 ///
@@ -898,7 +949,16 @@ fn read_error<'a>(manifest: &'static str, file: &'a str) -> impl FnOnce(std::io:
 pub fn read_manifest(dir: &Path) -> Result<BuildManifest, ManifestError> {
     let reader = ManifestReader { dir, name: MANIFEST_NAME };
     let manifest: BuildManifest = reader.parse(FORMAT_VERSION)?;
-    reader.check_files(&manifest.files)?;
+    let all: BTreeMap<String, FileEntry> =
+        manifest.files.iter().chain(&manifest.server.files).map(|(p, e)| (p.clone(), e.clone())).collect();
+    reader.check_files(&all)?;
+    let bad = |path: &str, reason: &str| ManifestError::BadPath { manifest: MANIFEST_NAME, path: path.to_string(), reason: reason.into() };
+    if let Some(path) = manifest.files.keys().find(|path| is_server_path(path)) {
+        return Err(bad(path, "it is under server/, which holds the server bundle; a file under server/ is never served"));
+    }
+    if let Some(path) = manifest.server.files.keys().find(|path| !path.starts_with("server/")) {
+        return Err(bad(path, "it is listed as a file of the server bundle, but it is not under server/"));
+    }
     reader.listed(&manifest.files, &manifest.entry, "the entry")?;
     for style in &manifest.styles {
         reader.listed(&manifest.files, style, "a style")?;
@@ -909,7 +969,9 @@ pub fn read_manifest(dir: &Path) -> Result<BuildManifest, ManifestError> {
     if !manifest.files.contains_key("index.html") {
         return Err(ManifestError::NotListed { manifest: MANIFEST_NAME, path: "index.html".into(), role: "the index".into() });
     }
-    reader.verify(&manifest.files)?;
+    reader.listed(&manifest.server.files, &manifest.server.entry, "the server entry")?;
+    reader.listed(&manifest.server.files, &manifest.server.map, "the server map")?;
+    reader.verify(&all)?;
     Ok(manifest)
 }
 

@@ -876,10 +876,27 @@ fn map_files(web: &Path) -> Vec<String> {
 }
 
 #[test]
+fn serve_builds_into_the_build_directory_of_the_data_directory() {
+    let data = tempfile::tempdir().unwrap();
+    let mut child = serve_command(Path::new(EXAMPLE), data.path()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let ready: serde_json::Value = serde_json::from_str(&line).expect(&line);
+    let _server = Server { child, url: ready["url"].as_str().unwrap().to_string() };
+    let build = data.path().join("build");
+    let manifest = ferrobase_build::read_manifest(&build).unwrap();
+    assert_eq!(ready["buildId"], manifest.build_id, "the served build is the one in <data>/build");
+    for name in ["index.html", "server/index.js", "server/index.js.map"] {
+        assert!(build.join(name).is_file(), "{name}");
+    }
+    assert!(!data.path().join("web").exists(), "the old place of the web output");
+}
+
+#[test]
 fn serve_publishes_no_source_maps_unless_asked() {
     let data = tempfile::tempdir().unwrap();
     let server = start_with(data.path(), &[]);
-    assert_eq!(map_files(&data.path().join("web")), Vec::<String>::new());
+    assert_eq!(map_files(&data.path().join("build")), Vec::<String>::new());
     let index = ureq::get(&format!("{}/", server.url)).call().unwrap().into_string().unwrap();
     assert!(!index.contains("sourceMappingURL"));
     let script = index.split("src=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
@@ -893,7 +910,7 @@ fn serve_publishes_no_source_maps_unless_asked() {
 fn serve_with_source_maps_serves_the_maps_with_the_source_text_of_the_client_modules() {
     let data = tempfile::tempdir().unwrap();
     let server = start_with(data.path(), &["--source-maps"]);
-    let maps = map_files(&data.path().join("web"));
+    let maps = map_files(&data.path().join("build"));
     assert!(!maps.is_empty());
     let map = ureq::get(&format!("{}/assets/{}", server.url, maps[0])).call().unwrap().into_string().unwrap();
     let map: serde_json::Value = serde_json::from_str(&map).unwrap();

@@ -281,6 +281,15 @@ fn read_all(out: &Path) -> Vec<(String, String)> {
     files
 }
 
+/// As `read_all`, without the server bundle (`server/`), which holds the server code on purpose and is never served:
+/// the files that a client can get. The output must be a build whose `files` lists no file of the server bundle.
+fn read_served(out: &Path) -> Vec<(String, String)> {
+    let manifest = ferrobase_build::read_manifest(out).unwrap();
+    assert!(manifest.files.keys().all(|name| !name.starts_with("server/")), "{:?}", manifest.files.keys());
+    assert_eq!(manifest.server.files.keys().map(String::as_str).collect::<Vec<_>>(), ["server/index.js", "server/index.js.map"]);
+    read_all(out).into_iter().filter(|(name, _)| !name.starts_with("server/")).collect()
+}
+
 /// No file of the output holds the path of the app directory or of the output directory, in the
 /// form that the test gave or in its canonical form.
 fn assert_no_machine_path(files: &[(String, String)], roots: &[&Path]) {
@@ -345,7 +354,8 @@ async fn each_route_has_a_named_chunk_and_shared_code_is_in_a_shared_chunk() {
     for (name, _) in &built.files {
         let name = name.strip_prefix("assets/").unwrap_or(name);
         assert!(
-            name == "index.html" || name == "build.json" || ["entry-", "route-", "chunk-"].iter().any(|p| name.starts_with(p)),
+            ["index.html", "build.json", "server/index.js", "server/index.js.map"].contains(&name)
+                || ["entry-", "route-", "chunk-"].iter().any(|p| name.starts_with(p)),
             "an output file without its kind in the name: {name}"
         );
     }
@@ -480,13 +490,14 @@ async fn a_library_that_imports_server_code_is_refused_whether_installed_or_link
         );
         assert!(!out.path().join("assets").exists() || read_all(out.path()).iter().all(|(_, code)| !code.contains("MARKER_DB")));
 
-        // The same library without the import builds, and the marker is in no output file.
+        // The same library without the import builds, and the marker is in no served file (the server bundle has it).
         std::fs::write(library.join("index.ts"), "export const DB = 'public value'\n").unwrap();
         let out = tempfile::tempdir().unwrap();
         ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
             .await
             .unwrap();
-        let files = read_all(out.path());
+        assert!(std::fs::read_to_string(out.path().join("server/index.js")).unwrap().contains("MARKER_DB"), "linked {linked}");
+        let files = read_served(out.path());
         assert!(files.iter().all(|(_, code)| !code.contains("MARKER_DB")), "linked {linked}");
     }
 }
@@ -539,14 +550,15 @@ async fn server_code_behind_an_alias_or_a_dynamic_import_is_the_same_error_and_a
             "{import}: {error}"
         );
     }
-    // A type import is erased: allowed, and the server file is in no output file.
+    // A type import is erased: allowed, and the server file is in no served file (only in the server bundle).
     let source = "import type { Hooks } from '../server/index'\nexport default function Page(): string { const h: Hooks | null = null; return String(h) }\n";
     let app = app_with(&[("app/index.tsx", source), ("server/index.ts", server), ("tsconfig.json", tsconfig)]);
     let out = tempfile::tempdir().unwrap();
     ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
         .await
         .unwrap();
-    let files = read_all(out.path());
+    assert!(std::fs::read_to_string(out.path().join("server/index.js")).unwrap().contains("MARKER_SERVER_ONLY"));
+    let files = read_served(out.path());
     for marker in ["MARKER_SERVER_ONLY", "MARKER_SERVER_TYPE", "notes: {}"] {
         assert!(
             files.iter().all(|(_, code)| !code.contains(marker)),

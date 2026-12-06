@@ -23,7 +23,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Build the web app into a directory, and build and check the schemas and the server code.
+    /// Build the web app and the server bundle (server/index.js, never served) into a directory, and build and
+    /// check the schemas and the server code.
     ///
     /// Stdout holds only the result: the output path, or with --json one JSON object (the fields of
     /// build.json, and `out`, `durationMs`, `peakMemoryBytes`, `warnings`). Progress, warnings and errors in
@@ -140,9 +141,11 @@ enum Command {
         /// (the maps of a prebuilt directory are those that its build.json lists).
         #[arg(long, conflicts_with = "prebuilt")]
         source_maps: bool,
-        /// Serve the web app from this directory (made by `ferrobase build`) and build none. It covers the web
-        /// output only: --app is still read for the schema and the server code. The directory must match
-        /// its build.json exactly, or the server does not start. The server writes nothing there.
+        /// Serve the web app and load the server bundle from this directory (made by `ferrobase build`) and build
+        /// none into it. --app is still read for the schema, the migrations and the hooks of packages/*/server.ts.
+        /// The directory must match its
+        /// build.json exactly, or the server does not start. The server writes nothing there. Without it, the
+        /// build goes to <data>/build.
         #[arg(long, value_name = "DIR")]
         prebuilt: Option<PathBuf>,
         /// Keep the record of a deleted row this many days (at least 1). A client that was offline longer

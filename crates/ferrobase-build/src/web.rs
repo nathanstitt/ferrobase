@@ -816,8 +816,10 @@ fn vite_config_warning(app: &Path) -> Option<Diagnostic> {
     })
 }
 
-/// Builds the app's web SPA into `out`: `index.html`, `assets/*`, the files of `public/` and the manifest
-/// `build.json`. The app needs its `node_modules` (One, React). Ports `one build` in SPA mode.
+/// Builds the app's web SPA into `out`: `index.html`, `assets/*`, the files of `public/`, the server bundle
+/// (`server/index.js` and `server/index.js.map`, from `build_server_module`; its warnings join the build's) and
+/// the manifest `build.json`. The manifest lists the server bundle apart from `files`, so it is never served.
+/// The app needs its `node_modules` (One, React). Ports `one build` in SPA mode.
 ///
 /// The output is a product: the same app, options and environment give the same files with the same
 /// bytes, whatever the path of the app or of `out`. The build writes into a new directory beside `out`,
@@ -950,12 +952,17 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Re
         move_maps(out, maps.path())?;
     }
     let entry = chunk_names.iter().find(|name| name.starts_with("entry-") && name.ends_with(".js")).ok_or(BuildError::NoEntryChunk)?;
+    // The server bundle (spec 5.4): in the output under the same build id, and never served (it is not in `files`).
+    // It comes after the web bundle, so that a web module that imports server code gets the web guard's error.
+    let server = crate::server_module::build_server_module(app).await?;
+    write_server_module(out, &server)?;
+    warnings.extend(server.warnings);
     let public_env = public.pairs();
     let manifest = write_manifest(
         out,
         ManifestParts { options, public_env: &public_env, entry: format!("assets/{entry}"), styles: stylesheets.clone(), routes },
     )?;
-    let mut files: Vec<String> = manifest.files.keys().cloned().collect();
+    let mut files: Vec<String> = manifest.files.keys().chain(manifest.server.files.keys()).cloned().collect();
     files.push("build.json".into());
     files.sort();
     // The last step: the maps, then the output. Until here the destinations are as they were. The token is asked
@@ -968,6 +975,17 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Re
     }
     destination.replace(stage)?;
     Ok(WebOutput { files, stylesheets, public_files, warnings, public_env, manifest })
+}
+
+/// Writes the server module and its source map to `server/index.js` and `server/index.js.map` below `out`.
+fn write_server_module(out: &Path, server: &crate::server_module::ServerModule) -> Result<(), BuildError> {
+    let dir = out.join(crate::output::SERVER_DIR);
+    std::fs::create_dir_all(&dir).map_err(io("create", &dir))?;
+    for (name, text) in [(crate::output::SERVER_ENTRY, &server.code), (crate::output::SERVER_MAP, &server.map)] {
+        let path = out.join(name);
+        std::fs::write(&path, text).map_err(io("write", path))?;
+    }
+    Ok(())
 }
 
 /// One's route key of each route, with the chunk that holds the route's file (`assets/route-...js`).

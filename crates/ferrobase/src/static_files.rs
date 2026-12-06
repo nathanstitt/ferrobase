@@ -1,6 +1,7 @@
-//! The static files of the web app. The server holds an index of exactly the files that the build manifest
-//! lists; a request path is looked up in the index and is never joined to a directory, so no path can
-//! reach a file that the manifest does not list (`build.json` itself is not listed).
+//! The static files of the web app. The server holds an index of exactly the files that `files` of the build
+//! manifest lists; a request path is looked up in the index and is never joined to a directory, so no path can
+//! reach a file that `files` does not list. `build.json` itself is not listed, and neither is the server bundle
+//! (`server/index.js` and its map are in `server.files`), so a client never gets server code.
 //!
 //! Files are held in memory when their total size is at most [`MEMORY_LIMIT`]: serving then does not
 //! depend on the directory after the start. Above the limit, each request reads the file and checks its

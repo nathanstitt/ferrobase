@@ -75,13 +75,15 @@ pub fn start_app_with(app: &Path, data: &Path, more: &[&str]) -> Server {
     Server { child, url: ready["url"].as_str().unwrap().to_string() }
 }
 
-/// A copy of the whole example app but its `node_modules` and build output, for a test that changes a file.
+/// A copy of the whole example app but its `node_modules`, its build output and its `vite.config.ts`, for a test
+/// that changes a file. Ferrobase does not read `vite.config.ts`, and with it each build of the copy (and each
+/// start of a server on it) gives the warning `vite_config_ignored`.
 pub fn example_copy() -> tempfile::TempDir {
     let app = tempfile::tempdir().unwrap();
     for entry in std::fs::read_dir(EXAMPLE).unwrap() {
         let entry = entry.unwrap();
         let name = entry.file_name();
-        if name == "node_modules" || name == "dist" {
+        if name == "node_modules" || name == "dist" || name == "vite.config.ts" {
             continue;
         }
         if entry.path().is_dir() {

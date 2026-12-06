@@ -33,6 +33,7 @@ use ferrobase_sync::{
     server::Hub,
 };
 pub use schema::load_schema;
+use sha2::Digest;
 use static_files::StaticSite;
 
 const HOOK_TIME_LIMIT: Duration = Duration::from_millis(100);
@@ -185,18 +186,59 @@ fn mismatch_message(mismatch: &ShapeMismatch, db_dir: &Path) -> String {
     text
 }
 
-/// Verifies the web output in `dir` against its `build.json` and loads its files for serving. Returns the
-/// files and the build id.
-async fn load_web(dir: &Path) -> anyhow::Result<(Arc<StaticSite>, String)> {
+/// The text of the server bundle of a build: the module and its source map. Task 11 of the JS runtime replaces it
+/// with `ferrobase_js::Bundle`.
+pub(crate) struct ServerText {
+    /// The ES module, `server/index.js`.
+    pub(crate) code: String,
+    /// Its source map, `server/index.js.map`.
+    pub(crate) map: String,
+}
+
+/// A build output, verified and loaded: the web files to serve, the build id, and the server bundle.
+pub(crate) struct LoadedBuild {
+    /// The files of `files` of the manifest, ready to serve. The server bundle is not among them.
+    pub(crate) site: Arc<StaticSite>,
+    /// The build id of the manifest.
+    pub(crate) build_id: String,
+    /// The server bundle. In this version `serve` loads it and does not run it (the hooks of
+    /// `packages/*/server.ts` run until the pool replaces them).
+    pub(crate) server: ServerText,
+}
+
+/// Reads the file `path` of the server bundle in `dir` as text, and checks it against its entry in `files`: the
+/// file can change between `read_manifest` and this read.
+fn read_server_file(
+    dir: &Path,
+    path: &str,
+    files: &std::collections::BTreeMap<String, ferrobase_build::FileEntry>,
+) -> anyhow::Result<String> {
+    let entry = files.get(path).with_context(|| format!("build.json names {path} and does not list it"))?;
+    let bytes =
+        std::fs::read(path.split('/').fold(dir.to_path_buf(), |p, part| p.join(part))).with_context(|| format!("cannot read {path}"))?;
+    let sha256: String = sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+    if bytes.len() as u64 != entry.bytes || sha256 != entry.sha256 {
+        bail!("{path} changed while the server started: it does not match build.json");
+    }
+    String::from_utf8(bytes).with_context(|| format!("{path} is not UTF-8 text"))
+}
+
+/// Verifies the build output in `dir` against its `build.json`, loads its web files for serving and reads its
+/// server bundle.
+async fn load_build(dir: &Path) -> anyhow::Result<LoadedBuild> {
     let dir = dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let manifest =
-            ferrobase_build::read_manifest(&dir).with_context(|| format!("the web build in {} cannot be served", dir.display()))?;
-        let site = StaticSite::load(&dir, &manifest).with_context(|| format!("the web build in {} cannot be served", dir.display()))?;
-        Ok((Arc::new(site), manifest.build_id))
+        let refused = || format!("the build in {} cannot be served", dir.display());
+        let manifest = ferrobase_build::read_manifest(&dir).with_context(refused)?;
+        let site = StaticSite::load(&dir, &manifest).with_context(refused)?;
+        let server = ServerText {
+            code: read_server_file(&dir, &manifest.server.entry, &manifest.server.files).with_context(refused)?,
+            map: read_server_file(&dir, &manifest.server.map, &manifest.server.files).with_context(refused)?,
+        };
+        Ok(LoadedBuild { site: Arc::new(site), build_id: manifest.build_id, server })
     })
     .await
-    .context("the web files were not loaded")?
+    .context("the build was not loaded")?
 }
 
 /// The rows of the migration ledger as (package, file name, checksum), in order of package and file name.
@@ -210,11 +252,12 @@ fn read_ledger(conn: &mut rusqlite::Connection) -> rusqlite::Result<Vec<(String,
 /// 127.0.0.1:`port` (0 for a free port) until the process ends. When it is ready it prints one JSON
 /// line to stdout: `{"event":"ready","url":...,"seq":...,"buildId":...}`.
 ///
-/// With `prebuilt` (a directory made by `ferrobase build`), the web app is not built: the directory is
-/// verified against its `build.json` (see `ferrobase_build::read_manifest`) and served as it is, and
-/// the server writes nothing there. That covers the web output only: the schema and the server code
-/// still come from `app_dir`, and are built at start. Without it, the web app is built into
-/// `<data>/web` with source maps served.
+/// With `prebuilt` (a directory made by `ferrobase build`), nothing is built into it: the directory is
+/// verified against its `build.json` (see `ferrobase_build::read_manifest`), its web files are served as they
+/// are, its server bundle is read, and the server writes nothing there. The schema still comes from
+/// `app_dir`. Without it, the web app and the server bundle are built into `<data>/build` and loaded from
+/// there. The server bundle is loaded and not run in this version: the hooks of `packages/*/server.ts`,
+/// built from `app_dir` at start, still run.
 ///
 /// The order at start: take the data-directory lock; evaluate the schemas (core and packages) and
 /// build the server code; build the web app; open the database; run the pending migrations of core
@@ -251,24 +294,26 @@ pub async fn serve(
     let _lock = lock_data_dir(data)?;
     tracing::info!(data = %data.display(), "data directory locked");
     // A directory that does not verify stops the start before anything is built: no fallback to a build.
-    let prebuilt_web = match prebuilt {
-        Some(dir) => Some(load_web(dir).await?),
+    let prebuilt_build = match prebuilt {
+        Some(dir) => Some(load_build(dir).await?),
         None => None,
     };
     let app = App::load(app_dir).await?;
     let bundle = build_server(&app).await?;
     let migrations = migrations_of(&app)?;
-    let (site, build_id, source) = match (prebuilt_web, prebuilt) {
-        (Some((site, build_id)), Some(dir)) => (site, build_id, format!("prebuilt {}", dir.display())),
+    let (loaded, source) = match (prebuilt_build, prebuilt) {
+        (Some(loaded), Some(dir)) => (loaded, format!("prebuilt {}", dir.display())),
         _ => {
-            // The web output is inside the data directory, which the lock holds.
-            let web = data.join("web");
-            build_web(&app, &web, false, if source_maps { SourceMaps::Served } else { SourceMaps::None }).await?;
-            let (site, build_id) = load_web(&web).await?;
-            (site, build_id, "built now".to_string())
+            // The build output is inside the data directory, which the lock holds.
+            let build = data.join("build");
+            build_web(&app, &build, false, if source_maps { SourceMaps::Served } else { SourceMaps::None }).await?;
+            (load_build(&build).await?, "built now".to_string())
         }
     };
+    let LoadedBuild { site, build_id, server } = loaded;
     tracing::info!(%build_id, files = site.len(), %source, "web files ready");
+    // Loaded, not run: the pool of the JS runtime takes it over the hooks of `packages/*/server.ts`.
+    tracing::info!(%build_id, code_bytes = server.code.len(), map_bytes = server.map.len(), "server bundle ready");
 
     let limits = Limits {
         max_connections: sync.max_connections,
