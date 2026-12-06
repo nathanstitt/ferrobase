@@ -153,6 +153,8 @@ Values of two kinds (decision D11):
 
 One difference is a known limit: the server compares a boolean with the numbers 0 and 1 (`true` equals `1`); TanStack DB compares with `===`, so `eq(b, 1)` keeps no row. Task 9 writes it in the README. This part does not change it.
 
+Correction (Task 7, `client/tests/null-fold.test.ts`): the table above records D11 too narrowly. TanStack DB differs from the server for three pairs of kinds, not one. TanStack DB orders two kinds with JavaScript's `<` and `>`, which convert (`gt('1', 0)`, `gte('', 0)` and `gt(true, '')` are true), and its `gte` and `lte` are true for two values that JavaScript cannot order (`gte(0, 'a')`). The server gives false for each of these. The pairs are a boolean and a number (`eq(b, 1)`), a boolean and a text, and a number and a text. The README lists all three as known limits. The wider limit is open for the owner.
+
 ## 6. Range conditions
 
 Confirmed (decision D15). Two builders make the range of a window's end value:

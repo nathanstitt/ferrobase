@@ -147,6 +147,8 @@ An **operand** is one of:
 
 ### 5.5 Meaning, and where it differs from Hasura
 
+Replaced by `2026-12-04-null-three-valued-logic-design.md` (protocol 5). The text below is the meaning of protocol 4.
+
 The engine does not change. The meaning of each operator is the one of part 1b. It equals what TanStack DB computes on the client for the same `where`, except where TanStack DB's three-valued result is unknown and the server's is true, which can happen only when a value is null (section 20). Hasura follows SQL's three-valued logic; Ferrobase does not.
 
 | Case | Ferrobase | Hasura |
@@ -634,7 +636,7 @@ Each answer names the test that pins it. The client tests are in `client/tests/k
 - A related row of a dependent collection shows one round trip after its parent.
 - Under load, and above 100 inserted rows in one commit, a new related row shows one round trip after its parent.
 - A link field with a read rule cannot be expanded, and a back-relation needs an index, as before.
-- TanStack DB 1.0.0-rc.1.6 uses SQL's three-valued logic (a comparison with null is unknown; `not`, `and` and `or` of unknown can stay unknown; a row is kept only when its `where` is true). The server uses two values (section 5.5). The general rule: when a live query's `where` is unknown for a row in TanStack DB and true on the server, the server sends the row and the query does not show it. The server sends more rows, never fewer. Examples, each on a field that is null: `eq(f, null)` (also `eq(row.parent, selectedId)` when the variable is null at run time); `not(eq(f, null))` and `not(eq(f, v))`; `eq(f, g)` with both fields null; `inArray(f, [v, null])` and `not(inArray(f, [..]))`; `not(gt(f, v))` and `not` of each other ordering; `not(and(...))` and `not(or(...))` with an unknown part. The effects:
+- Replaced by `2026-12-04-null-three-valued-logic-design.md` (protocol 5). The text below is the meaning of protocol 4. TanStack DB 1.0.0-rc.1.6 uses SQL's three-valued logic (a comparison with null is unknown; `not`, `and` and `or` of unknown can stay unknown; a row is kept only when its `where` is true). The server uses two values (section 5.5). The general rule: when a live query's `where` is unknown for a row in TanStack DB and true on the server, the server sends the row and the query does not show it. The server sends more rows, never fewer. Examples, each on a field that is null: `eq(f, null)` (also `eq(row.parent, selectedId)` when the variable is null at run time); `not(eq(f, null))` and `not(eq(f, v))`; `eq(f, g)` with both fields null; `inArray(f, [v, null])` and `not(inArray(f, [..]))`; `not(gt(f, v))` and `not` of each other ordering; `not(and(...))` and `not(or(...))` with an unknown part. The effects:
   - the live query's result is TanStack DB's;
   - the collection can hold rows that the query does not show;
   - a query with a `limit` can show fewer rows than its limit;

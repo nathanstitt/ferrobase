@@ -1,7 +1,7 @@
 # Null: three-valued logic for filters and rules
 
 Date: 2026-12-04
-Status: design, not built. The owner chose three-valued logic on 2026-12-04; the details below wait for the owner's review.
+Status: built on the branch `null-logic` (protocol 5, `formatVersion` 4). The owner chose three-valued logic on 2026-12-04.
 Replaces: the "known limit" of `2026-12-04-sync-2b-keys-and-filter-spelling-design.md`, sections 5.5 and 20.
 
 ## 1. Goal
@@ -202,3 +202,14 @@ Each is the owner's to overturn.
 - A change to the sort order of nulls.
 - `_like`, `_regex` and the other reserved names.
 - An `IS DISTINCT FROM` operator (a null-safe `_neq`). The rewrite of section 4 gives the same result.
+
+## 13. Details fixed during the build
+
+The plan `docs/plans/2026-12-06-null-three-valued-logic.md` fixed these details. Each is the owner's to overturn.
+
+- **D7. A tree built in code with a null literal.** A tree that holds `Value(Null)` and did not go through `check` gets the plain three-valued result: the comparison is unknown. The tree as a whole does not fail closed. Reason: section 3.1 makes a comparison with null unknown, so `eval` and `to_sql` agree with no special case. `check` refuses such a tree first on each path that takes input.
+- **D8. `_in` with an empty list on a null field is unknown.** On a field that is not null it is false. Reason: the table of 3.1 puts "the field is null" first, and TanStack DB gives the same result.
+- **D9. `rule_passes` reads `NULL` as "denied".** Before, `NULL` from the SQL of a write rule with `_exists` was a `storage` error. Reason: section 3.2 makes unknown "not true", so the write gets `rule_denied`.
+- **D13. An operand with no scalar value makes each condition unknown, also `IsNull`.** Such an operand is a `json` value, which `check` refuses. Reason: unknown fails closed under each number of `_not`. Before, the condition was false, and `_not` turned it to true.
+
+Open for the owner: values of two kinds (section 11.3, decision D11 of the plan). The build found that TanStack DB differs from the server for three pairs of kinds, not one: a boolean and a number, a boolean and a text, a number and a text. The README lists them as known limits.

@@ -15,7 +15,7 @@ const client = resolve(import.meta.dirname, '..')
 const readme = readFileSync(join(client, '..', 'README.md'), 'utf8')
 const MARKER = '<!-- test: readme-rules -->'
 const BUILDER = join(client, 'src', 'schema.ts')
-const IMPORTS = `import { and, collection, core, defineSchema, enumOf, eq, exists, inList, int, isNull, not, or, relation, text, user, type RuleExpr } from '${BUILDER}'`
+const IMPORTS = `import { and, bool, collection, core, defineSchema, enumOf, eq, exists, inList, int, isNull, ne, not, or, relation, text, user, type RuleExpr } from '${BUILDER}'`
 
 /** The text of the README's "Rules" section, up to the next section of the same level. */
 function rulesSection(): string {
@@ -52,6 +52,19 @@ describe('the README rule examples', () => {
     it('mark each TypeScript block of the "Rules" section', () => {
         expect(found.length).toBeGreaterThan(0)
         expect(found.filter((block) => !block.marked).map((block) => block.code)).toEqual([])
+    })
+
+    it('show the four rewritten rules of "Rules and null" in a marked block', () => {
+        const rewritten = [
+            'or(isNull(row.owner), ne(row.owner, user.id))',
+            'or(isNull(row.locked), eq(row.locked, false))',
+            "or(isNull(row.state), not(inList(row.state, ['done'])))",
+            'or(eq(row.a, row.b), and(isNull(row.a), isNull(row.b)))',
+        ]
+        const marked = found.filter((block) => block.marked).map((block) => block.code)
+        for (const rule of rewritten) {
+            expect(marked.some((code) => code.includes(rule)), rule).toBe(true)
+        }
     })
 
     it('type-check with the client\'s TypeScript and pass the builder at run time', async () => {

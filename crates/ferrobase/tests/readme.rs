@@ -140,7 +140,10 @@ fn schema_with_read_rule(read: &str) -> String {
         text("project"),
         text("state"),
         text("title"),
+        text("a"),
+        text("b"),
         r#""private":{"type":"bool","required":false}"#.to_string(),
+        r#""locked":{"type":"bool","required":false}"#.to_string(),
         int("due"),
         int("starts"),
         int("ends"),
@@ -172,6 +175,56 @@ fn each_json_condition_of_the_readme_is_read_by_the_server() {
         if !condition.contains("\"_user\"") {
             let tasks = &schema.collections[&CollectionName::parse("notes/tasks").unwrap()];
             expr.check(&tasks.fields, false).unwrap_or_else(|error| panic!("the filter {condition} is refused: {error}"));
+        }
+    }
+}
+
+/// The heading of the README part with the table of rules and null.
+const NULL_PART: &str = "\n### Rules and null\n";
+
+/// The header of the column of the table whose cells hold the JSON of each rewritten rule.
+const REWRITE_COLUMN: &str = "Write this to keep the result of before";
+
+/// The JSON of each row of the table "Rules and null": the code span of the column `REWRITE_COLUMN`. A row
+/// whose cell is "no change" holds no JSON.
+fn null_table_rewrites() -> Vec<String> {
+    let readme = std::fs::read_to_string(Path::new(ROOT).join("README.md")).unwrap();
+    let (_, part) = readme.split_once(NULL_PART).unwrap_or_else(|| panic!("README.md has no part {NULL_PART:?}"));
+    let part = part.split("\n#").next().unwrap();
+    let cells = |line: &str| line.trim().trim_matches('|').split(" | ").map(|cell| cell.trim().to_string()).collect::<Vec<_>>();
+    let mut rows = part.lines().filter(|line| line.trim_start().starts_with('|'));
+    let header = cells(rows.next().unwrap_or_else(|| panic!("the part {NULL_PART:?} has no table")));
+    let column =
+        header.iter().position(|cell| cell == REWRITE_COLUMN).unwrap_or_else(|| panic!("no column {REWRITE_COLUMN:?}: {header:?}"));
+    rows.skip(1)
+        .filter_map(|line| {
+            let cell = cells(line).get(column).cloned().unwrap_or_default();
+            cell.strip_prefix('`').and_then(|rest| rest.strip_suffix('`')).map(str::to_string)
+        })
+        .collect()
+}
+
+#[test]
+fn each_rewritten_rule_of_the_null_table_is_read_by_the_server() {
+    let rewrites = null_table_rewrites();
+    assert_eq!(rewrites.len(), 4, "the table has the four rewritten rules of the null design: {rewrites:?}");
+    let package = PackageName::parse("notes").unwrap();
+    for rewrite in &rewrites {
+        condition_from_str(rewrite).unwrap_or_else(|error| panic!("the rule {rewrite} is refused: {error}"));
+        Schema::from_compiled(&package, &schema_with_read_rule(rewrite))
+            .unwrap_or_else(|error| panic!("the rule {rewrite} is refused: {error}"));
+    }
+}
+
+#[test]
+fn no_list_of_in_or_nin_in_the_readme_holds_null() {
+    let readme = std::fs::read_to_string(Path::new(ROOT).join("README.md")).unwrap();
+    let lists: Vec<&str> = readme.lines().filter(|line| line.contains(r#""_in": ["#) || line.contains(r#""_nin": ["#)).collect();
+    assert!(!lists.is_empty(), "the README shows a list of _in or _nin");
+    for line in lists {
+        for (_, after) in line.match_indices(r#"_in": ["#).map(|(index, _)| line.split_at(index)) {
+            let list = after.split(']').next().unwrap_or_default();
+            assert!(!list.contains("null"), "a list holds null: {line}");
         }
     }
 }
