@@ -1,0 +1,11 @@
+{
+    "name": "ferrobase-react-compiler-reference",
+    "private": true,
+    "version": "0.0.0",
+    "description": "The packages of tools/regenerate-react-compiler-expected.mjs. Install with `pnpm install --frozen-lockfile` in this directory.",
+    "devDependencies": {
+        "@babel/core": "7.29.16",
+        "@babel/plugin-syntax-typescript": "7.29.17",
+        "babel-plugin-react-compiler": "1.0.0"
+    }
+}

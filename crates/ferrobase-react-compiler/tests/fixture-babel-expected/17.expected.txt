@@ -1,0 +1,15 @@
+import { c as _c } from "react/compiler-runtime";
+import { Text } from 'react-native';
+
+// Not a route (it is outside app/): two routes import it, so it goes to a shared chunk.
+export function Shared() {
+  const $ = _c(1);
+  let t0;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t0 = <Text>MARKER_SHARED_COMPONENT</Text>;
+    $[0] = t0;
+  } else {
+    t0 = $[0];
+  }
+  return t0;
+}

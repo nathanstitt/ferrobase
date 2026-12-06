@@ -1,0 +1,45 @@
+{
+    "crates/ferrobase-build/tests/fixture-routes/app/files/[...rest].tsx": {
+        "reason": "The crate memoises the conditional value `rest ?? []` in a scope of its own, and Babel memoises it in the scope of the array method call that reads it (smallest input: `export function P({ a }) { return <p>{[a ?? []].map(String)}</p> }`, Rust _c(4), Babel _c(2)); the two recompute on the same changes of `rest`.",
+        "rust": [6],
+        "babel": [4],
+        "lines": [
+            "rust: const $ = _c(6);",
+            "babel: const $ = _c(4);",
+            "rust: t0 = rest ?? [];",
+            "babel: t0 = [rest ?? []].flat().join(\"/\");",
+            "rust: t1 = [t0].flat().join(\"/\");",
+            "babel: t1 = <Text>MARKER_FILES_PAGE rest={t0}</Text>;",
+            "rust: let t2;",
+            "rust: if ($[4] !== t1) {",
+            "rust: t2 = <Text>MARKER_FILES_PAGE rest={t1}</Text>;",
+            "rust: $[4] = t1;",
+            "rust: $[5] = t2;",
+            "rust: } else {",
+            "rust: t2 = $[5];",
+            "rust: }",
+            "rust: return t2;",
+            "babel: return t1;"
+        ]
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/outlined-callback.ts": {
+        "reason": "In a compiled function with no memo cache (the compiler only moves its callbacks out), the crate keeps the return type annotation and Babel removes it; the type has no effect at run time.",
+        "rust": [],
+        "babel": [],
+        "lines": [
+            "rust: export function useOnline(): boolean {",
+            "babel: export function useOnline() {"
+        ]
+    },
+    "example/app/index.tsx": {
+        "reason": "In a compiled function with no memo cache (the compiler only moves its callbacks out), the crate keeps the return type annotation and Babel removes it; the type has no effect at run time.",
+        "rust": [2, 12, 18, 5, 38, 3, 6, 4, 13, 3, 2, 2, 2, 3, 2, 60],
+        "babel": [2, 12, 18, 5, 38, 3, 6, 4, 13, 3, 2, 2, 2, 3, 2, 60],
+        "lines": [
+            "rust: function useSyncProblem(): string {",
+            "babel: function useSyncProblem() {",
+            "rust: function useCountProblem(): string {",
+            "babel: function useCountProblem() {"
+        ]
+    }
+}

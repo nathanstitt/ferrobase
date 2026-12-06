@@ -1,0 +1,6 @@
+{
+    "@babel/core": "7.29.16",
+    "@babel/plugin-syntax-typescript": "7.29.17",
+    "babel-plugin-react-compiler": "1.0.0",
+    "oxc_react_compiler": "0.143.0"
+}
