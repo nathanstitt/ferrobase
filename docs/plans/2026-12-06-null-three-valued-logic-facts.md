@@ -27,7 +27,7 @@ Confirmed. Each place and how it reads the result:
 | `tree_sql` | `crates/ferrobase-data/src/rule_sql.rs` | `AND`, `OR` and `NOT` over the parts of a rule tree. |
 | `exists_sql` | `rule_sql.rs` | The pairs, joined by `AND`, in the `WHERE` of the `EXISTS` subquery. |
 
-The in-memory evaluator `Expr::eval` has these users: `rule_passes` (a `Pure` rule), `check_field_writes`, `Collection::statically_hidden` (all in `ferrobase-data`), and `event_for` / `event_with` (`crates/ferrobase-sync/src/matching.rs`) for the read rule and the filter of a live subscription.
+The in-memory evaluator `Expr::eval` has these users: `rule_passes` (a `Pure` rule), `check_field_writes`, `Collection::statically_hidden`, `Collection::visible_fields` and `Collection::project` (the read rule of each field, `schema.rs`; all in `ferrobase-data`), and `event_for` / `event_with` (`crates/ferrobase-sync/src/matching.rs`) for the read rule and the filter of a live subscription.
 
 ## 2. Places that negate a condition outside the engine
 
@@ -62,6 +62,7 @@ Confirmed. A new search found the rules in these files:
 - `example/packages/notes/schema.ts`
 - `client/tests/fixtures/rules/schema.ts`, `kinds/schema.ts`, `expand/schema.ts`, `keyprop/schema.ts`
 - `crates/ferrobase-sync/src/test_support.rs` (`PROJECTS_SCHEMA`, the `notes` `SCHEMA`, `CORE_SCHEMA`)
+- `crates/ferrobase-build/tests/fixture/packages/notes/schema.ts`, `fixture-env/packages/notes/schema.ts`, `fixture-routes/packages/notes/schema.ts` (the last two are the same file)
 
 No rule uses `ne`, `not` or a field against a field. One rule uses `inList` (`tickets.read`), with no `not`. Each pair of `_exists` compares a required field with a field of the row that is required, or with a user value, which is never null.
 
@@ -96,14 +97,18 @@ No rule uses `ne`, `not` or a field against a field. One rule uses `inList` (`ti
 | `members.read`: `user = _user.id` | `test_support.rs` (notes `SCHEMA`) | — | no change | no change |
 | `labels.read`, `tasks.read`: `_exists members (project = _field project, user = _user.id)` | `test_support.rs` (notes `SCHEMA`) | — (`project` is required) | no change | no change |
 | `users.read`: `id = _user.id` | `test_support.rs` (`CORE_SCHEMA`) | — | no change | no change |
+| `notes.read`: `or(eq(note.private, false), eq(note.owner, user.id))`; `notes.create`: `eq(note.owner, user.id)` | `crates/ferrobase-build/tests/fixture` | — (`private` has a default, `owner` is required) | no change | no change |
+| `notes.read`: `or(eq(note.private, false), eq(note.owner, user.id), eq(note.title, 'MARKER_RULE_LITERAL'))`; `create`, `update`, `delete`: `eq(note.owner, user.id)` | `crates/ferrobase-build/tests/fixture-env`, `fixture-routes` | — (each field is required) | no change | no change |
 
 Result: no rule of the repository changes its result.
 
 ## 5. Values of two kinds in TanStack DB
 
-Confirmed with `client/tests/null-facts.test.ts`. The rows are `a` (`t: 'x'`, `b: true`), `b` (`t: 'y'`, `b: false`) and `c` (`t: null`, `b: null`).
+Confirmed with `client/tests/null-facts.test.ts`. The rows are `a` (`t: 'x'`, `u: 'x'`, `n: 1`, `b: true`), `b` (`t: 'y'`, `u: 'z'`, `n: 5`, `b: false`) and `c` (each field `null`).
 
-The nine facts of the plan's table pass as the plan states (D1 and D8 hold):
+The tests use `null` for "no value", as the server's rows do: a row from the server holds each field, with `null` for no value. A field can be `undefined` only in an optimistic row whose insert left the field out. Each fact of the table below holds on a local collection with no index and on one with `autoIndex: 'eager'` and `defaultIndexType: BasicIndex` (the options of `ferrobaseCollection`).
+
+The nine facts of the plan's table pass as the plan states (D1 and D8 hold), and four more facts too:
 
 | Fact | Rows that TanStack DB keeps |
 |---|---|
@@ -116,6 +121,22 @@ The nine facts of the plan's table pass as the plan states (D1 and D8 hold):
 | `not(isNull(t))` | `a`, `b` |
 | `or(eq(t, 'x'), isNull(t))` | `a`, `c` |
 | `not(and(eq(t, 'x'), eq(n, 1)))` | `b` |
+| `eq(t, u)` (both null in `c`) | `a` |
+| `not(eq(t, u))` | `b` |
+| `not(or(eq(t, 'w'), eq(n, 1)))` | `b` |
+| `not(gt(n, 1))` | `a` |
+
+`null` and `undefined` (rows `d` with no field `m`, `e` with `m: null`, `f` with `m: 'v'`; both index modes). `isNull` and `isUndefined` tell the two apart: `isNull(undefined)` is false and `isUndefined(null)` is false. A comparison treats both alike (unknown):
+
+| Condition | Rows that TanStack DB keeps |
+|---|---|
+| `isNull(m)` | `e` |
+| `isUndefined(m)` | `d` |
+| `not(isNull(m))` | `d`, `f` |
+| `eq(m, 'v')` | `f` |
+| `not(eq(m, 'v'))` | none |
+
+The client translates `isNull` and `isUndefined` both to "is null" for the server, where a left-out field does not exist. Only an optimistic row can differ, until the server's row replaces it.
 
 Values of two kinds (decision D11):
 
@@ -150,4 +171,4 @@ No defect was found.
 
 ## 7. `_user` with `_is_null`
 
-Confirmed (decision D12). `read_user` (`crates/ferrobase-data/src/wire.rs`) reads `{"_user": {key: {...}}}` with `read_operators`, which accepts `_is_null`. The shared vector `user is null` in `crates/ferrobase-data/tests/fixtures/wire_vectors.json` (`{"_user":{"role":{"_is_null":true}}}`) pins it. A user value is never null, so `_is_null: true` on it is always false.
+Confirmed (decision D12). `read_user` (`crates/ferrobase-data/src/wire.rs`) reads `{"_user": {key: {...}}}` with `read_operators`, which accepts `_is_null`. The shared vectors `user role is null` (`{"_user":{"role":{"_is_null":true}}}`) and `user is null` (`{"_user":{"id":{"_is_null":true}}}`) in `crates/ferrobase-data/tests/fixtures/wire_vectors.json` pin it. A user value is never null, so `_is_null: true` on it is always false.

@@ -300,13 +300,14 @@ describe('ordered and limited live queries on the real server', () => {
             await view.preload()
             await expected.preload()
             const idsOf = () => view.toArray.map((row) => row.id)
+            expect(expected.toArray).toHaveLength(rows.length)
             for (let limit = 2; ; limit += 2) {
                 if (limit > 2) {
                     await view.utils.setWindow({ offset: 0, limit })
                 }
                 const shown = Math.min(limit, rows.length)
                 await untilChanged([view], () => view.toArray.length === shown)
-                expect(new Set(idsOf()).size, `${order.direction} nulls ${order.nulls}, limit ${limit}: no id two times`).toBe(shown)
+                expect(idsOf(), `${order.direction} nulls ${order.nulls}, limit ${limit}: a prefix of the order`).toEqual(expected.toArray.slice(0, shown).map((row) => row.id))
                 if (shown === rows.length) {
                     break
                 }
