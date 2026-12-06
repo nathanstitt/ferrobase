@@ -150,9 +150,15 @@ impl Interrupt {
     /// None.
     #[cfg(not(unix))]
     pub(crate) fn listen() -> std::io::Result<Self> {
-        let (sender, received) = tokio::sync::watch::channel(None);
-        std::mem::forget(sender);
-        Ok(Self { received })
+        Ok(Self::never())
+    }
+
+    /// No signal ever comes, and the process keeps the default action of the signals.
+    #[cfg(any(test, not(unix)))]
+    pub(crate) fn never() -> Self {
+        // With no sender, `wait` never ends.
+        let (_, received) = tokio::sync::watch::channel(None);
+        Self { received }
     }
 
     /// The name of the first signal, when it comes.

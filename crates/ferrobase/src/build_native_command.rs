@@ -147,14 +147,14 @@ mod tests {
     #[tokio::test]
     async fn a_binary_with_no_compiler_refuses_bytecode_and_names_the_script() {
         let work = tempfile::tempdir().unwrap();
-        let outcome = run_with(&args(work.path(), false, false), None).await;
+        let outcome = run_with(&args(work.path(), false, false), None, Interrupt::never()).await;
         assert_eq!(outcome.code, 2);
         assert!(outcome.stdout.is_empty());
         assert_eq!(
             outcome.stderr,
             "error: this ferrobase binary has no Hermes compiler; run tools/build-hermesc.sh and build ferrobase again, or use --plain-js\n"
         );
-        let outcome = run_with(&args(work.path(), false, true), None).await;
+        let outcome = run_with(&args(work.path(), false, true), None, Interrupt::never()).await;
         assert_eq!(outcome.code, 2);
         let value: serde_json::Value = serde_json::from_str(&outcome.stdout).unwrap();
         assert_eq!(value["error"]["code"], "no_hermes_compiler");
@@ -166,7 +166,7 @@ mod tests {
     async fn a_binary_with_no_compiler_builds_plain_js() {
         // The app does not exist: the build runs and fails with its own error, not with the refusal.
         let work = tempfile::tempdir().unwrap();
-        let outcome = run_with(&args(work.path(), true, true), None).await;
+        let outcome = run_with(&args(work.path(), true, true), None, Interrupt::never()).await;
         assert_eq!(outcome.code, 1);
         let value: serde_json::Value = serde_json::from_str(&outcome.stdout).unwrap();
         assert_eq!(value["error"]["code"], "app_dir_unreadable");

@@ -302,8 +302,7 @@ fn tokenizers_on(value: &serde_json::Value, platform: Platform) -> Result<bool, 
 /// A `BuildError::Fingerprint` when a place cannot be read (an error other than not-found), named as
 /// the app shows it.
 fn package_root(app: &Path, from: &Path, name: &str) -> Result<Option<PathBuf>, BuildError> {
-    sources::node_package_root(from, name)
-        .map_err(|(path, error)| fail(format!("cannot read {}: {error}", sources::display(app, &path))))
+    sources::node_package_root(from, name).map_err(|(path, error)| fail(format!("cannot read {}: {error}", sources::display(app, &path))))
 }
 
 fn version(app: &Path, root: &Path) -> Result<String, BuildError> {

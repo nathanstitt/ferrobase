@@ -598,7 +598,8 @@ const WORKLETS: &str = "react-native-worklets";
 /// A [`BuildError::NativeTransform`] (step `worklets`) when the package file is not JSON or has no
 /// `version` text, and a [`BuildError::Io`] when it cannot be read.
 fn worklets_version(app: &Path) -> Result<Option<String>, BuildError> {
-    let root = crate::sources::node_package_root(app, WORKLETS).map_err(|(path, source)| BuildError::Io { action: "read", path, source })?;
+    let root =
+        crate::sources::node_package_root(app, WORKLETS).map_err(|(path, source)| BuildError::Io { action: "read", path, source })?;
     let Some(root) = root else { return Ok(None) };
     let path = root.join("package.json");
     let text = std::fs::read_to_string(&path).map_err(|source| BuildError::Io { action: "read", path: path.clone(), source })?;
