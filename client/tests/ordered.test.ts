@@ -3,13 +3,14 @@
 // on the live query's result and on the adapter's loads, never on a time. The test counts the `sub`
 // and `unsub` frames that the client sends through `webSocketFactory`.
 
-import { createCollection, createLiveQueryCollection, eq } from '@tanstack/db'
+import { createCollection, createLiveQueryCollection, eq, localOnlyCollectionOptions } from '@tanstack/db'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import schema from '../../example/packages/notes/schema.ts'
 import { type Connection, connect, ferrobaseCollection, FerrobaseError, type Row } from '../src/index.ts'
 import type { Condition } from '../src/wire.ts'
+import kinds from './fixtures/kinds/schema.ts'
 import rules from './fixtures/rules/schema.ts'
-import { testId, waitFor } from './helpers.ts'
+import { testId, untilChanged, waitFor } from './helpers.ts'
 import { startServer, type TestServer } from './server.ts'
 
 interface SentFrame {
@@ -271,6 +272,50 @@ describe('ordered and limited live queries on the real server', () => {
         // Dave, an admin, reads every salary: null first, then by value.
         const daveOrder = [testId('s5'), testId('s3'), testId('s2'), testId('s1')].join(' ')
         await waitFor(() => idsOf(daves).join(' ') === daveOrder, `dave's window to hold s5 s3 s2 s1 (it holds ${idsOf(daves).join(' ')})`)
+    })
+
+    it('paging over a sort field with nulls gives each row one time, in each direction and with nulls first and last', async () => {
+        // Spec 7.4, proof 7: 3 rows with a null value and 6 with a value, with ties.
+        const values = [null, null, null, 'a', 'a', 'b', 'c', 'c', 'd']
+        const rows = values.map((value, index) => ({ id: testId(`w${index}`), user: null, value }))
+        await writer(rows, 'bob', 'kinds/words')
+        const local = createCollection(localOnlyCollectionOptions({ getKey: (row: (typeof rows)[number]) => row.id, initialData: rows }))
+        const orders = [
+            { direction: 'asc', nulls: 'first' },
+            { direction: 'asc', nulls: 'last' },
+            { direction: 'desc', nulls: 'first' },
+            { direction: 'desc', nulls: 'last' },
+        ] as const
+        for (const order of orders) {
+            const subsBefore = subFrames().length
+            // A new connection and collection for each order: each order pages from an empty store.
+            const words = createCollection(ferrobaseCollection({ connection: open('alice', true), package: 'kinds', collection: kinds.words }))
+            const view = createLiveQueryCollection((q) =>
+                q
+                    .from({ word: words })
+                    .orderBy(({ word }) => word.value, order)
+                    .limit(2)
+            )
+            const expected = createLiveQueryCollection((q) => q.from({ word: local }).orderBy(({ word }) => word.value, order))
+            await view.preload()
+            await expected.preload()
+            const idsOf = () => view.toArray.map((row) => row.id)
+            for (let limit = 2; ; limit += 2) {
+                if (limit > 2) {
+                    await view.utils.setWindow({ offset: 0, limit })
+                }
+                const shown = Math.min(limit, rows.length)
+                await untilChanged([view], () => view.toArray.length === shown)
+                expect(new Set(idsOf()).size, `${order.direction} nulls ${order.nulls}, limit ${limit}: no id two times`).toBe(shown)
+                if (shown === rows.length) {
+                    break
+                }
+            }
+            // The pages came from the server: the first window and at least one more.
+            expect(subFrames().length - subsBefore, `${order.direction} nulls ${order.nulls}: subs`).toBeGreaterThan(1)
+            expect(expected.toArray).toHaveLength(rows.length)
+            expect(idsOf(), `${order.direction} nulls ${order.nulls}`).toEqual(expected.toArray.map((row) => row.id))
+        }
     })
 
     it('a locale order fails with unsupported_order and sends no sub', async () => {
