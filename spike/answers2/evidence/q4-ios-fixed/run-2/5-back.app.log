@@ -1,0 +1,9 @@
+2026-12-01 14:28:24.319 E  Fixture[94451:26413fd] [com.facebook.react.log:javascript] [spike-upd] start label=C updateId=dc32958cbcad66bebd06 embedded=false createdAt=2020-01-01T00:00:00.000Z runtimeVersion=5e9a21c0075632d98638 hbc=99 bundleId=dc32958cbcad66bebd06
+2026-12-01 14:28:24.335 E  Fixture[94451:26413fd] [com.facebook.react.log:javascript] [spike-upd] check-start url=http://localhost:4180/hbc-99
+2026-12-01 14:28:24.354 E  Fixture[94451:26413fd] [com.facebook.react.log:javascript] [spike-upd] check available id=b323c74f53316cc7d544
+2026-12-01 14:28:24.359 Df Fixture[94451:26413f8] (Foundation) [OneUpdates] ferrobase: b323c74f53316cc7d544 is on disk, selected with no download
+2026-12-01 14:28:24.359 E  Fixture[94451:26413fd] [com.facebook.react.log:javascript] [spike-upd] fetch fetched id=b323c74f53316cc7d544
+2026-12-01 14:28:24.359 E  Fixture[94451:26413fd] [com.facebook.react.log:javascript] [spike-upd] reload
+2026-12-01 14:28:24.391 E  Fixture[94451:2641404] [com.facebook.react.log:javascript] [spike-upd] start label=A updateId=b323c74f53316cc7d544 embedded=false createdAt=2026-12-01T20:24:22.000Z runtimeVersion=5e9a21c0075632d98638 hbc=99 bundleId=b323c74f53316cc7d544
+2026-12-01 14:28:24.401 E  Fixture[94451:2641404] [com.facebook.react.log:javascript] [spike-upd] check-start url=http://localhost:4180/hbc-99
+2026-12-01 14:28:24.405 E  Fixture[94451:2641404] [com.facebook.react.log:javascript] [spike-upd] check none

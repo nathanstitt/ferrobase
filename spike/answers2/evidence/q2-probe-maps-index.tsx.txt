@@ -1,0 +1,28 @@
+// Q2 probe: render one react-native-maps component (its native code is NOT in the binary) and show the error.
+import { Component, type ReactNode } from 'react'
+import { Text, View } from 'react-native'
+import { Marker } from 'react-native-maps'
+
+class Probe extends Component<{ children: ReactNode }, { error?: string }> {
+    state: { error?: string } = {}
+    static getDerivedStateFromError(error: Error) {
+        return { error: String(error?.message ?? error) }
+    }
+    componentDidCatch(error: Error) {
+        console.error(`[spike-maps-probe] ${error?.message}`)
+    }
+    render() {
+        return this.state.error ? <Text testID="maps-error">{`maps-error:${this.state.error}`}</Text> : this.props.children
+    }
+}
+
+export default function Index() {
+    return (
+        <View style={{ flex: 1, paddingTop: 100 }}>
+            <Text testID="home-title">maps probe</Text>
+            <Probe>
+                <Marker coordinate={{ latitude: 0, longitude: 0 }} />
+            </Probe>
+        </View>
+    )
+}

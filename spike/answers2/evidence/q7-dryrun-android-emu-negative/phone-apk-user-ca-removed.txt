@@ -1,0 +1,7 @@
+--- the phone APK (network_security_config trusts user CAs), dev CA REMOVED from the user store
+server log:
+2026-12-01T23:03:37.922Z TLS-FAIL 10.10.50.159 SSLError: [SSL: SSLV3_ALERT_CERTIFICATE_UNKNOWN] ssl/tls alert certificate unknown (_ssl.c:1082)
+app log:
+12-01 17:03:37.573 E/ReactNativeJS( 7457): [spike-upd] start label=v1 updateId=3d5cac90-fd98-4b2a-b113-c76dd0e42103 embedded=true createdAt=2026-12-01T22:37:37.819Z runtimeVersion=8890d8c248c7a62e336b hbc=99 bundleId=
+12-01 17:03:37.590 E/ReactNativeJS( 7457): [spike-upd] check-start url=https://10.10.50.159:4443/hbc-99
+12-01 17:03:38.334 E/ReactNativeJS( 7457): [spike-upd] error Network request failed: java.security.cert.CertPathValidatorException: Trust anchor for certification path not found.

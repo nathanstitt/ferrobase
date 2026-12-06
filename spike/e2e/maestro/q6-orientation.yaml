@@ -1,0 +1,4 @@
+# Spike 2, Q6: set the device orientation to ${ORIENTATION} (the breakpoint md: is 768 points wide).
+appId: ${APP_ID}
+---
+- setOrientation: ${ORIENTATION}

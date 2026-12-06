@@ -1,0 +1,305 @@
+diff -ru a/android/src/main/java/com/margelo/nitro/one/OneUpdatesLauncher.kt b/android/src/main/java/com/margelo/nitro/one/OneUpdatesLauncher.kt
+--- a/android/src/main/java/com/margelo/nitro/one/OneUpdatesLauncher.kt	2026-12-01 13:33:47
++++ b/android/src/main/java/com/margelo/nitro/one/OneUpdatesLauncher.kt	2026-12-01 14:11:19
+@@ -94,7 +94,10 @@
+ 
+     private data class LauncherState(
+         val updates: MutableMap<String, StoredUpdate>,
+-        var launching: String?
++        var launching: String?,
++        // Ferrobase spike: the update the server named last, and the one that ran before it.
++        var selected: String? = null,
++        var previous: String? = null
+     )
+ 
+     // MARK: - config and paths
+@@ -271,7 +274,8 @@
+             val launching =
+                 if (json.isNull("launching")) null
+                 else json.optString("launching", "").takeIf { it.isNotEmpty() }
+-            LauncherState(state, launching)
++            LauncherState(state, launching, json.optString("selected", "").takeIf { it.isNotEmpty() },
++                json.optString("previous", "").takeIf { it.isNotEmpty() })
+         } catch (_: Exception) {
+             LauncherState(mutableMapOf(), null)
+         }
+@@ -294,6 +298,8 @@
+         val launching = state.launching
+         if (launching != null) json.put("launching", launching)
+         else json.put("launching", JSONObject.NULL)
++        state.selected?.let { json.put("selected", it) }
++        state.previous?.let { json.put("previous", it) }
+         directory().mkdirs()
+         writeAtomically(stateFile(), json.toString().toByteArray())
+     }
+@@ -412,9 +418,8 @@
+             }
+ 
+             for ((id, entry) in state.updates.toMap()) {
+-                if (entry.runtimeVersion != embeddedUpdate.runtimeVersion ||
+-                    entry.createdAtMillis < embeddedUpdate.createdAtMillis
+-                ) {
++                // Ferrobase spike: an update older than the embedded one stays (the server may name it).
++                if (entry.runtimeVersion != embeddedUpdate.runtimeVersion) {
+                     updateDirectory(id).deleteRecursively()
+                     state.updates.remove(id)
+                     dirty = true
+@@ -426,8 +431,6 @@
+             // the embedded update is always a candidate; the newest by
+             // createdAt wins, with the id breaking ties deterministically.
+             var winner: String? = null
+-            var winnerMillis = embeddedUpdate.createdAtMillis
+-            var winnerId = embeddedUpdate.id
+             for ((id, entry) in state.updates) {
+                 if (id == skip) continue
+                 if (entry.failed && entry.successes == 0) continue
+@@ -442,13 +445,8 @@
+                     dirty = true
+                     continue
+                 }
+-                if (entry.createdAtMillis > winnerMillis ||
+-                    (entry.createdAtMillis == winnerMillis && id > winnerId)
+-                ) {
+-                    winner = id
+-                    winnerMillis = entry.createdAtMillis
+-                    winnerId = id
+-                }
++                // Ferrobase spike: the update the server named wins, not the newest; else the embedded one.
++                if (id == state.selected) winner = id
+             }
+ 
+             launchProven = false
+@@ -593,7 +591,8 @@
+                 stagedId = id
+             }
+         }
+-        val keep = setOfNotNull(running, spare, staged)
++        // Ferrobase spike: keep what the server named and what ran before it, not the newest.
++        val keep = setOfNotNull(running, state.selected, state.previous)
+         for (id in state.updates.keys.toList()) {
+             if (id !in keep) {
+                 updateDirectory(id).deleteRecursively()
+@@ -796,6 +795,14 @@
+ 
+     // MARK: - check and fetch
+ 
++    // Ferrobase spike: records the server's update as the one to launch; the caller holds the lock.
++    private fun select(id: String, state: LauncherState) {
++        val running = if (runningEmbedded) embedded().id else runningId
++        if (state.selected != id) state.previous = running
++        state.selected = id
++        saveState(state)
++    }
++
+     fun check(): Promise<OneUpdatesCheckResult> {
+         val promise = Promise<OneUpdatesCheckResult>()
+         val url = if (isEnabled()) manifestUrl() else null
+@@ -827,12 +834,8 @@
+                         promise.resolve(OneUpdatesCheckResult(OneUpdatesCheckType.NONE, null))
+                         return@thread
+                     }
+-                    val (runningMillis, staged) =
+-                        synchronized(lock) {
+-                            val state = loadState()
+-                            Pair(runningCreatedAtMillis(state), stagedIsComplete(manifest.id, state))
+-                        }
+-                    if (manifest.createdAtMillis > runningMillis && !staged) {
++                    // Ferrobase spike: available when the server names another update than the running one.
++                    if (manifest.id != currentUpdateId()) {
+                         promise.resolve(OneUpdatesCheckResult(OneUpdatesCheckType.AVAILABLE, json))
+                     } else {
+                         promise.resolve(OneUpdatesCheckResult(OneUpdatesCheckType.NONE, null))
+@@ -876,15 +879,21 @@
+                         promise.resolve(OneUpdatesFetchResult(OneUpdatesFetchType.NONE, null))
+                         return@thread
+                     }
+-                    val (runningMillis, staged) =
+-                        synchronized(lock) {
+-                            val state = loadState()
+-                            Pair(runningCreatedAtMillis(state), stagedIsComplete(manifest.id, state))
+-                        }
+-                    if (manifest.createdAtMillis <= runningMillis || staged) {
++                    // Ferrobase spike: the server's update is fetched when it is not the running one; when
++                    // it is already on disk and intact, it is only selected (no download).
++                    if (manifest.id == currentUpdateId()) {
+                         promise.resolve(OneUpdatesFetchResult(OneUpdatesFetchType.NONE, null))
+                         return@thread
+                     }
++                    val onDisk = synchronized(lock) {
++                        val state = loadState()
++                        stagedIsComplete(manifest.id, state).also { if (it) select(manifest.id, state) }
++                    }
++                    if (onDisk) {
++                        Log.i("OneUpdates", "ferrobase: ${manifest.id} is on disk, selected with no download")
++                        promise.resolve(OneUpdatesFetchResult(OneUpdatesFetchType.FETCHED, json))
++                        return@thread
++                    }
+                     stage(manifest, json, url, promise)
+                 }
+             }
+@@ -926,7 +935,8 @@
+         manifest.assets.forEach { files.add(Pair(it, it.path)) }
+         for ((asset, relative) in files) {
+             val destination = File(tmp, relative)
+-            val source = sources[asset.hash]
++            // Ferrobase spike: reuse a file on disk only when its bytes still have the hash (a damaged file is downloaded).
++            val source = sources[asset.hash]?.takeIf { sha256Base64Url(it) == asset.hash }
+             if (source != null) {
+                 try {
+                     destination.parentFile?.mkdirs()
+@@ -1017,7 +1027,7 @@
+                         failed = false,
+                         manifestJson = manifestJson
+                     )
+-                saveState(state)
++                select(manifest.id, state)
+             } catch (_: Exception) {
+                 tmp.deleteRecursively()
+                 promise.reject(
+diff -ru a/ios/Nitro/OneUpdatesLauncher.swift b/ios/Nitro/OneUpdatesLauncher.swift
+--- a/ios/Nitro/OneUpdatesLauncher.swift	2026-12-01 13:33:47
++++ b/ios/Nitro/OneUpdatesLauncher.swift	2026-12-01 14:11:19
+@@ -75,6 +75,9 @@
+ struct OneUpdatesStateFile: Codable {
+   var updates: [String: OneUpdatesStoredUpdate]
+   var launching: String?
++  // Ferrobase spike: the update the server named last, and the one that ran before it.
++  var selected: String?
++  var previous: String?
+ }
+ 
+ @objc public final class OneUpdatesLauncher: NSObject {
+@@ -302,7 +305,8 @@
+ 
+     for (id, entry) in state.updates {
+       let entryDate = dateOf(createdAt: entry.createdAt) ?? .distantPast
+-      if entry.runtimeVersion != embeddedUpdate.runtimeVersion || entryDate < embeddedDate {
++      // Ferrobase spike: an update older than the embedded one stays (the server may name it).
++      if entry.runtimeVersion != embeddedUpdate.runtimeVersion {
+         try? FileManager.default.removeItem(at: updateDirectory(id: id))
+         state.updates[id] = nil
+         dirty = true
+@@ -314,8 +318,6 @@
+     // the embedded update is always a candidate; the newest by createdAt
+     // wins, with the id breaking ties deterministically.
+     var winner: String?
+-    var winnerDate = embeddedDate
+-    var winnerId = embeddedUpdate.id
+     for (id, entry) in state.updates {
+       if id == skip { continue }
+       if entry.failed && entry.successes == 0 { continue }
+@@ -329,12 +331,8 @@
+         dirty = true
+         continue
+       }
+-      guard let entryDate = dateOf(createdAt: entry.createdAt) else { continue }
+-      if entryDate > winnerDate || (entryDate == winnerDate && id > winnerId) {
+-        winner = id
+-        winnerDate = entryDate
+-        winnerId = id
+-      }
++      // Ferrobase spike: the update the server named wins, not the newest; else the embedded one.
++      if id == state.selected { winner = id }
+     }
+ 
+     if let winner {
+@@ -471,7 +469,9 @@
+         stagedId = id
+       }
+     }
+-    let keep: Set<String> = Set([running, spare, staged].compactMap { $0 })
++    // Ferrobase spike: keep what the server named and what ran before it, not the newest.
++    _ = (spare, staged)
++    let keep: Set<String> = Set([running, state.selected, state.previous].compactMap { $0 })
+     for id in state.updates.keys where !keep.contains(id) {
+       try? FileManager.default.removeItem(at: updateDirectory(id: id))
+       state.updates[id] = nil
+@@ -652,6 +652,17 @@
+ 
+   // MARK: - check and fetch
+ 
++  // Ferrobase spike: the id of the running update (the embedded id on an embedded launch).
++  static func runningUpdateId() -> String? { currentUpdateId() }
++
++  // Ferrobase spike: records the server's update as the one to launch; the caller holds the lock.
++  static func select(id: String, state: inout OneUpdatesStateFile) {
++    let running = runningEmbedded ? embedded().id : runningId
++    if state.selected != id { state.previous = running }
++    state.selected = id
++    saveState(state)
++  }
++
+   static func check() -> Promise<OneUpdatesCheckResult> {
+     guard isEnabled, let url = manifestURL() else {
+       return Promise.rejected(
+@@ -683,18 +694,8 @@
+         promise.resolve(withResult: OneUpdatesCheckResult(type: .none, manifestJson: nil))
+         return
+       }
+-      lock.lock()
+-      let state = loadState()
+-      let runningDate = runningCreatedAt(state: state)
+-      let staged = stagedIsComplete(id: manifest.id, state: state)
+-      lock.unlock()
+-      guard let servedDate = dateOf(createdAt: manifest.createdAt) else {
+-        promise.reject(
+-          withError: oneNativeError(
+-            "E_UPDATES_CHECK", "Updates.check: the server returned an unusable manifest."))
+-        return
+-      }
+-      if servedDate > runningDate && !staged {
++      // Ferrobase spike: available when the server names another update than the running one.
++      if manifest.id != runningUpdateId() {
+         promise.resolve(withResult: OneUpdatesCheckResult(type: .available, manifestJson: json))
+       } else {
+         promise.resolve(withResult: OneUpdatesCheckResult(type: .none, manifestJson: nil))
+@@ -741,17 +742,22 @@
+         promise.resolve(withResult: OneUpdatesFetchResult(type: .none, manifestJson: nil))
+         return
+       }
+-      lock.lock()
+-      let state = loadState()
+-      let runningDate = runningCreatedAt(state: state)
+-      let staged = stagedIsComplete(id: manifest.id, state: state)
+-      lock.unlock()
+-      guard let servedDate = dateOf(createdAt: manifest.createdAt), servedDate > runningDate,
+-        !staged
+-      else {
++      // Ferrobase spike: the server's update is fetched when it is not the running one; when it is
++      // already on disk and intact, it is only selected (no download).
++      guard manifest.id != runningUpdateId() else {
+         promise.resolve(withResult: OneUpdatesFetchResult(type: .none, manifestJson: nil))
+         return
+       }
++      lock.lock()
++      var state = loadState()
++      if stagedIsComplete(id: manifest.id, state: state) {
++        select(id: manifest.id, state: &state)
++        lock.unlock()
++        NSLog("[OneUpdates] ferrobase: %@ is on disk, selected with no download", manifest.id)
++        promise.resolve(withResult: OneUpdatesFetchResult(type: .fetched, manifestJson: json))
++        return
++      }
++      lock.unlock()
+       stage(manifest: manifest, manifestJson: json, manifestURL: url, promise: promise)
+     }
+     task.resume()
+@@ -836,7 +842,8 @@
+         files: files, index: index + 1, manifest: manifest, manifestJson: manifestJson,
+         manifestURL: manifestURL, tmp: tmp, sources: sources, promise: promise)
+     }
+-    if let source = sources[asset.hash] {
++    // Ferrobase spike: reuse a file on disk only when its bytes still have the hash (a damaged file is downloaded).
++    if let source = sources[asset.hash], sha256Base64URL(of: source) == asset.hash {
+       do {
+         try FileManager.default.createDirectory(
+           at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+@@ -909,7 +916,7 @@
+         failed: false,
+         manifestJson: manifestJson
+       )
+-      saveState(state)
++      select(id: manifest.id, state: &state)
+     } catch {
+       try? FileManager.default.removeItem(at: tmp)
+       promise.reject(

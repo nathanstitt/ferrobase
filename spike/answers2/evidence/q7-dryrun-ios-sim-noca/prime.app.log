@@ -1,0 +1,3 @@
+2026-12-01 16:48:19.752 E  Fixture[57211:275842d] [com.facebook.react.log:javascript] [spike-upd] start label=v1 updateId=6b4289fa-2d8d-4a87-8ed9-274b66bae383 embedded=true createdAt=2026-12-01T22:40:17.696Z runtimeVersion=8890d8c248c7a62e336b hbc=99 bundleId=
+2026-12-01 16:48:19.772 E  Fixture[57211:275842d] [com.facebook.react.log:javascript] [spike-upd] check-start url=https://10.10.50.159:4443/hbc-99
+2026-12-01 16:48:19.801 E  Fixture[57211:275842d] [com.facebook.react.log:javascript] [spike-upd] error Network request failed: The certificate for this server is invalid. You might be connecting to a server that is pretending to be “10.10.50.159” which could put your confidential information at risk.

@@ -1,0 +1,21 @@
+  ok   1-A: runs A (labels: v1 A )
+  ok   1-A: A's bundle downloaded from server 1
+  ok   2-B: runs B (labels: A B )
+  ok   2-B: B's bundle downloaded
+  ok   3-rollback: runs A, older than B (labels: B A )
+  ok   3-rollback: no asset downloaded (A kept on disk)
+  ok   4-C: runs C, older than A and the embedded bundle (labels: A C )
+  ok   4-C: C's bundle downloaded from server 2
+  ok   5-back: runs A (labels: C A )
+  ok   5-back: server 1: manifest requests only, no asset
+  ok   5-back: server 1: the manifest was asked
+  ok   6-same: runs A (labels: A )
+  ok   6-same: check none, no fetch, no reload
+  ok   6-same: no asset downloaded
+  ok   7-down: runs A with server 1 down (labels: A )
+  ok   7-down: an error line
+  ok   7-down: no crash
+  ok   8a-damage: the damage hook ran
+  ok   8b-after-damage: first start after the damage runs the embedded bundle, then A (labels: v1 A )
+  ok   8b-after-damage: A's bundle downloaded again
+  ok   8b-after-damage: no crash

@@ -1,0 +1,10 @@
+$ touch crates/spike-build/src/main.rs && cargo build --release -p spike-build   # tailwind =0.6.1, default-features = false
+   Compiling spike-build v0.0.0 (/Users/nas/code/ferrobase/spike/crates/spike-build)
+    Finished `release` profile [optimized] target(s) in 8.86s
+duplicate symbol lines: 0
+$ cargo tree -p spike-build -e features -i tailwind
+tailwind v0.6.1
+└── spike-build v0.0.0 (/Users/nas/code/ferrobase/spike/crates/spike-build)
+    └── spike-build feature "default" (command-line)
+$ nm target/release/spike-build | grep -c " T _js_malloc$"
+1

@@ -1,0 +1,9 @@
+# Spike 2, Task 4: the update flow with NO wait for an end state (assertVisible uses Maestro's own short wait).
+appId: ${APP_ID}
+---
+- launchApp:
+    clearState: true
+- assertVisible: "build:v1"
+- tapOn:
+    id: "update-check"
+- assertVisible: "build:v2"

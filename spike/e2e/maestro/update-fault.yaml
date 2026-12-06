@@ -1,0 +1,12 @@
+# Spike 2, Task 4 faults: tap "Update" and wait for an end state; no assertion on which one (the script reads the logs).
+appId: ${APP_ID}
+---
+- launchApp:
+    clearState: true
+- assertVisible: "build:v1"
+- tapOn:
+    id: "update-check"
+- extendedWaitUntil:
+    visible: "build:v2|none|error:.*"
+    timeout: 150000
+- takeScreenshot: update-fault

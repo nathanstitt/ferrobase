@@ -1,0 +1,9 @@
+# Spike 2, Task 4 faults: after a failed update, try again with a good server (no clearState: the app keeps its data).
+appId: ${APP_ID}
+---
+- launchApp
+- tapOn:
+    id: "update-check"
+- extendedWaitUntil:
+    visible: "build:v2|none|error:.*"
+    timeout: 60000

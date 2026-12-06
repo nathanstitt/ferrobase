@@ -1,0 +1,7 @@
+2026-12-01 14:45:45.934 E  Fixture[9229:26635b1] [com.facebook.react.log:javascript] [spike-upd] start label=v1 updateId=f39e9a85-0e70-431f-a659-855779162bfb embedded=true createdAt=2026-12-01T18:30:14.684Z runtimeVersion=spike-1 hbc=99 bundleId=
+2026-12-01 14:45:47.907 E  Fixture[9229:26635b1] [com.facebook.react.log:javascript] [spike-upd] check-start (button)
+2026-12-01 14:45:47.930 E  Fixture[9229:26635b1] [com.facebook.react.log:javascript] [spike-upd] check available id=4a874748-c83b-456b-a80f-b25fcded2314
+2026-12-01 14:45:47.951 E  Fixture[9229:26635b1] [com.facebook.react.log:javascript] [spike-upd] fetch fetched
+2026-12-01 14:45:47.951 E  Fixture[9229:26635b1] [com.facebook.react.log:javascript] [spike-upd] reload
+2026-12-01 14:45:47.981 E  Fixture[9229:2663609] [com.facebook.react.log:javascript] [spike-upd] start label=v2 updateId=4a874748-c83b-456b-a80f-b25fcded2314 embedded=false createdAt=2026-12-01T20:44:16.000Z runtimeVersion=spike-1 hbc=99 bundleId=fixture-v2
+2026-12-01 14:45:54.896 E  Fixture[9347:2663958] [com.facebook.react.log:javascript] [spike-upd] start label=v2 updateId=4a874748-c83b-456b-a80f-b25fcded2314 embedded=false createdAt=2026-12-01T20:44:16.000Z runtimeVersion=spike-1 hbc=99 bundleId=fixture-v2

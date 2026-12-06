@@ -1,0 +1,4 @@
+12-05 10:27:31.954   643   671 I ActivityManager: Start proc 15386:org.ferrobase.spike.fixture/u0a233 for next-top-activity {org.ferrobase.spike.fixture/org.ferrobase.spike.fixture.MainActivity}
+12-05 10:27:32.082 15386 15408 E ReactNativeJS: [spike-upd] start label=v1 updateId=c5beadd4-6b5d-46ab-9e15-c8af10b3d562 embedded=true createdAt=2026-12-05T16:19:22.204Z runtimeVersion=7dace758eb92feee7cf6 hbc=99 bundleId=
+12-05 10:27:32.093 15386 15408 E ReactNativeJS: [spike-upd] check-start url=http://10.20.50.120:6443/hbc-99
+12-05 10:27:33.008 15386 15408 E ReactNativeJS: [spike-upd] update-app status=426 error=update-app message=This server has no bundle for this app binary. Install the current version of the app.

@@ -1,0 +1,23 @@
+binary fingerprint 5e9a21c0075632d98638; maps project fingerprint 0e7ec171384f6d00e042; F98 bytecode version: 98
+  ok   known: runs F (labels: v1 F )
+  ok   known: F's bundle downloaded
+  ok   new-module: the report: GET /hbc-99/android/5e9a21c0075632d98638/manifest.json answered 426
+  ok   new-module: no asset requested
+  ok   new-module: app log: update-app
+  ok   new-module: screen 'Update the app' (Maestro)
+  ok   new-module: no crash
+  ok   new-module: v1 keeps running (labels: v1 )
+  ok   hbc-98: the report: GET /hbc-99/android/5e9a21c0075632d98638/manifest.json answered 426
+  ok   hbc-98: no asset requested
+  ok   hbc-98: app log: update-app
+  ok   hbc-98: screen 'Update the app' (Maestro)
+  ok   hbc-98: no crash
+  ok   hbc-98: v1 keeps running (labels: v1 )
+  ok   after-1: runs F first (labels: v1 F )
+  ok   after: the report: GET /hbc-99/android/5e9a21c0075632d98638/manifest.json answered 426
+  ok   after: no asset requested
+  ok   after: app log: update-app
+  ok   after: screen 'Update the app' (Maestro)
+  ok   after: no crash
+  ok   after: F keeps running (labels: F )
+android: pass

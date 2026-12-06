@@ -1,0 +1,5 @@
+# launchAsset hash of each bundle (pub-*/manifest.json)
+A Q7nlVnxC629jD-vhdO0JaYMZ-IE1WwbphxK8B8-_Iec
+B kIQAfR1vRU9_K_YBwZiMJ8HL_arLfcphuB6G5OyUmdg
+C iyRZ1Oz40Au4Qk33sUNtfYbQ7N05-TtwcB-4I6xM9bw
+J PZwHMCVzSh0LHULpamKa3J0QlSn2-j7D54AkvoqXPho

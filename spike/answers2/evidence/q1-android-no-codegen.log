@@ -1,0 +1,47 @@
+# scripts/q1-codegen-trace.sh android   (no codegen step)
+uniwind in QuickJS: bundle 62 ms, total 130 ms
+wrote /tmp/s2-trace-android/bundle.js (39 warnings)
+All files should be loaded. Notifying the device.
+flow smoke: 10 steps completed, 0 failed
+flow location-android: 5 steps completed, 0 failed
+flow styled: 5 steps completed, 0 failed
+flow native-views: 10 steps completed, 1 failed
+--- components built at run time from the native view config (count of log lines):
+   2 spike-codegen-fallback] AndroidHorizontalScrollContentView
+   2 spike-codegen-fallback] AndroidProgressBar
+   2 spike-codegen-fallback] AndroidSwipeRefreshLayout
+   2 spike-codegen-fallback] AndroidSwitch
+   2 spike-codegen-fallback] ModalHostView
+   2 spike-codegen-fallback] PullToRefreshView
+   2 spike-codegen-fallback] RNSFullWindowOverlay
+   2 spike-codegen-fallback] RNSModalScreen
+   2 spike-codegen-fallback] RNSSafeAreaView
+   2 spike-codegen-fallback] RNSScreen
+   2 spike-codegen-fallback] RNSScreenContainer
+   2 spike-codegen-fallback] RNSScreenContentWrapper
+   2 spike-codegen-fallback] RNSScreenFooter
+   2 spike-codegen-fallback] RNSScreenNavigationContainer
+   2 spike-codegen-fallback] RNSScreenStack
+   2 spike-codegen-fallback] RNSScreenStackHeaderConfig
+   2 spike-codegen-fallback] RNSScreenStackHeaderSubview
+   2 spike-codegen-fallback] RNSSearchBar
+   2 spike-codegen-fallback] RNSTabsHostAndroid
+   2 spike-codegen-fallback] RNSTabsScreenAndroid
+   2 spike-codegen-fallback] SafeAreaView
+   2 spike-codegen-fallback] Switch
+--- view-config errors:
+   1 12-01 12:50:49.302 14581 14604 E ReactNativeJS: [spike-native-views] err:modal-open: View config not found for component `ModalHostView`
+   1 12-01 12:50:49.303 14581 14605 E unknown:ReactNative: console.error: [spike-native-views] err:modal-open: View config not found for component `ModalHostView`, stack:
+android: exit 1
+--- native-views flow:
+Launch app "${APP_ID}" with clear state... COMPLETED
+Tap on id: go-native-views... COMPLETED
+Assert that "(ok|err):switch" is visible... COMPLETED
+Take screenshot native-views... COMPLETED
+Assert that "ok:switch" is visible... COMPLETED
+Assert that "ok:spinner" is visible... COMPLETED
+Assert that "ok:refresh" is visible... COMPLETED
+Assert that "ok:safearea" is visible... COMPLETED
+Assert that "ok:screens" is visible... COMPLETED
+Assert that "ok:modal" is visible... COMPLETED
+Assert that "ok:modal-open" is visible... FAILED

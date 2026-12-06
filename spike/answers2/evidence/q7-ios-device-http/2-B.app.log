@@ -1,0 +1,8 @@
+Dec  5 10:51:23.997251 Fixture(React)[8643] <Error>: [spike-upd] start label=A updateId=109319fc439d0946da04 embedded=false createdAt=2026-12-05T16:05:58.000Z runtimeVersion=8890d8c248c7a62e336b hbc=99 bundleId=109319fc439d0946da04
+Dec  5 10:51:24.013609 Fixture(React)[8643] <Error>: [spike-upd] check-start url=http://10.20.50.120:4443/hbc-99
+Dec  5 10:51:24.093690 Fixture(React)[8643] <Error>: [spike-upd] check available id=28ddaf86bf96375b7eec
+Dec  5 10:51:24.858191 Fixture(React)[8643] <Error>: [spike-upd] fetch fetched id=28ddaf86bf96375b7eec
+Dec  5 10:51:24.859886 Fixture(React)[8643] <Error>: [spike-upd] reload
+Dec  5 10:51:24.922211 Fixture(React)[8643] <Error>: [spike-upd] start label=B updateId=28ddaf86bf96375b7eec embedded=false createdAt=2026-12-05T17:05:58.000Z runtimeVersion=8890d8c248c7a62e336b hbc=99 bundleId=28ddaf86bf96375b7eec
+Dec  5 10:51:24.933032 Fixture(React)[8643] <Error>: [spike-upd] check-start url=http://10.20.50.120:4443/hbc-99
+Dec  5 10:51:25.055087 Fixture(React)[8643] <Error>: [spike-upd] check none

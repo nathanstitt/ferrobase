@@ -1,0 +1,16 @@
+hash 349870fdc93d55a34fce79820ec70fd3e57e0e58
+file .gitignore bareGitIgnore
+dir android bareNativeDir
+dir ios bareNativeDir
+contents packageJson:scripts packageJson:scripts
+contents rncoreAutolinkingConfig rncoreAutolinking
+package node_modules/@op-engineering/op-sqlite/package.json rncoreAutolinking
+package node_modules/@react-navigation/native/package.json rncoreAutolinking
+package node_modules/one/package.json rncoreAutolinking
+package node_modules/react-native-nitro-image/package.json rncoreAutolinking
+package node_modules/react-native-nitro-modules/package.json rncoreAutolinking
+package node_modules/react-native-nitro-web-image/package.json rncoreAutolinking
+package node_modules/react-native-reanimated/package.json rncoreAutolinking
+package node_modules/react-native-screens/package.json rncoreAutolinking
+package node_modules/react-native-worklets/package.json rncoreAutolinking
+package node_modules/react-native/package.json package:react-native

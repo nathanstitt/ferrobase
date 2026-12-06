@@ -1,0 +1,7 @@
+    Finished `release` profile [optimized] target(s) in 1.27s
+uniwind native (ios): 32029 bytes, 670 candidates, Tailwind 4.3.3; bundle 198 ms, artifact 11 ms, tailwind 71 ms, native processor 14 ms, total 294 ms; 0 console lines
+ios: byte-equal to uniwind's Metro transformer (32029 bytes, sha256 596402f47a14917c)
+uniwind native (android): 32029 bytes, 670 candidates, Tailwind 4.3.3; bundle 159 ms, artifact 70 ms, tailwind 51 ms, native processor 77 ms, total 357 ms; 0 console lines
+android: byte-equal to uniwind's Metro transformer (32029 bytes, sha256 596402f47a14917c)
+artifact uniwind.css: byte-equal
+without the npm form of the AST: 60 changed lines (evidence/q6/diff-without-npm-form.txt)

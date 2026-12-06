@@ -1,0 +1,11 @@
+2026-12-01 14:49:31.624 E  Fixture[13232:266a2c0] [com.facebook.react.log:javascript] [spike-upd] start label=v1 updateId=f39e9a85-0e70-431f-a659-855779162bfb embedded=true createdAt=2026-12-01T18:30:14.684Z runtimeVersion=spike-1 hbc=99 bundleId=
+2026-12-01 14:49:48.535 E  Fixture[13777:266b4ac] [com.facebook.react.log:javascript] [spike-upd] start label=v1 updateId=f39e9a85-0e70-431f-a659-855779162bfb embedded=true createdAt=2026-12-01T18:30:14.684Z runtimeVersion=spike-1 hbc=99 bundleId=
+2026-12-01 14:49:50.557 E  Fixture[13777:266b4ac] [com.facebook.react.log:javascript] [spike-upd] check-start (button)
+2026-12-01 14:49:50.576 E  Fixture[13777:266b4ac] [com.facebook.react.log:javascript] [spike-upd] check available id=4a874748-c83b-456b-a80f-b25fcded2314
+2026-12-01 14:49:50.599 E  Fixture[13777:266b4ac] [com.facebook.react.log:javascript] [spike-upd] fetch fetched
+2026-12-01 14:49:50.599 E  Fixture[13777:266b4ac] [com.facebook.react.log:javascript] [spike-upd] reload
+2026-12-01 14:49:50.631 E  Fixture[13777:266b52e] [com.facebook.react.log:javascript] [spike-upd] start label=v2 updateId=4a874748-c83b-456b-a80f-b25fcded2314 embedded=false createdAt=2026-12-01T20:44:16.000Z runtimeVersion=spike-1 hbc=99 bundleId=fixture-v2
+2026-12-01 14:49:22.512 E  Fixture[13135:2669eac] [com.facebook.react.log:javascript] [spike-upd] start label=v1 updateId=f39e9a85-0e70-431f-a659-855779162bfb embedded=true createdAt=2026-12-01T18:30:14.684Z runtimeVersion=spike-1 hbc=99 bundleId=
+2026-12-01 14:49:24.472 E  Fixture[13135:2669eac] [com.facebook.react.log:javascript] [spike-upd] check-start (button)
+2026-12-01 14:49:24.492 E  Fixture[13135:2669eac] [com.facebook.react.log:javascript] [spike-upd] check available id=4a874748-c83b-456b-a80f-b25fcded2314
+2026-12-01 14:49:24.519 E  Fixture[13135:2669eac] [com.facebook.react.log:javascript] [spike-upd] error E_UPDATES_FETCH Updates.fetch: a downloaded file failed its hash check.

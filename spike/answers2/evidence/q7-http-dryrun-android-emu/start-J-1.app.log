@@ -1,0 +1,4 @@
+12-05 10:31:29.821   643   671 I ActivityManager: Start proc 16939:org.ferrobase.spike.fixture/u0a233 for next-top-activity {org.ferrobase.spike.fixture/org.ferrobase.spike.fixture.MainActivity}
+12-05 10:31:30.299 16939 16962 E ReactNativeJS: [spike-upd] start label=J updateId=283bceeddc7779cc9aae-js embedded=false createdAt=2026-12-05T16:27:16.000Z runtimeVersion=7dace758eb92feee7cf6 hbc=99 bundleId=283bceeddc7779cc9aae-js
+12-05 10:31:30.409 16939 16962 E ReactNativeJS: [spike-upd] check-start url=http://10.20.50.120:6443/hbc-99
+12-05 10:31:32.074 16939 16962 E ReactNativeJS: [spike-upd] check none

@@ -1,0 +1,4 @@
+total 8
+drwxr-xr-x  3 nas  staff  96 Dec  1 14:48 .
+drwxr-xr-x  3 nas  staff  96 Dec  1 14:47 ..
+-rw-r--r--  1 nas  staff  14 Dec  1 14:48 state.json

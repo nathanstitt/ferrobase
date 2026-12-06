@@ -1,0 +1,3 @@
+12-01 14:42:45.375 E/ReactNativeJS( 9869): [spike-upd] start label=v1 updateId=c05b5b52-f946-438f-8797-78696138439d embedded=true createdAt=2026-12-01T20:23:36.943Z runtimeVersion=5e9a21c0075632d98638 hbc=99 bundleId=
+12-01 14:42:45.391 E/ReactNativeJS( 9869): [spike-upd] check-start url=http://localhost:4180/hbc-99
+12-01 14:42:45.465 E/ReactNativeJS( 9869): [spike-upd] update-app status=426 error=update-app message=This server has no bundle for this app binary. Install the current version of the app.

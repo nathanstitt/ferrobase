@@ -1,0 +1,32 @@
+// Q2 probe app (scratch copy of the fixture + the sample packages): app/index.tsx used for the bundle diff.
+// Packages: react-native-gesture-handler 3.5.0, react-native-maps 1.29.11, @react-native-masked-view/masked-view 0.3.2,
+// react-native-vector-icons 10.3.0, react-native-webview 14.0.1, @sentry/react-native 8.37.0, react-native-svg 15.16.2,
+// react-native-url-polyfill 2.0.0 (pnpm add --ignore-scripts).
+import MaskedView from '@react-native-masked-view/masked-view'
+import * as Sentry from '@sentry/react-native'
+import { Text, View } from 'react-native'
+import { Gesture, GestureDetector, GestureHandlerRootView } from 'react-native-gesture-handler'
+import MapView, { Marker } from 'react-native-maps'
+import { URL } from 'react-native-url-polyfill'
+import Svg, { Circle } from 'react-native-svg'
+import Icon from 'react-native-vector-icons/FontAwesome'
+import { WebView } from 'react-native-webview'
+
+export default function Probe() {
+    const url = new URL('https://example.com/a?b=1')
+    Sentry.addBreadcrumb({ message: 'probe' })
+    return (
+        <GestureHandlerRootView>
+            <GestureDetector gesture={Gesture.Tap()}>
+                <View>
+                    <Text>{`url:${url.searchParams.get('b')}`}</Text>
+                    <MaskedView maskElement={<Text>m</Text>}><Text>x</Text></MaskedView>
+                    <MapView><Marker coordinate={{ latitude: 0, longitude: 0 }} /></MapView>
+                    <Svg><Circle r={1} /></Svg>
+                    <Icon name="rocket" />
+                    <WebView source={{ uri: 'https://example.com' }} />
+                </View>
+            </GestureDetector>
+        </GestureHandlerRootView>
+    )
+}

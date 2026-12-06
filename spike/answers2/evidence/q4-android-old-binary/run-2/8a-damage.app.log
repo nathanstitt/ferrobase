@@ -1,0 +1,4 @@
+12-01 14:15:36.964 E/ReactNativeJS( 5366): [spike-upd] start label=A updateId=29e24dca59165b0f5e3f embedded=false createdAt=2026-12-01T20:10:59.000Z runtimeVersion=0351b02325de91f4a17a hbc=99 bundleId=29e24dca59165b0f5e3f
+12-01 14:15:36.966 E/unknown:ReactNative( 5366): console.error: [spike-upd] start label=A updateId=29e24dca59165b0f5e3f embedded=false createdAt=2026-12-01T20:10:59.000Z runtimeVersion=0351b02325de91f4a17a hbc=99 bundleId=29e24dca59165b0f5e3f, stack:
+12-01 14:15:36.983 E/ReactNativeJS( 5366): [spike-upd] damaged 29e24dca59165b0f5e3f
+12-01 14:15:36.984 E/unknown:ReactNative( 5366): console.error: [spike-upd] damaged 29e24dca59165b0f5e3f, stack:
