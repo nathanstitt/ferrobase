@@ -285,7 +285,7 @@ async fn the_compiler_reads_the_source_before_the_typescript_and_jsx_transform()
     assert!(!code.contains("interface Props"), "TypeScript is in the output");
 }
 
-/// Nested JSX that overflows a 2 MiB thread in the compiler (261 levels in a debug build, see the compiler
+/// Nested JSX that overflows a 2 MiB thread in the compiler (255 levels in a debug build, see the compiler
 /// crate's `tests/stack.rs`): the step compiles it on a thread with its own stack, and the build goes on.
 #[tokio::test]
 async fn deeply_nested_jsx_is_compiled_on_the_steps_own_stack() {

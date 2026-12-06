@@ -20,7 +20,7 @@
 //! and Rolldown joins it to the maps of the later steps.
 //!
 //! **The stack.** A stack overflow is no panic: it ends the process, and the compiler's guard cannot catch it.
-//! Nested JSX overflows a 2 MiB thread at 261 levels in a debug build (1,129 in a release build). The
+//! Nested JSX overflows a 2 MiB thread at 255 levels in a debug build (1,014 in a release build). The
 //! threads that run the plugin hooks are not the build's (Rolldown's tasks run on the caller's runtime), so
 //! each compile runs on its own thread with a stack of [`COMPILE_STACK`] bytes, and the hook waits for it.
 //! The memory of a stack is reserved, and only the pages that the compiler uses are touched.
