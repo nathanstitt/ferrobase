@@ -294,23 +294,16 @@ fn tokenizers_on(value: &serde_json::Value, platform: Platform) -> Result<bool, 
     }
 }
 
-/// The canonical root of the package `name` as Node finds it from the directory `from`: the first
-/// `<ancestor>/node_modules/<name>` with a `package.json`. `None` when no ancestor has it.
+/// The canonical root of the package `name` as Node finds it from the directory `from`
+/// ([`sources::node_package_root`]). `None` when no ancestor has it.
 ///
 /// # Errors
 ///
 /// A `BuildError::Fingerprint` when a place cannot be read (an error other than not-found), named as
 /// the app shows it.
 fn package_root(app: &Path, from: &Path, name: &str) -> Result<Option<PathBuf>, BuildError> {
-    for dir in from.ancestors() {
-        let candidate = dir.join("node_modules").join(name);
-        if metadata(app, &candidate.join("package.json"))?.is_some_and(|m| m.is_file()) {
-            let canonical =
-                candidate.canonicalize().map_err(|error| fail(format!("cannot read {}: {error}", sources::display(app, &candidate))))?;
-            return Ok(Some(canonical));
-        }
-    }
-    Ok(None)
+    sources::node_package_root(from, name)
+        .map_err(|(path, error)| fail(format!("cannot read {}: {error}", sources::display(app, &path))))
 }
 
 fn version(app: &Path, root: &Path) -> Result<String, BuildError> {

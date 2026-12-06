@@ -431,6 +431,9 @@ impl Plugin for NativePlugin {
             }
         }
         let file = || display(&self.app, Path::new(args.id));
+        if self.worklets_version.is_none() && is_worklets_package_code(args.id) {
+            return Err(self.fail(file(), worklets_missing(&self.app, file())));
+        }
         match module_transforms(args.id, code, self.worklets_version.as_deref(), file) {
             Ok(Some(code)) => Ok(Some(HookTransformOutput { code: Some(code), ..Default::default() })),
             Ok(None) => Ok(patched.map(|code| HookTransformOutput { code: Some(code), ..Default::default() })),
@@ -585,26 +588,47 @@ pub(crate) fn native_app_name(app: &Path) -> Result<(String, Option<Diagnostic>)
 }
 
 /// The package whose version the worklets transform needs.
-const WORKLETS_PACKAGE: &str = "node_modules/react-native-worklets/package.json";
+const WORKLETS: &str = "react-native-worklets";
 
-/// The `version` of the app's `react-native-worklets`, or none when the package is not installed.
+/// The `version` of the app's `react-native-worklets`, found as the bundler finds it (the app's
+/// `node_modules`, else the `node_modules` of a directory above the app), or none when it is not installed.
 ///
 /// # Errors
 ///
 /// A [`BuildError::NativeTransform`] (step `worklets`) when the package file is not JSON or has no
 /// `version` text, and a [`BuildError::Io`] when it cannot be read.
 fn worklets_version(app: &Path) -> Result<Option<String>, BuildError> {
-    let path = app.join(WORKLETS_PACKAGE);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(source) => return Err(BuildError::Io { action: "read", path, source }),
-    };
-    let failed = |reason: String| BuildError::NativeTransform { step: "worklets", file: WORKLETS_PACKAGE.to_string(), reason };
+    let root = crate::sources::node_package_root(app, WORKLETS).map_err(|(path, source)| BuildError::Io { action: "read", path, source })?;
+    let Some(root) = root else { return Ok(None) };
+    let path = root.join("package.json");
+    let text = std::fs::read_to_string(&path).map_err(|source| BuildError::Io { action: "read", path: path.clone(), source })?;
+    let failed = |reason: String| BuildError::NativeTransform { step: "worklets", file: display(app, &path), reason };
     let package: serde_json::Value = serde_json::from_str(&text).map_err(|e| failed(format!("is not JSON: {e}")))?;
     match package.get("version").and_then(serde_json::Value::as_str) {
         Some(version) => Ok(Some(version.to_string())),
         None => Err(failed("has no version; reinstall react-native-worklets".into())),
+    }
+}
+
+/// Whether the module `id` is a script of `react-native-reanimated` or `react-native-worklets`: their
+/// source needs the worklets transform, or the app throws at the first worklet.
+fn is_worklets_package_code(id: &str) -> bool {
+    let id = id.replace('\\', "/");
+    let script = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"].iter().any(|ext| id.ends_with(ext));
+    script && (id.contains("/node_modules/react-native-reanimated/") || id.contains("/node_modules/react-native-worklets/"))
+}
+
+/// The error for the module `file` of Reanimated or worklets in a build that found no
+/// `react-native-worklets`: it names each `node_modules` that the search read.
+fn worklets_missing(app: &Path, file: String) -> BuildError {
+    let searched: Vec<String> = app.ancestors().map(|dir| crate::sources::path_from(app, &dir.join("node_modules"))).collect();
+    BuildError::NativeTransform {
+        step: "worklets",
+        file,
+        reason: format!(
+            "this module needs the worklets transform, and {WORKLETS} is not installed (no {WORKLETS}/package.json in {}); install {WORKLETS}",
+            searched.join(", ")
+        ),
     }
 }
 

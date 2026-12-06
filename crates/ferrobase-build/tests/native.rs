@@ -234,6 +234,49 @@ async fn app_with_worklets_gets_the_worklets_pass_for_app_code_only() {
     assert!(code.contains("function otherWorklet()"));
 }
 
+/// A hoisted layout: `react-native-worklets` is in the `node_modules` of a directory above the app (a
+/// workspace root), where the bundler also finds it. The worklets transform gets its version.
+#[tokio::test]
+async fn worklets_package_in_a_directory_above_the_app_gets_the_worklets_pass() {
+    let (work, app) = app();
+    add_worklet_code(&app);
+    add_worklets_package(work.path(), "0.5.1");
+    assert!(!app.join("node_modules/react-native-worklets").exists());
+    let code = bundle(&app, &options(Platform::Ios)).await.unwrap();
+    assert_eq!(code.matches("__workletHash").count(), 1, "the app's worklet is workletized");
+}
+
+/// Reanimated's code needs the worklets transform. With no `react-native-worklets` in the app's
+/// `node_modules` or in one above it, the build stops and names the places that it searched.
+#[tokio::test]
+async fn reanimated_code_with_no_worklets_package_is_an_error() {
+    let (_work, app) = app();
+    add_package(
+        &app,
+        "react-native-reanimated",
+        &[
+            ("package.json", "{\"name\": \"react-native-reanimated\", \"version\": \"4.1.0\", \"main\": \"index.js\"}"),
+            ("index.js", "export function useAnimated() { 'worklet'; return 1 }\n"),
+        ],
+    );
+    std::fs::write(
+        app.join("app/animated.tsx"),
+        "import { useAnimated } from 'react-native-reanimated'\n\nexport default function Animated() { return String(useAnimated()) }\n",
+    )
+    .unwrap();
+    let error = bundle(&app, &options(Platform::Android)).await.unwrap_err();
+    match &error {
+        BuildError::NativeTransform { step, file, reason } => {
+            assert_eq!(*step, "worklets");
+            assert_eq!(file, "node_modules/react-native-reanimated/index.js");
+            for part in ["react-native-worklets", "node_modules, ../node_modules"] {
+                assert!(reason.contains(part), "{reason}");
+            }
+        }
+        other => panic!("expected NativeTransform, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn worklets_package_without_a_version_fails_with_its_name() {
     let (_work, app) = app();

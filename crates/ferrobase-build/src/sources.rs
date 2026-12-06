@@ -50,6 +50,26 @@ pub(crate) fn display(app: &Path, path: &Path) -> String {
     path_from(app, path)
 }
 
+/// The canonical root of the package `name` as Node and the bundler find it from the directory `from`: the
+/// first `<ancestor>/node_modules/<name>` with a `package.json` file. `None` when no ancestor has it.
+///
+/// # Errors
+///
+/// The path that cannot be read and the error, for an error other than not-found.
+pub(crate) fn node_package_root(from: &Path, name: &str) -> Result<Option<PathBuf>, (PathBuf, std::io::Error)> {
+    for dir in from.ancestors() {
+        let candidate = dir.join("node_modules").join(name);
+        let manifest = candidate.join("package.json");
+        match std::fs::metadata(&manifest) {
+            Ok(found) if found.is_file() => return candidate.canonicalize().map(Some).map_err(|error| (candidate, error)),
+            Ok(_) => {}
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
+            Err(error) => return Err((manifest, error)),
+        }
+    }
+    Ok(None)
+}
+
 /// `path` as a relative path from `app` (`../outside/x`), both normalized lexically.
 pub(crate) fn path_from(app: &Path, path: &Path) -> String {
     let (app, path) = (normalize(app), normalize(path));
