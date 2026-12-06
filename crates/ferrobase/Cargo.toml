@@ -32,7 +32,10 @@ nix = { version = "=0.30.1", default-features = false, features = ["resource"] }
 [dev-dependencies]
 rquickjs.workspace = true
 rolldown.workspace = true
-ureq = "2"
+# Plain HTTP to the test server only. Its default features (TLS, gzip) would turn on other features of flate2,
+# which the build of Rolldown's resolver depends on: then a test build and a release build of `ferrobase` share no
+# compiled Rolldown, and CI's release job, which uses the cache of the test build, would build it again on each run.
+ureq = { version = "2", default-features = false }
 ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
 # `test_id`: the fixed ULIDs of the test rows and users.
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
