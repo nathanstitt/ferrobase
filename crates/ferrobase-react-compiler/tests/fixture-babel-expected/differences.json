@@ -43,6 +43,76 @@
             "rust_hash": "730400f06535ec32"
         }
     },
+    "crates/ferrobase-react-compiler/tests/corpus/inline-enum.tsx": {
+        "reason": "The port skips a function with an inline TypeScript `enum` with no diagnostic (oxc_react_compiler 0.143.0, build_hir.rs: `TSEnumDeclaration` sets `skip_compilation`; its HIR cannot hold the enum, and the port rebuilds the body from HIR). The plugin keeps the enum as an unsupported node and compiles the function. The crate lists Badge as skipped with NO_REASON. A user loses only the memoisation of that function; the output is the source and stays correct. Not a version gap: a choice of the Rust port.",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [1, 8], "diagnostics": [["not compiled; the compiler gave no reason", 1, 8]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [], "notes": [] }
+        },
+        "text": {
+            "rust": [2],
+            "babel": [2, 2],
+            "lines": [
+                "rust: export function Badge({ level }: {",
+                "rust: level: number;",
+                "rust: }) {",
+                "babel: export function Badge(t0) {",
+                "babel: const $ = _c(2);",
+                "babel: const { level } = t0;",
+                "rust: return <span>{size}</span>;",
+                "babel: let t1;",
+                "babel: if ($[0] !== size) {",
+                "babel: t1 = <span>{size}</span>;",
+                "babel: $[0] = size;",
+                "babel: $[1] = t1;",
+                "babel: } else {",
+                "babel: t1 = $[1];",
+                "babel: }",
+                "babel: return t1;"
+            ],
+            "rust_hash": "08115890bcba9210"
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/using-declaration.tsx": {
+        "reason": "The port skips a function with a `using` or `await using` declaration with no diagnostic (oxc_react_compiler 0.143.0, build_hir.rs `lower_variable_declaration` sets `skip_compilation`), because the compiler does not keep the disposal. The plugin lowers `using` as `const` and compiles the function; its output has no `using`, so the value is never disposed. The crate lists Locked as skipped with NO_REASON. A user loses only the memoisation of that function; the output keeps `using` and stays correct. Not a version gap: a choice of the Rust port.",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [7, 8], "diagnostics": [["not compiled; the compiler gave no reason", 7, 8]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [], "notes": [] }
+        },
+        "text": {
+            "rust": [2],
+            "babel": [4, 2],
+            "lines": [
+                "rust: export function Locked({ label }: {",
+                "rust: label: string;",
+                "rust: }) {",
+                "rust: using held = lock();",
+                "babel: export function Locked(t0) {",
+                "babel: const $ = _c(4);",
+                "babel: const { label } = t0;",
+                "babel: let t1;",
+                "babel: if ($[0] === Symbol.for(\"react.memo_cache_sentinel\")) {",
+                "babel: t1 = lock();",
+                "babel: $[0] = t1;",
+                "babel: } else {",
+                "babel: t1 = $[0];",
+                "babel: }",
+                "babel: const held = t1;",
+                "rust: return <p>{label}{count}{String(held)}</p>;",
+                "babel: let t2;",
+                "babel: if ($[1] !== count || $[2] !== label) {",
+                "babel: t2 = <p>{label}{count}{String(held)}</p>;",
+                "babel: $[1] = count;",
+                "babel: $[2] = label;",
+                "babel: $[3] = t2;",
+                "babel: } else {",
+                "babel: t2 = $[3];",
+                "babel: }",
+                "babel: return t2;"
+            ],
+            "rust_hash": "d5374a487ce6e232"
+        }
+    },
     "crates/ferrobase-react-compiler/tests/corpus/outlined-callback.ts": {
         "reason": "In a compiled function with no memo cache (the compiler only moves its callbacks out), the crate keeps the return type annotation and Babel removes it; the type has no effect at run time. Not a version gap.",
         "text": {

@@ -31,6 +31,7 @@ crates/ferrobase-react-compiler/tests/corpus/factory.tsx
 crates/ferrobase-react-compiler/tests/corpus/file-no-memo.tsx
 crates/ferrobase-react-compiler/tests/corpus/flow-suppression.tsx
 crates/ferrobase-react-compiler/tests/corpus/generic.tsx
+crates/ferrobase-react-compiler/tests/corpus/inline-enum.tsx
 crates/ferrobase-react-compiler/tests/corpus/jsx-import-source.tsx
 crates/ferrobase-react-compiler/tests/corpus/list.tsx
 crates/ferrobase-react-compiler/tests/corpus/loops.tsx
@@ -45,6 +46,7 @@ crates/ferrobase-react-compiler/tests/corpus/two-components.tsx
 crates/ferrobase-react-compiler/tests/corpus/unused-memo.tsx
 crates/ferrobase-react-compiler/tests/corpus/use-client.tsx
 crates/ferrobase-react-compiler/tests/corpus/use-no-memo.tsx
+crates/ferrobase-react-compiler/tests/corpus/using-declaration.tsx
 crates/ferrobase-react-compiler/tests/corpus/violation-ref.tsx
 crates/ferrobase-react-compiler/tests/corpus/worklet.tsx
 crates/ferrobase-react-compiler/tests/corpus/wrappers.tsx

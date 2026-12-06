@@ -381,6 +381,26 @@
             "memoSlots": 7
         }
     ],
+    "crates/ferrobase-react-compiler/tests/corpus/inline-enum.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                1,
+                8
+            ],
+            "name": "Badge",
+            "memoSlots": 2
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                10,
+                8
+            ],
+            "name": "Plain",
+            "memoSlots": 2
+        }
+    ],
     "crates/ferrobase-react-compiler/tests/corpus/jsx-import-source.tsx": [
         {
             "kind": "compiled",
@@ -543,6 +563,26 @@
                 53
             ],
             "reason": "Skipped due to '[object Object]' directive."
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/using-declaration.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                7,
+                8
+            ],
+            "name": "Locked",
+            "memoSlots": 4
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                13,
+                8
+            ],
+            "name": "Plain",
+            "memoSlots": 2
         }
     ],
     "crates/ferrobase-react-compiler/tests/corpus/violation-ref.tsx": [

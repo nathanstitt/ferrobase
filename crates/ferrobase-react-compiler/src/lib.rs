@@ -31,11 +31,12 @@
 //! # Functions that the compiler does not compile
 //!
 //! Each compile candidate (a function that the compiler takes as a component or a hook) is in exactly one of
-//! these groups: compiled (its output has the memo cache call), skipped ([`Skipped`]), or opted out (a
-//! `"use no memo"` directive, counted). The port skips some functions with no diagnostic (in 0.143.0: a
-//! function with a `using` or `await using` declaration, and a function with an inline TypeScript `enum`);
-//! such a function is skipped with the reason [`NO_REASON`]. A file that already imports the memo cache
-//! function is not compiled again; its functions have the cache call, so they count as compiled.
+//! these groups: compiled (the compiler put its own body into the function; a function with no memo slot has
+//! no cache call), skipped ([`Skipped`]), or opted out (a `"use no memo"` directive, counted). The port skips
+//! some functions with no diagnostic (in 0.143.0: a function with a `using` or `await using` declaration,
+//! and a function with an inline TypeScript `enum`; the Babel plugin compiles both); such a function is
+//! skipped with the reason [`NO_REASON`]. The port does not read a file that already imports the memo cache
+//! function: such a file is [`Outcome::AlreadyCompiled`], with no group for its functions.
 //!
 //! # Suppression comments
 //!
@@ -153,6 +154,10 @@ pub enum Outcome {
         /// The functions that a `"use no memo"` directive kept from the compiler.
         opted_out: usize,
     },
+    /// The compiler changed nothing, because the file imports the memo cache function `c` from
+    /// [`RUNTIME_MODULE`] (a value import): the compiler takes the file as compiled before, and reads none of
+    /// its functions. Each such file is reported one time; no function of it is skipped or counted.
+    AlreadyCompiled,
     /// The file cannot be compiled as a whole: a parse error, a fatal result, or a panic. The caller keeps
     /// the source.
     Failed {
@@ -244,6 +249,10 @@ fn compile_file(name: &str, source: &str, map: bool) -> FileResult {
         Ok(parsed) => parsed.program,
         Err(reason) => return FileResult { outcome: Outcome::Failed { reason }, candidates: Vec::new(), found: Vec::new() },
     };
+    // The port's first check (`has_memo_cache_function_import`): it then returns no output and no diagnostic.
+    if compiled::imports_cache(&program) {
+        return FileResult { outcome: Outcome::AlreadyCompiled, candidates: Vec::new(), found: Vec::new() };
+    }
     // The functions are found in the program as the app wrote it, before the compiler's edit.
     let candidates = candidates::candidates(&program);
     let file_opts_out = group::file_opts_out(&program);
@@ -262,7 +271,6 @@ fn compile_file(name: &str, source: &str, map: bool) -> FileResult {
     if let Some(output) = output {
         output.transform(&mut program);
     }
-    // A file that the compiler compiled before is unchanged, and its functions have the cache call.
     let found = compiled::find(&program, &candidates);
     let is_compiled: Vec<bool> = found.iter().map(|f| f.compiled()).collect();
     let group::Grouped { skipped, notes, opted_out } = group::group(source, file_opts_out, &candidates, &diagnostics, &is_compiled);
@@ -442,11 +450,37 @@ mod tests {
         assert_eq!(place(source, 99), (3, 2), "past the end: the end");
     }
 
+    /// A hook with no memo slot and a `VoidUseMemo` note.
+    const ZERO_SLOT_NOTE: &str = "import { useMemo, useSyncExternalStore } from 'react'\nexport function useOnline() {\n    useMemo(() => 1, [])\n    return useSyncExternalStore(() => () => {}, () => true)\n}\n";
+
+    #[test]
+    fn a_compiled_function_with_no_memo_slot_can_have_a_note() {
+        let Outcome::Compiled { code, skipped, notes, .. } = run("app/x.ts", ZERO_SLOT_NOTE) else { panic!("not compiled") };
+        assert!(!code.contains("_c("), "{code}");
+        assert_eq!(skipped, vec![]);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!((notes[0].line, notes[0].column, notes[0].name.as_deref()), (2, 8, Some("useOnline")));
+    }
+
     #[test]
     fn a_compiled_file_is_unchanged() {
         let Outcome::Compiled { code, .. } = run("app/hello.tsx", COMPONENT) else { panic!("not compiled") };
-        // Its function has the cache call: it is compiled, not skipped.
-        assert_eq!(run("app/hello.tsx", &code), Outcome::Unchanged { skipped: vec![], notes: vec![], opted_out: 0 });
+        assert_eq!(run("app/hello.tsx", &code), Outcome::AlreadyCompiled);
+    }
+
+    #[test]
+    fn a_file_that_imports_the_cache_function_is_already_compiled_with_no_skipped_function() {
+        // A hook with no memo slot has no cache call after the compiler.
+        let hook = "import { useSyncExternalStore } from 'react'\nexport function useOnline() {\n    return useSyncExternalStore(() => () => {}, () => true)\n}\n";
+        let Outcome::Compiled { code, .. } = run("app/x.tsx", &format!("{hook}{COMPONENT}")) else { panic!("not compiled") };
+        assert!(code.contains("_c("), "{code}");
+        let again = run("app/x.tsx", &code);
+        assert_eq!(again, Outcome::AlreadyCompiled);
+        let other_use = format!("import {{ c }} from 'react/compiler-runtime'\n{COMPONENT}");
+        assert_eq!(run("app/x.tsx", &other_use), Outcome::AlreadyCompiled);
+        // A type import of `c` is not the cache function.
+        let type_only = format!("import type {{ c }} from 'react/compiler-runtime'\n{COMPONENT}");
+        assert!(matches!(run("app/x.tsx", &type_only), Outcome::Compiled { .. }));
     }
 
     #[test]
@@ -470,13 +504,11 @@ mod tests {
     /// The inputs of the partition test: the candidate table, this module's sources, and the corpus.
     fn partition_inputs() -> Vec<(String, String)> {
         let mut inputs: Vec<(String, String)> =
-            candidates::tests::TABLE.iter().map(|(source, _)| ("table.tsx".to_string(), (*source).to_string())).collect();
+            candidates::tests::TABLE.iter().map(|(source, ..)| ("table.tsx".to_string(), (*source).to_string())).collect();
         let note = "import { useMemo } from 'react'\nexport function A({ x }) {\n    useMemo(() => f(x), [x])\n    return <p/>\n}\n";
-        for source in [COMPONENT, BAD, note] {
+        for source in [COMPONENT, BAD, note, ZERO_SLOT_NOTE] {
             inputs.push(("module.tsx".to_string(), source.to_string()));
         }
-        let Outcome::Compiled { code, .. } = run("app/hello.tsx", COMPONENT) else { panic!("not compiled") };
-        inputs.push(("compiled.tsx".to_string(), code));
         let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
         let mut paths: Vec<_> = std::fs::read_dir(&corpus)
             .map_or_else(|e| panic!("{e}"), |dir| dir.map(|e| e.map_or_else(|e| panic!("{e}"), |e| e.path())).collect());
@@ -497,7 +529,7 @@ mod tests {
                 Outcome::Compiled { skipped, notes, opted_out, .. } | Outcome::Unchanged { skipped, notes, opted_out } => {
                     (skipped, notes, opted_out)
                 }
-                Outcome::Failed { reason } => panic!("{name}: {reason}"),
+                other => panic!("{name}: {other:?}"),
             };
             let file_opts_out = source.trim_start().starts_with("'use no memo'");
             let mut opted = 0;
@@ -519,7 +551,8 @@ mod tests {
             for note in &notes {
                 let index = candidates.iter().position(|c| place(&source, c.start) == (note.line, note.column));
                 let found = index.map(|index| found[index]);
-                assert!(found.is_some_and(|f| f.cache_call), "{name}: a function with a note has no cache call: {note:?}");
+                // Compiled, with or without a cache call: a function with no memo slot has none.
+                assert!(found.is_some_and(|f| f.replaced), "{name}: a function with a note is not compiled: {note:?}");
             }
             // Each skipped entry with a name is a candidate.
             for entry in skipped.iter().filter(|s| s.name.is_some()) {
@@ -528,6 +561,110 @@ mod tests {
         }
         // Each group is in the inputs.
         assert!(counts.iter().all(|count| *count > 0), "{counts:?}");
+    }
+
+    /// The group of a function, by place.
+    type Groups = std::collections::BTreeMap<(u64, u64), (&'static str, Option<String>)>;
+
+    /// The functions on which the crate and Babel's plugin are known to differ: file, place, the crate's group,
+    /// Babel's group. The reasons are in `tests/fixture-babel-expected/differences.json`.
+    const KNOWN: &[(&str, (u64, u64), &str, &str)] = &[
+        ("crates/ferrobase-react-compiler/tests/corpus/file-no-memo.tsx", (2, 8), "opted-out", "compiled"),
+        ("crates/ferrobase-react-compiler/tests/corpus/file-no-memo.tsx", (5, 8), "opted-out", "compiled"),
+        ("crates/ferrobase-react-compiler/tests/corpus/inline-enum.tsx", (1, 8), "skipped", "compiled"),
+        ("crates/ferrobase-react-compiler/tests/corpus/using-declaration.tsx", (7, 8), "skipped", "compiled"),
+    ];
+
+    /// Babel's groups from its recorded events: `compiled`, `opted-out`, or `skipped` (an error with no
+    /// `compiled` event for the function). A diagnostic of a compiled function is a note, not a group.
+    fn babel_groups(events: &[serde_json::Value]) -> Groups {
+        let at = |e: &serde_json::Value| Some((e["function"][0].as_u64()?, e["function"][1].as_u64()?));
+        let mut groups = Groups::new();
+        for (kind, group) in [("compiled", "compiled"), ("opted-out", "opted-out")] {
+            for event in events.iter().filter(|e| e["kind"] == kind) {
+                let name = event["name"].as_str().map(String::from);
+                groups.insert(at(event).unwrap_or_else(|| panic!("{event}")), (group, name));
+            }
+        }
+        for event in events.iter().filter(|e| matches!(e["kind"].as_str(), Some("error" | "diagnostic" | "pipeline-error"))) {
+            if let Some(place) = at(event) {
+                groups.entry(place).or_insert(("skipped", None));
+            }
+        }
+        groups
+    }
+
+    /// The crate's groups from its result and its candidates only (not from `compiled.rs`): skipped (a named
+    /// entry), opted out (a directive), or else compiled.
+    fn rust_groups(name: &str, source: &str) -> Groups {
+        let FileResult { outcome, candidates, .. } = compile_file(name, source, false);
+        let skipped = match outcome {
+            Outcome::Compiled { skipped, .. } | Outcome::Unchanged { skipped, .. } => skipped,
+            other => panic!("{name}: {other:?}"),
+        };
+        let file_opts_out = source.trim_start().starts_with("'use no memo'");
+        let mut groups = Groups::new();
+        for candidate in &candidates {
+            let (line, column) = place(source, candidate.start);
+            let is_skipped = skipped.iter().any(|s| s.name.is_some() && (s.line, s.column) == (line, column));
+            let group = if is_skipped {
+                "skipped"
+            } else if file_opts_out || candidate.opts_out {
+                "opted-out"
+            } else {
+                "compiled"
+            };
+            groups.insert((line.into(), column.into()), (group, candidate.name.clone()));
+        }
+        groups
+    }
+
+    #[test]
+    fn the_groups_of_the_functions_are_those_of_the_babel_plugin() {
+        let expected = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-babel-expected");
+        let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let read = |path: &std::path::Path| std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let events: serde_json::Value =
+            serde_json::from_str(&read(&expected.join("events.json"))).unwrap_or_else(|e| panic!("events.json: {e}"));
+        let mut used = std::collections::BTreeSet::new();
+        let mut differences = Vec::new();
+        let mut counts = std::collections::BTreeMap::<&str, usize>::new();
+        let files = read(&expected.join("files.txt"));
+        for file in files.lines().filter(|l| !l.is_empty()) {
+            let babel = babel_groups(events[file].as_array().unwrap_or_else(|| panic!("{file}: no events")));
+            let rust = rust_groups(file, &read(&repo.join(file)));
+            // Babel places an opt-out at its directive: the function is the last candidate that starts before.
+            let babel: Groups = babel
+                .into_iter()
+                .map(|(at, group)| match group.0 {
+                    "opted-out" => (rust.range(..=at).next_back().map_or(at, |(start, _)| *start), group),
+                    _ => (at, group),
+                })
+                .collect();
+            let places: std::collections::BTreeSet<_> = babel.keys().chain(rust.keys()).copied().collect();
+            for at in places {
+                let (ours, theirs) = (rust.get(&at), babel.get(&at));
+                let (our_group, their_group) = (ours.map_or("none", |g| g.0), theirs.map_or("none", |g| g.0));
+                if our_group == their_group {
+                    *counts.entry(our_group).or_default() += 1;
+                    // Babel names only the functions that it compiles, and only by their own name.
+                    if let (Some((_, Some(our_name))), Some((_, Some(their_name)))) = (ours, theirs) {
+                        assert_eq!(our_name, their_name, "{file} {at:?}");
+                    }
+                } else if KNOWN.contains(&(file, at, our_group, their_group)) {
+                    used.insert((file, at));
+                } else {
+                    differences.push(format!("{file} {at:?}: the crate {our_group}, Babel {their_group}"));
+                }
+            }
+        }
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
+        for (file, at, ..) in KNOWN {
+            assert!(used.contains(&(*file, *at)), "KNOWN: {file} {at:?} is not a difference");
+        }
+        for group in ["compiled", "skipped", "opted-out"] {
+            assert!(counts.get(group).copied().unwrap_or(0) > 0, "no function is {group}: {counts:?}");
+        }
     }
 
     #[test]

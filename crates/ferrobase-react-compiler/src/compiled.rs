@@ -4,8 +4,11 @@
 //! (see "Functions that the compiler does not compile" in the crate's documentation). Its transform puts the
 //! compiled function into the original function's node, which keeps its span (`ox_replace_function` and
 //! `ox_replace_arrow` in the port's `program.rs`), and the compiled body is a new node with an empty span
-//! (`codegen_reactive_function.rs`). A function of the output is compiled when its body has an empty span, or
-//! when its body has a memo cache call (a file that the compiler compiled before).
+//! (`codegen_reactive_function.rs`). A function of the output is compiled when its body has an empty span. A
+//! compiled function with no memo slot has no cache call, so the cache call does not decide; the tests use it
+//! as a second check.
+//!
+//! A file that imports the cache function is not read by the port at all ([`imports_cache`]).
 use std::collections::HashMap;
 
 use oxc_ast::ast::{
@@ -28,8 +31,14 @@ pub(crate) struct Found {
 impl Found {
     /// The function is compiled.
     pub(crate) fn compiled(self) -> bool {
-        self.replaced || self.cache_call
+        self.replaced
     }
+}
+
+/// The program imports the memo cache function `c` from the runtime module, as a value: the port's
+/// `has_memo_cache_function_import`, after which it compiles nothing.
+pub(crate) fn imports_cache(program: &Program<'_>) -> bool {
+    cache_name(program).is_some()
 }
 
 /// For each of `candidates` (found in the program before the transform), what `program` (after the

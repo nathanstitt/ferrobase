@@ -10,7 +10,8 @@
 //! - `unchanged`: the two compilers change nothing.
 //! - `equal`: the two printed texts are equal.
 //! - `normalised`: the two texts are equal after [`normalise`], and not before.
-//! - `known-difference`: the texts differ after [`normalise`], the two lists of memo cache sizes have one length,
+//! - `known-difference`: the texts differ after [`normalise`], the two lists of memo cache sizes have one length
+//!   (or the functions differ too, so a function is compiled on one side only and `events` records that),
 //!   and `differences.json` records the file's `text` with the two lists, the exact lines that differ, and a hash
 //!   of the crate's normalised output.
 //!
@@ -521,7 +522,12 @@ fn each_file_is_in_one_class_and_the_counts_are_the_recorded_counts() {
                 failures.push(format!("{file}: the crate fails: {reason}"));
                 continue;
             }
+            Outcome::AlreadyCompiled => {
+                failures.push(format!("{file}: the crate takes it as compiled before; take it out of the corpus"));
+                continue;
+            }
         };
+        let events_differ = rust_side != babel_side;
         if rust_side == babel_side {
             *event_counts.entry("equal").or_default() += 1;
         } else if reason_ok && record["events"] == json!({ "rust": rust_side, "babel": babel_side }) {
@@ -570,7 +576,9 @@ fn each_file_is_in_one_class_and_the_counts_are_the_recorded_counts() {
             "equal"
         } else if our_normal == babel_normal {
             "normalised"
-        } else if our_caches.len() == babel_caches.len() && reason_ok && record["text"] == text {
+        } else if (our_caches.len() == babel_caches.len() || events_differ) && reason_ok && record["text"] == text {
+            // Another count of caches is a known difference only when a function is compiled on one side
+            // only, which the file's `events` record also states.
             used.insert((file.clone(), "text"));
             "known-difference"
         } else {

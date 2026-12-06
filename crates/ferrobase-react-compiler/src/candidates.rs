@@ -1205,72 +1205,81 @@ pub(crate) mod tests {
     use oxc_span::SourceType;
 
     use super::candidates;
-    use crate::{Input, Outcome, compile};
+    use crate::{Input, NO_REASON, Outcome, Skipped, compile};
 
-    /// Each source, and the names of its candidates (`""` for no name). Each candidate of the table that the
+    /// Each source, the names of its candidates (`""` for no name), and the names of the candidates that the
+    /// port skips with no diagnostic (it gives them [`crate::NO_REASON`]). Each candidate of the table that the
     /// port compiles has one memo cache, so the count of `_c(` in the output is the port's count of compiled
     /// functions. The names for the Babel plugin's names come from the plugin (`fnName` of its events).
-    pub(crate) const TABLE: &[(&str, &[&str])] = &[
-        ("function Foo() { return <p/> }", &["Foo"]),
-        ("function foo() { return <p/> }", &[]),
-        ("import { useState } from 'react'\nfunction useCount() { const [n] = useState(0); return [n] }", &["useCount"]),
-        ("function useX() { return 1 }", &[]),
-        ("const Foo = () => <p/>", &["Foo"]),
-        ("export const Foo = function () { return <p/> }", &["Foo"]),
-        ("export default function () { return <p/> }", &[]),
-        ("export default function Foo() { return <p/> }", &["Foo"]),
-        ("import { memo } from 'react'\nexport default memo(() => <p/>)", &["default"]),
-        ("export const Screens = { Home: () => <p/>, About: () => <i/> }", &[]),
-        ("export function Point() { return { x: <p/> } }", &[]),
-        ("function Foo(a, b, c) { return <p/> }", &[]),
-        ("function Foo(props, ref) { return <p ref={ref}/> }", &["Foo"]),
-        ("function Foo(props, other) { return <p/> }", &[]),
-        ("function Foo(n: number) { return <p/> }", &[]),
-        ("import { forwardRef } from 'react'\nconst Foo = forwardRef((props, ref) => <p ref={ref}/>)", &["Foo"]),
-        ("function make() { const Inner = () => <p/>; return Inner }", &["Inner"]),
-        ("function make() { return function Inner() { return <p/> } }", &[]),
-        ("function x() { 'use memo'; return <p/> }", &["x"]),
-        ("class A { render() { return <p/> } }", &[]),
-        ("function Outer() { const Inner = () => <p/>; return <Inner/> }", &["Outer"]),
-        ("import React from 'react'\nconst Foo = React.memo(() => <p/>)", &["Foo"]),
-        ("import React from 'react'\nconst Foo = React.forwardRef((props, ref) => <p ref={ref}/>)", &["Foo"]),
+    pub(crate) const TABLE: &[(&str, &[&str], &[&str])] = &[
+        ("function Foo() { return <p/> }", &["Foo"], &[]),
+        ("function foo() { return <p/> }", &[], &[]),
+        ("import { useState } from 'react'\nfunction useCount() { const [n] = useState(0); return [n] }", &["useCount"], &[]),
+        ("function useX() { return 1 }", &[], &[]),
+        ("const Foo = () => <p/>", &["Foo"], &[]),
+        ("export const Foo = function () { return <p/> }", &["Foo"], &[]),
+        ("export default function () { return <p/> }", &[], &[]),
+        ("export default function Foo() { return <p/> }", &["Foo"], &[]),
+        ("import { memo } from 'react'\nexport default memo(() => <p/>)", &["default"], &[]),
+        ("export const Screens = { Home: () => <p/>, About: () => <i/> }", &[], &[]),
+        ("export function Point() { return { x: <p/> } }", &[], &[]),
+        ("function Foo(a, b, c) { return <p/> }", &[], &[]),
+        ("function Foo(props, ref) { return <p ref={ref}/> }", &["Foo"], &[]),
+        ("function Foo(props, other) { return <p/> }", &[], &[]),
+        ("function Foo(n: number) { return <p/> }", &[], &[]),
+        ("import { forwardRef } from 'react'\nconst Foo = forwardRef((props, ref) => <p ref={ref}/>)", &["Foo"], &[]),
+        ("function make() { const Inner = () => <p/>; return Inner }", &["Inner"], &[]),
+        ("function make() { return function Inner() { return <p/> } }", &[], &[]),
+        ("function x() { 'use memo'; return <p/> }", &["x"], &[]),
+        ("class A { render() { return <p/> } }", &[], &[]),
+        ("function Outer() { const Inner = () => <p/>; return <Inner/> }", &["Outer"], &[]),
+        ("import React from 'react'\nconst Foo = React.memo(() => <p/>)", &["Foo"], &[]),
+        ("import React from 'react'\nconst Foo = React.forwardRef((props, ref) => <p ref={ref}/>)", &["Foo"], &[]),
         // A function expression with a name of its own has that name, as in the plugin.
-        ("import { memo } from 'react'\nconst X = memo(function F() { return <p/> })", &["F"]),
-        ("import { memo } from 'react'\nmemo(function F() { return <p/> })", &["F"]),
-        ("const o = { render() { return <p/> } }", &[]),
-        ("const o = { make() { const Inner = () => <p/>; return Inner } }", &["Inner"]),
-        ("export default () => <p/>", &[]),
-        ("function Foo() { 'use no memo'; return <p/> }", &["Foo"]),
-        ("import React from 'react'\nfunction useCount() { const [n] = React.useState(0); return [n] }", &["useCount"]),
-        ("import { useState } from 'react'\nfunction useCount() { const n = useState?.(0); return [n] }", &[]),
+        ("import { memo } from 'react'\nconst X = memo(function F() { return <p/> })", &["F"], &[]),
+        ("import { memo } from 'react'\nmemo(function F() { return <p/> })", &["F"], &[]),
+        ("const o = { render() { return <p/> } }", &[], &[]),
+        ("const o = { make() { const Inner = () => <p/>; return Inner } }", &["Inner"], &[]),
+        ("export default () => <p/>", &[], &[]),
+        ("function Foo() { 'use no memo'; return <p/> }", &["Foo"], &[]),
+        ("import React from 'react'\nfunction useCount() { const [n] = React.useState(0); return [n] }", &["useCount"], &[]),
+        ("import { useState } from 'react'\nfunction useCount() { const n = useState?.(0); return [n] }", &[], &[]),
         // JSX only in a parameter default: a candidate that the compiler skips with a diagnostic.
-        ("function Foo({ icon = <p/> }) { return icon }", &["Foo"]),
-        ("function A() { return <p/> }\nfunction B() { return <i/> }", &["A", "B"]),
+        ("function Foo({ icon = <p/> }) { return icon }", &["Foo"], &[]),
+        ("function A() { return <p/> }\nfunction B() { return <i/> }", &["A", "B"], &[]),
         // The name `default` is only for the value of `export default`, not for a later statement.
-        ("export default {a: 1}\nregister(memo(() => <p>{r.current = 1}</p>))", &[""]),
-        ("export default {a: 1}\nregister(memo(() => <p/>))", &[""]),
-        ("export default {a: 1}\nmemo(() => <p/>)", &[""]),
-        ("export default interface P {}\nmemo(() => <p/>)", &[""]),
-        ("import { memo } from 'react'\nexport default memo(function () { return <p/> })", &["default"]),
-        ("import { memo } from 'react'\nexport default wrap(memo(() => <p/>))", &[""]),
+        ("export default {a: 1}\nregister(memo(() => <p>{r.current = 1}</p>))", &[""], &[]),
+        ("export default {a: 1}\nregister(memo(() => <p/>))", &[""], &[]),
+        ("export default {a: 1}\nmemo(() => <p/>)", &[""], &[]),
+        ("export default interface P {}\nmemo(() => <p/>)", &[""], &[]),
+        ("import { memo } from 'react'\nexport default memo(function () { return <p/> })", &["default"], &[]),
+        ("import { memo } from 'react'\nexport default wrap(memo(() => <p/>))", &[""], &[]),
         // The port skips these with no diagnostic: `using` and an inline `enum`.
-        ("function useThing() { using r = useOpen(); return [r.x] }\nfunction Foo() { return <p/> }", &["useThing", "Foo"]),
-        ("function Foo() { enum E { A } return <p>{E.A}</p> }", &["Foo"]),
+        ("function useThing() { using r = useOpen(); return [r.x] }\nfunction Foo() { return <p/> }", &["useThing", "Foo"], &["useThing"]),
+        ("function Foo() { enum E { A } return <p>{E.A}</p> }", &["Foo"], &["Foo"]),
     ];
 
+    /// Compares the candidates with what the port did: each candidate that the port did not compile has a
+    /// diagnostic, is opted out, or is in the row's list of silent skips; and the silent skips are exactly
+    /// that list. A discovery that is too wide makes a candidate that the port does not compile and that has
+    /// no diagnostic: a silent skip that the row does not list.
     #[test]
     fn the_candidates_are_the_functions_that_the_port_compiles() {
-        for (source, names) in TABLE {
+        for (source, names, silent) in TABLE {
             let allocator = Allocator::default();
             let program = Parser::new(&allocator, source, SourceType::tsx()).parse().program;
             let ours: Vec<_> = candidates(&program).into_iter().map(|c| c.name.unwrap_or_default()).collect();
             assert_eq!(ours, *names, "ours: {source}");
-            let (caches, not_compiled) = match compile(&Input { name: "x.tsx", source, map: false }) {
-                Outcome::Compiled { code, skipped, opted_out, .. } => (code.matches("_c(").count(), skipped.len() + opted_out),
-                Outcome::Unchanged { skipped, opted_out, .. } => (0, skipped.len() + opted_out),
-                Outcome::Failed { reason } => panic!("{source}: {reason}"),
+            let (caches, skipped, opted_out) = match compile(&Input { name: "x.tsx", source, map: false }) {
+                Outcome::Compiled { code, skipped, opted_out, .. } => (code.matches("_c(").count(), skipped, opted_out),
+                Outcome::Unchanged { skipped, opted_out, .. } => (0, skipped, opted_out),
+                other => panic!("{source}: {other:?}"),
             };
-            assert_eq!(caches, names.len() - not_compiled, "the port: {source}");
+            let no_reason = |entry: &&Skipped| entry.diagnostics.iter().any(|d| d.reason == NO_REASON);
+            let found_silent: Vec<_> = skipped.iter().filter(no_reason).map(|s| s.name.clone().unwrap_or_default()).collect();
+            assert_eq!(found_silent, *silent, "the silent skips: {source}");
+            let with_reason = skipped.iter().filter(|entry| !no_reason(entry)).count();
+            assert_eq!(caches, names.len() - with_reason - opted_out - silent.len(), "the port: {source}");
         }
     }
 }
