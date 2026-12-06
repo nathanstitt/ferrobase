@@ -8,12 +8,13 @@ on:
 concurrency:
     group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
     cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-# Independent parts run at the same time: the Rust tests in two parts, the release build, and the build numbers. The
+# Independent parts run at the same time: the Rust tests in three parts, the release build, and the build numbers. The
 # client and browser tests take the release binary of their platform from the `release` job (an artifact), so that it
 # is built once for each platform.
 #
-# The jobs that build the ferrobase binary (the Rust tests of the part `rest`, `release` and `build-numbers`) first
-# get the Hermes compiler that the binary embeds (tools/build-hermesc.sh), with the stamp that
+# The jobs that build the ferrobase binary (the Rust tests of the part `rest`, `release` and `build-numbers`) and the
+# tests of ferrobase-build (part `build`, its native tests run the compiler) first get the Hermes compiler that the
+# binary embeds (tools/build-hermesc.sh), with the stamp that
 # crates/ferrobase/build.rs watches. The compiler is cached for each platform. The key holds the hash of the
 # script, which pins the Hermes tag and commit: a new Hermes version or a changed script makes a new cache. The
 # cache step is after rust-cache: rust-cache restores target/ first, and at the end of the job it deletes the files
@@ -28,8 +29,9 @@ jobs:
             fail-fast: false
             matrix:
                 os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
-                # The tests of ferrobase-sync (its property tests run for minutes), and the tests of every other crate.
-                part: [sync, rest]
+                # The tests of ferrobase-sync (its property tests run for minutes), the tests of ferrobase-build (its
+                # web and native bundle tests run for minutes), and the tests of every other crate.
+                part: [sync, build, rest]
         runs-on: ${{ matrix.os }}
         timeout-minutes: 60
         env:
@@ -44,8 +46,9 @@ jobs:
             - uses: Swatinem/rust-cache@v2
               with:
                   key: ${{ matrix.part }}
+            # The ferrobase binary (part `rest`) embeds the compiler; the native tests of ferrobase-build run it.
             - uses: actions/cache@v4
-              if: matrix.part == 'rest'
+              if: matrix.part != 'sync'
               id: hermesc-cache
               with:
                   path: |
@@ -53,7 +56,7 @@ jobs:
                       target/hermesc/hermesc.stamp
                   key: hermesc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/build-hermesc.sh') }}
             - name: Build the Hermes compiler
-              if: matrix.part == 'rest'
+              if: matrix.part != 'sync'
               env:
                   CACHE_HIT: ${{ steps.hermesc-cache.outputs.cache-hit }}
               run: |
@@ -73,37 +76,43 @@ jobs:
               env:
                   CARGO_BUILD_WARNINGS: deny
             - uses: pnpm/action-setup@v4
-              if: matrix.part == 'rest'
+              if: matrix.part != 'sync'
               with:
                   version: 12
             - uses: actions/setup-node@v4
-              if: matrix.part == 'rest'
+              if: matrix.part != 'sync'
               with:
                   node-version: 22
-            # The build tests read the client's schema module, the example app, the uniwind fixture (uniwind and
-            # Tailwind for the uniwind adapter check in crates/ferrobase-build/tests/tailwind.rs) and the native e2e
-            # fixture (its bundle test in crates/ferrobase-build/tests/native.rs; CI builds no native binary).
+            # The build tests (part `build`) and the build tests of the ferrobase crate (part `rest`) read the client
+            # with its @tanstack/db, the example app and the uniwind fixture (uniwind and Tailwind). Only the native
+            # bundle test of crates/ferrobase-build/tests/native.rs reads the native e2e fixture (CI builds no native
+            # binary).
             - run: pnpm install --frozen-lockfile
-              if: matrix.part == 'rest'
+              if: matrix.part != 'sync'
               working-directory: client
             - run: pnpm install --frozen-lockfile
-              if: matrix.part == 'rest'
+              if: matrix.part != 'sync'
               working-directory: example
             - run: pnpm install --frozen-lockfile
-              if: matrix.part == 'rest'
+              if: matrix.part != 'sync'
               working-directory: crates/ferrobase-build/tests/fixture-uniwind
             - run: pnpm install --frozen-lockfile
-              if: matrix.part == 'rest'
+              if: matrix.part == 'build'
               working-directory: e2e-native/fixture
-            # The output of the tests also goes to a log, for the __eh_frame check.
-            - run: |
+            # The output of the tests also goes to a log, for the __eh_frame check. One step for all parts: an unknown
+            # part fails, so no part can pass with no tests.
+            - name: cargo test
+              env:
+                  PART: ${{ matrix.part }}
+              run: |
                   set -o pipefail
-                  cargo test -p ferrobase-sync 2>&1 | tee cargo-test.log
-              if: matrix.part == 'sync'
-            - run: |
-                  set -o pipefail
-                  cargo test --workspace --exclude ferrobase-sync 2>&1 | tee cargo-test.log
-              if: matrix.part == 'rest'
+                  case "$PART" in
+                      sync) packages="-p ferrobase-sync" ;;
+                      build) packages="-p ferrobase-build" ;;
+                      rest) packages="--workspace --exclude ferrobase-sync --exclude ferrobase-build" ;;
+                      *) echo "error: no packages for the part $PART" >&2; exit 1 ;;
+                  esac
+                  cargo test $packages 2>&1 | tee cargo-test.log
             - name: No __eh_frame warning of the macOS linker
               if: runner.os == 'macOS'
               run: |
