@@ -341,7 +341,7 @@ pub async fn serve(
     let ready = serde_json::json!({"event": "ready", "url": url, "seq": seq, "buildId": build_id});
     println!("{ready}");
     std::io::stdout().flush()?;
-    axum::serve(listener, http::app_router(hub, site)).await?;
+    axum::serve(ferrobase_sync::server::listener(listener), http::app_router(hub, site)).await?;
     Ok(())
 }
 

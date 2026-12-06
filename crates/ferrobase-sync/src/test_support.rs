@@ -20,7 +20,7 @@ use ferrobase_migrate::{create_statements, run_statements};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config, tungstenite::Message};
 
 use crate::{
     limits::{HubConfig, Limits},
@@ -786,7 +786,7 @@ fn test_schema(schema_json: &str) -> Schema {
 async fn listen(hub: &Arc<Hub>) -> (u16, tokio::task::JoinHandle<std::io::Result<()>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    (port, tokio::spawn(axum::serve(listener, router(hub.clone())).into_future()))
+    (port, tokio::spawn(axum::serve(crate::server::listener(listener), router(hub.clone())).into_future()))
 }
 
 async fn start_with_options(
@@ -800,7 +800,10 @@ async fn start_with_options(
 ) -> TestServer {
     let dir = tempfile::tempdir().unwrap();
     let tombstone_retention = tombstone_retention.unwrap_or(ferrobase_data::DEFAULT_TOMBSTONE_RETENTION);
-    let options = Options { hooks, on_commit: hub.on_commit(), write_key_retention, tombstone_retention, clock: clock.clone() };
+    // The commits do not wait for the disk: a test that races its writer against the change feed (dependent_stress.rs)
+    // needs the commit rate of the code, not of the machine's disk (an ARM runner's disk gave it about 1 in 20 of it).
+    let options =
+        Options { hooks, on_commit: hub.on_commit(), write_key_retention, tombstone_retention, clock: clock.clone(), wait_for_disk: false };
     let schema = test_schema(schema_json);
     let mut statements = Vec::new();
     for name in schema.collections.keys() {
@@ -902,6 +905,7 @@ impl TestServer {
             on_commit: hub.on_commit(),
             tombstone_retention: reopen.tombstone_retention,
             clock: reopen.clock.clone(),
+            wait_for_disk: false,
             ..Options::default()
         };
         let database = Arc::new(Database::open(&data, test_schema(&reopen.schema_json), options).unwrap());
@@ -947,9 +951,10 @@ impl Drop for Client {
 }
 
 impl Client {
-    /// Opens the socket and sends nothing.
+    /// Opens the socket and sends nothing. The socket has `TCP_NODELAY`, as the sockets of browsers and of Node have:
+    /// with Nagle's algorithm a frame can wait for the server's delayed acknowledgement of the one before it.
     pub async fn connect_raw(port: u16) -> Client {
-        let (socket, _) = connect_async(format!("ws://127.0.0.1:{port}/ws")).await.unwrap();
+        let (socket, _) = connect_async_with_config(format!("ws://127.0.0.1:{port}/ws"), None, true).await.unwrap();
         Client { socket, backlog: VecDeque::new() }
     }
 
@@ -969,7 +974,7 @@ impl Client {
         if let Some(origin) = origin {
             request.headers_mut().insert("Origin", origin.parse().unwrap());
         }
-        match connect_async(request).await {
+        match connect_async_with_config(request, None, true).await {
             Ok((socket, _)) => Ok(Client { socket, backlog: VecDeque::new() }),
             Err(Error::Http(response)) => Err(response.status().as_u16()),
             Err(other) => panic!("unexpected error {other:?}"),

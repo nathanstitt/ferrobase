@@ -197,6 +197,11 @@ pub struct Options {
     pub write_key_retention: Duration,
     /// The time of the writer ([`SystemClock`]); a test gives its own.
     pub clock: Arc<dyn Clock>,
+    /// Each commit waits until the disk has it (SQLite's `synchronous = FULL`), the default. `false` gives
+    /// `synchronous = OFF`: a commit does not wait for the disk, and a crash of the operating system or a power
+    /// loss can lose the last commits (a crash of the process loses none). For tests only, whose commit rate must
+    /// not depend on the disk of the machine: the server always waits.
+    pub wait_for_disk: bool,
 }
 
 impl Default for Options {
@@ -207,6 +212,7 @@ impl Default for Options {
             tombstone_retention: DEFAULT_TOMBSTONE_RETENTION,
             write_key_retention: DEFAULT_WRITE_KEY_RETENTION,
             clock: Arc::new(SystemClock),
+            wait_for_disk: true,
         }
     }
 }
@@ -1509,7 +1515,7 @@ fn writer_loop(
     commands: mpsc::Receiver<WriterCommand>,
     options: Options,
 ) {
-    let Options { hooks, on_commit, tombstone_retention, write_key_retention, clock } = options;
+    let Options { hooks, on_commit, tombstone_retention, write_key_retention, clock, wait_for_disk: _ } = options;
     // The factory must run here, on this thread.
     let mut hooks = hooks();
     // The time of the last trim; `None` until the first, so the first write batch trims.
@@ -2181,10 +2187,15 @@ impl Database {
         let data_dir = dir.to_path_buf();
         let schema = Arc::new(schema);
         let writer_schema = schema.clone();
+        let wait_for_disk = options.wait_for_disk;
         let writer_thread = std::thread::Builder::new()
             .name("ferrobase-writer".into())
             .spawn(move || {
                 let opened = open_writer_connection(&data_dir).and_then(|conn| {
+                    if !wait_for_disk {
+                        conn.execute_batch("PRAGMA synchronous = OFF")
+                            .map_err(|source| OpenError::Setup { path: db_path(&data_dir), source })?;
+                    }
                     let columns = load_columns(&conn, &writer_schema).map_err(OpenError::Columns)?;
                     Ok((conn, columns))
                 });
@@ -3129,6 +3140,20 @@ impl Drop for Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_commit_waits_for_the_disk_unless_the_options_say_otherwise() {
+        let synchronous = |options: Options| {
+            let dir = tempfile::tempdir().unwrap();
+            let schema =
+                Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":3,"collections":{}}"#).unwrap();
+            let db = Database::open(dir.path(), schema, options).unwrap();
+            db.with_writer(|conn| conn.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0)).unwrap()).unwrap()
+        };
+        // 2 is FULL, 0 is OFF.
+        assert_eq!(synchronous(Options::default()), 2);
+        assert_eq!(synchronous(Options { wait_for_disk: false, ..Options::default() }), 0);
+    }
 
     #[test]
     fn the_writer_and_each_reader_enforce_foreign_keys() {
