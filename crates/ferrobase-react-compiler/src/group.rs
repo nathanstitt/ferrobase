@@ -16,8 +16,8 @@ use oxc_ast::ast::Program;
 use oxc_diagnostics::{Diagnostics, LabeledSpan};
 
 use crate::{
-    CompilerDiagnostic, Note, Skipped,
-    candidates::{Candidate, OPT_OUT_DIRECTIVES, candidates},
+    CompilerDiagnostic, NO_REASON, Note, Skipped,
+    candidates::{Candidate, OPT_OUT_DIRECTIVES},
     place,
 };
 
@@ -71,20 +71,25 @@ impl<'c> Entries<'c> {
     }
 }
 
-/// The skipped functions, the notes and the count of opted-out functions of `program`, the pristine program
-/// that the compiler read.
+/// The file has an opt-out directive at its top.
+pub(crate) fn file_opts_out(program: &Program<'_>) -> bool {
+    program.directives.iter().any(|d| OPT_OUT_DIRECTIVES.contains(&d.expression.value.as_str()))
+}
+
+/// The skipped functions, the notes and the count of opted-out functions of a file. `candidates` are the
+/// candidates of the program that the compiler read, and `compiled` tells for each whether the output has it
+/// compiled.
 ///
 /// In a file with an opt-out directive at its top, each candidate is opted out and no diagnostic is kept.
-/// A diagnostic outside each candidate, or with no place, is an entry of its own with no name.
-pub(crate) fn group(source: &str, program: &Program<'_>, diagnostics: &Diagnostics) -> Grouped {
-    let candidates = candidates(program);
-    let file_opts_out = program.directives.iter().any(|d| OPT_OUT_DIRECTIVES.contains(&d.expression.value.as_str()));
+/// A diagnostic outside each candidate, or with no place, is an entry of its own with no name. A candidate
+/// that is not compiled, not opted out, and has no diagnostic is skipped with the reason [`NO_REASON`].
+pub(crate) fn group(source: &str, file_opts_out: bool, candidates: &[Candidate], diagnostics: &Diagnostics, compiled: &[bool]) -> Grouped {
     if file_opts_out {
         return Grouped { opted_out: candidates.len(), ..Grouped::default() };
     }
     let opted_out = candidates.iter().filter(|candidate| candidate.opts_out).count();
 
-    let (mut skipped, mut notes) = (Entries::new(&candidates), Entries::new(&candidates));
+    let (mut skipped, mut notes) = (Entries::new(candidates), Entries::new(candidates));
     for diagnostic in diagnostics.iter() {
         let offset = diagnostic.labels.first().map(LabeledSpan::offset);
         let candidate = offset.and_then(|offset| candidates.iter().position(|unit| unit.start <= offset && offset < unit.end));
@@ -96,6 +101,13 @@ pub(crate) fn group(source: &str, program: &Program<'_>, diagnostics: &Diagnosti
         let entries = if diagnostic.message.starts_with(EVENT_PREFIX) { &mut notes } else { &mut skipped };
         entries.add(source, candidate, found);
     }
+    for (index, candidate) in candidates.iter().enumerate() {
+        let silent = !candidate.opts_out && !compiled.get(index).copied().unwrap_or(false) && skipped.by_candidate[index].is_none();
+        if silent {
+            let (line, column) = place(source, candidate.start);
+            skipped.add(source, Some(index), CompilerDiagnostic { line, column, reason: NO_REASON.to_string() });
+        }
+    }
     Grouped { skipped: skipped.finish(), notes: notes.finish(), opted_out }
 }
 
@@ -106,8 +118,8 @@ mod tests {
     use oxc_parser::Parser;
     use oxc_span::{SourceType, Span};
 
-    use super::{Grouped, group};
-    use crate::{CompilerDiagnostic, Skipped};
+    use super::{Grouped, file_opts_out, group};
+    use crate::{CompilerDiagnostic, Skipped, candidates::candidates};
 
     #[test]
     fn a_diagnostic_outside_each_function_or_with_no_place_is_an_entry_with_no_name() {
@@ -124,8 +136,9 @@ mod tests {
         .into();
         let at = |line, column, reason: &str| CompilerDiagnostic { line, column, reason: reason.to_string() };
         let hello = |reason| Skipped { line: 2, column: 8, name: Some("Hello".to_string()), diagnostics: vec![at(3, 8, reason)] };
+        let candidates = candidates(&program);
         assert_eq!(
-            group(source, &program, &diagnostics),
+            group(source, file_opts_out(&program), &candidates, &diagnostics, &[false]),
             Grouped {
                 skipped: vec![
                     Skipped { line: 0, column: 0, name: None, diagnostics: vec![at(0, 0, "with no place")] },

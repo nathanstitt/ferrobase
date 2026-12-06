@@ -282,6 +282,37 @@
             "memoSlots": 5
         }
     ],
+    "crates/ferrobase-react-compiler/tests/corpus/eslint-disable-file.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                4,
+                8
+            ],
+            "name": "Counter",
+            "memoSlots": 5
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                12,
+                8
+            ],
+            "name": "Label",
+            "memoSlots": 2
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/eslint-disable-next-line.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                4,
+                8
+            ],
+            "name": "Toggle",
+            "memoSlots": 5
+        }
+    ],
     "crates/ferrobase-react-compiler/tests/corpus/factory.tsx": [
         {
             "kind": "compiled",
@@ -310,6 +341,32 @@
                 8
             ],
             "name": "Second",
+            "memoSlots": 2
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/flow-suppression.tsx": [
+        {
+            "kind": "error",
+            "function": [
+                3,
+                8
+            ],
+            "category": "Suppression",
+            "reason": "React Compiler has skipped optimizing this component because one or more React rule violations were reported by Flow",
+            "places": [
+                [
+                    4,
+                    5
+                ]
+            ]
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                9,
+                8
+            ],
+            "name": "Plain",
             "memoSlots": 2
         }
     ],

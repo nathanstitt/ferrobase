@@ -16,8 +16,8 @@
 //!
 //! A pragma comment that changes the build (`@jsx…`, `@flow`) must be in both outputs or in neither.
 //!
-//! The functions. For each file, a summary of each side: the functions skipped (with the categories and the
-//! places of their diagnostics), the notes of the functions that were compiled, and the count of opted-out
+//! The functions. For each file, a summary of each side: the functions skipped (with the category and the
+//! place of each diagnostic), the notes of the functions that were compiled, and the count of opted-out
 //! functions (see [`babel_summary`] and [`rust_summary`]). Each file is in one events class: `equal`, or
 //! `known-difference` when `differences.json` records the file's `events` as the two summaries.
 //!
@@ -28,9 +28,9 @@ use std::{
 };
 
 use ferrobase_react_compiler::{COMPILER_CRATE, COMPILER_VERSION, Input, Outcome, Skipped, compile, reprint};
-use oxc_allocator::Allocator;
-use oxc_ast::ast::{BindingIdentifier, EmptyStatement, IdentifierReference};
-use oxc_ast_visit::Visit;
+use oxc_allocator::{Allocator, Vec as ArenaVec};
+use oxc_ast::ast::{BindingIdentifier, IdentifierReference, Statement};
+use oxc_ast_visit::{Visit, walk};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
 use serde_json::{Value, json};
@@ -74,20 +74,25 @@ fn json(path: &Path) -> Value {
     serde_json::from_str(&read(path)).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
-/// The files of [`ROOTS`] that the tool takes: `.ts` and `.tsx`, not `.d.ts`, no `node_modules`; sorted.
-fn scan() -> Vec<String> {
-    fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
-        for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
-            let path = entry.unwrap_or_else(|e| panic!("{}: {e}", dir.display())).path();
-            if path.is_dir() {
-                if path.file_name().is_some_and(|name| name != "node_modules") {
-                    walk(&path, found);
-                }
-            } else {
-                found.push(path);
+/// The files under `dir`, with no `node_modules` directory and no symbolic link.
+fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+        let entry = entry.unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+        // The type of the entry itself: a symbolic link is neither a directory nor a file, as in the tool.
+        let kind = entry.file_type().unwrap_or_else(|e| panic!("{}: {e}", entry.path().display()));
+        let path = entry.path();
+        if kind.is_dir() {
+            if path.file_name().is_some_and(|name| name != "node_modules") {
+                walk(&path, found);
             }
+        } else if kind.is_file() {
+            found.push(path);
         }
     }
+}
+
+/// The files of [`ROOTS`] that the tool takes: `.ts` and `.tsx`, not `.d.ts`, no `node_modules`; sorted.
+fn scan() -> Vec<String> {
     let mut files = Vec::new();
     for root in ROOTS {
         let mut found = Vec::new();
@@ -141,8 +146,14 @@ fn is_temp(name: &str) -> bool {
 }
 
 impl<'a> Visit<'a> for Normalisable {
-    fn visit_empty_statement(&mut self, it: &EmptyStatement) {
-        self.empty.push(it.span);
+    // Only an item of a list of statements: an empty statement that is the body of `while`, `for` or `if` is
+    // code, and the text does not parse without it.
+    fn visit_statements(&mut self, it: &ArenaVec<'a, Statement<'a>>) {
+        self.empty.extend(it.iter().filter_map(|statement| match statement {
+            Statement::EmptyStatement(empty) => Some(empty.span),
+            _ => None,
+        }));
+        walk::walk_statements(self, it);
     }
     fn visit_binding_identifier(&mut self, it: &BindingIdentifier<'a>) {
         if is_temp(&it.name) {
@@ -158,7 +169,8 @@ impl<'a> Visit<'a> for Normalisable {
 
 /// Two changes that do not change what the code does, made on the syntax tree of a text of [`reprint`], and
 /// printed again by [`reprint`]. Text in a string, a template or a comment does not change.
-/// 1. An empty statement is removed. Babel's plugin puts one before some `try` blocks.
+/// 1. An empty statement that is an item of a list of statements (a block, a function body, a `case`, the
+///    program) is removed. Babel's plugin puts one before some `try` blocks.
 /// 2. Each name `_temp`, `_temp<digits>` (a callback that the compiler moved out to module level) becomes
 ///    `_temp_<k>`, with `k` the order of its first place in the text. The two compilers number these names in
 ///    another way.
@@ -234,23 +246,25 @@ fn line_diff(rust: &str, babel: &str) -> Vec<String> {
     diff
 }
 
-/// A skipped function in a summary: its place, and the categories and the places of its diagnostics.
-type SkippedSummary = BTreeMap<(u64, u64), (BTreeSet<String>, BTreeSet<(u64, u64)>)>;
+/// A diagnostic in a summary: `(category, line, column)`.
+type Diagnostic = (String, u64, u64);
+/// A skipped function in a summary: its place, and its diagnostics.
+type SkippedSummary = BTreeMap<(u64, u64), BTreeSet<Diagnostic>>;
 
-/// One side's functions, as JSON: `opted_out` (a count), `skipped` (each function with the categories and the
-/// places of its diagnostics), `notes` (each diagnostic of a function that was compiled, or of no function, as
-/// `[category, line, column]`). All lists are sorted, with no repeats: Babel gives one event for each place of a
-/// diagnostic, the crate one diagnostic with each place.
-fn summary(opted_out: u64, skipped: &SkippedSummary, notes: &BTreeSet<(String, u64, u64)>) -> Value {
+fn diagnostics_json(diagnostics: &BTreeSet<Diagnostic>) -> Vec<Value> {
+    diagnostics.iter().map(|(category, line, column)| json!([category, line, column])).collect()
+}
+
+/// One side's functions, as JSON: `opted_out` (a count), `skipped` (each function with its diagnostics), `notes`
+/// (each diagnostic of a function that was compiled, or of no function). A diagnostic is `[category, line,
+/// column]`. All lists are sorted, with no repeats: Babel gives one event for each place of a diagnostic, the
+/// crate one diagnostic with each place.
+fn summary(opted_out: u64, skipped: &SkippedSummary, notes: &BTreeSet<Diagnostic>) -> Value {
     let skipped: Vec<Value> = skipped
         .iter()
-        .map(|((line, column), (categories, places))| {
-            let places: Vec<[u64; 2]> = places.iter().map(|&(l, c)| [l, c]).collect();
-            json!({ "function": [line, column], "categories": categories, "places": places })
-        })
+        .map(|((line, column), diagnostics)| json!({ "function": [line, column], "diagnostics": diagnostics_json(diagnostics) }))
         .collect();
-    let notes: Vec<Value> = notes.iter().map(|(category, line, column)| json!([category, line, column])).collect();
-    json!({ "opted_out": opted_out, "skipped": skipped, "notes": notes })
+    json!({ "opted_out": opted_out, "skipped": skipped, "notes": diagnostics_json(notes) })
 }
 
 fn place(value: &Value) -> Option<(u64, u64)> {
@@ -269,17 +283,15 @@ fn babel_summary(file: &str, events: &[Value]) -> Value {
         match event["kind"].as_str() {
             Some("compiled") => {}
             Some("opted-out") => opted_out += 1,
-            Some("error" | "diagnostic" | "pipeline-error") => match place(&event["function"]) {
-                Some(function) if !compiled.contains(&function) => {
-                    let entry = skipped.entry(function).or_default();
-                    entry.0.insert(category);
-                    entry.1.extend(places);
+            Some("error" | "diagnostic" | "pipeline-error") => {
+                // A diagnostic with no place is at (0, 0), as in the crate.
+                let places = if places.is_empty() { vec![(0, 0)] } else { places };
+                let found = places.into_iter().map(|(line, column)| (category.clone(), line, column));
+                match place(&event["function"]) {
+                    Some(function) if !compiled.contains(&function) => skipped.entry(function).or_default().extend(found),
+                    _ => notes.extend(found),
                 }
-                _ if places.is_empty() => {
-                    notes.insert((category, 0, 0));
-                }
-                _ => notes.extend(places.into_iter().map(|(line, column)| (category.clone(), line, column))),
-            },
+            }
             _ => panic!("{file}: an event of a kind that the test does not know: {event}"),
         }
     }
@@ -302,8 +314,7 @@ fn rust_summary(skipped: &[Skipped], notes: &[Skipped], opted_out: usize) -> Val
         }
         let function = functions.entry((entry.line.into(), entry.column.into())).or_default();
         for diagnostic in &entry.diagnostics {
-            function.0.insert(category(&diagnostic.reason));
-            function.1.insert((diagnostic.line.into(), diagnostic.column.into()));
+            function.insert((category(&diagnostic.reason), diagnostic.line.into(), diagnostic.column.into()));
         }
     }
     for entry in notes.iter().chain(skipped.iter().filter(|entry| entry.name.is_none())) {
@@ -333,6 +344,65 @@ fn the_normalisation_changes_only_empty_statements_and_temp_names() {
     let string = "const b = \"_temp1\";\nconst c = `${_temp1}_temp1`;\n";
     assert_eq!(normalise(name, string), "const b = \"_temp1\";\nconst c = `${_temp_0}_temp1`;\n");
     assert_eq!(line_diff("a\nb\nc\n", "a\nx\nc\n"), ["rust: b", "babel: x"]);
+}
+
+#[test]
+fn an_empty_statement_that_is_the_body_of_a_statement_stays() {
+    let name = "app/a.tsx";
+    assert_ne!(normalise(name, "while (x);\nf();\n"), normalise(name, "while (x) f();\n"));
+    assert_eq!(normalise(name, "if (a) ; else b();\n"), reprint(name, "if (a) ; else b();\n").unwrap_or_default());
+    assert_eq!(normalise(name, "for (;;) ;\n"), reprint(name, "for (;;) ;\n").unwrap_or_default());
+    // In a list of statements (a block, a function body, a case, the program) it goes.
+    let listed = "function f() {\n\t;\n\tswitch (a) {\n\t\tcase 1:\n\t\t;\n\t\tg();\n\t}\n\t{ ; }\n}\n;\n";
+    let bare = "function f() {\n\tswitch (a) {\n\t\tcase 1:\n\t\tg();\n\t}\n\t{}\n}\n";
+    assert_eq!(normalise(name, listed), normalise(name, bare));
+}
+
+#[test]
+fn a_skipped_function_pairs_each_category_with_its_place() {
+    let event = |category: &str, line: u64| json!({ "kind": "error", "function": [1, 1], "category": category, "places": [[line, 1]] });
+    let babel = babel_summary("a.tsx", &[event("Refs", 2), event("Refs", 3), event("Hooks", 4)]);
+    let diagnostic = |category: &str, line: u32| ferrobase_react_compiler::CompilerDiagnostic {
+        line,
+        column: 1,
+        reason: format!("[ReactCompiler] {category}: a reason"),
+    };
+    let skipped = |diagnostics| vec![Skipped { line: 1, column: 1, name: Some("A".to_string()), diagnostics }];
+    let rust_other = rust_summary(&skipped(vec![diagnostic("Refs", 2), diagnostic("Hooks", 3), diagnostic("Hooks", 4)]), &[], 0);
+    assert_ne!(babel, rust_other);
+    let rust_same = rust_summary(&skipped(vec![diagnostic("Refs", 2), diagnostic("Refs", 3), diagnostic("Hooks", 4)]), &[], 0);
+    assert_eq!(babel, rust_same);
+}
+
+/// Makes a symbolic link at `link` to `target`.
+fn symlink(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(target, link);
+    #[cfg(windows)]
+    let made =
+        if target.is_dir() { std::os::windows::fs::symlink_dir(target, link) } else { std::os::windows::fs::symlink_file(target, link) };
+    made.unwrap_or_else(|e| panic!("{}: {e}", link.display()));
+}
+
+#[test]
+fn the_scan_skips_symbolic_links_as_the_tool_does() {
+    let root = std::env::temp_dir().join(format!("ferrobase-rc-scan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let (inside, outside) = (root.join("root"), root.join("outside"));
+    for dir in [&inside, &outside] {
+        std::fs::create_dir_all(dir).unwrap_or_else(|e| panic!("{e}"));
+    }
+    std::fs::write(inside.join("a.tsx"), "").unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(outside.join("b.tsx"), "").unwrap_or_else(|e| panic!("{e}"));
+    symlink(&outside.join("b.tsx"), &inside.join("link.tsx"));
+    symlink(&outside, &inside.join("linked-dir"));
+    let mut found = Vec::new();
+    walk(&inside, &mut found);
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(found, [inside.join("a.tsx")]);
+    // The tool's walk takes only entries that are a directory or a file, never a link.
+    let tool = read(&repo().join(TOOL));
+    assert!(tool.contains("entry.isSymbolicLink()"), "the tool's walk must skip symbolic links");
 }
 
 #[test]
@@ -391,6 +461,11 @@ fn the_expected_files_are_for_the_pinned_versions() {
     for key in ["port", "plugin", "gap"] {
         assert!(versions["revisions"][key].as_str().is_some_and(|text| !text.is_empty()), "versions.json has no revision `{key}`");
     }
+    // The revisions were found for one version of the crate: after an upgrade, they must be found again.
+    assert_eq!(
+        versions["revisions"]["for"], COMPILER_VERSION,
+        "the revisions of versions.json are not for {COMPILER_CRATE} {COMPILER_VERSION}: do the upgrade steps in the header of {TOOL}"
+    );
 }
 
 #[test]

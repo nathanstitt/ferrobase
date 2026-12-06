@@ -1,7 +1,8 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
+// Copyright (c) 2026-present VoidZero Inc. & Contributors
 //
-// This source code is licensed under the MIT license found in the
-// LICENSE file in the root directory of this source tree.
+// Copied from oxc_react_compiler 0.143.0 (`src/react_compiler/entrypoint/program.rs`) and changed. That
+// source is licensed under the MIT license in `LICENSE-oxc_react_compiler` at the root of this crate.
 
 //! The compile candidates of the React Compiler in mode `infer`: the functions that the compiler compiles,
 //! in source order. A candidate's body is not searched again, so two candidates never nest.
@@ -728,10 +729,12 @@ impl<'b, 'ast: 'b> DiscoveryWalker<'ast> {
         Self { queue: Vec::new(), current_declarator_name: None, parent_callee_stack: Vec::new(), in_default_export: false }
     }
 
-    /// Adds a candidate to the queue, and gives whether it is one.
+    /// Adds a candidate to the queue, and gives whether it is one. `name` is the port's name, which decides;
+    /// `shown` is the name that the crate shows.
     fn try_candidate(
         &mut self,
         name: Option<&str>,
+        shown: Option<&str>,
         params: &FormalParameters,
         body: &FnBody,
         directives: &[Directive],
@@ -741,7 +744,7 @@ impl<'b, 'ast: 'b> DiscoveryWalker<'ast> {
         if !is_candidate(name, params, body, self.current_parent_callee()) {
             return false;
         }
-        let name = name.map(str::to_string).or_else(|| default_export.then(|| "default".to_string()));
+        let name = shown.map(str::to_string).or_else(|| default_export.then(|| "default".to_string()));
         let opts_out = directives.iter().any(|d| OPT_OUT_DIRECTIVES.contains(&d.expression.value.as_str()));
         self.queue.push(Candidate { start: span.start, end: span.end, name, opts_out });
         true
@@ -910,6 +913,9 @@ impl<'b, 'ast: 'b> DiscoveryWalker<'ast> {
                 }
             }
         }
+        // The flag is for the exported value only: no later statement can take it (an exported interface
+        // is not walked, so nothing takes the flag there).
+        self.in_default_export = false;
     }
 
     /// Walk an oxc `Function` node (declaration or expression). `inferred_name`,
@@ -927,7 +933,9 @@ impl<'b, 'ast: 'b> DiscoveryWalker<'ast> {
             self.in_default_export = false;
             return;
         };
-        let compiled = self.try_candidate(name, &func.params, &FnBody::Block(body), &body.directives, func.span);
+        // The port decides by `name`; the crate shows the function's own name first, as the plugin does.
+        let shown = get_function_name_from_id(func.id.as_ref()).or(name);
+        let compiled = self.try_candidate(name, shown, &func.params, &FnBody::Block(body), &body.directives, func.span);
         if !compiled {
             // Babel `fn.skip()` is only called for compiled functions; other
             // functions are descended to find nested declarations.
@@ -941,7 +949,7 @@ impl<'b, 'ast: 'b> DiscoveryWalker<'ast> {
             (None, Some(block)) => (FnBody::Block(block), &block.directives[..]),
             (None, None) => return,
         };
-        let compiled = self.try_candidate(inferred_name, &arrow.params, &body, directives, arrow.span);
+        let compiled = self.try_candidate(inferred_name, inferred_name, &arrow.params, &body, directives, arrow.span);
         if !compiled {
             if let Some(expression) = arrow.get_expression() {
                 self.walk_expression(expression);
@@ -954,15 +962,20 @@ impl<'b, 'ast: 'b> DiscoveryWalker<'ast> {
     }
 
     fn walk_expression(&mut self, expr: &'b Expression<'ast>) {
+        // The value of `export default` is the function itself, or the first argument of a `memo` or
+        // `forwardRef` call that is the value; each other expression clears the flag for what is inside it.
+        let default_export = std::mem::take(&mut self.in_default_export);
         match expr {
             Expression::FunctionExpression(node) => {
                 // The declarator name flows into the function expression and is
                 // consumed here (so siblings don't inherit it).
                 let name = self.current_declarator_name.take();
+                self.in_default_export = default_export;
                 self.walk_function(node, name);
             }
             Expression::ArrowFunctionExpression(node) => {
                 let name = self.current_declarator_name.take();
+                self.in_default_export = default_export;
                 self.walk_arrow(node, name);
             }
             Expression::CallExpression(node) => {
@@ -974,9 +987,11 @@ impl<'b, 'ast: 'b> DiscoveryWalker<'ast> {
                 }
                 self.parent_callee_stack.push(callee_name);
                 self.walk_expression(&node.callee);
-                for arg in &node.arguments {
+                for (index, arg) in node.arguments.iter().enumerate() {
+                    self.in_default_export = default_export && callee_name.is_some() && index == 0;
                     self.walk_argument(arg);
                 }
+                self.in_default_export = false;
                 let was_react_api = self.parent_callee_stack.pop().flatten().is_some();
                 if was_react_api {
                     self.current_declarator_name = None;
@@ -1055,11 +1070,20 @@ impl<'b, 'ast: 'b> DiscoveryWalker<'ast> {
                     self.walk_expression(arg);
                 }
             }
-            Expression::ParenthesizedExpression(node) => self.walk_expression(&node.expression),
+            Expression::ParenthesizedExpression(node) => {
+                self.in_default_export = default_export;
+                self.walk_expression(&node.expression);
+            }
             Expression::JSXElement(node) => self.walk_jsx_element(node),
             Expression::JSXFragment(node) => self.walk_jsx_children(&node.children),
-            Expression::TSAsExpression(node) => self.walk_expression(&node.expression),
-            Expression::TSSatisfiesExpression(node) => self.walk_expression(&node.expression),
+            Expression::TSAsExpression(node) => {
+                self.in_default_export = default_export;
+                self.walk_expression(&node.expression);
+            }
+            Expression::TSSatisfiesExpression(node) => {
+                self.in_default_export = default_export;
+                self.walk_expression(&node.expression);
+            }
             Expression::TSNonNullExpression(node) => self.walk_expression(&node.expression),
             Expression::TSTypeAssertion(node) => self.walk_expression(&node.expression),
             Expression::TSInstantiationExpression(node) => self.walk_expression(&node.expression),
@@ -1175,7 +1199,7 @@ impl<'b, 'ast: 'b> DiscoveryWalker<'ast> {
 
 /// Find all functions in the program that should be compiled by walking the oxc
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use oxc_allocator::Allocator;
     use oxc_parser::Parser;
     use oxc_span::SourceType;
@@ -1183,9 +1207,10 @@ mod tests {
     use super::candidates;
     use crate::{Input, Outcome, compile};
 
-    /// Each source, and the names of the functions that the port compiles in it. Each function of the table
-    /// that the port compiles has one memo cache, so the count of `_c(` in the output is the port's count.
-    const TABLE: &[(&str, &[&str])] = &[
+    /// Each source, and the names of its candidates (`""` for no name). Each candidate of the table that the
+    /// port compiles has one memo cache, so the count of `_c(` in the output is the port's count of compiled
+    /// functions. The names for the Babel plugin's names come from the plugin (`fnName` of its events).
+    pub(crate) const TABLE: &[(&str, &[&str])] = &[
         ("function Foo() { return <p/> }", &["Foo"]),
         ("function foo() { return <p/> }", &[]),
         ("import { useState } from 'react'\nfunction useCount() { const [n] = useState(0); return [n] }", &["useCount"]),
@@ -1207,6 +1232,30 @@ mod tests {
         ("function x() { 'use memo'; return <p/> }", &["x"]),
         ("class A { render() { return <p/> } }", &[]),
         ("function Outer() { const Inner = () => <p/>; return <Inner/> }", &["Outer"]),
+        ("import React from 'react'\nconst Foo = React.memo(() => <p/>)", &["Foo"]),
+        ("import React from 'react'\nconst Foo = React.forwardRef((props, ref) => <p ref={ref}/>)", &["Foo"]),
+        // A function expression with a name of its own has that name, as in the plugin.
+        ("import { memo } from 'react'\nconst X = memo(function F() { return <p/> })", &["F"]),
+        ("import { memo } from 'react'\nmemo(function F() { return <p/> })", &["F"]),
+        ("const o = { render() { return <p/> } }", &[]),
+        ("const o = { make() { const Inner = () => <p/>; return Inner } }", &["Inner"]),
+        ("export default () => <p/>", &[]),
+        ("function Foo() { 'use no memo'; return <p/> }", &["Foo"]),
+        ("import React from 'react'\nfunction useCount() { const [n] = React.useState(0); return [n] }", &["useCount"]),
+        ("import { useState } from 'react'\nfunction useCount() { const n = useState?.(0); return [n] }", &[]),
+        // JSX only in a parameter default: a candidate that the compiler skips with a diagnostic.
+        ("function Foo({ icon = <p/> }) { return icon }", &["Foo"]),
+        ("function A() { return <p/> }\nfunction B() { return <i/> }", &["A", "B"]),
+        // The name `default` is only for the value of `export default`, not for a later statement.
+        ("export default {a: 1}\nregister(memo(() => <p>{r.current = 1}</p>))", &[""]),
+        ("export default {a: 1}\nregister(memo(() => <p/>))", &[""]),
+        ("export default {a: 1}\nmemo(() => <p/>)", &[""]),
+        ("export default interface P {}\nmemo(() => <p/>)", &[""]),
+        ("import { memo } from 'react'\nexport default memo(function () { return <p/> })", &["default"]),
+        ("import { memo } from 'react'\nexport default wrap(memo(() => <p/>))", &[""]),
+        // The port skips these with no diagnostic: `using` and an inline `enum`.
+        ("function useThing() { using r = useOpen(); return [r.x] }\nfunction Foo() { return <p/> }", &["useThing", "Foo"]),
+        ("function Foo() { enum E { A } return <p>{E.A}</p> }", &["Foo"]),
     ];
 
     #[test]
@@ -1216,11 +1265,12 @@ mod tests {
             let program = Parser::new(&allocator, source, SourceType::tsx()).parse().program;
             let ours: Vec<_> = candidates(&program).into_iter().map(|c| c.name.unwrap_or_default()).collect();
             assert_eq!(ours, *names, "ours: {source}");
-            let caches = match compile(&Input { name: "x.tsx", source, map: false }) {
-                Outcome::Compiled { code, .. } => code.matches("_c(").count(),
-                _ => 0,
+            let (caches, not_compiled) = match compile(&Input { name: "x.tsx", source, map: false }) {
+                Outcome::Compiled { code, skipped, opted_out, .. } => (code.matches("_c(").count(), skipped.len() + opted_out),
+                Outcome::Unchanged { skipped, opted_out, .. } => (0, skipped.len() + opted_out),
+                Outcome::Failed { reason } => panic!("{source}: {reason}"),
             };
-            assert_eq!(caches, names.len(), "the port: {source}");
+            assert_eq!(caches, names.len() - not_compiled, "the port: {source}");
         }
     }
 }

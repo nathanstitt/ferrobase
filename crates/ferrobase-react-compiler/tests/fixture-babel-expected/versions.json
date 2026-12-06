@@ -12,6 +12,7 @@
         "oxc_react_compiler": "0.143.0"
     },
     "revisions": {
+        "for": "0.143.0",
         "port": "facebook/react 560db51408f4c186016ccdd8062af75a77c22104 (2026-06-17), through oxc-project/forked-react-compiler 0473869 and 58d13c6",
         "plugin": "facebook/react d5736f098edee62c44f27b053e6e48f5fa443803 (2026-05-07)",
         "gap": "40 commits; 3 change the plugin source: 008a6d4, 03e7755, 0ca9d20"

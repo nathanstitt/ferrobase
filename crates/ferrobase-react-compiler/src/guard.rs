@@ -1,4 +1,12 @@
 //! A panic of the compiler must not end the build and must not print on stderr.
+//!
+//! Only a panic hook sees the place of a panic (the payload holds the message only), and the hook is one for
+//! the whole process. The first [`guard`] installs a hook that wraps the hook before it, once (`Once`, so
+//! parallel first calls install it one time). It is quiet and keeps the place only on a thread that is in a
+//! guard (a thread-local flag), so parallel compiles do not mix their places. If other code sets a hook after
+//! that, the guard's hook is gone, and it cannot be put back safely (a hook cannot be compared, and a
+//! second wrap on each call would race with that code). Then a caught panic is still an error with its
+//! message, with no place, and the new hook sees it. The child-process test shows both behaviours.
 use std::{
     cell::{Cell, RefCell},
     panic::UnwindSafe,
@@ -85,5 +93,49 @@ mod tests {
         // The guard is quiet only for its own closure: after it, the flag is off again.
         let _ = guard(|| -> u32 { panic!("quiet") });
         assert!(!super::QUIET.with(std::cell::Cell::get));
+    }
+
+    /// The child mode of [`the_hook_of_the_process_in_a_child`]; a panic hook is for the whole process, so each
+    /// mode runs in a process of its own.
+    const CHILD: &str = "FERROBASE_RC_GUARD_CHILD";
+    const NAME: &str = "guard::tests::the_hook_of_the_process_in_a_child";
+
+    fn child(mode: &str) -> (bool, String) {
+        let exe = std::env::current_exe().unwrap_or_else(|e| panic!("{e}"));
+        let output = std::process::Command::new(exe)
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env(CHILD, mode)
+            .output()
+            .unwrap_or_else(|e| panic!("{e}"));
+        (output.status.success(), String::from_utf8_lossy(&output.stderr).into_owned())
+    }
+
+    #[test]
+    fn the_hook_of_the_process_in_a_child() {
+        match std::env::var(CHILD).as_deref() {
+            // After the guard installs its hook, a panic outside the guard prints the default message.
+            Ok("outside") => {
+                let _ = guard(|| -> u32 { panic!("inside the guard") });
+                let outside = std::thread::spawn(|| panic!("outside the guard")).join();
+                assert!(outside.is_err());
+            }
+            // The limit: a hook set after the first guard replaces the guard's hook. A panic in the guard is
+            // still an error with its message, but it has no place, and the new hook sees it.
+            Ok("replaced") => {
+                let _ = guard(|| 0);
+                std::panic::set_hook(Box::new(|_| eprintln!("the other hook")));
+                assert_eq!(guard(|| -> u32 { panic!("inside the guard") }), Err("inside the guard".to_string()));
+            }
+            Ok(other) => panic!("no child mode {other}"),
+            Err(_) => {
+                let (ok, stderr) = child("outside");
+                assert!(ok, "{stderr}");
+                assert!(stderr.contains("panicked at") && stderr.contains("outside the guard"), "{stderr}");
+                assert!(!stderr.contains("inside the guard"), "{stderr}");
+                let (ok, stderr) = child("replaced");
+                assert!(ok, "{stderr}");
+                assert!(stderr.contains("the other hook"), "{stderr}");
+            }
+        }
     }
 }

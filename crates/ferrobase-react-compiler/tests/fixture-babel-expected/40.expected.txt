@@ -1,24 +1,11 @@
-import { c as _c } from "react/compiler-runtime";
-import { useState } from 'react';
-export function Counter() {
-  const $ = _c(5);
-  const [n, setN] = useState(0);
-  let t0;
-  if ($[0] !== n) {
-    t0 = () => setN(n + 1);
-    $[0] = n;
-    $[1] = t0;
-  } else {
-    t0 = $[1];
-  }
-  let t1;
-  if ($[2] !== n || $[3] !== t0) {
-    t1 = <button onClick={t0}>{n}</button>;
-    $[2] = n;
-    $[3] = t0;
-    $[4] = t1;
-  } else {
-    t1 = $[4];
-  }
-  return t1;
+import { useSyncExternalStore } from 'react';
+export function useOnline() {
+  return useSyncExternalStore(_temp2, _temp3);
 }
+function _temp3() {
+  return true;
+}
+function _temp2() {
+  return _temp;
+}
+function _temp() {}

@@ -15,7 +15,24 @@
 //       plugin's source: 008a6d4 (no runtime import for discarded functions), 03e7755 (the Rust port and its
 //       debug printers), 0ca9d20 (a loop reassignment counts as a reassignment of the enclosing scope).
 // The test compares the two versions with versions.json, and versions.json with the pins and the lockfile.
-// After a change of either pin, change this header and the constants below, then run the tool again.
+// REVISIONS.for is the oxc_react_compiler version that the revisions were found for: the tool stops when it
+// is not OXC_REACT_COMPILER, and the test fails when it is not the crate's pin.
+//
+// To upgrade oxc_react_compiler:
+//   1. Change its pin in crates/ferrobase-react-compiler/Cargo.toml and COMPILER_VERSION in its src/lib.rs,
+//      and OXC_REACT_COMPILER below.
+//   2. Find the port's new upstream revision: the facebook/react commit of the last vendor commit of
+//      oxc-project/forked-react-compiler that the new version contains, and the fork's own commits after it.
+//   3. Choose the newest babel-plugin-react-compiler build that is built from a commit at or before that
+//      revision (an ancestor of it). Pin it, exactly, in tools/react-compiler-reference/package.json, and run
+//      `pnpm install` there.
+//   4. Write the revisions, the gap (the commits between the two, and which of them change the plugin's
+//      source) and REVISIONS.for below, and the pair in this header.
+//   5. Run this tool, then `cargo test -p ferrobase-react-compiler --test babel_reference`.
+//   6. Check again each reason in differences.json that names a version gap: a difference that the new pair
+//      does not have fails the test as a record that no file uses; a reason that is no longer true must be
+//      written again.
+// To change only the plugin build, do steps 3 to 6.
 //
 // A developer tool: it needs Node and its own packages (`pnpm install --frozen-lockfile` in
 // tools/react-compiler-reference/), and no build or test runs it. Run it from anywhere:
@@ -37,9 +54,15 @@ import { fileURLToPath } from 'node:url'
 
 const OXC_REACT_COMPILER = '0.143.0'
 const REVISIONS = {
+    for: '0.143.0',
     port: 'facebook/react 560db51408f4c186016ccdd8062af75a77c22104 (2026-06-17), through oxc-project/forked-react-compiler 0473869 and 58d13c6',
     plugin: 'facebook/react d5736f098edee62c44f27b053e6e48f5fa443803 (2026-05-07)',
     gap: '40 commits; 3 change the plugin source: 008a6d4, 03e7755, 0ca9d20',
+}
+
+if (REVISIONS.for !== OXC_REACT_COMPILER) {
+    console.error(`REVISIONS are for oxc_react_compiler ${REVISIONS.for}, not ${OXC_REACT_COMPILER}: do the upgrade steps of the header`)
+    process.exit(1)
 }
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -66,8 +89,10 @@ const ROOTS = [
     'crates/ferrobase-build/tests/fixture-routes/lib',
 ]
 
+// A symbolic link is skipped (a file or a directory), as in the test's walk.
 function* walk(dir) {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (entry.isSymbolicLink()) continue
         const path = join(dir, entry.name)
         if (entry.isDirectory() && entry.name !== 'node_modules') yield* walk(path)
         else if (entry.isFile()) yield path

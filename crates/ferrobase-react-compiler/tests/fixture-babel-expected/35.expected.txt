@@ -1,43 +1,31 @@
 import { c as _c } from "react/compiler-runtime";
-export function Summary(t0) {
-  const $ = _c(8);
+export function List(t0) {
+  const $ = _c(4);
   const {
-    a,
-    b
+    items
   } = t0;
-  let parts;
-  if ($[0] !== a || $[1] !== b) {
-    parts = [];
-    parts.push(a);
-    if (b) {
-      parts.push(b);
-    }
-    $[0] = a;
-    $[1] = b;
-    $[2] = parts;
+  let t1;
+  if ($[0] !== items) {
+    const visible = items.filter(_temp);
+    t1 = visible.map(_temp2);
+    $[0] = items;
+    $[1] = t1;
   } else {
-    parts = $[2];
+    t1 = $[1];
   }
-  let info;
-  if ($[3] !== parts.length) {
-    info = {
-      count: 0
-    };
-    info.count = parts.length;
-    $[3] = parts.length;
-    $[4] = info;
-  } else {
-    info = $[4];
-  }
-  const t1 = parts.join(" ");
   let t2;
-  if ($[5] !== info.count || $[6] !== t1) {
-    t2 = <p title={t1}>{info.count}</p>;
-    $[5] = info.count;
-    $[6] = t1;
-    $[7] = t2;
+  if ($[2] !== t1) {
+    t2 = <ul>{t1}</ul>;
+    $[2] = t1;
+    $[3] = t2;
   } else {
-    t2 = $[7];
+    t2 = $[3];
   }
   return t2;
+}
+function _temp2(item_0) {
+  return <li key={item_0.id}>{item_0.label}</li>;
+}
+function _temp(item) {
+  return item.label !== "";
 }

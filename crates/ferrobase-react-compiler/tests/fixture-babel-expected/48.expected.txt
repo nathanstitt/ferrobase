@@ -1,89 +1,22 @@
 import { c as _c } from "react/compiler-runtime";
-import '../global.css';
-import { Slot } from 'one';
-import { useEffect, useState } from 'react';
-import { Pressable, Text, View } from 'react-native';
-import { log, logStart } from '../lib/app-log';
-logStart();
-
-// The step mark of the native e2e runner (e2e-native/run.sh), on every screen. A tap renders mark <n>; its effect
-// writes `[fixture] mark <n>` and only then shows `mark:<n>`. React runs the pending effects of earlier renders
-// before it renders the tap's update, so the mark line comes after every line that the step's renders wrote (a
-// step's log lines are the lines before its mark), and when a flow sees `mark:<n>`, the line is already written.
-function MarkButton() {
-  const $ = _c(8);
-  const [mark, setMark] = useState(0);
-  const [shown, setShown] = useState(0);
-  let t0;
+import { useRef } from 'react';
+export function Bad() {
+  const renders = useRef(0);
+  renders.current += 1;
+  return <p>{renders.current}</p>;
+}
+export function Good(t0) {
+  const $ = _c(2);
+  const {
+    label
+  } = t0;
   let t1;
-  if ($[0] !== mark) {
-    t0 = () => {
-      if (mark === 0) {
-        return;
-      }
-      log(`mark ${mark}`);
-      setShown(mark);
-    };
-    t1 = [mark];
-    $[0] = mark;
-    $[1] = t0;
-    $[2] = t1;
+  if ($[0] !== label) {
+    t1 = <p>{label}</p>;
+    $[0] = label;
+    $[1] = t1;
   } else {
-    t0 = $[1];
-    t1 = $[2];
+    t1 = $[1];
   }
-  useEffect(t0, t1);
-  let t2;
-  let t3;
-  if ($[3] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = () => setMark(_temp);
-    t3 = {
-      position: "absolute",
-      top: 56,
-      right: 8,
-      padding: 6,
-      backgroundColor: "#e5e7eb"
-    };
-    $[3] = t2;
-    $[4] = t3;
-  } else {
-    t2 = $[3];
-    t3 = $[4];
-  }
-  let t4;
-  if ($[5] === Symbol.for("react.memo_cache_sentinel")) {
-    t4 = {
-      fontSize: 10,
-      color: "#111827"
-    };
-    $[5] = t4;
-  } else {
-    t4 = $[5];
-  }
-  const t5 = `mark:${shown}`;
-  let t6;
-  if ($[6] !== t5) {
-    t6 = <Pressable testID="log-mark" onPress={t2} style={t3}><Text style={t4}>{t5}</Text></Pressable>;
-    $[6] = t5;
-    $[7] = t6;
-  } else {
-    t6 = $[7];
-  }
-  return t6;
-}
-function _temp(n) {
-  return n + 1;
-}
-export default function Layout() {
-  const $ = _c(1);
-  let t0;
-  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = <View style={{
-      flex: 1
-    }}><Slot /><MarkButton /></View>;
-    $[0] = t0;
-  } else {
-    t0 = $[0];
-  }
-  return t0;
+  return t1;
 }

@@ -25,8 +25,11 @@ crates/ferrobase-react-compiler/tests/corpus/custom-hook.ts
 crates/ferrobase-react-compiler/tests/corpus/default-export.tsx
 crates/ferrobase-react-compiler/tests/corpus/defaults.tsx
 crates/ferrobase-react-compiler/tests/corpus/effect.tsx
+crates/ferrobase-react-compiler/tests/corpus/eslint-disable-file.tsx
+crates/ferrobase-react-compiler/tests/corpus/eslint-disable-next-line.tsx
 crates/ferrobase-react-compiler/tests/corpus/factory.tsx
 crates/ferrobase-react-compiler/tests/corpus/file-no-memo.tsx
+crates/ferrobase-react-compiler/tests/corpus/flow-suppression.tsx
 crates/ferrobase-react-compiler/tests/corpus/generic.tsx
 crates/ferrobase-react-compiler/tests/corpus/jsx-import-source.tsx
 crates/ferrobase-react-compiler/tests/corpus/list.tsx

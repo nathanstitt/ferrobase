@@ -12,8 +12,9 @@
 //!   can be equal: the compiler can then join two values that are different. A long-lived process (the
 //!   `serve` command) can reach this count. This crate does nothing about it; a later task that compiles in
 //!   `serve` must know it (for example, compile in a child process, or restart after a number of files).
-//! - `REF_ID_COUNTER` (`validate_no_ref_access_in_render.rs`) is a non-max `u32` index: at 2^32 − 1 calls it
-//!   panics, and [`compile`] gives [`Outcome::Failed`] for each file after that.
+//! - `REF_ID_COUNTER` (`validate_no_ref_access_in_render.rs`) is a non-max `u32` index: only the one call that
+//!   gets `u32::MAX` panics (that file gives [`Outcome::Failed`]); the counter then wraps to 0, and later files
+//!   compile.
 //! - `COUNTER` (`object_shape.rs`) names generated shapes; it wraps after 2^32 calls.
 //!
 //! The order in which threads take numbers from these counters does not change the output: a test compiles
@@ -22,11 +23,40 @@
 //! A stack overflow in the port or in Oxc is not a panic: it ends the process, and [`compile`] cannot catch
 //! it. The caller must run [`compile`] on a thread with a large enough stack (`tests/stack.rs` measures one).
 //!
+//! A panic is caught on any thread. Its place (`file:line`) comes from this crate's panic hook, which the
+//! first [`compile`] installs over the hook that was there. If other code sets a hook after that, a caught
+//! panic still becomes [`Outcome::Failed`] with its message, but it loses its place, and the new hook
+//! prints it on stderr (`guard.rs` tests this).
+//!
+//! # Functions that the compiler does not compile
+//!
+//! Each compile candidate (a function that the compiler takes as a component or a hook) is in exactly one of
+//! these groups: compiled (its output has the memo cache call), skipped ([`Skipped`]), or opted out (a
+//! `"use no memo"` directive, counted). The port skips some functions with no diagnostic (in 0.143.0: a
+//! function with a `using` or `await using` declaration, and a function with an inline TypeScript `enum`);
+//! such a function is skipped with the reason [`NO_REASON`]. A file that already imports the memo cache
+//! function is not compiled again; its functions have the cache call, so they count as compiled.
+//!
+//! # Suppression comments
+//!
+//! The port skips a function that holds a Flow suppression (`$FlowFixMe[react-rule…]`, `$FlowExpectedError`,
+//! `$FlowIssue`), with a `Suppression` diagnostic at the comment. It reads ESLint suppressions of
+//! `react-hooks/exhaustive-deps` and `react-hooks/rules-of-hooks` only when one of its own checks of these
+//! rules (`validate_exhaustive_memoization_dependencies`, `validate_hooks_usage`) is off: both are on here,
+//! so an `eslint-disable` comment does not stop the compiler. Upstream made this choice in facebook/react
+//! fca172e3f3 (#35184, 2025-11-24), which is in the port's revision: with both checks on, the compiler finds
+//! wrong memo dependencies and hook calls itself, so a suppression (for example in a `useEffect`) need not
+//! stop it. The upstream fixtures of the bail-out set `@validateExhaustiveMemoizationDependencies:false`. The
+//! crate keeps the port's behaviour. The plugin build
+//! of the reference test (`babel-plugin-react-compiler` 0.0.0-experimental-a1856f3-20260507) does the same.
+//! `babel-plugin-react-compiler` 1.0.0 reads them always, and skips each function that such a comment covers.
+//!
 //! # Places
 //!
 //! A line or a column in this crate is from 1. A column counts UTF-16 code units (as editors and source maps
 //! do). A line ends at LF, CRLF or CR. A byte-order mark at the start of the file is not counted.
 mod candidates;
+mod compiled;
 mod group;
 mod guard;
 
@@ -48,6 +78,9 @@ pub const COMPILER_VERSION: &str = "0.143.0";
 pub const REACT_TARGET: &str = "19";
 /// The module that the output imports.
 pub const RUNTIME_MODULE: &str = "react/compiler-runtime";
+/// The reason of a [`Skipped`] function that the compiler did not compile and gave no diagnostic for. Its
+/// place is the place of the function.
+pub const NO_REASON: &str = "not compiled; the compiler gave no reason";
 
 /// One file. `name` is the file as the app shows it (`app/index.tsx`): it gives the syntax, and it is the
 /// source name of the map.
@@ -171,8 +204,19 @@ fn place_of(source: &str, diagnostic: &OxcDiagnostic) -> (u32, u32) {
 #[must_use]
 pub fn compile(input: &Input<'_>) -> Outcome {
     let (name, source, map) = (input.name, input.source, input.map);
-    guard::guard(move || compile_file(name, source, map))
+    guard::guard(move || compile_file(name, source, map).outcome)
         .unwrap_or_else(|message| Outcome::Failed { reason: format!("the compiler stopped: {message}") })
+}
+
+/// The result of one file, with what the crate found for each compile candidate.
+struct FileResult {
+    outcome: Outcome,
+    /// The candidates of the source, in source order.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the tests read it"))]
+    candidates: Vec<candidates::Candidate>,
+    /// For each candidate, what the output holds (all default when the compiler changed nothing).
+    #[cfg_attr(not(test), expect(dead_code, reason = "the tests read it"))]
+    found: Vec<compiled::Found>,
 }
 
 /// Parses `source`, or gives the reason (with the place of the first error) why it cannot.
@@ -194,34 +238,43 @@ fn parse<'a>(allocator: &'a Allocator, name: &str, source: &'a str) -> Result<Pa
     Ok(parsed)
 }
 
-fn compile_file(name: &str, source: &str, map: bool) -> Outcome {
+fn compile_file(name: &str, source: &str, map: bool) -> FileResult {
     let allocator = Allocator::default();
     let mut program = match parse(&allocator, name, source) {
         Ok(parsed) => parsed.program,
-        Err(reason) => return Outcome::Failed { reason },
+        Err(reason) => return FileResult { outcome: Outcome::Failed { reason }, candidates: Vec::new(), found: Vec::new() },
     };
+    // The functions are found in the program as the app wrote it, before the compiler's edit.
+    let candidates = candidates::candidates(&program);
+    let file_opts_out = group::file_opts_out(&program);
     let result = {
         let semantic = SemanticBuilder::new().with_build_nodes(true).build(&program).semantic;
         oxc_react_compiler::compile(&program, &semantic, &allocator, options())
     };
-    match result {
+    let (diagnostics, output) = match result {
         CompileResult::Fatal { diagnostics } => {
-            Outcome::Failed { reason: diagnostics.iter().next().map_or_else(|| "fatal".to_string(), |d| d.message.to_string()) }
+            let reason = diagnostics.iter().next().map_or_else(|| "fatal".to_string(), |d| d.message.to_string());
+            return FileResult { outcome: Outcome::Failed { reason }, candidates, found: Vec::new() };
         }
-        CompileResult::Success { output: None, diagnostics } => {
-            let group::Grouped { skipped, notes, opted_out } = group::group(source, &program, &diagnostics);
-            Outcome::Unchanged { skipped, notes, opted_out }
-        }
-        CompileResult::Success { output: Some(output), diagnostics } => {
-            // The functions are found in the program as the app wrote it, before the compiler's edit.
-            let group::Grouped { skipped, notes, opted_out } = group::group(source, &program, &diagnostics);
-            output.transform(&mut program);
-            let options = CodegenOptions { source_map_path: map.then(|| PathBuf::from(name)), ..CodegenOptions::default() };
-            let printed = Codegen::new().with_options(options).with_source_text(source).build(&program);
-            let map = printed.map.map(|m| m.to_json_string());
-            Outcome::Compiled { code: printed.code, map, skipped, notes, opted_out }
-        }
+        CompileResult::Success { output, diagnostics } => (diagnostics, output),
+    };
+    let changed = output.is_some();
+    if let Some(output) = output {
+        output.transform(&mut program);
     }
+    // A file that the compiler compiled before is unchanged, and its functions have the cache call.
+    let found = compiled::find(&program, &candidates);
+    let is_compiled: Vec<bool> = found.iter().map(|f| f.compiled()).collect();
+    let group::Grouped { skipped, notes, opted_out } = group::group(source, file_opts_out, &candidates, &diagnostics, &is_compiled);
+    let outcome = if changed {
+        let options = CodegenOptions { source_map_path: map.then(|| PathBuf::from(name)), ..CodegenOptions::default() };
+        let printed = Codegen::new().with_options(options).with_source_text(source).build(&program);
+        let map = printed.map.map(|m| m.to_json_string());
+        Outcome::Compiled { code: printed.code, map, skipped, notes, opted_out }
+    } else {
+        Outcome::Unchanged { skipped, notes, opted_out }
+    };
+    FileResult { outcome, candidates, found }
 }
 
 /// Parses and prints `source` with the printer of [`compile`], with no comments. For the reference test.
@@ -332,7 +385,9 @@ mod tests {
 
     #[test]
     fn an_eslint_suppression_does_not_stop_the_compiler() {
-        // With the compiler's own checks on (the default, as in the Babel plugin), ESLint comments are not read.
+        // The port reads ESLint suppressions only when one of its hook checks is off; both are on. The plugin
+        // build of the reference does the same (corpus files `eslint-disable-*.tsx`); plugin 1.0.0 reads them
+        // always. See "Suppression comments" in the crate's documentation.
         let file_wide =
             format!("/* eslint-disable react-hooks/exhaustive-deps */\n{COMPONENT}export function B() {{\n    return <i/>\n}}\n");
         let Outcome::Compiled { code, skipped, .. } = run("app/x.tsx", &file_wide) else { panic!("not compiled") };
@@ -390,7 +445,89 @@ mod tests {
     #[test]
     fn a_compiled_file_is_unchanged() {
         let Outcome::Compiled { code, .. } = run("app/hello.tsx", COMPONENT) else { panic!("not compiled") };
-        assert!(matches!(run("app/hello.tsx", &code), Outcome::Unchanged { .. }));
+        // Its function has the cache call: it is compiled, not skipped.
+        assert_eq!(run("app/hello.tsx", &code), Outcome::Unchanged { skipped: vec![], notes: vec![], opted_out: 0 });
+    }
+
+    #[test]
+    fn a_function_that_the_compiler_skips_with_no_diagnostic_is_skipped_with_no_reason() {
+        let using =
+            "export function useThing() {\n    using r = useOpen()\n    return [r.x]\n}\nexport function Foo() {\n    return <p/>\n}\n";
+        let Outcome::Compiled { code, skipped, .. } = run("app/using.tsx", using) else { panic!("not compiled") };
+        assert!(code.contains("using r"), "{code}");
+        let no_reason = |line, column, name: &str| Skipped {
+            line,
+            column,
+            name: Some(name.to_string()),
+            diagnostics: vec![CompilerDiagnostic { line, column, reason: NO_REASON.to_string() }],
+        };
+        assert_eq!(skipped, vec![no_reason(1, 8, "useThing")]);
+        let enumeration = "export function Foo() {\n    enum E { A }\n    return <p>{E.A}</p>\n}\n";
+        let outcome = run("app/enum.tsx", enumeration);
+        assert_eq!(outcome, Outcome::Unchanged { skipped: vec![no_reason(1, 8, "Foo")], notes: vec![], opted_out: 0 });
+    }
+
+    /// The inputs of the partition test: the candidate table, this module's sources, and the corpus.
+    fn partition_inputs() -> Vec<(String, String)> {
+        let mut inputs: Vec<(String, String)> =
+            candidates::tests::TABLE.iter().map(|(source, _)| ("table.tsx".to_string(), (*source).to_string())).collect();
+        let note = "import { useMemo } from 'react'\nexport function A({ x }) {\n    useMemo(() => f(x), [x])\n    return <p/>\n}\n";
+        for source in [COMPONENT, BAD, note] {
+            inputs.push(("module.tsx".to_string(), source.to_string()));
+        }
+        let Outcome::Compiled { code, .. } = run("app/hello.tsx", COMPONENT) else { panic!("not compiled") };
+        inputs.push(("compiled.tsx".to_string(), code));
+        let corpus = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus");
+        let mut paths: Vec<_> = std::fs::read_dir(&corpus)
+            .map_or_else(|e| panic!("{e}"), |dir| dir.map(|e| e.map_or_else(|e| panic!("{e}"), |e| e.path())).collect());
+        paths.sort();
+        for path in paths {
+            let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            inputs.push((name, std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{e}"))));
+        }
+        inputs
+    }
+
+    #[test]
+    fn each_candidate_is_compiled_skipped_or_opted_out() {
+        let mut counts = [0_usize; 3];
+        for (name, source) in partition_inputs() {
+            let FileResult { outcome, candidates, found } = compile_file(&name, &source, false);
+            let (skipped, notes, opted_out) = match outcome {
+                Outcome::Compiled { skipped, notes, opted_out, .. } | Outcome::Unchanged { skipped, notes, opted_out } => {
+                    (skipped, notes, opted_out)
+                }
+                Outcome::Failed { reason } => panic!("{name}: {reason}"),
+            };
+            let file_opts_out = source.trim_start().starts_with("'use no memo'");
+            let mut opted = 0;
+            for (candidate, found) in candidates.iter().zip(&found) {
+                let (line, column) = place(&source, candidate.start);
+                let is_skipped = skipped.iter().any(|s| (s.line, s.column) == (line, column));
+                let is_opted_out = file_opts_out || candidate.opts_out;
+                let groups = [found.compiled(), is_skipped, is_opted_out];
+                assert_eq!(groups.iter().filter(|g| **g).count(), 1, "{name}: {source}\n{candidate:?} {found:?} {groups:?}");
+                if is_skipped {
+                    assert!(!found.cache_call && !found.replaced, "{name}: a skipped function is compiled: {candidate:?}");
+                }
+                opted += usize::from(is_opted_out);
+                for (count, group) in counts.iter_mut().zip(groups) {
+                    *count += usize::from(group);
+                }
+            }
+            assert_eq!(opted, opted_out, "{name}");
+            for note in &notes {
+                let index = candidates.iter().position(|c| place(&source, c.start) == (note.line, note.column));
+                let found = index.map(|index| found[index]);
+                assert!(found.is_some_and(|f| f.cache_call), "{name}: a function with a note has no cache call: {note:?}");
+            }
+            // Each skipped entry with a name is a candidate.
+            for entry in skipped.iter().filter(|s| s.name.is_some()) {
+                assert!(candidates.iter().any(|c| place(&source, c.start) == (entry.line, entry.column)), "{name}: {entry:?}");
+            }
+        }
+        // Each group is in the inputs.
+        assert!(counts.iter().all(|count| *count > 0), "{counts:?}");
     }
 
     #[test]
