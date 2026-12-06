@@ -470,6 +470,23 @@ In each other case model (a) stays. Then the share for write sessions becomes a 
 
 The task writes the numbers and the result into this section, the owner confirms it, and row 3 of section 18 gets its status.
 
+**The numbers (measured 2026-12-06).** All tables, the method and the noise are in `docs/plans/2026-12-06-js-runtime-3a-facts.md`. Medians of 5 runs, release build, Apple M4 Pro with 14 cores. The machine was busy (load 3.6 to 12), so the 99th percentiles are noisy. Model (b) was measured in two forms: (ii) handles only, and (i) an own context for each call.
+
+| Number | a | a, share 2 | b (ii) | b (i) | a, 8 + S runtimes |
+|---|---|---|---|---|---|
+| Writes/s at S = 0 (subject 1) | 9456 | 8910 | 8965 | 3430 | – |
+| p99 ms at S = 0 | 8.26 | 16.22 | 16.11 | 23.45 | – |
+| p99 ms, `server_busy` at S = 512 | 3.89, 22 | 2.78, 0 | 16.13, 0 | 56.20, 0 | 7.53, 0 |
+| Slow calls that run at one time | 8 | 6 | 512 | 512 | 512 |
+| RSS MiB, threads with 512 waiting slow calls (subject 3) | 7.73, 14 | – | 11.14, 14 | 44.73, 14 | 136, 526 |
+| Other calls that fail when a call loops for ever (subject 4) | 0 | – | 18 writes roll back | 18 writes roll back | 0 |
+| Other calls that fail at the memory limit | 0 | – | 2 writes roll back, 3 slow calls, 2 jobs | the same | 0 |
+| µs for each empty hook call in a batch (subject 6) | 6.84 | – | 7.19 | 97.85 | – |
+
+Subject 5: model (a) has 6 cancel states, model (b) has 7; each state has a test. With handles only, a global of a cut call runs after the cut, and a global `db` of another call joins the transaction of a hook.
+
+**The result.** Criterion 1: false for (ii), true for (i). Criterion 2: false for (ii) and (i). Criterion 3: true for (ii) if the 512 slow calls must run at the same time (model (a) then needs 12 times the memory), false if only the hooks count (the share gives the same hook times); false for (i) (2.4 times). Criterion 4: true for (ii) (95 %), false for (i) (36 %). **Model (a) stays.** The share for write sessions keeps the hook time below two times its value at S = 0 (13.31, 2.01 and 2.78 ms at S = 8, 64 and 512, with no `server_busy`), so it becomes a setting: `PoolSettings::write_share`, default a quarter of the pool, at least 1. The owner confirms.
+
 **What each section assumes, and what changes under model (b).** The API of section 6, the hooks of section 9, the database primitive of section 10, the job table and the errors of section 14 are the same in the two models.
 
 | Section | Under model (a), the working assumption | Under model (b) |
@@ -993,7 +1010,7 @@ The dialogue did not fix these. The owner answered each one on 2026-12-06. Each 
 |---|---|---|---|---|
 | 1 | **JS never runs on the writer thread.** The writer drives a hook on a pool runtime and serves its database requests on the open transaction (section 8.2) | A runtime on the writer thread cannot be shared with jobs and routes, and async hooks would need a promise loop inside the writer | The core of 3a: a change moves `HookSession`, `TxServer` and the pool's mailbox | Accepted 2026-12-06 |
 | 2 | **Lock order runtime, then writer; a hook chain uses one runtime** (sections 8.2, 8.4) | The writer never waits for a runtime, so a full pool cannot stop writes, and depth 8 needs no 8 runtimes | A deadlock class comes back; a redesign of the session | Accepted 2026-12-06 |
-| 3 | **The pool model: (a) one top-level call at a time on a runtime, or (b) many calls at one time on one runtime. The two models have one OS thread for each runtime.** The first task of the plan measures the two, by the subjects and the criteria of section 7.8. The text of this spec assumes (a), and section 7.8 says what changes under (b) | (a): simple limits and isolation; a call that is cut can be thrown away with its runtime. (b): a route of 3b that waits 10 s on `fetch` does not hold a full runtime, so eight such routes on a pool of 8 do not stop all hooks and jobs | (a): the pool must grow with the slow routes. (b): a cut call can take other calls down, and cancel is more complex | Open until the first task of the plan. It replaced: "one top-level call at a time on a runtime" as a fixed rule |
+| 3 | **The pool model: (a) one top-level call at a time on a runtime, or (b) many calls at one time on one runtime. The two models have one OS thread for each runtime.** The first task of the plan measures the two, by the subjects and the criteria of section 7.8. The text of this spec assumes (a), and section 7.8 says what changes under (b) | (a): simple limits and isolation; a call that is cut can be thrown away with its runtime. (b): a route of 3b that waits 10 s on `fetch` does not hold a full runtime, so eight such routes on a pool of 8 do not stop all hooks and jobs | (a): the pool must grow with the slow routes. (b): a cut call can take other calls down, and cancel is more complex | Measured 2026-12-06; the plan's result is model (a); waits for the owner. It replaced: "one top-level call at a time on a runtime" as a fixed rule |
 | 4 | **A time-out, the memory limit or a stuck call recreates the runtime** (section 7.4) | QuickJS cannot cancel a suspended async function; a new runtime leaves no state behind | A user who can cause slow hooks causes reloads; the cost is one load of the bundle each time | Accepted 2026-12-06. Under model (b) of row 3, section 7.8 says what a recreation ends |
 | 5 | **Three hook limits: 100 ms for the `before` hooks of each record; 100 ms for the `beforeCommit` hooks of each collection; 5 s for all hooks of the transaction. Each is wall time with the database calls of the hooks. The guards have 100 ms for each op and 5 s for the batch. `db.transaction` keeps its 1 s from "begun" to the commit, with the hook limits inside it** (sections 8.7, 8.9) | A batch of 500 rows with a hook on each row must pass; one slow record must still fail fast; the writer must have a known longest hold | One transaction can hold the writer for 5 s of hook time, and other writes then wait or get `server_busy`; the cure is a setting | Changed 2026-12-06. It replaced: one budget of 100 ms for all `before` and `beforeCommit` hooks of a transaction |
 | 6 | **The global `db` throws while a transaction of the call is open; a hook uses `ctx.db`, a callback uses `tx`. `can`, `authorize` and `jobs.enqueue` join the transaction** (sections 6.4, 8.6) | A global `db` that joins without a word makes a write of another async branch part of a transaction; one that goes to a reader waits on its own writer | More typing (a helper takes `db` as a parameter); a later change to a joining `db` is compatible | Accepted 2026-12-06 |
@@ -1043,10 +1060,18 @@ Decided: registries and listeners are part 3c, and both register at load time as
 ## 21. Risks, and what the plan's first task must find out
 
 1. **The pool model** (section 7.8). The first task of the plan measures model (a) and model (b), writes the numbers into section 7.8, and the owner chooses. No other task of the pool starts before that.
+   - *What the task found (2026-12-06):* model (a) with a share for write sessions; model (b) fails criteria 1 and 2 (section 7.8). Waits for the owner.
 2. **`rquickjs` 0.15 with its async runtime on one thread for each runtime.** The same task proves: an `async` hook that awaits a Rust future; a nested call on the same context while the first waits; the interrupt handler with two active deadlines; the memory limit with pending promises; the drop of a runtime that has pending promises. If the async runtime cannot do a nested call, the fallback is the sync API with a job loop that Ferrobase drives (`Runtime::execute_pending_job`), with the same model.
+   - *What the task found:* the five proofs pass with the async runtime; no fallback. The out-of-memory error at 16 MiB is `null`. New: the futures of a runtime have one waker, so a cut call that polled last takes the wake-up of the others with it; a driver task (`AsyncRuntime::drive`) cures it.
 3. **An ES module with a module that Rust declares** (`ferrobase:server`) in `rquickjs`, and the read of the registration table after the load.
+   - *What the task found:* confirmed with `Module::declare_def`, without the feature `loader`. Rolldown 1.3.2 keeps the import with `external: Some(ResolvedExternal::Bool(true))`.
 4. **The cost of a hook call across threads.** Each call and each database request of a hook crosses two channels. The first task measures an empty `before` hook for each of 500 inserts and one `db.get` inside a hook, for each pool model, and puts the numbers in the spec. The numbers also show how much of the transaction limit for hooks (5 s) a batch of 500 rows uses. No test asserts them.
+   - *What the task found:* an empty hook costs about 7 µs for each record in models (a) and (b); 500 rows use 0.08 % of 5 s. A hook with one `db.get` adds less than the noise of one commit (about 60 µs).
 5. **The SQLite authorizer and the progress handler** on the writer connection, beside the preupdate hook: `rusqlite` features, and their cost when no raw statement runs.
+   - *What the task found:* the three hooks work on one connection with the feature `preupdate_hook`; the cost is +2.3 % for 10,000 inserts. The DDL action is not always the first action of a statement. A stopped statement leaves its transaction open, so the writer rolls back by itself.
 6. **Stack frames of QuickJS** for an ES module: the file name and the positions that the source map needs.
+   - *What the task found:* the frame is `    at name (server/index.js:8:15)`, with lines and columns from 1. `oxc_sourcemap` maps it with no new crate; the `sources` of the map are relative to the map, so the build sets `sourcemap_path_transform`.
 7. **Same bytes of the server bundle on each machine**, with `node_modules` in it.
+   - *What the task found:* not part of the first task; Task 3 of the plan proves it.
 8. **The move of the builder functions** into `client/src/filter.ts`: the brand sets must stay one set when the server bundle holds `@ferrobase/client/filter` and a schema file holds `@ferrobase/client/schema`, and the typed forms of the comparisons must not break a rule of a schema file (`eq(user.role, 'admin')`).
+   - *What the task found:* not part of the first task; Task 2 of the plan proves it.

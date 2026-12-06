@@ -685,3 +685,104 @@ fn expand_x7_children_query_plan_uses_the_index_on_the_child_field() {
     assert!(without.contains(&"SCAN r".to_string()), "{without:?}");
     assert!(!without.iter().any(|line| line.contains("USING INDEX")), "{without:?}");
 }
+
+// ---- The raw SQL of server code (docs/specs/2026-12-06-js-runtime-3-design.md, section 6.5, risk 5 of section 21) ----
+
+/// A statement that never ends: it counts for ever, so only the progress handler stops it.
+const FOR_EVER: &str = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c";
+
+fn code(error: &rusqlite::Error) -> Option<rusqlite::ErrorCode> {
+    error.sqlite_error_code()
+}
+
+/// A connection with one table `notes`, and a progress handler that stops each statement while `stop` is set.
+fn conn_with_stop() -> (Connection, Arc<std::sync::atomic::AtomicBool>) {
+    let conn = Connection::open_in_memory().expect("open");
+    conn.execute_batch("CREATE TABLE notes(id TEXT PRIMARY KEY, title TEXT NOT NULL, _seq INTEGER, _version INTEGER);").expect("table");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = stop.clone();
+    conn.progress_handler(1000, Some(move || flag.load(std::sync::atomic::Ordering::SeqCst)));
+    (conn, stop)
+}
+
+#[test]
+fn the_authorizer_the_progress_handler_and_the_preupdate_hook_work_on_one_connection() {
+    let (conn, stop) = conn_with_stop();
+    let changes = record(&conn);
+    conn.authorizer(Some(|context: rusqlite::hooks::AuthContext<'_>| match context.action {
+        rusqlite::hooks::AuthAction::CreateTable { .. } => rusqlite::hooks::Authorization::Deny,
+        _ => rusqlite::hooks::Authorization::Allow,
+    }));
+    let refused = conn.prepare("CREATE TABLE other(a)").map(|_| ()).expect_err("the authorizer refuses a CREATE TABLE at prepare");
+    assert_eq!(code(&refused), Some(rusqlite::ErrorCode::AuthorizationForStatementDenied), "{refused}");
+    conn.execute("INSERT INTO notes(id, title) VALUES ('n1', 'Milk')", []).expect("an insert passes");
+    assert_eq!(taken(&changes), ["notes:insert:n1"]);
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let stopped = conn.query_row(FOR_EVER, [], |r| r.get::<_, i64>(0)).expect_err("the progress handler stops the statement");
+    assert_eq!(code(&stopped), Some(rusqlite::ErrorCode::OperationInterrupted), "{stopped}");
+}
+
+#[test]
+fn a_statement_that_the_progress_handler_stops_leaves_the_transaction_open_and_usable() {
+    let (conn, stop) = conn_with_stop();
+    conn.execute_batch("BEGIN IMMEDIATE").expect("begin");
+    conn.execute("INSERT INTO notes(id, title) VALUES ('n1', 'Milk')", []).expect("insert");
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let stopped = conn.query_row(FOR_EVER, [], |r| r.get::<_, i64>(0)).expect_err("stopped");
+    assert_eq!(code(&stopped), Some(rusqlite::ErrorCode::OperationInterrupted), "{stopped}");
+    stop.store(false, std::sync::atomic::Ordering::SeqCst);
+    // An interrupted read leaves the transaction open: the next statement runs in it.
+    assert!(!conn.is_autocommit(), "the transaction is still open");
+    conn.execute("INSERT INTO notes(id, title) VALUES ('n2', 'Bread')", []).expect("a write after the stop");
+    assert_eq!(int(&conn, "SELECT count(*) FROM notes"), 2);
+    conn.execute_batch("ROLLBACK").expect("rollback");
+    assert_eq!(int(&conn, "SELECT count(*) FROM notes"), 0);
+    conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO notes(id, title) VALUES ('n3', 'Tea'); COMMIT").expect("the next transaction");
+    assert_eq!(int(&conn, "SELECT count(*) FROM notes"), 1);
+}
+
+/// The actions that the authorizer gets while `sql` is prepared, in their order.
+fn actions(conn: &Connection, sql: &str) -> Vec<String> {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    conn.authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
+        sink.lock().unwrap().push(format!("{:?}", context.action));
+        rusqlite::hooks::Authorization::Allow
+    }));
+    let prepared = conn.prepare(sql).map(|_| ());
+    conn.authorizer(None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>);
+    prepared.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    seen.lock().unwrap().clone()
+}
+
+#[test]
+fn the_authorizer_names_the_table_and_the_column_of_an_update() {
+    let conn = Connection::open_in_memory().expect("open");
+    conn.execute_batch("CREATE TABLE t(id TEXT PRIMARY KEY, title TEXT, _seq INTEGER); ATTACH ':memory:' AS other;").expect("schema");
+    assert_eq!(actions(&conn, "UPDATE t SET _seq = 1"), [r#"Update { table_name: "t", column_name: "_seq" }"#]);
+    // The action of each statement kind that Task 10 matches on. It is not always the first action: a
+    // `CREATE TABLE` first inserts into `sqlite_master`, and the authorizer sees that write too.
+    let cases = [
+        ("CREATE TABLE u(a)", r#"CreateTable { table_name: "u" }"#),
+        ("DROP TABLE t", r#"DropTable { table_name: "t" }"#),
+        ("ALTER TABLE t ADD COLUMN b", r#"AlterTable { database_name: "main", table_name: "t" }"#),
+        ("PRAGMA user_version = 3", r#"Pragma { pragma_name: "user_version", pragma_value: Some("3") }"#),
+        ("ATTACH ':memory:' AS third", r#"Attach { filename: ":memory:" }"#),
+        ("DETACH other", r#"Detach { database_name: "other" }"#),
+        ("INSERT INTO t(id) VALUES ('a')", r#"Insert { table_name: "t" }"#),
+        ("DELETE FROM t WHERE id = 'a'", r#"Delete { table_name: "t" }"#),
+    ];
+    for (sql, action) in cases {
+        let seen = actions(&conn, sql);
+        println!("{sql}: {seen:?}");
+        assert!(seen.iter().any(|a| a == action), "{sql}: {seen:?}");
+    }
+}
+
+#[test]
+fn sqlite3_stmt_readonly_tells_a_read_from_a_write() {
+    let conn = Connection::open_in_memory().expect("open");
+    conn.execute_batch("CREATE TABLE t(id TEXT PRIMARY KEY, n INTEGER);").expect("table");
+    assert!(conn.prepare("SELECT n FROM t").expect("prepare").readonly());
+    assert!(!conn.prepare("UPDATE t SET n = n + 1 RETURNING n").expect("prepare").readonly());
+}

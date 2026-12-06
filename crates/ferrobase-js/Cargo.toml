@@ -16,6 +16,10 @@ ferrobase-data = { path = "../ferrobase-data" }
 # `test_id`: the fixed ULIDs of the test rows.
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 tempfile.workspace = true
+# The fact tests of QuickJS (`tests/quickjs_facts.rs`) and the throwaway harness of the pool model
+# (`examples/pool_model`): a current-thread runtime for each QuickJS runtime, and a writer thread on SQLite.
+tokio.workspace = true
+rusqlite.workspace = true
 
 [lints]
 workspace = true
