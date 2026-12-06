@@ -5,7 +5,8 @@
 //! mean the same as `Expr::Eq`, which is unknown for a null: `_exists` is never unknown, so `_not` of it is
 //! true when no row matches, and a pair with a null that stopped matching would let `_not` allow more
 //! (spec 3.3). For two values that are not null a pair is `Expr::Eq`: values of different kinds are never
-//! equal, an int equals a real of the same value, a bool is the number 0 or 1, and text compares by bytes.
+//! equal, an int equals a real of the same value, a bool is the number 0 or 1, and text compares by bytes. An
+//! integer literal against a real column is its nearest double (ties to even), as in `Expr::Eq`.
 //!
 //! A condition part of the tree is 1, 0 or NULL (unknown); an exists part is 1 or 0. A pair has one of
 //! three forms:
@@ -18,12 +19,13 @@
 //!   (the migration check refuses one, but the rule does not depend on it), and it does not stop the
 //!   index: SQLite skips a `COLLATE` when it matches an index on a column.
 //! - False, `(0)`, when the operand is a bound non-null value of another kind: it can never be equal.
-//! - Guarded (`expr::pair_equal_sql`) in every other case: an integer against a real (a
-//!   numeric comparison across classes), and a row column of another class (both can be null).
+//! - Guarded (`expr::pair_equal_sql`) in every other case: a real literal or a row field against an integer
+//!   column, an integer row field against a real column (a numeric comparison across classes), and a row
+//!   column of another class (both can be null).
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    expr::{Columns, Expr, MAX_NODES, Sql, is_nan, pair_equal_sql},
+    expr::{Columns, Expr, MAX_NODES, Sql, is_nan, nearest_double, pair_equal_sql},
     names::{CollectionName, RowId},
     rule::{Exists, MAX_EXISTS, MAX_PAIRS, Operand, ROW_ALIAS, RowRule, RuleTree, UserValue},
     scalar::{Row, Scalar, User},
@@ -232,8 +234,17 @@ fn operand_expr(operand: &Operand) -> Expr {
 }
 
 /// One pair, in the form of the module documentation. `other` is the column of the other table and
-/// `class` its class.
+/// `class` its class. As in `eq`, an integer literal against a real column is its nearest double, so that it
+/// gets the plain form.
 fn pair_sql(other: &Sql, class: Option<Class>, operand: &Operand, context: &Context<'_>) -> Sql {
+    let nearest;
+    let operand = match (class, operand) {
+        (Some(Class::Real), Operand::Value(Scalar::Int(int))) => {
+            nearest = Operand::Value(Scalar::Real(nearest_double(*int)));
+            &nearest
+        }
+        _ => operand,
+    };
     let value = operand_expr(operand).operand_sql(context.user, context.columns);
     let numeric = |a: Class, b: Class| matches!((a, b), (Class::Integer, Class::Real) | (Class::Real, Class::Integer));
     match (class, side(operand, context)) {

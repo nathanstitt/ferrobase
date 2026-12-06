@@ -1,4 +1,46 @@
+import { onTestFinished } from 'vitest'
 import type { Row } from '../src/index.ts'
+
+/**
+ * The view with a subscriber until the end of the test, as a mounted component has one. TanStack DB cleans up a live
+ * query that has no subscriber `gcTime` (5 s) after its preload, and its subscriptions end with it. A test that reads a
+ * view after a slow await (a server start or restart, a reconnect, a write of another client) must not depend on the
+ * time of that await: it mounts the view. Call it inside a test; the subscription ends when the test ends.
+ */
+export function mounted<T extends { subscribeChanges(callback: () => void): { unsubscribe(): void } }>(view: T): T {
+    const subscription = view.subscribeChanges(() => {})
+    onTestFinished(() => subscription.unsubscribe())
+    return view
+}
+
+/**
+ * Resolves when `check` is true: at once, or at the event of `listen` after which it is true. `listen` adds a listener
+ * and gives the function that removes it (the form of TanStack DB's `on` and of the connection's `onReady`).
+ */
+export function untilEvent(listen: (listener: () => void) => () => void, check: () => boolean): Promise<void> {
+    if (check()) {
+        return Promise.resolve()
+    }
+    return new Promise((resolve) => {
+        const stop = listen(() => {
+            if (check()) {
+                stop()
+                resolve()
+            }
+        })
+    })
+}
+
+/** A collection whose subset loads can be watched. */
+interface Loading {
+    readonly isLoadingSubset: boolean
+    on(event: 'loadingSubset:change', listener: () => void): () => void
+}
+
+/** Resolves when no subset load of `collection` is in flight. */
+export function untilLoaded(collection: Loading): Promise<void> {
+    return untilEvent((listener) => collection.on('loadingSubset:change', listener), () => !collection.isLoadingSubset)
+}
 
 /** Waits for a condition, and fails with a message at the deadline. A function `what` is called at the deadline, so that
  * the message can tell the state of that time. */

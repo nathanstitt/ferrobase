@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, expectTypeOf, it } from 'vites
 import { type Connection, connect, type Expr, ferrobaseCollection, FerrobaseError, type FerrobaseRow, type Row, type WriteOp } from '../src/index.ts'
 import { toWire } from '../src/wire.ts'
 import rules from './fixtures/rules/schema.ts'
-import { testId, waitFor } from './helpers.ts'
+import { mounted, testId, waitFor } from './helpers.ts'
 import { startServer, type TestServer } from './server.ts'
 
 // The rule forms of part 1b from a real client against the real server: `user.role`, `exists`, `inList`,
@@ -56,9 +56,9 @@ describe('rules', () => {
         const erin = reportsFor('erin')
         const frank = reportsFor('frank')
         const dave = reportsFor('dave')
-        const franksView = createLiveQueryCollection((q) => q.from({ report: frank }))
-        const davesView = createLiveQueryCollection((q) => q.from({ report: dave }))
-        await createLiveQueryCollection((q) => q.from({ report: erin })).preload()
+        const franksView = mounted(createLiveQueryCollection((q) => q.from({ report: frank })))
+        const davesView = mounted(createLiveQueryCollection((q) => q.from({ report: dave })))
+        await mounted(createLiveQueryCollection((q) => q.from({ report: erin }))).preload()
         await franksView.preload()
         await davesView.preload()
         await erin.insert({ id: testId('r1'), title: 'Report', owner: testId('erin') }).when('settled')
@@ -76,9 +76,9 @@ describe('rules', () => {
     it('exists: a task enters a member\'s live collection when an admin adds the member row, and leaves when it is deleted', async () => {
         const dave = { projects: projectsFor('dave'), members: membersFor('dave'), tasks: tasksFor('dave') }
         // A collection holds a confirmed row only while a query reads it.
-        await createLiveQueryCollection((q) => q.from({ project: dave.projects })).preload()
-        await createLiveQueryCollection((q) => q.from({ member: dave.members })).preload()
-        await createLiveQueryCollection((q) => q.from({ task: dave.tasks })).preload()
+        await mounted(createLiveQueryCollection((q) => q.from({ project: dave.projects }))).preload()
+        await mounted(createLiveQueryCollection((q) => q.from({ member: dave.members }))).preload()
+        await mounted(createLiveQueryCollection((q) => q.from({ task: dave.tasks }))).preload()
         await dave.projects.insert({ id: testId('p1'), name: 'One' }).when('settled')
         await dave.projects.insert({ id: testId('p2'), name: 'Two' }).when('settled')
         await dave.tasks.insert({ id: testId('t1'), project: testId('p1'), title: 'First' }).when('settled')
@@ -86,7 +86,7 @@ describe('rules', () => {
         await dave.tasks.insert({ id: testId('t3'), project: testId('p2'), title: 'Elsewhere' }).when('settled')
 
         const franksTasks = tasksFor('frank')
-        const view = createLiveQueryCollection((q) => q.from({ task: franksTasks }))
+        const view = mounted(createLiveQueryCollection((q) => q.from({ task: franksTasks })))
         await view.preload()
         expect(view.toArray).toEqual([])
         const subscriptions = subscribed.filter((s) => s.collection === 'rules/tasks').length
@@ -130,9 +130,9 @@ describe('rules', () => {
         const erin = staffFor('erin').rows
         const frank = staffFor('frank').rows
         const views = {
-            dave: createLiveQueryCollection((q) => q.from({ row: dave })),
-            erin: createLiveQueryCollection((q) => q.from({ row: erin })),
-            frank: createLiveQueryCollection((q) => q.from({ row: frank })),
+            dave: mounted(createLiveQueryCollection((q) => q.from({ row: dave }))),
+            erin: mounted(createLiveQueryCollection((q) => q.from({ row: erin }))),
+            frank: mounted(createLiveQueryCollection((q) => q.from({ row: frank }))),
         }
         await Promise.all(Object.values(views).map((view) => view.preload()))
 
@@ -170,9 +170,9 @@ describe('rules', () => {
         const dave = staffFor('dave').rows
         const erin = staffFor('erin')
         const frank = staffFor('frank')
-        const erinsView = createLiveQueryCollection((q) => q.from({ row: erin.rows }))
-        const franksView = createLiveQueryCollection((q) => q.from({ row: frank.rows }))
-        await createLiveQueryCollection((q) => q.from({ row: dave })).preload()
+        const erinsView = mounted(createLiveQueryCollection((q) => q.from({ row: erin.rows })))
+        const franksView = mounted(createLiveQueryCollection((q) => q.from({ row: frank.rows })))
+        await mounted(createLiveQueryCollection((q) => q.from({ row: dave }))).preload()
         await erinsView.preload()
         await franksView.preload()
         await dave.insert({ id: testId('s1'), title: 'Engineer', owner: testId('erin'), salary: 5000 }).when('settled')
@@ -207,13 +207,13 @@ describe('rules', () => {
     it('inList in a read rule and inArray in a live query filter', async () => {
         const erin = ticketsFor('erin')
         const frank = ticketsFor('frank')
-        await createLiveQueryCollection((q) => q.from({ ticket: erin })).preload()
+        await mounted(createLiveQueryCollection((q) => q.from({ ticket: erin }))).preload()
         await erin.insert({ id: testId('k1'), title: 'Draft', owner: testId('erin') }).when('settled')
         await erin.insert({ id: testId('k2'), title: 'Open', owner: testId('erin'), state: 'open' }).when('settled')
         await erin.insert({ id: testId('k3'), title: 'Closed', owner: testId('erin'), state: 'closed' }).when('settled')
 
-        const all = createLiveQueryCollection((q) => q.from({ ticket: frank }))
-        const open = createLiveQueryCollection((q) => q.from({ ticket: frank }).where(({ ticket }) => inArray(ticket.state, ['open'])))
+        const all = mounted(createLiveQueryCollection((q) => q.from({ ticket: frank })))
+        const open = mounted(createLiveQueryCollection((q) => q.from({ ticket: frank }).where(({ ticket }) => inArray(ticket.state, ['open']))))
         await all.preload()
         await open.preload()
         expect(subscribed.at(-1)).toEqual({ collection: 'rules/tickets', where: { in: [{ field: 'state' }, [{ value: 'open' }]] } })

@@ -565,9 +565,15 @@ A message shows a key of the input as JSON text, cut to 64 characters.
 
 A number that is not finite, such as `1e400`, fails before the server reads the keys, and the message names no key. In a frame, the whole frame fails with `invalid_message`. In a compiled schema, the whole parse of the schema fails.
 
-The JSON form has no comparison of two literals. A rule that compares two literals, such as `eq(1, 1)`, is refused when the schema is compiled ("compare a field or a value of the user"). In the `where` of a live query, the client computes such a comparison before it sends the filter: true becomes `{}`, and false becomes `{"_or": []}`.
+The JSON form has no comparison of two literals. A rule that compares two literals, such as `eq(1, 1)`, is refused when the schema is compiled ("compare a field or a value of the user"). In the `where` of a live query, the client computes such a comparison by the server's rules before it sends the filter: true becomes `{}`, and false becomes `{"_or": []}`. The two literals must be of one kind (see "Kinds" below).
 
 A comparison with a null literal in the `where` of a live query is unknown for each row. The client replaces it by a constant that gives the same rows: false under an even number of `not`, true under an odd number. A `null` in the list of `inArray` is removed. So `eq(row.parent, selectedId)` gives no row while `selectedId` is null. These are the rows that TanStack DB shows for the same `where`.
+
+A value that is `undefined` at run time is the same as `null`, because TanStack DB reads both as unknown. An example is `selectedId` from `useState<string>()` before the user selects a row:
+
+- In a comparison, the client replaces it by the same constant as a null literal. `eq(row.parent, selectedId)` gives no row, and `not(eq(row.parent, selectedId))` also gives no row.
+- In the list of `inArray`, the client removes it.
+- When the whole list of `inArray` is `undefined` (or `null`), the client sends the empty list. `inArray(row.state, states)` then gives no row, and `not(inArray(row.state, states))` gives each row where `state` has a value. TanStack DB reads a list that is not an array in the same way.
 
 ### Where Ferrobase differs from Hasura
 
@@ -583,21 +589,40 @@ Ferrobase and Hasura use the three-valued logic of SQL.
 
 **Null.** The server gives the same rows as TanStack DB 1.0.0-rc.1.6 for each `where`, also when a value is null, except in the known limits below. `client/tests/collection.test.ts`, `client/tests/null-fold.test.ts` and the shared vectors (`the_vectors_file_holds_what_eval_and_sqlite_give` in `crates/ferrobase-data/tests/expr_differential.rs`) prove it.
 
+**Kinds.** In the `where` of a live query, each value has a kind: text, number or boolean.
+
+| Field type | Kind |
+|---|---|
+| `text`, `enumOf`, `relation`, and `id` | text |
+| `int`, `real`, `date` | number |
+| `bool` | boolean |
+| `json` | none: the field cannot be in a filter |
+
+A literal has the kind of its JavaScript type. A `null` literal has no kind, so it goes with each kind. TanStack DB compares values of two kinds with JavaScript's rules, which change a value to another kind (`'1' > 0` is true). The server does not change the kind of a value, but it reads a boolean as the number 0 or 1. So the two sides do not agree on two kinds, and the client refuses each comparison of two kinds before it sends a `sub`:
+
+- a field and a literal, on each side: `eq(row.flag, 1)`, `gt(row.title, 0)`;
+- two fields: `lt(row.title, row.count)`;
+- two literals: `gt(true, '')`, `gte(0, 'a')`;
+- a field and an item of its `inArray` list: `inArray(row.count, [1, 'two'])`.
+
+The load of the live query fails with a `FerrobaseError`. Its code is `kind_mismatch`, and its message names the operator and the two operands, for example `the number field "count"` and `a text literal`. The client also refuses a field that the schema of the collection does not have, and a `json` field, with `unsupported_expression`. Compare a field only with a value of its own kind.
+
+**Large numbers.** A JavaScript number at or above 2^53 is a whole number, and JSON writes it with no fraction: `4611686018427390976` goes to the server as `4611686018427391000`, and the server reads an integer. The two sides still agree:
+
+- A `real` field compares an integer literal as the nearest double of the integer. That is the client's number again, so `eq(row.score, 4611686018427390976)` keeps the row whose `score` is that number, on both sides. In the server's evaluator and in its SQL, the rule is the same. A pair of `_on` in an `_exists` rule uses the same rule: an integer literal against a `real` field of the other collection is its nearest double. A real literal, and an integer literal against an `int` field, compare exactly.
+- An `int` field holds only integers from −(2^53 − 1) to 2^53 − 1, and a `date` field holds less. A literal outside that range is above or below every value of the field on both sides, and it is never equal to one. So the client accepts the literal, and the server and TanStack DB keep the same rows.
+
+The filter of an aggregate does not get this check. Only the server computes an aggregate, so the client has no second result that can differ.
+
 **Known limits.** In these cases the server and TanStack DB do not agree. The live query shows the rows of TanStack DB. The server can send rows that the query does not show, or not send rows that it would show.
 
-- Values of two kinds. TanStack DB compares with JavaScript's rules; the server does not convert a value to another kind. Which side changes, if any, is open for the owner.
-  - A boolean and a number: on a row where `flag` is `true`, `eq(row.flag, 1)` is true on the server (a boolean is 0 or 1) and false in TanStack DB (`===`).
-  - A number and a text: on a row where `title` is `'1'`, `gt(row.title, 0)` is false on the server and true in TanStack DB (`'1' > 0`). `gte(0, 'a')` is false on the server and true in TanStack DB.
-  - A boolean and a text: `gt(true, '')` is false by the server's rule (the client folds two literals by that rule) and true in TanStack DB.
 - `isUndefined(f)` and `isNull(f)` send the same filter (`_is_null`). On the server a field is never left out: a value is null or not null. In the client's row, a field can be absent. This occurs for a field with a read rule that the user cannot read (the server does not send its key). It also occurs for a short time when an optimistic update sets a field to `undefined`. (An optimistic insert gets null for each field that it leaves out.) TanStack DB's `isNull` is true only for null, and its `isUndefined` only for an absent value. So:
   - On a row where `f` is null, `not(isUndefined(f))` is true in TanStack DB, and the server sends no such row.
   - A field that the user cannot read: the server reads it as null. Example: `salary` has the read rule `or(eq(row.owner, user.id), isAdmin())`, and Frank does not own the row `s1`. For `isNull(row.salary)`, the server sends `s1`, and the live query does not show it. The row still counts toward the limit of the window. For `not(isNull(row.salary))`, the server does not send `s1`, but TanStack DB keeps `s1` on the rows that Frank holds.
   - For a field with a read rule, use `or(isNull(x), isUndefined(x))`, and `not(...)` of it. The client sends `{"_or": [{"x": {"_is_null": true}}, {"x": {"_is_null": true}}]}`. The server keeps a null value and a hidden value; TanStack DB keeps a null value (`isNull`) and a hidden value (`isUndefined`). Both sides keep the same rows (`isNull on a field that the user cannot read ...` in `client/tests/rules.test.ts`). A comparison on a hidden field agrees without a change: it is unknown on both sides.
-- A value that is `undefined` at run time, such as `eq(row.parent, selectedId)` with `selectedId` undefined, is refused by the client with `unsupported_expression`. TanStack DB reads it as unknown. Use `null` for "no value".
 - A `where` with no field, such as `lte('y', null)`, never reaches the server: TanStack DB keeps it in the live query. The subscription has no filter, so the server sends each row that the user can read, and these rows count toward the limit of 10 000 rows.
 - A NaN literal is refused: the client refuses it with `unsupported_expression`, and the server refuses a tree built in code with it (`ExprError::NanLiteral`, "a number literal cannot be NaN").
-
-Compare a field only with a value of its own kind.
+- The order of two texts in `gt`, `gte`, `lt` and `lte`, also of two literals. At the first character that is not the same, when one text has a character from U+E000 to U+FFFF and the other a character above U+FFFF, the two sides do not agree. TanStack DB compares UTF-16 units, and the server compares code points (see "Ordered and limited queries").
 
 ## Ordered and limited queries
 
@@ -768,7 +793,7 @@ export const notes = createFerrobaseCollection({ connection, package: 'notes', c
 
 What each part does:
 
-- **A join or an include** on a registered collection, over `id` or over a relation field that may be a key (below): TanStack DB loads the related rows with `inArray(field, values)`. The client sends this load as values of the key subscription of that collection and field, with no limit of 100 values. The rows stay live: a change, a new row, a delete, or a rule that now hides a row reaches the page. A row that points to a new value adds that value; the last row that needs a value removes it, and its rows leave the store.
+- **A join or an include** on a registered collection, over `id` or over a relation field that may be a key (below): TanStack DB loads the related rows with `inArray(field, values)`. The client sends this load as values of the key subscription of that collection and field, with no limit of 100 values. For `and(w, inArray(field, values))` with more than 100 values, only the values go to the server, and TanStack DB applies `w` on the client. The client checks `w` as it checks the filter of a subscription, with the same errors (`kind_mismatch`, `unsupported_expression`), so a `where` does not pass or fail by the length of its list. The rows stay live: a change, a new row, a delete, or a rule that now hides a row reaches the page. A row that points to a new value adds that value; the last row that needs a value removes it, and its rows leave the store.
 - **`notes.fetchRelations('author')`**: a view of the collection. It shares the store and the writes of `notes`. The live queries that read from the view send their subscription with `expand` (the prefetch), and the client also files the link values of the rows that they hold, so the related rows are live even with no join. The types allow only the paths of the schema.
 - **`alwaysFetchRelations: ['author']`** in the options of `createFerrobaseCollection`: as `fetchRelations`, for every load of the collection.
 - A collection made with `createCollection(ferrobaseCollection(...))` is not registered: its loads are plain subscriptions, and an `inArray` of more than 100 values fails with `unsupported_expression`.

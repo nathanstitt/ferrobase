@@ -279,7 +279,8 @@ export class FerrobaseError extends Error {
      * A `ServerErrorCode`, or a code of the client: `offline`, `unknown_outcome`, `frame_too_large` (a write
      * or a `where` whose frame is larger than the server takes, which `ready.limits.maxFrameBytes` tells),
      * `unsupported_expression`
-     * (a `where` that the adapter cannot send), `unsupported_order` (an order that the adapter cannot
+     * (a `where` that the adapter cannot send), `kind_mismatch` (a `where` that compares values of two kinds: text,
+     * number, boolean), `unsupported_order` (an order that the adapter cannot
      * send: a term that is not one field, a `locale` or `custom` text order, or more than 1000 rows),
      * `unregistered_collection` (an expand path names a collection that is not registered with
      * `createFerrobaseCollection` on the connection), `invalid_expand` also from the client (a

@@ -13,8 +13,9 @@ const file = resolve(import.meta.dirname, '../../crates/ferrobase-data/tests/fix
 const vectors = JSON.parse(readFileSync(file, 'utf8')) as Vector[]
 
 describe('the shared null vectors', () => {
-    it('has 400 vectors, with each of the three values', () => {
-        expect(vectors).toHaveLength(400)
+    // 400 from the generator, and 36 written out: an integer that no double holds against a real field.
+    it('has 436 vectors, with each of the three values', () => {
+        expect(vectors).toHaveLength(436)
         for (const value of [true, false, null]) {
             expect(vectors.filter((vector) => vector.truth === value).length).toBeGreaterThanOrEqual(40)
         }

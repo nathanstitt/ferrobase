@@ -153,6 +153,7 @@ Error codes: `invalid_message`, `not_ready`, `unknown_user`, `unknown_collection
 | `unknown_outcome` | A write that was sent and had no `writeResult` when the connection closed. The server may or may not have stored it |
 | `handler_failed` | A subscription handler of the app threw. The client reports it and continues |
 | `unsupported_expression` | A `where` that the client cannot translate to a tree |
+| `kind_mismatch` | A `where` of a live query that compares values of two kinds (text, number, boolean). TanStack DB and the server do not agree on such a comparison, so the client does not send it (added 2026-12-06; README, "Kinds") |
 | `invalid_row` | Also from the client: a row value that is not a string, a finite number, a boolean or null. The client does not send that write |
 
 - A `hello` with a user id that is not in `users` gets an `error` with `unknown_user`; the connection stays open and not ready. A second `hello` on a ready connection gets `invalid_message`.

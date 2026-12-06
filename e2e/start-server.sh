@@ -19,6 +19,11 @@ USERS="--dev-user 0616C696365000000000000000 --dev-user 0626F6200000000000000000
 if [ "${FERROBASE_E2E_PREBUILT:-}" = "1" ]; then
     WEB="$(mktemp -d)/web"
     env -i HOME="$HOME" PATH="$EMPTY" "$ROOT/target/release/ferrobase" build --app "$ROOT/example" --out "$WEB" >/dev/null
-    exec env -i HOME="$HOME" PATH="$EMPTY" "$ROOT/target/release/ferrobase" serve --app "$ROOT/example" --data "$DATA" --port "$PORT" --insecure-dev-auth $USERS --prebuilt "$WEB"
+    set -- --prebuilt "$WEB"
 fi
-exec env -i HOME="$HOME" PATH="$EMPTY" "$ROOT/target/release/ferrobase" serve --app "$ROOT/example" --data "$DATA" --port "$PORT" --insecure-dev-auth $USERS
+# Not `exec`: when the server stops, its exit status goes to stderr, which Playwright prints. A server that the kernel
+# kills at its start (a damaged binary) writes nothing itself, and "exited early" alone does not tell why.
+status=0
+env -i HOME="$HOME" PATH="$EMPTY" "$ROOT/target/release/ferrobase" serve --app "$ROOT/example" --data "$DATA" --port "$PORT" --insecure-dev-auth $USERS "$@" || status=$?
+echo "error: the server exited with status $status ($ROOT/target/release/ferrobase)" >&2
+exit "$status"
