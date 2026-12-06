@@ -17,7 +17,7 @@ const client = fileURLToPath(new URL('..', import.meta.url))
 const fixture = join(client, 'tests/fixtures/server')
 const tsc = join(client, 'node_modules/.bin/tsc')
 const shared = ['ferrobase-env.d.ts', 'ferrobase-fields.ts', 'schema.ts']
-const checked = ['good.ts', 'bad-field.ts', 'bad-order.ts', 'bad-null.ts', 'bad-collection.ts']
+const checked = ['good.ts', 'bad-field.ts', 'bad-order.ts', 'bad-null.ts', 'bad-collection.ts', 'bad-bare-field.ts', 'bad-other-field.ts', 'bad-user-literal.ts']
 const MARK = '// error here'
 
 const app = mkdtempSync(join(tmpdir(), 'ferrobase-server-types-'))
@@ -96,6 +96,11 @@ describe('the declarations of ferrobase:server', () => {
         ['bad-null.ts', 'TS2322', `Type 'Filter<string>' is not assignable to type 'Where<"notes/notes"> | undefined'`],
         // A filter of `notes/authors` in a read of `notes/notes`.
         ['bad-collection.ts', 'TS2322', `Type '"notes/authors"' is not assignable to type '"notes/notes"'`],
+        // A field reference alone, of the collection or of another one, has no filter mark.
+        ['bad-bare-field.ts', 'TS2322', `Property '[filterMark]' is missing in type 'FieldRef<"equality", boolean, "notes/notes">'`],
+        ['bad-other-field.ts', 'TS2322', `Property '[filterMark]' is missing in type 'FieldRef<"ordered", string, "notes/authors">'`],
+        // A hand-written node of the client's tree has no filter mark, and it is not filter JSON of the collection.
+        ['bad-user-literal.ts', 'TS2322', `Property '[filterMark]' is missing in type '{ user: string; }'`],
     ]
     for (const [file, code, reason] of refusals) {
         it(`S2 refuses ${file} on its marked line with ${code}`, () => {

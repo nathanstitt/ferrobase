@@ -302,7 +302,8 @@ async fn the_filter_module_and_no_schema_module_are_in_the_bundle() {
     )]);
     let module = build(dir.path()).await;
     let sources = sources(&module.map);
-    assert!(sources.iter().any(|s| s.ends_with("filter.ts")), "{sources:?}");
+    // `filter.ts` only exports again the public names of `filter-core.ts`, so the source map names the implementation.
+    assert!(sources.iter().any(|s| s.ends_with("/src/filter-core.ts")), "{sources:?}");
     assert!(!sources.iter().any(|s| s.ends_with("schema.ts")), "{sources:?}");
     assert!(sources.iter().all(|s| !s.starts_with('/') && !s.starts_with("..")), "{sources:?}");
 }

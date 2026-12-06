@@ -12,6 +12,7 @@ import {
     eq,
     type FieldKind,
     type FieldRef,
+    type Filter,
     HELPERS,
     inRule,
     isMadeExpression,
@@ -21,12 +22,13 @@ import {
     type RuleExpr,
     runRule,
     type UserRef,
-} from './filter.ts'
+} from './filter-core.ts'
 import { type Condition, ruleToWire, toWire } from './wire.ts'
 
-// The builder functions of a rule are those of the filter module: one implementation, and one brand set.
-export { and, eq, gt, gte, inList, isNull, lt, lte, ne, not, or } from './filter.ts'
-export type { FieldKind, FieldRef, Filter, Operand, OrderedOperand, OtherRef, RuleExpr, UserRef } from './filter.ts'
+// The builder functions of a rule are those of the filter module (`@ferrobase/client/filter` exports them from the same
+// file, filter-core.ts): one implementation, and one brand set.
+export { and, eq, gt, gte, inList, isNull, lt, lte, ne, not, or } from './filter-core.ts'
+export type { FieldKind, FieldRef, Filter, Operand, OrderedOperand, OtherRef, RuleExpr, UserRef } from './filter-core.ts'
 
 // ---- The compiled schema (the JSON) ----
 
@@ -161,7 +163,7 @@ type OtherProxy<F extends FieldMap> = { readonly id: OtherRef<'ordered'> } & { r
  * compares a field of the other collection (the callback's argument) with a field of the row, a user value or a literal.
  * `other` is a collection definition (the value that `collection` returns), of this schema or of `core`.
  */
-export function exists<F extends FieldMap>(other: CollectionDefinition<F>, condition: (row: OtherProxy<F>) => RuleExpr): RuleExpr {
+export function exists<F extends FieldMap>(other: CollectionDefinition<F>, condition: (row: OtherProxy<F>) => RuleExpr): Filter {
     const fields = typeof other === 'object' && other !== null ? definitionFields.get(other) : undefined
     if (fields === undefined) {
         throw new Error(`${inRule('exists')}the first argument must be a collection definition (the value that collection() returns); got ${describeValue(other)}`)

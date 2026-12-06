@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { and, eq, fieldRefs, filterAddress, inList, isNull, not, or, toFilterJson } from '../src/filter.ts'
+import { and, eq, type Filter, fieldRefs, filterAddress, inList, isNull, ne, not, type OtherRef, or, toFilterJson } from '../src/filter.ts'
 import * as schema from '../src/schema.ts'
 
 const note = fieldRefs('notes/notes', ['id', 'title', 'private', 'owner', 'author'])
@@ -36,5 +36,55 @@ describe('the filter module', () => {
     })
     it('F6 gives a json field no accessor', () => {
         expect(Object.keys(fieldRefs('a/b', ['id']))).toEqual(['id'])
+    })
+    it('F7 refuses each part that a filter of server code cannot hold, at any depth', () => {
+        const { user, exists, core } = schema
+        let other: OtherRef<'ordered'> | undefined
+        const inExists = exists(core.users, (row) => {
+            other = row.id
+            return eq(row.id, user.id)
+        })
+        if (other === undefined) {
+            throw new Error('exists did not call its condition')
+        }
+        // A made expression is not frozen: a test can put a part into it that no builder function puts there.
+        const withUserInList = inList(note.title, ['a']) as unknown as { in: unknown[] }
+        withUserInList.in[0] = user.id
+        const withNullInList = inList(note.title, ['a']) as unknown as { in: [unknown, unknown[]] }
+        withNullInList.in[1].push({ value: null })
+        const withHandMade = and(eq(note.title, 'a')) as unknown as { and: unknown[] }
+        withHandMade.and.push({ eq: [{ field: 'title' }, { value: 'b' }] })
+        const withHandMadeField = eq(note.title, 'a') as unknown as { eq: unknown[] }
+        withHandMadeField.eq[0] = { field: 'title' }
+        const userValue = /uses a value of the user, which is for rules only/
+        const nullHint = /use isNull\(x\), or not\(isNull\(x\)\)$/
+        const cases: [string, Filter, RegExp][] = [
+            ['user.id on the left', eq(user.id, note.title), userValue],
+            ['user.id on the right', eq(note.title, user.id), userValue],
+            ['user.role on the left', ne(user.role, note.title), userValue],
+            ['user.role on the right', ne(note.title, user.role), userValue],
+            ['user.id in isNull', isNull(user.id), userValue],
+            ['user.id in place of the field of inList', withUserInList as unknown as Filter, userValue],
+            ['a field of the other collection of exists', eq(other, 'x'), /a field of the other collection of an exists, which is for rules only/],
+            ['exists', inExists, /uses exists, which is for rules only/],
+            ['a nested null', and(not(eq(note.title, null))), nullHint],
+            ['a null on the left', eq(null, note.title), nullHint],
+            ['a null in a list', withNullInList as unknown as Filter, nullHint],
+            ['a nested object that the module did not make', withHandMade as unknown as Filter, /did not make/],
+            ['a field object that the module did not make', withHandMadeField as unknown as Filter, /eq has an operand that is an object that this module did not make/],
+        ]
+        for (const [name, filter, message] of cases) {
+            expect(() => toFilterJson(filter), name).toThrow(message)
+        }
+    })
+    it('F8 gives isNull of a literal a true message', () => {
+        expect(() => toFilterJson(isNull('x'))).toThrow(/isNull takes a field of the collection, not a literal/)
+        expect(() => toFilterJson(isNull(null))).toThrow(/^toFilterJson: isNull takes a field of the collection, not null; use isNull\(x\), or not\(isNull\(x\)\)$/)
+    })
+    it('F9 exports only the public names', async () => {
+        const module = await import('../src/filter.ts')
+        expect(Object.keys(module).sort()).toEqual(
+            ['and', 'eq', 'fieldRefs', 'filterAddress', 'gt', 'gte', 'inList', 'isFilter', 'isNull', 'lt', 'lte', 'ne', 'not', 'or', 'toFilterJson'].sort()
+        )
     })
 })
