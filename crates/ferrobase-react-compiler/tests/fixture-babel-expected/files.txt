@@ -32,6 +32,9 @@ crates/ferrobase-react-compiler/tests/corpus/file-no-memo.tsx
 crates/ferrobase-react-compiler/tests/corpus/flow-suppression.tsx
 crates/ferrobase-react-compiler/tests/corpus/generic.tsx
 crates/ferrobase-react-compiler/tests/corpus/inline-enum.tsx
+crates/ferrobase-react-compiler/tests/corpus/js-component.js
+crates/ferrobase-react-compiler/tests/corpus/js-no-jsx.js
+crates/ferrobase-react-compiler/tests/corpus/jsx-component.jsx
 crates/ferrobase-react-compiler/tests/corpus/jsx-import-source.tsx
 crates/ferrobase-react-compiler/tests/corpus/list.tsx
 crates/ferrobase-react-compiler/tests/corpus/loops.tsx

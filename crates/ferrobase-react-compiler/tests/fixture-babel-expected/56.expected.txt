@@ -1,108 +1,89 @@
 import { c as _c } from "react/compiler-runtime";
-// react-native-gesture-handler 3 on a device: a tap gesture of the legacy API (`Gesture.Tap()`) through the native
-// module and the JS of the bundle. It does not prove Ferrobase's in-memory patch of `getShadowNodeFromRef`: in 3.5.0
-// the only caller of that function is under `__DEV__`, so a release bundle does not call it (the patch matters in
-// dev mode). The probe shows `ok:gesture` after its first render, or `err:gesture` when the detector throws; each
-// tap shows `tap:<n>`.
-import { Component, type ReactNode, useState } from 'react';
-import { Text, View } from 'react-native';
-import { Gesture, GestureDetector, GestureHandlerRootView } from 'react-native-gesture-handler';
-class Probe extends Component<{
-  name: string;
-  children: ReactNode;
-}, {
-  error?: string;
-}> {
-  state: {
-    error?: string;
-  } = {};
-  static getDerivedStateFromError(error: Error) {
-    return {
-      error: String(error?.message ?? error)
-    };
-  }
-  componentDidCatch(error: Error) {
-    console.error(`[fixture-gesture] err:${this.props.name}: ${error?.message}`);
-  }
-  render() {
-    if (this.state.error) return <Text testID={`probe-${this.props.name}`}>{`err:${this.props.name}`}</Text>;
-    return <View style={{
-      alignItems: 'center',
-      gap: 12
-    }}>
-                {this.props.children}
-                <Text testID={`probe-${this.props.name}`}>{`ok:${this.props.name}`}</Text>
-            </View>;
-  }
-}
-function TapBox() {
-  const $ = _c(5);
-  const [taps, setTaps] = useState(0);
+import '../global.css';
+import { Slot } from 'one';
+import { useEffect, useState } from 'react';
+import { Pressable, Text, View } from 'react-native';
+import { log, logStart } from '../lib/app-log';
+logStart();
+
+// The step mark of the native e2e runner (e2e-native/run.sh), on every screen. A tap renders mark <n>; its effect
+// writes `[fixture] mark <n>` and only then shows `mark:<n>`. React runs the pending effects of earlier renders
+// before it renders the tap's update, so the mark line comes after every line that the step's renders wrote (a
+// step's log lines are the lines before its mark), and when a flow sees `mark:<n>`, the line is already written.
+function MarkButton() {
+  const $ = _c(8);
+  const [mark, setMark] = useState(0);
+  const [shown, setShown] = useState(0);
   let t0;
-  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = Gesture.Tap().runOnJS(true).onEnd(() => {
-      setTaps(_temp);
-    });
-    $[0] = t0;
-  } else {
-    t0 = $[0];
-  }
-  const tap = t0;
   let t1;
-  if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
-    t1 = {
-      width: 160,
-      height: 160,
-      backgroundColor: "teal",
-      justifyContent: "center"
+  if ($[0] !== mark) {
+    t0 = () => {
+      if (mark === 0) {
+        return;
+      }
+      log(`mark ${mark}`);
+      setShown(mark);
     };
-    $[1] = t1;
+    t1 = [mark];
+    $[0] = mark;
+    $[1] = t0;
+    $[2] = t1;
   } else {
-    t1 = $[1];
+    t0 = $[1];
+    t1 = $[2];
   }
+  useEffect(t0, t1);
   let t2;
-  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = {
-      color: "white",
-      textAlign: "center"
+  let t3;
+  if ($[3] === Symbol.for("react.memo_cache_sentinel")) {
+    t2 = () => setMark(_temp);
+    t3 = {
+      position: "absolute",
+      top: 56,
+      right: 8,
+      padding: 6,
+      backgroundColor: "#e5e7eb"
     };
-    $[2] = t2;
+    $[3] = t2;
+    $[4] = t3;
   } else {
-    t2 = $[2];
+    t2 = $[3];
+    t3 = $[4];
   }
-  const t3 = `tap:${taps}`;
   let t4;
-  if ($[3] !== t3) {
-    t4 = <GestureDetector gesture={tap}><View testID="gesture-box" style={t1}><Text testID="gesture-taps" style={t2}>{t3}</Text></View></GestureDetector>;
-    $[3] = t3;
-    $[4] = t4;
+  if ($[5] === Symbol.for("react.memo_cache_sentinel")) {
+    t4 = {
+      fontSize: 10,
+      color: "#111827"
+    };
+    $[5] = t4;
   } else {
-    t4 = $[4];
+    t4 = $[5];
   }
-  return t4;
+  const t5 = `mark:${shown}`;
+  let t6;
+  if ($[6] !== t5) {
+    t6 = <Pressable testID="log-mark" onPress={t2} style={t3}><Text style={t4}>{t5}</Text></Pressable>;
+    $[6] = t5;
+    $[7] = t6;
+  } else {
+    t6 = $[7];
+  }
+  return t6;
 }
 function _temp(n) {
   return n + 1;
 }
-export default function GestureScreen() {
-  const $ = _c(2);
+export default function Layout() {
+  const $ = _c(1);
   let t0;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = {
-      flex: 1,
-      alignItems: "center",
-      justifyContent: "center"
-    };
+    t0 = <View style={{
+      flex: 1
+    }}><Slot /><MarkButton /></View>;
     $[0] = t0;
   } else {
     t0 = $[0];
   }
-  let t1;
-  if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
-    t1 = <GestureHandlerRootView style={t0}><Probe name="gesture"><TapBox /></Probe></GestureHandlerRootView>;
-    $[1] = t1;
-  } else {
-    t1 = $[1];
-  }
-  return t1;
+  return t0;
 }

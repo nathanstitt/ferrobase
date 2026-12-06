@@ -1,42 +1,35 @@
 import { c as _c } from "react/compiler-runtime";
-function Row(t0) {
-  const $ = _c(2);
+export function Props(t0) {
+  const $ = _c(7);
   const {
-    label
+    title,
+    count
   } = t0;
   let t1;
-  if ($[0] !== label) {
-    t1 = <li>{label}</li>;
-    $[0] = label;
+  if ($[0] !== title) {
+    t1 = <h1>{title}</h1>;
+    $[0] = title;
     $[1] = t1;
   } else {
     t1 = $[1];
   }
-  return t1;
-}
-export function Rows(t0) {
-  const $ = _c(4);
-  const {
-    labels
-  } = t0;
-  let t1;
-  if ($[0] !== labels) {
-    t1 = labels.map(_temp);
-    $[0] = labels;
-    $[1] = t1;
+  const t2 = count * 2;
+  let t3;
+  if ($[2] !== t2) {
+    t3 = <p>{t2}</p>;
+    $[2] = t2;
+    $[3] = t3;
   } else {
-    t1 = $[1];
+    t3 = $[3];
   }
-  let t2;
-  if ($[2] !== t1) {
-    t2 = <ul>{t1}</ul>;
-    $[2] = t1;
-    $[3] = t2;
+  let t4;
+  if ($[4] !== t1 || $[5] !== t3) {
+    t4 = <section>{t1}{t3}</section>;
+    $[4] = t1;
+    $[5] = t3;
+    $[6] = t4;
   } else {
-    t2 = $[3];
+    t4 = $[6];
   }
-  return t2;
-}
-function _temp(label) {
-  return <Row key={label} label={label} />;
+  return t4;
 }

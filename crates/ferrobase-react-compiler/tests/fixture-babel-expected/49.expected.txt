@@ -1,44 +1,14 @@
 import { c as _c } from "react/compiler-runtime";
-import { useState } from 'react';
-function lock() {
-  return {
-    [Symbol.dispose]() {}
-  };
-}
-export function Locked(t0) {
-  const $ = _c(4);
-  const {
-    label
-  } = t0;
-  let t1;
-  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t1 = lock();
-    $[0] = t1;
-  } else {
-    t1 = $[0];
-  }
-  const held = t1;
-  const [count] = useState(0);
-  let t2;
-  if ($[1] !== count || $[2] !== label) {
-    t2 = <p>{label}{count}{String(held)}</p>;
-    $[1] = count;
-    $[2] = label;
-    $[3] = t2;
-  } else {
-    t2 = $[3];
-  }
-  return t2;
-}
-export function Plain(t0) {
+import { useMemo } from 'react';
+export function Unused(t0) {
   const $ = _c(2);
   const {
-    text
+    x
   } = t0;
   let t1;
-  if ($[0] !== text) {
-    t1 = <i>{text}</i>;
-    $[0] = text;
+  if ($[0] !== x) {
+    t1 = <p>{x}</p>;
+    $[0] = x;
     $[1] = t1;
   } else {
     t1 = $[1];

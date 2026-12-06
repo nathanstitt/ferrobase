@@ -1,54 +1,40 @@
 import { c as _c } from "react/compiler-runtime";
-import { One } from 'one';
-import { useState } from 'react';
-import { Pressable, Text, View } from 'react-native';
-export default function LocationScreen() {
-  const $ = _c(5);
-  const [result, setResult] = useState("");
-  let t0;
-  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = async () => {
-      ;
-      try {
-        const permission = await One.Location.requestWhenInUsePermission();
-        const position = await One.Location.getCurrentPosition();
-        setResult(`${permission}:${position.latitude.toFixed(2)},${position.longitude.toFixed(2)}`);
-      } catch (t1) {
-        const error = t1;
-        setResult(`error:${String(error)}`);
-      }
-    };
-    $[0] = t0;
-  } else {
-    t0 = $[0];
+// react-native-url-polyfill 2 uses whatwg-url-without-unicode, which One patches in
+// node_modules (punycode.ucs2.decode). Each URL parse runs the patched line.
+import { Text, View } from 'react-native';
+import { URL } from 'react-native-url-polyfill';
+export default function Depfix() {
+  const $ = _c(3);
+  let text;
+  ;
+  try {
+    let t1;
+    let t2;
+    if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+      const url = new URL("https://example.com/\xE9?b=1");
+      t1 = url.pathname;
+      t2 = url.searchParams.get("b");
+      $[0] = t1;
+      $[1] = t2;
+    } else {
+      t1 = $[0];
+      t2 = $[1];
+    }
+    text = `url:${t1}:${t2}`;
+  } catch (t0) {
+    const error = t0;
+    text = `url-error:${String(error)}`;
   }
-  const read = t0;
   let t1;
-  if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
-    t1 = {
+  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
+    t1 = <View style={{
       flex: 1,
       alignItems: "center",
-      justifyContent: "center",
-      gap: 12
-    };
-    $[1] = t1;
+      justifyContent: "center"
+    }}><Text testID="depfix-url">{text}</Text></View>;
+    $[2] = t1;
   } else {
-    t1 = $[1];
+    t1 = $[2];
   }
-  let t2;
-  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = <Pressable testID="location-button" role="button" onPress={read}><Text>Read position</Text></Pressable>;
-    $[2] = t2;
-  } else {
-    t2 = $[2];
-  }
-  let t3;
-  if ($[3] !== result) {
-    t3 = <View style={t1}>{t2}<Text testID="location-result">{result}</Text></View>;
-    $[3] = result;
-    $[4] = t3;
-  } else {
-    t3 = $[4];
-  }
-  return t3;
+  return t1;
 }

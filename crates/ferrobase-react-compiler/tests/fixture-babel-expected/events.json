@@ -401,6 +401,29 @@
             "memoSlots": 2
         }
     ],
+    "crates/ferrobase-react-compiler/tests/corpus/js-component.js": [
+        {
+            "kind": "compiled",
+            "function": [
+                4,
+                8
+            ],
+            "name": "Counter",
+            "memoSlots": 6
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/js-no-jsx.js": [],
+    "crates/ferrobase-react-compiler/tests/corpus/jsx-component.jsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                3,
+                16
+            ],
+            "name": "Names",
+            "memoSlots": 6
+        }
+    ],
     "crates/ferrobase-react-compiler/tests/corpus/jsx-import-source.tsx": [
         {
             "kind": "compiled",

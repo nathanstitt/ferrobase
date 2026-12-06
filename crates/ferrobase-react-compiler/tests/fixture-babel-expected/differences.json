@@ -43,38 +43,8 @@
             "rust_hash": "730400f06535ec32"
         }
     },
-    "crates/ferrobase-react-compiler/tests/corpus/inline-enum.tsx": {
-        "reason": "The port skips a function with an inline TypeScript `enum` with no diagnostic (oxc_react_compiler 0.143.0, build_hir.rs: `TSEnumDeclaration` sets `skip_compilation`; its HIR cannot hold the enum, and the port rebuilds the body from HIR). The plugin keeps the enum as an unsupported node and compiles the function. The crate lists Badge as skipped with NO_REASON. A user loses only the memoisation of that function; the output is the source and stays correct. Not a version gap: a choice of the Rust port.",
-        "events": {
-            "rust": { "opted_out": 0, "skipped": [{ "function": [1, 8], "diagnostics": [["not compiled; the compiler gave no reason", 1, 8]] }], "notes": [] },
-            "babel": { "opted_out": 0, "skipped": [], "notes": [] }
-        },
-        "text": {
-            "rust": [2],
-            "babel": [2, 2],
-            "lines": [
-                "rust: export function Badge({ level }: {",
-                "rust: level: number;",
-                "rust: }) {",
-                "babel: export function Badge(t0) {",
-                "babel: const $ = _c(2);",
-                "babel: const { level } = t0;",
-                "rust: return <span>{size}</span>;",
-                "babel: let t1;",
-                "babel: if ($[0] !== size) {",
-                "babel: t1 = <span>{size}</span>;",
-                "babel: $[0] = size;",
-                "babel: $[1] = t1;",
-                "babel: } else {",
-                "babel: t1 = $[1];",
-                "babel: }",
-                "babel: return t1;"
-            ],
-            "rust_hash": "08115890bcba9210"
-        }
-    },
     "crates/ferrobase-react-compiler/tests/corpus/using-declaration.tsx": {
-        "reason": "The port skips a function with a `using` or `await using` declaration with no diagnostic (oxc_react_compiler 0.143.0, build_hir.rs `lower_variable_declaration` sets `skip_compilation`), because the compiler does not keep the disposal. The plugin lowers `using` as `const` and compiles the function; its output has no `using`, so the value is never disposed. The crate lists Locked as skipped with NO_REASON. A user loses only the memoisation of that function; the output keeps `using` and stays correct. Not a version gap: a choice of the Rust port.",
+        "reason": "The port skips a function with a `using` or `await using` declaration with no diagnostic (oxc_react_compiler 0.143.0 and 0.158.0, build_hir.rs `lower_variable_declaration` sets `skip_compilation`), because the compiler does not keep the disposal. The plugin lowers `using` as `const` and compiles the function; its output has no `using`, so the value is never disposed. The crate lists Locked as skipped with NO_REASON. A user loses only the memoisation of that function; the output keeps `using` and stays correct. Not a version gap: a choice of the Rust port.",
         "events": {
             "rust": { "opted_out": 0, "skipped": [{ "function": [7, 8], "diagnostics": [["not compiled; the compiler gave no reason", 7, 8]] }], "notes": [] },
             "babel": { "opted_out": 0, "skipped": [], "notes": [] }
@@ -137,6 +107,53 @@
                 "babel: function useCountProblem() {"
             ],
             "rust_hash": "f55456804d0e0f7b"
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/custom-hook.ts": {
+        "reason": "Inside a `useMemo` callback, the port merges a scope with no dependencies (here the arrow `() => setOn(_temp_0)`) into the next scope of the same callback, and gives it the dependencies of that scope (`merge_reactive_scopes_that_invalidate_together.rs`, `can_merge_constant_scope_in_manual_memo`: a change of Oxc after 0.143.0, not in facebook/react 560db51408f4). Babel's plugin memoises the arrow once for each mount (a sentinel slot), so it needs 3 slots and the port 2. Smallest input: `const [on, setOn] = useState(false); return useMemo(() => ({ on, flip: () => setOn(true) }), [on])`. The port makes the arrow again each time `on` changes, as the source does; the plugin keeps the first arrow. No stale value: the arrow reads only `setOn`, which does not change. Not a version gap of the plugin: a choice of the Rust port.",
+        "text": {
+            "rust": [2],
+            "babel": [3],
+            "lines": [
+                "rust: const $ = _c(2);",
+                "babel: const $ = _c(3);",
+                "rust: if ($[0] !== on) {",
+                "rust: t0 = {",
+                "babel: if ($[0] === Symbol.for(\"react.memo_cache_sentinel\")) {",
+                "babel: t0 = () => setOn(_temp_0);",
+                "babel: $[0] = t0;",
+                "babel: } else {",
+                "babel: t0 = $[0];",
+                "babel: }",
+                "babel: let t1;",
+                "babel: if ($[1] !== on) {",
+                "babel: t1 = {",
+                "rust: flip: () => setOn(_temp_0)",
+                "babel: flip: t0",
+                "rust: $[0] = on;",
+                "rust: $[1] = t0;",
+                "babel: $[1] = on;",
+                "babel: $[2] = t1;",
+                "rust: t0 = $[1];",
+                "babel: t1 = $[2];",
+                "rust: const api = t0;",
+                "babel: const api = t1;"
+            ],
+            "rust_hash": "088194fde8f8dece"
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/violation-ref.tsx": {
+        "reason": "For a compound update of a ref in render (`renders.current += 1`), the port gives two Refs diagnostics: one at the ref (4:5) and one at `.current` (4:12). Babel's plugin gives the one at the ref. Smallest input: `const r = useRef(0); r.current += 1` in a component. Both skip the function, so the output is the same (the source). Not a version gap: the diagnostic places of the port (Oxc after 0.143.0).",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [2, 8], "diagnostics": [["Refs", 4, 5], ["Refs", 4, 12], ["Refs", 5, 16]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [{ "function": [2, 8], "diagnostics": [["Refs", 4, 5], ["Refs", 5, 16]] }], "notes": [] }
+        }
+    },
+    "e2e-native/fixture/app/q6.tsx": {
+        "reason": "For a compound update of a ref in render (`renders.current += 1`, line 67), the port gives two Refs diagnostics: one at the ref (67:5) and one at `.current` (67:12). Babel's plugin gives the one at the ref. The same cause as violation-ref.tsx. Both skip the function, so the output is the same (the source).",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [64, 16], "diagnostics": [["Refs", 67, 5], ["Refs", 67, 12]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [{ "function": [64, 16], "diagnostics": [["Refs", 67, 5]] }], "notes": [] }
         }
     }
 }

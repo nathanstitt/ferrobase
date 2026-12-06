@@ -3,17 +3,18 @@
         "@babel/core": "7.29.16",
         "@babel/generator": "7.29.17",
         "@babel/parser": "7.29.17",
+        "@babel/plugin-syntax-jsx": "7.29.17",
         "@babel/plugin-syntax-typescript": "7.29.17",
         "@babel/traverse": "7.29.17",
         "@babel/types": "7.29.17",
         "babel-plugin-react-compiler": "0.0.0-experimental-a1856f3-20260507"
     },
     "rust": {
-        "oxc_react_compiler": "0.143.0"
+        "oxc_react_compiler": "0.158.0"
     },
     "revisions": {
-        "for": "0.143.0",
-        "port": "facebook/react 560db51408f4c186016ccdd8062af75a77c22104 (2026-06-17), through oxc-project/forked-react-compiler 0473869 and 58d13c6",
+        "for": "0.158.0",
+        "port": "facebook/react 560db51408f4c186016ccdd8062af75a77c22104 (2026-06-17), through oxc-project/forked-react-compiler 0473869 and 58d13c6, then Oxc's own changes to crates_v0.158.0 (74e5e665)",
         "plugin": "facebook/react d5736f098edee62c44f27b053e6e48f5fa443803 (2026-05-07)",
         "gap": "40 commits; 3 change the plugin source: 008a6d4, 03e7755, 0ca9d20"
     }

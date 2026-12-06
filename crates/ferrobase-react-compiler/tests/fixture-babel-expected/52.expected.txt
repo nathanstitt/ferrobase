@@ -1,44 +1,47 @@
 import { c as _c } from "react/compiler-runtime";
-import { forwardRef, memo } from 'react';
-export const Field = forwardRef<HTMLInputElement, {
-  label: string;
-}>(function Field(t0, ref) {
-  const $ = _c(5);
+import { useState } from 'react';
+function lock() {
+  return {
+    [Symbol.dispose]() {}
+  };
+}
+export function Locked(t0) {
+  const $ = _c(4);
   const {
     label
   } = t0;
   let t1;
-  if ($[0] !== ref) {
-    t1 = <input ref={ref} />;
-    $[0] = ref;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t1 = lock();
+    $[0] = t1;
+  } else {
+    t1 = $[0];
+  }
+  const held = t1;
+  const [count] = useState(0);
+  let t2;
+  if ($[1] !== count || $[2] !== label) {
+    t2 = <p>{label}{count}{String(held)}</p>;
+    $[1] = count;
+    $[2] = label;
+    $[3] = t2;
+  } else {
+    t2 = $[3];
+  }
+  return t2;
+}
+export function Plain(t0) {
+  const $ = _c(2);
+  const {
+    text
+  } = t0;
+  let t1;
+  if ($[0] !== text) {
+    t1 = <i>{text}</i>;
+    $[0] = text;
     $[1] = t1;
   } else {
     t1 = $[1];
   }
-  let t2;
-  if ($[2] !== label || $[3] !== t1) {
-    t2 = <label>{label}{t1}</label>;
-    $[2] = label;
-    $[3] = t1;
-    $[4] = t2;
-  } else {
-    t2 = $[4];
-  }
-  return t2;
-});
-export const Badge = memo(t0 => {
-  const $ = _c(2);
-  const {
-    count
-  } = t0;
-  const t1 = count > 99 ? "99+" : count;
-  let t2;
-  if ($[0] !== t1) {
-    t2 = <span>{t1}</span>;
-    $[0] = t1;
-    $[1] = t2;
-  } else {
-    t2 = $[1];
-  }
-  return t2;
-});
+  return t1;
+}

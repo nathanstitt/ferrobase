@@ -2,10 +2,10 @@
 //!
 //! The reference is Babel's output and logger events for each file of `tests/fixture-babel-expected/files.txt`,
 //! made by `tools/regenerate-react-compiler-expected.mjs` (Node; a developer runs it, never a test). The list is
-//! the `.ts` and `.tsx` files of [`ROOTS`]; the test walks the roots again, so a new file that is not in the list
+//! the `.ts`, `.tsx`, `.js` and `.jsx` files of [`ROOTS`]; the test walks the roots again, so a new file that is not in the list
 //! fails.
 //!
-//! The text. The two outputs are printed again by one printer (Oxc 0.143, no comments), so that only the code
+//! The text. The two outputs are printed again by one printer (Oxc 0.158, no comments), so that only the code
 //! counts. Each file is in exactly one text class:
 //! - `unchanged`: the two compilers change nothing.
 //! - `equal`: the two printed texts are equal.
@@ -52,10 +52,11 @@ const ROOTS: [&str; 7] = [
 ];
 
 /// The Babel packages that make the records: each must be in `versions.json` and in the tool's lockfile.
-const BABEL_PACKAGES: [&str; 7] = [
+const BABEL_PACKAGES: [&str; 8] = [
     "@babel/core",
     "@babel/generator",
     "@babel/parser",
+    "@babel/plugin-syntax-jsx",
     "@babel/plugin-syntax-typescript",
     "@babel/traverse",
     "@babel/types",
@@ -92,7 +93,8 @@ fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
-/// The files of [`ROOTS`] that the tool takes: `.ts` and `.tsx`, not `.d.ts`, no `node_modules`; sorted.
+/// The files of [`ROOTS`] that the tool takes: `.ts`, `.tsx`, `.js` and `.jsx`, not `.d.ts`, no `node_modules`;
+/// sorted.
 fn scan() -> Vec<String> {
     let mut files = Vec::new();
     for root in ROOTS {
@@ -100,7 +102,8 @@ fn scan() -> Vec<String> {
         walk(&repo().join(root), &mut found);
         for path in found {
             let name = path.to_string_lossy().replace('\\', "/");
-            if (name.ends_with(".ts") || name.ends_with(".tsx")) && !name.ends_with(".d.ts") {
+            let script = [".ts", ".tsx", ".js", ".jsx"].iter().any(|extension| name.ends_with(extension));
+            if script && !name.ends_with(".d.ts") {
                 let relative = path.strip_prefix(repo()).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
                 files.push(relative.to_string_lossy().replace('\\', "/"));
             }
@@ -131,8 +134,10 @@ fn caches(code: &str) -> Vec<u32> {
     found
 }
 
+/// The syntax of a file, as the crate reads it: by its extension, and JavaScript with JSX.
 fn source_type(name: &str) -> SourceType {
-    SourceType::from_path(name).unwrap_or_else(|e| panic!("{name}: {e:?}"))
+    let source_type = SourceType::from_path(name).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    if source_type.is_javascript() { source_type.with_jsx(true) } else { source_type }
 }
 
 /// The empty statements and the `_temp` names of a program.
@@ -178,7 +183,7 @@ impl<'a> Visit<'a> for Normalisable {
 fn normalise(name: &str, code: &str) -> String {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, code, source_type(name)).parse();
-    assert!(!parsed.panicked && parsed.diagnostics.is_empty(), "{name}: the normalisation cannot parse the text");
+    assert!(!parsed.fatal_error && parsed.diagnostics.is_empty(), "{name}: the normalisation cannot parse the text");
     let mut found = Normalisable::default();
     found.visit_program(&parsed.program);
     found.temps.sort_by_key(|(span, _)| span.start);

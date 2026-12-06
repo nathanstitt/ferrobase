@@ -3,24 +3,28 @@
 // babel_reference`).
 //
 // The pair of versions that this reference is for:
-//   oxc_react_compiler 0.143.0
-//       pinned in crates/ferrobase-react-compiler/Cargo.toml; published 2026-08-03. Its compiler core is
-//       vendored from oxc-project/forked-react-compiler, whose last vendor commit (0473869, 2026-06-18) takes
-//       React's Rust port from facebook/react main @ 560db51408f4 (2026-06-17), plus one fork commit
-//       (58d13c6, tagged templates with interpolation).
+//   oxc_react_compiler 0.158.0
+//       vendored in vendor/oxc_react_compiler from the Oxc tag crates_v0.158.0 (74e5e665, 2026-11-09); see its
+//       VENDORED.md. Its compiler core was vendored into Oxc from oxc-project/forked-react-compiler, whose last
+//       vendor commit (0473869, 2026-06-18) takes React's Rust port from facebook/react main @ 560db51408f4
+//       (2026-06-17), plus one fork commit (58d13c6, tagged templates with interpolation). The tag holds no
+//       record of a later vendor commit: the changes of Oxc 0.144.0 to 0.158.0 are Oxc's own (its changelogs:
+//       source spans, diagnostic spans and codes, ESLint suppressions as in 1.0.0, inline enums, `memo`
+//       callbacks as nameless functions, and more). So the upstream revision stays 560db51408f4.
 //   babel-plugin-react-compiler 0.0.0-experimental-a1856f3-20260507
 //       pinned in tools/react-compiler-reference/package.json. The last build that React published before the
-//       port's revision (no build is published after 2026-05-08). It is built from facebook/react @
-//       d5736f098ede (2026-05-07), an ancestor of 560db51408f4 by 40 commits. Three of the 40 change the
-//       plugin's source: 008a6d4 (no runtime import for discarded functions), 03e7755 (the Rust port and its
-//       debug printers), 0ca9d20 (a loop reassignment counts as a reassignment of the enclosing scope).
+//       port's revision (no build is published after 2026-05-08; checked again on 2026-12-06). It is built from
+//       facebook/react @ d5736f098ede (2026-05-07), an ancestor of 560db51408f4 by 40 commits. Three of the 40
+//       change the plugin's source: 008a6d4 (no runtime import for discarded functions), 03e7755 (the Rust port
+//       and its debug printers), 0ca9d20 (a loop reassignment counts as a reassignment of the enclosing scope).
 // The test compares the two versions with versions.json, and versions.json with the pins and the lockfile.
 // REVISIONS.for is the oxc_react_compiler version that the revisions were found for: the tool stops when it
-// is not OXC_REACT_COMPILER, and the test fails when it is not the crate's pin.
+// is not OXC_REACT_COMPILER, and the test fails when it is not the crate's COMPILER_VERSION.
 //
 // To upgrade oxc_react_compiler:
-//   1. Change its pin in crates/ferrobase-react-compiler/Cargo.toml and COMPILER_VERSION in its src/lib.rs,
-//      and OXC_REACT_COMPILER below.
+//   1. Vendor the new source (vendor/oxc_react_compiler/VENDORED.md), or change the pin in
+//      crates/ferrobase-react-compiler/Cargo.toml, and change COMPILER_VERSION in its src/lib.rs and
+//      OXC_REACT_COMPILER below.
 //   2. Find the port's new upstream revision: the facebook/react commit of the last vendor commit of
 //      oxc-project/forked-react-compiler that the new version contains, and the fork's own commits after it.
 //   3. Choose the newest babel-plugin-react-compiler build that is built from a commit at or before that
@@ -52,10 +56,10 @@ import { createRequire } from 'node:module'
 import { dirname, join, relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-const OXC_REACT_COMPILER = '0.143.0'
+const OXC_REACT_COMPILER = '0.158.0'
 const REVISIONS = {
-    for: '0.143.0',
-    port: 'facebook/react 560db51408f4c186016ccdd8062af75a77c22104 (2026-06-17), through oxc-project/forked-react-compiler 0473869 and 58d13c6',
+    for: '0.158.0',
+    port: "facebook/react 560db51408f4c186016ccdd8062af75a77c22104 (2026-06-17), through oxc-project/forked-react-compiler 0473869 and 58d13c6, then Oxc's own changes to crates_v0.158.0 (74e5e665)",
     plugin: 'facebook/react d5736f098edee62c44f27b053e6e48f5fa443803 (2026-05-07)',
     gap: '40 commits; 3 change the plugin source: 008a6d4, 03e7755, 0ca9d20',
 }
@@ -103,7 +107,7 @@ function scan() {
     const files = []
     for (const root of ROOTS) {
         for (const path of walk(join(repo, root))) {
-            if (/\.tsx?$/.test(path) && !/\.d\.ts$/.test(path)) files.push(relative(repo, path).split(sep).join('/'))
+            if (/\.[jt]sx?$/.test(path) && !/\.d\.ts$/.test(path)) files.push(relative(repo, path).split(sep).join('/'))
         }
     }
     return files.sort()
@@ -154,6 +158,7 @@ if (process.argv.includes('--scan')) writeFileSync(filesFile, `${files.join('\n'
 const babel = require('@babel/core')
 const compiler = require.resolve('babel-plugin-react-compiler')
 const typescript = require.resolve('@babel/plugin-syntax-typescript')
+const jsx = require.resolve('@babel/plugin-syntax-jsx')
 
 for (const name of readdirSync(expected).filter((n) => /\.expected\.(txt|err|unchanged)$/.test(n))) rmSync(join(expected, name))
 const counts = { compiled: 0, unchanged: 0, error: 0 }
@@ -169,8 +174,9 @@ files.forEach((file, index) => {
         environment: { enableCustomTypeDefinitionForReanimated: true },
         logger: { logEvent: (_, e) => e.kind !== 'Timing' && logged.push(event(e)) },
     }
-    // The syntax plugin only reads: the output keeps TypeScript and JSX, as the crate's output does.
-    const syntax = [typescript, { isTSX: file.endsWith('x') }]
+    // The syntax plugin only reads: the output keeps TypeScript and JSX, as the crate's output does. A `.js` file
+    // is read with JSX, as the crate reads it.
+    const syntax = /\.jsx?$/.test(file) ? [jsx, {}] : [typescript, { isTSX: file.endsWith('x') }]
     const run = (plugins) => babel.transformSync(source, { filename, babelrc: false, configFile: false, plugins }).code
     let code
     try {
@@ -195,7 +201,7 @@ files.forEach((file, index) => {
 })
 writeFileSync(join(expected, 'events.json'), `${JSON.stringify(events, null, 4)}\n`)
 
-const direct = ['@babel/core', '@babel/plugin-syntax-typescript', 'babel-plugin-react-compiler']
+const direct = ['@babel/core', '@babel/plugin-syntax-jsx', '@babel/plugin-syntax-typescript', 'babel-plugin-react-compiler']
 const ofCore = ['@babel/generator', '@babel/parser', '@babel/traverse', '@babel/types']
 const babelVersions = Object.fromEntries(
     [...direct.map((p) => [p, version(require, p)]), ...ofCore.map((p) => [p, version(fromCore, p)])].sort(([a], [b]) => a.localeCompare(b))

@@ -1,17 +1,33 @@
 import { c as _c } from "react/compiler-runtime";
-/** @jsxImportSource custom-jsx */
-export function Pragma(t0) {
-  const $ = _c(2);
+import { useState } from 'react';
+
+// JSX in a `.js` file, as React Native apps write it.
+export function Counter(t0) {
+  const $ = _c(6);
   const {
     label
   } = t0;
+  const [count, setCount] = useState(0);
   let t1;
-  if ($[0] !== label) {
-    t1 = <p>{label}</p>;
-    $[0] = label;
+  if ($[0] !== count) {
+    t1 = () => setCount(count + 1);
+    $[0] = count;
     $[1] = t1;
   } else {
     t1 = $[1];
   }
-  return t1;
+  let t2;
+  if ($[2] !== count || $[3] !== label || $[4] !== t1) {
+    t2 = <button type="button" onClick={t1}>{label}: {count}</button>;
+    $[2] = count;
+    $[3] = label;
+    $[4] = t1;
+    $[5] = t2;
+  } else {
+    t2 = $[5];
+  }
+  return t2;
+}
+export function lessThan(a, b) {
+  return a < b;
 }

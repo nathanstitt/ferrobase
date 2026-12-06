@@ -5,6 +5,7 @@
     "description": "The packages of tools/regenerate-react-compiler-expected.mjs. Install with `pnpm install --frozen-lockfile` in this directory.",
     "devDependencies": {
         "@babel/core": "7.29.16",
+        "@babel/plugin-syntax-jsx": "7.29.17",
         "@babel/plugin-syntax-typescript": "7.29.17",
         "babel-plugin-react-compiler": "0.0.0-experimental-a1856f3-20260507"
     }
