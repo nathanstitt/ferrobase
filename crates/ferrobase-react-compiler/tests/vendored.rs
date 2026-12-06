@@ -116,3 +116,100 @@ fn a_changed_added_or_deleted_file_changes_the_hash() {
     assert_ne!(hash(&root), with_config);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The patch file of the one recorded local change (`VENDORED.md`, "Local changes"), from `vendor/`.
+const PATCH: &str = "oxc_react_compiler/LOCAL-CHANGES.patch";
+
+/// The hash ("The hash" of `VENDORED.md`) of `vendor/` as it was copied from the tag, before the local change: the
+/// value that `VENDORED.md` recorded for the exact copy.
+const UPSTREAM_HASH: &str = "88afc42d5e2091a83a14aa499bc5e4502c539eb6fcd9e0ee47378385f96f1295";
+
+/// Copies each file of `from` to `to`.
+fn copy(from: &Path, to: &Path) {
+    let mut found = Vec::new();
+    files(from, from, &mut found);
+    for path in found {
+        let target = to.join(&path);
+        std::fs::create_dir_all(target.parent().unwrap_or(to)).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::copy(from.join(&path), &target).unwrap_or_else(|e| panic!("{path}: {e}"));
+    }
+}
+
+/// One hunk of a unified diff: where it starts in the new file (from 1), its lines in the old file and in the new
+/// file. An empty line of the hunk is a context line of an empty line (as `git apply` and `patch` read it).
+struct Hunk {
+    new_start: usize,
+    old: Vec<String>,
+    new: Vec<String>,
+}
+
+/// The hunks of each file of the unified diff `patch`, by the file's path after `+++ b/`.
+fn hunks(patch: &str) -> Vec<(String, Vec<Hunk>)> {
+    let mut files: Vec<(String, Vec<Hunk>)> = Vec::new();
+    for line in patch.lines() {
+        if let Some(path) = line.strip_prefix("+++ b/") {
+            files.push((path.to_string(), Vec::new()));
+        } else if line.starts_with("--- ") || line.starts_with("diff ") || line.starts_with("index ") {
+        } else if let Some(range) = line.strip_prefix("@@ ") {
+            let new = range.split(' ').nth(1).and_then(|r| r.strip_prefix('+')).unwrap_or_else(|| panic!("{line}"));
+            let new_start = new.split(',').next().and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("{line}"));
+            let (_, list) = files.last_mut().unwrap_or_else(|| panic!("a hunk before a file: {line}"));
+            list.push(Hunk { new_start, old: Vec::new(), new: Vec::new() });
+        } else {
+            let hunk = files.last_mut().and_then(|(_, list)| list.last_mut()).unwrap_or_else(|| panic!("a line before a hunk: {line}"));
+            match line.split_at(line.len().min(1)) {
+                ("+", text) => hunk.new.push(text.to_string()),
+                ("-", text) => hunk.old.push(text.to_string()),
+                (" " | "", text) => {
+                    hunk.old.push(text.to_string());
+                    hunk.new.push(text.to_string());
+                }
+                _ => panic!("not a line of a hunk: {line}"),
+            }
+        }
+    }
+    files
+}
+
+/// Applies `patch` in reverse to the files below `root`: each hunk's new lines must be at its place, and become its
+/// old lines.
+fn reverse(root: &Path, patch: &str) {
+    for (path, list) in hunks(patch) {
+        let file = root.join(&path);
+        let text = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{path}: {e}"));
+        let mut lines: Vec<String> = text.split('\n').map(String::from).collect();
+        // From the last hunk, so that the places of the earlier hunks stay.
+        for hunk in list.iter().rev() {
+            let at = hunk.new_start - 1;
+            assert_eq!(lines.get(at..at + hunk.new.len()), Some(&hunk.new[..]), "{path}: a hunk at line {} does not match", hunk.new_start);
+            lines.splice(at..at + hunk.new.len(), hunk.old.iter().cloned());
+        }
+        std::fs::write(&file, lines.join("\n")).unwrap_or_else(|e| panic!("{path}: {e}"));
+    }
+}
+
+/// The copy is the upstream tag after the one recorded local change: with its patch file applied in reverse and the
+/// patch file removed, `vendor/` has the hash of the exact copy of the tag. No network is used.
+#[test]
+fn the_copy_is_upstream_after_the_patch_file_is_reversed() {
+    let work = std::env::temp_dir().join(format!("ferrobase-vendored-upstream-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    copy(&vendor(), &work);
+    let patch = std::fs::read_to_string(work.join(PATCH)).unwrap_or_else(|e| panic!("{PATCH}: {e}"));
+    reverse(&work.join("oxc_react_compiler"), &patch);
+    std::fs::remove_file(work.join(PATCH)).unwrap_or_else(|e| panic!("{e}"));
+    let upstream = hash(&work);
+    let _ = std::fs::remove_dir_all(&work);
+    assert_eq!(upstream, UPSTREAM_HASH, "vendor/ with LOCAL-CHANGES.patch reversed is not the copy of the tag");
+}
+
+/// Each line that the local change adds carries the mark that names it, so that a reader of the code sees it.
+#[test]
+fn each_added_line_of_the_local_change_is_marked() {
+    let patch = std::fs::read_to_string(vendor().join(PATCH)).unwrap_or_else(|e| panic!("{PATCH}: {e}"));
+    let added: Vec<&str> = patch.lines().filter(|l| l.starts_with('+') && !l.starts_with("+++")).collect();
+    assert!(!added.is_empty());
+    for line in added {
+        assert!(line.contains("// ferrobase: local change, see VENDORED.md"), "{line}");
+    }
+}

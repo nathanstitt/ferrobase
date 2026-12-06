@@ -282,6 +282,7 @@ struct ValueId(u32);
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 static NEXT_VALUE_ID: AtomicU32 = AtomicU32::new(1);
+pub fn next_value_id() -> u32 { NEXT_VALUE_ID.load(Ordering::Relaxed) } // ferrobase: local change, see VENDORED.md
 
 impl ValueId {
     fn new() -> Self {

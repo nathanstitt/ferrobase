@@ -26,6 +26,7 @@ oxc_index::define_nonmax_u32_index_type! {
 }
 
 static REF_ID_COUNTER: AtomicU32 = AtomicU32::new(0);
+pub fn ref_id_counter() -> u32 { REF_ID_COUNTER.load(Ordering::Relaxed) } // ferrobase: local change, see VENDORED.md
 
 fn next_ref_id() -> RefId {
     RefId::from_usize(REF_ID_COUNTER.fetch_add(1, Ordering::Relaxed) as usize)

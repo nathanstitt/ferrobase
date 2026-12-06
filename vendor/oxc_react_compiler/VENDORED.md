@@ -1,8 +1,12 @@
 # Vendored: `oxc_react_compiler` from Oxc 0.158.0
 
-This directory is a copy of the crate `oxc_react_compiler` from the Oxc repository. Do not edit it. A test
-(`vendored_copy` in `crates/ferrobase-react-compiler/tests/vendored.rs`) fails when a file of `vendor/` (this
-directory and the two files beside it) is not the file that this document records.
+This directory is a copy of the crate `oxc_react_compiler` from the Oxc repository, with one recorded local change
+(see "Local changes"). Do not edit it otherwise. A test (`vendored_copy` in
+`crates/ferrobase-react-compiler/tests/vendored.rs`) fails when a file of `vendor/` (this directory and the two
+files beside it) is not the file that this document records. Another test
+(`the_copy_is_upstream_after_the_patch_file_is_reversed`) applies `LOCAL-CHANGES.patch` in reverse to a temporary
+copy, removes the patch file, and compares the hash with the hash of the exact copy of the tag. Thus the copy is
+equal to upstream after the patch file is reversed.
 
 ## Source
 
@@ -38,8 +42,10 @@ crate. Three entries of the crate's directory at the tag are not copied:
 - `AGENTS.md`: Oxc's notes for coding agents that work in the Oxc repository. It is not in the `include` list,
   and no build reads it.
 
-`diff -r <tag>/crates/oxc_react_compiler vendor/oxc_react_compiler` gives only these lines: `Only in` the tag for
-`AGENTS.md`, `fixtures` and `tests`, and `Only in` the copy for `VENDORED.md`. No file differs.
+Before the local change, `diff -r <tag>/crates/oxc_react_compiler vendor/oxc_react_compiler` gave only these
+lines: `Only in` the tag for `AGENTS.md`, `fixtures` and `tests`, and `Only in` the copy for `VENDORED.md`. No file
+differed. Now the four files of `LOCAL-CHANGES.patch` differ by that patch, and the copy also has
+`LOCAL-CHANGES.patch`.
 
 The copy command (from an empty scratch directory; the fetch sends nothing but the tag name):
 
@@ -52,7 +58,28 @@ rsync -a Cargo.toml LICENSE README.md CHANGELOG.md src examples <repository>/ven
 
 ## Local changes
 
-None. Each file is byte-equal to the file at the tag.
+One change (2026-12-06), in `LOCAL-CHANGES.patch` beside this file (a `git diff` with paths from this directory).
+Each line that it adds ends with `// ferrobase: local change, see VENDORED.md`.
+
+- What: three public functions that read the three process-wide counters of the port. They do not change
+  behaviour. `next_value_id()` reads `NEXT_VALUE_ID` (`infer_mutation_aliasing_effects.rs`). `shape_counter()`
+  reads the counter of `next_anon_id` (`object_shape.rs`). `ref_id_counter()` reads `REF_ID_COUNTER`
+  (`validate_no_ref_access_in_render.rs`). `src/lib.rs` re-exports the three. The shape counter was a `static`
+  inside `next_anon_id`. It moves to the start of its module, with the same name, type and start value, so that a
+  function can read it. The one removed line is that `static`; a comment line takes its place.
+- Why: the counters are never reset. Past their limits a compile can be wrong with no panic ("Known limits of the
+  port" in `crates/ferrobase-react-compiler/src/lib.rs`). The use of a counter for each byte of source has no
+  bound: a function gets one `ValueId` for each value that it and its nested functions capture. Thus an estimate
+  from the source size cannot keep a long-lived process safe. The crate reads the real values before and after
+  each compile.
+- At an upgrade: copy the new tag as "The copy command" says. Record the hash of this unpatched copy as
+  `UPSTREAM_HASH` in `crates/ferrobase-react-compiler/tests/vendored.rs`. Then, in this directory, run
+  `git apply LOCAL-CHANGES.patch` (or `patch -p1 < LOCAL-CHANGES.patch`). If a hunk does not apply, make the same
+  change by hand (each counter must stay a process-wide atomic, and a function loads it). Then write the patch
+  again with `git diff --relative=vendor/oxc_react_compiler -- vendor/ > vendor/oxc_react_compiler/LOCAL-CHANGES.patch`
+  (the unpatched copy must be committed or staged first), and record the new hash below.
+- Hash: the exact copy had `88afc42d5e2091a83a14aa499bc5e4502c539eb6fcd9e0ee47378385f96f1295` (now
+  `UPSTREAM_HASH`). The copy with the change has the hash below.
 
 The files beside this directory are this repository's, not Oxc's:
 
@@ -75,7 +102,7 @@ find . -type f ! -path ./oxc_react_compiler/VENDORED.md | sed 's|^\./||' | LC_AL
   | while read -r f; do printf '%s\n%s\n' "$f" "$(shasum -a 256 < "$f" | cut -d' ' -f1)"; done | shasum -a 256
 ```
 
-hash: 88afc42d5e2091a83a14aa499bc5e4502c539eb6fcd9e0ee47378385f96f1295
+hash: 6fb05314191aaa64e0da9a09141c4c01e36721e143ae9d44335db80d82c04933
 
 ## When the toolchain changes
 

@@ -30,6 +30,9 @@ pub use crate::options::{
     PanicThreshold, PluginOptions,
 };
 pub use crate::react_compiler_hir::Effect;
+pub use crate::react_compiler_inference::infer_mutation_aliasing_effects::next_value_id; // ferrobase: local change, see VENDORED.md
+pub use crate::react_compiler_hir::object_shape::shape_counter; // ferrobase: local change, see VENDORED.md
+pub use crate::react_compiler_validation::validate_no_ref_access_in_render::ref_id_counter; // ferrobase: local change, see VENDORED.md
 pub use crate::react_compiler_hir::environment_config::{
     EnvironmentConfig, ExhaustiveEffectDepsMode, ExternalFunctionConfig, HookConfig,
     InstrumentationConfig,

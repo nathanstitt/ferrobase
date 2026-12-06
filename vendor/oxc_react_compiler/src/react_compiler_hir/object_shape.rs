@@ -13,6 +13,8 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 use std::fmt::Result as FmtResult;
 use std::sync::atomic::{AtomicU32, Ordering};
+static COUNTER: AtomicU32 = AtomicU32::new(0); // ferrobase: local change, see VENDORED.md
+pub fn shape_counter() -> u32 { COUNTER.load(Ordering::Relaxed) } // ferrobase: local change, see VENDORED.md
 
 use oxc_allocator::Allocator;
 use oxc_str::{Ident, IdentHashMap, format_ident, static_ident};
@@ -195,7 +197,7 @@ impl<'a> ShapeRegistry<'a> {
     /// The counter is process-global so ids stay unique across the static base
     /// build and every per-compilation registry.
     fn next_anon_id(&self) -> Ident<'a> {
-        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        // ferrobase: local change, see VENDORED.md (the static COUNTER of this line is now at the module's start)
         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
         match self.allocator {
             Some(allocator) => format_ident!(allocator, "<generated_{id}>"),

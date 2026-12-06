@@ -1,0 +1,60 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 9405fb9..2447301 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -30,6 +30,9 @@ pub use crate::options::{
+     PanicThreshold, PluginOptions,
+ };
+ pub use crate::react_compiler_hir::Effect;
++pub use crate::react_compiler_inference::infer_mutation_aliasing_effects::next_value_id; // ferrobase: local change, see VENDORED.md
++pub use crate::react_compiler_hir::object_shape::shape_counter; // ferrobase: local change, see VENDORED.md
++pub use crate::react_compiler_validation::validate_no_ref_access_in_render::ref_id_counter; // ferrobase: local change, see VENDORED.md
+ pub use crate::react_compiler_hir::environment_config::{
+     EnvironmentConfig, ExhaustiveEffectDepsMode, ExternalFunctionConfig, HookConfig,
+     InstrumentationConfig,
+diff --git a/src/react_compiler_hir/object_shape.rs b/src/react_compiler_hir/object_shape.rs
+index 7552348..8977868 100644
+--- a/src/react_compiler_hir/object_shape.rs
++++ b/src/react_compiler_hir/object_shape.rs
+@@ -13,6 +13,8 @@ use std::fmt::Display;
+ use std::fmt::Formatter;
+ use std::fmt::Result as FmtResult;
+ use std::sync::atomic::{AtomicU32, Ordering};
++static COUNTER: AtomicU32 = AtomicU32::new(0); // ferrobase: local change, see VENDORED.md
++pub fn shape_counter() -> u32 { COUNTER.load(Ordering::Relaxed) } // ferrobase: local change, see VENDORED.md
+
+ use oxc_allocator::Allocator;
+ use oxc_str::{Ident, IdentHashMap, format_ident, static_ident};
+@@ -195,7 +197,7 @@ impl<'a> ShapeRegistry<'a> {
+     /// The counter is process-global so ids stay unique across the static base
+     /// build and every per-compilation registry.
+     fn next_anon_id(&self) -> Ident<'a> {
+-        static COUNTER: AtomicU32 = AtomicU32::new(0);
++        // ferrobase: local change, see VENDORED.md (the static COUNTER of this line is now at the module's start)
+         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+         match self.allocator {
+             Some(allocator) => format_ident!(allocator, "<generated_{id}>"),
+diff --git a/src/react_compiler_inference/infer_mutation_aliasing_effects.rs b/src/react_compiler_inference/infer_mutation_aliasing_effects.rs
+index 3a242c5..25afb10 100644
+--- a/src/react_compiler_inference/infer_mutation_aliasing_effects.rs
++++ b/src/react_compiler_inference/infer_mutation_aliasing_effects.rs
+@@ -282,6 +282,7 @@ struct ValueId(u32);
+ use std::sync::atomic::AtomicU32;
+ use std::sync::atomic::Ordering;
+ static NEXT_VALUE_ID: AtomicU32 = AtomicU32::new(1);
++pub fn next_value_id() -> u32 { NEXT_VALUE_ID.load(Ordering::Relaxed) } // ferrobase: local change, see VENDORED.md
+
+ impl ValueId {
+     fn new() -> Self {
+diff --git a/src/react_compiler_validation/validate_no_ref_access_in_render.rs b/src/react_compiler_validation/validate_no_ref_access_in_render.rs
+index 2b516a1..120c5b0 100644
+--- a/src/react_compiler_validation/validate_no_ref_access_in_render.rs
++++ b/src/react_compiler_validation/validate_no_ref_access_in_render.rs
+@@ -26,6 +26,7 @@ oxc_index::define_nonmax_u32_index_type! {
+ }
+
+ static REF_ID_COUNTER: AtomicU32 = AtomicU32::new(0);
++pub fn ref_id_counter() -> u32 { REF_ID_COUNTER.load(Ordering::Relaxed) } // ferrobase: local change, see VENDORED.md
+
+ fn next_ref_id() -> RefId {
+     RefId::from_usize(REF_ID_COUNTER.fetch_add(1, Ordering::Relaxed) as usize)
