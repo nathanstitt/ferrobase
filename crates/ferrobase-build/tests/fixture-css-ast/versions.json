@@ -1,0 +1,12 @@
+{
+    "uniwind": "1.14.0",
+    "lightningcss": "1.30.1",
+    "tailwindcss (of uniwind's @tailwindcss/node)": "4.3.3",
+    "tailwindcss (theme.css of the class list)": "4.3.5",
+    "classes": 4128,
+    "inputs": {
+        "global.css": "ace4c080250ffdf1d97321dbd85589f91d743c5d03599761c0ef23370cfa3143",
+        "q6.tsx": "b637bfd47a974ff9355c6d96914f0e3f9841269cfab780e004c9f003d240c653",
+        "shapes.css": "700227e9802c8a5e49b8ed05f1b60c2f587e8e6cd76662c5d3a866d32104e451"
+    }
+}

@@ -259,6 +259,36 @@ async fn assert_deterministic(what: &str, make: impl Fn(&Path), source_maps: Sou
     assert!(a.contains_key("build.json"));
 }
 
+/// The recorded build id of the routes fixture, minified, with served source maps.
+const RECORDED_BUILD_ID: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixture-routes-build-id.txt");
+
+/// The build id of a fixed app is recorded: a change of the output that no test reads still changes the
+/// value, and this test then fails. The value changes, as expected, when the build's output changes on
+/// purpose (the bundler, the transforms, the minifier, the chunk names or `build.json`), when the
+/// fixture changes, or when a package in `example/node_modules` that the fixture imports changes its
+/// version. Then review the diff of the output and run the test with `FERROBASE_BLESS=1` to record the
+/// new value. Any other change of the value is a defect: the same sources must give the same id.
+#[tokio::test]
+async fn the_build_id_of_the_routes_fixture_is_the_recorded_value() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    fixture_app("fixture-routes", &app);
+    let options = BuildOptions { minify: true, source_maps: SourceMaps::Served, ..Default::default() };
+    let output = ferrobase_build::build_web(&app, &root.path().join("out"), &options).await.unwrap();
+    let now = output.manifest.build_id;
+    if std::env::var_os("FERROBASE_BLESS").is_some() {
+        std::fs::write(RECORDED_BUILD_ID, format!("{now}\n")).unwrap();
+        return;
+    }
+    let recorded = std::fs::read_to_string(RECORDED_BUILD_ID).unwrap_or_default();
+    assert_eq!(
+        recorded.trim(),
+        now,
+        "the build id of tests/fixture-routes is not the recorded value in {RECORDED_BUILD_ID}; if the output changed on \
+         purpose, review it and run the test with FERROBASE_BLESS=1"
+    );
+}
+
 fn env_pairs(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
 }
@@ -932,13 +962,13 @@ async fn read_manifest_refuses_a_missing_file_an_extra_file_and_a_file_that_is_n
     let bytes = std::fs::read(dir.join(&entry)).unwrap();
     std::fs::remove_file(dir.join(&entry)).unwrap();
     let error = read_manifest(&dir).unwrap_err();
-    assert!(matches!(&error, ManifestError::Missing { file } if *file == entry), "{error}");
+    assert!(matches!(&error, ManifestError::Missing { file, manifest: "build.json" } if *file == entry), "{error}");
     std::fs::write(dir.join(&entry), &bytes).unwrap();
     // A file under assets/ that the manifest does not list; and one beside index.html.
     for extra in ["assets/extra.js", "assets/deep/er/extra.js", "extra.html"] {
         write(&dir, extra, "x");
         let error = read_manifest(&dir).unwrap_err();
-        assert!(matches!(&error, ManifestError::Unlisted { file } if file == extra), "{extra}: {error}");
+        assert!(matches!(&error, ManifestError::Unlisted { file, manifest: "build.json" } if file == extra), "{extra}: {error}");
         std::fs::remove_file(dir.join(extra)).unwrap();
     }
     // A symlink in place of a listed file.
@@ -964,7 +994,7 @@ async fn read_manifest_refuses_an_unknown_key_and_an_unknown_format_version() {
     let (_root, dir, _) = built_copy().await;
     rewrite_manifest(&dir, |m| m["extra"] = serde_json::json!(1));
     let error = read_manifest(&dir).unwrap_err();
-    assert!(matches!(&error, ManifestError::Invalid { reason } if reason.contains("extra")), "{error}");
+    assert!(matches!(&error, ManifestError::Invalid { reason, .. } if reason.contains("extra")), "{error}");
     for version in [serde_json::json!(2), serde_json::json!(0), serde_json::json!("1"), serde_json::json!(null)] {
         let (_root, dir, _) = built_copy().await;
         rewrite_manifest(&dir, |m| m["formatVersion"] = version.clone());
@@ -1042,19 +1072,19 @@ async fn read_manifest_refuses_a_manifest_over_the_size_limit_a_duplicate_key_an
     text.push_str(&" ".repeat(16 * 1024 * 1024 + 1));
     std::fs::write(dir.join("build.json"), text).unwrap();
     let error = read_manifest(&dir).unwrap_err();
-    assert!(matches!(&error, ManifestError::Invalid { reason } if reason.contains("16 MiB")), "{error}");
+    assert!(matches!(&error, ManifestError::Invalid { reason, .. } if reason.contains("16 MiB")), "{error}");
     // A key twice: serde_json keeps the last, which would hide the first from a reader that keeps the first.
     let (_root, dir, _) = built_copy().await;
     let text = std::fs::read_to_string(dir.join("build.json")).unwrap();
     let doubled = text.replacen("\"entry\":", "\"entry\": \"assets/other.js\",\n  \"entry\":", 1);
     std::fs::write(dir.join("build.json"), doubled).unwrap();
     let error = read_manifest(&dir).unwrap_err();
-    assert!(matches!(&error, ManifestError::Invalid { reason } if reason.contains("duplicate") && reason.contains("entry")), "{error}");
+    assert!(matches!(&error, ManifestError::Invalid { reason, .. } if reason.contains("duplicate") && reason.contains("entry")), "{error}");
     let (_root, dir, _) = built_copy().await;
     let text = std::fs::read_to_string(dir.join("build.json")).unwrap();
     let doubled = text.replacen("\"files\": {", "\"files\": {\n    \"assets/x.js\": {\"bytes\": 1, \"sha256\": \"0000000000000000000000000000000000000000000000000000000000000000\"},\n    \"assets/x.js\": {\"bytes\": 1, \"sha256\": \"0000000000000000000000000000000000000000000000000000000000000000\"},", 1);
     std::fs::write(dir.join("build.json"), doubled).unwrap();
-    assert!(matches!(read_manifest(&dir).unwrap_err(), ManifestError::Invalid { reason } if reason.contains("duplicate")));
+    assert!(matches!(read_manifest(&dir).unwrap_err(), ManifestError::Invalid { reason, .. } if reason.contains("duplicate")));
     // Two paths that differ only by ASCII case.
     let (_root, dir, _) = built_copy().await;
     rewrite_manifest(&dir, |m| {

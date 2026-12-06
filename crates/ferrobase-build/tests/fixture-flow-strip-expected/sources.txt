@@ -1,0 +1,1492 @@
+== Libraries/ActionSheetIOS/ActionSheetIOS.js
+./NativeActionSheetManager
+== Libraries/ActionSheetIOS/NativeActionSheetManager.js
+../../src/private/specs_DEPRECATED/modules/NativeActionSheetManager
+../../src/private/specs_DEPRECATED/modules/NativeActionSheetManager
+== Libraries/Alert/Alert.js
+../Utilities/Platform
+./RCTAlertManager
+== Libraries/Alert/NativeAlertManager.js
+../../src/private/specs_DEPRECATED/modules/NativeAlertManager
+../../src/private/specs_DEPRECATED/modules/NativeAlertManager
+== Libraries/Alert/RCTAlertManager.android.js
+../NativeModules/specs/NativeDialogManagerAndroid
+== Libraries/Alert/RCTAlertManager.ios.js
+./NativeAlertManager
+== Libraries/Alert/RCTAlertManager.js
+./RCTAlertManager
+== Libraries/Animated/Animated.js
+== Libraries/Animated/AnimatedEvent.js
+../../src/private/animated/NativeAnimatedHelper
+../ReactNative/RendererProxy
+./nodes/AnimatedValue
+./nodes/AnimatedValueXY
+invariant
+== Libraries/Animated/AnimatedExports.js
+../Utilities/Platform
+./AnimatedImplementation
+./AnimatedMock
+== Libraries/Animated/AnimatedImplementation.js
+../../src/private/animated/NativeAnimatedHelper
+./AnimatedEvent
+./animations/DecayAnimation
+./animations/SpringAnimation
+./animations/TimingAnimation
+./createAnimatedComponent
+./nodes/AnimatedAddition
+./nodes/AnimatedColor
+./nodes/AnimatedDiffClamp
+./nodes/AnimatedDivision
+./nodes/AnimatedInterpolation
+./nodes/AnimatedModulo
+./nodes/AnimatedMultiplication
+./nodes/AnimatedNode
+./nodes/AnimatedSubtraction
+./nodes/AnimatedTracking
+./nodes/AnimatedValue
+./nodes/AnimatedValueXY
+== Libraries/Animated/AnimatedMock.js
+./AnimatedEvent
+./AnimatedImplementation
+./createAnimatedComponent
+./nodes/AnimatedColor
+./nodes/AnimatedInterpolation
+./nodes/AnimatedNode
+./nodes/AnimatedValue
+./nodes/AnimatedValueXY
+== Libraries/Animated/AnimatedPlatformConfig.js
+== Libraries/Animated/AnimationTimingUtils.js
+== Libraries/Animated/Easing.js
+== Libraries/Animated/NativeAnimatedAllowlist.js
+../../src/private/featureflags/ReactNativeFeatureFlags
+== Libraries/Animated/NativeAnimatedModule.js
+../../src/private/specs_DEPRECATED/modules/NativeAnimatedModule
+../../src/private/specs_DEPRECATED/modules/NativeAnimatedModule
+== Libraries/Animated/NativeAnimatedTurboModule.js
+../../src/private/specs_DEPRECATED/modules/NativeAnimatedTurboModule
+../../src/private/specs_DEPRECATED/modules/NativeAnimatedTurboModule
+== Libraries/Animated/SpringConfig.js
+== Libraries/Animated/animations/Animation.js
+../../../src/private/animated/NativeAnimatedHelper
+../../../src/private/featureflags/ReactNativeFeatureFlags
+../nodes/AnimatedProps
+== Libraries/Animated/animations/DecayAnimation.js
+../AnimationTimingUtils
+./Animation
+== Libraries/Animated/animations/SpringAnimation.js
+../AnimationTimingUtils
+../nodes/AnimatedColor
+../SpringConfig
+./Animation
+invariant
+== Libraries/Animated/animations/TimingAnimation.js
+../../../src/private/featureflags/ReactNativeFeatureFlags
+../AnimationTimingUtils
+../nodes/AnimatedColor
+./Animation
+== Libraries/Animated/bezier.js
+== Libraries/Animated/components/AnimatedFlatList.js
+../../Lists/FlatList
+../createAnimatedComponent
+react
+== Libraries/Animated/components/AnimatedImage.js
+../../Image/Image
+../createAnimatedComponent
+react
+== Libraries/Animated/components/AnimatedScrollView.js
+../../Components/ScrollView/ScrollView
+../../StyleSheet/flattenStyle
+../../StyleSheet/splitLayoutProps
+../../StyleSheet/StyleSheet
+../../Utilities/Platform
+../../Utilities/useMergeRefs
+../createAnimatedComponent
+../useAnimatedProps
+react
+react
+== Libraries/Animated/components/AnimatedSectionList.js
+../../Lists/SectionList
+../createAnimatedComponent
+react
+== Libraries/Animated/components/AnimatedText.js
+../../Text/Text
+../createAnimatedComponent
+react
+== Libraries/Animated/components/AnimatedView.js
+../../Components/View/View
+../createAnimatedComponent
+react
+== Libraries/Animated/createAnimatedComponent.js
+../../src/private/animated/createAnimatedPropsHook
+../../src/private/styles/composeStyles
+../Utilities/useMergeRefs
+react
+react
+== Libraries/Animated/nodes/AnimatedAddition.js
+./AnimatedInterpolation
+./AnimatedValue
+./AnimatedWithChildren
+== Libraries/Animated/nodes/AnimatedColor.js
+../../../src/private/animated/NativeAnimatedHelper
+../../StyleSheet/normalizeColor
+../../StyleSheet/PlatformColorValueTypes
+./AnimatedValue
+./AnimatedWithChildren
+== Libraries/Animated/nodes/AnimatedDiffClamp.js
+./AnimatedInterpolation
+./AnimatedWithChildren
+== Libraries/Animated/nodes/AnimatedDivision.js
+./AnimatedInterpolation
+./AnimatedNode
+./AnimatedValue
+./AnimatedWithChildren
+== Libraries/Animated/nodes/AnimatedInterpolation.js
+../../../src/private/animated/NativeAnimatedHelper
+../../../src/private/animated/NativeAnimatedValidation
+../../StyleSheet/normalizeColor
+../../StyleSheet/processColor
+../Easing
+./AnimatedWithChildren
+invariant
+== Libraries/Animated/nodes/AnimatedModulo.js
+./AnimatedInterpolation
+./AnimatedWithChildren
+== Libraries/Animated/nodes/AnimatedMultiplication.js
+./AnimatedInterpolation
+./AnimatedValue
+./AnimatedWithChildren
+== Libraries/Animated/nodes/AnimatedNode.js
+../../../src/private/animated/NativeAnimatedHelper
+../../../src/private/featureflags/ReactNativeFeatureFlags
+invariant
+== Libraries/Animated/nodes/AnimatedObject.js
+./AnimatedNode
+./AnimatedWithChildren
+react
+== Libraries/Animated/nodes/AnimatedProps.js
+../../../src/private/animated/NativeAnimatedHelper
+../../../src/private/featureflags/ReactNativeFeatureFlags
+../../ReactNative/FabricUIManager
+../../ReactNative/RendererProxy
+../../ReactPrivate/ReactNativePrivateInterface
+../../StyleSheet/flattenStyle
+../AnimatedEvent
+./AnimatedNode
+./AnimatedObject
+./AnimatedStyle
+invariant
+== Libraries/Animated/nodes/AnimatedStyle.js
+../../../src/private/animated/NativeAnimatedValidation
+../../../src/private/featureflags/ReactNativeFeatureFlags
+../../Utilities/Platform
+./AnimatedNode
+./AnimatedObject
+./AnimatedTransform
+./AnimatedWithChildren
+== Libraries/Animated/nodes/AnimatedSubtraction.js
+./AnimatedInterpolation
+./AnimatedValue
+./AnimatedWithChildren
+== Libraries/Animated/nodes/AnimatedTracking.js
+../../../src/private/animated/NativeAnimatedHelper
+./AnimatedNode
+== Libraries/Animated/nodes/AnimatedTransform.js
+../../../src/private/animated/NativeAnimatedHelper
+../../../src/private/animated/NativeAnimatedValidation
+./AnimatedNode
+./AnimatedWithChildren
+== Libraries/Animated/nodes/AnimatedValue.js
+../../../src/private/animated/NativeAnimatedHelper
+../../../src/private/featureflags/ReactNativeFeatureFlags
+./AnimatedInterpolation
+./AnimatedWithChildren
+== Libraries/Animated/nodes/AnimatedValueXY.js
+./AnimatedValue
+./AnimatedWithChildren
+invariant
+== Libraries/Animated/nodes/AnimatedWithChildren.js
+../../../src/private/animated/NativeAnimatedHelper
+./AnimatedNode
+== Libraries/Animated/shouldUseTurboAnimatedModule.js
+../../src/private/featureflags/ReactNativeFeatureFlags
+../Utilities/Platform
+== Libraries/Animated/useAnimatedColor.js
+./Animated
+react
+== Libraries/Animated/useAnimatedProps.js
+../../src/private/animated/createAnimatedPropsHook
+== Libraries/Animated/useAnimatedValue.js
+./Animated
+react
+== Libraries/Animated/useAnimatedValueXY.js
+./Animated
+react
+== Libraries/AppState/AppState.js
+../EventEmitter/NativeEventEmitter
+../Utilities/logError
+../Utilities/Platform
+./NativeAppState
+== Libraries/AppState/NativeAppState.js
+../../src/private/specs_DEPRECATED/modules/NativeAppState
+../../src/private/specs_DEPRECATED/modules/NativeAppState
+== Libraries/BatchedBridge/BatchedBridge.js
+== Libraries/BatchedBridge/MessageQueue.js
+== Libraries/BatchedBridge/NativeModules.js
+== Libraries/Blob/Blob.js
+== Libraries/Blob/BlobManager.js
+./NativeBlobModule
+invariant
+== Libraries/Blob/BlobRegistry.js
+== Libraries/Blob/BlobTypes.js
+== Libraries/Blob/File.js
+./Blob
+== Libraries/Blob/FileReader.js
+../../src/private/webapis/dom/events/Event
+../../src/private/webapis/dom/events/EventHandlerAttributes
+../../src/private/webapis/dom/events/EventTarget
+../../src/private/webapis/errors/DOMException
+./NativeFileReaderModule
+base64-js
+== Libraries/Blob/NativeBlobModule.js
+../../src/private/specs_DEPRECATED/modules/NativeBlobModule
+../../src/private/specs_DEPRECATED/modules/NativeBlobModule
+== Libraries/Blob/NativeFileReaderModule.js
+../../src/private/specs_DEPRECATED/modules/NativeFileReaderModule
+../../src/private/specs_DEPRECATED/modules/NativeFileReaderModule
+== Libraries/Blob/URL.js
+./NativeBlobModule
+./URLSearchParams
+== Libraries/Blob/URLSearchParams.js
+== Libraries/Components/AccessibilityInfo/AccessibilityInfo.js
+../../EventEmitter/RCTDeviceEventEmitter
+../../ReactNative/RendererProxy
+../../Utilities/Platform
+./legacySendAccessibilityEvent
+./NativeAccessibilityInfo
+./NativeAccessibilityManager
+== Libraries/Components/AccessibilityInfo/NativeAccessibilityInfo.js
+../../../src/private/specs_DEPRECATED/modules/NativeAccessibilityInfo
+../../../src/private/specs_DEPRECATED/modules/NativeAccessibilityInfo
+== Libraries/Components/AccessibilityInfo/NativeAccessibilityManager.js
+../../../src/private/specs_DEPRECATED/modules/NativeAccessibilityManager
+../../../src/private/specs_DEPRECATED/modules/NativeAccessibilityManager
+== Libraries/Components/AccessibilityInfo/legacySendAccessibilityEvent.android.js
+../../ReactNative/UIManager
+nullthrows
+== Libraries/Components/AccessibilityInfo/legacySendAccessibilityEvent.ios.js
+./NativeAccessibilityManager
+== Libraries/Components/AccessibilityInfo/legacySendAccessibilityEvent.js
+./legacySendAccessibilityEvent
+== Libraries/Components/ActivityIndicator/ActivityIndicator.js
+../../StyleSheet/StyleSheet
+../../Utilities/Platform
+../View/View
+react
+== Libraries/Components/ActivityIndicator/ActivityIndicatorViewNativeComponent.js
+../../../src/private/components/activityindicator/specs/ActivityIndicatorViewNativeComponent
+../../../src/private/components/activityindicator/specs/ActivityIndicatorViewNativeComponent
+== Libraries/Components/Button.js
+../StyleSheet/StyleSheet
+../Text/Text
+../Utilities/Platform
+./Touchable/TouchableNativeFeedback
+./Touchable/TouchableOpacity
+./View/View
+invariant
+react
+== Libraries/Components/Clipboard/Clipboard.js
+./NativeClipboard
+== Libraries/Components/Clipboard/NativeClipboard.js
+../../../src/private/specs_DEPRECATED/modules/NativeClipboard
+../../../src/private/specs_DEPRECATED/modules/NativeClipboard
+== Libraries/Components/DrawerAndroid/AndroidDrawerLayoutNativeComponent.js
+../../../src/private/components/drawerlayoutandroid/specs/AndroidDrawerLayoutNativeComponent
+../../../src/private/components/drawerlayoutandroid/specs/AndroidDrawerLayoutNativeComponent
+== Libraries/Components/DrawerAndroid/DrawerLayoutAndroid.android.js
+../../StyleSheet/StyleSheet
+../../Utilities/dismissKeyboard
+../StatusBar/StatusBar
+../View/View
+./AndroidDrawerLayoutNativeComponent
+nullthrows
+react
+react
+== Libraries/Components/DrawerAndroid/DrawerLayoutAndroid.ios.js
+./DrawerLayoutAndroidFallback
+== Libraries/Components/DrawerAndroid/DrawerLayoutAndroid.js
+./DrawerLayoutAndroid
+== Libraries/Components/DrawerAndroid/DrawerLayoutAndroidFallback.js
+../UnimplementedViews/UnimplementedView
+react
+== Libraries/Components/DrawerAndroid/DrawerLayoutAndroidTypes.js
+react
+== Libraries/Components/Keyboard/Keyboard.js
+../../EventEmitter/NativeEventEmitter
+../../LayoutAnimation/LayoutAnimation
+../../Utilities/dismissKeyboard
+../../Utilities/Platform
+./NativeKeyboardObserver
+== Libraries/Components/Keyboard/KeyboardAvoidingView.js
+../../LayoutAnimation/LayoutAnimation
+../../StyleSheet/StyleSheet
+../../Utilities/Platform
+../AccessibilityInfo/AccessibilityInfo
+../View/View
+./Keyboard
+react
+react
+== Libraries/Components/Keyboard/NativeKeyboardObserver.js
+../../../src/private/specs_DEPRECATED/modules/NativeKeyboardObserver
+../../../src/private/specs_DEPRECATED/modules/NativeKeyboardObserver
+== Libraries/Components/LayoutConformance/LayoutConformance.js
+../../StyleSheet/StyleSheet
+./LayoutConformanceNativeComponent
+react
+== Libraries/Components/LayoutConformance/LayoutConformanceNativeComponent.js
+../../NativeComponent/NativeComponentRegistry
+== Libraries/Components/Pressable/Pressable.js
+../../Pressability/PressabilityDebug
+../../Pressability/usePressability
+../../Utilities/useMergeRefs
+../View/View
+./useAndroidRippleForView
+react
+react
+== Libraries/Components/Pressable/useAndroidRippleForView.js
+../../StyleSheet/processColor
+../../Utilities/Platform
+../View/View
+../View/ViewNativeComponent
+react
+react
+== Libraries/Components/ProgressBarAndroid/ProgressBarAndroid.android.js
+./ProgressBarAndroidNativeComponent
+== Libraries/Components/ProgressBarAndroid/ProgressBarAndroid.js
+../../Utilities/Platform
+== Libraries/Components/ProgressBarAndroid/ProgressBarAndroidNativeComponent.js
+../../../src/private/components/progressbarandroid/specs/ProgressBarAndroidNativeComponent
+../../../src/private/components/progressbarandroid/specs/ProgressBarAndroidNativeComponent
+== Libraries/Components/ProgressBarAndroid/ProgressBarAndroidTypes.js
+== Libraries/Components/RefreshControl/AndroidSwipeRefreshLayoutNativeComponent.js
+../../../src/private/components/refreshcontrol/specs/AndroidSwipeRefreshLayoutNativeComponent
+../../../src/private/components/refreshcontrol/specs/AndroidSwipeRefreshLayoutNativeComponent
+== Libraries/Components/RefreshControl/PullToRefreshViewNativeComponent.js
+../../../src/private/components/refreshcontrol/specs/PullToRefreshViewNativeComponent
+../../../src/private/components/refreshcontrol/specs/PullToRefreshViewNativeComponent
+== Libraries/Components/RefreshControl/RefreshControl.js
+./AndroidSwipeRefreshLayoutNativeComponent
+./PullToRefreshViewNativeComponent
+react
+== Libraries/Components/SafeAreaView/RCTSafeAreaViewNativeComponent.js
+../../../src/private/components/safeareaview/specs/RCTSafeAreaViewNativeComponent
+../../../src/private/components/safeareaview/specs/RCTSafeAreaViewNativeComponent
+== Libraries/Components/SafeAreaView/SafeAreaView.js
+../../Utilities/Platform
+../View/View
+react
+== Libraries/Components/ScrollView/AndroidHorizontalScrollContentViewNativeComponent.js
+../../../src/private/components/scrollview/specs/AndroidHorizontalScrollContentViewNativeComponent
+../../../src/private/components/scrollview/specs/AndroidHorizontalScrollContentViewNativeComponent
+== Libraries/Components/ScrollView/AndroidHorizontalScrollViewNativeComponent.js
+../../NativeComponent/NativeComponentRegistry
+../View/ReactNativeStyleAttributes
+== Libraries/Components/ScrollView/ScrollContentViewNativeComponent.js
+../../NativeComponent/NativeComponentRegistry
+== Libraries/Components/ScrollView/ScrollView.js
+../../../src/private/components/scrollview/HScrollViewNativeComponents
+../../../src/private/components/scrollview/VScrollViewNativeComponents
+../../Animated/AnimatedImplementation
+../../Interaction/FrameRateLogger
+../../ReactNative/RendererProxy
+../../ReactNative/UIManager
+../../StyleSheet/flattenStyle
+../../StyleSheet/splitLayoutProps
+../../StyleSheet/StyleSheet
+../../Utilities/Dimensions
+../../Utilities/dismissKeyboard
+../../Utilities/Platform
+../Keyboard/Keyboard
+../TextInput/TextInputState
+../View/View
+./processDecelerationRate
+./ScrollViewCommands
+./ScrollViewContext
+./ScrollViewStickyHeader
+invariant
+memoize-one
+nullthrows
+react
+react
+== Libraries/Components/ScrollView/ScrollViewCommands.js
+../../Utilities/codegenNativeCommands
+react
+== Libraries/Components/ScrollView/ScrollViewContext.js
+react
+react
+== Libraries/Components/ScrollView/ScrollViewNativeComponent.js
+../../NativeComponent/NativeComponentRegistry
+../../NativeComponent/ViewConfigIgnore
+../../Utilities/Platform
+../View/ReactNativeStyleAttributes
+== Libraries/Components/ScrollView/ScrollViewNativeComponentType.js
+== Libraries/Components/ScrollView/ScrollViewStickyHeader.js
+../../Animated/Animated
+../../ReactNative/ReactFabricPublicInstance/ReactFabricPublicInstanceUtils
+../../StyleSheet/StyleSheet
+../../Utilities/Platform
+../../Utilities/useMergeRefs
+react
+react
+== Libraries/Components/ScrollView/processDecelerationRate.js
+../../Utilities/Platform
+== Libraries/Components/Sound/NativeSoundManager.js
+../../../src/private/specs_DEPRECATED/modules/NativeSoundManager
+../../../src/private/specs_DEPRECATED/modules/NativeSoundManager
+== Libraries/Components/Sound/SoundManager.js
+./NativeSoundManager
+== Libraries/Components/StaticRenderer.js
+react
+== Libraries/Components/StatusBar/NativeStatusBarManagerAndroid.js
+../../../src/private/specs_DEPRECATED/modules/NativeStatusBarManagerAndroid
+../../../src/private/specs_DEPRECATED/modules/NativeStatusBarManagerAndroid
+== Libraries/Components/StatusBar/NativeStatusBarManagerIOS.js
+../../../src/private/specs_DEPRECATED/modules/NativeStatusBarManagerIOS
+../../../src/private/specs_DEPRECATED/modules/NativeStatusBarManagerIOS
+== Libraries/Components/StatusBar/StatusBar.js
+../../Utilities/Appearance
+../../Utilities/Platform
+./NativeStatusBarManagerAndroid
+./NativeStatusBarManagerIOS
+react
+== Libraries/Components/Switch/AndroidSwitchNativeComponent.js
+../../../src/private/components/switch/specs/AndroidSwitchNativeComponent
+../../../src/private/components/switch/specs/AndroidSwitchNativeComponent
+== Libraries/Components/Switch/Switch.js
+../../StyleSheet/StyleSheet
+../../Utilities/Platform
+../../Utilities/useMergeRefs
+./AndroidSwitchNativeComponent
+./SwitchNativeComponent
+react
+react
+== Libraries/Components/Switch/SwitchNativeComponent.js
+../../../src/private/components/switch/specs/SwitchNativeComponent
+../../../src/private/components/switch/specs/SwitchNativeComponent
+== Libraries/Components/TextInput/AndroidTextInputNativeComponent.js
+../../NativeComponent/NativeComponentRegistry
+../../Utilities/codegenNativeCommands
+../View/ReactNativeStyleAttributes
+== Libraries/Components/TextInput/InputAccessoryView.js
+../../Components/SafeAreaView/SafeAreaView
+../../StyleSheet/StyleSheet
+../../Utilities/Platform
+../../Utilities/useWindowDimensions
+./RCTInputAccessoryViewNativeComponent
+react
+== Libraries/Components/TextInput/RCTInputAccessoryViewNativeComponent.js
+../../../src/private/components/inputaccessoryview/specs/RCTInputAccessoryViewNativeComponent
+../../../src/private/components/inputaccessoryview/specs/RCTInputAccessoryViewNativeComponent
+== Libraries/Components/TextInput/RCTMultilineTextInputNativeComponent.js
+../../NativeComponent/NativeComponentRegistry
+../../Utilities/codegenNativeCommands
+./RCTTextInputViewConfig
+== Libraries/Components/TextInput/RCTSingelineTextInputNativeComponent.js
+../../NativeComponent/NativeComponentRegistry
+../../Utilities/codegenNativeCommands
+./RCTTextInputViewConfig
+== Libraries/Components/TextInput/RCTTextInputViewConfig.js
+../../NativeComponent/ViewConfigIgnore
+../View/ReactNativeStyleAttributes
+== Libraries/Components/TextInput/TextInput.flow.js
+../../../src/private/webapis/dom/nodes/ReactNativeElement
+react
+== Libraries/Components/TextInput/TextInput.js
+../../Pressability/usePressability
+../../StyleSheet/flattenStyle
+../../StyleSheet/StyleSheet
+../../Text/Text
+../../Text/TextAncestorContext
+../../Utilities/Platform
+../../Utilities/useMergeRefs
+./TextInputState
+invariant
+nullthrows
+react
+react
+== Libraries/Components/TextInput/TextInputNativeCommands.js
+react
+== Libraries/Components/TextInput/TextInputState.js
+../../Components/TextInput/AndroidTextInputNativeComponent
+../../Components/TextInput/RCTSingelineTextInputNativeComponent
+== Libraries/Components/ToastAndroid/NativeToastAndroid.js
+../../../src/private/specs_DEPRECATED/modules/NativeToastAndroid
+../../../src/private/specs_DEPRECATED/modules/NativeToastAndroid
+== Libraries/Components/ToastAndroid/ToastAndroid.android.js
+./NativeToastAndroid
+== Libraries/Components/ToastAndroid/ToastAndroid.ios.js
+./ToastAndroidFallback
+== Libraries/Components/ToastAndroid/ToastAndroid.js
+./ToastAndroid
+== Libraries/Components/ToastAndroid/ToastAndroidFallback.js
+== Libraries/Components/Touchable/BoundingDimensions.js
+./PooledClass
+== Libraries/Components/Touchable/PooledClass.js
+invariant
+== Libraries/Components/Touchable/Position.js
+./PooledClass
+== Libraries/Components/Touchable/Touchable.js
+../../Pressability/PressabilityDebug
+../../ReactNative/UIManager
+../../Utilities/Platform
+../Sound/SoundManager
+./BoundingDimensions
+./Position
+react
+== Libraries/Components/Touchable/TouchableBounce.js
+../../Animated/Animated
+../../Pressability/Pressability
+../../Pressability/PressabilityDebug
+../../Utilities/Platform
+react
+== Libraries/Components/Touchable/TouchableHighlight.js
+../../Components/View/View
+../../Pressability/Pressability
+../../Pressability/PressabilityDebug
+../../StyleSheet/StyleSheet
+../../Utilities/Platform
+../../Utilities/warnOnce
+react
+react
+== Libraries/Components/Touchable/TouchableNativeFeedback.js
+../../Components/View/View
+../../Pressability/Pressability
+../../Pressability/PressabilityDebug
+../../ReactNative/RendererProxy
+../../StyleSheet/processColor
+../../Utilities/Platform
+../View/ViewNativeComponent
+react
+react
+== Libraries/Components/Touchable/TouchableOpacity.js
+../../Animated/Animated
+../../Animated/Easing
+../../Pressability/Pressability
+../../Pressability/PressabilityDebug
+../../StyleSheet/flattenStyle
+../../Utilities/Platform
+react
+== Libraries/Components/Touchable/TouchableWithoutFeedback.js
+../../Components/View/View
+../../Pressability/PressabilityDebug
+../../Pressability/usePressability
+react
+react
+== Libraries/Components/UnimplementedViews/UnimplementedNativeViewNativeComponent.js
+../../../src/private/components/unimplementedview/specs/UnimplementedNativeViewNativeComponent
+../../../src/private/components/unimplementedview/specs/UnimplementedNativeViewNativeComponent
+== Libraries/Components/UnimplementedViews/UnimplementedView.js
+../../StyleSheet/StyleSheet
+react
+== Libraries/Components/View/ReactNativeStyleAttributes.js
+../../../src/private/featureflags/ReactNativeFeatureFlags
+../../StyleSheet/processAspectRatio
+../../StyleSheet/processBackgroundImage
+../../StyleSheet/processBackgroundPosition
+../../StyleSheet/processBackgroundRepeat
+../../StyleSheet/processBackgroundSize
+../../StyleSheet/processBoxShadow
+../../StyleSheet/processColor
+../../StyleSheet/processFilter
+../../StyleSheet/processFontVariant
+../../StyleSheet/processFontVariationSettings
+../../StyleSheet/processTransform
+../../StyleSheet/processTransformOrigin
+../../Utilities/differ/sizesDiffer
+== Libraries/Components/View/View.js
+../../Text/TextAncestorContext
+./ViewNativeComponent
+react
+react
+== Libraries/Components/View/ViewAccessibility.js
+== Libraries/Components/View/ViewNativeComponent.js
+../../NativeComponent/NativeComponentRegistry
+../../Utilities/codegenNativeCommands
+== Libraries/Components/View/ViewPropTypes.js
+react
+== Libraries/Core/Devtools/getDevServer.js
+../../NativeModules/specs/NativeSourceCode
+== Libraries/Core/Devtools/loadBundleFromServer.js
+../../Network/RCTNetworking
+../../Utilities/DevLoadingView
+../../Utilities/HMRClient
+./getDevServer
+== Libraries/Core/Devtools/openFileInEditor.js
+== Libraries/Core/Devtools/openURLInBrowser.js
+== Libraries/Core/Devtools/parseErrorStack.js
+== Libraries/Core/Devtools/parseHermesStack.js
+== Libraries/Core/Devtools/symbolicateStackTrace.js
+== Libraries/Core/ExceptionsManager.js
+== Libraries/Core/ExtendedError.js
+== Libraries/Core/InitializeCore.js
+== Libraries/Core/NativeExceptionsManager.js
+../../src/private/specs_DEPRECATED/modules/NativeExceptionsManager
+../../src/private/specs_DEPRECATED/modules/NativeExceptionsManager
+== Libraries/Core/RawEventEmitter.js
+../vendor/emitter/EventEmitter
+== Libraries/Core/ReactFiberErrorDialog.js
+./ExceptionsManager
+== Libraries/Core/ReactNativeVersion.js
+== Libraries/Core/ReactNativeVersionCheck.js
+../Utilities/Platform
+== Libraries/Core/SegmentFetcher/NativeSegmentFetcher.js
+../../../src/private/specs_DEPRECATED/modules/NativeSegmentFetcher
+../../../src/private/specs_DEPRECATED/modules/NativeSegmentFetcher
+== Libraries/Core/Timers/JSTimers.js
+./NativeTiming
+== Libraries/Core/Timers/NativeTiming.js
+../../../src/private/specs_DEPRECATED/modules/NativeTiming
+../../../src/private/specs_DEPRECATED/modules/NativeTiming
+== Libraries/Core/Timers/immediateShim.js
+== Libraries/Core/Timers/queueMicrotask.js
+== Libraries/Core/checkNativeVersion.js
+== Libraries/Core/polyfillPromise.js
+== Libraries/Core/registerCallableModule.js
+== Libraries/Core/setUpAlert.js
+== Libraries/Core/setUpBatchedBridge.js
+./registerCallableModule
+== Libraries/Core/setUpDeveloperTools.js
+../Utilities/Platform
+== Libraries/Core/setUpErrorHandling.js
+== Libraries/Core/setUpGlobals.js
+== Libraries/Core/setUpNavigator.js
+== Libraries/Core/setUpPerformance.js
+../../src/private/setup/setUpPerformance
+== Libraries/Core/setUpReactDevTools.js
+== Libraries/Core/setUpReactRefresh.js
+== Libraries/Core/setUpRegeneratorRuntime.js
+== Libraries/Core/setUpSegmentFetcher.js
+== Libraries/Core/setUpTimers.js
+== Libraries/Core/setUpXHR.js
+== Libraries/Debugging/DebuggingOverlay.js
+../../src/private/components/debuggingoverlay/specs/DebuggingOverlayNativeComponent
+../Components/View/View
+../ReactNative/UIManager
+../StyleSheet/StyleSheet
+react
+== Libraries/Debugging/DebuggingOverlayNativeComponent.js
+../../src/private/components/debuggingoverlay/specs/DebuggingOverlayNativeComponent
+../../src/private/components/debuggingoverlay/specs/DebuggingOverlayNativeComponent
+== Libraries/Debugging/DebuggingOverlayRegistry.js
+../ReactNative/RendererProxy
+../StyleSheet/processColor
+== Libraries/Debugging/useSubscribeToDebuggingOverlayRegistry.js
+./DebuggingOverlayRegistry
+react
+== Libraries/EventEmitter/NativeEventEmitter.js
+../Utilities/Platform
+./RCTDeviceEventEmitter
+invariant
+== Libraries/EventEmitter/RCTDeviceEventEmitter.js
+../Performance/Systrace
+../vendor/emitter/EventEmitter
+== Libraries/EventEmitter/RCTEventEmitter.js
+../Core/registerCallableModule
+== Libraries/EventEmitter/RCTNativeAppEventEmitter.js
+./RCTDeviceEventEmitter
+== Libraries/Image/AssetSourceResolver.js
+== Libraries/Image/AssetUtils.js
+../Utilities/PixelRatio
+== Libraries/Image/Image.android.js
+../StyleSheet/flattenStyle
+../StyleSheet/StyleSheet
+./ImageAnalyticsTagContext
+./ImageInjection
+./ImageSourceUtils
+./ImageUtils
+./ImageViewNativeComponent
+./NativeImageLoaderAndroid
+./resolveAssetSource
+react
+react
+== Libraries/Image/Image.ios.js
+../ReactNative/RootTag
+../StyleSheet/flattenStyle
+../StyleSheet/StyleSheet
+./ImageAnalyticsTagContext
+./ImageInjection
+./ImageSourceUtils
+./ImageUtils
+./ImageViewNativeComponent
+./NativeImageLoaderIOS
+./resolveAssetSource
+react
+react
+== Libraries/Image/Image.js
+./Image
+== Libraries/Image/ImageAnalyticsTagContext.js
+react
+react
+== Libraries/Image/ImageBackground.js
+../Components/View/View
+../StyleSheet/flattenStyle
+../StyleSheet/StyleSheet
+./Image
+react
+== Libraries/Image/ImageInjection.js
+../Utilities/useMergeRefs
+react
+react
+== Libraries/Image/ImageProps.js
+react
+== Libraries/Image/ImageResizeMode.js
+== Libraries/Image/ImageSource.js
+== Libraries/Image/ImageSourceUtils.js
+./resolveAssetSource
+== Libraries/Image/ImageTypes.flow.js
+react
+== Libraries/Image/ImageUtils.js
+== Libraries/Image/ImageViewNativeComponent.js
+../Components/View/ReactNativeStyleAttributes
+../NativeComponent/NativeComponentRegistry
+../NativeComponent/ViewConfigIgnore
+../Utilities/codegenNativeCommands
+../Utilities/Platform
+== Libraries/Image/NativeImageEditor.js
+../../src/private/specs_DEPRECATED/modules/NativeImageEditor
+../../src/private/specs_DEPRECATED/modules/NativeImageEditor
+== Libraries/Image/NativeImageLoaderAndroid.js
+../../src/private/specs_DEPRECATED/modules/NativeImageLoaderAndroid
+../../src/private/specs_DEPRECATED/modules/NativeImageLoaderAndroid
+== Libraries/Image/NativeImageLoaderIOS.js
+../../src/private/specs_DEPRECATED/modules/NativeImageLoaderIOS
+../../src/private/specs_DEPRECATED/modules/NativeImageLoaderIOS
+== Libraries/Image/NativeImageStoreAndroid.js
+../../src/private/specs_DEPRECATED/modules/NativeImageStoreAndroid
+../../src/private/specs_DEPRECATED/modules/NativeImageStoreAndroid
+== Libraries/Image/NativeImageStoreIOS.js
+../../src/private/specs_DEPRECATED/modules/NativeImageStoreIOS
+../../src/private/specs_DEPRECATED/modules/NativeImageStoreIOS
+== Libraries/Image/RelativeImageStub.js
+== Libraries/Image/nativeImageSource.js
+../Utilities/Platform
+== Libraries/Image/resolveAssetSource.js
+../NativeModules/specs/NativeSourceCode
+== Libraries/Interaction/FrameRateLogger.js
+./NativeFrameRateLogger
+== Libraries/Interaction/NativeFrameRateLogger.js
+../../src/private/specs_DEPRECATED/modules/NativeFrameRateLogger
+../../src/private/specs_DEPRECATED/modules/NativeFrameRateLogger
+== Libraries/Interaction/PanResponder.js
+== Libraries/Interaction/TouchHistoryMath.js
+== Libraries/LayoutAnimation/LayoutAnimation.js
+../../src/private/featureflags/ReactNativeFeatureFlags
+../ReactNative/FabricUIManager
+../Utilities/Platform
+== Libraries/Linking/Linking.js
+../EventEmitter/NativeEventEmitter
+../Utilities/Platform
+./NativeIntentAndroid
+./NativeLinkingManager
+invariant
+nullthrows
+== Libraries/Linking/NativeIntentAndroid.js
+../../src/private/specs_DEPRECATED/modules/NativeIntentAndroid
+../../src/private/specs_DEPRECATED/modules/NativeIntentAndroid
+== Libraries/Linking/NativeLinkingManager.js
+../../src/private/specs_DEPRECATED/modules/NativeLinkingManager
+../../src/private/specs_DEPRECATED/modules/NativeLinkingManager
+== Libraries/Lists/FillRateHelper.js
+@react-native/virtualized-lists
+== Libraries/Lists/FlatList.js
+../../src/private/featureflags/ReactNativeFeatureFlags
+../Components/View/View
+@react-native/virtualized-lists
+memoize-one
+react
+== Libraries/Lists/SectionList.js
+../Utilities/Platform
+@react-native/virtualized-lists
+react
+== Libraries/Lists/SectionListModern.js
+../Utilities/Platform
+@react-native/virtualized-lists
+react
+react
+== Libraries/Lists/ViewabilityHelper.js
+@react-native/virtualized-lists
+== Libraries/Lists/VirtualizeUtils.js
+@react-native/virtualized-lists
+== Libraries/Lists/VirtualizedList.js
+@react-native/virtualized-lists
+react
+== Libraries/Lists/VirtualizedListContext.js
+@react-native/virtualized-lists
+== Libraries/Lists/VirtualizedSectionList.js
+@react-native/virtualized-lists
+react
+== Libraries/LogBox/Data/LogBoxData.js
+../../../src/private/devsupport/rndevtools/FuseboxSessionObserver
+../../../src/private/devsupport/rndevtools/TracingStateObserver
+../../../src/private/utilities/toExtendedError
+../../Core/Devtools/parseErrorStack
+../../NativeModules/specs/NativeLogBox
+./LogBoxLog
+./parseLogBoxLog
+react
+== Libraries/LogBox/Data/LogBoxLog.js
+./LogBoxSymbolication
+== Libraries/LogBox/Data/LogBoxSymbolication.js
+../../Core/Devtools/symbolicateStackTrace
+== Libraries/LogBox/Data/parseLogBoxLog.js
+../../Core/Devtools/parseErrorStack
+../../UTFSequence
+../../Utilities/stringifySafe
+ansi-regex
+== Libraries/LogBox/LogBox.js
+../../src/private/utilities/toExtendedError
+../Utilities/Platform
+../Utilities/RCTLog
+react
+== Libraries/LogBox/LogBoxInspectorContainer.js
+../Components/View/View
+../StyleSheet/StyleSheet
+../Utilities/BackHandler
+./Data/LogBoxData
+./UI/LogBoxInspector
+react
+== Libraries/LogBox/LogBoxNotificationContainer.js
+../../src/private/components/safeareaview/SafeAreaView_INTERNAL_DO_NOT_USE
+../Components/View/View
+../StyleSheet/StyleSheet
+../Utilities/BackHandler
+./Data/LogBoxData
+./Data/LogBoxLog
+./UI/LogBoxNotification
+react
+== Libraries/LogBox/UI/AnsiHighlight.js
+../../Components/View/View
+../../StyleSheet/StyleSheet
+../../Text/Text
+anser
+react
+== Libraries/LogBox/UI/LogBoxButton.js
+../../Components/Pressable/Pressable
+../../Components/View/View
+../../StyleSheet/StyleSheet
+./LogBoxStyle
+react
+react
+== Libraries/LogBox/UI/LogBoxInspector.js
+../../Components/Keyboard/Keyboard
+../../Components/View/View
+../../StyleSheet/StyleSheet
+../../Utilities/BackHandler
+../Data/LogBoxData
+../Data/LogBoxLog
+./LogBoxInspectorBody
+./LogBoxInspectorFooter
+./LogBoxInspectorHeader
+./LogBoxStyle
+react
+react
+== Libraries/LogBox/UI/LogBoxInspectorBody.js
+../../Components/ScrollView/ScrollView
+../../StyleSheet/StyleSheet
+../Data/LogBoxLog
+./LogBoxInspectorCodeFrame
+./LogBoxInspectorMessageHeader
+./LogBoxInspectorReactFrames
+./LogBoxInspectorStackFrames
+./LogBoxStyle
+react
+react
+== Libraries/LogBox/UI/LogBoxInspectorCodeFrame.js
+../../Components/ScrollView/ScrollView
+../../Components/View/View
+../../Core/Devtools/openFileInEditor
+../../StyleSheet/StyleSheet
+../../Text/Text
+../../Utilities/Platform
+../Data/LogBoxData
+./AnsiHighlight
+./LogBoxButton
+./LogBoxInspectorSection
+./LogBoxStyle
+react
+== Libraries/LogBox/UI/LogBoxInspectorFooter.js
+../../Components/View/View
+../../StyleSheet/StyleSheet
+../../Text/Text
+./LogBoxInspectorFooterButton
+./LogBoxStyle
+react
+== Libraries/LogBox/UI/LogBoxInspectorFooterButton.js
+../../Components/SafeAreaView/SafeAreaView
+../../Components/View/View
+../../StyleSheet/StyleSheet
+../../Text/Text
+./LogBoxButton
+./LogBoxStyle
+react
+== Libraries/LogBox/UI/LogBoxInspectorHeader.js
+../../Components/SafeAreaView/SafeAreaView
+../../Components/View/View
+../../StyleSheet/StyleSheet
+../../Text/Text
+../../Utilities/Platform
+./LogBoxInspectorHeaderButton
+./LogBoxStyle
+react
+== Libraries/LogBox/UI/LogBoxInspectorHeaderButton.js
+../../Image/Image
+../../StyleSheet/StyleSheet
+./LogBoxButton
+./LogBoxStyle
+react
+== Libraries/LogBox/UI/LogBoxInspectorMessageHeader.js
+../../Components/View/View
+../../StyleSheet/StyleSheet
+../../Text/Text
+./LogBoxMessage
+./LogBoxStyle
+react
+== Libraries/LogBox/UI/LogBoxInspectorReactFrames.js
+../../Components/View/View
+../../Core/Devtools/openFileInEditor
+../../StyleSheet/StyleSheet
+../../Text/Text
+../../Utilities/Platform
+./LogBoxButton
+./LogBoxInspectorSection
+./LogBoxStyle
+react
+react
+== Libraries/LogBox/UI/LogBoxInspectorSection.js
+../../Components/View/View
+../../StyleSheet/StyleSheet
+../../Text/Text
+./LogBoxStyle
+react
+== Libraries/LogBox/UI/LogBoxInspectorSourceMapStatus.js
+../../Animated/Animated
+../../Animated/Easing
+../../StyleSheet/StyleSheet
+../../Text/Text
+./LogBoxButton
+./LogBoxStyle
+react
+react
+== Libraries/LogBox/UI/LogBoxInspectorStackFrame.js
+../../Components/View/View
+../../StyleSheet/StyleSheet
+../../Text/Text
+../../Utilities/Platform
+./LogBoxButton
+./LogBoxStyle
+react
+== Libraries/LogBox/UI/LogBoxInspectorStackFrames.js
+../../Components/View/View
+../../Core/Devtools/openFileInEditor
+../../StyleSheet/StyleSheet
+../../Text/Text
+./LogBoxButton
+./LogBoxInspectorSection
+./LogBoxInspectorSourceMapStatus
+./LogBoxInspectorStackFrame
+./LogBoxStyle
+react
+react
+== Libraries/LogBox/UI/LogBoxMessage.js
+../../Linking/Linking
+../../StyleSheet/StyleSheet
+../../Text/Text
+react
+== Libraries/LogBox/UI/LogBoxNotification.js
+../../Components/View/View
+../../StyleSheet/StyleSheet
+../Data/LogBoxData
+../Data/LogBoxLog
+./LogBoxButton
+./LogBoxNotificationCountBadge
+./LogBoxNotificationDismissButton
+./LogBoxNotificationMessage
+./LogBoxStyle
+react
+react
+== Libraries/LogBox/UI/LogBoxNotificationCountBadge.js
+../../Components/View/View
+../../StyleSheet/StyleSheet
+../../Text/Text
+./LogBoxStyle
+react
+== Libraries/LogBox/UI/LogBoxNotificationDismissButton.js
+../../Components/View/View
+../../Image/Image
+../../StyleSheet/StyleSheet
+./LogBoxButton
+./LogBoxStyle
+react
+== Libraries/LogBox/UI/LogBoxNotificationMessage.js
+../../Components/View/View
+../../StyleSheet/StyleSheet
+../../Text/Text
+./LogBoxMessage
+./LogBoxStyle
+react
+== Libraries/LogBox/UI/LogBoxStyle.js
+== Libraries/Modal/Modal.js
+./RCTModalHostViewNativeComponent
+@react-native/virtualized-lists
+react
+== Libraries/Modal/RCTModalHostViewNativeComponent.js
+../../src/private/components/modal/specs/RCTModalHostViewNativeComponent
+../../src/private/components/modal/specs/RCTModalHostViewNativeComponent
+== Libraries/NativeComponent/BaseViewConfig.android.js
+../Components/View/ReactNativeStyleAttributes
+../Components/View/ReactNativeStyleAttributes
+./ViewConfigIgnore
+== Libraries/NativeComponent/BaseViewConfig.ios.js
+../Components/View/ReactNativeStyleAttributes
+../Components/View/ReactNativeStyleAttributes
+./ViewConfigIgnore
+== Libraries/NativeComponent/BaseViewConfig.js
+./BaseViewConfig
+== Libraries/NativeComponent/NativeComponentRegistry.js
+../ReactNative/getNativeComponentAttributes
+../ReactNative/UIManager
+../Renderer/shims/ReactNativeViewConfigRegistry
+./StaticViewConfigValidator
+./ViewConfig
+invariant
+react
+== Libraries/NativeComponent/NativeComponentRegistryUnstable.js
+== Libraries/NativeComponent/PlatformBaseViewConfig.js
+./BaseViewConfig
+== Libraries/NativeComponent/StaticViewConfigValidator.js
+../../src/private/featureflags/ReactNativeFeatureFlags
+== Libraries/NativeComponent/ViewConfig.js
+./PlatformBaseViewConfig
+== Libraries/NativeComponent/ViewConfigIgnore.js
+../Utilities/Platform
+== Libraries/NativeModules/specs/NativeDevMenu.js
+../../../src/private/devsupport/devmenu/specs/NativeDevMenu
+../../../src/private/devsupport/devmenu/specs/NativeDevMenu
+== Libraries/NativeModules/specs/NativeDevSettings.js
+../../../src/private/specs_DEPRECATED/modules/NativeDevSettings
+../../../src/private/specs_DEPRECATED/modules/NativeDevSettings
+== Libraries/NativeModules/specs/NativeDeviceEventManager.js
+../../../src/private/specs_DEPRECATED/modules/NativeDeviceEventManager
+../../../src/private/specs_DEPRECATED/modules/NativeDeviceEventManager
+== Libraries/NativeModules/specs/NativeDialogManagerAndroid.js
+../../../src/private/specs_DEPRECATED/modules/NativeDialogManagerAndroid
+../../../src/private/specs_DEPRECATED/modules/NativeDialogManagerAndroid
+== Libraries/NativeModules/specs/NativeLogBox.js
+../../../src/private/specs_DEPRECATED/modules/NativeLogBox
+../../../src/private/specs_DEPRECATED/modules/NativeLogBox
+== Libraries/NativeModules/specs/NativeRedBox.js
+../../../src/private/specs_DEPRECATED/modules/NativeRedBox
+../../../src/private/specs_DEPRECATED/modules/NativeRedBox
+== Libraries/NativeModules/specs/NativeSourceCode.js
+../../../src/private/specs_DEPRECATED/modules/NativeSourceCode
+../../../src/private/specs_DEPRECATED/modules/NativeSourceCode
+== Libraries/Network/FormData.js
+== Libraries/Network/NativeNetworkingAndroid.js
+../../src/private/specs_DEPRECATED/modules/NativeNetworkingAndroid
+../../src/private/specs_DEPRECATED/modules/NativeNetworkingAndroid
+== Libraries/Network/NativeNetworkingIOS.js
+../../src/private/specs_DEPRECATED/modules/NativeNetworkingIOS
+../../src/private/specs_DEPRECATED/modules/NativeNetworkingIOS
+== Libraries/Network/RCTNetworking.android.js
+../EventEmitter/NativeEventEmitter
+../Utilities/Platform
+./convertRequestBody
+./NativeNetworkingAndroid
+== Libraries/Network/RCTNetworking.ios.js
+../EventEmitter/RCTDeviceEventEmitter
+./convertRequestBody
+./NativeNetworkingIOS
+== Libraries/Network/RCTNetworking.js
+./RCTNetworking
+== Libraries/Network/RCTNetworkingEventDefinitions.flow.js
+== Libraries/Network/XMLHttpRequest.js
+../../src/private/webapis/dom/events/Event
+../../src/private/webapis/dom/events/EventHandlerAttributes
+../../src/private/webapis/dom/events/EventTarget
+../../src/private/webapis/dom/events/internals/EventTargetInternals
+../../src/private/webapis/xhr/events/ProgressEvent
+== Libraries/Network/convertRequestBody.js
+== Libraries/Network/fetch.js
+== Libraries/Performance/Systrace.js
+== Libraries/PermissionsAndroid/NativePermissionsAndroid.js
+../../src/private/specs_DEPRECATED/modules/NativePermissionsAndroid
+../../src/private/specs_DEPRECATED/modules/NativePermissionsAndroid
+== Libraries/PermissionsAndroid/PermissionsAndroid.js
+../NativeModules/specs/NativeDialogManagerAndroid
+./NativePermissionsAndroid
+invariant
+== Libraries/Pressability/HoverState.js
+../Utilities/Platform
+== Libraries/Pressability/Pressability.js
+../../src/private/featureflags/ReactNativeFeatureFlags
+../Components/Sound/SoundManager
+../ReactNative/UIManager
+../StyleSheet/Rect
+../Utilities/Platform
+./HoverState
+./PressabilityPerformanceEventEmitter.js
+invariant
+== Libraries/Pressability/PressabilityDebug.js
+../Components/View/View
+../StyleSheet/normalizeColor
+../StyleSheet/Rect
+react
+== Libraries/Pressability/PressabilityPerformanceEventEmitter.js
+== Libraries/Pressability/PressabilityTypes.js
+== Libraries/Pressability/usePressability.js
+./Pressability
+react
+== Libraries/Promise.js
+promise/setimmediate/es6-extensions
+== Libraries/PushNotificationIOS/NativePushNotificationManagerIOS.js
+../../src/private/specs_DEPRECATED/modules/NativePushNotificationManagerIOS
+../../src/private/specs_DEPRECATED/modules/NativePushNotificationManagerIOS
+== Libraries/PushNotificationIOS/PushNotificationIOS.js
+../EventEmitter/NativeEventEmitter
+../Utilities/Platform
+./NativePushNotificationManagerIOS
+invariant
+== Libraries/ReactNative/AppContainer-dev.js
+../../src/private/devsupport/devmenu/elementinspector/useExternalInspection
+../Components/View/ReactNativeStyleAttributes
+../Components/View/View
+../Debugging/DebuggingOverlay
+../Debugging/useSubscribeToDebuggingOverlayRegistry
+../EventEmitter/RCTDeviceEventEmitter
+../LogBox/LogBoxNotificationContainer
+../StyleSheet/StyleSheet
+./RootTag
+react
+react
+== Libraries/ReactNative/AppContainer-prod.js
+../Components/View/View
+../StyleSheet/StyleSheet
+./RootTag
+react
+== Libraries/ReactNative/AppContainer.js
+react
+== Libraries/ReactNative/AppRegistry.flow.js
+== Libraries/ReactNative/AppRegistry.js
+../Core/registerCallableModule
+./AppRegistryImpl
+== Libraries/ReactNative/AppRegistryImpl.js
+./DeprecatedPerformanceLoggerStub
+./DisplayMode
+./HeadlessJsTaskError
+invariant
+== Libraries/ReactNative/BridgelessUIManager.js
+../NativeComponent/NativeComponentRegistryUnstable
+../Utilities/defineLazyObjectProperty
+../Utilities/Platform
+./FabricUIManager
+nullthrows
+== Libraries/ReactNative/DeprecatedPerformanceLoggerStub.js
+== Libraries/ReactNative/DisplayMode.js
+== Libraries/ReactNative/FabricUIManager.js
+../Utilities/defineLazyObjectProperty
+== Libraries/ReactNative/HeadlessJsTaskError.js
+== Libraries/ReactNative/I18nManager.js
+./NativeI18nManager
+== Libraries/ReactNative/IPerformanceLogger.flow.js
+== Libraries/ReactNative/NativeHeadlessJsTaskSupport.js
+../../src/private/specs_DEPRECATED/modules/NativeHeadlessJsTaskSupport
+../../src/private/specs_DEPRECATED/modules/NativeHeadlessJsTaskSupport
+== Libraries/ReactNative/NativeI18nManager.js
+../../src/private/specs_DEPRECATED/modules/NativeI18nManager
+../../src/private/specs_DEPRECATED/modules/NativeI18nManager
+== Libraries/ReactNative/NativeUIManager.js
+../../src/private/specs_DEPRECATED/modules/NativeUIManager
+../../src/private/specs_DEPRECATED/modules/NativeUIManager
+== Libraries/ReactNative/PaperUIManager.js
+./NativeUIManager
+nullthrows
+== Libraries/ReactNative/ReactFabricPublicInstance/ReactFabricPublicInstance.js
+../../../src/private/webapis/dom/nodes/ReactNativeDocument
+../../../src/private/webapis/dom/nodes/ReactNativeElement
+../../../src/private/webapis/dom/nodes/ReadOnlyText
+../../ReactNative/RendererProxy
+== Libraries/ReactNative/ReactFabricPublicInstance/ReactFabricPublicInstanceUtils.js
+== Libraries/ReactNative/ReactFabricPublicInstance/ReactNativeAttributePayload.js
+../../StyleSheet/flattenStyle
+../../Utilities/differ/deepDiffer
+== Libraries/ReactNative/ReactFabricPublicInstance/warnForStyleProps.js
+== Libraries/ReactNative/ReactNativeRuntimeDiagnostics.js
+== Libraries/ReactNative/RendererImplementation.js
+../../src/private/renderer/errorhandling/ErrorHandlers
+../Renderer/shims/ReactFabric
+react
+== Libraries/ReactNative/RendererProxy.js
+./RendererImplementation
+== Libraries/ReactNative/RootTag.js
+react
+react
+== Libraries/ReactNative/UIManager.js
+./FabricUIManager
+nullthrows
+== Libraries/ReactNative/UIManagerProperties.js
+== Libraries/ReactNative/getCachedComponentWithDebugName.js
+react
+== Libraries/ReactNative/getNativeComponentAttributes.js
+../StyleSheet/processBoxShadow
+== Libraries/ReactNative/renderApplication.js
+./AppContainer
+./DisplayMode
+./getCachedComponentWithDebugName
+./RendererProxy
+./RootTag
+invariant
+react
+../Utilities/BackHandler
+== Libraries/ReactNative/requireNativeComponent.js
+== Libraries/ReactPrivate/ReactNativePrivateInitializeCore.js
+../Core/InitializeCore
+== Libraries/ReactPrivate/ReactNativePrivateInterface.js
+== Libraries/Renderer/implementations/ReactFabric-dev.js
+== Libraries/Renderer/implementations/ReactFabric-prod.js
+== Libraries/Renderer/implementations/ReactFabric-profiling.js
+== Libraries/Renderer/shims/ReactFabric.js
+react-native/react-private-interface
+== Libraries/Renderer/shims/ReactFeatureFlags.js
+== Libraries/Renderer/shims/ReactNativeTypes.js
+react
+== Libraries/Renderer/shims/ReactNativeViewConfigRegistry.js
+invariant
+== Libraries/Renderer/shims/createReactNativeComponentClass.js
+react-native/react-private-interface
+== Libraries/Settings/NativeSettingsManager.js
+../../src/private/specs_DEPRECATED/modules/NativeSettingsManager
+../../src/private/specs_DEPRECATED/modules/NativeSettingsManager
+== Libraries/Settings/Settings.ios.js
+../EventEmitter/RCTDeviceEventEmitter
+./NativeSettingsManager
+invariant
+== Libraries/Settings/Settings.js
+../Utilities/Platform
+== Libraries/Settings/SettingsFallback.js
+== Libraries/Share/NativeShareModule.js
+../../src/private/specs_DEPRECATED/modules/NativeShareModule
+../../src/private/specs_DEPRECATED/modules/NativeShareModule
+== Libraries/Share/Share.js
+../ActionSheetIOS/NativeActionSheetManager
+./NativeShareModule
+== Libraries/StyleSheet/EdgeInsetsPropType.js
+== Libraries/StyleSheet/PlatformColorValueTypes.android.js
+./parsePlatformColorArgs
+== Libraries/StyleSheet/PlatformColorValueTypes.ios.js
+./parsePlatformColorArgs
+== Libraries/StyleSheet/PlatformColorValueTypes.js
+./PlatformColorValueTypes
+== Libraries/StyleSheet/PlatformColorValueTypesIOS.ios.js
+./PlatformColorValueTypes.ios
+== Libraries/StyleSheet/PlatformColorValueTypesIOS.js
+== Libraries/StyleSheet/PointPropType.js
+== Libraries/StyleSheet/Rect.js
+== Libraries/StyleSheet/StyleSheet.js
+== Libraries/StyleSheet/StyleSheetExports.js
+../../src/private/styles/composeStyles
+../Components/View/ReactNativeStyleAttributes
+./flattenStyle
+== Libraries/StyleSheet/StyleSheetTypes.js
+== Libraries/StyleSheet/flattenStyle.js
+== Libraries/StyleSheet/normalizeColor.js
+@react-native/normalize-colors
+== Libraries/StyleSheet/parsePlatformColorArgs.js
+== Libraries/StyleSheet/private/_StyleSheetTypesOverrides.js
+== Libraries/StyleSheet/private/_TransformStyle.js
+== Libraries/StyleSheet/processAspectRatio.js
+== Libraries/StyleSheet/processBackgroundImage.js
+== Libraries/StyleSheet/processBackgroundPosition.js
+== Libraries/StyleSheet/processBackgroundRepeat.js
+== Libraries/StyleSheet/processBackgroundSize.js
+== Libraries/StyleSheet/processBoxShadow.js
+./processColor
+== Libraries/StyleSheet/processColor.js
+== Libraries/StyleSheet/processColorArray.js
+./processColor
+== Libraries/StyleSheet/processFilter.js
+./processColor
+== Libraries/StyleSheet/processFontVariant.js
+== Libraries/StyleSheet/processFontVariationSettings.js
+== Libraries/StyleSheet/processTransform.js
+== Libraries/StyleSheet/processTransformOrigin.js
+invariant
+== Libraries/StyleSheet/setNormalizedColorAlpha.js
+== Libraries/StyleSheet/splitLayoutProps.js
+== Libraries/Text/Text.js
+../../src/private/featureflags/ReactNativeFeatureFlags
+../Pressability/PressabilityDebug
+../Pressability/usePressability
+../StyleSheet/flattenStyle
+../StyleSheet/processColor
+../StyleSheet/StyleSheet
+../Utilities/Platform
+./TextAncestorContext
+./TextNativeComponent
+react
+react
+== Libraries/Text/TextAncestor.js
+./TextAncestorContext
+== Libraries/Text/TextAncestorContext.js
+react
+react
+== Libraries/Text/TextEffectNativeComponent.js
+../NativeComponent/NativeComponentRegistry
+react
+== Libraries/Text/TextNativeComponent.js
+../../src/private/featureflags/ReactNativeFeatureFlags
+../NativeComponent/ViewConfig
+../ReactNative/UIManager
+../Renderer/shims/createReactNativeComponentClass
+== Libraries/Text/TextProps.js
+react
+== Libraries/Text/requireNativeTextEffect.js
+./Text
+./TextEffectNativeComponent
+react
+== Libraries/TurboModule/RCTExport.js
+== Libraries/TurboModule/TurboModuleRegistry.js
+invariant
+== Libraries/TurboModule/samples/NativeSampleTurboModule.js
+../../../src/private/specs_DEPRECATED/modules/NativeSampleTurboModule
+../../../src/private/specs_DEPRECATED/modules/NativeSampleTurboModule
+== Libraries/Types/CodegenTypes.js
+== Libraries/Types/CodegenTypesNamespace.js
+./CodegenTypes
+== Libraries/Types/CoreEventTypes.js
+== Libraries/Types/ReactDevToolsTypes.js
+== Libraries/Types/RootTagTypes.js
+== Libraries/Types/UIManagerJSInterface.js
+== Libraries/UTFSequence.js
+== Libraries/Utilities/Appearance.js
+../EventEmitter/NativeEventEmitter
+../vendor/emitter/EventEmitter
+== Libraries/Utilities/BackHandler.android.js
+../../Libraries/NativeModules/specs/NativeDeviceEventManager
+../../src/private/webapis/dom/events/internals/EventInternals
+../EventEmitter/RCTDeviceEventEmitter
+./HardwareBackPressEvent
+== Libraries/Utilities/BackHandler.ios.js
+== Libraries/Utilities/BackHandler.js
+./BackHandler
+== Libraries/Utilities/DevLoadingView.js
+../StyleSheet/processColor
+./Appearance
+./NativeDevLoadingView
+== Libraries/Utilities/DevSettings.js
+../EventEmitter/NativeEventEmitter
+../NativeModules/specs/NativeDevSettings
+../Utilities/Platform
+== Libraries/Utilities/DeviceInfo.js
+./NativeDeviceInfo
+== Libraries/Utilities/Dimensions.js
+../EventEmitter/RCTDeviceEventEmitter
+../vendor/emitter/EventEmitter
+./NativeDeviceInfo
+invariant
+== Libraries/Utilities/FeatureDetection.js
+== Libraries/Utilities/HMRClient.js
+../Core/Devtools/getDevServer
+../LogBox/LogBox
+../NativeModules/specs/NativeRedBox
+== Libraries/Utilities/HMRClientProdShim.js
+== Libraries/Utilities/HardwareBackPressEvent.js
+../../src/private/webapis/dom/events/Event
+== Libraries/Utilities/NativeAppearance.js
+../../src/private/specs_DEPRECATED/modules/NativeAppearance
+== Libraries/Utilities/NativeDevLoadingView.js
+../../src/private/specs_DEPRECATED/modules/NativeDevLoadingView
+../../src/private/specs_DEPRECATED/modules/NativeDevLoadingView
+== Libraries/Utilities/NativeDeviceInfo.js
+../../src/private/specs_DEPRECATED/modules/NativeDeviceInfo
+../../src/private/specs_DEPRECATED/modules/NativeDeviceInfo
+== Libraries/Utilities/NativePlatformConstantsAndroid.js
+../../src/private/specs_DEPRECATED/modules/NativePlatformConstantsAndroid
+../../src/private/specs_DEPRECATED/modules/NativePlatformConstantsAndroid
+== Libraries/Utilities/NativePlatformConstantsIOS.js
+../../src/private/specs_DEPRECATED/modules/NativePlatformConstantsIOS
+../../src/private/specs_DEPRECATED/modules/NativePlatformConstantsIOS
+== Libraries/Utilities/PixelRatio.js
+== Libraries/Utilities/Platform.android.js
+./NativePlatformConstantsAndroid
+== Libraries/Utilities/Platform.ios.js
+./NativePlatformConstantsIOS
+== Libraries/Utilities/Platform.js
+./Platform
+== Libraries/Utilities/PlatformTypes.js
+== Libraries/Utilities/PolyfillFunctions.js
+== Libraries/Utilities/RCTLog.js
+== Libraries/Utilities/ReactNativeTestTools.js
+../Components/Touchable/TouchableWithoutFeedback
+react
+react-test-renderer
+== Libraries/Utilities/binaryToBase64.js
+== Libraries/Utilities/codegenNativeCommands.js
+== Libraries/Utilities/codegenNativeComponent.js
+../../Libraries/ReactNative/requireNativeComponent
+../ReactNative/UIManager
+== Libraries/Utilities/deepFreezeAndThrowOnMutationInDev.js
+== Libraries/Utilities/defineLazyObjectProperty.js
+== Libraries/Utilities/differ/deepDiffer.js
+== Libraries/Utilities/differ/insetsDiffer.js
+== Libraries/Utilities/differ/matricesDiffer.js
+== Libraries/Utilities/differ/pointsDiffer.js
+== Libraries/Utilities/differ/sizesDiffer.js
+== Libraries/Utilities/dismissKeyboard.js
+== Libraries/Utilities/logError.js
+== Libraries/Utilities/mapWithSeparator.js
+== Libraries/Utilities/stringifySafe.js
+invariant
+== Libraries/Utilities/stringifyViewConfig.js
+== Libraries/Utilities/useColorScheme.js
+./Appearance
+react
+== Libraries/Utilities/useMergeRefs.js
+./useRefEffect
+react
+react
+== Libraries/Utilities/useRefEffect.js
+react
+== Libraries/Utilities/useWindowDimensions.js
+./Dimensions
+react
+== Libraries/Utilities/warnOnce.js
+== Libraries/Vibration/NativeVibration.js
+../../src/private/specs_DEPRECATED/modules/NativeVibration
+../../src/private/specs_DEPRECATED/modules/NativeVibration
+== Libraries/Vibration/Vibration.js
+./NativeVibration
+== Libraries/WebSocket/NativeWebSocketModule.js
+../../src/private/specs_DEPRECATED/modules/NativeWebSocketModule
+../../src/private/specs_DEPRECATED/modules/NativeWebSocketModule
+== Libraries/WebSocket/WebSocket.js
+../../src/private/webapis/dom/events/Event
+../../src/private/webapis/dom/events/EventHandlerAttributes
+../../src/private/webapis/dom/events/EventTarget
+../../src/private/webapis/html/events/MessageEvent
+../../src/private/webapis/websockets/events/CloseEvent
+../Blob/Blob
+../Blob/BlobManager
+../EventEmitter/NativeEventEmitter
+../Utilities/binaryToBase64
+../Utilities/Platform
+./NativeWebSocketModule
+base64-js
+invariant
+== Libraries/WebSocket/WebSocketInterceptor.js
+../EventEmitter/NativeEventEmitter
+../Utilities/Platform
+./NativeWebSocketModule
+base64-js
+== Libraries/promiseRejectionTrackingOptions.js
+./Core/ExceptionsManager
+== Libraries/vendor/core/ErrorUtils.js
+== Libraries/vendor/emitter/EventEmitter.js

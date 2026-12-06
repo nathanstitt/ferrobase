@@ -1,0 +1,10 @@
+# One's dependency patch of whatwg-url-without-unicode (react-native-url-polyfill 2), applied in memory by the
+# build: a URL parse runs the patched line.
+appId: ${APP_ID}
+---
+- launchApp:
+    clearState: true
+- tapOn:
+    id: "go-depfix"
+- assertVisible: "url:/%C3%A9:1"
+- runFlow: mark.yaml

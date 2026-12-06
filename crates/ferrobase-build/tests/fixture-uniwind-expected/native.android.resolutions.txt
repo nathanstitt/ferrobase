@@ -1,0 +1,7 @@
+app/q6.tsx react-native -> node_modules/uniwind/src/components/index.ts
+node_modules/react-native/Libraries/Animated/components/AnimatedFlatList.js ../../Lists/FlatList -> node_modules/uniwind/src/components/native/FlatList.tsx
+node_modules/react-native/Libraries/Animated/components/AnimatedImage.js ../../Image/Image -> node_modules/uniwind/src/components/native/Image.tsx
+node_modules/react-native/Libraries/Animated/components/AnimatedScrollView.js ../../Components/ScrollView/ScrollView -> node_modules/uniwind/src/components/native/ScrollView.tsx
+node_modules/react-native/Libraries/Animated/components/AnimatedSectionList.js ../../Lists/SectionList -> node_modules/uniwind/src/components/native/SectionList.tsx
+node_modules/react-native/Libraries/Animated/components/AnimatedText.js ../../Text/Text -> node_modules/uniwind/src/components/native/Text.tsx
+node_modules/react-native/Libraries/Animated/components/AnimatedView.js ../../Components/View/View -> node_modules/uniwind/src/components/native/View.tsx

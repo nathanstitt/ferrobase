@@ -1,0 +1,891 @@
+//! The React Native bundle of a One app for iOS or Android: a second Rolldown build, with Metro's
+//! resolve rules, One's native entry and prelude, one IIFE chunk and no code splitting.
+//!
+//! SWC does what Rolldown does not: in the `transform` hook it replaces the `codegenNativeComponent`
+//! call of a component spec with its static view config (always: React Native 0.88 on iOS has no
+//! run-time path for most core components), then strips Flow types from React Native's source, or
+//! else runs the Reanimated worklets transform (only when the app has `react-native-worklets`), and it
+//! lowers block scoping in the final chunk (`render_chunk`), because Hermes
+//! gives a loop one binding for all its turns. The guards of the web build stay: the read rule
+//! (`crate::sources`), and the refusal of server code (`ferrobase:server` and a package's `server.*`).
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
+};
+
+use rolldown::{
+    Bundler, BundlerOptions, BundlerTransformOptions, Either, InputItem, JsxOptions, ModuleType, OutputFormat, RawMinifyOptions,
+    plugin::{
+        __inner::Pluginable, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookRenderChunkArgs, HookRenderChunkOutput,
+        HookRenderChunkReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn, HookTransformArgs, HookTransformOutput,
+        HookTransformReturn, HookUsage, Plugin, PluginContext, PluginContextResolveOptions, SharedLoadPluginContext,
+        SharedTransformPluginContext,
+    },
+};
+use rolldown_common::{Output, ResolvedId, TsConfig};
+use rolldown_error::BuildDiagnostic;
+
+use crate::assets::extension;
+use crate::depfix;
+use crate::diagnostic::{Diagnostic, locate_specifier};
+use crate::env::{BuildEnv, ClientTarget, DefinedNames, EnvReport, PublicEnv, client_defines, scan_env_uses};
+use crate::error::BuildError;
+use crate::output::Cancel;
+use crate::resolve::{Tsconfig, explain_unresolved};
+use crate::routes::scan_routes_for;
+use crate::sources::{Refusal, check_read, check_script, display, is_hidden_without_extension, path_from};
+use crate::uniwind::native_resolve::{NativeRule, ResolutionLog, UniwindResolutions, is_uniwind_request};
+use crate::uniwind::{NativeStyles, Uniwind};
+use crate::web::{
+    SERVER_MODULE, app_name, imports_uniwind, is_app_code, is_dependency_missing_export, is_script, split_query, uniwind_entry,
+};
+
+pub(crate) mod assets;
+pub(crate) mod entry;
+pub(crate) mod hermes;
+pub(crate) mod output;
+pub(crate) mod resolve;
+pub(crate) mod swc;
+
+use assets::{NativeAsset, is_native_asset_extension};
+use entry::{ENTRY, ENTRY_RESOLVED, entry_module};
+pub use hermes::{BYTECODE_VERSION, HERMES_COMMIT, HERMES_TAG, HermesCompiler, bytecode_version};
+pub use output::{Bytecode, NATIVE_FORMAT_VERSION, NativeManifest, NativeOutput, build_native, read_native_manifest};
+
+/// One's native prelude (vxrn's `native-prelude.ts`, MIT), with `__PLATFORM__` in place of the platform.
+const PRELUDE: &str = include_str!("prelude.js");
+
+/// The platform of a native bundle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Platform {
+    /// iOS.
+    Ios,
+    /// Android.
+    Android,
+}
+
+impl Platform {
+    /// The platform's name, as One and React Native write it: `ios` or `android`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Platform::Ios => "ios",
+            Platform::Android => "android",
+        }
+    }
+}
+
+impl std::fmt::Display for Platform {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for Platform {
+    type Err = String;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        match name {
+            "ios" => Ok(Platform::Ios),
+            "android" => Ok(Platform::Android),
+            other => Err(format!("unknown platform {other:?}; the platforms are ios and android")),
+        }
+    }
+}
+
+/// What a native build gets.
+#[derive(Debug, Clone)]
+pub struct NativeOptions {
+    /// The platform of the bundle.
+    pub platform: Platform,
+    /// Minify the bundle.
+    pub minify: bool,
+    /// The launch file: plain JavaScript (`bundle.js`) or Hermes bytecode (`bundle.hbc`).
+    pub bytecode: Bytecode,
+    /// A fingerprint of the app's native code, written to the manifest and part of the bundle id.
+    pub fingerprint: Option<String>,
+    /// The environment of the build (see [`crate::BuildOptions::env`]): only the names that start with
+    /// `FERROBASE_PUBLIC_` reach the bundle.
+    pub env: BuildEnv,
+    /// Stops the build (see [`Cancel`]).
+    pub cancel: Cancel,
+}
+
+/// The result of a native bundle.
+#[derive(Debug)]
+pub(crate) struct NativeBundle {
+    /// The code of the one chunk: the prelude, then the modules, with block scoping lowered.
+    pub code: String,
+    /// The warnings that do not stop the build, with a stable code each.
+    pub warnings: Vec<Diagnostic>,
+    /// The assets that code imports, sorted, each once.
+    pub assets: Vec<NativeAsset>,
+    /// uniwind's native style module of the app's CSS entry, when the app lists uniwind.
+    pub styles: Option<String>,
+    /// The requests that uniwind's resolver rules changed and kept (empty when the app does not list uniwind).
+    pub uniwind_resolutions: UniwindResolutions,
+}
+
+/// Takes the value of a lock, also after a panic in another thread.
+fn take<T: Default>(lock: &Mutex<T>) -> T {
+    std::mem::take(&mut *lock.lock().unwrap_or_else(PoisonError::into_inner))
+}
+
+#[derive(Debug)]
+struct NativePlugin {
+    app: PathBuf,
+    platform: Platform,
+    minify: bool,
+    /// The assets that the build loaded (`assets::asset_module`).
+    assets: Arc<Mutex<Vec<NativeAsset>>>,
+    /// The canonical directories of the app's packages: a file in one of them with the stem `server` is server code.
+    package_roots: BTreeSet<PathBuf>,
+    /// The source of `virtual:one-entry-native`.
+    entry_code: String,
+    /// The app's tsconfig, for the read rule of an alias and the message of an import that does not resolve.
+    tsconfig: Option<Tsconfig>,
+    /// The first error of a hook, by a key to sort them: refusals, unsupported imports, SWC errors.
+    errors: Arc<Mutex<Vec<(String, BuildError)>>>,
+    /// The imports of server code that were refused: `(importer as the app shows it, import as written)`.
+    refused: Arc<Mutex<Vec<(String, String)>>>,
+    /// One line for each import of app code that did not resolve.
+    unresolved: Arc<Mutex<Vec<Diagnostic>>>,
+    /// The names that the define list gives a value.
+    defined: DefinedNames,
+    /// What app code uses of `process.env` and `import.meta.env`.
+    env_report: Arc<Mutex<EnvReport>>,
+    /// The version of the app's `react-native-worklets`; with none, no module gets the worklets transform.
+    worklets_version: Option<String>,
+    /// The app's uniwind setup, when it lists uniwind.
+    uniwind: Option<Uniwind>,
+    /// The CSS files with `@import "uniwind"` that the build loaded (canonical).
+    css_entries: Arc<Mutex<BTreeSet<PathBuf>>>,
+    /// uniwind's native style module of each CSS entry, made once for the build.
+    styles: Arc<Mutex<BTreeMap<PathBuf, NativeStyles>>>,
+    /// The requests that uniwind's resolver rules changed and kept.
+    resolutions: Arc<Mutex<ResolutionLog>>,
+}
+
+impl NativePlugin {
+    /// Records `error` under `key` and gives the error for the hook to return.
+    fn fail(&self, key: String, error: BuildError) -> anyhow::Error {
+        let message = error.to_string();
+        self.errors.lock().unwrap_or_else(PoisonError::into_inner).push((key, error));
+        anyhow::anyhow!(message)
+    }
+
+    fn refuse(&self, importer: &str, specifier: &str) -> anyhow::Error {
+        let importer = display(&self.app, Path::new(importer));
+        let error = BuildError::ServerCodeImported { importer: importer.clone(), import: specifier.to_string() };
+        self.refused.lock().unwrap_or_else(PoisonError::into_inner).push((importer, specifier.to_string()));
+        anyhow::anyhow!(error)
+    }
+
+    fn refused_file(&self, importer: &str, specifier: &str, refusal: Refusal) -> anyhow::Error {
+        let import = if Path::new(specifier).is_absolute() { path_from(&self.app, Path::new(specifier)) } else { specifier.to_string() };
+        let importer = display(&self.app, Path::new(importer));
+        let key = format!("{importer}\0{specifier}");
+        self.fail(key, BuildError::FileRefused { importer, import, path: refusal.path, reason: refusal.reason })
+    }
+
+    fn is_server_file(&self, id: &str) -> bool {
+        let (file, _) = split_query(id);
+        let canonical = Path::new(file).canonicalize().unwrap_or_else(|_| PathBuf::from(file));
+        crate::server_bundle::is_server_code(&self.package_roots, &canonical)
+    }
+
+    /// The module of the CSS file `file`: uniwind's native style module when the file has `@import "uniwind"` and the
+    /// app lists uniwind, else empty. Each file with the import is recorded: the CSS entry rule of the web build
+    /// (`web::uniwind_entry`) is checked after the bundle. One build makes the style module once, also when the bundle
+    /// runs a second time with shimmed exports.
+    async fn css_module(&self, file: &Path) -> Result<String, anyhow::Error> {
+        let file = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+        if !imports_uniwind(&file) {
+            return Ok(String::new());
+        }
+        self.css_entries.lock().unwrap_or_else(PoisonError::into_inner).insert(file.clone());
+        let Some(uniwind) = &self.uniwind else { return Ok(String::new()) };
+        if let Some(styles) = self.styles.lock().unwrap_or_else(PoisonError::into_inner).get(&file) {
+            return Ok(styles.module.clone());
+        }
+        let styles =
+            uniwind.native_module(&self.app, &file, self.platform).await.map_err(|error| self.fail(display(&self.app, &file), error))?;
+        let module = styles.module.clone();
+        self.styles.lock().unwrap_or_else(PoisonError::into_inner).insert(file, styles);
+        Ok(module)
+    }
+
+    /// The read rule for a resolved import: a script by `check_script`, any other file by `check_read`.
+    fn check_target(&self, importer: &str, specifier: &str, id: &str) -> Result<(), anyhow::Error> {
+        let (importer_file, _) = split_query(importer);
+        let (file, _) = split_query(id);
+        let specifier_path = split_query(specifier).0;
+        let checked = if is_script(id) {
+            let by_alias = self.tsconfig.as_ref().is_some_and(|t| t.has_alias(specifier));
+            check_script(&self.app, Path::new(importer_file), specifier_path, by_alias, Path::new(file))
+        } else {
+            check_read(&self.app, Path::new(importer_file), specifier_path, Path::new(file))
+        };
+        checked.map(|_| ()).map_err(|refusal| self.refused_file(importer, specifier, refusal))
+    }
+
+    /// uniwind's resolver rules (`uniwind::native_resolve`) for the request of `args`, which resolved to `resolved`:
+    /// the resolution of uniwind's component module when the rules redirect the request, else `None`. With no uniwind,
+    /// nothing changes. Each redirected and each kept request is recorded.
+    async fn uniwind_rule(
+        &self,
+        ctx: &PluginContext,
+        importer: &str,
+        args: &HookResolveIdArgs<'_>,
+        resolved: &ResolvedId,
+    ) -> Result<Option<HookResolveIdOutput>, anyhow::Error> {
+        let Some(uniwind) = &self.uniwind else { return Ok(None) };
+        let id = resolved.id.as_str();
+        // Only a source file (resolvers.ts 86): not an asset, an empty module, an external or a virtual module.
+        let source_file = !resolved.external.is_external() && !id.starts_with('\0') && !is_native_asset_extension(&extension(id));
+        if importer.starts_with('\0') || !source_file {
+            return Ok(None);
+        }
+        let line = |file: &str| {
+            format!("{} {} -> {}", display(&self.app, Path::new(importer)), args.specifier, display(&self.app, Path::new(file)))
+        };
+        let target = match uniwind.native_rule(importer, args.specifier, id) {
+            NativeRule::Pass => return Ok(None),
+            NativeRule::Keep => {
+                self.resolutions.lock().unwrap_or_else(PoisonError::into_inner).kept.insert(line(id));
+                return Ok(None);
+            }
+            NativeRule::Redirect(target) => target,
+        };
+        // The target is a `uniwind` request: it resolves from the app (metro.ts 57-62).
+        let origin = Uniwind::request_origin(&self.app).display().to_string();
+        let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
+        match ctx.resolve(&target, Some(&origin), Some(options)).await? {
+            Ok(redirected) => {
+                self.check_target(&origin, &target, redirected.id.as_str())?;
+                self.resolutions.lock().unwrap_or_else(PoisonError::into_inner).redirected.insert(line(redirected.id.as_str()));
+                Ok(Some(HookResolveIdOutput::from_resolved_id(redirected)))
+            }
+            Err(error) => {
+                let importer = display(&self.app, Path::new(importer));
+                let reason = format!(
+                    "{importer} imports {}, which uniwind's resolver replaces with {target}, and {target} does not resolve ({error}); reinstall uniwind",
+                    args.specifier
+                );
+                Err(self.fail(format!("{importer}\0{}", args.specifier), BuildError::Uniwind { reason }))
+            }
+        }
+    }
+}
+
+impl Plugin for NativePlugin {
+    fn name(&self) -> Cow<'static, str> {
+        "ferrobase:one-entry-native".into()
+    }
+
+    /// The entry; the route files that it imports, by their path relative to the app; the refusal of
+    /// server code; and the read rule for every real file.
+    async fn resolve_id(&self, ctx: &PluginContext, args: &HookResolveIdArgs<'_>) -> HookResolveIdReturn {
+        if args.specifier == ENTRY {
+            return Ok(Some(HookResolveIdOutput::from_id(ENTRY_RESOLVED)));
+        }
+        let Some(importer) = args.importer else { return Ok(None) };
+        if importer == ENTRY_RESOLVED {
+            if let Some(file) = args.specifier.strip_prefix("./") {
+                // As on the web: a route file must be a real file inside `<app>/app`, not under `node_modules`.
+                let target = self.app.join(file);
+                let root = self.app.join("app").canonicalize();
+                let inside = target.canonicalize().ok().zip(root.ok()).is_some_and(|(t, root)| {
+                    t.strip_prefix(&root).is_ok_and(|rest| !rest.components().any(|c| c.as_os_str() == "node_modules"))
+                });
+                if !inside {
+                    anyhow::bail!(
+                        "the route file {file} is not a file inside the route directory app/ (a route cannot be a link to another place)"
+                    );
+                }
+                return Ok(Some(HookResolveIdOutput::from_id(target.display().to_string())));
+            }
+            return Ok(None);
+        }
+        if args.specifier == SERVER_MODULE {
+            return Err(self.refuse(importer, args.specifier));
+        }
+        if is_one_scale_import(args.specifier) {
+            let file = display(&self.app, Path::new(split_query(importer).0));
+            let reason = format!(
+                "imports {}, one scale of an asset; import the name without @<scale>x, and React Native picks the scale (Metro does not resolve this import either)",
+                args.specifier
+            );
+            return Err(self.fail(format!("{file}\0{}", args.specifier), BuildError::NativeAsset { file, reason }));
+        }
+        // uniwind's Metro wrapper resolves each `uniwind` request from the app (`uniwind::native_resolve`).
+        let pinned = self.uniwind.is_some() && is_uniwind_request(args.specifier);
+        let pinned_origin = pinned.then(|| Uniwind::request_origin(&self.app).display().to_string());
+        let origin = pinned_origin.as_deref().unwrap_or(importer);
+        let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
+        let resolution = match ctx.resolve(args.specifier, Some(origin), Some(options)).await? {
+            // As Metro: an asset with no plain file resolves to its first scaled file.
+            Err(error) => match scaled_asset(origin, args.specifier) {
+                Some(found) => {
+                    self.check_target(origin, args.specifier, &found)?;
+                    return Ok(Some(HookResolveIdOutput::from_id(found)));
+                }
+                None => Err(error),
+            },
+            resolved => resolved,
+        };
+        match resolution {
+            Ok(resolved) if self.is_server_file(resolved.id.as_str()) => Err(self.refuse(importer, args.specifier)),
+            Ok(resolved) => {
+                if !importer.starts_with('\0') && !resolved.id.starts_with('\0') {
+                    self.check_target(origin, args.specifier, resolved.id.as_str())?;
+                }
+                if let Some(redirected) = self.uniwind_rule(ctx, importer, args, &resolved).await? {
+                    return Ok(Some(redirected));
+                }
+                // Rolldown would resolve the request again from the importer, not from the app.
+                Ok(pinned.then(|| HookResolveIdOutput::from_resolved_id(resolved)))
+            }
+            Err(error) if pinned && !is_app_code(&self.app, importer) => Err(self.fail(
+                format!("{}\0{}", display(&self.app, Path::new(importer)), args.specifier),
+                BuildError::Uniwind {
+                    reason: format!(
+                        "{} imports {}, which does not resolve from the app's uniwind package ({error})",
+                        display(&self.app, Path::new(importer)),
+                        args.specifier
+                    ),
+                },
+            )),
+            // A library's own unresolved import stays Rolldown's to report.
+            Err(_) if !is_app_code(&self.app, importer) => Ok(None),
+            Err(_) => {
+                let message = explain_unresolved(&self.app, self.tsconfig.as_ref(), Path::new(importer), args.specifier);
+                let file = crate::resolve::relative(&self.app, Path::new(importer));
+                let mut found = Diagnostic::new("unresolved_import", message.clone()).in_file(file.clone());
+                if let Some((line, column)) =
+                    std::fs::read_to_string(importer).ok().and_then(|source| locate_specifier(&source, args.specifier))
+                {
+                    found = found.at(line, column);
+                }
+                self.unresolved.lock().unwrap_or_else(PoisonError::into_inner).push(found);
+                Err(anyhow::anyhow!("{file}: {message}"))
+            }
+        }
+    }
+
+    async fn load(&self, _ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
+        if args.id == ENTRY_RESOLVED {
+            return Ok(Some(HookLoadOutput { code: self.entry_code.clone().into(), ..Default::default() }));
+        }
+        if args.id.starts_with('\0') {
+            return Ok(None);
+        }
+        // The second line of the guards: a server file and a hidden file with no extension are never loaded.
+        if self.is_server_file(args.id) {
+            return Err(self.refuse("(no importer)", args.id));
+        }
+        let (file, _) = split_query(args.id);
+        if is_hidden_without_extension(Path::new(file)) {
+            let refusal = Refusal {
+                path: display(&self.app, Path::new(file)),
+                reason: "is a hidden file with no extension; it is no script and no import may load it".into(),
+            };
+            return Err(self.refused_file("(no importer)", args.id, refusal));
+        }
+        let ext = extension(file);
+        // Native has no stylesheet: uniwind's CSS entry is its native style module, and any other CSS file is an empty
+        // module (uniwind's Metro transformer, `transformer.ts` 58-76).
+        if ext == "css" {
+            let code = self.css_module(Path::new(file)).await?;
+            return Ok(Some(HookLoadOutput { code: code.into(), module_type: Some(ModuleType::Js), ..Default::default() }));
+        }
+        // An asset registers itself with React Native's asset registry, as Metro's asset module does.
+        if is_native_asset_extension(&ext) {
+            return match assets::asset_module(&self.app, Path::new(file), self.platform) {
+                Ok((code, asset)) => {
+                    self.assets.lock().unwrap_or_else(PoisonError::into_inner).push(asset);
+                    Ok(Some(HookLoadOutput { code: code.into(), module_type: Some(ModuleType::Js), ..Default::default() }))
+                }
+                Err(error) => Err(self.fail(display(&self.app, Path::new(file)), error)),
+            };
+        }
+        Ok(None)
+    }
+
+    /// One's dependency patches (`crate::depfix`), then the env checks of app code (as on the web), then
+    /// the view-config codegen of a spec, then the Flow strip or else the worklets transform.
+    async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
+        let patched = match depfix::apply(depfix::Target::Native, args.id, args.code) {
+            Ok(patched) => patched,
+            Err(error) => return Err(self.fail(display(&self.app, Path::new(args.id)), error)),
+        };
+        let code = patched.as_deref().unwrap_or(args.code);
+        if code.contains("env") && is_app_code(&self.app, args.id) {
+            let uses = scan_env_uses(args.id, code);
+            if !uses.is_empty() {
+                let file = crate::resolve::relative(&self.app, Path::new(args.id));
+                self.env_report.lock().unwrap_or_else(PoisonError::into_inner).add(&file, &uses, &self.defined);
+            }
+        }
+        let file = || display(&self.app, Path::new(args.id));
+        if self.worklets_version.is_none() && is_worklets_package_code(args.id) {
+            return Err(self.fail(file(), worklets_missing(&self.app, file())));
+        }
+        match module_transforms(args.id, code, self.worklets_version.as_deref(), file) {
+            Ok(Some(code)) => Ok(Some(HookTransformOutput { code: Some(code), ..Default::default() })),
+            Ok(None) => Ok(patched.map(|code| HookTransformOutput { code: Some(code), ..Default::default() })),
+            Err(error) => Err(self.fail(file(), error)),
+        }
+    }
+
+    /// Lowers block scoping in the one chunk, always: Hermes gives a loop one binding for all its turns.
+    async fn render_chunk(&self, _ctx: &PluginContext, args: &HookRenderChunkArgs<'_>) -> HookRenderChunkReturn {
+        match swc::lower_block_scoping(&args.code, self.minify) {
+            Ok(code) => Ok(Some(HookRenderChunkOutput { code, map: Default::default() })),
+            Err(error) => Err(self.fail(String::new(), error)),
+        }
+    }
+
+    fn register_hook_usage(&self) -> HookUsage {
+        HookUsage::ResolveId | HookUsage::Load | HookUsage::Transform | HookUsage::RenderChunk
+    }
+}
+
+/// The file name of an import by path, when it names an asset type: the last part of `specifier` with
+/// no query.
+fn asset_file_name(specifier: &str) -> Option<&str> {
+    let name = Path::new(split_query(specifier).0).file_name()?.to_str()?;
+    is_native_asset_extension(&extension(name)).then_some(name)
+}
+
+/// Whether `specifier` imports one scale of an asset (`./logo@2x.png`), which Metro does not resolve.
+fn is_one_scale_import(specifier: &str) -> bool {
+    asset_file_name(specifier).is_some_and(assets::is_one_scale)
+}
+
+/// For an import of an asset that does not exist, by a relative or absolute path or by a package
+/// specifier (`pkg/img/x.png`): the first scaled file beside it, as Metro's `resolveAsset` finds it.
+fn scaled_asset(importer: &str, specifier: &str) -> Option<String> {
+    asset_file_name(specifier)?;
+    let path = split_query(specifier).0;
+    let from = Path::new(split_query(importer).0).parent()?;
+    let target = if Path::new(path).is_absolute() {
+        PathBuf::from(path)
+    } else if path.starts_with("./") || path.starts_with("../") {
+        from.join(path)
+    } else {
+        // The path in the package that Node finds from the importer.
+        let name = crate::sources::package_name(path)?;
+        let rest = path[name.len()..].strip_prefix('/')?;
+        crate::sources::named_package_root(from, name)?.join(rest)
+    };
+    assets::scaled_file(&crate::sources::normalize(&target)).map(|found| found.display().to_string())
+}
+
+/// What one native build reads, the same for both bundle runs (with and without shimmed exports).
+struct NativeInputs<'a> {
+    app: &'a Path,
+    options: &'a NativeOptions,
+    entry_code: &'a str,
+    tsconfig: Option<&'a Tsconfig>,
+    defines: &'a [(String, String)],
+    worklets_version: Option<&'a str>,
+    uniwind: Option<&'a Uniwind>,
+    css_entries: &'a Arc<Mutex<BTreeSet<PathBuf>>>,
+    styles: &'a Arc<Mutex<BTreeMap<PathBuf, NativeStyles>>>,
+    resolutions: &'a Arc<Mutex<ResolutionLog>>,
+}
+
+/// The SWC transforms that the native build runs on the module `id` (after One's patches), or `None`
+/// when none applies: the view-config codegen of a spec, the Flow strip, the worklets transform when
+/// `worklets_version` is given. `file` gives the module's name as the app shows it, for errors.
+///
+/// # Errors
+///
+/// A [`BuildError::NativeTransform`] of the step that failed.
+pub(crate) fn module_transforms(
+    id: &str,
+    code: &str,
+    worklets_version: Option<&str>,
+    file: impl FnOnce() -> String,
+) -> Result<Option<String>, BuildError> {
+    let is_spec = swc::is_codegen_spec(id, code);
+    // The tests read the source: the codegen's output has no comments, so no `@flow`. A Flow spec has
+    // the strip even with no `@flow` comment: the codegen parses it as Flow, and its types would stay.
+    let flow = swc::needs_flow_strip(id, code) || (is_spec && swc::is_flow_spec(id));
+    let worklets = worklets_version.filter(|_| !flow && swc::needs_worklets(id, code));
+    if !is_spec && !flow && worklets.is_none() {
+        return Ok(None);
+    }
+    native_transforms(&file(), code, is_spec, flow, worklets).map(Some)
+}
+
+/// The SWC transforms of one module, in order: the codegen of a spec, then the Flow strip or else the
+/// worklets transform (with the plugin version). A Flow spec gets the codegen and the strip in one
+/// pass (`swc::codegen_and_strip_flow`). `file` is the module as the app shows it.
+fn native_transforms(file: &str, code: &str, is_spec: bool, flow: bool, worklets: Option<&str>) -> Result<String, BuildError> {
+    match (is_spec, flow, worklets) {
+        (true, true, _) => swc::codegen_and_strip_flow(file, code),
+        (true, false, None) => swc::codegen(file, code),
+        (true, false, Some(version)) => swc::worklets(file, &swc::codegen(file, code)?, version),
+        (false, true, _) => swc::strip_flow(file, code),
+        (false, false, Some(version)) => swc::worklets(file, code, version),
+        (false, false, None) => Ok(code.to_string()),
+    }
+}
+
+/// The name under which the bundle registers the app (`ONE_APP_NAME`, read by One's `createApp`). The native
+/// binary starts the component of its module name, which One's `prebuild` takes from `native.app.name` in
+/// `vite.config.ts`; Ferrobase does not read that file, so an app gives the same name in `package.json` as
+/// `"ferrobase": { "nativeAppName": "<name>" }`. Without it, the name of the web build (`package.json` `name`),
+/// with a warning: a binary whose `native.app.name` differs stops at start ("has not been registered").
+/// The fingerprint reads the name with this function too: a new name needs a new binary.
+///
+/// # Errors
+///
+/// A [`BuildError::NativeAppName`] when `package.json` cannot be read or is not valid JSON (as for the
+/// fingerprint), when `ferrobase` is not an object, or when `nativeAppName` is not a text of one or more
+/// characters.
+pub(crate) fn native_app_name(app: &Path) -> Result<(String, Option<Diagnostic>), BuildError> {
+    let text = std::fs::read_to_string(app.join("package.json"))
+        .map_err(|error| BuildError::NativeAppName { reason: format!("cannot be read: {error}") })?;
+    let package: serde_json::Value =
+        serde_json::from_str(&text).map_err(|error| BuildError::NativeAppName { reason: format!("not valid JSON: {error}") })?;
+    let configured = match package.get("ferrobase") {
+        None => None,
+        Some(config) => {
+            let config = config.as_object().ok_or_else(|| BuildError::NativeAppName { reason: "ferrobase must be an object".into() })?;
+            match config.get("nativeAppName") {
+                None => None,
+                Some(serde_json::Value::String(name)) if !name.is_empty() => Some(name.clone()),
+                Some(_) => {
+                    return Err(BuildError::NativeAppName {
+                        reason:
+                            "ferrobase.nativeAppName must be the app's native.app.name of vite.config.ts, a text of one or more characters"
+                                .into(),
+                    });
+                }
+            }
+        }
+    };
+    if let Some(name) = configured {
+        return Ok((name, None));
+    }
+    let name = app_name(app);
+    let warning = Diagnostic::new(
+        "native_app_name_default",
+        format!(
+            "ferrobase.nativeAppName is not set, so the bundle registers the app as {}, the package name; the native binary \
+             must start the same name (native.app.name of vite.config.ts), or it stops at start",
+            serde_json::Value::from(name.as_str())
+        ),
+    )
+    .in_file("package.json");
+    Ok((name, Some(warning)))
+}
+
+/// The package whose version the worklets transform needs.
+const WORKLETS: &str = "react-native-worklets";
+
+/// The `version` of the app's `react-native-worklets`, found as the bundler finds it (the app's
+/// `node_modules`, else the `node_modules` of a directory above the app), or none when it is not installed.
+///
+/// # Errors
+///
+/// A [`BuildError::NativeTransform`] (step `worklets`) when the package file is not JSON or has no
+/// `version` text, and a [`BuildError::Io`] when it cannot be read.
+fn worklets_version(app: &Path) -> Result<Option<String>, BuildError> {
+    let root =
+        crate::sources::node_package_root(app, WORKLETS).map_err(|(path, source)| BuildError::Io { action: "read", path, source })?;
+    let Some(root) = root else { return Ok(None) };
+    let path = root.join("package.json");
+    let text = std::fs::read_to_string(&path).map_err(|source| BuildError::Io { action: "read", path: path.clone(), source })?;
+    let failed = |reason: String| BuildError::NativeTransform { step: "worklets", file: display(app, &path), reason };
+    let package: serde_json::Value = serde_json::from_str(&text).map_err(|e| failed(format!("is not JSON: {e}")))?;
+    match package.get("version").and_then(serde_json::Value::as_str) {
+        Some(version) => Ok(Some(version.to_string())),
+        None => Err(failed("has no version; reinstall react-native-worklets".into())),
+    }
+}
+
+/// Whether the module `id` is a script of `react-native-reanimated` or `react-native-worklets`: their
+/// source needs the worklets transform, or the app throws at the first worklet.
+fn is_worklets_package_code(id: &str) -> bool {
+    let id = id.replace('\\', "/");
+    let script = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"].iter().any(|ext| id.ends_with(ext));
+    script && (id.contains("/node_modules/react-native-reanimated/") || id.contains("/node_modules/react-native-worklets/"))
+}
+
+/// The error for the module `file` of Reanimated or worklets in a build that found no
+/// `react-native-worklets`: it names each `node_modules` that the search read.
+fn worklets_missing(app: &Path, file: String) -> BuildError {
+    let searched: Vec<String> = app.ancestors().map(|dir| crate::sources::path_from(app, &dir.join("node_modules"))).collect();
+    BuildError::NativeTransform {
+        step: "worklets",
+        file,
+        reason: format!(
+            "this module needs the worklets transform, and {WORKLETS} is not installed (no {WORKLETS}/package.json in {}); install {WORKLETS}",
+            searched.join(", ")
+        ),
+    }
+}
+
+/// The Rolldown options of a native build. `shim` turns a missing export into `undefined`.
+fn bundler_options(inputs: &NativeInputs<'_>, shim: bool) -> BundlerOptions {
+    let NativeInputs { app, options, tsconfig, defines, .. } = *inputs;
+    BundlerOptions {
+        input: Some(vec![InputItem { name: Some("main".into()), import: ENTRY.into() }]),
+        cwd: Some(app.to_path_buf()),
+        platform: Some(rolldown::Platform::Neutral),
+        format: Some(OutputFormat::Iife),
+        shim_missing_exports: Some(shim),
+        code_splitting: Some(rolldown::CodeSplittingMode::Bool(false)),
+        intro: Some(rolldown::AddonOutputOption::String(Some(PRELUDE.replace("__PLATFORM__", options.platform.as_str())))),
+        // The prelude's first line is vxrn's notice. The SWC pass of `render_chunk` prints no comment;
+        // the post-banner is added after that pass and after minification, so the notice is the bundle's first line.
+        post_banner: Some(rolldown::AddonOutputOption::String(PRELUDE.lines().next().map(String::from))),
+        minify: Some(RawMinifyOptions::Bool(options.minify)),
+        keep_names: Some(!options.minify),
+        define: Some(defines.iter().cloned().collect()),
+        // React Native and many packages ship JSX in `.js` files.
+        module_types: Some([(".js".to_string(), ModuleType::Jsx)].into_iter().collect()),
+        resolve: Some(resolve::native_resolve_options(options.platform)),
+        // Only the app's own tsconfig; none above it, so that the build does not depend on the machine.
+        tsconfig: Some(tsconfig.map_or(TsConfig::Auto(false), |t| TsConfig::Manual(t.file().to_path_buf()))),
+        transform: Some(BundlerTransformOptions {
+            jsx: Some(Either::Right(JsxOptions { runtime: Some("automatic".into()), ..Default::default() })),
+            target: Some(Either::Left("es2020".to_string())),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+struct Bundled {
+    output: rolldown::BundleOutput,
+    env_warnings: Vec<Diagnostic>,
+    assets: Vec<NativeAsset>,
+}
+
+async fn run(inputs: &NativeInputs<'_>, shim: bool) -> Result<Result<Bundled, Vec<BuildDiagnostic>>, BuildError> {
+    let app = inputs.app;
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let refused = Arc::new(Mutex::new(Vec::new()));
+    let unresolved = Arc::new(Mutex::new(Vec::new()));
+    let env_report = Arc::new(Mutex::new(EnvReport::default()));
+    let assets = Arc::new(Mutex::new(Vec::new()));
+    let plugin = Pluginable::new(NativePlugin {
+        app: app.to_path_buf(),
+        platform: inputs.options.platform,
+        minify: inputs.options.minify,
+        assets: assets.clone(),
+        package_roots: crate::server_bundle::package_roots(app)?,
+        entry_code: inputs.entry_code.to_string(),
+        tsconfig: inputs.tsconfig.cloned(),
+        errors: errors.clone(),
+        refused: refused.clone(),
+        unresolved: unresolved.clone(),
+        defined: DefinedNames::of(inputs.defines),
+        env_report: env_report.clone(),
+        worklets_version: inputs.worklets_version.map(String::from),
+        uniwind: inputs.uniwind.cloned(),
+        css_entries: inputs.css_entries.clone(),
+        styles: inputs.styles.clone(),
+        resolutions: inputs.resolutions.clone(),
+    });
+    let plugins = vec![Arc::new(plugin)];
+    #[cfg(feature = "test-support")]
+    let plugins = plugins.into_iter().chain(crate::module_order::plugin()).collect();
+    let mut bundler = Bundler::with_plugins(bundler_options(inputs, shim), plugins).map_err(BuildError::Bundler)?;
+    let result = bundler.generate().await;
+    let mut refused = take(&refused);
+    refused.sort();
+    if let Some((importer, import)) = refused.into_iter().next() {
+        return Err(BuildError::ServerCodeImported { importer, import });
+    }
+    let mut errors = take(&errors);
+    errors.sort_by(|a, b| a.0.cmp(&b.0));
+    if let Some((_, error)) = errors.into_iter().next() {
+        return Err(error);
+    }
+    let env_report = take(&env_report);
+    if let Some(error) = env_report.error() {
+        return Err(error);
+    }
+    let mut unresolved = take(&unresolved);
+    if !unresolved.is_empty() {
+        unresolved.sort_by(|a, b| (&a.file, a.line, a.column, &a.message).cmp(&(&b.file, b.line, b.column, &b.message)));
+        unresolved.dedup();
+        return Err(BuildError::Native(unresolved));
+    }
+    let mut assets: Vec<NativeAsset> = take(&assets);
+    assets.sort_by(|a, b| (&a.dir, &a.name, &a.kind, &a.files).cmp(&(&b.dir, &b.name, &b.kind, &b.files)));
+    assets.dedup();
+    Ok(match result {
+        Ok(output) => Ok(Bundled { output, env_warnings: env_report.warnings(ClientTarget::Native(inputs.options.platform)), assets }),
+        Err(errors) => Err(errors.into_vec()),
+    })
+}
+
+fn failure(diagnostics: &[BuildDiagnostic], app: &Path) -> BuildError {
+    BuildError::Native(diagnostics.iter().map(|d| Diagnostic::from_rolldown(d, app)).collect())
+}
+
+/// Bundles the app at `app` for `options.platform`, in memory: the code of the one chunk and the
+/// warnings. Writes no file.
+///
+/// The routes are One's for the platform (`routes::scan_routes_for`). An import that does not resolve
+/// in app code is an error. A missing export is an error when app code imports it; when only
+/// dependencies have missing exports, the bundle runs again with them shimmed (as `undefined`), and
+/// each one becomes a warning, as in the web build.
+///
+/// # Errors
+///
+/// A missing app directory, a route error, app code that imports server code, a file that the read
+/// rule refuses, an SWC error (`BuildError::NativeTransform`), Rolldown errors (`BuildError::Native`),
+/// or a cancelled build (`BuildError::Cancelled`).
+pub(crate) async fn bundle_native(app: &Path, options: &NativeOptions) -> Result<NativeBundle, BuildError> {
+    if options.cancel.is_cancelled() {
+        return Err(BuildError::Cancelled);
+    }
+    let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
+    let app = app.as_path();
+    let target = ClientTarget::Native(options.platform);
+    let scan = scan_routes_for(app, target)?;
+    let tsconfig = Tsconfig::load(app)?;
+    let public = PublicEnv::load(app, &options.env)?;
+    let (native_name, name_warning) = native_app_name(app)?;
+    let defines = client_defines(target, &native_name, &public);
+    let entry_code = entry_module(&scan.routes);
+    let worklets_version = worklets_version(app)?;
+    let uniwind = Uniwind::detect(app)?;
+    let css_entries = Arc::default();
+    let styles = Arc::default();
+    let resolutions = Arc::default();
+    let mut warnings: Vec<Diagnostic> = scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())).collect();
+    warnings.extend(name_warning);
+    let inputs = NativeInputs {
+        app,
+        options,
+        entry_code: &entry_code,
+        tsconfig: tsconfig.as_ref(),
+        defines: &defines,
+        worklets_version: worklets_version.as_deref(),
+        uniwind: uniwind.as_ref(),
+        css_entries: &css_entries,
+        styles: &styles,
+        resolutions: &resolutions,
+    };
+    let bundled = match run(&inputs, false).await? {
+        Ok(bundled) => bundled,
+        Err(errors) if errors.iter().all(|d| is_dependency_missing_export(d, app)) => {
+            warnings.extend(errors.iter().map(|d| Diagnostic::from_rolldown(d, app)));
+            run(&inputs, true).await?.map_err(|errors| failure(&errors, app))?
+        }
+        Err(errors) => return Err(failure(&errors, app)),
+    };
+    let mut fatal = Vec::new();
+    for warning in bundled.output.warnings {
+        match warning.kind().to_string().as_str() {
+            // A directive has no effect in one chunk; each shim is a MISSING_EXPORT warning already.
+            "MODULE_LEVEL_DIRECTIVE" | "SHIMMED_EXPORT" => {}
+            "UNRESOLVED_IMPORT" => fatal.push(warning),
+            _ => warnings.push(Diagnostic::from_rolldown(&warning, app)),
+        }
+    }
+    if !fatal.is_empty() {
+        return Err(failure(&fatal, app));
+    }
+    warnings.extend(bundled.env_warnings);
+    // uniwind's CSS entry, by the rule of the web build.
+    let entries: Vec<PathBuf> = take(&css_entries).into_iter().collect();
+    let entry = uniwind_entry(app, uniwind.is_some(), &entries)?;
+    let mut styles = take(&styles);
+    let styles = entry.and_then(|entry| styles.remove(entry));
+    if let Some(styles) = &styles {
+        warnings.extend(styles.warnings.iter().map(|w| Diagnostic::new("style_warning", w.clone())));
+    }
+    let mut chunks = bundled.output.assets.into_iter().filter_map(|o| match o {
+        Output::Chunk(chunk) => Some(chunk),
+        Output::Asset(_) => None,
+    });
+    let code = chunks.next().ok_or(BuildError::NoEntryChunk)?.code.clone();
+    if options.cancel.is_cancelled() {
+        return Err(BuildError::Cancelled);
+    }
+    Ok(NativeBundle {
+        code,
+        warnings,
+        assets: bundled.assets,
+        styles: styles.map(|styles| styles.module),
+        uniwind_resolutions: take(&resolutions).finish(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_platform_reads_and_writes_its_name() {
+        for platform in [Platform::Ios, Platform::Android] {
+            assert_eq!(platform.as_str().parse::<Platform>(), Ok(platform));
+            assert_eq!(platform.to_string(), platform.as_str());
+        }
+        let error = "web".parse::<Platform>().unwrap_err();
+        assert!(error.contains("ios") && error.contains("android"), "{error}");
+    }
+
+    #[test]
+    fn the_native_app_name_comes_from_ferrobase_native_app_name_or_the_package_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path();
+        let name_with = |package: &str| {
+            std::fs::write(app.join("package.json"), package).unwrap();
+            native_app_name(app)
+        };
+        let (name, warning) = name_with(r#"{"name": "notes", "ferrobase": {"nativeAppName": "Notes"}}"#).unwrap();
+        assert_eq!(name, "Notes");
+        assert!(warning.is_none(), "{warning:?}");
+        // Without the key: the package name, and a warning that names the key and the name the binary must start.
+        for (package, expected) in
+            [(r#"{"name": "notes", "ferrobase": {"nativeFiles": {}}}"#, "notes"), (r#"{"name": "notes"}"#, "notes"), ("{}", "app")]
+        {
+            let (name, warning) = name_with(package).unwrap();
+            assert_eq!(name, expected, "{package}");
+            let warning = warning.unwrap_or_else(|| panic!("no warning for {package}"));
+            assert_eq!(warning.code, "native_app_name_default");
+            assert_eq!(warning.file.as_deref(), Some("package.json"));
+            for part in ["ferrobase.nativeAppName", &format!("\"{expected}\""), "native.app.name"] {
+                assert!(warning.message.contains(part), "{part}: {}", warning.message);
+            }
+        }
+        for wrong in [r#"{"ferrobase": {"nativeAppName": ""}}"#, r#"{"ferrobase": {"nativeAppName": 1}}"#, r#"{"ferrobase": []}"#] {
+            let error = name_with(wrong).unwrap_err();
+            assert_eq!(error.code(), "native_app_name", "{wrong}");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_or_invalid_package_json_is_an_error_for_the_native_app_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path();
+        let error = native_app_name(app).unwrap_err();
+        assert_eq!(error.code(), "native_app_name");
+        assert!(error.to_string().starts_with("package.json: cannot be read"), "{error}");
+        std::fs::write(app.join("package.json"), "{ not json").unwrap();
+        let error = native_app_name(app).unwrap_err();
+        assert_eq!(error.code(), "native_app_name");
+        assert!(error.to_string().starts_with("package.json: not valid JSON"), "{error}");
+        assert!(!error.to_string().contains(&app.display().to_string()), "no absolute path: {error}");
+    }
+
+    #[test]
+    fn the_prelude_keeps_the_notice_of_vxrn_and_has_the_platform_mark() {
+        assert!(PRELUDE.lines().next().is_some_and(|line| line.contains("vxrn") && line.contains("MIT")));
+        assert!(PRELUDE.contains("process.env.ONE_PLATFORM = \"__PLATFORM__\""));
+    }
+}

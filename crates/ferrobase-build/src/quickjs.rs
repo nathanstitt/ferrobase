@@ -1,6 +1,8 @@
 //! The QuickJS sandbox for build code: one script that a package ships for the build (uniwind's own
 //! build code, see `crate::uniwind`), run with a time limit for the whole run and a memory limit, and
-//! with no host object except the functions that the caller grants.
+//! with no host object except the functions that the caller grants. A run may have a second sandbox
+//! (uniwind's `Function`, `crate::uniwind::function`): it shares the run's deadline
+//! ([`Sandbox::until`]) and has its own memory limit, so a run holds at most 2 × 64 MiB.
 //!
 //! The context has QuickJS's base objects (`Object`, `Array`, `JSON`, `Map`, `Set`, `Proxy`, `Promise`,
 //! `RegExp`); no `fetch`, `require`, timers, `process`, `crypto`, typed arrays or `WebAssembly`. As in
@@ -10,7 +12,7 @@
 //! `globalThis`; every grant is a Rust function with its own checks.
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -69,6 +71,7 @@ pub(crate) struct Sandbox {
     _runtime: Runtime,
     context: Context,
     limit: Duration,
+    deadline: Instant,
     interrupted: Arc<AtomicBool>,
 }
 
@@ -80,14 +83,23 @@ impl Sandbox {
     ///
     /// QuickJS cannot make the runtime or the context, or the setup fails.
     pub(crate) fn new(limit: Duration) -> Result<Self, ScriptError> {
+        Self::until(Instant::now() + limit, limit)
+    }
+
+    /// As [`Sandbox::new`], with the deadline `deadline`, which another sandbox of the same run may share (one
+    /// deadline for the run); `limit` is the time limit that the error names.
+    ///
+    /// # Errors
+    ///
+    /// As [`Sandbox::new`]; a deadline that has passed stops the setup (`ScriptError::Timeout`).
+    pub(crate) fn until(deadline: Instant, limit: Duration) -> Result<Self, ScriptError> {
         let runtime = Runtime::new()?;
         runtime.set_memory_limit(MEMORY_LIMIT);
-        let deadline = Arc::new(Mutex::new(Instant::now() + limit));
         let interrupted = Arc::new(AtomicBool::new(false));
         {
             let interrupted = interrupted.clone();
             runtime.set_interrupt_handler(Some(Box::new(move || {
-                let past = deadline.lock().map_or(true, |d| Instant::now() >= *d);
+                let past = Instant::now() >= deadline;
                 if past {
                     interrupted.store(true, Ordering::SeqCst);
                 }
@@ -95,9 +107,14 @@ impl Sandbox {
             })));
         }
         let context = Context::custom::<(Eval, Json, Proxy, MapSet, Promise, RegExp, RegExpCompiler)>(&runtime)?;
-        let sandbox = Self { _runtime: runtime, context, limit, interrupted };
+        let sandbox = Self { _runtime: runtime, context, limit, deadline, interrupted };
         sandbox.with(|ctx| ctx.eval::<(), _>(SETUP))?;
         Ok(sandbox)
+    }
+
+    /// The deadline of the sandbox.
+    pub(crate) const fn deadline(&self) -> Instant {
+        self.deadline
     }
 
     /// Runs `f` in the context. A thrown value, the time limit and the memory limit become a

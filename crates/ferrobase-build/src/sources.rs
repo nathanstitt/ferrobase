@@ -50,6 +50,26 @@ pub(crate) fn display(app: &Path, path: &Path) -> String {
     path_from(app, path)
 }
 
+/// The canonical root of the package `name` as Node and the bundler find it from the directory `from`: the
+/// first `<ancestor>/node_modules/<name>` with a `package.json` file. `None` when no ancestor has it.
+///
+/// # Errors
+///
+/// The path that cannot be read and the error, for an error other than not-found.
+pub(crate) fn node_package_root(from: &Path, name: &str) -> Result<Option<PathBuf>, (PathBuf, std::io::Error)> {
+    for dir in from.ancestors() {
+        let candidate = dir.join("node_modules").join(name);
+        let manifest = candidate.join("package.json");
+        match std::fs::metadata(&manifest) {
+            Ok(found) if found.is_file() => return candidate.canonicalize().map(Some).map_err(|error| (candidate, error)),
+            Ok(_) => {}
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {}
+            Err(error) => return Err((manifest, error)),
+        }
+    }
+    Ok(None)
+}
+
 /// `path` as a relative path from `app` (`../outside/x`), both normalized lexically.
 pub(crate) fn path_from(app: &Path, path: &Path) -> String {
     let (app, path) = (normalize(app), normalize(path));
@@ -85,7 +105,7 @@ fn is_app_file(app: &Path, file: &Path) -> bool {
 
 /// The package name at the start of a bare specifier (`pkg`, `@scope/pkg`), or `None` for a relative
 /// or absolute path.
-fn package_name(specifier: &str) -> Option<&str> {
+pub(crate) fn package_name(specifier: &str) -> Option<&str> {
     if specifier.is_empty() || specifier.starts_with('.') || specifier.starts_with('/') || Path::new(specifier).is_absolute() {
         return None;
     }
@@ -142,7 +162,7 @@ fn package_json_name(dir: &Path) -> Option<String> {
 
 /// The canonical root of the package `name` as Node finds it from `from` (a directory):
 /// `<ancestor>/node_modules/<name>`.
-fn named_package_root(from: &Path, name: &str) -> Option<PathBuf> {
+pub(crate) fn named_package_root(from: &Path, name: &str) -> Option<PathBuf> {
     from.ancestors().map(|dir| dir.join("node_modules").join(name)).find(|dir| dir.is_dir()).and_then(|dir| dir.canonicalize().ok())
 }
 
@@ -283,6 +303,25 @@ pub(crate) fn check_not_hidden(app: &Path, canonical: &Path) -> Result<(), Refus
         return Err(Refusal { path: display(app, canonical), reason: "is a hidden file of the app; build code does not read it".into() });
     }
     Ok(())
+}
+
+/// The read rule for a file of the app that the build reads by its own choice (not by an import), as for
+/// app code that imports a file by path: the canonical path must be inside the app, not under
+/// `node_modules`, and not a hidden file or in a hidden directory. Returns the canonical path.
+///
+/// # Errors
+///
+/// A [`Refusal`] when the path does not exist or is elsewhere.
+pub(crate) fn check_app_read(app: &Path, path: &Path) -> Result<PathBuf, Refusal> {
+    let canonical = path.canonicalize().map_err(|_| Refusal { path: display(app, &normalize(path)), reason: "does not exist".into() })?;
+    if !is_app_file(app, &canonical) {
+        return Err(Refusal {
+            path: display(app, &canonical),
+            reason: "is outside the app directory or under node_modules; the build reads only the app's own files here".into(),
+        });
+    }
+    check_not_hidden(app, &canonical)?;
+    Ok(canonical)
 }
 
 /// Checks a read that build code in QuickJS asks for (`crate::uniwind`): the canonical path must be

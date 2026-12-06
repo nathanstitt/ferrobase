@@ -1,0 +1,19 @@
+# Assets: the image with three scales and the raw (non-drawable) asset load; the runner checks the sizes and URIs
+# in the app log. Limit of the raw proof (Android): it proves that the raw/ resource exists under the name that
+# resolveAssetSource gives and that it loads (a .bmp through an android.resource:// URI, by React Native's Image);
+# it does not prove how a library loads a non-drawable asset (a font, a sound).
+appId: ${APP_ID}
+---
+- launchApp:
+    clearState: true
+- tapOn:
+    id: "go-assets"
+- extendedWaitUntil:
+    visible: "pixel:([0-9.]+x[0-9.]+|error)"
+    timeout: 15000
+- extendedWaitUntil:
+    visible: "marker:([0-9.]+x[0-9.]+|error)"
+    timeout: 15000
+- assertVisible: "pixel:[0-9.]+x[0-9.]+"
+- assertVisible: "marker:[0-9.]+x[0-9.]+"
+- runFlow: mark.yaml

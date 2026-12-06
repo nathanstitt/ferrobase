@@ -65,10 +65,11 @@ pub enum BuildError {
         /// Why One refuses it.
         reason: String,
     },
-    /// A `.web` route file has no platform-free file beside it; One's router needs both.
+    /// A route file with a platform suffix (`.web`, `.native`, `.ios`, `.android`) has no platform-free
+    /// file beside it; One's router needs both.
     #[error("the route file {file} needs the file {fallback} beside it: One's router needs a route file without a platform extension")]
     MissingPlatformFallback {
-        /// The `.web` file, relative to the app.
+        /// The file with the platform suffix, relative to the app.
         file: String,
         /// The file that must exist, relative to the app.
         fallback: String,
@@ -259,6 +260,74 @@ pub enum BuildError {
         /// One line for each problem, with the file and the import that it names.
         reasons: Vec<String>,
     },
+    /// Rolldown, or the build's own checks of the imports, reported errors in a native bundle: a syntax
+    /// error, an import that does not resolve, a missing export. Each one has its code, file, line and column.
+    #[error("native build failed: {}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
+    Native(Vec<Diagnostic>),
+    /// An SWC pass of the native build cannot read a file: the view-config codegen, the Flow strip or the
+    /// worklets transform of a module, or the lowering of block scoping in the final chunk.
+    #[error("{file}: the native step {step} failed: {reason}")]
+    NativeTransform {
+        /// The step: `codegen`, `flow-strip`, `worklets` or `block-scoping`.
+        step: &'static str,
+        /// The file as the app shows it (relative to the app, or from its `node_modules` part), or
+        /// `bundle.js` for the final chunk.
+        file: String,
+        /// What is wrong, with the line and column when SWC gives them.
+        reason: String,
+    },
+    /// A file that one of One's dependency patches must change (`depfix.rs`) no longer holds the text
+    /// that the patch replaces: the package changed, so the patch must be reviewed for its new version.
+    #[error(
+        "{file}: One's {patch} patch no longer applies: the file does not hold the text that the patch replaces; check the package version, and review the patch in depfix.rs"
+    )]
+    StalePatch {
+        /// The package of the patch, as One's patch list names it.
+        patch: &'static str,
+        /// The file, from its `node_modules` part.
+        file: String,
+    },
+    /// An asset of the native build that cannot be registered or written: an image whose size cannot be
+    /// read, an import of one scale of an image (`logo@2x.png`), or two assets with one file name in the
+    /// output (two equal Android resource names).
+    #[error("{file}: {reason}")]
+    NativeAsset {
+        /// The file, as the app shows it (relative to the app, or from its `node_modules` part).
+        file: String,
+        /// What is wrong.
+        reason: String,
+    },
+    /// The Hermes step of the native build failed: the compiler did not start, failed (its stderr is in
+    /// the reason), wrote no file, or wrote another bytecode version.
+    #[error("the Hermes bytecode step failed: {reason}")]
+    Hermes {
+        /// What is wrong.
+        reason: String,
+    },
+    /// The runtime fingerprint cannot be computed: the app's `package.json` cannot be read or its
+    /// `ferrobase.nativeFiles` has another form, a listed native file does not exist, React Native or One's
+    /// list of native packages cannot be read, or a native file cannot be read.
+    #[error("cannot compute the fingerprint: {reason}")]
+    Fingerprint {
+        /// What is wrong; a file is named relative to the app or from its `node_modules` part.
+        reason: String,
+    },
+    /// The app's `package.json` has a `ferrobase.nativeAppName` that is not a text of one or more characters,
+    /// or a `ferrobase` value that is not an object.
+    #[error("package.json: {reason}")]
+    NativeAppName {
+        /// What is wrong.
+        reason: String,
+    },
+    /// The `package.json` of a package that one of One's dependency patches applies to only from a
+    /// version on cannot be found or read, or has no valid `version`.
+    #[error("{file}: cannot read the package version that One's patch needs: {reason}")]
+    PatchPackage {
+        /// The package file, from its `node_modules` part.
+        file: String,
+        /// What is wrong.
+        reason: String,
+    },
 }
 
 impl BuildError {
@@ -299,6 +368,14 @@ impl BuildError {
             BuildError::Random { .. } => "random_source_failed",
             BuildError::RouteChunk { .. } => "route_chunk_missing",
             BuildError::SchemaBundle { .. } => "schema_bundle_failed",
+            BuildError::Native(_) => "native_build_failed",
+            BuildError::NativeTransform { .. } => "native_transform",
+            BuildError::StalePatch { .. } => "stale_patch",
+            BuildError::PatchPackage { .. } => "patch_package",
+            BuildError::NativeAsset { .. } => "native_asset",
+            BuildError::Hermes { .. } => "hermes",
+            BuildError::Fingerprint { .. } => "fingerprint",
+            BuildError::NativeAppName { .. } => "native_app_name",
         }
     }
 
@@ -322,7 +399,7 @@ impl BuildError {
         };
         match self {
             // A failed web build always names at least one message; an empty list still gives the error's code.
-            BuildError::Web(all) | BuildError::ServerBundle(all) if !all.is_empty() => all.clone(),
+            BuildError::Web(all) | BuildError::ServerBundle(all) | BuildError::Native(all) if !all.is_empty() => all.clone(),
             BuildError::Css { file, line, column, message } => {
                 vec![Diagnostic::new(self.code(), message.clone()).in_file(file.clone()).at(*line, *column)]
             }
@@ -340,7 +417,11 @@ impl BuildError {
             | BuildError::Tsconfig { file, .. }
             | BuildError::TsconfigOutsideApp { file, .. }
             | BuildError::Tailwind { file, .. }
-            | BuildError::SchemaBundle { file, .. } => vec![whole(Some(file))],
+            | BuildError::SchemaBundle { file, .. }
+            | BuildError::NativeTransform { file, .. }
+            | BuildError::StalePatch { file, .. }
+            | BuildError::PatchPackage { file, .. }
+            | BuildError::NativeAsset { file, .. } => vec![whole(Some(file))],
             BuildError::ServerCodeImported { importer, .. }
             | BuildError::UnsupportedImport { importer, .. }
             | BuildError::FileRefused { importer, .. } => vec![whole(Some(importer))],
@@ -353,6 +434,9 @@ impl BuildError {
             | BuildError::PackageMissing { .. }
             | BuildError::UnsupportedVersion { .. }
             | BuildError::Uniwind { .. }
+            | BuildError::Hermes { .. }
+            | BuildError::Fingerprint { .. }
+            | BuildError::NativeAppName { .. }
             | BuildError::BuildScript { .. }
             | BuildError::OutputNotABuild { .. }
             | BuildError::OutputDir { .. }
@@ -360,6 +444,7 @@ impl BuildError {
             | BuildError::Random { .. }
             | BuildError::Web(_)
             | BuildError::ServerBundle(_)
+            | BuildError::Native(_)
             | BuildError::RouteChunk { .. } => vec![whole(None)],
         }
     }
@@ -411,6 +496,14 @@ mod tests {
             BuildError::Random { source: getrandom::Error::UNSUPPORTED },
             BuildError::RouteChunk { route: text() },
             BuildError::SchemaBundle { file: text(), reasons: vec![] },
+            BuildError::Native(vec![]),
+            BuildError::NativeTransform { step: "flow-strip", file: text(), reason: text() },
+            BuildError::StalePatch { patch: "x", file: text() },
+            BuildError::PatchPackage { file: text(), reason: text() },
+            BuildError::NativeAsset { file: text(), reason: text() },
+            BuildError::Hermes { reason: text() },
+            BuildError::Fingerprint { reason: text() },
+            BuildError::NativeAppName { reason: text() },
         ];
         // Compile-time check that the list is complete: this match names every variant.
         for error in &all {
@@ -444,7 +537,15 @@ mod tests {
                 | BuildError::SourceMapsDir { .. }
                 | BuildError::Random { .. }
                 | BuildError::RouteChunk { .. }
-                | BuildError::SchemaBundle { .. } => {}
+                | BuildError::SchemaBundle { .. }
+                | BuildError::Native(_)
+                | BuildError::NativeTransform { .. }
+                | BuildError::StalePatch { .. }
+                | BuildError::PatchPackage { .. }
+                | BuildError::NativeAsset { .. }
+                | BuildError::Hermes { .. }
+                | BuildError::Fingerprint { .. }
+                | BuildError::NativeAppName { .. } => {}
             }
         }
         all
@@ -473,7 +574,7 @@ mod tests {
     fn the_diagnostics_of_an_error_carry_its_code_and_a_relative_file() {
         for error in one_of_each() {
             for diagnostic in error.diagnostics() {
-                if !matches!(error, BuildError::Web(_)) {
+                if !matches!(error, BuildError::Web(_) | BuildError::Native(_)) {
                     assert_eq!(diagnostic.code, error.code());
                 }
                 assert!(!diagnostic.file.as_deref().is_some_and(|f| f.starts_with('/')), "{diagnostic:?}");

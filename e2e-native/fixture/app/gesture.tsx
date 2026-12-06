@@ -1,0 +1,53 @@
+// react-native-gesture-handler 3 on a device: a tap gesture of the legacy API (`Gesture.Tap()`) through the native
+// module and the JS of the bundle. It does not prove Ferrobase's in-memory patch of `getShadowNodeFromRef`: in 3.5.0
+// the only caller of that function is under `__DEV__`, so a release bundle does not call it (the patch matters in
+// dev mode). The probe shows `ok:gesture` after its first render, or `err:gesture` when the detector throws; each
+// tap shows `tap:<n>`.
+import { Component, type ReactNode, useState } from 'react'
+import { Text, View } from 'react-native'
+import { Gesture, GestureDetector, GestureHandlerRootView } from 'react-native-gesture-handler'
+
+class Probe extends Component<{ name: string; children: ReactNode }, { error?: string }> {
+    state: { error?: string } = {}
+    static getDerivedStateFromError(error: Error) {
+        return { error: String(error?.message ?? error) }
+    }
+    componentDidCatch(error: Error) {
+        console.error(`[fixture-gesture] err:${this.props.name}: ${error?.message}`)
+    }
+    render() {
+        if (this.state.error) return <Text testID={`probe-${this.props.name}`}>{`err:${this.props.name}`}</Text>
+        return (
+            <View style={{ alignItems: 'center', gap: 12 }}>
+                {this.props.children}
+                <Text testID={`probe-${this.props.name}`}>{`ok:${this.props.name}`}</Text>
+            </View>
+        )
+    }
+}
+
+function TapBox() {
+    const [taps, setTaps] = useState(0)
+    const tap = Gesture.Tap()
+        .runOnJS(true)
+        .onEnd(() => {
+            setTaps((n) => n + 1)
+        })
+    return (
+        <GestureDetector gesture={tap}>
+            <View testID="gesture-box" style={{ width: 160, height: 160, backgroundColor: 'teal', justifyContent: 'center' }}>
+                <Text testID="gesture-taps" style={{ color: 'white', textAlign: 'center' }}>{`tap:${taps}`}</Text>
+            </View>
+        </GestureDetector>
+    )
+}
+
+export default function GestureScreen() {
+    return (
+        <GestureHandlerRootView style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
+            <Probe name="gesture">
+                <TapBox />
+            </Probe>
+        </GestureHandlerRootView>
+    )
+}

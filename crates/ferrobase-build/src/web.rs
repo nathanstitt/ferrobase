@@ -15,15 +15,16 @@ use rolldown::{
         PluginContext, PluginContextResolveOptions, SharedLoadPluginContext, SharedTransformPluginContext,
     },
 };
-use rolldown_common::{Output, RollupPreRenderedChunk, TsConfig};
+use rolldown_common::{Output, ResolvedId, RollupPreRenderedChunk, TsConfig};
 use rolldown_error::{BuildDiagnostic, DiagnosticOptions};
 
 use tracing::Instrument;
 
 use crate::assets::{AssetSink, CODE_EXTENSIONS, extension, is_asset_extension};
 use crate::css;
+use crate::depfix;
 use crate::diagnostic::{Diagnostic, locate_specifier};
-use crate::env::{DefinedNames, EnvReport, PublicEnv, client_defines, scan_env_uses};
+use crate::env::{ClientTarget, DefinedNames, EnvReport, PublicEnv, client_defines, scan_env_uses};
 use crate::error::{BuildError, io};
 use crate::output::{BuildManifest, BuildOptions, Destination, ManifestParts, SourceMaps, write_manifest};
 use crate::public::copy_public;
@@ -96,7 +97,7 @@ fn json_string(text: &str) -> String {
 
 /// `ONE_APP_NAME` is the `name` of `<app>/package.json`; without it, the fixed name `app`. The name of the app
 /// directory is not used: it differs from machine to machine, and the output must not.
-fn app_name(app: &Path) -> String {
+pub(crate) fn app_name(app: &Path) -> String {
     let from_package = std::fs::read_to_string(app.join("package.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
@@ -136,7 +137,7 @@ struct OneEntryPlugin {
 }
 
 /// The virtual module that the server build gives to the hook files.
-const SERVER_MODULE: &str = "ferrobase:server";
+pub(crate) const SERVER_MODULE: &str = "ferrobase:server";
 
 impl OneEntryPlugin {
     fn refuse(&self, importer: &str, specifier: &str) -> anyhow::Error {
@@ -194,31 +195,35 @@ impl OneEntryPlugin {
     /// `react-native` is uniwind's web components, except from uniwind's own `dist`, where it is
     /// `react-native-web`; react-native-web's own `./createOrderedCSSStyleSheet` import is uniwind's
     /// version of the file. `None` when the rule does not apply (no uniwind, or another import).
+    ///
+    /// Rolldown's resolver resolves each file that the rule gives, and the output keeps the facts of that
+    /// resolution (`with_facts`): another importer can get the same file with a plain import.
     async fn uniwind_rule(
         &self,
         ctx: &PluginContext,
         importer: &str,
         args: &HookResolveIdArgs<'_>,
-    ) -> Result<Option<String>, anyhow::Error> {
+    ) -> Result<Option<HookResolveIdOutput>, anyhow::Error> {
         let Some(uniwind) = &self.uniwind else { return Ok(None) };
         let importer_path = importer.replace('\\', "/");
         let stylesheet = args.specifier == "./createOrderedCSSStyleSheet"
             || args.specifier.replace('\\', "/").ends_with("react-native-web/dist/exports/StyleSheet/dom/createOrderedCSSStyleSheet.js");
-        if stylesheet && importer_path.contains("react-native-web/dist/exports/StyleSheet") {
-            return Ok(Some(uniwind.ordered_stylesheet().display().to_string()));
-        }
-        if args.specifier != "react-native" {
+        let target = if stylesheet && importer_path.contains("react-native-web/dist/exports/StyleSheet") {
+            uniwind.ordered_stylesheet().display().to_string()
+        } else if args.specifier != "react-native" {
             return Ok(None);
-        }
-        if !uniwind.is_own_dist(importer) {
-            return Ok(Some(uniwind.components().display().to_string()));
-        }
+        } else if uniwind.is_own_dist(importer) {
+            "react-native-web".to_string()
+        } else {
+            uniwind.components().display().to_string()
+        };
         let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
-        match ctx.resolve("react-native-web", Some(importer), Some(options)).await? {
-            Ok(resolved) => Ok(Some(resolved.id.to_string())),
+        match ctx.resolve(&target, Some(importer), Some(options)).await? {
+            Ok(resolved) => Ok(Some(with_facts(&resolved, resolved.id.to_string()))),
             Err(_) => Err(anyhow::anyhow!(
-                "{}: cannot resolve react-native-web, which uniwind's web components need",
-                display(&self.app, Path::new(importer))
+                "{}: cannot resolve {}, which uniwind's web components need",
+                display(&self.app, Path::new(importer)),
+                display(&self.app, Path::new(&target))
             )),
         }
     }
@@ -273,14 +278,30 @@ impl OneEntryPlugin {
 
 /// Whether the file of `id` is a script that Rolldown bundles as code (or has no extension, as some
 /// package entry files): the read rule of `crate::sources` covers every other file.
-fn is_script(id: &str) -> bool {
+pub(crate) fn is_script(id: &str) -> bool {
     let ext = extension(split_query(id).0);
     ext.is_empty() || matches!(ext.as_str(), "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx")
 }
 
 /// An id or specifier split at its first `?`: the path, and the query (empty when there is none).
-fn split_query(id: &str) -> (&str, &str) {
+pub(crate) fn split_query(id: &str) -> (&str, &str) {
     id.split_once('?').unwrap_or((id, ""))
+}
+
+/// The output of `resolve_id` for the id `id` of the file that Rolldown's resolver gave as `resolved`,
+/// with the facts of that resolution: its `sideEffects` and its `package.json`.
+///
+/// Rolldown loads modules in parallel, and the first resolution of an id that gets to its module loader
+/// makes the module (`rolldown` 1.3.2, `module_loader.rs`, `try_spawn_new_task`). An output with no
+/// `package.json` makes a module that has lost its package's `"sideEffects": false`, and a plain import
+/// of the same file keeps it. If two resolutions of one file had different facts, the output would
+/// depend on the importer that the loader saw first.
+fn with_facts(resolved: &ResolvedId, id: String) -> HookResolveIdOutput {
+    HookResolveIdOutput {
+        side_effects: resolved.side_effects,
+        package_json_path: resolved.package_json.as_ref().map(|p| p.realpath().to_string_lossy().into_owned()),
+        ..HookResolveIdOutput::from_id(id)
+    }
 }
 
 /// A path relative to the app, with `/`, as errors name files.
@@ -328,8 +349,8 @@ impl Plugin for OneEntryPlugin {
         if args.specifier == SERVER_MODULE {
             return Err(self.refuse(importer, args.specifier));
         }
-        if let Some(id) = self.uniwind_rule(ctx, importer, args).await? {
-            return Ok(Some(HookResolveIdOutput::from_id(id)));
+        if let Some(output) = self.uniwind_rule(ctx, importer, args).await? {
+            return Ok(Some(output));
         }
         let app_code = is_app_code(&self.app, importer);
         self.check_specifier(importer, args.specifier)?;
@@ -357,9 +378,9 @@ impl Plugin for OneEntryPlugin {
             Ok(resolved) if self.is_server_file(resolved.id.as_str()) => Err(self.refuse(importer, args.specifier)),
             Ok(resolved) if !importer.starts_with('\0') && !resolved.id.starts_with('\0') && !is_script(resolved.id.as_str()) => {
                 let id = self.checked_file(importer, args.specifier, resolved.id.as_str())?;
-                Ok(Some(HookResolveIdOutput::from_id(if url_form { format!("{}?url", split_query(&id).0) } else { id })))
+                Ok(Some(with_facts(&resolved, if url_form { format!("{}?url", split_query(&id).0) } else { id })))
             }
-            Ok(resolved) if url_form => Ok(Some(HookResolveIdOutput::from_id(format!("{}?url", resolved.id)))),
+            Ok(resolved) if url_form => Ok(Some(with_facts(&resolved, format!("{}?url", resolved.id)))),
             Ok(resolved) if app_code => {
                 let ext = extension(resolved.id.as_str());
                 if !ext.is_empty() && ext != "css" && !is_asset_extension(&ext) && !CODE_EXTENSIONS.contains(&ext.as_str()) {
@@ -436,25 +457,36 @@ impl Plugin for OneEntryPlugin {
         Ok(Some(HookLoadOutput { code: self.entry_code.clone().into(), ..Default::default() }))
     }
 
-    /// Ports `one:remove-server-from-client`: the client has no AsyncLocalStorage.
+    /// One's dependency patches of the web build (`crate::depfix`) first, then the port of
+    /// `one:remove-server-from-client`: the client has no AsyncLocalStorage.
     ///
     /// Also the env checks of app code (see `crate::env`): it reads the source, changes nothing.
     async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
-        if args.code.contains("env") && is_app_code(&self.app, args.id) {
-            let uses = scan_env_uses(args.id, args.code);
+        let patched = match depfix::apply(depfix::Target::Web, args.id, args.code) {
+            Ok(patched) => patched,
+            Err(error) => {
+                let message = error.to_string();
+                let key = display_name(&self.app, Path::new(args.id));
+                self.unsupported.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, error));
+                return Err(anyhow::anyhow!(message));
+            }
+        };
+        let code = patched.as_deref().unwrap_or(args.code);
+        if code.contains("env") && is_app_code(&self.app, args.id) {
+            let uses = scan_env_uses(args.id, code);
             if !uses.is_empty() {
                 let file = relative(&self.app, Path::new(args.id));
                 self.env_report.lock().unwrap_or_else(std::sync::PoisonError::into_inner).add(&file, &uses, &self.defined);
             }
         }
         if let Some(suffix) = self.uniwind.as_ref().and_then(|u| u.config_suffix(args.id)) {
-            return Ok(Some(HookTransformOutput { code: Some(format!("{}{suffix}", args.code)), ..Default::default() }));
+            return Ok(Some(HookTransformOutput { code: Some(format!("{code}{suffix}")), ..Default::default() }));
         }
         const SERVER_IMPORT: &str = "import { AsyncLocalStorage } from \"node:async_hooks\"";
-        if !args.id.contains("one-server-only") || !args.code.contains(SERVER_IMPORT) {
-            return Ok(None);
+        if !args.id.contains("one-server-only") || !code.contains(SERVER_IMPORT) {
+            return Ok(patched.map(|code| HookTransformOutput { code: Some(code), ..Default::default() }));
         }
-        let code = args.code.replace(SERVER_IMPORT, "class AsyncLocalStorage {}");
+        let code = code.replace(SERVER_IMPORT, "class AsyncLocalStorage {}");
         Ok(Some(HookTransformOutput { code: Some(code), ..Default::default() }))
     }
 
@@ -626,7 +658,7 @@ pub(crate) fn is_app_code(app: &Path, id: &str) -> bool {
 
 /// A missing export whose importer is library code: third-party packages import names behind
 /// platform checks that a web build does not take. One in app code is a mistake.
-fn is_dependency_missing_export(diagnostic: &BuildDiagnostic, app: &Path) -> bool {
+pub(crate) fn is_dependency_missing_export(diagnostic: &BuildDiagnostic, app: &Path) -> bool {
     diagnostic.kind().to_string() == "MISSING_EXPORT" && diagnostic.id().is_some_and(|id| !is_app_code(app, &id))
 }
 
@@ -678,7 +710,7 @@ async fn bundle(inputs: &BuildInputs<'_>, shim: bool) -> Result<Result<Bundled, 
     let refused = Arc::new(Mutex::new(Vec::new()));
     let unresolved = Arc::new(Mutex::new(Vec::new()));
     let env_report = Arc::new(Mutex::new(EnvReport::default()));
-    let defines = client_defines(&app_name(app), public);
+    let defines = client_defines(ClientTarget::Web, &app_name(app), public);
     let plugin = Pluginable::new(OneEntryPlugin {
         app: app.to_path_buf(),
         package_roots: crate::server_bundle::package_roots(app)?,
@@ -698,8 +730,10 @@ async fn bundle(inputs: &BuildInputs<'_>, shim: bool) -> Result<Result<Bundled, 
         env_report: env_report.clone(),
     });
     let route_chunks = Arc::new(route_chunk_names(app, scan));
-    let mut bundler =
-        Bundler::with_plugins(options(inputs, shim, route_chunks, defines), vec![Arc::new(plugin)]).map_err(BuildError::Bundler)?;
+    let plugins = vec![Arc::new(plugin)];
+    #[cfg(feature = "test-support")]
+    let plugins = plugins.into_iter().chain(crate::module_order::plugin()).collect();
+    let mut bundler = Bundler::with_plugins(options(inputs, shim, route_chunks, defines), plugins).map_err(BuildError::Bundler)?;
     let result = bundler.write().await;
     let mut refused = refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     refused.sort();
@@ -726,7 +760,7 @@ async fn bundle(inputs: &BuildInputs<'_>, shim: bool) -> Result<Result<Bundled, 
             output,
             assets: assets.clone(),
             css_files: css_order.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone(),
-            env_warnings: env_report.warnings(),
+            env_warnings: env_report.warnings(ClientTarget::Web),
         }),
         Err(errors) => Err(errors.into_vec()),
     })
@@ -1038,38 +1072,13 @@ async fn tailwind_styles(
     }
     let mut compiled = BTreeMap::new();
     let mut warnings = Vec::new();
-    match (uniwind, uniwind_entries.as_slice()) {
-        (None, [first, ..]) => {
-            return Err(BuildError::Uniwind {
-                reason: format!(
-                    "{} has @import \"uniwind\", but the app's package.json does not list uniwind in its dependencies",
-                    display(app, first)
-                ),
-            });
-        }
-        (Some(_), []) => {
-            return Err(BuildError::Uniwind {
-                reason: "the app's package.json lists uniwind, but no CSS file that the app imports has @import \"uniwind\"; import the CSS entry (with @import \"tailwindcss\" and @import \"uniwind\") from app/_layout.tsx".into(),
-            });
-        }
-        (Some(adapter), [entry]) => {
-            let started = std::time::Instant::now();
-            let css = adapter.web_css(app, entry, minify, marks).await?;
-            let file = display(app, entry);
-            tracing::debug!(file, ms = started.elapsed().as_millis(), "uniwind and Tailwind");
-            warnings.extend(css.warnings);
-            compiled.insert(entry.clone(), css.css);
-        }
-        (Some(_), [first, second, ..]) => {
-            return Err(BuildError::Uniwind {
-                reason: format!(
-                    "two CSS files have @import \"uniwind\" ({} and {}); uniwind has one CSS entry",
-                    display(app, first),
-                    display(app, second)
-                ),
-            });
-        }
-        (None, []) => {}
+    if let (Some(adapter), Some(entry)) = (uniwind, uniwind_entry(app, uniwind.is_some(), &uniwind_entries)?) {
+        let started = std::time::Instant::now();
+        let css = adapter.web_css(app, entry, minify, marks).await?;
+        let file = display(app, entry);
+        tracing::debug!(file, ms = started.elapsed().as_millis(), "uniwind and Tailwind");
+        warnings.extend(css.warnings);
+        compiled.insert(entry.clone(), css.css);
     }
     if !plain_entries.is_empty() {
         check_version(app, "tailwindcss", TAILWIND_VERSION)?;
@@ -1079,6 +1088,40 @@ async fn tailwind_styles(
         compiled.insert(entry, css);
     }
     Ok((compiled, warnings))
+}
+
+/// Whether the CSS file `file` is a uniwind CSS entry: it has `@import "uniwind"`. A file that cannot be read is not.
+pub(crate) fn imports_uniwind(file: &Path) -> bool {
+    std::fs::read_to_string(file).is_ok_and(|text| tailwind::imports_package(&text, "uniwind"))
+}
+
+/// uniwind's CSS entry among `entries` (the CSS files that the app imports and that have `@import "uniwind"`), the
+/// rule of the web and the native build: when the app lists uniwind (`listed`) there is exactly one, else none.
+///
+/// # Errors
+///
+/// `BuildError::Uniwind` for an entry when the app does not list uniwind, for no entry when it does, and for two.
+pub(crate) fn uniwind_entry<'a>(app: &Path, listed: bool, entries: &'a [PathBuf]) -> Result<Option<&'a PathBuf>, BuildError> {
+    match (listed, entries) {
+        (false, [first, ..]) => Err(BuildError::Uniwind {
+            reason: format!(
+                "{} has @import \"uniwind\", but the app's package.json does not list uniwind in its dependencies",
+                display(app, first)
+            ),
+        }),
+        (true, []) => Err(BuildError::Uniwind {
+            reason: "the app's package.json lists uniwind, but no CSS file that the app imports has @import \"uniwind\"; import the CSS entry (with @import \"tailwindcss\" and @import \"uniwind\") from app/_layout.tsx".into(),
+        }),
+        (true, [entry]) => Ok(Some(entry)),
+        (true, [first, second, ..]) => Err(BuildError::Uniwind {
+            reason: format!(
+                "two CSS files have @import \"uniwind\" ({} and {}); uniwind has one CSS entry",
+                display(app, first),
+                display(app, second)
+            ),
+        }),
+        (false, []) => Ok(None),
+    }
 }
 
 /// The canonical form of a path, or the path as it is when it cannot be made canonical.

@@ -1,0 +1,24 @@
+# Components whose JS is a codegenNativeComponent spec: each must render with the static view config that
+# build-native's codegen wrote (without it they fail: spike Q1). Each shows ok:<name> or err:<name>.
+appId: ${APP_ID}
+---
+- launchApp:
+    clearState: true
+- tapOn:
+    id: "go-native-views"
+- extendedWaitUntil:
+    visible: "(ok|err):switch"
+    timeout: 15000
+- assertVisible: "ok:switch"
+- assertVisible: "ok:spinner"
+- assertVisible: "ok:refresh"
+- assertVisible: "ok:safearea"
+- assertVisible: "ok:screens"
+- assertVisible: "ok:modal"
+- assertVisible: "ok:modal-open"
+- assertVisible: "modal:onShow"
+# The open modal takes the touches (on Android it is its own window); it closes after 3 s.
+- extendedWaitUntil:
+    visible: "modal-state:closed"
+    timeout: 15000
+- runFlow: mark.yaml
