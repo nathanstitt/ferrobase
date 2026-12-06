@@ -903,6 +903,52 @@ fn serve_with_source_maps_serves_the_maps_with_the_source_text_of_the_client_mod
     assert!(help.contains("--source-maps") && help.contains("public"), "{help}");
 }
 
+/// Starts `serve` of `app` on `data`, waits for its ready line, stops it, and gives its log (stderr).
+fn log_of_a_start(app: &Path, data: &Path) -> String {
+    let mut child = serve_command(app, data).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let ready: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line: {line:?}"));
+    assert_eq!(ready["event"], "ready");
+    child.kill().unwrap();
+    String::from_utf8_lossy(&child.wait_with_output().unwrap().stderr).into_owned()
+}
+
+/// The files below `dir`, at any depth.
+fn files_below(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(files_below(&path));
+        } else {
+            files.push(path);
+        }
+    }
+    files
+}
+
+/// `serve` builds the web app with the React Compiler cache in `<data>/cache`, logs what the compiler did, and the
+/// next start reads the entries.
+#[test]
+fn serve_fills_the_cache_of_its_data_directory() {
+    let app = tempfile::tempdir().unwrap();
+    copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../ferrobase-build/tests/fixture-react-compiler"), app.path());
+    std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.path().join("node_modules")).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let log = log_of_a_start(app.path(), data.path());
+    let cache = data.path().join("cache");
+    assert_eq!(files_below(&cache.join("react-compiler")).len(), 4, "{log}");
+    assert!(cache.join("CACHEDIR.TAG").is_file());
+    let line = log.lines().find(|l| l.contains("react compiler")).unwrap_or_else(|| panic!("no log line of the compiler: {log}"));
+    for field in ["state=on", "compiled_files=3", "skipped_functions=1", "cache_hits=0", "cache_misses=4"] {
+        assert!(line.contains(field), "{field} is not in: {line}");
+    }
+    let again = log_of_a_start(app.path(), data.path());
+    let line = again.lines().find(|l| l.contains("react compiler")).unwrap_or_else(|| panic!("no log line of the compiler: {again}"));
+    assert!(line.contains("cache_hits=4") && line.contains("cache_misses=0"), "{line}");
+}
+
 /// The `ready` of a `hello` from alice.
 async fn ready_of_alice(server: &Server) -> serde_json::Value {
     let mut client = Client::connect_raw(server.port()).await;

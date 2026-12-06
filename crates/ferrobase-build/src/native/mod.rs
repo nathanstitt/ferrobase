@@ -33,7 +33,7 @@ use crate::assets::extension;
 use crate::depfix;
 use crate::diagnostic::{Diagnostic, locate_specifier};
 use crate::env::{BuildEnv, ClientTarget, DefinedNames, EnvReport, PublicEnv, client_defines, scan_env_uses};
-use crate::error::BuildError;
+use crate::error::{BuildError, Collected};
 use crate::output::{Cancel, ReactCompiler};
 use crate::react_compiler::{Build, ReactCompilerReport, Setting, Step, VersionError, cache::Cache, off_report, package_version};
 use crate::resolve::{Tsconfig, explain_unresolved};
@@ -56,7 +56,9 @@ mod worklet_sites;
 use assets::{NativeAsset, is_native_asset_extension};
 use entry::{ENTRY, ENTRY_RESOLVED, entry_module};
 pub use hermes::{BYTECODE_VERSION, HERMES_COMMIT, HERMES_TAG, HermesCompiler, bytecode_version};
-pub use output::{Bytecode, NATIVE_FORMAT_VERSION, NativeManifest, NativeOutput, build_native, read_native_manifest};
+pub use output::{
+    Bytecode, NATIVE_FORMAT_VERSION, NativeManifest, NativeOutput, build_native, build_native_with_report, read_native_manifest,
+};
 
 /// One's native prelude (vxrn's `native-prelude.ts`, MIT), with `__PLATFORM__` in place of the platform.
 const PRELUDE: &str = include_str!("prelude.js");
@@ -126,10 +128,9 @@ pub struct NativeOptions {
 /// The result of a native bundle.
 #[derive(Debug)]
 pub(crate) struct NativeBundle {
-    /// The code of the one chunk: the prelude, then the modules, with block scoping lowered.
+    /// The code of the one chunk: the prelude, then the modules, with block scoping lowered. (The warnings are in
+    /// the `Collected` of the call.)
     pub code: String,
-    /// The warnings that do not stop the build, with a stable code each.
-    pub warnings: Vec<Diagnostic>,
     /// The assets that code imports, sorted, each once.
     pub assets: Vec<NativeAsset>,
     /// uniwind's native style module of the app's CSS entry, when the app lists uniwind.
@@ -748,15 +749,18 @@ struct Bundled {
     output: rolldown::BundleOutput,
     env_warnings: Vec<Diagnostic>,
     assets: Vec<NativeAsset>,
-    /// What React Compiler did in this run.
+    /// What React Compiler did in this run (its warnings are in `Collected::pending`).
     react_compiler: ReactCompilerReport,
-    /// One warning for each file on which React Compiler failed.
-    react_compiler_warnings: Vec<Diagnostic>,
 }
 
 /// One bundle run. Each run has its own React Compiler step, so the report is of the run whose output the
-/// build keeps (as in the web build).
-async fn run(inputs: &NativeInputs<'_>, shim: bool) -> Result<Result<Bundled, Vec<BuildDiagnostic>>, BuildError> {
+/// build keeps (as in the web build). When Rolldown has ended, the run gives the report and the warnings of React
+/// Compiler to `collected` (also when the run fails after that), in place of those of an earlier run.
+async fn run(
+    inputs: &NativeInputs<'_>,
+    shim: bool,
+    collected: &mut Collected,
+) -> Result<Result<Bundled, Vec<BuildDiagnostic>>, BuildError> {
     let app = inputs.app;
     // The step, or the state of the report when the setting is off. A native bundle has no source map.
     let step = match inputs.react_compiler {
@@ -795,6 +799,12 @@ async fn run(inputs: &NativeInputs<'_>, shim: bool) -> Result<Result<Bundled, Ve
     let plugins = plugins.into_iter().chain(crate::module_order::plugin()).collect();
     let mut bundler = Bundler::with_plugins(bundler_options(inputs, shim), plugins).map_err(BuildError::Bundler)?;
     let result = bundler.generate().await;
+    // The compiler is done with each module that Rolldown read: its report holds also when the run fails below.
+    let (report, react_compiler_warnings) = match &step {
+        Ok(step) => step.finish(),
+        Err(state) => (off_report(state), Vec::new()),
+    };
+    collected.bundle_run(report.clone(), react_compiler_warnings);
     let mut refused = take(&refused);
     refused.sort();
     if let Some((importer, import)) = refused.into_iter().next() {
@@ -818,17 +828,12 @@ async fn run(inputs: &NativeInputs<'_>, shim: bool) -> Result<Result<Bundled, Ve
     let mut assets: Vec<NativeAsset> = take(&assets);
     assets.sort_by(|a, b| (&a.dir, &a.name, &a.kind, &a.files).cmp(&(&b.dir, &b.name, &b.kind, &b.files)));
     assets.dedup();
-    let (report, react_compiler_warnings) = match &step {
-        Ok(step) => step.finish(),
-        Err(state) => (off_report(state), Vec::new()),
-    };
     Ok(match result {
         Ok(output) => Ok(Bundled {
             output,
             env_warnings: env_report.warnings(ClientTarget::Native(inputs.options.platform)),
             assets,
             react_compiler: report,
-            react_compiler_warnings,
         }),
         Err(errors) => Err(errors.into_vec()),
     })
@@ -853,8 +858,14 @@ fn failure(diagnostics: &[BuildDiagnostic], app: &Path) -> BuildError {
 /// or a cancelled build (`BuildError::Cancelled`).
 ///
 /// `cache` is the React Compiler cache that the caller checked against its output ([`Cache::new`]);
-/// `options.cache` is not read here.
-pub(crate) async fn bundle_native(app: &Path, options: &NativeOptions, cache: Option<Arc<Cache>>) -> Result<NativeBundle, BuildError> {
+/// `options.cache` is not read here. The warnings go to `collected`, with the React Compiler report of the last
+/// bundle run, so that the caller has them also after an error.
+pub(crate) async fn bundle_native(
+    app: &Path,
+    options: &NativeOptions,
+    cache: Option<Arc<Cache>>,
+    collected: &mut Collected,
+) -> Result<NativeBundle, BuildError> {
     if options.cancel.is_cancelled() {
         return Err(BuildError::Cancelled);
     }
@@ -873,8 +884,8 @@ pub(crate) async fn bundle_native(app: &Path, options: &NativeOptions, cache: Op
     let css_entries = Arc::default();
     let styles = Arc::default();
     let resolutions = Arc::default();
-    let mut warnings: Vec<Diagnostic> = scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())).collect();
-    warnings.extend(name_warning);
+    collected.warnings.extend(scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
+    collected.warnings.extend(name_warning);
     let inputs = NativeInputs {
         app,
         options,
@@ -889,11 +900,11 @@ pub(crate) async fn bundle_native(app: &Path, options: &NativeOptions, cache: Op
         react_compiler,
         cache: cache.as_ref(),
     };
-    let bundled = match run(&inputs, false).await? {
+    let bundled = match run(&inputs, false, collected).await? {
         Ok(bundled) => bundled,
         Err(errors) if errors.iter().all(|d| is_dependency_missing_export(d, app)) => {
-            warnings.extend(errors.iter().map(|d| Diagnostic::from_rolldown(d, app)));
-            run(&inputs, true).await?.map_err(|errors| failure(&errors, app))?
+            collected.warnings.extend(errors.iter().map(|d| Diagnostic::from_rolldown(d, app)));
+            run(&inputs, true, collected).await?.map_err(|errors| failure(&errors, app))?
         }
         Err(errors) => return Err(failure(&errors, app)),
     };
@@ -903,21 +914,21 @@ pub(crate) async fn bundle_native(app: &Path, options: &NativeOptions, cache: Op
             // A directive has no effect in one chunk; each shim is a MISSING_EXPORT warning already.
             "MODULE_LEVEL_DIRECTIVE" | "SHIMMED_EXPORT" => {}
             "UNRESOLVED_IMPORT" => fatal.push(warning),
-            _ => warnings.push(Diagnostic::from_rolldown(&warning, app)),
+            _ => collected.warnings.push(Diagnostic::from_rolldown(&warning, app)),
         }
     }
     if !fatal.is_empty() {
         return Err(failure(&fatal, app));
     }
-    warnings.extend(bundled.env_warnings);
-    warnings.extend(bundled.react_compiler_warnings);
+    collected.warnings.extend(bundled.env_warnings);
+    collected.keep_pending();
     // uniwind's CSS entry, by the rule of the web build.
     let entries: Vec<PathBuf> = take(&css_entries).into_iter().collect();
     let entry = uniwind_entry(app, uniwind.is_some(), &entries)?;
     let mut styles = take(&styles);
     let styles = entry.and_then(|entry| styles.remove(entry));
     if let Some(styles) = &styles {
-        warnings.extend(styles.warnings.iter().map(|w| Diagnostic::new("style_warning", w.clone())));
+        collected.warnings.extend(styles.warnings.iter().map(|w| Diagnostic::new("style_warning", w.clone())));
     }
     let mut chunks = bundled.output.assets.into_iter().filter_map(|o| match o {
         Output::Chunk(chunk) => Some(chunk),
@@ -929,7 +940,6 @@ pub(crate) async fn bundle_native(app: &Path, options: &NativeOptions, cache: Op
     }
     Ok(NativeBundle {
         code,
-        warnings,
         assets: bundled.assets,
         styles: styles.map(|styles| styles.module),
         uniwind_resolutions: take(&resolutions).finish(),

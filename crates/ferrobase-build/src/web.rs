@@ -25,7 +25,7 @@ use crate::css;
 use crate::depfix;
 use crate::diagnostic::{Diagnostic, locate_specifier};
 use crate::env::{ClientTarget, DefinedNames, EnvReport, PublicEnv, client_defines, scan_env_uses};
-use crate::error::{BuildError, io};
+use crate::error::{BuildError, Collected, FailedBuild, io};
 use crate::output::{BuildManifest, BuildOptions, Destination, ManifestParts, SourceMaps, write_manifest};
 use crate::public::copy_public;
 use crate::react_compiler::{Build, ReactCompilerReport, Setting, Step, cache::Cache, off_report};
@@ -693,10 +693,8 @@ struct Bundled {
     css_files: Vec<String>,
     /// One warning for each env name of app code that is not defined.
     env_warnings: Vec<Diagnostic>,
-    /// What React Compiler did in this run.
+    /// What React Compiler did in this run (its warnings are in `Collected::pending`).
     react_compiler: ReactCompilerReport,
-    /// One warning for each file on which React Compiler failed.
-    react_compiler_warnings: Vec<Diagnostic>,
 }
 
 /// The module id of each file of the route table (the absolute path that the entry's import resolves
@@ -727,8 +725,13 @@ struct BuildInputs<'a> {
 }
 
 /// One bundle run. Each run has its own React Compiler step, so the report is of the run whose output the
-/// build keeps.
-async fn bundle(inputs: &BuildInputs<'_>, shim: bool) -> Result<Result<Bundled, Vec<BuildDiagnostic>>, BuildError> {
+/// build keeps. When Rolldown has ended, the run gives the report and the warnings of React Compiler to `collected`
+/// (also when the run fails after that), in place of those of an earlier run.
+async fn bundle(
+    inputs: &BuildInputs<'_>,
+    shim: bool,
+    collected: &mut Collected,
+) -> Result<Result<Bundled, Vec<BuildDiagnostic>>, BuildError> {
     let BuildInputs { app, out, scan, tsconfig, public, uniwind, react_compiler, cache, .. } = *inputs;
     clear_output(out)?;
     // The step, or the state of the report when the setting is off.
@@ -770,6 +773,12 @@ async fn bundle(inputs: &BuildInputs<'_>, shim: bool) -> Result<Result<Bundled, 
     let plugins = plugins.into_iter().chain(crate::module_order::plugin()).collect();
     let mut bundler = Bundler::with_plugins(options(inputs, shim, route_chunks, defines), plugins).map_err(BuildError::Bundler)?;
     let result = bundler.write().await;
+    // The compiler is done with each module that Rolldown read: its report holds also when the run fails below.
+    let (report, react_compiler_warnings) = match &step {
+        Ok(step) => step.finish(),
+        Err(state) => (off_report(state), Vec::new()),
+    };
+    collected.bundle_run(report.clone(), react_compiler_warnings);
     let mut refused = refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     refused.sort();
     if let Some((importer, import)) = refused.into_iter().next() {
@@ -790,10 +799,6 @@ async fn bundle(inputs: &BuildInputs<'_>, shim: bool) -> Result<Result<Bundled, 
         unresolved.dedup();
         return Err(BuildError::Web(unresolved));
     }
-    let (report, react_compiler_warnings) = match &step {
-        Ok(step) => step.finish(),
-        Err(state) => (off_report(state), Vec::new()),
-    };
     Ok(match result {
         Ok(output) => Ok(Bundled {
             output,
@@ -801,7 +806,6 @@ async fn bundle(inputs: &BuildInputs<'_>, shim: bool) -> Result<Result<Bundled, 
             css_files: css_order.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone(),
             env_warnings: env_report.warnings(ClientTarget::Web),
             react_compiler: report,
-            react_compiler_warnings,
         }),
         Err(errors) => Err(errors.into_vec()),
     })
@@ -883,18 +887,29 @@ fn vite_config_warning(app: &Path) -> Option<Diagnostic> {
 /// read or an app with React older than 19 (`ReactCompilerConfig`, `ReactCompilerReact`), or Rolldown errors
 /// (`BuildError::Web`, one line for each, with the file and place).
 pub async fn build_web(app: &Path, out: &Path, options: &BuildOptions) -> Result<WebOutput, BuildError> {
+    build_web_with_report(app, out, options).await.map_err(|failed| failed.error)
+}
+
+/// [`build_web`], and on a failure also the warnings and the React Compiler report that the build had before the
+/// error ([`FailedBuild`]): a bundle run that fails after the compiler ran keeps the compiler's report.
+///
+/// # Errors
+///
+/// As [`build_web`].
+pub async fn build_web_with_report(app: &Path, out: &Path, options: &BuildOptions) -> Result<WebOutput, Box<FailedBuild>> {
     let span =
         tracing::info_span!("web_build", app = %app.display(), duration_ms = tracing::field::Empty, warnings = tracing::field::Empty);
     let started = std::time::Instant::now();
-    let result = build_web_in_span(app, out, options).instrument(span.clone()).await;
+    let mut collected = Collected::default();
+    let result = build_web_in_span(app, out, options, &mut collected).instrument(span.clone()).await;
     span.record("duration_ms", u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
     if let Ok(output) = &result {
         span.record("warnings", output.warnings.len());
     }
-    result
+    result.map_err(|error| collected.fail(error))
 }
 
-async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Result<WebOutput, BuildError> {
+async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, collected: &mut Collected) -> Result<WebOutput, BuildError> {
     let BuildOptions { minify, env, source_maps, cancel: _, react_compiler, cache } = options;
     let minify = *minify;
     // Rolldown resolves the imports of a dependency against paths that must not depend on the working directory.
@@ -917,8 +932,8 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Re
     let tsconfig = Tsconfig::load(app)?;
     let public = PublicEnv::load(app, env)?;
     tracing::debug!(routes = scan.routes.len(), files = route_table_files(&scan.routes).len(), "routes");
-    let mut warnings: Vec<Diagnostic> = scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())).collect();
-    warnings.extend(vite_config_warning(app));
+    collected.warnings.extend(scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
+    collected.warnings.extend(vite_config_warning(app));
     let uniwind = Uniwind::detect(app)?;
     let react_compiler = crate::react_compiler::setting(app, *react_compiler)?;
     // The build writes into these directories, beside the destinations; a failure deletes them.
@@ -943,11 +958,11 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Re
         react_compiler,
         cache: cache.as_ref(),
     };
-    let bundled = match bundle(&inputs, false).await? {
+    let bundled = match bundle(&inputs, false, collected).await? {
         Ok(bundled) => bundled,
         Err(errors) if errors.iter().all(|d| is_dependency_missing_export(d, app)) => {
-            warnings.extend(errors.iter().map(|d| Diagnostic::from_rolldown(d, app)));
-            bundle(&inputs, true).await?.map_err(|errors| failure(&errors, app))?
+            collected.warnings.extend(errors.iter().map(|d| Diagnostic::from_rolldown(d, app)));
+            bundle(&inputs, true, collected).await?.map_err(|errors| failure(&errors, app))?
         }
         Err(errors) => return Err(failure(&errors, app)),
     };
@@ -961,15 +976,15 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Re
             // right everywhere except on the edited line, so the warning is no news for the user.
             "SOURCEMAP_BROKEN" => {}
             "UNRESOLVED_IMPORT" => fatal.push(warning),
-            _ => warnings.push(Diagnostic::from_rolldown(&warning, app)),
+            _ => collected.warnings.push(Diagnostic::from_rolldown(&warning, app)),
         }
     }
     if !fatal.is_empty() {
         return Err(failure(&fatal, app));
     }
-    warnings.extend(bundled.env_warnings);
-    warnings.extend(bundled.react_compiler_warnings);
-    warnings.extend(component_warnings(app, &scan, &bundled.output.assets));
+    collected.warnings.extend(bundled.env_warnings);
+    collected.keep_pending();
+    collected.warnings.extend(component_warnings(app, &scan, &bundled.output.assets));
     // The chunks that the page loads, the entry among them; a source map is no chunk.
     let chunk_names: Vec<String> =
         bundled.output.assets.iter().map(|a| a.filename().to_string()).filter(|name| !name.ends_with(".map")).collect();
@@ -979,7 +994,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Re
     // Tailwind entries become their compiled CSS, at their place in the stylesheet.
     let marks = css::UrlMarks::new()?;
     let (compiled, style_warnings) = tailwind_styles(app, &css_files, uniwind.as_ref(), minify, &marks).await?;
-    warnings.extend(style_warnings.into_iter().map(|w| Diagnostic::new("style_warning", w)));
+    collected.warnings.extend(style_warnings.into_iter().map(|w| Diagnostic::new("style_warning", w)));
     let mut stylesheets = Vec::new();
     let maps_wanted = !matches!(source_maps, SourceMaps::None);
     if let Some(sheet) = css::bundle_css(app, &css_files, &compiled, &marks, minify, maps_wanted, &bundled.assets)? {
@@ -1034,6 +1049,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Re
         destination.replace(stage)?;
     }
     destination.replace(stage)?;
+    let warnings = std::mem::take(&mut collected.warnings);
     Ok(WebOutput { files, stylesheets, public_files, warnings, public_env, manifest, react_compiler: bundled.react_compiler })
 }
 

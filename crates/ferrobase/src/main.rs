@@ -26,11 +26,13 @@ enum Command {
     /// Build the web app into a directory, and build and check the schemas and the server code.
     ///
     /// Stdout holds only the result: the output path, or with --json one JSON object (the fields of
-    /// build.json, and `out`, `durationMs`, `peakMemoryBytes`, `warnings`). Progress, warnings and errors in
-    /// text go to stderr. Exit 0: built. Exit 1: failed; with --json stdout holds `{"error": {code, message,
-    /// file?, line?, column?}}` and, when there are more errors, `errors` (at most 20) and `omittedErrors`.
-    /// Exit 2: a usage error. The directory --out is replaced only when the build succeeds, and only when it
-    /// is empty, absent or an earlier build. The build never reads vite.config.ts.
+    /// build.json, and `out`, `durationMs`, `peakMemoryBytes`, `warnings`, `reactCompiler`). Progress, warnings,
+    /// the React Compiler lines and errors in text go to stderr. Exit 0: built. Exit 1: failed; with --json stdout
+    /// holds `{"error": {code, message, file?, line?, column?}}` and, when there are more errors, `errors` (at most
+    /// 20) and `omittedErrors`, then `warnings` (when there are some) and, when React Compiler ran,
+    /// `reactCompiler`. A file that React Compiler cannot compile is a warning, not a failure. Exit 2: a usage
+    /// error. The directory --out is replaced only when the build succeeds, and only when it is empty, absent or
+    /// an earlier build. The build never reads vite.config.ts.
     Build {
         /// The app directory.
         #[arg(long)]
@@ -59,16 +61,26 @@ enum Command {
         /// Print the result, or the error, as one JSON object on stdout.
         #[arg(long)]
         json: bool,
+        /// Do not run React Compiler. The key "ferrobase": { "reactCompiler": false } of package.json does the
+        /// same for each command.
+        #[arg(long)]
+        no_react_compiler: bool,
+        /// Keep the output of React Compiler for each file in this directory, and read it in the next build. The
+        /// directory must be outside --out and outside the app's sources. Protect it as you protect the source.
+        #[arg(long, value_name = "DIR")]
+        cache: Option<PathBuf>,
     },
     /// Build the React Native bundle of the app for iOS or Android into a directory.
     ///
     /// The directory gets `bundle.hbc` (Hermes bytecode from the compiler that this binary embeds) or, with
     /// --plain-js, `bundle.js`; the assets; and `native.json`. Stdout holds only the result: the output path,
-    /// or with --json one JSON object `{bundleId, platform, bytecodeVersion, files, warnings}`. Warnings and errors in
-    /// text go to stderr. Exit 0: built. Exit 1: failed; with --json stdout holds `{"error": {code, message,
-    /// file?, line?, column?}}` and, when there are more errors, `errors` and `omittedErrors`. Exit 2: a
-    /// usage error, or bytecode asked of a binary with no Hermes compiler. The directory --out is replaced
-    /// only when the build succeeds, and only when it is empty, absent or an earlier native build.
+    /// or with --json one JSON object `{bundleId, platform, bytecodeVersion, files, warnings, reactCompiler}`.
+    /// Warnings, the React Compiler lines and errors in text go to stderr. Exit 0: built. Exit 1: failed; with
+    /// --json stdout holds `{"error": {code, message, file?, line?, column?}}` and, when there are more errors,
+    /// `errors` and `omittedErrors`, then `warnings` (when there are some) and, when React Compiler ran,
+    /// `reactCompiler`. Exit 2: a usage error, or bytecode asked of a binary with no Hermes compiler. The
+    /// directory --out is replaced only when the build succeeds, and only when it is empty, absent or an earlier
+    /// native build.
     BuildNative {
         /// The app directory.
         #[arg(long)]
@@ -98,6 +110,14 @@ enum Command {
         /// A test setting: run this Hermes compiler, not the embedded one.
         #[arg(long, value_name = "PATH", hide = true, conflicts_with = "plain_js")]
         hermesc: Option<PathBuf>,
+        /// Do not run React Compiler. The key "ferrobase": { "reactCompiler": false } of package.json does the
+        /// same for each command.
+        #[arg(long)]
+        no_react_compiler: bool,
+        /// Keep the output of React Compiler for each file in this directory, and read it in the next build. The
+        /// directory must be outside --out and outside the app's sources. Protect it as you protect the source.
+        #[arg(long, value_name = "DIR")]
+        cache: Option<PathBuf>,
     },
     /// Print the runtime fingerprint of the app's native binary for iOS or Android.
     ///
@@ -425,7 +445,7 @@ fn main() -> ExitCode {
 async fn run(command: Command) -> anyhow::Result<Outcome> {
     let done = |()| Outcome { code: 0, stdout: String::new(), stderr: String::new() };
     match command {
-        Command::Build { app, out, source_maps, no_minify, max_memory, time_limit, json } => {
+        Command::Build { app, out, source_maps, no_minify, max_memory, time_limit, json, no_react_compiler, cache } => {
             let args = ferrobase::build_command::BuildArgs {
                 app,
                 out,
@@ -434,10 +454,24 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
                 max_memory_mb: max_memory,
                 time_limit_seconds: Some(time_limit),
                 json,
+                react_compiler: !no_react_compiler,
+                cache,
             };
             Ok(ferrobase::build_command::run(&args).await)
         }
-        Command::BuildNative { app, platform, out, no_minify, plain_js, fingerprint, time_limit, json, hermesc } => {
+        Command::BuildNative {
+            app,
+            platform,
+            out,
+            no_minify,
+            plain_js,
+            fingerprint,
+            time_limit,
+            json,
+            hermesc,
+            no_react_compiler,
+            cache,
+        } => {
             let args = ferrobase::build_native_command::BuildNativeArgs {
                 app,
                 out,
@@ -448,6 +482,8 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
                 json,
                 time_limit_seconds: Some(time_limit),
                 hermesc,
+                react_compiler: !no_react_compiler,
+                cache,
             };
             Ok(ferrobase::build_native_command::run(&args).await)
         }

@@ -25,7 +25,7 @@ mod web;
 
 pub use diagnostic::Diagnostic;
 pub use env::{BuildEnv, PUBLIC_PREFIX, process_environment};
-pub use error::BuildError;
+pub use error::{BuildError, FailedBuild};
 pub use fingerprint::{Fingerprint, NativePackage, fingerprint};
 pub use output::{
     BuildManifest, BuildOptions, Cancel, FORMAT_VERSION, FileEntry, ManifestError, PIPELINE_VERSION, ReactCompiler, SourceMaps,
@@ -36,11 +36,11 @@ pub use react_compiler::{FailedFile, FunctionDiagnostic, ReactCompilerReport, Sk
 pub use routes::{Route, RouteKind, RouteScan, route_table_module, scan_routes};
 pub use schema_bundle::{build_schema_bundle, build_schema_bundle_at};
 pub use server_bundle::build_server_bundle;
-pub use web::{EntryCss, WebOutput, build_web, one_artifact_stub, tailwind_entry_css};
+pub use web::{EntryCss, WebOutput, build_web, build_web_with_report, one_artifact_stub, tailwind_entry_css};
 
 pub use native::{
     BYTECODE_VERSION, Bytecode, HERMES_COMMIT, HERMES_TAG, HermesCompiler, NATIVE_FORMAT_VERSION, NativeManifest, NativeOptions,
-    NativeOutput, Platform, build_native, bytecode_version, read_native_manifest,
+    NativeOutput, Platform, build_native, build_native_with_report, bytecode_version, read_native_manifest,
 };
 
 /// The Tailwind version that uniwind's native path of `app` compiles as (the dependency of uniwind's own
@@ -74,7 +74,7 @@ pub async fn uniwind_native_module_for_tests(app: &std::path::Path, platform: Pl
         react_compiler: ReactCompiler::FromApp,
         cache: None,
     };
-    native::bundle_native(app, &options, None)
+    native::bundle_native(app, &options, None, &mut error::Collected::default())
         .await?
         .styles
         .ok_or_else(|| BuildError::Uniwind { reason: "the app has no uniwind style module: its package.json does not list uniwind".into() })
@@ -112,7 +112,7 @@ pub async fn uniwind_resolutions_for_tests(
         react_compiler,
         cache: None,
     };
-    Ok(native::bundle_native(app, &options, None).await?.uniwind_resolutions)
+    Ok(native::bundle_native(app, &options, None, &mut error::Collected::default()).await?.uniwind_resolutions)
 }
 
 /// The Lightning CSS AST of `code` as JSON in the form of uniwind's `lightningcss` npm package, as uniwind's native

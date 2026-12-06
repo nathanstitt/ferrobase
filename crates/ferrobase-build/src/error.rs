@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use rolldown_error::BatchedBuildDiagnostic;
 
 use crate::diagnostic::Diagnostic;
+use crate::react_compiler::ReactCompilerReport;
 
 /// Why `build_web`, `build_server_bundle` or `build_schema_bundle` failed.
 #[derive(Debug, thiserror::Error)]
@@ -497,6 +498,51 @@ impl BuildError {
             | BuildError::Native(_)
             | BuildError::RouteChunk { .. } => vec![whole(None)],
         }
+    }
+}
+
+/// A build that failed, with what the build had found before the error: the warnings, and the report of React
+/// Compiler when the compiler's bundle run had ended. The result of `build_web_with_report` and
+/// `build_native_with_report`.
+#[derive(Debug)]
+pub struct FailedBuild {
+    /// Why the build stopped.
+    pub error: BuildError,
+    /// The warnings until the error, also those of React Compiler.
+    pub warnings: Vec<Diagnostic>,
+    /// What React Compiler did in the last bundle run; none when the build stopped before a bundle run ended (for
+    /// example on a setting of the compiler that cannot be read).
+    pub react_compiler: Option<ReactCompilerReport>,
+}
+
+/// What a build has found while it runs, so that a failure can give it ([`FailedBuild`]).
+#[derive(Debug, Default)]
+pub(crate) struct Collected {
+    /// The warnings of the build until now.
+    pub warnings: Vec<Diagnostic>,
+    /// The report of React Compiler of the last bundle run.
+    pub react_compiler: Option<ReactCompilerReport>,
+    /// The warnings of React Compiler of the last bundle run, which the build adds to `warnings` when it keeps
+    /// the run's output. A second bundle run replaces them.
+    pub pending: Vec<Diagnostic>,
+}
+
+impl Collected {
+    /// Keeps the report and the warnings of a bundle run that ended, in place of those of an earlier run.
+    pub(crate) fn bundle_run(&mut self, report: ReactCompilerReport, warnings: Vec<Diagnostic>) {
+        self.react_compiler = Some(report);
+        self.pending = warnings;
+    }
+
+    /// Adds the warnings of React Compiler of the last bundle run to the warnings of the build.
+    pub(crate) fn keep_pending(&mut self) {
+        self.warnings.append(&mut self.pending);
+    }
+
+    /// The failure with `error` and all that was found (boxed: the error of a `Result` stays small).
+    pub(crate) fn fail(mut self, error: BuildError) -> Box<FailedBuild> {
+        self.keep_pending();
+        Box::new(FailedBuild { error, warnings: self.warnings, react_compiler: self.react_compiler })
     }
 }
 

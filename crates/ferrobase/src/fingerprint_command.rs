@@ -28,7 +28,7 @@ pub struct FingerprintArgs {
 pub fn run(args: &FingerprintArgs) -> Outcome {
     match ferrobase_build::fingerprint(&args.app, args.platform, BYTECODE_VERSION) {
         Ok(found) => render(args, &found),
-        Err(error) => render_failure(args.json, &BuildFailure { errors: error.diagnostics() }),
+        Err(error) => render_failure(args.json, &BuildFailure { errors: error.diagnostics(), ..BuildFailure::default() }),
     }
 }
 

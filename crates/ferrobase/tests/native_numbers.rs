@@ -72,10 +72,16 @@ fn the_native_build_of_300_routes_prints_its_numbers() {
         let manifest = ferrobase_build::read_native_manifest(&out).expect("the manifest verifies");
         assert_eq!(manifest.bundle_id, result["bundleId"], "{result}");
         assert_eq!(manifest.launch, "bundle.hbc");
+        // The ids that CI compares between the targets are ids of a build with React Compiler on.
+        let report = &result["reactCompiler"];
+        assert_eq!(report["state"], "on", "{report}");
+        assert_eq!(report["failedFiles"], 0, "{report}");
+        assert!(report["compiledFiles"].as_u64().unwrap() >= ROUTES as u64, "{report}");
         let bytecode = std::fs::read(out.join("bundle.hbc")).unwrap();
         // Seed 1 and 300 routes make one app on every machine: CI compares these lines between the three targets.
         println!("nativeBundleId {platform}: {}", manifest.bundle_id);
         println!("bundleHbcSha256 {platform}: {}", sha256_hex(&bytecode));
+        println!("nativeReactCompilerFiles {platform}: {}", report["compiledFiles"]);
         println!("bundle.hbc {platform}: {} bytes", bytecode.len());
         println!("build {platform} (new process, bundle and Hermes compile): {} ms wall", wall.as_millis());
     }

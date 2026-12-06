@@ -55,15 +55,19 @@ The server binds to 127.0.0.1. The build of the web app runs inside the binary, 
 | `--time-limit <s>` | Stop after this many seconds (a decimal is allowed; `0` is no limit; default 600). |
 | `--max-memory <MB>` | A soft memory limit (see below). Default: none. |
 | `--json` | Print the result as one JSON object. |
+| `--no-react-compiler` | Do not run React Compiler. The key `"ferrobase": { "reactCompiler": false }` of `package.json` does the same for each command. Default: React Compiler runs. |
+| `--cache <dir>` | Keep the output of React Compiler for each file in this directory, and read it in the next build. Default: no cache. See "The React Compiler cache" below. |
 
-The build does not use Rolldown's module cache, and there is no `--cache` flag. A build is fast without one: see "Numbers" below, and the design, section 6.
+The command reads no environment variable for React Compiler or for its cache.
 
-**The React Compiler cache.** A program that calls the library can give a cache directory (`BuildOptions::cache`, `NativeOptions::cache`). The build then keeps the result of React Compiler for each file there, and reads it in a later build. The output is the same as without the cache.
+The build does not use Rolldown's module cache. `--cache` is only for the output of React Compiler. A build is fast without a cache: see "Numbers" below, and the design, section 6.
+
+**The React Compiler cache.** With `--cache <dir>` (`build` and `build-native`), the build keeps the result of React Compiler for each file in `<dir>`, and reads it in a later build. A program that calls the library gives the directory in `BuildOptions::cache` or `NativeOptions::cache`. `serve` always uses `<data>/cache` (see "Limits and flags"). The output, the build id and the report are the same as without the cache, but for the counts `cacheHits` and `cacheMisses`.
 
 - The cache directory is trusted input. A person who can write it can put any code into the build. Each entry has a check line, but the check finds only damage, not an attack. Keep the directory private to the user that builds. Restoring a cache in CI (for example from an earlier job) is a trust decision: restore only a cache that your own builds wrote.
 - Nothing removes old entries. The directory grows until you delete it.
 - The build tags the directory with `CACHEDIR.TAG`. No scan of the build (the Tailwind and uniwind class scan, the fingerprint) reads a tagged directory, so the directory can be in the app root (for example `<app>/.cache`). It cannot be in `app/`, `lib/`, `packages/`, `public/` or `node_modules/`, or in or around the output.
-- A process that compiles a very large amount of source (2^30 bytes, about 1 GB; a `build` never comes near it) stops compiling, because the compiler's counters for the whole process have limits. The build then gives the warning `react_compiler_restart`: restart the process.
+- A process that compiles a very large amount of source (2^30 bytes, about 1 GB; a `build` never comes near it) stops compiling, because the compiler's counters for the whole process have limits. The build then gives the warning `react_compiler_restart`: restart the process. The build gives this warning one time, not one time for each file. `serve` writes it as one line of its log at the level `warn` (`code=react_compiler_restart`); then restart the server. The files that the process did not compile get no cache entry, so the next process compiles them.
 
 ### What `build.json` holds
 
@@ -108,11 +112,46 @@ A server that builds at start needs about 160 MB of memory for an app of this si
 ### Output contract
 
 - Stdout has only the result. Progress, warnings and errors in text go to stderr. The command asks nothing.
-- Exit `0`: built. Stdout is the output path, or with `--json` one object: the fields of `build.json` (`buildId`, `entry`, `styles`, `routes`, `files`, `formatVersion`) and `out`, `durationMs`, `peakMemoryBytes` (the peak resident size of the process; left out where the platform gives none) and `warnings`.
-- Exit `1`: failed. Stderr has one `error:` line for each error, with `file:line:column:` first when it is known (the file is relative to the app). `line` and `column` both count from 1. `column` counts characters (Unicode scalar values), not bytes. With `--json`, stdout is `{"error": {...}}`, with `code`, `message` and, when known, `file`, `line`, `column`. When there is more than one error, `errors` has all of them and `error` is the first one. The build reports at most 20 errors; `omittedErrors` counts the others, and stderr says `and N more`.
+- Exit `0`: built. Stdout is the output path, or with `--json` one object: the fields of `build.json` (`buildId`, `entry`, `styles`, `routes`, `files`, `formatVersion`) and `out`, `durationMs`, `peakMemoryBytes` (the peak resident size of the process; left out where the platform gives none), `warnings` and `reactCompiler` (see "The React Compiler report" below).
+- Exit `1`: failed. Stderr has one `error:` line for each error, with `file:line:column:` first when it is known (the file is relative to the app). `line` and `column` both count from 1. `column` counts characters (Unicode scalar values), not bytes. With `--json`, stdout is `{"error": {...}}`, with `code`, `message` and, when known, `file`, `line`, `column`. When there is more than one error, `errors` has all of them and `error` is the first one. The build reports at most 20 errors; `omittedErrors` counts the others, and stderr says `and N more`. A failed build also gives what it found before the error: the warnings (`warning:` lines on stderr, and `warnings` in the JSON when there are some), and, when React Compiler ran before the error, the React Compiler lines on stderr and `reactCompiler` in the JSON. For example, a syntax error gives the `syntax_error` error, the `react_compiler_failed` warning of that file, and the report of the other files.
 - Exit `2`: a usage error (from the argument parser). Nothing is built.
-- A warning is `{ "code", "message", "file"?, "line"?, "column"? }`, on stderr as `warning: ...` and in the JSON. A `vite.config.ts`, `.js` or `.mjs` in the app gives one warning, `vite_config_ignored`: Ferrobase does not read it. The warning codes are in the table below.
+- A warning is `{ "code", "message", "file"?, "line"?, "column"? }`, on stderr as `warning: ...` and in the JSON. A `vite.config.ts`, `.js` or `.mjs` in the app gives one warning, `vite_config_ignored`: Ferrobase does not read it. The warning codes are in the table below. A file that React Compiler cannot compile is a warning (`react_compiler_failed`), not an error: the exit code stays `0`.
 - No message holds an absolute path of the build machine, except the paths that you gave on the command line (the output directory).
+
+### The React Compiler report
+
+`build` and `build-native` tell what React Compiler did. The same build gives the same report with a cold cache, a warm cache or no cache, but for `cacheHits` and `cacheMisses`.
+
+Without `--json`, stderr has these lines after the warnings, when React Compiler is on. When it is off, the command writes nothing about it.
+
+```text
+React Compiler: 3 files compiled, 1 unchanged, 0 failed, 1 functions not compiled
+React Compiler: not compiled: app/memo.tsx:62:1: Violator: [ReactCompiler] Refs: Cannot access refs during render
+```
+
+The first line gives the counts. Each next line is a function that the compiler did not compile: the file, the line and the column of the function, its name (when it has one) and the first reason of the compiler. There are at most 20 such lines; then one line `React Compiler: … and N more (use --json for all)`. A function that the compiler does not compile is not a warning, and it does not change the exit code. Such a function works, but React does not memoize it.
+
+With `--json`, the object `reactCompiler` has these 14 fields, and a 15th when it is necessary:
+
+| Field | Meaning |
+|---|---|
+| `state` | `on`, `off (option)` (`--no-react-compiler`), `off (package.json)` (the key `ferrobase.reactCompiler`) or `off (no react)` (the app has no `react` package). |
+| `compiler` | The compiler and its version, for example `oxc_react_compiler 0.158.0`. Only when `state` is `on`. |
+| `compiledFiles` | The files that the compiler changed. |
+| `unchangedFiles` | The files that the compiler read and did not change. |
+| `alreadyCompiledFiles` | The files that were compiled before (they import `c` from `react/compiler-runtime`). |
+| `failedFiles` | The files that the compiler cannot compile. Each one is also a warning `react_compiler_failed`. |
+| `flowFiles` | The files that the compiler does not read because they have a `@flow` or `@noflow` pragma. |
+| `skippedFunctions` | The functions that the compiler did not compile (all of them, also those that `skipped` leaves out). |
+| `optedOutFunctions` | The functions that `"use no memo"` keeps from the compiler. |
+| `skipped` | The first 20 functions that the compiler did not compile, sorted by file, line and column: `{ file, line, column, reason, name?, diagnostics: [{ line, column, reason }] }`. |
+| `notes` | The functions with notes of the compiler that do not stop it, in the form of `skipped`. |
+| `failed` | Each file that the compiler cannot compile: `{ file, reason }`. |
+| `cacheHits` | The files whose result came from the cache (`0` with no cache). |
+| `cacheMisses` | The files that the build compiled with a cache (`0` with no cache). |
+| `omittedSkipped` | The number of functions that `skipped` leaves out. Only when there are more than 20. |
+
+A file is named relative to the app with `/`. A line and a column count from 1. A column counts characters.
 
 ### Limits
 
@@ -203,9 +242,11 @@ cargo build --release -p ferrobase
 | `--fingerprint <text>` | A fingerprint of the native code of the app. The build writes it to `native.json`, and it is part of the bundle id. |
 | `--time-limit <s>` | Stop after this many seconds (a decimal is allowed; `0` is no limit; default 600). The error has the code `time_limit`, the output stays as it was, and a running Hermes compiler is killed. As for `build`. |
 | `--json` | Print the result as one JSON object. |
+| `--no-react-compiler` | Do not run React Compiler. As for `build`. Default: React Compiler runs. |
+| `--cache <dir>` | The React Compiler cache. As for `build`. Default: no cache. iOS and Android share the entries; a web build does not read the entries of a native build. |
 
-- Exit `0`: built. Stdout is the output path, or with `--json` one object: `bundleId`, `platform`, `bytecodeVersion` (`null` with `--plain-js`) and `files`.
-- Exit `1`: failed. The errors are as for `build` (stderr, and `{"error": {...}}` with `--json`). A failed Hermes step has the code `hermes`.
+- Exit `0`: built. Stdout is the output path, or with `--json` one object: `bundleId`, `platform`, `bytecodeVersion` (`null` with `--plain-js`), `files`, `warnings` and `reactCompiler` (see "The React Compiler report"). Without `--json`, stderr has the React Compiler lines, as for `build`.
+- Exit `1`: failed. The errors are as for `build` (stderr, and `{"error": {...}}` with `--json`, with `warnings` and `reactCompiler` when the build had them). A failed Hermes step has the code `hermes`.
 - Exit `2`: a usage error, or bytecode from a binary that has no Hermes compiler. Then the message tells you to run `tools/build-hermesc.sh` or to use `--plain-js`.
 - `native.json` holds `bundleId`, `bytecodeVersion`, `files` (each with its size and SHA-256), `fingerprint`, `formatVersion`, `launch` (`bundle.hbc` or `bundle.js`) and `platform`.
 - The bundle id is a SHA-256 of the build options, the Hermes version, the fingerprint, the assets and the plain JavaScript of the bundle. It is not a hash of the bytecode. Thus the same app gives the same bundle id on each machine, also when two compilers write different bytes.
@@ -908,6 +949,8 @@ Flags of `serve`:
 - `--write-key-retention-days <n>` (7 by default, at least 1): how long the server keeps a write key. A write sent again after this time runs again.
 
 The server has no limit for each client address. Put that limit in the reverse proxy in front of the server.
+
+`serve` has no flag for React Compiler. It reads the key `"ferrobase": { "reactCompiler": false }` of `package.json`. When `serve` builds the web app (not with `--prebuilt`), it writes the output to `<data>/web` and keeps the React Compiler cache in `<data>/cache`. The next start reads the cache. The log has one line `react compiler` at the level `info` with `state`, `compiled_files`, `skipped_functions`, `failed_files`, `cache_hits` and `cache_misses`. Each warning of the build is one line at the level `warn`. Only the web build reads `<data>/cache`: the database is in `<data>/db`. You can delete `<data>/cache` while the server is stopped; the next start compiles each file again. The cache directory is trusted input, as for `build`: keep the data directory private.
 
 ## Restore a data directory: `ferrobase data new-id`
 

@@ -4,7 +4,8 @@
 //!
 //! The output contract is that of `ferrobase build` (`crate::build_command`): stdout holds only the
 //! result, the output path or with `--json` one object `{"bundleId", "platform", "bytecodeVersion",
-//! "files"}`; a failure is `{"error": {code, message, ...}}` with `--json` and an `error:` line on stderr.
+//! "files", "warnings", "reactCompiler"}`; a failure is `{"error": {code, message, ...}, "warnings", "reactCompiler"?}`
+//! with `--json` and an `error:` line on stderr.
 //! Exit 0: built. Exit 1: failed, also at the time limit (`--time-limit`, as `ferrobase build`: the code
 //! `time_limit`, the output as it was, and a running compiler is killed). Exit 2: a usage error, and a
 //! binary with no Hermes compiler that is asked for bytecode.
@@ -15,7 +16,10 @@ use std::{
 
 use ferrobase_build::{Bytecode, Cancel, Diagnostic, HermesCompiler, NativeOptions, NativeOutput, Platform};
 
-use crate::build_command::{BuildFailure, Interrupt, Limits, Step, render_failure, run_limited, time_limit};
+use crate::build_command::{
+    BuildFailure, Interrupt, Limits, Step, react_compiler_json, react_compiler_option, react_compiler_text, render_failure, run_limited,
+    time_limit,
+};
 use crate::{hermesc, migrate::Outcome};
 
 /// The arguments of `ferrobase build-native`.
@@ -39,6 +43,10 @@ pub struct BuildNativeArgs {
     pub time_limit_seconds: Option<f64>,
     /// A test setting: run this compiler, not the embedded one.
     pub hermesc: Option<PathBuf>,
+    /// Run React Compiler (unless the app's `package.json` turns it off); false with `--no-react-compiler`.
+    pub react_compiler: bool,
+    /// The React Compiler cache directory (`--cache`); none means no cache.
+    pub cache: Option<PathBuf>,
 }
 
 /// Runs the build and gives the text for stdout and stderr and the exit code.
@@ -93,13 +101,11 @@ async fn run_with(args: &BuildNativeArgs, compiler: Option<HermesCompiler>, inte
         fingerprint: args.fingerprint.clone(),
         env: ferrobase_build::process_environment(),
         cancel: cancel.clone(),
-        react_compiler: ferrobase_build::ReactCompiler::FromApp,
-        cache: None,
+        react_compiler: react_compiler_option(args.react_compiler),
+        cache: args.cache.clone(),
     };
     let (app, out) = (args.app.clone(), args.out.clone());
-    let task = async move {
-        ferrobase_build::build_native(&app, &out, &options).await.map_err(|error| BuildFailure { errors: error.diagnostics() })
-    };
+    let task = async move { ferrobase_build::build_native_with_report(&app, &out, &options).await.map_err(BuildFailure::of) };
     // The build crate reports no finer step, so a limit names this one.
     let step: Step = Arc::new(Mutex::new("building the native bundle"));
     let limits = Limits { time: time_limit(args.time_limit_seconds), memory_mb: None, interrupt: Some(interrupt) };
@@ -109,10 +115,13 @@ async fn run_with(args: &BuildNativeArgs, compiler: Option<HermesCompiler>, inte
     }
 }
 
-/// The result as text: the output path, or with `--json` one object (with `warnings`). Each warning is also a
-/// `warning:` line on stderr.
+/// The result as text: the output path, or with `--json` one object (with `warnings` and `reactCompiler`). Each
+/// warning is also a `warning:` line on stderr; without `--json` the React Compiler lines follow them, as for `build`.
 fn render_output(args: &BuildNativeArgs, output: &NativeOutput) -> Outcome {
-    let stderr: String = output.warnings.iter().map(|w| format!("warning: {w}\n")).collect();
+    let mut stderr: String = output.warnings.iter().map(|w| format!("warning: {w}\n")).collect();
+    if !args.json {
+        stderr.push_str(&react_compiler_text(&output.react_compiler));
+    }
     let stdout = if args.json {
         let value = serde_json::json!({
             "bundleId": output.manifest.bundle_id,
@@ -120,6 +129,7 @@ fn render_output(args: &BuildNativeArgs, output: &NativeOutput) -> Outcome {
             "bytecodeVersion": output.manifest.bytecode_version,
             "files": output.files,
             "warnings": output.warnings,
+            "reactCompiler": react_compiler_json(&output.react_compiler),
         });
         format!("{value}\n")
     } else {
@@ -143,6 +153,8 @@ mod tests {
             json,
             time_limit_seconds: None,
             hermesc: None,
+            react_compiler: true,
+            cache: None,
         }
     }
 

@@ -26,7 +26,7 @@ use super::{
     bundle_native,
 };
 use crate::diagnostic::Diagnostic;
-use crate::error::{BuildError, io};
+use crate::error::{BuildError, Collected, FailedBuild, io};
 use crate::output::{
     Destination, FileEntry, MANIFEST_LIMIT, ManifestError, ManifestReader, PIPELINE_VERSION, digest_tree, hex, put, write_json,
 };
@@ -163,6 +163,17 @@ pub(crate) fn known_native_manifest(dir: &Path) -> Option<NativeManifest> {
 /// written (`OutputNotABuild`, `OutputDir`, `Io`), a failed Hermes step (`BuildError::Hermes`), or a
 /// cancelled build (`BuildError::Cancelled`).
 pub async fn build_native(app: &Path, out: &Path, options: &NativeOptions) -> Result<NativeOutput, BuildError> {
+    build_native_with_report(app, out, options).await.map_err(|failed| failed.error)
+}
+
+/// [`build_native`], and on a failure also the warnings and the React Compiler report that the build had before the
+/// error ([`FailedBuild`]): a bundle run or a Hermes step that fails after the compiler ran keeps the compiler's
+/// report.
+///
+/// # Errors
+///
+/// As [`build_native`].
+pub async fn build_native_with_report(app: &Path, out: &Path, options: &NativeOptions) -> Result<NativeOutput, Box<FailedBuild>> {
     let span = tracing::info_span!(
         "native_build",
         app = %app.display(),
@@ -171,20 +182,26 @@ pub async fn build_native(app: &Path, out: &Path, options: &NativeOptions) -> Re
         warnings = tracing::field::Empty
     );
     let started = std::time::Instant::now();
-    let result = build_native_in_span(app, out, options).instrument(span.clone()).await;
+    let mut collected = Collected::default();
+    let result = build_native_in_span(app, out, options, &mut collected).instrument(span.clone()).await;
     span.record("duration_ms", u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
     if let Ok(output) = &result {
         span.record("warnings", output.warnings.len());
     }
-    result
+    result.map_err(|error| collected.fail(error))
 }
 
-async fn build_native_in_span(app: &Path, out: &Path, options: &NativeOptions) -> Result<NativeOutput, BuildError> {
+async fn build_native_in_span(
+    app: &Path,
+    out: &Path,
+    options: &NativeOptions,
+    collected: &mut Collected,
+) -> Result<NativeOutput, BuildError> {
     let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
     // The destination and the cache are refused before any work.
     let destination = Destination::native_output(out, &app)?;
     let cache = options.cache.as_deref().map(|dir| Cache::new(dir, &[out], &app)).transpose()?.map(Arc::new);
-    let bundle = bundle_native(&app, options, cache).await?;
+    let bundle = bundle_native(&app, options, cache, collected).await?;
     let launch = options.bytecode.launch();
     let copies = asset_copies(&bundle.assets, options.platform)?;
     // A failed step deletes the stage, so the output stays as it was. The one await from here on is the
@@ -220,7 +237,7 @@ async fn build_native_in_span(app: &Path, out: &Path, options: &NativeOptions) -
         return Err(BuildError::Cancelled);
     }
     destination.replace(stage)?;
-    Ok(NativeOutput { files, warnings: bundle.warnings, manifest, react_compiler: bundle.react_compiler })
+    Ok(NativeOutput { files, warnings: std::mem::take(&mut collected.warnings), manifest, react_compiler: bundle.react_compiler })
 }
 
 /// The file of each asset scale in the output, with its source.

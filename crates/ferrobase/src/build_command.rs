@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 
-use ferrobase_build::{BuildError, BuildManifest, BuildOptions, Cancel, Diagnostic, SourceMaps};
+use ferrobase_build::{BuildError, BuildManifest, BuildOptions, Cancel, Diagnostic, FailedBuild, ReactCompilerReport, SourceMaps};
 
 use crate::{app::App, memory, migrate::Outcome};
 
@@ -45,6 +45,10 @@ pub struct BuildArgs {
     pub time_limit_seconds: Option<f64>,
     /// Print the result as one JSON object.
     pub json: bool,
+    /// Run React Compiler (unless the app's `package.json` turns it off); false with `--no-react-compiler`.
+    pub react_compiler: bool,
+    /// The React Compiler cache directory (`--cache`); none means no cache.
+    pub cache: Option<PathBuf>,
 }
 
 /// What a build did.
@@ -60,19 +64,76 @@ pub struct BuildReport {
     pub peak_memory_bytes: Option<u64>,
     /// The warnings.
     pub warnings: Vec<Diagnostic>,
+    /// What React Compiler did.
+    pub react_compiler: ReactCompilerReport,
 }
 
-/// Why a build did not finish: one or more errors, the first one first.
-#[derive(Debug)]
+/// Why a build did not finish: one or more errors, the first one first, and what the build had found before them.
+#[derive(Debug, Default)]
 pub struct BuildFailure {
     /// The errors; there is at least one.
     pub errors: Vec<Diagnostic>,
+    /// The warnings until the errors.
+    pub warnings: Vec<Diagnostic>,
+    /// What React Compiler did until the errors; none when its bundle run did not end. Boxed: the error of a
+    /// `Result` stays small.
+    pub react_compiler: Option<Box<ReactCompilerReport>>,
 }
 
 impl BuildFailure {
     pub(crate) fn one(diagnostic: Diagnostic) -> Self {
-        Self { errors: vec![diagnostic] }
+        Self { errors: vec![diagnostic], ..Self::default() }
     }
+
+    /// The failure of a build of the build crate, with its warnings and its React Compiler report.
+    pub(crate) fn of(failed: Box<FailedBuild>) -> Self {
+        let FailedBuild { error, warnings, react_compiler } = *failed;
+        Self { errors: error.diagnostics(), warnings, react_compiler: react_compiler.map(Box::new) }
+    }
+}
+
+/// The most functions that the React Compiler report lists in the JSON and in the text; the rest is counted.
+pub const MAX_SKIPPED: usize = 20;
+
+/// The React Compiler report as JSON: the report's fields (`state`, `compiler`, `compiledFiles`, `unchangedFiles`,
+/// `alreadyCompiledFiles`, `failedFiles`, `flowFiles`, `skippedFunctions`, `optedOutFunctions`, `skipped`, `notes`,
+/// `failed`, `cacheHits`, `cacheMisses`), with at most [`MAX_SKIPPED`] entries in `skipped`, and `omittedSkipped`
+/// when some were left out.
+pub(crate) fn react_compiler_json(report: &ReactCompilerReport) -> serde_json::Value {
+    let mut value = serde_json::to_value(report).unwrap_or_default();
+    let omitted = report.skipped.len().saturating_sub(MAX_SKIPPED);
+    if omitted > 0
+        && let Some(object) = value.as_object_mut()
+    {
+        if let Some(skipped) = object.get_mut("skipped").and_then(serde_json::Value::as_array_mut) {
+            skipped.truncate(MAX_SKIPPED);
+        }
+        object.insert("omittedSkipped".into(), omitted.into());
+    }
+    value
+}
+
+/// The React Compiler report as text for a person, one line each: the counts, then each function that the compiler
+/// did not compile with its place, name and reason (at most [`MAX_SKIPPED`]; then the number of the others). Nothing
+/// when the compiler was off.
+pub(crate) fn react_compiler_text(report: &ReactCompilerReport) -> String {
+    if report.state != "on" {
+        return String::new();
+    }
+    let mut text = format!(
+        "React Compiler: {} files compiled, {} unchanged, {} failed, {} functions not compiled\n",
+        report.compiled_files, report.unchanged_files, report.failed_files, report.skipped_functions
+    );
+    for function in report.skipped.iter().take(MAX_SKIPPED) {
+        let name = function.name.as_deref().map(|name| format!("{name}: ")).unwrap_or_default();
+        let reason = function.reason.replace('\n', " ");
+        text.push_str(&format!("React Compiler: not compiled: {}:{}:{}: {name}{reason}\n", function.file, function.line, function.column));
+    }
+    let omitted = report.skipped.len().saturating_sub(MAX_SKIPPED);
+    if omitted > 0 {
+        text.push_str(&format!("React Compiler: … and {omitted} more (use --json for all)\n"));
+    }
+    text
 }
 
 /// Runs the build with its limits and gives the text for stdout and stderr and the exit code.
@@ -191,6 +252,7 @@ pub async fn build(args: &BuildArgs) -> Result<BuildReport, BuildFailure> {
         duration: started.elapsed(),
         peak_memory_bytes: memory::peak_resident_bytes(),
         warnings: output.warnings,
+        react_compiler: output.react_compiler,
     })
 }
 
@@ -318,26 +380,35 @@ async fn steps(args: BuildArgs, step: Step, cancel: Cancel) -> Result<ferrobase_
         source_maps: args.source_maps.clone().map_or(SourceMaps::None, SourceMaps::Directory),
         env: ferrobase_build::process_environment(),
         cancel,
-        react_compiler: ferrobase_build::ReactCompiler::FromApp,
-        cache: None,
+        react_compiler: react_compiler_option(args.react_compiler),
+        cache: args.cache.clone(),
     };
-    ferrobase_build::build_web(&app.dir, &args.out, &options).await.map_err(|error| BuildFailure { errors: error.diagnostics() })
+    ferrobase_build::build_web_with_report(&app.dir, &args.out, &options).await.map_err(BuildFailure::of)
+}
+
+/// The React Compiler option of a build command: the app's setting, or off (`--no-react-compiler`).
+pub(crate) fn react_compiler_option(on: bool) -> ferrobase_build::ReactCompiler {
+    if on { ferrobase_build::ReactCompiler::FromApp } else { ferrobase_build::ReactCompiler::Off }
 }
 
 /// The failure for an error of a step: the diagnostics of the build error in its chain, or one diagnostic
 /// with `fallback_code` and the whole chain as the message.
 fn failure_of(error: &anyhow::Error, fallback_code: &str) -> BuildFailure {
     match error.chain().find_map(|cause| cause.downcast_ref::<BuildError>()) {
-        Some(build_error) => BuildFailure { errors: build_error.diagnostics() },
+        Some(build_error) => BuildFailure { errors: build_error.diagnostics(), ..BuildFailure::default() },
         None => BuildFailure::one(Diagnostic::new(fallback_code, format!("{error:#}"))),
     }
 }
 
-/// The result of a build as text. Without `--json`: the output path alone on stdout and a line for each
-/// warning on stderr. With `--json`: one JSON object on stdout: the manifest's fields, then `out`,
-/// `durationMs`, `peakMemoryBytes` (left out when the platform gives none) and `warnings`.
+/// The result of a build as text. Without `--json`: the output path alone on stdout; on stderr a line for each
+/// warning, then the React Compiler lines ([`react_compiler_text`]). With `--json`: one JSON object on stdout: the
+/// manifest's fields, then `out`, `durationMs`, `peakMemoryBytes` (left out when the platform gives none),
+/// `warnings` and `reactCompiler` ([`react_compiler_json`]); stderr has the warnings.
 fn render_report(args: &BuildArgs, report: &BuildReport) -> Outcome {
-    let stderr: String = report.warnings.iter().map(|w| format!("warning: {w}\n")).collect();
+    let mut stderr: String = report.warnings.iter().map(|w| format!("warning: {w}\n")).collect();
+    if !args.json {
+        stderr.push_str(&react_compiler_text(&report.react_compiler));
+    }
     let stdout = if args.json {
         let mut object = match serde_json::to_value(&report.manifest) {
             Ok(serde_json::Value::Object(object)) => object,
@@ -349,6 +420,7 @@ fn render_report(args: &BuildArgs, report: &BuildReport) -> Outcome {
             object.insert("peakMemoryBytes".into(), bytes.into());
         }
         object.insert("warnings".into(), serde_json::to_value(&report.warnings).unwrap_or_default());
+        object.insert("reactCompiler".into(), react_compiler_json(&report.react_compiler));
         format!("{}\n", serde_json::Value::Object(object))
     } else {
         format!("{}\n", report.out.display())
@@ -356,17 +428,23 @@ fn render_report(args: &BuildArgs, report: &BuildReport) -> Outcome {
     Outcome { code: 0, stdout, stderr }
 }
 
-/// A failure as text. Each error is one `error:` line on stderr, with `file:line:column:` first when it is
-/// known; after `MAX_ERRORS` the rest is counted. With `--json`, stdout also holds one object:
-/// `{"error": <the first>}` and, when there is more than one, `"errors"` (the reported ones, the first among
-/// them) and, when some were left out, `"omittedErrors"`.
+/// A failure as text. Stderr has a line for each warning that the build had found, then without `--json` the React
+/// Compiler lines ([`react_compiler_text`]) when the compiler's bundle run had ended, then one `error:` line for each
+/// error, with `file:line:column:` first when it is known; after `MAX_ERRORS` the rest is counted. With `--json`,
+/// stdout also holds one object: `{"error": <the first>}` and, when there is more than one, `"errors"` (the reported
+/// ones, the first among them) and, when some were left out, `"omittedErrors"`; then `"warnings"` when there are
+/// some and, when the compiler's bundle run had ended, `"reactCompiler"` ([`react_compiler_json`]).
 pub(crate) fn render_failure(json: bool, failure: &BuildFailure) -> Outcome {
     // A failure with no diagnostic must still give one, with a code.
     let fallback = [Diagnostic::new("build_failed", "the build failed with no message")];
     let all = if failure.errors.is_empty() { &fallback[..] } else { &failure.errors[..] };
     let shown = &all[..all.len().min(MAX_ERRORS)];
     let omitted = all.len() - shown.len();
-    let mut stderr: String = shown.iter().map(|e| format!("error: {e}\n")).collect();
+    let mut stderr: String = failure.warnings.iter().map(|w| format!("warning: {w}\n")).collect();
+    if let (false, Some(report)) = (json, &failure.react_compiler) {
+        stderr.push_str(&react_compiler_text(report));
+    }
+    stderr.extend(shown.iter().map(|e| format!("error: {e}\n")));
     if omitted > 0 {
         stderr.push_str(&format!("error: and {omitted} more\n"));
     }
@@ -378,6 +456,12 @@ pub(crate) fn render_failure(json: bool, failure: &BuildFailure) -> Outcome {
         }
         if omitted > 0 {
             object.insert("omittedErrors".into(), omitted.into());
+        }
+        if !failure.warnings.is_empty() {
+            object.insert("warnings".into(), serde_json::to_value(&failure.warnings).unwrap_or_default());
+        }
+        if let Some(report) = &failure.react_compiler {
+            object.insert("reactCompiler".into(), react_compiler_json(report));
         }
         format!("{}\n", serde_json::Value::Object(object))
     } else {
@@ -391,7 +475,10 @@ mod tests {
     use super::*;
 
     fn failure(count: usize) -> BuildFailure {
-        BuildFailure { errors: (0..count).map(|n| Diagnostic::new("c", format!("m{n}")).in_file("a.ts").at(n + 1, 1)).collect() }
+        BuildFailure {
+            errors: (0..count).map(|n| Diagnostic::new("c", format!("m{n}")).in_file("a.ts").at(n + 1, 1)).collect(),
+            ..BuildFailure::default()
+        }
     }
 
     #[tokio::test]
@@ -405,6 +492,8 @@ mod tests {
                 max_memory_mb: None,
                 time_limit_seconds: Some(seconds),
                 json: true,
+                react_compiler: true,
+                cache: None,
             };
             // The app does not exist: the build fails by its own error, not by a panic and not by a limit.
             let failure = build(&args).await.unwrap_err();
@@ -414,7 +503,7 @@ mod tests {
 
     #[test]
     fn a_failure_with_no_diagnostic_gives_a_fallback_and_no_panic() {
-        let outcome = render_failure(true, &BuildFailure { errors: vec![] });
+        let outcome = render_failure(true, &BuildFailure::default());
         let value: serde_json::Value = serde_json::from_str(&outcome.stdout).unwrap();
         assert_eq!(value["error"]["code"], "build_failed");
         assert_eq!(outcome.code, 1);
