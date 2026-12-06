@@ -10,7 +10,9 @@
 //! runs, the function is a worklet by its directive wherever the compiler puts it.
 //!
 //! The crate does not export its detection (`autoworkletization.rs` is a private module), so this file copies it
-//! (MIT licence) with no change of behaviour:
+//! with no change of behaviour. The copied code is under the MIT licence of the crate and of the Software Mansion
+//! plugin that it ports: the copyright and permission notice is in `crates/ferrobase-build/LICENSE-swc_react_native_worklets`.
+//! The copy:
 //! - `autoworkletization.rs`: `Callbacks`, `collect`, `collect_argument`, `effective_callee`, `callee_name`,
 //!   `has_optional_chain`, the `visit_call_expr` of `Callbacks`; the `DirectiveInjector` becomes [`Edits`], which
 //!   gives text insertions in place of an edit of the tree;
@@ -22,6 +24,16 @@
 //!
 //! The table test `worklet_directives_match_the_transform` (tests/native_swc.rs) pins the copy to the real
 //! transform: for each input, the transform's output on the marked text is its output on the source.
+//!
+//! At a version change of `swc_react_native_worklets`:
+//! 1. Diff `src/hooks.rs`, `src/gestures.rs`, `src/autoworkletization.rs`, `src/referenced_worklets.rs` and
+//!    `src/directives.rs` of the new version against the old one, and apply each change here.
+//! 2. Read the order of the passes in `WorkletsVisitor::visit_mut_module` and `visit_mut_script`
+//!    (`src/worklet_pass.rs`): the resolver, then `Definitions`, then `add_directives_to_known_callbacks`, after the
+//!    file directive and the worklet classes. A new pass before the detection must be here too.
+//! 3. Add a row to the table test for each new position, then run it.
+//! 4. Update the version in the first line of this header, the commit in the licence file, and `STEP_VERSION`
+//!    (`react_compiler/cache.rs`; its test says how).
 //!
 //! Positions and whether the transform follows a name there (`follow`):
 //! - a function hook's callback argument (`useAnimatedStyle(cb)`, `withTiming(v, c, cb)`, `runOnUI(cb)`, …): yes;

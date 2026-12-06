@@ -209,7 +209,7 @@ pub fn native_compile_for_tests(
 /// A `BuildError::NativeTransform` when `code` does not parse.
 #[doc(hidden)]
 pub fn worklet_directives_for_tests(id: &str, code: &str) -> Result<Option<String>, BuildError> {
-    native::swc::worklet_directives(id, id, code)
+    Ok(native::swc::worklet_directives(id, id, code)?.map(|(marked, _)| marked))
 }
 
 /// The view-config codegen of the native build, for the tests of the crate. `id` names the file in an

@@ -63,7 +63,7 @@ pub(crate) const CACHE_FORMAT: u32 = 1;
 /// `react_compiler.rs`, this file and `native/worklet_sites.rs`. The test `the_step_version_follows_the_source_of_the_step`
 /// (`tests/react_compiler_cache.rs`) records the hash of these files for each version, and fails when they change and
 /// this number does not.
-pub(crate) const STEP_VERSION: u32 = 1;
+pub(crate) const STEP_VERSION: u32 = 2;
 
 /// The start of the name of a temporary file of a write.
 const TEMP_PREFIX: &str = ".tmp-";

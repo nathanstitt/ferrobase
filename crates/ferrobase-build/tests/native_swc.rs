@@ -504,6 +504,77 @@ fn worklet_shape(name: &str, source: &str, worklets: usize) -> String {
     out
 }
 
+/// Fix round 3 of the review: a file that starts with a byte-order mark. SWC's source file drops the BOM, so an
+/// offset of the directive pass is an offset in the text with no BOM; each insertion must land where it does in a
+/// file with no BOM. Each case runs through `native::compile` and the whole hook; the worklet's code must be the
+/// body that the app wrote (the Allman case: a wrong insertion gives `() =>\n 'worklet'; {…}`, valid code with an
+/// arrow that returns the string).
+#[test]
+fn a_file_with_a_bom_gets_its_directives_in_place() {
+    let body = |line_end: &str, before: &str, allman: bool| {
+        let arrow = if allman { "() =>\n        {" } else { "() => {" };
+        format!(
+            "\u{feff}import Animated, {{ useAnimatedStyle, useSharedValue }} from 'react-native-reanimated'\n// {before}\nexport function Box({{ size }}: {{ size: number }}) {{\n    const width = useSharedValue(size)\n    const s = {arrow}\n        return {{ width: width.value }}\n    }}\n    const style = useAnimatedStyle(s)\n    return <Animated.View style={{style}} />\n}}\n"
+        )
+        .replace('\n', line_end)
+    };
+    let cases = [
+        ("BOM", body("\n", "box", false)),
+        ("BOM and CRLF", body("\r\n", "box", false)),
+        ("BOM and multi-byte text before the insertion", body("\n", "Größe 😀 der Box", false)),
+        ("BOM and Allman layout", body("\n", "box", true)),
+        ("BOM, CRLF, multi-byte text and Allman layout", body("\r\n", "Größe 😀", true)),
+    ];
+    let failed: Vec<String> = cases
+        .iter()
+        .filter_map(|(what, source)| {
+            let run = std::panic::catch_unwind(|| {
+                let out = worklet_shape("box.tsx", source, 1);
+                assert!(out.contains("width.value"), "the worklet lost its body:\n{out}");
+                let code = out.split("code: \"").nth(1).unwrap_or_default();
+                assert!(code.contains("width.value"), "the worklet's code is not the body that the app wrote:\n{out}");
+            });
+            run.err().map(|_| (*what).to_string())
+        })
+        .collect();
+    assert!(failed.is_empty(), "{} of {} cases fail: {failed:#?}", failed.len(), cases.len());
+}
+
+/// An error place of an SWC step does not count a BOM (SWC's source file drops it), as with no BOM.
+#[test]
+fn an_swc_error_place_does_not_count_a_bom() {
+    let source = "// @flow\nconst a = 1; const = 2\n";
+    for step in [strip_flow_for_tests, |id: &str, code: &str| worklets_for_tests(id, code, FIXTURE_WORKLETS)] {
+        let plain = step("app/a.js", source).unwrap_err().to_string();
+        assert!(plain.contains("line 2, column"), "{plain}");
+        assert_eq!(step("app/a.js", &format!("\u{feff}{source}")).unwrap_err().to_string(), plain);
+    }
+    let plain = worklet_directives_for_tests("app/a.js", "const a = 1; const = 2\n").unwrap_err().to_string();
+    assert!(plain.contains("line 1, column 20"), "{plain}");
+    assert_eq!(worklet_directives_for_tests("app/a.js", "\u{feff}const a = 1; const = 2\n").unwrap_err().to_string(), plain);
+}
+
+/// The report gives the places of the text that the app wrote: the directives that the native build inserts before
+/// the compiler (here 2 on the line of the diagnostic, before it, and a BOM and a multi-byte character before them)
+/// do not move a column. The report is the report of the same file with no pass (no worklets version).
+#[test]
+fn the_report_gives_places_in_the_text_that_the_app_wrote() {
+    let source = "\u{feff}import { useRef } from 'react'\nimport Animated, { useAnimatedStyle, useSharedValue } from 'react-native-reanimated'\nexport function Bad() {\n    const sv = useSharedValue(0)\n    const renders = useRef(0)\n    const a = useAnimatedStyle(() => ({ w: sv.value })); const b = useAnimatedStyle(() => { return { h: sv.value } }); const é = 'ü'; renders.current += 1\n    return <Animated.View style={[a, b]}>{renders.current}{é}</Animated.View>\n}\n";
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().canonicalize().unwrap();
+    let id = app.join("app/bad.tsx").display().to_string();
+    let (_, plain) = native_compile_for_tests(&app, &id, source, None).unwrap();
+    let (_, marked) = native_compile_for_tests(&app, &id, source, Some(FIXTURE_WORKLETS)).unwrap();
+    assert_eq!(plain.skipped_functions, 1, "the test needs a skipped function: {plain:?}");
+    let line = source.lines().nth(5).unwrap();
+    let column = u32::try_from(line[..line.find("renders.current").unwrap()].chars().count()).unwrap() + 1;
+    let diagnostic_columns: Vec<_> = plain.skipped[0].diagnostics.iter().filter(|d| d.line == 6).map(|d| d.column).collect();
+    assert!(diagnostic_columns.contains(&column), "the test reads the column of the ref write: {column}, {plain:?}");
+    assert_eq!((&marked.skipped, &marked.notes), (&plain.skipped, &plain.notes));
+    let marked_text = worklet_directives_for_tests(&id, source).unwrap().unwrap();
+    assert_eq!(marked_text.matches("'worklet';").count(), 2, "{marked_text}");
+}
+
 /// Point 1 of the review: a layout-animation callback that reads no value of the component. With function
 /// outlining, the compiler moves it to a module-level `_temp`, and the worklets transform does not follow a name in
 /// a `withCallback` argument: the callback would run on the UI thread as a plain function.
@@ -554,24 +625,57 @@ fn worklet_directives_match_the_transform() {
         ("layout animation, const (no follow)", "const cb = (f) => { go(f) }\nFadeIn.withCallback(cb)", 0),
         ("layout animation, not an animation", "Other.withCallback((f) => { go(f) })", 0),
         ("no position", "const f = () => { go() }\nf()", 0),
+        // Fix round 3: the kinds that the first table lacked.
+        ("scheduleOnUI", "scheduleOnUI(() => { go() })", 1),
+        ("runOnRuntime, index 1", "runOnRuntime(rt, () => { go() })", 1),
+        ("runOnRuntimeSync, index 1", "runOnRuntimeSync(rt, () => { go() })", 1),
+        ("runOnRuntimeAsync, index 1", "runOnRuntimeAsync(rt, () => { go() })", 1),
+        ("scheduleOnRuntime, index 1", "scheduleOnRuntime(rt, () => { go() })", 1),
+        ("runOnRuntimeSyncWithId, index 1", "runOnRuntimeSyncWithId(id, () => { go() })", 1),
+        ("scheduleOnRuntimeWithId, index 1", "scheduleOnRuntimeWithId(id, () => { go() })", 1),
+        ("runOnRuntime, index 0 is no position", "runOnRuntime(() => { go() })", 0),
+        ("withSpring", "withSpring(1, {}, (done) => { go(done) })", 1),
+        ("withDecay", "withDecay({}, (done) => { go(done) })", 1),
+        ("withRepeat", "withRepeat(a, 2, true, (done) => { go(done) })", 1),
+        ("object hook, object in a variable", "const handlers = { onScroll: (e) => { go(e) } }\nuseAnimatedScrollHandler(handlers)", 1),
+        ("object hook, a name as a value", "const h = (e) => { go(e) }\nuseAnimatedScrollHandler({ onScroll: h })", 1),
+        (
+            "object hook, getter and setter (the transform's error)",
+            "useAnimatedScrollHandler({ get onScroll() { return 1 }, set onEnd(v) { go(v) } })",
+            2,
+        ),
+        ("object hook, spread (the transform's error)", "useAnimatedScrollHandler({ ...other, onScroll: (e) => { go(e) } })", 1),
+        ("async function", "useAnimatedStyle(async () => { return {} })", 1),
+        ("generator function", "runOnUI(function* () { yield 1 })", 1),
+        ("default parameter", "useAnimatedStyle((a = 1) => { return { a } })", 1),
+        ("destructured parameter", "Gesture.Pan().onUpdate(({ x, y: [z] }) => { go(x, z) })", 1),
+        ("generic arrow, TypeScript", "useDerivedValue(<T,>(x?: T) => 1)", 1),
+        ("comments around the arrow", "useAnimatedStyle(() /* a */ => /* b */ ({ w: 1 }) /* c */)", 1),
+        ("sequence body", "useDerivedValue(() => (go(), 1))", 1),
+        ("Gesture.Simultaneous", "Gesture.Simultaneous(a, b).onEnd(() => { go() })", 1),
+        ("gesture chain in a variable (no position)", "const pan = Gesture.Pan()\npan.onUpdate(() => { go() })", 0),
+        ("sequence callee", "(0, useAnimatedStyle)(() => { return {} })", 1),
+        ("file directive", "function helper() { return 1 }\nuseAnimatedStyle(() => { return {} })", 1),
     ];
     for (what, body, marks) in cases {
         for name in ["app/case.tsx", "app/case.js"] {
-            // The two TypeScript cases are not JavaScript.
+            // The TypeScript cases are not JavaScript.
             if name.ends_with(".js") && (what.contains("typed") || what.contains("TypeScript")) {
                 continue;
             }
-            let source = format!("{head}{body}\n");
+            let directive = if what.contains("file directive") { "'worklet'\n" } else { "" };
+            let source = format!("{directive}{head}{body}\n");
             let marked = worklet_directives_for_tests(name, &source).unwrap();
             let Some(marked) = marked else {
                 assert_eq!(*marks, 0, "{what} ({name}): the pass marked nothing");
                 continue;
             };
             assert_eq!(marked.matches("'worklet';").count(), *marks, "{what} ({name}):\n{marked}");
-            let transformed = worklets_for_tests(name, &source, FIXTURE_WORKLETS).unwrap();
-            let after_marks = worklets_for_tests(name, &marked, FIXTURE_WORKLETS).unwrap();
+            // An error of the transform (a spread in an object hook) is the same error on the marked text.
+            let transform = |code: &str| worklets_for_tests(name, code, FIXTURE_WORKLETS).map_err(|e| e.to_string());
+            let (transformed, after_marks) = (transform(&source), transform(&marked));
             assert_eq!(after_marks, transformed, "{what} ({name}):\n{marked}");
-            assert_eq!(after_marks.matches("__workletHash =").count(), transformed.matches("__workletHash =").count());
+            assert_eq!(transformed.is_err(), what.contains("error"), "{what} ({name}): {transformed:?}");
         }
     }
 }

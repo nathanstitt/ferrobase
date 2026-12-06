@@ -677,9 +677,9 @@ struct Tally {
 }
 
 impl Tally {
-    fn add(&mut self, file: &str, source: &str, skipped: Vec<Skipped>, notes: Vec<Skipped>, opted_out: usize) {
-        self.skipped.extend(skipped.into_iter().map(|s| function(file, source, s)));
-        self.notes.extend(notes.into_iter().map(|s| function(file, source, s)));
+    fn add(&mut self, file: &str, source: &str, insertions: &Insertions, skipped: Vec<Skipped>, notes: Vec<Skipped>, opted_out: usize) {
+        self.skipped.extend(skipped.into_iter().map(|s| function(file, source, insertions, s)));
+        self.notes.extend(notes.into_iter().map(|s| function(file, source, insertions, s)));
         self.opted_out += u64::try_from(opted_out).unwrap_or(u64::MAX);
     }
 }
@@ -851,6 +851,16 @@ impl Step {
     /// [`BuildError::ReactCompilerOtherReact`] when the compiled module would import the runtime of another
     /// copy of React than the app's ([`Step::check_one_react`]).
     pub(crate) fn run(&self, id: &str, code: &str) -> Result<Option<Module>, BuildError> {
+        self.run_marked(id, code, &Insertions::default())
+    }
+
+    /// As [`Step::run`], for a text `code` into which a pass of the build inserted `insertions` (the native
+    /// `'worklet'` directives): the report gives each place in the text that the app wrote.
+    ///
+    /// # Errors
+    ///
+    /// As [`Step::run`].
+    pub(crate) fn run_marked(&self, id: &str, code: &str, insertions: &Insertions) -> Result<Option<Module>, BuildError> {
         if !self.is_source(id) {
             return Ok(None);
         }
@@ -875,12 +885,12 @@ impl Step {
                     }
                 };
                 tally.compiled += 1;
-                tally.add(&file, code, skipped, notes, opted_out);
+                tally.add(&file, code, insertions, skipped, notes, opted_out);
                 Ok(Some(Module { code: compiled, map }))
             }
             Outcome::Unchanged { skipped, notes, opted_out } => {
                 tally.unchanged += 1;
-                tally.add(&file, code, skipped, notes, opted_out);
+                tally.add(&file, code, insertions, skipped, notes, opted_out);
                 Ok(None)
             }
             Outcome::AlreadyCompiled => {
@@ -980,19 +990,56 @@ fn compile_on_own_stack(input: &Input<'_>) -> Result<Outcome, String> {
 }
 
 /// A function of the compiler's result as the report holds it.
-fn function(file: &str, source: &str, skipped: Skipped) -> SkippedFunction {
+fn function(file: &str, source: &str, insertions: &Insertions, skipped: Skipped) -> SkippedFunction {
+    let column = |line, column| insertions.original_column(line, char_column(source, line, column));
     let diagnostics: Vec<FunctionDiagnostic> = skipped
         .diagnostics
         .into_iter()
-        .map(|d| FunctionDiagnostic { line: d.line, column: char_column(source, d.line, d.column), reason: d.reason })
+        .map(|d| FunctionDiagnostic { line: d.line, column: column(d.line, d.column), reason: d.reason })
         .collect();
     SkippedFunction {
         file: file.to_string(),
         line: skipped.line,
-        column: char_column(source, skipped.line, skipped.column),
+        column: column(skipped.line, skipped.column),
         reason: diagnostics.first().map(|d| d.reason.clone()).unwrap_or_default(),
         name: skipped.name,
         diagnostics,
+    }
+}
+
+/// The text that a pass of the build inserted into a file before the compiler read it (the native `'worklet'`
+/// directives), so that the report can give each place in the text that the app wrote. An insertion has no line
+/// end, so the lines do not change; a column after an insertion on its line moves back by its length.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Insertions(Vec<Insertion>);
+
+/// One insertion: on line `line` (from 1), at the column `column` (from 1, in characters) of the text with the
+/// insertions, `len` characters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Insertion {
+    pub(crate) line: u32,
+    pub(crate) column: u32,
+    pub(crate) len: u32,
+}
+
+impl Insertions {
+    /// The insertions, in text order.
+    pub(crate) fn new(insertions: Vec<Insertion>) -> Self {
+        Self(insertions)
+    }
+
+    /// The column (from 1, in characters) in the text that the app wrote of the column `column` of line `line` of
+    /// the text with the insertions. A column inside an insertion is the place of the insertion. A place of 0
+    /// stays 0.
+    pub(crate) fn original_column(&self, line: u32, column: u32) -> u32 {
+        if line == 0 || column == 0 {
+            return column;
+        }
+        let mut shift = 0;
+        for insertion in self.0.iter().filter(|i| i.line == line && i.column <= column) {
+            shift += insertion.len.min(column - insertion.column);
+        }
+        column - shift
     }
 }
 

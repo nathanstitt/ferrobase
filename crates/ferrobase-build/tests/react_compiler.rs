@@ -765,3 +765,29 @@ async fn a_package_with_its_own_react_is_an_error_that_names_it() {
     let off = BuildOptions { react_compiler: ReactCompiler::Off, ..plain() };
     build_web(&app, &root_path.join("off"), &off).await.unwrap();
 }
+
+/// The compiler's source map of a file with a BOM counts the BOM as one column of the first line, and nothing else
+/// moves. That is the column in the map's source content: the build step puts the source with its BOM there
+/// (`module_map`), and Oxc's offsets count the BOM. (The report's places do not count it: they
+/// are for an editor.)
+#[test]
+fn a_bom_is_one_column_of_the_first_line_in_the_compilers_map() {
+    use ferrobase_react_compiler::{Input, Options, Outcome, Outlining, compile};
+    let text =
+        "export function A({ x }: { x: number }) { const y = x * 2; return <p>{y}</p> }\nexport function B() {\n    return <p>b</p>\n}\n";
+    let places = |source: &str| {
+        let options = Options { jsx_in_js: false, outlining: Outlining::On };
+        let Outcome::Compiled { map: Some(map), .. } = compile(&Input { name: "app/a.tsx", source, map: true, options }) else {
+            panic!("not compiled")
+        };
+        let map = oxc_sourcemap::SourceMap::from_json_string(&map).unwrap();
+        let mut places: Vec<_> =
+            map.get_tokens().filter(|t| t.get_source_id().is_some()).map(|t| (t.get_src_line(), t.get_src_col())).collect();
+        places.sort_unstable();
+        places
+    };
+    let plain = places(text);
+    assert!(plain.iter().any(|(line, column)| *line == 0 && *column > 0), "the test needs a place on the first line: {plain:?}");
+    let shifted: Vec<_> = plain.iter().map(|&(line, column)| (line, if line == 0 { column + 1 } else { column })).collect();
+    assert_eq!(places(&format!("\u{feff}{text}")), shifted);
+}

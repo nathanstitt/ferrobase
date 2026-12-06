@@ -348,7 +348,10 @@ const STEP_FILES: [&str; 3] = ["src/react_compiler.rs", "src/react_compiler/cach
 
 /// Each `STEP_VERSION` and the hash of [`STEP_FILES`] at that version, oldest first. Add a line for each new version;
 /// do not change a line.
-const STEP_RECORDED: &[(u32, &str)] = &[(1, "b47c3e6cdbed01fc445d9aa23827ba2e4f40645f033195742988ec70a88a17b7")];
+const STEP_RECORDED: &[(u32, &str)] = &[
+    (1, "b47c3e6cdbed01fc445d9aa23827ba2e4f40645f033195742988ec70a88a17b7"),
+    (2, "3d67d5da097dd7921df199adbd53b464f90b27cd8bae414ee6f1f0a055e9c1b6"),
+];
 
 /// SHA-256 over, for each file of [`STEP_FILES`] below `root`, its path and a line end, then the SHA-256 of its bytes
 /// in hex and a line end.

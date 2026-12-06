@@ -398,9 +398,11 @@ pub(crate) struct EnvUse {
     pub(crate) column: usize,
 }
 
-/// The line and column (from 1) of the byte `offset` of `source`.
+/// The line and column (from 1) of the byte `offset` of `source`. Oxc's offsets count a BOM at the start; the column
+/// does not (an editor does not show it).
 fn position(source: &str, offset: usize) -> (usize, usize) {
     let before = &source[..offset.min(source.len())];
+    let before = before.strip_prefix('\u{feff}').unwrap_or(before);
     let line = before.matches('\n').count() + 1;
     let column = before.rsplit('\n').next().map_or(0, |last| last.chars().count()) + 1;
     (line, column)
@@ -763,6 +765,9 @@ mod tests {
         assert_eq!(scan("const process = 1; process.x"), []);
         assert_eq!(scan("this is not javascript ("), []);
         assert_eq!(scan_env_uses("styles.css", "process.env"), []);
+        // A BOM is not a column of the first line; CRLF ends a line.
+        assert_eq!(scan("\u{feff}const a = process.env.A"), [named(Process, "A", 1, 11)]);
+        assert_eq!(scan("\u{feff}x\r\n  const a = process.env.B"), [named(Process, "B", 2, 13)]);
     }
 
     #[test]

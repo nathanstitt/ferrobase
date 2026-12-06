@@ -574,7 +574,10 @@ pub(crate) fn compile(
     }
     let marks = step.build().worklet_directives() && worklets_version.is_some() && swc::needs_worklets(id, code) && step.wants(id, code);
     let marked = if marks { swc::worklet_directives(&file(), id, code)? } else { None };
-    step.run(id, marked.as_deref().unwrap_or(code))
+    match marked {
+        Some((marked, insertions)) => step.run_marked(id, &marked, &insertions),
+        None => step.run(id, code),
+    }
 }
 
 /// Whether the native build reads the module `id` as Flow: the Flow strip's test, or a spec that is not
