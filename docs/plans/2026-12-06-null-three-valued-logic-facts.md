@@ -106,7 +106,7 @@ Result: no rule of the repository changes its result.
 
 Confirmed with `client/tests/null-facts.test.ts`. The rows are `a` (`t: 'x'`, `u: 'x'`, `n: 1`, `b: true`), `b` (`t: 'y'`, `u: 'z'`, `n: 5`, `b: false`) and `c` (each field `null`).
 
-The tests use `null` for "no value", as the server's rows do: a row from the server holds each field, with `null` for no value. A field can be `undefined` only in an optimistic row whose insert left the field out. Each fact of the table below holds on a local collection with no index and on one with `autoIndex: 'eager'` and `defaultIndexType: BasicIndex` (the options of `ferrobaseCollection`).
+The tests use `null` for "no value", as the server's rows do: a row from the server holds each field that the user can read, with `null` for no value. A field is absent (`undefined`) in the client's row when the user cannot read it (a field with a read rule), and for a short time when an optimistic update sets it to `undefined`. An optimistic insert gets null for each field that it leaves out (`filledRow` in `client/src/collection.ts`). Each fact of the table below holds on a local collection with no index and on one with `autoIndex: 'eager'` and `defaultIndexType: BasicIndex` (the options of `ferrobaseCollection`).
 
 The nine facts of the plan's table pass as the plan states (D1 and D8 hold), and four more facts too:
 
@@ -136,7 +136,7 @@ The nine facts of the plan's table pass as the plan states (D1 and D8 hold), and
 | `eq(m, 'v')` | `f` |
 | `not(eq(m, 'v'))` | none |
 
-The client translates `isNull` and `isUndefined` both to "is null" for the server, where a left-out field does not exist. Only an optimistic row can differ, until the server's row replaces it.
+The client translates `isNull` and `isUndefined` both to "is null" for the server. On the server a field is never left out, and a field that the user cannot read is null. So a field that the client's row does not hold differs. The main case is a hidden field: for `isNull(f)` the server sends a row where `f` is hidden, and the live query does not show it. For `not(isNull(f))`, the server does not send that row, but TanStack DB keeps it. `or(isNull(f), isUndefined(f))` gives the same rows on both sides (`isNull on a field that the user cannot read ...` in `client/tests/rules.test.ts`; README, "Known limits").
 
 Values of two kinds (decision D11):
 

@@ -47,8 +47,10 @@
 //    subtract multiply divide coalesce caseWhen` and the aggregates (query/builder/functions.ts,
 //    `operators`, line 635); there is no `ne` (it is `not(eq(..))`). The slice translates `eq gt gte
 //    lt lte and or not`, `isNull(field)` and `isUndefined(field)` as the node `{ isNull: field }` (core's
-//    cursor uses both, utils/cursor.ts; a hidden field is absent from the client's row and null to the
-//    server), and `inArray(field, [...])`, which is `Func { name: 'in', args: [PropRef,
+//    cursor uses both, utils/cursor.ts). A hidden field is absent from the client's row and null to the
+//    server, so `isNull` and `not(isNull)` of a hidden field do not give the same rows in TanStack DB and on
+//    the server; `or(isNull(f), isUndefined(f))` does (README, "Known limits"; tests/rules.test.ts). And
+//    `inArray(field, [...])`, which is `Func { name: 'in', args: [PropRef,
 //    Value] }` with the array as the Value's `value` (functions.ts, `inArray`, line 325). `not` of
 //    `isNull` is `{ f: { _is_null: false } }` in the frame. Every other
 //    function, a comparison operand that is not a field or a literal, a nested path, a field name
