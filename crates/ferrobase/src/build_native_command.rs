@@ -15,7 +15,7 @@ use std::{
 
 use ferrobase_build::{Bytecode, Cancel, Diagnostic, HermesCompiler, NativeOptions, NativeOutput, Platform};
 
-use crate::build_command::{BuildFailure, Limits, Step, render_failure, run_limited, time_limit};
+use crate::build_command::{BuildFailure, Interrupt, Limits, Step, render_failure, run_limited, time_limit};
 use crate::{hermesc, migrate::Outcome};
 
 /// The arguments of `ferrobase build-native`.
@@ -44,20 +44,28 @@ pub struct BuildNativeArgs {
 /// Runs the build and gives the text for stdout and stderr and the exit code.
 ///
 /// The embedded compiler is written to a temporary directory that lives for the command (the command
-/// has no data directory), and only when the build needs it.
+/// has no data directory), and only when the build needs it. SIGINT and SIGTERM are caught before that
+/// directory exists: they stop the build as a time limit does, and the directory is deleted on the way out.
 pub async fn run(args: &BuildNativeArgs) -> Outcome {
+    let interrupt = match Interrupt::listen() {
+        Ok(interrupt) => interrupt,
+        Err(error) => {
+            let message = format!("cannot catch SIGINT and SIGTERM: {error}");
+            return render_failure(args.json, &BuildFailure::one(Diagnostic::new("io_error", message)));
+        }
+    };
     if args.plain_js {
-        return run_with(args, None).await;
+        return run_with(args, None, interrupt).await;
     }
     if let Some(path) = &args.hermesc {
-        return run_with(args, Some(HermesCompiler { path: path.clone() })).await;
+        return run_with(args, Some(HermesCompiler { path: path.clone() }), interrupt).await;
     }
     let dir = match tempfile::tempdir() {
         Ok(dir) => dir,
         Err(error) => return install_failure(args.json, &anyhow::Error::from(error)),
     };
     match hermesc::install(dir.path()) {
-        Ok(compiler) => run_with(args, compiler).await,
+        Ok(compiler) => run_with(args, compiler, interrupt).await,
         Err(error) => install_failure(args.json, &error),
     }
 }
@@ -68,7 +76,7 @@ fn install_failure(json: bool, error: &anyhow::Error) -> Outcome {
 }
 
 /// The build with `compiler` (none: the binary has no compiler).
-async fn run_with(args: &BuildNativeArgs, compiler: Option<HermesCompiler>) -> Outcome {
+async fn run_with(args: &BuildNativeArgs, compiler: Option<HermesCompiler>, interrupt: Interrupt) -> Outcome {
     let bytecode = match (args.plain_js, compiler) {
         (true, _) => Bytecode::PlainJs,
         (false, Some(compiler)) => Bytecode::Hermes(compiler),
@@ -92,7 +100,7 @@ async fn run_with(args: &BuildNativeArgs, compiler: Option<HermesCompiler>) -> O
     };
     // The build crate reports no finer step, so a limit names this one.
     let step: Step = Arc::new(Mutex::new("building the native bundle"));
-    let limits = Limits { time: time_limit(args.time_limit_seconds), memory_mb: None };
+    let limits = Limits { time: time_limit(args.time_limit_seconds), memory_mb: None, interrupt: Some(interrupt) };
     match run_limited(limits, &step, &cancel, task).await {
         Ok(output) => render_output(args, &output),
         Err(failure) => render_failure(args.json, &failure),

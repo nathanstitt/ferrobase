@@ -101,12 +101,67 @@ pub(crate) fn time_limit(seconds: Option<f64>) -> Option<Duration> {
 }
 
 /// The limits of a build command.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Limits {
     /// The time limit of the whole command.
     pub time: Option<Duration>,
     /// The soft memory limit in MB.
     pub memory_mb: Option<u64>,
+    /// SIGINT and SIGTERM stop the build as a limit does (see [`Interrupt`]); none: the default action of the signals.
+    pub interrupt: Option<Interrupt>,
+}
+
+/// SIGINT and SIGTERM, caught from [`Interrupt::listen`] on: the process no longer ends at once on them, so that a
+/// command can stop its build and delete its temporary files first.
+#[derive(Debug, Clone)]
+pub(crate) struct Interrupt {
+    /// The name of the first signal that came (`SIGINT` or `SIGTERM`).
+    received: tokio::sync::watch::Receiver<Option<&'static str>>,
+}
+
+impl Interrupt {
+    /// Catches SIGINT and SIGTERM from now on, for the rest of the process.
+    ///
+    /// # Errors
+    ///
+    /// A signal handler that cannot be installed.
+    #[cfg(unix)]
+    pub(crate) fn listen() -> std::io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut int = signal(SignalKind::interrupt())?;
+        let mut term = signal(SignalKind::terminate())?;
+        let (sender, received) = tokio::sync::watch::channel(None);
+        tokio::spawn(async move {
+            let name = tokio::select! {
+                _ = int.recv() => "SIGINT",
+                _ = term.recv() => "SIGTERM",
+            };
+            let _ = sender.send(Some(name));
+            // The process keeps the handlers; later signals are caught and do nothing.
+            std::future::pending::<()>().await;
+        });
+        Ok(Self { received })
+    }
+
+    /// No signal is caught on this platform.
+    ///
+    /// # Errors
+    ///
+    /// None.
+    #[cfg(not(unix))]
+    pub(crate) fn listen() -> std::io::Result<Self> {
+        let (sender, received) = tokio::sync::watch::channel(None);
+        std::mem::forget(sender);
+        Ok(Self { received })
+    }
+
+    /// The name of the first signal, when it comes.
+    async fn wait(&mut self) -> &'static str {
+        match self.received.wait_for(Option::is_some).await {
+            Ok(name) => name.unwrap_or("a signal"),
+            Err(_) => std::future::pending().await,
+        }
+    }
 }
 
 /// How long a build task that a limit has stopped may take to finish its current synchronous section and
@@ -120,7 +175,7 @@ const UNWIND_GRACE: Duration = Duration::from_secs(1);
 /// Any error of the steps, or a limit that was passed.
 pub async fn build(args: &BuildArgs) -> Result<BuildReport, BuildFailure> {
     let started = std::time::Instant::now();
-    let limits = Limits { time: time_limit(args.time_limit_seconds), memory_mb: args.max_memory_mb };
+    let limits = Limits { time: time_limit(args.time_limit_seconds), memory_mb: args.max_memory_mb, interrupt: None };
     let step: Step = Arc::new(Mutex::new("loading the app"));
     let cancel = Cancel::new();
     let output = run_limited(limits, &step, &cancel, steps(args.clone(), step.clone(), cancel.clone())).await?;
@@ -141,11 +196,12 @@ pub async fn build(args: &BuildArgs) -> Result<BuildReport, BuildFailure> {
 /// token right before it replaces the output, in the same synchronous section, so the output is never changed
 /// after a limit was reported: either the cancel wins and the build ends with `Cancelled` (the staging
 /// directory is deleted), or the swap had begun, and the build's own result is the result of the command. A
-/// step that waits on a child process (the Hermes compiler) also waits on the token, and kills the child.
+/// step that waits on a child process (the Hermes compiler) also waits on the token, and kills the child. With
+/// `limits.interrupt`, a SIGINT or a SIGTERM stops the build in the same way (the code `interrupted`).
 ///
 /// # Errors
 ///
-/// Any error of the steps, or a limit that was passed.
+/// Any error of the steps, a limit that was passed, or a signal.
 pub(crate) async fn run_limited<T: Send + 'static>(
     limits: Limits,
     step: &Step,
@@ -167,7 +223,9 @@ pub(crate) async fn run_limited<T: Send + 'static>(
     enum Stopped {
         Time,
         Memory,
+        Signal(&'static str),
     }
+    let mut interrupt = limits.interrupt.clone();
     let outcome = {
         let deadline = async {
             match time_limit {
@@ -186,12 +244,19 @@ pub(crate) async fn run_limited<T: Send + 'static>(
                 None => std::future::pending().await,
             }
         };
+        let signal = async {
+            match interrupt.as_mut() {
+                Some(interrupt) => interrupt.wait().await,
+                None => std::future::pending().await,
+            }
+        };
         // The first branch wins a tie: a build that has finished is not a limit.
         tokio::select! {
             biased;
             result = &mut task => Ok(result),
             () = deadline => Err(Stopped::Time),
             () = watchdog => Err(Stopped::Memory),
+            name = signal => Err(Stopped::Signal(name)),
         }
     };
     let (finished, stopped) = match outcome {
@@ -217,6 +282,10 @@ pub(crate) async fn run_limited<T: Send + 'static>(
                 limits.memory_mb.unwrap_or(0),
                 MEMORY_SAMPLE.as_millis()
             ),
+        )),
+        Some(Stopped::Signal(name)) => BuildFailure::one(Diagnostic::new(
+            "interrupted",
+            format!("the build was stopped while {step_name}: the process got {name}; the output is as it was"),
         )),
         _ => BuildFailure::one(Diagnostic::new(
             "time_limit",

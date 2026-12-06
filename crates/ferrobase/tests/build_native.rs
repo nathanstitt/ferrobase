@@ -254,3 +254,51 @@ fn fingerprint_command_prints_the_value() {
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
     assert!(stdout(&output).is_empty());
 }
+
+/// Whether a directory below `tmp` holds the installed compiler (`<dir>/hermes/hermesc`).
+fn compiler_installed(tmp: &Path) -> bool {
+    std::fs::read_dir(tmp).unwrap().any(|entry| entry.unwrap().path().join("hermes/hermesc").is_file())
+}
+
+/// A SIGINT or a SIGTERM stops `build-native` as a time limit does (the code `interrupted`, the output as it was),
+/// and the temporary directory of the embedded compiler goes with it. The signal comes as soon as the compiler is
+/// installed; when the build has ended before it, the command ends normally, also with no directory left.
+#[test]
+fn a_signal_stops_the_build_and_leaves_no_temporary_compiler() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(work.path());
+    for signal in ["INT", "TERM"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = work.path().join(format!("native-{signal}"));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ferrobase"))
+            .args(["build-native", "--platform", "ios", "--json", "--app"])
+            .arg(&app)
+            .arg("--out")
+            .arg(&out)
+            .env_clear()
+            .env("PATH", empty_path_dir())
+            .env("TMPDIR", tmp.path())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = std::time::Instant::now();
+        while !compiler_installed(tmp.path()) && child.try_wait().unwrap().is_none() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(60), "the compiler was not installed");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let kill = Command::new("/bin/kill").arg(format!("-{signal}")).arg(child.id().to_string()).status().unwrap();
+        assert!(kill.success());
+        let output = child.wait_with_output().unwrap();
+        let left: Vec<_> = std::fs::read_dir(tmp.path()).unwrap().map(|e| e.unwrap().path()).collect();
+        assert!(left.is_empty(), "SIG{signal}: the command left {left:?} ({})", stderr(&output));
+        if output.status.code() == Some(0) {
+            continue;
+        }
+        assert_eq!(output.status.code(), Some(1), "SIG{signal}: {:?} {}", output.status, stderr(&output));
+        let value = json(&output);
+        assert_eq!(value["error"]["code"], "interrupted", "{value}");
+        assert!(value["error"]["message"].as_str().unwrap().contains(&format!("SIG{signal}")), "{value}");
+        assert!(!out.exists(), "SIG{signal}: an interrupted build wrote its output");
+    }
+}
