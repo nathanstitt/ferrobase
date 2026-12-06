@@ -227,3 +227,10 @@ pub fn needs_worklets_for_tests(id: &str, code: &str) -> bool {
 pub fn lower_block_scoping_for_tests(code: &str, minify: bool) -> Result<String, BuildError> {
     native::swc::lower_block_scoping(code, minify)
 }
+
+/// The options text of the React Compiler step, for the tests of the crate.
+#[doc(hidden)]
+#[must_use]
+pub fn react_compiler_options_for_tests() -> String {
+    ferrobase_react_compiler::options_text()
+}

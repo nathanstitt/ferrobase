@@ -1,0 +1,24 @@
+[package]
+name = "ferrobase-react-compiler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+# React Compiler (a Rust port), and the Oxc version that it needs. Rolldown uses Oxc 0.158: the two versions
+# share no type, so this crate takes text and gives text. No other crate of the workspace names these crates.
+oxc_react_compiler = "=0.143.0"
+oxc_allocator = "=0.143.0"
+oxc_parser = "=0.143.0"
+oxc_semantic = "=0.143.0"
+oxc_codegen = "=0.143.0"
+oxc_span = "=0.143.0"
+# The program's functions, to group the diagnostics by function.
+oxc_ast = "=0.143.0"
+oxc_ast_visit = "=0.143.0"
+# The type of the compiler's diagnostics.
+oxc_diagnostics = "=0.143.0"
+
+[lints]
+workspace = true
