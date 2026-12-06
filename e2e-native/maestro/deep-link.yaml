@@ -4,7 +4,11 @@ appId: ${APP_ID}
 - clearState
 - stopApp
 - openLink: "ferrobasefixture:///gesture"
-# iOS asks "Open in <app>?" for a custom URL scheme; Android opens the app directly.
+# iOS asks "Open in <app>?" for a custom URL scheme; Android opens the app directly. Wait until one of the two is on
+# the screen (a `when` is tested one time), then tap "Open" when it is the question.
+- extendedWaitUntil:
+    visible: "Open|ok:gesture"
+    timeout: 15000
 - runFlow:
     when:
         visible: "Open"

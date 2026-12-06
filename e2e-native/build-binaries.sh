@@ -37,6 +37,8 @@ OUT="$HERE/out/$PLATFORM"
 LOGS="$HERE/out/logs"
 FERROBASE="$REPO/target/debug/ferrobase"
 NEED_GB=18
+# shellcheck source=lib/record.sh
+source "$HERE/lib/record.sh"
 
 # macOS only: the iOS build needs Xcode, and the commands below use the macOS forms (df -g, plutil, codesign).
 # The Android half could run on Linux, but it is not tested there, so the script stops.
@@ -57,6 +59,10 @@ if [ "$PLATFORM" = android ]; then
     [ -n "${ANDROID_HOME:-}" ] || { echo "error: set ANDROID_HOME to the Android SDK" >&2; exit 1; }
 fi
 mkdir -p "$BIN" "$LOGS"
+# The binary record (lib/record.sh) is written last, after every check: a binary with no record is not usable by
+# run.sh, so a build that stops halfway cannot leave a binary that looks good.
+if [ "$PLATFORM" = ios ]; then RECORD="$BIN/Fixture-release.app.record"; else RECORD="$BIN/fixture-release.apk.record"; fi
+rm -f "$RECORD"
 
 step() { echo "== $*"; }
 
@@ -197,5 +203,8 @@ rm -rf node_modules
 pnpm install --frozen-lockfile
 AFTER=$(env PATH=/usr/bin:/bin "$FERROBASE" fingerprint --app "$FIXTURE" --platform "$PLATFORM")
 [ "$AFTER" = "$RV" ] || { echo "error: the fingerprint changed from $RV to $AFTER" >&2; exit 1; }
+binary_record "$PLATFORM" "$RV" "$OUT" > "$RECORD.tmp"
+mv "$RECORD.tmp" "$RECORD"
+echo "record: $RECORD ($(grep -c . "$RECORD") lines)"
 du -sh "$DST" | sed 's/^/size: /'
 echo "$PLATFORM: $DST runtimeVersion=$RV bundleId=$BUNDLE_ID"

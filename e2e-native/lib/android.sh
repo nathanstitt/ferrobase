@@ -2,10 +2,14 @@
 # Android parts of check-native.sh and q6-device.sh.
 #
 # Device: the running emulator (FERROBASE_E2E_ANDROID_SERIAL, default the first `emulator-*` of `adb devices`), or
-# else the AVD FERROBASE_E2E_AVD (default Medium_Phone), started with no window and stopped at the end.
+# else the AVD FERROBASE_E2E_AVD (default Medium_Phone) on port FERROBASE_E2E_EMULATOR_PORT (default 5554), started
+# with no window and stopped at the end.
 
-ANDROID_BINARY="$HERE/bin/fixture-release.apk"
+BINARY="$HERE/bin/fixture-release.apk"
+RECORD="$BINARY.record"
 ANDROID_AVD="${FERROBASE_E2E_AVD:-Medium_Phone}"
+# The end of the app's process in the stream (the ActivityManager line, or a Java crash).
+APP_END_PATTERN="Process ${APP_ID//./\\.} \\(pid [0-9]+\\) has died|FATAL EXCEPTION"
 
 platform_tools() {
     [ -n "${ANDROID_HOME:-}" ] || fail_setup "set ANDROID_HOME to the Android SDK"
@@ -15,58 +19,52 @@ platform_tools() {
     BUILD_TOOLS="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
     [ -x "$BUILD_TOOLS/aapt2" ] && [ -x "$BUILD_TOOLS/zipalign" ] && [ -x "$BUILD_TOOLS/apksigner" ] \
         || fail_setup "no aapt2, zipalign or apksigner in $BUILD_TOOLS"
+    # zipalign with no arguments prints its usage and exits 2: read the text, not the exit.
+    local usage
+    usage=$("$BUILD_TOOLS/zipalign" 2>&1 || true)
+    grep -q -- '-P <pagesize_kb>' <<< "$usage" \
+        || fail_setup "$BUILD_TOOLS/zipalign has no -P (16 KB pages of .so files): install build-tools 35 or newer"
     KEYSTORE="$FIXTURE/android/app/debug.keystore"
     [ -f "$KEYSTORE" ] || fail_setup "no $KEYSTORE (One's prebuild writes it): run e2e-native/build-binaries.sh android"
 }
 
 adb_device() { "$ADB" -s "$DEVICE" "$@"; }
 
-# The binary's resources (aapt2), once.
-apk_resources() {
-    [ -f "$RUN/apk-resources.txt" ] || "$BUILD_TOOLS/aapt2" dump resources "$ANDROID_BINARY" > "$RUN/apk-resources.txt"
-}
-
 # The binary's runtime version (the string resource one_updates_runtime_version), or nothing when it is missing.
 binary_runtime_version() {
-    [ -f "$ANDROID_BINARY" ] || return 0
-    apk_resources
+    [ -f "$BINARY" ] || return 0
+    "$BUILD_TOOLS/aapt2" dump resources "$BINARY" > "$RUN/apk-resources.txt" || return 1
     grep -A1 "string/one_updates_runtime_version" "$RUN/apk-resources.txt" | sed -n 's/.*"\(.*\)".*/\1/p' | head -1
 }
 
-# The assets of the build are resources of the APK (drawable-<density>/ and raw/): they cannot go into a copy, so
-# each one must be in the binary. Prints the first one that is missing.
-binary_stale_assets() {
-    local bundle="$1" asset kind
-    apk_resources
-    for asset in "$bundle"/drawable-*/* "$bundle"/raw/*; do
-        [ -e "$asset" ] || continue
-        kind=drawable
-        [ "$(basename "$(dirname "$asset")")" = raw ] && kind=raw
-        grep -q " $kind/$(basename "${asset%.*}")$" "$RUN/apk-resources.txt" || { echo "$kind/$(basename "$asset")"; return 0; }
-    done
-}
-
 # prepare_binary <build-native out dir> <bundle id>: a copy of the release APK with the new bundle and an embedded
-# manifest whose id is the bundle id, both stored (not compressed), aligned and signed with the debug keystore.
+# manifest whose id is the bundle id, both stored (not compressed), aligned (16 KB pages for the .so files) and signed
+# with the debug keystore. Each step is checked here (the caller runs this in a `||` list, where `set -e` does not
+# act), and the result is compared with the build output.
 prepare_binary() {
     local bundle="$1" id="$2"
     local work="$RUN/apk"
-    rm -rf "$work" && mkdir -p "$work/assets"
-    cp "$bundle/bundle.hbc" "$work/assets/index.android.bundle"
-    unzip -p "$ANDROID_BINARY" assets/one-updates-embedded.json > "$work/embedded.json"
-    python3 -I - "$work/embedded.json" "$id" "$work/assets/one-updates-embedded.json" <<'PY'
+    rm -rf "$work" && mkdir -p "$work/assets" || return 1
+    cp "$bundle/bundle.hbc" "$work/assets/index.android.bundle" || return 1
+    unzip -p "$BINARY" assets/one-updates-embedded.json > "$work/embedded.json" || return 1
+    python3 -I - "$work/embedded.json" "$id" "$work/assets/one-updates-embedded.json" <<'PY' || return 1
 import json, sys
 source, bundle_id, target = sys.argv[1:]
 manifest = json.load(open(source))
 manifest['id'] = bundle_id
 open(target, 'w').write(json.dumps(manifest, separators=(',', ':')))
 PY
-    cp "$ANDROID_BINARY" "$RUN/fixture.apk"
-    (cd "$work" && zip -q -0 "$RUN/fixture.apk" assets/index.android.bundle assets/one-updates-embedded.json)
+    cp "$BINARY" "$RUN/fixture.apk" || return 1
+    (cd "$work" && zip -q -0 "$RUN/fixture.apk" assets/index.android.bundle assets/one-updates-embedded.json) || return 1
     INSTALL_APK="$RUN/fixture-aligned.apk"
-    "$BUILD_TOOLS/zipalign" -f 4 "$RUN/fixture.apk" "$INSTALL_APK"
-    "$BUILD_TOOLS/apksigner" sign --ks "$KEYSTORE" --ks-pass pass:android "$INSTALL_APK"
-    unzip -p "$INSTALL_APK" assets/index.android.bundle | cmp - "$bundle/bundle.hbc"
+    "$BUILD_TOOLS/zipalign" -P 16 -f 4 "$RUN/fixture.apk" "$INSTALL_APK" || return 1
+    "$BUILD_TOOLS/zipalign" -c -P 16 4 "$INSTALL_APK" > /dev/null || { echo "zipalign -c -P 16 4 fails on the copy" >&2; return 1; }
+    "$BUILD_TOOLS/apksigner" sign --ks "$KEYSTORE" --ks-pass pass:android "$INSTALL_APK" || return 1
+    unzip -p "$INSTALL_APK" assets/index.android.bundle | cmp - "$bundle/bundle.hbc" \
+        || { echo "the APK copy does not hold this run's bundle.hbc" >&2; return 1; }
+    local got
+    got=$(unzip -p "$INSTALL_APK" assets/one-updates-embedded.json | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["id"])') || return 1
+    [ "$got" = "$id" ] || { echo "the embedded manifest id is $got, not $id" >&2; return 1; }
 }
 
 device_start() {
@@ -77,6 +75,9 @@ device_start() {
     if [ -n "$serial" ]; then
         DEVICE="$serial"
         STARTED_DEVICE=0
+        "$ADB" -s "$DEVICE" wait-for-device
+        [ "$("$ADB" -s "$DEVICE" shell getprop sys.boot_completed | tr -d '\r')" = 1 ] \
+            || fail_setup "$DEVICE has not completed its boot (sys.boot_completed is not 1)"
         return 0
     fi
     "$ANDROID_HOME/emulator/emulator" -list-avds | grep -qx "$ANDROID_AVD" \
@@ -89,8 +90,9 @@ device_start() {
     EMULATOR_PID=$!
     STARTED_DEVICE=1
     DEVICE="emulator-$port"
-    # The emulator writes `Boot completed in <n> ms` to its log when the guest has set sys.boot_completed: wait for
-    # that line (a file event; the wait fails when the emulator ends first), then the property must be 1.
+    # adb gives no wait for a property. The emulator itself waits for the guest's sys.boot_completed and then writes
+    # `Boot completed in <n> ms`: that line is the completion event (read as a file event; the wait fails when the
+    # emulator ends first). Then adb must reach the device and the property must be 1.
     python3 -I "$HERE/lib/assert-log.py" wait "$RUN/emulator.log" 0 '\| Boot completed in ' "$EMULATOR_PID" > /dev/null \
         || fail_setup "the emulator ended before its boot completed (see $RUN/emulator.log)"
     "$ADB" -s "$DEVICE" wait-for-device
@@ -109,16 +111,26 @@ install_clean() {
     adb_device install "$INSTALL_APK" > /dev/null
 }
 
-# The app's log lines: console.error is the logcat tag ReactNativeJS; React Native's own errors are ReactNative and
-# a crash is AndroidRuntime.
+# The app's log lines: console.error is the logcat tag ReactNativeJS; React Native's own errors are ReactNative, a
+# crash is AndroidRuntime, and the end of the app's process is an ActivityManager line.
 stream_start() {
     adb_device logcat -c
-    adb_device logcat -v brief ReactNativeJS:V ReactNative:V AndroidRuntime:V '*:S' > "$1" 2> "$1.err" &
+    adb_device logcat -v brief ReactNativeJS:V ReactNative:V AndroidRuntime:V ActivityManager:I '*:S' > "$1" 2> "$1.err" &
     STREAM_PID=$!
 }
 
-# logcat reads the log buffer from its start (cleared above), so no app line is lost before it runs.
-stream_ready() { :; }
+# runner_log_argv <text>: sets RUNNER_ARGV to the command that writes one line `e2e-runner <text>` into the device
+# log (tag ReactNativeJS, so the stream shows it; the device's shell gets the text quoted).
+runner_log_argv() {
+    RUNNER_ARGV=("$ADB" -s "$DEVICE" shell log -t ReactNativeJS -p i "'e2e-runner $1'")
+}
+runner_log() {
+    runner_log_argv "$1"
+    "${RUNNER_ARGV[@]}"
+}
+
+# The device has its own process ids; the end of the app shows in the stream (APP_END_PATTERN) instead.
+app_pid() { :; }
 
 appearance() {
     local night=no

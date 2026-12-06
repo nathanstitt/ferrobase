@@ -11,16 +11,21 @@ export const log = (message: string) => console.error(`[fixture] ${message}`)
 // where a missing `process` would throw. Ferrobase warns about it (`env_not_public`); the runner expects that warning.
 export const unsetEnv = String(process.env.FIXTURE_NOT_SET)
 
+// The identity of the bundle that runs: e2e-native/run.sh gives each build a new value, which the build inlines into
+// the code (a public env value), and checks the value in the start line. An app copy that runs another bundle logs
+// another value. A build without the value (build-binaries.sh) logs `undefined`.
+const buildNonce = String(process.env.FERROBASE_PUBLIC_E2E_NONCE)
+
 let started = false
 // One line at each start of a JS context. On an embedded launch, updateId is the `id` of the embedded manifest,
-// which build-binaries.sh sets to the bundle id of `ferrobase build-native`.
+// which build-binaries.sh and run.sh set to the bundle id of `ferrobase build-native`.
 export function logStart() {
     if (started) return
     started = true
     const u = One.Updates
     log(
         `start updateId=${String(u.updateId)} embedded=${String(u.isEmbeddedLaunch)} ` +
-            `runtimeVersion=${String(u.runtimeVersion)} hbc=${String(bytecodeVersion)}`,
+            `runtimeVersion=${String(u.runtimeVersion)} hbc=${String(bytecodeVersion)} nonce=${buildNonce}`,
     )
     log(`env FIXTURE_NOT_SET=${unsetEnv}`)
 }

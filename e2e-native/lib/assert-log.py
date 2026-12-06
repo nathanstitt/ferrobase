@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
 """assert-log.py — the app log checks of e2e-native/run.sh (port of spike/tools/q6-assert.py).
 
-  assert-log.py ready <stream file> <pid>
-      Waits until the stream file has its first line (the log tool writes it when it reads the log). Exit 1 when
-      the process <pid> (the log tool) ends first.
-  assert-log.py wait <stream file> <after line> <regex> <pid>
+  assert-log.py ready <stream file> <log tool pid> <regex> -- <writer command>...
+      Runs the writer command (it writes a line into the device log) and waits until the stream shows a line that
+      matches <regex>; while the stream does not show one, it runs the writer again each time the writer has ended
+      (a log tool that has not yet connected loses the line). Prints the number of writes. Exit 1 when the log tool
+      ends first or the writer fails.
+  assert-log.py wait <stream file> <after line> <regex> <log tool pid> [--until <regex>] [--until-after <line>]
+                     [--app-pid <pid>]
       Waits until a line after line number <after line> (counted from 1) matches <regex>, and prints its line
-      number. Exit 1 when the process <pid> ends first. The wait is on file events (kqueue), not a poll: a line
-      that the app wrote is read as soon as the log tool writes it.
+      number (exit 0). The wait is on events (kqueue: the file grows, a process ends), with no time limit. It also
+      ends, and prints the last line number it read, when a line matches the --until regex first (exit 4: the
+      runner writes such a marker into the log after the step's flow has ended, so a missing line cannot make the
+      wait last for ever; --until-after: only lines after that line number count for --until), when the app's
+      process ends (exit 5), or when the log tool ends (exit 1).
   assert-log.py slice <stream file> <after line> <to line> <out file>
       Writes the app messages of lines after <after line> up to <to line> (included) to <out file>.
   assert-log.py check <step> <messages file> <check>...
-      Checks one step's messages. Prints one line for each check (`  ok   <step>: ...` or `  FAIL <step>: ...`);
-      exit 1 when one fails.
+      Checks one step's messages. Prints one line for each check (`  ok   <step>: ...` or `  FAIL <step>: ...`;
+      `asset-scale` prints three); exit 0 when all pass, 3 when one fails. Any other exit (a Python error exits 1)
+      means that the checks were not all evaluated.
 
 A message is the text of a log line from the app's tag on (`[fixture...] ` or `Q6 `); a line with no such tag
 (a system or crash line) is kept whole.
@@ -35,6 +42,7 @@ import json
 import os
 import re
 import select
+import subprocess
 import sys
 
 TAG = re.compile(r'(\[fixture[a-z-]*\] |Q6 )')
@@ -50,54 +58,121 @@ def read_lines(path):
         return handle.read().split('\n')[:-1]  # the last part has no line feed yet
 
 
-def wait_for(path, pid, test):
-    """Calls test(lines) at each change of the file until it gives a result; None when the process ends first."""
+def wait_for(path, pids, test):
+    """Calls test(lines) at each change of the file until it gives a result. Returns (result, None), or
+    (None, pid) when one of the processes `pids` ends first (the file is read one more time then)."""
     queue = select.kqueue()
     fd = os.open(path, os.O_RDONLY)
     try:
-        events = [
-            select.kevent(fd, select.KQ_FILTER_VNODE, select.KQ_EV_ADD | select.KQ_EV_CLEAR, select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND),
-            select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD | select.KQ_EV_ONESHOT, select.KQ_NOTE_EXIT),
-        ]
-        try:
-            queue.control(events, 0)
-        except ProcessLookupError:
-            result = test(read_lines(path))
-            return result
+        queue.control([select.kevent(fd, select.KQ_FILTER_VNODE, select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                                     select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND)], 0)
+        ended = None
+        for pid in pids:
+            try:
+                queue.control([select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                                             select.KQ_NOTE_EXIT)], 0)
+            except ProcessLookupError:
+                ended = pid
         while True:
             result = test(read_lines(path))
             if result is not None:
-                return result
-            fired = queue.control(None, 4)  # blocks until the file grows or the process ends
-            if any(e.filter == select.KQ_FILTER_PROC for e in fired):
-                return test(read_lines(path))
+                return result, None
+            if ended is not None:
+                return None, ended
+            # Blocks until the file grows or a process ends; no time limit.
+            for event in queue.control(None, 4):
+                if event.filter == select.KQ_FILTER_PROC:
+                    ended = event.ident
     finally:
         os.close(fd)
         queue.close()
 
 
-def cmd_ready(path, pid):
-    found = wait_for(path, int(pid), lambda lines: True if lines else None)
-    if found is None:
-        print(f'the log tool (pid {pid}) ended before it wrote a line to {path}', file=sys.stderr)
-        sys.exit(1)
+def cmd_ready(path, log_pid, pattern, separator, *writer):
+    """The stream is ready when it shows a line that the writer command put into the device log. A log tool that
+    has not yet connected loses that line (iOS `log stream` has no backlog), so the writer runs again each time it
+    has ended and the line is not in the stream: each new write follows the end of the last (a process event)."""
+    if separator != '--' or not writer:
+        print(__doc__, file=sys.stderr)
+        sys.exit(2)
+    log_pid = int(log_pid)
+    regex = re.compile(pattern)
+    queue = select.kqueue()
+    fd = os.open(path, os.O_RDONLY)
+    writes = 0
+    try:
+        queue.control([select.kevent(fd, select.KQ_FILTER_VNODE, select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                                     select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND),
+                       select.kevent(log_pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                                     select.KQ_NOTE_EXIT)], 0)
+        writer_process = None
+        while True:
+            if any(regex.search(line) for line in read_lines(path)):
+                print(writes)
+                return
+            if writer_process is None:
+                writer_process = subprocess.Popen(writer, stdout=subprocess.DEVNULL)
+                writes += 1
+                queue.control([select.kevent(writer_process.pid, select.KQ_FILTER_PROC,
+                                             select.KQ_EV_ADD | select.KQ_EV_ONESHOT, select.KQ_NOTE_EXIT)], 0)
+            for event in queue.control(None, 4):
+                if event.filter != select.KQ_FILTER_PROC:
+                    continue
+                if event.ident == log_pid:
+                    print(f'the log tool (pid {log_pid}) ended before it showed the line /{pattern}/', file=sys.stderr)
+                    sys.exit(1)
+                if writer_process.wait() != 0:
+                    print(f'the writer {writer} failed (exit {writer_process.returncode})', file=sys.stderr)
+                    sys.exit(1)
+                writer_process = None
+    finally:
+        os.close(fd)
+        queue.close()
 
 
-def cmd_wait(path, after, pattern, pid):
+# The exit codes of `wait`.
+WAIT_FOUND, WAIT_LOG_TOOL_ENDED, WAIT_UNTIL_FIRST, WAIT_APP_ENDED = 0, 1, 4, 5
+
+
+def cmd_wait(path, after, pattern, log_pid, *options):
     after = int(after)
     regex = re.compile(pattern)
+    until = None
+    until_after = after
+    app_pid = None
+    rest = list(options)
+    while rest:
+        option = rest.pop(0)
+        if option == '--until':
+            until = re.compile(rest.pop(0))
+        elif option == '--until-after':
+            until_after = int(rest.pop(0))
+        elif option == '--app-pid':
+            app_pid = int(rest.pop(0))
+        else:
+            print(f'unknown option {option}', file=sys.stderr)
+            sys.exit(2)
 
     def test(lines):
         for number in range(after + 1, len(lines) + 1):
             if regex.search(lines[number - 1]):
-                return number
+                return ('found', number)
+            if until and number > until_after and until.search(lines[number - 1]):
+                return ('until', number)
         return None
 
-    found = wait_for(path, int(pid), test)
-    if found is None:
-        print(f'the log tool (pid {pid}) ended before a line matched /{pattern}/', file=sys.stderr)
-        sys.exit(1)
-    print(found)
+    pids = [int(log_pid)] + ([app_pid] if app_pid else [])
+    result, ended = wait_for(path, pids, test)
+    if result is not None:
+        kind, number = result
+        print(number)
+        sys.exit(WAIT_FOUND if kind == 'found' else WAIT_UNTIL_FIRST)
+    print(len(read_lines(path)))
+    if ended == app_pid:
+        print(f'the app (pid {app_pid}) ended before a line matched /{pattern}/', file=sys.stderr)
+        sys.exit(WAIT_APP_ENDED)
+    print(f'the log tool (pid {log_pid}) ended before a line matched /{pattern}/', file=sys.stderr)
+    sys.exit(WAIT_LOG_TOOL_ENDED)
 
 
 def cmd_slice(path, after, to, out):
@@ -176,7 +251,11 @@ def cmd_check(step, path, checks):
             report(size_ok, f'the loaded pixel is {loaded["w"]}x{loaded["h"]} (want {10 * want}x{10 * want}, the @{want}x file)')
         else:
             report(False, f'unknown check {check}')
-    return 1 if failed else 0
+    return CHECK_FAILED if failed else 0
+
+
+# The exit code of `check` when every check was evaluated and one failed (a Python error exits 1).
+CHECK_FAILED = 3
 
 
 def main():
