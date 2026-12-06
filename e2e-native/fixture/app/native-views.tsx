@@ -1,0 +1,75 @@
+// React Native and react-native-screens components whose JS is a `codegenNativeComponent`
+// spec. Ferrobase's view-config codegen gives each one its static view config in the bundle.
+// Each component is in its own error boundary: the screen shows `ok:<name>` or `err:<name>`.
+import { Component, type ReactNode, useEffect, useState } from 'react'
+import { ActivityIndicator, Modal, RefreshControl, SafeAreaView, ScrollView, Switch, Text, View } from 'react-native'
+import { Screen, ScreenContainer } from 'react-native-screens'
+
+class Probe extends Component<{ name: string; children: ReactNode }, { error?: string }> {
+    state: { error?: string } = {}
+    static getDerivedStateFromError(error: Error) {
+        return { error: String(error?.message ?? error) }
+    }
+    componentDidCatch(error: Error) {
+        console.error(`[fixture-native-views] err:${this.props.name}: ${error?.message}`)
+    }
+    render() {
+        if (this.state.error) return <Text testID={`nv-${this.props.name}`}>{`err:${this.props.name}`}</Text>
+        return (
+            <View>
+                {this.props.children}
+                <Text testID={`nv-${this.props.name}`}>{`ok:${this.props.name}`}</Text>
+            </View>
+        )
+    }
+}
+
+export default function NativeViews() {
+    const [on, setOn] = useState(false)
+    // The open modal covers the screen (on Android it is its own window), so it closes after 3 s,
+    // and its onShow callback leaves a mark on the screen.
+    const [modalOpen, setModalOpen] = useState(true)
+    const [shown, setShown] = useState(false)
+    useEffect(() => {
+        const timer = setTimeout(() => setModalOpen(false), 3000)
+        return () => clearTimeout(timer)
+    }, [])
+    return (
+        <View style={{ flex: 1, paddingTop: 60 }}>
+            <Probe name="switch">
+                <Switch value={on} onValueChange={setOn} />
+            </Probe>
+            <Probe name="spinner">
+                <ActivityIndicator color="#ff0000" />
+            </Probe>
+            <Probe name="refresh">
+                <ScrollView style={{ height: 40 }} refreshControl={<RefreshControl refreshing={false} tintColor="#00ff00" />}>
+                    <Text>scroll</Text>
+                </ScrollView>
+            </Probe>
+            <Probe name="safearea">
+                <SafeAreaView style={{ height: 20 }} />
+            </Probe>
+            <Probe name="screens">
+                <ScreenContainer style={{ height: 40 }}>
+                    <Screen activityState={2} style={{ flex: 1 }}>
+                        <Text>in screen</Text>
+                    </Screen>
+                </ScreenContainer>
+            </Probe>
+            <Probe name="modal">
+                <Modal visible={false} transparent animationType="none">
+                    <Text>in modal</Text>
+                </Modal>
+            </Probe>
+            <Probe name="modal-open">
+                <Text>{shown ? 'modal:onShow' : 'modal:notShown'}</Text>
+                <Modal visible={modalOpen} transparent animationType="none" onShow={() => setShown(true)}>
+                    <View style={{ marginTop: 600, alignItems: 'center' }}>
+                        <Text>modal:shown</Text>
+                    </View>
+                </Modal>
+            </Probe>
+        </View>
+    )
+}

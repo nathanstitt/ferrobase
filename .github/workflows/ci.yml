@@ -35,6 +35,9 @@ jobs:
             # uniwind and Tailwind for the uniwind adapter check in crates/ferrobase-build/tests/tailwind.rs (and its browser test).
             - run: pnpm install --frozen-lockfile
               working-directory: crates/ferrobase-build/tests/fixture-uniwind
+            # The native e2e fixture, for its bundle test in crates/ferrobase-build/tests/native.rs. CI builds no native binary.
+            - run: pnpm install --frozen-lockfile
+              working-directory: e2e-native/fixture
             - run: cargo test --workspace
             - run: cargo build --release -p ferrobase
             # The web build of a generated app of 300 routes (new process for each build): prints the times, the peak memory

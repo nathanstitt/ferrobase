@@ -4,7 +4,9 @@ mod generate_app;
 
 use std::path::{Path, PathBuf};
 
-use ferrobase_build::{BuildError, Bytecode, Cancel, NativeOptions, Platform, build_native};
+use ferrobase_build::{
+    BYTECODE_VERSION, BuildError, Bytecode, Cancel, HermesCompiler, NativeOptions, Platform, build_native, bytecode_version,
+};
 use generate_app::{KIND_ROUTES, Spec, generate_app as write_app, link_node_modules};
 
 /// The first line of the prelude (`src/native/prelude.js`).
@@ -363,4 +365,89 @@ async fn web_only_condition_is_not_used() {
     let code = bundle(&app, &options(Platform::Ios)).await.unwrap();
     assert!(code.contains("MARKER_COND_NATIVE"));
     assert!(!code.contains("MARKER_COND_WEB"));
+}
+
+/// The native e2e fixture (`e2e-native/fixture`), with the `node_modules` of a clean install.
+fn fixture() -> PathBuf {
+    let app = repo_root().join("e2e-native/fixture");
+    assert!(
+        app.join("node_modules/react-native-gesture-handler/package.json").is_file(),
+        "the native fixture has no node_modules; run `pnpm install --frozen-lockfile` in e2e-native/fixture/"
+    );
+    app
+}
+
+/// Whether `code` still calls `codegenNativeComponent` with a component name: the call of a spec file
+/// that did not get its static view config (`codegenNativeComponent("X")` or
+/// `(0, codegenNativeComponent_default)("X")`).
+fn has_spec_call(code: &str) -> bool {
+    code.match_indices("codegenNativeComponent").any(|(at, word)| {
+        let rest = code[at + word.len()..].trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+        let rest = rest.strip_prefix(')').unwrap_or(rest);
+        rest.strip_prefix('(').is_some_and(|args| args.trim_start().starts_with(['"', '\'', '`']))
+    })
+}
+
+#[test]
+fn the_spec_call_check_finds_each_form() {
+    assert!(has_spec_call("codegenNativeComponent(\"RCTSwitch\")"));
+    assert!(has_spec_call("(0, codegenNativeComponent_default)( 'RNSScreen', {})"));
+    assert!(!has_spec_call("init_codegenNativeComponent();"));
+    assert!(!has_spec_call("function codegenNativeComponent(componentName, options) {"));
+}
+
+#[tokio::test]
+async fn fixture_bundle_builds_for_each_platform() {
+    let app = fixture();
+    // One's `prebuild` and its native bundle phases patch files in node_modules in place and keep the old
+    // file as `*.vxrn.original`. The build must not depend on them: this test reads a clean install.
+    let patched: Vec<_> = walkdir::WalkDir::new(app.join("node_modules"))
+        .into_iter()
+        .map(Result::unwrap)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".vxrn.original"))
+        .map(|e| e.path().display().to_string())
+        .collect();
+    assert!(
+        patched.is_empty(),
+        "e2e-native/fixture/node_modules is not a clean install (remove it and run `pnpm install --frozen-lockfile`): {patched:?}"
+    );
+    let hermesc = repo_root().join("target/hermesc/hermesc");
+    assert!(hermesc.is_file(), "no Hermes compiler at {}; run tools/build-hermesc.sh", hermesc.display());
+    // `ferrobase.nativeAppName` of package.json must be the native app name that One's prebuild reads.
+    let vite_config = std::fs::read_to_string(app.join("vite.config.ts")).unwrap();
+    assert!(vite_config.contains("name: 'Fixture',"), "vite.config.ts: native.app.name is not 'Fixture'");
+    for platform in [Platform::Ios, Platform::Android] {
+        let name = platform.as_str();
+        let work = tempfile::tempdir().unwrap();
+        let hbc = work.path().join("hbc");
+        let hermes =
+            NativeOptions { minify: true, bytecode: Bytecode::Hermes(HermesCompiler { path: hermesc.clone() }), ..options(platform) };
+        let output = build_native(&app, &hbc, &hermes).await.unwrap();
+        assert_eq!(output.manifest.bytecode_version, Some(BYTECODE_VERSION), "{name}");
+        assert_eq!(bytecode_version(&hbc.join("bundle.hbc")).unwrap(), BYTECODE_VERSION, "{name}");
+
+        let code = bundle(&app, &options(platform)).await.unwrap();
+        // The codegen ran on the specs of React Native, react-native-screens and gesture-handler, and no spec
+        // kept its call. gesture-handler's root view is a native component on Android only.
+        let gesture_spec = if platform == Platform::Ios { "RNGestureHandlerDetector" } else { "RNGestureHandlerRootView" };
+        for spec in ["RCTSwitch", "RNSScreen", "RNGestureHandlerButton", gesture_spec] {
+            assert!(code.contains(&format!("uiViewClassName: \"{spec}\"")), "{name}: no view config for {spec}");
+        }
+        assert!(!has_spec_call(&code), "{name}: a spec file kept its codegenNativeComponent call");
+        // uniwind's native style module of global.css.
+        assert!(code.contains("Uniwind.__reinit("), "{name}: no uniwind style module");
+        // gesture-handler's `getShadowNodeFromRef` went through the build (a stale anchor fails it). Its only
+        // caller in 3.5.0 runs under `__DEV__`, so a release bundle drops the function body; the guard itself
+        // is checked on the installed file below.
+        assert!(code.contains("init_getShadowNodeFromRef"), "{name}: gesture-handler's getShadowNodeFromRef is not in the bundle");
+        assert!(code.contains("\"gesture-box\""), "{name}: the gesture screen is not in the bundle");
+        // The binary starts the component of its module name, `native.app.name` of vite.config.ts.
+        assert!(code.contains("registerComponent(\"Fixture\","), "{name}: the app is not registered as Fixture");
+    }
+    let file = app.join("node_modules/react-native-gesture-handler/src/getShadowNodeFromRef.ts");
+    let source = std::fs::read_to_string(&file).unwrap();
+    let patched = ferrobase_build::depfix_for_tests(true, &file.to_string_lossy(), &source)
+        .unwrap()
+        .expect("the installed getShadowNodeFromRef.ts gets the guard");
+    assert!(patched.contains("if (internalHandle === null || internalHandle === undefined) {"));
 }
