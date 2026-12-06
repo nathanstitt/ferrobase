@@ -180,6 +180,8 @@ cargo build --release -p ferrobase
 
 CI builds the Hermes compiler with the script on Linux x64, Linux arm64 and macOS (the compiler is cached). On each of the three targets it builds the generated app of 300 routes (see "Numbers") for iOS and Android as bytecode, with `cargo test --release -p ferrobase --test native_numbers -- --ignored --nocapture`. The job `native-id-agree` fails when the bundle id of a platform is not the same on the three targets. It also prints whether `bundle.hbc` has the same SHA-256 on the three targets. It does not fail on that.
 
+Result of the first full run: the bytecode is byte-equal on the three targets. The compiler binaries are different on each target, but `bundle.hbc` has the same SHA-256 on Linux x64, Linux arm64 and macOS arm64, for iOS and for Android.
+
 ## Serve a prebuilt build
 
 ```bash
