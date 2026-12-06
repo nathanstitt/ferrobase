@@ -2,7 +2,7 @@
 //! the step compiles, its place before Rolldown's TypeScript and JSX transform, and the report.
 use std::path::{Path, PathBuf};
 
-use ferrobase_build::{BuildOptions, ReactCompiler, build_web};
+use ferrobase_build::{BuildOptions, Bytecode, Cancel, NativeOptions, Platform, ReactCompiler, build_native, build_web};
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
@@ -66,6 +66,19 @@ fn scripts(out: &Path) -> String {
 
 fn plain() -> BuildOptions {
     BuildOptions { minify: false, ..Default::default() }
+}
+
+/// The options of `tests/native.rs`: plain JavaScript, no minify.
+fn native_options(platform: Platform, react_compiler: ReactCompiler) -> NativeOptions {
+    NativeOptions {
+        platform,
+        minify: false,
+        bytecode: Bytecode::PlainJs,
+        fingerprint: None,
+        env: ferrobase_build::BuildEnv::new(),
+        cancel: Cancel::new(),
+        react_compiler,
+    }
 }
 
 #[tokio::test]
@@ -326,4 +339,150 @@ async fn an_already_compiled_file_and_a_silent_skip_are_in_the_report() {
     assert_eq!(serde_json::to_value(report).unwrap()["alreadyCompiledFiles"], 1);
     let code = scripts(&root.path().join("out"));
     assert!(code.contains("MARKER_PRECOMPILED") && code.contains("MARKER_TONE"));
+}
+
+// The native build.
+
+#[tokio::test]
+async fn the_native_bundle_is_compiled_for_each_platform_and_the_id_follows_the_option() {
+    for platform in [Platform::Ios, Platform::Android] {
+        let root = tempfile::tempdir().unwrap();
+        let app = root.path().join("app");
+        fixture_app("fixture-react-compiler", &app);
+        let on = build_native(&app, &root.path().join("on"), &native_options(platform, ReactCompiler::FromApp)).await.unwrap();
+        let off = build_native(&app, &root.path().join("off"), &native_options(platform, ReactCompiler::Off)).await.unwrap();
+        assert_eq!((on.react_compiler.state.as_str(), on.react_compiler.compiled_files), ("on", 3), "{platform}");
+        assert_eq!(on.react_compiler.skipped_functions, 1);
+        assert_eq!(off.react_compiler.state, "off (option)");
+        assert_ne!(on.manifest.bundle_id, off.manifest.bundle_id);
+        // The native chunk has no module comments: the runtime module is the CommonJS wrapper of
+        // `react/compiler-runtime.js`, `require_compiler_runtime`.
+        let bundle = std::fs::read_to_string(root.path().join("on/bundle.js")).unwrap();
+        let plain = std::fs::read_to_string(root.path().join("off/bundle.js")).unwrap();
+        assert_eq!(
+            bundle.matches("var require_compiler_runtime = ").count(),
+            1,
+            "{platform}: the runtime module is not in the bundle once"
+        );
+        assert!(!plain.contains("require_compiler_runtime"), "{platform}");
+        assert_one_react(&bundle, &plain, platform);
+    }
+}
+
+/// The runtime module reads React's internals from the bundle's one React: there is one React module, the runtime
+/// calls it before it gives `c` (a CommonJS module runs at its first `require`, so React's internals are ready
+/// first), and the compiler adds exactly one more reader of the internals (the runtime) to the bundle with the step
+/// off.
+fn assert_one_react(on: &str, off: &str, platform: Platform) {
+    const INTERNALS: &str = "__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE";
+    for bundle in [on, off] {
+        assert_eq!(bundle.matches("var require_react = ").count(), 1, "{platform}: not one React module");
+    }
+    assert_eq!(on.matches(INTERNALS).count(), off.matches(INTERNALS).count() + 1, "{platform}: another copy of React");
+    let runtime = on.split("var require_react_compiler_runtime_production = ").nth(1).expect("the runtime's production module");
+    let body = &runtime[..runtime.find("\n    });").expect("the end of the module")];
+    assert!(body.contains(&format!("require_react().{INTERNALS}")), "{platform}: the runtime does not read the bundle's React: {body}");
+}
+
+#[tokio::test]
+async fn the_native_report_is_the_web_report() {
+    // One compiler, one file set: the same counts and the same skipped functions on the three targets.
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    fixture_app("fixture-react-compiler", &app);
+    let web = build_web(&app, &root.path().join("web"), &plain()).await.unwrap().react_compiler;
+    let ios =
+        build_native(&app, &root.path().join("ios"), &native_options(Platform::Ios, ReactCompiler::FromApp)).await.unwrap().react_compiler;
+    assert_eq!(web, ios);
+}
+
+/// The key of `package.json` turns the native step off too, and an app in which the compiler changes no file
+/// still gets another native bundle id with the step on: the id hashes the compiler's state.
+#[tokio::test]
+async fn the_key_turns_the_native_step_off_and_the_id_follows_the_state() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    fixture_app("fixture-react-compiler", &app);
+    for file in ["app/_layout.tsx", "app/index.tsx", "app/memo.tsx"] {
+        let text = std::fs::read_to_string(app.join(file)).unwrap();
+        std::fs::write(app.join(file), format!("'use no memo'\n{text}")).unwrap();
+    }
+    let options = native_options(Platform::Android, ReactCompiler::FromApp);
+    let on = build_native(&app, &root.path().join("on"), &options).await.unwrap();
+    assert_eq!((on.react_compiler.state.as_str(), on.react_compiler.compiled_files, on.react_compiler.unchanged_files), ("on", 0, 4));
+    std::fs::write(app.join("package.json"), r#"{"name": "fixture-react-compiler", "ferrobase": {"reactCompiler": false}}"#).unwrap();
+    let off = build_native(&app, &root.path().join("off"), &options).await.unwrap();
+    assert_eq!(off.react_compiler.state, "off (package.json)");
+    let bundle = |dir: &str| std::fs::read_to_string(root.path().join(dir).join("bundle.js")).unwrap();
+    assert_eq!(bundle("on"), bundle("off"), "the compiler changed no file, so the bytes are equal");
+    assert_ne!(on.manifest.bundle_id, off.manifest.bundle_id);
+}
+
+/// The fingerprint describes the native code only: the step and its key do not change it.
+#[tokio::test]
+async fn the_fingerprint_does_not_change_with_the_step() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    fixture_app("fixture-react-compiler", &app);
+    let version = ferrobase_build::BYTECODE_VERSION;
+    let on = ferrobase_build::fingerprint(&app, Platform::Ios, version).unwrap();
+    let options = |react_compiler| NativeOptions { fingerprint: Some(on.value.clone()), ..native_options(Platform::Ios, react_compiler) };
+    let built = build_native(&app, &root.path().join("on"), &options(ReactCompiler::FromApp)).await.unwrap();
+    assert!(built.react_compiler.compiled_files > 0, "{:?}", built.react_compiler);
+    std::fs::write(app.join("package.json"), r#"{"name": "fixture-react-compiler", "ferrobase": {"reactCompiler": false}}"#).unwrap();
+    let off = ferrobase_build::fingerprint(&app, Platform::Ios, version).unwrap();
+    assert_eq!(on, off);
+    let built_off = build_native(&app, &root.path().join("off"), &options(ReactCompiler::Off)).await.unwrap();
+    assert_eq!(built.manifest.fingerprint, built_off.manifest.fingerprint);
+    assert_ne!(built.manifest.bundle_id, built_off.manifest.bundle_id);
+}
+
+/// In the native build, as on the web: a package that the app links from outside through `packages/` is compiled;
+/// a dependency in `node_modules` and a package that only `node_modules` links (a workspace package that is not one
+/// of the app's packages) are not.
+#[tokio::test]
+async fn the_native_step_reads_app_and_package_source_only() {
+    let root = tempfile::tempdir().unwrap();
+    let root_path = root.path().canonicalize().unwrap();
+    let app = root_path.join("app");
+    let modules = example_modules();
+    copy_tree(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-react-compiler"), &app);
+    std::fs::create_dir_all(app.join("node_modules")).unwrap();
+    for entry in std::fs::read_dir(&modules).unwrap() {
+        let entry = entry.unwrap();
+        std::os::unix::fs::symlink(entry.path(), app.join("node_modules").join(entry.file_name())).unwrap();
+    }
+    std::os::unix::fs::symlink(&modules, root_path.join("node_modules")).unwrap();
+    let component = |name: &str, marker: &str| {
+        format!(
+            "import {{ Text }} from 'react-native'\n\nexport function {name}({{ label }}: {{ label: string }}) {{\n    const text = `${{label}} {marker}`\n    return <Text>{{text}}</Text>\n}}\n"
+        )
+    };
+    let widgets = root_path.join("outside/widgets");
+    write(&widgets, "package.json", r#"{"name": "fixture-widgets", "type": "module", "main": "index.tsx"}"#);
+    write(&widgets, "index.tsx", component("Widget", "MARKER_PACKAGE"));
+    let linked = root_path.join("outside/linked");
+    write(&linked, "package.json", r#"{"name": "fixture-linked", "type": "module", "main": "index.tsx"}"#);
+    write(&linked, "index.tsx", component("Linked", "MARKER_LINKED_ONLY"));
+    let dependency = app.join("node_modules/fixture-dependency");
+    write(&dependency, "package.json", r#"{"name": "fixture-dependency", "type": "module", "main": "index.tsx"}"#);
+    write(&dependency, "index.tsx", component("Dependency", "MARKER_DEPENDENCY"));
+    std::fs::create_dir_all(app.join("packages")).unwrap();
+    std::os::unix::fs::symlink(&widgets, app.join("packages/widgets")).unwrap();
+    std::os::unix::fs::symlink(&widgets, app.join("node_modules/fixture-widgets")).unwrap();
+    std::os::unix::fs::symlink(&linked, app.join("node_modules/fixture-linked")).unwrap();
+    write(
+        &app,
+        "app/index.tsx",
+        "import { Widget } from 'fixture-widgets'\nimport { Linked } from 'fixture-linked'\nimport { Dependency } from 'fixture-dependency'\n\nexport default function Home() {\n    'use no memo'\n    return (\n        <>\n            <Widget label=\"a\" />\n            <Linked label=\"b\" />\n            <Dependency label=\"c\" />\n        </>\n    )\n}\n",
+    );
+    let output = build_native(&app, &root_path.join("out"), &native_options(Platform::Ios, ReactCompiler::FromApp)).await.unwrap();
+    let report = &output.react_compiler;
+    // Compiled: _layout, memo, the package; unchanged: index ('use no memo') and render-log. Not read: the
+    // dependency and the package that only node_modules links.
+    assert_eq!((report.compiled_files, report.unchanged_files, report.failed_files), (3, 2, 0), "{report:?}");
+    let bundle = std::fs::read_to_string(root_path.join("out/bundle.js")).unwrap();
+    for marker in ["MARKER_PACKAGE", "MARKER_LINKED_ONLY", "MARKER_DEPENDENCY"] {
+        assert!(bundle.contains(marker), "{marker} is not in the bundle");
+    }
 }

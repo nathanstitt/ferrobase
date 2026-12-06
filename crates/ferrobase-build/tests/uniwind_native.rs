@@ -12,7 +12,7 @@ mod generate_app;
 
 use std::path::{Path, PathBuf};
 
-use ferrobase_build::{BuildError, Bytecode, Cancel, NativeOptions, Platform, build_native};
+use ferrobase_build::{BuildError, Bytecode, Cancel, NativeOptions, Platform, ReactCompiler, build_native};
 use sha2::Digest as _;
 
 fn manifest_dir() -> PathBuf {
@@ -329,7 +329,7 @@ async fn redirects_contain_every_line_of_the_metro_reference() {
     let (_work, app) = fixture_app();
     for platform in [Platform::Ios, Platform::Android] {
         let name = platform.as_str();
-        let found = ferrobase_build::uniwind_resolutions_for_tests(&app, platform).await.unwrap();
+        let found = ferrobase_build::uniwind_resolutions_for_tests(&app, platform, ReactCompiler::FromApp).await.unwrap();
         for (list, lines) in [("resolutions", &found.redirected), ("kept", &found.kept)] {
             let missing: Vec<String> =
                 reference_lines(&format!("native.{name}.{list}.txt")).into_iter().filter(|line| !lines.contains(line)).collect();
@@ -345,11 +345,28 @@ async fn redirects_contain_every_line_of_the_metro_reference() {
     }
 }
 
+/// React Compiler runs on the app's files before uniwind's resolver rules see their imports: the compiler keeps each
+/// import of `react-native` and adds only `react/compiler-runtime`, which the rules pass. So the redirected and kept
+/// requests are the same with the step on and off, and so is uniwind's style module.
+#[tokio::test]
+async fn react_compiler_does_not_change_uniwinds_resolutions() {
+    let (_work, app) = fixture_app();
+    for platform in [Platform::Ios, Platform::Android] {
+        let out = tempfile::tempdir().unwrap();
+        let built = build_native(&app, &out.path().join("on"), &options(platform)).await.unwrap();
+        assert!(built.react_compiler.compiled_files > 0, "{platform}: {:?}", built.react_compiler);
+        let on = ferrobase_build::uniwind_resolutions_for_tests(&app, platform, ReactCompiler::FromApp).await.unwrap();
+        let off = ferrobase_build::uniwind_resolutions_for_tests(&app, platform, ReactCompiler::Off).await.unwrap();
+        assert!(on.redirected.iter().any(|line| line.starts_with("app/")), "{platform}: no import of the app was redirected: {on:?}");
+        assert_eq!((on.redirected, on.kept), (off.redirected, off.kept), "{platform}");
+    }
+}
+
 /// React Native's own imports keep React Native's components, except in `Animated/components/`.
 #[tokio::test]
 async fn react_native_own_imports_are_not_redirected_outside_animated() {
     let (_work, app) = fixture_app();
-    let found = ferrobase_build::uniwind_resolutions_for_tests(&app, Platform::Ios).await.unwrap();
+    let found = ferrobase_build::uniwind_resolutions_for_tests(&app, Platform::Ios, ReactCompiler::FromApp).await.unwrap();
     let wrong: Vec<&String> =
         found.redirected.iter().filter(|line| from_react_native(line) && !line.contains("/Animated/components/")).collect();
     assert!(wrong.is_empty(), "redirected imports of React Native: {wrong:?}");
@@ -365,7 +382,7 @@ async fn react_native_own_imports_are_not_redirected_outside_animated() {
 #[tokio::test]
 async fn uniwind_own_imports_are_not_redirected() {
     let (_work, app) = fixture_app();
-    let found = ferrobase_build::uniwind_resolutions_for_tests(&app, Platform::Android).await.unwrap();
+    let found = ferrobase_build::uniwind_resolutions_for_tests(&app, Platform::Android, ReactCompiler::FromApp).await.unwrap();
     let wrong: Vec<&String> = found.redirected.iter().filter(|line| line.starts_with("node_modules/uniwind/")).collect();
     assert!(wrong.is_empty(), "redirected imports of uniwind: {wrong:?}");
     // The rule ran: uniwind's View wrapper imports React Native's.
@@ -499,6 +516,6 @@ async fn app_without_uniwind_gets_react_natives_components() {
     assert!(code.contains("MARKER_HOME"));
     assert!(code.contains("ViewNativeComponent"), "React Native's View is not in the bundle");
     assert!(!code.contains("useStyle(props.className"), "the bundle has uniwind's components");
-    let found = ferrobase_build::uniwind_resolutions_for_tests(&app, Platform::Ios).await.unwrap();
+    let found = ferrobase_build::uniwind_resolutions_for_tests(&app, Platform::Ios, ReactCompiler::FromApp).await.unwrap();
     assert!(found.redirected.is_empty() && found.kept.is_empty(), "{found:?}");
 }

@@ -469,8 +469,29 @@ async fn fixture_bundle_builds_for_each_platform() {
         let output = build_native(&app, &hbc, &hermes).await.unwrap();
         assert_eq!(output.manifest.bytecode_version, Some(BYTECODE_VERSION), "{name}");
         assert_eq!(bytecode_version(&hbc.join("bundle.hbc")).unwrap(), BYTECODE_VERSION, "{name}");
+        // Hermes compiled the output of React Compiler. The compiler read each script of the fixture that the
+        // bundle has (all of app/ and lib/ but the web file), and so no file of node_modules.
+        let report = &output.react_compiler;
+        assert_eq!(report.state, "on", "{name}");
+        assert!(report.compiled_files > 0 && report.failed_files == 0, "{name}: {report:?}");
+        assert!(output.warnings.iter().all(|w| !w.code.starts_with("react_compiler")), "{name}: {:?}", output.warnings);
+        let own = ["app", "lib"]
+            .iter()
+            .flat_map(|dir| std::fs::read_dir(app.join(dir)).unwrap())
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|f| (f.ends_with(".ts") || f.ends_with(".tsx")) && !f.contains(".web."))
+            .count();
+        let read = report.compiled_files + report.unchanged_files + report.already_compiled_files + report.failed_files;
+        assert_eq!(read, u64::try_from(own).unwrap(), "{name}: {report:?}");
 
         let code = bundle(&app, &options(platform)).await.unwrap();
+        // The worklet of app/second.tsx: the compiled component (a memo cache) passes the worklet's factory to
+        // useAnimatedStyle in place, with its closure.
+        let second = code.split("function Second() {").nth(1).expect("the component Second");
+        let second = &second[..second.find("secondTsx1.__workletHash").expect("the worklet of Second")];
+        assert!(second.contains("import_compiler_runtime") && second.contains(".c)("), "{name}: Second is not compiled: {second}");
+        assert!(second.contains("useAnimatedStyle(function secondTsx1Factory("), "{name}: {second}");
+        assert!(code.contains("(function secondTsx1() {\\n    const [width] = this.__closure;"), "{name}: the worklet lost its closure");
         // The codegen ran on the specs of React Native, react-native-screens and gesture-handler, and no spec
         // kept its call. gesture-handler's root view is a native component on Android only.
         let gesture_spec = if platform == Platform::Ios { "RNGestureHandlerDetector" } else { "RNGestureHandlerRootView" };

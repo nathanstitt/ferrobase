@@ -5,7 +5,8 @@
 //! leaves the last good output as it was.
 //!
 //! **Bundle id.** SHA-256 over the pipeline version, the version of this crate, the platform, `minify`,
-//! the bytecode tag (`plain-js` or [`HERMES_TAG`]), the fingerprint text when there is one, the SHA-256 of the plain
+//! the bytecode tag (`plain-js` or [`HERMES_TAG`]), the React Compiler text (`no react compiler`, or the
+//! compiler's name, version and options: see `ReactCompilerReport::id_text`), the fingerprint text when there is one, the SHA-256 of the plain
 //! JavaScript of the bundle, and the path and SHA-256 of each asset file; the first 20 hex characters.
 //! Bytecode is no input, so the id does not depend on the compiler binary of the host. Equal inputs give
 //! equal ids; the id depends on no absolute path, no time and no machine.
@@ -28,6 +29,7 @@ use crate::error::{BuildError, io};
 use crate::output::{
     Destination, FileEntry, MANIFEST_LIMIT, ManifestError, ManifestReader, PIPELINE_VERSION, digest_tree, hex, put, write_json,
 };
+use crate::react_compiler::ReactCompilerReport;
 
 /// The `formatVersion` of `native.json` that this crate writes and reads.
 pub const NATIVE_FORMAT_VERSION: u32 = 1;
@@ -126,6 +128,8 @@ pub struct NativeOutput {
     pub warnings: Vec<Diagnostic>,
     /// The manifest that was written to `native.json`.
     pub manifest: NativeManifest,
+    /// What React Compiler did in the build (the same form as `WebOutput::react_compiler`).
+    pub react_compiler: ReactCompilerReport,
 }
 
 /// The manifest of `dir` when it has a `native.json` of the format that this crate reads.
@@ -196,7 +200,7 @@ async fn build_native_in_span(app: &Path, out: &Path, options: &NativeOptions) -
     }
     let files = digest_tree(dir)?;
     let manifest = NativeManifest {
-        bundle_id: bundle_id(options, &bundle.code, &files, launch),
+        bundle_id: bundle_id(options, &bundle.react_compiler.id_text(), &bundle.code, &files, launch),
         bytecode_version: options.bytecode.version(),
         files,
         fingerprint: options.fingerprint.clone(),
@@ -214,7 +218,7 @@ async fn build_native_in_span(app: &Path, out: &Path, options: &NativeOptions) -
         return Err(BuildError::Cancelled);
     }
     destination.replace(stage)?;
-    Ok(NativeOutput { files, warnings: bundle.warnings, manifest })
+    Ok(NativeOutput { files, warnings: bundle.warnings, manifest, react_compiler: bundle.react_compiler })
 }
 
 /// The file of each asset scale in the output, with its source.
@@ -269,8 +273,8 @@ fn asset_copies(assets: &[NativeAsset], platform: Platform) -> Result<BTreeMap<S
 }
 
 /// The bundle id: see the module documentation. `files` are the files of the output; the launch file is
-/// not an input, `code` (the plain JavaScript) is.
-fn bundle_id(options: &NativeOptions, code: &str, files: &BTreeMap<String, FileEntry>, launch: &str) -> String {
+/// not an input, `code` (the plain JavaScript) is. `react_compiler` is the React Compiler text of the build.
+fn bundle_id(options: &NativeOptions, react_compiler: &str, code: &str, files: &BTreeMap<String, FileEntry>, launch: &str) -> String {
     let mut hasher = Sha256::new();
     put(&mut hasher, "ferrobase native bundle id");
     put(&mut hasher, &PIPELINE_VERSION.to_string());
@@ -278,6 +282,7 @@ fn bundle_id(options: &NativeOptions, code: &str, files: &BTreeMap<String, FileE
     put(&mut hasher, options.platform.as_str());
     put(&mut hasher, if options.minify { "minify" } else { "no minify" });
     put(&mut hasher, options.bytecode.tag());
+    put(&mut hasher, react_compiler);
     match &options.fingerprint {
         Some(text) => {
             put(&mut hasher, "fingerprint");
@@ -361,7 +366,7 @@ mod tests {
         // them; the id takes the files as an input of their own all the same.
         let code = "the same plain JavaScript";
         let files = |sha| BTreeMap::from([("bundle.js".to_string(), entry('0')), ("assets/a.png".to_string(), entry(sha))]);
-        let id = |files: &BTreeMap<String, FileEntry>| bundle_id(&options(None), code, files, "bundle.js");
+        let id = |files: &BTreeMap<String, FileEntry>| bundle_id(&options(None), "no react compiler", code, files, "bundle.js");
         assert_ne!(id(&files('a')), id(&files('b')));
         let renamed = BTreeMap::from([("bundle.js".to_string(), entry('0')), ("assets/b.png".to_string(), entry('a'))]);
         assert_ne!(id(&files('a')), id(&renamed));
@@ -371,9 +376,19 @@ mod tests {
     }
 
     #[test]
+    fn the_react_compiler_text_is_an_input_of_the_id() {
+        let files = BTreeMap::new();
+        let id = |text: &str| bundle_id(&options(None), text, "code", &files, "bundle.js");
+        let on = crate::react_compiler::ReactCompilerReport { state: "on".into(), ..Default::default() };
+        let off = crate::react_compiler::off_report("off (option)");
+        assert_ne!(id(&on.id_text()), id(&off.id_text()));
+        assert_eq!(id(&off.id_text()), id(&crate::react_compiler::off_report("off (package.json)").id_text()));
+    }
+
+    #[test]
     fn no_fingerprint_and_an_empty_fingerprint_are_two_ids() {
         let files = BTreeMap::new();
-        let id = |fingerprint| bundle_id(&options(fingerprint), "code", &files, "bundle.js");
+        let id = |fingerprint| bundle_id(&options(fingerprint), "no react compiler", "code", &files, "bundle.js");
         assert_ne!(id(None), id(Some("")));
         assert_ne!(id(Some("")), id(Some("no fingerprint")));
     }

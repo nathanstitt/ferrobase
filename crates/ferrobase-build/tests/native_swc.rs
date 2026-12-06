@@ -2,8 +2,8 @@
 //! worklets transform and the block-scoping lowering. No `node_modules` is needed: the worklets version
 //! is an argument.
 use ferrobase_build::{
-    BuildError, codegen_for_tests, is_codegen_spec_for_tests, lower_block_scoping_for_tests, native_module_for_tests,
-    needs_worklets_for_tests, strip_flow_for_tests, worklets_for_tests,
+    BuildError, ReactCompilerReport, codegen_for_tests, is_codegen_spec_for_tests, lower_block_scoping_for_tests, native_module_for_tests,
+    native_source_transforms_for_tests, needs_worklets_for_tests, strip_flow_for_tests, worklets_for_tests,
 };
 
 /// A version of `react-native-worklets`, as its `package.json` gives it.
@@ -310,5 +310,153 @@ fn codegen_error_names_the_file() {
             assert_eq!(file, id);
         }
         other => panic!("expected NativeTransform, got {other:?}"),
+    }
+}
+
+// React Compiler before the SWC passes: the transform hook of the native build on one module, with the step on.
+
+/// The compiler's output of `source` (named `name`); the test fails when the compiler changed nothing.
+fn compiled(name: &str, source: &str) -> String {
+    let outcome = ferrobase_react_compiler::compile(&ferrobase_react_compiler::Input { name, source, map: false });
+    let ferrobase_react_compiler::Outcome::Compiled { code, .. } = outcome else { panic!("not compiled: {outcome:?}") };
+    code
+}
+
+/// The output of the native transform hook for the module `file` of a new empty app (the compiler step on), and
+/// the step's report; `None` when no step changed the module.
+fn hook(file: &str, code: &str, worklets: Option<&str>) -> (Option<String>, ReactCompilerReport) {
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().canonicalize().unwrap();
+    let id = app.join(file).display().to_string();
+    native_source_transforms_for_tests(&app, &id, code, worklets).unwrap()
+}
+
+/// The files that the step read.
+fn read(report: &ReactCompilerReport) -> u64 {
+    report.compiled_files + report.unchanged_files + report.already_compiled_files + report.failed_files
+}
+
+const BOX: &str = "import Animated, { useAnimatedStyle, useSharedValue } from 'react-native-reanimated'\nexport function Box({ size }: { size: number }) {\n    const width = useSharedValue(size)\n    const style = useAnimatedStyle(() => {\n        'worklet'\n        return { width: width.value }\n    })\n    return <Animated.View style={style} />\n}\n";
+
+#[test]
+fn the_worklets_transform_reads_the_output_of_react_compiler() {
+    let code = compiled("app/box.tsx", BOX);
+    assert!(code.contains("'worklet'") || code.contains("\"worklet\""), "the directive is gone: {code}");
+    let out = worklets_for_tests("app/box.tsx", &code, "0.13.0").unwrap();
+    assert!(out.contains("__workletHash"), "the worklet was not transformed: {out}");
+    assert!(out.contains("_c("), "the memo cache is gone: {out}");
+}
+
+/// The worklet keeps its directive as the first statement of the function that reads the shared value, so the
+/// worklets transform makes it a worklet with the closure `[width]`, in place: the factory is the argument of
+/// `useAnimatedStyle`, as in the source (the compiler did not move the function into a `_temp` or a memo slot).
+/// The worklets transform marks the worklet's body `"use no memo"`.
+#[test]
+fn a_worklet_keeps_its_directive_and_its_closure_through_the_hook() {
+    let (out, report) = hook("app/box.tsx", BOX, Some("0.13.0"));
+    let out = out.expect("the module is transformed");
+    assert_eq!((report.compiled_files, report.skipped_functions), (1, 0), "{report:?}");
+    assert!(out.contains("const $ = _c("), "the memo cache is gone: {out}");
+    assert_eq!(out.matches("__workletHash =").count(), 1, "{out}");
+    assert!(out.contains("const [width] = this.__closure;"), "the worklet lost its closure: {out}");
+    assert!(out.contains("useAnimatedStyle(function boxTsx1Factory("), "the worklet is not in its place: {out}");
+    assert!(!out.contains("_temp"), "{out}");
+    assert!(!out.contains("'worklet'") && !out.contains("\"worklet\""), "a directive stays untransformed: {out}");
+}
+
+/// A worklet that reads no value of the component, and a callback of a Reanimated hook with no directive (the
+/// worklets transform finds it by the hook): both stay worklets after the compiler.
+#[test]
+fn a_worklet_with_no_closure_and_an_auto_worklet_stay_worklets() {
+    let source = "import Animated, { useAnimatedStyle, useSharedValue } from 'react-native-reanimated'\nexport function Fade({ size }: { size: number }) {\n    const width = useSharedValue(size)\n    const fixed = useAnimatedStyle(() => {\n        'worklet'\n        return { opacity: 0.5 }\n    })\n    const auto = useAnimatedStyle(() => ({ width: width.value }))\n    return <Animated.View style={[fixed, auto]} />\n}\n";
+    let (out, report) = hook("app/fade.tsx", source, Some("0.13.0"));
+    let out = out.expect("the module is transformed");
+    assert_eq!((report.compiled_files, report.skipped_functions), (1, 0), "{report:?}");
+    assert!(out.contains("_c("), "the memo cache is gone: {out}");
+    assert_eq!(out.matches("__workletHash").count(), 2, "{out}");
+    assert!(!out.contains("'worklet'") && !out.contains("\"worklet\""), "a directive stays untransformed: {out}");
+}
+
+/// A Flow file of the app (`@flow`) gets the Flow strip and not the compiler. In the wrong order (the strip
+/// first), the compiler would read a file with no `@flow` comment and compile it.
+#[test]
+fn a_flow_file_of_the_app_gets_the_strip_and_not_the_compiler() {
+    let source = "// @flow\nimport { Text } from 'react-native';\nexport function Legacy(props: {| label: string |}): React.Node {\n  const text = props.label + ' x';\n  return <Text>{text}</Text>;\n}\n";
+    let (out, report) = hook("app/legacy.jsx", source, None);
+    let out = out.expect("the module is stripped");
+    assert_eq!(read(&report), 0, "the compiler read a Flow file: {report:?}");
+    assert!(!out.contains("_c(") && !out.contains("{|"), "{out}");
+    let stripped = strip_flow_for_tests("app/legacy.jsx", source).unwrap();
+    assert!(!stripped.contains("@flow"), "the test needs a strip output with no @flow comment");
+    let outcome =
+        ferrobase_react_compiler::compile(&ferrobase_react_compiler::Input { name: "app/legacy.jsx", source: &stripped, map: false });
+    assert!(
+        matches!(outcome, ferrobase_react_compiler::Outcome::Compiled { .. }),
+        "the wrong order would compile it: {outcome:?}\n{stripped}"
+    );
+}
+
+/// A Flow spec of the app with no `@flow` comment (Babel's preset reads a `.js` spec as Flow): the native build
+/// reads it as Flow, so the compiler does not read it (its parser would refuse the Flow types, and the build would
+/// give a `react_compiler_failed` warning for a file that builds).
+#[test]
+fn an_unmarked_flow_spec_of_the_app_is_not_compiled() {
+    let code = unmarked_flow_spec();
+    let (out, report) = hook("src/specs/FooNativeComponent.js", &code, None);
+    let out = out.expect("the spec is transformed");
+    assert_eq!((read(&report), report.failed_files), (0, 0), "{report:?}");
+    assert!(out.contains("NativeComponentRegistry.get") && !out.contains("$ReadOnly"), "{out}");
+    // The step's own test lets it through (no `@flow`), and the compiler's parser refuses it: the native gate is
+    // what keeps it from the compiler.
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(app.join("src/specs")).unwrap();
+    std::fs::write(app.join("src/specs/FooNativeComponent.js"), &code).unwrap();
+    let id = app.join("src/specs/FooNativeComponent.js").display().to_string();
+    assert!(ferrobase_build::react_compiler_wants_for_tests(&app, &id).unwrap());
+    let outcome = ferrobase_react_compiler::compile(&ferrobase_react_compiler::Input {
+        name: "src/specs/FooNativeComponent.js",
+        source: &code,
+        map: false,
+    });
+    assert!(matches!(outcome, ferrobase_react_compiler::Outcome::Failed { .. }), "{outcome:?}");
+}
+
+/// A TypeScript spec of the app reaches the codegen as the app wrote it: the compiler reads it and changes nothing.
+#[test]
+fn a_typescript_spec_of_the_app_reaches_the_codegen_unchanged() {
+    let (out, report) = hook("specs/FooNativeComponent.ts", TS_SPEC, None);
+    assert_eq!((report.unchanged_files, read(&report)), (1, 1), "{report:?}");
+    let expected = native_module_for_tests("/app/specs/FooNativeComponent.ts", TS_SPEC, None).unwrap();
+    assert_eq!(out, expected);
+}
+
+/// A spec that also holds a component: the compiler, then the codegen of the compiler's output.
+#[test]
+fn a_spec_with_a_component_gets_the_compiler_then_the_codegen() {
+    let source = format!(
+        "{TS_SPEC}\nexport function Labelled({{ label }}: {{ label: string }}) {{\n    const text = `${{label}} x`\n    return <Text>{{text}}</Text>\n}}\n"
+    );
+    let id = "specs/FooNativeComponent.tsx";
+    let (out, report) = hook(id, &source, Some("0.13.0"));
+    let out = out.expect("the spec is transformed");
+    assert_eq!(report.compiled_files, 1, "{report:?}");
+    assert!(out.contains("_c(") && out.contains("NativeComponentRegistry.get"), "{out}");
+    assert!(out.contains("interface NativeProps"), "the codegen's types stay for Rolldown: {out}");
+}
+
+/// A file of `node_modules` (React Native's own, Flow with no compiler) and a file of another package never reach
+/// the compiler, also when the package's path has `.pnpm` in it.
+#[test]
+fn no_file_of_node_modules_reaches_the_compiler() {
+    let component = "export function W({ label }: { label: string }) {\n    const text = `${label} x`\n    return <Text>{text}</Text>\n}\n";
+    for file in [
+        "node_modules/widgets/index.tsx",
+        "node_modules/.pnpm/widgets@1.0.0/node_modules/widgets/index.tsx",
+        "packages/notes/node_modules/widgets/index.tsx",
+    ] {
+        let (out, report) = hook(file, component, None);
+        assert_eq!(read(&report), 0, "{file}: {report:?}");
+        assert!(out.is_none(), "{file}");
     }
 }

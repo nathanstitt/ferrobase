@@ -90,13 +90,17 @@ pub fn uniwind_components_for_tests() -> &'static [&'static str] {
 
 /// The requests that uniwind's resolver rules changed and kept in the native build of `app` for `platform` (a bundle
 /// in memory, plain JavaScript, not minified), for the tests of the crate. Both lists are empty when the app does not
-/// list uniwind.
+/// list uniwind. `react_compiler` is the React Compiler option of the build.
 ///
 /// # Errors
 ///
 /// As the native build.
 #[doc(hidden)]
-pub async fn uniwind_resolutions_for_tests(app: &std::path::Path, platform: Platform) -> Result<UniwindResolutions, BuildError> {
+pub async fn uniwind_resolutions_for_tests(
+    app: &std::path::Path,
+    platform: Platform,
+    react_compiler: ReactCompiler,
+) -> Result<UniwindResolutions, BuildError> {
     let options = NativeOptions {
         platform,
         minify: false,
@@ -104,7 +108,7 @@ pub async fn uniwind_resolutions_for_tests(app: &std::path::Path, platform: Plat
         fingerprint: None,
         env: BuildEnv::new(),
         cancel: Cancel::new(),
-        react_compiler: ReactCompiler::FromApp,
+        react_compiler,
     };
     Ok(native::bundle_native(app, &options).await?.uniwind_resolutions)
 }
@@ -153,6 +157,27 @@ pub fn one_patch_drift(builtin_dep_patches_ts: &str, lock: &str) -> Vec<String> 
 #[doc(hidden)]
 pub fn native_module_for_tests(id: &str, code: &str, worklets_version: Option<&str>) -> Result<Option<String>, BuildError> {
     native::module_transforms(id, code, worklets_version, || id.to_string())
+}
+
+/// The transforms of the native build on the source of the module `id` (an absolute path) of the app `app` (a
+/// canonical directory), with the React Compiler step on: the compiler, the codegen of a spec, the Flow strip, the
+/// worklets transform with `worklets_version`; and the step's report. The module text is `None` when no step
+/// changed it. For the tests of the crate.
+///
+/// # Errors
+///
+/// A `BuildError::NativeTransform` of the step that failed, and a `BuildError::Io` when `<app>/packages`
+/// cannot be read.
+#[doc(hidden)]
+pub fn native_source_transforms_for_tests(
+    app: &std::path::Path,
+    id: &str,
+    code: &str,
+    worklets_version: Option<&str>,
+) -> Result<(Option<String>, ReactCompilerReport), BuildError> {
+    let step = react_compiler::Step::new(app, false)?;
+    let code = native::source_transforms(Some(&step), id, code, worklets_version, || id.to_string())?;
+    Ok((code, step.finish().0))
 }
 
 /// The view-config codegen of the native build, for the tests of the crate. `id` names the file in an

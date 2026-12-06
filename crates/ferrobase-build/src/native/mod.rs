@@ -1,6 +1,8 @@
 //! The React Native bundle of a One app for iOS or Android: a second Rolldown build, with Metro's
 //! resolve rules, One's native entry and prelude, one IIFE chunk and no code splitting.
 //!
+//! React Compiler runs first in the `transform` hook, on app and package source as the app wrote it
+//! (`crate::react_compiler`; not on a module that the build reads as Flow), as in the web build. Then
 //! SWC does what Rolldown does not: in the `transform` hook it replaces the `codegenNativeComponent`
 //! call of a component spec with its static view config (always: React Native 0.88 on iOS has no
 //! run-time path for most core components), then strips Flow types from React Native's source, or
@@ -33,7 +35,7 @@ use crate::diagnostic::{Diagnostic, locate_specifier};
 use crate::env::{BuildEnv, ClientTarget, DefinedNames, EnvReport, PublicEnv, client_defines, scan_env_uses};
 use crate::error::BuildError;
 use crate::output::{Cancel, ReactCompiler};
-use crate::react_compiler::{VersionError, package_version};
+use crate::react_compiler::{ReactCompilerReport, Setting, Step, VersionError, off_report, package_version};
 use crate::resolve::{Tsconfig, explain_unresolved};
 use crate::routes::scan_routes_for;
 use crate::sources::{Refusal, check_read, check_script, display, is_hidden_without_extension, path_from};
@@ -113,8 +115,7 @@ pub struct NativeOptions {
     pub env: BuildEnv,
     /// Stops the build (see [`Cancel`]).
     pub cancel: Cancel,
-    /// Whether the build runs React Compiler (see [`crate::BuildOptions::react_compiler`]). The native build
-    /// does not read it yet.
+    /// Whether the build runs React Compiler (see [`crate::BuildOptions::react_compiler`]).
     pub react_compiler: ReactCompiler,
 }
 
@@ -131,6 +132,8 @@ pub(crate) struct NativeBundle {
     pub styles: Option<String>,
     /// The requests that uniwind's resolver rules changed and kept (empty when the app does not list uniwind).
     pub uniwind_resolutions: UniwindResolutions,
+    /// What React Compiler did in the bundle run whose output the build keeps.
+    pub react_compiler: ReactCompilerReport,
 }
 
 /// Takes the value of a lock, also after a panic in another thread.
@@ -171,6 +174,8 @@ struct NativePlugin {
     styles: Arc<Mutex<BTreeMap<PathBuf, NativeStyles>>>,
     /// The requests that uniwind's resolver rules changed and kept.
     resolutions: Arc<Mutex<ResolutionLog>>,
+    /// The React Compiler step, when the setting is on.
+    react_compiler: Option<Arc<Step>>,
 }
 
 impl NativePlugin {
@@ -420,7 +425,8 @@ impl Plugin for NativePlugin {
     }
 
     /// One's dependency patches (`crate::depfix`), then the env checks of app code (as on the web), then
-    /// the view-config codegen of a spec, then the Flow strip or else the worklets transform.
+    /// [`source_transforms`]: React Compiler on app and package source, the view-config codegen of a spec, then
+    /// the Flow strip or else the worklets transform.
     async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
         let patched = match depfix::apply(depfix::Target::Native, args.id, args.code) {
             Ok(patched) => patched,
@@ -438,7 +444,7 @@ impl Plugin for NativePlugin {
         if self.worklets_version.is_none() && is_worklets_package_code(args.id) {
             return Err(self.fail(file(), worklets_missing(&self.app, file())));
         }
-        match module_transforms(args.id, code, self.worklets_version.as_deref(), file) {
+        match source_transforms(self.react_compiler.as_deref(), args.id, code, self.worklets_version.as_deref(), file) {
             Ok(Some(code)) => Ok(Some(HookTransformOutput { code: Some(code), ..Default::default() })),
             Ok(None) => Ok(patched.map(|code| HookTransformOutput { code: Some(code), ..Default::default() })),
             Err(error) => Err(self.fail(file(), error)),
@@ -501,11 +507,48 @@ struct NativeInputs<'a> {
     css_entries: &'a Arc<Mutex<BTreeSet<PathBuf>>>,
     styles: &'a Arc<Mutex<BTreeMap<PathBuf, NativeStyles>>>,
     resolutions: &'a Arc<Mutex<ResolutionLog>>,
+    react_compiler: Setting,
 }
 
-/// The SWC transforms that the native build runs on the module `id` (after One's patches), or `None`
-/// when none applies: the view-config codegen of a spec, the Flow strip, the worklets transform when
-/// `worklets_version` is given. `file` gives the module's name as the app shows it, for errors.
+/// The transforms of the native build on the source of the module `id` (after One's patches and the env scan),
+/// or `None` when none changed it: React Compiler (`step`, when the setting is on), then [`module_transforms`]
+/// on the compiler's output.
+///
+/// The compiler runs first, on the module as the app wrote it: it finds a component by its JSX and hooks, and
+/// it must read a worklet before the worklets transform makes it a factory. It does not read a module that the
+/// native build reads as Flow ([`is_flow_module`]): with a `@flow` comment (also the step's own test) or a Flow
+/// spec with no comment, whose types the compiler's parser refuses. A spec in TypeScript is read; the compiler
+/// keeps the props interface and the `codegenNativeComponent` call, which are outside each function, so the
+/// codegen reads them after it. One's patches and uniwind's edits are for files of `node_modules`, which the
+/// compiler never reads.
+///
+/// # Errors
+///
+/// A [`BuildError::NativeTransform`] of the SWC step that failed.
+pub(crate) fn source_transforms(
+    step: Option<&Step>,
+    id: &str,
+    code: &str,
+    worklets_version: Option<&str>,
+    file: impl FnOnce() -> String,
+) -> Result<Option<String>, BuildError> {
+    let compiled = step.filter(|_| !is_flow_module(id, code)).and_then(|step| step.run(id, code));
+    let code = compiled.as_ref().map_or(code, |module| module.code.as_str());
+    match module_transforms(id, code, worklets_version, file)? {
+        Some(code) => Ok(Some(code)),
+        None => Ok(compiled.map(|module| module.code)),
+    }
+}
+
+/// Whether the native build reads the module `id` as Flow: the Flow strip's test, or a spec that is not
+/// TypeScript (the codegen parses it as Flow, also with no `@flow` comment).
+fn is_flow_module(id: &str, code: &str) -> bool {
+    swc::needs_flow_strip(id, code) || (swc::is_codegen_spec(id, code) && swc::is_flow_spec(id))
+}
+
+/// The SWC transforms that the native build runs on the module `id` (after One's patches and React
+/// Compiler), or `None` when none applies: the view-config codegen of a spec, the Flow strip, the worklets
+/// transform when `worklets_version` is given. `file` gives the module's name as the app shows it, for errors.
 ///
 /// # Errors
 ///
@@ -519,7 +562,7 @@ pub(crate) fn module_transforms(
     let is_spec = swc::is_codegen_spec(id, code);
     // The tests read the source: the codegen's output has no comments, so no `@flow`. A Flow spec has
     // the strip even with no `@flow` comment: the codegen parses it as Flow, and its types would stay.
-    let flow = swc::needs_flow_strip(id, code) || (is_spec && swc::is_flow_spec(id));
+    let flow = is_flow_module(id, code);
     let worklets = worklets_version.filter(|_| !flow && swc::needs_worklets(id, code));
     if !is_spec && !flow && worklets.is_none() {
         return Ok(None);
@@ -665,10 +708,21 @@ struct Bundled {
     output: rolldown::BundleOutput,
     env_warnings: Vec<Diagnostic>,
     assets: Vec<NativeAsset>,
+    /// What React Compiler did in this run.
+    react_compiler: ReactCompilerReport,
+    /// One warning for each file on which React Compiler failed.
+    react_compiler_warnings: Vec<Diagnostic>,
 }
 
+/// One bundle run. Each run has its own React Compiler step, so the report is of the run whose output the
+/// build keeps (as in the web build).
 async fn run(inputs: &NativeInputs<'_>, shim: bool) -> Result<Result<Bundled, Vec<BuildDiagnostic>>, BuildError> {
     let app = inputs.app;
+    // The step, or the state of the report when the setting is off. A native bundle has no source map.
+    let step = match inputs.react_compiler {
+        Setting::On => Ok(Arc::new(Step::new(app, false)?)),
+        Setting::Off(state) => Err(state),
+    };
     let errors = Arc::new(Mutex::new(Vec::new()));
     let refused = Arc::new(Mutex::new(Vec::new()));
     let unresolved = Arc::new(Mutex::new(Vec::new()));
@@ -692,6 +746,7 @@ async fn run(inputs: &NativeInputs<'_>, shim: bool) -> Result<Result<Bundled, Ve
         css_entries: inputs.css_entries.clone(),
         styles: inputs.styles.clone(),
         resolutions: inputs.resolutions.clone(),
+        react_compiler: step.as_ref().ok().cloned(),
     });
     let plugins = vec![Arc::new(plugin)];
     #[cfg(feature = "test-support")]
@@ -721,8 +776,18 @@ async fn run(inputs: &NativeInputs<'_>, shim: bool) -> Result<Result<Bundled, Ve
     let mut assets: Vec<NativeAsset> = take(&assets);
     assets.sort_by(|a, b| (&a.dir, &a.name, &a.kind, &a.files).cmp(&(&b.dir, &b.name, &b.kind, &b.files)));
     assets.dedup();
+    let (report, react_compiler_warnings) = match &step {
+        Ok(step) => step.finish(),
+        Err(state) => (off_report(state), Vec::new()),
+    };
     Ok(match result {
-        Ok(output) => Ok(Bundled { output, env_warnings: env_report.warnings(ClientTarget::Native(inputs.options.platform)), assets }),
+        Ok(output) => Ok(Bundled {
+            output,
+            env_warnings: env_report.warnings(ClientTarget::Native(inputs.options.platform)),
+            assets,
+            react_compiler: report,
+            react_compiler_warnings,
+        }),
         Err(errors) => Err(errors.into_vec()),
     })
 }
@@ -758,6 +823,7 @@ pub(crate) async fn bundle_native(app: &Path, options: &NativeOptions) -> Result
     let defines = client_defines(target, &native_name, &public);
     let entry_code = entry_module(&scan.routes);
     let worklets_version = worklets_version(app)?;
+    let react_compiler = crate::react_compiler::setting(app, options.react_compiler)?;
     let uniwind = Uniwind::detect(app)?;
     let css_entries = Arc::default();
     let styles = Arc::default();
@@ -775,6 +841,7 @@ pub(crate) async fn bundle_native(app: &Path, options: &NativeOptions) -> Result
         css_entries: &css_entries,
         styles: &styles,
         resolutions: &resolutions,
+        react_compiler,
     };
     let bundled = match run(&inputs, false).await? {
         Ok(bundled) => bundled,
@@ -797,6 +864,7 @@ pub(crate) async fn bundle_native(app: &Path, options: &NativeOptions) -> Result
         return Err(failure(&fatal, app));
     }
     warnings.extend(bundled.env_warnings);
+    warnings.extend(bundled.react_compiler_warnings);
     // uniwind's CSS entry, by the rule of the web build.
     let entries: Vec<PathBuf> = take(&css_entries).into_iter().collect();
     let entry = uniwind_entry(app, uniwind.is_some(), &entries)?;
@@ -819,6 +887,7 @@ pub(crate) async fn bundle_native(app: &Path, options: &NativeOptions) -> Result
         assets: bundled.assets,
         styles: styles.map(|styles| styles.module),
         uniwind_resolutions: take(&resolutions).finish(),
+        react_compiler: bundled.react_compiler,
     })
 }
 
