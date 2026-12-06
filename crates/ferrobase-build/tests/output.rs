@@ -739,16 +739,44 @@ async fn the_sources_of_a_map_are_the_apps_files_and_its_packages_with_their_con
         .flat_map(|n| sources_of(&map_of(&out, &n[..n.len() - 4])))
         .collect();
     assert!(all.iter().any(|s| s.starts_with("node_modules/react")), "{:?}", &all[..all.len().min(20)]);
-    // The minified chunk still maps its code to the right file: find a marker in the generated code.
+    // The minified chunks still map their code to the right file: find a marker in the generated code. Code that
+    // React Compiler does not change keeps its exact place. `packages/notes/schema.ts` has no component, so the
+    // compiler leaves it as it is.
+    let schema = std::fs::read_to_string(app.join("packages/notes/schema.ts")).unwrap();
+    let literal = schema.find("'MARKER_RULE_LITERAL'").unwrap();
+    let (source, line, column) = source_of_marker(&out, &result.manifest, "MARKER_RULE_LITERAL");
+    assert_eq!(source, "packages/notes/schema.ts");
+    assert_eq!((line, column), position(&schema, literal), "the literal does not map to its own place");
+    // A known limit of React Compiler 0.143.0 (`oxc_react_compiler`): its map has no place inside a compiled
+    // function, so each token there maps to the line on which the function starts, in the right file.
+    let page = std::fs::read_to_string(app.join("app/notes/[id].tsx")).unwrap();
+    let function_line = position(&page, page.find("export default function NotePage").unwrap()).0;
+    let (source, line, _) = source_of_marker(&out, &result.manifest, "MARKER_NOTE_PAGE");
+    assert_eq!(source, "app/notes/[id].tsx");
+    assert_eq!(
+        line, function_line,
+        "the marker inside the compiled NotePage maps to line {line}, not to the function's first line \
+         {function_line}: if the compiler now gives exact places inside a compiled function, update this test \
+         and the documented limit"
+    );
+}
+
+/// The source, line and column (from 0) to which the map of the chunk that holds `marker` maps the marker.
+fn source_of_marker(out: &Path, manifest: &ferrobase_build::BuildManifest, marker: &str) -> (String, u32, u32) {
+    let chunk = manifest
+        .files
+        .keys()
+        .filter(|n| n.ends_with(".js"))
+        .find(|n| std::fs::read_to_string(out.join(n)).unwrap().contains(marker))
+        .unwrap_or_else(|| panic!("no chunk holds {marker}"));
     let code = std::fs::read_to_string(out.join(chunk)).unwrap();
-    let offset = code.find("MARKER_NOTE_PAGE").expect("the marker is in the chunk");
-    let (line, column) = position(&code, offset);
+    let (line, column) = position(&code, code.find(marker).unwrap());
     let map_text = std::fs::read_to_string(out.join(format!("{chunk}.map"))).unwrap();
     let sourcemap = oxc_sourcemap::SourceMap::from_json_string(&map_text).unwrap();
     let table = sourcemap.generate_lookup_table();
-    let token = sourcemap.lookup_token(&table, line, column).expect("a token at the marker");
-    let source = sourcemap.get_source(token.get_source_id().unwrap()).unwrap();
-    assert_eq!(source, "app/notes/[id].tsx");
+    let token = sourcemap.lookup_token(&table, line, column).unwrap_or_else(|| panic!("no token at {marker}"));
+    let source = sourcemap.get_source(token.get_source_id().unwrap_or_else(|| panic!("the token at {marker} has no source"))).unwrap();
+    (source.to_string(), token.get_src_line(), token.get_src_col())
 }
 
 #[tokio::test]

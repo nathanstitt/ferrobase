@@ -318,6 +318,7 @@ async fn steps(args: BuildArgs, step: Step, cancel: Cancel) -> Result<ferrobase_
         source_maps: args.source_maps.clone().map_or(SourceMaps::None, SourceMaps::Directory),
         env: ferrobase_build::process_environment(),
         cancel,
+        react_compiler: ferrobase_build::ReactCompiler::FromApp,
     };
     ferrobase_build::build_web(&app.dir, &args.out, &options).await.map_err(|error| BuildFailure { errors: error.diagnostics() })
 }

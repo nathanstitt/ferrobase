@@ -25,7 +25,9 @@
 //! leftovers, so that a build that fails still leaves the last good output.
 //!
 //! **Build id.** SHA-256 over the pipeline version, the version of this crate, the options that change the
-//! output (`minify`, the source map mode but not the directory), the public env pairs, and the sorted list
+//! output (`minify`, the source map mode but not the directory), the React Compiler field (`no react compiler`,
+//! or the compiler's name, version and options: an app in which the compiler changes no file still gets another
+//! id when the compiler is turned on or off, or changes), the public env pairs, and the sorted list
 //! of the path and SHA-256 of every output file except `build.json`. The id follows the content of the
 //! output, which is exact by construction: a list of input files would have to name every file that a
 //! build reads (a source, a lock file, a package of `node_modules`, a `.env`, a font) and one that it
@@ -50,7 +52,7 @@ use crate::{
 
 /// The version of the build pipeline. It is part of the build id: a change of the pipeline that changes
 /// the output for the same input must change this number.
-pub const PIPELINE_VERSION: u32 = 1;
+pub const PIPELINE_VERSION: u32 = 2;
 
 /// The `formatVersion` that this crate writes and reads.
 pub const FORMAT_VERSION: u32 = 1;
@@ -176,6 +178,19 @@ pub struct BuildOptions {
     pub env: BuildEnv,
     /// Stops the build before it changes the output (see [`Cancel`]). The default token is never cancelled.
     pub cancel: Cancel,
+    /// Whether the build runs React Compiler on app and package source.
+    pub react_compiler: ReactCompiler,
+}
+
+/// Whether the build runs React Compiler.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReactCompiler {
+    /// On, unless the app's `package.json` has `"ferrobase": { "reactCompiler": false }`, or the app has no
+    /// `react` package.
+    #[default]
+    FromApp,
+    /// Off.
+    Off,
 }
 
 /// The size and the SHA-256 of one file of the output.
@@ -235,7 +250,8 @@ pub(crate) fn put(hasher: &mut Sha256, field: &str) {
 }
 
 /// The build id: see the module documentation.
-fn build_id(options: &BuildOptions, public_env: &[(String, String)], files: &BTreeMap<String, FileEntry>) -> String {
+fn build_id(parts: &ManifestParts<'_>, files: &BTreeMap<String, FileEntry>) -> String {
+    let ManifestParts { options, public_env, react_compiler, .. } = *parts;
     let mut hasher = Sha256::new();
     put(&mut hasher, "ferrobase build id");
     put(&mut hasher, &PIPELINE_VERSION.to_string());
@@ -249,6 +265,7 @@ fn build_id(options: &BuildOptions, public_env: &[(String, String)], files: &BTr
             SourceMaps::Served => "maps served",
         },
     );
+    put(&mut hasher, react_compiler);
     put(&mut hasher, &public_env.len().to_string());
     for (name, value) in public_env {
         put(&mut hasher, name);
@@ -269,13 +286,15 @@ pub(crate) struct ManifestParts<'a> {
     pub(crate) entry: String,
     pub(crate) styles: Vec<String>,
     pub(crate) routes: BTreeMap<String, String>,
+    /// The React Compiler field of the id (`ReactCompilerReport::id_text`).
+    pub(crate) react_compiler: &'a str,
 }
 
 /// Hashes every file under `dir`, makes the manifest and writes `build.json` into `dir`, last.
 pub(crate) fn write_manifest(dir: &Path, parts: ManifestParts<'_>) -> Result<BuildManifest, BuildError> {
     let files = digest_tree(dir)?;
     let manifest = BuildManifest {
-        build_id: build_id(parts.options, parts.public_env, &files),
+        build_id: build_id(&parts, &files),
         entry: parts.entry,
         files,
         format_version: FORMAT_VERSION,

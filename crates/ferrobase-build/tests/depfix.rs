@@ -297,6 +297,7 @@ fn options() -> NativeOptions {
         fingerprint: None,
         env: ferrobase_build::BuildEnv::new(),
         cancel: Cancel::new(),
+        react_compiler: ferrobase_build::ReactCompiler::FromApp,
     }
 }
 

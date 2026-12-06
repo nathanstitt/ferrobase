@@ -120,8 +120,10 @@ fn uniwind_app() -> tempfile::TempDir {
     write(&app, "app/index.tsx", "import { Text } from 'react-native-web'\nexport default function P() { return <Text /> }\n");
     write(&app, "node_modules/one/package.json", "{\"name\": \"one\", \"main\": \"index.js\"}");
     write(&app, "node_modules/one/index.js", "export function createApp() {}\nexport function registerPreloadedRoute() {}\n");
-    write(&app, "node_modules/react/package.json", "{\"name\": \"react\", \"main\": \"index.js\"}");
+    // A React 19 stand-in: the build runs React Compiler, whose output imports `react/compiler-runtime`.
+    write(&app, "node_modules/react/package.json", "{\"name\": \"react\", \"version\": \"19.3.0\", \"main\": \"index.js\"}");
     write(&app, "node_modules/react/index.js", "module.exports = {};\n");
+    write(&app, "node_modules/react/compiler-runtime.js", "exports.c = function c(size) { return new Array(size) };\n");
     write(
         &app,
         "node_modules/react/jsx-runtime.js",
@@ -256,6 +258,7 @@ fn the_native_build_does_not_depend_on_the_order_of_its_modules() {
                 fingerprint: None,
                 env: ferrobase_build::BuildEnv::new(),
                 cancel: Cancel::new(),
+                react_compiler: ferrobase_build::ReactCompiler::FromApp,
             };
             let mut outputs = Vec::new();
             for order in orders(&routes) {

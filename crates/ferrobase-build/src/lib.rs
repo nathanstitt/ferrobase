@@ -13,6 +13,7 @@ mod native;
 mod output;
 mod public;
 mod quickjs;
+mod react_compiler;
 mod resolve;
 mod routes;
 mod schema_bundle;
@@ -27,9 +28,11 @@ pub use env::{BuildEnv, PUBLIC_PREFIX, process_environment};
 pub use error::BuildError;
 pub use fingerprint::{Fingerprint, NativePackage, fingerprint};
 pub use output::{
-    BuildManifest, BuildOptions, Cancel, FORMAT_VERSION, FileEntry, ManifestError, PIPELINE_VERSION, SourceMaps, read_manifest,
+    BuildManifest, BuildOptions, Cancel, FORMAT_VERSION, FileEntry, ManifestError, PIPELINE_VERSION, ReactCompiler, SourceMaps,
+    read_manifest,
 };
 pub use quickjs::{MEMORY_LIMIT, ScriptError};
+pub use react_compiler::{FailedFile, FunctionDiagnostic, ReactCompilerReport, SkippedFunction};
 pub use routes::{Route, RouteKind, RouteScan, route_table_module, scan_routes};
 pub use schema_bundle::{build_schema_bundle, build_schema_bundle_at};
 pub use server_bundle::build_server_bundle;
@@ -68,6 +71,7 @@ pub async fn uniwind_native_module_for_tests(app: &std::path::Path, platform: Pl
         fingerprint: None,
         env: BuildEnv::new(),
         cancel: Cancel::new(),
+        react_compiler: ReactCompiler::FromApp,
     };
     native::bundle_native(app, &options)
         .await?
@@ -100,6 +104,7 @@ pub async fn uniwind_resolutions_for_tests(app: &std::path::Path, platform: Plat
         fingerprint: None,
         env: BuildEnv::new(),
         cancel: Cancel::new(),
+        react_compiler: ReactCompiler::FromApp,
     };
     Ok(native::bundle_native(app, &options).await?.uniwind_resolutions)
 }
@@ -226,6 +231,22 @@ pub fn needs_worklets_for_tests(id: &str, code: &str) -> bool {
 #[doc(hidden)]
 pub fn lower_block_scoping_for_tests(code: &str, minify: bool) -> Result<String, BuildError> {
     native::swc::lower_block_scoping(code, minify)
+}
+
+/// Whether the React Compiler step of a build of `app` compiles the module `id` (an absolute path, as Rolldown
+/// gives it), whose text is read from the file, for the tests of the crate.
+///
+/// # Errors
+///
+/// A `BuildError::AppDir` when `app` cannot be made canonical, and a `BuildError::Io` when the file or
+/// `<app>/packages` cannot be read.
+#[doc(hidden)]
+pub fn react_compiler_wants_for_tests(app: &std::path::Path, id: &str) -> Result<bool, BuildError> {
+    let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
+    let step = react_compiler::Step::new(&app, false)?;
+    let file = web::split_query(id).0;
+    let code = std::fs::read_to_string(file).map_err(error::io("read", file))?;
+    Ok(step.wants(id, &code))
 }
 
 /// The options text of the React Compiler step, for the tests of the crate.

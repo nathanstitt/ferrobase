@@ -328,6 +328,22 @@ pub enum BuildError {
         /// What is wrong.
         reason: String,
     },
+    /// The setting of React Compiler cannot be read: the app's `package.json` is not JSON, its `ferrobase` is not
+    /// an object, or `ferrobase.reactCompiler` is not `true` or `false`; or the `package.json` of the app's
+    /// `react` has no valid `version`.
+    #[error("{reason}")]
+    ReactCompilerConfig {
+        /// What is wrong, with the file first (`package.json: …`).
+        reason: String,
+    },
+    /// React Compiler is on and the app's React is older than 19, which has no `react/compiler-runtime`.
+    #[error(
+        "React Compiler needs React 19 or later (the module react/compiler-runtime); the app has React {version}. Use React 19, or turn the compiler off: \"ferrobase\": {{ \"reactCompiler\": false }} in package.json, or --no-react-compiler"
+    )]
+    ReactCompilerReact {
+        /// The `version` of the app's `react` package.
+        version: String,
+    },
 }
 
 impl BuildError {
@@ -376,6 +392,8 @@ impl BuildError {
             BuildError::Hermes { .. } => "hermes",
             BuildError::Fingerprint { .. } => "fingerprint",
             BuildError::NativeAppName { .. } => "native_app_name",
+            BuildError::ReactCompilerConfig { .. } => "react_compiler_config",
+            BuildError::ReactCompilerReact { .. } => "react_compiler_react_version",
         }
     }
 
@@ -437,6 +455,8 @@ impl BuildError {
             | BuildError::Hermes { .. }
             | BuildError::Fingerprint { .. }
             | BuildError::NativeAppName { .. }
+            | BuildError::ReactCompilerConfig { .. }
+            | BuildError::ReactCompilerReact { .. }
             | BuildError::BuildScript { .. }
             | BuildError::OutputNotABuild { .. }
             | BuildError::OutputDir { .. }
@@ -504,6 +524,8 @@ mod tests {
             BuildError::Hermes { reason: text() },
             BuildError::Fingerprint { reason: text() },
             BuildError::NativeAppName { reason: text() },
+            BuildError::ReactCompilerConfig { reason: text() },
+            BuildError::ReactCompilerReact { version: text() },
         ];
         // Compile-time check that the list is complete: this match names every variant.
         for error in &all {
@@ -545,7 +567,9 @@ mod tests {
                 | BuildError::NativeAsset { .. }
                 | BuildError::Hermes { .. }
                 | BuildError::Fingerprint { .. }
-                | BuildError::NativeAppName { .. } => {}
+                | BuildError::NativeAppName { .. }
+                | BuildError::ReactCompilerConfig { .. }
+                | BuildError::ReactCompilerReact { .. } => {}
             }
         }
         all

@@ -32,7 +32,8 @@ use crate::depfix;
 use crate::diagnostic::{Diagnostic, locate_specifier};
 use crate::env::{BuildEnv, ClientTarget, DefinedNames, EnvReport, PublicEnv, client_defines, scan_env_uses};
 use crate::error::BuildError;
-use crate::output::Cancel;
+use crate::output::{Cancel, ReactCompiler};
+use crate::react_compiler::{VersionError, package_version};
 use crate::resolve::{Tsconfig, explain_unresolved};
 use crate::routes::scan_routes_for;
 use crate::sources::{Refusal, check_read, check_script, display, is_hidden_without_extension, path_from};
@@ -112,6 +113,9 @@ pub struct NativeOptions {
     pub env: BuildEnv,
     /// Stops the build (see [`Cancel`]).
     pub cancel: Cancel,
+    /// Whether the build runs React Compiler (see [`crate::BuildOptions::react_compiler`]). The native build
+    /// does not read it yet.
+    pub react_compiler: ReactCompiler,
 }
 
 /// The result of a native bundle.
@@ -598,17 +602,10 @@ const WORKLETS: &str = "react-native-worklets";
 /// A [`BuildError::NativeTransform`] (step `worklets`) when the package file is not JSON or has no
 /// `version` text, and a [`BuildError::Io`] when it cannot be read.
 fn worklets_version(app: &Path) -> Result<Option<String>, BuildError> {
-    let root =
-        crate::sources::node_package_root(app, WORKLETS).map_err(|(path, source)| BuildError::Io { action: "read", path, source })?;
-    let Some(root) = root else { return Ok(None) };
-    let path = root.join("package.json");
-    let text = std::fs::read_to_string(&path).map_err(|source| BuildError::Io { action: "read", path: path.clone(), source })?;
-    let failed = |reason: String| BuildError::NativeTransform { step: "worklets", file: display(app, &path), reason };
-    let package: serde_json::Value = serde_json::from_str(&text).map_err(|e| failed(format!("is not JSON: {e}")))?;
-    match package.get("version").and_then(serde_json::Value::as_str) {
-        Some(version) => Ok(Some(version.to_string())),
-        None => Err(failed("has no version; reinstall react-native-worklets".into())),
-    }
+    package_version(app, WORKLETS).map_err(|error| match error {
+        VersionError::Read { path, source } => BuildError::Io { action: "read", path, source },
+        VersionError::Invalid { path, reason } => BuildError::NativeTransform { step: "worklets", file: display(app, &path), reason },
+    })
 }
 
 /// Whether the module `id` is a script of `react-native-reanimated` or `react-native-worklets`: their

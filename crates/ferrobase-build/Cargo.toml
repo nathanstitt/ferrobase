@@ -52,13 +52,14 @@ swc_ecma_transforms_compat.workspace = true
 swc_ecma_visit.workspace = true
 # React Compiler for one file. The crate holds its own Oxc version (0.143), apart from Rolldown's.
 ferrobase-react-compiler = { path = "../ferrobase-react-compiler" }
+# Rolldown's source map type (its version): the map of the compiler's output goes to Rolldown in this form.
+oxc_sourcemap.workspace = true
 
 [dev-dependencies]
 ferrobase-build = { path = ".", features = ["test-support"] }
 # The in-process incremental build of the rolldown crate (`Bundler::incremental_write`) is behind this feature.
 rolldown = { workspace = true, features = ["experimental"] }
 oxc = { workspace = true, features = ["semantic", "transformer", "codegen"] }
-oxc_sourcemap.workspace = true
 # `test_id`: the fixed ULIDs of the test rows.
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 ferrobase-js = { path = "../ferrobase-js" }

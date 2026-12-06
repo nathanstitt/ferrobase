@@ -336,6 +336,7 @@ mod tests {
             fingerprint: fingerprint.map(String::from),
             env: BuildEnv::new(),
             cancel: Cancel::new(),
+            react_compiler: crate::output::ReactCompiler::FromApp,
         }
     }
 
