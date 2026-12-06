@@ -127,9 +127,10 @@ fn matching(conn: &Connection, schema: &Schema, rule: &RowRule, user: &User) -> 
     let mut ids = Vec::new();
     for row in rows {
         let (id, value) = row.unwrap();
+        // A condition part is 1, 0 or NULL (unknown); only 1 keeps the row.
         match value {
             Some(1) => ids.push(id),
-            Some(0) => {}
+            Some(0) | None => {}
             other => panic!("the condition gave {other:?} for {id}: {condition}"),
         }
     }
@@ -328,7 +329,9 @@ fn exists_under_not_and_under_or_with_a_plain_comparison() {
         condition(eq(Expr::Field("flag".into()), Expr::Value(Scalar::Bool(false)))),
         exists("members", vec![("project", field("project"))]),
     ]))));
-    assert_eq!(matching(&conn, &schema, &not_both, &alice()), ids(&["n1", "n3", "n4"]));
+    // n3's flag is null: `flag = false` is unknown, the exists is true (null project matches m3), so `_and` is
+    // unknown and `_not` of it stays unknown (spec 3.1): n3 is not kept.
+    assert_eq!(matching(&conn, &schema, &not_both, &alice()), ids(&["n1", "n4"]));
 }
 
 #[test]
@@ -468,15 +471,26 @@ fn a_nocase_column_still_compares_by_bytes_in_a_plain_pair() {
 
 // ---- Candidate rows ----
 
-/// The rule's candidate SQL for `row`, on `conn`. Panics when it is not 0 or 1.
-fn candidate(conn: &Connection, schema: &Schema, rule: &RowRule, user: &User, row: &Row) -> bool {
+/// A value that SQLite gave for a rule: 1, 0 or NULL (unknown). Panics for another value.
+fn sql_truth(value: Option<i64>, condition: &str) -> Option<bool> {
+    match value {
+        None => None,
+        Some(value @ (0 | 1)) => Some(value == 1),
+        other => panic!("the condition gave {other:?}: {condition}"),
+    }
+}
+
+/// The rule's candidate SQL for `row`, on `conn`: true, false or unknown (`None`).
+fn candidate_truth(conn: &Connection, schema: &Schema, rule: &RowRule, user: &User, row: &Row) -> Option<bool> {
     let (condition, params) = rule.to_candidate_sql(schema, &notes(), user, row, None);
     let value: Option<i64> =
         conn.query_row(&format!("SELECT {condition}"), rusqlite::params_from_iter(params.iter()), |r| r.get(0)).unwrap();
-    match value {
-        Some(value @ (0 | 1)) => value == 1,
-        other => panic!("the candidate condition gave {other:?}: {condition}"),
-    }
+    sql_truth(value, &condition)
+}
+
+/// The rule's candidate SQL for `row`, on `conn`: true only when the SQL gives 1.
+fn candidate(conn: &Connection, schema: &Schema, rule: &RowRule, user: &User, row: &Row) -> bool {
+    candidate_truth(conn, schema, rule, user, row) == Some(true)
 }
 
 fn row(cells: &[(&str, Value)]) -> Row {
@@ -777,20 +791,33 @@ fn calling_user() -> impl Strategy<Value = User> {
     (proptest::sample::select(user_ids()), proptest::sample::select(roles())).prop_map(|(id, role)| user(&id, &role))
 }
 
-/// The documented equality: the crate's in-memory `eq` on two literals. The model shares only this with the implementation.
+/// The equality of a pair: null-safe. Two nulls are the same; else the crate's `eq` on the two literals.
+/// The model shares only this `eq` with the implementation.
 fn same(a: &Scalar, b: &Scalar, user: &User) -> bool {
-    eq(Expr::Value(a.clone()), Expr::Value(b.clone())).eval(&Row::new(), user)
+    match (a, b) {
+        (Scalar::Null, Scalar::Null) => true,
+        _ => eq(Expr::Value(a.clone()), Expr::Value(b.clone())).eval(&Row::new(), user),
+    }
 }
 
 fn to_row(cells: &Cells) -> Row {
     cells.iter().map(|(name, value)| (name.clone(), Value::from(value.clone()))).collect()
 }
 
-/// The model: an exists scans the other table's rows in Rust.
-fn model(tree: &RuleTree, row: &Cells, tables: &BTreeMap<&str, &[Cells]>, user: &User) -> bool {
+/// The model: an exists scans the other table's rows in Rust. A condition is true, false or unknown
+/// (`None`), read through the public `eval` of it and of its negation; an exists is never unknown.
+fn model(tree: &RuleTree, row: &Cells, tables: &BTreeMap<&str, &[Cells]>, user: &User) -> Option<bool> {
     match tree {
-        RuleTree::Condition(expr) => expr.eval(&to_row(row), user),
-        RuleTree::Exists(node) => {
+        RuleTree::Condition(expr) => {
+            let row = to_row(row);
+            match (expr.eval(&row, user), Expr::Not(Box::new(expr.clone())).eval(&row, user)) {
+                (true, false) => Some(true),
+                (false, true) => Some(false),
+                (false, false) => None,
+                (true, true) => panic!("a condition and its negation are both true: {expr:?}"),
+            }
+        }
+        RuleTree::Exists(node) => Some({
             let operand = |operand: &Operand| match operand {
                 Operand::Field(name) => row.get(name).cloned().unwrap_or(Scalar::Null),
                 Operand::User(UserValue::Id) => text(user.id.as_str()),
@@ -800,10 +827,28 @@ fn model(tree: &RuleTree, row: &Cells, tables: &BTreeMap<&str, &[Cells]>, user: 
             tables[node.collection.short()]
                 .iter()
                 .any(|other| node.pairs.iter().all(|(column, op)| same(other.get(column).unwrap_or(&Scalar::Null), &operand(op), user)))
+        }),
+        RuleTree::And(items) => {
+            let values: Vec<Option<bool>> = items.iter().map(|item| model(item, row, tables, user)).collect();
+            if values.contains(&Some(false)) {
+                Some(false)
+            } else if values.contains(&None) {
+                None
+            } else {
+                Some(true)
+            }
         }
-        RuleTree::And(items) => items.iter().all(|item| model(item, row, tables, user)),
-        RuleTree::Or(items) => items.iter().any(|item| model(item, row, tables, user)),
-        RuleTree::Not(inner) => !model(inner, row, tables, user),
+        RuleTree::Or(items) => {
+            let values: Vec<Option<bool>> = items.iter().map(|item| model(item, row, tables, user)).collect();
+            if values.contains(&Some(true)) {
+                Some(true)
+            } else if values.contains(&None) {
+                None
+            } else {
+                Some(false)
+            }
+        }
+        RuleTree::Not(inner) => model(inner, row, tables, user).map(|value| !value),
     }
 }
 
@@ -841,7 +886,7 @@ proptest! {
         let tables = BTreeMap::from([("members", members.as_slice()), ("notes", notes.as_slice()), ("projects", projects.as_slice())]);
         let expected: Vec<String> = notes
             .iter()
-            .filter(|row| model(&tree, row, &tables, &user))
+            .filter(|row| model(&tree, row, &tables, &user) == Some(true))
             .map(|row| match &row["id"] { Scalar::Text(id) => id.clone(), other => panic!("{other:?}") })
             .collect();
         prop_assert_eq!(matching(&conn, &schema, &rule, &user), expected, "tree: {:?}", tree);
@@ -862,13 +907,13 @@ proptest! {
         let rule = rule(tree.clone());
         let mut cells = BTreeMap::from([("id".to_string(), text(&test_id("c")))]);
         cells.extend(NOTE_COLUMNS[1..].iter().map(ToString::to_string).zip(new));
-        let before = candidate(&conn, &schema, &rule, &user, &to_row(&cells));
+        let before = candidate_truth(&conn, &schema, &rule, &user, &to_row(&cells));
         store(&conn, "notes", std::slice::from_ref(&cells));
         let (condition, params) = rule.to_sql(&schema, &name("notes"), &user);
         let sql = format!("SELECT {condition} FROM \"{}\" AS r WHERE r.\"id\" = ?", name("notes").table());
         let bound = params.iter().cloned().chain([text(&test_id("c"))]);
-        let stored: i64 = conn.query_row(&sql, rusqlite::params_from_iter(bound), |r| r.get(0)).unwrap();
-        prop_assert_eq!(before, stored == 1, "tree: {:?}", tree);
+        let stored: Option<i64> = conn.query_row(&sql, rusqlite::params_from_iter(bound), |r| r.get(0)).unwrap();
+        prop_assert_eq!(before, sql_truth(stored, &condition), "tree: {:?}", tree);
         let tables = BTreeMap::from([("members", members.as_slice()), ("notes", notes.as_slice()), ("projects", projects.as_slice())]);
         prop_assert_eq!(before, model(&tree, &cells, &tables, &user), "tree: {:?}", tree);
     }
@@ -889,7 +934,7 @@ proptest! {
         let rule = rule(tree.clone());
         let mut cells = BTreeMap::from([("id".to_string(), text(&test_id("c")))]);
         cells.extend(NOTE_COLUMNS[1..].iter().map(ToString::to_string).zip(new));
-        let answer = candidate(&conn, &schema, &rule, &user, &to_row(&cells));
+        let answer = candidate_truth(&conn, &schema, &rule, &user, &to_row(&cells));
         let tables = BTreeMap::from([("members", members.as_slice()), ("notes", notes.as_slice()), ("projects", projects.as_slice())]);
         prop_assert_eq!(answer, model(&tree, &cells, &tables, &user), "tree: {:?}, row: {:?}", tree, cells);
     }
@@ -952,7 +997,7 @@ fn the_differential_strategy_makes_an_exists_true_and_false_often() {
         let tables = BTreeMap::from([("members", members.as_slice()), ("notes", notes.as_slice()), ("projects", projects.as_slice())]);
         for node in exists_of(&tree) {
             for row in &notes {
-                if model(&RuleTree::Exists(node.clone()), row, &tables, &user) {
+                if model(&RuleTree::Exists(node.clone()), row, &tables, &user) == Some(true) {
                     yes += 1;
                 } else {
                     no += 1;

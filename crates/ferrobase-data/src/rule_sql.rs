@@ -13,12 +13,12 @@
 //!   (the migration check refuses one, but the rule does not depend on it), and it does not stop the
 //!   index: SQLite skips a `COLLATE` when it matches an index on a column.
 //! - False, `(0)`, when the operand is a bound non-null value of another kind: it can never be equal.
-//! - Guarded (`expr::equal_sql`, the SQL of `eq`) in every other case: an integer against a real (a
+//! - Guarded (`expr::pair_equal_sql`) in every other case: an integer against a real (a
 //!   numeric comparison across classes), and a row column of another class (both can be null).
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    expr::{Columns, Expr, MAX_NODES, Sql, equal_sql},
+    expr::{Columns, Expr, MAX_NODES, Sql, pair_equal_sql},
     names::{CollectionName, RowId},
     rule::{Exists, MAX_EXISTS, MAX_PAIRS, Operand, ROW_ALIAS, RowRule, RuleTree, UserValue},
     scalar::{Row, Scalar, User},
@@ -233,7 +233,7 @@ fn pair_sql(other: &Sql, class: Option<Class>, operand: &Operand, context: &Cont
         (Some(_), Side::Null) => plain(other, &value),
         (Some(column), Side::Value(found) | Side::Column(found)) if column == found => plain(other, &value),
         (Some(column), Side::Value(found)) if !numeric(column, found) => Sql::new("(0)", vec![]),
-        _ => equal_sql(other, &value),
+        _ => pair_equal_sql(other, &value),
     }
 }
 

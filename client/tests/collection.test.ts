@@ -350,12 +350,10 @@ describe('ferrobaseCollection', () => {
 
     const wordIds = (keys: string[]) => keys.map((key) => testId(key)).sort()
 
-    // A differential check of the JSON form (spec section 5), for the forms where the server and TanStack DB agree: for
-    // each `where`, the rows that the server sends equal the rows that TanStack DB keeps for the same `where` over a local
-    // copy of every row. It is NOT a proof that they agree on every filter: on a field that is null, `not(eq(f, v))` and
-    // `not(inArray(f, [..]))` differ (the next test). A null literal agrees because the client folds it before it sends
-    // the filter (fold.ts). The suite has no differential helper, so `wordsOnBoth` reads the rows of each snapshot that
-    // reaches the connection.
+    // A differential check of the JSON form (spec section 5): for each `where`, the rows that the server sends equal the
+    // rows that TanStack DB keeps for the same `where` over a local copy of every row. The forms of the null design are in
+    // the next test. A null literal agrees because the client folds it before it sends the filter (fold.ts). The suite has
+    // no differential helper, so `wordsOnBoth` reads the rows of each snapshot that reaches the connection.
     it('fields named user and value, isNull, not(isNull) and inArray: the server sends the rows that TanStack DB keeps', async () => {
         const run = await wordsOnBoth()
         const wheres: [string, WordWhere, string[]][] = [
@@ -376,26 +374,33 @@ describe('ferrobaseCollection', () => {
         }
     })
 
-    // A known limit, asserted as it is today. The server uses two-valued logic (a comparison with null is false, and
-    // `not` of false is true), and TanStack DB follows SQL (a comparison with null is unknown, and `not` of unknown is
-    // unknown). On a field that is null the server sends more rows than TanStack DB keeps, never fewer, and the live
-    // query shows TanStack DB's set. The server becomes three-valued in a later part of the null plan.
-    it('known limit: on a null field, a not and an eq of two fields: the server sends more rows, and the query shows TanStack DB\'s set', async () => {
+    // Spec section 9, proof 1 of the null design: for each form of its section 2, the rows of the subscription's
+    // snapshot equal the rows that TanStack DB keeps.
+    it('on a null field the server sends exactly the rows that TanStack DB keeps, for each form of the null design', async () => {
         const run = await wordsOnBoth()
-        const wheres: [string, WordWhere, string[], string[]][] = [
-            ['not(eq(f, v))', (word) => not(eq(word.value, 'x')), ['w5', 'w6'], ['w2', 'w4', 'w5', 'w6']],
-            ['not(inArray(f, [..]))', (word) => not(inArray(word.value, ['x', 'y'])), ['w6'], ['w2', 'w4', 'w6']],
-            ['not(inArray(f, [v, null])): D1', (word) => not(inArray(word.value, ['x', null])), ['w5', 'w6'], ['w2', 'w4', 'w5', 'w6']],
-            ['eq(f, g), both null', (word) => eq(word.user, word.value), [], ['w4']],
-            ['not(gt(f, v))', (word) => not(gt(word.value, 'x')), ['w1', 'w3', 'w6'], ['w1', 'w2', 'w3', 'w4', 'w6']],
-            ['not(and(..)) with an unknown part', (word) => not(and(eq(word.user, 'ann'), eq(word.value, 'x'))), ['w5', 'w6'], ['w2', 'w3', 'w4', 'w5', 'w6']],
-            ['not(or(..)) with an unknown part', (word) => not(or(eq(word.user, 'bea'), eq(word.value, 'x'))), ['w6'], ['w2', 'w4', 'w6']],
+        const wheres: [string, WordWhere, string[]][] = [
+            ['not(eq(f, v))', (word) => not(eq(word.value, 'x')), ['w5', 'w6']],
+            ['inArray(f, [v, null])', (word) => inArray(word.value, ['x', null]), ['w1', 'w3']],
+            ['not(inArray(f, [..]))', (word) => not(inArray(word.value, ['x', 'y'])), ['w6']],
+            ['not(inArray(f, [v, null])): D1', (word) => not(inArray(word.value, ['x', null])), ['w5', 'w6']],
+            ['eq(f, null)', (word) => eq(word.value, null), []],
+            ['not(eq(f, null))', (word) => not(eq(word.value, null)), []],
+            ['eq(f, g), both null', (word) => eq(word.user, word.value), []],
+            ['not(eq(f, g))', (word) => not(eq(word.user, word.value)), ['w1', 'w5', 'w6']],
+            ['not(gt(f, v))', (word) => not(gt(word.value, 'x')), ['w1', 'w3', 'w6']],
+            ['not(and(..)) with an unknown part', (word) => not(and(eq(word.user, 'ann'), eq(word.value, 'x'))), ['w5', 'w6']],
+            ['not(or(..)) with an unknown part', (word) => not(or(eq(word.user, 'bea'), eq(word.value, 'x'))), ['w6']],
+            ['not(not(eq(f, v)))', (word) => not(not(eq(word.value, 'x'))), ['w1', 'w3']],
+            ['isNull', (word) => isNull(word.value), ['w2', 'w4']],
+            ['not(isNull)', (word) => not(isNull(word.value)), ['w1', 'w3', 'w5', 'w6']],
+            ['or(not(eq), isNull)', (word) => or(not(eq(word.value, 'x')), isNull(word.value)), ['w2', 'w4', 'w5', 'w6']],
         ]
-        for (const [name, where, tanstack, server] of wheres) {
+        expect(wheres.length).toBeGreaterThan(0)
+        for (const [name, where, expected] of wheres) {
             const { kept, fromServer, shown } = await run(where)
-            expect(kept, name).toEqual(wordIds(tanstack))
-            expect(shown, name).toEqual(wordIds(tanstack))
-            expect(fromServer, name).toEqual(wordIds(server))
+            expect(kept, name).toEqual(wordIds(expected))
+            expect(fromServer, name).toEqual(kept)
+            expect(shown, name).toEqual(kept)
         }
     })
 

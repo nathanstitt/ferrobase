@@ -1,6 +1,10 @@
 //! One expression tree for access rules and subscription filters.
 //! It compiles to SQL (for a query) and evaluates in memory (for a change event); both must agree.
 //!
+//! A condition is true, false or unknown, as in SQL: a comparison with a null operand is unknown, and `_not`
+//! keeps unknown. `eval` gives true only for true, and the SQL of `to_sql` is 1, 0 or NULL. Each user of a
+//! result reads it as "true" or "not true".
+//!
 //! An `Expr` is pure: it reads only the row and the user. A row rule that reads another collection
 //! (`_exists`) is a `RowRule::WithExists` of the `rule` module, which has no in-memory evaluation.
 //!
@@ -31,11 +35,11 @@ pub enum Expr {
     User(String),
     /// A literal.
     Value(Scalar),
-    /// Equal. Null equals null; values of different kinds are never equal.
+    /// Equal. Unknown when a side is null; values of two kinds are not equal.
     Eq(Box<Expr>, Box<Expr>),
-    /// Not equal: the negation of `Eq`.
+    /// Not equal: the opposite of `Eq` when no side is null; unknown when a side is null.
     Ne(Box<Expr>, Box<Expr>),
-    /// Less than. False when either side is null or the kinds differ, as for each ordering.
+    /// Less than. Unknown when a side is null; false when the kinds differ, as for each ordering.
     Lt(Box<Expr>, Box<Expr>),
     /// Less than or equal.
     Lte(Box<Expr>, Box<Expr>),
@@ -44,7 +48,8 @@ pub enum Expr {
     /// Greater than or equal.
     Gte(Box<Expr>, Box<Expr>),
     /// The field (the first part, which must be a `Field`) equals one of the literals by the rule of
-    /// `Eq`; an empty list is false. At most `MAX_LITERALS` literals, and no null: `check` refuses a null
+    /// `Eq`. Unknown on a null field; an empty list is false on a field that is not null. At most
+    /// `MAX_LITERALS` literals, and no null: `check` refuses a null
     /// literal. The JSON form is `{"state": {"_in": ["draft", "done"]}}`; `Not(In(..))` is
     /// `{"state": {"_nin": [..]}}`.
     In(Box<Expr>, Vec<Scalar>),
@@ -55,9 +60,10 @@ pub enum Expr {
     And(Vec<Expr>),
     /// Any condition; false when empty.
     Or(Vec<Expr>),
-    /// The negation of a condition.
+    /// The negation of a condition: true becomes false, false becomes true, and unknown stays unknown.
     Not(Box<Expr>),
-    /// An operand: the value of `field` when `rule` is true for the row and the user, else null. It is
+    /// An operand: the value of `field` when `rule` is true for the row and the user, else null (also when
+    /// `rule` is unknown). It is
     /// how a filter reads a field with a read rule, so that a hidden value reads as null (see
     /// `Collection::masked_filter`). Only the server builds it: it has no JSON form (a client filter and a
     /// compiled schema cannot hold it), and `check` refuses it.
@@ -245,10 +251,43 @@ fn user_value(key: &str, user: &User) -> Option<Scalar> {
     }
 }
 
-fn equal(a: &Scalar, b: &Scalar) -> bool {
-    match (kind(a), kind(b)) {
-        (Kind::Null, Kind::Null) => true,
-        _ => compare(a, b) == Some(Ordering::Equal),
+/// The value of a condition: the three values of SQL. Only `True` lets a row match or a user pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Truth {
+    True,
+    False,
+    Unknown,
+}
+
+impl Truth {
+    fn of(value: bool) -> Truth {
+        if value { Truth::True } else { Truth::False }
+    }
+
+    fn not(self) -> Truth {
+        match self {
+            Truth::True => Truth::False,
+            Truth::False => Truth::True,
+            Truth::Unknown => Truth::Unknown,
+        }
+    }
+
+    /// False when a part is false; else unknown when a part is unknown; else true. True for no part.
+    fn all(parts: impl Iterator<Item = Truth>) -> Truth {
+        let mut result = Truth::True;
+        for part in parts {
+            match part {
+                Truth::False => return Truth::False,
+                Truth::Unknown => result = Truth::Unknown,
+                Truth::True => {}
+            }
+        }
+        result
+    }
+
+    /// True when a part is true; else unknown when a part is unknown; else false. False for no part.
+    fn any(parts: impl Iterator<Item = Truth>) -> Truth {
+        Truth::all(parts.map(Truth::not)).not()
     }
 }
 
@@ -282,25 +321,28 @@ impl Columns<'_> {
     }
 }
 
-/// The SQL of `eq` for two operands: the same kind (a number, text or null), and equal by `IS` with
-/// `BINARY` collation. It is 0 or 1, never NULL: null equals null, and values of different kinds are never equal.
+/// The SQL of `eq` for two operands: the same kind (a number or text), and equal with `BINARY` collation.
+/// It is 1, 0 or NULL: NULL when a side is null (the kind of a null is NULL), and 0 for values of different kinds.
 pub(crate) fn equal_sql(left: &Sql, right: &Sql) -> Sql {
-    comparison_sql(left, right, "({} = {} AND {} IS {})")
+    comparison_sql(left, right, "({} = {} AND {} = {})")
 }
 
-/// A comparison of two operands by a template; see `Expr::condition_sql`.
+/// The equality of a pair of `_on` in an `_exists`: 1 or 0, never NULL. Two nulls are equal, and a null does not
+/// equal a value; values that are not null compare as in `equal_sql`. A pair does not mean the same as `_eq`:
+/// `_exists` is never unknown, so `_not` of it must not become true because a pair with a null stopped matching.
+pub(crate) fn pair_equal_sql(left: &Sql, right: &Sql) -> Sql {
+    comparison_sql(left, right, "({} IS {} AND {} IS {})")
+}
+
+/// A comparison of two operands by a template with four `{}` marks: the left kind, the right kind, the left
+/// operand and the right operand; see `Expr::condition_sql`.
 fn comparison_sql(left: &Sql, right: &Sql, template: &str) -> Sql {
     let (left_kind, right_kind) = (left.kind(), right.kind());
     // SQLite takes a comparison's collation from an explicit COLLATE first, else from a column
     // operand: without this, a column declared `COLLATE NOCASE` would compare case-blind here and
     // by bytes in `eval`. Both sides get it, so neither side's column collation can win.
     let (left, right) = (left.binary(), right.binary());
-    // An ordering template also needs the left kind a second time, to refuse null; it names the parts in this order.
-    if template.contains("'null'") {
-        join(template, &[&left_kind, &right_kind, &left_kind, &left, &right])
-    } else {
-        join(template, &[&left_kind, &right_kind, &left, &right])
-    }
+    join(template, &[&left_kind, &right_kind, &left, &right])
 }
 
 impl Sql {
@@ -313,11 +355,13 @@ impl Sql {
         Sql::new(format!("{} COLLATE BINARY", self.text), self.params.clone())
     }
 
-    /// SQL for a value's kind: 'n' for a number, else SQLite's type name.
-    /// The operand text appears twice, so its values are bound twice.
+    /// SQL for a value's kind: 'n' for a number, NULL for a null, else SQLite's type name. A null kind makes the
+    /// kind test of a comparison NULL. The operand text appears twice, so its values are bound twice.
     fn kind(&self) -> Sql {
         let operand = &self.text;
-        let text = format!("(CASE typeof({operand}) WHEN 'integer' THEN 'n' WHEN 'real' THEN 'n' ELSE typeof({operand}) END)");
+        let text = format!(
+            "(CASE typeof({operand}) WHEN 'integer' THEN 'n' WHEN 'real' THEN 'n' WHEN 'null' THEN NULL ELSE typeof({operand}) END)"
+        );
         Sql::new(text, [self.params.clone(), self.params.clone()].concat())
     }
 }
@@ -512,15 +556,16 @@ impl Expr {
         self.check_names(fields, allow_user)
     }
 
-    /// `None` for a `json` value: a comparison with one is false. `check` refuses a json field in a rule
-    /// or a filter, so this path is a defensive default that a checked tree never reaches.
+    /// `None` for a `json` value: each condition on one is unknown (decision D13). `check` refuses a json field
+    /// in a rule or a filter, so this path is a defensive default that a checked tree never reaches.
     fn operand(&self, row: &Row, user: &User) -> Option<Scalar> {
         match self {
             Expr::Field(name) => row.get(name).map_or(Some(Scalar::Null), |value| Scalar::try_from(value).ok()),
             Expr::User(key) => user_value(key, user),
             Expr::Value(value) => Some(value.clone()),
+            // The field is shown only when its read rule is true: an unknown rule hides it.
             Expr::Masked { field, rule } => {
-                if rule.eval_condition(row, user) {
+                if rule.eval_condition(row, user) == Truth::True {
                     Expr::Field(field.clone()).operand(row, user)
                 } else {
                     Some(Scalar::Null)
@@ -530,34 +575,47 @@ impl Expr {
         }
     }
 
-    /// A tree that `check` rejects for its shape or size is false: it fails closed.
+    /// True only when the condition is true: unknown is "not true". A tree that `check` rejects for its
+    /// shape or size is not true: it fails closed.
     #[must_use]
     pub fn eval(&self, row: &Row, user: &User) -> bool {
-        self.check_shape().is_ok() && self.eval_condition(row, user)
+        self.check_shape().is_ok() && self.eval_condition(row, user) == Truth::True
     }
 
-    fn eval_condition(&self, row: &Row, user: &User) -> bool {
-        let operands = |a: &Expr, b: &Expr| a.operand(row, user).zip(b.operand(row, user));
-        let ordered =
-            |a: &Expr, b: &Expr, accept: fn(Ordering) -> bool| operands(a, b).is_some_and(|(x, y)| compare(&x, &y).is_some_and(accept));
+    fn eval_condition(&self, row: &Row, user: &User) -> Truth {
+        // The two values of a comparison; `None` when one is null, or is a json value (which `check` refuses).
+        let operands = |a: &Expr, b: &Expr| match (a.operand(row, user), b.operand(row, user)) {
+            (Some(x), Some(y)) if !matches!(x, Scalar::Null) && !matches!(y, Scalar::Null) => Some((x, y)),
+            _ => None,
+        };
+        let compared = |a: &Expr, b: &Expr, accept: fn(Option<Ordering>) -> bool| {
+            operands(a, b).map_or(Truth::Unknown, |(x, y)| Truth::of(accept(compare(&x, &y))))
+        };
         match self {
-            Expr::Eq(a, b) => operands(a, b).is_some_and(|(x, y)| equal(&x, &y)),
-            Expr::Ne(a, b) => operands(a, b).is_some_and(|(x, y)| !equal(&x, &y)),
-            Expr::Lt(a, b) => ordered(a, b, |o| o == Ordering::Less),
-            Expr::Lte(a, b) => ordered(a, b, |o| o != Ordering::Greater),
-            Expr::Gt(a, b) => ordered(a, b, |o| o == Ordering::Greater),
-            Expr::Gte(a, b) => ordered(a, b, |o| o != Ordering::Less),
-            Expr::In(a, literals) => a.operand(row, user).is_some_and(|x| literals.iter().any(|literal| equal(&x, literal))),
-            Expr::IsNull(a) => a.operand(row, user).is_some_and(|x| matches!(x, Scalar::Null)),
-            Expr::And(items) => items.iter().all(|item| item.eval_condition(row, user)),
-            Expr::Or(items) => items.iter().any(|item| item.eval_condition(row, user)),
-            Expr::Not(inner) => !inner.eval_condition(row, user),
-            Expr::Field(_) | Expr::User(_) | Expr::Value(_) | Expr::Masked { .. } => false,
+            Expr::Eq(a, b) => compared(a, b, |o| o == Some(Ordering::Equal)),
+            Expr::Ne(a, b) => compared(a, b, |o| o != Some(Ordering::Equal)),
+            Expr::Lt(a, b) => compared(a, b, |o| o == Some(Ordering::Less)),
+            Expr::Lte(a, b) => compared(a, b, |o| matches!(o, Some(Ordering::Less | Ordering::Equal))),
+            Expr::Gt(a, b) => compared(a, b, |o| o == Some(Ordering::Greater)),
+            Expr::Gte(a, b) => compared(a, b, |o| matches!(o, Some(Ordering::Greater | Ordering::Equal))),
+            Expr::In(a, literals) => match a.operand(row, user) {
+                None | Some(Scalar::Null) => Truth::Unknown,
+                Some(x) => Truth::any(literals.iter().map(|literal| match literal {
+                    Scalar::Null => Truth::Unknown,
+                    literal => Truth::of(compare(&x, literal) == Some(Ordering::Equal)),
+                })),
+            },
+            Expr::IsNull(a) => a.operand(row, user).map_or(Truth::Unknown, |x| Truth::of(matches!(x, Scalar::Null))),
+            Expr::And(items) => Truth::all(items.iter().map(|item| item.eval_condition(row, user))),
+            Expr::Or(items) => Truth::any(items.iter().map(|item| item.eval_condition(row, user))),
+            Expr::Not(inner) => inner.eval_condition(row, user).not(),
+            Expr::Field(_) | Expr::User(_) | Expr::Value(_) | Expr::Masked { .. } => Truth::False,
         }
     }
 
-    /// SQL text with `?` placeholders, and the values to bind, in order. A tree that `check` rejects for its
-    /// shape or size gives `(0)`: it fails closed. Call `check` first: a field name goes into the text as a quoted identifier.
+    /// SQL text with `?` placeholders, and the values to bind, in order. The SQL is 1, 0 or NULL (unknown);
+    /// only 1 is true. A tree that `check` rejects for its shape or size gives `(0)`: it fails closed. Call
+    /// `check` first: a field name goes into the text as a quoted identifier.
     #[must_use]
     pub fn to_sql(&self, user: &User) -> (String, Vec<Scalar>) {
         if self.check_shape().is_err() {
@@ -575,7 +633,8 @@ impl Expr {
             Expr::User(key) => Sql::new("?", vec![user_value(key, user).unwrap_or(Scalar::Null)]),
             Expr::Value(value) => Sql::new("?", vec![value.clone()]),
             // The column's value or NULL: its `typeof` is the column's type or 'null', so the kind guard of
-            // a comparison treats it as it treats the column. The rule is 0 or 1.
+            // a comparison treats it as it treats the column. The rule is 1, 0 or NULL, and `CASE WHEN NULL`
+            // takes `ELSE`: an unknown rule hides the value.
             Expr::Masked { field, rule } => {
                 let rule = rule.condition_sql(user, columns);
                 let column = columns.field(field);
@@ -585,11 +644,13 @@ impl Expr {
         }
     }
 
-    /// The SQL of the condition, 0 or 1, with each field read from `columns`. The tree must pass `check_shape`.
+    /// The SQL of the condition, 1, 0 or NULL (unknown), with each field read from `columns`. The tree must
+    /// pass `check_shape`. A null operand has the kind NULL, so a comparison with it is NULL; `AND`, `OR` and
+    /// `NOT` are SQLite's own three-valued operators.
     pub(crate) fn condition_sql(&self, user: &User, columns: &Columns<'_>) -> Sql {
         let operands = |a: &Expr, b: &Expr| (a.operand_sql(user, columns), b.operand_sql(user, columns));
         let ordered = |a: &Expr, b: &Expr, op: &str| {
-            let template = format!("({{}} = {{}} AND {{}} <> 'null' AND {{}} {op} {{}})");
+            let template = format!("({{}} = {{}} AND {{}} {op} {{}})");
             let (left, right) = operands(a, b);
             comparison_sql(&left, &right, &template)
         };
@@ -612,8 +673,12 @@ impl Expr {
             Expr::Lte(a, b) => ordered(a, b, "<="),
             Expr::Gt(a, b) => ordered(a, b, ">"),
             Expr::Gte(a, b) => ordered(a, b, ">="),
-            // Not SQL's `IN`, which is NULL for a list with NULL: the `eq` of each literal, joined by OR, is 0 or 1.
-            Expr::In(_, literals) if literals.is_empty() => Sql::new("(0)", vec![]),
+            // Not SQL's `IN`: the `eq` of each literal, joined by OR, has the kind guard of `eq`. An empty list is
+            // unknown on a null field (decision D8), else false.
+            Expr::In(a, literals) if literals.is_empty() => {
+                let operand = a.operand_sql(user, columns);
+                Sql::new(format!("(CASE WHEN {} IS NULL THEN NULL ELSE 0 END)", operand.text), operand.params)
+            }
             Expr::In(a, literals) => {
                 let parts: Vec<Sql> = literals.iter().map(|literal| equal(a, &Expr::Value(literal.clone()))).collect();
                 let text = parts.iter().map(|part| part.text.as_str()).collect::<Vec<_>>().join(" OR ");
@@ -656,20 +721,76 @@ mod tests {
         assert_eq!(serde_json::to_string(&expr).unwrap(), json);
     }
 
+    /// What SQLite gives for the SQL of `expr` on the one row `(f, g)`: 1, 0 or NULL.
+    fn sql_on_row(expr: &Expr, f: &Scalar, g: &Scalar) -> Option<i64> {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE x (f TEXT, g INTEGER)").unwrap();
+        db.execute("INSERT INTO x VALUES (?, ?)", rusqlite::params![f, g]).unwrap();
+        let (sql, params) = expr.to_sql(&user());
+        db.query_row(&format!("SELECT {sql} FROM x"), rusqlite::params_from_iter(params.iter()), |r| r.get(0)).unwrap()
+    }
+
+    /// Each form of the table of spec section 2 is not true on a row where `f` is null, in `eval` and in SQL.
     #[test]
-    fn eq_and_ne_are_null_safe() {
-        let both_null = Expr::Eq(Box::new(Expr::Field("a".into())), Box::new(Expr::Value(Scalar::Null)));
-        assert!(both_null.eval(&row(&[("a", Scalar::Null)]), &user()));
-        assert!(!both_null.eval(&row(&[("a", Scalar::Int(1))]), &user()));
-        let ne = Expr::Ne(Box::new(Expr::Field("a".into())), Box::new(Expr::Value(Scalar::Null)));
-        assert!(ne.eval(&row(&[("a", Scalar::Int(1))]), &user()));
+    fn the_forms_of_section_2_are_not_true_where_the_field_is_null() {
+        let f = || Box::new(Expr::Field("f".into()));
+        let g = || Box::new(Expr::Field("g".into()));
+        let x = || Box::new(Expr::Value(Scalar::Text("x".into())));
+        let not = |expr: Expr| Expr::Not(Box::new(expr));
+        let one = Scalar::Int(1);
+        let forms = [
+            (not(Expr::Eq(f(), x())), one.clone()),
+            (not(Expr::In(f(), vec![Scalar::Text("x".into()), Scalar::Text("y".into())])), one.clone()),
+            (Expr::Eq(f(), g()), Scalar::Null),
+            (not(Expr::Gt(f(), Box::new(Expr::Value(Scalar::Int(1))))), one.clone()),
+            (not(Expr::And(vec![Expr::Eq(f(), x()), Expr::Eq(g(), Box::new(Expr::Value(Scalar::Int(1))))])), one.clone()),
+            (not(Expr::Or(vec![Expr::Eq(f(), x()), Expr::Eq(g(), Box::new(Expr::Value(Scalar::Int(2))))])), one.clone()),
+        ];
+        assert!(!forms.is_empty());
+        for (form, g_value) in forms {
+            let null_row = row(&[("f", Scalar::Null), ("g", g_value.clone())]);
+            assert!(!form.eval(&null_row, &user()), "{form:?}");
+            assert!(!Expr::Not(Box::new(form.clone())).eval(&null_row, &user()), "unknown: {form:?}");
+            assert_eq!(sql_on_row(&form, &Scalar::Null, &g_value), None, "{form:?}");
+        }
     }
 
     #[test]
-    fn ordering_with_null_is_false() {
+    fn a_comparison_with_a_null_operand_is_unknown_and_an_ordering_of_values_is_two_valued() {
         let lt = Expr::Lt(Box::new(Expr::Field("a".into())), Box::new(Expr::Value(Scalar::Int(5))));
-        assert!(!lt.eval(&row(&[("a", Scalar::Null)]), &user()));
+        let null_row = row(&[("a", Scalar::Null)]);
+        assert!(!lt.eval(&null_row, &user()) && !Expr::Not(Box::new(lt.clone())).eval(&null_row, &user()));
         assert!(lt.eval(&row(&[("a", Scalar::Int(4))]), &user()));
+        assert!(Expr::Not(Box::new(lt)).eval(&row(&[("a", Scalar::Int(6))]), &user()));
+        // An unchecked tree with a null literal (decision D7): the comparison is unknown, not the whole tree.
+        let null_literal = Expr::Eq(Box::new(Expr::Field("a".into())), Box::new(Expr::Value(Scalar::Null)));
+        assert!(!null_literal.eval(&null_row, &user()) && !Expr::Not(Box::new(null_literal.clone())).eval(&null_row, &user()));
+        let either = Expr::Or(vec![null_literal, eq(Expr::Field("b".into()), Expr::Value(Scalar::Int(1)))]);
+        assert!(either.eval(&row(&[("a", Scalar::Null), ("b", Scalar::Int(1))]), &user()));
+    }
+
+    #[test]
+    fn pair_equal_sql_is_null_safe_and_never_null() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let bound = |value: Scalar| Sql::new("?", vec![value]);
+        let text = |value: &str| Scalar::Text(value.into());
+        let pairs = [
+            (Scalar::Null, Scalar::Null, 1),
+            (Scalar::Null, Scalar::Int(1), 0),
+            (text("a"), Scalar::Null, 0),
+            (Scalar::Int(1), Scalar::Real(1.0), 1),
+            (text("a"), text("a"), 1),
+            (text("a"), Scalar::Int(1), 0),
+            (Scalar::Bool(true), Scalar::Int(1), 1),
+        ];
+        assert!(!pairs.is_empty());
+        for (left, right, expected) in pairs {
+            let sql = pair_equal_sql(&bound(left.clone()), &bound(right.clone()));
+            let answer: i64 = db
+                .query_row(&format!("SELECT {}", sql.text), rusqlite::params_from_iter(sql.params.iter()), |r| r.get(0))
+                .unwrap_or_else(|error| panic!("{left:?} {right:?}: {error}"));
+            assert_eq!(answer, expected, "{left:?} {right:?}");
+        }
     }
 
     #[test]
@@ -686,13 +807,24 @@ mod tests {
         assert!(flag.eval(&row(&[("b", Scalar::Int(1))]), &user()));
     }
 
+    /// Decision D13: a json value makes each condition unknown, so it fails closed under each number of `_not`.
     #[test]
-    fn a_comparison_with_a_json_value_is_false() {
+    fn a_condition_on_a_json_value_is_not_true_under_each_number_of_not() {
         let data: Row = [("data".to_string(), Value::Json(serde_json::json!({"a": 1})))].into();
         let field = || Box::new(Expr::Field("data".into()));
-        assert!(!Expr::Eq(field(), Box::new(Expr::Value(Scalar::Null))).eval(&data, &user()));
-        assert!(!Expr::Ne(field(), Box::new(Expr::Value(Scalar::Null))).eval(&data, &user()));
-        assert!(!Expr::Lt(field(), Box::new(Expr::Value(Scalar::Int(1)))).eval(&data, &user()));
+        let conditions = [
+            Expr::Eq(field(), Box::new(Expr::Value(Scalar::Int(1)))),
+            Expr::Lt(field(), Box::new(Expr::Value(Scalar::Int(1)))),
+            Expr::IsNull(field()),
+        ];
+        assert!(!conditions.is_empty());
+        for condition in conditions {
+            let mut wrapped = condition;
+            for depth in 0..3 {
+                assert!(!wrapped.eval(&data, &user()), "{depth}: {wrapped:?}");
+                wrapped = Expr::Not(Box::new(wrapped));
+            }
+        }
     }
 
     #[test]
@@ -915,19 +1047,20 @@ mod tests {
     }
 
     #[test]
-    fn null_is_two_valued() {
+    fn null_is_three_valued() {
         let null_row = row(&[("n", Scalar::Null)]);
         let one_row = row(&[("n", Scalar::Int(1))]);
-        let is_null = compare(Expr::Eq, field("n"), Expr::Value(Scalar::Null));
+        let is_null = Expr::IsNull(Box::new(field("n")));
         assert!(is_null.eval(&null_row, &user()) && !is_null.eval(&one_row, &user()));
-        let is_one = compare(Expr::Eq, field("n"), Expr::Value(Scalar::Int(1)));
-        assert!(!is_one.eval(&null_row, &user()));
-        assert!(compare(Expr::Ne, field("n"), Expr::Value(Scalar::Int(1))).eval(&null_row, &user()));
-        for (op, _) in ORDERING {
-            let ordered = compare(op, field("n"), Expr::Value(Scalar::Int(1)));
-            assert!(!ordered.eval(&null_row, &user()));
-            assert!(Expr::Not(Box::new(ordered)).eval(&null_row, &user()), "not of a false comparison is true");
+        assert!(Expr::Not(Box::new(is_null)).eval(&one_row, &user()), "_is_null is never unknown");
+        let not = |expr: Expr| Expr::Not(Box::new(expr));
+        for op in EQUALITY.into_iter().chain(ORDERING.map(|(op, _)| op)) {
+            let compared = compare(op, field("n"), Expr::Value(Scalar::Int(1)));
+            assert!(!compared.eval(&null_row, &user()));
+            assert!(!not(compared.clone()).eval(&null_row, &user()), "not of an unknown comparison is unknown");
+            assert!(!not(not(compared)).eval(&null_row, &user()));
         }
+        assert!(compare(Expr::Ne, field("n"), Expr::Value(Scalar::Int(2))).eval(&one_row, &user()));
     }
 
     #[test]
@@ -968,15 +1101,16 @@ mod tests {
         let list = is_in("t", vec![text("draft"), text("done")]);
         assert!(list.eval(&state(text("draft")), &user()));
         assert!(!list.eval(&state(text("DRAFT")), &user()), "text is compared by bytes");
-        assert!(!list.eval(&state(Scalar::Null), &user()), "null is not in a list without null");
-        assert!(is_in("t", vec![text("x"), Scalar::Null]).eval(&state(Scalar::Null), &user()), "null is in a list with null");
+        assert!(!list.eval(&state(Scalar::Null), &user()), "in on a null field is unknown");
         assert!(!is_in("t", vec![Scalar::Int(1)]).eval(&state(text("1")), &user()), "different kinds are never equal");
         assert!(is_in("n", vec![Scalar::Real(2.0)]).eval(&row(&[("n", Scalar::Int(2))]), &user()), "int and real compare as numbers");
         assert!(is_in("b", vec![Scalar::Int(1)]).eval(&row(&[("b", Scalar::Bool(true))]), &user()));
         assert!(!is_in("t", vec![]).eval(&state(text("x")), &user()), "an empty list is false");
+        assert!(Expr::Not(Box::new(is_in("t", vec![]))).eval(&state(text("x")), &user()), "not of false is true");
         assert!(!is_in("t", vec![]).eval(&state(Scalar::Null), &user()));
-        assert!(Expr::Not(Box::new(is_in("t", vec![]))).eval(&state(Scalar::Null), &user()), "not is the plain negation");
-        assert!(Expr::Not(Box::new(list.clone())).eval(&state(Scalar::Null), &user()));
+        assert!(!Expr::Not(Box::new(is_in("t", vec![]))).eval(&state(Scalar::Null), &user()), "an empty list on null is unknown (D8)");
+        assert!(!Expr::Not(Box::new(list.clone())).eval(&state(Scalar::Null), &user()), "not of unknown is unknown");
+        assert!(Expr::Not(Box::new(list)).eval(&state(text("y")), &user()));
     }
 
     #[test]
@@ -1003,7 +1137,7 @@ mod tests {
         let (sql, params) = is_in("t", vec![Scalar::Text("x'; DROP TABLE notes;--".into()), Scalar::Null]).to_sql(&user());
         assert!(!sql.contains("DROP") && !sql.contains(" IN "), "{sql}");
         assert!(params.contains(&Scalar::Text("x'; DROP TABLE notes;--".into())) && params.contains(&Scalar::Null), "{params:?}");
-        assert_eq!(is_in("t", vec![]).to_sql(&user()), ("(0)".to_string(), vec![]));
+        assert_eq!(is_in("t", vec![]).to_sql(&user()), ("(CASE WHEN \"t\" IS NULL THEN NULL ELSE 0 END)".to_string(), vec![]));
     }
 
     #[test]

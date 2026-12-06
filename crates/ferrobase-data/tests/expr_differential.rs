@@ -14,6 +14,9 @@ use std::collections::BTreeMap;
 use ferrobase_data::{Collection, CollectionName, Expr, Field, FieldType, OnDelete, Row, Rules, Scalar, User, Value, test_id};
 use proptest::prelude::*;
 
+#[path = "support/two_valued.rs"]
+mod two_valued;
+
 /// The columns: text, int, real, bool, date, enum, and two relations. Each is nullable or not at random.
 const FIELDS: &[&str] = &["t", "n", "r", "b", "d", "e", "p", "q"];
 
@@ -278,34 +281,51 @@ fn user_of(table: &Table) -> User {
     User { id: table.user.as_str().into(), role: table.role.clone() }
 }
 
-/// What SQLite gives for `expr` on the one row of `db`. Panics when the SQL gives NULL or another value than 0 or 1.
-fn from_sqlite(db: &rusqlite::Connection, expr: &Expr, user: &User) -> bool {
+/// The three values of `expr` on a row, read through the public `eval`: `Some(true)`, `Some(false)`, and `None` for unknown.
+fn truth(expr: &Expr, row: &Row, user: &User) -> Option<bool> {
+    let negated = Expr::Not(Box::new(expr.clone()));
+    match (expr.eval(row, user), negated.eval(row, user)) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        (false, false) => None,
+        (true, true) => panic!("a condition and its negation are both true: {expr:?}"),
+    }
+}
+
+/// A value that SQLite gave for a condition: 1, 0 or NULL. Panics for another value.
+fn sql_truth(answer: Option<i64>, text: &str) -> Option<bool> {
+    match answer {
+        None => None,
+        Some(0) => Some(false),
+        Some(1) => Some(true),
+        Some(other) => panic!("the SQL gave {other}: {text}"),
+    }
+}
+
+/// What SQLite gives for `expr` on the one row of `db`.
+fn from_sqlite(db: &rusqlite::Connection, expr: &Expr, user: &User) -> Option<bool> {
     let (sql, params) = expr.to_sql(user);
     let answer: Option<i64> =
         db.query_row(&format!("SELECT {sql} FROM x"), rusqlite::params_from_iter(params.iter()), |row| row.get(0)).unwrap();
-    let answer = answer.unwrap_or_else(|| panic!("the SQL gave NULL: {sql}"));
-    assert!(answer == 0 || answer == 1, "the SQL gave {answer}: {sql}");
-    answer == 1
+    sql_truth(answer, &sql)
 }
 
 /// What SQLite gives for a client filter on the one row of `db`, in the SQL form that a query runs
 /// (`Collection::filter_sql`: a field with a read rule is read from a derived table that masks it).
-fn from_query_sql(db: &rusqlite::Connection, collection: &Collection, filter: &Expr, user: &User) -> bool {
+fn from_query_sql(db: &rusqlite::Connection, collection: &Collection, filter: &Expr, user: &User) -> Option<bool> {
     let sql = collection.filter_sql("x", filter, user);
     // Here the condition comes before the source in the text, so its values are bound first.
     let params: Vec<Scalar> = [sql.condition_params, sql.source_params].concat();
     let text = format!("SELECT {} FROM {}", sql.condition, sql.source);
     let answer: Option<i64> = db.query_row(&text, rusqlite::params_from_iter(params.iter()), |row| row.get(0)).unwrap();
-    let answer = answer.unwrap_or_else(|| panic!("the SQL gave NULL: {text}"));
-    assert!(answer == 0 || answer == 1, "the SQL gave {answer}: {text}");
-    answer == 1
+    sql_truth(answer, &text)
 }
 
-/// The value that `eval` and SQLite give for `expr` on the table's stored row. Panics when the SQL gives NULL.
-fn both(expr: &Expr, table: &Table) -> (bool, bool) {
+/// The value that `eval` and SQLite give for `expr` on the table's stored row.
+fn both(expr: &Expr, table: &Table) -> (Option<bool>, Option<bool>) {
     let (db, row) = stored(table);
     let user = user_of(table);
-    (expr.eval(&row, &user), from_sqlite(&db, expr, &user))
+    (truth(expr, &row, &user), from_sqlite(&db, expr, &user))
 }
 
 /// A read rule over `free`, the columns without a read rule, and the user: any rule tree, or a role test.
@@ -348,10 +368,76 @@ fn masked_row(collection: &Collection, row: &Row, user: &User) -> Row {
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(2000))]
+
+    /// Spec section 9, proof 2 (the Rust pair): for each tree and each row, with nulls, `eval` and the SQL of
+    /// `to_sql` give the same one of three values.
     #[test]
-    fn eval_agrees_with_sqlite(expr in expr(), table in table()) {
+    fn eval_agrees_with_sqlite_on_each_of_three_values(expr in expr(), table in table()) {
         let (from_eval, from_sqlite) = both(&expr, &table);
         prop_assert_eq!(from_sqlite, from_eval, "expr: {:?}", expr);
+    }
+
+    /// Where a result is used (spec 3.2): "true" in Rust is exactly `IS 1` in SQL, and a `WHERE` keeps the same rows.
+    #[test]
+    fn a_where_keeps_the_row_exactly_when_eval_is_true(expr in expr(), table in table()) {
+        let (db, row) = stored(&table);
+        let user = user_of(&table);
+        let (sql, params) = expr.to_sql(&user);
+        let kept: i64 = db
+            .query_row(&format!("SELECT COUNT(*) FROM x WHERE {sql}"), rusqlite::params_from_iter(params.iter()), |r| r.get(0))
+            .unwrap();
+        prop_assert_eq!(kept == 1, expr.eval(&row, &user), "expr: {:?}", expr);
+    }
+
+    /// The table of spec 3.1, row by row, on a random column and a random literal that is not null.
+    #[test]
+    fn the_rules_of_section_3_1_hold_in_both_evaluators(column in 0usize..8, literal in scalar(), op in 0u8..6, table in table()) {
+        prop_assume!(!matches!(literal, Scalar::Null));
+        let is_null = matches!(table.cells[column], Scalar::Null);
+        let field = || Expr::Field(FIELDS[column].to_string());
+        let value = || Expr::Value(literal.clone());
+        let unknown = (None, None);
+
+        // A comparison where one operand is null is unknown, on each side and with each operator.
+        prop_assert_eq!(both(&comparison(op, field(), Expr::Value(Scalar::Null)), &table), unknown);
+        prop_assert_eq!(both(&comparison(op, Expr::Value(Scalar::Null), value()), &table), unknown);
+        let compared = both(&comparison(op, field(), value()), &table);
+        prop_assert_eq!(compared.0.is_none(), is_null);
+        prop_assert_eq!(compared.0, compared.1);
+        // `_neq` is the opposite of `_eq`, or both are unknown.
+        let (eq, _) = both(&comparison(0, field(), value()), &table);
+        let (ne, _) = both(&comparison(1, field(), value()), &table);
+        prop_assert_eq!(ne, eq.map(|eq| !eq));
+        // A field against itself: unknown when null, else equal.
+        prop_assert_eq!(both(&comparison(0, field(), field()), &table).0, if is_null { None } else { Some(true) });
+        // `_is_null` is never unknown.
+        let test = Expr::IsNull(Box::new(field()));
+        prop_assert_eq!(both(&test, &table), (Some(is_null), Some(is_null)));
+        prop_assert_eq!(both(&Expr::Not(Box::new(test)), &table), (Some(!is_null), Some(!is_null)));
+        // `_in`: unknown on a null field, also with an empty list; else true or false.
+        for literals in [vec![], vec![literal.clone()]] {
+            let (in_list, in_sql) = both(&Expr::In(Box::new(field()), literals), &table);
+            prop_assert_eq!(in_list.is_none(), is_null);
+            prop_assert_eq!(in_list, in_sql);
+        }
+        prop_assert_eq!(both(&Expr::In(Box::new(field()), vec![]), &table).0, if is_null { None } else { Some(false) });
+    }
+
+    /// `_and`, `_or` and `_not` follow the table of spec 3.1 over the values of their parts.
+    #[test]
+    fn and_or_and_not_combine_three_values(parts in proptest::collection::vec(expr(), 0..4), table in table()) {
+        let (db, row) = stored(&table);
+        let user = user_of(&table);
+        let values: Vec<Option<bool>> = parts.iter().map(|part| truth(part, &row, &user)).collect();
+        let and = if values.contains(&Some(false)) { Some(false) } else if values.contains(&None) { None } else { Some(true) };
+        let or = if values.contains(&Some(true)) { Some(true) } else if values.contains(&None) { None } else { Some(false) };
+        for (tree, expected) in [(Expr::And(parts.clone()), and), (Expr::Or(parts.clone()), or)] {
+            prop_assert_eq!(truth(&tree, &row, &user), expected);
+            prop_assert_eq!(from_sqlite(&db, &tree, &user), expected);
+            let negated = Expr::Not(Box::new(tree));
+            prop_assert_eq!(truth(&negated, &row, &user), expected.map(|value| !value));
+            prop_assert_eq!(from_sqlite(&db, &negated, &user), expected.map(|value| !value));
+        }
     }
 
     /// Review focus 5: a filter sees a hidden field as null, in SQL and in memory. The masked filter gives
@@ -367,10 +453,15 @@ proptest! {
         let masked = collection.masked_filter(&filter);
         let (db, row) = stored(&table);
         let user = user_of(&table);
-        let in_memory = masked.eval(&row, &user);
+        let in_memory = truth(&masked, &row, &user);
         prop_assert_eq!(from_query_sql(&db, &collection, &filter, &user), in_memory, "masked: {:?}", masked);
         prop_assert_eq!(from_sqlite(&db, &masked, &user), in_memory, "masked: {:?}", masked);
-        prop_assert_eq!(in_memory, filter.eval(&masked_row(&collection, &row, &user), &user), "masked: {:?}", masked);
+        prop_assert_eq!(in_memory, truth(&filter, &masked_row(&collection, &row, &user), &user), "masked: {:?}", masked);
+        // A field is shown only when its read rule is true: an unknown rule hides it.
+        for (column, rule) in FIELDS.iter().zip(&rules) {
+            let shown = collection.visible_fields(&row, &user).contains(column);
+            prop_assert_eq!(shown, rule.as_ref().is_none_or(|rule| truth(rule, &row, &user) == Some(true)));
+        }
     }
 
     /// Review focus 1: a filter cannot probe a hidden value. Two rows that differ only in a field that is
@@ -398,7 +489,7 @@ proptest! {
         let ruled = |name: &str| FIELDS.iter().position(|column| *column == name).is_some_and(|index| rules[index].is_some());
         prop_assert!(rules.iter().flatten().all(|rule| !rule.row_fields().into_iter().any(ruled)), "an invalid schema: {:?}", rules);
         if hidden(&row) && hidden(&second_row) {
-            prop_assert_eq!(masked.eval(&row, &user), masked.eval(&second_row, &user), "masked: {:?}", masked);
+            prop_assert_eq!(truth(&masked, &row, &user), truth(&masked, &second_row, &user), "masked: {:?}", masked);
             prop_assert_eq!(
                 from_query_sql(&db, &collection, &filter, &user),
                 from_query_sql(&second_db, &collection, &filter, &user),
@@ -408,44 +499,126 @@ proptest! {
         }
     }
 
-    /// `in` is the `or` of an `eq` with each literal, in both evaluators; its negation is the plain negation.
+    /// `in` is the `or` of an `eq` with each literal, in both evaluators, on each of three values; its
+    /// negation is the three-valued negation. An empty list is the exception: it is unknown on a null field
+    /// (decision D8), and `_or` of no part is false.
     #[test]
     fn in_is_the_or_of_eq_with_each_literal(column in 0usize..8, literals in proptest::collection::vec(scalar(), 0..=5), table in table()) {
         let field = || Box::new(Expr::Field(FIELDS[column].to_string()));
         let in_list = Expr::In(field(), literals.clone());
+        let empty = literals.is_empty();
         let or_of_eq = Expr::Or(literals.into_iter().map(|literal| Expr::Eq(field(), Box::new(Expr::Value(literal)))).collect());
         let (eval, sql) = both(&in_list, &table);
-        prop_assert_eq!((eval, sql), both(&or_of_eq, &table));
+        if empty && matches!(table.cells[column], Scalar::Null) {
+            prop_assert_eq!((eval, sql), (None, None));
+        } else {
+            prop_assert_eq!((eval, sql), both(&or_of_eq, &table));
+        }
         prop_assert_eq!(eval, sql);
-        prop_assert_eq!(both(&Expr::Not(Box::new(in_list)), &table), (!eval, !sql));
+        prop_assert_eq!(both(&Expr::Not(Box::new(in_list)), &table), (eval.map(|v| !v), sql.map(|v| !v)));
+    }
+}
+
+// ---- The change never allows more (null design, section 3.3) ----
+//
+// For each tree with no null literal, each row and each user: when the new result is true, the two-valued
+// result of before is true. So a filter only loses rows, and an access rule can deny more and cannot allow more.
+// This is the proof for a pure tree: a row rule without `_exists`, and each field rule. `tests/exists.rs` has
+// the proof for a rule with `_exists`. A filter on a field with a read rule is outside the claim (spec 3.3).
+
+/// True when the tree holds a null literal, which `check` refuses.
+fn has_null_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Value(value) => matches!(value, Scalar::Null),
+        Expr::Field(_) | Expr::User(_) | Expr::Masked { .. } | Expr::IsNull(_) => false,
+        Expr::Eq(a, b) | Expr::Ne(a, b) | Expr::Lt(a, b) | Expr::Lte(a, b) | Expr::Gt(a, b) | Expr::Gte(a, b) => {
+            has_null_literal(a) || has_null_literal(b)
+        }
+        Expr::In(_, literals) => literals.iter().any(|literal| matches!(literal, Scalar::Null)),
+        Expr::And(items) | Expr::Or(items) => items.iter().any(has_null_literal),
+        Expr::Not(inner) => has_null_literal(inner),
+    }
+}
+
+/// A rule tree (with user values) that holds no null literal.
+fn checked_tree() -> impl Strategy<Value = Expr> {
+    tree(true).prop_filter("no null literal", |expr| !has_null_literal(expr))
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(4000))]
+
+    #[test]
+    fn a_tree_that_is_true_now_was_true_before(expr in checked_tree(), table in table()) {
+        let (_db, row) = stored(&table);
+        let user = user_of(&table);
+        if expr.eval(&row, &user) {
+            prop_assert!(two_valued::eval_two_valued(&expr, &row, &user), "allowed only after the change: {:?}", expr);
+        }
     }
 
-    /// Two-valued null: `eq(field, null)` is true exactly for NULL; `eq(field, value)` is false for NULL;
-    /// `ne` is the negation of `eq`; an ordering with NULL on either side is false; `not` of a false comparison is true.
+    /// The step of the proof in spec 3.3: the two engines agree on each tree whose new value is not unknown.
     #[test]
-    fn null_is_two_valued_in_both_evaluators(column in 0usize..8, literal in scalar(), op in 2u8..6, table in table()) {
-        let is_null = matches!(table.cells[column], Scalar::Null);
-        let field = || Expr::Field(FIELDS[column].to_string());
-        let null = || Expr::Value(Scalar::Null);
-        let value = || Expr::Value(literal.clone());
-
-        prop_assert_eq!(both(&comparison(0, field(), null()), &table), (is_null, is_null));
-        prop_assert_eq!(both(&comparison(1, null(), field()), &table), (!is_null, !is_null));
-        let (eq_eval, eq_sql) = both(&comparison(0, field(), value()), &table);
-        let (ne_eval, ne_sql) = both(&comparison(1, field(), value()), &table);
-        prop_assert_eq!((ne_eval, ne_sql), (!eq_eval, !eq_sql));
-        if is_null {
-            let literal_null = matches!(literal, Scalar::Null);
-            prop_assert_eq!((eq_eval, eq_sql), (literal_null, literal_null));
+    fn the_two_engines_agree_where_the_new_value_is_not_unknown(expr in checked_tree(), table in table()) {
+        let (_db, row) = stored(&table);
+        let user = user_of(&table);
+        if let Some(now) = truth(&expr, &row, &user) {
+            prop_assert_eq!(two_valued::eval_two_valued(&expr, &row, &user), now, "{:?}", expr);
         }
-        for ordered in [comparison(op, field(), value()), comparison(op, value(), field())] {
-            let (eval, sql) = both(&ordered, &table);
-            if is_null || matches!(literal, Scalar::Null) {
-                prop_assert_eq!((eval, sql), (false, false));
-                prop_assert_eq!(both(&Expr::Not(Box::new(ordered)), &table), (true, true));
-            } else {
-                prop_assert_eq!(eval, sql);
+    }
+}
+
+/// The generator must make trees that are true, false and unknown, and trees that were true and are unknown
+/// now: a proof over trees that are never true, or that never lose a row, would pass and prove nothing.
+#[test]
+fn the_generator_of_the_proof_reaches_each_case() {
+    use proptest::strategy::ValueTree;
+    let mut runner = proptest::test_runner::TestRunner::deterministic();
+    let (mut now_true, mut now_false, mut unknown, mut lost, mut seen) = (0, 0, 0, 0, 0);
+    while seen < 2000 {
+        let expr = tree(true).new_tree(&mut runner).unwrap().current();
+        if has_null_literal(&expr) {
+            continue;
+        }
+        seen += 1;
+        let table = table().new_tree(&mut runner).unwrap().current();
+        let (_db, row) = stored(&table);
+        let user = user_of(&table);
+        match truth(&expr, &row, &user) {
+            Some(true) => now_true += 1,
+            Some(false) => now_false += 1,
+            None => {
+                unknown += 1;
+                lost += usize::from(two_valued::eval_two_valued(&expr, &row, &user));
             }
         }
     }
+    eprintln!("trees of the proof: {now_true} true, {now_false} false, {unknown} unknown, {lost} lost a row");
+    assert!(now_true >= 100 && now_false >= 100 && unknown >= 50 && lost >= 10, "{now_true} {now_false} {unknown} {lost}");
+}
+
+/// Spec 3.3 states the behavior of a filter on a field with a read rule: it can match more of the rows that
+/// the user can already read, and the value stays hidden. This is not an access gain: the row rule decides
+/// which rows the user reads, and Task 6 (test M3) shows on a real server that no row outside the read rule appears.
+#[test]
+fn a_filter_on_a_masked_field_can_match_more_and_shows_no_value() {
+    let rule = Expr::Ne(Box::new(Expr::Field("owner".into())), Box::new(Expr::User("id".into())));
+    let text = |read: Option<Expr>| Field { field_type: FieldType::Text, required: false, default: None, read, write: None };
+    let fields: BTreeMap<String, Field> = [("owner".to_string(), text(None)), ("secret".to_string(), text(Some(rule.clone())))].into();
+    let collection = Collection { fields, indexes: Vec::new(), rules: Rules::default() };
+    let row: Row = [("owner".to_string(), Value::Null), ("secret".to_string(), Value::from(Scalar::Text("s".into())))].into();
+    let user = User { id: test_id("alice").as_str().into(), role: "member".into() };
+    let filter = Expr::IsNull(Box::new(Expr::Field("secret".into())));
+
+    // The field was shown before and is hidden now.
+    assert!(two_valued::eval_two_valued(&rule, &row, &user));
+    assert!(!rule.eval(&row, &user));
+    // The value is hidden.
+    assert!(!collection.visible_fields(&row, &user).contains("secret"));
+    assert!(!collection.project(&row, &user).contains_key("secret"));
+    // The filter matches now, in memory and in SQL.
+    assert!(collection.masked_filter(&filter).eval(&row, &user));
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch("CREATE TABLE x (owner TEXT, secret TEXT) STRICT; INSERT INTO x VALUES (NULL, 's');").unwrap();
+    assert_eq!(from_query_sql(&db, &collection, &filter, &user), Some(true));
 }
