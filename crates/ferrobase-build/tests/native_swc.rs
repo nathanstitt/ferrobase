@@ -25,6 +25,20 @@ fn flow_strip_removes_types_and_keeps_commonjs() {
     assert!(out.contains("module.exports = 1"), "{out}");
 }
 
+/// As Metro's Babel: a value import stays when the file uses its name in types only (React Native's `ScrollView.js`
+/// imports `View` so), so the imported module runs as under Metro; an import of types only goes.
+#[test]
+fn flow_strip_removes_imports_as_babel_does() {
+    let code = "// @flow\nimport View from '../View/View';\nimport {type A, B} from './ab';\nimport {type T, typeof U} from './types';\nimport typeof V from './v';\nimport './side';\ntype P = React.ElementRef<typeof View>;\nexport default (B: A);\n";
+    let out = strip_flow_for_tests("node_modules/react-native/s.js", code).unwrap();
+    for kept in ["import View from '../View/View'", "import { B } from './ab'", "import './side'"] {
+        assert!(out.contains(kept), "{kept:?} is not in:\n{out}");
+    }
+    for gone in ["./types", "./v"] {
+        assert!(!out.contains(gone), "{gone:?} is in:\n{out}");
+    }
+}
+
 #[test]
 fn flow_strip_reads_match_and_component_syntax() {
     let out = strip_flow_for_tests("node_modules/react-native/c.js", "// @flow\ncomponent Foo(x: number) { return x }\n").unwrap();

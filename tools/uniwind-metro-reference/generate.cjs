@@ -13,6 +13,10 @@
 //   native.<platform>.js               the module text that uniwind's transformer gives Metro for global.css
 //   native.<platform>.resolutions.txt  each request of app code or a package that uniwind's resolver sent to its
 //                                      components (`<importer> <request> -> <file>`)
+//   native.<platform>.kept.txt         each request that uniwind's resolver could send to its components but did not
+//                                      (from uniwind itself, or from React Native outside `Animated/components/`): a
+//                                      request of `react-native`, or one whose file in `react-native/Libraries` is
+//                                      named as one of uniwind's `SUPPORTED_COMPONENTS` (the same form)
 //   native.uniwind.css                 the theme artifact (`node_modules/uniwind/uniwind.css`) after the run
 //   native.versions.json               the versions of the packages that made the files, and the SHA-256 of each
 //                                      file of the fixture outside node_modules (the scan of uniwind's native path
@@ -37,6 +41,20 @@ const Metro = from('metro')
 const { getDefaultConfig } = from('@react-native/metro-config')
 const { withUniwindConfig } = from('uniwind/metro')
 
+// uniwind's list of the React Native components that it wraps, read from its resolver.
+const resolvers = fs.readFileSync(path.join(fixture, 'node_modules/uniwind/src/bundler/adapters/metro/resolvers.ts'), 'utf8')
+const listText = /const SUPPORTED_COMPONENTS = \[([^\]]*)\]/.exec(resolvers)
+if (!listText) throw new Error("uniwind's resolvers.ts has no SUPPORTED_COMPONENTS")
+const SUPPORTED_COMPONENTS = [...listText[1].matchAll(/'([^']+)'/g)].map((m) => m[1])
+
+// A request that uniwind's resolver sends to its components when the importer allows it (`nativeResolver`,
+// resolvers.ts 92-105).
+const isCandidate = (moduleName, filePath) => {
+    if (moduleName === 'react-native') return true
+    if (!filePath.includes('/react-native/Libraries/')) return false
+    return SUPPORTED_COMPONENTS.includes(path.basename(filePath).split('.')[0])
+}
+
 const work = fs.mkdtempSync(path.join(os.tmpdir(), 'uniwind-metro-'))
 process.env.UNIWIND_CAPTURE_DIR = work
 const { extraThemes = [] } = JSON.parse(fs.readFileSync(path.join(fixture, 'package.json'), 'utf8')).uniwind ?? {}
@@ -55,14 +73,21 @@ async function build(platform) {
         },
         uniwindOptions
     )
-    // uniwind's redirects: a request whose result is one of uniwind's components, from outside uniwind.
+    // uniwind's redirects: a request whose result is one of uniwind's components, from outside uniwind. The requests
+    // that it kept: a candidate whose result is not one of uniwind's components.
     const resolutions = new Set()
+    const kept = new Set()
     const resolveRequest = config.resolver.resolveRequest
     config.resolver.resolveRequest = (context, moduleName, p) => {
         const result = resolveRequest(context, moduleName, p)
         const origin = context.originModulePath
-        if (result.type === 'sourceFile' && result.filePath.includes('/uniwind/src/components/') && !origin.includes('/node_modules/uniwind/')) {
-            resolutions.add(`${path.relative(fixture, origin)} ${moduleName} -> ${path.relative(fixture, result.filePath)}`)
+        if (result.type === 'sourceFile') {
+            const line = `${path.relative(fixture, origin)} ${moduleName} -> ${path.relative(fixture, result.filePath)}`
+            if (result.filePath.includes('/uniwind/src/components/')) {
+                if (!origin.includes('/node_modules/uniwind/')) resolutions.add(line)
+            } else if (isCandidate(moduleName, result.filePath)) {
+                kept.add(line)
+            }
         }
         return result
     }
@@ -80,7 +105,8 @@ async function build(platform) {
     if (!fs.existsSync(module)) throw new Error(`${platform}: uniwind's transformer gave no module for global.css`)
     fs.copyFileSync(module, path.join(expected, `native.${platform}.js`))
     fs.writeFileSync(path.join(expected, `native.${platform}.resolutions.txt`), `${[...resolutions].sort().join('\n')}\n`)
-    console.log(`${platform}: uniwind module ${fs.statSync(module).size} bytes, ${resolutions.size} redirects`)
+    fs.writeFileSync(path.join(expected, `native.${platform}.kept.txt`), `${[...kept].sort().join('\n')}\n`)
+    console.log(`${platform}: uniwind module ${fs.statSync(module).size} bytes, ${resolutions.size} redirects, ${kept.size} kept`)
 }
 
 // The files of the fixture outside node_modules, sorted, with their SHA-256.

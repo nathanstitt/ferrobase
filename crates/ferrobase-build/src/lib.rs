@@ -73,6 +73,35 @@ pub async fn uniwind_native_module_for_tests(app: &std::path::Path, platform: Pl
         .ok_or_else(|| BuildError::Uniwind { reason: "the app has no uniwind style module: its package.json does not list uniwind".into() })
 }
 
+pub use uniwind::native_resolve::UniwindResolutions;
+
+/// uniwind's `SUPPORTED_COMPONENTS`, as the native build's resolver rules hold it, for the tests of the crate.
+#[doc(hidden)]
+#[must_use]
+pub fn uniwind_components_for_tests() -> &'static [&'static str] {
+    uniwind::native_resolve::SUPPORTED_COMPONENTS
+}
+
+/// The requests that uniwind's resolver rules changed and kept in the native build of `app` for `platform` (a bundle
+/// in memory, plain JavaScript, not minified), for the tests of the crate. Both lists are empty when the app does not
+/// list uniwind.
+///
+/// # Errors
+///
+/// As the native build.
+#[doc(hidden)]
+pub async fn uniwind_resolutions_for_tests(app: &std::path::Path, platform: Platform) -> Result<UniwindResolutions, BuildError> {
+    let options = NativeOptions {
+        platform,
+        minify: false,
+        bytecode: Bytecode::PlainJs,
+        fingerprint: None,
+        env: BuildEnv::new(),
+        cancel: Cancel::new(),
+    };
+    Ok(native::bundle_native(app, &options).await?.uniwind_resolutions)
+}
+
 /// The Lightning CSS AST of `code` as JSON in the form of uniwind's `lightningcss` npm package, as uniwind's native
 /// style compiler gets it from `__parseCss`, for the tests of the crate.
 ///

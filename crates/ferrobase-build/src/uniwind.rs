@@ -53,6 +53,7 @@ use rquickjs::{Function, Promise};
 
 mod function;
 mod native;
+pub(crate) mod native_resolve;
 mod npm_form;
 mod visited_json;
 

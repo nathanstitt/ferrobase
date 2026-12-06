@@ -24,7 +24,7 @@ use rolldown::{
         SharedTransformPluginContext,
     },
 };
-use rolldown_common::{Output, TsConfig};
+use rolldown_common::{Output, ResolvedId, TsConfig};
 use rolldown_error::BuildDiagnostic;
 
 use crate::assets::{extension, is_asset_extension};
@@ -36,6 +36,7 @@ use crate::output::Cancel;
 use crate::resolve::{Tsconfig, explain_unresolved};
 use crate::routes::scan_routes_for;
 use crate::sources::{Refusal, check_read, check_script, display, is_hidden_without_extension, path_from};
+use crate::uniwind::native_resolve::{NativeRule, ResolutionLog, UniwindResolutions, is_uniwind_request};
 use crate::uniwind::{NativeStyles, Uniwind};
 use crate::web::{
     SERVER_MODULE, app_name, imports_uniwind, is_app_code, is_dependency_missing_export, is_script, split_query, uniwind_entry,
@@ -124,6 +125,8 @@ pub(crate) struct NativeBundle {
     pub assets: Vec<NativeAsset>,
     /// uniwind's native style module of the app's CSS entry, when the app lists uniwind.
     pub styles: Option<String>,
+    /// The requests that uniwind's resolver rules changed and kept (empty when the app does not list uniwind).
+    pub uniwind_resolutions: UniwindResolutions,
 }
 
 /// Takes the value of a lock, also after a panic in another thread.
@@ -162,6 +165,8 @@ struct NativePlugin {
     css_entries: Arc<Mutex<BTreeSet<PathBuf>>>,
     /// uniwind's native style module of each CSS entry, made once for the build.
     styles: Arc<Mutex<BTreeMap<PathBuf, NativeStyles>>>,
+    /// The requests that uniwind's resolver rules changed and kept.
+    resolutions: Arc<Mutex<ResolutionLog>>,
 }
 
 impl NativePlugin {
@@ -226,6 +231,54 @@ impl NativePlugin {
         };
         checked.map(|_| ()).map_err(|refusal| self.refused_file(importer, specifier, refusal))
     }
+
+    /// uniwind's resolver rules (`uniwind::native_resolve`) for the request of `args`, which resolved to `resolved`:
+    /// the resolution of uniwind's component module when the rules redirect the request, else `None`. With no uniwind,
+    /// nothing changes. Each redirected and each kept request is recorded.
+    async fn uniwind_rule(
+        &self,
+        ctx: &PluginContext,
+        importer: &str,
+        args: &HookResolveIdArgs<'_>,
+        resolved: &ResolvedId,
+    ) -> Result<Option<HookResolveIdOutput>, anyhow::Error> {
+        let Some(uniwind) = &self.uniwind else { return Ok(None) };
+        let id = resolved.id.as_str();
+        // Only a source file (resolvers.ts 86): not an asset, an empty module, an external or a virtual module.
+        let source_file = !resolved.external.is_external() && !id.starts_with('\0') && !is_asset_extension(&extension(id));
+        if importer.starts_with('\0') || !source_file {
+            return Ok(None);
+        }
+        let line = |file: &str| {
+            format!("{} {} -> {}", display(&self.app, Path::new(importer)), args.specifier, display(&self.app, Path::new(file)))
+        };
+        let target = match uniwind.native_rule(importer, args.specifier, id) {
+            NativeRule::Pass => return Ok(None),
+            NativeRule::Keep => {
+                self.resolutions.lock().unwrap_or_else(PoisonError::into_inner).kept.insert(line(id));
+                return Ok(None);
+            }
+            NativeRule::Redirect(target) => target,
+        };
+        // The target is a `uniwind` request: it resolves from the app (metro.ts 57-62).
+        let origin = Uniwind::request_origin(&self.app).display().to_string();
+        let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
+        match ctx.resolve(&target, Some(&origin), Some(options)).await? {
+            Ok(redirected) => {
+                self.check_target(&origin, &target, redirected.id.as_str())?;
+                self.resolutions.lock().unwrap_or_else(PoisonError::into_inner).redirected.insert(line(redirected.id.as_str()));
+                Ok(Some(HookResolveIdOutput::from_resolved_id(redirected)))
+            }
+            Err(error) => {
+                let importer = display(&self.app, Path::new(importer));
+                let reason = format!(
+                    "{importer} imports {}, which uniwind's resolver replaces with {target}, and {target} does not resolve ({error}); reinstall uniwind",
+                    args.specifier
+                );
+                Err(self.fail(format!("{importer}\0{}", args.specifier), BuildError::Uniwind { reason }))
+            }
+        }
+    }
 }
 
 impl Plugin for NativePlugin {
@@ -268,12 +321,16 @@ impl Plugin for NativePlugin {
             );
             return Err(self.fail(format!("{file}\0{}", args.specifier), BuildError::NativeAsset { file, reason }));
         }
+        // uniwind's Metro wrapper resolves each `uniwind` request from the app (`uniwind::native_resolve`).
+        let pinned = self.uniwind.is_some() && is_uniwind_request(args.specifier);
+        let pinned_origin = Uniwind::request_origin(&self.app).display().to_string();
+        let origin = if pinned { pinned_origin.as_str() } else { importer };
         let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
-        let resolution = match ctx.resolve(args.specifier, Some(importer), Some(options)).await? {
+        let resolution = match ctx.resolve(args.specifier, Some(origin), Some(options)).await? {
             // As Metro: an asset with no plain file resolves to its first scaled file.
-            Err(error) => match scaled_asset(importer, args.specifier) {
+            Err(error) => match scaled_asset(origin, args.specifier) {
                 Some(found) => {
-                    self.check_target(importer, args.specifier, &found)?;
+                    self.check_target(origin, args.specifier, &found)?;
                     return Ok(Some(HookResolveIdOutput::from_id(found)));
                 }
                 None => Err(error),
@@ -284,10 +341,24 @@ impl Plugin for NativePlugin {
             Ok(resolved) if self.is_server_file(resolved.id.as_str()) => Err(self.refuse(importer, args.specifier)),
             Ok(resolved) => {
                 if !importer.starts_with('\0') && !resolved.id.starts_with('\0') {
-                    self.check_target(importer, args.specifier, resolved.id.as_str())?;
+                    self.check_target(origin, args.specifier, resolved.id.as_str())?;
                 }
-                Ok(None)
+                if let Some(redirected) = self.uniwind_rule(ctx, importer, args, &resolved).await? {
+                    return Ok(Some(redirected));
+                }
+                // Rolldown would resolve the request again from the importer, not from the app.
+                Ok(pinned.then(|| HookResolveIdOutput::from_resolved_id(resolved)))
             }
+            Err(error) if pinned && !is_app_code(&self.app, importer) => Err(self.fail(
+                format!("{}\0{}", display(&self.app, Path::new(importer)), args.specifier),
+                BuildError::Uniwind {
+                    reason: format!(
+                        "{} imports {}, which does not resolve from the app's uniwind package ({error})",
+                        display(&self.app, Path::new(importer)),
+                        args.specifier
+                    ),
+                },
+            )),
             // A library's own unresolved import stays Rolldown's to report.
             Err(_) if !is_app_code(&self.app, importer) => Ok(None),
             Err(_) => {
@@ -422,6 +493,7 @@ struct NativeInputs<'a> {
     uniwind: Option<&'a Uniwind>,
     css_entries: &'a Arc<Mutex<BTreeSet<PathBuf>>>,
     styles: &'a Arc<Mutex<BTreeMap<PathBuf, NativeStyles>>>,
+    resolutions: &'a Arc<Mutex<ResolutionLog>>,
 }
 
 /// The SWC transforms that the native build runs on the module `id` (after One's patches), or `None`
@@ -547,6 +619,7 @@ async fn run(inputs: &NativeInputs<'_>, shim: bool) -> Result<Result<Bundled, Ve
         uniwind: inputs.uniwind.cloned(),
         css_entries: inputs.css_entries.clone(),
         styles: inputs.styles.clone(),
+        resolutions: inputs.resolutions.clone(),
     });
     let mut bundler = Bundler::with_plugins(bundler_options(inputs, shim), vec![Arc::new(plugin)]).map_err(BuildError::Bundler)?;
     let result = bundler.generate().await;
@@ -612,6 +685,7 @@ pub(crate) async fn bundle_native(app: &Path, options: &NativeOptions) -> Result
     let uniwind = Uniwind::detect(app)?;
     let css_entries = Arc::default();
     let styles = Arc::default();
+    let resolutions = Arc::default();
     let mut warnings: Vec<Diagnostic> = scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())).collect();
     let inputs = NativeInputs {
         app,
@@ -623,6 +697,7 @@ pub(crate) async fn bundle_native(app: &Path, options: &NativeOptions) -> Result
         uniwind: uniwind.as_ref(),
         css_entries: &css_entries,
         styles: &styles,
+        resolutions: &resolutions,
     };
     let bundled = match run(&inputs, false).await? {
         Ok(bundled) => bundled,
@@ -661,7 +736,13 @@ pub(crate) async fn bundle_native(app: &Path, options: &NativeOptions) -> Result
     if options.cancel.is_cancelled() {
         return Err(BuildError::Cancelled);
     }
-    Ok(NativeBundle { code, warnings, assets: bundled.assets, styles: styles.map(|styles| styles.module) })
+    Ok(NativeBundle {
+        code,
+        warnings,
+        assets: bundled.assets,
+        styles: styles.map(|styles| styles.module),
+        uniwind_resolutions: take(&resolutions).finish(),
+    })
 }
 
 #[cfg(test)]

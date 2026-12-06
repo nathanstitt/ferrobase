@@ -263,3 +263,124 @@ fn native_versions_json_is_the_fixture_install() {
         assert_eq!(sha.as_str(), Some(sha256(&fixture().join(file)).as_str()), "{file} changed: {rerun}");
     }
 }
+
+/// The lines of a reference list of `tests/fixture-uniwind-expected` (`<importer> <request> -> <file>`).
+fn reference_lines(file: &str) -> Vec<String> {
+    let lines: Vec<String> = expected(file).lines().filter(|l| !l.is_empty()).map(String::from).collect();
+    assert!(!lines.is_empty(), "{file} is empty: run `node tools/uniwind-metro-reference/generate.cjs`");
+    lines
+}
+
+/// The test apps take React Native from example/; the Metro reference used the fixture's. The lists compare only when
+/// the two are one version.
+fn assert_one_react_native() {
+    let version = |dir: PathBuf| -> serde_json::Value {
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("node_modules/react-native/package.json")).unwrap()).unwrap();
+        manifest["version"].clone()
+    };
+    assert_eq!(version(repo_root().join("example")), version(fixture()), "example/ and the uniwind fixture have different React Natives");
+}
+
+/// Whether a resolution line's importer is a file of React Native (`react-native` or an `@react-native` package).
+fn from_react_native(line: &str) -> bool {
+    line.starts_with("node_modules/react-native/") || line.starts_with("node_modules/@react-native/")
+}
+
+/// uniwind's resolver wraps the components of its `SUPPORTED_COMPONENTS`; the build's list is the same, in order.
+#[test]
+fn component_list_equals_uniwinds() {
+    let source = std::fs::read_to_string(fixture().join("node_modules/uniwind/src/bundler/adapters/metro/resolvers.ts")).unwrap();
+    let start = source.find("const SUPPORTED_COMPONENTS = [").expect("uniwind's resolvers.ts has SUPPORTED_COMPONENTS");
+    let list = &source[start..];
+    let list = &list[list.find('[').unwrap() + 1..list.find(']').unwrap()];
+    let names: Vec<&str> = list.split(',').map(|n| n.trim().trim_matches('\'')).filter(|n| !n.is_empty()).collect();
+    assert_eq!(names.len(), 23, "{names:?}");
+    assert_eq!(ferrobase_build::uniwind_components_for_tests(), names.as_slice());
+}
+
+/// Each redirect and each kept request of uniwind's real Metro resolver for the fixture is the build's too. The build's
+/// graph is larger (One's entry and all routes), so its lists hold more lines.
+#[tokio::test]
+async fn redirects_contain_every_line_of_the_metro_reference() {
+    assert_one_react_native();
+    let (_work, app) = fixture_app();
+    for platform in [Platform::Ios, Platform::Android] {
+        let name = platform.as_str();
+        let found = ferrobase_build::uniwind_resolutions_for_tests(&app, platform).await.unwrap();
+        for (list, lines) in [("resolutions", &found.redirected), ("kept", &found.kept)] {
+            let missing: Vec<String> =
+                reference_lines(&format!("native.{name}.{list}.txt")).into_iter().filter(|line| !lines.contains(line)).collect();
+            assert!(missing.is_empty(), "{name}: the build's {list} lack these lines of Metro's:\n{}", missing.join("\n"));
+        }
+        // A package outside React Native and uniwind (One) gets uniwind's components for `react-native`.
+        assert!(
+            found.redirected.iter().any(|line| line.starts_with("node_modules/one/")
+                && line.ends_with(" react-native -> node_modules/uniwind/src/components/index.ts")),
+            "{name}: no import of react-native in One was redirected:\n{}",
+            found.redirected.join("\n")
+        );
+    }
+}
+
+/// React Native's own imports keep React Native's components, except in `Animated/components/`.
+#[tokio::test]
+async fn react_native_own_imports_are_not_redirected_outside_animated() {
+    let (_work, app) = fixture_app();
+    let found = ferrobase_build::uniwind_resolutions_for_tests(&app, Platform::Ios).await.unwrap();
+    let wrong: Vec<&String> =
+        found.redirected.iter().filter(|line| from_react_native(line) && !line.contains("/Animated/components/")).collect();
+    assert!(wrong.is_empty(), "redirected imports of React Native: {wrong:?}");
+    // The rule ran: React Native's own imports of its components were kept, and the Animated ones were redirected.
+    assert!(found.kept.iter().any(|line| line.starts_with("node_modules/react-native/index.js ./Libraries/Components/View/View ")));
+    assert!(found.kept.iter().any(|line| line.starts_with("node_modules/@react-native/") && line.contains(" react-native -> ")));
+    assert!(
+        found.redirected.iter().any(|line| line.starts_with("node_modules/react-native/Libraries/Animated/components/AnimatedView.js "))
+    );
+}
+
+/// uniwind's own imports of `react-native` are never redirected: its wrappers wrap React Native's components.
+#[tokio::test]
+async fn uniwind_own_imports_are_not_redirected() {
+    let (_work, app) = fixture_app();
+    let found = ferrobase_build::uniwind_resolutions_for_tests(&app, Platform::Android).await.unwrap();
+    let wrong: Vec<&String> = found.redirected.iter().filter(|line| line.starts_with("node_modules/uniwind/")).collect();
+    assert!(wrong.is_empty(), "redirected imports of uniwind: {wrong:?}");
+    // The rule ran: uniwind's View wrapper imports React Native's.
+    let view = "node_modules/uniwind/src/components/native/View.tsx react-native -> node_modules/react-native/index.js";
+    assert!(found.kept.iter().any(|line| line == view), "{}", found.kept.join("\n"));
+}
+
+/// The native bundle of the fixture holds the style module and uniwind's component wrappers, for both platforms, and
+/// two builds give equal bytes.
+#[tokio::test]
+async fn bundle_of_the_fixture_contains_the_style_module() {
+    let (_work, app) = fixture_app();
+    for platform in [Platform::Ios, Platform::Android] {
+        let code = bundle(&app, platform).await.unwrap();
+        assert!(code.contains("Uniwind.__reinit("), "{platform}: no style module");
+        assert!(code.contains("useStyle(props.className"), "{platform}: no uniwind component wrapper");
+        assert!(code == bundle(&app, platform).await.unwrap(), "{platform}: two builds differ");
+    }
+}
+
+/// An app that does not list uniwind resolves as before: `react-native` is React Native, also with uniwind installed.
+#[tokio::test]
+async fn app_without_uniwind_gets_react_natives_components() {
+    let (_work, app) = fixture_app();
+    std::fs::write(app.join("package.json"), "{\"name\": \"plain\", \"private\": true, \"version\": \"0.0.0\"}\n").unwrap();
+    std::fs::write(app.join("global.css"), "").unwrap();
+    std::fs::remove_file(app.join("app/q6.tsx")).unwrap();
+    std::fs::write(
+        app.join("app/index.tsx"),
+        "import { View } from 'react-native'\n\nexport default function Home() { return <View testID=\"MARKER_HOME\" /> }\n",
+    )
+    .unwrap();
+    assert!(app.join("node_modules/uniwind/src/components/index.ts").is_file());
+    let code = bundle(&app, Platform::Ios).await.unwrap();
+    assert!(code.contains("MARKER_HOME"));
+    assert!(code.contains("ViewNativeComponent"), "React Native's View is not in the bundle");
+    assert!(!code.contains("useStyle(props.className"), "the bundle has uniwind's components");
+    let found = ferrobase_build::uniwind_resolutions_for_tests(&app, Platform::Ios).await.unwrap();
+    assert!(found.redirected.is_empty() && found.kept.is_empty(), "{found:?}");
+}

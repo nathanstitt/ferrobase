@@ -216,7 +216,7 @@ pub(crate) fn codegen_and_strip_flow(id: &str, code: &str) -> Result<String, Bui
         let unresolved = Mark::new();
         let top_level = Mark::new();
         resolver(unresolved, top_level, true).process(program);
-        strip_types(unresolved, top_level).process(program);
+        strip_flow_types(unresolved, top_level).process(program);
         inject_helpers(unresolved).process(program);
         hygiene().process(program);
         fixer(None).process(program);
@@ -266,7 +266,31 @@ pub(crate) fn needs_flow_strip(id: &str, code: &str) -> bool {
 ///
 /// A [`BuildError::NativeTransform`] with the step `flow-strip` when `code` does not parse.
 pub(crate) fn strip_flow(id: &str, code: &str) -> Result<String, BuildError> {
-    run(FLOW_STRIP, id, code, flow_syntax(), false, |_, unresolved, top_level| Box::new(strip_types(unresolved, top_level)))
+    run(FLOW_STRIP, id, code, flow_syntax(), false, |_, unresolved, top_level| Box::new(strip_flow_types(unresolved, top_level)))
+}
+
+/// The Flow strip of Metro's Babel (`@babel/plugin-transform-flow-strip-types`): an import goes only when it is
+/// `import type` / `import typeof`, or when each of its names is a type import. A value import stays when the file
+/// uses its names in types only, so the imported module runs as under Metro (React Native's `ScrollView.js` imports
+/// `View` for a type). SWC's type strip alone would drop such an import, as TypeScript does.
+fn strip_flow_types(unresolved: Mark, top_level: Mark) -> impl Pass {
+    let config = swc_ecma_transforms_typescript::Config { no_empty_export: true, verbatim_module_syntax: true, ..Default::default() };
+    (swc_ecma_visit::visit_mut_pass(BabelFlowImports), swc_ecma_transforms_typescript::typescript(config, unresolved, top_level))
+}
+
+/// Removes the imports that Babel's Flow strip removes (its `ImportDeclaration` visitor and `Flow` node removal).
+struct BabelFlowImports;
+
+impl swc_ecma_visit::VisitMut for BabelFlowImports {
+    fn visit_mut_module_items(&mut self, items: &mut Vec<swc_ecma_ast::ModuleItem>) {
+        use swc_ecma_ast::{ImportSpecifier, ModuleDecl, ModuleItem};
+        items.retain(|item| {
+            let ModuleItem::ModuleDecl(ModuleDecl::Import(import)) = item else { return true };
+            let all_types = !import.specifiers.is_empty()
+                && import.specifiers.iter().all(|s| matches!(s, ImportSpecifier::Named(named) if named.is_type_only));
+            !import.type_only && !all_types
+        });
+    }
 }
 
 /// Flow with JSX and Flow's enum, component and match syntax.
