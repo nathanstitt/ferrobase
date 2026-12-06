@@ -2032,6 +2032,36 @@ describe('expand on a fake socket', () => {
             watch.unsubscribe()
         })
 
+        it('and(w, inArray) checks w as a plain load does: a comparison of two kinds or an unknown field fails at 2 and at 101 values, and sends nothing', async () => {
+            const s = setup()
+            const watch = s.comments.subscribeChanges(() => {}, { includeInitialState: false })
+            const few = [testId('n1'), testId('n2')]
+            const many = Array.from({ length: 101 }, (_, index) => testId(`n${index}`))
+            const twoKinds = new IR.Func('gt', [new IR.PropRef(['body']), new IR.Value(0)])
+            const unknown = new IR.Func('eq', [new IR.PropRef(['missing']), new IR.Value('x')])
+            const outcomes: string[] = []
+            for (const [w, list] of [
+                [twoKinds, few],
+                [twoKinds, many],
+                [unknown, few],
+                [unknown, many],
+            ] as const) {
+                const result = s.comments._sync.loadSubset({ where: new IR.Func('and', [w, inArray('note', list)]) })
+                const error = await Promise.resolve(result).then(
+                    () => null,
+                    (failure: unknown) => failure
+                )
+                outcomes.push(error instanceof FerrobaseError ? `${error.code}: ${error.message.slice(0, 60)}` : String(error))
+            }
+            await tick()
+            expect(outcomes.map((outcome) => outcome.split(':')[0])).toEqual(['kind_mismatch', 'kind_mismatch', 'unsupported_expression', 'unsupported_expression'])
+            // The same error at both sizes of the list.
+            expect(outcomes[0]).toBe(outcomes[1])
+            expect(outcomes[2]).toBe(outcomes[3])
+            expect(s.subs()).toEqual([])
+            watch.unsubscribe()
+        })
+
         it('an inArray on a field that is not a key field (no index) is a plain sub', async () => {
             const s = setup()
             const watch = s.notes.subscribeChanges(() => {}, { includeInitialState: false })

@@ -769,6 +769,19 @@ export function keyLoadOf(options: LoadSubsetOptions, definition: CompiledCollec
 }
 
 /**
+ * A key load sends only its values: TanStack DB applies the rest of the `where` (the `w` of `and(w, in)`) on the client.
+ * The rest gets the checks of a plain load all the same, with the same errors: a `where` must not pass or fail by the
+ * size of its list.
+ */
+function checkKeyLoadRest(where: Expression | undefined, definition: CompiledCollection): void {
+    if (where?.type === 'func' && where.name === 'and') {
+        for (const part of where.args.slice(0, -1)) {
+            translateNode(part, definition)
+        }
+    }
+}
+
+/**
  * The health of a collection, as the sync reports it: each error that fails now. The reports go out in a
  * microtask, compared by value (code and message), so that a pass never runs TanStack DB's health listeners
  * and one error that two subsets share is one failure.
@@ -1107,6 +1120,7 @@ export function adapterConfig<C extends CollectionHandle>(
                     }
                     let load: KeyLoad
                     try {
+                        checkKeyLoadRest(loadOptions.where, definition)
                         load = filing.load({ address, field: keys.field, paths: expandOf(loadOptions) }, keys.values, loadOptions.signal)
                     } catch (error) {
                         return Promise.reject(error)
