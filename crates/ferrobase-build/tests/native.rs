@@ -389,6 +389,27 @@ async fn typed_js_spec_without_flow_comment_builds_in_an_app_with_worklets() {
     assert_eq!(code.matches("__workletHash").count(), 1);
 }
 
+/// As in the web build: an import inside a `data:` module (a virtual importer) is refused, so it cannot reach a file
+/// that the read rule refuses (here a hidden file of the app, by a tsconfig alias).
+#[tokio::test]
+async fn native_bundle_refuses_an_import_inside_a_data_url_module() {
+    let (_work, app) = app();
+    assert!(!app.join("tsconfig.json").exists(), "the generated app has a tsconfig of its own");
+    std::fs::write(app.join("tsconfig.json"), r#"{"compilerOptions": {"baseUrl": ".", "paths": {"~/*": ["./*"]}}}"#).unwrap();
+    std::fs::create_dir_all(app.join(".private")).unwrap();
+    std::fs::write(app.join(".private/key.js"), "export const secret = 'MARKER_HIDDEN_FILE'\n").unwrap();
+    std::fs::write(
+        app.join("app/inline.tsx"),
+        "import * as x from 'data:text/javascript,export * from \"~/.private/key.js\"'\n\nexport default function Inline() { return String(x.secret) }\n",
+    )
+    .unwrap();
+    let error = match bundle(&app, &options(Platform::Ios)).await {
+        Ok(code) => panic!("the native bundle built; marker in it: {}", code.contains("MARKER_HIDDEN_FILE")),
+        Err(error) => error,
+    };
+    assert_eq!(error.code(), "unsupported_import", "{error}");
+}
+
 /// The guard of server code in the native bundle, as in the web build: a file under the canonical `<app>/server/`,
 /// `ferrobase:server`, and (until the old hook path goes) a package's `server.ts` are refused with their code.
 #[tokio::test]

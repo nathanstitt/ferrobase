@@ -9,16 +9,20 @@ use std::{
 
 use oxc::{
     allocator::Allocator,
-    ast::ast::{ExportAllDeclaration, ExportFromDeclaration, Expression, ImportDeclaration, ImportExpression},
+    ast::ast::{
+        Argument, ArrowFunctionExpression, CallExpression, ExportAllDeclaration, ExportFromDeclaration, Expression, Function,
+        ImportDeclaration, ImportExpression, TryStatement,
+    },
     ast_visit::{Visit, walk},
     parser::Parser,
     span::SourceType,
+    syntax::scope::ScopeFlags,
 };
 use rolldown::{
     Bundler, BundlerOptions, BundlerTransformOptions, InputItem, OutputFormat, Platform, RawMinifyOptions, ResolveOptions, SourceMapType,
     plugin::{
         __inner::Pluginable, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn,
-        HookUsage, Plugin, PluginContext, PluginContextResolveOptions, SharedLoadPluginContext,
+        HookUsage, Plugin, PluginContext, PluginContextResolveOptions, PluginHookMeta, PluginOrder, SharedLoadPluginContext,
     },
 };
 use rolldown_common::{Output, ResolvedExternal, TsConfig};
@@ -114,6 +118,18 @@ impl Plugin for ServerModulePlugin {
     /// `ferrobase:server` and the Node built-ins are external; each other import resolves as Rolldown resolves it,
     /// and the plugin records it: the graph for the import chains, a `.node` file, a schema module. The read rule
     /// of `crate::sources` applies to each resolved file.
+    ///
+    /// No import skips the checks because a module id starts with `\0`. The virtual modules of this build:
+    /// - `\0virtual:ferrobase-server-empty`: this plugin's empty entry; it imports nothing.
+    /// - `\0rolldown/runtime.js`: Rolldown's runtime helpers (CommonJS interop is a helper of it, not a module); on
+    ///   the neutral platform it imports nothing, and Rolldown loads it with no resolve hook.
+    /// - `\0@oxc-project+runtime…/helpers/…`: Oxc's transform helpers. Rolldown's own plugin, which runs before this
+    ///   one, resolves them and their imports (each one is `./<helper>.js`), so they never reach this hook.
+    /// - `\0rolldown/data-url:…`: a `data:` import. This hook runs before Rolldown's data URL plugin and makes each
+    ///   `data:` import an external import, which fails after the build: the module never exists.
+    ///
+    /// So a virtual importer, or an import that resolves to a virtual module, that reaches the hook is unknown and
+    /// is refused.
     async fn resolve_id(&self, ctx: &PluginContext, args: &HookResolveIdArgs<'_>) -> HookResolveIdReturn {
         let specifier = args.specifier;
         if specifier == EMPTY_ENTRY {
@@ -122,7 +138,14 @@ impl Plugin for ServerModulePlugin {
         if specifier == SERVER_MODULE {
             return Self::external(SERVER_MODULE);
         }
-        let Some(importer) = args.importer.filter(|i| !i.starts_with('\0')) else { return Ok(None) };
+        let Some(importer) = args.importer else { return Ok(None) };
+        if importer.starts_with('\0') {
+            anyhow::bail!("{}", unknown_virtual(importer, specifier));
+        }
+        if specifier.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:")) {
+            self.seen().externals.push((importer.to_string(), specifier.to_string()));
+            return Self::external(specifier);
+        }
         if is_node_builtin(specifier) {
             self.seen().builtins.push((importer.to_string(), specifier.to_string()));
             return Self::external(specifier);
@@ -149,7 +172,7 @@ impl Plugin for ServerModulePlugin {
             return Self::external(specifier);
         }
         if id.starts_with('\0') {
-            return Ok(None);
+            anyhow::bail!("{}", unknown_virtual(&id, specifier));
         }
         let (file, _) = split_query(&id);
         if file.ends_with(".node") {
@@ -179,9 +202,22 @@ impl Plugin for ServerModulePlugin {
         Ok(Some(HookLoadOutput { code: "export {}\n".into(), ..Default::default() }))
     }
 
+    /// Before Rolldown's data URL plugin, so that a `data:` import reaches this hook (see `resolve_id`).
+    fn resolve_id_meta(&self) -> Option<PluginHookMeta> {
+        Some(PluginHookMeta { order: Some(PluginOrder::Pre) })
+    }
+
     fn register_hook_usage(&self) -> HookUsage {
         HookUsage::ResolveId | HookUsage::Load
     }
+}
+
+/// The message for a virtual module that the server build does not know (see `ServerModulePlugin::resolve_id`).
+fn unknown_virtual(id: &str, specifier: &str) -> String {
+    format!(
+        "the server bundle reached the virtual module {} (import {specifier}); only files of the app and of node_modules may import",
+        id.trim_start_matches('\0')
+    )
 }
 
 /// A module file as an error and the map name it: relative to the app inside it; from its `node_modules` part for a
@@ -261,7 +297,12 @@ fn bundle_error<D: std::borrow::Borrow<BuildDiagnostic>>(diagnostics: &[D], app:
 ///   `node_modules`).
 /// - `BuildError::ServerNativeAddon`: a package of the bundle has a native addon (the five checks of spec 5.3).
 /// - `BuildError::ServerNodeBuiltin`: bundled code imports a Node built-in.
-/// - `BuildError::ServerExternalImport`: the module would import a module other than `ferrobase:server` (a URL).
+/// - `BuildError::ServerExternalImport`: the module would import a module other than `ferrobase:server` (a URL), or
+///   code imports a `data:` URL.
+/// - `BuildError::ServerRequire`: a call of `require` stays in the module outside a `try` block.
+/// - `BuildError::ServerBundle`: also an import by a virtual module that the build does not know.
+///
+/// The warning `server_optional_require`: a call of `require` stays in the module inside a `try` block.
 ///
 /// Only bundled code counts for the built-in, addon-import and external-import rules: a module that tree-shaking
 /// drops does not.
@@ -369,7 +410,7 @@ async fn build_in_span(app: &Path) -> Result<ServerModule, BuildError> {
     if !fatal.is_empty() {
         return Err(bundle_error(&fatal, app));
     }
-    external_imports(app, &entry, &seen, &chunk.code)?;
+    let require_warnings = output_imports(app, &entry, &seen, &chunk.code, &source_locator(&chunk.code, chunk.map.as_ref()))?;
     let map = match &chunk.map {
         Some(map) => map.to_json_string(),
         // Rolldown makes no map for a module with no mapped source; the empty entry still gets its map (spec 5.4).
@@ -383,18 +424,76 @@ async fn build_in_span(app: &Path) -> Result<ServerModule, BuildError> {
     };
     let mut all: Vec<Diagnostic> = other.iter().map(|w| Diagnostic::from_rolldown(w, app)).collect();
     all.extend(warnings);
+    all.extend(require_warnings);
     Ok(ServerModule { code: chunk.code.clone(), map, warnings: all })
+}
+
+/// A call of `require` that stays in the output: Rolldown writes `__require(…)` for a `require` of CommonJS code that
+/// it did not bundle (a computed name, or a name that does not resolve inside a `try` block).
+#[derive(Debug)]
+struct RequireCall {
+    /// The byte offset of the call in the module text.
+    offset: u32,
+    /// The name, when it is a string literal.
+    specifier: Option<String>,
+    /// The call is in the `try` block of a `try` statement of the same function: the `catch` gets its error.
+    guarded: bool,
 }
 
 /// The import specifiers of a module text: of each import and export declaration, and of each `import()`. An
 /// `import()` of a value that is not a string literal (or a string with a lone surrogate) is `None`: the build cannot
-/// tell what it loads.
+/// tell what it loads. Also each call of `require` or Rolldown's `__require`.
 #[derive(Default)]
 struct ImportScan {
     specifiers: Vec<Option<String>>,
+    requires: Vec<RequireCall>,
+    /// The number of `try` blocks of the current function around the visited node.
+    tries: u32,
+}
+
+impl ImportScan {
+    /// Visits a function body: a `try` block outside the function does not guard a call that runs later.
+    fn in_function(&mut self, visit: impl FnOnce(&mut Self)) {
+        let outer = std::mem::take(&mut self.tries);
+        visit(self);
+        self.tries = outer;
+    }
 }
 
 impl<'a> Visit<'a> for ImportScan {
+    fn visit_call_expression(&mut self, it: &CallExpression<'a>) {
+        if let Expression::Identifier(callee) = &it.callee
+            && (callee.name.as_str() == "require" || callee.name.as_str().starts_with("__require"))
+        {
+            let specifier = match it.arguments.first() {
+                Some(Argument::StringLiteral(literal)) => literal.value.as_str().map(String::from),
+                _ => None,
+            };
+            self.requires.push(RequireCall { offset: it.span.start, specifier, guarded: self.tries > 0 });
+        }
+        walk::walk_call_expression(self, it);
+    }
+
+    fn visit_try_statement(&mut self, it: &TryStatement<'a>) {
+        self.tries += 1;
+        self.visit_block_statement(&it.block);
+        self.tries -= 1;
+        if let Some(handler) = &it.handler {
+            self.visit_catch_clause(handler);
+        }
+        if let Some(finalizer) = &it.finalizer {
+            self.visit_block_statement(finalizer);
+        }
+    }
+
+    fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
+        self.in_function(|scan| walk::walk_function(scan, it, flags));
+    }
+
+    fn visit_arrow_function_expression(&mut self, it: &ArrowFunctionExpression<'a>) {
+        self.in_function(|scan| walk::walk_arrow_function_expression(scan, it));
+    }
+
     fn visit_import_declaration(&mut self, it: &ImportDeclaration<'a>) {
         self.specifiers.push(it.source.value.as_str().map(String::from));
     }
@@ -417,10 +516,24 @@ impl<'a> Visit<'a> for ImportScan {
     }
 }
 
-/// The positive rule of the output: the only module that the server module may import is `ferrobase:server`, the
-/// one that the runtime gives. An import that Rolldown made external (a URL) fails with its import chain; the scan
-/// of the module text then finds each other import, in whatever way it got there.
-fn external_imports(app: &Path, entry: &str, seen: &Seen, code: &str) -> Result<(), BuildError> {
+/// The rules of the output module:
+/// - An import that Rolldown made external (a URL, a `data:` URL) fails with its import chain.
+/// - The scan of the module text: the specifier of each import and export declaration and each `import()` must be
+///   `ferrobase:server`, the one module that the runtime gives.
+/// - Each call of `require` or `__require` that stays in the text: the runtime has no `require`, so the call
+///   always throws. Outside a `try` block of its function it fails the build (`server_require`); inside one (an
+///   optional dependency) it is the warning `server_optional_require`, which this returns.
+///
+/// The scan does not find a `require` that the code reads in another way (`const r = require; r(x)`, or
+/// `globalThis.require`): that also throws at run time, with no build error. `locate` gives the source file of a
+/// byte offset of `code`, from the source map.
+fn output_imports(
+    app: &Path,
+    entry: &str,
+    seen: &Seen,
+    code: &str,
+    locate: &dyn Fn(u32) -> Option<String>,
+) -> Result<Vec<Diagnostic>, BuildError> {
     let mut externals: Vec<(String, &str, &str)> = seen
         .externals
         .iter()
@@ -441,12 +554,66 @@ fn external_imports(app: &Path, entry: &str, seen: &Seen, code: &str) -> Result<
     }
     let mut scan = ImportScan::default();
     scan.visit_program(&parsed.program);
-    match scan.specifiers.into_iter().find(|specifier| specifier.as_deref() != Some(SERVER_MODULE)) {
-        Some(specifier) => Err(BuildError::ServerExternalImport {
+    if let Some(specifier) = scan.specifiers.into_iter().find(|specifier| specifier.as_deref() != Some(SERVER_MODULE)) {
+        return Err(BuildError::ServerExternalImport {
             import: specifier.unwrap_or_else(|| "import() of a computed value".to_string()),
             chain: Vec::new(),
-        }),
-        None => Ok(()),
+        });
+    }
+    let mut warnings = Vec::new();
+    for call in scan.requires {
+        let file = locate(call.offset);
+        let import = match &call.specifier {
+            Some(name) => format!("require(\"{name}\")"),
+            None => "require() of a computed value".to_string(),
+        };
+        if !call.guarded {
+            let chain = match &file {
+                Some(file) => {
+                    let found = import_chain(app, &seen.edges, entry, |id| module_name(app, Path::new(id)) == *file);
+                    if found.is_empty() { vec![file.clone()] } else { found }
+                }
+                None => Vec::new(),
+            };
+            return Err(BuildError::ServerRequire { call: import, chain });
+        }
+        let package = file.as_deref().map_or_else(|| "app".to_string(), package_of_source);
+        let place = file.as_deref().unwrap_or("the server module");
+        let message = format!(
+            "the package {package} of the server bundle calls {import} in a try block ({place}). The server runtime has no require, so the call always throws, and the package runs its catch block."
+        );
+        let warning = Diagnostic::new("server_optional_require", message);
+        warnings.push(match file {
+            Some(file) => warning.in_file(file),
+            None => warning,
+        });
+    }
+    Ok(warnings)
+}
+
+/// The npm package of a source name of the map (`node_modules/<name>/…` or `node_modules/@scope/<name>/…`, the last
+/// `node_modules` part); `app` for a file of the app.
+fn package_of_source(source: &str) -> String {
+    let Some((_, rest)) = source.rsplit_once("node_modules/") else { return "app".to_string() };
+    let mut parts = rest.split('/');
+    match (parts.next(), parts.next()) {
+        (Some(scope), Some(name)) if scope.starts_with('@') => format!("{scope}/{name}"),
+        (Some(name), _) => name.to_string(),
+        _ => "app".to_string(),
+    }
+}
+
+/// The source file of each byte offset of `code`, from its source map; `None` where the map names no source.
+fn source_locator<'m>(code: &'m str, map: Option<&'m oxc_sourcemap::SourceMap<'static>>) -> impl Fn(u32) -> Option<String> + 'm {
+    let table = map.map(|map| (map, map.generate_lookup_table()));
+    move |offset| {
+        let (map, table) = table.as_ref()?;
+        let before = code.get(..usize::try_from(offset).ok()?)?;
+        let line_start = before.rfind('\n').map_or(0, |at| at + 1);
+        let line = u32::try_from(before.matches('\n').count()).ok()?;
+        let column = u32::try_from(before[line_start..].encode_utf16().count()).ok()?;
+        let token = map.lookup_token(table, line, column)?;
+        map.get_source(token.get_source_id()?).map(String::from)
     }
 }
 
@@ -492,7 +659,7 @@ mod tests {
     use super::*;
 
     fn scan(code: &str) -> Result<(), BuildError> {
-        external_imports(Path::new("/app"), "/app/server/index.ts", &Seen::default(), code)
+        output_imports(Path::new("/app"), "/app/server/index.ts", &Seen::default(), code, &|_| None).map(|_| ())
     }
 
     /// The scan of the output finds each form of an import, also one that no resolve hook saw.

@@ -382,7 +382,15 @@ fn the_install_script_warning_of_the_server_module_reaches_the_command_in_json_a
 #[test]
 fn the_codes_of_the_server_module_are_in_the_readme() {
     let readme = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../README.md")).unwrap();
-    let codes = ["server_node_builtin", "server_native_addon", "server_imports_schema", "server_external_import", "server_install_script"];
+    let codes = [
+        "server_node_builtin",
+        "server_native_addon",
+        "server_imports_schema",
+        "server_external_import",
+        "server_require",
+        "server_optional_require",
+        "server_install_script",
+    ];
     for code in codes {
         let row = readme
             .lines()

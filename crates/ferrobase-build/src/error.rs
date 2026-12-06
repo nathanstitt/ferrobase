@@ -103,7 +103,8 @@ pub enum BuildError {
         chain: Vec<String>,
     },
     /// An import that would stay in the server module as an import of another module: a URL, or any specifier but
-    /// `ferrobase:server`. The runtime loads no other module and the server has no network.
+    /// `ferrobase:server`. The runtime loads no other module and the server has no network. A `data:` URL is refused
+    /// too: Rolldown would bundle its text, and the imports inside it would skip the rules of the server bundle.
     #[error(
         "the server bundle imports {import} (import chain: {}), which would stay an import of the server module; the runtime gives only ferrobase:server, so bundle the code from a file of the app or of node_modules",
         chain.join(" > ")
@@ -113,6 +114,18 @@ pub enum BuildError {
         import: String,
         /// The first import chain: from the entry file of the app to the importing module; empty when the build cannot
         /// name the importer.
+        chain: Vec<String>,
+    },
+    /// A call of `require` stays in the server module outside a `try` block of its function: a computed name, or a
+    /// module that Rolldown did not bundle. The runtime has no `require`, so the call always throws.
+    #[error(
+        "the server bundle calls {call} outside a try block (import chain: {}); the server runtime has no require, so the call always throws; import the module by a static name, or put the call in a try block if the module is optional",
+        chain.join(" > ")
+    )]
+    ServerRequire {
+        /// `require("<name>")`, or `require() of a computed value`.
+        call: String,
+        /// The import chain to the module with the call, from the source map; empty when the map names no source.
         chain: Vec<String>,
     },
     /// A module of the server bundle imports a value from a schema module (`@ferrobase/client/schema` or a
@@ -402,6 +415,7 @@ impl BuildError {
             BuildError::ServerNativeAddon { .. } => "server_native_addon",
             BuildError::ServerImportsSchema { .. } => "server_imports_schema",
             BuildError::ServerExternalImport { .. } => "server_external_import",
+            BuildError::ServerRequire { .. } => "server_require",
             BuildError::RouteConflict { .. } => "route_conflict",
             BuildError::InvalidRouteFile { .. } => "invalid_route_file",
             BuildError::MissingPlatformFallback { .. } => "missing_platform_fallback",
@@ -481,7 +495,8 @@ impl BuildError {
             | BuildError::NativeAsset { file, .. } => vec![whole(Some(file))],
             BuildError::ServerNodeBuiltin { chain, .. }
             | BuildError::ServerNativeAddon { chain, .. }
-            | BuildError::ServerExternalImport { chain, .. } => {
+            | BuildError::ServerExternalImport { chain, .. }
+            | BuildError::ServerRequire { chain, .. } => {
                 vec![whole(chain.first().map(String::as_str))]
             }
             BuildError::ServerCodeImported { importer, .. }
@@ -540,6 +555,7 @@ mod tests {
             BuildError::ServerNativeAddon { package: text(), check: "file", chain: vec![] },
             BuildError::ServerImportsSchema { importer: text(), import: text() },
             BuildError::ServerExternalImport { import: text(), chain: vec![] },
+            BuildError::ServerRequire { call: text(), chain: vec![] },
             BuildError::RouteConflict { pattern: text(), first: text(), second: text() },
             BuildError::InvalidRouteFile { file: text(), reason: text() },
             BuildError::MissingPlatformFallback { file: text(), fallback: text() },
@@ -586,6 +602,7 @@ mod tests {
                 | BuildError::ServerNativeAddon { .. }
                 | BuildError::ServerImportsSchema { .. }
                 | BuildError::ServerExternalImport { .. }
+                | BuildError::ServerRequire { .. }
                 | BuildError::RouteConflict { .. }
                 | BuildError::InvalidRouteFile { .. }
                 | BuildError::MissingPlatformFallback { .. }

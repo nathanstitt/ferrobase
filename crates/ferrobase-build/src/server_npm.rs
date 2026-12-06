@@ -195,34 +195,41 @@ impl Package {
     }
 
     /// Check 2: a file of the package's directory, outside its own `node_modules`, has a name that ends in `.node`.
-    /// The walk follows links (a prebuild tool or pnpm can link a directory of binaries into the package). A link
-    /// back to a directory above it is a loop: the walk does not go into it again. A link to nothing counts by its
-    /// own name.
+    /// The walk follows a link only when its real target is inside the package's real root and not under its
+    /// `node_modules` (a prebuild tool can link a directory of binaries into the package). A link that leaves the
+    /// package is not followed and is no error: the check reads only the package. Each directory is walked once, so
+    /// a link back to a directory above it ends that branch. A link to nothing counts by its own name.
     fn holds_addon_file(&self) -> Result<bool, BuildError> {
         let is_addon = |name: &std::ffi::OsStr| name.to_string_lossy().ends_with(".node");
-        let walk = walkdir::WalkDir::new(&self.root)
-            .follow_links(true)
-            .into_iter()
-            .filter_entry(|entry| !(entry.depth() > 0 && entry.file_type().is_dir() && entry.file_name() == "node_modules"));
-        for entry in walk {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) if error.loop_ancestor().is_some() => continue,
-                Err(error) => {
-                    let path = error.path().map_or_else(|| self.root.clone(), Path::to_path_buf);
-                    let dangling = error.io_error().is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                        && path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink());
-                    if dangling {
-                        if path.file_name().is_some_and(is_addon) {
-                            return Ok(true);
-                        }
-                        continue;
+        let root = self.root.canonicalize().map_err(io("read", &self.root))?;
+        let in_package =
+            |path: &Path| path.strip_prefix(&root).is_ok_and(|rest| !rest.components().any(|part| part.as_os_str() == "node_modules"));
+        let mut walked = std::collections::BTreeSet::from([root.clone()]);
+        let mut pending = vec![root.clone()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).map_err(io("read", &dir))? {
+                let entry = entry.map_err(io("read", &dir))?;
+                let path = entry.path();
+                let kind = entry.file_type().map_err(io("read", &path))?;
+                let target = if kind.is_symlink() {
+                    match path.canonicalize() {
+                        Ok(target) => target,
+                        Err(_) if is_addon(&entry.file_name()) => return Ok(true),
+                        Err(_) => continue,
                     }
-                    return Err(io("read", path)(std::io::Error::other(error.to_string())));
+                } else {
+                    path
+                };
+                if !in_package(&target) {
+                    continue;
                 }
-            };
-            if !entry.file_type().is_dir() && is_addon(entry.file_name()) {
-                return Ok(true);
+                if target.is_dir() {
+                    if walked.insert(target.clone()) {
+                        pending.push(target);
+                    }
+                } else if is_addon(&entry.file_name()) {
+                    return Ok(true);
+                }
             }
         }
         Ok(false)

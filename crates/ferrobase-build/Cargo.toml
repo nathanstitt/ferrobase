@@ -21,6 +21,8 @@ rolldown_common.workspace = true
 rolldown_error.workspace = true
 oxc_resolver.workspace = true
 oxc = { workspace = true, features = ["ast_visit"] }
+# The type of Rolldown's source maps: the server module finds the source file of a `require` call in its output.
+oxc_sourcemap.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 walkdir.workspace = true
@@ -56,7 +58,6 @@ ferrobase-build = { path = ".", features = ["test-support"] }
 # The in-process incremental build of the rolldown crate (`Bundler::incremental_write`) is behind this feature.
 rolldown = { workspace = true, features = ["experimental"] }
 oxc = { workspace = true, features = ["semantic", "transformer", "codegen"] }
-oxc_sourcemap.workspace = true
 # `test_id`: the fixed ULIDs of the test rows.
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 ferrobase-js = { path = "../ferrobase-js" }

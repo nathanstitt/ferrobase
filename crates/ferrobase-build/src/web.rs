@@ -350,6 +350,10 @@ impl Plugin for OneEntryPlugin {
         if args.specifier == SERVER_MODULE {
             return Err(self.refuse(importer, args.specifier));
         }
+        // No import skips the read rule because its importer is virtual (see `crate::sources::virtual_importer`).
+        if let Some(label) = crate::sources::virtual_importer(importer) {
+            return Err(self.unsupported(label, args.specifier, crate::sources::VIRTUAL_IMPORTER_REASON));
+        }
         if let Some(output) = self.uniwind_rule(ctx, importer, args).await? {
             return Ok(Some(output));
         }

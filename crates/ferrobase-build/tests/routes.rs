@@ -827,6 +827,15 @@ async fn a_library_that_imports_a_package_server_file_is_refused_whether_install
             "linked {linked}: {error}"
         );
         assert!(!out.path().join("assets").exists() || read_all(out.path()).iter().all(|(_, code)| !code.contains("MARKER_DB")));
+
+        // The same library without the import builds, and the marker is in no output file.
+        std::fs::write(library.join("index.ts"), "export const DB = 'public value'\n").unwrap();
+        let out = tempfile::tempdir().unwrap();
+        ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
+            .await
+            .unwrap();
+        let files = read_all(out.path());
+        assert!(files.iter().all(|(_, code)| !code.contains("MARKER_DB")), "linked {linked}");
     }
 }
 
@@ -858,10 +867,12 @@ async fn server_code_of_a_package_reached_through_a_link_is_refused() {
     assert!(bundle.contains("\"notes\""), "the server bundle holds the package");
 }
 
-/// The guard judges the resolved path, so a tsconfig alias, a dynamic import and a `.ts` extension do not get round it.
+/// The guard judges the resolved path, so a tsconfig alias, a dynamic import and a `.ts` extension do not get round
+/// it; a type import is erased, so it is allowed.
 #[tokio::test]
-async fn a_package_server_file_behind_an_alias_or_a_dynamic_import_is_the_same_error() {
-    let server = "export default { notes: {} }\nexport const MARKER_SERVER_ONLY = 'x'\n";
+async fn a_package_server_file_behind_an_alias_or_a_dynamic_import_is_the_same_error_and_a_type_import_is_not() {
+    let server =
+        "export default { notes: {} }\nexport type Hooks = { MARKER_SERVER_TYPE: string }\nexport const MARKER_SERVER_ONLY = 'x'\n";
     let tsconfig = r#"{"compilerOptions": {"baseUrl": ".", "paths": {"~/*": ["./*"], "@server": ["./packages/notes/server.ts"]}}}"#;
     for (import, source) in [
         (
@@ -882,6 +893,50 @@ async fn a_package_server_file_behind_an_alias_or_a_dynamic_import_is_the_same_e
             "{import}: {error}"
         );
     }
+    // A type import is erased: allowed, and the server file is in no output file.
+    let source = "import type { Hooks } from '../packages/notes/server'\nexport default function Page(): string { const h: Hooks | null = null; return String(h) }\n";
+    let app = app_with(&[("app/index.tsx", source), ("packages/notes/server.ts", server), ("tsconfig.json", tsconfig)]);
+    let out = tempfile::tempdir().unwrap();
+    ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
+        .await
+        .unwrap();
+    let files = read_all(out.path());
+    for marker in ["MARKER_SERVER_ONLY", "MARKER_SERVER_TYPE", "notes: {}"] {
+        assert!(
+            files.iter().all(|(_, code)| !code.contains(marker)),
+            "{marker} is in {:?}",
+            files.iter().map(|(n, _)| n).collect::<Vec<_>>()
+        );
+    }
+    assert_no_machine_path(&files, &[app.path(), out.path()]);
+}
+
+/// A `data:` import in client code: Rolldown bundles its text, and an import inside it has a virtual importer. Such
+/// an import is refused, so it cannot reach a file that the read rule refuses (here a hidden file of the app, by a
+/// tsconfig alias). A `data:` module that imports nothing reaches no file and builds.
+#[tokio::test]
+async fn an_import_inside_a_data_url_module_is_refused_in_the_web_build() {
+    // A hidden file of the app, which the read rule refuses, by a tsconfig alias (an alias does not depend on the
+    // directory of the importer, which a `data:` module does not have).
+    let source = "import * as x from 'data:text/javascript,export * from \"~/.private/key.js\"'\nexport default function Page() { return String(x.secret) }\n";
+    let app = app_with(&[
+        ("app/index.tsx", source),
+        (".private/key.js", "export const secret = 'MARKER_HIDDEN_FILE'\n"),
+        ("tsconfig.json", r#"{"compilerOptions": {"baseUrl": ".", "paths": {"~/*": ["./*"]}}}"#),
+    ]);
+    let out = tempfile::tempdir().unwrap();
+    let result =
+        ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() }).await;
+    assert!(read_all(out.path()).iter().all(|(_, code)| !code.contains("MARKER_HIDDEN_FILE")), "the marker is in an output file");
+    let Err(error) = result else { panic!("the build must fail") };
+    assert_eq!(error.code(), "unsupported_import", "{error}");
+
+    let source = "import x from 'data:text/javascript,export default 7'\nexport default function Page() { return String(x) }\n";
+    let app = app_with(&[("app/index.tsx", source)]);
+    let out = tempfile::tempdir().unwrap();
+    ferrobase_build::build_web(app.path(), out.path(), &ferrobase_build::BuildOptions { minify: false, ..Default::default() })
+        .await
+        .unwrap();
 }
 
 /// On a file system that ignores case (macOS, Windows), `../packages/notes/Server` opens `server.ts`:

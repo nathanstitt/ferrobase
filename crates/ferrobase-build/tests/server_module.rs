@@ -347,11 +347,6 @@ async fn an_import_that_would_stay_external_fails_with_its_chain() {
             if import == "https://cdn.example/y.js" && chain == &["server/index.ts", "node_modules/remote/index.js"]),
         "{error}"
     );
-    // A `data:` module of JavaScript is no import of the output: Rolldown bundles its text, which is in the app's own
-    // file, so it gets no rule of its own. The positive rule of the output still holds.
-    let dir = app(&[("server/index.ts", "import x from 'data:text/javascript,export default 1'\nexport const v = x\n")]);
-    let module = build(dir.path()).await;
-    assert!(!module.code.contains("import"), "{}", module.code);
     // `file:` and an unknown `ferrobase:` module do not resolve: an error of the bundle that names the import.
     for import in ["file:///etc/hosts.js", "ferrobase:other"] {
         let source = format!("import x from '{import}'\nexport const v = x\n");
@@ -360,6 +355,100 @@ async fn an_import_that_would_stay_external_fails_with_its_chain() {
         assert_eq!(error.code(), "server_bundle_failed", "{import}: {error}");
         assert!(error.to_string().contains(&format!("Could not resolve '{import}' in server/index.ts")), "{error}");
     }
+}
+
+/// A `data:` import is an error: Rolldown would bundle the text, and each import inside it would resolve with no
+/// read rule, no schema check and no edge of the graph (a file anywhere on the machine, a schema module).
+#[tokio::test]
+async fn a_data_url_import_fails_with_its_chain() {
+    let outside = tempfile::tempdir().unwrap();
+    write(outside.path(), "creds.js", "export const secret = 'MARKER_OUTSIDE'\n");
+    let secret = outside.path().join("creds.js");
+    let imports = [
+        "data:text/javascript,export default 1".to_string(),
+        format!("data:text/javascript,export * from \"{}\"", secret.display()),
+        "data:text/javascript,export * from \"@ferrobase/client/schema\"".to_string(),
+        "data:application/json,{\"a\":1}".to_string(),
+    ];
+    for import in imports {
+        let source = format!("import * as x from '{import}'\nexport const v = x\n");
+        let dir = app_with_client(&[("server/index.ts", source.as_str())]);
+        let error = build_error(dir.path()).await;
+        assert!(
+            matches!(&error, BuildError::ServerExternalImport { import: i, chain } if *i == import && chain == &["server/index.ts"]),
+            "{import}: {error}"
+        );
+    }
+    // From a package, too.
+    let dir = app(&[
+        ("server/index.ts", "import { y } from 'inline'\nexport const v = y\n"),
+        ("node_modules/inline/package.json", "{\"name\": \"inline\", \"type\": \"module\", \"main\": \"index.js\"}"),
+        ("node_modules/inline/index.js", "export { default as y } from 'data:text/javascript,export default 2'\n"),
+    ]);
+    let error = build_error(dir.path()).await;
+    assert!(
+        matches!(&error, BuildError::ServerExternalImport { chain, .. } if chain == &["server/index.ts", "node_modules/inline/index.js"]),
+        "{error}"
+    );
+}
+
+/// An app whose server code imports the CommonJS package `cjs`, whose `index.js` is `text`; `dep` is a package that
+/// resolves.
+fn app_with_cjs(text: &str) -> tempfile::TempDir {
+    app(&[
+        ("server/index.ts", "import f from 'cjs'\nexport const v = f\n"),
+        ("node_modules/cjs/package.json", "{\"name\": \"cjs\", \"main\": \"index.js\"}"),
+        ("node_modules/cjs/index.js", text),
+        ("node_modules/dep/package.json", "{\"name\": \"dep\", \"main\": \"index.js\"}"),
+        ("node_modules/dep/index.js", "module.exports = { value: 1 }\n"),
+    ])
+}
+
+/// The forms of `require` (QuickJS has no `require`). A `require` of a bundled module becomes a call of its wrapper.
+/// Rolldown keeps `__require(…)` for a computed name and for a name that does not resolve inside a `try` block. The
+/// unguarded call always throws: an error. The guarded one is an optional dependency: a warning.
+#[tokio::test]
+async fn each_form_of_require_that_stays_in_the_output_is_an_error_or_a_warning() {
+    // (a) A static require of a module that resolves: bundled, no require remains.
+    let dir = app_with_cjs("const dep = require('dep')\nmodule.exports = () => dep.value\n");
+    let module = build(dir.path()).await;
+    assert!(!module.code.contains("__require(") && module.code.contains("require_dep()"), "{}", module.code);
+    assert!(module.warnings.is_empty(), "{:?}", module.warnings);
+
+    // (b) The optional-dependency pattern: a warning that names the package, the call and the file.
+    let dir = app_with_cjs("let opt = null\ntry { opt = require('optional-missing') } catch (e) {}\nmodule.exports = () => opt\n");
+    let module = build(dir.path()).await;
+    assert!(module.code.contains("__require(\"optional-missing\")"), "{}", module.code);
+    let [warning] = module.warnings.as_slice() else { panic!("{:?}", module.warnings) };
+    assert_eq!(warning.code, "server_optional_require");
+    assert_eq!(warning.file.as_deref(), Some("node_modules/cjs/index.js"));
+    assert!(
+        warning.message.contains("the package cjs") && warning.message.contains("require(\"optional-missing\")"),
+        "{}",
+        warning.message
+    );
+    // A computed name inside a `try` block is the same pattern.
+    let dir = app_with_cjs("module.exports = (name) => { try { return require(name) } catch (e) { return null } }\n");
+    let module = build(dir.path()).await;
+    assert!(module.warnings.iter().any(|w| w.code == "server_optional_require" && w.message.contains("computed")), "{:?}", module.warnings);
+
+    // (c) A computed name with no `try` block: an error with the chain.
+    let dir = app_with_cjs("module.exports = (name) => require(name)\n");
+    let error = build_error(dir.path()).await;
+    assert!(
+        matches!(&error, BuildError::ServerRequire { call, chain }
+            if call == "require() of a computed value" && chain == &["server/index.ts", "node_modules/cjs/index.js"]),
+        "{error}"
+    );
+    assert_eq!(error.code(), "server_require");
+    // A `try` block around the function that calls it later guards nothing.
+    let dir = app_with_cjs("try { module.exports = (name) => require(name) } catch (e) {}\n");
+    let error = build_error(dir.path()).await;
+    assert!(matches!(&error, BuildError::ServerRequire { .. }), "{error}");
+    // A name that does not resolve, with no `try` block: Rolldown's own error.
+    let dir = app_with_cjs("const opt = require('optional-missing')\nmodule.exports = () => opt\n");
+    let error = build_error(dir.path()).await;
+    assert!(error.to_string().contains("Could not resolve 'optional-missing'"), "{error}");
 }
 
 /// The app's own tsconfig is the only one (as for the web build): a `tsconfig.json` above the app does not change
@@ -448,10 +537,11 @@ async fn a_builtin_counts_only_in_bundled_code() {
     );
 }
 
-/// Check 2 follows a link to a directory inside the package (pnpm and prebuild tools use links), and a link that
-/// makes a loop ends the walk of that branch.
+/// Check 2 follows a link only when its real target is inside the package. A link that leaves the package (here to
+/// a directory with an unrelated `.node` file) is not followed and is no error. A link back to a directory above it
+/// ends that branch.
 #[tokio::test]
-async fn the_addon_file_check_follows_a_linked_directory() {
+async fn the_addon_file_check_follows_only_links_inside_the_package() {
     let outside = tempfile::tempdir().unwrap();
     write(outside.path(), "darwin-arm64/addon.node", "not a real addon\n");
     let dir = app(&[
@@ -462,13 +552,14 @@ async fn the_addon_file_check_follows_a_linked_directory() {
     let root = dir.path().join("node_modules/linked-prebuilds");
     std::os::unix::fs::symlink(&root, root.join("loop")).unwrap();
     std::os::unix::fs::symlink(outside.path(), root.join("prebuilds")).unwrap();
-    let error = build_error(dir.path()).await;
-    assert!(matches!(&error, BuildError::ServerNativeAddon { package, check: "file", .. } if package == "linked-prebuilds"), "{error}");
-
-    // The loop alone: no addon, and the walk ends.
-    std::fs::remove_file(root.join("prebuilds")).unwrap();
     let module = build(dir.path()).await;
     assert!(module.warnings.is_empty(), "{:?}", module.warnings);
+
+    // A link inside the package to a directory of the package that holds an addon file: found.
+    write(&root, "vendor/darwin-arm64/addon.node", "not a real addon\n");
+    std::os::unix::fs::symlink(root.join("vendor"), root.join("build")).unwrap();
+    let error = build_error(dir.path()).await;
+    assert!(matches!(&error, BuildError::ServerNativeAddon { package, check: "file", .. } if package == "linked-prebuilds"), "{error}");
 }
 
 #[tokio::test]

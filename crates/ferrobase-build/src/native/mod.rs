@@ -314,6 +314,15 @@ impl Plugin for NativePlugin {
         if args.specifier == SERVER_MODULE {
             return Err(self.refuse(importer, args.specifier));
         }
+        // No import skips the read rule because its importer is virtual (see `crate::sources::virtual_importer`).
+        if let Some(label) = crate::sources::virtual_importer(importer) {
+            let error = BuildError::UnsupportedImport {
+                importer: label.to_string(),
+                import: args.specifier.to_string(),
+                reason: crate::sources::VIRTUAL_IMPORTER_REASON.to_string(),
+            };
+            return Err(self.fail(format!("{label}\0{}", args.specifier), error));
+        }
         if is_one_scale_import(args.specifier) {
             let file = display(&self.app, Path::new(split_query(importer).0));
             let reason = format!(
