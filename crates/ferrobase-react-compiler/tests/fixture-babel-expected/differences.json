@@ -155,5 +155,19 @@
             "rust": { "opted_out": 0, "skipped": [{ "function": [64, 16], "diagnostics": [["Refs", 67, 5], ["Refs", 67, 12]] }], "notes": [] },
             "babel": { "opted_out": 0, "skipped": [{ "function": [64, 16], "diagnostics": [["Refs", 67, 5]] }], "notes": [] }
         }
+    },
+    "e2e-native/fixture/app/memo.tsx": {
+        "reason": "The lab page of React Compiler (a copy of crates/ferrobase-build/tests/fixture-react-compiler/app/memo.tsx). For the compound update of a ref in render in Violator (`renders.current += 1`, line 64), the port gives two Refs diagnostics: one at the ref (64:5) and one at `.current` (64:12). Babel's plugin gives the one at the ref. The same cause as violation-ref.tsx. Both skip Violator, so its output is the same (the source).",
+        "events": {
+            "rust": { "opted_out": 1, "skipped": [{ "function": [62, 1], "diagnostics": [["Refs", 64, 5], ["Refs", 64, 12]] }], "notes": [] },
+            "babel": { "opted_out": 1, "skipped": [{ "function": [62, 1], "diagnostics": [["Refs", 64, 5]] }], "notes": [] }
+        }
+    },
+    "example/app/memo.tsx": {
+        "reason": "The lab page of React Compiler (a copy of crates/ferrobase-build/tests/fixture-react-compiler/app/memo.tsx). For the compound update of a ref in render in Violator (`renders.current += 1`, line 64), the port gives two Refs diagnostics: one at the ref (64:5) and one at `.current` (64:12). Babel's plugin gives the one at the ref. The same cause as violation-ref.tsx. Both skip Violator, so its output is the same (the source).",
+        "events": {
+            "rust": { "opted_out": 1, "skipped": [{ "function": [62, 1], "diagnostics": [["Refs", 64, 5], ["Refs", 64, 12]] }], "notes": [] },
+            "babel": { "opted_out": 1, "skipped": [{ "function": [62, 1], "diagnostics": [["Refs", 64, 5]] }], "notes": [] }
+        }
     }
 }

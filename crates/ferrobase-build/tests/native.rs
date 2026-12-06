@@ -493,6 +493,23 @@ async fn fixture_bundle_builds_for_each_platform() {
         assert!(second.contains("import_compiler_runtime") && second.contains(".c)("), "{name}: Second is not compiled: {second}");
         assert!(second.contains("useAnimatedStyle(function secondTsx1Factory("), "{name}: {second}");
         assert!(code.contains("(function secondTsx1() {\\n    const [width] = this.__closure;"), "{name}: the worklet lost its closure");
+        // The two worklets of app/worklet.tsx (e2e-native/maestro/worklet.yaml), which have no hand-written
+        // directive: the useAnimatedStyle callback of Box reads a shared value and a prop; the compiler moves the
+        // withCallback callback of Entering into a memo temporary, and it stays a worklet with its closure.
+        let worklet_screen = code.split("function Box(").nth(1).expect("the component Box");
+        let worklet_screen = &worklet_screen[..worklet_screen.find("function WorkletScreen(").expect("the component WorkletScreen")];
+        let (boxed, entering) = worklet_screen.split_once("function Entering(").expect("the component Entering");
+        for (component, text) in [("Box", boxed), ("Entering", entering)] {
+            assert!(text.contains("import_compiler_runtime") && text.contains(".c)("), "{name}: {component} is not compiled: {text}");
+        }
+        assert!(boxed.contains("useAnimatedStyle(function workletTsx1Factory("), "{name}: {boxed}");
+        assert!(entering.contains("function workletTsx2Factory(") && entering.contains(".withCallback("), "{name}: {entering}");
+        for closure in [
+            "(function workletTsx1() {\\n    const [size, scale] = this.__closure;",
+            "(function workletTsx2(finished) {\\n    const [runOnJS, onDone] = this.__closure;",
+        ] {
+            assert!(code.contains(closure), "{name}: a worklet of app/worklet.tsx lost its closure: {closure}");
+        }
         // The codegen ran on the specs of React Native, react-native-screens and gesture-handler, and no spec
         // kept its call. gesture-handler's root view is a native component on Android only.
         let gesture_spec = if platform == Platform::Ios { "RNGestureHandlerDetector" } else { "RNGestureHandlerRootView" };

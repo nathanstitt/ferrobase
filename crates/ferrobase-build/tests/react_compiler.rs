@@ -100,6 +100,24 @@ async fn the_lab_page_is_compiled_and_the_report_counts_it() {
     assert!(code.contains("react/compiler-runtime") || code.contains("compiler-runtime.js"), "the runtime module is not in the bundle");
 }
 
+/// The lab page of the browser and device tests (e2e/react-compiler.spec.ts, e2e-native/maestro/memo.yaml) is
+/// the file that the tests of this crate build. Its counter module is equal in the example app; in the native
+/// fixture only `said` is different (it writes to the app log).
+#[test]
+fn the_lab_page_is_one_file_in_three_places() {
+    let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-react-compiler");
+    let fixture = std::fs::read(fixture_dir.join("app/memo.tsx")).unwrap();
+    assert!(!fixture.is_empty());
+    for copy in ["example/app/memo.tsx", "e2e-native/fixture/app/memo.tsx"] {
+        assert_eq!(std::fs::read(repo().join(copy)).unwrap(), fixture, "{copy} differs from the fixture's memo.tsx");
+    }
+    let log = std::fs::read_to_string(fixture_dir.join("lib/render-log.ts")).unwrap();
+    assert_eq!(std::fs::read_to_string(repo().join("example/lib/render-log.ts")).unwrap(), log, "example/lib/render-log.ts differs");
+    let counters = &log[..log.find("export function said").unwrap()];
+    let native = std::fs::read_to_string(repo().join("e2e-native/fixture/lib/render-log.ts")).unwrap();
+    assert!(native.contains(counters), "the counters of e2e-native/fixture/lib/render-log.ts differ from the fixture's");
+}
+
 #[tokio::test]
 async fn the_violation_is_reported_with_its_place_and_is_no_warning() {
     let root = tempfile::tempdir().unwrap();

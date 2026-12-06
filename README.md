@@ -335,7 +335,7 @@ JAVA_HOME=<JDK 17> ANDROID_HOME=<Android SDK> e2e-native/run.sh android
 - Maestro runs the flows. It needs a JDK 17 in `JAVA_HOME`.
 - The header comments of the two scripts give the tools, the environment variables and each step.
 
-Result: a whole run is 21 steps and 180 checks. Two runs passed on each platform (iPhone 17 Pro Max simulator, iOS 26.5; Android emulator `Medium_Phone`). Not proved:
+Result: a whole run is 24 steps and 210 checks. The flow `memo` runs the React Compiler lab page two times: in the bundle with the compiler on, and in a second bundle with `--no-react-compiler`. The flow `worklet` runs Reanimated worklets with no hand-written directive in compiled components. The run of 21 steps and 180 checks (before React Compiler) passed two times on each platform; the run of 24 steps passed one time on each platform (iPhone 17 Pro Max simulator, iOS 26.5; Android emulator `Medium_Phone`). Not proved:
 
 - a real phone;
 - react-native-maps (not in the fixture);

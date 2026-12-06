@@ -794,6 +794,82 @@
             "memoSlots": 5
         }
     ],
+    "e2e-native/fixture/app/memo.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                5,
+                1
+            ],
+            "name": "Fixed",
+            "memoSlots": 4
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                12,
+                1
+            ],
+            "name": "Changing",
+            "memoSlots": 4
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                25,
+                1
+            ],
+            "name": "Compiled",
+            "memoSlots": 13
+        },
+        {
+            "kind": "opted-out",
+            "function": [
+                43,
+                21
+            ],
+            "reason": "Skipped due to '[object Object]' directive."
+        },
+        {
+            "kind": "error",
+            "function": [
+                62,
+                1
+            ],
+            "category": "Refs",
+            "reason": "Cannot access refs during render",
+            "places": [
+                [
+                    64,
+                    5
+                ]
+            ]
+        },
+        {
+            "kind": "error",
+            "function": [
+                62,
+                1
+            ],
+            "category": "Refs",
+            "reason": "Cannot access refs during render",
+            "places": [
+                [
+                    64,
+                    5
+                ]
+            ]
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                83,
+                16
+            ],
+            "name": "Memo",
+            "memoSlots": 1
+        }
+    ],
     "e2e-native/fixture/app/native-views.tsx": [
         {
             "kind": "compiled",
@@ -868,6 +944,35 @@
             "memoSlots": 1
         }
     ],
+    "e2e-native/fixture/app/worklet.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                14,
+                1
+            ],
+            "name": "Box",
+            "memoSlots": 17
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                31,
+                1
+            ],
+            "name": "Entering",
+            "memoSlots": 8
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                44,
+                16
+            ],
+            "name": "WorkletScreen",
+            "memoSlots": 20
+        }
+    ],
     "e2e-native/fixture/lib/app-log.ts": [],
     "e2e-native/fixture/lib/build-label.ts": [],
     "e2e-native/fixture/lib/cycle-a.ts": [],
@@ -875,6 +980,7 @@
     "e2e-native/fixture/lib/lazy.ts": [],
     "e2e-native/fixture/lib/platform.native.ts": [],
     "e2e-native/fixture/lib/platform.web.ts": [],
+    "e2e-native/fixture/lib/render-log.ts": [],
     "example/app/_layout.tsx": [
         {
             "kind": "compiled",
@@ -1059,7 +1165,84 @@
             "memoSlots": 60
         }
     ],
+    "example/app/memo.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                5,
+                1
+            ],
+            "name": "Fixed",
+            "memoSlots": 4
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                12,
+                1
+            ],
+            "name": "Changing",
+            "memoSlots": 4
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                25,
+                1
+            ],
+            "name": "Compiled",
+            "memoSlots": 13
+        },
+        {
+            "kind": "opted-out",
+            "function": [
+                43,
+                21
+            ],
+            "reason": "Skipped due to '[object Object]' directive."
+        },
+        {
+            "kind": "error",
+            "function": [
+                62,
+                1
+            ],
+            "category": "Refs",
+            "reason": "Cannot access refs during render",
+            "places": [
+                [
+                    64,
+                    5
+                ]
+            ]
+        },
+        {
+            "kind": "error",
+            "function": [
+                62,
+                1
+            ],
+            "category": "Refs",
+            "reason": "Cannot access refs during render",
+            "places": [
+                [
+                    64,
+                    5
+                ]
+            ]
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                83,
+                16
+            ],
+            "name": "Memo",
+            "memoSlots": 1
+        }
+    ],
     "example/lib/db.ts": [],
+    "example/lib/render-log.ts": [],
     "example/lib/settle.ts": [],
     "example/lib/users.ts": []
 }

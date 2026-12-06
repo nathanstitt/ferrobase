@@ -223,8 +223,8 @@ fn the_example_app_keeps_the_route_keys_of_the_thin_slice() {
     let routes = scan_routes(&repo().join("example")).unwrap().routes;
     let module = route_table_module(&routes);
     let keys: Vec<&str> = module.lines().filter_map(|l| l.trim().strip_prefix('"')?.split('"').next()).collect();
-    // What `entry_code` wrote before the route scanner.
-    assert_eq!(keys, ["/app/_layout.tsx", "/app/index.tsx"]);
+    // What `entry_code` wrote before the route scanner, and the React Compiler lab page (e2e/react-compiler.spec.ts).
+    assert_eq!(keys, ["/app/_layout.tsx", "/app/index.tsx", "/app/memo.tsx"]);
 }
 
 // The web build of `tests/fixture-routes`.

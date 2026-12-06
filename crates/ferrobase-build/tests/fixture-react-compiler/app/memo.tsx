@@ -79,9 +79,10 @@ function Violator() {
     )
 }
 
+// The space at the top keeps the buttons below the status bar of a phone (e2e-native/maestro/memo.yaml taps them).
 export default function Memo() {
     return (
-        <View>
+        <View style={{ paddingTop: 64 }}>
             <Compiled />
             <OptedOut />
             <Violator />
