@@ -76,7 +76,7 @@ By default the build writes no source map, and no file has a `sourceMappingURL` 
 - Tailwind plugins and `@config`. Both are build errors.
 - `vite.config.ts` (or `.js`, `.mjs`) is not read. The build warns once (`vite_config_ignored`).
 - Server-side rendering, static generation, API routes, middleware and a custom `+html`. The output is a single-page app.
-- OTA updates (part 5c of sub-project 5), and a dev mode with file watch (part 5d). For native bundles, see "Build a native bundle".
+- OTA updates (part 5c of sub-project 5), a web dev mode with file watch (part 5d), and a native dev mode (part 5e). For native bundles, see "Build a native bundle".
 - Tailwind scans `app/`, `lib/` and `packages/` of the app for class names, and no other directory. Put shared components in `lib/`. Use `@source` to add a directory inside the app.
 
 ### Numbers
@@ -130,7 +130,13 @@ A server that builds at start needs about 160 MB of memory for an app of this si
 | `stale_patch`, `patch_package` | `build-native`: one of One's dependency patches no longer applies to its package, or the version of that package cannot be read. |
 | `native_asset` | `build-native`: an asset that cannot be registered or written (an image whose size cannot be read, an import of one scale such as `logo@2x.png`, two Android resources with one name). |
 | `hermes` | `build-native`: the Hermes compiler did not start, failed, wrote no file, or wrote another bytecode version. |
-| `fingerprint`, `native_app_name` | The fingerprint cannot be computed (`fingerprint`, `build-native`); `ferrobase.nativeAppName` of `package.json` has a wrong form (`build-native`). |
+| `fingerprint` | `fingerprint`: the fingerprint cannot be computed. `build-native` does not compute a fingerprint, so it never gives this code. |
+| `native_app_name` | `build-native` and `fingerprint`: `ferrobase.nativeAppName` of `package.json` has a wrong form, or `package.json` is missing or is not valid JSON. |
+| `no_hermes_compiler` | `build-native`: the binary has no Hermes compiler, and the build must write bytecode. Exit `2`. |
+| `hermes_install_failed` | `build-native`: the embedded Hermes compiler cannot be written to a temporary directory. |
+| `interrupted` | `build-native`: the process got SIGINT or SIGTERM. The output stays as it was, a running Hermes compiler is killed, and the temporary compiler is deleted. |
+
+`build-native` can give these error codes: `native_build_failed`, `native_transform`, `unresolved_import` (and the other Rolldown kinds), `stale_patch`, `patch_package`, `native_asset`, `hermes`, `native_app_name`, `no_hermes_compiler`, `hermes_install_failed`, `interrupted`, `time_limit`, `server_code_imported`, `file_refused`, `uniwind_error`, `tailwind_error`, `package_missing`, `unsupported_version`, `build_script_failed`, `bundler_setup_failed`, `no_entry_chunk`, `output_not_a_build`, `output_dir_invalid`, `app_dir_unreadable`, `io_error`, `cancelled` and `build_task_failed`. `fingerprint` can give `fingerprint`, `native_app_name`, `file_refused` and `app_dir_unreadable`.
 
 Warning codes:
 
@@ -187,7 +193,7 @@ cargo build --release -p ferrobase
 - Exit `2`: a usage error, or bytecode from a binary that has no Hermes compiler. Then the message tells you to run `tools/build-hermesc.sh` or to use `--plain-js`.
 - `native.json` holds `bundleId`, `bytecodeVersion`, `files` (each with its size and SHA-256), `fingerprint`, `formatVersion`, `launch` (`bundle.hbc` or `bundle.js`) and `platform`.
 - The bundle id is a SHA-256 of the build options, the Hermes version, the fingerprint, the assets and the plain JavaScript of the bundle. It is not a hash of the bytecode. Thus the same app gives the same bundle id on each machine, also when two compilers write different bytes.
-- An import of an asset gives an asset of the bundle. The accepted types are the asset types of the web build (`png jpg jpeg gif webp avif svg ico`, `woff woff2 ttf otf eot`, `mp4 webm mp3 wav ogg` and `pdf`) and `bmp`, as Metro accepts it. The bundle records the width and height of a PNG, JPEG, GIF, WebP or BMP image. iOS gets `assets/<path>` with the scales 1, 2 and 3. Android gets `drawable-<density>/` for a type that Android loads as a drawable, and `raw/` for another type. An asset that the build cannot read or write is the error `native_asset`.
+- An import of an asset gives an asset of the bundle. The accepted types are the asset types of the web build (`png jpg jpeg gif webp avif svg ico`, `woff woff2 ttf otf eot`, `mp4 webm mp3 wav ogg` and `pdf`) and `bmp`, as Metro accepts it. The bundle records the width and height of a PNG, JPEG, GIF, WebP or BMP image. An `svg` import is not supported on native: React Native needs the size of an image, and the build cannot read the size of an SVG file. Such an import is the error `native_asset`. iOS gets `assets/<path>` with the scales 1, 2 and 3. Android gets `drawable-<density>/` for a type that Android loads as a drawable, and `raw/` for another type. An asset that the build cannot read or write is the error `native_asset`.
 
 ### The Hermes compiler
 
@@ -220,11 +226,12 @@ Result of the first full run: the bytecode is byte-equal on the three targets. T
 | `--platform <ios\|android>` | The platform. Another name is a usage error (exit `2`). |
 | `--json` | Print one JSON object: `fingerprint`, `platform`, `bytecodeVersion`, `inputs` (the input lines, sorted) and `packages` (`name`, `version`, `nativeFiles`). |
 
-Exit `0`: done. Exit `1`: failed, for example with the code `fingerprint`, or `file_refused` for a listed file that the read rule refuses. Exit `2`: a usage error.
+Exit `0`: done. Exit `1`: failed, for example with the code `fingerprint`, `native_app_name` for a `ferrobase.nativeAppName` of a wrong form, or `file_refused` for a listed file that the read rule refuses. Exit `2`: a usage error.
 
 The inputs, one line each:
 
 - the platform, the Hermes bytecode version of the binary's compiler, the version of React Native and of its Hermes engine;
+- the native app name: `ferrobase.nativeAppName` of `package.json`, or the package name when that key is not set (see "The `ferrobase` key of `package.json`"). The binary starts the component of this name, so a binary and a bundle with different names must not have the same fingerprint;
 - each `vite.config.*` file of the app (One writes `Info.plist` and the Android manifest from it);
 - each package that React Native links for the platform: the app's `dependencies`, `peerDependencies` and `devDependencies`, and One's `bundledNativePackages`. A package has native code for iOS when it has a root `*.podspec`, for Android when it has `android/build.gradle` or `.kts`. Its line holds its name, its version and a hash of its native files and root build files;
 - the app's `package.json` key `op-sqlite`, and the files below `c_sources/` when that key sets `tokenizers`;
@@ -237,7 +244,7 @@ Not read: a package's own `react-native.config.js` (it is JavaScript, and the bu
 
 With uniwind, `build-native` makes the CSS entry into uniwind's native style module. The module is byte-equal to the module of uniwind 1.14.0's Metro transformer, for iOS and for Android (`crates/ferrobase-build/tests/uniwind_native.rs`). `react-native` imports resolve to uniwind's components, as uniwind's Metro resolver does.
 
-- Tailwind compiles with the version that uniwind's own `@tailwindcss/node` depends on (4.3.3 for uniwind 1.14.0), not the app's `tailwindcss`. It scans the directory of the CSS entry, as uniwind does.
+- Tailwind compiles with the version that uniwind's own `@tailwindcss/node` depends on (4.3.3 for uniwind 1.14.0), not the app's `tailwindcss`. It scans the directory of the CSS entry, as uniwind does. The scan, for native and for web, does not read a directory that holds a `native.json` or a `build.json` at its top: an earlier output of `build-native` or `build` in the app does not change the next build.
 - Every other `.css` file is an empty module. An app without uniwind gets an empty module for each CSS file.
 - A CSS form that uniwind's Lightning CSS (1.30.1) rejects is a build error that names the rule. Move such a rule into a CSS file that only the web build loads.
 - uniwind's build code runs in QuickJS. It gets a `Function` constructor: a body runs in a second sandbox with no host function, no clock and no random source, and gives back only a JSON value. The limit is 64 MiB for each of the two sandboxes, and one time limit for both.
@@ -270,7 +277,14 @@ JAVA_HOME=<JDK 17> ANDROID_HOME=<Android SDK> e2e-native/run.sh android
 - Maestro runs the flows. It needs a JDK 17 in `JAVA_HOME`.
 - The header comments of the two scripts give the tools, the environment variables and each step.
 
-Result: 21 flows (158 checks) passed three times in a row on each platform (iPhone 17 Pro Max simulator, iOS 26.5; Android emulator `Medium_Phone`). Not proved: a real phone, react-native-maps (not in the fixture), the gesture-handler patch in a release binary (gesture-handler 3.5.0 calls the patched function only in a development build), and the stale check with a real stale binary.
+Result: a whole run is 21 steps and 180 checks. Two runs passed on each platform (iPhone 17 Pro Max simulator, iOS 26.5; Android emulator `Medium_Phone`). Not proved:
+
+- a real phone;
+- react-native-maps (not in the fixture);
+- the gesture-handler patch in a release binary (gesture-handler 3.5.0 calls the patched function only in a development build);
+- the stale check with a real stale binary;
+- the Android path that finds an app that died by a crash (the ActivityManager death line, `FATAL EXCEPTION`): only an app that `am force-stop` stopped was tried;
+- a crash during a flow that a restart hides: the app can crash and start again before the step's mark line, and then the step can pass.
 
 ## Change the schema
 
