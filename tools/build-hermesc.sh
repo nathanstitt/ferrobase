@@ -11,10 +11,12 @@
 # them, so that you can read the log; delete them as the error says to start again from a clean tree.
 #
 # Cargo does not watch a compiler that is not there (a watch on a missing file would rebuild ferrobase on
-# every build), and it compares modification times only. So each run, also one with nothing to do, touches
-# crates/ferrobase/build.rs, and the next build of ferrobase embeds the compiler. A compiler that you put
-# at target/hermesc/hermesc by hand (or with an old time, `cp -p`) is seen after you run this script or
-# touch crates/ferrobase/build.rs.
+# every build), and it compares modification times only. So crates/ferrobase/build.rs watches the stamp
+# target/hermesc/hermesc.stamp, which holds the tag, the commit and the SHA-256 of the compiler. The script
+# writes the stamp only when its content changes: after it installs a compiler, or when the stamp does not
+# match the compiler that is present. Then the next build of ferrobase embeds the compiler. A run with
+# nothing to do writes nothing, and the next build of ferrobase is fresh. A compiler that you put at
+# target/hermesc/hermesc by hand is seen after you run this script. The script changes no tracked file.
 #
 # TAG and COMMIT must equal HERMES_TAG and HERMES_COMMIT in crates/ferrobase-build/src/native/hermes.rs
 # (a test compares them). A clone whose tag points to another commit is refused: the tag moved.
@@ -30,9 +32,11 @@ SRC="$DIR/src"
 BUILD="$DIR/build"
 OUT="$DIR/hermesc"
 TMP="$OUT.tmp"
+STAMP="$DIR/hermesc.stamp"
+STAMP_TMP="$STAMP.tmp"
 
-# The unfinished compiler is removed on every exit (each probe removes its own directory).
-trap 'rm -f "$TMP"' EXIT
+# The unfinished compiler and stamp are removed on every exit (each probe removes its own directory).
+trap 'rm -f "$TMP" "$STAMP_TMP"' EXIT
 
 # The bytecode version of a compiled file: the little-endian u32 at byte offset 8.
 bytecode_version() {
@@ -60,13 +64,28 @@ probe() (
 
 mkdir -p "$DIR"
 
-# Makes Cargo run crates/ferrobase/build.rs again at the next build (see the top of this file).
-mark_for_cargo() {
-    touch "$ROOT/crates/ferrobase/build.rs"
+sha256() {
+    if command -v sha256sum > /dev/null; then
+        sha256sum "$1" | cut -d' ' -f1
+    else
+        shasum -a 256 "$1" | cut -d' ' -f1
+    fi
+}
+
+# Writes the stamp that crates/ferrobase/build.rs watches, only when its content changes (see the top of
+# this file). A write that is not needed would make Cargo build ferrobase again for nothing.
+write_stamp() {
+    local content
+    content="$(printf '%s\n%s\n%s' "$TAG" "$COMMIT" "$(sha256 "$OUT")")"
+    if [ -f "$STAMP" ] && [ "$(cat "$STAMP")" = "$content" ]; then
+        return
+    fi
+    printf '%s\n' "$content" > "$STAMP_TMP"
+    mv "$STAMP_TMP" "$STAMP"
 }
 
 if [ -x "$OUT" ] && [ "$(probe "$OUT")" = "$BYTECODE_VERSION" ]; then
-    mark_for_cargo
+    write_stamp
     echo "$OUT is present (bytecode version $BYTECODE_VERSION, $TAG); nothing to do"
     exit 0
 fi
@@ -102,7 +121,7 @@ if [ "$VERSION" != "$BYTECODE_VERSION" ]; then
     exit 1
 fi
 mv "$TMP" "$OUT"
-mark_for_cargo
+write_stamp
 rm -rf "$SRC" "$BUILD"
 
 echo "built $OUT from $TAG (bytecode version $VERSION) in $(( $(date +%s) - START )) s, $(wc -c < "$OUT" | tr -d ' ') bytes; the source and build trees are deleted"

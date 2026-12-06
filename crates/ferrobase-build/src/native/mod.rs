@@ -670,7 +670,10 @@ async fn run(inputs: &NativeInputs<'_>, shim: bool) -> Result<Result<Bundled, Ve
         styles: inputs.styles.clone(),
         resolutions: inputs.resolutions.clone(),
     });
-    let mut bundler = Bundler::with_plugins(bundler_options(inputs, shim), vec![Arc::new(plugin)]).map_err(BuildError::Bundler)?;
+    let plugins = vec![Arc::new(plugin)];
+    #[cfg(feature = "test-support")]
+    let plugins = plugins.into_iter().chain(crate::module_order::plugin()).collect();
+    let mut bundler = Bundler::with_plugins(bundler_options(inputs, shim), plugins).map_err(BuildError::Bundler)?;
     let result = bundler.generate().await;
     let mut refused = take(&refused);
     refused.sort();

@@ -4,7 +4,15 @@
 //! `OUT_DIR/hermesc`, and `cfg(hermesc_embedded)` is set; `src/hermesc.rs` includes it. With no compiler
 //! the binary builds too, and `build-native` then needs `--plain-js`. A `FERROBASE_HERMESC` that names
 //! no file stops the build with a message.
-use std::path::{Path, PathBuf};
+//!
+//! Cargo runs this script again when `target/hermesc/hermesc.stamp` changes. `tools/build-hermesc.sh`
+//! writes new content to the stamp only when it installs a new compiler, so a run of the script with
+//! nothing to do causes no rebuild, and the script changes no file of the repository.
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
 
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(hermesc_embedded)");
@@ -26,15 +34,30 @@ fn main() {
         }
         None => workspace.join("target/hermesc/hermesc"),
     };
+    watch_stamp(&workspace.join("target/hermesc"));
     // Cargo runs this script again when the file changes or goes away. A watch on a missing file makes
     // Cargo run the script, and build the binary again, on every build; so a missing compiler has no
-    // watch, and `tools/build-hermesc.sh` touches this file when it is done, which makes Cargo run the
-    // script again. Cargo compares modification times only: a compiler that is copied in with an old
-    // time (`cp -p`) is not seen until this file is touched or the compiler script runs again.
+    // watch, and the stamp tells Cargo that `tools/build-hermesc.sh` installed one. Cargo compares
+    // modification times only: a compiler put there by hand is seen when a compiler was there at the
+    // last run of this script and the new file is newer; else only after the compiler script runs.
     if source.is_file() {
         println!("cargo::rerun-if-changed={}", source.display());
         embed(&source);
     }
+}
+
+/// Watches `<dir>/hermesc.stamp`. A missing stamp is created first, with the oldest modification time:
+/// a stamp that this run creates must not make Cargo run the script again at the next build.
+fn watch_stamp(dir: &Path) {
+    let stamp = dir.join("hermesc.stamp");
+    if !stamp.is_file() {
+        let created =
+            std::fs::create_dir_all(dir).and_then(|()| File::create(&stamp)).and_then(|file| file.set_modified(SystemTime::UNIX_EPOCH));
+        if let Err(error) = created {
+            fail(&format!("cannot create the Hermes compiler stamp {}: {error}", stamp.display()));
+        }
+    }
+    println!("cargo::rerun-if-changed={}", stamp.display());
 }
 
 /// Stops the build with `message` on stderr, which Cargo shows, and no panic text around it.

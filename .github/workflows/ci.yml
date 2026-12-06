@@ -15,6 +15,31 @@ jobs:
             - name: Install the pinned Rust toolchain
               run: rustup show
             - uses: Swatinem/rust-cache@v2
+            # The Hermes compiler that the ferrobase binary embeds, with the stamp that crates/ferrobase/build.rs
+            # watches. This cache is after rust-cache: rust-cache restores target/ first, and at the end of the
+            # job it deletes the files of target/hermesc/ only after this cache saved them (post steps run in
+            # the reverse order).
+            - uses: actions/cache@v4
+              id: hermesc-cache
+              with:
+                  path: |
+                      target/hermesc/hermesc
+                      target/hermesc/hermesc.stamp
+                  key: hermesc-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/build-hermesc.sh') }}
+            # Builds the compiler when the cache has none; with a cached compiler the script only checks that it
+            # writes bytecode version 99. The tests that need the compiler fail without it.
+            - name: Build the Hermes compiler
+              env:
+                  CACHE_HIT: ${{ steps.hermesc-cache.outputs.cache-hit }}
+              run: |
+                  if [ "$CACHE_HIT" != "true" ]; then
+                      if [ "$RUNNER_OS" = "Linux" ]; then
+                          sudo apt-get update && sudo apt-get install -y cmake ninja-build
+                      else
+                          brew install ninja
+                      fi
+                  fi
+                  tools/build-hermesc.sh
             - run: cargo fmt --all --check
             # build.warnings (Rust 1.97+) fails on a lint warning from this workspace only, not from a dependency.
             - run: cargo clippy --workspace --all-targets
@@ -38,8 +63,22 @@ jobs:
             # The native e2e fixture, for its bundle test in crates/ferrobase-build/tests/native.rs. CI builds no native binary.
             - run: pnpm install --frozen-lockfile
               working-directory: e2e-native/fixture
-            - run: cargo test --workspace
-            - run: cargo build --release -p ferrobase
+            # The output of the two builds also goes to a log, for the __eh_frame check.
+            - run: |
+                  set -o pipefail
+                  cargo test --workspace 2>&1 | tee cargo-test.log
+            - run: |
+                  set -o pipefail
+                  cargo build --release -p ferrobase 2>&1 | tee cargo-release.log
+            # The macOS linker warns "__eh_frame section too large" when the unwind setting of .cargo/config.toml
+            # no longer applies (rustc shows the warning through its lint linker_messages).
+            - name: No __eh_frame warning of the macOS linker
+              if: runner.os == 'macOS'
+              run: |
+                  if grep -n '__eh_frame' cargo-test.log cargo-release.log; then
+                      echo "error: the linker warned about __eh_frame; see .cargo/config.toml" >&2
+                      exit 1
+                  fi
             # The web build of a generated app of 300 routes (new process for each build): prints the times, the peak memory
             # and the sizes; fails on an error (a failed build, or two builds with different bytes), never on a number.
             # It needs the node_modules of example/ and of the uniwind fixture (installed above).
@@ -54,6 +93,18 @@ jobs:
               with:
                   name: build-id-${{ matrix.os }}
                   path: build-id.txt
+            # The native build (Hermes bytecode) of the same generated app for iOS and Android: prints the two
+            # bundle ids, the SHA-256 of each bundle.hbc and the times; fails on an error, never on a number.
+            - name: native-build-numbers
+              run: |
+                  set -o pipefail
+                  cargo test --release -p ferrobase --test native_numbers -- --ignored --nocapture | tee native-numbers.txt
+                  grep -E '^(nativeBundleId|bundleHbcSha256) ' native-numbers.txt > native-ids.txt
+                  test "$(grep -c '^nativeBundleId ' native-ids.txt)" = 2
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: native-ids-${{ matrix.os }}
+                  path: native-ids.txt
             # The migration files of each package of the example must give the tables that its schema.ts wants.
             - run: ./target/release/ferrobase migrate check --app example
             - run: pnpm exec tsc --noEmit
@@ -103,23 +154,24 @@ jobs:
                   for f in ids/*/build-id.txt; do echo "$f: $(cat "$f")"; done
                   test "$(ls ids/*/build-id.txt | wc -l)" = 3
                   test "$(cat ids/*/build-id.txt | sort -u | wc -l)" = 1
-    hermes-linux:
-        strategy:
-            fail-fast: false
-            matrix:
-                os: [ubuntu-24.04, ubuntu-24.04-arm]
-        runs-on: ${{ matrix.os }}
-        timeout-minutes: 90
+    native-id-agree:
+        # The native bundle id of the same app is equal on every target. The bytecode can differ between hosts
+        # (the id does not hash it): this job prints whether it is byte-equal, and does not fail on it.
+        needs: rust
+        runs-on: ubuntu-24.04
         steps:
-            - run: sudo apt-get update && sudo apt-get install -y cmake ninja-build
-            - run: git clone --depth 1 --branch hermes-v260318099.0.4 https://github.com/facebook/hermes
-            - run: cmake -S hermes -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-            - run: cmake --build build --target hermesc
-            - name: Compile a file and check the bytecode version
+            - uses: actions/download-artifact@v4
+              with:
+                  pattern: native-ids-*
+                  path: ids
+            - name: Compare the native bundle ids
               run: |
-                  echo 'var x = 1;' > probe.js
-                  build/bin/hermesc -emit-binary -out probe.hbc probe.js
-                  VERSION=$(od -A n -t u4 -j 8 -N 4 probe.hbc | tr -d ' ')
-                  echo "bytecode version: $VERSION"
-                  test "$VERSION" = "99"
-            - run: ls -l build/bin/hermesc
+                  for f in ids/*/native-ids.txt; do echo "$f:"; cat "$f"; done
+                  test "$(ls ids/*/native-ids.txt | wc -l)" = 3
+                  test "$(grep -h '^nativeBundleId ' ids/*/native-ids.txt | sort -u | wc -l)" = 2
+                  echo "the native bundle ids are equal on the three targets"
+                  if [ "$(grep -h '^bundleHbcSha256 ' ids/*/native-ids.txt | sort -u | wc -l)" = 2 ]; then
+                      echo "the bytecode (bundle.hbc) is byte-equal on the three targets"
+                  else
+                      echo "the bytecode (bundle.hbc) is not byte-equal on the three targets"
+                  fi

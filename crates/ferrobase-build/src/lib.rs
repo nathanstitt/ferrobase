@@ -7,6 +7,8 @@ mod diagnostic;
 mod env;
 mod error;
 mod fingerprint;
+#[cfg(feature = "test-support")]
+pub mod module_order;
 mod native;
 mod output;
 mod public;

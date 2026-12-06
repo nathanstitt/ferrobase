@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# `module_order`: a forced order in which a build finishes chosen modules, for the determinism tests.
+test-support = []
+
 [dependencies]
 anyhow.workspace = true
 tracing.workspace = true
@@ -48,6 +52,7 @@ swc_ecma_transforms_compat.workspace = true
 swc_ecma_visit.workspace = true
 
 [dev-dependencies]
+ferrobase-build = { path = ".", features = ["test-support"] }
 # The in-process incremental build of the rolldown crate (`Bundler::incremental_write`) is behind this feature.
 rolldown = { workspace = true, features = ["experimental"] }
 oxc = { workspace = true, features = ["semantic", "transformer", "codegen"] }
