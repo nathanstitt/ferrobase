@@ -269,6 +269,30 @@ fn a_nan_literal_in_a_pair_is_refused_and_fails_closed() {
     }
 }
 
+/// As `eq` has it: an integer literal against a real column is the nearest double (ties to even), so a whole
+/// number at or above 2^53 that the client sends as a double matches the real it was read from. An integer
+/// column and a real literal still compare exactly.
+#[test]
+fn an_integer_literal_in_a_pair_compares_with_a_real_column_as_its_nearest_double() {
+    let (schema, conn) = fixture();
+    let two_53 = 9_007_199_254_740_992.0;
+    insert(&conn, "members", &[("id", text(&test_id("m9"))), ("score", Scalar::Real(two_53)), ("level", Scalar::Int(1))]);
+    let score = |value: i64| rule(exists("members", vec![("score", literal(Scalar::Int(value)))]));
+    let all = ids(&["n1", "n2", "n3", "n4"]);
+    // 2^53 + 1 is a tie between 2^53 and 2^53 + 2: it rounds to the even 2^53
+    assert_eq!(matching(&conn, &schema, &score(9_007_199_254_740_993), &alice()), all);
+    assert_eq!(matching(&conn, &schema, &score(9_007_199_254_740_992), &alice()), all);
+    assert_eq!(matching(&conn, &schema, &score(9_007_199_254_740_995), &alice()), ids(&[]), "2^53 + 4");
+    let row = row(&[("id", Value::Text(test_id("c")))]);
+    assert!(candidate(&conn, &schema, &score(9_007_199_254_740_993), &alice(), &row), "the write path");
+    assert!(!candidate(&conn, &schema, &score(9_007_199_254_740_995), &alice(), &row));
+    // a real literal and an integer column stay exact
+    let exact = rule(exists("members", vec![("level", literal(Scalar::Real(1.0))), ("score", literal(Scalar::Real(two_53)))]));
+    assert_eq!(matching(&conn, &schema, &exact, &alice()), all);
+    let level_big = rule(exists("members", vec![("level", literal(Scalar::Int(9_007_199_254_740_993)))]));
+    assert_eq!(matching(&conn, &schema, &level_big, &alice()), ids(&[]));
+}
+
 #[test]
 fn values_of_different_kinds_are_never_equal() {
     let (schema, conn) = fixture();
@@ -421,6 +445,10 @@ fn a_pair_of_one_storage_class_is_plain_is_and_another_pair_is_guarded_or_false(
     plain(sql(vec![("admin", literal(Scalar::Bool(true)))]), "(o0.\"admin\" COLLATE BINARY IS ?)", 1);
     plain(sql(vec![("score", literal(Scalar::Real(1.5)))]), "(o0.\"score\" COLLATE BINARY IS ?)", 1);
     plain(sql(vec![("score", literal(Scalar::Null))]), "(o0.\"score\" COLLATE BINARY IS ?)", 1);
+    // an integer literal against a real column binds its nearest double
+    let (big, params) = sql(vec![("score", literal(Scalar::Int(9_007_199_254_740_993)))]);
+    assert_eq!(pair_text(&big), "(o0.\"score\" COLLATE BINARY IS ?)", "{big}");
+    assert_eq!(params, vec![Scalar::Real(9_007_199_254_740_992.0)]);
     // a candidate field binds its value, with the value's class
     let project = |value: Value| row(&[("project", value)]);
     plain(candidate(vec![("project", field("project"))], project(Value::Text(test_id("p1")))), "(o0.\"project\" COLLATE BINARY IS ?)", 1);
@@ -430,10 +458,12 @@ fn a_pair_of_one_storage_class_is_plain_is_and_another_pair_is_guarded_or_false(
     plain(sql(vec![("user", literal(Scalar::Int(1)))]), "(0)", 0);
     plain(sql(vec![("level", literal(text("1")))]), "(0)", 0);
     plain(candidate(vec![("project", field("project"))], project(Value::Int(1))), "(0)", 0);
-    // int against real, and two columns of different classes (both can be null): the guarded form
+    // a field or a real literal against a column of the other number class, and two columns of different
+    // classes (both can be null): the guarded form. A field compares exactly, also when it is bound.
     for guarded in [
         sql(vec![("level", field("weight"))]),
-        sql(vec![("score", literal(Scalar::Int(1)))]),
+        sql(vec![("score", field("rank"))]),
+        candidate(vec![("score", field("rank"))], row(&[("rank", Value::Int(9_007_199_254_740_993))])),
         sql(vec![("level", literal(Scalar::Real(2.0)))]),
         sql(vec![("user", field("rank"))]),
         candidate(vec![("level", field("weight"))], row(&[("weight", Value::Real(1.0))])),
@@ -620,6 +650,8 @@ fn a_candidate_with_an_excluded_id_leaves_that_row_out_of_an_exists_on_its_own_c
 const NOTE_COLUMNS: &[&str] = &["id", "owner", "project", "rank", "weight", "flag", "parent"];
 const MEMBER_COLUMNS: &[&str] = &["id", "user", "project", "level", "score", "admin"];
 const PROJECT_COLUMNS: &[&str] = &["id", "name"];
+/// The columns of type `real` of the three collections.
+const REAL_COLUMNS: &[&str] = &["score", "weight"];
 
 /// The texts of the user and owner columns: ids of users and of rows, and three texts that are not ids
 /// (one of them a role).
@@ -642,7 +674,7 @@ fn roles() -> Vec<String> {
 fn id_pool(names: &[&str]) -> Vec<String> {
     names.iter().map(|name| test_id(name)).collect()
 }
-const REALS: &[f64] = &[0.0, -0.0, 1.0, 1.5, 2.0];
+const REALS: &[f64] = &[0.0, -0.0, 1.0, 1.5, 2.0, 9_007_199_254_740_992.0];
 
 fn columns(collection: &str) -> &'static [&'static str] {
     match collection {
@@ -710,8 +742,14 @@ fn operand() -> impl Strategy<Value = Operand> {
         1 => Just(Operand::User(UserValue::Id)),
         1 => Just(Operand::User(UserValue::Role)),
         2 => scalar().prop_map(literal),
+        // whole numbers at and above 2^53, which a real column holds only as their nearest double
+        1 => proptest::sample::select(BIG_INTS).prop_map(|value| literal(Scalar::Int(value))),
     ]
 }
+
+/// 2^53, 2^53 + 1 (nearest double 2^53) and 2^53 + 3 (nearest double 2^53 + 4). Only pair literals: a pure
+/// condition with them is the subject of `expr_differential`.
+const BIG_INTS: &[i64] = &[9_007_199_254_740_992, 9_007_199_254_740_993, 9_007_199_254_740_995];
 
 /// The note column whose values come from the same pool as the column of `target`: a pair of the two
 /// is often true.
@@ -738,15 +776,18 @@ fn matching_pair(target: &'static str) -> impl Strategy<Value = (&'static str, O
         let user_id = u32::from(own == "owner");
         // an integer column against a real one, and the reverse: a guarded pair that is often true
         let (cross, numeric) = match own {
-            "rank" => ("weight", 2),
-            "weight" => ("rank", 2),
+            "rank" => ("weight", 4),
+            "weight" => ("rank", 4),
             _ => (own, 0),
         };
+        // a whole number at or above 2^53 against a real column: often equal to its 2^53 as the nearest double
+        let big = 2 * u32::from(own == "weight");
         prop_oneof![
             3 => Just(field(own)),
             numeric => Just(field(cross)),
             2 => value_of(column).prop_map(literal),
             user_id => Just(Operand::User(UserValue::Id)),
+            big => proptest::sample::select(BIG_INTS).prop_map(|value| literal(Scalar::Int(value))),
         ]
         .prop_map(move |operand| (column, operand))
     })
@@ -843,11 +884,15 @@ fn model_with(
                 Operand::User(UserValue::Role) => text(&user.role),
                 Operand::Value(value) => value.clone(),
             };
-            Some(
-                tables[node.collection.short()].iter().any(|other| {
-                    node.pairs.iter().all(|(column, op)| same(other.get(column).unwrap_or(&Scalar::Null), &operand(op), user))
-                }),
-            )
+            // an integer literal against a real column is its nearest double (ties to even)
+            #[expect(clippy::cast_precision_loss, reason = "the nearest double is the rule")]
+            let paired = |column: &str, op: &Operand| match op {
+                Operand::Value(Scalar::Int(int)) if REAL_COLUMNS.contains(&column) => Scalar::Real(*int as f64),
+                _ => operand(op),
+            };
+            Some(tables[node.collection.short()].iter().any(|other| {
+                node.pairs.iter().all(|(column, op)| same(other.get(column).unwrap_or(&Scalar::Null), &paired(column, op), user))
+            }))
         }
         RuleTree::And(items) => {
             let parts: Vec<_> = items.iter().map(part).collect();

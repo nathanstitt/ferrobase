@@ -202,7 +202,7 @@ pub(crate) fn is_nan(value: &Scalar) -> bool {
 
 /// The double nearest to `int` (ties to even), as SQLite's `CAST(int AS REAL)` gives it.
 #[expect(clippy::cast_precision_loss, reason = "the nearest double is the point: a real field compares in its own domain")]
-fn nearest_double(int: i64) -> f64 {
+pub(crate) fn nearest_double(int: i64) -> f64 {
     int as f64
 }
 
