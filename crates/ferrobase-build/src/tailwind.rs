@@ -257,7 +257,36 @@ fn scan_sources(
             add(entry.parent().unwrap_or(app).display().to_string(), "**/*".into(), false)?;
         }
     }
+    // The output of an earlier build in the app is no source: its bundle would add class names, and the next
+    // build would differ from a build of a clean copy.
+    for output in build_outputs(app).map_err(|error| BuildError::Tailwind { file: file.to_string(), reason: error })? {
+        add(output.display().to_string(), "**/*".into(), true)?;
+    }
     Ok(entries)
+}
+
+/// The directories in the app that hold a Ferrobase build at their top (`native.json` or `build.json`), not
+/// below `node_modules` or `.git`. The search does not go into such a directory, and follows no link.
+fn build_outputs(app: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut found = Vec::new();
+    let mut walker = walkdir::WalkDir::new(app).follow_links(false).sort_by_file_name().into_iter();
+    while let Some(entry) = walker.next() {
+        let entry = entry.map_err(|error| format!("cannot read the app directory for the class scan: {error}"))?;
+        if !entry.file_type().is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        if name == "node_modules" || name == ".git" {
+            walker.skip_current_dir();
+            continue;
+        }
+        let path = entry.path();
+        if entry.depth() > 0 && ["native.json", "build.json"].iter().any(|manifest| path.join(manifest).is_file()) {
+            found.push(path.to_path_buf());
+            walker.skip_current_dir();
+        }
+    }
+    Ok(found)
 }
 
 /// Whether the class scanner writes debug logs for this `DEBUG` value: the rule of `tailwind-scanner`

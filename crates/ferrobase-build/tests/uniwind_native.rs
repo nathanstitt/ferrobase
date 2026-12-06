@@ -402,6 +402,26 @@ async fn the_redirected_bundle_is_the_same_in_two_directories() {
     }
 }
 
+/// uniwind's native scan reads every file below the CSS entry's directory. An output directory inside the app
+/// (here `dist-native`, which no `.gitignore` names) is not read: two builds in a row into it give the bundle
+/// id of a build of a clean copy. A web build in the app (`dist-web`, with its `build.json`) is not read either.
+#[tokio::test]
+async fn an_output_inside_the_app_is_not_scanned() {
+    let (_clean_work, clean) = fixture_app();
+    let (_work, app) = fixture_app();
+    ferrobase_build::build_web(&app, &app.join("dist-web"), &ferrobase_build::BuildOptions::default()).await.unwrap();
+    assert!(app.join("dist-web/build.json").is_file());
+    for platform in [Platform::Ios, Platform::Android] {
+        let elsewhere = tempfile::tempdir().unwrap();
+        let reference = build_native(&clean, &elsewhere.path().join("native"), &options(platform)).await.unwrap();
+        let out = app.join("dist-native");
+        let first = build_native(&app, &out, &options(platform)).await.unwrap();
+        let second = build_native(&app, &out, &options(platform)).await.unwrap();
+        assert_eq!(first.manifest.bundle_id, reference.manifest.bundle_id, "{platform}: the first build");
+        assert_eq!(second.manifest.bundle_id, reference.manifest.bundle_id, "{platform}: the build after an earlier output in the app");
+    }
+}
+
 /// A package in the app's `node_modules` that imports `source`, with its own copy of uniwind (a package named
 /// `uniwind` that exports `FAKE_NESTED_UNIWIND`) in its `node_modules`, and a screen that uses the package.
 fn add_probe_package(app: &Path, source: &str) {
