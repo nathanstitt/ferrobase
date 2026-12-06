@@ -7,8 +7,8 @@
 #
 # This workspace is not a part of the root workspace. Cargo finds it as the workspace of the path dependency
 # `crates/ferrobase-react-compiler` -> `vendor/oxc_react_compiler`. So the root workspace's lints, clippy and tests
-# do not apply to the vendored code. `cargo fmt --all` formats path dependencies too: `.rustfmt.toml` beside this
-# file is a copy of Oxc's, so the vendored code is checked against the format that Oxc wrote it in.
+# do not apply to the vendored code. rustc's own warnings do: see "When the toolchain changes" in VENDORED.md.
+# `cargo fmt --all` reads path dependencies too: `.rustfmt.toml` beside this file turns rustfmt off below vendor/.
 [workspace]
 resolver = "3"
 members = ["oxc_react_compiler"]

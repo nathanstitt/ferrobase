@@ -1,8 +1,8 @@
 # Vendored: `oxc_react_compiler` from Oxc 0.158.0
 
 This directory is a copy of the crate `oxc_react_compiler` from the Oxc repository. Do not edit it. A test
-(`vendored_copy` in `crates/ferrobase-react-compiler/tests/vendored.rs`) fails when a file here is not the
-file that this document records.
+(`vendored_copy` in `crates/ferrobase-react-compiler/tests/vendored.rs`) fails when a file of `vendor/` (this
+directory and the two files beside it) is not the file that this document records.
 
 ## Source
 
@@ -31,8 +31,15 @@ the build links one Oxc version, not two.
 
 The files that the crate's manifest puts in a release (its `include` list: `src/**/*`, `examples/**/*`,
 `LICENSE`, `README.md`, `CHANGELOG.md`) and `Cargo.toml`. These are the files of a crates.io package of the
-crate. The crate's `tests/` and `fixtures/` (17 MB, about 4,200 files of Oxc's snapshot tests) are not copied:
-they need Oxc's workspace and `insta`, and no build or test of this repository runs them.
+crate. Three entries of the crate's directory at the tag are not copied:
+
+- `tests/` and `fixtures/` (17 MB, 4,236 files of Oxc's snapshot tests): they need Oxc's workspace and `insta`,
+  and no build or test of this repository runs them.
+- `AGENTS.md`: Oxc's notes for coding agents that work in the Oxc repository. It is not in the `include` list,
+  and no build reads it.
+
+`diff -r <tag>/crates/oxc_react_compiler vendor/oxc_react_compiler` gives only these lines: `Only in` the tag for
+`AGENTS.md`, `fixtures` and `tests`, and `Only in` the copy for `VENDORED.md`. No file differs.
 
 The copy command (from an empty scratch directory; the fetch sends nothing but the tag name):
 
@@ -51,21 +58,55 @@ The files beside this directory are this repository's, not Oxc's:
 
 - `vendor/Cargo.toml`: the workspace that the crate's `workspace = true` fields read (Oxc's root manifest has
   them). It copies Oxc's entries for the crate's dependencies, with the Oxc crates from crates.io at `=0.158.0`.
-- `vendor/.rustfmt.toml`: a copy of Oxc's `.rustfmt.toml` at the tag, so that `cargo fmt --all --check` (which
-  also reads path dependencies) checks the copy against Oxc's own format, not against this repository's.
+- `vendor/.rustfmt.toml`: `disable_all_formatting = true`. rustfmt does not format a file below `vendor/` (see
+  "When the toolchain changes").
 
 ## The hash
 
-SHA-256 over a list of the files of this directory, `VENDORED.md` not included: for each file, sorted by its
-path (bytes, `/` between the parts), the path on one line and the SHA-256 of its bytes (hex) on the next line.
+SHA-256 over a list of the files of `vendor/`, this file (`oxc_react_compiler/VENDORED.md`) not included: for
+each file, sorted by its path from `vendor/` (bytes, `/` between the parts), the path on one line and the SHA-256
+of its bytes (hex) on the next line. The list includes `vendor/Cargo.toml` (it sets the dependency features and
+the `rust-version` of the crate) and `vendor/.rustfmt.toml`. `.gitattributes` has `vendor/** -text`, so that git
+does not change a line end of these files on checkout.
 
 ```sh
-cd vendor/oxc_react_compiler
-find . -type f ! -path ./VENDORED.md | sed 's|^\./||' | LC_ALL=C sort \
+cd vendor
+find . -type f ! -path ./oxc_react_compiler/VENDORED.md | sed 's|^\./||' | LC_ALL=C sort \
   | while read -r f; do printf '%s\n%s\n' "$f" "$(shasum -a 256 < "$f" | cut -d' ' -f1)"; done | shasum -a 256
 ```
 
-hash: 69bb85845f524f66d1bbff1f6eee708876e154a93e4c4375aa09ea673e468988
+hash: 88afc42d5e2091a83a14aa499bc5e4502c539eb6fcd9e0ee47378385f96f1295
+
+## When the toolchain changes
+
+`rust-toolchain.toml` sets the Rust version. Two tools of a new version can report the vendored code, because
+the vendored crate is a path dependency:
+
+- rustfmt. `cargo fmt --all` formats the path dependencies of the workspace too, and rustfmt reads the nearest
+  config file. `vendor/.rustfmt.toml` sets `disable_all_formatting = true` (a stable option), so rustfmt does not
+  format or check a file below `vendor/`, with any rustfmt version. This was tested on a scratch copy of the
+  repository (rustfmt 1.11.0): a format difference in a vendored file gives no difference with this config, and
+  the same difference fails `cargo fmt --all --check` with Oxc's config. A difference in a crate of the workspace
+  still fails the check. Nothing more is necessary when rustfmt changes.
+- rustc. Clippy does not read the vendored crate: `cargo clippy` runs clippy only on the members of the
+  workspace, and the vendored crate is not a member. Its own `[lints.clippy]` table has no effect here. But Cargo
+  shows rustc's warnings for each path dependency (it caps the lints only of a crates.io or git dependency), and
+  `CARGO_BUILD_WARNINGS=deny` then fails the build. Today rustc gives no warning for the vendored crate. If a new
+  rustc gives one, do not change the vendored code to remove it. Add this local change to
+  `oxc_react_compiler/Cargo.toml`, as its own commit:
+
+  ```toml
+  [lints.rust]
+  warnings = "allow"
+  ```
+
+  This does for the vendored crate what Cargo does for a crates.io dependency. List it in "Local changes", with
+  the rustc version and the warning, and record the new hash. This was tested on a scratch workspace with a path
+  dependency outside the workspace: an unused variable fails `cargo clippy --workspace --all-targets` with
+  `CARGO_BUILD_WARNINGS=deny`, and passes with this table.
+
+The rule: never edit the vendored code for a tool. Keep the tool off the vendored code with configuration, and
+record each such change here.
 
 ## How the workspace uses it
 
@@ -83,7 +124,9 @@ When Oxc publishes a release of `oxc_react_compiler` with the span fix, for the 
 1. In `crates/ferrobase-react-compiler/Cargo.toml`, replace the path dependency with
    `oxc_react_compiler = "=<version>"`, and set the other Oxc crates to Rolldown's Oxc version.
 2. Delete `vendor/` (this directory, `vendor/Cargo.toml`, `vendor/.rustfmt.toml`), and the test
-   `crates/ferrobase-react-compiler/tests/vendored.rs`.
+   `crates/ferrobase-react-compiler/tests/vendored.rs`. In the root `Cargo.toml`, remove `"vendor"` from the
+   `exclude` list of `[workspace]` (keep `"spike"`). In `.gitattributes`, remove the line `vendor/** -text` and
+   its comment.
 3. Set `COMPILER_VERSION` in `crates/ferrobase-react-compiler/src/lib.rs` to the release's version, and do the
    upgrade steps in the header of `tools/regenerate-react-compiler-expected.mjs`.
 4. Copy `src/candidates.rs` again from the release (see its header), and run the crate's tests and
