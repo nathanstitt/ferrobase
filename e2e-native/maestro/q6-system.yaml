@@ -1,0 +1,9 @@
+# Q6: the runner changed the device's appearance to ${SCHEME}. Wait until the screen has it, and the uniwind theme
+# is ${EXPECT}, then mark.
+appId: ${APP_ID}
+---
+- extendedWaitUntil:
+    visible: "scheme:${SCHEME}"
+    timeout: 15000
+- assertVisible: "theme: ${EXPECT}"
+- runFlow: mark.yaml

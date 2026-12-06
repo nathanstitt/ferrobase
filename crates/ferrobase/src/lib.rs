@@ -1,12 +1,16 @@
-//! The logic of the `ferrobase` command: [`build_command`] builds an app, `serve` builds, migrates and
-//! serves it, and [`migrate`] holds the commands that write, check, list and reverse migrations and print
-//! schemas.
+//! The logic of the `ferrobase` command: [`build_command`] builds an app, [`build_native_command`] builds
+//! its React Native bundle, [`fingerprint_command`] prints the runtime fingerprint of its native binary,
+//! `serve` builds, migrates and serves it, and [`migrate`] holds the commands that write, check, list and
+//! reverse migrations and print schemas.
 //! The binary parses the arguments, sets up the log and turns an error into the exit code.
 mod app;
 pub mod build_command;
+pub mod build_native_command;
 pub mod core_package;
 pub mod data_command;
 pub mod dev_users;
+pub mod fingerprint_command;
+pub mod hermesc;
 mod hooks;
 mod http;
 pub mod memory;

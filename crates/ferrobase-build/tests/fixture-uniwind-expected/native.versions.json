@@ -1,0 +1,21 @@
+{
+    "uniwind": "1.14.0",
+    "lightningcss (of uniwind)": "1.30.1",
+    "tailwindcss (of uniwind's @tailwindcss/node)": "4.3.3",
+    "metro": "0.87.3",
+    "@react-native/metro-config": "0.88.0",
+    "react-native": "0.88.0",
+    "inputs": {
+        "app/_layout.tsx": "e5910137ec5afca61acf661846917257ef0d9215c848a4f8ae48838b659990c6",
+        "app/corpus.tsx": "71d8b9d7d7a6d582f24c98b19b484960751e478733c510336103dcf020050b9e",
+        "app/index.tsx": "450c47239ac46061ce940a6495f81c5e1e4fa9bac440f2ed2e91d464dbfd09c0",
+        "app/q6.tsx": "b637bfd47a974ff9355c6d96914f0e3f9841269cfab780e004c9f003d240c653",
+        "global.css": "7f6ae569e0f7966f3694c37402f3ba97c841e95f52d0a381c9955d8ecfead91b",
+        "index.html": "1ad149dd081077ee0978ef2aa005fc8a4325678b347d74601f2169f2e0aee600",
+        "main.js": "1d6834ed7c95b3df2febccd0a9e396bc40d4af6ff9d5ed3b40437d9f357d05a1",
+        "native.js": "e0353423e4c96244fd225c24b70ccde5891311b1452a53ccd93426bb6f456837",
+        "package.json": "ac65fbadca1fcf7129081b84d2cffb3b71f6f160fdd108cdc57ebeb392d5e51d",
+        "pnpm-lock.yaml": "53585ea97d652f205651713a460df6d6dd49599ace7122e63b74f964a6a33c0d",
+        "pnpm-workspace.yaml": "87e8e5a6ef9f63dccea2741ac0d8a0068d55be4f0db8d6d63405151ae3449c1a"
+    }
+}

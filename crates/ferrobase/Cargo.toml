@@ -21,6 +21,8 @@ ferrobase-migrate = { path = "../ferrobase-migrate" }
 rusqlite.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+# `build-native` writes the embedded Hermes compiler to a temporary directory for the command.
+tempfile.workspace = true
 
 # The peak resident size of the process for `ferrobase build`: a safe wrapper of `getrusage`, so that the
 # workspace's `unsafe_code = "forbid"` holds. Used on Unix only.
@@ -30,8 +32,10 @@ nix = { version = "=0.30.1", default-features = false, features = ["resource"] }
 [dev-dependencies]
 rquickjs.workspace = true
 rolldown.workspace = true
-ureq = "2"
-tempfile.workspace = true
+# Plain HTTP to the test server only. Its default features (TLS, gzip) would turn on other features of flate2,
+# which the build of Rolldown's resolver depends on: then a test build and a release build of `ferrobase` share no
+# compiled Rolldown, and CI's release job, which uses the cache of the test build, would build it again on each run.
+ureq = { version = "2", default-features = false }
 ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
 # `test_id`: the fixed ULIDs of the test rows and users.
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }

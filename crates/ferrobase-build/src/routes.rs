@@ -60,6 +60,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use crate::env::ClientTarget;
 use crate::error::{BuildError, io};
 
 /// What a route file is to One's router.
@@ -92,8 +93,9 @@ pub struct Route {
     pub kind: RouteKind,
     /// The layouts that wrap this route, outermost first, relative to the app directory.
     pub layouts: Vec<PathBuf>,
-    /// For a `.web` file, the file without the platform suffix beside it. One's router needs its
-    /// key too, but the web never loads it.
+    /// For a file with a platform suffix (`.web` on the web; `.native`, `.ios` or `.android` in a native
+    /// build), the file without the suffix beside it. One's router needs its key too, but the client
+    /// never loads it.
     pub fallback: Option<PathBuf>,
 }
 
@@ -141,18 +143,28 @@ struct Candidate {
     /// The route of One's directory tree: the path under `app/` without the extension, the
     /// render-mode suffixes and the platform suffix (`notes/[id]`, `(tabs)/_layout`).
     route: String,
-    /// Whether the name has the `.web` platform suffix.
-    web: bool,
+    /// One's specificity (`getFileMeta`): 0 for a file with no platform suffix; on the web 1 for `.web`;
+    /// on native 1 for `.native` and 2 for the platform's own suffix (`.ios`, `.android`).
+    specificity: usize,
     kind: RouteKind,
+}
+
+/// The specificity of a platform suffix for `target`, or `None` when the file is not a route of it.
+fn specificity(target: ClientTarget, platform: &str) -> Option<usize> {
+    match target {
+        ClientTarget::Web => (platform == "web").then_some(1),
+        ClientTarget::Native(own) if platform == own.as_str() => Some(2),
+        ClientTarget::Native(_) => (platform == "native").then_some(1),
+    }
 }
 
 fn relative(app: &Path, file: &Path) -> String {
     file.strip_prefix(app).unwrap_or(file).to_string_lossy().replace('\\', "/")
 }
 
-/// Reads one file under `app/`: `Ok(None)` for a file that is not a web route, with a warning when the
-/// web build ignores what One's server would use.
-fn candidate(file: String, warnings: &mut Vec<String>) -> Result<Option<Candidate>, BuildError> {
+/// Reads one file under `app/`: `Ok(None)` for a file that is not a route of `target`, with a warning
+/// when the build ignores what One's server would use.
+fn candidate(target: ClientTarget, file: String, warnings: &mut Vec<String>) -> Result<Option<Candidate>, BuildError> {
     let under_app = file.strip_prefix("app/").unwrap_or(&file);
     let parts: Vec<&str> = under_app.split('/').collect();
     let (name, dirs) = parts.split_last().expect("a path has a file name");
@@ -174,9 +186,13 @@ fn candidate(file: String, warnings: &mut Vec<String>) -> Result<Option<Candidat
         return Ok(None);
     }
     let platform = bare.split('.').nth(1).filter(|p| PLATFORMS.contains(p));
-    if platform.is_some_and(|p| p != "web") {
-        return Ok(None);
-    }
+    let specificity = match platform {
+        None => 0,
+        Some(p) => match specificity(target, p) {
+            Some(s) => s,
+            None => return Ok(None),
+        },
+    };
     if is_group(bare) {
         return Err(BuildError::InvalidRouteFile { file, reason: "a route file cannot be named as a (group)".into() });
     }
@@ -197,8 +213,8 @@ fn candidate(file: String, warnings: &mut Vec<String>) -> Result<Option<Candidat
     };
     // Every `_layout*` file of a directory is its layout, so two of them are one route.
     route.push(if kind == RouteKind::Layout { "_layout" } else { stem });
-    let (route, web) = (route.join("/"), platform.is_some());
-    Ok(Some(Candidate { file, route, web, kind }))
+    let route = route.join("/");
+    Ok(Some(Candidate { file, route, specificity, kind }))
 }
 
 /// The URL pattern of a page or not-found route: groups and a last `index` left out.
@@ -278,14 +294,35 @@ fn route_glob(app: &Path) -> Result<Vec<String>, BuildError> {
 /// (`BuildError::RouteConflict`); a `.web` file without its plain sibling
 /// (`BuildError::MissingPlatformFallback`).
 pub fn scan_routes(app: &Path) -> Result<RouteScan, BuildError> {
+    scan_routes_for(app, ClientTarget::Web)
+}
+
+/// The platform suffix of a file of `target` with `specificity` (1 or 2).
+fn suffix(target: ClientTarget, specificity: usize) -> &'static str {
+    match (target, specificity) {
+        (ClientTarget::Web, _) => "web",
+        (ClientTarget::Native(own), 2) => own.as_str(),
+        (ClientTarget::Native(_), _) => "native",
+    }
+}
+
+/// [`scan_routes`] for a client target. On the web, a `.web` file wins over the plain file and the
+/// other platform files are no routes. On native (One's `getFileMeta` with the platform), the
+/// platform's own file (`.ios`, `.android`) wins over a `.native` file, which wins over the plain
+/// file; `.web` files and the other platforms' files are no routes. A route whose chosen file has a
+/// platform suffix keeps the plain file as its `fallback`: One's router needs its key.
+///
+/// # Errors
+///
+/// As [`scan_routes`].
+pub(crate) fn scan_routes_for(app: &Path, target: ClientTarget) -> Result<RouteScan, BuildError> {
     let mut warnings = Vec::new();
-    // By One's route and kind: the plain file and the `.web` file.
-    let mut by_route: BTreeMap<(String, RouteKind), (Option<String>, Option<String>)> = BTreeMap::new();
+    // By One's route and kind: the file of each specificity (plain, then `.web` or `.native`, then the platform's own).
+    let mut by_route: BTreeMap<(String, RouteKind), [Option<String>; 3]> = BTreeMap::new();
     for file in route_glob(app)? {
-        let Some(found) = candidate(file, &mut warnings)? else { continue };
+        let Some(found) = candidate(target, file, &mut warnings)? else { continue };
         let slot = by_route.entry((found.route.clone(), found.kind)).or_default();
-        let place = if found.web { &mut slot.1 } else { &mut slot.0 };
-        if let Some(first) = place.replace(found.file.clone()) {
+        if let Some(first) = slot[found.specificity].replace(found.file.clone()) {
             let pattern =
                 if found.kind == RouteKind::Layout { format!("/{}", layout_dir(&found.route)) } else { page_pattern(&found.route) };
             return Err(BuildError::RouteConflict { pattern, first, second: found.file });
@@ -295,16 +332,19 @@ pub fn scan_routes(app: &Path) -> Result<RouteScan, BuildError> {
 
     let mut layouts: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut chosen = Vec::new();
-    for ((route, kind), (plain, web)) in by_route {
-        let (file, fallback) = match (plain, web) {
+    for ((route, kind), [plain, specific, own]) in by_route {
+        let most_specific = match (own, specific) {
+            (Some(file), _) => Some((file, 2)),
+            (None, Some(file)) => Some((file, 1)),
+            (None, None) => None,
+        };
+        let (file, fallback) = match (plain, most_specific) {
             (Some(plain), None) => (plain, None),
-            (plain, Some(web)) => {
-                let Some(plain) = plain else {
-                    let (dir, name) = web.rsplit_once('/').unwrap_or(("", &web));
-                    let fallback = format!("{dir}/{}", name.replacen(".web.", ".", 1));
-                    return Err(BuildError::MissingPlatformFallback { file: web, fallback });
-                };
-                (web, Some(plain))
+            (Some(plain), Some((file, _))) => (file, Some(plain)),
+            (None, Some((file, specificity))) => {
+                let (dir, name) = file.rsplit_once('/').unwrap_or(("", &file));
+                let fallback = format!("{dir}/{}", name.replacen(&format!(".{}.", suffix(target, specificity)), ".", 1));
+                return Err(BuildError::MissingPlatformFallback { file, fallback });
             }
             (None, None) => unreachable!("an entry has a file"),
         };
@@ -479,6 +519,83 @@ mod tests {
         ] {
             assert_eq!(chunk_name(&route(pattern, kind)), name, "{pattern}");
         }
+    }
+
+    fn app_with(files: &[&str]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for file in files {
+            let path = dir.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "export default function P() { return null }\n").unwrap();
+        }
+        dir
+    }
+
+    /// `(file, fallback)` of each route, by its One route.
+    fn chosen(scan: &RouteScan) -> Vec<(String, String, Option<String>)> {
+        scan.routes
+            .iter()
+            .map(|r| (r.route.clone(), r.file.display().to_string(), r.fallback.as_ref().map(|f| f.display().to_string())))
+            .collect()
+    }
+
+    #[test]
+    fn a_native_scan_takes_the_platforms_own_file_then_native_then_plain() {
+        use crate::native::Platform;
+        let app = app_with(&[
+            "app/a.tsx",
+            "app/a.web.tsx",
+            "app/a.native.tsx",
+            "app/b.tsx",
+            "app/b.native.tsx",
+            "app/b.ios.tsx",
+            "app/c.tsx",
+            "app/c.android.tsx",
+            "app/hello+api.ts",
+        ]);
+        let plain = |s: &str| Some(format!("app/{s}.tsx"));
+        let ios = scan_routes_for(app.path(), ClientTarget::Native(Platform::Ios)).unwrap();
+        assert_eq!(
+            chosen(&ios),
+            [
+                ("/a".into(), "app/a.native.tsx".into(), plain("a")),
+                ("/b".into(), "app/b.ios.tsx".into(), plain("b")),
+                ("/c".into(), "app/c.tsx".into(), None),
+            ]
+        );
+        assert!(ios.warnings.iter().any(|w| w.starts_with("app/hello+api.ts")));
+        let android = scan_routes_for(app.path(), ClientTarget::Native(Platform::Android)).unwrap();
+        assert_eq!(
+            chosen(&android),
+            [
+                ("/a".into(), "app/a.native.tsx".into(), plain("a")),
+                ("/b".into(), "app/b.native.tsx".into(), plain("b")),
+                ("/c".into(), "app/c.android.tsx".into(), plain("c")),
+            ]
+        );
+        // The web scan is as it was: `.web` wins, the native files are no routes.
+        assert_eq!(
+            chosen(&scan_routes(app.path()).unwrap()),
+            [
+                ("/a".into(), "app/a.web.tsx".into(), plain("a")),
+                ("/b".into(), "app/b.tsx".into(), None),
+                ("/c".into(), "app/c.tsx".into(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_native_file_without_its_plain_file_is_refused() {
+        use crate::native::Platform;
+        let app = app_with(&["app/only.ios.tsx", "app/x.web.tsx"]);
+        let error = scan_routes_for(app.path(), ClientTarget::Native(Platform::Ios)).unwrap_err();
+        assert!(
+            matches!(&error, BuildError::MissingPlatformFallback { file, fallback } if file == "app/only.ios.tsx" && fallback == "app/only.tsx"),
+            "{error:?}"
+        );
+        // The `.web` file is no native route, so it needs no plain file there.
+        let app = app_with(&["app/x.web.tsx"]);
+        assert!(scan_routes_for(app.path(), ClientTarget::Native(Platform::Android)).unwrap().routes.is_empty());
     }
 
     #[test]

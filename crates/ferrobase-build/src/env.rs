@@ -61,6 +61,7 @@ use oxc::{
 
 use crate::diagnostic::Diagnostic;
 use crate::error::{BuildError, io};
+use crate::native::Platform;
 
 /// The environment of a build: the names and values of the process environment, as a map.
 pub type BuildEnv = BTreeMap<String, String>;
@@ -271,10 +272,47 @@ const ONE_CLIENT_ENV: &[(&str, &str)] = &[
     ("TAMAGUI_REACT_19", "1"),
 ];
 
-/// The define list of a client build, sorted by key: the fixed values, One's names, the app name and
-/// the public values; then the fallbacks that make every other name `undefined` (and the whole object
-/// `{}`), as Vite's define plugin does for a client build.
-pub(crate) fn client_defines(app_name: &str, public: &PublicEnv) -> Vec<(String, String)> {
+/// The client that a define list is for: the web SPA, or a native bundle of one platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClientTarget {
+    /// The web SPA.
+    Web,
+    /// A React Native bundle.
+    Native(Platform),
+}
+
+/// The names that One's client runtime reads, with their values as JavaScript text.
+///
+/// On the web, `ONE_CLIENT_ENV`. On native, the values of One's native build (vxrn's native
+/// `define`, as spike 2 of the native bundle took them): `VITE_ENVIRONMENT`, `ONE_PLATFORM`,
+/// `EXPO_OS` and `TAMAGUI_ENVIRONMENT` are the platform, `VITE_NATIVE` is `"1"`, `TAMAGUI_TARGET`
+/// is `native`, and `VXRN_REACT_19` is the boolean `false`.
+fn one_client_env(target: ClientTarget) -> Vec<(String, String)> {
+    match target {
+        ClientTarget::Web => ONE_CLIENT_ENV.iter().map(|(k, v)| ((*k).to_string(), js_string(v))).collect(),
+        ClientTarget::Native(platform) => {
+            let platform = js_string(platform.as_str());
+            [
+                ("NODE_ENV", js_string("production")),
+                ("VXRN_REACT_19", "false".to_string()),
+                ("VITE_ENVIRONMENT", platform.clone()),
+                ("VITE_NATIVE", js_string("1")),
+                ("ONE_PLATFORM", platform.clone()),
+                ("EXPO_OS", platform.clone()),
+                ("TAMAGUI_TARGET", js_string("native")),
+                ("TAMAGUI_ENVIRONMENT", platform),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect()
+        }
+    }
+}
+
+/// The define list of a client build, sorted by key: the fixed values, One's names for the target, the
+/// app name and the public values; then the fallbacks that make every other name `undefined` (and the
+/// whole object `{}`), as Vite's define plugin does for a client build.
+pub(crate) fn client_defines(target: ClientTarget, app_name: &str, public: &PublicEnv) -> Vec<(String, String)> {
     let mut list: BTreeMap<String, String> = BTreeMap::new();
     // `__DEV__`: `vxrn/src/config/getBaseViteConfigOnly.ts` line 88, false in production. The
     // `import.meta.env` built-ins are Vite's for a client build.
@@ -292,8 +330,7 @@ pub(crate) fn client_defines(app_name: &str, public: &PublicEnv) -> Vec<(String,
         list.insert(key.to_string(), value.to_string());
     }
     // `ONE_APP_NAME`: `one/src/vite/one.ts` line 1025, read by `one/src/platform/app-info`.
-    let one =
-        ONE_CLIENT_ENV.iter().map(|(k, v)| ((*k).to_string(), js_string(v))).chain([("ONE_APP_NAME".to_string(), js_string(app_name))]);
+    let one = one_client_env(target).into_iter().chain([("ONE_APP_NAME".to_string(), js_string(app_name))]);
     let public = public.values.iter().map(|(k, v)| (k.clone(), js_string(v)));
     for (name, value) in one.chain(public) {
         // The scanner takes `globalThis.process.env.NAME` and `global.process.env.NAME` as the same name.
@@ -503,15 +540,20 @@ impl EnvReport {
         })
     }
 
-    /// One warning for each name that is not defined, sorted.
-    pub(crate) fn warnings(&self) -> Vec<Diagnostic> {
+    /// One warning for each name that is not defined, sorted, in the words of the build `target`.
+    pub(crate) fn warnings(&self, target: ClientTarget) -> Vec<Diagnostic> {
         self.undefined
             .iter()
             .map(|((object, name), (file, line))| {
-                let message = format!(
-                    "{}.{name} is not public; the web build replaces it with undefined. Rename it to {PUBLIC_PREFIX}... if the browser needs it, or read it in a server hook.",
-                    object.text()
-                );
+                let object = object.text();
+                let message = match target {
+                    ClientTarget::Web => format!(
+                        "{object}.{name} is not public; the web build replaces it with undefined. Rename it to {PUBLIC_PREFIX}... if the browser needs it, or read it in a server hook."
+                    ),
+                    ClientTarget::Native(_) => format!(
+                        "{object}.{name} is not public; the native build replaces it with undefined. Rename it to {PUBLIC_PREFIX}... if the app needs it at run time."
+                    ),
+                };
                 let mut found = Diagnostic::new("env_not_public", message).in_file(file.clone());
                 found.line = Some(*line);
                 found
@@ -649,7 +691,7 @@ mod tests {
     fn the_defines_are_sorted_and_hold_only_the_allow_list_and_the_public_values() {
         let dir = app_with(&[(".env", "FERROBASE_PUBLIC_G=hi\nSECRET=abc\n")]);
         let public = PublicEnv::load(dir.path(), &env(&[("SECRET", "ghi")])).unwrap();
-        let list = client_defines("My \"app\"", &public);
+        let list = client_defines(ClientTarget::Web, "My \"app\"", &public);
         assert!(list.windows(2).all(|w| w[0].0 < w[1].0), "sorted and unique");
         let map: BTreeMap<_, _> = list.iter().cloned().collect();
         assert_eq!(map["process.env.ONE_APP_NAME"], "\"My \\\"app\\\"\"");
@@ -670,6 +712,31 @@ mod tests {
         // Each name of One's list is defined for both forms.
         for (name, _) in ONE_CLIENT_ENV {
             assert!(map.contains_key(&format!("process.env.{name}")) && map.contains_key(&format!("import.meta.env.{name}")), "{name}");
+        }
+        assert_eq!(map["process.env.ONE_PLATFORM"], "\"web\"");
+        assert!(!map.contains_key("process.env.EXPO_OS"));
+    }
+
+    #[test]
+    fn the_native_defines_have_the_platform_and_the_same_app_name_and_public_values() {
+        let dir = app_with(&[(".env", "FERROBASE_PUBLIC_G=hi\nSECRET=abc\n")]);
+        let public = PublicEnv::load(dir.path(), &env(&[])).unwrap();
+        for platform in [Platform::Ios, Platform::Android] {
+            let list = client_defines(ClientTarget::Native(platform), "notes", &public);
+            let map: BTreeMap<_, _> = list.iter().cloned().collect();
+            let name = format!("\"{}\"", platform.as_str());
+            for key in ["ONE_PLATFORM", "EXPO_OS", "VITE_ENVIRONMENT", "TAMAGUI_ENVIRONMENT"] {
+                assert_eq!(map[&format!("process.env.{key}")], name, "{key}");
+            }
+            assert_eq!(map["process.env.TAMAGUI_TARGET"], "\"native\"");
+            assert_eq!(map["process.env.VITE_NATIVE"], "\"1\"");
+            assert_eq!(map["process.env.VXRN_REACT_19"], "false");
+            assert_eq!(map["process.env.NODE_ENV"], "\"production\"");
+            assert_eq!(map["process.env.ONE_APP_NAME"], "\"notes\"");
+            assert_eq!(map["process.env.FERROBASE_PUBLIC_G"], "\"hi\"");
+            assert_eq!(map["__DEV__"], "false");
+            assert!(!map.contains_key("process.env.ONE_DEFAULT_RENDER_MODE"));
+            assert!(list.iter().all(|(k, v)| !k.contains("SECRET") && !v.contains("abc")));
         }
     }
 
@@ -700,18 +767,33 @@ mod tests {
 
     #[test]
     fn the_report_has_one_warning_for_each_name_with_its_first_file_and_one_error_for_the_first_whole_use() {
-        let names = DefinedNames::of(&client_defines("a", &PublicEnv::default()));
+        let names = DefinedNames::of(&client_defines(ClientTarget::Web, "a", &PublicEnv::default()));
         let mut report = EnvReport::default();
         let use_of = |name: Option<&str>, line| EnvUse { object: EnvObject::Process, name: name.map(String::from), line, column: 1 };
         report.add("app/z.tsx", &[use_of(Some("SECRET_KEY"), 1), use_of(Some("NODE_ENV"), 2)], &names);
         report.add("app/a.tsx", &[use_of(Some("SECRET_KEY"), 9), use_of(None, 4)], &names);
         report.add("app/a.tsx", &[use_of(Some("SECRET_KEY"), 2)], &names);
-        assert_eq!(report.warnings().len(), 1);
+        assert_eq!(report.warnings(ClientTarget::Web).len(), 1);
         assert!(
-            report.warnings()[0]
+            report.warnings(ClientTarget::Web)[0]
                 .to_string()
                 .starts_with("app/a.tsx:2: process.env.SECRET_KEY is not public; the web build replaces it with undefined.")
         );
         assert!(matches!(report.error(), Some(BuildError::EnvObject { file, line: 4, .. }) if file == "app/a.tsx"));
+    }
+
+    #[test]
+    fn the_not_public_warning_names_the_build_that_replaces_the_value() {
+        let names = DefinedNames::of(&client_defines(ClientTarget::Web, "a", &PublicEnv::default()));
+        let mut report = EnvReport::default();
+        report.add("app/a.tsx", &[EnvUse { object: EnvObject::Process, name: Some("SECRET_KEY".into()), line: 1, column: 1 }], &names);
+        let web = report.warnings(ClientTarget::Web)[0].message.clone();
+        assert!(web.contains("the web build replaces it with undefined") && web.contains("if the browser needs it"), "{web}");
+        for platform in [Platform::Ios, Platform::Android] {
+            let native = report.warnings(ClientTarget::Native(platform))[0].message.clone();
+            assert!(native.contains("the native build replaces it with undefined"), "{native}");
+            assert!(native.contains("if the app needs it at run time"), "{native}");
+            assert!(!native.contains("web") && !native.contains("browser") && !native.contains("server hook"), "{native}");
+        }
     }
 }

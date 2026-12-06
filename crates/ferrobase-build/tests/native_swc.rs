@@ -1,0 +1,314 @@
+//! The SWC passes of the native build, on source text: the view-config codegen, the Flow strip, the
+//! worklets transform and the block-scoping lowering. No `node_modules` is needed: the worklets version
+//! is an argument.
+use ferrobase_build::{
+    BuildError, codegen_for_tests, is_codegen_spec_for_tests, lower_block_scoping_for_tests, native_module_for_tests,
+    needs_worklets_for_tests, strip_flow_for_tests, worklets_for_tests,
+};
+
+/// A version of `react-native-worklets`, as its `package.json` gives it.
+const WORKLETS_VERSION: &str = "0.5.1";
+
+#[test]
+fn flow_strip_removes_types_and_keeps_commonjs() {
+    let out =
+        strip_flow_for_tests("node_modules/react-native/x.js", "// @flow\nconst a: number = 1; module.exports = (a as any);").unwrap();
+    assert!(!out.contains(": number"), "{out}");
+    assert!(!out.contains(" as "), "{out}");
+    assert!(out.contains("module.exports"), "{out}");
+    // The type import makes the file a module. With the import removed, an `export {}` would turn the
+    // CommonJS file into an ES module.
+    let out =
+        strip_flow_for_tests("node_modules/react-native/y.js", "// @flow\nimport type {T} from './t';\nmodule.exports = 1;\n").unwrap();
+    assert!(!out.contains("import"), "{out}");
+    assert!(!out.contains("export {"), "{out}");
+    assert!(out.contains("module.exports = 1"), "{out}");
+}
+
+/// As Metro's Babel: a value import stays when the file uses its name in types only (React Native's `ScrollView.js`
+/// imports `View` so), so the imported module runs as under Metro; an import of types only goes.
+#[test]
+fn flow_strip_removes_imports_as_babel_does() {
+    let code = "// @flow\nimport View from '../View/View';\nimport {type A, B} from './ab';\nimport {type T, typeof U} from './types';\nimport typeof V from './v';\nimport './side';\ntype P = React.ElementRef<typeof View>;\nexport default (B: A);\n";
+    let out = strip_flow_for_tests("node_modules/react-native/s.js", code).unwrap();
+    for kept in ["import View from '../View/View'", "import { B } from './ab'", "import './side'"] {
+        assert!(out.contains(kept), "{kept:?} is not in:\n{out}");
+    }
+    for gone in ["./types", "./v"] {
+        assert!(!out.contains(gone), "{gone:?} is in:\n{out}");
+    }
+}
+
+/// More import forms, each with Babel's result: a namespace import that types use only, a default import with a type
+/// import beside it, `import typeof`, a side-effect import, an unused default import, and type-only re-exports.
+#[test]
+fn flow_strip_import_forms_follow_babel() {
+    let code = "// @flow\nimport * as React from 'react';\nimport X, {type A} from './x';\nimport typeof T from './t';\nimport './side';\nimport Unused from './unused';\nexport type {E} from './e';\nexport {F} from './f';\nexport * from './all';\ntype P = React.Node;\nexport default (X: A);\n";
+    let sources = ferrobase_build::flow_strip_sources_for_tests("node_modules/react-native/f.js", code).unwrap();
+    assert_eq!(sources, ["react", "./x", "./side", "./unused", "./f", "./all"]);
+    let out = strip_flow_for_tests("node_modules/react-native/f.js", code).unwrap();
+    for kept in ["import * as React from 'react'", "import X from './x'", "import Unused from './unused'"] {
+        assert!(out.contains(kept), "{kept:?} is not in:\n{out}");
+    }
+}
+
+#[test]
+fn flow_strip_reads_match_and_component_syntax() {
+    let out = strip_flow_for_tests("node_modules/react-native/c.js", "// @flow\ncomponent Foo(x: number) { return x }\n").unwrap();
+    assert!(!out.contains(": number"), "{out}");
+    // The form of `react-native/src/private/renderer/events/ReactNativeResponder.js` (React Native 0.88).
+    let code = "// @flow\nfunction relevant(topLevelType: string): boolean {\n  return match (topLevelType) {\n    | 'topTouchStart'\n    | 'topScroll' => true,\n    _ => false,\n  };\n}\nmodule.exports = relevant;\n";
+    let out = strip_flow_for_tests("node_modules/react-native/m.js", code).unwrap();
+    assert!(!out.contains("match ("), "{out}");
+    assert!(!out.contains(": string"), "{out}");
+    let runtime = rquickjs::Runtime::new().unwrap();
+    let context = rquickjs::Context::full(&runtime).unwrap();
+    let script = format!("var module = {{}};\n{out}\n[module.exports('topScroll'), module.exports('topLayout')].join()");
+    let result: String = context.with(|ctx| ctx.eval(script)).unwrap();
+    assert_eq!(result, "true,false");
+}
+
+#[test]
+fn flow_strip_error_names_the_file() {
+    let error = strip_flow_for_tests("node_modules/pkg/broken.js", "const = ;").unwrap_err();
+    match &error {
+        BuildError::NativeTransform { step, file, .. } => {
+            assert_eq!(*step, "flow-strip");
+            assert_eq!(file, "node_modules/pkg/broken.js");
+        }
+        other => panic!("expected NativeTransform, got {other:?}"),
+    }
+    assert_eq!(error.code(), "native_transform");
+    assert!(error.to_string().contains("node_modules/pkg/broken.js"), "{error}");
+}
+
+#[test]
+fn block_scoping_gives_each_loop_turn_its_own_binding() {
+    let out = lower_block_scoping_for_tests("var f=[];for(let i=0;i<2;i++){f.push(()=>i)}", false).unwrap();
+    assert!(!out.contains("let"), "{out}");
+    let runtime = rquickjs::Runtime::new().unwrap();
+    let context = rquickjs::Context::full(&runtime).unwrap();
+    let result: String = context.with(|ctx| ctx.eval(format!("{out}\nf.map(g=>g()).join()"))).unwrap();
+    assert_eq!(result, "0,1");
+}
+
+#[test]
+fn block_scoping_error_is_a_native_transform_error() {
+    let error = lower_block_scoping_for_tests("for (let = ;", false).unwrap_err();
+    assert!(matches!(error, BuildError::NativeTransform { step: "block-scoping", .. }), "{error:?}");
+}
+
+#[test]
+fn worklet_function_gets_its_workletized_form() {
+    let out = worklets_for_tests("app/w.js", "function f(){'worklet';return 1}\nexport { f }\n", WORKLETS_VERSION).unwrap();
+    assert!(out.contains("__workletHash"), "{out}");
+    assert!(out.contains("__initData"), "{out}");
+}
+
+/// A worklet that throws a module-level `WorkletsError`. Worklets 0.4 to 0.8 register that name on the
+/// UI runtime, so their plugin leaves it out of the worklet's closure; 0.9.1 and later keep it.
+const BOUND_ERROR_WORKLET: &str =
+    "const WorkletsError = function (m) { return new Error(m) };\nexport function f() {\n  'worklet';\n  throw WorkletsError('x');\n}\n";
+
+#[test]
+fn the_worklets_version_reaches_the_transform() {
+    let old = worklets_for_tests("app/w.ts", BOUND_ERROR_WORKLET, "0.5.1").unwrap();
+    assert!(old.contains("__workletHash"), "{old}");
+    assert!(!old.contains("__closure"), "{old}");
+    let new = worklets_for_tests("app/w.ts", BOUND_ERROR_WORKLET, "0.13.0").unwrap();
+    assert!(new.contains("__workletHash"), "{new}");
+    assert!(new.contains("__closure"), "{new}");
+}
+
+#[test]
+fn worklets_reads_tsx() {
+    let code =
+        "export function f(x: number): number { 'worklet'; return x + 1 }\nexport const C = () => <View style={{ width: f(1) }} />\n";
+    let out = worklets_for_tests("app/w.tsx", code, WORKLETS_VERSION).unwrap();
+    assert!(out.contains("__workletHash"), "{out}");
+    assert!(!out.contains(": number"), "{out}");
+    // JSX stays: Rolldown transforms it afterwards.
+    assert!(out.contains("<View"), "{out}");
+    // The type strip adds no `export {}` when it removes the last type import of a CommonJS file.
+    let out =
+        worklets_for_tests("app/t.ts", "import type { T } from './t'\nconst a: T = 1\nmodule.exports = a\n", WORKLETS_VERSION).unwrap();
+    assert!(!out.contains("export {"), "{out}");
+    assert!(out.contains("module.exports = a"), "{out}");
+    // An import that only types use goes, as `tsc` and Rolldown remove it.
+    let code = "import { T } from './types'\nimport { v } from './values'\nexport function g(x: T): T { 'worklet'; return v(x) }\n";
+    let out = worklets_for_tests("app/u.ts", code, WORKLETS_VERSION).unwrap();
+    assert!(!out.contains("./types"), "{out}");
+    assert!(out.contains("./values"), "{out}");
+}
+
+#[test]
+fn worklets_error_names_the_file() {
+    let error = worklets_for_tests("app/broken.tsx", "const = ;", WORKLETS_VERSION).unwrap_err();
+    assert!(matches!(&error, BuildError::NativeTransform { step: "worklets", file, .. } if file == "app/broken.tsx"), "{error:?}");
+}
+
+#[test]
+fn worklets_error_of_the_transform_has_its_message_and_place() {
+    let error =
+        worklets_for_tests("app/getter.js", "const a = 1;\nexport const o = { get g() { 'worklet'; return a } };\n", WORKLETS_VERSION)
+            .unwrap_err();
+    match &error {
+        BuildError::NativeTransform { step, file, reason } => {
+            assert_eq!(*step, "worklets");
+            assert_eq!(file, "app/getter.js");
+            assert!(reason.starts_with("line 2, column"), "{reason}");
+            assert!(reason.contains("getter cannot be a worklet"), "{reason}");
+        }
+        other => panic!("expected NativeTransform, got {other:?}"),
+    }
+}
+
+#[test]
+fn needs_worklets_takes_app_code_and_the_worklets_packages() {
+    assert!(needs_worklets_for_tests("/a/app/index.tsx", "function f(){'worklet'}"));
+    assert!(needs_worklets_for_tests("/a/app/index.tsx", "import Animated from 'react-native-reanimated'"));
+    assert!(needs_worklets_for_tests("/a/node_modules/react-native-reanimated/src/x.ts", "'worklet'"));
+    assert!(needs_worklets_for_tests("/a/node_modules/react-native-worklets/src/x.js", "'worklet'"));
+    assert!(!needs_worklets_for_tests("/a/app/index.tsx", "export const a = 1"));
+    assert!(!needs_worklets_for_tests("/a/app/data.json", "\"worklet\""));
+}
+
+#[test]
+fn needs_worklets_is_false_for_a_dependency_other_than_reanimated() {
+    assert!(!needs_worklets_for_tests("/a/node_modules/other/index.js", "function f(){'worklet'}"));
+    assert!(!needs_worklets_for_tests("/a/node_modules/react-native-reanimated-extra/index.js", "'worklet'"));
+    assert!(!needs_worklets_for_tests("/a/node_modules/other/index.js", "require('react-native-reanimated')"));
+}
+
+/// A small Flow component spec, in the form of React Native's own.
+const FLOW_SPEC: &str = "// @flow strict-local
+import type {ViewProps} from 'react-native/Libraries/Components/View/ViewPropTypes';
+import type {HostComponent} from 'react-native';
+import codegenNativeComponent from 'react-native/Libraries/Utilities/codegenNativeComponent';
+
+type NativeProps = $ReadOnly<{|
+  ...ViewProps,
+  value?: boolean,
+|}>;
+
+export default (codegenNativeComponent<NativeProps>('ExampleSwitch'): HostComponent<NativeProps>);
+";
+
+#[test]
+fn codegen_replaces_the_call_with_a_view_config() {
+    let id = "node_modules/example/src/specs/ExampleSwitchNativeComponent.js";
+    assert!(is_codegen_spec_for_tests(id, FLOW_SPEC));
+    let out = codegen_for_tests(id, FLOW_SPEC).unwrap();
+    assert!(out.contains("NativeComponentRegistry.get"), "{out}");
+    assert!(out.contains("'ExampleSwitch'"), "{out}");
+    assert!(!out.contains("codegenNativeComponent("), "{out}");
+    // The output keeps its Flow types, and the Flow strip reads it.
+    strip_flow_for_tests(id, &out).unwrap();
+}
+
+#[test]
+fn file_outside_ones_file_test_is_not_a_spec() {
+    // Another file name, outside a `spec` or `specs` directory: Babel's preset takes it, One's test does not.
+    assert!(!is_codegen_spec_for_tests("node_modules/example/src/ExampleSwitch.js", FLOW_SPEC));
+    // The right name, but no call.
+    assert!(!is_codegen_spec_for_tests("node_modules/example/src/ExampleNativeComponent.js", "export default 1;"));
+    // Not a script.
+    assert!(!is_codegen_spec_for_tests("node_modules/example/src/specs/notes.md", FLOW_SPEC));
+    assert!(is_codegen_spec_for_tests("node_modules/example/src/ExampleNativeComponent.ts", "export default codegenNativeComponent('X');"));
+    assert!(is_codegen_spec_for_tests("node_modules/example/spec/Example.tsx", FLOW_SPEC));
+}
+
+/// [`FLOW_SPEC`] with no `@flow` comment: Metro builds such a spec of a package (Babel's preset reads a
+/// `.js` spec as Flow).
+fn unmarked_flow_spec() -> String {
+    FLOW_SPEC.lines().skip(1).map(|line| format!("{line}\n")).collect()
+}
+
+#[test]
+fn flow_spec_without_flow_comment_gets_codegen_and_the_flow_strip() {
+    let code = unmarked_flow_spec();
+    assert!(!code.contains("@flow"));
+    let ids = ["/app/node_modules/foo/src/specs/FooNativeComponent.js", "/app/src/specs/FooNativeComponent.js"];
+    for id in ids {
+        for worklets in [None, Some(WORKLETS_VERSION)] {
+            let out = native_module_for_tests(id, &code, worklets).unwrap().expect("the spec is transformed");
+            assert!(out.contains("NativeComponentRegistry.get"), "{id} {worklets:?}: {out}");
+            assert!(!out.contains("codegenNativeComponent("), "{out}");
+            for flow in ["import type", "$ReadOnly", "?: boolean", "HostComponent<"] {
+                assert!(!out.contains(flow), "{id} {worklets:?}: {flow} stays in {out}");
+            }
+        }
+    }
+    // A TypeScript spec gets the codegen only: Rolldown removes its types.
+    let out = native_module_for_tests("/app/node_modules/foo/src/specs/FooNativeComponent.ts", TS_SPEC, None).unwrap().unwrap();
+    assert!(out.contains("NativeComponentRegistry.get"), "{out}");
+    assert!(out.contains("interface NativeProps"), "{out}");
+}
+
+/// A small TypeScript component spec, with a non-null assertion that the Flow parser does not read.
+const TS_SPEC: &str = "import type { ViewProps } from 'react-native';
+import codegenNativeComponent from 'react-native/Libraries/Utilities/codegenNativeComponent';
+
+interface NativeProps extends ViewProps {
+  value?: boolean;
+}
+
+const name = ('ExampleToggle' as string | undefined)!;
+void name;
+
+export default codegenNativeComponent<NativeProps>('ExampleToggle');
+";
+
+#[test]
+fn spec_names_and_calls_follow_ones_test() {
+    // One (`@vxrn/compiler`): `/(?:NativeComponent\.[cm]?[jt]sx?$|[/\\]specs?[/\\])/` on the name and
+    // `/codegenNativeComponent\s*[<(]/` on the code.
+    let call = "export default codegenNativeComponent('X');";
+    for ext in ["js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts"] {
+        assert!(is_codegen_spec_for_tests(&format!("node_modules/a/src/XNativeComponent.{ext}"), call), "{ext}");
+        assert!(is_codegen_spec_for_tests(&format!("node_modules/a/specs/X.{ext}"), call), "{ext}");
+    }
+    assert!(is_codegen_spec_for_tests("node_modules\\a\\spec\\X.ts", call));
+    assert!(!is_codegen_spec_for_tests("node_modules/a/src/XNativeComponent.json", call));
+    assert!(!is_codegen_spec_for_tests("node_modules/a/src/XNativeComponent.d", call));
+    for code in [
+        "export default codegenNativeComponent <P>('X');",
+        "export default codegenNativeComponent\n<P>('X');",
+        "export default codegenNativeComponent\t('X');",
+        "export default codegenNativeComponent\r\n  ('X');",
+    ] {
+        assert!(is_codegen_spec_for_tests("node_modules/a/src/XNativeComponent.ts", code), "{code:?}");
+    }
+    assert!(!is_codegen_spec_for_tests("node_modules/a/src/XNativeComponent.ts", "codegenNativeComponent;\n"));
+    assert!(!is_codegen_spec_for_tests("node_modules/a/src/XNativeComponent.ts", "codegenNativeComponentX('X')"));
+}
+
+#[test]
+fn mts_and_cts_specs_are_typescript_and_mjs_cjs_specs_are_flow() {
+    for ext in ["mts", "cts"] {
+        let id = format!("node_modules/a/src/ExampleToggleNativeComponent.{ext}");
+        let out = codegen_for_tests(&id, TS_SPEC).unwrap_or_else(|e| panic!("{ext}: {e}"));
+        assert!(out.contains("NativeComponentRegistry.get"), "{out}");
+    }
+    for ext in ["mjs", "cjs"] {
+        let id = format!("node_modules/a/src/ExampleSwitchNativeComponent.{ext}");
+        let out = codegen_for_tests(&id, FLOW_SPEC).unwrap_or_else(|e| panic!("{ext}: {e}"));
+        assert!(out.contains("NativeComponentRegistry.get"), "{out}");
+    }
+}
+
+#[test]
+fn codegen_error_names_the_file() {
+    // A spec with no props type, as a package's compiled `lib/` has it: React Native's generator fails
+    // too ("Could not find component config for native component").
+    let id = "node_modules/example/lib/module/ExampleNativeComponent.js";
+    let code = "import codegenNativeComponent from 'react-native/Libraries/Utilities/codegenNativeComponent';\nexport default codegenNativeComponent('X', {});\n";
+    let error = codegen_for_tests(id, code).unwrap_err();
+    match &error {
+        BuildError::NativeTransform { step, file, .. } => {
+            assert_eq!(*step, "codegen");
+            assert_eq!(file, id);
+        }
+        other => panic!("expected NativeTransform, got {other:?}"),
+    }
+}

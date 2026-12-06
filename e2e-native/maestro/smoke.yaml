@@ -1,0 +1,22 @@
+# Start, the home screen (image asset, platform file, Hermes bytecode 99, a CommonJS package, an undefined
+# process.env name), a lazy import, and a Reanimated screen.
+appId: ${APP_ID}
+---
+- launchApp:
+    clearState: true
+- assertVisible:
+    id: "home-title"
+- assertVisible:
+    id: "home-image"
+- assertVisible: "native"
+- assertVisible: "hbc:99"
+- assertVisible: "Lodash"
+- assertVisible: "env:undefined"
+- tapOn:
+    id: "load-button"
+- assertVisible: "fixture:ab1A"
+- tapOn:
+    id: "go-second"
+- assertVisible:
+    id: "second-box"
+- runFlow: mark.yaml

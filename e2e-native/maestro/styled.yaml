@@ -1,0 +1,11 @@
+# A screen with Tailwind classes through uniwind (the values are checked in the q6 steps).
+appId: ${APP_ID}
+---
+- launchApp:
+    clearState: true
+- tapOn:
+    id: "go-styled"
+- assertVisible:
+    id: "styled-box"
+- assertVisible: "Styled"
+- runFlow: mark.yaml

@@ -1,9 +1,15 @@
-//! Builds with Rolldown, with no Node: the server-code bundle, each package's schema bundle and the web SPA.
+//! Builds with Rolldown, with no Node: the server-code bundle, each package's schema bundle, the web SPA
+//! and the React Native bundle; and the runtime fingerprint of an app binary for each platform.
 mod assets;
 mod css;
+mod depfix;
 mod diagnostic;
 mod env;
 mod error;
+mod fingerprint;
+#[cfg(feature = "test-support")]
+pub mod module_order;
+mod native;
 mod output;
 mod public;
 mod quickjs;
@@ -19,6 +25,7 @@ mod web;
 pub use diagnostic::Diagnostic;
 pub use env::{BuildEnv, PUBLIC_PREFIX, process_environment};
 pub use error::BuildError;
+pub use fingerprint::{Fingerprint, NativePackage, fingerprint};
 pub use output::{
     BuildManifest, BuildOptions, Cancel, FORMAT_VERSION, FileEntry, ManifestError, PIPELINE_VERSION, SourceMaps, read_manifest,
 };
@@ -27,3 +34,196 @@ pub use routes::{Route, RouteKind, RouteScan, route_table_module, scan_routes};
 pub use schema_bundle::{build_schema_bundle, build_schema_bundle_at};
 pub use server_bundle::build_server_bundle;
 pub use web::{EntryCss, WebOutput, build_web, one_artifact_stub, tailwind_entry_css};
+
+pub use native::{
+    BYTECODE_VERSION, Bytecode, HERMES_COMMIT, HERMES_TAG, HermesCompiler, NATIVE_FORMAT_VERSION, NativeManifest, NativeOptions,
+    NativeOutput, Platform, build_native, bytecode_version, read_native_manifest,
+};
+
+/// The Tailwind version that uniwind's native path of `app` compiles as (the dependency of uniwind's own
+/// `@tailwindcss/node`), for the tests of the crate; `None` when the app does not list uniwind.
+///
+/// # Errors
+///
+/// As the uniwind setup of a build: uniwind or tailwindcss is missing or not the supported version, or uniwind's
+/// `@tailwindcss/node` is missing or does not depend on an exact Tailwind version that the compiler supports.
+#[doc(hidden)]
+pub fn uniwind_native_tailwind_version_for_tests(app: &std::path::Path) -> Result<Option<String>, BuildError> {
+    let Some(uniwind) = uniwind::Uniwind::detect(app)? else { return Ok(None) };
+    Ok(Some(uniwind.native_tailwind_settings()?.version.to_string()))
+}
+
+/// uniwind's native style module of the app's CSS entry for `platform`, as the native build of `app` makes it (a
+/// bundle in memory, plain JavaScript, not minified), for the tests of the crate.
+///
+/// # Errors
+///
+/// As the native build; `BuildError::Uniwind` when the app has no uniwind style module (it does not list uniwind).
+#[doc(hidden)]
+pub async fn uniwind_native_module_for_tests(app: &std::path::Path, platform: Platform) -> Result<String, BuildError> {
+    let options = NativeOptions {
+        platform,
+        minify: false,
+        bytecode: Bytecode::PlainJs,
+        fingerprint: None,
+        env: BuildEnv::new(),
+        cancel: Cancel::new(),
+    };
+    native::bundle_native(app, &options)
+        .await?
+        .styles
+        .ok_or_else(|| BuildError::Uniwind { reason: "the app has no uniwind style module: its package.json does not list uniwind".into() })
+}
+
+pub use uniwind::native_resolve::UniwindResolutions;
+
+/// uniwind's `SUPPORTED_COMPONENTS`, as the native build's resolver rules hold it, for the tests of the crate.
+#[doc(hidden)]
+#[must_use]
+pub fn uniwind_components_for_tests() -> &'static [&'static str] {
+    uniwind::native_resolve::SUPPORTED_COMPONENTS
+}
+
+/// The requests that uniwind's resolver rules changed and kept in the native build of `app` for `platform` (a bundle
+/// in memory, plain JavaScript, not minified), for the tests of the crate. Both lists are empty when the app does not
+/// list uniwind.
+///
+/// # Errors
+///
+/// As the native build.
+#[doc(hidden)]
+pub async fn uniwind_resolutions_for_tests(app: &std::path::Path, platform: Platform) -> Result<UniwindResolutions, BuildError> {
+    let options = NativeOptions {
+        platform,
+        minify: false,
+        bytecode: Bytecode::PlainJs,
+        fingerprint: None,
+        env: BuildEnv::new(),
+        cancel: Cancel::new(),
+    };
+    Ok(native::bundle_native(app, &options).await?.uniwind_resolutions)
+}
+
+/// The Lightning CSS AST of `code` as JSON in the form of uniwind's `lightningcss` npm package, as uniwind's native
+/// style compiler gets it from `__parseCss`, for the tests of the crate.
+///
+/// # Errors
+///
+/// The text of Lightning CSS's error when `code` does not parse, or the kind of an AST node that the conversion
+/// does not know.
+#[doc(hidden)]
+pub fn css_ast_npm_form_for_tests(code: &str) -> Result<String, String> {
+    uniwind::parse_css_npm_form(code)
+}
+
+/// One's dependency patches as the build applies them to the module `id` (an absolute path), for the
+/// tests of the crate: of the native build when `native`, else of the web build. `None` when no patch
+/// changes the module.
+///
+/// # Errors
+///
+/// A `BuildError::StalePatch` when a file that a patch must change does not hold the patch's anchor.
+#[doc(hidden)]
+pub fn depfix_for_tests(native: bool, id: &str, code: &str) -> Result<Option<String>, BuildError> {
+    let target = if native { depfix::Target::Native } else { depfix::Target::Web };
+    depfix::apply(target, id, code)
+}
+
+/// Compares One's patch list (the text of `vxrn/src/patches/builtInDepPatches.ts`) with the reviewed
+/// `lock` (`module<TAB>hash<TAB>lines` lines; `#` starts a comment). One line for each entry that One
+/// added, removed or changed; empty when there is no drift.
+#[doc(hidden)]
+#[must_use]
+pub fn one_patch_drift(builtin_dep_patches_ts: &str, lock: &str) -> Vec<String> {
+    depfix::drift(builtin_dep_patches_ts, lock)
+}
+
+/// The SWC transforms that the native build runs on the module `id` (the codegen of a spec, the Flow
+/// strip, the worklets transform with `worklets_version`), for the tests of the crate. `None` when
+/// none applies. `id` also names the file in an error.
+///
+/// # Errors
+///
+/// A `BuildError::NativeTransform` of the step that failed.
+#[doc(hidden)]
+pub fn native_module_for_tests(id: &str, code: &str, worklets_version: Option<&str>) -> Result<Option<String>, BuildError> {
+    native::module_transforms(id, code, worklets_version, || id.to_string())
+}
+
+/// The view-config codegen of the native build, for the tests of the crate. `id` names the file in an
+/// error, and its extension gives the syntax (TypeScript, else Flow).
+///
+/// # Errors
+///
+/// A `BuildError::NativeTransform` when `code` does not parse or has no view config.
+#[doc(hidden)]
+pub fn codegen_for_tests(id: &str, code: &str) -> Result<String, BuildError> {
+    native::swc::codegen(id, code)
+}
+
+/// Parses a spec as the codegen does and prints it with the same printer, with no transform, for the
+/// tests of the crate.
+///
+/// # Errors
+///
+/// A `BuildError::NativeTransform` when `code` does not parse.
+#[doc(hidden)]
+pub fn reprint_for_tests(id: &str, code: &str) -> Result<String, BuildError> {
+    native::swc::reprint(id, code)
+}
+
+/// Whether the native build runs the view-config codegen on a module, for the tests of the crate.
+#[doc(hidden)]
+#[must_use]
+pub fn is_codegen_spec_for_tests(id: &str, code: &str) -> bool {
+    native::swc::is_codegen_spec(id, code)
+}
+
+/// The Flow strip of the native build, for the tests of the crate. `id` names the file in an error.
+///
+/// # Errors
+///
+/// A `BuildError::NativeTransform` when `code` does not parse.
+#[doc(hidden)]
+pub fn strip_flow_for_tests(id: &str, code: &str) -> Result<String, BuildError> {
+    native::swc::strip_flow(id, code)
+}
+
+/// The import and export-from sources that stay after the Flow strip of the native build, in order, for the tests
+/// of the crate.
+///
+/// # Errors
+///
+/// A `BuildError::NativeTransform` when `code` does not parse.
+#[doc(hidden)]
+pub fn flow_strip_sources_for_tests(id: &str, code: &str) -> Result<Vec<String>, BuildError> {
+    native::swc::flow_strip_sources(id, code)
+}
+
+/// The worklets transform of the native build, for the tests of the crate. `plugin_version` is the
+/// version of `react-native-worklets`.
+///
+/// # Errors
+///
+/// A `BuildError::NativeTransform` when `code` does not parse or the transform reports an error.
+#[doc(hidden)]
+pub fn worklets_for_tests(id: &str, code: &str, plugin_version: &str) -> Result<String, BuildError> {
+    native::swc::worklets(id, code, plugin_version)
+}
+
+/// Whether the native build runs the worklets transform on a module, for the tests of the crate.
+#[doc(hidden)]
+#[must_use]
+pub fn needs_worklets_for_tests(id: &str, code: &str) -> bool {
+    native::swc::needs_worklets(id, code)
+}
+
+/// The block-scoping lowering of the native build, for the tests of the crate.
+///
+/// # Errors
+///
+/// A `BuildError::NativeTransform` when `code` does not parse.
+#[doc(hidden)]
+pub fn lower_block_scoping_for_tests(code: &str, minify: bool) -> Result<String, BuildError> {
+    native::swc::lower_block_scoping(code, minify)
+}

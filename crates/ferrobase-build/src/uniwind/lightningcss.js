@@ -1,5 +1,6 @@
-// `lightningcss` for QuickJS. Rust parses the CSS with the Lightning CSS crate and gives the AST as JSON,
-// the same form that the npm package gives its JS visitors.
+// `lightningcss` for QuickJS. Rust parses the CSS with the Lightning CSS crate and gives the AST as JSON: for the
+// web run the crate's own serde form, for a native run the form that uniwind's npm package gives its JS visitors
+// (`CssAstForm` in uniwind.rs).
 
 const ruleVisitor = (visitor, rule) =>
     typeof visitor.Rule === 'function' ? visitor.Rule : visitor.Rule?.[rule.type]
@@ -79,9 +80,16 @@ export const visitStyleSheet = (stylesheet, visitor, keep = false) => {
     return stylesheet
 }
 
-// `transform` as uniwind's theme scan calls it: a visitor and `analyzeDependencies`; the code is not used.
+// The npm form of the AST (native) writes NaN, which JSON has not, as the string "\0NaN": no CSS text holds
+// U+0000, because the CSS parser replaces it.
+const NAN_MARK = '\u0000NaN'
+const withNaN = (_, value) => (value === NAN_MARK ? NaN : value)
+
+// `transform` as uniwind's theme scan and its native style compiler call it: a visitor and
+// `analyzeDependencies`; the code is not used.
 export const transform = (options) => {
-    const parsed = JSON.parse(__parseCss(String(options.code)))
+    const text = __parseCss(String(options.code))
+    const parsed = text.includes('"\\u0000NaN"') ? JSON.parse(text, withNaN) : JSON.parse(text)
     if (parsed.error) throw new Error(`lightningcss: ${parsed.error}`)
     const stylesheet = visitStyleSheet(parsed, options.visitor ?? {})
     const dependencies = options.analyzeDependencies

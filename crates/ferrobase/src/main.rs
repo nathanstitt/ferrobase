@@ -1,9 +1,11 @@
-//! The `ferrobase` command: `build` builds an app, `serve` builds, migrates and serves it; `migrate`
-//! writes, checks, lists and reverses migrations; `schema print` prints a compiled schema.
+//! The `ferrobase` command: `build` builds an app, `build-native` builds its React Native bundle,
+//! `fingerprint` prints the runtime fingerprint of its native binary, `serve`
+//! builds, migrates and serves it; `migrate` writes, checks, lists and reverses migrations; `schema print`
+//! prints a compiled schema.
 //!
 //! Exit codes: 0 success, 1 failure, 2 a usage error (clap), 3 a change that needs a decision flag
-//! (`migrate generate`). `build` prints its result, also a failure, by its own contract (see
-//! `ferrobase::build_command`).
+//! (`migrate generate`). `build` and `build-native` print their result, also a failure, by their own
+//! contract (see `ferrobase::build_command` and `ferrobase::build_native_command`).
 use std::{io::Write, path::PathBuf, process::ExitCode};
 
 use anyhow::bail;
@@ -54,6 +56,64 @@ enum Command {
         /// limit is reported ends alone and never changes the output.
         #[arg(long, value_name = "SECONDS", default_value_t = ferrobase::build_command::DEFAULT_TIME_LIMIT_SECONDS, value_parser = parse_seconds)]
         time_limit: f64,
+        /// Print the result, or the error, as one JSON object on stdout.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Build the React Native bundle of the app for iOS or Android into a directory.
+    ///
+    /// The directory gets `bundle.hbc` (Hermes bytecode from the compiler that this binary embeds) or, with
+    /// --plain-js, `bundle.js`; the assets; and `native.json`. Stdout holds only the result: the output path,
+    /// or with --json one JSON object `{bundleId, platform, bytecodeVersion, files, warnings}`. Warnings and errors in
+    /// text go to stderr. Exit 0: built. Exit 1: failed; with --json stdout holds `{"error": {code, message,
+    /// file?, line?, column?}}` and, when there are more errors, `errors` and `omittedErrors`. Exit 2: a
+    /// usage error, or bytecode asked of a binary with no Hermes compiler. The directory --out is replaced
+    /// only when the build succeeds, and only when it is empty, absent or an earlier native build.
+    BuildNative {
+        /// The app directory.
+        #[arg(long)]
+        app: PathBuf,
+        /// The platform: ios or android.
+        #[arg(long, value_parser = parse_platform)]
+        platform: ferrobase_build::Platform,
+        /// The output directory: absent, empty, or an earlier native build.
+        #[arg(long)]
+        out: PathBuf,
+        /// Do not minify the bundle.
+        #[arg(long)]
+        no_minify: bool,
+        /// Write plain JavaScript (`bundle.js`), not Hermes bytecode.
+        #[arg(long)]
+        plain_js: bool,
+        /// A fingerprint of the app's native code: written to native.json and part of the bundle id.
+        #[arg(long, value_name = "TEXT")]
+        fingerprint: Option<String>,
+        /// Stop the whole build after this many seconds (a decimal is allowed; 0 is no limit) with the code
+        /// time_limit; the output is as it was, and a running Hermes compiler is killed. As for `build`.
+        #[arg(long, value_name = "SECONDS", default_value_t = ferrobase::build_command::DEFAULT_TIME_LIMIT_SECONDS, value_parser = parse_seconds)]
+        time_limit: f64,
+        /// Print the result, or the error, as one JSON object on stdout.
+        #[arg(long)]
+        json: bool,
+        /// A test setting: run this Hermes compiler, not the embedded one.
+        #[arg(long, value_name = "PATH", hide = true, conflicts_with = "plain_js")]
+        hermesc: Option<PathBuf>,
+    },
+    /// Print the runtime fingerprint of the app's native binary for iOS or Android.
+    ///
+    /// The fingerprint is a hash of what the binary's native code depends on: the Hermes bytecode version
+    /// of this binary's compiler, React Native and Hermes, each autolinked package with native code for the
+    /// platform, vite.config.ts and the files that package.json lists in `ferrobase.nativeFiles.<platform>`.
+    /// Stdout holds only the result: the fingerprint, or with --json one JSON object `{fingerprint,
+    /// platform, bytecodeVersion, inputs, packages}`. Errors in text go to stderr. Exit 0: done. Exit 1:
+    /// failed; with --json stdout holds `{"error": {code, message, file?}}`. Exit 2: a usage error.
+    Fingerprint {
+        /// The app directory.
+        #[arg(long)]
+        app: PathBuf,
+        /// The platform: ios or android.
+        #[arg(long, value_parser = parse_platform)]
+        platform: ferrobase_build::Platform,
         /// Print the result, or the error, as one JSON object on stdout.
         #[arg(long)]
         json: bool,
@@ -257,8 +317,8 @@ impl Command {
     /// print a result and are quiet on success.
     fn default_log_filter(&self) -> &'static str {
         match self {
-            Command::Build { .. } | Command::Serve { .. } => "info,rolldown=warn",
-            Command::Migrate { .. } | Command::Schema { .. } | Command::Data { .. } => "warn",
+            Command::Build { .. } | Command::BuildNative { .. } | Command::Serve { .. } => "info,rolldown=warn",
+            Command::Migrate { .. } | Command::Schema { .. } | Command::Data { .. } | Command::Fingerprint { .. } => "warn",
         }
     }
 }
@@ -303,6 +363,11 @@ fn check_keepalive(ping_interval: std::time::Duration, idle_timeout: std::time::
 /// The value of `--allow-origin`: an origin, as `AllowedOrigin::parse` reads it.
 fn parse_origin(text: &str) -> Result<AllowedOrigin, String> {
     AllowedOrigin::parse(text).map_err(|failure| failure.to_string())
+}
+
+/// The value of `--platform`: `ios` or `android`; the error lists the platforms.
+fn parse_platform(text: &str) -> Result<ferrobase_build::Platform, String> {
+    text.parse()
 }
 
 /// A number of seconds: a finite number, not negative, that a `Duration` can hold.
@@ -371,6 +436,23 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
                 json,
             };
             Ok(ferrobase::build_command::run(&args).await)
+        }
+        Command::BuildNative { app, platform, out, no_minify, plain_js, fingerprint, time_limit, json, hermesc } => {
+            let args = ferrobase::build_native_command::BuildNativeArgs {
+                app,
+                out,
+                platform,
+                minify: !no_minify,
+                plain_js,
+                fingerprint,
+                json,
+                time_limit_seconds: Some(time_limit),
+                hermesc,
+            };
+            Ok(ferrobase::build_native_command::run(&args).await)
+        }
+        Command::Fingerprint { app, platform, json } => {
+            Ok(ferrobase::fingerprint_command::run(&ferrobase::fingerprint_command::FingerprintArgs { app, platform, json }))
         }
         Command::Serve {
             app,
