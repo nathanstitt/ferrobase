@@ -99,8 +99,8 @@ jobs:
             - run: pnpm install --frozen-lockfile
               if: matrix.part == 'build'
               working-directory: e2e-native/fixture
-            # The output of the tests also goes to a log, for the __eh_frame check. One step for all parts: a part
-            # with no packages fails, so no part can pass with no tests.
+            # The output of the tests also goes to a log, for the __eh_frame check. One step for all parts: an unknown
+            # part fails, so no part can pass with no tests.
             - name: cargo test
               env:
                   PART: ${{ matrix.part }}
