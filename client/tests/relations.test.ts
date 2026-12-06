@@ -538,14 +538,16 @@ describe('relations against the real server', () => {
             alice.gate.releaseAll()
             const cardId = id('c')
             const boardId = id('b')
-            // The write goes out before the board's view asks for anything: it commits before the key subscription of
-            // the board's cards exists on the server, so its commit has no change of the card.
+            // The write commits before the key subscription of the board's cards exists on the server, so its commit has
+            // no change of the card. The board's view mounts only when the commit's frame is in the gate: the server reads
+            // the next frame of the socket while the writer commits, so a view that mounts as soon as the write is sent can
+            // have its subscription in place before the commit. The client has the answer of neither yet.
             const log = watchCard(alice, cardId)
             const transaction = alice.cards.insert({ id: cardId, run, private: false, owner: testId('alice'), title: 'mine', board: boardId, assignee: null })
             await alice.gate.nextSent((frame) => frame.t === 'write')
-            const mounted = mountBoard(alice, boardId, cardId)
             const result = await alice.gate.next((frame) => frame.t === 'writeResult')
             await alice.gate.next((frame) => frame.t === 'commit' && Number(frame.seq) >= Number(result.frame.seq))
+            const mounted = mountBoard(alice, boardId, cardId)
             expect(alice.gate.held().filter((held) => held.frame.t === 'change')).toEqual([])
             alice.gate.releaseUntil((frame) => frame.t === 'commit' && Number(frame.seq) >= Number(result.frame.seq))
             await transaction.when('settled')
