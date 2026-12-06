@@ -20,6 +20,9 @@ pub const MAX_EXISTS: usize = 4;
 /// The most pairs that one `exists` can have.
 pub const MAX_PAIRS: usize = 8;
 
+/// The refusal of a null literal in a pair of `_on`, by the reader of the JSON form and by `RowRule::check`.
+pub(crate) const NULL_PAIR: &str = r#"a pair of "_on" cannot hold a null literal: compare with a field of the row or a user value"#;
+
 /// The alias that a query must give the rule's own table for `RowRule::to_sql`: `FROM "<table>" AS r`.
 pub const ROW_ALIAS: &str = "r";
 
@@ -159,7 +162,7 @@ impl RowRule {
     }
 
     /// The checks that need only the rule's own collection: the size, the number of `exists` and of
-    /// pairs, each pure condition (as `Expr::check`), and each field of the row in a pair.
+    /// pairs, each pure condition (as `Expr::check`), each field of the row in a pair, and no null literal in a pair.
     pub(crate) fn check(&self, fields: &BTreeMap<String, Field>) -> Result<(), String> {
         let tree = match self {
             RowRule::Pure(expr) => return expr.check(fields, true).map_err(|e| e.to_string()),
@@ -185,8 +188,11 @@ impl RowRule {
                 ));
             }
             for (_, operand) in &exists.pairs {
-                if let Operand::Field(name) = operand {
-                    check_field(fields, name, None)?;
+                match operand {
+                    Operand::Field(name) => check_field(fields, name, None)?,
+                    // A row field that is null at run time is not refused: it matches a null of the other table.
+                    Operand::Value(Scalar::Null) => return Err(NULL_PAIR.into()),
+                    Operand::User(_) | Operand::Value(_) => {}
                 }
             }
         }

@@ -190,7 +190,7 @@ fn rule_texts() -> [String; 6] {
         ADMIN.to_string(),
         OWNER.to_string(),
         r#"{"name":{"_neq":"Ann"}}"#.to_string(),
-        format!(r#"{{"owner":{{"_nin":["{u1}",null]}}}}"#),
+        format!(r#"{{"_and":[{{"owner":{{"_nin":["{u1}"]}}}},{{"owner":{{"_is_null":false}}}}]}}"#),
         format!(r#"{{"id":{{"_eq":"{r1}"}}}}"#),
         format!(r#"{{"_or":[{{"owner":{{"_eq":{{"_field":"name"}}}}}},{{"_user":{{"id":{{"_eq":"{u1}"}}}}}}]}}"#),
     ]

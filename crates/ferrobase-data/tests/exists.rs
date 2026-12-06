@@ -238,9 +238,12 @@ fn null_equals_null_on_either_side_and_on_both() {
     // a null on the other side only does not match a value: n4's rank 3 is not m2's null level.
     let same_rank = rule(exists("members", vec![("level", field("rank"))]));
     assert_eq!(matching(&conn, &schema, &same_rank, &alice()), ids(&["n1", "n2", "n3"]));
-    // a null literal matches a null of the other table
-    let null_admin = rule(exists("members", vec![("admin", literal(Scalar::Null))]));
-    assert_eq!(matching(&conn, &schema, &null_admin, &alice()), ids(&["n1", "n2", "n3", "n4"]));
+    // a null literal in a pair is refused (`RowRule::check`, which `Schema::validate` runs)
+    let mut refused = schema.clone();
+    let notes_collection = refused.collections.get_mut(&notes()).expect("the notes collection");
+    notes_collection.rules.read = Some(RowRule::new(exists("members", vec![("admin", literal(Scalar::Null))])));
+    let error = refused.validate().unwrap_err().to_string();
+    assert!(error.contains(r#"a pair of "_on" cannot hold a null literal"#), "{error}");
     // a null on the row side only: n3's owner is null, and every member with a null user (m3) matches it
     let same_user = rule(exists("members", vec![("user", field("owner"))]));
     assert_eq!(matching(&conn, &schema, &same_user, &alice()), ids(&["n1", "n2", "n3"]));
@@ -616,17 +619,21 @@ fn columns(collection: &str) -> &'static [&'static str] {
     }
 }
 
-/// A value of the column's type, or null.
-fn cell(column: &str) -> BoxedStrategy<Scalar> {
-    let value: BoxedStrategy<Scalar> = match column {
+/// A value of the column's type, never null: a literal of a pair cannot be null.
+fn value_of(column: &str) -> BoxedStrategy<Scalar> {
+    match column {
         "user" | "owner" | "name" => proptest::sample::select(texts()).prop_map(|value| text(&value)).boxed(),
         "project" => proptest::sample::select(id_pool(&["p1", "p2", "p3"])).prop_map(|value| text(&value)).boxed(),
         "parent" => proptest::sample::select(id_pool(&["n0", "n1", "n2", "c"])).prop_map(|value| text(&value)).boxed(),
         "level" | "rank" => (-1i64..3).prop_map(Scalar::Int).boxed(),
         "score" | "weight" => proptest::sample::select(REALS).prop_map(Scalar::Real).boxed(),
         _ => any::<bool>().prop_map(Scalar::Bool).boxed(),
-    };
-    prop_oneof![1 => Just(Scalar::Null), 2 => value].boxed()
+    }
+}
+
+/// A value of the column's type, or null.
+fn cell(column: &str) -> BoxedStrategy<Scalar> {
+    prop_oneof![1 => Just(Scalar::Null), 2 => value_of(column)].boxed()
 }
 
 /// A row of the collection: its id is set by the caller.
@@ -652,9 +659,9 @@ fn table(collection: &'static str, prefix: &'static str, rows: std::ops::RangeIn
     })
 }
 
+/// A literal of a pair or of a pure comparison: never null, which `RowRule::check` and `Expr::check` refuse.
 fn scalar() -> impl Strategy<Value = Scalar> {
     prop_oneof![
-        Just(Scalar::Null),
         any::<bool>().prop_map(Scalar::Bool),
         (-1i64..3).prop_map(Scalar::Int),
         proptest::sample::select(REALS).prop_map(Scalar::Real),
@@ -705,7 +712,7 @@ fn matching_pair(target: &'static str) -> impl Strategy<Value = (&'static str, O
         prop_oneof![
             3 => Just(field(own)),
             numeric => Just(field(cross)),
-            2 => cell(column).prop_map(literal),
+            2 => value_of(column).prop_map(literal),
             user_id => Just(Operand::User(UserValue::Id)),
         ]
         .prop_map(move |operand| (column, operand))

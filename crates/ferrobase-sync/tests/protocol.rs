@@ -971,7 +971,7 @@ async fn a_filter_with_in_gives_the_rows_in_the_list_and_stays_live() {
     alice.write("w1", insert(&test_id("n1"), "a", &test_id("alice"), false)).await;
     alice.write("w2", insert(&test_id("n2"), "b", &test_id("alice"), false)).await;
     let mut bob = Client::connect(server.port, &test_id("bob")).await;
-    let filter = json!({"title": {"_in": ["a", null, 1, "c"]}});
+    let filter = json!({"title": {"_in": ["a", 1, "c"]}});
     let snapshot = subscribe(&mut bob, "s1", filter).await;
     assert_eq!(
         snapshot["rows"].as_array().unwrap().iter().map(|row| row["id"].clone()).collect::<Vec<_>>(),

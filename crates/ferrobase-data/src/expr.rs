@@ -44,9 +44,13 @@ pub enum Expr {
     /// Greater than or equal.
     Gte(Box<Expr>, Box<Expr>),
     /// The field (the first part, which must be a `Field`) equals one of the literals by the rule of
-    /// `Eq`: null is in a list with null; an empty list is false. At most `MAX_LITERALS` literals. The
-    /// JSON form is `{"state": {"_in": ["draft", null]}}`; `Not(In(..))` is `{"state": {"_nin": [..]}}`.
+    /// `Eq`; an empty list is false. At most `MAX_LITERALS` literals, and no null: `check` refuses a null
+    /// literal. The JSON form is `{"state": {"_in": ["draft", "done"]}}`; `Not(In(..))` is
+    /// `{"state": {"_nin": [..]}}`.
     In(Box<Expr>, Vec<Scalar>),
+    /// The operand is null: true or false, never unknown. The operand is a `Field`, a `User` or a `Masked`.
+    /// The JSON form is `{"f": {"_is_null": true}}`; `Not(IsNull(..))` is `{"f": {"_is_null": false}}`.
+    IsNull(Box<Expr>),
     /// All conditions; true when empty.
     And(Vec<Expr>),
     /// Any condition; false when empty.
@@ -124,12 +128,18 @@ pub enum ExprError {
         /// The operator.
         operator: String,
     },
-    /// A literal `null` with an ordering operator: an ordering with null is always false, so it is refused.
+    /// A literal `null` as an operand of a comparison.
     #[error("a null literal cannot be compared with \"{operator}\"; use \"_is_null\"")]
-    NullOrdering {
+    NullLiteral {
         /// The operator.
         operator: String,
     },
+    /// A literal `null` in the list of an `In`.
+    #[error("a list cannot hold null: use \"_is_null\"")]
+    NullInList,
+    /// An `IsNull` whose operand is a literal or a condition.
+    #[error("\"_is_null\" needs a field or a user value")]
+    IsNullNeedsAnOperand,
     /// More than 256 nodes.
     #[error("the expression has more than 256 nodes")]
     TooLarge,
@@ -337,7 +347,7 @@ impl Expr {
                 1 + a.node_count() + b.node_count()
             }
             Expr::And(items) | Expr::Or(items) => 1 + items.iter().map(Expr::node_count).sum::<usize>(),
-            Expr::Not(inner) => 1 + inner.node_count(),
+            Expr::Not(inner) | Expr::IsNull(inner) => 1 + inner.node_count(),
         }
     }
 
@@ -364,7 +374,7 @@ impl Expr {
                 a.collect_row_fields(names);
                 b.collect_row_fields(names);
             }
-            Expr::In(a, _) | Expr::Not(a) => a.collect_row_fields(names),
+            Expr::In(a, _) | Expr::Not(a) | Expr::IsNull(a) => a.collect_row_fields(names),
             Expr::And(items) | Expr::Or(items) => items.iter().for_each(|item| item.collect_row_fields(names)),
         }
     }
@@ -402,6 +412,12 @@ impl Expr {
                 }
                 Ok(())
             }
+            Expr::IsNull(a) => {
+                if !matches!(**a, Expr::Field(_) | Expr::User(_) | Expr::Masked { .. }) {
+                    return Err(ExprError::IsNullNeedsAnOperand);
+                }
+                a.check_operand()
+            }
             Expr::And(items) | Expr::Or(items) => items.iter().try_for_each(Expr::check_condition),
             Expr::Not(inner) => inner.check_condition(),
             Expr::Field(_) | Expr::User(_) | Expr::Value(_) | Expr::Masked { .. } => Err(ExprError::NotACondition),
@@ -427,19 +443,28 @@ impl Expr {
             Expr::Masked { .. } => Err(ExprError::MaskedNotAllowed),
             Expr::User(_) if !allow_user => Err(ExprError::UserNotAllowed),
             Expr::User(_) | Expr::Value(_) => Ok(()),
-            // `in` follows `eq`: any field but a json one, and any literal.
-            Expr::In(a, _) => a.check_names(fields, allow_user),
-            Expr::Eq(a, b) | Expr::Ne(a, b) => {
+            // `in` follows `eq`: any field but a json one, and any literal but null.
+            Expr::In(a, literals) => {
                 a.check_names(fields, allow_user)?;
-                b.check_names(fields, allow_user)
+                if literals.iter().any(|literal| matches!(literal, Scalar::Null)) {
+                    return Err(ExprError::NullInList);
+                }
+                Ok(())
             }
-            Expr::Lt(a, b) | Expr::Lte(a, b) | Expr::Gt(a, b) | Expr::Gte(a, b) => {
+            // `_is_null` takes any field but a json one, as `eq` does.
+            Expr::IsNull(a) => a.check_names(fields, allow_user),
+            Expr::Eq(a, b) | Expr::Ne(a, b) | Expr::Lt(a, b) | Expr::Lte(a, b) | Expr::Gt(a, b) | Expr::Gte(a, b) => {
                 a.check_names(fields, allow_user)?;
                 b.check_names(fields, allow_user)?;
                 let operator = self.operator();
+                if [a, b].into_iter().any(|operand| matches!(**operand, Expr::Value(Scalar::Null))) {
+                    return Err(ExprError::NullLiteral { operator: operator.into() });
+                }
+                if matches!(self, Expr::Eq(..) | Expr::Ne(..)) {
+                    return Ok(());
+                }
                 for operand in [a, b] {
                     match &**operand {
-                        Expr::Value(Scalar::Null) => return Err(ExprError::NullOrdering { operator: operator.into() }),
                         Expr::Field(name)
                             if fields.get(name).is_some_and(|field| {
                                 matches!(field.field_type, FieldType::Bool | FieldType::Enum(_) | FieldType::Relation { .. })
@@ -467,15 +492,17 @@ impl Expr {
             Expr::Gt(..) => "_gt",
             Expr::Gte(..) => "_gte",
             Expr::In(..) => "_in",
+            Expr::IsNull(..) => "_is_null",
             _ => "",
         }
     }
 
     /// Checks the tree against a collection's fields: its shape and size; each field exists and is not
-    /// a `json` field; a user value only where it is permitted, and only `id` and `role`; an ordering
-    /// (`_lt`, `_lte`, `_gt`, `_gte`) has no `bool`, `enum` or `relation` field and no `null` literal as an
-    /// operand; `_in` follows `_eq`. A literal of another type than its field (a text field with a number)
-    /// is allowed: the comparison is false.
+    /// a `json` field; a user value only where it is permitted, and only `id` and `role`; no comparison
+    /// and no list of `_in` holds a `null` literal (an is-null test is `IsNull`); an ordering (`_lt`,
+    /// `_lte`, `_gt`, `_gte`) has no `bool`, `enum` or `relation` field as an operand; `_in` follows
+    /// `_eq`; `IsNull` takes a field or a user value. A literal of another type than its field (a text
+    /// field with a number) is allowed: the comparison is false.
     ///
     /// # Errors
     ///
@@ -521,6 +548,7 @@ impl Expr {
             Expr::Gt(a, b) => ordered(a, b, |o| o == Ordering::Greater),
             Expr::Gte(a, b) => ordered(a, b, |o| o != Ordering::Less),
             Expr::In(a, literals) => a.operand(row, user).is_some_and(|x| literals.iter().any(|literal| equal(&x, literal))),
+            Expr::IsNull(a) => a.operand(row, user).is_some_and(|x| matches!(x, Scalar::Null)),
             Expr::And(items) => items.iter().all(|item| item.eval_condition(row, user)),
             Expr::Or(items) => items.iter().any(|item| item.eval_condition(row, user)),
             Expr::Not(inner) => !inner.eval_condition(row, user),
@@ -590,6 +618,10 @@ impl Expr {
                 let parts: Vec<Sql> = literals.iter().map(|literal| equal(a, &Expr::Value(literal.clone()))).collect();
                 let text = parts.iter().map(|part| part.text.as_str()).collect::<Vec<_>>().join(" OR ");
                 Sql::new(format!("({text})"), parts.into_iter().flat_map(|part| part.params).collect())
+            }
+            Expr::IsNull(a) => {
+                let operand = a.operand_sql(user, columns);
+                Sql::new(format!("({} IS NULL)", operand.text), operand.params)
             }
             Expr::And(items) if items.is_empty() => Sql::new("(1)", vec![]),
             Expr::Or(items) if items.is_empty() => Sql::new("(0)", vec![]),
@@ -679,10 +711,10 @@ mod tests {
     #[test]
     fn check_rejects_an_unknown_field_and_a_user_node_in_a_filter() {
         let fields = text_fields(&["title"]);
-        let compare = |operand: Expr| Expr::Eq(Box::new(operand), Box::new(Expr::Value(Scalar::Null)));
-        assert_eq!(compare(Expr::Field("nope".into())).check(&fields, true), Err(ExprError::UnknownField("nope".into())));
-        assert_eq!(compare(Expr::User("id".into())).check(&fields, false), Err(ExprError::UserNotAllowed));
-        assert_eq!(compare(Expr::User("email".into())).check(&fields, true), Err(ExprError::UnknownUserValue("email".into())));
+        let is_null = |operand: Expr| Expr::IsNull(Box::new(operand));
+        assert_eq!(is_null(Expr::Field("nope".into())).check(&fields, true), Err(ExprError::UnknownField("nope".into())));
+        assert_eq!(is_null(Expr::User("id".into())).check(&fields, false), Err(ExprError::UserNotAllowed));
+        assert_eq!(is_null(Expr::User("email".into())).check(&fields, true), Err(ExprError::UnknownUserValue("email".into())));
     }
 
     #[test]
@@ -839,18 +871,36 @@ mod tests {
     }
 
     #[test]
-    fn check_allows_a_null_literal_with_eq_and_ne_only() {
-        for name in ["t", "n", "b", "e", "p"] {
-            for op in EQUALITY {
-                assert_eq!(compare(op, field(name), Expr::Value(Scalar::Null)).check(&typed_fields(), true), Ok(()), "{name}");
-                assert_eq!(compare(op, Expr::Value(Scalar::Null), field(name)).check(&typed_fields(), true), Ok(()), "{name}");
-            }
-        }
-        for (op, operator) in ORDERING {
+    fn check_refuses_a_null_literal_in_each_position() {
+        for (op, operator) in [(Expr::Eq as Op, "_eq"), (Expr::Ne, "_neq")].into_iter().chain(ORDERING) {
             for (a, b) in [(field("n"), Expr::Value(Scalar::Null)), (Expr::Value(Scalar::Null), field("t"))] {
-                assert_eq!(compare(op, a, b).check(&typed_fields(), true), Err(ExprError::NullOrdering { operator: operator.into() }));
+                assert_eq!(compare(op, a, b).check(&typed_fields(), true), Err(ExprError::NullLiteral { operator: operator.into() }));
             }
         }
+        assert_eq!(is_in("t", vec![Scalar::Int(1), Scalar::Null]).check(&typed_fields(), true), Err(ExprError::NullInList));
+        let nested = Expr::Not(Box::new(Expr::And(vec![compare(Expr::Eq, field("t"), Expr::Value(Scalar::Null))])));
+        assert_eq!(nested.check(&typed_fields(), true), Err(ExprError::NullLiteral { operator: "_eq".into() }));
+    }
+
+    #[test]
+    fn is_null_takes_a_field_or_a_user_value_and_is_refused_on_a_json_field() {
+        let is_null = |operand: Expr| Expr::IsNull(Box::new(operand));
+        for name in ["t", "n", "r", "d", "b", "e", "p"] {
+            assert_eq!(is_null(field(name)).check(&typed_fields(), false), Ok(()), "{name}");
+        }
+        assert_eq!(is_null(Expr::User("id".into())).check(&typed_fields(), true), Ok(()));
+        assert_eq!(is_null(Expr::User("id".into())).check(&typed_fields(), false), Err(ExprError::UserNotAllowed));
+        assert_eq!(is_null(field("j")).check(&typed_fields(), true), Err(ExprError::JsonOperand { field: "j".into() }));
+        assert_eq!(is_null(Expr::Value(Scalar::Int(1))).check(&typed_fields(), true), Err(ExprError::IsNullNeedsAnOperand));
+        assert_eq!(is_null(eq(field("t"), field("t"))).check(&typed_fields(), true), Err(ExprError::IsNullNeedsAnOperand));
+        let null_row = row(&[("t", Scalar::Null)]);
+        let text_row = row(&[("t", Scalar::Text("x".into()))]);
+        assert!(is_null(field("t")).eval(&null_row, &user()) && !is_null(field("t")).eval(&text_row, &user()));
+        assert!(is_null(field("t")).eval(&Row::new(), &user()), "a missing field is null");
+        assert!(!is_null(Expr::User("id".into())).eval(&Row::new(), &user()));
+        assert_eq!(is_null(field("t")).to_sql(&user()), ("(\"t\" IS NULL)".to_string(), vec![]));
+        assert_eq!(is_null(field("t")).node_count(), 2);
+        assert_eq!(is_null(field("t")).row_fields().into_iter().collect::<Vec<_>>(), ["t"]);
     }
 
     #[test]
@@ -894,9 +944,9 @@ mod tests {
 
     #[test]
     fn in_json_form_round_trips() {
-        let json = r#"{"state":{"_in":["draft",null,1]}}"#;
+        let json = r#"{"state":{"_in":["draft",2,1]}}"#;
         let expr: Expr = serde_json::from_str(json).unwrap();
-        assert_eq!(expr, is_in("state", vec![Scalar::Text("draft".into()), Scalar::Null, Scalar::Int(1)]));
+        assert_eq!(expr, is_in("state", vec![Scalar::Text("draft".into()), Scalar::Int(2), Scalar::Int(1)]));
         assert_eq!(serde_json::to_string(&expr).unwrap(), json);
         assert_eq!(serde_json::from_str::<Expr>(r#"{"n":{"_in":[]}}"#).unwrap(), is_in("n", vec![]));
         assert!(serde_json::from_str::<Expr>(r#"{"n":{"_in":[{"_field":"m"}]}}"#).is_err(), "a list item is a literal");
@@ -932,15 +982,11 @@ mod tests {
     #[test]
     fn check_allows_in_on_every_kind_but_json_and_refuses_another_first_operand_and_a_long_list() {
         for name in ["t", "n", "r", "d", "b", "e", "p"] {
-            assert_eq!(
-                is_in(name, vec![Scalar::Null, Scalar::Int(1), Scalar::Text("a".into())]).check(&typed_fields(), false),
-                Ok(()),
-                "{name}"
-            );
+            assert_eq!(is_in(name, vec![Scalar::Int(1), Scalar::Text("a".into())]).check(&typed_fields(), false), Ok(()), "{name}");
         }
         assert_eq!(is_in("j", vec![Scalar::Int(1)]).check(&typed_fields(), true), Err(ExprError::JsonOperand { field: "j".into() }));
         assert_eq!(is_in("nope", vec![]).check(&typed_fields(), true), Err(ExprError::UnknownField("nope".into())));
-        for first in [Expr::User("id".into()), Expr::Value(Scalar::Int(1)), eq(field("t"), Expr::Value(Scalar::Null))] {
+        for first in [Expr::User("id".into()), Expr::Value(Scalar::Int(1)), Expr::IsNull(Box::new(field("t")))] {
             assert_eq!(Expr::In(Box::new(first), vec![]).check(&typed_fields(), true), Err(ExprError::InNeedsAField));
         }
         let literals = |count: i64| (0..count).map(Scalar::Int).collect::<Vec<_>>();
@@ -982,6 +1028,8 @@ mod tests {
             message(compare(Expr::Gt, field("n"), Expr::Value(Scalar::Null))),
             r#"a null literal cannot be compared with "_gt"; use "_is_null""#
         );
+        assert_eq!(message(is_in("n", vec![Scalar::Null])), r#"a list cannot hold null: use "_is_null""#);
+        assert_eq!(message(Expr::IsNull(Box::new(Expr::Value(Scalar::Int(1))))), r#""_is_null" needs a field or a user value"#);
         assert_eq!(message(Expr::In(Box::new(Expr::Value(Scalar::Int(1))), vec![])), r#""_in" needs a field"#);
         assert_eq!(message(is_in("n", (0..101).map(Scalar::Int).collect())), r#""_in" has 101 literals; at most 100"#);
         assert_eq!(message(Expr::Field("n".into())), r#"a filter or rule must be a comparison, or "_and", "_or" or "_not" of comparisons"#);

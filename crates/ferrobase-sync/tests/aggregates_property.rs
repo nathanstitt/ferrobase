@@ -296,7 +296,7 @@ impl Target {
             Target::Items => vec![
                 Value::Null,
                 json!({"private": {"_eq": false}}),
-                json!({"cat": {"_in": ["a", null]}}),
+                json!({"_or": [{"cat": {"_in": ["a"]}}, {"cat": {"_is_null": true}}]}),
                 json!({"n": {"_gte": 0}}),
                 json!({"h": {"_is_null": true}}),
                 json!({"h": {"_gte": 0}}),

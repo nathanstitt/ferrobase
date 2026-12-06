@@ -111,7 +111,7 @@ fn query_ids_with_a_filter_on_a_row_dependent_hidden_field_is_query_restricted_t
         json!({ "f": { "_eq": 5 } }),
         json!({ "f": { "_gt": 6 } }),
         json!({ "_or": [{ "f": { "_eq": 7 } }, { "status": { "_eq": "zz" } }] }),
-        json!({ "f": { "_nin": [5, null] } }),
+        json!({ "_and": [{ "f": { "_nin": [5] } }, { "f": { "_is_null": false } }] }),
     ];
     for filter in filters {
         let filter = expr(filter);

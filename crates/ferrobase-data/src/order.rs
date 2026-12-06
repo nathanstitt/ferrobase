@@ -201,9 +201,9 @@ pub enum OrderError {
 ///
 /// | Direction, nulls | `end` not null | `end` null |
 /// |---|---|---|
-/// | asc, first | `or(eq(f, null), lte(f, end))` | `eq(f, null)` |
+/// | asc, first | `or(is_null(f), lte(f, end))` | `is_null(f)` |
 /// | asc, last | `lte(f, end)` | true |
-/// | desc, first | `or(eq(f, null), gte(f, end))` | `eq(f, null)` |
+/// | desc, first | `or(is_null(f), gte(f, end))` | `is_null(f)` |
 /// | desc, last | `gte(f, end)` | true |
 ///
 /// It names the plain field: a query masks a field with a read rule (`Collection::query_sql`), and the
@@ -211,7 +211,7 @@ pub enum OrderError {
 #[must_use]
 pub fn window_range(term: &OrderTerm, end: &Scalar) -> Expr {
     let field = || Box::new(Expr::Field(term.field.clone()));
-    let is_null = || Expr::Eq(field(), Box::new(Expr::Value(Scalar::Null)));
+    let is_null = || Expr::IsNull(field());
     if matches!(end, Scalar::Null) {
         return match term.nulls {
             Nulls::First => is_null(),

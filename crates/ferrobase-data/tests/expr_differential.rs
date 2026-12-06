@@ -144,11 +144,23 @@ fn in_list(fields: &[&'static str]) -> impl Strategy<Value = Expr> + use<> {
         .prop_map(|(column, literals)| Expr::In(Box::new(Expr::Field(column.to_string())), literals))
 }
 
+/// `IsNull` of a column of `fields`, or with `allow_user` of a user value.
+fn is_null(fields: &[&'static str], allow_user: bool) -> BoxedStrategy<Expr> {
+    let mut options: Vec<BoxedStrategy<Expr>> = Vec::new();
+    if !fields.is_empty() {
+        options.push(proptest::sample::select(fields.to_vec()).prop_map(|f| Expr::Field(f.to_string())).boxed());
+    }
+    if allow_user {
+        options.push(Just(Expr::User("id".to_string())).boxed());
+    }
+    proptest::strategy::Union::new(options).prop_map(|operand| Expr::IsNull(Box::new(operand))).boxed()
+}
+
 fn expr() -> impl Strategy<Value = Expr> {
     tree(true)
 }
 
-/// A tree of comparisons and `in` under and/or/not, over every column; with `allow_user`, its operands can be user values.
+/// A tree of comparisons, `in` and `IsNull` under and/or/not, over every column; with `allow_user`, its operands can be user values.
 fn tree(allow_user: bool) -> impl Strategy<Value = Expr> {
     tree_over(FIELDS, allow_user)
 }
@@ -156,7 +168,11 @@ fn tree(allow_user: bool) -> impl Strategy<Value = Expr> {
 /// A tree as `tree`, whose fields are those of `fields` (which may be empty: then no field and no `in`).
 fn tree_over(fields: &[&'static str], allow_user: bool) -> impl Strategy<Value = Expr> + use<> {
     let comparisons = (operand(fields, allow_user), operand(fields, allow_user), 0u8..6).prop_map(|(a, b, op)| comparison(op, a, b));
-    let leaf = if fields.is_empty() { comparisons.boxed() } else { prop_oneof![3 => comparisons, 1 => in_list(fields)].boxed() };
+    let leaf = if fields.is_empty() {
+        comparisons.boxed()
+    } else {
+        prop_oneof![6 => comparisons, 2 => in_list(fields), 1 => is_null(fields, allow_user)].boxed()
+    };
     leaf.prop_recursive(3, 16, 3, |inner| {
         prop_oneof![
             proptest::collection::vec(inner.clone(), 0..3).prop_map(Expr::And),

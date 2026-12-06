@@ -622,7 +622,7 @@ fn the_in_forms_of_the_builder_are_read_as_pure_rules() {
     let fields = r#""title":{"type":"text","required":false},"state":{"type":"enum","values":["draft","done"],"required":false},"n":{"type":"int","required":false},"owner":{"type":"text","required":false}"#;
     let rules = [
         r#"{"state":{"_in":["draft","done"]}}"#,
-        r#"{"n":{"_in":[1,2,null]}}"#,
+        r#"{"n":{"_in":[1,2,3]}}"#,
         r#"{"title":{"_in":[]}}"#,
         r#"{"_and":[{"_user":{"role":{"_eq":"admin"}}},{"owner":{"_eq":{"_user":"id"}}}]}"#,
     ];
@@ -631,7 +631,7 @@ fn the_in_forms_of_the_builder_are_read_as_pure_rules() {
     let field = |name: &str| Box::new(Expr::Field(name.into()));
     let text = |value: &str| Scalar::Text(value.into());
     assert_eq!(things.rules.read, Some(RowRule::Pure(Expr::In(field("state"), vec![text("draft"), text("done")]))));
-    assert_eq!(things.rules.create, Some(RowRule::Pure(Expr::In(field("n"), vec![Scalar::Int(1), Scalar::Int(2), Scalar::Null]))));
+    assert_eq!(things.rules.create, Some(RowRule::Pure(Expr::In(field("n"), vec![Scalar::Int(1), Scalar::Int(2), Scalar::Int(3)]))));
     assert_eq!(things.rules.update, Some(RowRule::Pure(Expr::In(field("title"), vec![]))));
     let delete = things.rules.delete.as_ref().unwrap();
     assert!(delete.pure().is_some() && delete.dependencies().is_empty(), "{delete:?}");
@@ -640,7 +640,7 @@ fn the_in_forms_of_the_builder_are_read_as_pure_rules() {
 #[test]
 fn exists_of_the_builder_is_read_with_each_operand_form_and_names_resolved() {
     // A key of `_on` appears once, so the two pairs on `role` are in two `_exists`.
-    let first = exists_on("members", r#""project":{"_field":"project"},"user":{"_user":"id"},"role":{"_user":"role"},"id":null"#);
+    let first = exists_on("members", r#""project":{"_field":"project"},"user":{"_user":"id"},"role":{"_user":"role"},"id":"x""#);
     let second = exists_on("members", r#""role":"owner""#);
     let schema = Schema::from_compiled(&package("notes"), &members_and_notes(&format!(r#"{{"_and":[{first},{second}]}}"#))).unwrap();
     let rule = notes_read(&schema);
@@ -652,7 +652,7 @@ fn exists_of_the_builder_is_read_with_each_operand_form_and_names_resolved() {
     assert_eq!(
         first.pairs,
         vec![
-            ("id".to_string(), Operand::Value(Scalar::Null)),
+            ("id".to_string(), Operand::Value(Scalar::Text("x".into()))),
             ("project".to_string(), Operand::Field("project".into())),
             ("role".to_string(), Operand::User(UserValue::Role)),
             ("user".to_string(), Operand::User(UserValue::Id)),
@@ -689,6 +689,15 @@ fn a_core_name_in_exists_resolves_to_the_core_collection_and_a_short_name_in_cor
     let mut merged = core_users();
     merged.merge(app).unwrap();
     merged.validate().unwrap();
+}
+
+#[test]
+fn a_null_literal_in_a_list_or_in_a_pair_is_refused_with_the_collection_and_rule() {
+    let fields = r#""state":{"type":"text","required":false}"#;
+    let list = refused(&compiled(&[("things", with_rules(fields, [r#"{"state":{"_in":["a",null]}}"#, "null", "null", "null"]))]));
+    assert!(list.contains("notes/things") && list.contains("rule \"read\"") && list.contains("a list cannot hold null"), "{list}");
+    let pair = refused_read(&exists_on("members", r#""role":null"#));
+    assert!(pair.contains(r#"a pair of "_on" cannot hold a null literal"#), "{pair}");
 }
 
 #[test]

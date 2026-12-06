@@ -182,7 +182,7 @@ fn root() -> impl Strategy<Value = Root> {
         json(r#"{"title": {"_neq": "a"}}"#),
         json(r#"{"private": {"_eq": false}}"#),
         json(r#"{"secret": {"_is_null": true}}"#),
-        json(r#"{"title": {"_in": ["B", "é", null]}}"#),
+        json(r#"{"_or": [{"title": {"_in": ["B", "é"]}}, {"title": {"_is_null": true}}]}"#),
     ]);
     let term = |field: &str, direction: Direction, nulls: Nulls| OrderTerm { field: field.into(), direction, nulls };
     let order = proptest::option::weighted(

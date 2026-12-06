@@ -173,7 +173,7 @@ fn literal(value: Scalar) -> Box<Expr> {
 #[test]
 fn window_range_is_the_table_of_the_spec_and_selects_the_rows_at_or_before_the_end() {
     let v = || Scalar::Int(2);
-    let is_null = || Expr::Eq(field("f"), literal(Scalar::Null));
+    let is_null = || Expr::IsNull(field("f"));
     let cells: [(Direction, Nulls, Scalar, Expr, [bool; 4]); 8] = [
         (Direction::Asc, Nulls::First, v(), Expr::Or(vec![is_null(), Expr::Lte(field("f"), literal(v()))]), [true, true, true, false]),
         (Direction::Asc, Nulls::First, Scalar::Null, is_null(), [true, false, false, false]),

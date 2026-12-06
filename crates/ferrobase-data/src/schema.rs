@@ -519,6 +519,7 @@ fn replace_fields(expr: &Expr, replace: &dyn Fn(&str) -> Option<Expr>) -> Expr {
         Expr::And(items) => Expr::And(items.iter().map(|item| replace_fields(item, replace)).collect()),
         Expr::Or(items) => Expr::Or(items.iter().map(|item| replace_fields(item, replace)).collect()),
         Expr::Not(inner) => Expr::Not(boxed(inner)),
+        Expr::IsNull(a) => Expr::IsNull(boxed(a)),
     }
 }
 
