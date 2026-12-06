@@ -27,13 +27,16 @@
 #     byte, the iOS assets by hash, the manifest id by value. The manifest id alone does not prove the bundle (the
 #     runner writes it); the nonce of the start line does.
 #  5. Starts the device from the command line with no window when none runs (and shuts it down at the end), installs
-#     the copy clean, reads the app log as a stream, and runs the flows.
+#     the copy clean, writes a begin marker into the device log, and runs the flows.
 # Each flow ends with a mark (maestro/mark.yaml): the app writes `[fixture] mark <n>` after every line of the step and
-# before it shows `mark:<n>`. After the flow, the runner writes its own end marker into the device log and waits for
-# the mark line; the wait ends with a failure when the stream reaches the end marker first, when the app's process
-# ends, or when the log tool ends, so a missing line never makes the run wait for ever. The step's checks read only
-# the lines of the step. The script holds the number of checks of each step and of a whole run; another number is a
-# failed check. Results: e2e-native/out/run-<platform>/ (result.txt, the steps' log lines, Maestro's logs). The last
+# before it shows `mark:<n>`. After the flow, the runner writes its own end marker into the device log and then reads
+# the log: iOS from the simulator's log store with `log show`, which ends by itself (the app's lines are console.error,
+# which the store keeps); Android from the file of a logcat reader that runs for the whole run (Maestro clears the
+# log buffers during a flow), after the end marker is in it, or a failure when the reader ends. The step's window is the lines after the previous marker up to the step's
+# end marker, so every line of the run is in exactly one step, and nothing waits on the log. The step's checks read
+# only its window; the mark line is a positive control in each window. A missing marker stops the run; a missing mark
+# line fails the step (and says when the app's process has ended). The script holds the number of checks of each step
+# and of a whole run; another number is a failed check. Results: e2e-native/out/run-<platform>/ (result.txt, the steps' log lines, Maestro's logs). The last
 # line is `<platform>: <n> checks ok, <m> failed`; the exit is non-zero when a check failed or a step did not run.
 set -euo pipefail
 
@@ -51,8 +54,8 @@ FB="$REPO/target/release/ferrobase"
 APP_ID=org.ferrobase.e2e.fixture
 ASSERT=(python3 -I "$HERE/lib/assert-log.py")
 # A line of these is a failed check in every step: a component with no view config, a JS error that was not
-# caught, a crash.
-ERRORS='View config (not found|getter)|both static and native view config are missing|Failed to find native component|Unhandled JS|FATAL'
+# caught, a crash of the app (APP_FATAL, from the platform's file: on Android the log also has other processes).
+ERRORS='View config (not found|getter)|both static and native view config are missing|Failed to find native component|Unhandled JS'
 # The build warnings that the fixture has on purpose or from a dependency; any other warning is a failed check.
 EXPECTED_WARNINGS='eval node_modules/react-native-worklets/src/memory/valueUnpacker.native.ts
 env_not_public lib/app-log.ts'
@@ -66,29 +69,30 @@ fail_setup() {
 
 # shellcheck source=lib/ios.sh
 source "$HERE/lib/$PLATFORM.sh"
+ERRORS="$ERRORS|$APP_FATAL"
 # shellcheck source=lib/record.sh
 source "$HERE/lib/record.sh"
 
-# The number of log checks of each step that the checker evaluates (the error line check, the step's own checks, and
-# for a step that starts the app the two start line checks; asset-scale is three); the Maestro flow is one more
-# check. Then the number of steps and checks of a whole run of all flows.
+# The number of log checks of each step that the checker evaluates (the mark line control, the error line check, the
+# step's own checks, and for a step that starts the app the two start line checks; asset-scale is three); the Maestro
+# flow is one more check. Then the number of steps and checks of a whole run of all flows.
 expected_checks() {
     case "$1" in
-        smoke | native-views | gesture | deep-link | q6-dark | q6-portrait) echo 4 ;;
+        smoke | native-views | gesture | deep-link | q6-dark | q6-portrait) echo 5 ;;
         styled | depfix | location-ios | location-android | q6-system-light | q6-ocean-system-dark | q6-ocean-system-light \
-            | q6-system | q6-hold | q6-disabled) echo 3 ;;
-        assets | q6-system-dark) echo 9 ;;
-        q6-open) echo 41 ;;
-        q6-ocean) echo 7 ;;
-        q6-sunset | q6-landscape) echo 6 ;;
+            | q6-system | q6-hold | q6-disabled) echo 4 ;;
+        assets | q6-system-dark) echo 10 ;;
+        q6-open) echo 42 ;;
+        q6-ocean) echo 8 ;;
+        q6-sunset | q6-landscape) echo 7 ;;
         *) echo 0 ;;
     esac
 }
 ALL_FLOWS=(smoke native-views gesture styled assets depfix location deep-link q6)
 EXPECTED_STEPS_ALL=21
-# 5 checks before the device (bytecode, native.json, warnings, binary record, the copy), 150 of the 21 steps, 3 of
+# 5 checks before the device (bytecode, native.json, warnings, binary record, the copy), 171 of the 21 steps, 3 of
 # the whole log, 1 that steps ran.
-EXPECTED_CHECKS_ALL=159
+EXPECTED_CHECKS_ALL=180
 
 rm -rf "$RUN"
 mkdir -p "$RUN/steps"
@@ -180,9 +184,8 @@ fi
 record ok "the copy holds this run's bundle.hbc (byte for byte), its assets and the bundle id $BUNDLE_ID"
 
 echo "== device"
-STREAM_PID=
 cleanup() {
-    [ -z "$STREAM_PID" ] || kill "$STREAM_PID" 2> /dev/null || true
+    log_reader_stop
     if [ -n "${DEVICE:-}" ]; then
         appearance light 2> /dev/null || true
         orientation_restore 2> /dev/null || true
@@ -195,53 +198,67 @@ echo "device $DEVICE (started by this run: $STARTED_DEVICE)"
 appearance light
 orientation_prepare
 install_clean
-STREAM="$RUN/stream.txt"
-stream_start "$STREAM"
-# The stream is ready when it shows a line that the runner wrote into the device log after it started the stream
-# (written again after each write while the stream does not show it: iOS `log stream` has no backlog).
-runner_log_argv "ready $NONCE"
-WRITES=$("${ASSERT[@]}" ready "$STREAM" "$STREAM_PID" "e2e-runner ready $NONCE" -- "${RUNNER_ARGV[@]}") \
-    || fail_setup "the log stream did not show the runner's line (see $STREAM.err)"
-echo "the log stream is ready (runner lines written: $WRITES)"
+# The app's log is read after each step. iOS: from the simulator's log store, by `log show`, which ends by itself (no
+# line can be lost to a stream that was not yet reading, and nothing waits). Android: Maestro clears the log
+# buffers during a flow, so a logcat reader runs for the whole run (lib/android.sh) and the read waits for the end
+# marker in its file. The runner writes markers into the same log; a step's window is the lines after the previous
+# marker (this begin marker for the first step) up to the step's end marker. The host time below is only the lower
+# bound of the first iOS read; the windows are cut at the markers, and the next lower bound is the store's own time
+# of the last marker.
+log_reader_start
+PREV_MARKER="e2e-runner begin $NONCE"
+PREV_TIME=$(date '+%Y-%m-%d %H:%M:%S')
+runner_log "begin $NONCE" > /dev/null || fail_setup "cannot write the runner's begin marker to the device log"
 
-lines_now() { wc -l < "$STREAM" | tr -d ' '; }
 START_LINE="^\\[fixture\\] start updateId=$BUNDLE_ID embedded=true runtimeVersion=$RV hbc=99 nonce=$NONCE\$"
 MARK=0
 LAUNCHES=0
 STEPS_RUN=0
+STOPPED=
+STEP_LOGS=()
 
-# wait_mark <step> <from line>: waits for the app's mark line of the step; prints the last line of the step.
-wait_mark() {
-    local name="$1" from="$2" after_flow pid status found until
-    after_flow=$(lines_now)
+# read_window <step>: writes the step's end marker, reads the log store and writes the step's messages to
+# steps/<step>.log. A missing marker, or a mark line that is not in the window, is a failed check; when the app's
+# process has ended, that is said.
+read_window() {
+    local name="$1" status=0 pid
     pid=$(app_pid || true)
-    runner_log "end $name $NONCE" > /dev/null || record FAIL "$name: cannot write the runner's end marker to the device log" >&2
-    until="e2e-runner end $name $NONCE"
-    [ -z "$APP_END_PATTERN" ] || until="$until|$APP_END_PATTERN"
-    local options=(--until "$until" --until-after "$after_flow")
-    [ -z "$pid" ] || options+=(--app-pid "$pid")
-    status=0
-    found=$("${ASSERT[@]}" wait "$STREAM" "$from" "\\[fixture\\] mark $MARK\\s*\$" "$STREAM_PID" "${options[@]}" 2> "$RUN/wait.err") \
-        || status=$?
+    if ! runner_log "end $name $NONCE" > /dev/null; then
+        record FAIL "$name: cannot write the runner's end marker to the device log; the run stops"
+        STOPPED=1
+        return 1
+    fi
+    log_dump "$RUN/dump-$name.txt" "$PREV_TIME" "e2e-runner end $name $NONCE" || { record FAIL "$name: the read of the device log failed"; STOPPED=1; return 1; }
+    "${ASSERT[@]}" window "$RUN/dump-$name.txt" "$PREV_MARKER" "e2e-runner end $name $NONCE" "$RUN/steps/$name.log" \
+        > "$RUN/window.out" 2>&1 || status=$?
     case "$status" in
         0) ;;
-        4) record FAIL "$name: the stream reached the runner's end marker or the app's end before the mark line $MARK: $(sed -n "${found}p" "$STREAM" | cut -c1-160)" >&2 ;;
-        5) record FAIL "$name: the app's process ended before the mark line $MARK" >&2 ;;
-        1) record FAIL "$name: the log stream ended before the mark line $MARK" >&2 ;;
-        *) record FAIL "$name: the wait for the mark line failed (exit $status): $(cat "$RUN/wait.err")" >&2 ;;
+        6) record FAIL "$name: the device log no longer has the previous marker '$PREV_MARKER' (lines were lost); the run stops"
+           STOPPED=1; return 1 ;;
+        7) record FAIL "$name: the device log does not have the end marker; the run stops"; STOPPED=1; return 1 ;;
+        *) record FAIL "$name: the window read failed (exit $status): $(tail -1 "$RUN/window.out")"; STOPPED=1; return 1 ;;
     esac
-    if [ "$status" != 0 ]; then
-        echo "  last lines of the step:" >&2
-        sed -n "$((from + 1)),${found:-$(lines_now)}p" "$STREAM" | tail -15 | cut -c1-200 | sed 's/^/    /' >&2
+    STEP_LOGS+=("$RUN/steps/$name.log")
+    PREV_MARKER="e2e-runner end $name $NONCE"
+    PREV_TIME=$(marker_time "$RUN/dump-$name.txt" "$PREV_MARKER")
+    if ! grep -q "^\\[fixture\\] mark $MARK\$" "$RUN/steps/$name.log"; then
+        if [ -n "$pid" ] && [ -z "$(app_pid || true)" ]; then
+            record FAIL "$name: the app's process (pid $pid) ended before the mark line $MARK"
+        elif [ -n "$APP_END_PATTERN" ] && grep -qE "$APP_END_PATTERN" "$RUN/steps/$name.log"; then
+            record FAIL "$name: the app's process ended before the mark line $MARK: $(grep -m1 -E "$APP_END_PATTERN" "$RUN/steps/$name.log" | cut -c1-160)"
+        fi
+        echo "  no mark line $MARK before the end marker; last lines of the step:"
+        tail -15 "$RUN/steps/$name.log" | cut -c1-200 | sed 's/^/    /'
     fi
-    echo "${found:-$(lines_now)}"
 }
 
 # step <name> <flow> <launches: 0|1> [NAME=value ...] -- <check ...>
-# SCHEME=<light|dark> also sets the device's appearance, after the step's first line is taken: the lines that the
-# change makes belong to the step.
+# SCHEME=<light|dark> also sets the device's appearance at the start of the step (after the previous end marker):
+# the lines that the change makes belong to the step. Each step checks its own mark line: a positive control that
+# the window was read and the app was logging, so a `noline:` check cannot pass on an empty window.
 step() {
-    local name="$1" flow="$2" launches="$3" from to found status scheme=
+    [ -z "$STOPPED" ] || return 0
+    local name="$1" flow="$2" launches="$3" status scheme=
     shift 3
     local envs=()
     while [ "$1" != -- ]; do
@@ -263,21 +280,18 @@ step() {
         set -- "$@" "count:1:^\\[fixture\\] start " "line:$START_LINE"
     fi
     MARK=$((MARK + 1))
-    from=$(lines_now)
     [ -z "$scheme" ] || appearance "$scheme"
     local began
     began=$(date +%s)
     if (cd "$RUN" && "$MAESTRO" --device "$DEVICE" test -e APP_ID="$APP_ID" -e MARK="$MARK" ${envs[@]+"${envs[@]}"} "$file") \
         > "$RUN/maestro-$name.log" 2>&1; then
         record ok "$name: Maestro flow $flow ($(($(date +%s) - began)) s)"
-        to=$(wait_mark "$name" "$from")
     else
         status=$?
         record FAIL "$name: Maestro flow $flow, exit $status: $(grep -E 'FAILED|Assertion is false|not found' "$RUN/maestro-$name.log" | head -2 | tr '\n' ' ')"
-        to=$(lines_now)
     fi
-    "${ASSERT[@]}" slice "$STREAM" "$from" "$to" "$RUN/steps/$name.log"
-    check_lines "$name" "$RUN/steps/$name.log" "noline:$ERRORS" "$@"
+    read_window "$name" || return 0
+    check_lines "$name" "$RUN/steps/$name.log" "line:^\\[fixture\\] mark $MARK\$" "noline:$ERRORS" "$@"
     local got want
     got=$(grep -c '^  \(ok\|FAIL\)' "$RUN/check.out" || true)
     want=$(expected_checks "$name")
@@ -375,7 +389,10 @@ for flow in "${FLOWS[@]}"; do
 done
 
 echo "== the whole log"
-"${ASSERT[@]}" slice "$STREAM" 0 "$(lines_now)" "$RUN/steps/all.log"
+# The windows follow one another (each starts at the previous end marker), so together they are the whole log of the
+# run from the begin marker to the last end marker.
+: > "$RUN/steps/all.log"
+for log in ${STEP_LOGS[@]+"${STEP_LOGS[@]}"}; do cat "$log" >> "$RUN/steps/all.log"; done
 check_lines all "$RUN/steps/all.log" "noline:$ERRORS" "count:$LAUNCHES:^\\[fixture\\] start " \
     "every:^\\[fixture\\] start ::$START_LINE"
 [ "$STEPS_RUN" -gt 0 ] && record ok "$STEPS_RUN steps ran" || record FAIL "no step ran"

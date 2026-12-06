@@ -8,8 +8,14 @@
 BINARY="$HERE/bin/fixture-release.apk"
 RECORD="$BINARY.record"
 ANDROID_AVD="${FERROBASE_E2E_AVD:-Medium_Phone}"
-# The end of the app's process in the stream (the ActivityManager line, or a Java crash).
+# The end of the app's process in a step's window (the ActivityManager line, or a Java crash). An ActivityManager
+# line is in the system buffer and can come after the end marker (main buffer), so the runner also asks the device
+# whether the app's process still runs (app_pid).
 APP_END_PATTERN="Process ${APP_ID//./\\.} \\(pid [0-9]+\\) has died|FATAL EXCEPTION"
+# A fatal error of the app. The log has all processes (a crash of Google Play services on the emulator was seen in a
+# run), so a Java crash counts by the `Process: <app id>, PID:` line that follows its FATAL EXCEPTION line, and React
+# Native's own fatal lines by their tag.
+APP_FATAL="Process: ${APP_ID//./\\.}, PID:|^[A-Z]/ReactNative(JS)? *\\(.*FATAL"
 
 platform_tools() {
     [ -n "${ANDROID_HOME:-}" ] || fail_setup "set ANDROID_HOME to the Android SDK"
@@ -111,26 +117,41 @@ install_clean() {
     adb_device install "$INSTALL_APK" > /dev/null
 }
 
-# The app's log lines: console.error is the logcat tag ReactNativeJS; React Native's own errors are ReactNative, a
-# crash is AndroidRuntime, and the end of the app's process is an ActivityManager line.
-stream_start() {
-    adb_device logcat -c
-    adb_device logcat -v brief ReactNativeJS:V ReactNative:V AndroidRuntime:V ActivityManager:I '*:S' > "$1" 2> "$1.err" &
-    STREAM_PID=$!
+# The log on Android: Maestro clears the log buffers (`logcat -c` in its AndroidDriver.startDeviceLogCapture, during
+# each flow), so a read of the buffers after a flow (`logcat -d`) misses lines. A logcat reader that runs on the
+# host for the whole run keeps them: it starts before the runner's begin marker and replays the buffers from their
+# start, so it cannot miss a line by a late connect. console.error is the logcat tag ReactNativeJS; React Native's
+# own errors are ReactNative, a crash is AndroidRuntime, and the end of the app's process is an ActivityManager line.
+LOG_READER_PID=
+log_reader_start() {
+    LOG_FILE="$RUN/logcat.txt"
+    adb_device logcat -v brief ReactNativeJS:V ReactNative:V AndroidRuntime:V ActivityManager:I '*:S' > "$LOG_FILE" 2> "$LOG_FILE.err" &
+    LOG_READER_PID=$!
+}
+log_reader_stop() {
+    [ -z "$LOG_READER_PID" ] || kill "$LOG_READER_PID" 2> /dev/null || true
 }
 
-# runner_log_argv <text>: sets RUNNER_ARGV to the command that writes one line `e2e-runner <text>` into the device
-# log (tag ReactNativeJS, so the stream shows it; the device's shell gets the text quoted).
-runner_log_argv() {
-    RUNNER_ARGV=("$ADB" -s "$DEVICE" shell log -t ReactNativeJS -p i "'e2e-runner $1'")
+# log_dump <file> <start time, not used> <end marker>: waits until the reader's file has the end marker (a file
+# event) or the reader ends (a process event: failure), then copies the file.
+log_dump() {
+    python3 -I "$HERE/lib/assert-log.py" wait "$LOG_FILE" 0 "$3" "$LOG_READER_PID" > /dev/null 2> "$1.err" || return 1
+    cp "$LOG_FILE" "$1"
 }
+
+# Android reads the whole buffer each time; no start time.
+marker_time() { :; }
+
+# runner_log <text>: writes one line `e2e-runner <text>` into the device log (tag ReactNativeJS; the device's shell
+# gets the text quoted).
 runner_log() {
-    runner_log_argv "$1"
-    "${RUNNER_ARGV[@]}"
+    adb_device shell log -t ReactNativeJS -p i "'e2e-runner $1'"
 }
 
-# The device has its own process ids; the end of the app shows in the stream (APP_END_PATTERN) instead.
-app_pid() { :; }
+# The process id of the running app on the device, or nothing.
+app_pid() {
+    adb_device shell pidof "$APP_ID" | tr -d '\r'
+}
 
 appearance() {
     local night=no

@@ -6,8 +6,10 @@
 BINARY="$HERE/bin/Fixture-release.app"
 RECORD="$BINARY.record"
 IOS_DEVICE_NAME="${FERROBASE_E2E_IOS_DEVICE:-iPhone 17 Pro Max}"
-# iOS has no log line for the end of the app: the runner watches the app's process (app_pid).
+# iOS has no log line for the end of the app: the runner asks whether the app's process still runs (app_pid).
 APP_END_PATTERN=
+# A fatal error of the app (the log has only the app's process and the runner's markers).
+APP_FATAL='FATAL'
 
 platform_tools() {
     command -v xcrun > /dev/null || fail_setup "xcrun not found: install Xcode"
@@ -97,24 +99,28 @@ install_clean() {
     xcrun simctl install "$DEVICE" "$INSTALL_APP"
 }
 
-# The app's log lines: console.error is os_log with subsystem com.facebook.react.log. The process name is the
-# binary's name, Fixture (as the spike app's: do not run that app at the same time). The runner's own markers come
-# from the simulator's `syslog` tool (runner_log).
-stream_start() {
-    xcrun simctl spawn "$DEVICE" log stream --style compact --level info \
+# log_dump <file> <start time> <end marker, not used>: the app's lines and the runner's markers from the simulator's log store, from the
+# start time (YYYY-MM-DD HH:MM:SS, a lower bound only: the runner cuts the window at its markers). The app's lines
+# are console.error, which React Native writes with os_log at the error level (subsystem com.facebook.react.log):
+# the store keeps that level (`log show` without --info/--debug). The process name is the binary's name, Fixture (as
+# the spike app's: do not run that app at the same time). The runner's markers come from the simulator's `syslog`
+# tool (runner_log) at the notice (default) level, which the store also keeps.
+log_reader_start() { :; }
+log_reader_stop() { :; }
+log_dump() {
+    xcrun simctl spawn "$DEVICE" log show --style compact --start "$2" \
         --predicate 'process == "Fixture" OR (process == "syslog" AND eventMessage BEGINSWITH "e2e-runner ")' \
-        > "$1" 2> "$1.err" &
-    STREAM_PID=$!
+        > "$1" 2> "$1.err"
 }
 
-# runner_log_argv <text>: sets RUNNER_ARGV to the command that writes one line `e2e-runner <text>` into the device
-# log, which the stream shows after the lines that the app wrote before it.
-runner_log_argv() {
-    RUNNER_ARGV=(xcrun simctl spawn "$DEVICE" syslog -s -l notice "e2e-runner $1")
+# marker_time <dump file> <marker>: the store's own time of the marker line, to the second.
+marker_time() {
+    grep -m1 -F "$2" "$1" | cut -c1-19
 }
+
+# runner_log <text>: writes one line `e2e-runner <text>` into the device log.
 runner_log() {
-    runner_log_argv "$1"
-    "${RUNNER_ARGV[@]}"
+    xcrun simctl spawn "$DEVICE" syslog -s -l notice "e2e-runner $1"
 }
 
 # The host process id of the running app (a simulator app is a process of the Mac), or nothing.
