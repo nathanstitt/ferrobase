@@ -418,8 +418,16 @@ pub(crate) fn asset_module(app: &Path, file: &Path, platform: Platform) -> Resul
         if bytes.is_empty() {
             return Err(fail(first, "the image is an empty file".into()));
         }
-        let (width, height) = image_size(&requested.kind.to_ascii_lowercase(), bytes).ok_or_else(|| {
-            fail(first, "cannot read the size of the image: it is no PNG, JPEG, GIF or WebP file that the build can read, and React Native needs the size to lay the image out".into())
+        let kind = requested.kind.to_ascii_lowercase();
+        let (width, height) = image_size(&kind, bytes).ok_or_else(|| {
+            let reason = if has_size_reader(&kind) {
+                format!("cannot read the size of the image: it is no {SIZE_READ_TYPES} file that the build can read, and React Native needs the size to lay the image out")
+            } else {
+                format!(
+                    "the image type {kind} is not supported on native: the build reads the size of {SIZE_READ_TYPES} files only, and React Native needs the size to lay the image out"
+                )
+            };
+            fail(first, reason)
         })?;
         if width == 0 || height == 0 {
             return Err(fail(first, format!("the image has the size {width}×{height}; React Native would lay it out with no area")));
@@ -468,11 +476,21 @@ type SizeParser = fn(&[u8]) -> Option<(u32, u32)>;
 /// The width and height of an image of the type `kind` (lower case): the parser of the type first,
 /// then the others, as Metro does for a file whose extension does not match its format.
 fn image_size(kind: &str, bytes: &[u8]) -> Option<(u32, u32)> {
-    let parsers: [(&[&str], SizeParser); 5] =
-        [(&["png"], png_size), (&["jpg", "jpeg"], jpeg_size), (&["gif"], gif_size), (&["webp"], webp_size), (&["bmp"], bmp_size)];
-    let own = parsers.iter().find(|(kinds, _)| kinds.contains(&kind)).map(|(_, parse)| *parse);
+    let own = SIZE_PARSERS.iter().find(|(kinds, _)| kinds.contains(&kind)).map(|(_, parse)| *parse);
     own.and_then(|parse| parse(bytes))
-        .or_else(|| parsers.iter().filter(|(kinds, _)| !kinds.contains(&kind)).find_map(|(_, parse)| parse(bytes)))
+        .or_else(|| SIZE_PARSERS.iter().filter(|(kinds, _)| !kinds.contains(&kind)).find_map(|(_, parse)| parse(bytes)))
+}
+
+/// The image types whose size the build reads, each with its reader.
+const SIZE_PARSERS: [(&[&str], SizeParser); 5] =
+    [(&["png"], png_size), (&["jpg", "jpeg"], jpeg_size), (&["gif"], gif_size), (&["webp"], webp_size), (&["bmp"], bmp_size)];
+
+/// [`SIZE_PARSERS`] as the errors name them.
+const SIZE_READ_TYPES: &str = "PNG, JPEG, GIF, WebP or BMP";
+
+/// Whether the build has a size reader for the image type `kind` (lower case).
+fn has_size_reader(kind: &str) -> bool {
+    SIZE_PARSERS.iter().any(|(kinds, _)| kinds.contains(&kind))
 }
 
 fn be32(bytes: &[u8], at: usize) -> Option<u32> {

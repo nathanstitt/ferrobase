@@ -410,6 +410,28 @@ async fn asset_with_an_unreadable_size_fails_with_its_name() {
     }
 }
 
+/// The size error names the types whose size the build reads; an image type with no such reader (SVG) is not
+/// supported on native, and the error says so.
+#[tokio::test]
+async fn size_errors_name_the_types_that_the_build_reads() {
+    let work = tempfile::tempdir().unwrap();
+    let file = "lib/media/broken.png";
+    let app_dir = app(work.path(), &[("image", &format!("../{file}"))], &[(file, b"not an image".to_vec())]);
+    let error = build(&app_dir, &work.path().join("out"), &options(Platform::Ios)).await.unwrap_err();
+    assert!(error.to_string().contains("PNG, JPEG, GIF, WebP or BMP"), "{error}");
+
+    let work = tempfile::tempdir().unwrap();
+    let file = "lib/media/logo.svg";
+    let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"/>".to_vec();
+    let app_dir = app(work.path(), &[("image", &format!("../{file}"))], &[(file, svg)]);
+    let error = build(&app_dir, &work.path().join("out"), &options(Platform::Android)).await.unwrap_err();
+    assert_eq!(error.code(), "native_asset", "{error}");
+    let text = error.to_string();
+    for part in ["logo.svg", "svg", "not supported on native", "PNG, JPEG, GIF, WebP or BMP"] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+}
+
 #[tokio::test]
 async fn scale_files_are_listed() {
     let work = tempfile::tempdir().unwrap();
