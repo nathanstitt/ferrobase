@@ -24,6 +24,13 @@ interface Frame {
     limit?: number
 }
 
+/** What `untilNoneCollectable` reads of a live query collection. */
+interface Collectable {
+    readonly subscriberCount: number
+    readonly status: string
+    on(event: 'status:change', listener: () => void): () => void
+}
+
 /** The frames of one socket: what the client sent and what it received, in order. */
 interface SocketLog {
     sent: Frame[]
@@ -73,6 +80,8 @@ describe('reconnect by sequence number on the real server', () => {
     const connections: Connection[] = []
     let sockets: SocketLog[] = []
     let reports: FerrobaseError[] = []
+    // The ends of the subscriptions that keep the views of a test live (`mounted`).
+    const mounts: (() => void)[] = []
 
     beforeEach(async () => {
         sockets = []
@@ -82,6 +91,9 @@ describe('reconnect by sequence number on the real server', () => {
     })
 
     afterEach(async () => {
+        for (const unmount of mounts.splice(0)) {
+            unmount()
+        }
         for (const connection of connections.splice(0)) {
             connection.close()
         }
@@ -128,21 +140,36 @@ describe('reconnect by sequence number on the real server', () => {
         return connection
     }
 
+    /**
+     * The view with a subscriber until the end of the test, as a mounted component has one. TanStack DB cleans up a live
+     * query that has no subscriber `gcTime` (5 s) after its preload, and its subscriptions end with it: in a gap of the
+     * socket, with no `unsub`, so that the next `ready` does not send them again. A test's own gaps must not decide that.
+     */
+    function mounted<T extends { subscribeChanges(callback: () => void): { unsubscribe(): void } }>(view: T): T {
+        const subscription = view.subscribeChanges(() => {})
+        mounts.push(() => subscription.unsubscribe())
+        return view
+    }
+
     /** Alice's views: every note, the public notes, and the first five by title. */
     function views(connection: Connection) {
         const notes = createCollection(ferrobaseCollection({ connection, package: 'notes', collection: schema.notes }))
-        const all = createLiveQueryCollection((q) => q.from({ note: notes }).orderBy(({ note }) => note.id))
-        const publicNotes = createLiveQueryCollection((q) =>
-            q
-                .from({ note: notes })
-                .where(({ note }) => eq(note.private, false))
-                .orderBy(({ note }) => note.id)
+        const all = mounted(createLiveQueryCollection((q) => q.from({ note: notes }).orderBy(({ note }) => note.id)))
+        const publicNotes = mounted(
+            createLiveQueryCollection((q) =>
+                q
+                    .from({ note: notes })
+                    .where(({ note }) => eq(note.private, false))
+                    .orderBy(({ note }) => note.id)
+            )
         )
-        const firstFive = createLiveQueryCollection((q) =>
-            q
-                .from({ note: notes })
-                .orderBy(({ note }) => note.title)
-                .limit(5)
+        const firstFive = mounted(
+            createLiveQueryCollection((q) =>
+                q
+                    .from({ note: notes })
+                    .orderBy(({ note }) => note.title)
+                    .limit(5)
+            )
         )
         const shown = () => ({
             all: all.toArray.map((row) => `${row.id}:${row.title}:${row.private}`),
@@ -166,6 +193,39 @@ describe('reconnect by sequence number on the real server', () => {
         return log.sent
             .filter((frame) => frame.t === 'sub' && frame.since !== undefined)
             .map((sub) => ({ sub, answer: log.received.find((frame) => (frame.t === 'delta' || frame.t === 'snapshot' || frame.t === 'error') && (frame.sub ?? frame.id) === sub.id)?.t }))
+    }
+
+    /** Every frame of every socket, each as a short summary, for a failure message. */
+    function frames(): string {
+        return JSON.stringify(sockets.map((socket) => [...socket.sent.map((frame) => summary('>', frame)), ...socket.received.map((frame) => summary('<', frame))]))
+    }
+
+    /** The `resumed` of the next `ready` of the connection. */
+    function nextReady(connection: Connection): Promise<boolean> {
+        const listen = connection.onReady
+        if (!listen) throw new Error('the connection has no onReady')
+        return new Promise((resolve) => {
+            const stop = listen((resumed) => {
+                stop()
+                resolve(resumed)
+            })
+        })
+    }
+
+    /** Resolves when TanStack DB can collect none of `views`: each has a subscriber, or it was cleaned up already. */
+    function untilNoneCollectable(views: readonly Collectable[]): Promise<void> {
+        const done = () => views.every((view) => view.subscriberCount > 0 || view.status === 'cleaned-up')
+        if (done()) return Promise.resolve()
+        return new Promise((resolve) => {
+            const stops = views.map((view) =>
+                view.on('status:change', () => {
+                    if (done()) {
+                        for (const stop of stops) stop()
+                        resolve()
+                    }
+                })
+            )
+        })
     }
 
     /** Every moment of the store, as the set of its ids after each change. */
@@ -245,12 +305,18 @@ describe('reconnect by sequence number on the real server', () => {
         await waitFor(() => bob.status() === 'open', 'bob to reconnect')
         await bob.write([{ op: 'delete', collection: 'notes/notes', id: testId('n18') }])
         await bob.write(insertOps([note('x1', 'bob', { title: 'aa' })]))
+        // The gap lasts until TanStack DB could have collected each view (a view with no subscriber goes `gcTime` after
+        // its preload): a slow restart makes a gap that long, and a view that goes in the gap is not resumed.
+        await untilNoneCollectable([mine.all, mine.publicNotes, mine.firstFive])
+        const resumedReady = nextReady(alice)
         proxy.release()
 
-        await waitFor(() => alice.status() === 'open', 'alice to reconnect')
+        expect(await resumedReady).toBe(true)
         const last = sockets.at(-1)
         if (!last) throw new Error('no socket')
-        await waitFor(() => resumedAnswers(last).length === liveSubs && resumedAnswers(last).every(({ answer }) => answer !== undefined), 'the answers of the resumed subscriptions')
+        // The connection sends every `sub` of the ready before it calls the ready's listeners.
+        expect(resumedAnswers(last).length, frames()).toBe(liveSubs)
+        await waitFor(() => resumedAnswers(last).every(({ answer }) => answer !== undefined), () => `the answers of the resumed subscriptions: ${frames()}`)
         expect(resumedAnswers(last).map(({ answer }) => answer)).toEqual(resumedAnswers(last).map(() => 'delta'))
         await waitFor(() => mine.shown().firstFive.join(' ') === 'a aa c d e', `the window to show "a aa c d e" (it shows "${mine.shown().firstFive.join(' ')}")`)
         await waitFor(() => !mine.notes.isLoadingSubset, 'the loads to settle')
@@ -301,7 +367,7 @@ describe('reconnect by sequence number on the real server', () => {
         await dave.write([op('tasks', { id: testId('t1'), project: testId('p1'), title: 'First' }), op('tasks', { id: testId('t2'), project: testId('p1'), title: 'Second' })])
         const alice = aliceThroughProxy()
         const tasks = createCollection(ferrobaseCollection({ connection: alice, package: 'rules', collection: rules.tasks }))
-        const all = createLiveQueryCollection((q) => q.from({ task: tasks }).orderBy(({ task }) => task.id))
+        const all = mounted(createLiveQueryCollection((q) => q.from({ task: tasks }).orderBy(({ task }) => task.id)))
         await all.preload()
         const ids = () => all.toArray.map((row) => row.id).join(' ')
         await waitFor(() => ids() === [testId('t1'), testId('t2')].join(' '), 'alice to hold t1 and t2')
@@ -329,7 +395,7 @@ describe('reconnect by sequence number on the real server', () => {
         await bob.write(insertOps(twentyNotes()))
         const alice = aliceThroughProxy()
         const notes = createCollection(ferrobaseCollection({ connection: alice, package: 'notes', collection: schema.notes }))
-        const all = createLiveQueryCollection((q) => q.from({ note: notes }))
+        const all = mounted(createLiveQueryCollection((q) => q.from({ note: notes })))
         await all.preload()
         await waitFor(() => all.toArray.length === 20, 'alice to hold every note')
 

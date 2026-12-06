@@ -1,11 +1,12 @@
 import type { Row } from '../src/index.ts'
 
-/** Waits for a condition, and fails with a message at the deadline. */
-export async function waitFor(condition: () => boolean, what: string, deadlineMs = 15_000): Promise<void> {
+/** Waits for a condition, and fails with a message at the deadline. A function `what` is called at the deadline, so that
+ * the message can tell the state of that time. */
+export async function waitFor(condition: () => boolean, what: string | (() => string), deadlineMs = 15_000): Promise<void> {
     const end = Date.now() + deadlineMs
     while (!condition()) {
         if (Date.now() > end) {
-            throw new Error(`Timed out after ${deadlineMs} ms waiting for: ${what}`)
+            throw new Error(`Timed out after ${deadlineMs} ms waiting for: ${typeof what === 'string' ? what : what()}`)
         }
         await new Promise((r) => setTimeout(r, 10))
     }
