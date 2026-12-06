@@ -270,6 +270,7 @@ fn the_native_build_does_not_depend_on_the_order_of_its_modules() {
                 cancel: Cancel::new(),
                 react_compiler: ferrobase_build::ReactCompiler::FromApp,
                 cache: None,
+                watch: ferrobase_build::CompileWatch::default(),
             };
             let mut outputs = Vec::new();
             for order in orders(&routes) {

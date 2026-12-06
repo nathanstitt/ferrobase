@@ -25,7 +25,7 @@ mod tailwind;
 mod uniwind;
 mod web;
 
-pub use diagnostic::Diagnostic;
+pub use diagnostic::{Diagnostic, hides_text, printable};
 pub use env::{BuildEnv, PUBLIC_PREFIX, process_environment};
 pub use error::{BuildError, FailedBuild};
 pub use fingerprint::{Fingerprint, NativePackage, fingerprint};
@@ -34,7 +34,7 @@ pub use output::{
     read_manifest,
 };
 pub use quickjs::{MEMORY_LIMIT, ScriptError};
-pub use react_compiler::{FailedFile, FunctionDiagnostic, ReactCompilerReport, SkippedFunction};
+pub use react_compiler::{CompileWatch, FailedFile, FunctionDiagnostic, ReactCompilerReport, SLOW_COMPILE, SkippedFunction};
 pub use routes::{Route, RouteKind, RouteScan, route_table_module, scan_routes};
 pub use schema_bundle::{build_schema_bundle, build_schema_bundle_at};
 pub use server_bundle::build_server_bundle;
@@ -75,6 +75,7 @@ pub async fn uniwind_native_module_for_tests(app: &std::path::Path, platform: Pl
         cancel: Cancel::new(),
         react_compiler: ReactCompiler::FromApp,
         cache: None,
+        watch: CompileWatch::default(),
     };
     native::bundle_native(app, &options, &[], &mut error::Collected::default())
         .await?
@@ -113,6 +114,7 @@ pub async fn uniwind_resolutions_for_tests(
         cancel: Cancel::new(),
         react_compiler,
         cache: None,
+        watch: CompileWatch::default(),
     };
     Ok(native::bundle_native(app, &options, &[], &mut error::Collected::default()).await?.uniwind_resolutions)
 }

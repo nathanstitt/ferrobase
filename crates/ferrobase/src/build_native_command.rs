@@ -14,7 +14,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use ferrobase_build::{Bytecode, Cancel, Diagnostic, HermesCompiler, NativeOptions, NativeOutput, Platform};
+use ferrobase_build::{Bytecode, Cancel, CompileWatch, Diagnostic, HermesCompiler, NativeOptions, NativeOutput, Platform};
 
 use crate::build_command::{
     BuildFailure, Interrupt, Limits, Step, diagnostic_line, json_line, react_compiler_json, react_compiler_option, react_compiler_text,
@@ -94,6 +94,7 @@ async fn run_with(args: &BuildNativeArgs, compiler: Option<HermesCompiler>, inte
         }
     };
     let cancel = Cancel::new();
+    let watch = CompileWatch::default();
     let options = NativeOptions {
         platform: args.platform,
         minify: args.minify,
@@ -103,13 +104,14 @@ async fn run_with(args: &BuildNativeArgs, compiler: Option<HermesCompiler>, inte
         cancel: cancel.clone(),
         react_compiler: react_compiler_option(args.react_compiler),
         cache: args.cache.clone(),
+        watch: watch.clone(),
     };
     let (app, out) = (args.app.clone(), args.out.clone());
     let task = async move { ferrobase_build::build_native_with_report(&app, &out, &options).await.map_err(BuildFailure::of) };
     // The build crate reports no finer step, so a limit names this one.
     let step: Step = Arc::new(Mutex::new("building the native bundle"));
     let limits = Limits { time: time_limit(args.time_limit_seconds), memory_mb: None, interrupt: Some(interrupt) };
-    match run_limited(limits, &step, &cancel, task).await {
+    match run_limited(limits, &step, &cancel, &watch, task).await {
         Ok(output) => render_output(args, &output),
         Err(failure) => render_failure(args.json, &failure),
     }

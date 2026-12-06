@@ -175,3 +175,27 @@ fn each_json_condition_of_the_readme_is_read_by_the_server() {
         }
     }
 }
+
+/// The README names each code, flag, key and directive of React Compiler that a user reads in a message or writes.
+#[test]
+fn the_readme_names_each_react_compiler_code_and_option() {
+    let readme = std::fs::read_to_string(format!("{ROOT}/README.md")).unwrap();
+    for text in [
+        "`react_compiler_config`",
+        "`react_compiler_react_version`",
+        "`react_compiler_other_react`",
+        "`cache_dir_invalid`",
+        "`react_compiler_failed`",
+        "`react_compiler_cache`",
+        "`react_compiler_restart`",
+        "`--no-react-compiler`",
+        "`--cache <dir>`",
+        "\"reactCompiler\": false",
+        "\"use no memo\"",
+        "### React Compiler\n",
+        "React Compiler: still compiling",
+    ] {
+        assert!(readme.contains(text), "the README does not name {text}");
+    }
+    assert!(readme.contains("oxc_react_compiler"), "the README does not name the compiler crate");
+}

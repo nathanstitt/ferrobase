@@ -15,7 +15,9 @@ use std::{
     time::Duration,
 };
 
-use ferrobase_build::{BuildError, BuildManifest, BuildOptions, Cancel, Diagnostic, FailedBuild, ReactCompilerReport, SourceMaps};
+use ferrobase_build::{
+    BuildError, BuildManifest, BuildOptions, Cancel, CompileWatch, Diagnostic, FailedBuild, ReactCompilerReport, SourceMaps,
+};
 
 use crate::{app::App, memory, migrate::Outcome};
 
@@ -113,26 +115,17 @@ pub(crate) fn react_compiler_json(report: &ReactCompilerReport) -> serde_json::V
     value
 }
 
-/// `text` with each control character (C0, DEL and C1) escaped as Rust writes it (`\r`, `\u{1b}`): a text line of
-/// the commands holds names and messages from the app's files, which must not move the cursor or change the terminal.
-pub(crate) fn printable(text: &str) -> String {
-    text.chars().fold(String::with_capacity(text.len()), |mut out, c| {
-        if c.is_control() {
-            out.extend(c.escape_default());
-        } else {
-            out.push(c);
-        }
-        out
-    })
-}
+pub use ferrobase_build::printable;
 
-/// `value` as one line of JSON. The serialiser escapes the C0 characters in a string; this line also escapes DEL and
-/// the C1 characters (`\u007f`, `\u009b`), which JSON lets pass, so that no control character of the build data
-/// reaches the terminal. A parser reads the same text.
-pub(crate) fn json_line(value: &serde_json::Value) -> String {
-    // Outside its strings, the serialiser writes no control character, so each one here is inside a string.
+/// `value` as one line of JSON. The serialiser escapes the C0 characters in a string; this line also escapes DEL, the
+/// C1 characters and the format characters of [`ferrobase_build::hides_text`] (for example `\u007f` and `\u009b`),
+/// which JSON lets pass, so that no such character of the build data reaches the terminal. A parser reads the same text.
+#[must_use]
+pub fn json_line(value: &serde_json::Value) -> String {
+    // Outside its strings, the serialiser writes none of these characters, so each one here is inside a string. Each
+    // one is in the Basic Multilingual Plane, so four hex digits hold it.
     let mut line = value.to_string().chars().fold(String::new(), |mut out, c| {
-        if c.is_control() {
+        if ferrobase_build::hides_text(c) {
             out.push_str(&format!("\\u{:04x}", u32::from(c)));
         } else {
             out.push(c);
@@ -281,7 +274,9 @@ pub async fn build(args: &BuildArgs) -> Result<BuildReport, BuildFailure> {
     let limits = Limits { time: time_limit(args.time_limit_seconds), memory_mb: args.max_memory_mb, interrupt: None };
     let step: Step = Arc::new(Mutex::new("loading the app"));
     let cancel = Cancel::new();
-    let output = run_limited(limits, &step, &cancel, steps(args.clone(), step.clone(), cancel.clone())).await?;
+    let watch = CompileWatch::default();
+    let task = steps(args.clone(), step.clone(), cancel.clone(), watch.clone());
+    let output = run_limited(limits, &step, &cancel, &watch, task).await?;
     Ok(BuildReport {
         out: args.out.clone(),
         manifest: output.manifest,
@@ -310,6 +305,7 @@ pub(crate) async fn run_limited<T: Send + 'static>(
     limits: Limits,
     step: &Step,
     cancel: &Cancel,
+    watch: &CompileWatch,
     task: impl Future<Output = Result<T, BuildFailure>> + Send + 'static,
 ) -> Result<T, BuildFailure> {
     let limit_bytes = match limits.memory_mb {
@@ -378,23 +374,26 @@ pub(crate) async fn run_limited<T: Send + 'static>(
     task.abort();
     let _ = tokio::time::timeout(UNWIND_GRACE, &mut task).await;
     let step_name = current_step(step);
+    // A compile of one file can take minutes (deep nesting): the files that were still compiling tell which.
+    let running = watch.running();
+    let compiling = if running.is_empty() { String::new() } else { format!("; React Compiler was still compiling {}", running.join(", ")) };
     Err(match stopped {
         Some(Stopped::Memory) => BuildFailure::one(Diagnostic::new(
             "memory_limit",
             format!(
-                "the build was stopped while {step_name}: the process used more than the memory limit of {} MB (--max-memory, a soft limit checked every {} ms); the output is as it was",
+                "the build was stopped while {step_name}: the process used more than the memory limit of {} MB (--max-memory, a soft limit checked every {} ms); the output is as it was{compiling}",
                 limits.memory_mb.unwrap_or(0),
                 MEMORY_SAMPLE.as_millis()
             ),
         )),
         Some(Stopped::Signal(name)) => BuildFailure::one(Diagnostic::new(
             "interrupted",
-            format!("the build was stopped while {step_name}: the process got {name}; the output is as it was"),
+            format!("the build was stopped while {step_name}: the process got {name}; the output is as it was{compiling}"),
         )),
         _ => BuildFailure::one(Diagnostic::new(
             "time_limit",
             format!(
-                "the build was stopped while {step_name}: it ran longer than the time limit of {} s (--time-limit); the output is as it was",
+                "the build was stopped while {step_name}: it ran longer than the time limit of {} s (--time-limit); the output is as it was{compiling}",
                 time_limit.map_or(0.0, |l| l.as_secs_f64())
             ),
         )),
@@ -402,7 +401,7 @@ pub(crate) async fn run_limited<T: Send + 'static>(
 }
 
 /// The steps: the schemas, the server code, the web app.
-async fn steps(args: BuildArgs, step: Step, cancel: Cancel) -> Result<ferrobase_build::WebOutput, BuildFailure> {
+async fn steps(args: BuildArgs, step: Step, cancel: Cancel, watch: CompileWatch) -> Result<ferrobase_build::WebOutput, BuildFailure> {
     tracing::info!("loading the app");
     let app = App::load(&args.app).await.map_err(|e| failure_of(&e, "app_invalid"))?;
     set_step(&step, "building the server code");
@@ -418,6 +417,7 @@ async fn steps(args: BuildArgs, step: Step, cancel: Cancel) -> Result<ferrobase_
         cancel,
         react_compiler: react_compiler_option(args.react_compiler),
         cache: args.cache.clone(),
+        watch,
     };
     ferrobase_build::build_web_with_report(&app.dir, &args.out, &options).await.map_err(BuildFailure::of)
 }
@@ -537,6 +537,29 @@ mod tests {
         }
     }
 
+    /// A limit that stops a build names each file whose React Compiler compile was still running: one file can take
+    /// minutes (deep nesting), and the step alone does not tell which one. With no such file, the message is as before.
+    #[tokio::test]
+    async fn a_time_limit_names_the_files_that_react_compiler_was_compiling() {
+        let step: Step = Arc::new(Mutex::new("building the web app"));
+        let watch = ferrobase_build::CompileWatch::default();
+        let limits = || Limits { time: Some(Duration::from_millis(1)), ..Limits::default() };
+        let stopped = |failure: BuildFailure| failure.errors.into_iter().next().map(|e| (e.code, e.message)).unwrap();
+
+        let deep = watch.begin_for_tests("app/deep.tsx");
+        let other = watch.begin_for_tests("packages/notes/b.tsx");
+        let failure = run_limited::<()>(limits(), &step, &Cancel::new(), &watch, std::future::pending()).await.unwrap_err();
+        let (code, message) = stopped(failure);
+        assert_eq!(code, "time_limit");
+        assert!(message.starts_with("the build was stopped while building the web app: "), "{message}");
+        assert!(message.ends_with("; React Compiler was still compiling app/deep.tsx, packages/notes/b.tsx"), "{message}");
+
+        drop((deep, other));
+        let failure = run_limited::<()>(limits(), &step, &Cancel::new(), &watch, std::future::pending()).await.unwrap_err();
+        let (_, message) = stopped(failure);
+        assert!(!message.contains("React Compiler"), "{message}");
+    }
+
     #[test]
     fn a_failure_with_no_diagnostic_gives_a_fallback_and_no_panic() {
         let outcome = render_failure(true, &BuildFailure::default());
@@ -619,5 +642,33 @@ mod tests {
         assert_eq!(value["reactCompiler"]["skipped"][0]["name"], bad);
         assert_eq!(value["warnings"][0]["file"], format!("app/{bad}.tsx"));
         assert_eq!(value["error"]["message"], format!("failed {bad}"));
+    }
+
+    /// The format characters that change the order of a line or hide text (the bidi controls U+061C, U+200E,
+    /// U+200F, U+202A to U+202E, U+2066 to U+2069, and the zero-width characters U+200B to U+200D, U+2060 to
+    /// U+2064, U+FEFF) are escaped in the text and in the JSON line: a file named `app/x\u{202E}xst.tsx` must not
+    /// show as another name in a build log.
+    #[test]
+    fn format_characters_that_reorder_or_hide_text_are_escaped() {
+        let hidden: Vec<char> = [0x061C, 0x200B, 0x200C, 0x200D, 0x200E, 0x200F]
+            .into_iter()
+            .chain(0x202A..=0x202E)
+            .chain(0x2060..=0x2064)
+            .chain(0x2066..=0x2069)
+            .chain([0xFEFF])
+            .filter_map(char::from_u32)
+            .collect();
+        for c in &hidden {
+            let text = format!("app/x{c}y.tsx");
+            assert_eq!(printable(&text), format!("app/x\\u{{{:x}}}y.tsx", u32::from(*c)), "U+{:04X}", u32::from(*c));
+            let json = json_line(&serde_json::json!({ "file": text }));
+            assert_eq!(json, format!("{{\"file\":\"app/x\\u{:04x}y.tsx\"}}\n", u32::from(*c)), "U+{:04X}", u32::from(*c));
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&json).unwrap()["file"], text);
+        }
+        // Other text outside ASCII stays as it is.
+        assert_eq!(printable("app/é-日本-\u{1F600}.tsx"), "app/é-日本-\u{1F600}.tsx");
+        let spoof = Diagnostic::new("e", "failed").in_file("app/x\u{202E}xst.tsx");
+        let outcome = render_failure(false, &BuildFailure::one(spoof));
+        assert_eq!(outcome.stderr, "error: app/x\\u{202e}xst.tsx: failed\n");
     }
 }

@@ -32,6 +32,12 @@
 //! each compile runs on its own thread with a stack of [`COMPILE_STACK`] bytes, and the hook waits for it.
 //! The memory of a stack is reserved, and only the pages that the compiler uses are touched.
 //!
+//! **Slow compiles.** The time of one compile grows very fast with the depth of nested closures, and a thread cannot
+//! be stopped from outside. While a compile runs, the build's [`CompileWatch`] has its file: a compile that runs
+//! longer than the watch's threshold ([`SLOW_COMPILE`]) gives one log line at `warn` for the file, and a caller that
+//! stops the build (a time limit) can name the files that were still compiling. A file with a file-level
+//! `"use no memo"` is not given to the compiler (the crate's "Known limits of the port").
+//!
 //! **The report.** Each file that the step reads is compiled, unchanged, already compiled (it imports the
 //! memo cache function: the compiler reads none of its functions) or failed. A function that the compiler did
 //! not compile is in the report with its place and reasons, also one that the port skips with no diagnostic
@@ -51,6 +57,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
+    time::Instant,
 };
 
 use cache::{Cache, Entry};
@@ -65,8 +72,10 @@ use oxc::{
     span::SourceType,
     syntax::module_record::{ExportExportName, ExportImportName},
 };
+pub use watch::{CompileWatch, SLOW_COMPILE};
 
 pub(crate) mod cache;
+pub(crate) mod watch;
 
 use crate::diagnostic::Diagnostic;
 use crate::error::BuildError;
@@ -723,6 +732,8 @@ pub(crate) struct Step {
     cache: Option<Arc<Cache>>,
     /// The bounds of the compiler's counters: [`Bounds::SAFE`]; a test gives low ones.
     bounds: Bounds,
+    /// The compiles that run now, and the report of a slow one.
+    watch: CompileWatch,
     tally: Mutex<Tally>,
 }
 
@@ -788,8 +799,14 @@ impl Step {
             react_of_dir: Mutex::new(BTreeMap::new()),
             cache,
             bounds,
+            watch: CompileWatch::default(),
             tally: Mutex::new(Tally::default()),
         })
+    }
+
+    /// The step with the watch `watch` of the build, which the caller reads (see [`CompileWatch`]).
+    pub(crate) fn watched(self, watch: &CompileWatch) -> Self {
+        Self { watch: watch.clone(), ..self }
     }
 
     /// The step with the bounds `bounds` in place of [`Bounds::SAFE`].
@@ -941,7 +958,7 @@ impl Step {
     /// it has the entry, else from the compiler (and then into the cache). See [`cache`] for what an entry holds.
     fn outcome(&self, file: &str, code: &str) -> Outcome {
         let input = Input { name: file, source: code, map: self.map, options: self.build.options() };
-        let compile = || compile_on_own_stack(&self.bounds, &input).unwrap_or_else(|reason| Outcome::Failed { reason });
+        let compile = || compile_on_own_stack(&self.bounds, &input, &self.watch).unwrap_or_else(|reason| Outcome::Failed { reason });
         let Some(cache) = &self.cache else { return compile() };
         let key = cache::key(&cache::VERSIONS, &self.build.key_text(), file, self.map, code);
         if let Some(outcome) = cache.get(&key).and_then(Entry::outcome) {
@@ -955,7 +972,7 @@ impl Step {
         }
         self.tally.lock().unwrap_or_else(PoisonError::into_inner).cache_misses += 1;
         cache.compiled(&key);
-        match compile_on_own_stack(&self.bounds, &input) {
+        match compile_on_own_stack(&self.bounds, &input, &self.watch) {
             // `Entry::new` keeps no outcome outside the safe range (`LIMIT_REASON`): the process writes no entry.
             Ok(outcome) => {
                 if let Some(entry) = Entry::new(&key, &outcome) {
@@ -1022,17 +1039,21 @@ impl Step {
     }
 }
 
-/// Runs the compiler on a thread with a stack of [`COMPILE_STACK`] bytes, and waits for it. An error when the thread
-/// did not start or did not end: that is no result of the compiler (the cache does not keep it).
-fn compile_on_own_stack(bounds: &Bounds, input: &Input<'_>) -> Result<Outcome, String> {
+/// Runs the compiler on a thread with a stack of [`COMPILE_STACK`] bytes, and waits for it. While it runs, `watch` has
+/// the file, and reports it when the compile is slow. An error when the thread did not start or ended with no result:
+/// that is no result of the compiler (the cache does not keep it).
+fn compile_on_own_stack(bounds: &Bounds, input: &Input<'_>, watch: &CompileWatch) -> Result<Outcome, String> {
+    let _running = watch.begin(input.name);
+    let started = Instant::now();
     std::thread::scope(|scope| {
-        let worker = std::thread::Builder::new()
-            .name("react-compiler".into())
-            .stack_size(COMPILE_STACK)
-            .spawn_scoped(scope, || compile_within(bounds, input));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = std::thread::Builder::new().name("react-compiler".into()).stack_size(COMPILE_STACK).spawn_scoped(scope, move || {
+            // The receiver waits until the result comes or the thread ends.
+            let _ = sender.send(compile_within(bounds, input));
+        });
         match worker {
             // The compiler's guard catches a panic, so the thread ends with an outcome.
-            Ok(handle) => handle.join().map_err(|_| "the compiler thread stopped".to_string()),
+            Ok(_) => watch.wait(input.name, started, &receiver).ok_or_else(|| "the compiler thread stopped".to_string()),
             Err(error) => Err(format!("cannot start the compiler's thread: {error}")),
         }
     })

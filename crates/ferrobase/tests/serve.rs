@@ -845,6 +845,29 @@ fn serve_stops_on_a_web_build_error_and_names_the_file() {
     }
 }
 
+/// A web build error of `serve` names an import with an escape sequence and a right-to-left override. The `error:`
+/// line has both escaped, and no line of stderr has them raw.
+#[test]
+fn serve_escapes_the_control_and_format_characters_of_a_build_error() {
+    let app = example_copy();
+    let index = std::fs::read_to_string(Path::new(EXAMPLE).join("app/index.tsx")).unwrap();
+    let page = format!("import missingFile from './no\u{1b}[31m\u{202e}-file'\n{index}\nexport const probe = missingFile\n");
+    std::fs::write(app.path().join("app/index.tsx"), page).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let output = ferrobase(&["serve", "--app", app.path().to_str().unwrap(), "--data", data.path().to_str().unwrap(), "--port", "0"])
+        .arg("--insecure-dev-auth")
+        .args(dev_users())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.lines().any(|l| l.starts_with("error: ") && l.contains(r"./no\u{1b}[31m\u{202e}-file")),
+        "no escaped error line in: {stderr}"
+    );
+    assert!(!stderr.contains('\u{1b}') && !stderr.contains('\u{202e}'), "a raw character in: {stderr:?}");
+}
+
 #[test]
 fn build_stops_on_a_web_build_error_and_names_the_file() {
     for (case, page, needles) in broken_index_pages() {

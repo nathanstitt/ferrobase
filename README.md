@@ -84,12 +84,75 @@ By default the build writes no source map, and no file has a `sourceMappingURL` 
 
 In a file that React Compiler changed, the map gives each part of the code the place in your source where you wrote it, also inside a compiled function and in a callback that the compiler moved out of it (`_temp`). The code that the compiler adds itself (the memo cache and its tests and stores) has no place in your source.
 
+### React Compiler
+
+`build`, `build-native` and `serve` run React Compiler on your source. The compiler is `oxc_react_compiler` from the Oxc tag `crates_v0.158.0`, in the crate `ferrobase-react-compiler`. It runs first, before the build removes TypeScript and JSX (web), and before the view-config codegen, the Flow strip and the worklets transform (native). No Node and no Babel runs.
+
+- **The files.** The compiler reads each `.ts`, `.tsx`, `.js` and `.jsx` file of the app (with no `node_modules` component in its path) and of a package that the app links from outside `node_modules`. It does not read a file of `node_modules`, or a file with a `@flow` or `@noflow` pragma before its first code (`flowFiles` in the report).
+- **The directive.** A function with `"use no memo"` (or `"use no forget"`) as its first statement is not compiled. A file with the directive at its top is not given to the compiler at all. The mode of the compiler is `infer`: it compiles the components and hooks that it finds by their names. `"use memo"` has no effect in this mode. One's comment `// disable-compiler` is not read.
+- **React 19.** The output imports `c` from `react/compiler-runtime`. The app's React must be 19 or later and have that module, or the build stops with `react_compiler_react_version`. An app with no `react` package builds with the compiler off (`off (no react)`).
+- **A function that breaks a rule of React** (for example, it reads a ref during render) is not compiled. It stays as you wrote it and works, but React does not memoize it. It is not a warning, and the exit code does not change. To see these functions, read `reactCompiler.skipped` of `--json` (see "The React Compiler report"), or the `not compiled:` lines on stderr. A file that the compiler cannot read as a whole is built as it is, with the warning `react_compiler_failed`.
+- **Turn it off.** For one build: `--no-react-compiler`. For each command, also `serve`: the key `"ferrobase": { "reactCompiler": false }` of `package.json`. No flag or key turns it on against the key.
+- **The cache.** `--cache <dir>` keeps the result for each file (see "The React Compiler cache" above). The directory is an input of the build: who can write it can put any code into the output.
+- **Source maps.** See "Source maps" above. A native bundle has no source maps.
+- **The ids.** The `buildId` and the native `bundleId` include the compiler's name, version and options, or the text `no react compiler`. Thus a build with the compiler on and one with it off get different ids, also when the compiler changes no file.
+
+**A slow compile.** The time of one compile grows very fast with the depth of nested closures. For example, a small component with 20 locals that an arrow nested N deep reads takes 0.5 s for N = 20, 2.1 s for N = 22, 18.6 s for N = 24 and 55 s for N = 26 (release binary, Apple M4 Pro, 2026-12-06). The build cannot stop one compile. When the compile of one file runs longer than 10 s, `build`, `build-native` and `serve` write one log line on stderr for that file, while the build goes on:
+
+```text
+React Compiler: still compiling app/deep.tsx after 10 s
+```
+
+The line is a log line at the level `warn` (`serve` writes it to its log).
+
+When `--time-limit` (or `--max-memory`, or SIGINT) stops the build, the error ends with `; React Compiler was still compiling <files>`. To fix it, put `"use no memo"` at the top of that file: the compiler then does not read the file. A `"use no memo"` in the function does not help, because the compiler compiles the function and then drops the result. Or turn the compiler off.
+
+**Known differences from the Babel plugin.** CI compares the output with the Babel plugin `babel-plugin-react-compiler` (target `19`) on a corpus (`crates/ferrobase-react-compiler/tests/corpus`; the test `babel_reference`). The last reviewed record (`tests/fixture-babel-expected/counts.json`), by the code: 55 files equal, 20 unchanged by both, 2 equal after the reviewed normalisation, and 5 known differences; by the report: 76 equal and 6 known differences (`differences.json`). The known differences:
+
+- A `while` loop that reassigns a variable gets a memo scope of its own (a newer fix of the React source that the port has and the plugin build does not).
+- Inside a `useMemo` callback, a scope with no dependencies is merged into the next scope, with its dependencies.
+- A function with a `using` or `await using` declaration is not compiled. It is in `skipped` with the reason `not compiled; the compiler gave no reason`. The plugin compiles it and drops the disposal; the build keeps `using`, so the code stays correct and only the memoization is lost.
+- A compiled function with no memo cache (the compiler only moved its callbacks out) keeps its return type annotation. It has no effect at run time.
+- A compound update of a ref in render (`ref.current += 1`) gives two `Refs` reasons, not one. The function is skipped by both.
+- A file-level `"use no memo"`: the output is the source for both, but the report counts the functions as `optedOutFunctions`.
+
+**What CI proves.** The ids that the job `build-id-agree` compares between the three targets are ids of the 300-route app with the compiler on, and the job also compares the count of compiled files. The test `babel_reference` keeps the classes above. The web e2e suite runs the lab page (`e2e/react-compiler.spec.ts`): a compiled parent renders a child with fixed props one time, and a parent with `"use no memo"` and one that breaks a rule render it each time; it also runs the page with the compiler off. What CI does not prove: the native lab flow (`memo` in "Native e2e (local)"), and a large real app. For a large app, run this local command (the Babel plugin is in `example/node_modules`):
+
+```bash
+R=$(mktemp -d)
+cargo run --release -p ferrobase-react-compiler --example corpus -- <app dir> --report "$R/report.json"
+node tools/react-compiler-corpus-compare.mjs "$R/report.json" example/node_modules
+```
+
+The example compiles each `.ts` and `.tsx` file (not `.d.ts`, `*.test.*`, `*.spec.*`, or a file in `node_modules`, `dist`, `build`, `ios`, `android`, `generated`, `tests`, `e2e`, `__tests__`, `pb_data`, `Pods` or a directory whose name starts with a dot). It exits `1` when the compiler panics. The compare script runs the Babel plugin on each file that the example compiled or that it left unchanged (`.tsx`), and exits `1` when the count of memo caches differs (`otherCount`) or only Babel compiled a file (`babelOnly`).
+
+The last result: 2026-12-06, Apple M4 Pro (macOS 27, arm64), TinyCld (the workspace at `b10cc49`, `tinycld` at `dcf8296f`, with changes that were not committed), Ferrobase branch `react-compiler`:
+
+```text
+{"files":3931,"compiled":2010,"unchanged":1912,"alreadyCompiled":0,"failed":9,"panics":0,"skippedFunctions":402,"wallMs":311}
+{"compiled":2010,"sameCaches":1972,"otherSize":34,"otherCount":4,"unchanged":228,"babelOnly":0,"babelErrors":0,"renamesOnly":22}
+```
+
+- The 9 failed files are the templates of `bootstrap/templates`, which hold `{{PKG_SLUG}}` and are not TypeScript.
+- The 402 functions that were not compiled, by the compiler's category: `Todo` 191 (155 of them a `yield`), `Refs` 156, `Hooks` 38, `Immutability` 10, `MemoDependencies` 4, `PreserveManualMemo` 3.
+- `otherSize` 34: one cache has another size. `renamesOnly` 22: the plugin compiled no function, but its renames of names changed the text.
+- `otherCount` 4, so the command failed. Three patterns, each now a file of the corpus: a `catch` parameter that a closure reads (`catch-capture.ts`; the plugin stops with an internal error, the port compiles); a `let` or a recursive local function inside a `useCallback` or `useMemo` callback (`memo-local-let.ts`, `memo-recursive-local.ts`; the plugin's dependency check finds a missing dependency that is local to the callback, the port compiles); and a `setState` call with an object literal during render (`set-state-object-in-render.ts`; the port memoizes the object). These are not yet reviewed as known differences, so the test `babel_reference` fails until they are.
+
+**Known limits.**
+
+- The compiler has three counters for the whole process. A long-lived process (`serve`) can reach their limit and must then restart (`react_compiler_restart`; see "The React Compiler cache").
+- A slow compile cannot be stopped (see "A slow compile").
+- JSX in a `.js` file: `build` reads a `.js` file as JavaScript with no JSX, as Rolldown does, so JSX there is the error `syntax_error` at its place. `build-native` reads JSX in a `.js` file, as Metro does, and compiles it. Use `.jsx` or `.tsx` for JSX in an app that also builds for web.
+
+**The vendored compiler.** Oxc does not publish `oxc_react_compiler` after 0.143.0, and that version gives no source places inside a compiled function. Thus `vendor/oxc_react_compiler` is a copy of the crate from the Oxc tag `crates_v0.158.0`, the Oxc version of Rolldown, so the build links one Oxc version. The copy has one local change, in `vendor/oxc_react_compiler/LOCAL-CHANGES.patch`: three functions that read the three process-wide counters. They change no behaviour. A test fails when the copy is not the copy that `vendor/oxc_react_compiler/VENDORED.md` records, and a second test proves that the copy is upstream after the patch is reversed. An upgrade is a new copy, as `VENDORED.md` says, and a run of the large-app command above.
+
 ### Not supported in this version
 
 - CSS modules, Sass and Less. Plain CSS and Tailwind CSS v4 (with uniwind) work.
 - Tailwind plugins and `@config`. Both are build errors.
 - `vite.config.ts` (or `.js`, `.mjs`) is not read. The build warns once (`vite_config_ignored`).
 - Server-side rendering, static generation, API routes, middleware and a custom `+html`. The output is a single-page app.
+- For React Compiler: dev mode and Fast Refresh with the compiler (part 5e), an ESLint rule, a view of the compiled code, the compiler options `compilationMode`, `sources` and `gating`, React 17 and 18, source maps of native bundles, the removal of old cache entries, and a `serve` flag.
 - OTA updates (part 5c of sub-project 5), a web dev mode with file watch (part 5d), and a native dev mode (part 5e). For native bundles, see "Build a native bundle".
 - Tailwind scans `app/`, `lib/` and `packages/` of the app for class names, and no other directory. Put shared components in `lib/`. Use `@source` to add a directory inside the app.
 
@@ -99,16 +162,20 @@ A generated One app of 300 routes (`crates/ferrobase-build/tests/support/generat
 
 | Measure | Value |
 |---|---|
-| Cold build (the first run, `durationMs` of the command) | 360 ms (935 ms wall time, with a cold file cache) |
-| Second build | 354 ms |
-| Peak memory (resident size) | 157,136 KiB (about 153 MiB) |
-| Chunks (`.js` files) | 370 |
-| Total output | 812,053 bytes in 376 files |
-| Entry chunk | 265,344 bytes |
+| Cold build (the first run, `durationMs` of the command) | 362 ms (1,115 ms wall time, with a cold file cache) |
+| Second build | 365 ms |
+| Build with React Compiler off (`--no-react-compiler`) | 350 ms |
+| Build with a cold React Compiler cache (`--cache`, 366 misses) | 361 ms |
+| Build with a warm React Compiler cache (366 hits) | 365 ms |
+| Files that React Compiler changed | 355 |
+| Peak memory (resident size) | 164,928 KiB (about 161 MiB) |
+| Chunks (`.js` files) | 369 |
+| Total output | 868,345 bytes in 375 files (819,071 bytes with React Compiler off) |
+| Entry chunk | 265,284 bytes |
 | `read_manifest` (reads and hashes every file) | 8 ms |
-| Size of the release binary | 50,339,200 bytes (48 MiB) |
+| Size of the release binary (with the Hermes compiler) | 70,577,824 bytes (67 MiB) |
 
-A server that builds at start needs about 160 MB of memory for an app of this size. These numbers come from one machine. Other machines differ.
+Run of 2026-12-06, branch `react-compiler`. The compiler adds about 12 ms to a build of this app, and a warm cache saves no time for it. On TinyCld (3,931 files), the compiles of all files took about 0.3 s on all cores (see "React Compiler"). The release binary was 70,746,752 bytes with two Oxc versions (the compiler from crates.io), and 70,157,888 bytes with one (the vendored compiler). A server that builds at start needs about 165 MB of memory for an app of this size. These numbers come from one machine. Other machines differ.
 
 ### Output contract
 
@@ -157,6 +224,7 @@ A file is named relative to the app with `/`. A line and a column count from 1. 
 ### Limits
 
 - `--time-limit` stops the whole command (schemas, server code and web build). The build runs in its own task, so a limit fires also during a long step (QuickJS, Tailwind, hashing). The build asks a cancel token right before it replaces the output, so a build that a limit has stopped never changes the output: the output is as it was, the temporary directory is deleted, and the error has the code `time_limit` and names the step. A step that is still running when the limit is reported ends alone. QuickJS build code has its own limits (30 s, 64 MiB).
+- When a limit stops the build while React Compiler compiles files, the message ends with `; React Compiler was still compiling <files>` (see "A slow compile").
 - `--max-memory` is a soft limit. A watchdog reads the highest resident size of the process (`getrusage`, `ru_maxrss`) every 50 ms; above the limit, the build stops with the code `memory_limit`, as for a time limit. A build can pass the limit between two samples. The resident size includes the binary and its start-up memory (about 8 MB). On a platform with no such value the flag stops with `memory_limit_unsupported`.
 
 ### Error codes
@@ -184,12 +252,12 @@ A file is named relative to the app with `/`. A line and a column count from 1. 
 | `no_hermes_compiler` | `build-native`: the binary has no Hermes compiler, and the build must write bytecode. Exit `2`. |
 | `hermes_install_failed` | `build-native`: the embedded Hermes compiler cannot be written to a temporary directory. |
 | `interrupted` | `build-native`: the process got SIGINT or SIGTERM. The output stays as it was, a running Hermes compiler is killed, and the temporary compiler is deleted. |
-| `react_compiler_config` | `build`: the setting of React Compiler cannot be read. `package.json` is not valid JSON, its `ferrobase` is not an object, or `ferrobase.reactCompiler` is not `true` or `false`; or the `package.json` of the app's `react` has no `version`. |
-| `react_compiler_react_version` | `build`: React Compiler is on and the app's React cannot run its output. The React is older than 19, or it has no module `react/compiler-runtime` with the export `c` (an early prerelease of 19). A prerelease build `0.0.0-…` with that module is accepted. Use React 19, or set `"ferrobase": { "reactCompiler": false }` in `package.json`. |
-| `react_compiler_other_react` | `build`: React Compiler compiled a file of a package that finds another `react` package than the app's (for example, the package has its own `node_modules/react`). The compiled file imports `react/compiler-runtime` from that copy, or from none. A build has one copy of React. Make `react` a peer dependency of the package and install again, or turn the compiler off. |
+| `react_compiler_config` | `build` and `build-native`: the setting of React Compiler cannot be read. `package.json` is not valid JSON, its `ferrobase` is not an object, or `ferrobase.reactCompiler` is not `true` or `false`; or the `package.json` of the app's `react` has no `version`. |
+| `react_compiler_react_version` | `build` and `build-native`: React Compiler is on and the app's React cannot run its output. The React is older than 19, or it has no module `react/compiler-runtime` with the export `c` (an early prerelease of 19). A prerelease build `0.0.0-…` with that module is accepted. Use React 19, or set `"ferrobase": { "reactCompiler": false }` in `package.json`. |
+| `react_compiler_other_react` | `build` and `build-native`: React Compiler compiled a file of a package that finds another `react` package than the app's (for example, the package has its own `node_modules/react`). The compiled file imports `react/compiler-runtime` from that copy, or from none. A build has one copy of React. Make `react` a peer dependency of the package and install again, or turn the compiler off. |
 | `cache_dir_invalid` | The React Compiler cache directory is refused before the build writes: it is a file or below a file, a part of it is a link to a missing target, it is the app directory or around it, it is the output or the source map directory (or inside or around one), or it is inside the `app/`, `lib/`, `packages/`, `public/` or `node_modules/` directory of the app. Links are resolved as the system resolves them, and the check is done again after the build creates the directory. |
 
-`build-native` can give these error codes: `native_build_failed`, `native_transform`, `unresolved_import` (and the other Rolldown kinds), `stale_patch`, `patch_package`, `native_asset`, `hermes`, `native_app_name`, `no_hermes_compiler`, `hermes_install_failed`, `interrupted`, `time_limit`, `server_code_imported`, `file_refused`, `uniwind_error`, `tailwind_error`, `package_missing`, `unsupported_version`, `build_script_failed`, `bundler_setup_failed`, `no_entry_chunk`, `output_not_a_build`, `output_dir_invalid`, `app_dir_unreadable`, `io_error`, `cancelled` and `build_task_failed`. `fingerprint` can give `fingerprint`, `native_app_name`, `file_refused` and `app_dir_unreadable`.
+`build-native` can give these error codes: `native_build_failed`, `native_transform`, `unresolved_import` (and the other Rolldown kinds), `stale_patch`, `patch_package`, `native_asset`, `hermes`, `native_app_name`, `no_hermes_compiler`, `hermes_install_failed`, `interrupted`, `time_limit`, `server_code_imported`, `file_refused`, `uniwind_error`, `tailwind_error`, `package_missing`, `unsupported_version`, `build_script_failed`, `bundler_setup_failed`, `no_entry_chunk`, `output_not_a_build`, `output_dir_invalid`, `app_dir_unreadable`, `io_error`, `cancelled`, `build_task_failed`, `react_compiler_config`, `react_compiler_react_version`, `react_compiler_other_react` and `cache_dir_invalid`. `fingerprint` can give `fingerprint`, `native_app_name`, `file_refused` and `app_dir_unreadable`.
 
 Warning codes:
 
@@ -200,7 +268,7 @@ Warning codes:
 | `route_without_component` | A route file has no component export. One renders nothing for it. |
 | `env_not_public` | App code uses an env name that does not start with `FERROBASE_PUBLIC_`. It reads as `undefined`. |
 | `style_warning` | A warning from the CSS step (Lightning CSS, Tailwind or uniwind). |
-| `react_compiler_failed` | `build`: React Compiler cannot compile a file as a whole (its parser does not read the file, or the compiler stopped). The build uses the file as it is. |
+| `react_compiler_failed` | `build` and `build-native`: React Compiler cannot compile a file as a whole (its parser does not read the file, or the compiler stopped). The build uses the file as it is. |
 | `react_compiler_cache` | The React Compiler cache cannot read or write a file (a read-only directory, a full disk). The message gives the first error. The build compiles the files itself, and its output is the same. |
 | `react_compiler_restart` | A counter of React Compiler for the whole process is at half of its range, so this process does not compile more files. The files that it did not compile are built as they are. Restart the process. |
 | `native_app_name_default` | `build-native`: `package.json` has no `ferrobase.nativeAppName`, so the bundle registers the app under the package name. The native binary must start the same name, or it stops at start. |
@@ -310,8 +378,10 @@ With uniwind, `build-native` makes the CSS entry into uniwind's native style mod
 ### The `ferrobase` key of `package.json`
 
 ```json
-{ "ferrobase": { "nativeAppName": "Fixture", "nativeFiles": { "ios": ["ios-extra/Config.plist"], "android": ["android-extra"] } } }
+{ "ferrobase": { "nativeAppName": "Fixture", "nativeFiles": { "ios": ["ios-extra/Config.plist"], "android": ["android-extra"] }, "reactCompiler": false } }
 ```
+
+`reactCompiler` turns React Compiler on (`true`, the default) or off (`false`) for `build`, `build-native` and `serve`. Another value is the error `react_compiler_config`. See "React Compiler".
 
 `nativeAppName` is the name under which the bundle registers the app. The name must be `native.app.name` of `vite.config.ts`: the native binary starts the component of that name. Ferrobase does not read `vite.config.ts`. Without the key, the bundle uses the package name, and `build-native` gives the warning `native_app_name_default`; a binary that starts another name stops at start. A key of a wrong form, and a `package.json` that is missing or not valid JSON, are the error `native_app_name`. `build-native --json` also has `warnings`.
 

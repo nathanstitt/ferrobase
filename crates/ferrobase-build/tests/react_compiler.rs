@@ -79,6 +79,7 @@ fn native_options(platform: Platform, react_compiler: ReactCompiler) -> NativeOp
         cancel: Cancel::new(),
         react_compiler,
         cache: None,
+        watch: ferrobase_build::CompileWatch::default(),
     }
 }
 
@@ -98,6 +99,34 @@ async fn the_lab_page_is_compiled_and_the_report_counts_it() {
     assert!(output.warnings.iter().all(|w| !w.code.starts_with("react_compiler")), "{:?}", output.warnings);
     let code = scripts(&root.path().join("out"));
     assert!(code.contains("react/compiler-runtime") || code.contains("compiler-runtime.js"), "the runtime module is not in the bundle");
+}
+
+/// The watch of the build has each file while the compiler reads it, and reports a compile that reaches its
+/// threshold, once for each file: with a threshold of zero, each file that the compiler read, in the web build and in
+/// the native build. After the build no file runs.
+#[tokio::test]
+async fn a_slow_compile_is_reported_once_for_each_file_and_no_file_runs_after_the_build() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    fixture_app("fixture-react-compiler", &app);
+    let read = ["app/_layout.tsx", "app/index.tsx", "app/memo.tsx", "lib/render-log.ts"];
+
+    let watch = ferrobase_build::CompileWatch::slow_after(std::time::Duration::ZERO);
+    let options = BuildOptions { watch: watch.clone(), ..plain() };
+    let output = build_web(&app, &root.path().join("out"), &options).await.unwrap();
+    assert_eq!(output.react_compiler.compiled_files + output.react_compiler.unchanged_files, 4);
+    assert_eq!(watch.slow(), read);
+    assert!(watch.running().is_empty(), "{:?}", watch.running());
+
+    let watch = ferrobase_build::CompileWatch::slow_after(std::time::Duration::ZERO);
+    let options = NativeOptions { watch: watch.clone(), ..native_options(Platform::Ios, ReactCompiler::FromApp) };
+    build_native(&app, &root.path().join("native"), &options).await.unwrap();
+    assert_eq!(watch.slow(), read);
+    assert!(watch.running().is_empty(), "{:?}", watch.running());
+
+    // The default threshold is the product's.
+    assert_eq!(BuildOptions::default().watch.threshold(), ferrobase_build::SLOW_COMPILE);
+    assert_eq!(ferrobase_build::SLOW_COMPILE, std::time::Duration::from_secs(10));
 }
 
 /// The lab page of the browser and device tests (e2e/react-compiler.spec.ts, e2e-native/maestro/memo.yaml) is

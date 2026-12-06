@@ -360,6 +360,7 @@ mod tests {
             cancel: Cancel::new(),
             react_compiler: crate::output::ReactCompiler::FromApp,
             cache: None,
+            watch: crate::CompileWatch::default(),
         }
     }
 

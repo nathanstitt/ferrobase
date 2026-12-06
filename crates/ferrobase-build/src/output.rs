@@ -48,6 +48,7 @@ use sha2::{Digest, Sha256};
 use crate::{
     env::BuildEnv,
     error::{BuildError, io},
+    react_compiler::CompileWatch,
 };
 
 /// The version of the build pipeline. It is part of the build id: a change of the pipeline that changes
@@ -188,6 +189,10 @@ pub struct BuildOptions {
     /// `react_compiler_cache`. Nothing removes old entries. The directory is an input of the build: protect it as
     /// source.
     pub cache: Option<PathBuf>,
+    /// The React Compiler compiles that run now ([`CompileWatch::running`]): the caller keeps a clone, to name the
+    /// files when it stops the build. A compile that runs longer than the watch's threshold gives one log line at
+    /// `warn`. The default watch has the threshold [`crate::SLOW_COMPILE`].
+    pub watch: CompileWatch,
 }
 
 /// Whether the build runs React Compiler.

@@ -93,13 +93,10 @@ pub(crate) fn file_opts_out(program: &Program<'_>) -> bool {
 /// candidates of the program that the compiler read, and `compiled` tells for each whether the output has it
 /// compiled.
 ///
-/// In a file with an opt-out directive at its top, each candidate is opted out and no diagnostic is kept.
-/// A diagnostic outside each candidate, or with no place, is an entry of its own with no name. A candidate
-/// that is not compiled, not opted out, and has no diagnostic is skipped with the reason [`NO_REASON`].
-pub(crate) fn group(source: &str, file_opts_out: bool, candidates: &[Candidate], diagnostics: &Diagnostics, compiled: &[bool]) -> Grouped {
-    if file_opts_out {
-        return Grouped { opted_out: candidates.len(), ..Grouped::default() };
-    }
+/// A file with an opt-out directive at its top does not come here: the compiler does not read it
+/// ([`file_opts_out`]). A diagnostic outside each candidate, or with no place, is an entry of its own with no name. A
+/// candidate that is not compiled, not opted out, and has no diagnostic is skipped with the reason [`NO_REASON`].
+pub(crate) fn group(source: &str, candidates: &[Candidate], diagnostics: &Diagnostics, compiled: &[bool]) -> Grouped {
     let opted_out = candidates.iter().filter(|candidate| candidate.opts_out).count();
 
     let (mut skipped, mut notes) = (Entries::new(candidates), Entries::new(candidates));
@@ -131,7 +128,7 @@ mod tests {
     use oxc_parser::Parser;
     use oxc_span::{SourceType, Span};
 
-    use super::{Grouped, file_opts_out, group};
+    use super::{Grouped, group};
     use crate::{CompilerDiagnostic, Skipped, candidates::candidates};
 
     #[test]
@@ -157,7 +154,7 @@ mod tests {
         };
         let candidates = candidates(&program);
         assert_eq!(
-            group(source, file_opts_out(&program), &candidates, &diagnostics, &[false]),
+            group(source, &candidates, &diagnostics, &[false]),
             Grouped {
                 skipped: vec![
                     Skipped { line: 0, column: 0, name: None, diagnostics: vec![at(0, 0, "with no place")] },

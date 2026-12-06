@@ -28,7 +28,7 @@ use crate::env::{ClientTarget, DefinedNames, EnvReport, PublicEnv, client_define
 use crate::error::{BuildError, Collected, FailedBuild, io};
 use crate::output::{BuildManifest, BuildOptions, Destination, ManifestParts, SourceMaps, write_manifest};
 use crate::public::copy_public;
-use crate::react_compiler::{Build, ReactCompilerReport, Setting, Step, cache::Cache, off_report};
+use crate::react_compiler::{Build, CompileWatch, ReactCompilerReport, Setting, Step, cache::Cache, off_report};
 use crate::resolve::{Tsconfig, explain_unresolved, web_resolve_options};
 use crate::routes::{RouteScan, chunk_name, route_table_files, route_table_module, scan_routes};
 use crate::sources::{Refusal, check_read, check_script, display, is_hidden_without_extension, path_from};
@@ -722,6 +722,8 @@ struct BuildInputs<'a> {
     react_compiler: Setting,
     /// The React Compiler cache of the build, for both bundle runs.
     cache: Option<&'a Arc<Cache>>,
+    /// The React Compiler compiles that run now, for both bundle runs.
+    watch: &'a CompileWatch,
 }
 
 /// One bundle run. Each run has its own React Compiler step, so the report is of the run whose output the
@@ -732,12 +734,14 @@ async fn bundle(
     shim: bool,
     collected: &mut Collected,
 ) -> Result<Result<Bundled, Vec<BuildDiagnostic>>, BuildError> {
-    let BuildInputs { app, out, scan, tsconfig, public, uniwind, react_compiler, cache, .. } = *inputs;
+    let BuildInputs { app, out, scan, tsconfig, public, uniwind, react_compiler, cache, watch, .. } = *inputs;
     clear_output(out)?;
     // The step, or the state of the report when the setting is off.
     let step = match react_compiler {
         // Rolldown reads `.js` without JSX on the web (no `module_types` entry for it).
-        Setting::On => Ok(Arc::new(Step::new(app, !matches!(inputs.source_maps, SourceMaps::None), Build::Web, cache.cloned())?)),
+        Setting::On => {
+            Ok(Arc::new(Step::new(app, !matches!(inputs.source_maps, SourceMaps::None), Build::Web, cache.cloned())?.watched(watch)))
+        }
         Setting::Off(state) => Err(state),
     };
     let assets = Arc::new(AssetSink::new(out));
@@ -910,7 +914,7 @@ pub async fn build_web_with_report(app: &Path, out: &Path, options: &BuildOption
 }
 
 async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, collected: &mut Collected) -> Result<WebOutput, BuildError> {
-    let BuildOptions { minify, env, source_maps, cancel: _, react_compiler, cache } = options;
+    let BuildOptions { minify, env, source_maps, cancel: _, react_compiler, cache, watch } = options;
     let minify = *minify;
     // Rolldown resolves the imports of a dependency against paths that must not depend on the working directory.
     let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
@@ -957,6 +961,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
         uniwind: uniwind.as_ref(),
         react_compiler,
         cache: cache.as_ref(),
+        watch,
     };
     let bundled = match bundle(&inputs, false, collected).await? {
         Ok(bundled) => bundled,

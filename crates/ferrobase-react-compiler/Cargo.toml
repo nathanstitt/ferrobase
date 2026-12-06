@@ -27,6 +27,14 @@ oxc_ast_visit = "=0.158.0"
 serde_json = { workspace = true }
 # The hash of the vendored crate (tests/vendored.rs).
 sha2 = { workspace = true }
+# The walk of a large app (examples/corpus.rs) and the trees of its tests.
+walkdir = { workspace = true }
+tempfile = { workspace = true }
+
+# The local run on a large app. `cargo test` also runs its unit tests.
+[[example]]
+name = "corpus"
+test = true
 
 # The stack test runs its tries in child processes of its own program, so it has its own `main`.
 [[test]]
