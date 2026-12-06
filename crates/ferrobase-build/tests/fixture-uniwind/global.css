@@ -28,6 +28,11 @@
     }
 }
 
+/* A custom font family (app/corpus.tsx, `font-display`). */
+@theme {
+    --font-display: 'Inter Display', sans-serif;
+}
+
 /* uniwind's CSS functions: each is a Function visitor of uniwind's web CSS step. */
 @utility border-hairline {
     border-width: hairlineWidth();

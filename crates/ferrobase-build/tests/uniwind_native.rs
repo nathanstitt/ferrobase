@@ -113,6 +113,20 @@ async fn native_module_is_byte_equal_to_metros_for_each_platform() {
     }
 }
 
+/// The reference corpus keeps the cases that make the byte test strict (`app/corpus.tsx`): the two platforms give
+/// different modules (a build that compiles with the other platform's config fails the byte test), and the modules
+/// hold results of uniwind's `tryEval`, the one path that runs `new Function` (`uniwind/function.rs`).
+#[test]
+fn the_reference_has_platform_cases_and_results_of_new_function() {
+    let (ios, android) = (expected("native.ios.js"), expected("native.android.js"));
+    assert!(ios != android, "the iOS and Android references are equal: the corpus lost its platform cases");
+    for module in [&ios, &android] {
+        // `[--turns:calc(0.25turn*2)]` and `[--part:calc(25%*2)]`: `new Function("return 0.25 * 2 + 'turn'")()`.
+        assert!(module.contains(r#"["--turns", function(vars) { return "0.5turn" }]"#), "no tryEval result for turn");
+        assert!(module.contains(r#"["--part", function(vars) { return "50%" }]"#), "no tryEval result for %");
+    }
+}
+
 #[tokio::test]
 async fn two_apps_in_two_directories_give_the_same_module_and_no_path_of_the_machine() {
     let (_first_work, first) = fixture_app();

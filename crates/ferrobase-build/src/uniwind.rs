@@ -323,8 +323,9 @@ impl UniwindRun {
         css_ast: CssAstForm,
     ) -> Result<Self, BuildError> {
         let script = bundle(app, &uniwind.package, entry_script).await?;
-        let host = Host::new(app, settings.version, css_ast);
         let sandbox = Sandbox::new(SCRIPT_LIMIT).map_err(|source| BuildError::BuildScript { step: "start", source })?;
+        // One deadline for the whole run, the build code's `Function` included.
+        let host = Host::new(app, settings.version, css_ast, sandbox.deadline());
         let loaded = sandbox.with(|ctx| {
             host.install(ctx)?;
             // The bundle sees `__uniwindFunction` as `Function` (`function.rs`); the global stays without compilation.
@@ -606,7 +607,8 @@ const PRELUDE: &str = r"
 ";
 
 impl Host {
-    fn new(app: &Path, tailwind: tailwind::Version, css_ast: CssAstForm) -> Self {
+    /// The host of a run whose sandbox has the deadline `deadline`: the build code's `Function` shares it.
+    fn new(app: &Path, tailwind: tailwind::Version, css_ast: CssAstForm, deadline: std::time::Instant) -> Self {
         Self {
             app: app.to_path_buf(),
             tailwind,
@@ -615,7 +617,7 @@ impl Host {
             refused: Rc::default(),
             failure: Rc::default(),
             log: Rc::default(),
-            functions: Rc::default(),
+            functions: Rc::new(function::Functions::until(deadline)),
         }
     }
 
@@ -995,6 +997,30 @@ globalThis.__probe = (css) => {
         let run = UniwindRun::start(&uniwind, &app, script, TailwindSettings::web(), CssAstForm::Crate).await.unwrap();
         let error = run.call("refused", "__refused", String::new()).unwrap_err();
         assert!(matches!(&error, BuildError::Uniwind { reason } if reason.contains("does not grant")), "{error:?}");
+    }
+
+    /// A body of the build code's `Function` runs in the second sandbox: it sees no host function of the run, and what
+    /// it changes in the base objects stays there. Bodies share that sandbox (as in Metro, where they share one realm
+    /// with uniwind): a later body sees the change, the build code does not.
+    const ISOLATION: &str = r#"
+globalThis.__isolation = () => {
+    const first = new Function(
+        "Object.prototype.leaked = 1; Array.prototype.leaked = 2; return typeof __readFile + typeof __function + typeof __log + typeof __parseCss + typeof process"
+    )()
+    const next = new Function("return [({}).leaked, [].leaked]")()
+    return JSON.stringify({ first, here: [({}).leaked ?? null, [].leaked ?? null], next })
+}
+"#;
+
+    #[tokio::test]
+    async fn a_body_of_the_build_codes_function_cannot_reach_the_run() {
+        let (app, uniwind) = fixture();
+        let run = UniwindRun::start(&uniwind, &app, ISOLATION, TailwindSettings::web(), CssAstForm::Npm).await.unwrap();
+        let result: serde_json::Value = serde_json::from_str(&run.call("isolation", "__isolation", String::new()).unwrap()).unwrap();
+        assert_eq!(
+            result,
+            serde_json::json!({ "first": "undefinedundefinedundefinedundefinedundefined", "here": [null, null], "next": [1, 2] })
+        );
     }
 
     /// An app in `<tmp>/app` (canonical) with a hidden `.env` and a stylesheet; a file beside the app.

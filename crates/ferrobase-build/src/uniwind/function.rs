@@ -6,10 +6,16 @@
 //!
 //! Here a body is first parsed on its own as a function body with SWC, as `new Function` parses it apart from its
 //! wrapper: an invalid body is a `SyntaxError`, and a body cannot close the wrapper and run code outside it. Only a
-//! call runs the body: in a second sandbox of the run, which has the same limits, no clock, no random source and no
-//! host function, and which nothing of the build reads. The call gives back a JSON value. A time limit or the memory
-//! limit of that sandbox is a build error, not an error that uniwind's code could catch.
-use std::cell::RefCell;
+//! call runs the body: in a second sandbox of the run, which has no clock, no random source and no host function,
+//! and which nothing of the build reads. It shares the run's deadline (one time limit for the whole run) and has its
+//! own memory limit of 64 MiB, so a run holds at most 2 × 64 MiB. The call gives back a JSON value. The time limit or
+//! the memory limit of that sandbox is a build error, not an error that uniwind's code could catch.
+//!
+//! The bodies of a run share the second sandbox, as in Metro they share one realm with uniwind itself: what one body
+//! changes in the base objects a later body sees. That is safe: the bodies come from the app's own CSS, run in a fixed
+//! order (so the result stays the same), and cannot reach the first sandbox, its host functions or its objects; only
+//! a JSON value comes back.
+use std::{cell::RefCell, time::Instant};
 
 use swc_common::{FileName, GLOBALS, Globals, SourceMap, sync::Lrc};
 use swc_ecma_ast::EsVersion;
@@ -42,9 +48,11 @@ pub(super) const PRELUDE: &str = r"
 })()
 ";
 
-/// The sandbox in which bodies run, made at the first call.
-#[derive(Default)]
-pub(super) struct Functions(RefCell<Option<Sandbox>>);
+/// The sandbox in which bodies run, made at the first call with the run's deadline.
+pub(super) struct Functions {
+    deadline: Instant,
+    sandbox: RefCell<Option<Sandbox>>,
+}
 
 /// What `__function` gives back to uniwind's code.
 enum Reply {
@@ -55,6 +63,11 @@ enum Reply {
 }
 
 impl Functions {
+    /// The `Function` of a run whose deadline is `deadline` (the first sandbox's).
+    pub(super) const fn until(deadline: Instant) -> Self {
+        Self { deadline, sandbox: RefCell::new(None) }
+    }
+
     /// `__function(body, run)`: the JSON text of `{}`, `{"json": "<result>"}` or `{"error": "<text>"}`. A failure of
     /// the sandbox itself (time, memory, the engine) is `Err`, for the run's `failure`.
     pub(super) fn call(&self, body: &str, run: bool) -> Result<String, String> {
@@ -72,9 +85,10 @@ impl Functions {
     }
 
     fn run(&self, body: &str) -> Result<Reply, String> {
-        let mut sandbox = self.0.borrow_mut();
+        let mut sandbox = self.sandbox.borrow_mut();
         if sandbox.is_none() {
-            *sandbox = Some(Sandbox::new(SCRIPT_LIMIT).map_err(|e| format!("cannot start the sandbox of uniwind's Function: {e}"))?);
+            let made = Sandbox::until(self.deadline, SCRIPT_LIMIT);
+            *sandbox = Some(made.map_err(|e| format!("cannot start the sandbox of uniwind's Function: {e}"))?);
         }
         let Some(sandbox) = sandbox.as_ref() else { unreachable!("the sandbox was made above") };
         // The body was parsed on its own as a function body, so the wrapper holds all of it.
@@ -108,7 +122,19 @@ mod tests {
     use super::*;
 
     fn reply(body: &str, run: bool) -> serde_json::Value {
-        serde_json::from_str(&Functions::default().call(body, run).unwrap()).unwrap()
+        serde_json::from_str(&Functions::until(Instant::now() + SCRIPT_LIMIT).call(body, run).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_body_that_never_ends_stops_at_the_deadline_of_the_run() {
+        // The run's deadline, not a new one from the first call: a short one here.
+        let functions = Functions::until(Instant::now() + std::time::Duration::from_millis(200));
+        let error = functions.call("for (;;) {}", true).unwrap_err();
+        assert!(error.contains("time limit"), "{error}");
+        // A deadline that has passed stops the first body that runs.
+        let functions = Functions::until(Instant::now());
+        let error = functions.call("for (;;) {}", true).unwrap_err();
+        assert!(error.contains("time limit"), "{error}");
     }
 
     #[test]
