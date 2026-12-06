@@ -10,7 +10,7 @@ import { type Connection, connect, ferrobaseCollection, FerrobaseError, type Row
 import type { Condition } from '../src/wire.ts'
 import kinds from './fixtures/kinds/schema.ts'
 import rules from './fixtures/rules/schema.ts'
-import { testId, untilChanged, waitFor } from './helpers.ts'
+import { mounted, testId, untilChanged, waitFor } from './helpers.ts'
 import { startServer, type TestServer } from './server.ts'
 
 interface SentFrame {
@@ -89,6 +89,8 @@ describe('ordered and limited live queries on the real server', () => {
                 .orderBy(({ note }) => note.title)
                 .limit(limit)
         )
+        // The view is mounted when it loads (a subscriber starts its sync), and stays mounted until the end of the test.
+        const preload = () => mounted(view).preload()
         const titles = () => view.toArray.map((row) => row.title).join(' ')
         // No load in flight, and a turn of the event loop starts no new load or frame: core starts the
         // tie load of a page when the page's load settles.
@@ -106,13 +108,13 @@ describe('ordered and limited live queries on the real server', () => {
             await waitFor(() => titles() === expected, `the window to show "${expected}" (it shows "${titles()}")`)
             await idle()
         }
-        return { notes, view, titles, shows, idle }
+        return { notes, view, preload, titles, shows, idle }
     }
 
     it('a window of 5 shows the right rows while another connection inserts before and after its end, moves a row across it and deletes inside it', async () => {
         const bob = await writer(twentyNotes())
-        const { notes, view, shows } = firstNotes(5)
-        await view.preload()
+        const { notes, preload, shows } = firstNotes(5)
+        await preload()
         await shows('a b c d e')
 
         await bob.write([{ op: 'insert', collection: 'notes/notes', row: { id: testId('x1'), title: 'bb', private: false, owner: testId('bob') } }])
@@ -131,8 +133,8 @@ describe('ordered and limited live queries on the real server', () => {
 
     it('a delete of 2 rows in a window of 5: core repairs the window by itself, with one sub for each repair; a move to 10 rows sends one cursor sub', async () => {
         const bob = await writer(twentyNotes())
-        const { view, shows } = firstNotes(5)
-        await view.preload()
+        const { view, preload, shows } = firstNotes(5)
+        await preload()
         await shows('a b c d e')
         const steady = { subs: subFrames().length, live: liveSubs() }
 
@@ -158,8 +160,8 @@ describe('ordered and limited live queries on the real server', () => {
 
     it('10 deletes in a window of 5, one at a time: the window stays right, and one server subscription stays live', async () => {
         const bob = await writer(twentyNotes())
-        const { view, shows, idle } = firstNotes(5)
-        await view.preload()
+        const { view, preload, shows, idle } = firstNotes(5)
+        await preload()
         await shows('a b c d e')
         for (let deleted = 0; deleted < 10; deleted += 1) {
             const third = view.toArray[2]
@@ -175,16 +177,18 @@ describe('ordered and limited live queries on the real server', () => {
 
     it('a shared window: two live queries hold one window; after deletes inside it each repairs, and a later query gets the full limit', async () => {
         const bob = await writer(twentyNotes())
-        const { notes, view, shows, idle } = firstNotes(5)
+        const { notes, preload, shows, idle } = firstNotes(5)
         const window5 = () =>
-            createLiveQueryCollection((q) =>
-                q
-                    .from({ note: notes })
-                    .orderBy(({ note }) => note.title)
-                    .limit(5)
+            mounted(
+                createLiveQueryCollection((q) =>
+                    q
+                        .from({ note: notes })
+                        .orderBy(({ note }) => note.title)
+                        .limit(5)
+                )
             )
         const titlesOf = (live: ReturnType<typeof window5>) => live.toArray.map((row) => row.title).join(' ')
-        await view.preload()
+        await preload()
         await shows('a b c d e')
         const second = window5()
         await second.preload()
@@ -214,8 +218,8 @@ describe('ordered and limited live queries on the real server', () => {
     it('ties at the end: the window holds every row of the end value', async () => {
         const rows: Row[] = ['a', 'b', 'c', 'd', 'e', 'e', 'e', 'f'].map((title, index) => ({ id: testId(`t${index}`), title, private: false, owner: testId('bob') }))
         const bob = await writer(rows)
-        const { notes, view, shows } = firstNotes(5)
-        await view.preload()
+        const { notes, preload, shows } = firstNotes(5)
+        await preload()
         await shows('a b c d e')
         // The view can show "e" with one of the three rows; the tie load brings the others.
         await waitFor(() => ['t4', 't5', 't6'].every((name) => notes.has(testId(name))), 'the store to hold t4, t5 and t6')
@@ -230,11 +234,11 @@ describe('ordered and limited live queries on the real server', () => {
         // row, and core loads the tie of U+1F600. That load must reach the server for the second row.
         const rows: Row[] = ['a', 'b', 'c', 'd', '\uFF5E', '\u{1F600}', '\u{1F600}'].map((title, index) => ({ id: testId(`u${index}`), title, private: false, owner: testId('bob') }))
         await writer(rows)
-        const { notes, view, shows } = firstNotes(5)
+        const { notes, preload, shows } = firstNotes(5)
         const one = createLiveQueryCollection((q) => q.from({ note: notes }).where(({ note }) => eq(note.id, testId('u5'))))
         await one.preload()
         await waitFor(() => notes.has(testId('u5')), 'the id query to load u5')
-        await view.preload()
+        await preload()
         await shows('a b c d \u{1F600}')
         // The view can show the fifth row with u5 alone; the tie load brings u6.
         await waitFor(() => notes.has(testId('u6')), 'the tie load to bring u6')

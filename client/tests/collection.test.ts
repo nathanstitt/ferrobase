@@ -20,7 +20,7 @@ import { collection, type CompiledCollection, coreSchema, defineSchema, type Inf
 import type { Condition } from '../src/wire.ts'
 import { fakeSockets, ready } from './fake-socket.ts'
 import kinds from './fixtures/kinds/schema.ts'
-import { testId, waitFor } from './helpers.ts'
+import { mounted, testId, waitFor } from './helpers.ts'
 import { buildWordWhere, random } from './null-trees.ts'
 import { Gate } from './sockets.ts'
 import { startServer, type TestServer } from './server.ts'
@@ -96,8 +96,8 @@ describe('ferrobaseCollection', () => {
     it('a live query shows rows and updates when another user writes', async () => {
         const alice = notesFor('alice')
         const bob = notesFor('bob')
-        const bobsView = everything(bob)
-        const alicesView = everything(alice)
+        const bobsView = mounted(everything(bob))
+        const alicesView = mounted(everything(alice))
         await bobsView.preload()
         await alicesView.preload()
         expect(bobsView.toArray).toEqual([])
@@ -276,11 +276,11 @@ describe('ferrobaseCollection', () => {
 
     it('inArray reaches the server as in, gives the rows in the list and stays live when a row enters the list', async () => {
         const alice = notesFor('alice')
-        await everything(alice).preload()
+        await mounted(everything(alice)).preload()
         await alice.insert(newNote('n1', 'alice', 'Keep')).when('settled')
         await alice.insert(newNote('n2', 'alice', 'Other')).when('settled')
         const bob = notesFor('bob')
-        const listed = createLiveQueryCollection((q) => q.from({ note: bob }).where(({ note }) => inArray(note.title, ['Keep', 'Also'])))
+        const listed = mounted(createLiveQueryCollection((q) => q.from({ note: bob }).where(({ note }) => inArray(note.title, ['Keep', 'Also']))))
         await listed.preload()
         expect(subscribed.at(-1)).toEqual({ collection: 'notes/notes', where: { in: [{ field: 'title' }, [{ value: 'Keep' }, { value: 'Also' }]] } })
         await waitFor(() => listed.toArray.length === 1, 'the note in the list')
@@ -534,12 +534,10 @@ describe('ferrobaseCollection', () => {
     it('a filtered view drops a row that leaves the filter while an unfiltered view keeps it', async () => {
         const alice = notesFor('alice')
         const bob = notesFor('bob')
-        const alicesView = everything(alice)
+        const alicesView = mounted(everything(alice))
         await alicesView.preload()
-        const everyNote = everything(bob)
-        const kept = createLiveQueryCollection((q) =>
-            q.from({ note: bob }).where(({ note }) => eq(note.title, 'Keep'))
-        )
+        const everyNote = mounted(everything(bob))
+        const kept = mounted(createLiveQueryCollection((q) => q.from({ note: bob }).where(({ note }) => eq(note.title, 'Keep'))))
         await everyNote.preload()
         await kept.preload()
 
@@ -558,8 +556,8 @@ describe('ferrobaseCollection', () => {
     it('after a server restart a view gets the writes that follow', async () => {
         const alice = notesFor('alice')
         const bob = notesFor('bob')
-        const alicesView = everything(alice)
-        const bobsView = everything(bob)
+        const alicesView = mounted(everything(alice))
+        const bobsView = mounted(everything(bob))
         await alicesView.preload()
         await bobsView.preload()
         await alice.insert(newNote('n1', 'alice')).when('settled')
@@ -576,9 +574,9 @@ describe('ferrobaseCollection', () => {
         const gate = new Gate()
         const alice = notesFor('alice', gate)
         const bob = notesFor('bob')
-        const alicesView = everything(alice)
+        const alicesView = mounted(everything(alice))
         await alicesView.preload()
-        const bobsView = everything(bob)
+        const bobsView = mounted(everything(bob))
         await bobsView.preload()
         await bob.insert(newNote('A', 'bob')).when('settled')
         await bob.insert(newNote('B', 'bob')).when('settled')
@@ -776,8 +774,8 @@ describe('ferrobaseCollection', () => {
     it('an update frame replaces the row: a field that becomes hidden leaves the live row, and one that becomes visible enters it', async () => {
         const alice = cardsFor('alice')
         const bob = cardsFor('bob')
-        const alicesView = createLiveQueryCollection((q) => q.from({ card: alice }))
-        const bobsView = createLiveQueryCollection((q) => q.from({ card: bob }))
+        const alicesView = mounted(createLiveQueryCollection((q) => q.from({ card: alice })))
+        const bobsView = mounted(createLiveQueryCollection((q) => q.from({ card: bob })))
         await alicesView.preload()
         await bobsView.preload()
 
@@ -798,7 +796,7 @@ describe('ferrobaseCollection', () => {
     it('treats a field with a read rule as optional: an insert and an update without it pass the local checks', async () => {
         const alice = cardsFor('alice')
         const bob = cardsFor('bob')
-        const bobsView = createLiveQueryCollection((q) => q.from({ card: bob }))
+        const bobsView = mounted(createLiveQueryCollection((q) => q.from({ card: bob })))
         await bobsView.preload()
         await alice.insert({ id: testId('c1'), title: 'Card', owner: testId('alice'), note: 'mine' }).when('settled')
         await waitFor(() => bobsView.toArray.length === 1, 'bob to see the card')

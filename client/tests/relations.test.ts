@@ -17,7 +17,7 @@ import { type Connection, connect, createFerrobaseCollection, type WriteOp } fro
 import schema from './fixtures/keyprop/schema.ts'
 import rules from './fixtures/rules/schema.ts'
 import { FrameGate, type HeldFrame } from './frame-gate.ts'
-import { nameOf, testId } from './helpers.ts'
+import { mounted, nameOf, testId } from './helpers.ts'
 import { startServer, type TestServer } from './server.ts'
 
 const PEOPLE = 'keyprop/people'
@@ -294,22 +294,26 @@ describe('relations against the real server', () => {
         await bob.write([person(run, id('ann'), 'Ann'), board(run, id('b'), 'board', id('ann')), card(run, id('c'), 'card', id('b'), id('ann'))])
         const alice = open('alice')
         const boardId = id('b')
-        const query = createLiveQueryCollection((q) =>
-            q
-                .from({ board: alice.boards.fetchRelations('lead', 'cards_via_board') })
-                .where(({ board }) => eq(board.id, boardId))
-                .select(({ board }) => ({
-                    id: board.id,
-                    cards: toArray(q.from({ card: alice.cards }).where(({ card }) => eq(card.board, board.id))),
-                }))
+        const query = mounted(
+            createLiveQueryCollection((q) =>
+                q
+                    .from({ board: alice.boards.fetchRelations('lead', 'cards_via_board') })
+                    .where(({ board }) => eq(board.id, boardId))
+                    .select(({ board }) => ({
+                        id: board.id,
+                        cards: toArray(q.from({ card: alice.cards }).where(({ card }) => eq(card.board, board.id))),
+                    }))
+            )
         )
         await query.preload()
-        const cardsQuery = createLiveQueryCollection((q) =>
-            q
-                .from({ card: alice.cards })
-                .where(({ card }) => eq(card.run, run))
-                .join({ person: alice.people }, ({ card, person }) => eq(card.assignee, person.id), 'left')
-                .select(({ card, person }) => ({ id: card.id, name: person?.name }))
+        const cardsQuery = mounted(
+            createLiveQueryCollection((q) =>
+                q
+                    .from({ card: alice.cards })
+                    .where(({ card }) => eq(card.run, run))
+                    .join({ person: alice.people }, ({ card, person }) => eq(card.assignee, person.id), 'left')
+                    .select(({ card, person }) => ({ id: card.id, name: person?.name }))
+            )
         )
         await cardsQuery.preload()
         await until([query, cardsQuery], () => query.toArray[0]?.cards.length === 1 && cardsQuery.toArray[0]?.name === 'Ann')
@@ -377,8 +381,9 @@ describe('relations against the real server', () => {
             )
             const first = order === 'tasks first' ? allTasks : join
             const second = order === 'tasks first' ? join : allTasks
-            await first.preload()
-            await second.preload()
+            // Each query is mounted in its turn: a subscriber starts its sync.
+            await mounted(first).preload()
+            await mounted(second).preload()
             const shown = () =>
                 join.toArray
                     .map((row) => row.task)
