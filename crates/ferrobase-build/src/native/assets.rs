@@ -679,15 +679,43 @@ mod tests {
         // A PNG file with a JPEG extension is still read.
         assert_eq!(image_size("jpg", b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\0\x03\0\0\0\x02"), Some((3, 2)));
         assert_eq!(image_size("png", b"plain text, no image"), None);
-        // BMP: BITMAPINFOHEADER (a negative height is a top-down image) and the old BITMAPCOREHEADER.
-        let info = |w: i32, h: i32| [&b"BM"[..], &[0; 12], &40u32.to_le_bytes(), &w.to_le_bytes(), &h.to_le_bytes()].concat();
-        assert_eq!(bmp_size(&info(16, 12)), Some((16, 12)));
-        assert_eq!(bmp_size(&info(16, -12)), Some((16, 12)));
-        let core = [&b"BM"[..], &[0; 12], &12u32.to_le_bytes(), &7u16.to_le_bytes(), &5u16.to_le_bytes()].concat();
-        assert_eq!(bmp_size(&core), Some((7, 5)));
-        assert_eq!(bmp_size(&info(16, 12)[1..]), None);
-        assert_eq!(image_size("bmp", &info(3, 2)), Some((3, 2)));
         assert_eq!(js_number(4.5), "4.5");
         assert_eq!(js_number(2.0), "2");
+    }
+
+    /// A BMP file header and a BITMAPINFOHEADER start (26 bytes) of `w` × `h`.
+    fn bmp_info(w: i32, h: i32) -> Vec<u8> {
+        [&b"BM"[..], &[0; 12], &40u32.to_le_bytes(), &w.to_le_bytes(), &h.to_le_bytes()].concat()
+    }
+
+    /// A BMP file header and a BITMAPCOREHEADER start (22 bytes) of `w` × `h`.
+    fn bmp_core(w: u16, h: u16) -> Vec<u8> {
+        [&b"BM"[..], &[0; 12], &12u32.to_le_bytes(), &w.to_le_bytes(), &h.to_le_bytes()].concat()
+    }
+
+    #[test]
+    fn bmp_sizes_are_read_from_the_info_and_the_core_header() {
+        assert_eq!(bmp_size(&bmp_info(16, 12)), Some((16, 12)));
+        // A negative height is a top-down bitmap: the size is its absolute value, also for i32::MIN.
+        assert_eq!(bmp_size(&bmp_info(16, -12)), Some((16, 12)));
+        assert_eq!(bmp_size(&bmp_info(1, i32::MIN)), Some((1, 2_147_483_648)));
+        assert_eq!(bmp_size(&bmp_core(7, 5)), Some((7, 5)));
+        assert_eq!(image_size("bmp", &bmp_info(3, 2)), Some((3, 2)));
+        // A BMP with another extension is still read.
+        assert_eq!(image_size("png", &bmp_info(3, 2)), Some((3, 2)));
+    }
+
+    #[test]
+    fn a_bmp_header_that_is_cut_short_or_has_no_magic_has_no_size() {
+        let info = bmp_info(16, 12);
+        for cut in 0..info.len() {
+            assert_eq!(bmp_size(&info[..cut]), None, "the info header cut to {cut} bytes");
+        }
+        let core = bmp_core(7, 5);
+        for cut in 0..core.len() {
+            assert_eq!(bmp_size(&core[..cut]), None, "the core header cut to {cut} bytes");
+        }
+        assert_eq!(bmp_size(&info[1..]), None);
+        assert_eq!(bmp_size(&[&b"MB"[..], &info[2..]].concat()), None);
     }
 }
