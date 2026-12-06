@@ -24,7 +24,9 @@
 //!   the platform: from `pnpm.patchedDependencies` of the app's `package.json` and `patchedDependencies` of
 //!   its `pnpm-workspace.yaml`, and from the same two files of the workspace root above the app (see
 //!   [`workspace_root`]); a patch path resolves against the directory of the file that lists it;
-//! - `native <name> <version> <hash>` for each package that React Native autolinks for the platform.
+//! - `native <name> <version> <hash>` for each package that React Native autolinks for the platform;
+//! - `native-app-name <name as JSON>`: the name under which the bundle registers the app, from the function
+//!   that `build-native` uses. The binary starts the component of that name, so a new name needs a new binary.
 //!
 //! No line holds an absolute path, a time or a fact of the machine.
 //!
@@ -37,7 +39,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use crate::error::BuildError;
-use crate::native::Platform;
+use crate::native::{self, Platform};
 use crate::sources;
 
 /// The runtime fingerprint of an app binary for one platform.
@@ -109,6 +111,8 @@ pub fn fingerprint(app: &Path, platform: Platform, bytecode_version: u32) -> Res
     let mut inputs = BTreeSet::new();
     inputs.insert(format!("platform {platform}"));
     inputs.insert(format!("hermes-bytecode-version {bytecode_version}"));
+    let (native_name, _) = native::native_app_name(app)?;
+    inputs.insert(format!("native-app-name {}", serde_json::Value::from(native_name)));
 
     let react_native = package_root(app, app, "react-native")?
         .ok_or_else(|| fail("react-native is not installed in the app's node_modules; run pnpm install"))?;

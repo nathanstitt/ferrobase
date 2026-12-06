@@ -875,3 +875,41 @@ fn an_unreadable_native_directory_is_an_error() {
     assert!(error.to_string().contains("node_modules/pkg-a/ios"), "{error}");
     assert!(!error.to_string().contains(&*work.path().to_string_lossy()), "{error}");
 }
+
+/// The native binary starts the component of its native app name, and the bundle registers the app under
+/// `ferrobase.nativeAppName` (else the package name). A new name needs a new binary: the fingerprint changes.
+#[test]
+fn native_app_name_is_an_input_of_both_platforms() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    // The stand-in app has no nativeAppName: the package name counts.
+    let (ios, android) = both(&app);
+    assert_eq!(lines(&ios, "native-app-name"), vec![r#"native-app-name "stand-in""#]);
+    assert_eq!(lines(&android, "native-app-name"), vec![r#"native-app-name "stand-in""#]);
+    set_key(&app, "name", Some(serde_json::json!("renamed")));
+    let (ios_renamed, android_renamed) = both(&app);
+    assert_ne!(ios.value, ios_renamed.value);
+    assert_ne!(android.value, android_renamed.value);
+
+    let mut config = serde_json::json!({ "nativeFiles": { "ios": ["ios-extra/Extra.plist"], "android": ["android-extra/network.xml"] } });
+    config["nativeAppName"] = serde_json::json!("Fixture");
+    set_key(&app, "ferrobase", Some(config.clone()));
+    let (ios_key, android_key) = both(&app);
+    assert_eq!(lines(&ios_key, "native-app-name"), vec![r#"native-app-name "Fixture""#]);
+    assert_ne!(ios_renamed.value, ios_key.value);
+    assert_ne!(android_renamed.value, android_key.value);
+    // With the key, the package name no longer counts.
+    set_key(&app, "name", Some(serde_json::json!("stand-in")));
+    assert_eq!(both(&app), (ios_key.clone(), android_key.clone()));
+    config["nativeAppName"] = serde_json::json!("Other");
+    set_key(&app, "ferrobase", Some(config.clone()));
+    let (ios_other, android_other) = both(&app);
+    assert_ne!(ios_key.value, ios_other.value);
+    assert_ne!(android_key.value, android_other.value);
+
+    // A key of a wrong form is the error of build-native.
+    config["nativeAppName"] = serde_json::json!("");
+    set_key(&app, "ferrobase", Some(config));
+    let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+    assert_eq!(error.code(), "native_app_name", "{error}");
+}

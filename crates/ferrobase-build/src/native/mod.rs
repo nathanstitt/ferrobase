@@ -539,13 +539,14 @@ fn native_transforms(file: &str, code: &str, is_spec: bool, flow: bool, worklets
 /// `vite.config.ts`; Ferrobase does not read that file, so an app gives the same name in `package.json` as
 /// `"ferrobase": { "nativeAppName": "<name>" }`. Without it, the name of the web build (`package.json` `name`),
 /// with a warning: a binary whose `native.app.name` differs stops at start ("has not been registered").
+/// The fingerprint reads the name with this function too: a new name needs a new binary.
 ///
 /// # Errors
 ///
 /// A [`BuildError::NativeAppName`] when `package.json` cannot be read or is not valid JSON (as for the
 /// fingerprint), when `ferrobase` is not an object, or when `nativeAppName` is not a text of one or more
 /// characters.
-fn native_app_name(app: &Path) -> Result<(String, Option<Diagnostic>), BuildError> {
+pub(crate) fn native_app_name(app: &Path) -> Result<(String, Option<Diagnostic>), BuildError> {
     let text = std::fs::read_to_string(app.join("package.json"))
         .map_err(|error| BuildError::NativeAppName { reason: format!("cannot be read: {error}") })?;
     let package: serde_json::Value =
