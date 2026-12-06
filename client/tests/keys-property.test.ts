@@ -75,7 +75,7 @@ import { writtenSizeOf } from '../src/collection.ts'
 import { registryOf } from '../src/registry.ts'
 import schema from './fixtures/keyprop/schema.ts'
 import { FrameGate } from './frame-gate.ts'
-import { keyLoadOf, nameOf, testId } from './helpers.ts'
+import { keyLoadOf, mounted, nameOf, testId } from './helpers.ts'
 import { startServer, type TestServer } from './server.ts'
 
 const PEOPLE = 'keyprop/people'
@@ -1438,7 +1438,7 @@ describe('key subscriptions: the property against the real server', () => {
             try {
                 await writer.write([{ op: 'insert', collection: BOARDS, row: { id: boardId, run: tag, private: false, owner: BOB, title: 'first', lead: null } }])
                 await writer.write([{ op: 'update', collection: BOARDS, id: boardId, set: { title: 'second' } }])
-                const query = createLiveQueryCollection((q) => q.from({ board: boards }).where(({ board }) => eq(board.run, tag)))
+                const query = mounted(createLiveQueryCollection((q) => q.from({ board: boards }).where(({ board }) => eq(board.run, tag))))
                 await query.preload()
                 expect(plain(boards.get(boardId) as object)).toMatchObject({ _version: 2, title: 'second' })
 
@@ -1484,7 +1484,7 @@ describe('key subscriptions: the property against the real server', () => {
             const reader = connect({ url: server.wsUrl, userId: ALICE })
             try {
                 await writer.write([{ op: 'insert', collection: BOARDS, row: { id: boardId, run: tag, private: false, owner: BOB, title: 'board', lead: null } }])
-                const query = createLiveQueryCollection((q) => q.from({ card: cards }).where(({ card }) => eq(card.run, tag)))
+                const query = mounted(createLiveQueryCollection((q) => q.from({ card: cards }).where(({ card }) => eq(card.run, tag))))
                 await query.preload()
                 await cards.insert({ id: cardId, run: tag, private: false, owner: ALICE, title: 'first', board: boardId, assignee: null }).when('settled')
                 expect(plain(cards.get(cardId) as object)).toMatchObject({ title: 'first', board: boardId })

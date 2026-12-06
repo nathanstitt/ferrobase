@@ -42,6 +42,16 @@ describe.each(INDEXES)('TanStack DB and null, %s', (index) => {
         ['not(eq(f, g)) keeps no row where both fields are null', (row) => not(eq(row.t, row.u)), ['b']],
         ['not(or(..)) with an unknown part and no true part keeps no such row', (row) => not(or(eq(row.t, 'w'), eq(row.n, 1))), ['b']],
         ['not(gt(f, v)) on a number field keeps no row where f is null', (row) => not(gt(row.n, 1)), ['a']],
+        // A run-time `undefined` is unknown, as null is.
+        ['eq(f, undefined) keeps no row', (row) => eq(row.t, undefined as never), []],
+        ['not(eq(f, undefined)) keeps no row', (row) => not(eq(row.t, undefined as never)), []],
+        ['not(gt(undefined, f)) keeps no row', (row) => not(gt(undefined as never, row.n)), []],
+        ['inArray drops an undefined of the list', (row) => inArray(row.t, ['x', undefined]), ['a']],
+        ['not(inArray(f, [v, undefined])) keeps a row whose value is not in the list', (row) => not(inArray(row.t, ['x', undefined])), ['b']],
+        // A list that is not an array is the empty list: false on a value, unknown on a null field.
+        ['inArray(f, undefined) keeps no row', (row) => inArray(row.t, undefined as never), []],
+        ['not(inArray(f, undefined)) keeps each row with a value', (row) => not(inArray(row.t, undefined as never)), ['a', 'b']],
+        ['not(inArray(f, null)) keeps each row with a value', (row) => not(inArray(row.t, null as never)), ['a', 'b']],
     ])('%s', async (_name, where, expected) => {
         expect(await kept(where, index)).toEqual(expected)
     })
