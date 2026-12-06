@@ -239,6 +239,15 @@ pub enum BuildError {
         /// Why.
         reason: String,
     },
+    /// The React Compiler cache directory cannot be used: it is a file, it is inside or around a directory that the
+    /// build replaces (the output, the source maps), or it is inside a source directory of the app.
+    #[error("cannot use {} as the React Compiler cache: {reason}", path.display())]
+    CacheDir {
+        /// The cache directory, as the caller gave it.
+        path: PathBuf,
+        /// Why.
+        reason: String,
+    },
     /// The operating system gave no random bytes for the mark of one build.
     #[error("cannot read random bytes from the operating system")]
     Random {
@@ -398,6 +407,7 @@ impl BuildError {
             BuildError::OutputNotABuild { .. } => "output_not_a_build",
             BuildError::OutputDir { .. } => "output_dir_invalid",
             BuildError::SourceMapsDir { .. } => "source_maps_dir_invalid",
+            BuildError::CacheDir { .. } => "cache_dir_invalid",
             BuildError::Random { .. } => "random_source_failed",
             BuildError::RouteChunk { .. } => "route_chunk_missing",
             BuildError::SchemaBundle { .. } => "schema_bundle_failed",
@@ -480,6 +490,7 @@ impl BuildError {
             | BuildError::OutputNotABuild { .. }
             | BuildError::OutputDir { .. }
             | BuildError::SourceMapsDir { .. }
+            | BuildError::CacheDir { .. }
             | BuildError::Random { .. }
             | BuildError::Web(_)
             | BuildError::ServerBundle(_)
@@ -532,6 +543,7 @@ mod tests {
             BuildError::OutputNotABuild { path: "a".into(), unexpected: text() },
             BuildError::OutputDir { path: "a".into(), reason: text() },
             BuildError::SourceMapsDir { path: "a".into(), reason: text() },
+            BuildError::CacheDir { path: "a".into(), reason: text() },
             BuildError::Random { source: getrandom::Error::UNSUPPORTED },
             BuildError::RouteChunk { route: text() },
             BuildError::SchemaBundle { file: text(), reasons: vec![] },
@@ -577,6 +589,7 @@ mod tests {
                 | BuildError::OutputNotABuild { .. }
                 | BuildError::OutputDir { .. }
                 | BuildError::SourceMapsDir { .. }
+                | BuildError::CacheDir { .. }
                 | BuildError::Random { .. }
                 | BuildError::RouteChunk { .. }
                 | BuildError::SchemaBundle { .. }

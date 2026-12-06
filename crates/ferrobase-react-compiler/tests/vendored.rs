@@ -63,6 +63,8 @@ fn vendored_copy_is_the_recorded_copy() {
         "vendor/ differs from the copy that vendor/oxc_react_compiler/VENDORED.md records. Do not edit the copy: a \
          local change is a commit of its own, listed in VENDORED.md with its reason and the new hash"
     );
+    // The crate reads its constant from the same line of VENDORED.md (a cache key of the build holds it).
+    assert_eq!(ferrobase_react_compiler::VENDORED_HASH, recorded[0]);
 }
 
 #[test]

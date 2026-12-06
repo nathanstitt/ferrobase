@@ -72,8 +72,9 @@ pub async fn uniwind_native_module_for_tests(app: &std::path::Path, platform: Pl
         env: BuildEnv::new(),
         cancel: Cancel::new(),
         react_compiler: ReactCompiler::FromApp,
+        cache: None,
     };
-    native::bundle_native(app, &options)
+    native::bundle_native(app, &options, None)
         .await?
         .styles
         .ok_or_else(|| BuildError::Uniwind { reason: "the app has no uniwind style module: its package.json does not list uniwind".into() })
@@ -109,8 +110,9 @@ pub async fn uniwind_resolutions_for_tests(
         env: BuildEnv::new(),
         cancel: Cancel::new(),
         react_compiler,
+        cache: None,
     };
-    Ok(native::bundle_native(app, &options).await?.uniwind_resolutions)
+    Ok(native::bundle_native(app, &options, None).await?.uniwind_resolutions)
 }
 
 /// The Lightning CSS AST of `code` as JSON in the form of uniwind's `lightningcss` npm package, as uniwind's native
@@ -175,7 +177,7 @@ pub fn native_source_transforms_for_tests(
     code: &str,
     worklets_version: Option<&str>,
 ) -> Result<(Option<String>, ReactCompilerReport), BuildError> {
-    let step = react_compiler::Step::new(app, false, react_compiler::Build::Native)?;
+    let step = react_compiler::Step::new(app, false, react_compiler::Build::Native, None)?;
     let code = native::source_transforms(Some(&step), id, code, worklets_version, || id.to_string())?;
     Ok((code, step.finish().0))
 }
@@ -195,7 +197,7 @@ pub fn native_compile_for_tests(
     code: &str,
     worklets_version: Option<&str>,
 ) -> Result<(Option<String>, ReactCompilerReport), BuildError> {
-    let step = react_compiler::Step::new(app, false, react_compiler::Build::Native)?;
+    let step = react_compiler::Step::new(app, false, react_compiler::Build::Native, None)?;
     let module = native::compile(Some(&step), id, code, worklets_version, || id.to_string())?;
     Ok((module.map(|module| module.code), step.finish().0))
 }
@@ -298,7 +300,7 @@ pub fn lower_block_scoping_for_tests(code: &str, minify: bool) -> Result<String,
 #[doc(hidden)]
 pub fn react_compiler_wants_for_tests(app: &std::path::Path, id: &str) -> Result<bool, BuildError> {
     let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
-    let step = react_compiler::Step::new(&app, false, react_compiler::Build::Web)?;
+    let step = react_compiler::Step::new(&app, false, react_compiler::Build::Web, None)?;
     let file = web::split_query(id).0;
     let code = std::fs::read_to_string(file).map_err(error::io("read", file))?;
     Ok(step.wants(id, &code))
@@ -311,4 +313,12 @@ pub fn react_compiler_wants_for_tests(app: &std::path::Path, id: &str) -> Result
 pub fn react_compiler_options_for_tests(native: bool) -> String {
     let build = if native { react_compiler::Build::Native } else { react_compiler::Build::Web };
     react_compiler::ReactCompilerReport { state: "on".into(), ..Default::default() }.id_text(build)
+}
+
+/// The version of the React Compiler step's code in a cache key (`STEP_VERSION`), for the test that records the hash
+/// of that code for each version.
+#[doc(hidden)]
+#[must_use]
+pub fn react_compiler_step_version_for_tests() -> u32 {
+    react_compiler::cache::STEP_VERSION
 }

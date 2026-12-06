@@ -40,12 +40,20 @@
 //! fatal result, or a caught panic) is built as it is, and gives one warning `react_compiler_failed`.
 //! The tally is sorted at the end, so the report does not depend on the order in which Rolldown calls
 //! the hook.
+//!
+//! **The cache.** With a cache directory (`BuildOptions::cache`, `NativeOptions::cache`), the step reads the
+//! compiler's outcome of a file from the cache when it has the entry, and else compiles the file and writes the
+//! entry ([`cache`]: the key, what an entry holds, the faults). A hit goes through the same code as a compile
+//! (the map, the check of one React, the tally), so the output and the report do not change, but for the counts
+//! `cacheHits` and `cacheMisses`. A hit is an entry from before the build: a file that the build compiled in its first
+//! bundle run is a miss in the second run too. A Flow file is decided before the cache and is neither.
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
 };
 
+use cache::{Cache, Entry};
 use ferrobase_react_compiler::{COMPILER_CRATE, COMPILER_VERSION, Input, Options, Outcome, Outlining, Skipped, compile, options_text};
 use oxc::{
     allocator::Allocator,
@@ -55,6 +63,8 @@ use oxc::{
     span::SourceType,
     syntax::module_record::{ExportExportName, ExportImportName},
 };
+
+pub(crate) mod cache;
 
 use crate::diagnostic::Diagnostic;
 use crate::error::BuildError;
@@ -103,9 +113,10 @@ pub struct ReactCompilerReport {
     pub notes: Vec<SkippedFunction>,
     /// Each file on which the compiler failed, sorted by file.
     pub failed: Vec<FailedFile>,
-    /// The files that came from the cache (none: the build has no cache yet).
+    /// The files whose result came from an entry of the cache that was there before the build (0 with no cache).
     pub cache_hits: u64,
-    /// The files that the cache did not have (none: the build has no cache yet).
+    /// The files that the build compiled with a cache: the cache had no good entry for them, or the build wrote
+    /// the entry itself in an earlier bundle run (0 with no cache). A Flow file is neither.
     pub cache_misses: u64,
 }
 
@@ -159,6 +170,15 @@ impl ReactCompilerReport {
         } else {
             "no react compiler".into()
         }
+    }
+}
+
+impl Build {
+    /// The options text of a cache key: the compiler's options ([`options_text`]) and whether the native directive
+    /// pass runs (`worklet-directives=on|off`), for each build.
+    pub(crate) fn key_text(self) -> String {
+        let directives = if self.worklet_directives() { "on" } else { "off" };
+        format!("{} worklet-directives={directives}", options_text(self.options()))
     }
 }
 
@@ -649,6 +669,8 @@ struct Tally {
     already_compiled: u64,
     opted_out: u64,
     flow: u64,
+    cache_hits: u64,
+    cache_misses: u64,
     skipped: Vec<SkippedFunction>,
     notes: Vec<SkippedFunction>,
     failed: Vec<FailedFile>,
@@ -678,6 +700,8 @@ pub(crate) struct Step {
     react: Option<PathBuf>,
     /// The canonical root of the `react` package that each directory of a compiled file finds.
     react_of_dir: Mutex<BTreeMap<PathBuf, Option<PathBuf>>>,
+    /// The cache of the build, when it has one.
+    cache: Option<Arc<Cache>>,
     tally: Mutex<Tally>,
 }
 
@@ -716,12 +740,12 @@ impl Build {
 
 impl Step {
     /// The step for the app `app` (a canonical directory) in the build `build`; `map` when the build makes source
-    /// maps.
+    /// maps; `cache`, the cache of the build ([`cache`]).
     ///
     /// # Errors
     ///
     /// A [`BuildError::Io`] when `<app>/packages` or the app's `node_modules` cannot be read.
-    pub(crate) fn new(app: &Path, map: bool, build: Build) -> Result<Self, BuildError> {
+    pub(crate) fn new(app: &Path, map: bool, build: Build, cache: Option<Arc<Cache>>) -> Result<Self, BuildError> {
         let mut packages = BTreeMap::new();
         for (name, dir) in crate::server_bundle::package_dirs(app)? {
             if let Ok(root) = dir.canonicalize() {
@@ -736,6 +760,7 @@ impl Step {
             build,
             react,
             react_of_dir: Mutex::new(BTreeMap::new()),
+            cache,
             tally: Mutex::new(Tally::default()),
         })
     }
@@ -835,8 +860,7 @@ impl Step {
         }
         let path = split_query(id).0;
         let file = self.name(Path::new(path));
-        let input = Input { name: &file, source: code, map: self.map, options: self.build.options() };
-        let outcome = compile_on_own_stack(&input);
+        let outcome = self.outcome(&file, code);
         if matches!(outcome, Outcome::Compiled { .. }) {
             self.check_one_react(Path::new(path), &file)?;
         }
@@ -870,10 +894,42 @@ impl Step {
         }
     }
 
-    /// The report, and one warning `react_compiler_failed` for each failed file, sorted by file.
+    /// The compiler's outcome for the file `file` (as the compiler names it) with the text `code`: from the cache when
+    /// it has the entry, else from the compiler (and then into the cache). See [`cache`] for what an entry holds.
+    fn outcome(&self, file: &str, code: &str) -> Outcome {
+        let input = Input { name: file, source: code, map: self.map, options: self.build.options() };
+        let compile = || compile_on_own_stack(&input).unwrap_or_else(|reason| Outcome::Failed { reason });
+        let Some(cache) = &self.cache else { return compile() };
+        let key = cache::key(&cache::VERSIONS, &self.build.key_text(), file, self.map, code);
+        if let Some(outcome) = cache.get(&key).and_then(Entry::outcome) {
+            let mut tally = self.tally.lock().unwrap_or_else(PoisonError::into_inner);
+            if cache.is_from_before(&key) {
+                tally.cache_hits += 1;
+            } else {
+                tally.cache_misses += 1;
+            }
+            return outcome;
+        }
+        self.tally.lock().unwrap_or_else(PoisonError::into_inner).cache_misses += 1;
+        cache.compiled(&key);
+        match compile_on_own_stack(&input) {
+            Ok(outcome) => {
+                if let Some(entry) = Entry::new(&key, &outcome) {
+                    cache.put(&entry);
+                }
+                outcome
+            }
+            // The thread did not run or did not end: no result of the compiler, so nothing to store.
+            Err(reason) => Outcome::Failed { reason },
+        }
+    }
+
+    /// The report, and one warning `react_compiler_failed` for each failed file, sorted by file, then the warning
+    /// `react_compiler_cache` when the cache could not read or write a file.
     pub(crate) fn finish(&self) -> (ReactCompilerReport, Vec<Diagnostic>) {
         let tally = std::mem::take(&mut *self.tally.lock().unwrap_or_else(PoisonError::into_inner));
-        let Tally { compiled, unchanged, already_compiled, opted_out, flow, mut skipped, mut notes, mut failed } = tally;
+        let Tally { compiled, unchanged, already_compiled, opted_out, flow, cache_hits, cache_misses, mut skipped, mut notes, mut failed } =
+            tally;
         skipped.sort();
         notes.sort();
         failed.sort();
@@ -886,6 +942,7 @@ impl Step {
                 )
                 .in_file(f.file.clone())
             })
+            .chain(self.cache.as_ref().and_then(|cache| cache.warning()))
             .collect();
         let count = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
         let report = ReactCompilerReport {
@@ -901,22 +958,23 @@ impl Step {
             skipped,
             notes,
             failed,
-            cache_hits: 0,
-            cache_misses: 0,
+            cache_hits,
+            cache_misses,
         };
         (report, warnings)
     }
 }
 
-/// Runs the compiler on a thread with a stack of [`COMPILE_STACK`] bytes, and waits for it.
-fn compile_on_own_stack(input: &Input<'_>) -> Outcome {
+/// Runs the compiler on a thread with a stack of [`COMPILE_STACK`] bytes, and waits for it. An error when the thread
+/// did not start or did not end: that is no result of the compiler (the cache does not keep it).
+fn compile_on_own_stack(input: &Input<'_>) -> Result<Outcome, String> {
     std::thread::scope(|scope| {
         let worker =
             std::thread::Builder::new().name("react-compiler".into()).stack_size(COMPILE_STACK).spawn_scoped(scope, || compile(input));
         match worker {
             // The compiler's guard catches a panic, so the thread ends with an outcome.
-            Ok(handle) => handle.join().unwrap_or_else(|_| Outcome::Failed { reason: "the compiler thread stopped".into() }),
-            Err(error) => Outcome::Failed { reason: format!("cannot start the compiler's thread: {error}") },
+            Ok(handle) => handle.join().map_err(|_| "the compiler thread stopped".to_string()),
+            Err(error) => Err(format!("cannot start the compiler's thread: {error}")),
         }
     })
 }
@@ -1294,7 +1352,7 @@ export const after = 'AFTER'
     fn a_failed_file_is_in_the_report_and_is_one_warning() {
         let dir = app();
         let root = dir.path().canonicalize().unwrap();
-        let step = Step::new(&root, true, Build::Web).unwrap();
+        let step = Step::new(&root, true, Build::Web, None).unwrap();
         let broken = root.join("app/b.tsx").display().to_string();
         let other = root.join("app/a.tsx").display().to_string();
         assert!(step.run(&broken, "export const = 1\n").unwrap().is_none());
@@ -1327,6 +1385,53 @@ export const after = 'AFTER'
         assert!(matches!(run("app/index.js", transformed), Outcome::Unchanged { .. }));
     }
 
+    /// A hit gives what a compile gives: the module, its map, the report (skipped functions, notes, a failed file)
+    /// and the warnings. The two bundle runs of one build share its cache: a file that the first run compiled is no
+    /// hit in the second run (a hit is an entry from before the build); a later build has a hit for each file.
+    #[test]
+    fn a_hit_gives_what_a_compile_gives_and_an_entry_of_the_same_build_is_no_hit() {
+        let dir = app();
+        let root = dir.path().canonicalize().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let files = [
+            ("app/a.tsx", "export function A() {\n    const r = useRef(0)\n    r.current = 1\n    return <p>{r.current}</p>\n}\n"),
+            ("app/b.tsx", "export const = 1\n"),
+            ("app/c.tsx", "export function C({ n }: { n: number }) {\n    const t = `${n} x`\n    return <p>{t}</p>\n}\n"),
+            ("app/d.ts", "export const d = 1\n"),
+            ("app/e.tsx", "// @flow\nexport const e = 1\n"),
+        ];
+        let run = |cache: Option<Arc<Cache>>| {
+            let step = Step::new(&root, true, Build::Web, cache).unwrap();
+            let modules: Vec<Option<(String, Option<String>)>> = files
+                .iter()
+                .map(|(name, text)| {
+                    let module = step.run(&root.join(name).display().to_string(), text).unwrap();
+                    module.map(|m| (m.code, m.map.map(|map| map.to_json_string())))
+                })
+                .collect();
+            let (report, warnings) = step.finish();
+            (modules, report, warnings)
+        };
+        let new_build = || Arc::new(Cache::at(cache_dir.path().to_path_buf(), "cache".into()));
+        let (modules, plain, warnings) = run(None);
+        assert_eq!(
+            (plain.compiled_files, plain.unchanged_files, plain.failed_files, plain.flow_files, plain.skipped_functions),
+            (1, 2, 1, 1, 1),
+            "{plain:?}"
+        );
+        let build = new_build();
+        let strip = |report: &ReactCompilerReport| ReactCompilerReport { cache_hits: 0, cache_misses: 0, ..report.clone() };
+        for (what, cache, counts) in
+            [("first run", build.clone(), (0, 4)), ("second run of the build", build, (0, 4)), ("later build", new_build(), (4, 0))]
+        {
+            let (cached_modules, report, cached_warnings) = run(Some(cache));
+            assert_eq!((report.cache_hits, report.cache_misses), counts, "{what}");
+            assert_eq!(cached_modules, modules, "{what}");
+            assert_eq!(strip(&report), plain, "{what}");
+            assert_eq!(cached_warnings, warnings, "{what}");
+        }
+    }
+
     #[test]
     fn a_file_of_a_linked_package_is_named_through_the_link() {
         let dir = app();
@@ -1335,7 +1440,7 @@ export const after = 'AFTER'
         std::fs::create_dir_all(app.join("packages")).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         std::os::unix::fs::symlink(&outside, app.join("packages/widgets")).unwrap();
-        let step = Step::new(&app, false, Build::Web).unwrap();
+        let step = Step::new(&app, false, Build::Web, None).unwrap();
         let id = outside.join("ui/button.tsx").display().to_string();
         let file = "export function Button() {\n    const ref = useRef(0)\n    ref.current = 1\n    return <p>{ref.current}</p>\n}\n";
         assert!(step.run(&id, file).unwrap().is_none());
@@ -1351,7 +1456,7 @@ export const after = 'AFTER'
         let dir = app();
         let root = dir.path().canonicalize().unwrap();
         std::fs::create_dir_all(root.join("packages/notes")).unwrap();
-        let step = Step::new(&root, false, Build::Web).unwrap();
+        let step = Step::new(&root, false, Build::Web, None).unwrap();
         let id = |path: &str| root.join(path).display().to_string();
         assert!(step.wants(&id("app/index.tsx"), ""));
         assert!(step.wants(&id("lib/x.js"), ""));

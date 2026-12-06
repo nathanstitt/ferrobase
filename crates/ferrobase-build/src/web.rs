@@ -28,7 +28,7 @@ use crate::env::{ClientTarget, DefinedNames, EnvReport, PublicEnv, client_define
 use crate::error::{BuildError, io};
 use crate::output::{BuildManifest, BuildOptions, Destination, ManifestParts, SourceMaps, write_manifest};
 use crate::public::copy_public;
-use crate::react_compiler::{Build, ReactCompilerReport, Setting, Step, off_report};
+use crate::react_compiler::{Build, ReactCompilerReport, Setting, Step, cache::Cache, off_report};
 use crate::resolve::{Tsconfig, explain_unresolved, web_resolve_options};
 use crate::routes::{RouteScan, chunk_name, route_table_files, route_table_module, scan_routes};
 use crate::sources::{Refusal, check_read, check_script, display, is_hidden_without_extension, path_from};
@@ -722,17 +722,19 @@ struct BuildInputs<'a> {
     public: &'a PublicEnv,
     uniwind: Option<&'a Uniwind>,
     react_compiler: Setting,
+    /// The React Compiler cache of the build, for both bundle runs.
+    cache: Option<&'a Arc<Cache>>,
 }
 
 /// One bundle run. Each run has its own React Compiler step, so the report is of the run whose output the
 /// build keeps.
 async fn bundle(inputs: &BuildInputs<'_>, shim: bool) -> Result<Result<Bundled, Vec<BuildDiagnostic>>, BuildError> {
-    let BuildInputs { app, out, scan, tsconfig, public, uniwind, react_compiler, .. } = *inputs;
+    let BuildInputs { app, out, scan, tsconfig, public, uniwind, react_compiler, cache, .. } = *inputs;
     clear_output(out)?;
     // The step, or the state of the report when the setting is off.
     let step = match react_compiler {
         // Rolldown reads `.js` without JSX on the web (no `module_types` entry for it).
-        Setting::On => Ok(Arc::new(Step::new(app, !matches!(inputs.source_maps, SourceMaps::None), Build::Web)?)),
+        Setting::On => Ok(Arc::new(Step::new(app, !matches!(inputs.source_maps, SourceMaps::None), Build::Web, cache.cloned())?)),
         Setting::Off(state) => Err(state),
     };
     let assets = Arc::new(AssetSink::new(out));
@@ -893,17 +895,24 @@ pub async fn build_web(app: &Path, out: &Path, options: &BuildOptions) -> Result
 }
 
 async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Result<WebOutput, BuildError> {
-    let BuildOptions { minify, env, source_maps, cancel: _, react_compiler } = options;
+    let BuildOptions { minify, env, source_maps, cancel: _, react_compiler, cache } = options;
     let minify = *minify;
     // Rolldown resolves the imports of a dependency against paths that must not depend on the working directory.
     let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
     let app = app.as_path();
-    // Everything that can refuse the destinations comes first, before any file is written.
+    // Everything that can refuse the destinations and the cache comes first, before any file is written.
     let destination = Destination::output(out, app)?;
     let maps_destination = match source_maps {
         SourceMaps::Directory(dir) => Some(Destination::maps(dir, &destination)?),
         SourceMaps::None | SourceMaps::Served => None,
     };
+    let outputs: Vec<&Path> = std::iter::once(out)
+        .chain(match source_maps {
+            SourceMaps::Directory(dir) => Some(dir.as_path()),
+            SourceMaps::None | SourceMaps::Served => None,
+        })
+        .collect();
+    let cache = cache.as_deref().map(|dir| Cache::new(dir, &outputs, app)).transpose()?.map(Arc::new);
     let scan = scan_routes(app)?;
     let tsconfig = Tsconfig::load(app)?;
     let public = PublicEnv::load(app, env)?;
@@ -932,6 +941,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Re
         public: &public,
         uniwind: uniwind.as_ref(),
         react_compiler,
+        cache: cache.as_ref(),
     };
     let bundled = match bundle(&inputs, false).await? {
         Ok(bundled) => bundled,

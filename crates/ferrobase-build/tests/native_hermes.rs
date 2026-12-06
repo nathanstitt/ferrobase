@@ -42,6 +42,7 @@ fn options(bytecode: Bytecode) -> NativeOptions {
         env: ferrobase_build::BuildEnv::new(),
         cancel: Cancel::new(),
         react_compiler: ferrobase_build::ReactCompiler::FromApp,
+        cache: None,
     }
 }
 

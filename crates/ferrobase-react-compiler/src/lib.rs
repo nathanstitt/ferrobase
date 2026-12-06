@@ -101,6 +101,42 @@ pub const RUNTIME_MODULE: &str = "react/compiler-runtime";
 /// The reason of a [`Skipped`] function that the compiler did not compile and gave no diagnostic for. Its
 /// place is the place of the function.
 pub const NO_REASON: &str = "not compiled; the compiler gave no reason";
+/// The start of the reason of an [`Outcome::Failed`] that comes from a caught panic. Such a failure is not a function
+/// of the input alone (the place in the reason comes from the process's panic hook, and the port has counters for
+/// the whole process), so a cache must not keep it.
+pub const PANIC_REASON: &str = "the compiler stopped: ";
+/// The hash of the vendored copy (`vendor/`), read from its one record, the line `hash: <hex>` of
+/// `vendor/oxc_react_compiler/VENDORED.md`. A test compares the record with the files. A cache key holds it, so a
+/// local change of the copy (with the same [`COMPILER_VERSION`]) is another key.
+pub const VENDORED_HASH: &str = recorded_hash(include_str!("../../../vendor/oxc_react_compiler/VENDORED.md"));
+/// The version of this crate's own code around the compiler (each file of `src/`, and `Cargo.toml`, which pins the
+/// Oxc parser and printer). A cache key holds it: a change of that code can change the result for a file while
+/// [`COMPILER_VERSION`] and [`VENDORED_HASH`] stay. The test `tests/wrapper_version.rs` records the hash of those files
+/// for each version, and fails when they change and this number does not.
+pub const WRAPPER_VERSION: u32 = 1;
+
+/// The 64 characters after the first line start `hash: ` of `record`. A record with no such line does not compile.
+const fn recorded_hash(record: &'static str) -> &'static str {
+    const HEAD: &[u8] = b"\nhash: ";
+    const LENGTH: usize = 64;
+    let bytes = record.as_bytes();
+    let mut at = 0;
+    while at + HEAD.len() + LENGTH <= bytes.len() {
+        let mut matched = 0;
+        while matched < HEAD.len() && bytes[at + matched] == HEAD[matched] {
+            matched += 1;
+        }
+        if matched == HEAD.len() {
+            let (_, rest) = bytes.split_at(at + HEAD.len());
+            let (hash, _) = rest.split_at(LENGTH);
+            if let Ok(text) = std::str::from_utf8(hash) {
+                return text;
+            }
+        }
+        at += 1;
+    }
+    panic!("vendor/oxc_react_compiler/VENDORED.md has no line `hash: <64 hex characters>`")
+}
 
 /// One file. `name` is the file as the app shows it (`app/index.tsx`): it gives the syntax, and it is the
 /// source name of the map.
@@ -290,7 +326,7 @@ fn place_of(source: &str, diagnostic: &OxcDiagnostic) -> (u32, u32) {
 pub fn compile(input: &Input<'_>) -> Outcome {
     let input = *input;
     guard::guard(move || compile_file(&input).outcome)
-        .unwrap_or_else(|message| Outcome::Failed { reason: format!("the compiler stopped: {message}") })
+        .unwrap_or_else(|message| Outcome::Failed { reason: format!("{PANIC_REASON}{message}") })
 }
 
 /// The result of one file, with what the crate found for each compile candidate.

@@ -35,7 +35,7 @@ use crate::diagnostic::{Diagnostic, locate_specifier};
 use crate::env::{BuildEnv, ClientTarget, DefinedNames, EnvReport, PublicEnv, client_defines, scan_env_uses};
 use crate::error::BuildError;
 use crate::output::{Cancel, ReactCompiler};
-use crate::react_compiler::{Build, ReactCompilerReport, Setting, Step, VersionError, off_report, package_version};
+use crate::react_compiler::{Build, ReactCompilerReport, Setting, Step, VersionError, cache::Cache, off_report, package_version};
 use crate::resolve::{Tsconfig, explain_unresolved};
 use crate::routes::scan_routes_for;
 use crate::sources::{Refusal, check_read, check_script, display, is_hidden_without_extension, path_from};
@@ -118,6 +118,9 @@ pub struct NativeOptions {
     pub cancel: Cancel,
     /// Whether the build runs React Compiler (see [`crate::BuildOptions::react_compiler`]).
     pub react_compiler: ReactCompiler,
+    /// The directory of the React Compiler cache, or none (see [`crate::BuildOptions::cache`]). A native build does
+    /// not read the entries of a web build; iOS and Android share them.
+    pub cache: Option<PathBuf>,
 }
 
 /// The result of a native bundle.
@@ -509,6 +512,8 @@ struct NativeInputs<'a> {
     styles: &'a Arc<Mutex<BTreeMap<PathBuf, NativeStyles>>>,
     resolutions: &'a Arc<Mutex<ResolutionLog>>,
     react_compiler: Setting,
+    /// The React Compiler cache of the build, for both bundle runs.
+    cache: Option<&'a Arc<Cache>>,
 }
 
 /// The transforms of the native build on the source of the module `id` (after One's patches and the env scan),
@@ -754,7 +759,7 @@ async fn run(inputs: &NativeInputs<'_>, shim: bool) -> Result<Result<Bundled, Ve
     let step = match inputs.react_compiler {
         // The bundle reads `.js` with JSX (`module_types` in the bundler options), as React Native apps write it,
         // and the compiler does not outline functions (each worklet stays where the worklets transform finds it).
-        Setting::On => Ok(Arc::new(Step::new(app, false, Build::Native)?)),
+        Setting::On => Ok(Arc::new(Step::new(app, false, Build::Native, inputs.cache.cloned())?)),
         Setting::Off(state) => Err(state),
     };
     let errors = Arc::new(Mutex::new(Vec::new()));
@@ -843,7 +848,10 @@ fn failure(diagnostics: &[BuildDiagnostic], app: &Path) -> BuildError {
 /// A missing app directory, a route error, app code that imports server code, a file that the read
 /// rule refuses, an SWC error (`BuildError::NativeTransform`), Rolldown errors (`BuildError::Native`),
 /// or a cancelled build (`BuildError::Cancelled`).
-pub(crate) async fn bundle_native(app: &Path, options: &NativeOptions) -> Result<NativeBundle, BuildError> {
+///
+/// `cache` is the React Compiler cache that the caller checked against its output ([`Cache::new`]);
+/// `options.cache` is not read here.
+pub(crate) async fn bundle_native(app: &Path, options: &NativeOptions, cache: Option<Arc<Cache>>) -> Result<NativeBundle, BuildError> {
     if options.cancel.is_cancelled() {
         return Err(BuildError::Cancelled);
     }
@@ -876,6 +884,7 @@ pub(crate) async fn bundle_native(app: &Path, options: &NativeOptions) -> Result
         styles: &styles,
         resolutions: &resolutions,
         react_compiler,
+        cache: cache.as_ref(),
     };
     let bundled = match run(&inputs, false).await? {
         Ok(bundled) => bundled,

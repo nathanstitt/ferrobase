@@ -78,6 +78,7 @@ fn native_options(platform: Platform, react_compiler: ReactCompiler) -> NativeOp
         env: ferrobase_build::BuildEnv::new(),
         cancel: Cancel::new(),
         react_compiler,
+        cache: None,
     }
 }
 

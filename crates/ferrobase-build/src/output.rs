@@ -166,7 +166,7 @@ impl Cancel {
 ///
 /// There is no time or memory limit here: the caller stops a build by dropping the future of `build_web`, and
 /// the temporary directory is then deleted (`ferrobase build` does this for `--time-limit` and `--max-memory`).
-/// There is no cache option: part 5a has no module cache.
+/// The one cache is the React Compiler cache ([`BuildOptions::cache`]); Rolldown has no module cache here.
 #[derive(Debug, Clone, Default)]
 pub struct BuildOptions {
     /// Minify the JavaScript and the CSS.
@@ -180,6 +180,14 @@ pub struct BuildOptions {
     pub cancel: Cancel,
     /// Whether the build runs React Compiler on app and package source.
     pub react_compiler: ReactCompiler,
+    /// The directory of the React Compiler cache, or none (no cache). The build reads the compiler's result of a
+    /// file from it, and writes each new result into `<cache>/react-compiler/`; the output is the same with and
+    /// without it. It must not be the output or the source map directory, inside or around one, or inside a source
+    /// directory of the app; the build checks it before it writes, and does not create it before it writes an
+    /// entry. A file in it that cannot be read is compiled again; a file that cannot be written is one warning
+    /// `react_compiler_cache`. Nothing removes old entries. The directory is an input of the build: protect it as
+    /// source.
+    pub cache: Option<PathBuf>,
 }
 
 /// Whether the build runs React Compiler.

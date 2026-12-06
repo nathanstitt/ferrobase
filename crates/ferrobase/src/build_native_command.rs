@@ -94,6 +94,7 @@ async fn run_with(args: &BuildNativeArgs, compiler: Option<HermesCompiler>, inte
         env: ferrobase_build::process_environment(),
         cancel: cancel.clone(),
         react_compiler: ferrobase_build::ReactCompiler::FromApp,
+        cache: None,
     };
     let (app, out) = (args.app.clone(), args.out.clone());
     let task = async move {

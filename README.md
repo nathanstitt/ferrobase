@@ -140,6 +140,7 @@ A server that builds at start needs about 160 MB of memory for an app of this si
 | `react_compiler_config` | `build`: the setting of React Compiler cannot be read. `package.json` is not valid JSON, its `ferrobase` is not an object, or `ferrobase.reactCompiler` is not `true` or `false`; or the `package.json` of the app's `react` has no `version`. |
 | `react_compiler_react_version` | `build`: React Compiler is on and the app's React cannot run its output. The React is older than 19, or it has no module `react/compiler-runtime` with the export `c` (an early prerelease of 19). A prerelease build `0.0.0-…` with that module is accepted. Use React 19, or set `"ferrobase": { "reactCompiler": false }` in `package.json`. |
 | `react_compiler_other_react` | `build`: React Compiler compiled a file of a package that finds another `react` package than the app's (for example, the package has its own `node_modules/react`). The compiled file imports `react/compiler-runtime` from that copy, or from none. A build has one copy of React. Make `react` a peer dependency of the package and install again, or turn the compiler off. |
+| `cache_dir_invalid` | The React Compiler cache directory is refused before the build writes: it is a file, it is the output or the source map directory (or inside or around one), or it is inside the `app/`, `lib/`, `packages/`, `public/` or `node_modules/` directory of the app. |
 
 `build-native` can give these error codes: `native_build_failed`, `native_transform`, `unresolved_import` (and the other Rolldown kinds), `stale_patch`, `patch_package`, `native_asset`, `hermes`, `native_app_name`, `no_hermes_compiler`, `hermes_install_failed`, `interrupted`, `time_limit`, `server_code_imported`, `file_refused`, `uniwind_error`, `tailwind_error`, `package_missing`, `unsupported_version`, `build_script_failed`, `bundler_setup_failed`, `no_entry_chunk`, `output_not_a_build`, `output_dir_invalid`, `app_dir_unreadable`, `io_error`, `cancelled` and `build_task_failed`. `fingerprint` can give `fingerprint`, `native_app_name`, `file_refused` and `app_dir_unreadable`.
 
@@ -153,6 +154,7 @@ Warning codes:
 | `env_not_public` | App code uses an env name that does not start with `FERROBASE_PUBLIC_`. It reads as `undefined`. |
 | `style_warning` | A warning from the CSS step (Lightning CSS, Tailwind or uniwind). |
 | `react_compiler_failed` | `build`: React Compiler cannot compile a file as a whole (its parser does not read the file, or the compiler stopped). The build uses the file as it is. |
+| `react_compiler_cache` | The React Compiler cache cannot read or write a file (a read-only directory, a full disk). The message gives the first error. The build compiles the files itself, and its output is the same. |
 | `native_app_name_default` | `build-native`: `package.json` has no `ferrobase.nativeAppName`, so the bundle registers the app under the package name. The native binary must start the same name, or it stops at start. |
 
 Any other warning code comes from the bundler (Rolldown's kind in lower case). Those codes are not stable.

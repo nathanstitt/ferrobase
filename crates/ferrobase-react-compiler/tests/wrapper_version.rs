@@ -1,0 +1,109 @@
+//! `WRAPPER_VERSION` follows the source of this crate. A cache key of the build holds the version: when the
+//! crate's own code around the compiler changes, its result for a file can change while the compiler's version
+//! stays, so the version must change too, or a cache gives the old result.
+//!
+//! The test records the hash of the crate's source for each version. When the source changes, the test fails
+//! until `WRAPPER_VERSION` is raised and the new hash is recorded for it.
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+/// Each version of the wrapper and the hash of its source ([`hash`]), oldest first. Add a line for each new
+/// version; do not change a line.
+const RECORDED: &[(u32, &str)] = &[(1, "0259e184cdc3cc79d92c84a4411853b3b7b25b9312f6c2db50954da31b999a3d")];
+
+fn crate_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The files that the version covers: `Cargo.toml` (the Oxc versions of the parser and the printer) and each
+/// file below `src/`, as paths from the crate with `/`, sorted.
+fn covered(root: &Path) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+            let path = entry.unwrap_or_else(|e| panic!("{}: {e}", dir.display())).path();
+            if path.is_dir() {
+                walk(root, &path, found);
+            } else {
+                let relative = path.strip_prefix(root).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+                let parts: Vec<String> = relative.components().map(|part| part.as_os_str().to_string_lossy().into_owned()).collect();
+                found.push(parts.join("/"));
+            }
+        }
+    }
+    let mut found = vec!["Cargo.toml".to_string()];
+    walk(root, &root.join("src"), &mut found);
+    found.sort();
+    found
+}
+
+/// SHA-256 over, for each covered file, its path and a line end, then the SHA-256 of its bytes in hex and a line
+/// end (the form of the vendored hash).
+fn hash(root: &Path) -> String {
+    let mut list = Sha256::new();
+    for path in covered(root) {
+        let bytes = std::fs::read(root.join(&path)).unwrap_or_else(|e| panic!("{path}: {e}"));
+        list.update(format!("{path}\n{}\n", hex(&Sha256::digest(&bytes))));
+    }
+    hex(&list.finalize())
+}
+
+#[test]
+fn the_wrapper_version_follows_the_source_of_the_crate() {
+    let versions: Vec<u32> = RECORDED.iter().map(|(version, _)| *version).collect();
+    assert!(versions.windows(2).all(|pair| pair[0] < pair[1]), "the versions of RECORDED must rise: {versions:?}");
+    let hashes: std::collections::BTreeSet<&str> = RECORDED.iter().map(|(_, hash)| *hash).collect();
+    assert_eq!(hashes.len(), RECORDED.len(), "two versions of RECORDED have one hash");
+    let Some(&(version, recorded)) = RECORDED.last() else { panic!("RECORDED is empty") };
+    let found = hash(&crate_dir());
+    assert_eq!(
+        (ferrobase_react_compiler::WRAPPER_VERSION, found.as_str()),
+        (version, recorded),
+        "the source of crates/ferrobase-react-compiler changed (or WRAPPER_VERSION did): change WRAPPER_VERSION in \
+         src/lib.rs to {} and re-record: add the line ({}, \"<hash>\") to RECORDED in tests/wrapper_version.rs, with \
+         the hash that this message gives on the left after the change",
+        version + 1,
+        version + 1
+    );
+}
+
+#[test]
+fn a_changed_added_or_deleted_file_changes_the_hash() {
+    let root = tempfile_dir();
+    let write = |path: &str, text: &str| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap_or(&root)).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(path, text).unwrap_or_else(|e| panic!("{e}"));
+    };
+    write("Cargo.toml", "a\n");
+    write("src/lib.rs", "b\n");
+    let first = hash(&root);
+    let expected =
+        hex(&Sha256::digest(format!("Cargo.toml\n{}\nsrc/lib.rs\n{}\n", hex(&Sha256::digest(b"a\n")), hex(&Sha256::digest(b"b\n")))));
+    assert_eq!(first, expected);
+    write("src/lib.rs", "c\n");
+    assert_ne!(hash(&root), first);
+    write("src/lib.rs", "b\n");
+    write("Cargo.toml", "z\n");
+    assert_ne!(hash(&root), first);
+    write("Cargo.toml", "a\n");
+    write("src/inner/new.rs", "");
+    assert_ne!(hash(&root), first);
+    std::fs::remove_file(root.join("src/inner/new.rs")).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(hash(&root), first);
+    std::fs::remove_file(root.join("src/lib.rs")).unwrap_or_else(|e| panic!("{e}"));
+    assert_ne!(hash(&root), first);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A new directory for one test.
+fn tempfile_dir() -> PathBuf {
+    let root = std::env::temp_dir().join(format!("ferrobase-wrapper-version-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap_or_else(|e| panic!("{e}"));
+    root
+}
