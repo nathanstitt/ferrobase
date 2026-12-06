@@ -35,7 +35,7 @@ use crate::diagnostic::{Diagnostic, locate_specifier};
 use crate::env::{BuildEnv, ClientTarget, DefinedNames, EnvReport, PublicEnv, client_defines, scan_env_uses};
 use crate::error::BuildError;
 use crate::output::{Cancel, ReactCompiler};
-use crate::react_compiler::{ReactCompilerReport, Setting, Step, VersionError, off_report, package_version};
+use crate::react_compiler::{Build, ReactCompilerReport, Setting, Step, VersionError, off_report, package_version};
 use crate::resolve::{Tsconfig, explain_unresolved};
 use crate::routes::scan_routes_for;
 use crate::sources::{Refusal, check_read, check_script, display, is_hidden_without_extension, path_from};
@@ -720,8 +720,9 @@ async fn run(inputs: &NativeInputs<'_>, shim: bool) -> Result<Result<Bundled, Ve
     let app = inputs.app;
     // The step, or the state of the report when the setting is off. A native bundle has no source map.
     let step = match inputs.react_compiler {
-        // The bundle reads `.js` with JSX (`module_types` in the bundler options), as React Native apps write it.
-        Setting::On => Ok(Arc::new(Step::new(app, false, true)?)),
+        // The bundle reads `.js` with JSX (`module_types` in the bundler options), as React Native apps write it,
+        // and the compiler does not outline functions (each worklet stays where the worklets transform finds it).
+        Setting::On => Ok(Arc::new(Step::new(app, false, Build::Native)?)),
         Setting::Off(state) => Err(state),
     };
     let errors = Arc::new(Mutex::new(Vec::new()));

@@ -1,10 +1,14 @@
 //! The SWC passes of the native build, on source text: the view-config codegen, the Flow strip, the
 //! worklets transform and the block-scoping lowering. No `node_modules` is needed: the worklets version
 //! is an argument.
+#[path = "support/worklets.rs"]
+mod worklets;
+
 use ferrobase_build::{
     BuildError, ReactCompilerReport, codegen_for_tests, is_codegen_spec_for_tests, lower_block_scoping_for_tests, native_module_for_tests,
     native_source_transforms_for_tests, needs_worklets_for_tests, strip_flow_for_tests, worklets_for_tests,
 };
+use ferrobase_react_compiler::Outlining;
 
 /// A version of `react-native-worklets`, as its `package.json` gives it.
 const WORKLETS_VERSION: &str = "0.5.1";
@@ -317,7 +321,13 @@ fn codegen_error_names_the_file() {
 
 /// The compiler's output of `source` (named `name`); the test fails when the compiler changed nothing.
 fn compiled(name: &str, source: &str) -> String {
-    let outcome = ferrobase_react_compiler::compile(&ferrobase_react_compiler::Input { name, source, map: false, jsx_in_js: true });
+    let outcome = ferrobase_react_compiler::compile(&ferrobase_react_compiler::Input {
+        name,
+        source,
+        map: false,
+        jsx_in_js: true,
+        outlining: Outlining::Off,
+    });
     let ferrobase_react_compiler::Outcome::Compiled { code, .. } = outcome else { panic!("not compiled: {outcome:?}") };
     code
 }
@@ -393,6 +403,7 @@ fn a_flow_file_of_the_app_gets_the_strip_and_not_the_compiler() {
         source: &stripped,
         map: false,
         jsx_in_js: true,
+        outlining: Outlining::Off,
     });
     assert!(
         matches!(outcome, ferrobase_react_compiler::Outcome::Compiled { .. }),
@@ -423,6 +434,7 @@ fn an_unmarked_flow_spec_of_the_app_is_not_compiled() {
         source: &code,
         map: false,
         jsx_in_js: true,
+        outlining: Outlining::Off,
     });
     assert!(matches!(outcome, ferrobase_react_compiler::Outcome::Failed { .. }), "{outcome:?}");
 }
@@ -464,4 +476,100 @@ fn no_file_of_node_modules_reaches_the_compiler() {
         assert_eq!(read(&report), 0, "{file}: {report:?}");
         assert!(out.is_none(), "{file}");
     }
+}
+
+// The shapes in which the compiler changes the place of a worklet. Each runs through the native transform hook:
+// the compiler's output alone (no worklets version: the codegen, strip and worklets do not apply), then the whole
+// chain with the worklets transform of the e2e fixture's version.
+
+/// The version of `react-native-worklets` of the e2e fixture (`e2e-native/fixture`).
+const FIXTURE_WORKLETS: &str = "0.13.1";
+
+/// The output of the whole hook for `source` (`app/<name>`): the compiler compiled the file and skipped no function,
+/// each `'worklet'` directive of its output is the first statement of its function, and the worklets transform made
+/// `worklets` worklets, each closure name bound where its factory is called, with no directive left over.
+fn worklet_shape(name: &str, source: &str, worklets: usize) -> String {
+    let file = format!("app/{name}");
+    let (compiled, report) = hook(&file, source, None);
+    let compiled = compiled.unwrap_or_else(|| panic!("{name}: the compiler changed nothing"));
+    assert_eq!((report.compiled_files, report.skipped_functions), (1, 0), "{name}: {report:?}");
+    let misplaced = worklets::misplaced_directives(&compiled);
+    assert!(misplaced.is_empty(), "{name}: {misplaced:?}\n{compiled}");
+    let (out, _) = hook(&file, source, Some(FIXTURE_WORKLETS));
+    let out = out.expect("the module is transformed");
+    let found = worklets::check(&out);
+    assert!(found.problems.is_empty(), "{name}: {:?}\n{out}", found.problems);
+    assert_eq!(found.worklets, worklets, "{name}: the worklets\n{compiled}\n---\n{out}");
+    println!("{name}: {} worklets, closures {:?}", found.worklets, found.closures);
+    out
+}
+
+/// Point 1 of the review: a layout-animation callback that reads no value of the component. With function
+/// outlining, the compiler moves it to a module-level `_temp`, and the worklets transform does not follow a name in
+/// a `withCallback` argument: the callback would run on the UI thread as a plain function.
+#[test]
+fn a_layout_animation_callback_stays_a_worklet() {
+    let free = "import Animated, { FadeIn } from 'react-native-reanimated'\nexport function Enter({ label }: { label: string }) {\n    return (\n        <Animated.View entering={FadeIn.withCallback((finished) => {\n            console.log(finished)\n        })}>\n            {label}\n        </Animated.View>\n    )\n}\n";
+    let out = worklet_shape("enter.tsx", free, 1);
+    assert!(!out.contains("_temp"), "{out}");
+    assert!(out.contains("FadeIn.withCallback(function enterTsx1Factory("), "{out}");
+    let closed = "import Animated, { FadeIn } from 'react-native-reanimated'\nexport function Enter({ label, onDone }: { label: string; onDone: (f: boolean) => void }) {\n    return (\n        <Animated.View entering={FadeIn.withCallback((finished) => {\n            onDone(finished)\n        })}>\n            {label}\n        </Animated.View>\n    )\n}\n";
+    let out = worklet_shape("enter.tsx", closed, 1);
+    let closures = worklets::check(&out).closures;
+    assert!(closures.len() == 1 && closures[0].iter().any(|name| name == "onDone"), "{closures:?}\n{out}");
+}
+
+#[test]
+fn a_gesture_callback_with_no_directive_stays_a_worklet() {
+    let source = "import { Gesture, GestureDetector } from 'react-native-gesture-handler'\nimport Animated, { useSharedValue } from 'react-native-reanimated'\nexport function Pan() {\n    const sv = useSharedValue(0)\n    const pan = Gesture.Pan().onUpdate((e) => {\n        sv.value = e.x\n    })\n    return (\n        <GestureDetector gesture={pan}>\n            <Animated.View />\n        </GestureDetector>\n    )\n}\n";
+    worklet_shape("pan.tsx", source, 1);
+}
+
+#[test]
+fn a_worklet_in_a_memo_block_keeps_a_memoised_value_and_a_prop() {
+    let source = "import { useMemo } from 'react'\nimport { Gesture, GestureDetector } from 'react-native-gesture-handler'\nimport Animated, { useSharedValue } from 'react-native-reanimated'\nexport function Tap({ size }: { size: number }) {\n    const sv = useSharedValue(0)\n    const factor = useMemo(() => ({ k: size * 2 }), [size])\n    const tap = Gesture.Tap().onEnd(() => {\n        'worklet'\n        sv.value = factor.k + size\n    })\n    return (\n        <GestureDetector gesture={tap}>\n            <Animated.View />\n        </GestureDetector>\n    )\n}\n";
+    let out = worklet_shape("tap.tsx", source, 1);
+    let closures = worklets::check(&out).closures;
+    assert!(["sv", "factor", "size"].iter().all(|name| closures[0].iter().any(|c| c == name)), "{closures:?}\n{out}");
+}
+
+#[test]
+fn a_derived_value_stays_a_worklet() {
+    let source = "import Animated, { useAnimatedStyle, useDerivedValue, useSharedValue } from 'react-native-reanimated'\nexport function Double() {\n    const sv = useSharedValue(1)\n    const double = useDerivedValue(() => sv.value * 2)\n    const style = useAnimatedStyle(() => ({ width: double.value }))\n    return <Animated.View style={style} />\n}\n";
+    worklet_shape("double.tsx", source, 2);
+}
+
+#[test]
+fn run_on_ui_keeps_its_worklet() {
+    let source = "import { Pressable } from 'react-native'\nimport { runOnUI, useSharedValue } from 'react-native-reanimated'\nexport function Push({ size }: { size: number }) {\n    const sv = useSharedValue(0)\n    return (\n        <Pressable\n            onPress={() => {\n                runOnUI(() => {\n                    'worklet'\n                    sv.value = size\n                })()\n            }}\n        />\n    )\n}\n";
+    worklet_shape("push.tsx", source, 1);
+}
+
+#[test]
+fn a_scroll_handler_object_keeps_its_worklet() {
+    let source = "import Animated, { useAnimatedScrollHandler, useSharedValue } from 'react-native-reanimated'\nexport function List() {\n    const sv = useSharedValue(0)\n    const onScroll = useAnimatedScrollHandler({\n        onScroll: (e) => {\n            sv.value = e.contentOffset.y\n        },\n    })\n    return <Animated.ScrollView onScroll={onScroll} />\n}\n";
+    worklet_shape("list.tsx", source, 1);
+}
+
+#[test]
+fn a_worklet_that_reads_a_ref_and_one_that_calls_another_worklet() {
+    let source = "import Animated, { measure, useAnimatedRef, useAnimatedStyle, useSharedValue } from 'react-native-reanimated'\nexport function Measured() {\n    const ref = useAnimatedRef<Animated.View>()\n    const sv = useSharedValue(1)\n    const double = (x: number) => {\n        'worklet'\n        return x * 2\n    }\n    const style = useAnimatedStyle(() => {\n        const box = measure(ref)\n        return { width: double(sv.value) + (box === null ? 0 : box.width) }\n    })\n    return <Animated.View ref={ref} style={style} />\n}\n";
+    let out = worklet_shape("measured.tsx", source, 2);
+    let closures = worklets::check(&out).closures;
+    assert!(closures.iter().any(|c| ["ref", "double", "sv"].iter().all(|name| c.iter().any(|n| n == name))), "{closures:?}\n{out}");
+}
+
+/// A shared value that a worklet writes and that render reads only through `useAnimatedStyle`: the compiler must not
+/// read `sv.value` in render (a cached, stale read). Reanimated's types make `useSharedValue` give a mutable value
+/// and `useAnimatedStyle` freeze its argument and give a frozen value that does not alias it
+/// (`vendor/oxc_react_compiler/src/react_compiler_hir/globals.rs`, `get_reanimated_module_type`).
+#[test]
+fn a_shared_value_is_read_in_its_worklet_and_not_in_render() {
+    let source = "import { Gesture, GestureDetector } from 'react-native-gesture-handler'\nimport Animated, { useAnimatedStyle, useSharedValue } from 'react-native-reanimated'\nexport function Counter() {\n    const sv = useSharedValue(0)\n    const tap = Gesture.Tap().onEnd(() => {\n        sv.value = sv.value + 1\n    })\n    const style = useAnimatedStyle(() => ({ opacity: sv.value / 10 }))\n    return (\n        <GestureDetector gesture={tap}>\n            <Animated.View style={style} />\n        </GestureDetector>\n    )\n}\n";
+    let (compiled, _) = hook("app/counter.tsx", source, None);
+    let compiled = compiled.expect("compiled");
+    // Each read of `sv.value` is inside one of the two callbacks, as in the source.
+    assert_eq!(compiled.matches("sv.value").count(), 3, "{compiled}");
+    assert!(compiled.contains("useAnimatedStyle(() =>"), "the style callback moved: {compiled}");
+    worklet_shape("counter.tsx", source, 2);
 }

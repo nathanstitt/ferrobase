@@ -28,7 +28,7 @@ use crate::env::{ClientTarget, DefinedNames, EnvReport, PublicEnv, client_define
 use crate::error::{BuildError, io};
 use crate::output::{BuildManifest, BuildOptions, Destination, ManifestParts, SourceMaps, write_manifest};
 use crate::public::copy_public;
-use crate::react_compiler::{ReactCompilerReport, Setting, Step, off_report};
+use crate::react_compiler::{Build, ReactCompilerReport, Setting, Step, off_report};
 use crate::resolve::{Tsconfig, explain_unresolved, web_resolve_options};
 use crate::routes::{RouteScan, chunk_name, route_table_files, route_table_module, scan_routes};
 use crate::sources::{Refusal, check_read, check_script, display, is_hidden_without_extension, path_from};
@@ -723,7 +723,7 @@ async fn bundle(inputs: &BuildInputs<'_>, shim: bool) -> Result<Result<Bundled, 
     // The step, or the state of the report when the setting is off.
     let step = match react_compiler {
         // Rolldown reads `.js` without JSX on the web (no `module_types` entry for it).
-        Setting::On => Ok(Arc::new(Step::new(app, !matches!(inputs.source_maps, SourceMaps::None), false)?)),
+        Setting::On => Ok(Arc::new(Step::new(app, !matches!(inputs.source_maps, SourceMaps::None), Build::Web)?)),
         Setting::Off(state) => Err(state),
     };
     let assets = Arc::new(AssetSink::new(out));
@@ -1000,7 +1000,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Re
             entry: format!("assets/{entry}"),
             styles: stylesheets.clone(),
             routes,
-            react_compiler: &bundled.react_compiler.id_text(),
+            react_compiler: &bundled.react_compiler.id_text(Build::Web),
         },
     )?;
     let mut files: Vec<String> = manifest.files.keys().cloned().collect();

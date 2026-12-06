@@ -28,7 +28,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use ferrobase_react_compiler::{COMPILER_CRATE, COMPILER_VERSION, Input, Outcome, Skipped, compile, reprint};
+use ferrobase_react_compiler::{COMPILER_CRATE, COMPILER_VERSION, Input, Outcome, Outlining, Skipped, compile, reprint};
 use oxc_allocator::{Allocator, Vec as ArenaVec};
 use oxc_ast::ast::{BindingIdentifier, IdentifierReference, Statement};
 use oxc_ast_visit::{Visit, walk};
@@ -512,8 +512,9 @@ fn each_file_is_in_one_class_and_the_counts_are_the_recorded_counts() {
         let record = known.get(file.as_str()).cloned().unwrap_or(Value::Null);
         let reason_ok = record["reason"].as_str().is_some_and(|reason| !reason.is_empty());
         let source = read(&repo().join(file));
-        // A `.js` file with JSX, as Babel's JSX syntax plugin reads it.
-        let ours = compile(&Input { name: file, source: &source, map: false, jsx_in_js: true });
+        // A `.js` file with JSX, as Babel's JSX syntax plugin reads it. Function outlining on, as the Babel plugin's
+        // default (the web build's setting).
+        let ours = compile(&Input { name: file, source: &source, map: false, jsx_in_js: true, outlining: Outlining::On });
 
         // The functions.
         let babel_events = events[file.as_str()]

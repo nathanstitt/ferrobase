@@ -7,7 +7,7 @@
 //! a limit that the test asserts.
 use std::process::{Command, Stdio};
 
-use ferrobase_react_compiler::{Input, compile};
+use ferrobase_react_compiler::{Input, Outlining, compile};
 
 const DEPTH_VARIABLE: &str = "FERROBASE_RC_STACK_DEPTH";
 const STACK: usize = 2 * 1024 * 1024;
@@ -22,7 +22,7 @@ fn nested(depth: usize) -> String {
 fn child(depth: usize) {
     let source = nested(depth);
     let worker = std::thread::Builder::new().stack_size(STACK).spawn(move || {
-        let _ = compile(&Input { name: "app/deep.tsx", source: &source, map: false, jsx_in_js: true });
+        let _ = compile(&Input { name: "app/deep.tsx", source: &source, map: false, jsx_in_js: true, outlining: Outlining::On });
     });
     match worker.map(std::thread::JoinHandle::join) {
         Ok(Ok(())) => std::process::exit(0),

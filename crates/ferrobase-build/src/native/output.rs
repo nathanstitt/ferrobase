@@ -29,7 +29,7 @@ use crate::error::{BuildError, io};
 use crate::output::{
     Destination, FileEntry, MANIFEST_LIMIT, ManifestError, ManifestReader, PIPELINE_VERSION, digest_tree, hex, put, write_json,
 };
-use crate::react_compiler::ReactCompilerReport;
+use crate::react_compiler::{Build, ReactCompilerReport};
 
 /// The `formatVersion` of `native.json` that this crate writes and reads.
 pub const NATIVE_FORMAT_VERSION: u32 = 1;
@@ -200,7 +200,7 @@ async fn build_native_in_span(app: &Path, out: &Path, options: &NativeOptions) -
     }
     let files = digest_tree(dir)?;
     let manifest = NativeManifest {
-        bundle_id: bundle_id(options, &bundle.react_compiler.id_text(), &bundle.code, &files, launch),
+        bundle_id: bundle_id(options, &bundle.react_compiler.id_text(Build::Native), &bundle.code, &files, launch),
         bytecode_version: options.bytecode.version(),
         files,
         fingerprint: options.fingerprint.clone(),
@@ -381,8 +381,11 @@ mod tests {
         let id = |text: &str| bundle_id(&options(None), text, "code", &files, "bundle.js");
         let on = crate::react_compiler::ReactCompilerReport { state: "on".into(), ..Default::default() };
         let off = crate::react_compiler::off_report("off (option)");
-        assert_ne!(id(&on.id_text()), id(&off.id_text()));
-        assert_eq!(id(&off.id_text()), id(&crate::react_compiler::off_report("off (package.json)").id_text()));
+        assert_ne!(id(&on.id_text(Build::Native)), id(&off.id_text(Build::Native)));
+        assert_eq!(id(&off.id_text(Build::Native)), id(&crate::react_compiler::off_report("off (package.json)").id_text(Build::Native)));
+        // The native step's options are its own (no function outlining): its text is not the web text.
+        assert!(on.id_text(Build::Native).ends_with(" outlining=off"), "{}", on.id_text(Build::Native));
+        assert_ne!(id(&on.id_text(Build::Native)), id(&on.id_text(Build::Web)));
     }
 
     #[test]

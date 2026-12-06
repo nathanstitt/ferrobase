@@ -108,6 +108,36 @@ pub struct Input<'a> {
     /// reads `.js` with JSX (React Native apps and packages put JSX in `.js` files); the web build (Rolldown's
     /// default) does not, and a JSX element there is its syntax error, which it reports at the source's place.
     pub jsx_in_js: bool,
+    /// Whether the compiler moves a function that reads no local value to a module-level `_temp` (see
+    /// [`Outlining`]).
+    pub outlining: Outlining,
+}
+
+/// Function outlining of the compiler: a function expression that reads no local value of its component moves to a
+/// module-level function `_temp` (`_temp2`, …), and the component passes its name.
+///
+/// The web build keeps it on, as `babel-plugin-react-compiler` has it. The native build turns it off: the worklets
+/// transform finds a worklet by its place (the argument of a Reanimated hook, of a gesture builder method or of a
+/// layout animation's `withCallback`), and it does not follow a name in every place (not in `withCallback`). A
+/// callback that the compiler moved there would not be a worklet, and would fail on the UI thread. Off, each
+/// function stays where the app wrote it, as the worklets transform reads uncompiled code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outlining {
+    /// The compiler outlines functions (its default).
+    On,
+    /// The compiler does not outline functions.
+    Off,
+}
+
+impl Outlining {
+    /// The option as [`options_text`] names it: `on` or `off`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Outlining::On => "on",
+            Outlining::Off => "off",
+        }
+    }
 }
 
 /// A function that the compiler did not compile: a function that the compiler takes as a component or a
@@ -181,7 +211,7 @@ pub enum Outcome {
     },
 }
 
-fn options() -> PluginOptions {
+fn options(outlining: Outlining) -> PluginOptions {
     let mut options = PluginOptions {
         target: CompilerTarget::Version(REACT_TARGET.to_string()),
         // ESLint suppressions do not stop the compiler: see "Suppression comments" in the crate's documentation.
@@ -193,13 +223,17 @@ fn options() -> PluginOptions {
     // The check of an unused `useMemo` result, as upstream React has it on (the port's default is off, as in
     // `babel-plugin-react-compiler` 1.0.0). It gives notes only: the function is compiled all the same.
     options.environment.validate_no_void_use_memo = true;
+    options.environment.enable_function_outlining = outlining == Outlining::On;
     options
 }
 
 /// The options that change the output, as one line of text: for a cache key and for an id.
 #[must_use]
-pub fn options_text() -> String {
-    format!("mode=infer target={REACT_TARGET} reanimated-types=true eslint-suppressions=none void-use-memo=on")
+pub fn options_text(outlining: Outlining) -> String {
+    format!(
+        "mode=infer target={REACT_TARGET} reanimated-types=true eslint-suppressions=none void-use-memo=on outlining={}",
+        outlining.as_str()
+    )
 }
 
 /// The line and column of a byte offset of `source`, as [`CompilerDiagnostic`] states them: from 1, the column
@@ -231,8 +265,8 @@ fn place_of(source: &str, diagnostic: &OxcDiagnostic) -> (u32, u32) {
 /// Compiles one file. A panic of the compiler is caught and becomes [`Outcome::Failed`].
 #[must_use]
 pub fn compile(input: &Input<'_>) -> Outcome {
-    let Input { name, source, map, jsx_in_js } = *input;
-    guard::guard(move || compile_file(name, source, map, jsx_in_js).outcome)
+    let input = *input;
+    guard::guard(move || compile_file(&input).outcome)
         .unwrap_or_else(|message| Outcome::Failed { reason: format!("the compiler stopped: {message}") })
 }
 
@@ -270,7 +304,8 @@ fn parse<'a>(allocator: &'a Allocator, name: &str, source: &'a str, jsx_in_js: b
     Ok(parsed)
 }
 
-fn compile_file(name: &str, source: &str, map: bool, jsx_in_js: bool) -> FileResult {
+fn compile_file(input: &Input<'_>) -> FileResult {
+    let Input { name, source, map, jsx_in_js, outlining } = *input;
     let allocator = Allocator::default();
     let mut program = match parse(&allocator, name, source, jsx_in_js) {
         Ok(parsed) => parsed.program,
@@ -286,7 +321,7 @@ fn compile_file(name: &str, source: &str, map: bool, jsx_in_js: bool) -> FileRes
     let file_opts_out = group::file_opts_out(&program);
     let result = {
         let semantic = SemanticBuilder::new().with_build_nodes(true).build(&program).semantic;
-        oxc_react_compiler::compile(&program, &semantic, &allocator, options())
+        oxc_react_compiler::compile(&program, &semantic, &allocator, options(outlining))
     };
     let (diagnostics, output) = match result {
         CompileResult::Fatal { diagnostics } => {
@@ -339,7 +374,7 @@ mod tests {
     const BAD: &str = "import { useRef } from 'react'\nexport function Bad() {\n    const renders = useRef(0)\n    renders.current += 1\n    return <p>{renders.current}</p>\n}\n";
 
     fn run(name: &str, source: &str) -> Outcome {
-        compile(&Input { name, source, map: false, jsx_in_js: true })
+        compile(&Input { name, source, map: false, jsx_in_js: true, outlining: Outlining::On })
     }
 
     #[test]
@@ -540,11 +575,11 @@ mod tests {
             assert!(code.contains("_c(2)") && code.contains("<p>{name}</p>"), "{name}: {code}");
             assert_eq!(skipped, vec![], "{name}");
             // As the web build reads it: JSX is a syntax error in a `.js` file, and the bundler reports it.
-            let input = Input { name, source, map: false, jsx_in_js: false };
+            let input = Input { name, source, map: false, jsx_in_js: false, outlining: Outlining::On };
             assert!(matches!(compile(&input), Outcome::Failed { reason } if reason.starts_with("cannot parse")), "{name}");
         }
         // `.jsx` and TypeScript keep the syntax of their extension.
-        let jsx = Input { name: "app/hello.jsx", source: &module, map: false, jsx_in_js: false };
+        let jsx = Input { name: "app/hello.jsx", source: &module, map: false, jsx_in_js: false, outlining: Outlining::On };
         assert!(matches!(compile(&jsx), Outcome::Compiled { .. }));
     }
 
@@ -555,7 +590,7 @@ mod tests {
         let common = format!("{source}module.exports = {{ add, x }}\n");
         for (name, source) in [("lib/add.js", &module), ("lib/add.mjs", &module), ("lib/add.cjs", &common)] {
             for jsx_in_js in [true, false] {
-                let outcome = compile(&Input { name, source, map: false, jsx_in_js });
+                let outcome = compile(&Input { name, source, map: false, jsx_in_js, outlining: Outlining::On });
                 assert_eq!(outcome, Outcome::Unchanged { skipped: vec![], notes: vec![], opted_out: 0 }, "{name} {jsx_in_js}");
             }
         }
@@ -598,7 +633,8 @@ mod tests {
     fn each_candidate_is_compiled_skipped_or_opted_out() {
         let mut counts = [0_usize; 3];
         for (name, source) in partition_inputs() {
-            let FileResult { outcome, candidates, found } = compile_file(&name, &source, false, true);
+            let input = Input { name: &name, source: &source, map: false, jsx_in_js: true, outlining: Outlining::On };
+            let FileResult { outcome, candidates, found } = compile_file(&input);
             let (skipped, notes, opted_out) = match outcome {
                 Outcome::Compiled { skipped, notes, opted_out, .. } | Outcome::Unchanged { skipped, notes, opted_out } => {
                     (skipped, notes, opted_out)
@@ -670,7 +706,8 @@ mod tests {
     /// The crate's groups from its result and its candidates only (not from `compiled.rs`): skipped (a named
     /// entry), opted out (a directive), or else compiled.
     fn rust_groups(name: &str, source: &str) -> Groups {
-        let FileResult { outcome, candidates, .. } = compile_file(name, source, false, true);
+        let input = Input { name, source, map: false, jsx_in_js: true, outlining: Outlining::On };
+        let FileResult { outcome, candidates, .. } = compile_file(&input);
         let skipped = match outcome {
             Outcome::Compiled { skipped, .. } | Outcome::Unchanged { skipped, .. } => skipped,
             other => panic!("{name}: {other:?}"),
@@ -816,7 +853,7 @@ mod tests {
     #[test]
     fn the_map_names_the_file_and_holds_no_absolute_path() {
         let Outcome::Compiled { map: Some(map), .. } =
-            compile(&Input { name: "app/hello.tsx", source: COMPONENT, map: true, jsx_in_js: true })
+            compile(&Input { name: "app/hello.tsx", source: COMPONENT, map: true, jsx_in_js: true, outlining: Outlining::On })
         else {
             panic!("no map")
         };
@@ -826,7 +863,7 @@ mod tests {
 
     #[test]
     fn two_runs_give_equal_bytes() {
-        let input = Input { name: "app/hello.tsx", source: COMPONENT, map: true, jsx_in_js: true };
+        let input = Input { name: "app/hello.tsx", source: COMPONENT, map: true, jsx_in_js: true, outlining: Outlining::On };
         assert_eq!(compile(&input), compile(&input));
     }
 

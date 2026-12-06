@@ -39,7 +39,7 @@ use std::{
     sync::{Mutex, PoisonError},
 };
 
-use ferrobase_react_compiler::{COMPILER_CRATE, COMPILER_VERSION, Input, Outcome, Skipped, compile, options_text};
+use ferrobase_react_compiler::{COMPILER_CRATE, COMPILER_VERSION, Input, Outcome, Outlining, Skipped, compile, options_text};
 
 use crate::diagnostic::Diagnostic;
 use crate::error::BuildError;
@@ -131,10 +131,10 @@ pub struct FailedFile {
 }
 
 impl ReactCompilerReport {
-    /// The field of the build id (and later of the native bundle id).
-    pub(crate) fn id_text(&self) -> String {
+    /// The field of the web build id or of the native bundle id, for the build `build`.
+    pub(crate) fn id_text(&self, build: Build) -> String {
         if self.state == "on" {
-            format!("react compiler {COMPILER_CRATE} {COMPILER_VERSION} {}", options_text())
+            format!("react compiler {COMPILER_CRATE} {COMPILER_VERSION} {}", options_text(build.outlining()))
         } else {
             "no react compiler".into()
         }
@@ -316,28 +316,53 @@ pub(crate) struct Step {
     packages: BTreeMap<PathBuf, String>,
     /// Make a source map of each compiled module.
     map: bool,
-    /// The bundler reads `.js`, `.mjs` and `.cjs` with JSX (the native build): the compiler reads them so too.
-    jsx_in_js: bool,
+    /// The build that the step is for.
+    build: Build,
     tally: Mutex<Tally>,
 }
 
+/// The build that a step is for: it gives the options of the compiler that differ between the builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Build {
+    /// The web build.
+    Web,
+    /// The native build.
+    Native,
+}
+
+impl Build {
+    /// Whether the bundler reads `.js`, `.mjs` and `.cjs` with JSX. The compiler must read a file as the bundler
+    /// does: the web build reads `.js` without JSX, so a JSX element there is Rolldown's syntax error, at the place
+    /// in the source (from the compiler's output, the place would be in the output).
+    fn jsx_in_js(self) -> bool {
+        self == Build::Native
+    }
+
+    /// Function outlining: off in the native build, where the worklets transform must find each worklet in the
+    /// place where the app wrote it (see [`Outlining`]).
+    fn outlining(self) -> Outlining {
+        match self {
+            Build::Web => Outlining::On,
+            Build::Native => Outlining::Off,
+        }
+    }
+}
+
 impl Step {
-    /// The step for the app `app` (a canonical directory); `map` when the build makes source maps; `jsx_in_js`
-    /// when the bundler reads `.js`, `.mjs` and `.cjs` with JSX. The compiler must read a file as the bundler
-    /// does: the web build reads `.js` without JSX, so a JSX element there is Rolldown's syntax error, at the
-    /// place in the source (from the compiler's output, the place would be in the output).
+    /// The step for the app `app` (a canonical directory) in the build `build`; `map` when the build makes source
+    /// maps.
     ///
     /// # Errors
     ///
     /// A [`BuildError::Io`] when `<app>/packages` cannot be read.
-    pub(crate) fn new(app: &Path, map: bool, jsx_in_js: bool) -> Result<Self, BuildError> {
+    pub(crate) fn new(app: &Path, map: bool, build: Build) -> Result<Self, BuildError> {
         let mut packages = BTreeMap::new();
         for (name, dir) in crate::server_bundle::package_dirs(app)? {
             if let Ok(root) = dir.canonicalize() {
                 packages.entry(root).or_insert_with(|| format!("packages/{name}"));
             }
         }
-        Ok(Self { app: app.to_path_buf(), packages, map, jsx_in_js, tally: Mutex::new(Tally::default()) })
+        Ok(Self { app: app.to_path_buf(), packages, map, build, tally: Mutex::new(Tally::default()) })
     }
 
     /// The package root that holds `file` with no `node_modules` below it.
@@ -377,7 +402,9 @@ impl Step {
         }
         let path = split_query(id).0;
         let file = self.name(Path::new(path));
-        let outcome = compile_on_own_stack(&Input { name: &file, source: code, map: self.map, jsx_in_js: self.jsx_in_js });
+        let input =
+            Input { name: &file, source: code, map: self.map, jsx_in_js: self.build.jsx_in_js(), outlining: self.build.outlining() };
+        let outcome = compile_on_own_stack(&input);
         let mut tally = self.tally.lock().unwrap_or_else(PoisonError::into_inner);
         match outcome {
             Outcome::Compiled { code: compiled, map, skipped, notes, opted_out } => {
@@ -565,7 +592,7 @@ mod tests {
     fn a_failed_file_is_in_the_report_and_is_one_warning() {
         let dir = app();
         let root = dir.path().canonicalize().unwrap();
-        let step = Step::new(&root, true, false).unwrap();
+        let step = Step::new(&root, true, Build::Web).unwrap();
         let broken = root.join("app/b.tsx").display().to_string();
         let other = root.join("app/a.tsx").display().to_string();
         assert!(step.run(&broken, "export const = 1\n").is_none());
@@ -588,7 +615,7 @@ mod tests {
     fn after_the_jsx_transform_a_component_without_hooks_is_not_compiled() {
         let source = "export default function Home(props: { label?: string }) {\n    const text = `${props.label} x`\n    return <Text>{text}</Text>\n}\n";
         let transformed = "import { jsx as _jsx } from 'react/jsx-runtime'\nexport default function Home(props) {\n    const text = `${props.label} x`\n    return _jsx(Text, { children: text })\n}\n";
-        let run = |name, source| compile(&Input { name, source, map: false, jsx_in_js: true });
+        let run = |name, source| compile(&Input { name, source, map: false, jsx_in_js: true, outlining: Outlining::On });
         assert!(matches!(run("app/index.tsx", source), Outcome::Compiled { .. }));
         assert!(matches!(run("app/index.js", transformed), Outcome::Unchanged { .. }));
     }
@@ -601,7 +628,7 @@ mod tests {
         std::fs::create_dir_all(app.join("packages")).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         std::os::unix::fs::symlink(&outside, app.join("packages/widgets")).unwrap();
-        let step = Step::new(&app, false, false).unwrap();
+        let step = Step::new(&app, false, Build::Web).unwrap();
         let id = outside.join("ui/button.tsx").display().to_string();
         let file = "export function Button() {\n    const ref = useRef(0)\n    ref.current = 1\n    return <p>{ref.current}</p>\n}\n";
         assert!(step.run(&id, file).is_none());
@@ -617,7 +644,7 @@ mod tests {
         let dir = app();
         let root = dir.path().canonicalize().unwrap();
         std::fs::create_dir_all(root.join("packages/notes")).unwrap();
-        let step = Step::new(&root, false, false).unwrap();
+        let step = Step::new(&root, false, Build::Web).unwrap();
         let id = |path: &str| root.join(path).display().to_string();
         assert!(step.wants(&id("app/index.tsx"), ""));
         assert!(step.wants(&id("lib/x.js"), ""));

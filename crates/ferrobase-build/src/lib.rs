@@ -175,7 +175,7 @@ pub fn native_source_transforms_for_tests(
     code: &str,
     worklets_version: Option<&str>,
 ) -> Result<(Option<String>, ReactCompilerReport), BuildError> {
-    let step = react_compiler::Step::new(app, false, true)?;
+    let step = react_compiler::Step::new(app, false, react_compiler::Build::Native)?;
     let code = native::source_transforms(Some(&step), id, code, worklets_version, || id.to_string())?;
     Ok((code, step.finish().0))
 }
@@ -268,15 +268,17 @@ pub fn lower_block_scoping_for_tests(code: &str, minify: bool) -> Result<String,
 #[doc(hidden)]
 pub fn react_compiler_wants_for_tests(app: &std::path::Path, id: &str) -> Result<bool, BuildError> {
     let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
-    let step = react_compiler::Step::new(&app, false, false)?;
+    let step = react_compiler::Step::new(&app, false, react_compiler::Build::Web)?;
     let file = web::split_query(id).0;
     let code = std::fs::read_to_string(file).map_err(error::io("read", file))?;
     Ok(step.wants(id, &code))
 }
 
-/// The options text of the React Compiler step, for the tests of the crate.
+/// The options text of the React Compiler step of the native build (`native`) or of the web build, for the tests
+/// of the crate.
 #[doc(hidden)]
 #[must_use]
-pub fn react_compiler_options_for_tests() -> String {
-    ferrobase_react_compiler::options_text()
+pub fn react_compiler_options_for_tests(native: bool) -> String {
+    let build = if native { react_compiler::Build::Native } else { react_compiler::Build::Web };
+    react_compiler::ReactCompilerReport { state: "on".into(), ..Default::default() }.id_text(build)
 }

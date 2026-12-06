@@ -477,16 +477,52 @@ async fn the_fingerprint_does_not_change_with_the_step() {
     let app = root.path().join("app");
     fixture_app("fixture-react-compiler", &app);
     let version = ferrobase_build::BYTECODE_VERSION;
-    let on = ferrobase_build::fingerprint(&app, Platform::Ios, version).unwrap();
-    let options = |react_compiler| NativeOptions { fingerprint: Some(on.value.clone()), ..native_options(Platform::Ios, react_compiler) };
-    let built = build_native(&app, &root.path().join("on"), &options(ReactCompiler::FromApp)).await.unwrap();
+    let platforms = [Platform::Ios, Platform::Android];
+    let on: Vec<_> = platforms.iter().map(|&platform| ferrobase_build::fingerprint(&app, platform, version).unwrap()).collect();
+    let built = build_native(&app, &root.path().join("on"), &native_options(Platform::Ios, ReactCompiler::FromApp)).await.unwrap();
     assert!(built.react_compiler.compiled_files > 0, "{:?}", built.react_compiler);
     std::fs::write(app.join("package.json"), r#"{"name": "fixture-react-compiler", "ferrobase": {"reactCompiler": false}}"#).unwrap();
-    let off = ferrobase_build::fingerprint(&app, Platform::Ios, version).unwrap();
+    let off: Vec<_> = platforms.iter().map(|&platform| ferrobase_build::fingerprint(&app, platform, version).unwrap()).collect();
     assert_eq!(on, off);
-    let built_off = build_native(&app, &root.path().join("off"), &options(ReactCompiler::Off)).await.unwrap();
-    assert_eq!(built.manifest.fingerprint, built_off.manifest.fingerprint);
-    assert_ne!(built.manifest.bundle_id, built_off.manifest.bundle_id);
+    assert_ne!(on[0], on[1], "the two platforms must have two fingerprints, or the test compares one value");
+}
+
+/// A platform file (`x.ios.tsx`, `x.android.tsx`, `x.native.tsx`) is compiled in the build of its platform, and the
+/// report names it by its own file name. Each file has a component that the compiler skips (it writes a ref in
+/// render), so the report names the file; the other file of the pair is not read.
+#[tokio::test]
+async fn a_platform_file_is_compiled_on_its_platform_and_the_report_names_it() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    fixture_app("fixture-react-compiler", &app);
+    let component = |name: &str, label: &str| {
+        format!(
+            "import {{ useRef }} from 'react'\nimport {{ Text }} from 'react-native'\nexport function {name}({{ n }}: {{ n: number }}) {{\n    const text = `{label} ${{n}}`\n    return <Text>{{text}}</Text>\n}}\nexport function {name}Bad() {{\n    const renders = useRef(0)\n    renders.current += 1\n    return <Text>{{renders.current}}</Text>\n}}\n"
+        )
+    };
+    write(&app, "app/x.ios.tsx", component("X", "label-of-ios"));
+    write(&app, "app/x.android.tsx", component("X", "label-of-android"));
+    // The build requires the plain file next to a platform file (the web's file).
+    write(&app, "app/x.tsx", component("X", "label-of-web"));
+    write(&app, "app/y.native.tsx", component("Y", "label-of-native"));
+    write(&app, "app/y.tsx", component("Y", "label-of-web"));
+    write(
+        &app,
+        "app/index.tsx",
+        "import { View } from 'react-native'\nimport { X, XBad } from './x'\nimport { Y, YBad } from './y'\nexport default function Home() {\n    return (\n        <View>\n            <X n={1} />\n            <XBad />\n            <Y n={2} />\n            <YBad />\n        </View>\n    )\n}\n",
+    );
+    for (platform, dir, own, other) in [(Platform::Ios, "ios", "ios", "android"), (Platform::Android, "android", "android", "ios")] {
+        let built = build_native(&app, &root.path().join(dir), &native_options(platform, ReactCompiler::FromApp)).await.unwrap();
+        let report = &built.react_compiler;
+        let mut files: Vec<_> = report.skipped.iter().map(|s| s.file.as_str()).filter(|f| *f != "app/memo.tsx").collect();
+        files.sort_unstable();
+        assert_eq!(files, [format!("app/x.{own}.tsx").as_str(), "app/y.native.tsx"], "{dir}: {report:?}");
+        let bundle = std::fs::read_to_string(root.path().join(dir).join("bundle.js")).unwrap();
+        assert!(bundle.contains(&format!("label-of-{own}")) && bundle.contains("label-of-native"), "{dir}");
+        assert!(!bundle.contains(&format!("label-of-{other}")) && !bundle.contains("label-of-web"), "{dir}");
+        // The compiled component of each platform file: its label is in a memo block.
+        assert!(bundle.contains("$[0] !== n"), "{dir}: the platform files are not compiled");
+    }
 }
 
 /// In the native build, as on the web: a package that the app links from outside through `packages/` is compiled;
