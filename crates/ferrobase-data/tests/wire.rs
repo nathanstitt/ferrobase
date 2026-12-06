@@ -74,9 +74,14 @@ fn tree_of(json: &serde_json::Value) -> Expr {
             let literals = literals.as_array().unwrap().iter().map(|literal| tree_scalar(&literal["value"])).collect();
             Expr::In(Box::new(tree_of(field)), literals)
         }
+        // The client's `isNull` node. Until the tree has its own node, the reader of `_is_null` gives these two forms.
+        "isNull" => Expr::Eq(Box::new(tree_of(body)), Box::new(Expr::Value(Scalar::Null))),
         "and" => Expr::And(list()),
         "or" => Expr::Or(list()),
-        "not" => Expr::Not(Box::new(tree_of(body))),
+        "not" => match body.get("isNull") {
+            Some(operand) => Expr::Ne(Box::new(tree_of(operand)), Box::new(Expr::Value(Scalar::Null))),
+            None => Expr::Not(Box::new(tree_of(body))),
+        },
         other => panic!("not a node of the tree form: {other}"),
     }
 }

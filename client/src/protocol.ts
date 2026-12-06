@@ -37,6 +37,8 @@ export type Expr =
     | { and: Expr[] }
     | { or: Expr[] }
     | { not: Expr }
+    /** The operand is null: true or false, never unknown. */
+    | { isNull: Expr }
 
 /**
  * One term of the order of an ordered `sub`: a field (`id` or a field of the collection), its

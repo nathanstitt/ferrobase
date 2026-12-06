@@ -352,9 +352,10 @@ describe('ferrobaseCollection', () => {
 
     // A differential check of the JSON form (spec section 5), for the forms where the server and TanStack DB agree: for
     // each `where`, the rows that the server sends equal the rows that TanStack DB keeps for the same `where` over a local
-    // copy of every row. It is NOT a proof that they agree on every filter: on a field that is null, `not(eq(f, v))`,
-    // `inArray(f, [v, null])` and `not(inArray(f, [..]))` differ (the next test). The suite has no differential helper,
-    // so `wordsOnBoth` reads the rows of each snapshot that reaches the connection.
+    // copy of every row. It is NOT a proof that they agree on every filter: on a field that is null, `not(eq(f, v))` and
+    // `not(inArray(f, [..]))` differ (the next test). A null literal agrees because the client folds it before it sends
+    // the filter (fold.ts). The suite has no differential helper, so `wordsOnBoth` reads the rows of each snapshot that
+    // reaches the connection.
     it('fields named user and value, isNull, not(isNull) and inArray: the server sends the rows that TanStack DB keeps', async () => {
         const run = await wordsOnBoth()
         const wheres: [string, WordWhere, string[]][] = [
@@ -363,6 +364,9 @@ describe('ferrobaseCollection', () => {
             ['not(isNull)', (word) => not(isNull(word.value)), ['w1', 'w3', 'w5', 'w6']],
             ['inArray', (word) => inArray(word.value, ['x', 'y']), ['w1', 'w3', 'w5']],
             ['the field user', (word) => or(eq(word.user, 'bea'), isNull(word.user)), ['w3', 'w4', 'w5']],
+            ['inArray(f, [v, null])', (word) => inArray(word.value, ['x', null]), ['w1', 'w3']],
+            ['eq(f, null)', (word) => eq(word.value, null), []],
+            ['not(eq(f, null))', (word) => not(eq(word.value, null)), []],
         ]
         for (const [name, where, expected] of wheres) {
             const { kept, fromServer, shown } = await run(where)
@@ -373,19 +377,15 @@ describe('ferrobaseCollection', () => {
     })
 
     // A known limit, asserted as it is today. The server uses two-valued logic (a comparison with null is false, and
-    // `not` of false is true; `null` in an `_in` list matches a null field), and TanStack DB follows SQL (a comparison
-    // with null is unknown, and `not` of unknown is unknown). On a field that is null the server sends more rows than
-    // TanStack DB keeps, never fewer, and the live query shows TanStack DB's set. Which side changes is the owner's
-    // decision (spec section 20); this test changes no meaning.
-    it('known limit: on a null field, a not, an inArray with null, an eq with null and an eq of two fields: the server sends more rows, and the query shows TanStack DB\'s set', async () => {
+    // `not` of false is true), and TanStack DB follows SQL (a comparison with null is unknown, and `not` of unknown is
+    // unknown). On a field that is null the server sends more rows than TanStack DB keeps, never fewer, and the live
+    // query shows TanStack DB's set. The server becomes three-valued in a later part of the null plan.
+    it('known limit: on a null field, a not and an eq of two fields: the server sends more rows, and the query shows TanStack DB\'s set', async () => {
         const run = await wordsOnBoth()
         const wheres: [string, WordWhere, string[], string[]][] = [
             ['not(eq(f, v))', (word) => not(eq(word.value, 'x')), ['w5', 'w6'], ['w2', 'w4', 'w5', 'w6']],
-            ['inArray(f, [v, null])', (word) => inArray(word.value, ['x', null]), ['w1', 'w3'], ['w1', 'w2', 'w3', 'w4']],
             ['not(inArray(f, [..]))', (word) => not(inArray(word.value, ['x', 'y'])), ['w6'], ['w2', 'w4', 'w6']],
-            // A variable that is null at run time (`eq(row.parent, selectedId)`) is this case too.
-            ['eq(f, null)', (word) => eq(word.value, null), [], ['w2', 'w4']],
-            ['not(eq(f, null))', (word) => not(eq(word.value, null)), [], ['w1', 'w3', 'w5', 'w6']],
+            ['not(inArray(f, [v, null])): D1', (word) => not(inArray(word.value, ['x', null])), ['w5', 'w6'], ['w2', 'w4', 'w5', 'w6']],
             ['eq(f, g), both null', (word) => eq(word.user, word.value), [], ['w4']],
             ['not(gt(f, v))', (word) => not(gt(word.value, 'x')), ['w1', 'w3', 'w6'], ['w1', 'w2', 'w3', 'w4', 'w6']],
             ['not(and(..)) with an unknown part', (word) => not(and(eq(word.user, 'ann'), eq(word.value, 'x'))), ['w5', 'w6'], ['w2', 'w3', 'w4', 'w5', 'w6']],
@@ -396,6 +396,17 @@ describe('ferrobaseCollection', () => {
             expect(kept, name).toEqual(wordIds(tanstack))
             expect(shown, name).toEqual(wordIds(tanstack))
             expect(fromServer, name).toEqual(wordIds(server))
+        }
+    })
+
+    // Review Focus 1: a variable that is null at run time folds to a constant; it gives no row and no error.
+    it('a where with a variable that is null at run time gives no row, and with a value gives its rows', async () => {
+        const run = await wordsOnBoth()
+        for (const selected of [null, 'x'] as const) {
+            const { kept, fromServer, shown } = await run((word) => eq(word.value, selected))
+            expect(kept, String(selected)).toEqual(wordIds(selected === null ? [] : ['w1', 'w3']))
+            expect(fromServer, String(selected)).toEqual(kept)
+            expect(shown, String(selected)).toEqual(kept)
         }
     })
 
@@ -724,9 +735,9 @@ describe('translateWhere', () => {
         return undefined
     }
 
-    it('translates in with a literal list, nulls and an empty list included', () => {
+    it('translates in with a literal list, without its nulls, and an empty list', () => {
         const where = new IR.Func('in', [field('title'), new IR.Value(['a', 1, true, null])])
-        expect(translateWhere(where)).toEqual({ in: [{ field: 'title' }, [{ value: 'a' }, { value: 1 }, { value: true }, { value: null }]] })
+        expect(translateWhere(where)).toEqual({ in: [{ field: 'title' }, [{ value: 'a' }, { value: 1 }, { value: true }]] })
         expect(translateWhere(new IR.Func('not', [new IR.Func('in', [field('title'), new IR.Value([])])]))).toEqual({ not: { in: [{ field: 'title' }, []] } })
     })
 
@@ -745,22 +756,21 @@ describe('translateWhere', () => {
         expect(translateWhere(new IR.Func('in', [field('title'), new IR.Value(hundred)]))).toEqual({ in: [{ field: 'title' }, hundred.map((value) => ({ value }))] })
     })
 
-    it('translates not of an eq with null as ne, and keeps any other not', () => {
+    it('keeps not as it is: not of isNull is not of the isNull node', () => {
         const isNullOf = (name: string) => new IR.Func('isNull', [field(name)])
-        expect(translateWhere(new IR.Func('not', [isNullOf('title')]))).toEqual({ ne: [{ field: 'title' }, { value: null }] })
-        expect(translateWhere(new IR.Func('not', [new IR.Func('isUndefined', [field('title')])]))).toEqual({ ne: [{ field: 'title' }, { value: null }] })
-        expect(translateWhere(new IR.Func('not', [new IR.Func('eq', [new IR.Value(null), field('title')])]))).toEqual({ ne: [{ value: null }, { field: 'title' }] })
+        expect(translateWhere(new IR.Func('not', [isNullOf('title')]))).toEqual({ not: { isNull: { field: 'title' } } })
+        expect(translateWhere(new IR.Func('not', [new IR.Func('isUndefined', [field('title')])]))).toEqual({ not: { isNull: { field: 'title' } } })
         expect(translateWhere(new IR.Func('not', [new IR.Func('eq', [field('title'), new IR.Value('x')])]))).toEqual({ not: { eq: [{ field: 'title' }, { value: 'x' }] } })
         expect(translateWhere(new IR.Func('not', [new IR.Func('or', [isNullOf('title'), isNullOf('owner')])]))).toEqual({
-            not: { or: [{ eq: [{ field: 'title' }, { value: null }] }, { eq: [{ field: 'owner' }, { value: null }] }] },
+            not: { or: [{ isNull: { field: 'title' } }, { isNull: { field: 'owner' } }] },
         })
     })
 
-    it('folds a comparison of two literals and an ordering with null by the rules of the server: true is and of none, false is or of none', () => {
+    it('folds a comparison of two literals and a comparison with null: true is and of none, false is or of none', () => {
         expect(translateWhere(new IR.Func('eq', [new IR.Value(1), new IR.Value(1)]))).toEqual({ and: [] })
         expect(translateWhere(new IR.Func('eq', [new IR.Value(true), new IR.Value(1)]))).toEqual({ and: [] })
         expect(translateWhere(new IR.Func('not', [new IR.Func('eq', [new IR.Value('a'), new IR.Value('a')])]))).toEqual({ not: { and: [] } })
-        expect(translateWhere(new IR.Func('eq', [new IR.Value(null), new IR.Value(null)]))).toEqual({ and: [] })
+        expect(translateWhere(new IR.Func('eq', [new IR.Value(null), new IR.Value(null)]))).toEqual({ or: [] })
         expect(translateWhere(new IR.Func('gt', [new IR.Value('a'), new IR.Value(null)]))).toEqual({ or: [] })
         expect(translateWhere(new IR.Func('gt', [field('title'), new IR.Value(null)]))).toEqual({ or: [] })
         expect(translateWhere(new IR.Func('lte', [new IR.Value(null), field('title')]))).toEqual({ or: [] })
@@ -780,23 +790,74 @@ describe('translateWhere', () => {
     })
 })
 
+describe('translateWhere and null', () => {
+    const title = new IR.PropRef(['title'])
+    const owner = new IR.PropRef(['owner'])
+    const value = (literal: unknown) => new IR.Value(literal)
+    const call = (name: string, ...args: IR.BasicExpression[]) => new IR.Func(name, args)
+    const titleNode: Expr = { field: 'title' }
+
+    it('translates each null form of a where by its polarity', () => {
+        const cases: [string, IR.BasicExpression, Expr][] = [
+            ['isNull', call('isNull', title), { isNull: titleNode }],
+            ['isUndefined', call('isUndefined', title), { isNull: titleNode }],
+            ['not(isNull)', call('not', call('isNull', title)), { not: { isNull: titleNode } }],
+            ['eq(f, null)', call('eq', title, value(null)), { or: [] }],
+            ['eq(null, f)', call('eq', value(null), title), { or: [] }],
+            ['gt(f, null)', call('gt', title, value(null)), { or: [] }],
+            ['eq(null, null)', call('eq', value(null), value(null)), { or: [] }],
+            ['not(eq(f, null))', call('not', call('eq', title, value(null))), { not: { and: [] } }],
+            ['not(not(eq(f, null)))', call('not', call('not', call('eq', title, value(null)))), { not: { not: { or: [] } } }],
+            [
+                'not(and(eq(f, x), eq(g, null)))',
+                call('not', call('and', call('eq', title, value('x')), call('eq', owner, value(null)))),
+                { not: { and: [{ eq: [titleNode, { value: 'x' }] }, { and: [] }] } },
+            ],
+            [
+                'not(or(eq(f, x), not(eq(g, null))))',
+                call('not', call('or', call('eq', title, value('x')), call('not', call('eq', owner, value(null))))),
+                { not: { or: [{ eq: [titleNode, { value: 'x' }] }, { not: { or: [] } }] } },
+            ],
+            ['inArray(f, [x, null])', call('in', title, value(['x', null])), { in: [titleNode, [{ value: 'x' }]] }],
+            ['not(inArray(f, [x, null]))', call('not', call('in', title, value(['x', null]))), { not: { in: [titleNode, [{ value: 'x' }]] } }],
+            ['inArray(f, [null])', call('in', title, value([null])), { in: [titleNode, []] }],
+            ['not(eq(1, 1))', call('not', call('eq', value(1), value(1))), { not: { and: [] } }],
+        ]
+        expect(cases.length).toBeGreaterThan(0)
+        for (const [name, where, expected] of cases) {
+            expect(translateWhere(where), name).toEqual(expected)
+        }
+    })
+})
+
 describe('holds', () => {
     const title = (value: Scalar | undefined): Record<string, Scalar> => (value === undefined ? {} : { title: value })
     const field: Expr = { field: 'title' }
 
-    it('evaluates ne as the negation of eq, as the server does: ne with null is "is not null"', () => {
-        const notNull: Expr = { ne: [field, { value: null }] }
-        expect([title('a'), title(null), title(undefined)].map((row) => holds(notNull, row))).toEqual([true, false, false])
+    it('is three-valued: a comparison with a null field is unknown, and not of unknown is not true', () => {
         const notX: Expr = { ne: [field, { value: 'x' }] }
-        expect([title('y'), title('x'), title(null)].map((row) => holds(notX, row))).toEqual([true, false, true])
+        expect([title('y'), title('x'), title(null), title(undefined)].map((row) => holds(notX, row))).toEqual([true, false, false, false])
+        const isX: Expr = { eq: [field, { value: 'x' }] }
+        expect([title('y'), title('x'), title(null)].map((row) => holds({ not: isX }, row))).toEqual([true, false, false])
+        expect(holds({ not: { gt: [field, { value: 'a' }] } }, title(null))).toBe(false)
+        expect(holds({ eq: [field, { field: 'other' }] }, { title: null, other: null })).toBe(false)
+        expect(holds({ or: [isX, { isNull: field }] }, title(null))).toBe(true)
+        expect(holds({ and: [isX, { or: [] }] }, title(null))).toBe(false)
+        expect(holds({ not: { and: [isX, { or: [] }] } }, title(null))).toBe(true)
+        expect(holds({ not: { and: [isX, { and: [] }] } }, title(null))).toBe(false)
     })
 
-    it('evaluates in, a null in the list matching a null field, and the folded and and or of none', () => {
-        const listed: Expr = { in: [field, [{ value: 'a' }, { value: null }]] }
-        expect([title('a'), title(null), title('b')].map((row) => holds(listed, row))).toEqual([true, true, false])
+    it('evaluates isNull as true or false, in, and the folded and and or of none', () => {
+        const isNull: Expr = { isNull: field }
+        expect([title('a'), title(null), title(undefined)].map((row) => holds(isNull, row))).toEqual([false, true, true])
+        expect([title('a'), title(null)].map((row) => holds({ not: isNull }, row))).toEqual([true, false])
+        const listed: Expr = { in: [field, [{ value: 'a' }]] }
+        expect([title('a'), title(null), title('b')].map((row) => holds(listed, row))).toEqual([true, false, false])
+        expect([title('a'), title(null), title('b')].map((row) => holds({ not: listed }, row))).toEqual([false, false, true])
+        expect(holds({ not: { in: [field, []] } }, title(null))).toBe(false)
+        expect(holds({ not: { in: [field, []] } }, title('a'))).toBe(true)
         expect(holds({ and: [] }, title('a'))).toBe(true)
         expect(holds({ or: [] }, title('a'))).toBe(false)
-        expect(holds({ not: { in: [field, [{ value: 'a' }]] } }, title('b'))).toBe(true)
     })
 
     it('orders text as the server does, by the bytes of UTF-8, not by the UTF-16 units of JavaScript', () => {
@@ -898,12 +959,12 @@ describe('translateLoad', () => {
         expect(translateLoad({ orderBy: [term('title')], cursor })).toEqual({ where: { gt: [{ field: 'title' }, { value: 'g' }] }, orderBy: [{ field: 'title', direction: 'asc', nulls: 'first' }] })
     })
 
-    it('isNull and isUndefined become eq(field, null), also in the cursor of a nulls-last order', () => {
-        expect(translateLoad({ where: fn('isNull', ref('title')) })).toEqual({ where: { eq: [{ field: 'title' }, { value: null }] } })
-        expect(translateWhere(fn('isUndefined', ref('title')))).toEqual({ eq: [{ field: 'title' }, { value: null }] })
+    it('isNull and isUndefined become the isNull node, also in the cursor of a nulls-last order', () => {
+        expect(translateLoad({ where: fn('isNull', ref('title')) })).toEqual({ where: { isNull: { field: 'title' } } })
+        expect(translateWhere(fn('isUndefined', ref('title')))).toEqual({ isNull: { field: 'title' } })
         const whereFrom = fn('or', fn('gt', ref('title'), val('g')), fn('or', fn('isNull', ref('title')), fn('isUndefined', ref('title'))))
         expect(translateLoad({ orderBy: [term('title', 'asc', 'last')], limit: 2, cursor: { whereFrom, whereCurrent: fn('eq', ref('title'), val('g')) } }).where).toEqual({
-            or: [{ gt: [{ field: 'title' }, { value: 'g' }] }, { or: [{ eq: [{ field: 'title' }, { value: null }] }, { eq: [{ field: 'title' }, { value: null }] }] }],
+            or: [{ gt: [{ field: 'title' }, { value: 'g' }] }, { or: [{ isNull: { field: 'title' } }, { isNull: { field: 'title' } }] }],
         })
     })
 

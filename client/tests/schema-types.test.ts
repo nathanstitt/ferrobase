@@ -17,6 +17,7 @@ import {
     type InferRow,
     inList,
     int,
+    isNull,
     json,
     lt,
     lte,
@@ -195,7 +196,7 @@ describe('what must not type-check', () => {
         void unused
     })
 
-    it('accepts eq and ne on every field type but json, null with eq, and ordering on text, number, date and id', () => {
+    it('accepts eq and ne on every field type but json, isNull, and ordering on text, number, date and id', () => {
         const ok = defineSchema({
             n: collection({
                 fields: { title: text(), private: bool(), state: enumOf(['a', 'b']), owner: relation('users'), due: date(), n: int() },
@@ -205,7 +206,7 @@ describe('what must not type-check', () => {
                             eq(note.private, true),
                             ne(note.state, 'a'),
                             eq(note.owner, user.id),
-                            eq(note.due, null),
+                            isNull(note.due),
                             lt(note.title, 'm'),
                             gte(note.n, 1),
                             gt(note.due, 0),

@@ -14,8 +14,9 @@
 //   `isLiteral` accepts (text, a boolean, a finite number or null), or a plain object or array that this
 //   module builds from those. Keys are operators of this module or names that match FIELD_NAME, so no key
 //   is `__proto__`.
-// - A null literal is written only as an item of `_in` / `_nin` or as a value of `_on`: a null beside
-//   a comparison operator becomes `_is_null`.
+// - A null literal is written only as a value of `_on`. The node `isNull` is `_is_null: true`, and `not` of it
+//   `_is_null: false`. A null beside a comparison operator or in an `_in` list has no JSON form: the client folds
+//   it before it writes (null spec, section 7.1).
 
 import type { Expr, Scalar } from './protocol.ts'
 import type { RuleExpr } from './schema.ts'
@@ -33,7 +34,8 @@ type Json = { readonly [key: string]: unknown }
 
 const NOT_VALID = 'the tree is not valid'
 const TWO_LITERALS = 'a comparison of two literals has no JSON form'
-const NULL_ORDERING = 'an ordering with null has no JSON form'
+const NULL_COMPARISON = 'a comparison with null has no JSON form'
+const NULL_LIST = 'a list with null has no JSON form'
 
 const FIELD_NAME = /^[a-z][a-z0-9_]*$/
 const USER_KEYS: readonly string[] = ['id', 'role']
@@ -113,6 +115,8 @@ function writeCondition(node: unknown, rule: boolean): Json {
             return writeNot(body, rule)
         case 'in':
             return writeIn(body, '_in')
+        case 'isNull':
+            return writeIsNull(body, true)
         case 'exists':
             if (rule) {
                 return writeExists(body)
@@ -141,7 +145,19 @@ function writeNot(body: unknown, rule: boolean): Json {
     if (key === 'in') {
         return writeIn(inner, '_nin')
     }
+    if (key === 'isNull') {
+        return writeIsNull(inner, false)
+    }
     return { _not: writeCondition(body, rule) }
+}
+
+/** `_is_null` of a field or a user value; a literal or a condition as its operand has no JSON form. */
+function writeIsNull(body: unknown, isNull: boolean): Json {
+    const side = sideOf(body)
+    if (side.kind === 'value') {
+        throw new Error(NOT_VALID)
+    }
+    return entry(side, '_is_null', isNull)
 }
 
 function writeIn(body: unknown, operator: '_in' | '_nin'): Json {
@@ -154,6 +170,9 @@ function writeIn(body: unknown, operator: '_in' | '_nin'): Json {
         const literal = sideOf(item)
         if (literal.kind !== 'value') {
             throw new Error(NOT_VALID)
+        }
+        if (literal.literal === null) {
+            throw new Error(NULL_LIST)
         }
         return literal.literal
     })
@@ -171,10 +190,7 @@ function writeComparison(body: unknown, operator: string, turned: string): Json 
     const keep = a.kind === 'field' || (a.kind === 'user' && b.kind !== 'field')
     const [left, right, written] = keep ? [a, b, operator] : [b, a, turned]
     if (right.kind === 'value' && right.literal === null) {
-        if (written === '_eq' || written === '_neq') {
-            return entry(left, '_is_null', written === '_eq')
-        }
-        throw new Error(NULL_ORDERING)
+        throw new Error(NULL_COMPARISON)
     }
     return entry(left, written, operand(right))
 }

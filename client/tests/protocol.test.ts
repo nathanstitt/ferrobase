@@ -2,7 +2,7 @@ import { and, createCollection, createLiveQueryCollection, eq, inArray, isNull, 
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { compileFilter, type Connection, connect, ferrobaseAggregate, ferrobaseCollection, type RowRefs } from '../src/index.ts'
 import { checkWriteOps, type Expr, FerrobaseError, parseServerMessage, PROTOCOL_VERSION, type WriteOp } from '../src/protocol.ts'
-import { bool, collection, defineSchema, and as ruleAnd, eq as ruleEq, isNull as ruleIsNull, lt as ruleLt, ne as ruleNe, not as ruleNot, or as ruleOr, inList, type RuleExpr, text } from '../src/schema.ts'
+import { bool, collection, defineSchema, and as ruleAnd, eq as ruleEq, isNull as ruleIsNull, lt as ruleLt, not as ruleNot, or as ruleOr, inList, type RuleExpr, text } from '../src/schema.ts'
 import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
 import { testId } from './helpers.ts'
 
@@ -378,7 +378,7 @@ describe('the filter of each frame that leaves the client', () => {
         expect(frames(0, 'sub').map((frame) => frame.where)).toEqual([{ _and: [{ private: { _eq: false } }, { author: { _is_null: true } }] }])
     })
 
-    it('not(isNull), not(isUndefined) and not(eq(.., null)) send _is_null false; inArray sends _in and not(inArray) _nin', async () => {
+    it('not(isNull) and not(isUndefined) send _is_null false; not(eq(.., null)) folds to _not of {}; inArray sends _in without null and not(inArray) _nin', async () => {
         const { connection, socket, frames, notes } = openFake()
         // A collection shares a sub among loads with the same tree, so each spelling of "is not null" gets its own collection.
         const own = () => createCollection(ferrobaseCollection({ connection, package: 'app', collection: fakeApp.notes }))
@@ -397,8 +397,8 @@ describe('the filter of each frame that leaves the client', () => {
         expect(frames(0, 'sub').map((frame) => frame.where)).toEqual([
             { author: { _is_null: false } },
             { author: { _is_null: false } },
-            { author: { _is_null: false } },
-            { author: { _in: ['ann', null] } },
+            { _not: {} },
+            { author: { _in: ['ann'] } },
             { author: { _nin: ['ann', 'bea'] } },
         ])
     })
@@ -416,7 +416,7 @@ describe('the filter of each frame that leaves the client', () => {
         filtered.subscribeChanges(() => {}, { includeInitialState: true })
         window.subscribeChanges(() => {}, { includeInitialState: true })
         const groups = createCollection(
-            ferrobaseAggregate({ connection, package: 'app', collection: fakeApp.notes, where: (n) => ruleNe(n.author, null), measures: [{ fn: 'count', as: 'notes' }] })
+            ferrobaseAggregate({ connection, package: 'app', collection: fakeApp.notes, where: (n) => ruleNot(ruleIsNull(n.author)), measures: [{ fn: 'count', as: 'notes' }] })
         )
         groups.subscribeChanges(() => {}, { includeInitialState: true })
         socket(0).fireOpen()
@@ -531,7 +531,7 @@ describe('the filter of each frame that leaves the client', () => {
         socket(0).receive(ready(0, FILTER_SESSION))
         await flush()
         expect(frames(0, 'agg').map((frame) => frame.where)).toEqual([
-            { author: { _in: ['ann', null] } },
+            { author: { _in: ['ann'] } },
             { author: { _nin: ['ann'] } },
             { _not: { title: { _eq: 'x' } } },
             { author: { _is_null: true } },

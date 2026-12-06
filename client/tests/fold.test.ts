@@ -1,7 +1,7 @@
 // The fold of a comparison of two literals in a filter. It must give what the server's `eval` gives
 // (crates/ferrobase-data/src/expr.rs: `kind`, `compare`, `equal`).
 import { describe, expect, it } from 'vitest'
-import { foldComparison } from '../src/fold.ts'
+import { constantOf, foldComparison, foldList } from '../src/fold.ts'
 import type { Scalar } from '../src/protocol.ts'
 
 type Operator = Parameters<typeof foldComparison>[0]
@@ -10,7 +10,7 @@ type Operator = Parameters<typeof foldComparison>[0]
 const ABOVE = '\u{1F600}'
 const PRIVATE = '�'
 
-const TABLE: [Operator, Scalar, Scalar, boolean][] = [
+const TABLE: [Operator, Scalar, Scalar, boolean | null][] = [
     // numbers, an integer against a real
     ['eq', 1, 1, true],
     ['eq', 2, 2.5, false],
@@ -33,14 +33,14 @@ const TABLE: [Operator, Scalar, Scalar, boolean][] = [
     ['lte', true, 0.5, false],
     ['eq', true, true, true],
     ['eq', true, false, false],
-    // null
-    ['eq', null, null, true],
-    ['ne', null, null, false],
-    ['eq', null, 1, false],
-    ['ne', 'a', null, true],
-    ['lt', null, 1, false],
-    ['gte', null, null, false],
-    ['gt', 'a', null, false],
+    // null: each comparison with null is unknown
+    ['eq', null, null, null],
+    ['ne', null, null, null],
+    ['eq', null, 1, null],
+    ['ne', 'a', null, null],
+    ['lt', null, 1, null],
+    ['gte', null, null, null],
+    ['gt', 'a', null, null],
     // values of different kinds
     ['eq', 'a', 1, false],
     ['ne', 'a', 1, true],
@@ -59,5 +59,21 @@ describe('foldComparison', () => {
         expect(ABOVE < PRIVATE).toBe(true)
         expect(foldComparison('lt', ABOVE, PRIVATE)).toBe(false)
         expect(foldComparison('gt', ABOVE, PRIVATE)).toBe(true)
+    })
+})
+
+describe('constantOf and foldList', () => {
+    it('gives the constant that keeps the same rows under an even and an odd number of not', () => {
+        expect(constantOf(true, false)).toEqual({ and: [] })
+        expect(constantOf(true, true)).toEqual({ and: [] })
+        expect(constantOf(false, false)).toEqual({ or: [] })
+        expect(constantOf(false, true)).toEqual({ or: [] })
+        expect(constantOf(null, false)).toEqual({ or: [] })
+        expect(constantOf(null, true)).toEqual({ and: [] })
+    })
+    it('removes each null of a list and keeps the order of the other literals', () => {
+        expect(foldList(['x', null, 1, null, false])).toEqual(['x', 1, false])
+        expect(foldList([null])).toEqual([])
+        expect(foldList([])).toEqual([])
     })
 })

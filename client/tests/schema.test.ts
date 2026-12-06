@@ -233,9 +233,9 @@ describe('operators that a field type does not allow', () => {
         )
     })
 
-    it('refuses a null literal with an ordering operator, and allows it with eq and ne', () => {
+    it('refuses a null literal with an ordering operator; isNull and not(isNull) are _is_null', () => {
         expect(() => build((row) => lte(row.due, null as never))).toThrow(/collection "things": the update rule compares null with "lte"; use eq or ne/)
-        expect(build((row) => and(eq(row.due, null), ne(row.title, null))).compiled.collections.things?.rules.update).toEqual({
+        expect(build((row) => and(isNull(row.due), not(isNull(row.title)))).compiled.collections.things?.rules.update).toEqual({
             _and: [{ due: { _is_null: true } }, { title: { _is_null: false } }],
         })
     })
@@ -410,15 +410,16 @@ const things = (rules: Record<string, (row: AnyRow) => ReturnType<typeof eq>>) =
     })
 
 describe('inList and isNull', () => {
-    it('compiles inList with several literals, with a null literal, and with an empty list', () => {
+    it('compiles inList with several literals and with an empty list; a null literal has no JSON form', () => {
         const { compiled } = things({
             read: (row) => inList(row.state, ['draft', 'done']),
-            create: (row) => inList(row.n, [1, 2, null]),
+            create: (row) => inList(row.n, [1, 2]),
             update: (row) => inList(row.title, []),
         })
         expect(compiled.collections.things?.rules.read).toEqual({ state: { _in: ['draft', 'done'] } })
-        expect(compiled.collections.things?.rules.create).toEqual({ n: { _in: [1, 2, null] } })
+        expect(compiled.collections.things?.rules.create).toEqual({ n: { _in: [1, 2] } })
         expect(compiled.collections.things?.rules.update).toEqual({ title: { _in: [] } })
+        expect(() => things({ create: (row) => inList(row.n, [1, 2, null]) })).toThrow(/^collection "things": the create rule has no JSON form: a list with null has no JSON form$/)
     })
 
     it('allows 100 literals and refuses 101, naming the limit', () => {
@@ -483,9 +484,13 @@ describe('inList and isNull', () => {
         expect(() => things({ delete: (row) => inList(row.data, [1]) })).toThrow(/collection "things": the delete rule compares the json field "data" with "in"/)
     })
 
-    it('compiles isNull as eq with null', () => {
-        const { compiled } = things({ read: (row) => isNull(row.n) })
+    it('compiles isNull as its own node: _is_null true, and not of it _is_null false', () => {
+        expect(isNull(user.role)).toEqual({ isNull: { user: 'role' } })
+        const { compiled } = things({ read: (row) => isNull(row.n), update: (row) => not(isNull(row.title)), delete: () => isNull(user.id) })
         expect(compiled.collections.things?.rules.read).toEqual({ n: { _is_null: true } })
+        expect(compiled.collections.things?.rules.update).toEqual({ title: { _is_null: false } })
+        expect(compiled.collections.things?.rules.delete).toEqual({ _user: { id: { _is_null: true } } })
+        expect(() => things({ read: () => isNull(null) })).toThrow(/^collection "things": the read rule uses isNull of a value that is not a field or a user value$/)
     })
 })
 
@@ -886,7 +891,7 @@ describe('the JSON form of the compiled schema (format 3)', () => {
             docs: collection({
                 fields: { body: text(), owner: text() },
                 rules: { read: () => exists(team, (t) => and(eq(t.member, user.id), eq(t.role, 'editor'))) },
-                fieldRules: { body: { read: (doc) => ne(doc.owner, null) } },
+                fieldRules: { body: { read: (doc) => not(isNull(doc.owner)) } },
             }),
         })
         expect(compiled.collections.docs?.rules.read).toEqual({ _exists: { _collection: 'team', _on: { member: { _user: 'id' }, role: 'editor' } } })
@@ -911,7 +916,7 @@ describe('the JSON form of the compiled schema (format 3)', () => {
     })
 
     it('a rule refuses a comparison of two literals, naming the collection and the rule; the builders only build', () => {
-        const rules = [() => eq(1, 1), () => ne('a', null), () => lt(1, 2), () => lte(1, 2), () => gt('a', 'b'), () => gte(true, false), () => isNull(null), () => or(eq(user.role, 'a'), not(eq(1, 2)))]
+        const rules = [() => eq(1, 1), () => ne('a', null), () => lt(1, 2), () => lte(1, 2), () => gt('a', 'b'), () => gte(true, false), () => or(eq(user.role, 'a'), not(eq(1, 2)))]
         for (const read of rules) {
             expect(() => defineSchema({ n: collection({ fields: {}, rules: { read } }) })).toThrow(/^collection "n": the read rule compares two literals; compare a field or a value of the user$/)
         }

@@ -37,7 +37,7 @@ describe('compileFilter', () => {
         expect(compile((n) => lt(n.title, 'm'))).toEqual({ lt: [{ field: 'title' }, { value: 'm' }] })
         expect(compile((n) => lte(n.title, 'm'))).toEqual({ lte: [{ field: 'title' }, { value: 'm' }] })
         expect(compile((n) => gt(n.title, 'm'))).toEqual({ gt: [{ field: 'title' }, { value: 'm' }] })
-        expect(compile((n) => isNull(n.title))).toEqual({ eq: [{ field: 'title' }, { value: null }] })
+        expect(compile((n) => isNull(n.title))).toEqual({ isNull: { field: 'title' } })
         expect(compile((n) => inList(n.owner, [ALICE, BOB]))).toEqual({ in: [{ field: 'owner' }, [{ value: ALICE }, { value: BOB }]] })
         expect(compile((n) => eq(n.id, testId('n1')))).toEqual({ eq: [{ field: 'id' }, { value: testId('n1') }] })
         expect(compile((n) => and(eq(n.private, false), or(eq(n.owner, ALICE), not(ne(n.title, 'x')))))).toEqual({
@@ -78,15 +78,20 @@ describe('compileFilter', () => {
         expect(() => compileFilter(odd.odd, (row) => eq(row.Title, 'x'))).toThrow(/no JSON form \(the tree is not valid\)/)
         // A comparison of two literals folds, by the server's rules: true is an empty and, false an empty or.
         expect(compile((n) => and(eq(n.private, false), eq(1, 1), gt(1, 2)))).toEqual({ and: [{ eq: [{ field: 'private' }, { value: false }] }, { and: [] }, { or: [] }] })
-        // An ordering with a null literal is false, as the live query's adapter folds it: with a second literal
-        // and with a field.
+        // A comparison with a null literal is unknown, as the live query's adapter folds it: false at an even number
+        // of not, true at an odd number. With a second literal and with a field.
         expect(compile(() => lt(null as never, 1))).toEqual({ or: [] })
         expect(compile(() => gte(null as never, null as never))).toEqual({ or: [] })
         expect(compile((n) => or(eq(n.private, false), gt(n.title, null as never), lte(null as never, n.title)))).toEqual({
             or: [{ eq: [{ field: 'private' }, { value: false }] }, { or: [] }, { or: [] }],
         })
-        // A null with eq and ne is "is null" and "is not null", not a fold.
-        expect(compile((n) => ne(n.title, null))).toEqual({ ne: [{ field: 'title' }, { value: null }] })
+        expect(compile((n) => ne(n.title, null))).toEqual({ or: [] })
+        expect(compile((n) => not(ne(n.title, null)))).toEqual({ not: { and: [] } })
+        expect(compile((n) => not(or(eq(n.title, 'x'), not(eq(n.owner, null)))))).toEqual({ not: { or: [{ eq: [{ field: 'title' }, { value: 'x' }] }, { not: { or: [] } }] } })
+        // isNull is its own node, and a null of a list is dropped.
+        expect(compile((n) => isNull(n.title))).toEqual({ isNull: { field: 'title' } })
+        expect(compile((n) => not(isNull(n.title)))).toEqual({ not: { isNull: { field: 'title' } } })
+        expect(compile((n) => inList(n.title, ['a', null] as never))).toEqual({ in: [{ field: 'title' }, [{ value: 'a' }]] })
     })
 
     it('refuses what the server refuses, with invalid_expression', () => {
