@@ -1,6 +1,6 @@
 # JS runtime 3a: the pool model, measured, and the facts of the runtime
 
-Task 1 of `docs/plans/2026-12-06-js-runtime-3a.md`. Measured on 2026-12-06. The owner chooses the pool model. This file gives the numbers and the recommendation of the plan.
+Task 1 of `docs/plans/2026-12-06-js-runtime-3a.md`. Measured on 2026-12-06. The owner chooses the pool model. This file gives the numbers and the result of the criteria of spec 7.8; it does not choose. Fix round 1 corrected sections 3.1, 3.4, 4 to 8 (the starvation of slow calls in model (a), the forms that were not measured, the reason of the failures at the memory limit).
 
 ## 1. The machine and the method
 
@@ -34,6 +34,7 @@ Task 1 of `docs/plans/2026-12-06-js-runtime-3a.md`. Measured on 2026-12-06. The 
 | 2, limit. The wake-up of a runtime | `a_dropped_poller_takes_the_wake_up_of_the_runtime_with_it` | **New fact.** The futures of a runtime have one waker: the waker of the last poll. When a future that waits is dropped, the wake-up of the others is lost. See below |
 | 3. The interrupt handler with two deadlines | `the_interrupt_handler_stops_at_the_earliest_of_two_deadlines` | Confirmed. The error is `InternalError: interrupted` |
 | 4. The memory limit with pending promises | `the_memory_limit_with_pending_promises_throws_and_the_runtime_still_drops` | Confirmed, with a correction: at 16 MiB the thrown value is `null`, not `InternalError: out of memory`. `Thrown::of` in `crates/ferrobase-js/src/lib.rs` reads `null` as out of memory already. After the error the runtime still runs `1 + 1` |
+| 4, scope. The memory limit and the heap | `the_memory_limit_is_shared_by_the_contexts_of_a_runtime` | **New fact.** The limit and the heap belong to the whole runtime: what one context holds makes an allocation of another context fail. A context cannot have its own limit (section 3.4) |
 | 5. The drop of a runtime with pending promises | the same test | Confirmed. The runtime and the context drop with no panic and no abort. Task 11 needs no special drop path |
 | 7.2. A top-level `await` that never resolves | `a_module_with_a_top_level_await_that_never_resolves_is_seen_as_pending` | Confirmed. The test sees "pending with no job" as: the promise of the module is pending and `AsyncRuntime::is_job_pending()` is false. `is_job_pending()` also counts the Rust futures that `Async` functions spawned, so a primitive call in flight counts as a job |
 
@@ -81,7 +82,7 @@ Task 10 must examine each action of a statement, not only the first.
 
 ### Risk 6: stack frames of an ES module
 
-- `a_stack_frame_of_a_module_has_its_name_line_and_column`: confirmed. The frame format is `    at third (server/index.js:8:15)`: four spaces, `at`, the function name, and in brackets the module name, the line and the column. Lines and columns start at 1. The column points at the callee (`Error` of `new Error`).
+- `a_stack_frame_of_a_module_has_its_name_line_and_column`: confirmed. The frame format is `    at third (server/index.js:8:15)`: four spaces, `at`, the function name, and in brackets the module name, the line and the column. Lines and columns start at 1. The column points at the callee: `Error` of `new Error` (8:15), `third` of `third()` (5:5) and `second` of `second()` (2:5). The test asserts the three columns.
 - `a_source_map_without_sources_content_maps_a_position_to_its_typescript_line` (`crates/ferrobase-build/tests/facts.rs`): confirmed. `sourcemap: Some(SourceMapType::Hidden)` and `sourcemap_exclude_sources: Some(true)` give a map with no `sourcesContent`. `oxc_sourcemap` 9.0.0 (`SourceMap::from_json_string`, `generate_lookup_table`, `lookup_source_view_token`) maps the output position 5:12 to `helper.ts` line 3. No new crate is necessary.
 - **Correction:** the paths in `sources` are relative to the directory of the map (`../server/helper.ts`), not to the app. The build must set `sourcemap_path_transform` to make them relative to the app.
 
@@ -101,26 +102,39 @@ Not part of this task: Task 3 proves risk 7, and Task 2 proves risk 8.
 | a_share, S = 0 | 8910 (8400–10436) | 0.91 (0.85–0.97) | 16.22 (8.33–23.57) | 0 | 0 | 16.78 | 14 |
 | b, S = 0 | 8965 (7896–11666) | 0.88 (0.87–0.92) | 16.11 (2.81–16.14) | 0 | 0 | 16.75 | 14 |
 | b_ctx, S = 0 | 3430 (1668–4193) | 2.54 (2.53–3.03) | 23.45 (22.86–65.40) | 0 | 0 | 12.95 | 14 |
-| a, S = 8 | 5431 (2278–7425) | 1.05 (0.93–1.17) | 16.03 (4.31–87.69) | 23 (18–32) | 8 | 15 | 14 |
-| a_share, S = 8 | 7193 (6862–9421) | 1.10 (1.07–1.14) | 13.31 (8.25–17.12) | 0 | 6 | 15.75 | 14 |
+| a, S = 8 † | 5431 (2278–7425) | 1.05 (0.93–1.17) | 16.03 (4.31–87.69) | 23 (18–32) | 8 | 15 | 14 |
+| a_share, S = 8 † | 7193 (6862–9421) | 1.10 (1.07–1.14) | 13.31 (8.25–17.12) | 0 | 6 | 15.75 | 14 |
 | b, S = 8 | 7720 (5596–9301) | 1.01 (0.91–1.29) | 13.57 (8.29–22.91) | 0 | 24 | 16.31 | 14 |
 | b_ctx, S = 8 | 3051 (2607–3319) | 2.84 (2.69–2.90) | 24.58 (23.47–40.60) | 0 | 24 | 13.73 | 14 |
 | a_big (16), S = 8 | 11162 (7915–15986) | 0.84 (0.80–0.93) | 16.24 (2.23–23.46) | 0 | 11 | 19.86 | 22 |
-| a, S = 64 | 9969 (9009–11141) | 0.88 (0.82–0.90) | 2.73 (1.64–3.13) | 26 (16–30) | 8 | 17.22 | 14 |
-| a_share, S = 64 | 13080 (10150–14318) | 0.93 (0.88–0.94) | 2.01 (1.92–15.10) | 0 | 6 | 18.81 | 14 |
+| a, S = 64 † | 9969 (9009–11141) | 0.88 (0.82–0.90) | 2.73 (1.64–3.13) | 26 (16–30) | 8 | 17.22 | 14 |
+| a_share, S = 64 † | 13080 (10150–14318) | 0.93 (0.88–0.94) | 2.01 (1.92–15.10) | 0 | 6 | 18.81 | 14 |
 | b, S = 64 | 9797 (7531–14007) | 0.94 (0.91–1.00) | 16.34 (1.99–23.60) | 0 | 192 | 17.45 | 14 |
 | b_ctx, S = 64 | 3141 (2336–3695) | 3.14 (2.86–3.36) | 23.48 (13.57–79.01) | 0 | 192 | 21.02 | 14 |
 | a_big (72), S = 64 | 9264 (7463–10707) | 0.94 (0.87–1.10) | 7.85 (6.61–12.81) | 0 | 178 | 32.88 | 78 |
-| a, S = 512 | 8924 (5677–12514) | 0.84 (0.79–0.88) | 3.89 (1.34–16.13) | 22 (16–26) | 8 | 17.06 | 14 |
-| a_share, S = 512 | 13952 (8429–15718) | 0.85 (0.80–0.87) | 2.78 (1.74–19.06) | 0 | 6 | 19.48 | 14 |
+| a, S = 512 † | 8924 (5677–12514) | 0.84 (0.79–0.88) | 3.89 (1.34–16.13) | 22 (16–26) | 8 | 17.06 | 14 |
+| a_share, S = 512 † | 13952 (8429–15718) | 0.85 (0.80–0.87) | 2.78 (1.74–19.06) | 0 | 6 | 19.48 | 14 |
 | b, S = 512 | 7988 (6760–10147) | 0.94 (0.87–0.99) | 16.13 (7.31–23.59) | 0 | 1536 | 20.02 | 14 |
 | b_ctx, S = 512 | 2773 (2251–3159) | 2.47 (2.37–2.69) | 56.20 (23.51–120) | 0 | 1184 | 79.95 | 14 |
 | a_big (520), S = 512 | 9212 (5141–12434) | 1.01 (0.95–1.09) | 7.53 (2.04–23.34) | 0 | 1495 | 145 | 526 |
 
-Notes:
-- In model (a) with 8 runtimes, the S slow calls take all 8 runtimes for 10 s at a time. Each write that waits 5 s gets `server_busy` (22 to 26 in 30 s). The other writes go through when a slow call ends. "slow calls done" counts the slow calls that ended in the 30 s.
-- In `a_share` only 6 runtimes serve slow calls. The other slow calls wait in the queue. The writes see no `server_busy`.
+**The slow calls that ended (model (a) starves them).** "slow calls done" counts the slow calls that ended from the start of the slow loops to the end of the 30 s of writes. Each of the S loops starts a new slow call (10 s) when its last one ends, so the most that can end is about 3 × S. The rate is the count divided by 30 s.
+
+| Configuration | S = 8: ended (range), rate | S = 64: ended (range), rate | S = 512: ended (range), rate |
+|---|---|---|---|
+| a | 8 (8–8), 0.27/s | 8 (8–8), 0.27/s | 8 (8–8), 0.27/s |
+| a_share | 6 (6–6), 0.20/s | 6 (6–6), 0.20/s | 6 (6–6), 0.20/s |
+| b | 24 (24–24), 0.80/s | 192 (136–192), 6.4/s | 1536 (1343–1536), 51.2/s |
+| b_ctx | 24 (23–24), 0.80/s | 192 (152–192), 6.4/s | 1184 (1062–1536), 39.5/s |
+| a_big (8 + S runtimes) | 11 (9–12), 0.37/s | 178 (121–179), 5.9/s | 1495 (1190–1525), 49.8/s |
+| The most, about 3 × S | 24, 0.8/s | 192, 6.4/s | 1536, 51.2/s |
+
+- **The cause.** The slow calls start before the writes and take their runtimes: 8 in `a`, 6 in `a_share` (2 runtimes are for writes only). After 10 s they end. From then on the 16 connections keep the write queue full, and `release` (`examples/pool_model/pool.rs`, lines 64 to 83) gives each free runtime to a waiting write first, as spec 7.5 says ("write sessions, `after` hooks, jobs"). No slow call starts again. So in each run of `a` and `a_share`, at each S ≥ 8, exactly the first batch ended: 8 and 6. In `a_big (16)` the 16 runtimes are shared by 16 writers and 8 slow loops, and only 11 of 24 ended.
+- **Jobs and `after` hooks.** In the harness a job has the class `Other`, as a slow call has. Subject 1 sent no job, so this is not measured. By the code, a job or an `after` run waits in the same way while the write queue is full. Under constant write load, model (a) with the queue of spec 7.5 starves each call that is not a write session.
+- **What the hook numbers of `a` and `a_share` at S ≥ 8 are.** They are not "the hook time while S slow calls wait". The slow calls held runtimes only for the first 10 s of the 30 s. For the other 20 s, no slow call ran, and the writes had all runtimes. The `server_busy` of `a` (22 to 26) come from the first 10 s. The p50 and p99 of `a` and `a_share` at S = 8, 64 and 512 are marked "†" below for this reason.
 - The 99th percentiles are noisy (section 1). The medians of p50 are stable: about 0.9 ms for a, a_share, b and a_big, and about 2.5 ms for b_ctx.
+
+† The rows `a, S ≥ 8` and `a_share, S ≥ 8`: measured while slow calls held runtimes for the first 10 s only (see above).
 
 ### 3.2 Subject 2: a hook that only computes (about 1 ms), S = 0
 
@@ -174,8 +188,9 @@ The 64 other calls: 16 write sessions, 32 slow calls of 2 s, 16 jobs. The cut ha
 | b_ctx, never ends | 2001 (2000–2002) | 0 | 0 | 0 (0–1) | 0 | 0 | 60.45 (4.75–717) |
 
 What fails, and why:
-- **Loop, model (b).** The loop holds the one thread of its runtime until its deadline. Each write whose hook goes to that runtime fails at the record limit of 100 ms with `HookTimeout`, and its transaction rolls back. The writer waits for each of them, so the writes on the other 7 runtimes wait too. In 1 or 2 of 5 runs the loop stopped at 100 ms: the deadline of a waiting hook started the interrupt, and the interrupt stopped the loop of the cut call (see "the interrupt" below).
-- **Memory, model (b).** The recreation ends each call of the runtime. The write sessions on it fail and roll back; the slow calls and the jobs on it fail.
+- **Loop, model (b): a property of the model.** Synchronous JS holds the one thread of its runtime. No other call of that runtime runs until the interrupt stops the loop. Each write whose hook goes to that runtime fails at the record limit of 100 ms with `HookTimeout`, and its transaction rolls back. The writer waits for each of them, so the writes on the other 7 runtimes wait too. No policy of the pool can change this while write sessions share a runtime with other calls. In 1 or 2 of 5 runs the loop stopped at 100 ms: the deadline of a waiting hook started the interrupt, and the interrupt stopped the loop of the cut call (see "the interrupt" below).
+- **Memory, model (b): a policy of the harness on a fact of QuickJS.** The other calls fail because the harness recreates the runtime after an out-of-memory error (`examples/pool_model/runtime.rs`, line 804), as spec 7.4 says. The recreation ends each call of the runtime: the write sessions on it fail and roll back; the slow calls and the jobs on it fail. The error itself does not make the runtime unusable: `the_memory_limit_with_pending_promises_throws_and_the_runtime_still_drops` runs `1 + 1` after it. With no recreation, the other calls would go on, but they share the heap: the memory limit and the heap belong to the whole runtime, not to one context. The test `the_memory_limit_is_shared_by_the_contexts_of_a_runtime` proves it: 10 MiB that one context holds make an allocation of 8 MiB in another context of the same runtime fail at a limit of 16 MiB. In the QuickJS source of `rquickjs-sys` 0.15.0, `JS_SetMemoryLimit(JSRuntime *rt, size_t limit)` sets `rt->malloc_state.malloc_limit` (`quickjs/quickjs.c`, lines 2513 to 2516), and each allocation compares the runtime's `malloc_size` with it (lines 2021, 2044 and 2091); there is no count for each context. So with no recreation, the call that allocates next can fail while the full heap belongs to another call, and a call that is not the cause can be the one that fails.
+- **`a_big`.** Each call has its own runtime, so the recreation after a cut ends no other call. The column "model (a)" of the spec is this configuration (73 runtimes), not `a` with 8.
 - **Never ends.** Model (a) sees the state "pending with no job" and ends the call at once. Model (b) cannot see this state for one call, so the call waits for its deadline (2 s).
 - **The interrupt, model (b).** When the deadline of any call has passed, the interrupt handler stops each JS that runs on the runtime, until the task of that call removes its deadline. The first full run had 6 panics of the harness in `b_ctx` (the load of the bundle of a new context was interrupted). The harness now gives this as a failure of the call.
 
@@ -230,30 +245,44 @@ The commit of one insert costs about 60 µs; the hook adds less than the noise. 
 |---|---|---|
 | 1. Rust knows the top-level call of each primitive call, also of a global | **False.** A global of a cut call runs after the cut (`state_3`, `state_5`), and a global of one call joins the transaction of another call (`writer_scope`) | **True.** The tests of states 3 and 5 and of the writer scope pass |
 | 2. A cut call ends no write transaction of another call | **False.** A loop: 18 (0–19) writes of other calls roll back. The memory limit: 2 writes roll back, and 3 slow calls and 2 jobs fail. Model (a): 0 | **False.** The same: 18 (0–19) and 2 |
-| 3. At S = 512, p99 ≤ 2 × its value at S = 0, no `server_busy`; and (a) cannot do the same, or needs > 2 × the memory | **True, if "the same" includes the 512 slow calls.** p99 16.13 ms against 16.11 ms (1.0 ×), no `server_busy`. Model (a) needs 520 runtimes: 136 MiB against 11.14 MiB (12 ×, subject 3), or 145 MiB against 20 MiB under load (7.2 ×, subject 1). **False, if only the hooks count:** `a_share` gives p99 2.78 ms and no `server_busy` at S = 512 with the memory of (b), but only 6 slow calls run at a time | **False.** p99 56.20 ms against 23.45 ms (2.4 ×) |
-| 4. At S = 0, (b) does ≥ 90 % of the writes/s of (a) | **True.** 8965 against 9456 (95 %). With the hook that computes (subject 2): 644 against 816 (79 %), but that is not the hook of the criterion | **False.** 3430 against 9456 (36 %) |
+| 3. At S = 512, p99 ≤ 2 × its value at S = 0, no `server_busy`; and (a) cannot do the same, or needs > 2 × the memory | **True.** p99 16.13 ms against 16.11 ms (1.0 ×), no `server_busy`, and 1536 slow calls ended (51.2/s). Model (a) with 8 runtimes or with the share does not do the same: the slow calls starve (8 and 6 ended, 0.27/s and 0.20/s; section 3.1). Model (a) that does the same needs 520 runtimes: 136 MiB against 11.14 MiB (12 ×, subject 3), or 145 MiB against 20 MiB under load (7.2 ×, subject 1) | **False for this form.** p99 56.20 ms against 23.45 ms (2.4 ×) |
+| 4. At S = 0, (b) does ≥ 90 % of the writes/s of (a) | **True.** 8965 against 9456 (95 %). With the hook that computes (subject 2): 644 against 816 (79 %), but that is not the hook of the criterion | **False for this form.** 3430 against 9456 (36 %) |
+
+**What the verdicts on candidate (i) mean.** The harness loads the bundle again in a new context for each call (`examples/pool_model/runtime.rs`, lines 761 to 771). The 36 % of criterion 4 and the 2.4 × of criterion 3 measure the cost of that load (about 90 µs for each call, subject 6). They are not verdicts on the cheapest sound form of candidate (i), which was **not measured**: a pool of contexts on each runtime, with one call on a context at a time, and a context discarded only after a cut. That form loads the bundle once for each context. What the data lets one expect for it: about the cost of (ii) for each call while contexts are reused; for 512 waiting calls, 512 contexts, so the memory of `b_ctx` (44.73 MiB, 62 KiB of JS for each waiting call); criterion 1 true, as for (i). Criterion 2 stays false for it: its contexts share the runtime's one thread and one heap (section 3.4).
 
 **How much each model is better, by criterion:**
-1. Model (a) is better: it knows the call of each global with no cost, because one call has the runtime. Candidate (i) does the same at about 90 µs and 62 KiB of JS for each call.
-2. Model (a) is better: a cut call took down 0 other calls, against 18 rolled-back writes (loop) or 2 writes, 3 slow calls and 2 jobs (memory) in model (b).
-3. Model (b) is better if slow calls must run at the same time: 12 × less memory and 37 × fewer threads for 512 waiting calls. If the slow calls can wait in a queue, `a_share` is as good for hooks.
-4. Equal within the noise: 95 % for (ii). Candidate (i) is worse: 36 %.
+1. Model (a) is better: it knows the call of each global with no cost, because one call has the runtime. Candidate (i) does the same at about 90 µs and 62 KiB of JS for each call (a pool of contexts: not measured).
+2. Model (a) (`a_big`) is better: a cut call took down 0 other calls, against 18 rolled-back writes (loop) or 2 writes, 3 slow calls and 2 jobs (memory) in model (b).
+3. Model (b) is better when slow calls must run while writes go on: 51.2 slow calls/s against 0.27/s for `a` and 0.20/s for `a_share` at S = 512. `a_big` gets 49.8/s, with 12 × the memory and 37 × the threads of (b).
+4. Equal within the noise for (ii): 95 %. Candidate (i) as measured is worse: 36 %.
 
-## 5. The recommendation
+## 5. The result of the criteria (the owner decides)
 
-**Model (a) stays, with a share for write sessions.** Model (b) with handles only fails criteria 1 and 2. Model (b) with a context for each call fails criteria 2, 3 and 4. Criterion 2 fails for each form of (b), because one thread runs all calls of a runtime: a loop or the memory limit of one call stops or ends the others.
+**By the criteria of spec 7.8, model (b) is not chosen:** each criterion must be true, and criterion 2 is false for each measured form of (b). Model (b) with handles only also fails criterion 1. This is a reading of the criteria, not a choice: the owner decides.
 
-**The share for write sessions keeps the hook time below 2 × its value at S = 0.** At S = 0, p99 of `a_share` is 16.22 ms (of `a`: 8.26 ms). At S = 8, 64 and 512 it is 13.31, 2.01 and 2.78 ms, with no `server_busy`. Model (a) with no share gets 22 to 26 `server_busy` in 30 s at each S ≥ 8. The share takes 2 runtimes from the slow calls (6 slow calls at a time, not 8).
+**What the criteria do not show: the cost of model (a) under write load.** With the queue of spec 7.5 (write sessions first), model (a) starves the slow calls while 16 connections write: 8 slow calls in 30 s for `a` and 6 for `a_share`, at each S ≥ 8 (section 3.1). A job and an `after` run take the same path in the queue, so they starve the same way (not measured). Spec 7.5 says that no call is lost without an `error` event, but it does not say that a call that is not a write session runs at all under constant write load.
 
-**The default of `PoolSettings::write_share` (D11):** a quarter of the pool, at least 1: `max(1, size / 4)`. That is 2 for a pool of 8.
+**The share for write sessions.** It keeps the writes free of `server_busy` (0 against 22 to 26 for `a`). The data does not show whether it keeps the hook p99 below 2 × its value at S = 0 while S slow calls wait: the slow calls held runtimes only for the first 10 s of 30 s (the rows marked † in section 3.1). The default of `PoolSettings::write_share` (D11) is open: the owner's decision.
 
-**What this leaves for 3b:** a route that waits 10 s on `fetch` holds a runtime. The 3b spec must say how many slow routes can wait: a larger pool (about 0.25 MiB and one thread for each runtime), or a limit for routes.
+**A hybrid was not measured.** The hybrid: write sessions on runtimes that take one call at a time (model (a)), and slow calls (and possibly jobs and `after` runs) on shared runtimes (model (b)). What the data lets one expect:
+- For writes, the isolation of `a_big`: a loop or the memory limit of a call on a shared runtime does not reach a write session, so no write rolls back (subject 4). The writer waits only on hooks of write runtimes.
+- For slow calls, about the rate and the memory of `b`: 51.2/s and about 11 MiB at S = 512 (subjects 1 and 3), with no starvation by the writes, because the two kinds do not share a queue.
+- For hooks, about the numbers of `a` and `b` at S = 0 (about 0.9 ms p50), if the runtimes of the two kinds do not compete for the CPU cores.
+
+What the data does not show:
+- The hook p99 when the shared runtimes run JS on the same cores.
+- Criterion 1 on the shared runtimes: with handles only, a global of a slow call still has no known call.
+- Where a slow call that writes runs its write session, and where jobs and `after` runs go.
+- The split of the runtimes between the two kinds, and how a cut on a shared runtime is seen by the other calls on it (subject 4 for `b` applies to them).
+
+**What this leaves for 3b:** a route that waits 10 s on `fetch` holds a runtime in model (a). The 3b spec must say how slow routes run: a larger pool (about 0.25 MiB and one thread for each runtime), a limit for routes, a share of the queue for calls that are not write sessions, or a hybrid.
 
 ## 6. What each fact changes in the plan
 
 | Fact | Result | Task that it changes |
 |---|---|---|
-| Risk 1, the pool model | Model (a), with `write_share` | Task 12 (no change to its text if the owner confirms (a); the default of `write_share` changes from 0) |
+| Risk 1, the pool model | Open: the owner's decision. Criterion 2 is false for each measured form of (b); model (a) with the queue of spec 7.5 starves the calls that are not write sessions | Task 12: the model, the default of `write_share` and the service of the queue are open: the owner's decision |
+| Risk 1, the memory limit | The limit and the heap belong to the whole runtime | Task 12 (only if calls share a runtime): a recreation ends each call on it |
 | Risk 2, the async runtime | Confirmed; the fallback is not necessary | Tasks 11 to 13 use `AsyncRuntime` |
 | Risk 2, the lost wake-up | New fact | Task 12: a cut nested call, and the end of a call, must not leave the runtime with no poller. Use a driver task (`AsyncRuntime::drive`) or poll the runtime from the call of its pool thread |
 | Risk 2, the memory limit | The thrown value is `null` | None: `Thrown::of` reads it. Task 12 tests it |
@@ -264,7 +293,7 @@ The commit of one insert costs about 60 µs; the hook adds less than the noise. 
 | Risk 3, the build | `external: Some(ResolvedExternal::Bool(true))` | Task 3 |
 | Risk 4, the hook cost | About 7 µs for each hook call; 0.08 % of 5 s for 500 rows | None: the limits of decision 5 stay |
 | Risk 5, the authorizer | The DDL action is not first; the actions in section 2 | Task 10 examines each action of a statement |
-| Risk 5, the progress handler | The transaction stays open after a stop | Tasks 7 and 8: the writer rolls back by itself after a stop |
+| Risk 5, the progress handler | The transaction stays open after a stop | Tasks 8 and 10: the writer rolls back by itself after a stop |
 | Risk 5, the cost | +2.3 % for 10,000 inserts | None |
 | Risk 6, the frames | `    at name (server/index.js:L:C)`, 1-based | Part 2, Task 5 |
 | Risk 6, the source map | `sources` are relative to the map | Task 4 (or 3): set `sourcemap_path_transform`; part 2, Task 5 |
@@ -273,8 +302,8 @@ The commit of one insert costs about 60 µs; the hook adds less than the noise. 
 
 1. `async_with!` is deprecated in `rquickjs` 0.15; the tests use `AsyncContext::async_with(async |ctx| ...)`.
 2. The feature `loader` is not necessary. The final list is `["futures"]`.
-3. The out-of-memory error at 16 MiB is `null`, not `InternalError: out of memory`. The test accepts the two forms and prints which one it got.
-4. The authorizer: the DDL action is not always the first action. The test looks for the action in the list.
+3. The out-of-memory error at 16 MiB is `null`, not `InternalError: out of memory`. The test asserts `null`.
+4. The authorizer: the DDL action is not always the first action. The test asserts the first actions of each statement in their order.
 5. The source map: `sources` are relative to the directory of the map, not to the app. The test asserts `../server/helper.ts`.
 6. The harness has two more files than the brief lists: `runtime.rs` (the runtime thread of the two models) and `pool.rs` (the queue). The two models share them.
 7. Memory and threads come from `ps`, not from `getrusage` through `nix`. `getrusage` gives only the peak RSS, and no thread count. No new dependency.
@@ -282,11 +311,14 @@ The commit of one insert costs about 60 µs; the hook adds less than the noise. 
 9. Model (b) needs a driver task for each runtime (the lost wake-up). The first full run of subject 4 had 6 panics of the harness in `b_ctx` (an interrupted load of a context); the harness now gives them as failures of the call, and subject 4 ran again.
 10. Subject 4: `a_big` has 73 runtimes (64 + 8 + 1), so that the cut and each other call have a runtime. The cut takes a place as a write session, with a limit of 2 s.
 11. Each subject ran 5 times.
+12. `[[example]] test = true` in `crates/ferrobase-js/Cargo.toml`: a plain `cargo test` (the CI part `rest`) runs the 19 tests of subject 5, which hold the evidence for criteria 1 and 2. Part 2, Task 11 removes the entry with the harness.
+13. A race in the harness: the runtime and the writer saw the same hook deadline, and the result was `Rejected("Timeout")` or `HookTimeout` by chance. The runtime now sends `TxRequest::TimedOut`, and the writer answers it as its own time-out.
 
 ## 8. What the owner must decide
 
-1. **The pool model.** The plan's result is model (a). Confirm it, or choose model (b) with the costs of section 4.
-2. **Criterion 3.** Does "model (a) can do the same" mean that the 512 slow calls run at the same time (then criterion 3 is true for (b)), or only that the hooks see no `server_busy` (then it is false)? The result of section 5 does not change, because criteria 1 and 2 decide it.
-3. **The default of `write_share`:** `max(1, size / 4)`, or another value.
-4. **The noise.** The machine was busy (load 3.6 to 12). A run on a quiet machine can change the 99th percentiles. It cannot change criteria 1 and 2.
-5. **For 3b:** a larger pool or a limit for slow routes.
+1. **The pool model.** Criterion 2 is false for each measured form of (b). Model (a) with the queue of spec 7.5 starves the slow calls (and, by the code, jobs and `after` runs) under constant write load. A hybrid was not measured (section 5).
+2. **The queue.** Whether calls that are not write sessions get a share of the service in model (a), so that they run under write load.
+3. **The default of `write_share`.** The data does not answer whether the share keeps the hook p99 below 2 × while slow calls wait (section 5).
+4. **More measurement.** A hybrid, a pool of contexts for candidate (i), or model (a) with a queue that does not starve: only on the owner's word.
+5. **The noise.** The machine was busy (load 3.6 to 12). A run on a quiet machine can change the 99th percentiles. It cannot change criteria 1 and 2, or the counts of the slow calls.
+6. **For 3b:** how slow routes run (section 5).

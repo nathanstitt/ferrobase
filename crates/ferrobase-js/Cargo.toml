@@ -21,5 +21,12 @@ tempfile.workspace = true
 tokio.workspace = true
 rusqlite.workspace = true
 
+# The tests of the harness hold the evidence for criteria 1 and 2 of spec 7.8 (the cancel states), so a
+# plain `cargo test` (CI) runs them. The measurement runs only by hand (`cargo run --release --example`).
+[[example]]
+name = "pool_model"
+path = "examples/pool_model/main.rs"
+test = true
+
 [lints]
 workspace = true

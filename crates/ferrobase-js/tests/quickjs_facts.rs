@@ -251,15 +251,38 @@ fn the_memory_limit_with_pending_promises_throws_and_the_runtime_still_drops() {
             })
             .await;
         println!("the thrown value at the memory limit: name {name:?}, message {message:?}");
-        // The two forms that `Thrown::of` reads as out of memory: QuickJS's `InternalError: out of memory`,
-        // or `null` when it has no memory left for the error object. This allocation gives `null` today.
-        let out_of_memory =
-            matches!((name.as_deref(), message.as_deref()), (Some("InternalError"), Some("out of memory")) | (None, Some("null")));
-        assert!(out_of_memory, "{name:?} {message:?}");
+        // QuickJS has no memory left to make the error object, so it throws `null`. `Thrown::of` reads `null`
+        // (and `InternalError: out of memory`) as out of memory.
+        assert_eq!((name.as_deref(), message.as_deref()), (None, Some("null")));
         assert_eq!(after, 2);
         drop(context);
         drop(runtime);
     });
+}
+
+/// Spec 7.4 and 7.8: the memory limit and the heap belong to the whole runtime, not to one context. What one
+/// context holds makes an allocation of another context of the same runtime fail. So a context for each call
+/// cannot give each call its own memory limit (QuickJS: `JS_SetMemoryLimit` sets `rt->malloc_state`).
+#[test]
+fn the_memory_limit_is_shared_by_the_contexts_of_a_runtime() {
+    let runtime = rquickjs::Runtime::new().unwrap();
+    runtime.set_memory_limit(16 * 1024 * 1024);
+    let holder = rquickjs::Context::full(&runtime).unwrap();
+    let other = rquickjs::Context::full(&runtime).unwrap();
+    let allocate = "'b'.repeat(8 << 20).length";
+    other.with(|ctx| assert_eq!(ctx.eval::<i32, _>(allocate).unwrap(), 8 << 20, "8 MiB fit when no context holds memory"));
+    holder.with(|ctx| ctx.eval::<(), _>("globalThis.held = 'a'.repeat(10 << 20)").unwrap());
+    other.with(|ctx| {
+        let error = ctx.eval::<i32, _>(allocate).unwrap_err();
+        assert!(matches!(error, rquickjs::Error::Exception), "{error}");
+        let (name, message, _) = caught(&ctx);
+        let out_of_memory =
+            matches!((name.as_deref(), message.as_deref()), (None, Some("null")) | (Some("InternalError"), Some("out of memory")));
+        assert!(out_of_memory, "{name:?} {message:?}");
+    });
+    holder.with(|ctx| ctx.eval::<(), _>("globalThis.held = null").unwrap());
+    runtime.run_gc();
+    other.with(|ctx| assert_eq!(ctx.eval::<i32, _>(allocate).unwrap(), 8 << 20, "the memory of the other context is free again"));
 }
 
 /// The registrations of the module `ferrobase:server` of this test: `collection operation` for each.
@@ -379,6 +402,9 @@ fn a_stack_frame_of_a_module_has_its_name_line_and_column() {
         let lines: Vec<u32> = positions.iter().map(|(_, line, _)| *line).collect();
         assert_eq!(names[..3], ["third", "second", "first"], "{stack}");
         assert_eq!(lines[..3], [8, 5, 2], "{stack}");
-        assert!(positions.iter().all(|(_, _, column)| *column > 0), "{stack}");
+        // Columns start at 1 and point at the callee: `Error` of `new Error` (column 15), `third` and `second`
+        // (column 5).
+        let columns: Vec<u32> = positions.iter().map(|(_, _, column)| *column).collect();
+        assert_eq!(columns[..3], [15, 5, 5], "{stack}");
     });
 }

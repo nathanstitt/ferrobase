@@ -780,7 +780,7 @@ Expected: PASS, since the product code exists. That is why this task has Step 3.
 
 **Files:**
 - Modify: `.github/workflows/ci.yml`; `README.md`; `client/README.md`; `docs/specs/2026-11-30-ferrobase-design.md` (the changes that spec section 17 lists); `crates/ferrobase/tests/readme.rs`
-- Delete: `crates/ferrobase-js/examples/pool_model/`; the dev-dependencies of `ferrobase-js` that only the harness used
+- Delete: `crates/ferrobase-js/examples/pool_model/`; its `[[example]]` entry in `crates/ferrobase-js/Cargo.toml` (plan 1, Task 1 added it so that `cargo test` runs the tests of subject 5); the dev-dependencies of `ferrobase-js` that only the harness used
 
 **Interfaces:**
 - Consumes: all of part 3a.

@@ -760,22 +760,26 @@ fn the_authorizer_names_the_table_and_the_column_of_an_update() {
     let conn = Connection::open_in_memory().expect("open");
     conn.execute_batch("CREATE TABLE t(id TEXT PRIMARY KEY, title TEXT, _seq INTEGER); ATTACH ':memory:' AS other;").expect("schema");
     assert_eq!(actions(&conn, "UPDATE t SET _seq = 1"), [r#"Update { table_name: "t", column_name: "_seq" }"#]);
-    // The action of each statement kind that Task 10 matches on. It is not always the first action: a
-    // `CREATE TABLE` first inserts into `sqlite_master`, and the authorizer sees that write too.
-    let cases = [
-        ("CREATE TABLE u(a)", r#"CreateTable { table_name: "u" }"#),
-        ("DROP TABLE t", r#"DropTable { table_name: "t" }"#),
-        ("ALTER TABLE t ADD COLUMN b", r#"AlterTable { database_name: "main", table_name: "t" }"#),
-        ("PRAGMA user_version = 3", r#"Pragma { pragma_name: "user_version", pragma_value: Some("3") }"#),
-        ("ATTACH ':memory:' AS third", r#"Attach { filename: ":memory:" }"#),
-        ("DETACH other", r#"Detach { database_name: "other" }"#),
-        ("INSERT INTO t(id) VALUES ('a')", r#"Insert { table_name: "t" }"#),
-        ("DELETE FROM t WHERE id = 'a'", r#"Delete { table_name: "t" }"#),
+    // The first actions of each statement kind that Task 10 matches on. The DDL action is not always the
+    // first one: a `CREATE TABLE` first inserts into `sqlite_master`, and a `DROP TABLE` first deletes from it.
+    let cases: [(&str, &[&str]); 8] = [
+        ("CREATE TABLE u(a)", &[r#"Insert { table_name: "sqlite_master" }"#, r#"CreateTable { table_name: "u" }"#]),
+        (
+            "DROP TABLE t",
+            &[r#"Delete { table_name: "sqlite_master" }"#, r#"DropTable { table_name: "t" }"#, r#"Delete { table_name: "t" }"#],
+        ),
+        ("ALTER TABLE t ADD COLUMN b", &[r#"AlterTable { database_name: "main", table_name: "t" }"#]),
+        ("PRAGMA user_version = 3", &[r#"Pragma { pragma_name: "user_version", pragma_value: Some("3") }"#]),
+        ("ATTACH ':memory:' AS third", &[r#"Attach { filename: ":memory:" }"#]),
+        ("DETACH other", &[r#"Detach { database_name: "other" }"#]),
+        ("INSERT INTO t(id) VALUES ('a')", &[r#"Insert { table_name: "t" }"#]),
+        ("DELETE FROM t WHERE id = 'a'", &[r#"Delete { table_name: "t" }"#, r#"Read { table_name: "t", column_name: "id" }"#]),
     ];
-    for (sql, action) in cases {
+    for (sql, first) in cases {
         let seen = actions(&conn, sql);
         println!("{sql}: {seen:?}");
-        assert!(seen.iter().any(|a| a == action), "{sql}: {seen:?}");
+        assert!(seen.len() >= first.len(), "{sql}: {seen:?}");
+        assert_eq!(seen[..first.len()], *first, "{sql}");
     }
 }
 
