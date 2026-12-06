@@ -540,15 +540,20 @@ impl EnvReport {
         })
     }
 
-    /// One warning for each name that is not defined, sorted.
-    pub(crate) fn warnings(&self) -> Vec<Diagnostic> {
+    /// One warning for each name that is not defined, sorted, in the words of the build `target`.
+    pub(crate) fn warnings(&self, target: ClientTarget) -> Vec<Diagnostic> {
         self.undefined
             .iter()
             .map(|((object, name), (file, line))| {
-                let message = format!(
-                    "{}.{name} is not public; the web build replaces it with undefined. Rename it to {PUBLIC_PREFIX}... if the browser needs it, or read it in a server hook.",
-                    object.text()
-                );
+                let object = object.text();
+                let message = match target {
+                    ClientTarget::Web => format!(
+                        "{object}.{name} is not public; the web build replaces it with undefined. Rename it to {PUBLIC_PREFIX}... if the browser needs it, or read it in a server hook."
+                    ),
+                    ClientTarget::Native(_) => format!(
+                        "{object}.{name} is not public; the native build replaces it with undefined. Rename it to {PUBLIC_PREFIX}... if the app needs it at run time."
+                    ),
+                };
                 let mut found = Diagnostic::new("env_not_public", message).in_file(file.clone());
                 found.line = Some(*line);
                 found
@@ -768,12 +773,27 @@ mod tests {
         report.add("app/z.tsx", &[use_of(Some("SECRET_KEY"), 1), use_of(Some("NODE_ENV"), 2)], &names);
         report.add("app/a.tsx", &[use_of(Some("SECRET_KEY"), 9), use_of(None, 4)], &names);
         report.add("app/a.tsx", &[use_of(Some("SECRET_KEY"), 2)], &names);
-        assert_eq!(report.warnings().len(), 1);
+        assert_eq!(report.warnings(ClientTarget::Web).len(), 1);
         assert!(
-            report.warnings()[0]
+            report.warnings(ClientTarget::Web)[0]
                 .to_string()
                 .starts_with("app/a.tsx:2: process.env.SECRET_KEY is not public; the web build replaces it with undefined.")
         );
         assert!(matches!(report.error(), Some(BuildError::EnvObject { file, line: 4, .. }) if file == "app/a.tsx"));
+    }
+
+    #[test]
+    fn the_not_public_warning_names_the_build_that_replaces_the_value() {
+        let names = DefinedNames::of(&client_defines(ClientTarget::Web, "a", &PublicEnv::default()));
+        let mut report = EnvReport::default();
+        report.add("app/a.tsx", &[EnvUse { object: EnvObject::Process, name: Some("SECRET_KEY".into()), line: 1, column: 1 }], &names);
+        let web = report.warnings(ClientTarget::Web)[0].message.clone();
+        assert!(web.contains("the web build replaces it with undefined") && web.contains("if the browser needs it"), "{web}");
+        for platform in [Platform::Ios, Platform::Android] {
+            let native = report.warnings(ClientTarget::Native(platform))[0].message.clone();
+            assert!(native.contains("the native build replaces it with undefined"), "{native}");
+            assert!(native.contains("if the app needs it at run time"), "{native}");
+            assert!(!native.contains("web") && !native.contains("browser") && !native.contains("server hook"), "{native}");
+        }
     }
 }

@@ -696,7 +696,7 @@ async fn run(inputs: &NativeInputs<'_>, shim: bool) -> Result<Result<Bundled, Ve
     assets.sort_by(|a, b| (&a.dir, &a.name, &a.kind, &a.files).cmp(&(&b.dir, &b.name, &b.kind, &b.files)));
     assets.dedup();
     Ok(match result {
-        Ok(output) => Ok(Bundled { output, env_warnings: env_report.warnings(), assets }),
+        Ok(output) => Ok(Bundled { output, env_warnings: env_report.warnings(ClientTarget::Native(inputs.options.platform)), assets }),
         Err(errors) => Err(errors.into_vec()),
     })
 }

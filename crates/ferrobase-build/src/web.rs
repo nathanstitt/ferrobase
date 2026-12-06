@@ -738,7 +738,7 @@ async fn bundle(inputs: &BuildInputs<'_>, shim: bool) -> Result<Result<Bundled, 
             output,
             assets: assets.clone(),
             css_files: css_order.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone(),
-            env_warnings: env_report.warnings(),
+            env_warnings: env_report.warnings(ClientTarget::Web),
         }),
         Err(errors) => Err(errors.into_vec()),
     })
