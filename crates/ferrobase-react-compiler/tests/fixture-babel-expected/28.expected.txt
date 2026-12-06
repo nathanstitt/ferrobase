@@ -1,52 +1,33 @@
 import { c as _c } from "react/compiler-runtime";
-/* eslint-disable react-hooks/exhaustive-deps */
 import { useEffect, useState } from 'react';
-export function Counter(t0) {
+export function Title(t0) {
   const $ = _c(5);
   const {
-    step
+    id
   } = t0;
-  const [count, setCount] = useState(0);
+  const [title, setTitle] = useState("");
   let t1;
-  if ($[0] !== step) {
-    t1 = () => {
-      setCount(c => c + step);
-    };
-    $[0] = step;
-    $[1] = t1;
-  } else {
-    t1 = $[1];
-  }
   let t2;
-  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = [];
+  if ($[0] !== id) {
+    t1 = () => {
+      setTitle(`item ${id}`);
+    };
+    t2 = [id];
+    $[0] = id;
+    $[1] = t1;
     $[2] = t2;
   } else {
+    t1 = $[1];
     t2 = $[2];
   }
   useEffect(t1, t2);
   let t3;
-  if ($[3] !== count) {
-    t3 = <p>{count}</p>;
-    $[3] = count;
+  if ($[3] !== title) {
+    t3 = <h1>{title}</h1>;
+    $[3] = title;
     $[4] = t3;
   } else {
     t3 = $[4];
   }
   return t3;
-}
-export function Label(t0) {
-  const $ = _c(2);
-  const {
-    text
-  } = t0;
-  let t1;
-  if ($[0] !== text) {
-    t1 = <span>{text}</span>;
-    $[0] = text;
-    $[1] = t1;
-  } else {
-    t1 = $[1];
-  }
-  return t1;
 }

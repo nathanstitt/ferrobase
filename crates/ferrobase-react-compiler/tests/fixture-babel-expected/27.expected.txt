@@ -1,33 +1,32 @@
 import { c as _c } from "react/compiler-runtime";
-import { useEffect, useState } from 'react';
-export function Title(t0) {
+export function Greeting(t0) {
   const $ = _c(5);
   const {
-    id
+    name: t1,
+    tags: t2
   } = t0;
-  const [title, setTitle] = useState("");
-  let t1;
-  let t2;
-  if ($[0] !== id) {
-    t1 = () => {
-      setTitle(`item ${id}`);
-    };
-    t2 = [id];
-    $[0] = id;
-    $[1] = t1;
-    $[2] = t2;
-  } else {
-    t1 = $[1];
-    t2 = $[2];
-  }
-  useEffect(t1, t2);
+  const name = t1 === undefined ? "guest" : t1;
   let t3;
-  if ($[3] !== title) {
-    t3 = <h1>{title}</h1>;
-    $[3] = title;
-    $[4] = t3;
+  if ($[0] !== t2) {
+    t3 = t2 === undefined ? [] : t2;
+    $[0] = t2;
+    $[1] = t3;
   } else {
-    t3 = $[4];
+    t3 = $[1];
   }
-  return t3;
+  const tags = t3;
+  const {
+    length: t4
+  } = tags;
+  const length = t4 === undefined ? 0 : t4;
+  let t5;
+  if ($[2] !== length || $[3] !== name) {
+    t5 = <p>{name} {length}</p>;
+    $[2] = length;
+    $[3] = name;
+    $[4] = t5;
+  } else {
+    t5 = $[4];
+  }
+  return t5;
 }

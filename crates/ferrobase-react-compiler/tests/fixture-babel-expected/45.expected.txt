@@ -1,35 +1,43 @@
 import { c as _c } from "react/compiler-runtime";
-export function Props(t0) {
-  const $ = _c(7);
+export function Summary(t0) {
+  const $ = _c(8);
   const {
-    title,
-    count
+    a,
+    b
   } = t0;
-  let t1;
-  if ($[0] !== title) {
-    t1 = <h1>{title}</h1>;
-    $[0] = title;
-    $[1] = t1;
+  let parts;
+  if ($[0] !== a || $[1] !== b) {
+    parts = [];
+    parts.push(a);
+    if (b) {
+      parts.push(b);
+    }
+    $[0] = a;
+    $[1] = b;
+    $[2] = parts;
   } else {
-    t1 = $[1];
+    parts = $[2];
   }
-  const t2 = count * 2;
-  let t3;
-  if ($[2] !== t2) {
-    t3 = <p>{t2}</p>;
-    $[2] = t2;
-    $[3] = t3;
+  let info;
+  if ($[3] !== parts.length) {
+    info = {
+      count: 0
+    };
+    info.count = parts.length;
+    $[3] = parts.length;
+    $[4] = info;
   } else {
-    t3 = $[3];
+    info = $[4];
   }
-  let t4;
-  if ($[4] !== t1 || $[5] !== t3) {
-    t4 = <section>{t1}{t3}</section>;
-    $[4] = t1;
-    $[5] = t3;
-    $[6] = t4;
+  const t1 = parts.join(" ");
+  let t2;
+  if ($[5] !== info.count || $[6] !== t1) {
+    t2 = <p title={t1}>{info.count}</p>;
+    $[5] = info.count;
+    $[6] = t1;
+    $[7] = t2;
   } else {
-    t4 = $[6];
+    t2 = $[7];
   }
-  return t4;
+  return t2;
 }

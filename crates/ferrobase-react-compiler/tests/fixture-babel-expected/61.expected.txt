@@ -1,54 +1,156 @@
 import { c as _c } from "react/compiler-runtime";
-import { One } from 'one';
+// Native assets on a device. `pixel` has three scales of different sizes (10, 20 and 30 pixels square), so the
+// loaded size tells which file the platform chose. `marker.bmp` is a type that is no Android drawable, so the build
+// puts it in `raw/` (BMP, not ICO: One's iOS prebuild also bundles the app, and its asset types have no .ico).
+// React Native's Image resolves only drawables by name, so on Android the screen loads it by
+// its `android.resource://<package>/raw/<name>` URI (the name is the one that resolveAssetSource gives), which
+// reads the raw resource from the APK. On iOS both load from the files beside the bundle.
+// Log lines (console.error): `[fixture-assets] resolve <name> uri=<uri> scale=<s> pixelRatio=<r>` at render and
+// `[fixture-assets] load <name> w=<w> h=<h> uri=<uri>` or `[fixture-assets] error <name> <message>` on load.
 import { useState } from 'react';
-import { Pressable, Text, View } from 'react-native';
-export default function LocationScreen() {
-  const $ = _c(5);
-  const [result, setResult] = useState("");
+import { Image, type ImageErrorEvent, type ImageLoadEvent, type ImageSourcePropType, PixelRatio, Platform, Text, View } from 'react-native';
+import marker from '../assets/marker.bmp';
+import pixel from '../assets/pixel.png';
+const log = (message: string) => console.error(`[fixture-assets] ${message}`);
+
+// Vite types an asset import as a URL string (web); the native build gives an asset id.
+const pixelSource = pixel as unknown as ImageSourcePropType;
+const markerAsset = marker as unknown as number;
+const resolvedPixel = Image.resolveAssetSource(pixelSource);
+const resolvedMarker = Image.resolveAssetSource(markerAsset);
+const markerSource = Platform.OS === 'android' ? {
+  uri: `android.resource://org.ferrobase.e2e.fixture/raw/${resolvedMarker?.uri}`
+} : resolvedMarker ?? {
+  uri: 'unresolved'
+};
+let logged = false;
+function logResolved() {
+  if (logged) return;
+  logged = true;
+  const ratio = PixelRatio.get();
+  log(`resolve pixel uri=${resolvedPixel?.uri} scale=${resolvedPixel?.scale} pixelRatio=${ratio}`);
+  log(`resolve marker uri=${resolvedMarker?.uri} scale=${resolvedMarker?.scale} pixelRatio=${ratio}`);
+}
+function useLoadState(name) {
+  const $ = _c(8);
+  const [state, setState] = useState("wait");
+  let t0;
+  if ($[0] !== name) {
+    t0 = event => {
+      const {
+        width,
+        height,
+        uri
+      } = event.nativeEvent.source;
+      log(`load ${name} w=${width} h=${height} uri=${uri}`);
+      setState(`${width}x${height}`);
+    };
+    $[0] = name;
+    $[1] = t0;
+  } else {
+    t0 = $[1];
+  }
+  const onLoad = t0;
+  let t1;
+  if ($[2] !== name) {
+    t1 = event_0 => {
+      log(`error ${name} ${event_0.nativeEvent.error}`);
+      setState("error");
+    };
+    $[2] = name;
+    $[3] = t1;
+  } else {
+    t1 = $[3];
+  }
+  const onError = t1;
+  const t2 = `${name}:${state}`;
+  let t3;
+  if ($[4] !== onError || $[5] !== onLoad || $[6] !== t2) {
+    t3 = {
+      label: t2,
+      onLoad,
+      onError
+    };
+    $[4] = onError;
+    $[5] = onLoad;
+    $[6] = t2;
+    $[7] = t3;
+  } else {
+    t3 = $[7];
+  }
+  return t3;
+}
+export default function Assets() {
+  const $ = _c(17);
+  logResolved();
+  const pixelLoad = useLoadState("pixel");
+  const markerLoad = useLoadState("marker");
   let t0;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = async () => {
-      ;
-      try {
-        const permission = await One.Location.requestWhenInUsePermission();
-        const position = await One.Location.getCurrentPosition();
-        setResult(`${permission}:${position.latitude.toFixed(2)},${position.longitude.toFixed(2)}`);
-      } catch (t1) {
-        const error = t1;
-        setResult(`error:${String(error)}`);
-      }
-    };
-    $[0] = t0;
-  } else {
-    t0 = $[0];
-  }
-  const read = t0;
-  let t1;
-  if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
-    t1 = {
+    t0 = {
       flex: 1,
       alignItems: "center",
       justifyContent: "center",
       gap: 12
     };
-    $[1] = t1;
+    $[0] = t0;
   } else {
-    t1 = $[1];
+    t0 = $[0];
+  }
+  let t1;
+  if ($[1] !== pixelLoad.onError || $[2] !== pixelLoad.onLoad) {
+    t1 = <Image testID="asset-pixel" source={pixelSource} onLoad={pixelLoad.onLoad} onError={pixelLoad.onError} />;
+    $[1] = pixelLoad.onError;
+    $[2] = pixelLoad.onLoad;
+    $[3] = t1;
+  } else {
+    t1 = $[3];
   }
   let t2;
-  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = <Pressable testID="location-button" role="button" onPress={read}><Text>Read position</Text></Pressable>;
-    $[2] = t2;
+  if ($[4] !== pixelLoad.label) {
+    t2 = <Text testID="asset-pixel-state">{pixelLoad.label}</Text>;
+    $[4] = pixelLoad.label;
+    $[5] = t2;
   } else {
-    t2 = $[2];
+    t2 = $[5];
   }
   let t3;
-  if ($[3] !== result) {
-    t3 = <View style={t1}>{t2}<Text testID="location-result">{result}</Text></View>;
-    $[3] = result;
-    $[4] = t3;
+  if ($[6] === Symbol.for("react.memo_cache_sentinel")) {
+    t3 = {
+      width: 16,
+      height: 16
+    };
+    $[6] = t3;
   } else {
-    t3 = $[4];
+    t3 = $[6];
   }
-  return t3;
+  let t4;
+  if ($[7] !== markerLoad.onError || $[8] !== markerLoad.onLoad) {
+    t4 = <Image testID="asset-marker" source={markerSource} style={t3} onLoad={markerLoad.onLoad} onError={markerLoad.onError} />;
+    $[7] = markerLoad.onError;
+    $[8] = markerLoad.onLoad;
+    $[9] = t4;
+  } else {
+    t4 = $[9];
+  }
+  let t5;
+  if ($[10] !== markerLoad.label) {
+    t5 = <Text testID="asset-marker-state">{markerLoad.label}</Text>;
+    $[10] = markerLoad.label;
+    $[11] = t5;
+  } else {
+    t5 = $[11];
+  }
+  let t6;
+  if ($[12] !== t1 || $[13] !== t2 || $[14] !== t4 || $[15] !== t5) {
+    t6 = <View style={t0}>{t1}{t2}{t4}{t5}</View>;
+    $[12] = t1;
+    $[13] = t2;
+    $[14] = t4;
+    $[15] = t5;
+    $[16] = t6;
+  } else {
+    t6 = $[16];
+  }
+  return t6;
 }

@@ -1,30 +1,52 @@
 import { c as _c } from "react/compiler-runtime";
-import { useState } from 'react';
-
-// eslint-disable-next-line react-hooks/rules-of-hooks
-export function Toggle(t0) {
+/* eslint-disable react-hooks/exhaustive-deps */
+import { useEffect, useState } from 'react';
+export function Counter(t0) {
   const $ = _c(5);
   const {
-    initial
+    step
   } = t0;
-  const [on, setOn] = useState(initial);
+  const [count, setCount] = useState(0);
   let t1;
-  if ($[0] !== on) {
-    t1 = () => setOn(!on);
-    $[0] = on;
+  if ($[0] !== step) {
+    t1 = () => {
+      setCount(c => c + step);
+    };
+    $[0] = step;
     $[1] = t1;
   } else {
     t1 = $[1];
   }
-  const t2 = on ? "on" : "off";
+  let t2;
+  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
+    t2 = [];
+    $[2] = t2;
+  } else {
+    t2 = $[2];
+  }
+  useEffect(t1, t2);
   let t3;
-  if ($[2] !== t1 || $[3] !== t2) {
-    t3 = <button onClick={t1}>{t2}</button>;
-    $[2] = t1;
-    $[3] = t2;
+  if ($[3] !== count) {
+    t3 = <p>{count}</p>;
+    $[3] = count;
     $[4] = t3;
   } else {
     t3 = $[4];
   }
   return t3;
+}
+export function Label(t0) {
+  const $ = _c(2);
+  const {
+    text
+  } = t0;
+  let t1;
+  if ($[0] !== text) {
+    t1 = <span>{text}</span>;
+    $[0] = text;
+    $[1] = t1;
+  } else {
+    t1 = $[1];
+  }
+  return t1;
 }

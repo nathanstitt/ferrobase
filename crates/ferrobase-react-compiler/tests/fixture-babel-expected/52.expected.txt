@@ -1,47 +1,42 @@
 import { c as _c } from "react/compiler-runtime";
-import { useState } from 'react';
-function lock() {
-  return {
-    [Symbol.dispose]() {}
-  };
-}
-export function Locked(t0) {
-  const $ = _c(4);
+function Row(t0) {
+  const $ = _c(2);
   const {
     label
   } = t0;
   let t1;
-  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t1 = lock();
-    $[0] = t1;
+  if ($[0] !== label) {
+    t1 = <li>{label}</li>;
+    $[0] = label;
+    $[1] = t1;
   } else {
-    t1 = $[0];
+    t1 = $[1];
   }
-  const held = t1;
-  const [count] = useState(0);
+  return t1;
+}
+export function Rows(t0) {
+  const $ = _c(4);
+  const {
+    labels
+  } = t0;
+  let t1;
+  if ($[0] !== labels) {
+    t1 = labels.map(_temp);
+    $[0] = labels;
+    $[1] = t1;
+  } else {
+    t1 = $[1];
+  }
   let t2;
-  if ($[1] !== count || $[2] !== label) {
-    t2 = <p>{label}{count}{String(held)}</p>;
-    $[1] = count;
-    $[2] = label;
+  if ($[2] !== t1) {
+    t2 = <ul>{t1}</ul>;
+    $[2] = t1;
     $[3] = t2;
   } else {
     t2 = $[3];
   }
   return t2;
 }
-export function Plain(t0) {
-  const $ = _c(2);
-  const {
-    text
-  } = t0;
-  let t1;
-  if ($[0] !== text) {
-    t1 = <i>{text}</i>;
-    $[0] = text;
-    $[1] = t1;
-  } else {
-    t1 = $[1];
-  }
-  return t1;
+function _temp(label) {
+  return <Row key={label} label={label} />;
 }

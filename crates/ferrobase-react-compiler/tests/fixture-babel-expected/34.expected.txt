@@ -1,36 +1,34 @@
 import { c as _c } from "react/compiler-runtime";
-export function Badge(t0) {
-  const $ = _c(2);
+export function Picker(t0) {
+  const $ = _c(7);
   const {
-    level
-  } = t0;
-  enum Size {
-    Small,
-    Large,
-  }
-  const size = level > 1 ? Size.Large : Size.Small;
-  let t1;
-  if ($[0] !== size) {
-    t1 = <span>{size}</span>;
-    $[0] = size;
-    $[1] = t1;
-  } else {
-    t1 = $[1];
-  }
-  return t1;
-}
-export function Plain(t0) {
-  const $ = _c(2);
-  const {
-    text
+    items,
+    render
   } = t0;
   let t1;
-  if ($[0] !== text) {
-    t1 = <i>{text}</i>;
-    $[0] = text;
-    $[1] = t1;
+  if ($[0] !== items || $[1] !== render) {
+    let t2;
+    if ($[3] !== render) {
+      t2 = item => <li key={item.id}>{render(item)}</li>;
+      $[3] = render;
+      $[4] = t2;
+    } else {
+      t2 = $[4];
+    }
+    t1 = items.map(t2);
+    $[0] = items;
+    $[1] = render;
+    $[2] = t1;
   } else {
-    t1 = $[1];
+    t1 = $[2];
   }
-  return t1;
+  let t2;
+  if ($[5] !== t1) {
+    t2 = <ul>{t1}</ul>;
+    $[5] = t1;
+    $[6] = t2;
+  } else {
+    t2 = $[6];
+  }
+  return t2;
 }

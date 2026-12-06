@@ -17,6 +17,7 @@ crates/ferrobase-build/tests/fixture-routes/app/platform.web.tsx
 crates/ferrobase-build/tests/fixture-routes/lib/shared.tsx
 crates/ferrobase-react-compiler/tests/corpus/array-of-conditional.tsx
 crates/ferrobase-react-compiler/tests/corpus/async-handler.tsx
+crates/ferrobase-react-compiler/tests/corpus/catch-capture.ts
 crates/ferrobase-react-compiler/tests/corpus/children.tsx
 crates/ferrobase-react-compiler/tests/corpus/conditional-hook.tsx
 crates/ferrobase-react-compiler/tests/corpus/conditional.tsx
@@ -39,11 +40,14 @@ crates/ferrobase-react-compiler/tests/corpus/jsx-import-source.tsx
 crates/ferrobase-react-compiler/tests/corpus/list.tsx
 crates/ferrobase-react-compiler/tests/corpus/loops.tsx
 crates/ferrobase-react-compiler/tests/corpus/manual-memo.tsx
+crates/ferrobase-react-compiler/tests/corpus/memo-local-let.ts
+crates/ferrobase-react-compiler/tests/corpus/memo-recursive-local.ts
 crates/ferrobase-react-compiler/tests/corpus/mutate-after-create.tsx
 crates/ferrobase-react-compiler/tests/corpus/no-component.ts
 crates/ferrobase-react-compiler/tests/corpus/outlined-callback.ts
 crates/ferrobase-react-compiler/tests/corpus/props.tsx
 crates/ferrobase-react-compiler/tests/corpus/reducer.tsx
+crates/ferrobase-react-compiler/tests/corpus/set-state-object-in-render.ts
 crates/ferrobase-react-compiler/tests/corpus/state.tsx
 crates/ferrobase-react-compiler/tests/corpus/two-components.tsx
 crates/ferrobase-react-compiler/tests/corpus/unused-memo.tsx

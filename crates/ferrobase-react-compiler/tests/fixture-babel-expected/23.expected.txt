@@ -1,20 +1,28 @@
 import { c as _c } from "react/compiler-runtime";
-import { createContext, useContext } from 'react';
-const Theme = createContext('light');
-export function Themed(t0) {
-  const $ = _c(3);
+export function Maybe(t0) {
+  const $ = _c(4);
   const {
+    on,
     label
   } = t0;
-  const theme = useContext(Theme);
-  let t1;
-  if ($[0] !== label || $[1] !== theme) {
-    t1 = <p className={theme}>{label}</p>;
-    $[0] = label;
-    $[1] = theme;
-    $[2] = t1;
-  } else {
-    t1 = $[2];
+  if (!on) {
+    return null;
   }
-  return t1;
+  let t1;
+  if ($[0] !== label) {
+    t1 = label.toUpperCase();
+    $[0] = label;
+    $[1] = t1;
+  } else {
+    t1 = $[1];
+  }
+  let t2;
+  if ($[2] !== t1) {
+    t2 = <span>{t1}</span>;
+    $[2] = t1;
+    $[3] = t2;
+  } else {
+    t2 = $[3];
+  }
+  return t2;
 }
