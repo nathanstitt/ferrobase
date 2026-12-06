@@ -259,6 +259,36 @@ async fn assert_deterministic(what: &str, make: impl Fn(&Path), source_maps: Sou
     assert!(a.contains_key("build.json"));
 }
 
+/// The recorded build id of the routes fixture, minified, with served source maps.
+const RECORDED_BUILD_ID: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixture-routes-build-id.txt");
+
+/// The build id of a fixed app is recorded: a change of the output that no test reads still changes the
+/// value, and this test then fails. The value changes, as expected, when the build's output changes on
+/// purpose (the bundler, the transforms, the minifier, the chunk names or `build.json`), when the
+/// fixture changes, or when a package in `example/node_modules` that the fixture imports changes its
+/// version. Then review the diff of the output and run the test with `FERROBASE_BLESS=1` to record the
+/// new value. Any other change of the value is a defect: the same sources must give the same id.
+#[tokio::test]
+async fn the_build_id_of_the_routes_fixture_is_the_recorded_value() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    fixture_app("fixture-routes", &app);
+    let options = BuildOptions { minify: true, source_maps: SourceMaps::Served, ..Default::default() };
+    let output = ferrobase_build::build_web(&app, &root.path().join("out"), &options).await.unwrap();
+    let now = output.manifest.build_id;
+    if std::env::var_os("FERROBASE_BLESS").is_some() {
+        std::fs::write(RECORDED_BUILD_ID, format!("{now}\n")).unwrap();
+        return;
+    }
+    let recorded = std::fs::read_to_string(RECORDED_BUILD_ID).unwrap_or_default();
+    assert_eq!(
+        recorded.trim(),
+        now,
+        "the build id of tests/fixture-routes is not the recorded value in {RECORDED_BUILD_ID}; if the output changed on \
+         purpose, review it and run the test with FERROBASE_BLESS=1"
+    );
+}
+
 fn env_pairs(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
 }
