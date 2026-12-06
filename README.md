@@ -156,6 +156,82 @@ Any other warning code comes from the bundler (Rolldown's kind in lower case). T
 
 Without `--prebuilt`, `serve` builds the web app at start with the same code as `ferrobase build`, but it does not minify (a development build, as the design says). Use `ferrobase build` and `--prebuilt` for a minified build.
 
+## Native fingerprint, app name, styles and e2e
+
+This section adds to "Build a native bundle".
+
+### The fingerprint
+
+```bash
+./target/release/ferrobase fingerprint --app example --platform ios
+```
+
+`fingerprint` prints the runtime fingerprint of the app's native binary for one platform: 20 hex characters. A bundle runs in a binary only when both have the same fingerprint. Give the value to `build-native --fingerprint` and write it as the binary's `runtimeVersion`. A change of JavaScript only does not change the value. A change of native code does.
+
+| Flag | Meaning |
+|---|---|
+| `--app <dir>` | The app directory. |
+| `--platform <ios\|android>` | The platform. Another name is a usage error (exit `2`). |
+| `--json` | Print one JSON object: `fingerprint`, `platform`, `bytecodeVersion`, `inputs` (the input lines, sorted) and `packages` (`name`, `version`, `nativeFiles`). |
+
+Exit `0`: done. Exit `1`: failed, for example with the code `fingerprint`, or `file_refused` for a listed file that the read rule refuses. Exit `2`: a usage error.
+
+The inputs, one line each:
+
+- the platform, the Hermes bytecode version of the binary's compiler, the version of React Native and of its Hermes engine;
+- each `vite.config.*` file of the app (One writes `Info.plist` and the Android manifest from it);
+- each package that React Native links for the platform: the app's `dependencies`, `peerDependencies` and `devDependencies`, and One's `bundledNativePackages`. A package has native code for iOS when it has a root `*.podspec`, for Android when it has `android/build.gradle` or `.kts`. Its line holds its name, its version and a hash of its native files and root build files;
+- the app's `package.json` key `op-sqlite`, and the files below `c_sources/` when that key sets `tokenizers`;
+- each pnpm patch (`patchedDependencies`) of React Native or of a package with native code, from the app and from the pnpm workspace root above it;
+- each file that the app lists in `package.json`:
+
+```json
+{ "ferrobase": { "nativeFiles": { "ios": ["ios-extra/Config.plist"], "android": ["android-extra"] } } }
+```
+
+A path is a file or a directory in the app. A listed directory adds each file below it. Use this key for native config that One's config cannot express (for example Android's network security config). A listed path that does not exist is an error.
+
+Not read: a package's own `react-native.config.js` (it is JavaScript, and the build runs none). On Android, `c_sources/tokenizers.h` is an input when it exists: commit it, or the value differs before and after the first `pod install`.
+
+### The native app name
+
+The bundle registers the app under the name in `package.json`:
+
+```json
+{ "ferrobase": { "nativeAppName": "Fixture" } }
+```
+
+The name must be `native.app.name` of `vite.config.ts`: the native binary starts the component of that name. Ferrobase does not read `vite.config.ts`. Without the key, the bundle uses the package name, and `build-native` gives the warning `native_app_name_default`; a binary that starts another name stops at start. A key of a wrong form, and a `package.json` that is missing or not valid JSON, are the error `native_app_name`. `build-native --json` also has `warnings`.
+
+### Styles on native
+
+With uniwind, `build-native` makes the CSS entry into uniwind's native style module. The module is byte-equal to the module of uniwind 1.14.0's Metro transformer, for iOS and for Android (`crates/ferrobase-build/tests/uniwind_native.rs`). `react-native` imports resolve to uniwind's components, as uniwind's Metro resolver does.
+
+- Tailwind compiles with the version that uniwind's own `@tailwindcss/node` depends on (4.3.3 for uniwind 1.14.0), not the app's `tailwindcss`. It scans the directory of the CSS entry, as uniwind does.
+- Every other `.css` file is an empty module. An app without uniwind gets an empty module for each CSS file.
+- A CSS form that uniwind's Lightning CSS (1.30.1) rejects is a build error that names the rule. Move such a rule into a CSS file that only the web build loads.
+- uniwind's build code runs in QuickJS. It gets a `Function` constructor: a body runs in a second sandbox with no host function, no clock and no random source, and gives back only a JSON value. The limit is 64 MiB for each of the two sandboxes, and one time limit for both.
+
+### Native e2e (local)
+
+`e2e-native/` proves the bundle of `build-native` in a release binary on the iOS simulator and the Android emulator, with Maestro flows. It is a local command on macOS, not a CI job.
+
+```bash
+(cd e2e-native/fixture && pnpm install --frozen-lockfile)
+e2e-native/build-binaries.sh ios
+JAVA_HOME=<JDK 17> e2e-native/run.sh ios
+JAVA_HOME=<JDK 17> ANDROID_HOME=<Android SDK> e2e-native/build-binaries.sh android
+JAVA_HOME=<JDK 17> ANDROID_HOME=<Android SDK> e2e-native/run.sh android
+```
+
+- `build-binaries.sh` builds the fixture's release binary with Xcode or Gradle. It embeds the bundle of `build-native`, not a Metro bundle. It needs about 18 GB of free disk.
+- `run.sh` builds the bundle with no Node on `PATH`, puts it into a copy of the binary, starts the device with no window, and runs the flows. `run.sh ios smoke gesture` runs only these flows. The last line is `<platform>: <n> checks ok, <m> failed`.
+- `run.sh` stops and names `build-binaries.sh` when the binary is missing or stale: when its runtime version is not the current fingerprint, or (Android) when an asset of the build is not a resource of the APK. A change of JavaScript only needs no new binary.
+- Maestro runs the flows. It needs a JDK 17 in `JAVA_HOME`.
+- The header comments of the two scripts give the tools, the environment variables and each step.
+
+Result: 21 flows (158 checks) passed three times in a row on each platform (iPhone 17 Pro Max simulator, iOS 26.5; Android emulator `Medium_Phone`). Not proved: a real phone, react-native-maps (not in the fixture), the gesture-handler patch in a release binary (gesture-handler 3.5.0 calls the patched function only in a development build), and the stale check with a real stale binary.
+
 ## Change the schema
 
 Each package keeps its tables in `packages/<package>/schema.ts` and its migrations in `packages/<package>/migrations/`.
@@ -816,6 +892,7 @@ example/                      # the example One app
     lib/db.ts                 # the notes collection and the own users row, typed from the schemas
     packages/notes/           # schema.ts, migrations/, server.ts
 e2e/                          # Playwright tests against the binary
+e2e-native/                   # native e2e: fixture app, binary build script, runner, Maestro flows
 spike/                        # the earlier spike and its answers
 ```
 

@@ -366,17 +366,17 @@ The Ferrobase client shell, the client code of the installed packages, and the d
 1. Generate the route tree and the package registry from the manifests.
 2. Bundle with Rolldown (Rust crate), with Oxc for TS/JSX transforms and minify.
 3. Resolve platform files (`.web`, `.native`, `.ios`, `.android`).
-4. Run React Compiler through the `oxc_react_compiler` crate, on package and app source only (not on dependencies). It runs first, as a separate parse and print step with its own Oxc version (spike Q4).
-5. Run the React Native transforms with Rust crates (spike Q2):
-   - Flow strip of `react-native` and `@react-native` with SWC's Flow parser.
-   - Worklets (Reanimated) with a worklets crate. TypeScript is stripped before it.
-   - View-config codegen with the `swc_react_native_codegen` crate, before the Flow strip, with a Babel snapshot test (spike 2 Q1).
-   - Three in-memory transforms that replace One's in-place patches of `node_modules`, each with an anchor check, plus a drift check against One's patch list (spike 2 Q2).
+4. Run React Compiler through the `oxc_react_compiler` crate, on package and app source only (not on dependencies). It runs first, as a separate parse and print step with its own Oxc version (spike Q4). Not built: parts 5a and 5b do not have it. It is a small part of its own after 5b, for web and native in one change (decision of 2026-12-06).
+5. Run the React Native transforms with Rust crates (spike Q2). Part 5b built them:
+   - Flow strip of `react-native` and `@react-native` with SWC's Flow parser. It removes imports as Babel does: on 451 files of React Native's `Libraries/`, the import lists equal Babel's (`crates/ferrobase-build/tests/flow_strip.rs`).
+   - Worklets (Reanimated) with a worklets crate. TypeScript is stripped before it. The step runs only when `react-native-worklets` is installed, with its version.
+   - View-config codegen with the `swc_react_native_codegen` crate, before the Flow strip, with a Babel snapshot test (spike 2 Q1). Of the 247 specs in `example`, 213 give Babel's output, 1 is unchanged by both, and 33 are refused by both.
+   - Three in-memory transforms that replace One's in-place patches of `node_modules`, each with an anchor check, plus a drift check against One's patch list (spike 2 Q2): react-native-maps (native and web), react-native-gesture-handler 3.0.0 and later (native), react-native-web (web). A missing anchor is the error `stale_patch`. The build writes nothing into `node_modules`.
 6. Compile styles (see Styling).
-7. Hash and copy assets (images, fonts).
-8. For native: lower block scoping on the final chunk with SWC, including Rolldown's own runtime. Hermes gives a loop one binding, and a bundle without this step stops at start (spike Q2).
-9. Compile native bundles to Hermes bytecode.
-10. Output a web SPA with code splitting, and native bundles for iOS and Android.
+7. Hash and copy assets (images, fonts). Native (part 5b): iOS gets `assets/<path>` with the scales 1, 2 and 3; Android gets `drawable-<density>/<name>.<ext>` for an image and `raw/<name>.<ext>` for another type, with Android's resource name rules.
+8. For native: lower block scoping on the final chunk with SWC, including Rolldown's own runtime. Hermes gives a loop one binding, and a bundle without this step stops at start (spike Q2). Built in part 5b.
+9. Compile native bundles to Hermes bytecode (built in part 5b; see "Hermes bytecode").
+10. Output a web SPA with code splitting, and native bundles for iOS and Android. A native bundle is one chunk (part 5b). Its output directory holds `bundle.hbc` (or `bundle.js` with `--plain-js`), the assets and `native.json`.
 
 The build depends on both Oxc (inside Rolldown, and for React Compiler) and SWC (Flow, worklets, block scoping). They do not share an AST.
 
@@ -391,7 +391,9 @@ The production build has no module cache: a build of 300 modules takes about 15 
 - **uniwind's build code** is TypeScript and runs in QuickJS, from uniwind's own source, bundled by Rolldown. Rust supplies file access, the CSS parse (Lightning CSS) and the class scan.
 - **uniwind's resolver rules** (`react-native` gives uniwind's components) are Rolldown resolve hooks.
 - This set is the **uniwind adapter**. uniwind itself supports only Vite for web and Metro for native, so Ferrobase owns and tests the adapter. Another styling library needs its own adapter; there is no general plugin interface in v1.
-- Not yet proved: uniwind themes and its web CSS step, variants and dark mode on native, Tailwind plugins, a large app.
+- **Native (part 5b, built):** the CSS entry becomes uniwind's native style module, byte-equal to the module of uniwind 1.14.0's Metro transformer for iOS and for Android. Tailwind compiles with the version of uniwind's own `@tailwindcss/node` dependency. uniwind's native processor gets the CSS AST in the form of its own Lightning CSS npm package (1.30.1), not the crate's form. uniwind's resolver rules for native are ported. uniwind's build code gets a `Function` constructor whose bodies run in a second sandbox with no host functions. Other CSS files are empty modules on native.
+- Proved on the iOS simulator and the Android emulator (part 5b): themes (light, dark, two own themes, system), dark mode, platform variants (`ios:`, `android:`), `active:`, `disabled:` and a breakpoint.
+- Not yet proved: Tailwind plugins, a large app.
 - Each uniwind and Tailwind release needs a check that compares the adapter's output with uniwind's own.
 
 ### Dev mode
@@ -416,9 +418,9 @@ One's build plugins are TypeScript Vite plugins that call Rolldown and Oxc; its 
 - Vite's `process.env` define fallback for a client build.
 - Native resolve conditions as Metro has them (`react-native`, `require`). Other conditions select a package's web build with no error.
 - One's native entry and prelude.
-- One's `one:ios-sdk` resolver; without it the iOS bundle is larger.
-- One's in-place patches of some packages in `node_modules`.
-- Not yet ported: CSS other than Tailwind, `.env` files, tsconfig paths, source maps, route preloads, `use dom`.
+- One's `one:ios-sdk` resolver; without it the iOS bundle is larger. Not built in part 5b.
+- One's in-place patches of some packages in `node_modules` (part 5b: three, in memory; see step 5).
+- Not yet ported: CSS other than Tailwind, `.env` files, tsconfig paths, source maps (part 5a has them for web; native bundles have none), route preloads, `use dom`.
 
 Rolldown's Rust API is usable but not stable, so Ferrobase pins one Rolldown version and updates on purpose. **A Rolldown upgrade can break native apps at start with no build error** (it happened in the spike with One's own build), so each upgrade needs the native e2e check. Each One release must be checked for plugin changes.
 
@@ -429,6 +431,7 @@ Hermes bytecode is a firm requirement.
 - A phone app can only read the bytecode version of the Hermes runtime inside that app. A wrong version is a fatal error at start ("Wrong bytecode version. Expected 99 but got 98"), so the server must never send one (spike Q3).
 - **One Hermes compiler version is in each Ferrobase version.** The app store version of the app is raised in step with a Hermes upgrade.
 - The compiler is built from source (CMake and Ninja, about 30 s) for each server target and embedded in the Ferrobase binary as a helper executable. The server writes it to the data directory and runs it. It is still one download.
+- Built in part 5b: `tools/build-hermesc.sh` builds Hermes `hermes-v260318099.0.4` (a pinned commit) into `target/hermesc/hermesc` and checks that it writes bytecode 99. `crates/ferrobase/build.rs` embeds that file, or the file that `FERROBASE_HERMESC` names. `ferrobase build-native` writes the compiler to a temporary directory for the command and runs it with a bare file name in the directory of the JS file, so no absolute path enters the bytecode. A binary without a compiler refuses bytecode and names the script; `--plain-js` needs no compiler. A time limit or a cancel kills the compiler, and the last output stays. CI built the compiler on Linux x64, Linux arm64 and macOS arm64, and the three compilers write byte-equal bytecode for the generated app of 300 routes.
 - The client reports its version: `HermesInternal.getRuntimeProperties()['Bytecode Version']`. It is part of the fingerprint.
 - A phone with another bytecode version gets "update the app from the store". There is no plain JS fallback in production. The test server can serve plain JS.
 
@@ -436,7 +439,9 @@ Hermes bytecode is a firm requirement.
 
 - Wire format: One.Updates (`manifest.json` plus assets named by SHA-256).
 - **Runtime version:** a fingerprint of the native modules and the Hermes bytecode version of the app binary. The Ferrobase CLI computes it, and the app binary build writes it as the One.Updates `runtimeVersion`. The fingerprint is computed for each platform. It covers the native modules and their native files, the app's native config (also files that One's config cannot express, such as Android's network security config) and the bytecode version.
-- **Bundle id:** a hash of the build inputs (package set, versions, the Ferrobase build-pipeline version, platform, fingerprint). Two builds on different machines with the same inputs have the same id. The app compares the id of its bundle with the server's; equal ids mean no download. The id is in the manifest's `metadata`; the patched launcher compares it (spike 2 Q4). The id must not depend on the build directory or the machine. The same id on Linux is not proved.
+- Built in part 5b: `ferrobase fingerprint --app <dir> --platform <ios|android>`. The value is the first 20 hex characters of a SHA-256 over sorted input lines: the platform; the bytecode version; React Native's version and its Hermes engine's version; each `vite.config.*` file; each package that React Native links for the platform (the app's `dependencies`, `peerDependencies` and `devDependencies`, and One's `bundledNativePackages`), with a hash of its native directories and root build files; the app's `op-sqlite` key in `package.json`, and its `c_sources/` files when that key sets tokenizers (on Android also `c_sources/tokenizers.h`); each pnpm patch of React Native or of a package with native code, also from the pnpm workspace root above the app; and the files that `package.json` lists in `"ferrobase": {"nativeFiles": {"ios": […], "android": […]}}` (the place for Android's network security config). No line holds an absolute path, a time or a fact of the machine. Known gap: a package's own `react-native.config.js` is not read.
+- **Bundle id:** a hash of the build inputs (package set, versions, the Ferrobase build-pipeline version, platform, fingerprint). Two builds on different machines with the same inputs have the same id. The app compares the id of its bundle with the server's; equal ids mean no download. The id is in the manifest's `metadata`; the patched launcher compares it (spike 2 Q4). The id must not depend on the build directory or the machine.
+- Built in part 5b: the bundle id is the first 20 hex characters of a SHA-256 over the pipeline version, the crate version, the platform, minify, the Hermes tag (or `plain-js`), the fingerprint (or "no fingerprint"), the SHA-256 of the plain JS of the bundle, and the path and SHA-256 of each asset file. The bytecode is not an input, so the id does not depend on the host's compiler. `build-native` writes the id and the fingerprint into `native.json`. Proved: the same id for the same app in two directories (test), and on Linux x64, Linux arm64 and macOS arm64 (CI job `native-id-agree`). The binary's embedded manifest gets this id as its `id` (e2e fixture). The bundle registers the app under `"ferrobase": {"nativeAppName"}` of `package.json`, which must equal One's `native.app.name`; without the key the package name is used and the build warns.
 - **Update URL:** the app sets it at run time from the server URL that the user typed. One.Updates has no run-time URL; the method is a small patch of One's two native launchers, which read the URL from a file that the app writes (spike Q6). An upstream option in One would replace the patch.
 - **Update selection: the connected server's bundle wins.** One.Updates takes a bundle only if it is newer than the running one. Ferrobase replaces that rule: the app runs the bundle that its server names, also when it is older (a change of server, a roll back). This is a second change to One's launcher; spike 2 built it as a patch of One's two launchers, about 35 lines each [simulator and emulator], and it also passed on a real iPhone (spike 2 Q7).
 - **Bundles for each fingerprint:** the server builds a native bundle for each (platform, fingerprint) on first request and caches it.
@@ -578,10 +583,12 @@ Sub-project 5 can start after the thin slice and run in parallel with 1 to 4. It
 | Part | Contents | Depends on | State |
 |---|---|---|---|
 | 5a | Production web build: `ferrobase build`, `serve --prebuilt`, route code splitting, assets, plain CSS, Tailwind with uniwind, env values, source maps | thin slice | built |
-| 5b | Native bundles: React Native transforms, Hermes bytecode, bundles for each (platform, fingerprint) | 5a, and a native spike | |
-| 5c | OTA updates: fingerprint, run-time update URL, "the connected server's bundle wins", channels, rollback | 5b | |
+| 5b | Native bundles: `ferrobase build-native`, React Native transforms, Hermes bytecode, assets, the fingerprint (`ferrobase fingerprint`), uniwind on native, a local native e2e runner | 5a, and a native spike | built (the bundle ran in a release binary on an iOS simulator and an Android emulator: 21 Maestro flows, 3 runs each; equal bundle ids on the three CI targets) |
+| 5c | OTA updates: serving bundles for each (platform, fingerprint), run-time update URL, "the connected server's bundle wins", the `check()` patch, channels, rollback | 5b | |
 | 5d | Web dev mode: `ferrobase dev`, file watch, incremental rebuild with the module cache, React Fast Refresh | 5a | |
 | 5e | Native dev mode: dev server for phones, dev TLS, Fast Refresh on native | 5b, 5d | |
+
+Part 5b did not build: React Compiler (a small part of its own after 5b, for web and native, through `oxc_react_compiler`), One's `one:ios-sdk` resolver, source maps of native bundles, native dev mode and uniwind's dev mode (part 5e), the Android network config by build type, serving bundles and the `check()` patch (part 5c). The native e2e runner is a local command (`e2e-native/run.sh`), not a CI job and not `ferrobase test native`.
 
 Sub-project 2 is built in four parts (2b is built in two plans). Each part has its own spec, plan and build.
 
@@ -622,10 +629,11 @@ The spike built a small One app with a Rust tool and no Node, and ran it on web,
 
 Sub-project 5 must prove these, the first ones before its plan is written:
 
-1. **Linux.** Nothing was built or run on Linux: the Rust build with its C and C++ parts, the Hermes compiler (no ready binary for Linux arm64), and a run.
+1. **Linux.** Nothing was built or run on Linux: the Rust build with its C and C++ parts, the Hermes compiler (no ready binary for Linux arm64), and a run. Part 5b: CI builds the Hermes compiler and the native bundles on Linux x64 and arm64, with the same bundle ids and byte-equal bytecode as macOS. Still not proved: a Linux build that runs on a device.
 2. **Native dev mode**, and the Fast Refresh client.
 3. **A large app** through the whole build, and tinycld-size memory use.
-4. **uniwind** themes, its web CSS step, variants and dark mode on native; Tailwind plugins.
+4. **uniwind** themes, its web CSS step, variants and dark mode on native; Tailwind plugins. Part 5b proved themes, variants and dark mode on native on a simulator and an emulator. Still not proved: Tailwind plugins.
 5. **Updates:** the "connected server's bundle wins" rule, the bundle id comparison, roll back, channels. One update run in the spike failed with no known cause.
-6. **Real phones**, and App Store review.
-7. View-config codegen, source maps, `.env` files, One's dependency patches without One's build.
+6. **Real phones**, and App Store review. Part 5b ran its bundle only on an iOS simulator and an Android emulator, not on a phone.
+7. View-config codegen, source maps, `.env` files, One's dependency patches without One's build. Part 5b: the codegen and the patches are built; codegen components render on the simulator and the emulator. Still not proved: react-native-maps on a device (not in the e2e fixture), the gesture-handler patch in a release binary (gesture-handler 3.5.0 calls the patched function only in a development build), native source maps (not built).
+8. **The e2e runner's stale check** with a real stale binary (part 5b: not run).
