@@ -534,6 +534,29 @@ fn native_transforms(file: &str, code: &str, is_spec: bool, flow: bool, worklets
     }
 }
 
+/// The name under which the bundle registers the app (`ONE_APP_NAME`, read by One's `createApp`). The native
+/// binary starts the component of its module name, which One's `prebuild` takes from `native.app.name` in
+/// `vite.config.ts`; Ferrobase does not read that file, so an app gives the same name in `package.json` as
+/// `"ferrobase": { "nativeAppName": "<name>" }`. Without it, the name of the web build (`package.json` `name`).
+///
+/// # Errors
+///
+/// A [`BuildError::NativeAppName`] when `ferrobase` is not an object or `nativeAppName` is not a text of one
+/// or more characters.
+fn native_app_name(app: &Path) -> Result<String, BuildError> {
+    let package =
+        std::fs::read_to_string(app.join("package.json")).ok().and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    let Some(config) = package.as_ref().and_then(|package| package.get("ferrobase")) else { return Ok(app_name(app)) };
+    let config = config.as_object().ok_or_else(|| BuildError::NativeAppName { reason: "ferrobase must be an object".into() })?;
+    match config.get("nativeAppName") {
+        None => Ok(app_name(app)),
+        Some(serde_json::Value::String(name)) if !name.is_empty() => Ok(name.clone()),
+        Some(_) => Err(BuildError::NativeAppName {
+            reason: "ferrobase.nativeAppName must be the app's native.app.name of vite.config.ts, a text of one or more characters".into(),
+        }),
+    }
+}
+
 /// The package whose version the worklets transform needs.
 const WORKLETS_PACKAGE: &str = "node_modules/react-native-worklets/package.json";
 
@@ -679,7 +702,7 @@ pub(crate) async fn bundle_native(app: &Path, options: &NativeOptions) -> Result
     let scan = scan_routes_for(app, target)?;
     let tsconfig = Tsconfig::load(app)?;
     let public = PublicEnv::load(app, &options.env)?;
-    let defines = client_defines(target, &app_name(app), &public);
+    let defines = client_defines(target, &native_app_name(app)?, &public);
     let entry_code = entry_module(&scan.routes);
     let worklets_version = worklets_version(app)?;
     let uniwind = Uniwind::detect(app)?;
@@ -757,6 +780,24 @@ mod tests {
         }
         let error = "web".parse::<Platform>().unwrap_err();
         assert!(error.contains("ios") && error.contains("android"), "{error}");
+    }
+
+    #[test]
+    fn the_native_app_name_comes_from_ferrobase_native_app_name_or_the_package_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path();
+        let name_with = |package: &str| {
+            std::fs::write(app.join("package.json"), package).unwrap();
+            native_app_name(app)
+        };
+        assert_eq!(name_with(r#"{"name": "notes", "ferrobase": {"nativeAppName": "Notes"}}"#).unwrap(), "Notes");
+        assert_eq!(name_with(r#"{"name": "notes", "ferrobase": {"nativeFiles": {}}}"#).unwrap(), "notes");
+        assert_eq!(name_with(r#"{"name": "notes"}"#).unwrap(), "notes");
+        assert_eq!(name_with("{}").unwrap(), "app");
+        for wrong in [r#"{"ferrobase": {"nativeAppName": ""}}"#, r#"{"ferrobase": {"nativeAppName": 1}}"#, r#"{"ferrobase": []}"#] {
+            let error = name_with(wrong).unwrap_err();
+            assert_eq!(error.code(), "native_app_name", "{wrong}");
+        }
     }
 
     #[test]

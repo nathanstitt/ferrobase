@@ -312,6 +312,13 @@ pub enum BuildError {
         /// What is wrong; a file is named relative to the app or from its `node_modules` part.
         reason: String,
     },
+    /// The app's `package.json` has a `ferrobase.nativeAppName` that is not a text of one or more characters,
+    /// or a `ferrobase` value that is not an object.
+    #[error("package.json: {reason}")]
+    NativeAppName {
+        /// What is wrong.
+        reason: String,
+    },
     /// The `package.json` of a package that one of One's dependency patches applies to only from a
     /// version on cannot be found or read, or has no valid `version`.
     #[error("{file}: cannot read the package version that One's patch needs: {reason}")]
@@ -368,6 +375,7 @@ impl BuildError {
             BuildError::NativeAsset { .. } => "native_asset",
             BuildError::Hermes { .. } => "hermes",
             BuildError::Fingerprint { .. } => "fingerprint",
+            BuildError::NativeAppName { .. } => "native_app_name",
         }
     }
 
@@ -428,6 +436,7 @@ impl BuildError {
             | BuildError::Uniwind { .. }
             | BuildError::Hermes { .. }
             | BuildError::Fingerprint { .. }
+            | BuildError::NativeAppName { .. }
             | BuildError::BuildScript { .. }
             | BuildError::OutputNotABuild { .. }
             | BuildError::OutputDir { .. }
@@ -494,6 +503,7 @@ mod tests {
             BuildError::NativeAsset { file: text(), reason: text() },
             BuildError::Hermes { reason: text() },
             BuildError::Fingerprint { reason: text() },
+            BuildError::NativeAppName { reason: text() },
         ];
         // Compile-time check that the list is complete: this match names every variant.
         for error in &all {
@@ -534,7 +544,8 @@ mod tests {
                 | BuildError::PatchPackage { .. }
                 | BuildError::NativeAsset { .. }
                 | BuildError::Hermes { .. }
-                | BuildError::Fingerprint { .. } => {}
+                | BuildError::Fingerprint { .. }
+                | BuildError::NativeAppName { .. } => {}
             }
         }
         all
