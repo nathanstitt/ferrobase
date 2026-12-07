@@ -172,6 +172,8 @@ Model (a) with 8 runtimes holds only 8 slow calls. To hold 512, model (a) needs 
 
 The 64 other calls: 16 write sessions, 32 slow calls of 2 s, 16 jobs. The cut has a limit of 2 s. `a_big` has 73 runtimes, so that each call has its own runtime. The values come from the second run of subject 4 (section 5, correction 9).
 
+**Note (2026-12-07).** The failures in this table were counted until 20 writes in a row committed after the cut. Section 9.4 counts in a longer window (until each loop has run a call that started after the cut), so a failure that comes after the 20 writes is in section 9.4 but not here. The loop rows here have a race: a hook deadline on the same runtime stopped the loop at 100 ms in some runs (section 9.4). The writer of this table waited for the disk (section 10).
+
 | Configuration | cut ms | failed writes | failed slow calls | failed jobs | rollbacks | recreations | ms to 20 writes in a row |
 |---|---|---|---|---|---|---|---|
 | a_big, loop | 2000 (2000–2000) | 0 | 0 | 0 | 0 | 1 | 1.55 (1.44–1.81) |
@@ -339,147 +341,185 @@ The owner's decision of 2026-12-07: "measure hybrid" before the choice of the mo
 | `hctx6+2` | `h6+2` with candidate (i) on the shared runtimes: an own context for each call |
 | `a_fair` | Model (a) with a queue that does not starve: 8 runtimes; 2 take only write sessions (as `a_share`), and 2 others serve a waiting call that is not a write session first when they become free |
 
-**The form of (b) for the shared runtimes: candidate (ii), handles only.** It is the best measured form of (b). In Task 1 it did 95 % of the writes of `a` at S = 0, against 36 % for candidate (i). It held 512 waiting slow calls in 11.14 MiB, against 44.73 MiB for (i). It ended 1536 slow calls in 30 s at S = 512, against 1184 for (i). Its known fault is criterion 1 for a global (section 4). `hctx6+2` measures (i) on the shared part, because the hybrid moves the cost of (i) off the write path.
+**The form of (b) for the shared runtimes: candidate (ii), handles only.** It is the best measured form of (b). In Task 1 it did 95 % of the writes of `a` at S = 0, against 36 % for candidate (i), and it held 512 waiting slow calls in 11.14 MiB, against 44.73 MiB for (i). Its known fault is criterion 1 for a global (section 4). `hctx6+2` measures (i) on the shared part, because the hybrid moves the cost of (i) off the write path.
 
 **The harness.** `crates/ferrobase-js/examples/pool_model/hybrid.rs`: the two pools, and the route of a call by its class (a write session to a write runtime, each other call to a shared runtime). The runtime code is the code of Task 1 for each model. `a_fair` is one rule in `pool.rs`: a runtime of the last quarter serves a waiting call that is not a write session first.
 
-**The method.** As section 1. Release build. Each cell is the median of 5 runs, each run a new child process, with the range (lowest–highest) in brackets. The same load as subject 1: 16 connections send writes with the `before` hook with one `db.get` for 30 s. Each slow call waits 10 s. S is 0, 8, 64 and 512 for `h6+2` and `h8+2`; 512 for `hctx6+2`; 0 and 512 for the others. The Task 1 subjects `a`, `a_share` and `b` ran again in the same session as the baseline.
+**The first session is withdrawn.** A first session (commit 33031bb) mixed two states of the machine. In the slow state, the p99 was about 16 ms at about 9,000 writes/s; in the fast state, about 1.5 ms at about 17,000 writes/s. Most rows at S = 0 and each hybrid row came from the slow state, but `a`, `a_share` and `a_fair` at S = 512 came from the fast state. So its criteria 3 and 4 compared two noise values. The cause is the writer of the harness: SQLite's default `synchronous = FULL`, with WAL checkpoints that run inside a commit and wait for the disk. Other disk work of the machine stretched them (section 10). The CPU gate of that session did not see disk work. All figures below come from a second session; none comes from the first.
 
-**The machine, and the noise.** The same machine as section 1. Another workload ran on the machine at the start: load 30.7, and 6 to 12 cores of other processes. So the harness now waits before each run until the other processes use less than 4 cores (the sum of `ps` `%cpu`, a mean of about the last minute). A run after which the other processes used 4 cores or more is thrown away and made again. 4 runs were thrown away (`a` S = 512, `h6+2` S = 64 and S = 512, `hctx6+2` memory). In the kept runs the other processes used 1.1 to 3.9 cores. The load average was 2.5 to 13.3; it includes the threads of the harness itself. The load at the end was 4.4.
+**The method of the second session.**
 
-The spread is about as large as in Task 1: writes/s 6788 to 17551 (Task 1: 1668 to 16234), and p99 1.46 to 39.33 ms (Task 1: 1.34 to 120). Many p99 values are again near 16 ms and 23 ms. 4 extra runs of `h6+2` at S = 0 on a quieter machine (other processes 1.1 to 2.4 cores) gave p99 1.57 to 1.66 ms and 15,450 to 16,946 writes/s **(measured; 4 runs, not part of the tables)**. Thus the 16 ms values come from the machine's other work, not from a model. Two runs of subject 4 had a stall of about 3.9 s with no failure (section 9.4), and one run of `h6+2` at S = 0 had 10 `server_busy`: a write waited more than 5 s. Task 1 had stalls up to 2.1 s in each model. This session's stalls are longer. Their cause is not known. They are in runs where the shared runtimes did no work or were not on the write path, so they are not evidence for or against the hybrid.
+- **The writer does not wait for the disk.** The writer of the harness runs with `synchronous = OFF` for every subject, and the default automatic checkpoint (1,000 pages). Why this and not a calibration gate: the cause is one place (the fsync of the shared writer), and it is the same for each subject. With `OFF`, no disk state can enter any figure, and no run must be thrown away for a rule that depends on the subject's own load. A gate on a calibration load would also have to choose a threshold between the two states, and the subject itself changes the checkpoint rate. A direct probe (section 10) gave 0 commits over 5 ms in 20 s with `OFF`, against 14 over 100 ms with `FULL`. The subject is the pool, not the disk. Section 10 says what the disk means for the product.
+- **Interleaved runs.** Run 1 of each configuration, then run 2 of each, and so on, so that a change of the machine's state hits each configuration alike.
+- **A quiet machine.** As in the first session: each run waits until other processes use less than 4 cores, and a run after which they used 4 cores or more is thrown away and made again.
+- **A fixed window for the slow calls.** The count of slow calls that ended is read by a timer at 25 s after the start of the window, before any other work. 25 s is not a multiple of the 10 s of a slow call, so no round of slow calls ends near the edge. The most is 2 × S.
+- **Short calls for the cost of each call.** 512 calls of 10 ms that start again at once, on `b`, `h6+2` and `hctx6+2`. Their count in 25 s shows the cost of each call on the runtimes that run them.
+- **A defined loop.** A cut that loops now starts its loop when no call of its runtime has an earlier deadline, so it runs to its own limit (section 9.4).
+- As section 1 for the rest. Release build. Each cell is the median of 5 runs, each run a new child process, with the lowest and the highest value in brackets ("(low–high)"; one value: the 5 runs were equal). The load of subject 1: 16 connections send writes with the `before` hook with one `db.get` for 30 s. A slow call waits 10 s. S is 0 and 512 for each configuration, and 8 and 64 also for `h6+2` and `h8+2`.
+
+**The machine in the second session.** Load average 8.1 at the start and 9.2 at the end; it includes the threads of the harness. In the kept runs, the other processes used 0.9 to 3.9 cores. 4 runs were thrown away (`a_fair` S = 512, `h8+2` S = 64, and "never ends" of `b` and of `h6+2`). The spread is small: writes/s at S = 0 27,866 to 29,956 for all eight configurations, and p99 0.70 to 1.10 ms. One kept run of `h8+2` at S = 64 is an outlier (17,261 writes/s, p99 6.88 ms); the median is not changed by it.
 
 ### 9.2 Subject 1: the hook while S slow calls wait
 
-**(measured)** Medians of 5 runs.
+**(measured)** Medians of 5 interleaved runs, (low–high).
 
-| Configuration | writes/s | p50 ms | p99 ms | server_busy | slow calls ended in 30 s | RSS MiB | threads |
+| Configuration | writes/s | p50 ms | p99 ms | server_busy | slow calls ended in 25 s | RSS MiB | threads |
 |---|---|---|---|---|---|---|---|
-| a, S = 0 | 9655 (8583–14956) | 0.87 (0.80–0.93) | 16.28 (1.77–16.44) | 0 | 0 | 17.48 | 14 |
-| a_share, S = 0 | 8859 (8743–10932) | 0.90 (0.83–0.95) | 17.80 (16.17–23.53) | 0 | 0 | 17.06 | 14 |
-| a_fair, S = 0 | 9219 (8087–10792) | 0.95 (0.80–0.97) | 16.33 (9.27–23.44) | 0 | 0 | 16.84 | 14 |
-| b, S = 0 | 8915 (8765–11442) | 0.96 (0.93–0.98) | 16.34 (16.21–20.52) | 0 | 0 | 16.84 | 14 |
-| h6+2, S = 0 | 9692 (9570–11237) | 0.94 (0.85–0.95) | 16.32 (1.83–16.35) | 0 (0–10) | 0 | 17.25 | 14 |
-| h8+2, S = 0 | 8981 (6788–12368) | 0.93 (0.84–0.93) | 16.41 (16.17–23.92) | 0 | 0 | 17.39 | 16 |
-| h8+1, S = 0 | 10588 (7301–11311) | 0.96 (0.89–0.98) | 8.40 (8.13–23.64) | 0 | 0 | 17.80 | 15 |
-| h6+2, S = 8 | 8807 (7552–10160) | 0.93 (0.88–0.97) | 13.77 (8.23–16.24) | 0 | 24 (16–24) | 16.73 | 14 |
-| h8+2, S = 8 | 10009 (9425–10905) | 0.91 (0.89–0.95) | 8.16 (2.34–16.40) | 0 | 16 (16–24) | 17.88 | 16 |
-| h6+2, S = 64 | 8928 (8151–14667) | 0.93 (0.92–0.95) | 16.14 (1.71–16.29) | 0 | 160 (128–192) | 17.16 | 14 |
-| h8+2, S = 64 | 9309 (7327–11563) | 0.93 (0.92–0.94) | 15.30 (3.97–16.41) | 0 | 128 (128–192) | 17.89 | 16 |
-| a, S = 512 † | 11042 (10329–11444) | 0.89 (0.82–0.93) | 1.52 (1.46–1.91) | 27 (25–31) | 8 | 18.14 | 14 |
-| a_share, S = 512 † | 16827 (16670–17551) | 0.93 (0.87–0.95) | 1.57 (1.54–1.63) | 0 | 6 | 20.89 | 14 |
-| a_fair, S = 512 † | 16341 (14953–16842) | 0.94 (0.92–0.95) | 1.59 (1.56–1.71) | 0 | 8 | 20.67 | 14 |
-| b, S = 512 | 11445 (8705–16998) | 0.93 (0.80–0.99) | 13.53 (1.63–23.54) | 0 | 1536 | 22.30 | 14 |
-| h6+2, S = 512 | 8601 (8443–15694) | 0.92 (0.92–0.96) | 15.97 (1.66–16.17) | 0 | 1536 (1024–1536) | 20.42 | 14 |
-| h8+2, S = 512 | 8741 (7702–11558) | 0.92 (0.88–0.95) | 16.54 (7.90–39.33) | 0 | 1536 (1024–1536) | 21.33 | 16 |
-| h8+1, S = 512 | 7707 (7045–9490) | 0.97 (0.93–1.03) | 15.86 (1.98–16.30) | 0 | 1536 (1024–1536) | 20.47 | 15 |
-| hctx6+2, S = 512 | 8762 (7930–9276) | 0.95 (0.93–0.98) | 16.17 (15.12–16.52) | 0 | 1273 (1024–1536) | 66.44 | 14 |
+| a, S = 0 | 29345 (29198–29486) | 0.53 (0.53–0.54) | 0.74 (0.70–0.87) | 0 | 0 | 26.25 (26.00–26.30) | 14 |
+| a_share, S = 0 | 29236 (27866–29396) | 0.53 (0.53–0.54) | 0.74 (0.70–1.10) | 0 | 0 | 26.05 (25.45–26.06) | 14 |
+| a_fair, S = 0 | 29280 (28744–29514) | 0.53 (0.53–0.54) | 0.75 (0.70–0.93) | 0 | 0 | 26.06 (25.88–26.27) | 14 |
+| b, S = 0 | 28867 (28134–29269) | 0.54 (0.53–0.55) | 0.74 (0.71–1.02) | 0 | 0 | 25.92 (25.50–26.03) | 14 |
+| h6+2, S = 0 | 29476 (28668–29956) | 0.53 (0.52–0.54) | 0.72 (0.70–0.94) | 0 | 0 | 26.12 (25.67–26.48) | 14 |
+| h8+2, S = 0 | 29198 (28433–29613) | 0.54 (0.53–0.55) | 0.75 (0.71–0.97) | 0 | 0 | 26.62 (26.48–26.73) | 16 |
+| h8+1, S = 0 | 29120 (27890–29316) | 0.54 (0.53–0.55) | 0.75 (0.72–1.08) | 0 | 0 | 26.25 (25.62–26.42) | 15 |
+| hctx6+2, S = 0 | 29166 (28735–29363) | 0.54 (0.53–0.55) | 0.75 (0.72–0.96) | 0 | 0 | 26.16 (25.89–26.23) | 14 |
+| h6+2, S = 8 | 29309 (28260–29706) | 0.53 (0.53–0.55) | 0.74 (0.70–0.82) | 0 | 16 | 26.22 (25.73–26.62) | 14 |
+| h8+2, S = 8 | 29230 (28502–29424) | 0.53 (0.53–0.55) | 0.76 (0.71–0.79) | 0 | 16 | 26.72 (26.31–26.89) | 16 |
+| h6+2, S = 64 | 29307 (28077–29638) | 0.53 (0.53–0.56) | 0.73 (0.71–0.84) | 0 | 128 | 26.52 (25.98–26.66) | 14 |
+| h8+2, S = 64 | 29181 (17261–29435) | 0.53 (0.53–0.54) | 0.74 (0.71–6.88) | 0 | 128 | 27.12 (21.48–27.23) | 16 |
+| a, S = 512 † | 18803 (18435–19368) | 0.56 (0.54–0.57) | 0.83 (0.73–0.84) | 23 (16–30) | 8 | 21.73 (21.47–21.88) | 14 |
+| a_share, S = 512 † | 27940 (27492–28656) | 0.56 (0.56–0.57) | 0.80 (0.74–0.87) | 0 | 6 | 26.05 (25.91–26.38) | 14 |
+| a_fair, S = 512 † | 29747 (27298–30058) | 0.53 (0.52–0.57) | 0.74 (0.71–0.80) | 0 | 8 | 26.89 (25.62–27.14) | 14 |
+| b, S = 512 | 28549 (28236–28818) | 0.55 (0.54–0.55) | 0.79 (0.72–0.80) | 0 | 1024 | 29.73 (29.61–29.81) | 14 |
+| h6+2, S = 512 | 29286 (29192–29426) | 0.53 (0.53–0.54) | 0.73 (0.71–0.75) | 0 | 1024 | 30.09 (30.02–30.19) | 14 |
+| h8+2, S = 512 | 29324 (28887–29617) | 0.53 (0.53–0.54) | 0.72 (0.71–0.83) | 0 | 1024 | 30.72 (30.53–30.78) | 16 |
+| h8+1, S = 512 | 29267 (28417–29625) | 0.54 (0.53–0.55) | 0.74 (0.70–0.78) | 0 | 1024 | 30.36 (30.02–30.56) | 15 |
+| hctx6+2, S = 512 | 29283 (28755–29320) | 0.53 (0.53–0.54) | 0.77 (0.73–0.81) | 0 | 1024 | 75.02 (73.05–76.72) | 14 |
 
-† As in section 3.1: the slow calls held runtimes only for the first 10 s (in `a_fair`, 2 runtimes after that). These rows are not "the hook while 512 slow calls wait".
+† The slow calls take runtimes before the writes start. In `a` they hold all 8 runtimes for the first 10 s, so the writes wait 5 s and get `server_busy`, and then no slow call starts again (section 3.1). In `a_share`, 6 runtimes; no slow call starts again. In `a_fair`, 6 runtimes for the first 10 s, then 2 runtimes take new slow calls at 10 s and at 20 s. These rows are not "the hook while 512 slow calls wait".
 
-**The starvation figure: slow calls that ended in 30 s at S = 512 (measured).**
+**The starvation figure: slow calls that ended in the 25 s window at S = 512 (measured).** The window ends before any slow call of the third round can end, so the most is 2 × S = 1024, with no edge.
 
-| Configuration | Task 1 | This session | Rate |
-|---|---|---|---|
-| a | 8 | 8 | 0.27/s |
-| a_share | 6 | 6 | 0.20/s |
-| a_fair | – | 8 (8–8) | 0.27/s |
-| b | 1536 (1343–1536) | 1536 | 51.2/s |
-| b_ctx | 1184 (1062–1536) | – | 39.5/s (Task 1) |
-| a_big (520 runtimes) | 1495 (1190–1525) | – | 49.8/s (Task 1) |
-| h6+2, h8+2, h8+1 | – | 1536 (1024–1536) | 51.2/s |
-| hctx6+2 | – | 1273 (1024–1536) | 42.4/s |
-
-- The most is about 3 × S: each slow call waits 10 s, and each loop starts a new one when its last one ends. A count of 2 × S (1024) is a run in which the third round ended a few milliseconds after the end of the 30 s. Task 1 had the same edge (`b`: 1343). It is not a starvation: the slow calls of the hybrid never wait for a runtime (S ≤ 512 places).
-- **(measured)** In `a_fair`, 6 slow calls end at 10 s. Then the 2 runtimes that serve other calls first take 2 more slow calls; they end at 20 s. So 8 end in 30 s (a third pair ends just after the end of the 30 s, in each of the 5 runs). `a_fair` does not starve the slow calls to zero, but it runs at most 2 at a time while writes keep the queue full.
-
-**The baseline: Task 1 and this session (measured).**
-
-| Number | Task 1 | This session |
+| Configuration | Ended in 25 s | What limits it |
 |---|---|---|
-| a, S = 0: writes/s, p99 ms | 9456, 8.26 | 9655, 16.28 |
-| a, S = 512: writes/s, p99 ms †, server_busy, slow calls ended | 8924, 3.89, 22, 8 | 11042, 1.52, 27, 8 |
-| a_share, S = 0: writes/s, p99 ms | 8910, 16.22 | 8859, 17.80 |
-| a_share, S = 512: writes/s, p99 ms †, server_busy, slow calls ended | 13952, 2.78, 0, 6 | 16827, 1.57, 0, 6 |
-| b, S = 0: writes/s, p99 ms | 8965, 16.11 | 8915, 16.34 |
-| b, S = 512: writes/s, p99 ms, server_busy, slow calls ended | 7988, 16.13, 0, 1536 | 11445, 13.53, 0, 1536 |
-| b, 512 waiting: RSS MiB, threads (subject 3) | 11.14, 14 | 11.31, 14 |
-| a, S = 512 (8 wait): RSS MiB, threads (subject 3) | 7.73, 14 | 7.88, 14 |
+| a | 8 (8–8) | The write queue is served first; only the 8 calls that started before the writes end |
+| a_share | 6 (6–6) | As `a`, with 6 runtimes for slow calls |
+| a_fair | 8 (8–8) | 6 calls that started before the writes, then at most 2 at one time (the share of the queue for the other calls), each 10 s long |
+| b, h6+2, h8+2, h8+1, hctx6+2 | 1024 (1024–1024) | The length of a slow call: 512 places, no queue. This is 2 × S by construction; it shows that no write starves them, not their cost |
 
-The counts of the slow calls and of `server_busy` are the same in the two sessions. The writes/s and the p99 move within the noise of section 1.
+Task 1's figure "slow calls ended in 30 s" (section 3.1) had the same edge as the first session: the third round of 10 s ended near the end of the 30 s, and the counter was read after other work. The counts of `a` (8) and `a_share` (6) do not depend on the edge.
+
+**The rule of `a_fair` (measured for 2 runtimes, by reading for the general rule).** Under constant write load, at most "the share" (here 2) other calls run at one time. So the rate of other calls is the share divided by the length of one call: 2 for each 10 s here, 2 for each 100 ms for calls of 100 ms. The 6 calls that started before any write are not part of that rate.
+
+**The cost of each call on the shared runtimes: 512 short calls (measured).** Each call waits 10 ms, and its loop starts a new one at once. The count in 25 s is limited by the thread time of each call when the runtimes that run them are full.
+
+| Configuration | short calls ended in 25 s | short calls/s | writes/s | p99 ms | RSS MiB |
+|---|---|---|---|---|---|
+| b, S = 512 of 10 ms | 1162741 (1162342–1163000) | 46,510 | 24284 (23849–24622) | 1.08 (1.00–1.15) | 28.28 (28.06–28.39) |
+| h6+2, S = 512 of 10 ms | 924672 (921088–925952) | 36,987 | 28834 (28046–28952) | 0.80 (0.73–0.82) | 30.42 (30.05–30.45) |
+| hctx6+2, S = 512 of 10 ms | 281060 (279415–281351) | 11,242 | 27258 (26433–27435) | 0.84 (0.82–0.87) | 80.84 (80.47–82.28) |
+
+- **(measured)** On 2 shared runtimes, a context for each call runs 3.3 times fewer short calls than handles only (11,242/s against 36,987/s).
+- **(by reading, from the measured rates)** In `h6+2` and `hctx6+2`, each of the 512 loops took 13.8 ms and 45.5 ms for a call of 10 ms, so the 2 shared threads were full. Then the thread time of one call is 2 / rate: about 54 µs with handles only and about 178 µs with a context for each call. The difference, about 124 µs, is the cost of a new context and a load of the bundle (Task 1, subject 6: about 90 µs on a free thread).
+- **(measured)** The short calls cost the writes little in the hybrid (98 % and 93 % of `a` at S = 0; p99 0.80 and 0.84 ms). In `b` the same calls share the threads of the hooks: 83 % of the writes, and p99 1.08 ms (1.46 × its value at S = 0).
+
+**The baseline: Task 1, the first session, and this session (measured).** This session's writer does not wait for the disk, so its writes/s and p99 cannot be compared with the two others. The counts can.
+
+| Number | Task 1 | First session | This session |
+|---|---|---|---|
+| a, S = 0: writes/s, p99 ms | 9456, 8.26 | 9655, 16.28 | 29345, 0.74 |
+| a, S = 512: server_busy, slow calls ended | 22, 8 | 27, 8 | 23, 8 |
+| a_share, S = 512: server_busy, slow calls ended | 0, 6 | 0, 6 | 0, 6 |
+| b, S = 0: writes/s, p99 ms | 8965, 16.11 | 8915, 16.34 | 28867, 0.74 |
+| b, S = 512: p99 ms, server_busy | 16.13, 0 | 13.53, 0 | 0.79, 0 |
+| b, 512 waiting: RSS MiB, threads (subject 3) | 11.14, 14 | 11.31, 14 | 11.34, 14 |
+| a, S = 512 (8 wait): RSS MiB, threads (subject 3) | 7.73, 14 | 7.88, 14 | 7.77, 14 |
 
 ### 9.3 Subject 3: memory and threads with 512 slow calls that wait
 
-**(measured)** Medians of 5 runs. No write load.
+**(measured)** Medians of 5 interleaved runs, (low–high). No write load.
 
 | Configuration | rest RSS MiB | rest threads | slow calls that wait | RSS MiB | threads | RSS KiB per waiting call | JS KiB per waiting call |
 |---|---|---|---|---|---|---|---|
-| a, S = 512 | 7.41 | 14 | 8 | 7.88 | 14 | 60 | – |
-| b, S = 512 | 7.53 | 14 | 512 | 11.31 | 14 | 7.56 | 3.38 |
-| h6+2, S = 512 | 7.52 | 14 | 512 | 11.36 | 14 | 7.66 | 3.38 |
-| h8+2, S = 512 | 8.11 | 16 | 512 | 12.00 | 16 | 7.75 | 3.38 |
-| hctx6+2, S = 512 | 7.66 | 14 | 512 | 45.64 | 14 | 75.97 | 63.89 |
+| a, S = 512 | 7.28 (7.20–7.38) | 14 | 8 | 7.77 (7.72–7.89) | 14 | 64 (60–66) | – |
+| b, S = 512 | 7.41 (7.39–7.44) | 14 | 512 | 11.34 (11.25–11.38) | 14 | 7.81 (7.69–7.94) | 3.48 |
+| h6+2, S = 512 | 7.44 (7.38–7.48) | 14 | 512 | 11.48 (11.44–11.56) | 14 | 8.22 (7.91–8.22) | 3.48 |
+| h8+2, S = 512 | 7.94 (7.92–8.14) | 16 | 512 | 11.97 (11.92–12.23) | 16 | 8.06 (8.00–8.25) | 3.48 |
+| hctx6+2, S = 512 | 7.55 (7.52–7.59) | 14 | 512 | 46.11 (45.98–46.17) | 14 | 77.12 (76.78–77.19) | 64.70 |
 | a_big (520 runtimes), S = 512 (Task 1) | 135 | 526 | 512 | 136 | 526 | 2 | – |
 
-The hybrid with 8 runtime threads (`h6+2`) has the memory and the threads of `b`. Each added runtime costs about 0.3 MiB and one thread (`h8+2` against `h6+2`).
+The hybrid with 8 runtime threads (`h6+2`) has the memory and the threads of `b`. Each added runtime costs about 0.25 MiB and one thread (`h8+2` against `h6+2`).
 
 ### 9.4 Subject 4: what a cut call takes down in the hybrid
 
-**(measured)** `h6+2`. 64 other calls in flight: 16 write connections (on the 6 write runtimes), 32 slow calls of 2 s and 16 jobs (on the 2 shared runtimes). The cut has a limit of 2 s. `b` ran again in the same session as the baseline. The harness now counts the failures until each of the 64 loops has run a call that started after the end of the cut, so that each call that was in flight during the cut has given its result. "Longest job" is the longest job in that window. With no loop on its runtime, the longest job was 32 to 776 ms (the rows "wait" and "never ends", apart from the stall below).
+**(measured)** `h6+2`, and `b` as the baseline, interleaved. 64 other calls in flight: 16 write connections (on the 6 write runtimes of `h6+2`), 32 slow calls of 2 s and 16 jobs (on the 2 shared runtimes of `h6+2`). The cut has a limit of 2 s. The failures are counted until each of the 64 loops has run a call that started after the end of the cut, so that each call that was in flight during the cut has given its result. Section 3.4 (Task 1) counted only until 20 writes in a row had committed, a shorter window. "Longest job" is the longest job in the window; with no loop on its runtime it was 22 to 50 ms.
 
 | Configuration | cut ms | longest job ms | failed writes | failed slow calls | failed jobs | rollbacks | recreations | ms to 20 writes in a row |
 |---|---|---|---|---|---|---|---|---|
-| b, loop | 100 (100–2000) | 212 (120–2021) | 1 (0–19) | 0 | 0 | 1 (0–19) | 0 | 2.22 (1.92–2.74) |
-| h6+2, loop on a shared runtime | 2000 (2000–2000) | 2025 (2019–2064) | 0 | 0 | 0 | 0 | 0 | 2.34 (1.17–70.64) |
-| h6+2, loop on a write runtime | 2001 (2001–2016) | 120 (32.09–4680) | 0 | 0 | 0 | 0 | 1 | 1.34 (1.10–3863) |
-| b, wait | 2001 (2000–2002) | 226 (48.04–312) | 0 | 0 | 0 | 0 | 0 | 1.22 (1.10–24.18) |
-| h6+2, wait on a shared runtime | 2003 (2001–2004) | 296 (32.10–4811) | 0 | 0 | 0 | 0 | 0 | 21.88 (0.94–3863) |
-| b, memory | 230 (230–232) | 251 (236–443) | 2 (2–3) | 4 (4–6) | 1 (0–2) | 2 (2–3) | 1 | 2.68 (2.34–16.37) |
-| h6+2, memory on a shared runtime | 231 (231–244) | 256 (248–336) | 0 | 16 (15–17) | 2 (0–8) | 0 | 1 | 1.23 (1.12–1.71) |
-| h6+2, memory on a write runtime | 235 (233–331) | 176 (95.73–320) | 0 | 0 | 0 | 0 | 1 | 1.26 (1.07–90.14) |
-| b, never ends | 2001 (2001–2005) | 239 (48.15–776) | 0 | 0 | 0 | 0 | 0 | 1.75 (1.14–251) |
-| h6+2, never ends on a shared runtime | 2003 (2002–2005) | 64.10 (32.31–550) | 0 | 0 | 0 | 0 | 0 | 1.18 (1.13–23.11) |
+| b, loop | 2001 (2000–2001) | 2008 (2008–2011) | 19 (19–19) | 0 | 0 | 19 (19–19) | 0 | 0.80 (0.77–1.08) |
+| h6+2, loop on a shared runtime | 2000 (2000–2000) | 2007 (2007–2008) | 0 | 0 | 0 | 0 | 0 | 0.67 (0.66–0.88) |
+| h6+2, loop on a write runtime | 2000 (2000–2000) | 26.54 (26.51–26.59) | 0 | 0 | 0 | 0 | 1 | 0.78 (0.71–0.84) |
+| b, wait | 2001 (2000–2001) | 23.02 (22.33–23.87) | 0 | 0 | 0 | 0 | 0 | 0.70 (0.65–0.77) |
+| h6+2, wait on a shared runtime | 2003 (2002–2003) | 26.69 (26.54–47.48) | 0 | 0 | 0 | 0 | 0 | 0.68 (0.65–0.75) |
+| b, memory | 223 (221–228) | 231 (228–237) | 2 (2–3) | 3 (1–3) | 2 (2–4) | 2 (2–3) | 1 | 1.30 (1.01–1.78) |
+| h6+2, memory on a shared runtime | 266 (251–270) | 274 (258–277) | 0 | 16 (15–17) | 8 (7–9) | 0 | 1 | 0.75 (0.70–0.82) |
+| h6+2, memory on a write runtime | 268 (236–271) | 26.54 (26.52–49.65) | 0 | 0 | 0 | 0 | 1 | 0.74 (0.69–0.75) |
+| b, never ends | 2001 (2000–2001) | 22.42 (22.33–24.38) | 0 | 0 | 0 | 0 | 0 | 0.69 (0.67–0.72) |
+| h6+2, never ends on a shared runtime | 2002 (2001–2003) | 26.75 (26.56–29.03) | 0 | 0 | 0 | 0 | 0 | 0.65 (0.61–0.76) |
 
-- **A loop on a shared runtime (measured).** It holds the one thread of its runtime. Each other call on that runtime stops until the loop ends: the longest job took 2025 ms (2019–2064). The calls on the other shared runtime and each write session went on: 0 failures, 0 rollbacks. The test `a_loop_on_a_shared_runtime_stops_the_calls_of_that_runtime_and_no_write_session` proves the two facts without time.
-- **For how long (by reading, from the measured cut ms).** A loop ends at the earliest deadline of the calls on its runtime (the interrupt handler, section 3.4). On a shared runtime no call has the 100 ms record limit, so the loop ran to its own 2 s limit each time (2000 ms in 5 of 5 runs). In `b`, the deadline of a waiting hook stopped the loop at 100 ms in 3 of 5 runs, and the hooks on that runtime failed. In the hybrid, the stop is at the limit of the call: 10 s for a job or an `after` run (`call_limit`), and the limit of a 3b route.
-- **The memory limit on a shared runtime (measured).** The recreation ends each call on that runtime: 16 (15–17) slow calls and 2 (0–8) jobs, that is, the calls of one of the 2 shared runtimes. No write session failed and nothing rolled back. The test `the_memory_limit_on_a_shared_runtime_ends_its_calls_and_no_write_session` proves it. With fewer shared runtimes, each recreation ends a larger part of the slow calls: `b` spreads the same 48 calls on 8 runtimes and lost 4 slow calls and 1 job, but also 2 writes.
+- **The loop is now one defined case.** A loop ends at the earliest deadline of the active calls of its runtime (the interrupt handler, section 3.4). In the first session, the loop of `b` started at a random moment. When a hook (100 ms limit) was active on its runtime at that moment, the interrupt at the hook's deadline stopped the loop after about 100 ms; else the loop ran its 2 s. Per run, the failed writes were 19, 1, 19, 0, 0, and the cut took 2000 ms in 2 runs and 100 ms in 3: a race, not a property of the model or of the count. Now the loop starts only when no call of its runtime has an earlier deadline (`ctx.firstToEnd()` in the harness), so it runs to its own limit: the worst case. In `b` this gave 19 failed writes in each of the 5 runs. Task 1's "18 (0–19)" (section 3.4) had the same race.
+- **A loop on a shared runtime (measured).** It holds the one thread of its runtime. Each other call on that runtime stops until the loop ends: the longest job took 2007 ms, against 22 to 50 ms with no loop. The calls on the other shared runtime and each write session went on: 0 failures, 0 rollbacks. The test `a_loop_on_a_shared_runtime_stops_the_calls_of_that_runtime_and_no_write_session` proves the two facts by the order of events: the write commits while the loop holds the thread, and the other call of that runtime runs after the loop's end.
+- **For how long (by reading).** A loop runs until the earliest deadline of the calls on its runtime. On a shared runtime that is the limit of a call that is not a hook: 10 s for a job or an `after` run (`call_limit`), and the limit of a 3b route.
+- **The memory limit on a shared runtime (measured).** The recreation ends each call on that runtime: 16 (15–17) slow calls and 8 (7–9) jobs, that is, the calls of one of the 2 shared runtimes. No write session failed and nothing rolled back. The test `the_memory_limit_on_a_shared_runtime_ends_its_calls_and_no_write_session` proves it. With fewer shared runtimes, each recreation ends a larger part of the other calls: `b` spreads the same 48 calls on 8 runtimes and lost 3 (1–3) slow calls and 2 (2–4) jobs, but also 2 (2–3) writes.
 - **A cut on a write runtime (measured).** As `a_big` in Task 1: 0 other calls fail; the runtime is recreated.
-- **The two stalls.** One run of "loop on a write runtime" and one run of "wait on a shared runtime" had about 3.9 s with no write and no failure (the maxima 3863 ms and 4811 ms). See section 9.1.
+- **No stall.** With the writer that does not wait for the disk, the longest time to 20 writes in a row after a cut was 1.78 ms, and no job took more than 50 ms apart from those on a looping or recreated runtime. The first session had two stalls of about 3.9 s (section 10).
 
 ### 9.5 The hybrid against the criteria of spec 7.8
 
 | Criterion | `h6+2` (handles only on the shared runtimes) | `hctx6+2` (a context for each call on the shared runtimes) |
 |---|---|---|
-| 1. Rust knows the top-level call of each primitive call, also of a global | **False.** True on the write runtimes (model (a)). False on the shared runtimes: they are model (b) runtimes, so the tests `state_3_a_global_of_a_cut_call_is_not_refused_with_handles_only` and `state_5_work_left_behind_is_not_refused_with_handles_only` apply to them unchanged **(measured)**. One part improves: a global `db` of a call on a shared runtime is never part of a hook's transaction, because no hook runs there (test `writer_scope_a_global_db_of_a_shared_call_is_never_in_a_hooks_transaction`, **measured**). This stays true only while no transaction of a shared call is open on its own runtime (section 9.6, "what a slow call may do") | **True** on the two kinds, by the tests of candidate (i) in `model_b.rs` **(measured)** |
-| 2. A cut call ends no write transaction of another call | **True for client write sessions (measured):** 0 failed writes and 0 rollbacks for the 4 cuts on a shared runtime and the 2 cuts on a write runtime, and the two tests of section 9.4. Model (b): 1 (0–19) writes for a loop, 2 (2–3) at the memory limit. **Condition (by reading):** a transaction of a call on a shared runtime must not run its hooks or its callback on that runtime (section 9.6) | The same |
-| 3. At S = 512, p99 ≤ 2 × its value at S = 0, no `server_busy`; and (a) cannot do the same, or needs > 2 × the memory | **True (measured).** p99 15.97 ms against 16.32 ms (0.98 ×); 0 `server_busy`; 1536 slow calls ended in 30 s. `a`, `a_share` and `a_fair` starve the slow calls (8, 6 and 8 ended). `a_big`, which does not starve them, needs 136 MiB and 526 threads against 11.36 MiB and 14 threads (12 ×) | **True (measured)** for p99: 16.17 ms (0.99 × the p99 of `h6+2` at S = 0) and 0 `server_busy`; 1273 (1024–1536) slow calls ended. Memory 45.64 MiB against 136 MiB for `a_big` (3.0 ×) |
-| 4. At S = 0, ≥ 90 % of the writes/s of (a) | **True (measured).** 9692 against 9655 (100 %). `h8+2`: 8981 (93 %); `h8+1`: 10588 (110 %) | Not measured at S = 0; at S = 0 the shared runtimes do no work, so it is `h6+2` (by reading) |
+| 1. Rust knows the top-level call of each primitive call, also of a global | **False (measured).** True on the write runtimes (model (a)). False on the shared runtimes of the hybrid: a global of a cut call makes a database request and a log event after the cut (`criterion_1_a_global_of_a_cut_shared_call_is_not_refused_with_handles_only`), and work left behind makes a database request (`criterion_1_work_left_behind_on_a_shared_runtime`). The handles of a cut call are refused (`criterion_1_the_handles_of_a_cut_shared_call_are_refused`). One part improves on model (b): a global `db` of a call on a shared runtime is never part of a hook's transaction, because no hook runs there (`writer_scope_a_global_db_of_a_shared_call_is_never_in_a_hooks_transaction`). **(by reading)** This stays true only while no transaction of a shared call is open on its own runtime (section 9.6) | **True (measured)** on the shared runtimes of the hybrid: the global of a cut call and work left behind are refused (`criterion_1_a_global_of_a_cut_shared_call_is_refused_with_a_context_for_each_call`, `criterion_1_work_left_behind_on_a_shared_runtime`); true on the write runtimes (model (a)) |
+| 2. A cut call ends no write transaction of another call | **True for client write sessions (measured):** 0 failed writes and 0 rollbacks for the 4 cuts on a shared runtime and the 2 cuts on a write runtime, and the two tests of section 9.4. Model (b): 19 writes roll back for a loop that runs to its limit, 2 (2–3) at the memory limit. **Condition (by reading):** a transaction of a call on a shared runtime must not run its hooks or its callback on that runtime (section 9.6) | The same (by reading: the shared runtimes of `hctx6+2` run the same runtime loop; its subject 4 was not run) |
+| 3. At S = 512, p99 ≤ 2 × its value at S = 0, no `server_busy`; and (a) cannot do the same, or needs > 2 × the memory | **True (measured).** p99 0.73 ms against 0.72 ms (1.01 ×); 0 `server_busy`; 1024 slow calls ended in 25 s (the most). `a`, `a_share` and `a_fair` starve the slow calls (8, 6 and 8 ended). `a_big`, which does not starve them, needs 136 MiB and 526 threads (Task 1) against 11.48 MiB and 14 threads (12 ×) | **True (measured).** p99 0.77 ms against 0.75 ms (1.03 ×); 0 `server_busy`; 1024 ended. Memory 46.11 MiB against 136 MiB for `a_big` (2.9 ×) |
+| 4. At S = 0, ≥ 90 % of the writes/s of (a) | **True (measured).** 29476 against 29345 (100 %). `h8+2`: 29198 (99 %); `h8+1`: 29120 (99 %) | **True (measured).** 29166 (99 %) |
 
-**The result (by reading the table).** `h6+2` passes criteria 2, 3 and 4, with the condition of criterion 2. It fails criterion 1 on the shared runtimes, as model (b) with handles only does. `hctx6+2` passes all four, with the same condition, at about 34 MiB more for 512 waiting calls and 17 % fewer slow calls ended. The criteria of spec 7.8 were written for model (b) against model (a); the owner decides whether they apply to the hybrid as they are.
+`b` in this session, for comparison **(measured)**: criterion 3 p99 0.79 against 0.74 ms (1.07 ×), 0 `server_busy`; criterion 4 98 %. With 512 short calls, `b` drops to 83 % of the writes (section 9.2).
 
-**Spec 7.8 criterion 4 and the write runtimes (measured).** `h6+2` gives write sessions 6 runtimes, not 8. At this load it made no difference: the single writer is the limit, not the runtimes.
+**The result (by reading the table).** `h6+2` passes criteria 2, 3 and 4, with the condition of criterion 2. It fails criterion 1 on the shared runtimes, as model (b) with handles only does. `hctx6+2` passes all four, with the same condition. Its costs: about 35 MiB more for 512 waiting calls (46.11 against 11.48 MiB), and about 124 µs more thread time for each call on a shared runtime, so 3.3 times fewer short calls on the same 2 shared runtimes (section 9.2). For calls that wait 10 s, that cost does not show: each kind ended the most (1024). The criteria of spec 7.8 were written for model (b) against model (a); the owner decides whether they apply to the hybrid as they are.
+
+**The write runtimes (by reading).** `h6+2` gives write sessions 6 runtimes, not 8, and makes the same writes/s as `a` (measured). The single writer serves one write at a time, so 6 runtimes are enough for this load; the harness does not prove that the writer is the limit.
 
 ### 9.6 What the hybrid leaves open, and the options
 
 **What a slow call may do under the hybrid (by reading).**
 
 - **A record write (`db.create` and others) with no hook:** as in each model. It goes to the writer as its own command and holds no runtime.
-- **A record write whose collection has a `before` or `beforeCommit` hook.** Spec 8.4 runs the hooks on the runtime of the caller ("the session is a second handle to R itself"). On a shared runtime, that puts a write transaction on a runtime with other calls. Then a loop or the memory limit of another call on it can end that transaction, as in model (b) (1 (0–19) and 2 rolled-back writes in section 9.4). Criterion 2 is then false for these writes. With handles only, the writer scope is a state of the runtime, so a global `db` of another call joins the transaction (`writer_scope_a_global_db_of_another_call_joins_the_hooks_transaction_with_handles_only`). The other way: the write takes a lease of a write runtime for its hooks. The lock order becomes "shared place, then write runtime, then writer". It has no cycle, because a write runtime never waits for a shared place. The cost: the write waits in the queue of write sessions (5 s at most, then `server_busy`), as a client write does (p50 about 0.9 ms in section 9.2). A hook chain still uses one runtime, but not the caller's runtime.
+- **A record write whose collection has a `before` or `beforeCommit` hook.** Spec 8.4 runs the hooks on the runtime of the caller ("the session is a second handle to R itself"). On a shared runtime, that puts a write transaction on a runtime with other calls. Then a loop or the memory limit of another call on it can end that transaction, as in model (b) (19 and 2 (2–3) rolled-back writes in section 9.4). Criterion 2 is then false for these writes. With handles only, the writer scope is a state of the runtime, so a global `db` of another call joins the transaction (`writer_scope_a_global_db_of_another_call_joins_the_hooks_transaction_with_handles_only`). The other way: the write takes a lease of a write runtime for its hooks. The lock order becomes "shared place, then write runtime, then writer". It has no cycle, because a write runtime never waits for a shared place. The cost: the write waits in the queue of write sessions (5 s at most, then `server_busy`), as a client write does (p50 about 0.53 ms in section 9.2). A hook chain still uses one runtime, but not the caller's runtime.
 - **`db.transaction(run)`.** The callback is JS of the caller. It runs on the caller's runtime, so it cannot move to a write runtime. On a shared runtime, the transaction and its writer scope share the thread with other calls. A loop of another call holds the callback until the 1 s limit of `db.transaction`, and the transaction rolls back. So criterion 2 is false for an explicit transaction of a shared call, and criterion 1 needs candidate (i) for its writer scope. The options: refuse `db.transaction` on a shared runtime (jobs and `after` runs use `db.batch`, or run on a write runtime), or accept the risk for these transactions only.
 
 **Where jobs and `after` runs go (by reading, with the measured figures).**
 
 - **On the shared runtimes.** They do not starve under write load: no write session uses their queue (the slow calls of section 9.2 stand for them). A loop of one of them holds the others on its runtime for up to its 10 s limit. The memory limit ends each of them on that runtime: a job counts one attempt, and an `after` run is lost with an `error` event. With 2 shared runtimes, that is half of them (section 9.4). Their writes and transactions follow the rule above.
-- **On the write runtimes.** They keep the isolation of model (a) and the writer scope of a runtime. They starve under write load with the queue of spec 7.5, as in `a` (section 3.1), unless a share of the write runtimes serves them first, as in `a_fair` (2 at a time in section 9.2).
+- **On the write runtimes.** They keep the isolation of model (a) and the writer scope of a runtime. They starve under write load with the queue of spec 7.5, as in `a` (section 3.1), unless a share of the write runtimes serves them first, as in `a_fair` (at most the share at one time: 2 in section 9.2).
 
 **The options for the owner.** None is chosen here.
 
 | Option | What it costs (the measured numbers are in sections 9.2 to 9.4) | What it changes in Tasks 12 to 15 | What it changes in plan 2 |
 |---|---|---|---|
-| A. Model (a), the queue of spec 7.5 as written | Calls that are not write sessions starve under constant write load: 8 slow calls ended in 30 s at S = 512. 512 waiting slow calls need 520 runtimes (136 MiB, 526 threads) | None | None. 3b must size the pool for slow routes |
-| B. Model (a) with `a_fair` (a share of the queue for the other calls) | No starvation to zero, but at most "share" other calls at one time under write load: 8 slow calls in 30 s (0.27/s). It does not solve the slow route of 3b: each slow call still holds a whole runtime | Task 12: a setting (for example `PoolSettings::other_share`) and the rule of `release`; test P4 changes (a free runtime of the share goes to `After` or `Job` first); one test as `a_fair_a_runtime_of_the_share_for_other_calls_goes_to_a_waiting_other_call_first`. Tasks 13 to 15: none | None. 3b must size the pool for slow routes |
+| A. Model (a), the queue of spec 7.5 as written | Calls that are not write sessions starve under constant write load: of 512, only the 8 that started before the writes ended in 25 s. 512 waiting slow calls need 520 runtimes (136 MiB, 526 threads) | None | None. 3b must size the pool for slow routes |
+| B. Model (a) with `a_fair` (a share of the queue for the other calls) | No starvation to zero, but at most the share (here 2) other calls at one time under write load: 2 for each length of a call (2 for each 10 s here), after the ones that started before the writes. It does not solve the slow route of 3b: each slow call still holds a whole runtime | Task 12: a setting (for example `PoolSettings::other_share`) and the rule of `release`; test P4 changes (a free runtime of the share goes to `After` or `Job` first); one test as `a_fair_a_runtime_of_the_share_for_other_calls_goes_to_a_waiting_other_call_first`. Tasks 13 to 15: none | None. 3b must size the pool for slow routes |
 | C. The hybrid, handles only on the shared runtimes (`h6+2`) | Criterion 1 false on the shared runtimes. Two runtime loops (model (a) and model (b), with a driver task for each shared runtime). The memory limit on a shared runtime ends each call on it (half of the slow calls and jobs with 2 shared runtimes). A loop holds the calls of its shared runtime up to its limit. Writes and transactions of shared calls need the rule above | Task 12: two pools in one `Pool` (`write_runtimes`, `shared_runtimes`, `runtime_calls`); `Class::Write` to the write runtimes, `After` and `Job` (and 3b routes) to the shared runtimes; `write_share` goes; the recreation of a shared runtime answers each call on it; the tests of section 9.4 as P tests; L1 to L3 on both kinds. Task 13: a write with hooks from a shared call leases a write runtime (spec 8.4 changes), and `db.transaction` on a shared runtime is refused or accepted at risk; the writer scope stays a state of a write runtime. Tasks 14, 15: none (the sync server takes `Class::Write`) | As "if the owner chose model (b)" in plan 2, for the shared runtimes only: Task 1 (an `after` run takes a place), Task 3 (a job permit is a place; a recreation counts one attempt for each job on the runtime, test R8), Task 4 (a span is entered at each turn of a call on a shared runtime), Task 6 (`--shared-runtimes`, `--runtime-calls`), Task 10 (the fault tests assert the stated result for the calls of a recreated shared runtime, and that no write session fails) |
-| D. The hybrid, a context for each call on the shared runtimes (`hctx6+2`) | As C, but criterion 1 true. About 64 KiB of JS for each waiting call (45.64 MiB for 512, against 11.36); 1273 slow calls ended against 1536; a load of the bundle for each call (about 90 µs, Task 1 subject 6). A pool of contexts may cut the load cost: not measured | As C, and Task 11's runtime gets a context for each call on the shared runtimes (a map from the call id to its context). With (i), the writer scope can be a state of the call, so `db.transaction` on a shared runtime is possible for criterion 1 (criterion 2 stays false for it) | As C |
-| E. Model (b) | Criterion 2 false: a cut call rolls back writes of other calls (section 9.4: 1 (0–19) for a loop, 2 (2–3) at the memory limit) | The table "If the owner chooses model (b)" of plan 1 | The table "If the owner chose model (b)" of plan 2 |
+| D. The hybrid, a context for each call on the shared runtimes (`hctx6+2`) | As C, but criterion 1 true. About 65 KiB of JS for each waiting call (46.11 MiB for 512, against 11.48); about 124 µs more thread time for each call on a shared runtime (a new context and a load of the bundle), so 3.3 times fewer short calls on 2 shared runtimes (11,242/s against 36,987/s). A pool of contexts may cut the load cost: not measured | As C, and Task 11's runtime gets a context for each call on the shared runtimes (a map from the call id to its context). With (i), the writer scope can be a state of the call, so `db.transaction` on a shared runtime is possible for criterion 1 (criterion 2 stays false for it) | As C |
+| E. Model (b) | Criterion 2 false: a cut call rolls back writes of other calls (section 9.4: 19 for a loop that runs to its limit, 2 (2–3) at the memory limit). Calls that are not write sessions share the threads of the hooks (512 short calls: 83 % of the writes) | The table "If the owner chooses model (b)" of plan 1 | The table "If the owner chose model (b)" of plan 2 |
 
-**For 3b (by reading).** Under C and D, a slow route runs on a shared runtime and holds a place, not a runtime: 512 waiting routes cost about 4 MiB (C) or 38 MiB (D), and no thread. Under A and B, each waiting route holds a runtime (about 0.25 MiB and one thread).
+**For 3b (by reading).** Under C and D, a slow route runs on a shared runtime and holds a place, not a runtime: 512 waiting routes cost about 4 MiB (C) or 39 MiB (D), and no thread. Under A and B, each waiting route holds a runtime (about 0.25 MiB and one thread).
+
+## 10. A finding for the owner: the single writer waits for the disk
+
+**What the first session showed (measured), and why (by reading).** Two runs of subject 4 had about 3.9 s with no write commit, and in the same seconds the jobs took up to 4.8 s. One run of `h6+2` at S = 0 had 10 `server_busy`. The writes and the jobs share only one thing: the writer thread (a job's `db.get` is a command of the writer). 10 is 16 connections less 6 write runtimes: the 6 runtimes were held by write sessions that waited on the writer, and the other 10 writes waited more than 5 s for a runtime.
+
+**The cause (measured with a direct probe).** A Python script with the `sqlite3` module of the machine, on the same machine, with no harness: WAL, one insert and one commit for each row, 20 s for each setting. Other processes used 2.9 cores; the load was 4.9.
+
+| Setting | Commits in 20 s | Commits over 5 ms | Commits over 100 ms | Longest commit |
+|---|---|---|---|---|
+| `synchronous = FULL`, `wal_autocheckpoint = 1000` (SQLite's default) | 344,467 | 22 | 14 | 863 ms |
+| `synchronous = FULL`, `wal_autocheckpoint = 0` (no automatic checkpoint) | 406,925 | 137 | 3 | 495 ms |
+| `synchronous = OFF`, `wal_autocheckpoint = 1000` | 1,974,076 | 0 | 0 | 5 ms |
+
+With `FULL`, a commit waits for the disk, and an automatic checkpoint inside a commit waits for it again. Other disk work of the machine makes these waits long. The CPU gate of the harness does not see disk work. With `OFF`, no commit waited more than 5 ms. The harness now uses `OFF` (section 9.1), and the second session had no stall.
+
+**What it means for the product (by reading; no product code was changed).**
+
+- The product writer (`crates/ferrobase-data/src/database.rs`) uses `synchronous = FULL` by default (the option `wait_for_disk`), with SQLite's automatic checkpoint. So it has the same waits: on this machine, commits up to 0.5 to 0.9 s, and stalls of seconds when other processes use the disk.
+- In each pool model, a write session takes its runtime first and then the writer (spec 8.2, the lock order). While the writer waits for the disk, each write session that holds a runtime waits too. When all runtimes for write sessions are held, a new write waits in the queue, and after 5 s it gets `server_busy` (spec 7.5), although no JS is slow. The first session showed this once (10 `server_busy` with 6 write runtimes).
+- So the 5 s queue limit of spec 7.5 counts the disk's time as well as the time of the hooks. A `server_busy` is then not proof that the pool is too small or that a hook is slow. The log events for `server_busy` should be read with this in mind, and the owner can decide whether the limit, the checkpoint policy (for example a checkpoint off the write path) or the `wait_for_disk` default needs a decision. Under the hybrid, the shared runtimes are not held by write sessions, but their calls still wait for the writer when they write.
