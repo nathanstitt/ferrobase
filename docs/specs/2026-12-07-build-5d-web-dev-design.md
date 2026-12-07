@@ -1,0 +1,569 @@
+# Build pipeline, part 5d: web dev mode: design
+
+Date: 2026-12-07
+Status: draft for review
+Parent: `docs/specs/2026-11-30-ferrobase-design.md`, section 8 ("Dev mode") and section 12. Builds on part 5a (`docs/specs/2026-12-01-build-5a-web-build-design.md`) and on the React Compiler step (`docs/plans/2026-12-06-build-react-compiler.md`).
+
+## 1. Goal
+
+`ferrobase dev` serves an app for development. It watches the files of the app. After a change it builds only what changed, and the open page shows the result without a manual reload: a changed component with React Fast Refresh (its state stays), a changed style with a new stylesheet, and any other change with a full reload. A build error shows in the terminal and in the page, and the next good build removes it. A change of server code or of a schema restarts the data part of the server in the same process.
+
+Part 5d has two stages. Each stage is complete and can ship alone.
+
+| Stage | Contents | Depends on the unproved facts |
+|---|---|---|
+| 1 | The command, the watcher, the incremental rebuild, the dev client with full reload, stylesheet update, the error overlay, the server and schema procedure | U3, U4 (section 22) |
+| 2 | React Fast Refresh | U1, U2, U5 |
+
+Stage 1 is the v1 minimum of the main design. If the spike of stage 2 fails, stage 1 stays and the owner decides.
+
+## 2. Not in part 5d
+
+- Native dev mode, a dev server for phones, dev TLS, a bind address other than the loopback address (part 5e and sub-project 8).
+- A change of `ferrobase serve` or `ferrobase build`. `serve` keeps its full build at start and does not watch.
+- A debugger, a view of the compiled code, an overlay for run-time errors of the app outside a hot update.
+- `import.meta.hot` as a documented API for app code (decision D24).
+- A seed, a reset of the dev database, `ferrobase dev --seed` (sub-project 4).
+- A migration that dev mode writes or applies by itself from a changed `schema.ts` (decision D27).
+- A watch of `node_modules`. A change of the lock file restarts the web engine (section 7); a hand edit in `node_modules` needs a new start.
+- Windows.
+- A disk cache of modules. The only disk cache is the React Compiler cache that exists (`<data>/cache`).
+
+## 3. What exists
+
+Read in the code on 2026-12-07.
+
+- `ferrobase serve` (`crates/ferrobase/src/lib.rs`, `serve`, lines 272 to 386) does one sequence at start: lock the data directory, evaluate the schemas, build and load the server code, build the web app into `<data>/web`, open the database, run the migrations, compare the tables with the schema, add the dev users, listen on `127.0.0.1`. It has no file watch. A source change has no effect until the process starts again, and the new start builds everything again.
+- The web build (`crates/ferrobase-build/src/web.rs`, `bundle`) makes a new `Bundler` for each bundle run and calls `write()`. It has no state between two builds. The only cache is the React Compiler cache on disk (plan of 2026-12-06, D9).
+- The static handler (`crates/ferrobase/src/static_files.rs`) serves an index that is made once from `build.json`.
+- The database (`ferrobase_data::Database`) gets its schema and its hooks at `open`. No function replaces the hooks or the schema of an open database. The hub (`ferrobase_sync::server::Hub`) has no function that closes its sockets.
+- The names in the code that hold "watch" (`CompileWatch`, `tokio::sync::watch`) are not a file watch.
+- Part 5a measured the incremental build of the `rolldown` crate and moved the module cache to this part (5a spec, sections 6 and 11).
+- The spike (Q7) ran `rolldown_dev::DevEngine` with a full reload in a browser, and got HMR patches with React Refresh code on the server side. It built no client runtime.
+
+## 4. Facts
+
+Each fact that the design depends on has a state: **Proved** (by code or a document that was read, or by a probe that ran), or **Not proved** (then section 22 has its spike, and what the design does if it is false). Paths that start with `rolldown`, `oxc_` are in the Cargo registry source (`$HOME/code/vendor/cargo/registry/src/index.crates.io-*/`). "Probe" is a scratch crate that ran on Linux on 2026-12-07 with `rolldown` 1.3.2 (feature `experimental`) and `rolldown_dev` 1.3.2 (feature `testing`), on five small TypeScript files; it is not kept. The first task of the plan writes it again as a kept test.
+
+### Rolldown
+
+| # | Fact | State | Evidence |
+|---|---|---|---|
+| R1 | `Bundler` has `incremental_write(ScanMode)`, `incremental_generate(ScanMode)` and `compute_hmr_update_for_file_changes`, behind the crate feature `experimental` | Proved | `rolldown-1.3.2/src/bundler/impl_bundler_incremental_build.rs:46,53`; `impl_bundler_hmr.rs:28` |
+| R2 | The crate `rolldown_dev` 1.3.2 has a dev engine: one task at a time, an HMR stage, then a rebuild with `RebuildStrategy::Always`; callbacks `on_output`, `on_hmr_updates`, `on_additional_assets`; `skip_write` keeps the output in memory; `watch.enabled: false` turns its own watcher off | Proved | `rolldown_dev-1.3.2/src/dev_engine.rs:67`; `bundling_task.rs:383-387`; `rolldown_dev_common-1.3.2/src/types/dev_options.rs:36-51`, `dev_watch_options.rs:14-39`; probe |
+| R3 | With its watcher off, the engine takes a batch of changed files only through `ensure_task_with_changed_files`, which is behind the crate feature `testing`. The feature builds from crates.io, and the call gives the patch and the output | Proved | `dev_engine.rs:495-524`; probe: a changed file gave `Patch` (seq 1), then the output in `on_output` |
+| R4 | The same bytes again give `HmrUpdate::Noop` | Proved | Probe; `https://github.com/rolldown/rolldown/blob/v1.3.2/internal-docs/hmr/design.md`, principle 6 |
+| R5 | A syntax error gives `Err` in both callbacks with the diagnostic, and `BundleState { last_build_errored: true }`. The fix gives a patch again | Proved | Probe (`PARSE_ERROR`, then `Patch` seq 2) |
+| R6 | The client decides the HMR boundary, not the server. A patch holds `registerGraph` and `registerFactory` calls and no driver code. The push carries `changedIds`, the patch file name and `seq` | Proved | `rolldown-1.3.2/src/hmr/hmr_stage.rs:836-965` ("No driver tail"); `rolldown_common-1.3.2/src/hmr/hmr_patch.rs:4-18`; the design document above |
+| R7 | The Rust layer has no browser runtime of its own. `experimental.dev_mode.implement` is text that the HMR plugin adds to Rolldown's runtime module, after the class `DevRuntime` (a store: graph rows, module cache, factory map). Text with no side effect is removed by tree shaking | Proved | `rolldown_plugin_hmr-1.3.2/src/hmr_plugin.rs:33-48`; `runtime/runtime-extra-dev-common.js:54-399`; `rolldown-1.3.2/src/utils/apply_inner_plugins.rs:41-43`; probe (no `DevRuntime` in the output with an `implement` that is a comment) |
+| R8 | A reference of the client walk exists (MIT): `crates/rolldown_testing/src/hmr-runtime.js` at the tag `v1.3.2`, 215 lines | Proved | Read at `https://raw.githubusercontent.com/rolldown/rolldown/v1.3.2/crates/rolldown_testing/src/hmr-runtime.js` |
+| R9 | In the first chunk and in a factory, each module calls `createModuleHotContext(id)` and `registerModule(id, …)` before its own statements. `import.meta.hot` becomes the hot context of the module. The id is the path relative to `cwd` | Proved | Probe (the output text) |
+| R10 | The server keeps one session for each client: the ship map and a sequence number. The engine has `register_client`, `remove_client` and `notify_payload_delivered(filename)`. The server adds `__rolldown_runtime__.payloadDelivered(<file>)` at the end of each patch and lazy chunk | Proved | `dev_engine.rs:316-353`; the design document, principle 2 |
+| R11 | The engine sends `FullReload` by itself only after a tsconfig change or a lost update. It clears the resolver cache after a create, a delete, a `package.json` change or a failed task | Proved | `rolldown_dev-1.3.2/src/bundling_task.rs:92-101,154-207` |
+| R12 | A changed file maps to its own module and to each module that named it, or a directory above it, as a transform dependency | Proved | `rolldown-1.3.2/src/hmr/hmr_stage.rs:141-163` |
+| R13 | `dev_mode.lazy` compiles a dynamic import on request for one client (`DevEngine::compile_lazy_entry`), with the ship map. A page gets scope-hoisted code only at its start; each lazy route comes as factories. JSON and text modules are broken inside a lazy chunk at this version | Proved (document and code; not run) | `dev_engine.rs:372-451`; `https://github.com/rolldown/rolldown/blob/v1.3.2/internal-docs/lazy-compilation/design.md`, notes 1 to 12 and "Scope" |
+| R14 | `rolldown_fs_watcher` 1.3.2 watches a directory with everything below it, gives batches of `FsEvent { path, kind }` (create, update, delete; files only) to a handler, and never watches a path that an `ignored` pattern matches | Proved (code; not run by us) | `rolldown_fs_watcher-1.3.2/src/watcher.rs:33-74`, `event.rs:5-20`, `config.rs:53-58` |
+
+### Fast Refresh
+
+| # | Fact | State | Evidence |
+|---|---|---|---|
+| F1 | Rolldown's transform takes `jsx.refresh`. The Oxc transform has three options: `refresh_reg` (default `$RefreshReg$`), `refresh_sig` (default `$RefreshSig$`), `emit_full_signatures` | Proved | `oxc_transformer-0.158.0/src/jsx/options.rs:178-204` |
+| F2 | The transform adds `var _c; … $RefreshReg$(_c, "Name")` at the end of the module, after each statement of the source. It adds `var _s = $RefreshSig$()` at the start. It adds no import, no module id and no `accept` call | Proved | `oxc_transformer-0.158.0/src/jsx/refresh.rs:162-206`; probe |
+| F3 | A statement that the build adds at the end of the source text of a module is the last statement before the `$RefreshReg$` calls, in the first chunk and in a factory. In a factory, the modules that it imports run after `registerModule` of the module itself | Proved | Probe (a line `import.meta.hot.x()` at the end of each file) |
+| F4 | `react-refresh` 0.14.2 is in the example app (a dependency of `react-native` 0.88.0). Its runtime exports `register`, `createSignatureFunctionForTransform`, `performReactRefresh`, `injectIntoGlobalHook`, `isLikelyComponentType` | Proved | `example/node_modules/react-refresh/cjs/react-refresh-runtime.development.js:645-656` (after `pnpm install`) |
+| F5 | React 19.3.0 in development fills the memo cache of a component again with the sentinel when the component function was replaced (`current.type !== workInProgress.type`). Thus Fast Refresh clears the memo cache of React Compiler | Proved | `react-dom@19.3.0`, `cjs/react-dom-client.development.js:8002-8003,8298` |
+| F6 | The vendored React Compiler declares `enable_reset_cache_on_source_file_changes` and no code reads it | Proved | `vendor/oxc_react_compiler/src/react_compiler_hir/environment_config.rs:72,128` (the only two places) |
+| F7 | One 2.24.0 sets up refresh in its own dev entry with `injectIntoGlobalHook` and the two globals. Its client code does not use `import.meta.hot` | Proved | `one/dist/esm/vite/plugins/virtualEntryPlugin.mjs:141-144`; a search of `one/dist/esm` |
+
+### Ferrobase
+
+| # | Fact | State | Evidence |
+|---|---|---|---|
+| B1 | A `Database` that is dropped stops its writer thread, and the same directory opens again in the same process | Proved | `crates/ferrobase-data/src/database.rs:3134-3141`; `crates/ferrobase-data/tests/seq.rs:777-784` |
+| B2 | A client whose socket closes connects again and resumes with deltas when the session is the same | Proved (part 2a, across a process restart) | 2a spec, section 15 |
+| B3 | `ferrobase migrate generate` needs no data directory, so it runs beside a dev server | Proved | `crates/ferrobase/src/main.rs:238-267` (no `--data`) |
+| B4 | One web build of the example app takes 177 ms; an incremental build with one changed file of 300 takes 8.8 ms | Proved (part 5a, macOS arm64) | 5a spec, section 11 |
+
+The facts that are **not proved** are U1 to U10 in section 22.
+
+## 5. The command
+
+```
+ferrobase dev --app <dir> --data <dir> [--port <n>] --insecure-dev-auth [--dev-user <ID[:ROLE]>]…
+              [--no-fast-refresh] [--watch-poll]
+```
+
+- `--app`, `--data`, `--port` (default 8080; 0 is a free port), `--insecure-dev-auth` and `--dev-user` have the meaning that they have for `serve`. `--insecure-dev-auth` is required until part 1c gives authentication (decision D30).
+- `--no-fast-refresh`: a JavaScript change gives a full reload. A style change still gives a stylesheet update.
+- `--watch-poll`: the watcher reads the file system at an interval (for a file system with no change events).
+- No `--prebuilt`, no `--source-maps` (source maps are always on), no `--allow-origin`, no `--host`.
+- React Compiler follows the key `"ferrobase": { "reactCompiler": false }` of `package.json`, as `serve` does. Its cache is `<data>/cache`.
+- The command holds the lock of the data directory, as `serve` does. It writes nothing into the app directory and nothing into `<data>/web`: the web output stays in memory.
+- Exit codes: 0 never (the command runs until a signal), 1 a failure at start that is not a build error of the app (a locked data directory, a port in use), 2 a usage error. A build error of the app at start does not stop the command (section 14).
+
+### Output
+
+Stderr has the log, as `serve`. Stdout has one JSON line for each event. The lines are the event seam for a test and for an agent.
+
+| Event | Fields | When |
+|---|---|---|
+| `ready` | `url`, `seq`, `mode: "dev"`, `session`, `build`, `state` (`ok` or `failed`) | The server listens. Once |
+| `built` | `build`, `changed` (paths relative to the app), `action` (`none`, `css`, `refresh`, `reload`), `durationMs`, `warnings`, `reactCompiler` (the counts for the modules of this build) | A change batch gave a good build |
+| `failed` | `changed`, `errors` (each `{code, message, file?, line?, column?}`, at most 20, and `omittedErrors`) | A change batch gave a build error |
+| `backend` | `state` (`restarted`, `unchanged`, `pending`, `failed`), `schemaVersion`, `message?` | The server procedure of section 15 ended |
+| `applied` | `client`, `build`, `result` (`refresh`, `css`, `none`, `reload`) | A page reported what it did with an update |
+
+`action` in `built` is what the server sent. A page can still change `refresh` into `reload` (section 11); `applied` says what the page did.
+
+## 6. The dev session
+
+One type, `DevSession` (`crates/ferrobase/src/dev/`), owns everything that changes during a run.
+
+| Part | Holds | Changes when |
+|---|---|---|
+| Change source | The watcher (section 7) | Never |
+| Web engine | One `rolldown_dev::DevEngine`, the web plugin, the React Compiler step | A config change makes a new one |
+| Styles | The inputs and the text of the stylesheet | A style input changes |
+| Site | The files of the last good build, in memory | Each good build |
+| Backend | The schemas, the server bundle, the `Database`, the `Hub`, the schema version | Section 15 |
+| Clients | The dev sockets of the pages | A page connects or goes |
+
+The session has one loop. It takes one change batch, does the work for it, sends one message to each page, writes the events, and takes the next batch. Batches that arrive during the work wait in a queue; the loop takes all of them as one batch (section 7). So there is always at most one build, and no timer decides when a build starts.
+
+Three seams let a test wait on an event and never on a time:
+
+1. **The change source** is a trait with one method that gives the next batch. The product uses the watcher. A Rust test uses a channel and sends the batch itself.
+2. **The event stream.** The session sends each event of section 5 to a broadcast channel. The command prints them. A Rust test receives them.
+3. **The page.** The dev client sets `window.__ferrobase_dev__.build` and sends a DOM event `ferrobase:dev` with `{ build, result }` when it has applied a message. A browser test makes its wait before it changes the file.
+
+## 7. The file watcher
+
+### What it watches
+
+- The app directory with everything below it, and the real directory of each package of `<app>/packages` that is a link to a place outside the app.
+- Not watched: `node_modules`, `.git`, each directory that has a `CACHEDIR.TAG`, and the data directory when it is inside the app.
+- The library is `rolldown_fs_watcher` (fact R14): it is already part of the build through `rolldown_dev`, and it maps the events of the operating system to three kinds for files only. A rename is a delete and a create.
+
+### What an event becomes
+
+The watcher gives batches of `(path, kind)`; the kind is `create`, `update` or `delete`. The session merges the batches that wait into one batch, by a pure function:
+
+| First | Then | Result |
+|---|---|---|
+| create | update | create |
+| create | delete | nothing |
+| update | update | update |
+| update | delete | delete |
+| delete | create | update (an editor that saves by rename) |
+
+Then it puts each path into classes, by a second pure function. A path can be in more than one class. A path in no class is dropped, and a batch with no path left gives no event.
+
+| Class | Paths | Work |
+|---|---|---|
+| Config | `package.json`, `pnpm-lock.yaml`, `tsconfig.json`, each `.env*` file in the app root | A new web engine (section 8), then `reload` |
+| Routes | A create or a delete of a `.ts` or `.tsx` file under `app/` | A full build in the same engine, then `reload` |
+| Public | A file under `public/` | The site reads `public/` again, then `reload` |
+| Server | `packages/<p>/schema.ts`, `packages/<p>/server.ts`, each file that the last schema bundles or the last server bundle read, each file of `packages/<p>/migrations/`, a create or a delete of a package directory | Section 15 |
+| Web | Each other file under the watched roots that is not hidden | The web engine gets the path; it ignores a path that is no module |
+| Style | A file under the class-scan directories of Tailwind (5a spec, section 5), a CSS file that the last stylesheet read (`@import` and `url()` targets too) | Section 12 |
+
+A file that a hidden name or a temporary name of an editor gives (`.x.swp`, `x~`, `4913`) is in no class.
+
+### Debounce
+
+- The watcher of the product collects the events of the operating system for a short time before it gives a batch (the debounce of the library; 20 ms). This timer is inside the change source. No other code knows it.
+- The rest is not a timer: the loop takes the batches that wait when the last work ends.
+- A test never sees a timer. A Rust test gives whole batches to the channel source. A test of the real watcher writes a file and waits for the batch that names it. No test asserts how many builds two fast writes give; a test waits for the `built` or `failed` event of a write before it writes again.
+
+## 8. The web engine: the incremental rebuild and the module cache
+
+### The engine
+
+- The engine is `rolldown_dev::DevEngine` 1.3.2, pinned with `=`, with its own watcher off (`watch.enabled: false`), `skip_write: true` and `RebuildStrategy::Always`. The session gives it each batch through `ensure_task_with_changed_files` (fact R3) and waits for the future that the call returns.
+- One task does this (fact R2): the `watchChange` hook; the HMR stage (a patch for each connected page); then the incremental build of the whole output, which the next page load gets.
+- The plugin is the web plugin of part 5a with a dev mode (section 9). The options are those of `web.rs`, with the differences of section 9.
+
+### The module cache
+
+The module cache is the scan cache inside the engine's `Bundler` (fact R1 and 5a spec, section 6). Ferrobase adds no cache of its own for modules.
+
+- **Key:** the resolved id of a module (its canonical absolute path, with its query).
+- **Entry:** the result of `load`, of the plugin's `transform` (React Compiler and the dev footer) and of Rolldown's parse and transform.
+- **An entry is made again** when a batch names its file, or names a file or a directory that the module gave as a transform dependency (fact R12).
+- **The whole cache is dropped** by a full build (a change of the route set, a tsconfig change, a lost update) and by a new engine (a config change).
+- **No content hash.** A file that is written with the same bytes is loaded and transformed again; the engine then drops it from the update because its output is the same (fact R4).
+- **Not in the key:** the options, the env values, the React Compiler setting, the package set. Each of these is in the Config class, which makes a new engine.
+- The cache lives in the memory of the process and ends with it. A new start builds everything; the React Compiler cache on disk makes that start faster.
+
+Two other caches work in dev mode:
+
+- The React Compiler cache on disk, with its key as it is (plan of 2026-12-06, D9). After a change of one file, the step runs for that file only; it is one miss and one new entry. The map flag is in the key, and dev mode makes maps, so the entries of `dev` are other entries than those of `serve`.
+- The stylesheet: the session keeps a digest of the style inputs (the sorted class list, the text of each CSS input, the uniwind options). Equal digest, no work.
+
+### A new engine
+
+A Config change closes the engine and makes a new one from the app as it is now: the env values, the tsconfig, the uniwind detection, the React Compiler setting, the package versions. All pages get `reload`. The cost is one full build (fact B4).
+
+## 9. The dev build
+
+The dev build is the web build of part 5a with these differences. Each is one constant or one branch in `crates/ferrobase-build`; the dev build is a third `Build` beside `Web` and `Native`.
+
+| Topic | Production | Dev |
+|---|---|---|
+| `process.env.NODE_ENV`, `import.meta.env.MODE` | `production` | `development` |
+| `.env` files | `.env`, `.env.production` | `.env`, `.env.development`, `.env.local`, `.env.development.local` (later wins) |
+| Minify | Yes | No |
+| JSX | Automatic runtime | Automatic runtime, `development: true`, `refresh: true` (not with `--no-fast-refresh`) |
+| `experimental` | None | `dev_mode` with `lazy: true` and the dev runtime as `implement`; `incremental_build` |
+| Route imports | A chunk for each route file | A lazy compile for each route file (below) |
+| Source maps | None, or a directory | Always, served ("Source maps" below) |
+| Output | A directory, then `build.json` | Memory; no `build.json`, no build id |
+| Missing export in a dependency | A second bundle run with shims | Shims from the first run; a missing export that app code imports is still an error (fact U4) |
+| File names | Hashed | As Rolldown gives them; every response has `Cache-Control: no-store` |
+| HTML | The entry | The dev shell script, then the entry; a `meta` with the session and the build number |
+
+The read rule, the server-code guard, the env rule (`FERROBASE_PUBLIC_`), the asset rules and the CSS rules of part 5a do not change.
+
+The dev output is not a product. It can hold an absolute path of the machine: the id of a lazy route (fact R13) is the absolute path of its file (decision D31).
+
+### Routes
+
+- With `dev_mode.lazy`, the build does not compile a route file until a page asks for it. A page asks through the runtime (`requestLazy`), and the dev server answers `GET /__ferrobase/dev/lazy?id=<id>&client=<client>` with the modules that this page does not hold, as factories (fact R13).
+- Why not a chunk for each route, as in production: a page that started with build 3 would load the route chunk of build 3 after the route file changed, or would bind a route chunk of build 5 to shared code of build 3. A lazy compile always gives the current code for that page.
+- One's three preload paths are answered by pattern, as `serve` does.
+- A `.json` or `.txt` import is turned into a JavaScript module by the web plugin's `load` hook in dev mode, because Rolldown's own JSON modules are empty inside a lazy chunk at this version (fact R13).
+
+### The dev footer and the preamble
+
+- The web plugin adds one statement at the end of the text of each module that React Compiler would read (app code and package source; the file test of the compiler step, also when the compiler is off): `;import.meta.hot.ferrobaseEnd();`. It adds it after the compiler step, so the cache key of the compiler does not change. The statement comes after the last line of the source, so no source position moves.
+- The virtual entry module gets one new first import in dev mode: the preamble, a virtual module. It imports `react-refresh/runtime` (resolved from the app, then from the directory of `react-native`), calls `injectIntoGlobalHook(window)`, and gives the runtime to the dev runtime. It must run before `react-dom` starts (fact U2).
+- When the app has no `react-refresh`, Fast Refresh is off, the build gives one warning (`fast_refresh_unavailable`), and each JavaScript change is a full reload.
+
+### React Compiler
+
+- The compiler is on in dev mode by the same setting as in `serve` (decision D22). A developer then sees the code that production runs.
+- The order is the order of production: the compiler first, on the source text; then Rolldown's transform, which does TypeScript, JSX and refresh.
+- Fast Refresh and the memo cache: React clears the memo cache of a component whose function was replaced (fact F5). The compiler needs no option for this, and the port has none (fact F6).
+- The step lives as long as its engine. After each task the session takes its tally; the `built` event has the counts of that task.
+- A component that the compiler changed must still keep its state through a hot update, and must still be memoized after it (test 10 of section 18).
+
+### Source maps
+
+- Every chunk, every patch and every lazy chunk has a source map with the source text. The site serves the map of a chunk at `/assets/<file>.map`, of a patch and a lazy chunk at `/__ferrobase/dev/payload/<file>.map`.
+- The names of the sources are relative to the app, by the function of part 5a (`map_source_name`).
+- The stylesheet has its map, as with `serve --source-maps`.
+- The chain through React Compiler is the one of the web build (plan of 2026-12-06, D12). A test checks one position in a patch (fact U9).
+
+## 10. What goes to the browser
+
+For each batch the session sends at most one message to each page. The rules, in order; the first rule that matches wins.
+
+| # | Condition | Message | `action` |
+|---|---|---|---|
+| 1 | The web task or the styles step failed | `error` (kind `build`) | (event `failed`) |
+| 2 | The batch has a path of the class Config, Routes or Public | `reload` | `reload` |
+| 3 | The backend started again with another schema version (section 15) | `reload` | `reload` |
+| 4 | The engine gave `FullReload` for this page | `reload` | `reload` |
+| 5 | `--no-fast-refresh`, or Fast Refresh is not available, and the engine gave a patch for this page | `reload` | `reload` |
+| 6 | The engine gave a patch for this page, or the stylesheet changed | `update` with `js`, `css`, or both | `refresh` when it has `js`, else `css` |
+| 7 | Else | Nothing | `none` |
+
+- Rule 1 sends no reload: the page keeps its code and shows the overlay. After a failed batch, the next good batch follows the same rules; the engine sends its patch also when the output is the same as before the error (fact R4, the exception).
+- An `update` with both parts: the page loads the new stylesheet first and applies the JavaScript after the stylesheet has loaded, so a new class is never on the page without its rule.
+- The `action` of the `built` event is the strongest action that any page got (`reload`, then `refresh`, then `css`, then `none`). With no page connected, it is the action that a page would get.
+- A page that connects after the build gets nothing: it loads the current output.
+
+## 11. React Fast Refresh
+
+The page decides, with the walk of Rolldown's design (facts R6 and R8). The server never names a boundary.
+
+### Which module a component belongs to
+
+- The preamble sets `window.$RefreshSig$` to `createSignatureFunctionForTransform` once, and `window.$RefreshReg$` to a function of the dev runtime.
+- The dev runtime keeps one value, the current module. `registerModule(id)` clears it (each module calls it first, fact R9). `ferrobaseEnd()` of a hot context sets it to the id of that context. `$RefreshReg$(type, name)` with a current module calls `register(type, id + " " + name)` and notes the module as a component module; with no current module it does nothing.
+- This is exact because the footer is the last statement before the `$RefreshReg$` calls of the same module (fact F3). A module of `node_modules` has no footer, so its components are never registered.
+
+### The rules
+
+For an `update` with a `js` part:
+
+1. `seq` must be the last `seq` of this page plus 1. Else: reload.
+2. The page loads the patch. A failed load: reload.
+3. For each changed id that this page has executed, walk up. A changed id that the page has not executed is skipped: the page gets its current code when it asks for it.
+4. A module is a **boundary** when one of these is true:
+   - it is a component module in its last run, and each of its exports is a component by `isLikelyComponentType`;
+   - its code called `import.meta.hot.accept()` with no argument or with one function.
+5. A module that is not a boundary gives the walk to each importer that the page has executed (static and dynamic importers). No such importer, an entry module, or an import cycle: reload.
+6. The update set is every module that the walk passed. Each must have a factory in the page. Else: reload.
+7. The page removes the update set from the module cache (each `dispose` callback runs), and runs each boundary; its imports run first.
+8. After a boundary ran again as a component module: when its exports are not all components now, or the names of its exports changed, the walk goes on from it as from a module that is not a boundary (rules 5 to 7).
+9. A module that throws while it runs: the page shows the error in the overlay (kind `update`), and stays as it is. The next update runs the module again.
+10. When `@ferrobase/client` opened a sync connection during rules 7 and 8: reload (below).
+11. Else the page calls `performReactRefresh()` once, and reports `applied` with `refresh`.
+
+A reload in these rules: the page reloads itself, except while it shows a build error; then it waits for the next message.
+
+What the developer sees:
+
+| Change | Result |
+|---|---|
+| The body of a component in a file that exports only components | The component renders again; state stays |
+| The hooks of a component (their order or kind) | React mounts that component again; no reload |
+| A file with a custom hook, a constant or a helper | Each component file that imports it (directly or through other files) runs again; state stays where the hook signatures did not change |
+| A file that exports a component and another value | The files that import it run again; when the walk reaches the entry: reload |
+| The root layout, or a file that the entry imports with no component file between | Reload |
+| The module that opens the sync connection | Reload |
+
+### The sync connection
+
+- A component change runs only component modules again. The module that holds the connection and the collections does not run, so the WebSocket of the app and each live query stay.
+- A change of the module that opens the connection would run it again and open a second connection beside the first one. So `@ferrobase/client` tells the dev runtime when it opens a connection (one call of a global that exists only in dev mode; no effect in production), and an update during which that happens ends in a reload.
+
+## 12. Styles
+
+- The stylesheet is made by the code of part 5a (`tailwind_styles`, `css::bundle_css`): one stylesheet, the same order, the same rules. In dev mode it is not minified.
+- The order of the CSS files comes from the module graph of the engine (`DevEngine::get_module_info`), by the walk that the web plugin does in `build_end` in production.
+- The styles step runs after the web task of a batch when the batch has a Style path, or when the task changed the set of CSS files. It makes the digest of its inputs first (section 8).
+- A new stylesheet has a new name (the hash of its text). The `css` part of `update` carries the new URL. The page adds a `link` for it, waits for its `load` event, and then removes the old `link`.
+- A CSS module in the JavaScript graph is an empty module in dev mode too, so a CSS change gives no JavaScript update.
+- A style error (a syntax error, a missing `url()` target, a version that is not supported) is a build error (rule 1 of section 10).
+- uniwind: the theme artifact and the CSS visitor run again in QuickJS when the CSS entry or a file that it reads changes. The `__reinit` suffix of uniwind's `config.js` follows the options of `package.json`, which is in the Config class.
+
+## 13. The dev client and its transport
+
+### Two parts
+
+| Part | Where | Does |
+|---|---|---|
+| Shell | `/__ferrobase/dev/client.js`, loaded by `index.html` before the entry | The dev socket, the overlay, `reload`, the stylesheet swap, the `ferrobase:dev` event |
+| Runtime | The `implement` text inside the bundle (fact R7) | A subclass of `DevRuntime`: hot contexts, the walk, the Fast Refresh rules, the delivery report |
+
+- Both are plain JavaScript files with JSDoc types, embedded in the binary. No build step makes them, so the build needs no Node. `tsc` checks them in CI.
+- The shell works with no bundle: a first build that fails gives a page with the shell and the overlay only.
+- The runtime uses no `window` and no `document` of its own; it gets the socket, the reload function and the overlay from the shell. Part 5e gives it another shell.
+- The page has the build number and the session id in a `meta` element; the shell reads them.
+
+### The socket
+
+- `GET /__ferrobase/dev/ws`, a WebSocket with JSON text frames. Each frame has `t`.
+- It is not the sync socket (`/ws`), and it shares no code path with it but the origin check. Reasons: the sync socket belongs to the app and its user, it closes when the backend starts again, and it does not exist when the first build failed. The dev socket must live through all three. The sync protocol does not change: no new message, no new version.
+
+| Direction | Frame | Fields |
+|---|---|---|
+| Page to server | `hello` | `client` (a UUID that the shell makes), `session`, `build` |
+| Page to server | `delivered` | `file` (the name of a patch or a lazy chunk that ran) |
+| Page to server | `applied` | `build`, `result` |
+| Server to page | `ready` | `build`, and the current `error` when there is one |
+| Server to page | `update` | `build`, `js?: { url, seq, changedIds }`, `css?: { href }` |
+| Server to page | `reload` | `build`, `reason` |
+| Server to page | `error` | `kind` (`build`, `backend`, `schema`, `update`), `errors` |
+| Server to page | `clear` | `kind` |
+
+- `hello` with another `session`, or with a `build` that is not the current build: the server answers `reload`. A page is then never registered with a state that the server does not know. The session id is random for each start of `ferrobase dev`, so a page of an earlier run reloads.
+- `hello` of the current build registers the page with the engine (`register_client`); a closed socket removes it (`remove_client`).
+- A page that applied each update has the current build: after an `update` it sets its build number to the number of the message.
+- `delivered` calls `notify_payload_delivered`. The server adds the `payloadDelivered` statement to each patch and lazy chunk (fact R10).
+- The shell connects again after a lost socket, with a new client id. Its timers are not part of any test.
+- A frame from a page has at most 64 KiB. A frame with an unknown `t`, or a frame that does not parse, closes the socket. At most 32 dev sockets.
+
+### The other paths
+
+| Path | Answer |
+|---|---|
+| `/__ferrobase/dev/client.js` | The shell |
+| `/__ferrobase/dev/payload/<file>` | A patch of the last 64 patches, by its file name; else 404 |
+| `/__ferrobase/dev/lazy?id=…&client=…` | The lazy chunk of `compile_lazy_entry`; an id that the build does not know is 404, and no file is read for it |
+| Each other path | The site: the files of the last good build, with the rules of `serve` for the fallback and for One's preload paths |
+
+## 14. Errors and the overlay
+
+- A build error has the form of `ferrobase build`: `{code, message, file?, line?, column?}`, with paths relative to the app, and the same codes. The session makes it from Rolldown's diagnostic with the code that exists (`Diagnostic::from_rolldown`).
+- The terminal gets one `error:` line for each error on stderr, and the `failed` event on stdout.
+- Each page gets `error` with the same list. The overlay shows the kind, and for each error the code, the message, the place and up to five lines of the source around it. The page writes each text as text, never as HTML.
+- The overlay of the kinds `build` and `backend` covers the page and cannot be closed: the code on the page is older than the source. The overlay of the kinds `schema` and `update` is a bar that the developer can close.
+- The next good build sends its normal message; the page removes the overlay when it gets `update`, `reload` or `clear`.
+- **A failed build at start.** The server still listens and prints `ready` with `state: "failed"` and the `failed` event. Each page path gives the shell page with the overlay. The first good build sends `reload`.
+- **A failed build later.** The site keeps the files of the last good build. A page that loads then gets that build, and its `ready` frame has the error.
+- A warning is in the `built` event and in the log. It does not show in the page.
+
+## 15. Server code and schema changes
+
+The backend is one value: the compiled schemas, the server bundle, the `Database`, the `Hub` and the schema version. `serve` and `dev` make it with the same function, which is the start sequence of `serve` without the web build and without the listener. The HTTP router of `dev` reads the current backend through one shared pointer, so the listener and the port never change.
+
+A batch with a Server path runs this procedure after its web task:
+
+1. Evaluate the schemas of core and each package, and build and load the server bundle once in a scratch runtime (the checks of `serve`). A failure: `backend failed`, an `error` of the kind `backend` to each page; the running backend stays.
+2. When the compiled schemas, the server bundle and the list of migration files are all equal to those of the running backend: `backend unchanged`. Nothing else happens.
+3. When there is no new migration file: compare the tables with the new schemas on the running database (`check_shape`, a read). A difference: `backend pending`, an `error` of the kind `schema` with the differences and the command `ferrobase migrate generate --app <app> --package <p> --name <name>`; the running backend stays, with the old schema.
+4. Else start the backend again: hold new sync upgrades; close each sync socket with the code 1012 (a new function of the hub); drop the database; open it with the new schemas and the new hooks; run the pending migrations in one transaction; compare the tables; add the dev users; make the new hub; let the held upgrades go on.
+5. A failure in step 4 before the migrations are committed (a migration that fails, an applied migration file that changed): the database is as it was, so the session starts the old backend again; `backend failed` with the message.
+6. A difference between the tables and the schemas after the migrations are committed: no backend can start. `backend failed`; the sync path answers 503; the overlay of the kind `backend` shows the differences. The next Server batch tries again.
+7. Success: `backend restarted` with the schema version. When the version is not the version before: `reload` to each page (rule 3 of section 10). Else the pages get nothing: each sync client connects again and resumes with deltas (fact B2), and the page keeps its state.
+
+What starts again, and what does not:
+
+| Change | Web engine | Backend | Page |
+|---|---|---|---|
+| `packages/<p>/server.ts` or a file that it imports | No (the web build never reads server code) | Starts again | Stays; the sync socket connects again |
+| A rule in `schema.ts` | A hot update of the modules that import the schema | Starts again; the schema version changes | Reload |
+| A field or a collection in `schema.ts`, no migration | A hot update | Stays, with the old schema; `pending` | Stays; a bar names the command |
+| A new migration file | No | Starts again and applies it | Reload when the schema version changed |
+| `packages/<p>/` added or removed | A full build when it has route or client files | Starts again | Reload |
+
+- The procedure never writes a migration, never changes a table outside a migration file, and never reverses a migration.
+- Between step 3 and the new migration, the page can hold a schema that the server does not have. A write of a new field is then refused by the server with its normal error. This is the state that the bar names.
+- `ferrobase migrate generate` and `migrate check` run beside the dev server (fact B3). `migrate down` needs the dev server stopped, as it needs `serve` stopped.
+
+## 16. Limits
+
+- One web task at a time, and one backend procedure at a time; both belong to the one loop.
+- At most 32 dev sockets. The server keeps the last 64 patches; a page that asks for an older one reloads (a failed patch load).
+- The site holds the files of one build. The engine holds each module that a build read since the engine started. A test reports the resident size after 200 changes; it asserts no number (fact U8).
+- No time limit and no memory limit for a dev build. `ferrobase build` has them. Build code in QuickJS keeps its own limits.
+- A change in `node_modules` that the lock file does not show, a change of a package that is a link in `node_modules`, and a change of the Ferrobase binary need a new start.
+- Fast Refresh does not keep state through a change of the entry, of the root layout, or of a file that mixes a component with another export.
+- A page that was open during a restart of `ferrobase dev` reloads when its socket connects again.
+- React Compiler: the counters of the port for the whole process (plan of 2026-12-06, D9) grow with each compile. One compile took at most 1662 steps of a counter whose bound is 2^30, so a dev session does not reach the bound. If it does, the build gives the warning `react_compiler_restart`, as `serve` does.
+
+## 17. Security of the dev server
+
+The dev server gives the source text of the app (source maps, modules that are not minified) to each client that can reach it, and it accepts an unverified user id (`--insecure-dev-auth`). So it must not be reachable from another machine or from a page of another site.
+
+1. **Bind address.** `127.0.0.1` only. There is no flag for another address in part 5d (decision D28).
+2. **Host check.** Each request, also a WebSocket upgrade, must have a `Host` of `localhost`, `127.0.0.1` or `[::1]`, with any port. Else 403. This stops a page that reaches the server through a DNS name that points at the loopback address.
+3. **Origin check.** A WebSocket upgrade of the dev socket with an `Origin` header must have a local origin (the rule of the sync socket: `localhost`, `127.0.0.1`, `[::1]`, any port). Else 403. A request with no `Origin` (not a browser) is let in: a local process can read the files of the app anyway.
+4. **Cross-site requests.** A request with `Sec-Fetch-Site: cross-site` gets 403, for each path. No response has an `Access-Control-Allow-Origin` header.
+5. **The lazy path** takes an id from the page. The engine refuses an id that is not a lazy route of the build, and the read rule of part 5a still judges each file that a compile reads.
+6. **Frames** from a page are small, parsed strictly, and never become a path or a command. `delivered` names a file; a name that the server did not send is ignored.
+7. **The overlay** writes text as text. An error message can hold text of the app.
+8. **No program runs.** The dev server starts no editor, no browser and no other process, and it reads no `vite.config.*`.
+9. The `ready` line has `mode: "dev"`, and the log says at start that the server is for development only.
+
+Decision D29 covers rules 2 to 4.
+
+## 18. Proof
+
+Each bullet becomes a test. No test asserts an upper bound of a time, polls with a deadline, or sleeps. Each test of a hot update also asserts that the page did not reload (a value that the test put on `window` is still there), so a reload cannot pass as a refresh.
+
+- **Pure functions (Rust, `crates/ferrobase`):** the merge table of section 7, each row; the classes of section 7 for each kind of path, with a path in two classes and a path in none; the rules of section 10 as a table over every combination of its conditions; the frames of section 13 to and from JSON; the Host, Origin and `Sec-Fetch-Site` checks, with `localhost.evil.com` and `evil.com:8080`.
+- **The engine facts (Rust, `crates/ferrobase-build/tests/dev_facts.rs`):** the probe of section 4 as a kept test, on the web plugin of the product: facts R3, R4, R5, R9, F2, F3; the `transform` hook runs only for the changed module (U6); a lazy route (U3).
+- **The session (Rust, in process, with the channel source and the event stream):**
+  - a change of a component file gives `built` with `refresh`; a dev socket of the test gets `update` with a patch URL, and the patch has the new text and the delivery statement;
+  - the same bytes give `built` with `none`;
+  - a syntax error gives `failed` with the file, line and column; the fix gives `built`, and the socket gets an update;
+  - a CSS change gives `css` with a new URL, and the new stylesheet has the new rule; a new Tailwind class in a component gives an update with both parts;
+  - a new route file gives `reload`, and the new entry has the route; a deleted route file too;
+  - a change of `.env.development` gives a new engine, `reload`, and the new value in the output; a secret name is still not in the output;
+  - a change of a `public/` file gives `reload` and the new bytes;
+  - a path in no class gives no event (the test sends a second batch and receives its event first);
+  - two batches that wait are one build;
+  - React Compiler: one changed file gives `compiledFiles: 1` and one new cache entry; a second session on the same data directory has cache hits;
+  - 200 changes, one after the other, each with its event; the test prints the resident size.
+- **The watcher (Rust):** a file write, a rename over a file, a delete and a new directory with a file each give a batch that names the file; a write under `node_modules` and under a tagged directory gives no batch before the batch of a later write outside.
+- **The backend (Rust, in process, with a sync client of the test):** a change of `server.ts` gives `backend restarted`, the client's socket closes with 1012, the client resumes with `resumed: true`, and a new write runs the new hook; a `server.ts` that throws at load gives `backend failed` and the old hook still runs; a rule change gives a new schema version and `reload`; a new field with no migration gives `pending`, and a read still works; the migration file then gives `restarted`; an applied migration file that changed gives `failed` and the old backend; equal inputs give `unchanged` and no closed socket.
+- **The dev runtime without a browser (Rust, QuickJS):** the runtime text and real patches of the engine run in QuickJS with a fixture of plain modules: a self-accepting module runs again; a change below it runs the chain; no boundary asks for a reload; an import cycle asks for a reload; a missing factory asks for a reload; a `seq` gap asks for a reload; `dispose` runs for each removed module.
+- **The command (Rust, the binary):** the `ready` line; a file write gives a `built` line; a broken app at start gives `ready` with `failed`, and the page path gives the shell; a request with a `Host` of another name gets 403; a dev socket upgrade with another `Origin` gets 403; a cross-site request gets 403; an unknown lazy id gets 404; the listener is on `127.0.0.1`; no file appears in the app directory.
+- **Browser (Playwright, `e2e/dev.spec.ts`, on a copy of a fixture app):**
+  1. A counter at 3; the text of its component changes; the new text shows and the counter is 3.
+  2. A second `useState` in that component: the counter is 0 again, with no reload.
+  3. A change of a helper module that the component imports: the new value shows, the counter stays.
+  4. A file that exports a component and a constant, imported by a route: the page reloads, and `applied` says `reload`.
+  5. A change of a CSS file, and a new Tailwind class: the computed style changes, the counter stays.
+  6. A syntax error: the overlay names the file and the line; the fix removes it, and the counter stays.
+  7. A start with a broken file: the overlay only; the fix loads the app.
+  8. A new route file: the page reloads, and a link opens the route.
+  9. A change of a module that only a route imports which the page has not opened; then the link: the route shows the new text, with no reload.
+  10. The lab page of React Compiler (`memo.tsx`): after a change of its text, the compiled parent still gives `fixed=1`, and its state stays.
+  11. A change of `server.ts`: the next note has the new title prefix, the page did not reload, and the list is live.
+  12. A rule change in `schema.ts`: the page reloads.
+  13. The page has one sync WebSocket before and after a component change; a change of the module that opens it reloads the page.
+  14. Two tabs get the same update.
+  15. `--no-fast-refresh`: a component change reloads; a CSS change does not.
+  16. A source map: the place of an error that the changed component throws is the line of the source file.
+  Each test asserts that the console has no error that the test did not cause.
+- **CI:** the three Rust targets run the Rust tests; the browser tests run on Linux.
+
+## 19. What part 5e (native dev mode) needs from this part
+
+- **The session** with a second engine for a native bundle. The change source, the merge, the classes, the loop, the event stream, the backend procedure and the error form are not web code. The `built` and `applied` events get a `platform` field then.
+- **The dev socket protocol** as it is. `hello` gets a `platform`; a phone sends the fingerprint of its binary.
+- **The runtime part** of the dev client with another shell: React Native's WebSocket, its reload call and its error screen. The runtime has no DOM code for this reason.
+- **The Fast Refresh rules** of section 11 and the dev footer as they are. React Native sets up `react-refresh` itself, so the native preamble only connects it to the dev runtime.
+- **The dev build as a `Build` value**, so that the native plugin gets its own: the same footer, the same compiler order, and uniwind's native style module made again after a style change.
+- **Not lazy on native:** a native bundle is one chunk (part 5b), so native dev mode builds each route at start.
+- **The security rules as lists.** Part 5e adds a bind address and the names and addresses of the LAN to the Host and Origin lists; the checks do not change.
+- Part 5e must find out by its own spike what a React Native debug binary asks of a dev server. Nothing in this part answers that.
+
+## 20. Decisions made in this spec
+
+`Ruling`: easy to reverse; the owner can veto. `Owner`: hard to reverse, about security, or a product choice (section 21 has each as a question).
+
+| # | Decision | Options | Why this one | Cost if wrong | Mark |
+|---|---|---|---|---|---|
+| D1 | A new command `ferrobase dev`; `serve` does not change | A flag of `serve`; a new command | The main design names the command. `serve` stays a command that never watches and never serves a dev client | A second start path to keep equal; the shared backend function limits that | Ruling |
+| D2 | Two stages: full reload first, then Fast Refresh | One stage | Stage 1 needs no unproved browser fact | A second review | Ruling |
+| D3 | The engine is the crate `rolldown_dev` | `rolldown_dev`; our own loop over `Bundler` | The crate has the state machine, the client sessions, the resolver cache rules and the recovery after an error; the spike and the probe ran it. Our own loop would copy about 1300 lines that change with each Rolldown release | One more crate of Rolldown to pin, with an API that is not stable | Ruling |
+| D4 | The engine's watcher is off; changes go in through the feature `testing` of `rolldown_dev` | The engine's watcher and a second watcher for the other files; the feature; our own loop | One watcher, one merge, one seam for tests. The engine's watcher sees only modules, and has no way to take a batch from a test | The feature is made for Rolldown's tests and can change or go. Then: the engine's watcher for modules and ours for the rest (the session code stays) | Ruling |
+| D5 | The watcher library is `rolldown_fs_watcher` | It; the `notify` crate with our own event map | It is in the build already and has the event map for the three kinds | The same as D3 | Ruling |
+| D6 | Debounce: the library's timer inside the change source, and a queue that the loop empties; no timer in the session | A timer in the session; no debounce | A test can drive the session with no clock. A save of many files is still one build in most cases | A save of many files can be two builds | Ruling |
+| D7 | The module cache is the cache of the engine; no Ferrobase module cache and no disk cache | A cache at the `load` seam; a disk cache | Part 5a measured that the `load` seam saves about 23 % of a build of 15 ms and changes the output for enums; the engine's cache saves the real work | A new start builds everything (177 ms for the example) | Ruling |
+| D8 | `RebuildStrategy::Always`: each change also makes the whole output again | `Always`; `Never` with a build when a page loads | The output, the CSS order and the errors of the whole app are current after each change; the probe ran this path | About twice the work for each change (8.8 ms for 300 modules in part 5a) | Ruling |
+| D9 | A config change makes a new engine | Patch the options of the engine in place | One rule for every option, and no key for the module cache | A full build after a change of `.env` or `package.json` | Ruling |
+| D10 | A change of the route set is a full build and a reload | Make only the virtual entry again | The entry is a virtual module with no file; a full build reads the routes again with no special case | A full build for a new route file | Ruling |
+| D11 | The dev output is in memory | `<data>/web` | No write for each change, and no half-written directory for a page to read | The memory of one build | Ruling |
+| D12 | Routes are lazy compiles in dev mode | A chunk for each route as in production; no code splitting | A page must never run a route chunk of an older build beside newer shared code; Rolldown's dev design uses lazy compiles for this | A feature of Rolldown that we did not run (U3). Then: no code splitting in dev mode | Ruling |
+| D13 | The dev build uses Rolldown's own transform with `jsx.refresh`, not a transform in the plugin | Our own Oxc transform in the `transform` hook, then a wrapper as Vite has it | Dev and production use one transform, with the same tsconfig handling and the same enum rule | Section 11 needs the footer and the current-module rule, which Vite does not have | Ruling |
+| D14 | A boundary is decided in the page from what ran (a component module with only component exports), with no `accept` call in the source | A static `import.meta.hot.accept` that the build adds | The build cannot know before the transform if a file registers a component; Metro decides in the same way | The server's walk has no stop rule, so the first patch of a file can carry each file that imports it (U5). Then: add a static `accept` by an Oxc parse | Ruling |
+| D15 | The module of a component comes from the dev footer and the current-module value | A header and a footer as Vite; a wrapper of the factory | The transform puts the registrations after the last statement and the signature before the first (fact F2), so a header and a footer in the source cannot hold both; the footer needs one statement and fact F3 | A change of the order in a later Oxc or Rolldown breaks the binding; the kept facts test shows it | Ruling |
+| D16 | A change of a file with no component runs the files that import it again, up to the component files | Reload for each file that is not a component file | A custom hook file is the common case, and Metro and Vite do it | A module with a side effect at load runs again. The connection rule covers the one that Ferrobase owns | Owner |
+| D17 | An update during which the client library opens a sync connection ends in a reload | Close the old connection; no rule | Exact, and needs one call in the library | A reload that is not necessary when an app opens a second connection on purpose | Ruling |
+| D18 | `react-refresh` comes from the app's `node_modules` | Embed a copy in the binary | The app has it through `react-native`, at the version that fits its React | An app with no `react-native` has no Fast Refresh (a warning) | Ruling |
+| D19 | The dev client is two plain JavaScript files in the binary | TypeScript with a build step; one file | No Node in the build; the runtime text must be one piece with no import (fact R7) | Types only by JSDoc | Ruling |
+| D20 | An own dev socket, not the sync socket | A channel on the sync socket | Section 13: other lifetime, other owner, and the sync protocol stays as it is | A second WebSocket for each dev page | Ruling |
+| D21 | The stylesheet stays one file with a hashed name; a change swaps the `link` | A style module in the JavaScript graph | The code of part 5a, and a stylesheet is in place before the code that needs it | The whole stylesheet loads again after each style change | Ruling |
+| D22 | React Compiler is on in dev mode by the app's setting | Off in dev mode | The developer runs what production runs; React clears the memo cache after a refresh (fact F5) | A compiler defect shows in dev mode first; the key turns it off | Ruling |
+| D23 | Source maps are always on in dev mode, with the source text | A flag | The server is local, and an error with no source place is of little use | None while the server is local | Ruling |
+| D24 | `import.meta.hot` is not documented for app code; the runtime has `accept()`, `accept(fn)`, `dispose`, `data` and `invalidate` only | A documented API as Vite's | A library can call it; a documented API is a promise to keep through a change of engine | An app that needs `accept` of a dependency has no way | Ruling |
+| D25 | Server code and schema changes start the backend again in the process | A child process; a new function that replaces the hooks of an open database | One path for hooks, rules and migrations; the port and the web engine stay | Each sync client connects again after a `server.ts` change (it resumes with deltas) | Ruling |
+| D26 | Build errors cover the page; a pending schema is a bar | A bar for both | The code on the page is older than the source after a build error. A pending schema is a normal state during a schema change | An overlay in the way of a developer who wants to use the old page | Ruling |
+| D27 | Dev mode never writes or applies a schema change by itself | Apply the schema to the dev database directly | Migrations are the source of truth for the database (main design, section 4). A table that dev mode changed would not match the migration files | One more command for each schema change | Owner |
+| D28 | The dev server binds `127.0.0.1` only, with no flag | A `--host` flag now | Nothing in part 5d needs another address; part 5e decides it with dev TLS | A developer who wants a second device waits for part 5e | Owner |
+| D29 | The Host check, the Origin check, the refusal of cross-site requests, and no CORS header | The Origin check of the sync socket only | The dev server gives out source text and takes an unverified user id | A tool that sends a `Host` of another name gets 403 | Owner |
+| D30 | `dev` needs `--insecure-dev-auth`, as `serve`, until part 1c | `dev` implies it | The flag says what the server does; no command turns authentication off without a word | One more flag to type | Owner |
+| D31 | The dev output can hold absolute paths of the machine | Change the lazy ids to relative ids in the plugin | The dev output never leaves the machine (D28); the ids are Rolldown's | The rule "no absolute path" of the builds has an exception that a reader must know | Owner |
+| D32 | Stdout has one JSON line for each event | Only the `ready` line | A test and an agent wait on a line and never on a time | A contract to keep | Ruling |
+| D33 | `--data` is required; no default directory in the app | A default `<app>/.ferrobase` | A default writes into the app and needs an ignore rule; `ferrobase new app` (sub-project 7) can give both | One more flag to type | Ruling |
+| D34 | A page whose session or build is not the server's reloads at `hello` | Bring the page up to date with patches | The server then never holds a session for a page whose state it does not know | A reload after a lost socket when a build happened in the gap | Ruling |
+
+## 21. Decisions for the owner
+
+1. **D16.** When a file with no component changes (a custom hook, a helper), do the component files that import it run again with their state kept, or does the page reload? Recommendation: run them again, as Metro and Vite do; rule D17 covers the sync connection.
+2. **D27.** Can dev mode change the tables of the dev database from `schema.ts` with no migration file? Recommendation: no; it shows the command and waits for the migration file.
+3. **D28.** Is the loopback address the only bind address in part 5d? Recommendation: yes; part 5e adds the LAN with its own rules.
+4. **D29.** Are the three request checks (Host, Origin, cross-site) and "no CORS header" the rule for the dev server? Recommendation: yes.
+5. **D30.** Must `ferrobase dev` get `--insecure-dev-auth` on the command line until part 1c? Recommendation: yes.
+6. **D31.** Is an absolute path in the dev output accepted? Recommendation: yes, because the output stays on the machine; the README says so.
+
+## 22. Facts that are not proved, and the first tasks of the plan
+
+Each is a task before the task that depends on it. The task records "Proved", "Refuted" or "Changed" here, with the file and line, as parts 5a and 2a did.
+
+| # | Fact | Spike | If it is false |
+|---|---|---|---|
+| U1 | The dev runtime applies a patch in a browser, with One 2.24, React 19.3.0 and `react-refresh` 0.14.2, and a component keeps its state | Write the runtime for the example app; browser test 1 of section 18 | Stage 2 stops; stage 1 (full reload) is the result, and the owner decides |
+| U2 | The preamble runs `injectIntoGlobalHook` before `react-dom` starts, as the first import of the entry in a dev chunk | The same test; a log line in the preamble and one check in the page | Build the refresh runtime as a small script of its own at start, and load it in `index.html` before the entry |
+| U3 | `dev_mode.lazy` works with the web plugin of the product (its `resolve_id` and `load` with a query, the read rule, the asset sink) and with One's route table; a JSON module that the plugin turns into JavaScript works in a lazy chunk | The kept facts test with a lazy route; browser test 9 | No code splitting in dev mode: the entry imports each route file with a static import and gives One a function that returns it |
+| U4 | The web plugin of the product runs under the engine: the virtual entry, the CSS stub modules, the assets, the env report for each task, and one run with shims in which a missing export of app code is still found | The kept facts test on `tests/fixture-routes` | Each part that fails gets its own change in the plugin; a missing export of app code becomes a warning in dev mode, with the error left to `ferrobase build` |
+| U5 | With no static `accept`, the first patch of a shared component in the app of 300 routes is small enough: its size and its time are measured | A number test on the generated app | The build adds `import.meta.hot.accept()` to each file that an Oxc parse finds to register a component (decision D14) |
+| U6 | In a partial scan, the plugin's `transform` hook runs only for the changed modules, and the compiler step can give its tally after each task | A counter in the kept facts test | The `built` event has no compiler counts |
+| U7 | The backend starts again in the process while sync clients are connected: the new hub function closes each socket, the writer thread ends, and each client resumes with deltas | The backend tests of section 18 | A child process for the backend, with the listener in the parent |
+| U8 | The memory of a long session stays in a range that is usable | The test of 200 changes prints the resident size | A new engine after N tasks |
+| U9 | The source map of a patch and of a lazy chunk gives the right source line, also through React Compiler | Browser test 16 | The maps of patches are off, and the README says so |
+| U10 | `rolldown_fs_watcher` keeps `node_modules` out of the watch on Linux and on macOS, and reports a file in a new directory | The watcher tests of section 18, on the three targets | The `notify` crate with our own event map (decision D5) |
+
+## 23. Changes to other documents when this part is built
+
+- The main design, section 8, "Dev mode": the watcher is Ferrobase's change source, not the watcher of `rolldown_dev`; routes are lazy compiles in dev mode; the dev client and its socket exist.
+- The plan of 2026-12-06 (D16) and the README ("Not supported in this version") name part 5e for React Compiler in dev mode and with Fast Refresh. This spec puts it into part 5d.
+- The README gets a section for `ferrobase dev`: the flags, the events, the rules of sections 10 and 11, the security rules, and the limits.
