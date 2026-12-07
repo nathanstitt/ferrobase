@@ -1,32 +1,50 @@
 import { c as _c } from "react/compiler-runtime";
-export function Greeting(t0) {
-  const $ = _c(5);
+// A catch in a `useMemo` callback that gives an element: the element of the catch is memoised on the sentinel only.
+import { useMemo } from 'react';
+export function A(t0) {
+  const $ = _c(7);
   const {
-    name: t1,
-    tags: t2
+    text
   } = t0;
-  const name = t1 === undefined ? "guest" : t1;
+  let t1;
+  ;
+  try {
+    let t3;
+    if ($[0] !== text) {
+      t3 = JSON.parse(text);
+      $[0] = text;
+      $[1] = t3;
+    } else {
+      t3 = $[1];
+    }
+    let t4;
+    if ($[2] !== t3.a) {
+      t4 = <p>{t3.a}</p>;
+      $[2] = t3.a;
+      $[3] = t4;
+    } else {
+      t4 = $[3];
+    }
+    t1 = t4;
+  } catch (t2) {
+    const e = t2;
+    let t3;
+    if ($[4] === Symbol.for("react.memo_cache_sentinel")) {
+      t3 = <p>{e.message}</p>;
+      $[4] = t3;
+    } else {
+      t3 = $[4];
+    }
+    t1 = t3;
+  }
+  const view = t1;
   let t3;
-  if ($[0] !== t2) {
-    t3 = t2 === undefined ? [] : t2;
-    $[0] = t2;
-    $[1] = t3;
+  if ($[5] !== view) {
+    t3 = <div>{view}</div>;
+    $[5] = view;
+    $[6] = t3;
   } else {
-    t3 = $[1];
+    t3 = $[6];
   }
-  const tags = t3;
-  const {
-    length: t4
-  } = tags;
-  const length = t4 === undefined ? 0 : t4;
-  let t5;
-  if ($[2] !== length || $[3] !== name) {
-    t5 = <p>{name} {length}</p>;
-    $[2] = length;
-    $[3] = name;
-    $[4] = t5;
-  } else {
-    t5 = $[4];
-  }
-  return t5;
+  return t3;
 }

@@ -1,31 +1,41 @@
 import { c as _c } from "react/compiler-runtime";
-// The parameter is reassigned in a nested block and rendered through a call outside the memo block. Both compilers
-// test the value in the memo block, so this output is right; the crate declines the function all the same (the
-// rule's cost).
-export function C(t0) {
-  const $ = _c(2);
+// A catch parameter that no nested function uses: the function is compiled.
+export function Parsed(t0) {
+  const $ = _c(7);
   const {
-    run,
-    loud
+    text
   } = t0;
-  ;
-  try {
-    run();
-  } catch (t1) {
-    let e = t1;
-    if (loud) {
-      e = String(e) + "!";
+  let shown;
+  if ($[0] !== text) {
+    ;
+    try {
+      shown = JSON.parse(text).name;
+    } catch (t1) {
+      const error = t1;
+      shown = String(error);
     }
-    const t2 = String(e);
-    let t3;
-    if ($[0] !== t2) {
-      t3 = <p>{t2}</p>;
-      $[0] = t2;
-      $[1] = t3;
-    } else {
-      t3 = $[1];
-    }
-    return t3;
+    $[0] = text;
+    $[1] = shown;
+  } else {
+    shown = $[1];
   }
-  return null;
+  let t1;
+  if ($[2] !== shown) {
+    t1 = () => console.log(shown);
+    $[2] = shown;
+    $[3] = t1;
+  } else {
+    t1 = $[3];
+  }
+  const onClick = t1;
+  let t2;
+  if ($[4] !== onClick || $[5] !== shown) {
+    t2 = <p onClick={onClick}>{shown}</p>;
+    $[4] = onClick;
+    $[5] = shown;
+    $[6] = t2;
+  } else {
+    t2 = $[6];
+  }
+  return t2;
 }

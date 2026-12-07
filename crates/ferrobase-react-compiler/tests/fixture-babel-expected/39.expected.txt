@@ -1,20 +1,25 @@
 import { c as _c } from "react/compiler-runtime";
-import { createContext, useContext } from 'react';
-const Theme = createContext('light');
-export function Themed(t0) {
-  const $ = _c(3);
+// The catch body reassigns its parameter and renders it. Both compilers memoise the element on the sentinel only (a
+// later error shows the first one), so the crate does not compile the function.
+export function C(t0) {
+  const $ = _c(1);
   const {
-    label
+    run
   } = t0;
-  const theme = useContext(Theme);
-  let t1;
-  if ($[0] !== label || $[1] !== theme) {
-    t1 = <p className={theme}>{label}</p>;
-    $[0] = label;
-    $[1] = theme;
-    $[2] = t1;
-  } else {
-    t1 = $[2];
+  ;
+  try {
+    run();
+  } catch (t1) {
+    let e = t1;
+    e = String(e) + "!";
+    let t2;
+    if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+      t2 = <p>{e}</p>;
+      $[0] = t2;
+    } else {
+      t2 = $[0];
+    }
+    return t2;
   }
-  return t1;
+  return null;
 }

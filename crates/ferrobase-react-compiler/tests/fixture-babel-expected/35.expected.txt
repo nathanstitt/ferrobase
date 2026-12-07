@@ -1,5 +1,6 @@
 import { c as _c } from "react/compiler-runtime";
-// A catch parameter that nothing reads, a catch with no parameter, and a catch in a callback: compiled.
+// The catch body reassigns its parameter and reads it later: the derived value is inside the memo block, which is
+// tested on the sentinel only.
 export function C(t0) {
   const $ = _c(1);
   const {
@@ -9,9 +10,12 @@ export function C(t0) {
   try {
     run();
   } catch (t1) {
+    let e = t1;
+    e = String(e) + "!";
     let t2;
     if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-      t2 = <p>failed</p>;
+      const shown = e.toUpperCase();
+      t2 = <p>{shown}</p>;
       $[0] = t2;
     } else {
       t2 = $[0];
@@ -19,49 +23,4 @@ export function C(t0) {
     return t2;
   }
   return null;
-}
-export function D(t0) {
-  const $ = _c(1);
-  const {
-    run
-  } = t0;
-  try {
-    run();
-  } catch {
-    let t1;
-    if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-      t1 = <p>failed</p>;
-      $[0] = t1;
-    } else {
-      t1 = $[0];
-    }
-    return t1;
-  }
-  return null;
-}
-export function E(t0) {
-  const $ = _c(3);
-  const {
-    run,
-    report
-  } = t0;
-  let t1;
-  if ($[0] !== report || $[1] !== run) {
-    const onClick = () => {
-      ;
-      try {
-        run();
-      } catch (t2) {
-        const e = t2;
-        report(e);
-      }
-    };
-    t1 = <p onClick={onClick}>x</p>;
-    $[0] = report;
-    $[1] = run;
-    $[2] = t1;
-  } else {
-    t1 = $[2];
-  }
-  return t1;
 }

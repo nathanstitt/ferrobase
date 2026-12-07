@@ -1,36 +1,32 @@
 import { c as _c } from "react/compiler-runtime";
-export function Badge(t0) {
-  const $ = _c(2);
+export function Greeting(t0) {
+  const $ = _c(5);
   const {
-    level
+    name: t1,
+    tags: t2
   } = t0;
-  enum Size {
-    Small,
-    Large,
-  }
-  const size = level > 1 ? Size.Large : Size.Small;
-  let t1;
-  if ($[0] !== size) {
-    t1 = <span>{size}</span>;
-    $[0] = size;
-    $[1] = t1;
+  const name = t1 === undefined ? "guest" : t1;
+  let t3;
+  if ($[0] !== t2) {
+    t3 = t2 === undefined ? [] : t2;
+    $[0] = t2;
+    $[1] = t3;
   } else {
-    t1 = $[1];
+    t3 = $[1];
   }
-  return t1;
-}
-export function Plain(t0) {
-  const $ = _c(2);
+  const tags = t3;
   const {
-    text
-  } = t0;
-  let t1;
-  if ($[0] !== text) {
-    t1 = <i>{text}</i>;
-    $[0] = text;
-    $[1] = t1;
+    length: t4
+  } = tags;
+  const length = t4 === undefined ? 0 : t4;
+  let t5;
+  if ($[2] !== length || $[3] !== name) {
+    t5 = <p>{name} {length}</p>;
+    $[2] = length;
+    $[3] = name;
+    $[4] = t5;
   } else {
-    t1 = $[1];
+    t5 = $[4];
   }
-  return t1;
+  return t5;
 }

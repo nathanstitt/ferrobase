@@ -22,6 +22,8 @@ const RECORDED: &[(u32, &str)] = &[
     (5, "2ad6bb40d5cfc2463d11e6c18052a308b0c6ddf93c389e812cb36d71360b72d5"),
     // 6: a function whose own body uses a catch parameter is not given to the compiler either.
     (6, "253a6d96100a1bd53270e973ac49bc2debabdfc31b4eccf62ea38682e6417c0c"),
+    // 7: one catch rule: a catch parameter used at any depth in a component or hook.
+    (7, "c37a76ee063d58d5a3dddbc589a204c7f1f96c456f589f6614be19fe10595162"),
 ];
 
 fn crate_dir() -> PathBuf {

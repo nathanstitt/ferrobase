@@ -107,13 +107,13 @@ The line is a log line at the level `warn` (`serve` writes it to its log).
 
 When `--time-limit` (or `--max-memory`, or SIGINT) stops the build, the error ends with `; React Compiler was still compiling <files>`. To fix it, put `"use no memo"` at the top of that file: the compiler then does not read the file. A `"use no memo"` in the function does not help, because the compiler compiles the function and then drops the result. Or turn the compiler off.
 
-**Known differences from the Babel plugin.** CI compares the output with the Babel plugin `babel-plugin-react-compiler` (target `19`) on a corpus (`crates/ferrobase-react-compiler/tests/corpus`; the test `babel_reference`). The last reviewed record (`tests/fixture-babel-expected/counts.json`, 101 files), by the code: 56 files equal, 26 unchanged by both, 2 equal after the reviewed normalisation, and 17 known differences; by the report: 79 equal and 22 known differences (`differences.json`). The known differences:
+**Known differences from the Babel plugin.** CI compares the output with the Babel plugin `babel-plugin-react-compiler` (target `19`) on a corpus (`crates/ferrobase-react-compiler/tests/corpus`; the test `babel_reference`). The last reviewed record (`tests/fixture-babel-expected/counts.json`, 110 files), by the code: 57 files equal, 26 unchanged by both, 1 equal after the reviewed normalisation, and 26 known differences; by the report: 80 equal and 30 known differences (`differences.json`). The known differences:
 
-- A function whose own body uses a `catch` parameter: the plugin compiles it, and the build does not (see "Known limits"). Where the plugin's output reads the parameter in a memo block, that output is wrong (a later error shows the first one); where it does not, the build loses the memoization only.
-
+- A function in which a `catch` parameter is used: the plugin compiles some of them, and the build compiles none (see "Known limits"). Where the plugin's output reads the parameter in a memo block that it tests on the first render only, that output is wrong (a later error shows the first one); else the build loses the memoization only.
+- A function that reads the implicit `arguments` object: the plugin compiles it and memoizes `Array.from(arguments)` on the first render only (a later render with other arguments shows the first ones); the build does not compile it.
 - A `let`, or a recursive local function, inside a `useCallback` or `useMemo` callback: the plugin's dependency check reports a missing dependency for a name that is local to the callback, and skips the function. The build compiles it. Tested in React 19: same behaviour.
 - A state setter called during render with an object literal (`setValue({ id, way })`): the build memoizes the object, and the plugin does not. Tested in React 19: same behaviour.
-- A function whose `catch` parameter is used in a nested function is skipped by both (see "Known limits"), but the reason has another place or category: the plugin gives `Syntax` (a closure assigns the parameter), `Todo` (a destructured parameter) or `Invariant` at the first read in the catch body; the build gives `Invariant` at the first use in a nested function.
+- Where both skip a function for its `catch` parameter, the reason has another place or category: the plugin gives `Syntax` (a closure assigns the parameter), `Todo` (a destructured parameter) or `Invariant` at a read in the catch body; the build gives `Invariant` at the first use of the parameter.
 - A `while` loop that reassigns a variable gets a memo scope of its own (a newer fix of the React source that the port has and the plugin build does not).
 - Inside a `useMemo` callback, a scope with no dependencies is merged into the next scope, with its dependencies.
 - A function with a `using` or `await using` declaration is not compiled. It is in `skipped` with the reason `not compiled; the compiler gave no reason`. The plugin compiles it and drops the disposal; the build keeps `using`, so the code stays correct and only the memoization is lost.
@@ -134,21 +134,20 @@ The example compiles each `.ts` and `.tsx` file (not `.d.ts`, `*.test.*`, `*.spe
 The last result: 2026-12-06, Apple M4 Pro (macOS 27, arm64), a large private app (about 3,900 source files), Ferrobase branch `react-compiler`:
 
 ```text
-{"files":3931,"compiled":2010,"unchanged":1912,"alreadyCompiled":0,"failed":9,"panics":0,"skippedFunctions":403,"wallMs":304}
-{"compiled":2010,"sameCaches":1973,"otherSize":34,"otherCount":3,"unchanged":228,"babelOnly":0,"babelErrors":0,"renamesOnly":22}
+{"files":3931,"compiled":1989,"unchanged":1933,"alreadyCompiled":0,"failed":9,"panics":0,"skippedFunctions":454,"wallMs":348}
+{"compiled":1989,"sameCaches":1930,"otherSize":33,"otherCount":26,"unchanged":228,"babelOnly":2,"babelErrors":0,"renamesOnly":22}
 ```
 
 - The 9 failed files are template files of the app that hold placeholders such as `{{NAME}}`, so they are not TypeScript.
-- The 403 functions that were not compiled, by the compiler's category: `Todo` 191 (155 of them a `yield`), `Refs` 156, `Hooks` 38, `Immutability` 10, `MemoDependencies` 4, `PreserveManualMemo` 3, and `Invariant` 1 (a catch parameter used in a nested function; see "Known limits").
-- `otherSize` 34: one cache has another size. `renamesOnly` 22: the plugin compiled no function, but its renames of names changed the text.
-- `otherCount` 3: each is one of the first two known differences above (a name local to a `useCallback` or `useMemo` callback, and a state setter called with an object literal during render). The script does not read `differences.json`, so it exits `1` for them; check that each file in its list is a known difference.
+- The 454 functions that were not compiled, by the compiler's category: `Todo` 158 (142 of them a `yield`), `Refs` 142, `Invariant` 100 (each a catch parameter; see "Known limits"), `Hooks` 37, `Immutability` 10, `MemoDependencies` 4, `PreserveManualMemo` 3. A function can have more than one reason; the report counts the first.
+- `otherSize` 33: one cache has another size. `renamesOnly` 22: the plugin compiled no function, but its renames of names changed the text.
+- `otherCount` 26 and `babelOnly` 2: 25 of these 28 files have a function that the catch rule declines and the plugin compiles (the first known difference above). The other 3 are the known differences of a name local to a `useCallback` or `useMemo` callback and of a state setter called with an object literal during render. The script does not read `differences.json`, so it exits `1` for them; check that each file in its list is a known difference.
 
 **Known limits.**
 
 - The compiler has three counters for the whole process. A long-lived process (`serve`) can reach their limit and must then restart (`react_compiler_restart`; see "The React Compiler cache").
 - A slow compile cannot be stopped (see "A slow compile").
-- A function whose `catch` parameter is read or written in a nested function (`catch (error) { setLater(() => error) }`) is not optimised: it stays as you wrote it, and `skipped` gives the reason. The compiler port gives wrong output for such a function, and the Babel plugin also does not compile it. To get it optimised, copy the parameter into a `const` in the catch body and use the copy in the nested function.
-- A component or hook whose own body uses a `catch` parameter (`try { … } catch (e) { return <p>{String(e)}</p> }`) is not optimised either, also when the parameter is reassigned or destructured. The compiler does not take a catch parameter as a value that changes between renders: it memoizes the element once, and a later render with another error shows the first error. The Babel plugin compiles such a function with that same wrong output. A `catch` in a callback (an event handler, an effect) is optimised.
+- A component or hook in which a `catch` parameter is used, at any depth (in its body, in a callback, in a `useMemo` callback, in a function declared inside it), is not optimised: it stays as you wrote it, and `skipped` gives the reason. The compiler does not take a catch parameter as a value that changes between renders, so a compiled component can show the first error after a later one; and when a nested function uses the parameter, the compiler port can give code that does not run. The Babel plugin compiles some of these functions with the same stale value. A `catch` with no parameter (`catch { … }`), or a parameter that nothing uses, does not stop the compile. To keep the component optimised, move the `try`/`catch` into a function declared at module level (outside each component and hook) and call that function. Else, accept that the component is not optimised.
 - JSX in a `.js` file: `build` reads a `.js` file as JavaScript with no JSX, as Rolldown does, so JSX there is the error `syntax_error` at its place. `build-native` reads JSX in a `.js` file, as Metro does, and compiles it. Use `.jsx` or `.tsx` for JSX in an app that also builds for web.
 
 **The vendored compiler.** Oxc does not publish `oxc_react_compiler` after 0.143.0, and that version gives no source places inside a compiled function. Thus `vendor/oxc_react_compiler` is a copy of the crate from the Oxc tag `crates_v0.158.0`, the Oxc version of Rolldown, so the build links one Oxc version. The copy has one local change, in `vendor/oxc_react_compiler/LOCAL-CHANGES.patch`: three functions that read the three process-wide counters. They change no behaviour. A test fails when the copy is not the copy that `vendor/oxc_react_compiler/VENDORED.md` records, and a second test proves that the copy is upstream after the patch is reversed. An upgrade is a new copy, as `VENDORED.md` says, and a run of the large-app command above.
@@ -226,7 +225,7 @@ With `--json`, the object `reactCompiler` has these 14 fields, and a 15th when i
 | `cacheMisses` | The files that the build compiled with a cache (`0` with no cache). |
 | `omittedSkipped` | The number of functions that `skipped` leaves out. Only when there are more than 20. |
 
-A file is named relative to the app with `/`. A line and a column count from 1. A column counts characters.
+A file is named relative to the app with `/`. A line and a column count from 1. In the report, a column counts UTF-16 code units, as editors and source maps do: an emoji counts two.
 
 ### Limits
 

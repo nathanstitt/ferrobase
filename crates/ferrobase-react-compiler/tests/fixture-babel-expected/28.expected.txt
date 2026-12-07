@@ -1,27 +1,35 @@
 import { c as _c } from "react/compiler-runtime";
-// The parameter is reassigned and passed to a call; the element does not read it. Right in both compilers; the
-// crate declines the function all the same (the rule's cost).
-export function C(t0) {
-  const $ = _c(1);
+// A function declared inside the component (not a component or a hook): the compiler compiles it as a part of the
+// component.
+export function Panel(t0) {
+  const $ = _c(4);
   const {
-    run,
-    report
+    load
   } = t0;
-  ;
-  try {
-    run();
-  } catch (t1) {
-    let e = t1;
-    e = String(e) + "!";
-    report(e);
-    let t2;
-    if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-      t2 = <p>x</p>;
-      $[0] = t2;
-    } else {
-      t2 = $[0];
-    }
-    return t2;
+  let t1;
+  if ($[0] !== load) {
+    const attempt = function attempt() {
+      ;
+      try {
+        return load();
+      } catch (t2) {
+        const failure = t2;
+        return String(failure);
+      }
+    };
+    t1 = attempt();
+    $[0] = load;
+    $[1] = t1;
+  } else {
+    t1 = $[1];
   }
-  return null;
+  let t2;
+  if ($[2] !== t1) {
+    t2 = <p>{t1}</p>;
+    $[2] = t1;
+    $[3] = t2;
+  } else {
+    t2 = $[3];
+  }
+  return t2;
 }

@@ -1,26 +1,36 @@
 import { c as _c } from "react/compiler-runtime";
-// The catch body reassigns its parameter and reads it later: the derived value is inside the memo block, which is
-// tested on the sentinel only.
-export function C(t0) {
-  const $ = _c(1);
+// An inner component declared inside an outer one: the outer one is the compiled function, and it holds the catch.
+export function Outer(t0) {
+  const $ = _c(3);
   const {
-    run
+    text
   } = t0;
-  ;
-  try {
-    run();
-  } catch (t1) {
-    let e = t1;
-    e = String(e) + "!";
-    let t2;
-    if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-      const shown = e.toUpperCase();
-      t2 = <p>{shown}</p>;
-      $[0] = t2;
-    } else {
-      t2 = $[0];
-    }
-    return t2;
+  let t1;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t1 = function Inner(t2) {
+      const {
+        value
+      } = t2;
+      ;
+      try {
+        return <b>{JSON.parse(value).a}</b>;
+      } catch (t3) {
+        const e = t3;
+        return <b>{String(e)}</b>;
+      }
+    };
+    $[0] = t1;
+  } else {
+    t1 = $[0];
   }
-  return null;
+  const Inner = t1;
+  let t2;
+  if ($[1] !== text) {
+    t2 = <div><Inner value={text} /></div>;
+    $[1] = text;
+    $[2] = t2;
+  } else {
+    t2 = $[2];
+  }
+  return t2;
 }

@@ -51,13 +51,14 @@
 //! A stack overflow in the port or in Oxc is not a panic: it ends the process, and [`compile`] cannot catch
 //! it. The caller must run [`compile`] on a thread with a large enough stack (`tests/stack.rs` measures one).
 //!
-//! **A catch parameter.** The port compiles a function whose `catch` parameter is read or written in a nested
-//! function wrongly: when the catch body assigns the parameter, the output assigns a name that it does not declare.
-//! The Babel plugin does not compile such a function either. And the compiler (port and plugin) does not take a
-//! catch parameter as a value that changes between renders: when the function's own body reads it, a memo block in
-//! the catch body can be tested on the sentinel only, and a later render with another error shows the first one.
-//! [`compile`] does not give either kind of function to the port (`catch_capture.rs`): it stays as the app wrote it,
-//! and the report lists it as skipped (`Invariant`). A catch clause in a callback is compiled.
+//! **A catch parameter.** The compiler (port and plugin) does not take a catch parameter as a value that changes
+//! between renders: a memo block in a catch body (also in a `useMemo` callback or an IIFE, which the compiler
+//! inlines) can be tested on the sentinel only, and a later render with another error shows the first one. And when
+//! a nested function uses the parameter, the port's output can assign a name that it does not declare. [`compile`]
+//! does not give the port a component or hook in which a catch parameter is used at any depth (`catch_capture.rs`):
+//! it stays as the app wrote it, and the report lists it as skipped (`Invariant`). A catch with no parameter, or a
+//! parameter that nothing uses, does not decline; a `try`/`catch` in a function declared at module level keeps the
+//! component that calls it compiled.
 //!
 //! **Slow compiles.** The time of one compile grows very fast with the depth of nested closures. Measurements
 //! (2026-12-06, Apple M4 Pro, the example `corpus` in a release build), for one small component with 20 locals that an
@@ -151,7 +152,7 @@ pub const VENDORED_HASH: &str = recorded_hash(include_str!("../../../vendor/oxc_
 /// Oxc parser and printer). A cache key holds it: a change of that code can change the result for a file while
 /// [`COMPILER_VERSION`] and [`VENDORED_HASH`] stay. The test `tests/wrapper_version.rs` records the hash of those files
 /// for each version, and fails when they change and this number does not.
-pub const WRAPPER_VERSION: u32 = 6;
+pub const WRAPPER_VERSION: u32 = 7;
 /// The `name version` of each package that the output of [`compile`] can depend on, one on each line, sorted: the
 /// closure of this crate's dependencies in `Cargo.lock`, which the build script reads (`build.rs`). A cache key holds
 /// it, so a `cargo update` that changes a crate of the compiler (for example `indexmap` or `rustc-hash`, which can
@@ -874,6 +875,16 @@ pub(crate) mod tests {
         ("crates/ferrobase-react-compiler/tests/corpus/catch-render-read.jsx", (2, 8), "skipped", "compiled"),
         ("crates/ferrobase-react-compiler/tests/corpus/catch-render-reassign.jsx", (3, 8), "skipped", "compiled"),
         ("e2e-native/fixture/app/depfix.tsx", (6, 16), "skipped", "compiled"),
+        ("crates/ferrobase-react-compiler/tests/corpus/catch-handler.jsx", (3, 8), "skipped", "compiled"),
+        ("crates/ferrobase-react-compiler/tests/corpus/catch-helper-inside.jsx", (3, 8), "skipped", "compiled"),
+        ("crates/ferrobase-react-compiler/tests/corpus/catch-iife.jsx", (2, 8), "skipped", "compiled"),
+        ("crates/ferrobase-react-compiler/tests/corpus/catch-inner-component.jsx", (2, 8), "skipped", "compiled"),
+        ("crates/ferrobase-react-compiler/tests/corpus/catch-usecallback.js", (5, 8), "skipped", "compiled"),
+        ("crates/ferrobase-react-compiler/tests/corpus/catch-usememo-jsx.jsx", (4, 8), "skipped", "compiled"),
+        ("crates/ferrobase-react-compiler/tests/corpus/catch-usememo-object.js", (5, 8), "skipped", "compiled"),
+        ("e2e-native/fixture/app/location.tsx", (5, 16), "skipped", "compiled"),
+        // The port does not compile a function that reads the implicit `arguments`; the plugin does, with a stale value.
+        ("crates/ferrobase-react-compiler/tests/corpus/implicit-arguments.js", (3, 8), "skipped", "compiled"),
     ];
 
     /// Babel's groups from its recorded events: `compiled`, `opted-out`, or `skipped` (an error with no

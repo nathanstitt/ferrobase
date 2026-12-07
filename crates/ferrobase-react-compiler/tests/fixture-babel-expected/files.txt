@@ -24,6 +24,11 @@ crates/ferrobase-react-compiler/tests/corpus/catch-capture-nested.tsx
 crates/ferrobase-react-compiler/tests/corpus/catch-capture-reassign.ts
 crates/ferrobase-react-compiler/tests/corpus/catch-capture-shadow.jsx
 crates/ferrobase-react-compiler/tests/corpus/catch-capture.ts
+crates/ferrobase-react-compiler/tests/corpus/catch-handler.jsx
+crates/ferrobase-react-compiler/tests/corpus/catch-helper-inside.jsx
+crates/ferrobase-react-compiler/tests/corpus/catch-iife.jsx
+crates/ferrobase-react-compiler/tests/corpus/catch-inner-component.jsx
+crates/ferrobase-react-compiler/tests/corpus/catch-module-helper.jsx
 crates/ferrobase-react-compiler/tests/corpus/catch-outside-closure.tsx
 crates/ferrobase-react-compiler/tests/corpus/catch-render-call.jsx
 crates/ferrobase-react-compiler/tests/corpus/catch-render-compound.jsx
@@ -33,6 +38,9 @@ crates/ferrobase-react-compiler/tests/corpus/catch-render-nested-block.jsx
 crates/ferrobase-react-compiler/tests/corpus/catch-render-read.jsx
 crates/ferrobase-react-compiler/tests/corpus/catch-render-reassign.jsx
 crates/ferrobase-react-compiler/tests/corpus/catch-unused-parameter.jsx
+crates/ferrobase-react-compiler/tests/corpus/catch-usecallback.js
+crates/ferrobase-react-compiler/tests/corpus/catch-usememo-jsx.jsx
+crates/ferrobase-react-compiler/tests/corpus/catch-usememo-object.js
 crates/ferrobase-react-compiler/tests/corpus/children.tsx
 crates/ferrobase-react-compiler/tests/corpus/conditional-hook.tsx
 crates/ferrobase-react-compiler/tests/corpus/conditional.tsx
@@ -47,6 +55,7 @@ crates/ferrobase-react-compiler/tests/corpus/factory.tsx
 crates/ferrobase-react-compiler/tests/corpus/file-no-memo.tsx
 crates/ferrobase-react-compiler/tests/corpus/flow-suppression.tsx
 crates/ferrobase-react-compiler/tests/corpus/generic.tsx
+crates/ferrobase-react-compiler/tests/corpus/implicit-arguments.js
 crates/ferrobase-react-compiler/tests/corpus/inline-enum.tsx
 crates/ferrobase-react-compiler/tests/corpus/js-component.js
 crates/ferrobase-react-compiler/tests/corpus/js-no-jsx.js

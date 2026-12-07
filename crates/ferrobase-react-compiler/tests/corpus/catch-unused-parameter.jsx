@@ -1,4 +1,4 @@
-// A catch parameter that nothing reads, a catch with no parameter, and a catch in a callback: compiled.
+// A catch parameter that nothing reads, and a catch with no parameter: compiled.
 export function C({ run }) {
     try {
         run()
@@ -15,15 +15,4 @@ export function D({ run }) {
         return <p>failed</p>
     }
     return null
-}
-
-export function E({ run, report }) {
-    const onClick = () => {
-        try {
-            run()
-        } catch (e) {
-            report(e)
-        }
-    }
-    return <p onClick={onClick}>x</p>
 }

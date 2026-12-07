@@ -200,6 +200,30 @@ fn the_readme_names_each_react_compiler_code_and_option() {
     assert!(readme.contains("oxc_react_compiler"), "the README does not name the compiler crate");
 }
 
+/// The README's catch-parameter limit is the rule of `catch_capture.rs` (a use at any depth declines the function),
+/// with the way out that its test proves (`a_catch_in_a_module_level_function_keeps_the_component_compiled`), and
+/// not the copy into a `const`, which does not keep the function compiled
+/// (`a_copy_of_the_catch_parameter_does_not_keep_the_function_compiled`). A column of the report counts UTF-16 code
+/// units (`tests/columns.rs`).
+#[test]
+fn the_readme_states_the_catch_rule_and_the_column_unit() {
+    let readme = std::fs::read_to_string(format!("{ROOT}/README.md")).unwrap();
+    for text in [
+        "A component or hook in which a `catch` parameter is used, at any depth",
+        "move the `try`/`catch` into a function declared at module level (outside each component and hook) and call that function",
+        "In the report, a column counts UTF-16 code units, as editors and source maps do: an emoji counts two.",
+    ] {
+        assert!(readme.contains(text), "the README does not say: {text}");
+    }
+    for text in [
+        "copy the parameter into a `const`",
+        "A `catch` in a callback (an event handler, an effect) is optimised",
+        "A column counts characters.",
+    ] {
+        assert!(!readme.contains(text), "the README still says: {text}");
+    }
+}
+
 /// What the README says of `"use memo"`: in mode `infer`, an opt-in directive makes a function a compile candidate
 /// whatever its name (`is_candidate` in `crates/ferrobase-react-compiler/src/candidates.rs`, and the row
 /// `function x() { 'use memo'; … }` of its table test).

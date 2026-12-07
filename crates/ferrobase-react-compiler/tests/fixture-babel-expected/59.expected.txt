@@ -1,0 +1,36 @@
+import { c as _c } from "react/compiler-runtime";
+export function Badge(t0) {
+  const $ = _c(2);
+  const {
+    level
+  } = t0;
+  enum Size {
+    Small,
+    Large,
+  }
+  const size = level > 1 ? Size.Large : Size.Small;
+  let t1;
+  if ($[0] !== size) {
+    t1 = <span>{size}</span>;
+    $[0] = size;
+    $[1] = t1;
+  } else {
+    t1 = $[1];
+  }
+  return t1;
+}
+export function Plain(t0) {
+  const $ = _c(2);
+  const {
+    text
+  } = t0;
+  let t1;
+  if ($[0] !== text) {
+    t1 = <i>{text}</i>;
+    $[0] = text;
+    $[1] = t1;
+  } else {
+    t1 = $[1];
+  }
+  return t1;
+}

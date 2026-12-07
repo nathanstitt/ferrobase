@@ -1,29 +1,41 @@
 import { c as _c } from "react/compiler-runtime";
-import { useMemo, useState } from 'react';
-export function useToggle(initial) {
-  const $ = _c(3);
-  const [on, setOn] = useState(initial);
-  let t0;
-  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = () => setOn(_temp);
-    $[0] = t0;
-  } else {
-    t0 = $[0];
+// A catch parameter that nothing reads, and a catch with no parameter: compiled.
+export function C(t0) {
+  const $ = _c(1);
+  const {
+    run
+  } = t0;
+  ;
+  try {
+    run();
+  } catch (t1) {
+    let t2;
+    if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+      t2 = <p>failed</p>;
+      $[0] = t2;
+    } else {
+      t2 = $[0];
+    }
+    return t2;
   }
-  let t1;
-  if ($[1] !== on) {
-    t1 = {
-      on,
-      flip: t0
-    };
-    $[1] = on;
-    $[2] = t1;
-  } else {
-    t1 = $[2];
-  }
-  const api = t1;
-  return api;
+  return null;
 }
-function _temp(v) {
-  return !v;
+export function D(t0) {
+  const $ = _c(1);
+  const {
+    run
+  } = t0;
+  try {
+    run();
+  } catch {
+    let t1;
+    if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+      t1 = <p>failed</p>;
+      $[0] = t1;
+    } else {
+      t1 = $[0];
+    }
+    return t1;
+  }
+  return null;
 }

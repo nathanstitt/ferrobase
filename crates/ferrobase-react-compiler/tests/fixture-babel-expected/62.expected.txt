@@ -1,11 +1,37 @@
-import { useSyncExternalStore } from 'react';
-export function useOnline() {
-  return useSyncExternalStore(_temp2, _temp3);
+import { c as _c } from "react/compiler-runtime";
+import { useMemo } from 'react';
+export default function Names(t0) {
+  const $ = _c(6);
+  const {
+    people
+  } = t0;
+  let t1;
+  if ($[0] !== people) {
+    t1 = [...people].sort();
+    $[0] = people;
+    $[1] = t1;
+  } else {
+    t1 = $[1];
+  }
+  const sorted = t1;
+  let t2;
+  if ($[2] !== sorted) {
+    t2 = sorted.map(_temp);
+    $[2] = sorted;
+    $[3] = t2;
+  } else {
+    t2 = $[3];
+  }
+  let t3;
+  if ($[4] !== t2) {
+    t3 = <ul>{t2}</ul>;
+    $[4] = t2;
+    $[5] = t3;
+  } else {
+    t3 = $[5];
+  }
+  return t3;
 }
-function _temp3() {
-  return true;
+function _temp(name) {
+  return <li key={name}>{name}</li>;
 }
-function _temp2() {
-  return _temp;
-}
-function _temp() {}

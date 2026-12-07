@@ -1,25 +1,32 @@
 import { c as _c } from "react/compiler-runtime";
-import Animated, { useAnimatedStyle, useSharedValue } from 'react-native-reanimated';
-export function Box(t0) {
-  const $ = _c(2);
-  const {
-    size
-  } = t0;
-  const width = useSharedValue(size);
-  const style = useAnimatedStyle(() => {
-    "worklet";
-
-    return {
-      width: width.value
-    };
-  });
+import { useReducer } from 'react';
+function reduce(state: number, action: 'up' | 'down') {
+  return action === 'up' ? state + 1 : state - 1;
+}
+export function Stepper() {
+  const $ = _c(4);
+  const [value, dispatch] = useReducer(reduce, 0);
+  let t0;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t0 = <button onClick={() => dispatch("down")}>-</button>;
+    $[0] = t0;
+  } else {
+    t0 = $[0];
+  }
   let t1;
-  if ($[0] !== style) {
-    t1 = <Animated.View style={style} />;
-    $[0] = style;
+  if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
+    t1 = <button onClick={() => dispatch("up")}>+</button>;
     $[1] = t1;
   } else {
     t1 = $[1];
   }
-  return t1;
+  let t2;
+  if ($[2] !== value) {
+    t2 = <div>{t0}{value}{t1}</div>;
+    $[2] = value;
+    $[3] = t2;
+  } else {
+    t2 = $[3];
+  }
+  return t2;
 }

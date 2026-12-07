@@ -341,6 +341,61 @@
             ]
         }
     ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-handler.jsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                3,
+                8
+            ],
+            "name": "C",
+            "memoSlots": 3
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-helper-inside.jsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                3,
+                8
+            ],
+            "name": "Panel",
+            "memoSlots": 4
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-iife.jsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                2,
+                8
+            ],
+            "name": "A",
+            "memoSlots": 5
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-inner-component.jsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                2,
+                8
+            ],
+            "name": "Outer",
+            "memoSlots": 3
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-module-helper.jsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                11,
+                8
+            ],
+            "name": "A",
+            "memoSlots": 4
+        }
+    ],
     "crates/ferrobase-react-compiler/tests/corpus/catch-outside-closure.tsx": [
         {
             "kind": "compiled",
@@ -447,15 +502,39 @@
             ],
             "name": "D",
             "memoSlots": 1
-        },
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-usecallback.js": [
         {
             "kind": "compiled",
             "function": [
-                20,
+                5,
                 8
             ],
-            "name": "E",
+            "name": "useSend",
             "memoSlots": 3
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-usememo-jsx.jsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                4,
+                8
+            ],
+            "name": "A",
+            "memoSlots": 7
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-usememo-object.js": [
+        {
+            "kind": "compiled",
+            "function": [
+                5,
+                8
+            ],
+            "name": "useParsed",
+            "memoSlots": 5
         }
     ],
     "crates/ferrobase-react-compiler/tests/corpus/children.tsx": [
@@ -639,6 +718,17 @@
             ],
             "name": "Picker",
             "memoSlots": 7
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/implicit-arguments.js": [
+        {
+            "kind": "compiled",
+            "function": [
+                3,
+                8
+            ],
+            "name": "List",
+            "memoSlots": 2
         }
     ],
     "crates/ferrobase-react-compiler/tests/corpus/inline-enum.tsx": [

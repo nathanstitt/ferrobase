@@ -1,6 +1,5 @@
 import { c as _c } from "react/compiler-runtime";
-// The catch body reassigns its parameter and renders it. Both compilers memoise the element on the sentinel only (a
-// later error shows the first one), so the crate does not compile the function.
+// A compound assignment of the catch parameter, then a render of it.
 export function C(t0) {
   const $ = _c(1);
   const {
@@ -11,7 +10,7 @@ export function C(t0) {
     run();
   } catch (t1) {
     let e = t1;
-    e = String(e) + "!";
+    e = e + "!";
     let t2;
     if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
       t2 = <p>{e}</p>;

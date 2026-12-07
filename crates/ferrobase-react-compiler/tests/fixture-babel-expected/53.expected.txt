@@ -1,37 +1,30 @@
 import { c as _c } from "react/compiler-runtime";
-import { useMemo } from 'react';
-export default function Names(t0) {
-  const $ = _c(6);
+import { useState } from 'react';
+
+// eslint-disable-next-line react-hooks/rules-of-hooks
+export function Toggle(t0) {
+  const $ = _c(5);
   const {
-    people
+    initial
   } = t0;
+  const [on, setOn] = useState(initial);
   let t1;
-  if ($[0] !== people) {
-    t1 = [...people].sort();
-    $[0] = people;
+  if ($[0] !== on) {
+    t1 = () => setOn(!on);
+    $[0] = on;
     $[1] = t1;
   } else {
     t1 = $[1];
   }
-  const sorted = t1;
-  let t2;
-  if ($[2] !== sorted) {
-    t2 = sorted.map(_temp);
-    $[2] = sorted;
-    $[3] = t2;
-  } else {
-    t2 = $[3];
-  }
+  const t2 = on ? "on" : "off";
   let t3;
-  if ($[4] !== t2) {
-    t3 = <ul>{t2}</ul>;
-    $[4] = t2;
-    $[5] = t3;
+  if ($[2] !== t1 || $[3] !== t2) {
+    t3 = <button onClick={t1}>{t2}</button>;
+    $[2] = t1;
+    $[3] = t2;
+    $[4] = t3;
   } else {
-    t3 = $[5];
+    t3 = $[4];
   }
   return t3;
-}
-function _temp(name) {
-  return <li key={name}>{name}</li>;
 }
