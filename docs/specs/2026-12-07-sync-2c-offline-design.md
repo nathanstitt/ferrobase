@@ -1,0 +1,504 @@
+# Sync, part 2c: offline write queue and local persistence: design
+
+Date: 2026-12-07
+Status: design. Not built. No plan yet.
+Parent: `docs/specs/2026-11-30-ferrobase-design.md`, section 5 ("Writes", "Perhaps Later"). Builds on part 2a (`docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md`, section 9: idempotent writes; section 8: reconnect).
+
+## 1. Goal
+
+A write that the app makes with no connection is stored on the device. It stays on the screen. It survives a reload of the page and a restart of the app. When the connection comes back, the client sends it, and the server applies it one time. A write that the server refuses leaves the screen, and the app learns why. This works on web and on native.
+
+The parent design names `@tanstack/offline-transactions` for this part. This design does not use it (section 4). The owner decides (decision 1).
+
+## 2. Not in part 2c
+
+| Item | Where |
+|---|---|
+| Synced rows on the device (a cold start with no network that shows the lists) | A later part ("local row cache"). Section 15 says what it needs. With 2c, a cold start with no network shows only the queued changes. |
+| An app shell that loads with no network (a service worker on web) | Sub-project 5. A native app has its bundle on the device. |
+| A check of the base version of an offline edit, a merge, a conflict screen | Later. The server keeps its rule: the last write of a field wins (section 16). |
+| RPC calls, channels and Yjs updates made offline | 2d |
+| Sending while the app is closed (Background Sync, native background tasks) | Later |
+| Encryption of the stored queue | 1c can add a key (decision 23) |
+| Access tokens, token refresh while offline | 1c. 2c keeps the `userId` of `hello`. |
+| More than one process of one native app on one queue | Not planned |
+
+## 3. What exists (read in the code on `main`)
+
+- **A write on the client.** `connection.write(ops)` makes a `PendingWrite` with a write key (`newWriteKey`: 16 random bytes as 32 hex characters), an order number and a timer (`client/src/connection.ts`, lines 203 and 278 to 297). The key is the same on every send (line 671). After a reconnect, `ready` sends every write with no answer again, in creation order, before any newer write (lines 1252 to 1259).
+- **The wait limit.** A write waits `MAX_WRITE_WAIT_MS` (60 s) from its creation. Then it rejects with `unknown_outcome` (sent at least once), `offline` (never sent) or `rate_limited` (lines 184 and 699 to 717). All of this state is in memory: a reload loses it.
+- **The order.** Writes reach the server in creation order (the invariant at lines 461 to 466). Several writes can be on the wire at the same time.
+- **The collection handler.** `onInsert`, `onUpdate` and `onDelete` are one function, `persist`. It turns the mutations of the TanStack DB transaction into `WriteOp`s and calls `connection.write` (`client/src/collection.ts`, lines 493 to 515 and 875 to 886). Its promise resolves when the stream reaches the commit's number, and then TanStack DB drops the optimistic state. A reject rolls the optimistic state back.
+- **The write key on the server.** `_writes` has the primary key `(user, key)` and holds the payload hash and the answer. A key with the same hash gets the stored answer. A key with another hash gets `key_reused`. The stored refusals are `rule_denied`, `invalid_row`, `hook_rejected`, `not_found`, `conflict` and `unknown_collection` (`crates/ferrobase-data/src/database.rs`, lines 545, 1253, 1314, 1331 and 3057). `storage` and `hook_timeout` are not stored. The rate check comes before the key check.
+- **Retention.** The trim deletes a key whose `at` (the server's clock at the commit, in ms) is older than the retention (line 1359). The default is 7 days, the minimum is 1 day. `ready.limits.writeKeyRetentionSeconds` tells the client (`crates/ferrobase-sync/src/server.rs`, line 503). A resend after the trim runs the batch again.
+- **The session.** `ready.resumed` is false when the database id, the schema version, the user or the role changed. The client does not see which of them changed.
+- **The protocol version** is 5 (`crates/ferrobase-sync/src/protocol.rs`, line 11).
+
+A branch that is not merged changes the write path. This design reads it as follows (commits `d8eb0aa`, `99859cd`, `e750707`; the id change is from the owner's note, the code was not read):
+
+- A write with no net change makes no commit. Its answer is `ok` with the current sequence number, and its key is stored.
+- An update or a delete of a row that the user cannot read is `not_found`.
+- After a stop that was not clean, the server can have a new database id. Then no session resumes and every client takes snapshots.
+
+## 4. The library does not fit; the queue is part of the client
+
+`@tanstack/offline-transactions` 1.2.1 is the version for the client's pin: its peer range is `@tanstack/db` `^1.0.0-rc.0`, and `1.0.0-rc.1.6` is in that range (fact 1). Its source was read (section 5). It has an outbox, a retry loop, a leader election and a restore of the optimistic state. These parts do not fit Ferrobase:
+
+| # | What the library does | Why it does not fit |
+|---|---|---|
+| 1 | Only a transaction that the app makes with `executor.createOfflineTransaction` or `createOfflineAction` enters the outbox. A `collection.insert()` goes to the collection's `onInsert` and is not stored. | Every screen of every package must change its writes. A write that an author forgets is lost with no error. |
+| 2 | A tab that is not the leader stores nothing. It calls the mutation function directly. | A write made offline in a second tab is lost when that tab closes. |
+| 3 | The order is `createdAt`, a wall clock in milliseconds. After a restart, two entries of one millisecond come in the order of their storage keys (random UUIDs). A clock that goes back changes the order. | Ferrobase gives creation order (2a, section 10). An insert and the update after it can be made in one millisecond. |
+| 4 | One entry runs at a time. The next one starts after the mutation function of the first resolves. | The connection can have many writes on the wire. A long queue would take one round trip for each entry. |
+| 5 | The default retry rule reads the error text: a message that holds `400`, `401`, `403` or `422` is final. | A Ferrobase message can hold such digits. The hook `shouldRetry` can replace the rule, so this alone is not a blocker. |
+| 6 | "Online" is `navigator.onLine` or a visible tab. | The fact that counts is the `ready` of the socket. A custom detector can give it. Not a blocker alone. |
+| 7 | No rule for the age of an entry against the key retention, and no hook before each send. | 2a requires it (section 9 of 2a). |
+| 8 | The IndexedDB adapter turns a failed read into "no entry" (`get` gives null, `keys` gives an empty list), and it uses the default durability. | A failed read at the start must not look like an empty queue. |
+| 9 | No storage adapter for native. | An own adapter is necessary in any case. |
+
+Items 1 to 4 are the blockers. Items 1 and 2 cannot be changed from outside the library. The queue is therefore a module of `@ferrobase/client`. It sits under `connection.write`, where every write passes. From TanStack DB it uses only the calls that the library itself uses to restore optimistic state (fact 11).
+
+What the library would cost if the owner keeps it: section 19.
+
+## 5. Facts
+
+Each fact that the design depends on, and how it is known. "OT" is `@tanstack/offline-transactions` 1.2.1, "DB" is `@tanstack/db` 1.0.0-rc.1.6; both were read from the public npm registry, paths are in the package's `src/`. "MDN" pages are under `https://developer.mozilla.org/en-US/docs/Web/API/`.
+
+| # | Fact | Result | Evidence |
+|---|---|---|---|
+| 1 | OT 1.2.1 accepts DB 1.0.0-rc.1.6 | Proved | OT `package.json` lines 54 to 56 (peer `^1.0.0-rc.0`) and 74 (built against rc.1.5); `semver.satisfies('1.0.0-rc.1.6', '^1.0.0-rc.0')` is true. 1.1.4 and older pin DB 0.15.2 or older. |
+| 2 | Only executor-made transactions are stored | Proved | OT `OfflineExecutor.ts` 389 to 420; `api/OfflineTransaction.ts` 43 to 87 |
+| 3 | The idempotency key is a UUID, or a text that the caller gives; the mutation function gets it. Ferrobase's key rule (16 to 64 characters of `[A-Za-z0-9_-]`) takes both. | Proved | OT `api/OfflineTransaction.ts` 31; `executor/TransactionExecutor.ts` 169 to 172; 2a spec section 9 |
+| 4 | Order by `createdAt`; one entry at a time | Proved | OT `executor/KeyScheduler.ts` 30, 38, 113; `outbox/OutboxManager.ts` 125 |
+| 5 | Retry: no limit; delay `min(1000 × 2^n, 60 000)` ms plus up to 30 %; final by message text; `shouldRetry` replaces the rule | Proved | OT `retry/BackoffCalculator.ts` 9 to 11; `retry/RetryPolicy.ts` 31 to 37; `executor/TransactionExecutor.ts` 193 to 212 |
+| 6 | A tab that is not the leader stores nothing | Proved | OT `OfflineExecutor.ts` 377 and 399 to 411 |
+| 7 | Leader election: Web Locks, else BroadcastChannel, else "always leader" | Proved | OT `OfflineExecutor.ts` 216 to 233 |
+| 8 | Storage adapters: IndexedDB and localStorage only; an adapter is 5 async functions on text | Proved | OT `types.ts` 140 to 146; `OfflineExecutor.ts` 145 to 173; `storage/IndexedDBAdapter.ts` 109 to 121 and 154 to 165 (errors become null and `[]`) |
+| 9 | React Native: an entry point with a NetInfo detector; a custom detector is possible | Proved | OT `react-native/OfflineExecutor.ts` 13; `types.ts` 137 |
+| 10 | No age rule; `beforeRetry` runs only when the outbox loads | Proved | OT `executor/TransactionExecutor.ts` 375 to 376 |
+| 11 | A stored change can show again as optimistic state: `createTransaction`, `applyMutations`, `collection._state.trackTransaction`, `recomputeOptimisticState(true)`, then `commit()` with a mutation function that waits. This works for an insert, and for an update and a delete of a row that the store does not hold. A reject rolls it back. A resolve drops it. A transaction in the state `persisting` is not rolled back when another transaction on the same key fails. | Proved for DB alone, by a probe (4 tests, run on 2026-12-07 with DB rc.1.6, not kept). NOT PROVED with the Ferrobase adapter (key sets, kept rows, views). | DB `transactions.ts` 112 to 131, 412, 567, 640 to 676; `collection/state.ts` 583 and 666 to 674; `collection/mutations.ts` 185 (the form of `globalKey`); OT `executor/TransactionExecutor.ts` 447 to 461 |
+| 12 | TanStack has packages that keep synced rows in SQLite: `@tanstack/db-sqlite-persistence-core`, `browser-` (wa-sqlite and OPFS), `react-native-` (`@op-engineering/op-sqlite` ^15.2.5), `expo-` (`expo-sqlite`). Each has a version 1.0.0-rc.1.6 that pins DB rc.1.6. | Proved that they exist. NOT PROVED that they fit the Ferrobase adapter. Not used in 2c. | npm registry; the README of the core package |
+| 13 | Browser storage is "best-effort" by default: the browser can delete all data of an origin under storage pressure, the least recently used origin first. `navigator.storage.persist()` asks for storage that only the user deletes. Safari deletes data that a script wrote when the origin had no user interaction in 7 days of browser use. Private browsing deletes the data at its end. A full quota gives `QuotaExceededError`. Quotas are a share of the disk (Chromium 60 %, Firefox the smaller of 10 % and 10 GiB, Safari about 60 %). | Proved (documentation) | MDN `Storage_API/Storage_quotas_and_eviction_criteria` |
+| 14 | An IndexedDB transaction takes `durability: "strict"`: the commit is reported after the data is on the storage medium | Proved (documentation). Whether each browser obeys the hint: NOT PROVED. | MDN `IDBTransaction/durability`, `IDBDatabase/transaction` |
+| 15 | Web Locks: a lock has a name in the origin, one holder for an exclusive lock, a queue of requests, and `ifAvailable`. It needs a secure context (`https`, or `localhost`). | Proved (documentation) | MDN `Web_Locks_API` |
+| 16 | A lock that a page holds is released when the page closes or crashes. A page in the back/forward cache or a frozen background page does not keep another page waiting for ever. | NOT PROVED | Spike S3 |
+| 17 | An object store with `autoIncrement` gives keys that grow over all connections of the database | NOT PROVED | Spike S2 |
+| 18 | `BroadcastChannel` reaches every other page of the origin | NOT PROVED (not read today) | Spike S3 |
+| 19 | `@op-engineering/op-sqlite` builds and runs in a Ferrobase native app (React Native 0.88, the native bundles of part 5b) | NOT PROVED | Spike S4 |
+| 20 | React Native has no IndexedDB, no Web Locks and no BroadcastChannel | NOT PROVED (not read). The design uses none of them on native. | — |
+| 21 | The unmerged write path: `ok` with the current number for no net change; `not_found` for a row that the user cannot read; a new database id after a stop that was not clean | The first two: read in the commits. The third: the owner's note. | Section 3 |
+| 22 | Node 25 has a built-in SQLite module that the SQL adapter's tests can use | NOT PROVED (not read). If false: a SQLite package for Node as a dev dependency of the client. | Checked in the first task, with S2 |
+
+### Spikes: the first task of the plan
+
+Each one is a facts test that stays in the suite, as in 2a.
+
+| Spike | What it proves | If it is false |
+|---|---|---|
+| S1 | Fact 11 with the real adapter and the real server: a restored insert, update and delete show; a refusal removes them; `ok` drops them when the stream reaches the number; a kept row of a key set is not lost | The restore replays the ops through `collection.insert`, `update` and `delete` inside a transaction. An update or a delete of a row that the store does not hold then shows nothing until the server answers. |
+| S2 | Fact 17, in Chromium, Firefox and WebKit (Playwright), and facts 13 and 14 as far as a test can see them (a strict transaction completes; a quota error is an event) | The order number comes from one record that each `add` reads and raises in its own transaction. |
+| S3 | Facts 16 and 18: a second page gets the lock of a page that closed, that crashed (Chromium), that navigated away and that the test put in the background | Entries of a dead owner are adopted only when a page starts (the lock is asked with `ifAvailable` then). A page that died while others live waits for the next page load. |
+| S4 | Fact 19: the queue on a simulator: write offline, stop the app, start it, the write is applied one time | The native adapter stores entries through AsyncStorage (one key for each entry, an index key), or the app gives its own `QueueStorage`. The interface of section 8 does not change. |
+
+## 6. The client API
+
+### What the app does
+
+```ts
+import { connect, indexedDbQueue } from '@ferrobase/client'
+
+export const connection = connect({ url, userId, queue: indexedDbQueue() })
+```
+
+On native:
+
+```ts
+import { sqliteQueue } from '@ferrobase/client/sqlite-queue'
+import { open } from '@op-engineering/op-sqlite'
+
+export const connection = connect({ url, userId, queue: sqliteQueue(open) })
+```
+
+That is all. `collection.insert`, `update` and `delete`, a transaction of the app, and a direct `connection.write` are queued.
+
+### What stays the same
+
+- Without `queue`, nothing changes: a write waits 60 s, as in 2a.
+- The collections, the live queries, the optimistic state and `transaction.when('settled')`.
+- The write frame, the write key and the write order.
+
+### What changes with `queue`
+
+- A write has no wait limit. Its promise settles when the server answers, however long that takes. Code that waits for `when('settled')` before it closes a form waits as long as the device is offline. An app closes the form at once and shows the queue's state.
+- `connection.queue` (absent without the option):
+
+```ts
+interface WriteQueue {
+    /** The same object until something changes: it fits `useSyncExternalStore`. */
+    status(): QueueStatus
+    subscribe(listener: () => void): () => void
+    /** The writes that the server refused and that the app did not dismiss, oldest first. */
+    refused(): Promise<RefusedWrite[]>
+    onRefused(listener: (refused: RefusedWrite) => void): () => void
+    dismiss(key: string): Promise<void>
+    /** Removes an entry that is not on the wire now. Its change leaves the screen. */
+    discard(key: string): Promise<void>
+    /** Resolves when the queue holds no entry. For tests and for "all changes saved". */
+    whenIdle(): Promise<void>
+}
+interface QueueStatus {
+    mode: 'persistent' | 'memory'
+    entries: number
+    bytes: number
+    /** Set while the first entry gets a transient refusal again and again (section 9). */
+    stalled: { key: string; code: string; attempts: number } | null
+    /** False when the browser can delete the store under storage pressure (fact 13). Null when unknown. */
+    durable: boolean | null
+}
+interface RefusedWrite {
+    key: string
+    ops: WriteOp[]
+    code: string
+    message: string
+    createdAt: number
+    refusedAt: number
+}
+```
+
+- `connection.signOut(): Promise<void>` closes the connection and deletes the user's store (section 8).
+- `writeMutations(connection)` is a mutation function for `createTransaction`. It sends the mutations of all Ferrobase collections of the transaction as one batch, and it gives the queue what it needs to show them again after a restart. A transaction whose own mutation function calls `connection.write(ops)` is queued too, but after a restart its change is not on the screen until the server answers.
+
+## 7. The queue
+
+### An entry
+
+One entry is one `write` frame: one batch, one server transaction, all or nothing.
+
+| Field | Content |
+|---|---|
+| `n` | The order number. The storage gives it: it grows with each `add`, over all tabs. |
+| `owner` | The connection that sends the entry (section 10). |
+| `key` | The write key: 32 hex characters, made at creation. It never changes. |
+| `ops` | The JSON text of the `ops` of the frame. Every send uses this text, so the server's payload hash is the same on every send. |
+| `mutations` | For each mutation of the transaction: the collection address, the type, the row key, `modified`, `original`, `changes`. JSON. It serves only to show the change again (section 9). Empty for a direct `connection.write`. |
+| `createdAt` | The device's clock, in ms. For display only. No decision reads it. |
+| `sentUnder` | Null until the first send. Then the `ready.time` of the connection that first sent it (the server's clock, section 11). |
+| `bytes` | The length of `ops` and `mutations`. |
+
+### The key
+
+- The idempotency key of the queue IS the write key of 2a. There is one key, not two. The parent design's sentence "the queue sends its own idempotency key as that key" holds: the queue makes the key and keeps it.
+- The key is stored with the entry before the first send. So every send of the entry, before and after a restart, in any tab, carries the same key and the same payload text.
+- The client never makes a new key for an entry. A new key for a write that the server possibly applied would apply it twice.
+
+### Order
+
+- **One owner.** The entries of one owner reach the server in `n` order, which is creation order. Several can be on the wire. The invariant of 2a holds unchanged: no write is on the wire while an earlier write waits to be sent again.
+- **Across collections.** The order is over all collections: the queue is one list for each connection. An insert into `authors` and a later insert into `notes` that names the author arrive in that order.
+- **Across owners** (two live tabs): no order. Each tab has its own socket, as today. At a cold start one owner takes all entries and sends them in `n` order.
+- **A refusal does not stop the queue.** The entries after a refused entry are sent. Each one is decided by the server on its own. An update of a row whose insert was refused gets `not_found`.
+- **An entry is stored before it is sent.** `write` adds the entry with a strict transaction and sends the frame when the add is done. The adds of one owner run in creation order. When the connection is ready, the add stores `sentUnder` with the entry: one storage write for each write.
+
+### Batches and transactions
+
+- A TanStack DB transaction is one entry. The server applies all of its ops or none.
+- A `collection.insert()` outside a transaction is a transaction of its own in TanStack DB: one entry.
+- The queue does not join entries and does not split one. An entry larger than the server's frame limit rejects at creation with `frame_too_large`. The limit comes from the last `ready` (the queue stores it); before the first `ready` it is 1 MiB.
+
+### Limits
+
+`MAX_QUEUE_ENTRIES` (10 000) entries and `MAX_QUEUE_BYTES` (64 MiB). A write above one of them rejects at once with `queue_full`, and its change leaves the screen. At the client's pace (40 frames in a second with the default limits) a full queue takes about 250 s to send.
+
+## 8. Local persistence
+
+### What is stored
+
+The queue, the refused writes (at most `MAX_REFUSED`, 100; the oldest go), and a small record: the limits of the last `ready`. Not the synced rows (decision 4).
+
+### The storage interface
+
+The queue talks to a `QueueStorage`. An app can give its own.
+
+```ts
+interface QueueStorage {
+    /** Opens the store of one server and one user. Deletes the stores of other users of that server (see below). */
+    open(scope: { server: string; user: string }, owner: string): Promise<QueueStore>
+}
+interface QueueStore {
+    /** Takes the entries of every owner that no longer lives, and gives them with the refused writes and the record. */
+    load(): Promise<{ entries: StoredEntry[]; refused: RefusedWrite[]; limits: StoredLimits | null }>
+    /** Resolves with `n` when the entry is on the storage medium. */
+    add(entry: NewEntry): Promise<number>
+    markSent(ns: number[], sentUnder: number): Promise<void>
+    /** Removes the entry. With `refused`, adds the refusal in the same transaction. */
+    settle(n: number, refused: RefusedWrite | null): Promise<void>
+    dismiss(key: string): Promise<void>
+    setLimits(limits: StoredLimits): Promise<void>
+    /** Calls `listener` when this owner got the entries of an owner that died. */
+    onAdopted(listener: (entries: StoredEntry[]) => void): () => void
+    /** Deletes the store. */
+    destroy(): Promise<void>
+    close(): void
+}
+```
+
+A failed read rejects: it never looks like an empty queue.
+
+### Web: IndexedDB
+
+- One database for each scope: `ferrobase-queue-v1:<server>:<user>`. Object stores: `entries` (key `n`, `autoIncrement`), `refused` (key `key`), `meta`.
+- Every write transaction uses `durability: "strict"`.
+- Why not OPFS: SQLite on OPFS needs a WebAssembly build and a worker, and the queue needs three small tables. Why not localStorage: 5 MiB, synchronous, and no transaction over two tabs.
+- The browser can delete the store (fact 13). The client does not call `navigator.storage.persist()`: Firefox asks the user, and that must come from a gesture in the app. `status().durable` tells the app. The README says when to call it.
+- Safari's rule of 7 days (fact 13) can delete a queue that the user did not open for a week. This is a known limit.
+- No `indexedDB` or no `navigator.locks` (private mode in some browsers, an origin that is not secure): the queue runs in `memory` mode and reports `queue_unavailable` one time. Writes then wait with no limit and are lost at a reload.
+
+### Native: SQLite
+
+- `sqliteQueue(open)` takes a small driver: open a file, run a statement, run statements in a transaction, delete the file. The documented binding is `@op-engineering/op-sqlite` (spike S4). The same module can serve the local row cache later (fact 12).
+- One file for each scope, in the app's own data directory. Tables `entries` (`n INTEGER PRIMARY KEY AUTOINCREMENT`), `refused`, `meta`. `journal_mode = WAL`, `synchronous = FULL`.
+- One process, one owner: `load` takes every entry.
+- The SQL of the adapter runs in the test suite against Node's SQLite through the same driver interface, so its logic is proved without a device.
+
+### Size
+
+Section 7 gives the queue's own limits. A storage error on `add` (a full quota) rejects that write with `queue_storage`; the change leaves the screen. The entries that are stored stay.
+
+### A change of the stored format
+
+The format version is in the store's name (`v1`). A client with another version deletes the old store and reports `queue_format` with the count of entries that it dropped. Nothing is live, so no reader of an old format exists. When Ferrobase is live, a new format must read the old entries first (section 15).
+
+### A change of the app's schema
+
+An entry holds wire ops. After an app update the server decides each one: an op that the new schema does not take is `invalid_row` or `unknown_collection`, which are refusals (section 9). A stored change of a collection that the app no longer registers is sent but not shown.
+
+### Sign-out and a change of user
+
+- A store belongs to one server and one user. The client opens only the store of the `userId` of `connect`.
+- `connection.signOut()` closes the connection, rejects the entries that are not answered with `signed_out`, and deletes the store: the entries, the refused writes and the record. The app reads `status().entries` first and asks the user when it is not 0.
+- `connection.close()` keeps the store. The same user gets the entries at the next `connect`.
+- **A change of user deletes.** `open` for user B deletes every store of the same server that belongs to another user, unless a live connection of that user holds it (its lock is held: another account in another tab). The deleted entries are lost. `queue_purged` is reported with the count. So the next user cannot read the rows of the user before, also not with the browser's tools.
+- The stored rows are plain text. A person with access to the device's files or to the browser's tools during a session can read them, as they can read the page.
+
+## 9. Replay at reconnect
+
+### Start
+
+1. `connect` opens the store and calls `load`. The entries come in `n` order.
+2. Each entry becomes a pending write of the connection, in that order, before any write that the app makes after the start.
+3. The change of each entry shows again: for each entry with `mutations`, the client makes one TanStack DB transaction (fact 11), in the state `persisting`. A collection that registers later gets its entries then.
+4. At `ready`, the subscriptions go out first, as today. Then the queue checks the age of each entry that was sent before (section 11), stores `sentUnder` for the entries that go out for the first time (one transaction), and sends all entries in order.
+
+### The answers
+
+| The server's answer | Meaning | The queue | The screen |
+|---|---|---|---|
+| `ok` with a new number | Applied now | Removes the entry at once | The change stays. The optimistic state goes when the stream reaches the number. |
+| `ok` with a stored number | Applied before; the answer was lost | Removes the entry | The change stays. It settles when the resumed subscriptions are in (the carried write of 2a). |
+| `ok` with the current number (no net change) | The rows already had these values | Removes the entry | The optimistic state goes at once. |
+| `rule_denied`, `invalid_row`, `hook_rejected`, `not_found`, `conflict`, `unknown_collection` (new or stored) | The server decided: no | Removes the entry and adds a refused write, in one transaction. Never sends it again. | The change leaves the screen. `onRefused` and the write's promise give the code and the message. |
+| `key_reused` | The stored payload differs. This is a defect or a damaged store. | As a refusal. Never a new key. | As a refusal |
+| `storage`, `hook_timeout` | The server did not run the batch | Keeps the entry. Sends it again with the same key after 1, 2, 5, 10, 30, then every 60 s. The later entries wait behind it. After 3 attempts `status().stalled` is set. | The change stays. The app can show "not saved yet" and offer `discard`. |
+| `rate_limited` | The server did not run the batch | As 2a: again after 1 s, the later entries wait | The change stays |
+| The socket closes before the answer | Not known | Keeps the entry with its `sentUnder`. Sends it again after the next `ready`. | The change stays |
+| The key is no longer kept | The server cannot say this: it would run the batch again | The queue never sends such an entry (section 11). It removes it and adds a refused write with `unknown_outcome`. | The change leaves the screen. The rows from the server show what is true. |
+| `unsupported_protocol`, `unknown_user` | The connection stops | Keeps every entry. A new app version, or `signOut`, decides. | The changes stay until then |
+| The frame is larger than the limit of this server | The limit went down after the entry was made | As a refusal, with `frame_too_large` | As a refusal |
+
+### How optimistic state is rolled back
+
+- A live write: the handler's promise rejects, and TanStack DB rolls the transaction back, as today.
+- A restored write: the restoration transaction's mutation function rejects, with the same result.
+- TanStack DB also rolls back other transactions on the same rows, but only those that are still `pending`. Queued and restored transactions are `persisting`, so they stay (fact 11). The queue cancels no entry by itself. The server decides each one, and the stream brings the result.
+
+### What the user sees
+
+- Offline: each change shows at once and stays, also after a reload.
+- Back online: nothing moves when the server accepts. A refused change disappears.
+- The app shows the count of unsent changes from `status()`, and a list of refused writes from `refused()` until the user dismisses each one. A refusal that comes while no screen listens (at the start) is in that list.
+
+## 10. Multiple tabs
+
+- **Each entry has one owner at a time.** An owner is one connection. It has a random id and holds the Web Lock `ferrobase-queue:<scope>:<owner>` until it closes or its page goes away.
+- **A tab stores and sends its own writes.** Every tab stores its entries in the shared store, so a write of any tab survives. Each tab sends its own entries on its own socket.
+- **Adoption.** At `load`, the store asks for the lock of each other owner that has entries, with `ifAvailable`. A lock that it gets belongs to a dead owner. It moves the entries of all dead owners to itself in one transaction and gives them in `n` order. For each living owner it queues a lock request. When the request is granted, that owner died: the store moves its entries and calls `onAdopted`. The connection shows them and sends them.
+- **New owners.** Each owner posts its id on the `BroadcastChannel` `ferrobase-queue:<scope>` when it opens. The others then queue a request for its lock.
+- **Two tabs that start at the same time:** only one gets the lock of a dead owner. The other waits in the queue of that lock and then finds no entry.
+- There is no leader and no election. No tab waits for another tab to send its write, so a background tab that the browser slows down delays only its own entries.
+- **What the other tabs see.** A tab does not show the unsent changes of another tab. It gets each change from the server after it is applied, as today.
+- **Why not one leader that sends everything:** it gives one order over all tabs, but every write of every tab then waits for the leader's tab, also when that tab is in the background, and the result must come back over a channel. The cost of the choice made: two tabs that are offline at the same time and edit the same row have no order between them.
+- Native: one owner. No lock and no channel.
+
+## 11. Time and ids
+
+- **Ids.** `newId()` makes a ULID from the device's clock and random bytes, online or offline (`client/src/id.ts`). The server checks the form, not the time. An id made offline is valid when it arrives days later. A wrong clock makes ids that sort before or after the ids of other devices; nothing else depends on it.
+- **The server never reads a clock of the client.** A queued write has no time field of its own. Its commit time is the time of the replay. A date field that the app fills holds the device's time.
+- **The age of an entry is measured with the server's clock.** `ready` gets the field `time`: the server's clock in ms. This is protocol version 6 (decision 11).
+  - When an entry goes on the wire for the first time, the queue stores `sentUnder`: the `time` of that connection's `ready`. The entry is never sent before this is stored.
+  - The server can apply that send at or after `sentUnder`. It keeps the key at least until `sentUnder + retention`.
+  - At each `ready`, an entry with `sentUnder` is sent again only when `ready.time < sentUnder + writeKeyRetentionSeconds × 1000 − EXPIRY_MARGIN_MS` (1 hour). Else its key can be gone: the queue removes it with `unknown_outcome`.
+  - An entry that was never sent has no age limit: no key of it can exist, so it cannot be applied twice.
+  - A clock of the device that jumps changes nothing. A clock of the server that goes back only keeps keys longer.
+- An entry reaches this limit only when it was sent, got no answer, and the device then stayed away for the whole retention (7 days by default).
+
+## 12. A change of the database id
+
+The queue does the same as at any reconnect: it sends every entry, with its key, in order. It does not need to know that the id changed.
+
+| The entry | A stop that was not clean | A restore from an older backup (`ferrobase data new-id`) | Another database behind the same URL |
+|---|---|---|---|
+| Never sent | Applied now | Applied now, against the older rows | Applied now |
+| Sent, no answer, and the server kept the commit | The key was stored in the commit's transaction, so it is there: the stored answer | The same, when the backup holds the commit | — |
+| Sent, no answer, and the commit is lost | The key is lost with it: the batch runs now, one time | The same | The batch runs now |
+| Answered `ok`, removed from the queue, and the commit is lost | Lost. The queue no longer holds it. | Lost | — |
+
+- Every entry was made against an older state. That is true for every offline write: other users changed rows in the meantime. The server checks each op against the rows and the rules of now. An update or a delete of a row that is gone is `not_found`; an insert of an id that exists is `conflict`. Both are refusals that the app sees.
+- The client takes snapshots of every subscription first (the subscriptions go out before the writes). The queued changes stay on top of the new rows until the server answers each one.
+- The age rule of section 11 holds across the change: it uses the server's clock, not the database.
+- The alternative, to drop the queue when the id changes, loses the user's work in the common case (a server that stopped without a clean shutdown and has the same data). The client also cannot see the id: `resumed: false` is the same for a new schema or a new role.
+- The last row of the table is a limit of the server's durability, not of the queue. Section 15 says what would close it.
+
+## 13. Limits, constants and error codes
+
+| Name | Value | Where |
+|---|---|---|
+| `PROTOCOL_VERSION` | 6: `ready.time` | `ferrobase-sync` `protocol.rs`, `client/src/protocol.ts` |
+| `MAX_QUEUE_ENTRIES`, `MAX_QUEUE_BYTES` | 10 000, 64 MiB | `client/src/queue.ts` |
+| `MAX_REFUSED` | 100 | `client/src/queue.ts` |
+| `EXPIRY_MARGIN_MS` | 3 600 000 | `client/src/queue.ts` |
+| `TRANSIENT_RETRY_DELAYS_MS` | 1000, 2000, 5000, 10 000, 30 000, 60 000 | `client/src/queue.ts` |
+| `STALLED_AFTER` | 3 attempts | `client/src/queue.ts` |
+| `QUEUE_FORMAT` | 1 | `client/src/queue.ts` |
+| `MAX_WRITE_WAIT_MS` | 60 000, only without `queue` | `client/src/connection.ts` (as before) |
+
+New codes of the client (no new code of the server):
+
+| Code | Given to | Meaning |
+|---|---|---|
+| `queue_full` | The write | The queue holds `MAX_QUEUE_ENTRIES` or `MAX_QUEUE_BYTES` |
+| `queue_storage` | The write | The storage refused the entry (a full quota, a failed transaction) |
+| `signed_out` | The write | `signOut` ended it before the server answered |
+| `discarded` | The write | The app called `discard` |
+| `queue_unavailable` | `onProtocolError`, one time | No usable storage: `memory` mode |
+| `queue_format` | `onProtocolError`, one time | A store of another format was deleted, with the count of entries |
+| `queue_purged` | `onProtocolError`, one time | The stores of other users were deleted, with the count of entries |
+
+`unknown_outcome` gets one more cause with `queue`: an entry that was sent, got no answer, and is older than the key retention. `offline` is no longer given to a write with `queue`.
+
+## 14. Proof
+
+No test asserts an upper bound of elapsed time. No test sleeps or polls with a deadline. A test waits for an event: a frame in the gate, `whenIdle()`, `onRefused`, a status change, a row in the page.
+
+**Unit (vitest; `memoryQueue()` and a storage with faults; the frame gate of `client/tests/frame-gate.ts`)**
+
+- One test for each row of the table in section 9: the frames, the store after it, the status, and what the collection shows.
+- The key and the payload text are the same on the first send, on a resend, and on a send by a new connection over the same storage.
+- Order: 50 writes over two collections made with the socket closed arrive in creation order; a write made after the start goes after the loaded entries; the entries after a refused entry are sent.
+- "Stored before sent": the gate holds the storage's `add`; no `write` frame is on the socket until it resolves.
+- Age: with `ready.time` given by the gate, an entry with `sentUnder` at the limit is not sent and ends as `unknown_outcome`; one below the limit is sent; an entry never sent is sent at any age.
+- Transient refusals: the delays come from a test clock; `stalled` is set after 3; `discard` removes the entry and the change.
+- Limits: entry 10 001, the byte limit, a quota error of the storage, a failed read at `load` (the connection reports it and does not start with an empty queue).
+- `signOut` deletes the store; a `connect` for another user deletes the first user's store and reports `queue_purged`; it does not delete a store whose lock is held.
+- A restart: a connection is dropped with entries in each state (never sent, sent with no answer, answered with the removal not done), and a new one over the same storage ends with each write applied one time.
+- The contract suite of `QueueStorage` runs against the memory store, the SQL adapter (Node's SQLite) and, through Playwright, the IndexedDB adapter in Chromium, Firefox and WebKit.
+
+**Property test (vitest, the real server; the core proof)**
+
+A model makes random steps: a write (insert, update, delete on a small set of ids, by two users, some against a rule that refuses), a cut of the socket, a release, a lost answer, a restart of the client at a random storage step (the storage with faults stops after the k-th operation), a restart of the server, a restart of the server with a new database id. At the end, when `whenIdle()` resolved for each client: (1) the server's rows equal the model's rows, where the model applies the accepted entries of each client in creation order; (2) each entry was accepted one time or refused one time, and each refused one is in `refused()`; (3) each client's collection equals a new client's collection, with no optimistic state left; (4) each store has no entry.
+
+**Server (Rust)**
+
+- `ready` carries `time`; protocol 5 gets `unsupported_protocol`.
+- A write that is sent again after a restart of the server with a new database id: one row, in both cases of section 12 (the commit kept, the commit not there).
+
+**Browser (Playwright, `e2e/offline.spec.ts`)**
+
+`e2e/proxy.ts` gets a mode that holds only new WebSocket connections, so that a reload still loads the page.
+
+1. Alice goes offline, adds a note, edits one, deletes one. Her list shows it. The proxy lets the socket through. Bob's list equals hers. The socket log shows the three `write` frames in order, each one time.
+2. A reload with a queue that is not empty: Alice goes offline, adds two notes, reloads. The notes are on the screen before any socket is open. After the release, Bob sees each one time.
+3. A restart of the browser page: the same with the page closed and a new page in the same browser context.
+4. A lost answer and a reload: the proxy freezes the replies, Alice adds a note, the page reloads, the proxy releases. The new page sends the same key. One row.
+5. A refused replay: Alice edits a note offline; Bob deletes it. After the release, Alice's edit is gone and the app's list of refused writes shows `not_found`.
+6. Two tabs: tab A adds notes offline and closes. Tab B shows them and sends them after the release.
+7. Sign-out: the origin has no queue database after it.
+8. Each test runs with no console error.
+
+**Native:** spike S4 is the proof on a device. The client suite's second run with the globals of React Native covers the queue with the memory store and the SQL adapter.
+
+## 15. What later parts need from it
+
+| Part | What |
+|---|---|
+| 1c (auth) | The store's user is the user of the token. Sign-out calls `signOut()`. A revoked token stops the connection and keeps the queue until the user signs in again or signs out. 1c can give a key to encrypt the store. |
+| 1e (backups) | A restore writes a new database id. The queue then follows section 12. |
+| The write path | A sequence number up to which commits are on disk, in a frame. With it the queue can keep an answered entry until its commit is durable, which closes the last row of section 12. |
+| A base-version check | An op that carries the `_version` that the edit was made on, and a refusal when the row is newer. The queue already keeps `original` for each mutation. |
+| The local row cache | The same scope (server and user), the same sign-out and change-of-user rules, the same SQLite module on native. Its spike: fact 12 with the Ferrobase adapter. |
+| 2d | RPC calls are not queued. Yjs has its own merge of offline updates; it can use `QueueStorage`'s scope and deletion rules. |
+| 5c (bundles) | A new bundle with a new `QUEUE_FORMAT` or a new form of `ops` must read the entries of the old one, once Ferrobase is live. |
+| Sub-project 3 (hooks) | A hook sees an offline write at replay time. `hook_rejected` is a refusal that reaches the user late. |
+
+## 16. Known limits
+
+- An offline update overwrites a newer value of the same field that another user wrote in the meantime. An offline delete removes a row that another user edited. The update holds only the changed fields, so other fields keep their newer values.
+- A cold start with no network shows the queued changes and no synced rows.
+- Two tabs that are offline at the same time have no order between their writes, and one does not show the other's unsent changes.
+- A browser can delete the store (storage pressure, Safari's 7 days, private browsing). The queued writes are then lost with no error.
+- A write that the server answered `ok` and then lost in a stop that was not clean is lost.
+- A change of user deletes the unsent writes of the user before.
+- A refused write can be followed by a later write on the same row that the server accepts. The screen then shows the server's rows.
+- A device that loses power can lose the last entries where the storage does not obey strict durability.
+
+## 17. Decisions
+
+`Ruling`: easy to reverse; the owner can veto. `Owner`: hard to reverse, a matter of security, a protocol or an API that apps depend on, or a product choice.
+
+| # | Decision | Options | Choice | Why | Cost if wrong | Mark |
+|---|---|---|---|---|---|---|
+| 1 | Where the queue is | `@tanstack/offline-transactions` with glue; an own module of the client | An own module | Section 4: the library stores only its own transactions, and nothing in a tab that is not the leader | An own module of about the size of the library's executor to keep; the parent design changes one sentence | Owner |
+| 2 | On or off by default | On; an option of `connect` | The option `queue` | It stores the user's rows on the device | Apps forget the option and stay with 60 s | Owner |
+| 3 | Which writes are queued | Only a new write API; every `connection.write` | Every write | No screen changes, no write can be forgotten | None seen | Ruling |
+| 4 | What is stored | The queue; the queue and the synced rows | The queue and the refused writes | The rows need TanStack's persistence layer under the adapter, which is not proved (fact 12) | A cold start with no network shows no list until the later part | Owner |
+| 5 | Storage on web | IndexedDB; SQLite on OPFS; localStorage | IndexedDB, strict durability | Three small tables, every browser, transactions over tabs | A move to OPFS later is one adapter | Ruling |
+| 6 | Storage on native | SQLite (`op-sqlite`); AsyncStorage; MMKV | SQLite through a small driver | Ordered rows, transactions, and the module that the row cache needs | Spike S4 fails: AsyncStorage adapter | Ruling |
+| 7 | Store, then send | Store first; send and store at the same time | Store first | One invariant: a write on the wire is in the store | One strict storage write before each frame when online | Ruling |
+| 8 | The key and the payload | A new key for the queue; the write key of 2a, stored with the JSON text of the ops | The write key and the text | The same key and the same hash on every send | None seen | Ruling |
+| 9 | The order number | The wall clock; a counter of the storage | The storage's counter | No clock; an order over tabs at a cold start | Spike S2 fails: a counter record | Ruling |
+| 10 | Tabs | One leader sends all; each tab sends its own and the entries of dead tabs | Each tab its own | No write waits for another tab; no channel for results | No order between two tabs that are offline together | Ruling |
+| 11 | The age of an entry | The device's clock with a margin; `ready.time` (protocol 6) | `ready.time` | The server's clock trims the keys; a device clock can jump by days | One field and a protocol version | Owner |
+| 12 | A sent entry past the retention | Send it (possibly twice); drop it as `unknown_outcome` | Drop it | 2a forbids the resend | A change that possibly was applied leaves the screen until the rows come | Ruling |
+| 13 | An entry never sent | An age limit; no limit | No limit | It cannot be applied twice, and it is the user's work | A very old edit is applied late; one constant adds a limit | Ruling |
+| 14 | A new database id | Drop the queue; hold it and ask the app; replay | Replay | The common cause is a stop that was not clean, with the same data; the server checks each op | Old inserts appear in a database that was replaced on purpose | Owner |
+| 15 | A decided refusal | Drop it and reject; also keep it in a list | Drop, roll back, keep in `refused` | After a restart no code holds the promise | 100 small records in the store | Ruling |
+| 16 | A transient refusal | Drop after N attempts; keep and retry | Keep, retry, report `stalled`, let the app `discard` | `storage` on the server must not delete the user's work | One bad entry holds the queue until the app discards it | Ruling |
+| 17 | Entries after a refused entry | Cancel those that depend on it; send all | Send all | The server decides each batch; the client cannot know the rules | A later write is accepted after the screen rolled back | Ruling |
+| 18 | A change of user | Keep the other user's store; delete it | Delete it, and `signOut` deletes the own store | The next user must not read the rows of the user before | Unsent work of a user who did not sign out is lost | Owner |
+| 19 | The limits | None; 10 000 entries and 64 MiB | The limits, `queue_full` | Memory and replay time stay bounded | An app with large offline imports meets the limit | Ruling |
+| 20 | A change of the format | Read old formats; delete | Delete and report | Nothing is live | Must change before the first release | Ruling |
+| 21 | No usable storage | Refuse writes; `memory` mode | `memory` mode, reported one time | The app still works; `status().mode` tells it | A user believes that the changes are stored | Ruling |
+| 22 | `navigator.storage.persist()` | The client calls it; the app calls it | The app | Firefox asks the user; it needs a gesture | Apps do not call it; the store stays best-effort | Ruling |
+| 23 | Plain text in the store | Plain; encrypted | Plain | No key exists before 1c | A person with the device reads unsent rows of a signed-in user | Owner |
+| 24 | How a stored change shows again | Replay the ops through the collection; a restoration transaction in the state `persisting` | The restoration transaction | It shows an update of a row that the store does not hold, and other failures do not roll it back (fact 11) | It uses `collection._state`, which a new TanStack DB version can change; the facts test shows it | Ruling |
+| 25 | When the entry is removed | At `ok`; when the stream reaches the number | At `ok` | The server has it; a crash before the removal gives the stored answer | None seen | Ruling |
+| 26 | The store's name | A hash of the scope; the server URL and the user id as text | The text | No hash function is necessary on native | The user id is readable in the name | Ruling |
+| 27 | The e2e proxy | Playwright's offline mode; a proxy mode for WebSocket only | The proxy mode | A reload must still load the page | The proxy reads the first bytes of a connection | Ruling |
+
+## 18. Questions for the owner
+
+1. The queue as a module of the client, not through `@tanstack/offline-transactions` (decision 1)? Recommendation: yes; section 19 is the other way.
+2. The queue as an option of `connect`, off by default (decision 2)? Recommendation: yes.
+3. 2c stores the queue only, and the synced rows come in a later part (decision 4)? Recommendation: yes.
+4. `ready.time` and protocol version 6 (decision 11)? Recommendation: yes. Without it: the device's clock, and a sent entry ends at half of the retention.
+5. At a new database id the queue replays every entry (decision 14)? Recommendation: yes.
+6. A change of user deletes the store of the user before (decision 18)? Recommendation: yes.
+7. The store is plain text until 1c gives a key (decision 23)? Recommendation: yes.
+
+## 19. If the owner keeps the library
+
+The design then changes as follows. Sections 7 to 12 keep their rules where the library allows them.
+
+- The app writes through `connection.offline.transaction()` and `connection.offline.action()`, which wrap the executor. A plain `collection.insert()` keeps the 60 s of 2a.
+- The executor gets: a storage adapter of Ferrobase (IndexedDB with strict durability and no swallowed errors; SQLite on native); an online detector that follows `ready`; `shouldRetry` by error code; a mutation function that checks the age (section 11) and calls `connection.write` with the library's `idempotencyKey` as the write key; `beforeRetry` that sets each entry's `createdAt` from a stored counter, so that the order survives a restart.
+- Known limits that stay: a write of a tab that is not the leader is not stored; one entry is on the wire at a time; the refused list and `discard` need the library's outbox calls.
+- A first task proves that OT 1.2.1 runs with DB rc.1.6 and the adapter (it was built against rc.1.5).
