@@ -108,8 +108,9 @@ fn delete(collection: &str, name: &str) -> Value {
     json!({"op": "delete", "collection": collection, "id": id(name)})
 }
 
+/// A write of the setup, with full authority: the tests change rows that alice cannot read.
 fn write(server: &TestServer, ops: Value) -> u64 {
-    server.write_as(&alice(), ops).unwrap()
+    server.write_full(ops).unwrap()
 }
 
 /// The row `name` of `collection` as a new snapshot gives it to alice.

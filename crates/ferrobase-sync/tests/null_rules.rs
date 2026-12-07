@@ -18,18 +18,33 @@ fn alice() -> User {
 
 /// One collection, `things`, whose fields can all be null. Each user creates; `rule` is the read rule and the update rule.
 fn schema(rule: &str) -> String {
+    schema_with(rule, rule)
+}
+
+/// `things` with the read rule `read` and the update rule `update`.
+fn schema_with(read: &str, update: &str) -> String {
     format!(
         r#"{{"formatVersion":4,"collections":{{"things":{{"fields":{{
             "owner":{{"type":"text","required":false}},"locked":{{"type":"bool","required":false}},
             "state":{{"type":"text","required":false}},"a":{{"type":"text","required":false}},
             "b":{{"type":"text","required":false}},"title":{{"type":"text","required":false}}}},
-            "indexes":[],"rules":{{"read":{rule},"create":{{}},"update":{rule},"delete":{{}}}}}}}}}}"#
+            "indexes":[],"rules":{{"read":{read},"create":{{}},"update":{update},"delete":{{}}}}}}}}}}"#
     )
 }
 
-/// A server with the rule, and the row `t1`, where each field is null.
+/// A server with the rule as the read rule and the update rule, and the row `t1`, where each field is null.
 async fn serve(rule: &str) -> TestServer {
-    let server = start(&schema(rule), no_hooks()).await;
+    serve_schema(&schema(rule)).await
+}
+
+/// A server where every row is readable and `rule` is the update rule: an update of a row that the user cannot read
+/// is `not_found` (no existence oracle), so the update rule's own answer shows only on a readable row.
+async fn serve_update(rule: &str) -> TestServer {
+    serve_schema(&schema_with("{}", rule)).await
+}
+
+async fn serve_schema(schema: &str) -> TestServer {
+    let server = start(schema, no_hooks()).await;
     server.write_as(&alice(), json!([{"op": "insert", "collection": "notes/things", "row": {"id": test_id("t1")}}])).unwrap();
     server
 }
@@ -72,7 +87,9 @@ async fn each_rule_of_section_4_denies_a_row_with_a_null_field_and_its_rewritten
         let denied = serve(rule).await;
         assert_eq!(readable(&denied).unwrap(), 0, "{name}: the read rule");
         let error = denied.write_as(&alice(), retitle()).unwrap_err();
-        assert!(matches!(error, WriteError::RuleDenied { op: "update", .. }), "{name}: {error:?}");
+        assert!(matches!(error, WriteError::NotFound { .. }), "{name}: a row that the user cannot read: {error:?}");
+        let error = serve_update(rule).await.write_as(&alice(), retitle()).unwrap_err();
+        assert!(matches!(error, WriteError::RuleDenied { op: "update", .. }), "{name}: the update rule: {error:?}");
         let allowed = serve(rewritten).await;
         assert_eq!(readable(&allowed).unwrap(), 1, "{name}: the rewritten read rule");
         allowed.write_as(&alice(), retitle()).unwrap();
@@ -82,8 +99,11 @@ async fn each_rule_of_section_4_denies_a_row_with_a_null_field_and_its_rewritten
 /// The last row of the table: `eq(row.owner, user.id)` denies a row with a null owner, as before the change.
 #[tokio::test]
 async fn eq_with_the_user_denies_a_null_owner_as_before() {
-    let server = serve(r#"{"owner":{"_eq":{"_user":"id"}}}"#).await;
+    let rule = r#"{"owner":{"_eq":{"_user":"id"}}}"#;
+    let server = serve(rule).await;
     assert_eq!(readable(&server).unwrap(), 0);
+    assert!(matches!(server.write_as(&alice(), retitle()).unwrap_err(), WriteError::NotFound { .. }));
+    let server = serve_update(rule).await;
     assert!(matches!(server.write_as(&alice(), retitle()).unwrap_err(), WriteError::RuleDenied { op: "update", .. }));
 }
 

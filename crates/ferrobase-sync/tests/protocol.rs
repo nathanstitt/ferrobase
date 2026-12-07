@@ -931,7 +931,9 @@ async fn a_client_cannot_insert_update_or_delete_a_user() {
     ];
     for (n, ops) in attempts.into_iter().enumerate() {
         let result = alice.write(&format!("w{n}"), ops).await;
-        assert_eq!((result["ok"].clone(), result["error"]["code"].clone()), (json!(false), json!("rule_denied")), "{n}: {result}");
+        // Bob's row is one that alice cannot read: its delete is `not_found` (no existence oracle).
+        let code = if n == 5 { "not_found" } else { "rule_denied" };
+        assert_eq!((result["ok"].clone(), result["error"]["code"].clone()), (json!(false), json!(code)), "{n}: {result}");
     }
     alice.send(json!({"t": "sub", "id": "s1", "collection": "users", "where": null})).await;
     let snapshot = alice.next().await;

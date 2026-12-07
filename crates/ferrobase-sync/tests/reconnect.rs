@@ -76,8 +76,9 @@ fn delete(id: &str) -> Value {
     json!({"op": "delete", "collection": NOTES, "id": id})
 }
 
+/// A write of the setup, with full authority: the tests change rows that alice cannot read.
 fn write(server: &TestServer, ops: Value) -> u64 {
-    server.write_as(&alice(), ops).unwrap()
+    server.write_full(ops).unwrap()
 }
 
 /// Sends a `sub` of `collection` with `where: null` and the keys of `extra`, and returns the answer: the

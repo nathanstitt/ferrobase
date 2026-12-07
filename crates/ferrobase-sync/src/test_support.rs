@@ -129,6 +129,22 @@ impl TestServer {
         self.database.write(user, ops)
     }
 
+    /// Writes a batch with full authority (no rule applies), as [`TestServer::write_as`] otherwise: for the setup of
+    /// a test that is not about rules. A user's update or delete of a row that the user cannot read is `not_found`.
+    ///
+    /// # Panics
+    ///
+    /// When `ops` is not an array of write operations.
+    ///
+    /// # Errors
+    ///
+    /// The write's error, such as `not_found`.
+    pub fn write_full(&self, ops: Value) -> Result<u64, WriteError> {
+        let ops: Vec<crate::protocol::WriteOp> = serde_json::from_value(ops).unwrap();
+        let ops: Vec<Op> = ops.into_iter().map(|op| Op::try_from(op).unwrap()).collect();
+        self.database.write_as(&ferrobase_data::Authority::Full, ops)
+    }
+
     /// The rows of a new snapshot of `address` for `user` with the JSON `filter`, as JSON by `id`: what a
     /// client must hold for that subscription.
     ///
