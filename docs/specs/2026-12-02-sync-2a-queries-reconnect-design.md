@@ -284,6 +284,8 @@ At sequence number N the client held, for the subscription, exactly the rows of 
 
 This holds while sequence numbers only grow. An operator who restores a data directory by hand from an older backup makes them go back, and a client could then get a delta that misses changes. Before the next start, the operator runs `ferrobase data new-id --data <dir>` (refused while a server holds the directory): it writes a new random database id, so that every session fingerprint changes and every reconnect gets snapshots.
 
+**Added 2026-12-07 (part 3a).** The numbers can also go back with no restore: the writer does not wait for the disk at each commit, so a power loss can lose the last commits. The server then does the step above by itself: at an open after a stop that was not clean, it writes a new database id before it accepts a connection. `docs/specs/2026-12-06-js-runtime-3-design.md`, section 8.10, has the rule.
+
 ## 9. Idempotent writes
 
 - Each `write` carries `key`: 16 to 64 characters of `[A-Za-z0-9_-]`. The client makes 16 random bytes (`crypto.getRandomValues`, which also works outside a secure context) as 32 hex characters. 2c's offline queue sends its own `idempotencyKey` (a UUID), which fits the same rule. A key that does not fit is `invalid_message`.
