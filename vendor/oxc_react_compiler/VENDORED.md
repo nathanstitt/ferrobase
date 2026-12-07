@@ -1,6 +1,6 @@
 # Vendored: `oxc_react_compiler` from Oxc 0.158.0
 
-This directory is a copy of the crate `oxc_react_compiler` from the Oxc repository, with one recorded local change
+This directory is a copy of the crate `oxc_react_compiler` from the Oxc repository, with two recorded local changes
 (see "Local changes"). Do not edit it otherwise. A test (`vendored_copy` in
 `crates/ferrobase-react-compiler/tests/vendored.rs`) fails when a file of `vendor/` (this directory and the two
 files beside it) is not the file that this document records. Another test
@@ -44,7 +44,7 @@ crate. Three entries of the crate's directory at the tag are not copied:
 
 Before the local change, `diff -r <tag>/crates/oxc_react_compiler vendor/oxc_react_compiler` gave only these
 lines: `Only in` the tag for `AGENTS.md`, `fixtures` and `tests`, and `Only in` the copy for `VENDORED.md`. No file
-differed. Now the four files of `LOCAL-CHANGES.patch` differ by that patch, and the copy also has
+differed. Now the six files of `LOCAL-CHANGES.patch` differ by that patch, and the copy also has
 `LOCAL-CHANGES.patch`.
 
 The copy command (from an empty scratch directory; the fetch sends nothing but the tag name):
@@ -58,8 +58,10 @@ rsync -a Cargo.toml LICENSE README.md CHANGELOG.md src examples <repository>/ven
 
 ## Local changes
 
-One change (2026-12-06), in `LOCAL-CHANGES.patch` beside this file (a `git diff` with paths from this directory).
+Two changes, in one file `LOCAL-CHANGES.patch` beside this file (a `git diff` with paths from this directory).
 Each line that it adds ends with `// ferrobase: local change, see VENDORED.md`.
+
+### 1. Read functions for the counters (2026-12-06)
 
 - What: three public functions that read the three process-wide counters of the port. They do not change
   behaviour. `next_value_id()` reads `NEXT_VALUE_ID` (`infer_mutation_aliasing_effects.rs`). `shape_counter()`
@@ -72,14 +74,37 @@ Each line that it adds ends with `// ferrobase: local change, see VENDORED.md`.
   bound: a function gets one `ValueId` for each value that it and its nested functions capture. Thus an estimate
   from the source size cannot keep a long-lived process safe. The crate reads the real values before and after
   each compile.
-- At an upgrade: copy the new tag as "The copy command" says. Record the hash of this unpatched copy as
+
+### 2. One walk of each inner function in `rename_variables` (2026-12-07)
+
+- What: the trait `ReactiveFunctionVisitor` (`react_compiler_reactive_scopes/visitors.rs`) gets the method
+  `should_walk_hir_function`. Its default gives `true`, so each other visitor works as before. `visit_hir_function`
+  calls it first, and returns when it gives `false`. The visitor of `rename_variables.rs` keeps a set of the
+  functions that it walked (`Scopes::walked`) and walks each function once. A counter for each thread counts the
+  walks of `visit_hir_function` (`hir_function_walks()`, re-exported in `src/lib.rs`). The counter does not change
+  behaviour.
+- Why: the visitor of `rename_variables.rs` reaches each inner function on two paths. Its `visit_value` walks a
+  function expression, and the default `visit_hir_function` walks each function expression of the function that it
+  walks. The port's comments quote the TypeScript source with the same two calls. Thus a function nested N deep was
+  walked 2^(N-1) times, and a file with closures nested 24 deep took 18.6 s in a release build. A second walk
+  of a function names nothing: each name that it finds is in `seen` after the first walk, the walk does not change
+  the environment, and it does not go into a block that pushes or pops a scope of names. So one walk gives the same
+  names. The output of the corpus tests and of nested closures 1 to 14 deep (with and without outlining, with
+  maps) is byte-equal before and after the change.
+- Test: `crates/ferrobase-react-compiler/tests/deep_nesting.rs` counts the walks: one for each inner function.
+
+### At an upgrade
+
+- Copy the new tag as "The copy command" says. Record the hash of this unpatched copy as
   `UPSTREAM_HASH` in `crates/ferrobase-react-compiler/tests/vendored.rs`. Then, in this directory, run
   `git apply LOCAL-CHANGES.patch` (or `patch -p1 < LOCAL-CHANGES.patch`). If a hunk does not apply, make the same
-  change by hand (each counter must stay a process-wide atomic, and a function loads it). Then write the patch
-  again with `git diff --relative=vendor/oxc_react_compiler -- vendor/ > vendor/oxc_react_compiler/LOCAL-CHANGES.patch`
+  change by hand (each counter must stay a process-wide atomic, and a function loads it; the walk counter stays
+  for each thread). If upstream walks each inner function once, remove change 2 and keep the test. Then write the
+  patch again with `git diff --relative=vendor/oxc_react_compiler -- vendor/ > vendor/oxc_react_compiler/LOCAL-CHANGES.patch`
   (the unpatched copy must be committed or staged first), and record the new hash below.
 - Hash: the exact copy had `88afc42d5e2091a83a14aa499bc5e4502c539eb6fcd9e0ee47378385f96f1295` (now
-  `UPSTREAM_HASH`). The copy with the change has the hash below.
+  `UPSTREAM_HASH`). The copy with change 1 had `6fb05314191aaa64e0da9a09141c4c01e36721e143ae9d44335db80d82c04933`.
+  The copy with both changes has the hash below.
 
 The files beside this directory are this repository's, not Oxc's:
 
@@ -102,7 +127,7 @@ find . -type f ! -path ./oxc_react_compiler/VENDORED.md | sed 's|^\./||' | LC_AL
   | while read -r f; do printf '%s\n%s\n' "$f" "$(shasum -a 256 < "$f" | cut -d' ' -f1)"; done | shasum -a 256
 ```
 
-hash: 6fb05314191aaa64e0da9a09141c4c01e36721e143ae9d44335db80d82c04933
+hash: 1723221bea1927c775d89fa43df5633efadfb9183628d74096c0cf2de2c6c9fd
 
 ## When the toolchain changes
 

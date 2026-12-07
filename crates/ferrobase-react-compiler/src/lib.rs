@@ -1,7 +1,7 @@
 //! React Compiler for one file: text in, text and a source map out.
 //!
 //! The compiler is `oxc_react_compiler` from the source of Oxc 0.158.0, vendored in `vendor/oxc_react_compiler`
-//! as a copy with one recorded local change (see its `VENDORED.md`): the release on crates.io (0.143.0) gives no source places inside a compiled function.
+//! as a copy with two recorded local changes (see its `VENDORED.md`): the release on crates.io (0.143.0) gives no source places inside a compiled function.
 //! Oxc 0.158.0 is the Oxc version of Rolldown, so the build links one Oxc version. Only text crosses this
 //! interface all the same: the build does not depend on the compiler's syntax tree.
 //!
@@ -24,8 +24,8 @@
 //!   memo that is wrong). This is a limit of the same class as `NEXT_VALUE_ID`: only a long-lived process can
 //!   reach the count.
 //!
-//! **The safe range.** The vendored copy has one recorded local change: three functions that read these counters
-//! (`vendor/oxc_react_compiler/VENDORED.md`, "Local changes"). [`counters`] reads them. [`compile`] reads them before
+//! **The safe range.** The first recorded local change of the vendored copy adds three functions that read these
+//! counters (`vendor/oxc_react_compiler/VENDORED.md`, "Local changes"). [`counters`] reads them. [`compile`] reads them before
 //! and after each compile, and compares each with its bound in [`Bounds::SAFE`]: 2^30 for `NEXT_VALUE_ID` (half of
 //! its 2^31 values), 2^31 for the two others (half of 2^32). A compile that starts with a counter at or above its
 //! bound does not run. A compile that ends with a counter at or above its bound is discarded. Both are
@@ -60,10 +60,12 @@
 //! parameter that nothing uses, does not decline; a `try`/`catch` in a function declared at module level keeps the
 //! component that calls it compiled.
 //!
-//! **Slow compiles.** The time of one compile grows very fast with the depth of nested closures. Measurements
-//! (2026-12-06, Apple M4 Pro, the example `corpus` in a release build), for one small component with 20 locals that an
-//! arrow nested N deep captures: N = 20, 0.5 s; N = 22, 2.1 s; N = 24, 18.6 s; N = 26, 55 s. A debug build takes about
-//! 20 times as long (N = 20, 9 s). The cause in the port is not found. [`compile`] has no
+//! **Slow compiles.** Before the second local change of the vendored copy, the time of one compile doubled with each
+//! level of nested closures: the port's `rename_variables` walked a function nested N deep 2^(N-1) times (release
+//! build, 20 locals that an arrow nested N deep captures: N = 24, 18.6 s; N = 26, 55 s). Now it walks each function
+//! once (`tests/deep_nesting.rs` counts the walks), and the time grows with a small power of the depth. Measurements
+//! after the change (2026-12-07, a debug build): 20 locals, N = 20, 17 ms; N = 40, 58 ms; N = 60, 184 ms; 200 locals,
+//! N = 50, 1.4 s; N = 100, 3.6 s. [`compile`] has no
 //! time limit: a thread cannot be stopped from outside. A file-level `"use no memo"` (or `"use no forget"`) is the way
 //! out: [`compile`] does not give such a file to the port. A function-level directive does not help: the port compiles
 //! the function and then drops the result, as the Babel plugin does.
@@ -152,7 +154,7 @@ pub const VENDORED_HASH: &str = recorded_hash(include_str!("../../../vendor/oxc_
 /// Oxc parser and printer). A cache key holds it: a change of that code can change the result for a file while
 /// [`COMPILER_VERSION`] and [`VENDORED_HASH`] stay. The test `tests/wrapper_version.rs` records the hash of those files
 /// for each version, and fails when they change and this number does not.
-pub const WRAPPER_VERSION: u32 = 9;
+pub const WRAPPER_VERSION: u32 = 10;
 /// The `name version` of each package that the output of [`compile`] can depend on, one on each line, sorted: the
 /// closure of this crate's dependencies in `Cargo.lock`, which the build script reads (`build.rs`). A cache key holds
 /// it, so a `cargo update` that changes a crate of the compiler (for example `indexmap` or `rustc-hash`, which can

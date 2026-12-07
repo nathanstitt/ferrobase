@@ -97,7 +97,7 @@ In a file that React Compiler changed, the map gives each part of the code the p
 - **Source maps.** See "Source maps" above. A native bundle has no source maps.
 - **The ids.** The `buildId` and the native `bundleId` include the compiler's name, version and options, or the text `no react compiler`. Thus a build with the compiler on and one with it off get different ids, also when the compiler changes no file.
 
-**A slow compile.** The time of one compile grows very fast with the depth of nested closures. For example, a small component with 20 locals that an arrow nested N deep reads takes 0.5 s for N = 20, 2.1 s for N = 22, 18.6 s for N = 24 and 55 s for N = 26 (release binary, Apple M4 Pro, 2026-12-06). The build cannot stop one compile. When the compile of one file runs longer than 10 s, `build`, `build-native` and `serve` write one log line on stderr for that file, while the build goes on:
+**A slow compile.** The time of one compile grows with the size of a component and with the depth of its nested closures. For example, a component with 200 locals that an arrow nested 100 deep reads takes 3.6 s in a debug build (2026-12-07). Before a local change of the vendored compiler (`vendor/oxc_react_compiler/VENDORED.md`, change 2), the time doubled with each level: 18.6 s for 20 locals and N = 24 in a release binary. The build cannot stop one compile. When the compile of one file runs longer than 10 s, `build`, `build-native` and `serve` write one log line on stderr for that file, while the build goes on:
 
 ```text
 React Compiler: still compiling app/deep.tsx after 10 s

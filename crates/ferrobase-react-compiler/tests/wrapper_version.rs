@@ -28,6 +28,8 @@ const RECORDED: &[(u32, &str)] = &[
     (8, "068e91aa7f6b71a57c035d6b964699c775542c3102c92c45cbb1b488d1e36fc5"),
     // 9: the doc of `Options::jsx_in_js` (both builds read JSX in `.js`).
     (9, "66ceb499775f87dda341dc5e3b4c54ca26d14953a5803e041fdadf91a86a42d8"),
+    // 10: the docs of slow compiles after the second local change of the vendored copy.
+    (10, "af7f694307b9926872690438d2327b5e5d77b605fe837afecca48ead85c7fa53"),
 ];
 
 fn crate_dir() -> PathBuf {

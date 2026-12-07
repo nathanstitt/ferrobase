@@ -31,8 +31,8 @@
 //! each compile runs on its own thread with a stack of [`COMPILE_STACK`] bytes, and the hook waits for it.
 //! The memory of a stack is reserved, and only the pages that the compiler uses are touched.
 //!
-//! **Slow compiles.** The time of one compile grows very fast with the depth of nested closures, and a thread cannot
-//! be stopped from outside. While a compile runs, the build's [`CompileWatch`] has its file: a compile that runs
+//! **Slow compiles.** The time of one compile grows with the size of a component and the depth of its nested closures
+//! (the crate's "Known limits of the port"), and a thread cannot be stopped from outside. While a compile runs, the build's [`CompileWatch`] has its file: a compile that runs
 //! longer than the watch's threshold ([`SLOW_COMPILE`]) gives one log line at `warn` for the file, and a caller that
 //! stops the build (a time limit) can name the files that were still compiling. A file with a file-level
 //! `"use no memo"` is not given to the compiler (the crate's "Known limits of the port").

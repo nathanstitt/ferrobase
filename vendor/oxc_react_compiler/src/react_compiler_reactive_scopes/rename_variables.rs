@@ -42,6 +42,7 @@ struct Scopes<'a> {
     stack: Vec<IdentHashMap<'a, DeclarationId>>,
     globals: IdentHashSet<'a>,
     names: IdentHashSet<'a>,
+    walked: rustc_hash::FxHashSet<FunctionId>, // ferrobase: local change, see VENDORED.md
 }
 
 impl<'a> Scopes<'a> {
@@ -51,6 +52,7 @@ impl<'a> Scopes<'a> {
             stack: vec![IdentHashMap::default()],
             globals,
             names: IdentHashSet::default(),
+            walked: rustc_hash::FxHashSet::default(), // ferrobase: local change, see VENDORED.md
         }
     }
 
@@ -135,6 +137,8 @@ impl<'a, 'e> ReactiveFunctionVisitor<'a> for Visitor<'a, 'e> {
         self.env
     }
 
+    // `visit_value` and the default walk both reach each inner function, and a second walk names nothing (each name is in `seen`): walk it once. // ferrobase: local change, see VENDORED.md
+    fn should_walk_hir_function(&self, func_id: FunctionId, state: &mut Scopes<'a>) -> bool { state.walked.insert(func_id) } // ferrobase: local change, see VENDORED.md
     /// TS: `visitParam(place, state) { state.visit(place.identifier) }`
     fn visit_param(&self, place: &Place, state: &mut Scopes<'a>) {
         state.visit_identifier(place.identifier, self.env);

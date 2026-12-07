@@ -1,6 +1,6 @@
 //! A file with a `"use no memo"` directive at its top is not given to the compiler: it is the user's way out of a
-//! file that the compiler takes a long time on (deep nesting, see "Known limits of the port" in the crate's
-//! documentation). The proof reads the compiler's counters for the whole process: a compile moves them, and a bound
+//! file that the compiler takes a long time on (a large component with deep nesting, see "Known limits of the port"
+//! in the crate's documentation). The proof reads the compiler's counters for the whole process: a compile moves them, and a bound
 //! one step above their value before the call discards each compile that runs.
 //!
 //! This file has one test function: the test functions of one binary run on parallel threads, and a compile on

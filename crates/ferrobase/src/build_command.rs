@@ -381,7 +381,8 @@ pub(crate) async fn run_limited<T: Send + 'static>(
     task.abort();
     let _ = tokio::time::timeout(UNWIND_GRACE, &mut task).await;
     let step_name = current_step(step);
-    // A compile of one file can take minutes (deep nesting): the files that were still compiling tell which.
+    // A compile of one file can take long (a large component with deep nesting): the files that were still compiling
+    // tell which.
     let running = watch.running();
     let compiling = if running.is_empty() { String::new() } else { format!("; React Compiler was still compiling {}", running.join(", ")) };
     Err(match stopped {
@@ -545,7 +546,7 @@ mod tests {
     }
 
     /// A limit that stops a build names each file whose React Compiler compile was still running: one file can take
-    /// minutes (deep nesting), and the step alone does not tell which one. With no such file, the message is as before.
+    /// long (a large component with deep nesting), and the step alone does not tell which one. With no such file, the message is as before.
     #[tokio::test]
     async fn a_time_limit_names_the_files_that_react_compiler_was_compiling() {
         let step: Step = Arc::new(Mutex::new("building the web app"));

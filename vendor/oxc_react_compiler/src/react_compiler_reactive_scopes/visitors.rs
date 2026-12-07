@@ -19,6 +19,8 @@ use crate::react_compiler_hir::{
     ReactiveTerminal, ReactiveTerminalStatement, ReactiveValue, environment::Environment,
 };
 
+thread_local! { static HIR_FUNCTION_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; } // ferrobase: local change, see VENDORED.md
+pub fn hir_function_walks() -> u64 { HIR_FUNCTION_WALKS.with(std::cell::Cell::get) } // ferrobase: local change, see VENDORED.md
 // =============================================================================
 // ReactiveFunctionVisitor trait
 // =============================================================================
@@ -45,10 +47,14 @@ pub trait ReactiveFunctionVisitor<'a> {
 
     fn visit_param(&self, _place: &Place, _state: &mut Self::State) {}
 
+    /// Whether `visit_hir_function` walks `func_id`; a visitor that reaches one function on two paths walks it once. // ferrobase: local change, see VENDORED.md
+    fn should_walk_hir_function(&self, _func_id: FunctionId, _state: &mut Self::State) -> bool { true } // ferrobase: local change, see VENDORED.md
     /// Walk an inner HIR function, visiting params, instructions (with lvalues,
     /// value-lvalues, operands, and nested functions), and terminal operands.
     /// TS: `visitHirFunction`
     fn visit_hir_function(&self, func_id: FunctionId, state: &mut Self::State) {
+        if !self.should_walk_hir_function(func_id, state) { return; } // ferrobase: local change, see VENDORED.md
+        HIR_FUNCTION_WALKS.with(|walks| walks.set(walks.get() + 1)); // ferrobase: local change, see VENDORED.md
         let inner_func = &self.env().functions[func_id];
         for param in &inner_func.params {
             let place = match param {
