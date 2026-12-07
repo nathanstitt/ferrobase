@@ -92,14 +92,18 @@ mod tests {
         let shared = pools.of(Class::Other).runtimes[0].mailbox.clone();
         let (open, gate) = tokio::sync::oneshot::channel();
         let (spin, spun) = call(&shared, "spin_until_gate", "l1", LONG, Some(gate));
+        // The loop runs: it holds the shared thread until the gate opens.
         assert_eq!(bed.probe.recv().await, Some(spin));
-        let (_, mut other) = call(&shared, "hook_empty", "o1", LONG, None);
+        let (other_call, other) = call(&shared, "probe_now", "o1", LONG, None);
         let lease = pools.of(Class::Write).acquire(Class::Write).await.unwrap();
         let (_, written) = bed.write(&lease.mailbox, "w1", "hook_get", LONG);
+        // The write commits while the loop still holds the shared thread: the gate is not open yet.
         assert_eq!(written.await.unwrap(), WriteOutcome::Committed);
-        // The loop still holds the shared thread (its gate is closed), so the other call has not run.
-        assert_eq!(other.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty));
         open.send(()).unwrap();
+        // The probes of the shared thread come in this order: the end of the loop, then the other call. So the other
+        // call, which was sent before the gate opened, ran only after the loop ended.
+        assert_eq!(bed.probe.recv().await, Some(spin));
+        assert_eq!(bed.probe.recv().await, Some(other_call));
         assert_eq!(outcome(spun).await, Outcome::Ok);
         assert_eq!(outcome(other).await, Outcome::Ok);
         assert_eq!(bed.counters.rollbacks.load(Ordering::SeqCst), 0);
@@ -152,5 +156,59 @@ mod tests {
         assert_eq!(outcome(other).await, Outcome::Ok);
         assert!(writer::has_row(bed.dir.path(), "c1"));
         assert!(!writer::has_row(bed.dir.path(), "h1"));
+    }
+
+    const SHORT: Duration = Duration::from_millis(50);
+
+    /// Criterion 1 on a shared runtime of the hybrid: a call waits past its deadline, then its gate opens and its JS
+    /// goes on. The counts of what it did after its cut: (database requests, log events, enqueues), and the count of
+    /// primitive calls that were refused.
+    async fn after_a_cut_on_a_shared_runtime(kind: &'static str, context_per_call: bool) -> ((usize, usize, usize), usize) {
+        let mut bed = Bed::new(false, context_per_call);
+        let pools = start(1, 1, &bed.settings);
+        let shared = pools.of(Class::Other).runtimes[0].mailbox.clone();
+        let (open, gate) = tokio::sync::oneshot::channel();
+        let (cut, done) = call(&shared, kind, "w1", SHORT, Some(gate));
+        assert_eq!(outcome(done).await, Outcome::Timeout);
+        open.send(()).unwrap();
+        // The JS of the cut call went on to its end.
+        assert_eq!(bed.probe.recv().await, Some(cut));
+        (bed.after_cut(), bed.counters.refused.load(Ordering::SeqCst))
+    }
+
+    /// Handles only: a global of a cut call on a shared runtime is not refused (criterion 1 false).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn criterion_1_a_global_of_a_cut_shared_call_is_not_refused_with_handles_only() {
+        assert_eq!(after_a_cut_on_a_shared_runtime("gate_then_global", false).await, ((1, 1, 0), 0));
+    }
+
+    /// A context for each call on the shared runtimes: a global of a cut call is refused (criterion 1 true).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn criterion_1_a_global_of_a_cut_shared_call_is_refused_with_a_context_for_each_call() {
+        assert_eq!(after_a_cut_on_a_shared_runtime("gate_then_global", true).await, ((0, 0, 0), 2));
+    }
+
+    /// The handles of a cut call on a shared runtime refuse each later call (3), in the two candidates.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn criterion_1_the_handles_of_a_cut_shared_call_are_refused() {
+        assert_eq!(after_a_cut_on_a_shared_runtime("gate_then_handle", false).await, ((0, 0, 0), 3));
+        assert_eq!(after_a_cut_on_a_shared_runtime("gate_then_handle", true).await, ((0, 0, 0), 3));
+    }
+
+    /// Work that a call on a shared runtime left behind: with handles only, its global `db` runs after the call
+    /// ended; with a context for each call, it is refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn criterion_1_work_left_behind_on_a_shared_runtime() {
+        for (context_per_call, expected, refused) in [(false, (1, 0, 0), 0), (true, (0, 0, 0), 1)] {
+            let mut bed = Bed::new(false, context_per_call);
+            let pools = start(1, 1, &bed.settings);
+            let shared = pools.of(Class::Other).runtimes[0].mailbox.clone();
+            let (call_id, done) = call(&shared, "floating", "f1", LONG, None);
+            assert_eq!(outcome(done).await, Outcome::Ok);
+            // The work left behind ran to its end.
+            assert_eq!(bed.probe.recv().await, Some(call_id));
+            assert_eq!(bed.after_cut(), expected, "context for each call: {context_per_call}");
+            assert_eq!(bed.counters.refused.load(Ordering::SeqCst), refused, "context for each call: {context_per_call}");
+        }
     }
 }

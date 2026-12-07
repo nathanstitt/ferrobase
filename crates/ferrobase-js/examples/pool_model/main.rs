@@ -47,6 +47,7 @@ const LOAD_COLUMNS: &[&str] = &[
     "server_busy",
     "other failures",
     "slow calls done",
+    "slow calls ended in 25 s",
     "RSS MiB",
     "threads",
     "load",
@@ -274,16 +275,33 @@ fn percentile(sorted: &[Duration], share: f64) -> Duration {
     sorted[index]
 }
 
-/// Subjects 1 and 2: 16 connections send writes with `hook` for `seconds`, while `slow` slow calls wait.
-async fn load(name: &str, slow: usize, seconds: u64, hook: &'static str) -> Numbers {
+/// The window of the count of slow calls that ended: 25 s, not a multiple of the 10 s of a slow call, so that no round
+/// of slow calls ends near its edge.
+const SLOW_WINDOW: Duration = Duration::from_secs(25);
+
+/// Subjects 1 and 2: 16 connections send writes with `hook` for `seconds`, while `slow` slow calls wait. A slow call
+/// waits `slow_length`.
+async fn load(name: &str, slow: usize, seconds: u64, hook: &'static str, slow_length: Duration) -> Numbers {
     let variant = variant(name, slow);
-    let bench = bench(variant, Duration::from_secs(10));
+    let bench = bench(variant, slow_length);
     bench.settle().await;
     let stop = Arc::new(AtomicBool::new(false));
     let (slow_tasks, slow_done) = bench.slow_loops(slow, &stop);
-    bench.wait_slow(bench.slow_capacity(variant, slow)).await;
+    // Short calls are seldom all in their wait at one time: the run does not wait for them.
+    if slow_length >= Duration::from_secs(1) {
+        bench.wait_slow(bench.slow_capacity(variant, slow)).await;
+    }
     let started = Instant::now();
     let end = started + Duration::from_secs(seconds);
+    // The slow calls that end in the window, read at its fixed end, before any other work.
+    let ended_before = slow_done.load(Ordering::SeqCst);
+    let slow_in_window = {
+        let slow_done = slow_done.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep_until((started + SLOW_WINDOW).into()).await;
+            slow_done.load(Ordering::SeqCst) - ended_before
+        })
+    };
     let times = Arc::new(Mutex::new(Vec::new()));
     let busy = Arc::new(AtomicU64::new(0));
     let failed = Arc::new(AtomicU64::new(0));
@@ -317,6 +335,7 @@ async fn load(name: &str, slow: usize, seconds: u64, hook: &'static str) -> Numb
         connection.await.unwrap();
     }
     let elapsed = started.elapsed();
+    let slow_in_window = slow_in_window.await.unwrap();
     let (rss, threads) = process_numbers();
     stop.store(true, Ordering::SeqCst);
     for task in slow_tasks {
@@ -331,6 +350,7 @@ async fn load(name: &str, slow: usize, seconds: u64, hook: &'static str) -> Numb
         ("server_busy".to_string(), count(usize::try_from(busy.load(Ordering::SeqCst)).unwrap())),
         ("other failures".to_string(), count(usize::try_from(failed.load(Ordering::SeqCst)).unwrap())),
         ("slow calls done".to_string(), count(usize::try_from(slow_done.load(Ordering::SeqCst)).unwrap())),
+        ("slow calls ended in 25 s".to_string(), count(usize::try_from(slow_in_window).unwrap())),
         ("RSS MiB".to_string(), rss),
         ("threads".to_string(), threads),
     ])
@@ -659,6 +679,19 @@ fn runs(arguments: &[String], runs: usize) -> Vec<Numbers> {
         .collect()
 }
 
+/// The runs of many configurations, interleaved: run 1 of each, then run 2 of each, and so on, so that a change of the
+/// machine's state hits each configuration alike. Gives the rows of a table.
+fn interleaved(cells: Vec<(String, Vec<String>)>, runs: usize) -> Vec<(String, Vec<Numbers>)> {
+    let mut rows: Vec<(String, Vec<Numbers>)> = cells.iter().map(|(label, _)| (label.clone(), Vec::new())).collect();
+    for run in 0..runs {
+        for (row, (_, arguments)) in rows.iter_mut().zip(&cells) {
+            eprintln!("run {} of {runs}: {}", run + 1, arguments.join(" "));
+            row.1.push(child(arguments));
+        }
+    }
+    rows
+}
+
 fn strings(parts: &[&str]) -> Vec<String> {
     parts.iter().map(ToString::to_string).collect()
 }
@@ -725,43 +758,48 @@ fn subject(number: &str, run_count: usize, seconds: u64) {
                 subject(part, run_count, seconds);
             }
         }
-        // The hybrid and `a_fair`, with the baselines of Task 1 run again in the same session.
+        // The hybrid and `a_fair`, with the baselines of Task 1 run again in the same session; all runs interleaved.
         "h1" => {
-            let mut cells: Vec<(&str, usize)> = Vec::new();
+            let mut cells: Vec<(&str, usize, u64)> = Vec::new();
             for slow in [0, 512] {
-                cells.extend(["a", "a_share", "a_fair", "b"].map(|name| (name, slow)));
+                cells.extend(["a", "a_share", "a_fair", "b", "h6+2", "h8+2", "h8+1", "hctx6+2"].map(|name| (name, slow, 10_000)));
             }
-            for slow in SLOW_COUNTS {
-                cells.extend(["h6+2", "h8+2"].map(|name| (name, slow)));
+            for slow in [8, 64] {
+                cells.extend(["h6+2", "h8+2"].map(|name| (name, slow, 10_000)));
             }
-            cells.extend([("h8+1", 0), ("h8+1", 512), ("hctx6+2", 512)]);
-            let rows: Vec<_> = cells
+            // The cost of each call on the shared runtimes: 512 short calls (10 ms) that start again at once.
+            cells.extend(["b", "h6+2", "hctx6+2"].map(|name| (name, 512, 10)));
+            let cells = cells
                 .into_iter()
-                .map(|(name, slow)| {
-                    let s = slow.to_string();
-                    (format!("{name}, S = {slow}"), runs(&strings(&["load", name, &s, &seconds_text, "hook_get"]), run_count))
+                .map(|(name, slow, length)| {
+                    let label = if length == 10_000 { format!("{name}, S = {slow}") } else { format!("{name}, S = {slow} of {length} ms") };
+                    let (s, l) = (slow.to_string(), length.to_string());
+                    (label, strings(&["load", name, &s, &seconds_text, "hook_get", &l]))
                 })
                 .collect();
+            let rows = interleaved(cells, run_count);
             report::table("Hybrid, subject 1: a `before` hook with one `db.get`, while S slow calls wait", LOAD_COLUMNS, &rows);
         }
         "h3" => {
-            let mut rows = Vec::new();
+            let mut cells = Vec::new();
             for slow in [0, 512] {
                 for name in ["a", "b", "h6+2", "h8+2", "hctx6+2"] {
-                    rows.push((format!("{name}, S = {slow}"), runs(&strings(&["memory", name, &slow.to_string()]), run_count)));
+                    cells.push((format!("{name}, S = {slow}"), strings(&["memory", name, &slow.to_string()])));
                 }
             }
+            let rows = interleaved(cells, run_count);
             report::table("Hybrid, subject 3: memory at rest and with S slow calls that wait", MEMORY_COLUMNS, &rows);
         }
         "h4" => {
-            let mut rows = Vec::new();
+            let mut cells = Vec::new();
             for kind in CUTS {
-                rows.push((format!("b, {kind}"), runs(&strings(&["cut", "b", kind]), run_count)));
-                rows.push((format!("h6+2, {kind} on a shared runtime"), runs(&strings(&["cut", "h6+2", kind, "shared"]), run_count)));
+                cells.push((format!("b, {kind}"), strings(&["cut", "b", kind])));
+                cells.push((format!("h6+2, {kind} on a shared runtime"), strings(&["cut", "h6+2", kind, "shared"])));
             }
             for kind in ["cut_loop", "cut_oom"] {
-                rows.push((format!("h6+2, {kind} on a write runtime"), runs(&strings(&["cut", "h6+2", kind]), run_count)));
+                cells.push((format!("h6+2, {kind} on a write runtime"), strings(&["cut", "h6+2", kind])));
             }
+            let rows = interleaved(cells, run_count);
             report::table("Hybrid, subject 4: what a cut call takes down (64 other calls in flight)", CUT_COLUMNS, &rows);
         }
         "5" => println!("\nSubject 5 is the tests: `cargo test -p ferrobase-js --example pool_model`."),
@@ -801,7 +839,8 @@ fn run_child(arguments: &[String]) -> Numbers {
         match argument(0) {
             "load" => {
                 let hook = if argument(4) == "hook_compute" { "hook_compute" } else { "hook_get" };
-                load(argument(1), argument(2).parse().unwrap(), argument(3).parse().unwrap(), hook).await
+                let length = arguments.get(5).map_or(10_000, |length| length.parse().unwrap());
+                load(argument(1), argument(2).parse().unwrap(), argument(3).parse().unwrap(), hook, Duration::from_millis(length)).await
             }
             "memory" => memory(argument(1), argument(2).parse().unwrap()).await,
             "cut" => {

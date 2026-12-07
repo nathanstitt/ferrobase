@@ -110,8 +110,12 @@ impl Counters {
 /// Starts the writer thread on a new database file in `dir`.
 pub fn start(dir: &Path, counters: Arc<Counters>) -> mpsc::Sender<Command> {
     let conn = Connection::open(dir.join("harness.db")).unwrap();
+    // `synchronous = OFF` for each subject: a commit and an automatic checkpoint do not wait for the disk. With the
+    // default (`FULL`), the checkpoints that run inside a commit waited for the disk, and other disk work of the
+    // machine stretched them to hundreds of ms: two states of the machine in the numbers (facts file, section 10).
+    // The subject is the pool, not the disk.
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;
+        "PRAGMA journal_mode = WAL; PRAGMA synchronous = OFF; PRAGMA foreign_keys = ON;
          CREATE TABLE IF NOT EXISTS notes (id TEXT PRIMARY KEY, title TEXT NOT NULL);",
     )
     .unwrap();

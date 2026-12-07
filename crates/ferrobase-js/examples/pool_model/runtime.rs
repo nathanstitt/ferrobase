@@ -31,7 +31,12 @@ globalThis.__calls = {
     hook_compute: (ctx) => { let x = 0; for (let i = 0; i < __COMPUTE; i++) x = (x * 31 + i) | 0; globalThis.__sink = x },
     slow: async (ctx) => { await ctx.slow() },
     job: async (ctx) => { await ctx.sleep(20); await ctx.db.get(ctx.id) },
-    cut_loop: () => { for (;;) {} },
+    cut_loop: async (ctx) => {
+        // The loop starts when no call of this runtime has an earlier deadline, so that it runs to its own limit:
+        // else the interrupt at an earlier deadline (a waiting hook's 100 ms) can stop it first, by chance.
+        while (!ctx.firstToEnd()) await ctx.sleep(1)
+        for (;;) {}
+    },
     cut_wait: async (ctx) => { await ctx.never() },
     cut_oom: () => { const a = []; for (;;) a.push('x'.repeat(1 << 16) + a.length) },
     cut_never: async () => { await new Promise(() => {}) },
@@ -63,7 +68,8 @@ globalThis.__calls = {
         await put
     },
     scope_probe_gate: async (ctx) => { __probe(ctx.call); await ctx.gate() },
-    spin_until_gate: (ctx) => { __probe(ctx.call); while (!ctx.opened()) {} },
+    spin_until_gate: (ctx) => { __probe(ctx.call); while (!ctx.opened()) {} __probe(ctx.call) },
+    probe_now: (ctx) => { __probe(ctx.call) },
     floating: (ctx) => {
         ctx.sleep(5).then(() => db.get(ctx.id, ctx.call)).catch(() => {}).finally(() => __probe(ctx.call))
     },
@@ -397,6 +403,8 @@ struct Run {
     tx: Option<mpsc::Sender<TxRequest>>,
     gate: Option<oneshot::Receiver<()>>,
     cancel: Arc<AtomicBool>,
+    /// The deadlines of the runtime that runs the call (for `ctx.firstToEnd()`); set when the call starts.
+    deadlines: Arc<Mutex<Deadlines>>,
 }
 
 impl Run {
@@ -422,6 +430,7 @@ impl Run {
                         tx: Some(hook.tx),
                         gate: None,
                         cancel: Arc::default(),
+                        deadlines: Arc::default(),
                     },
                     reply,
                 ))
@@ -435,6 +444,7 @@ impl Run {
                     tx: None,
                     gate: call.gate,
                     cancel: Arc::default(),
+                    deadlines: Arc::default(),
                 },
                 Reply::Call(call.done),
             )),
@@ -523,6 +533,12 @@ fn call_object<'js>(
     let for_opened = gate.clone();
     object
         .set("opened", Function::new(ctx.clone(), move || for_opened.borrow_mut().as_mut().is_none_or(|gate| gate.try_recv().is_ok()))?)?;
+    // Synchronous: true when no other active call of the runtime has an earlier deadline than this call.
+    let (deadlines, call, deadline) = (run.deadlines.clone(), run.call, run.deadline);
+    object.set(
+        "firstToEnd",
+        Function::new(ctx.clone(), move || deadlines.lock().unwrap().active.iter().all(|(other, at)| *other == call || *at >= deadline))?,
+    )?;
     object.set(
         "gate",
         Function::new(
@@ -615,6 +631,7 @@ async fn one_call(engine: &Engine, mut run: Run, reply: Reply, settings: &Settin
         state.tx.clone_from(&run.tx);
         state.cancel = Some(run.cancel.clone());
     }
+    run.deadlines = engine.deadlines.clone();
     engine.deadlines.lock().unwrap().active.push((run.call, run.deadline));
     let mut outcome = run_call(&engine.runtime, &engine.context, &mut run, settings).await;
     {
@@ -789,6 +806,7 @@ async fn concurrent_call(engine: &Engine, mut run: Run, settings: &Settings) -> 
         state.cancel = Some(run.cancel.clone());
     }
     let context = own_context.as_ref().unwrap_or(&engine.context);
+    run.deadlines = engine.deadlines.clone();
     engine.deadlines.lock().unwrap().active.push((run.call, run.deadline));
     let mut outcome = match start_call(context, &mut run, settings).await {
         Err(ended) => ended,
