@@ -366,15 +366,19 @@ Run the command after each change of a `schema.ts`. It writes only a file whose 
 
 Commit the two files. They are source files of the app: `tsc` and the build read them, and a build from a new clone must find them. The text depends only on the schemas: the same schemas give the same bytes on each machine (fixed order, LF line ends, no time, no path of the machine). Do not edit them: the next run of the command writes them again.
 
+Do not format the two files. Exclude them from your formatters: for example, add `server/ferrobase-*` to `.prettierignore`, and to `files.includes` of `biome.json` as `!server/ferrobase-*`. A formatter changes their bytes (quotes, commas, line breaks), and the checks below then find them not current.
+
+A file that differs only because its lines end in CRLF (a Git checkout with `core.autocrlf=true`) is current: the checks read each CRLF as LF, and `ferrobase types` does not write the file again.
+
 The commands check the two files:
 
-- `ferrobase build` writes nothing in the app. When the app has a `server/` directory and `ferrobase-env.d.ts` is absent or not current, the build gives the warning `server_types_stale` and continues. When server code imports `ferrobase-fields.ts` and the file is absent or not current, the build fails with `server_fields_stale`. A file that is not current only because of a change by hand counts as not current. The message of each gives the command to run.
-- `ferrobase serve` without `--prebuilt` writes the two files at start, before it builds, when their text changed. With `--prebuilt` it writes nothing in the app.
+- `ferrobase build` writes nothing in the app. When the app has a `server/` directory and `ferrobase-env.d.ts` is absent, cannot be read, or is not current, the build gives the warning `server_types_stale` and continues. When server code imports `ferrobase-fields.ts` and the file is absent or not current, the build fails with `server_fields_stale`. A file that is not current only because of a change by hand counts as not current. The message of each gives the command to run, with the `--app` value that you gave.
+- `ferrobase serve` without `--prebuilt` writes the two files at start, before it builds, when their text changed. It writes nothing for an app with no `server/` directory: that app has no server code. When it cannot write the files (for example, the app directory is read-only) and the build needs the field module, the server does not start: run `ferrobase types --app <dir>` on a copy of the app that you can write, or serve a build with `--prebuilt`. When the build does not need the files, the server starts and logs one warning with the command to run. With `--prebuilt` it writes nothing in the app.
 - `ferrobase build-native` does not check them: the native bundle holds no server code.
 
 ## Use a collection in the app
 
-The app imports a package's `schema.ts` for its types. There are no generated type files.
+The app imports a package's `schema.ts` for its types. Client code has no generated type files.
 
 ```ts
 import { connect, ferrobaseCollection, type FerrobaseRow, newId } from '@ferrobase/client'

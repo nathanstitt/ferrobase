@@ -59,6 +59,9 @@ pub struct ServerModuleInputs<'a> {
     /// the app. When server code imports the module and the file is absent or has another text, the build fails with
     /// `server_fields_stale`. `None`: no check (a test of the build alone, which has no schemas).
     pub fields_module: Option<&'a str>,
+    /// The `--app` text of the command as the user gave it, for the message of `server_fields_stale` (the build itself
+    /// works on the canonical path, which is not what the user typed).
+    pub app_argument: &'a str,
 }
 
 /// The entry of an app with no `server/index.ts`: an empty module.
@@ -364,7 +367,7 @@ pub async fn build_server_module(app: &Path) -> Result<ServerModule, BuildError>
 ///
 /// Those of [`build_server_module`], and `BuildError::ServerFieldsStale` when `inputs.fields_module` is set, a module
 /// imports `server/ferrobase-fields.ts` (by a relative path, also of a file that does not exist, or by a tsconfig
-/// alias), and the file is absent or its bytes are not the text. A module that only names the file in an `import
+/// alias), and the file is absent or is not the text (each CRLF of the file counts as LF). A module that only names the file in an `import
 /// type` does not import it. This check comes before the errors of Rolldown, so an absent module is this error and
 /// not an unresolved import.
 pub async fn build_server_module_with(app: &Path, inputs: ServerModuleInputs<'_>) -> Result<ServerModule, BuildError> {
@@ -379,13 +382,15 @@ pub async fn build_server_module_with(app: &Path, inputs: ServerModuleInputs<'_>
     result
 }
 
-/// The check of `server/ferrobase-fields.ts` against the text that it must have.
-fn check_fields_module(app: &Path, expected: &str) -> Result<(), BuildError> {
+/// The check of `server/ferrobase-fields.ts` against the text that it must have (CRLF counts as LF:
+/// `crate::text::same_generated_text`). `app_argument` is the `--app` text for the message.
+fn check_fields_module(app: &Path, expected: &str, app_argument: &str) -> Result<(), BuildError> {
     let path = app.join(FIELDS_MODULE);
+    let stale = |reason| BuildError::ServerFieldsStale { reason, app: app_argument.to_string() };
     match std::fs::read(&path) {
-        Ok(bytes) if bytes == expected.as_bytes() => Ok(()),
-        Ok(_) => Err(BuildError::ServerFieldsStale { reason: "differs" }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(BuildError::ServerFieldsStale { reason: "absent" }),
+        Ok(bytes) if crate::text::same_generated_text(&bytes, expected) => Ok(()),
+        Ok(_) => Err(stale("differs")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(stale("absent")),
         Err(error) => Err(io("read", FIELDS_MODULE)(error)),
     }
 }
@@ -459,7 +464,7 @@ async fn build_in_span(app: &Path, inputs: ServerModuleInputs<'_>) -> Result<Ser
     if let Some(expected) = inputs.fields_module
         && seen.fields_imported
     {
-        check_fields_module(app, expected)?;
+        check_fields_module(app, expected, inputs.app_argument)?;
     }
     let output = result.map_err(|errors| bundle_error(&errors.into_vec(), app))?;
     let chunks: Vec<_> = output

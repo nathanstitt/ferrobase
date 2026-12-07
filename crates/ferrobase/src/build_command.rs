@@ -320,13 +320,14 @@ async fn steps(args: BuildArgs, step: Step, cancel: Cancel) -> Result<ferrobase_
     // declaration file is a warning (only `tsc` reads it); a stale field module that server code imports is an error
     // of the server module build (it is code of the bundle).
     let generated = crate::types_command::generated_types(&app).map_err(|e| failure_of(&e, "app_invalid"))?;
-    let stale_types = crate::types_command::stale_declaration_warning(&app.dir, &generated.env);
+    let stale_types = crate::types_command::stale_declaration_warning(&app.dir, &generated.env, &args.app);
     let options = BuildOptions {
         minify: args.minify,
         source_maps: args.source_maps.clone().map_or(SourceMaps::None, SourceMaps::Directory),
         env: ferrobase_build::process_environment(),
         cancel,
         server_fields_module: Some(generated.fields),
+        app_argument: args.app.to_string_lossy().into_owned(),
     };
     let mut output =
         ferrobase_build::build_web(&app.dir, &args.out, &options).await.map_err(|error| BuildFailure { errors: error.diagnostics() })?;

@@ -21,6 +21,7 @@ mod server_module;
 mod server_npm;
 mod sources;
 mod tailwind;
+mod text;
 mod uniwind;
 mod web;
 
@@ -36,6 +37,7 @@ pub use routes::{Route, RouteKind, RouteScan, route_table_module, scan_routes};
 pub use schema_bundle::{build_schema_bundle, build_schema_bundle_at};
 pub use server_bundle::build_server_bundle;
 pub use server_module::{ServerModule, ServerModuleInputs, build_server_module, build_server_module_with};
+pub use text::{same_generated_text, shell_word};
 pub use web::{EntryCss, WebOutput, build_web, one_artifact_stub, tailwind_entry_css};
 
 pub use native::{

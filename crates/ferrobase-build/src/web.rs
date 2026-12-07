@@ -903,9 +903,10 @@ pub async fn build_web(app: &Path, out: &Path, options: &BuildOptions) -> Result
 }
 
 async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Result<WebOutput, BuildError> {
-    let BuildOptions { minify, env, source_maps, cancel: _, server_fields_module } = options;
+    let BuildOptions { minify, env, source_maps, cancel: _, server_fields_module, app_argument } = options;
     let minify = *minify;
-    let server_inputs = crate::server_module::ServerModuleInputs { fields_module: server_fields_module.as_deref() };
+    let server_inputs =
+        crate::server_module::ServerModuleInputs { fields_module: server_fields_module.as_deref(), app_argument: app_argument.as_str() };
     // Rolldown resolves the imports of a dependency against paths that must not depend on the working directory.
     let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
     let app = app.as_path();

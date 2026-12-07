@@ -152,12 +152,15 @@ pub enum BuildError {
     /// Server code imports `server/ferrobase-fields.ts`, and the file is not the text that `ferrobase types` writes for
     /// the schemas of the app (spec 6.9): the module is code of the bundle.
     #[error(
-        "server/ferrobase-fields.ts {}: server code imports it, and it must be the text that `ferrobase types` writes for the schemas of the app. Run `ferrobase types --app <dir>`, with the app directory of this build as <dir>, and build again",
-        fields_state(reason)
+        "server/ferrobase-fields.ts {}: server code imports it, and it must be the text that `ferrobase types` writes for the schemas of the app. Run `ferrobase types --app {}` and build again",
+        fields_state(reason),
+        crate::text::shell_word(app)
     )]
     ServerFieldsStale {
         /// `absent` (no file) or `differs` (another text).
         reason: &'static str,
+        /// The `--app` text of the command, as the user gave it (see `ServerModuleInputs::app_argument`).
+        app: String,
     },
     /// Web code imports a file under `<app>/server/` or the `ferrobase:server` module.
     #[error("{importer} imports {import}: server code cannot be imported by the app (it runs on the server only)")]
@@ -601,7 +604,7 @@ mod tests {
             BuildError::ServerNodeBuiltin { module: text(), package: None, chain: vec![text()] },
             BuildError::ServerNativeAddon { package: text(), check: "file", chain: vec![] },
             BuildError::ServerImportsSchema { importer: text(), import: text() },
-            BuildError::ServerFieldsStale { reason: "absent" },
+            BuildError::ServerFieldsStale { reason: "absent", app: text() },
             BuildError::ServerExternalImport { import: text(), chain: vec![] },
             BuildError::ServerRequire { call: text(), chain: vec![] },
             BuildError::RouteConflict { pattern: text(), first: text(), second: text() },

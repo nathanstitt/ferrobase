@@ -585,9 +585,12 @@ async fn node_env_is_production_and_each_form_of_a_builtin_import_fails() {
 /// The text that the field module must have in the tests of `server_fields_stale`.
 const FIELDS: &str = "export const fields = { MARK_FIELDS: 1 }\n";
 
+/// The `--app` text that the tests of `server_fields_stale` give: a space and a quote, so the message must quote it.
+const APP_ARGUMENT: &str = "my app's dir";
+
 /// `build_server_module_with` and the expected text `FIELDS`.
 async fn build_with_fields(app: &Path) -> Result<ServerModule, BuildError> {
-    build_server_module_with(app, ServerModuleInputs { fields_module: Some(FIELDS) }).await
+    build_server_module_with(app, ServerModuleInputs { fields_module: Some(FIELDS), app_argument: APP_ARGUMENT }).await
 }
 
 /// Each form of an import of `server/ferrobase-fields.ts`: the files of the app (with `server/ferrobase-fields.ts`
@@ -625,14 +628,22 @@ async fn a_stale_fields_module_that_server_code_imports_fails_and_names_the_comm
         let module = build_with_fields(dir.path()).await.unwrap_or_else(|e| panic!("{form}: {e}"));
         assert!(module.code.contains("MARK_FIELDS"), "{form}: {}", module.code);
 
-        // Another text, also only another line end: `differs`.
-        for stale in ["export const fields = { MARK_FIELDS: 2 }\n", "export const fields = { MARK_FIELDS: 1 }\r\n"] {
+        // CRLF line ends (a checkout with `core.autocrlf=true`): the same text.
+        write(dir.path(), "server/ferrobase-fields.ts", &FIELDS.replace('\n', "\r\n"));
+        build_with_fields(dir.path()).await.unwrap_or_else(|e| panic!("{form}: CRLF is current: {e}"));
+
+        // Another text, also with CRLF, and a lone CR (not a line end that a checkout makes): `differs`.
+        for stale in [
+            "export const fields = { MARK_FIELDS: 2 }\n",
+            "export const fields = { MARK_FIELDS: 2 }\r\n",
+            "export const fields = { MARK_FIELDS: 1 }\r",
+        ] {
             write(dir.path(), "server/ferrobase-fields.ts", stale);
             let error = build_with_fields(dir.path()).await.err().unwrap_or_else(|| panic!("{form}: {stale:?} must fail"));
-            assert!(matches!(error, BuildError::ServerFieldsStale { reason: "differs" }), "{form}: {error}");
+            assert!(matches!(&error, BuildError::ServerFieldsStale { reason: "differs", app } if app == APP_ARGUMENT), "{form}: {error}");
             assert_eq!(error.code(), "server_fields_stale");
             let message = error.to_string();
-            assert!(message.contains("ferrobase types --app") && message.contains("differs"), "{form}: {message}");
+            assert!(message.contains(r"ferrobase types --app 'my app'\''s dir'") && message.contains("differs"), "{form}: {message}");
             let diagnostics = error.diagnostics();
             assert_eq!(diagnostics.len(), 1);
             assert_eq!(diagnostics[0].file.as_deref(), Some("server/ferrobase-fields.ts"), "{form}");
@@ -643,7 +654,7 @@ async fn a_stale_fields_module_that_server_code_imports_fails_and_names_the_comm
         if form != "a tsconfig alias" {
             std::fs::remove_file(dir.path().join("server/ferrobase-fields.ts")).unwrap();
             let error = build_with_fields(dir.path()).await.err().unwrap_or_else(|| panic!("{form}: absent must fail"));
-            assert!(matches!(error, BuildError::ServerFieldsStale { reason: "absent" }), "{form}: {error}");
+            assert!(matches!(error, BuildError::ServerFieldsStale { reason: "absent", .. }), "{form}: {error}");
             assert!(error.to_string().contains("is absent"), "{form}: {error}");
         }
     }
@@ -673,8 +684,34 @@ async fn with_no_expected_text_the_fields_module_is_not_checked() {
         ("server/index.ts", "import { fields } from './ferrobase-fields'\nexport const f = fields\n"),
         ("server/ferrobase-fields.ts", "export const fields = { OTHER: 1 }\n"),
     ]);
-    let module = build_server_module_with(dir.path(), ServerModuleInputs { fields_module: None }).await.unwrap();
+    let module = build_server_module_with(dir.path(), ServerModuleInputs { fields_module: None, app_argument: "x" }).await.unwrap();
     assert!(module.code.contains("OTHER"), "{}", module.code);
     // `build_server_module` is the form with no check.
     assert_eq!(build(dir.path()).await, module);
+}
+
+#[test]
+fn the_text_compare_takes_crlf_as_lf_and_nothing_else() {
+    use ferrobase_build::same_generated_text;
+    assert!(same_generated_text(b"a\nb\n", "a\nb\n"));
+    assert!(same_generated_text(b"a\r\nb\r\n", "a\nb\n"));
+    assert!(same_generated_text(b"a\r\nb\n", "a\nb\n"));
+    assert!(!same_generated_text(b"a\rb\n", "a\nb\n"));
+    assert!(!same_generated_text(b"a\r\r\nb\n", "a\nb\n"));
+    assert!(!same_generated_text(b"a\nb", "a\nb\n"));
+    assert!(!same_generated_text(b"a\nc\n", "a\nb\n"));
+}
+
+#[test]
+fn a_shell_word_is_quoted_when_the_shell_would_change_it() {
+    use ferrobase_build::shell_word;
+    assert_eq!(shell_word("example"), "example");
+    assert_eq!(shell_word("/tmp/app-1/x_y.z"), "/tmp/app-1/x_y.z");
+    assert_eq!(shell_word("my app"), "'my app'");
+    assert_eq!(shell_word("it's"), r"'it'\''s'");
+    assert_eq!(shell_word("$HOME/a"), "'$HOME/a'");
+    assert_eq!(shell_word(""), "''");
+    // A control character is written as an escape, so the message never holds it.
+    assert_eq!(shell_word("a\nb"), r"'a\u{a}b'");
+    assert_eq!(shell_word("a\u{1b}[31m"), r"'a\u{1b}[31m'");
 }

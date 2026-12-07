@@ -105,6 +105,7 @@ async fn build_web(app: &App, out: &Path, minify: bool, source_maps: SourceMaps)
         source_maps,
         env: ferrobase_build::process_environment(),
         server_fields_module: Some(types_command::generated_types(app)?.fields),
+        app_argument: app.dir.to_string_lossy().into_owned(),
         ..Default::default()
     };
     let output = ferrobase_build::build_web(&app.dir, out, &options)
@@ -114,6 +115,19 @@ async fn build_web(app: &App, out: &Path, minify: bool, source_maps: SourceMaps)
         tracing::warn!(diagnostic = %warning.to_string().replace('\n', " "), code = %warning.code, "web build warning");
     }
     Ok(())
+}
+
+/// True when the build failed because server code imports a field module that is not current (also when the web
+/// bundle failed too).
+fn needs_fields_module(error: &anyhow::Error) -> bool {
+    fn stale(error: &ferrobase_build::BuildError) -> bool {
+        match error {
+            ferrobase_build::BuildError::ServerFieldsStale { .. } => true,
+            ferrobase_build::BuildError::WebAndServer { server, .. } => stale(server),
+            _ => false,
+        }
+    }
+    error.chain().filter_map(|cause| cause.downcast_ref::<ferrobase_build::BuildError>()).any(stale)
 }
 
 /// Takes an exclusive lock on `<data>/lock`, so that a second server cannot run on the same data
@@ -306,12 +320,8 @@ pub async fn serve(
         None => None,
     };
     let app = App::load(app_dir).await?;
-    if prebuilt.is_none() {
-        // Before the build: the server code that it bundles imports the field references (spec 6.9).
-        for path in types_command::write_types(&app).context("the generated types of the server code were not written")? {
-            tracing::info!(path = %path.display(), "generated types written");
-        }
-    }
+    // Before the build: the server code that it bundles imports the field references (spec 6.9).
+    let types = prebuilt.is_none().then(|| types_command::write_types_for_serve(&app));
     let bundle = build_server(&app).await?;
     let migrations = migrations_of(&app)?;
     let (loaded, source) = match (prebuilt_build, prebuilt) {
@@ -319,7 +329,22 @@ pub async fn serve(
         _ => {
             // The build output is inside the data directory, which the lock holds.
             let build = data.join("build");
-            build_web(&app, &build, false, if source_maps { SourceMaps::Served } else { SourceMaps::None }).await?;
+            let built = build_web(&app, &build, false, if source_maps { SourceMaps::Served } else { SourceMaps::None }).await;
+            if let Some(types_command::ServeTypes::NotWritten(error)) = &types {
+                let command = types_command::types_command_line(&app.dir);
+                if let Err(build_error) = built {
+                    if needs_fields_module(&build_error) {
+                        bail!(
+                            "the generated types of the server code could not be written ({error:#}), and the server code imports server/ferrobase-fields.ts, which is not current. Run `{command}` on a copy of the app that can be written, or serve a build of it with --prebuilt <dir>"
+                        );
+                    }
+                    return Err(build_error);
+                }
+                // The same state passes `build` with a warning: the build did not need the files.
+                tracing::warn!("the generated types of the server code could not be written ({error:#}); run `{command}`");
+            } else {
+                built?;
+            }
             (load_build(&build).await?, "built now".to_string())
         }
     };

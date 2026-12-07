@@ -191,6 +191,8 @@ pub struct BuildOptions {
     /// The text that `server/ferrobase-fields.ts` must have when server code imports it (see
     /// [`crate::ServerModuleInputs`]); `None`: no check.
     pub server_fields_module: Option<String>,
+    /// The `--app` text of the command as the user gave it, for the message of `server_fields_stale`.
+    pub app_argument: String,
 }
 
 /// The size and the SHA-256 of one file of the output.
