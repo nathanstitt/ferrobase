@@ -49,7 +49,8 @@ mod tests {
 
     /// React Compiler reads each script extension with the syntax that the bundlers read: for every extension that
     /// Oxc knows (a superset of those that the step reads, so that a new one in the step's list is covered), in both
-    /// builds, a component with JSX is compiled exactly when the bundler reads JSX there.
+    /// builds, a component with JSX is compiled where the bundler reads JSX, and is the compiler's parse failure where
+    /// it does not.
     #[test]
     fn the_compiler_and_the_bundlers_read_jsx_in_the_same_extensions() {
         use crate::react_compiler::Build;
@@ -57,11 +58,15 @@ mod tests {
         let source = "export function Hello({ name }) {\n    return <p>{name}</p>\n}\n";
         for ext in ["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"] {
             let name = format!("app/hello.{ext}");
-            let bundler = source_type(&name).map(SourceType::is_jsx);
+            let Some(bundler) = source_type(&name).map(SourceType::is_jsx) else { panic!("{ext}: no script") };
             for build in [Build::Web, Build::Native] {
                 let outcome = compile(&Input { name: &name, source, map: false, options: build.options() });
-                let compiler = !matches!(outcome, Outcome::Failed { .. });
-                assert_eq!(Some(compiler), bundler, "{ext} {build:?}: {outcome:?}");
+                let agrees = if bundler {
+                    matches!(outcome, Outcome::Compiled { .. })
+                } else {
+                    matches!(&outcome, Outcome::Failed { reason } if reason.starts_with("cannot parse"))
+                };
+                assert!(agrees, "{ext} {build:?}: the bundler reads JSX: {bundler}; the compiler: {outcome:?}");
             }
         }
         // The step reads only extensions of this list.
