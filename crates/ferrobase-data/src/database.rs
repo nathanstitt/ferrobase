@@ -15,6 +15,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::{
     aggregate::{AggregateError, AggregateQuery, AggregateSnapshot, MAX_AGGREGATE_BYTES, MAX_GROUPS, group_bytes, json_bytes},
+    authority::{Authority, authorize_delete, authorize_insert, authorize_update, merged_row},
     capture::{Capture, Stored, id_in, load_columns, raw_id, table_names, to_changes},
     expand::{ExpandError, ExpandLimits, ExpandPlan, ExpandedSnapshot, Link, NodeRows},
     expr::{Expr, ExprError, MAX_NODES},
@@ -50,7 +51,7 @@ const MAX_QUERY_PARAMS: usize = 20_000;
 
 /// What a query reads, which rows it keeps and their order: `Database::condition`.
 #[derive(Clone)]
-struct Condition<'a> {
+pub(crate) struct Condition<'a> {
     definition: &'a Collection,
     /// What follows `FROM`, aliased [`ROW_ALIAS`].
     source: String,
@@ -62,6 +63,9 @@ struct Condition<'a> {
     source_params: usize,
     /// The `ORDER BY` list: the order terms, then the id.
     order_by: String,
+    /// True when the source masks the fields with a read rule (a user's read), so that an order term on
+    /// such a field reads its masked column (`Collection::order_column`).
+    masked: bool,
 }
 
 /// The row before a change.
@@ -681,7 +685,7 @@ fn run_hook(call: impl FnOnce() -> Result<Row, HookError>) -> Result<Row, WriteE
 /// values (`RowRule::to_candidate_sql`): its `exists` read the tables as the batch has left them so far,
 /// with the batch's earlier ops applied and this op not yet. With `exclude`, an `exists` on the rule's own
 /// collection leaves out the row with that id (the update checks). A SQLite failure is `storage`.
-fn rule_passes(
+pub(crate) fn rule_passes(
     conn: &Connection,
     schema: &Schema,
     collection: &CollectionName,
@@ -711,7 +715,7 @@ fn rule_passes(
 
 /// A missing rule denies; else the rule must pass for `row` (`rule_passes`, with `exclude`).
 #[expect(clippy::too_many_arguments, reason = "each argument is one input of the check; a struct would only rename them")]
-fn allow(
+pub(crate) fn allow(
     conn: &Connection,
     schema: &Schema,
     collection: &CollectionName,
@@ -735,7 +739,7 @@ fn write_rule<'a>(spec: &'a Collection, field: &str) -> Option<&'a Expr> {
 /// Checks the write rule of each field in `changed` (in name order) on `judged` for `user`: the stored
 /// row for an update, the new row for an insert. The first rule that is false denies the write with
 /// `WriteError::FieldDenied`, which names the field and no value. A pure condition: no query runs.
-fn check_field_writes<'a>(
+pub(crate) fn check_field_writes<'a>(
     collection: &CollectionName,
     spec: &Collection,
     changed: impl IntoIterator<Item = &'a str>,
@@ -762,7 +766,7 @@ fn check_field_writes<'a>(
 /// readable, the same holds for each field that `user` cannot read in it (`visible_fields`). The read
 /// rule runs (with `rule_passes`, and so as a query when it has `exists`) only when `set` names a field
 /// with a write rule. In the read rule an `exists` counts the row itself, as in every read.
-fn update_changes<'a>(
+pub(crate) fn update_changes<'a>(
     conn: &Connection,
     schema: &Schema,
     collection: &CollectionName,
@@ -823,7 +827,7 @@ fn same_json(a: &serde_json::Value, b: &serde_json::Value) -> bool {
 /// for a field that can hold null). A required field with no default has no such value: its rule is
 /// checked whenever it is sent. "Differs" is `same_value`. The comparison is with the default of the
 /// schema, which every user knows, and not with a stored row, so nothing hidden can leak.
-fn insert_changes<'a>(spec: &Collection, sent: &'a BTreeSet<String>, row: &Row) -> Vec<&'a str> {
+pub(crate) fn insert_changes<'a>(spec: &Collection, sent: &'a BTreeSet<String>, row: &Row) -> Vec<&'a str> {
     sent.iter()
         .filter(|name| {
             let Some(field) = spec.fields.get(name.as_str()) else { return false };
@@ -909,7 +913,7 @@ pub(crate) fn normalize_value(field_type: &FieldType, value: Value) -> Value {
     }
 }
 
-fn normalize(spec: &Collection, row: &mut Row) {
+pub(crate) fn normalize(spec: &Collection, row: &mut Row) {
     for (field, value) in row.iter_mut() {
         if let Some(spec_field) = spec.fields.get(field) {
             *value = normalize_value(&spec_field.field_type, std::mem::replace(value, Value::Null));
@@ -954,6 +958,7 @@ fn read_row(conn: &Connection, name: &CollectionName, spec: &Collection, id: &Ro
         params: vec![Scalar::Text(id.to_string())],
         source_params: 0,
         order_by: format!("{ROW_ALIAS}.\"id\" COLLATE BINARY ASC"),
+        masked: false,
     };
     let rows = select_rows(conn, name, &condition, None).map_err(write_storage)?;
     Ok(rows.into_iter().next())
@@ -1013,7 +1018,7 @@ fn insert_row(conn: &Connection, name: &CollectionName, spec: &Collection, row: 
 }
 
 /// The row's `id`; empty when it has none, which `check_types` refuses before a write.
-fn id_text(row: &Row) -> RowId {
+pub(crate) fn id_text(row: &Row) -> RowId {
     match row.get("id") {
         Some(Value::Text(id)) => RowId::from(id.as_str()),
         _ => RowId::default(),
@@ -1143,28 +1148,32 @@ pub(crate) fn deleted_version(old: &[Stored], columns: &[String]) -> i64 {
     }
 }
 
-/// Applies one op of the batch.
+/// The new row of an insert before its rule steps: the keys that the writer sent (before defaults), and
+/// the row with the defaults filled and its values normalized.
+pub(crate) fn prepare_insert(spec: &Collection, mut row: Row) -> (BTreeSet<String>, Row) {
+    let sent: BTreeSet<String> = row.keys().cloned().collect();
+    apply_defaults(spec, &mut row);
+    normalize(spec, &mut row);
+    (sent, row)
+}
+
+/// Applies one op of the batch, for `authority`. The rule steps are the three `authorize_*` functions
+/// (`crate::authority`); the validation steps run for each authority.
 fn apply(
     conn: &Connection,
     schema: &Schema,
     hooks: &mut dyn Hooks,
-    user: &User,
+    authority: &Authority,
     feed: &Feed<'_>,
     batch: &mut Batch,
     op: Op,
 ) -> Result<(), WriteError> {
     match op {
-        Op::Insert { collection, mut row } => {
+        Op::Insert { collection, row } => {
             let spec = unknown(schema, &collection)?;
-            let sent: BTreeSet<String> = row.keys().cloned().collect();
-            apply_defaults(spec, &mut row);
-            normalize(spec, &mut row);
-            // The create rule sees the new row after defaults and normalization, before the hook and before
-            // it is stored: an `exists` reads the batch's earlier ops, and one on this table does not see this row.
-            allow(conn, schema, &collection, "create", spec.rules.create.as_ref(), &row, user, None)?;
-            // Then the field write rules, on the new row, for the fields that the client sent with another
-            // value than the server fills; the hook's changes below are not checked.
-            check_field_writes(&collection, spec, insert_changes(spec, &sent, &row), &row, user)?;
+            let (sent, row) = prepare_insert(spec, row);
+            // The rules see the new row after defaults and normalization, before the hook and before it is stored.
+            authorize_insert(conn, schema, &collection, spec, authority, &sent, &row)?;
             check_types(&collection, spec, &row, true)?;
             check_new_id(&collection, &row)?;
             let id = id_text(&row);
@@ -1183,22 +1192,16 @@ fn apply(
             let spec = unknown(schema, &collection)?;
             let old = read_row(conn, &collection, spec, &id)?
                 .ok_or_else(|| WriteError::NotFound { collection: collection.clone(), id: id.clone() })?;
-            // First on the stored row: the user must be allowed to change the row as it is.
-            allow(conn, schema, &collection, "update", spec.rules.update.as_ref(), &old, user, Some(&id))?;
+            // A change of id is a fault of the request's shape, not of the data: it is refused before the
+            // rules, whatever the user may do.
             if set.contains_key("id") {
                 return Err(WriteError::InvalidRow { collection, message: "field \"id\" cannot be changed".into() });
             }
             normalize(spec, &mut set);
-            let mut new = old.clone();
-            new.remove("_version");
-            new.extend(set.iter().map(|(name, value)| (name.clone(), value.clone())));
-            // Checked on the merged row too, before the hook: otherwise a user could give a row away. The
-            // table still holds the old version of this row; in both checks an `exists` on this table
-            // leaves this row out, so that "no other row has my room and hour" asks about the other rows.
-            allow(conn, schema, &collection, "update", spec.rules.update.as_ref(), &new, user, Some(&id))?;
-            // The field write rules come after both row-rule checks, so that a user who cannot update the
-            // row learns nothing from them; they judge the stored row. Then the type check of `set`.
-            check_field_writes(&collection, spec, update_changes(conn, schema, &collection, spec, &set, &old, user)?, &old, user)?;
+            let new = merged_row(&old, &set);
+            // The rules run before the hook, on the stored row and on the merged row; the table still holds
+            // the old version of this row. Then the type check of `set`.
+            authorize_update(conn, schema, &collection, spec, authority, &id, &old, &set, &new)?;
             check_types(&collection, spec, &set, false)?;
             let mut new = run_hook(|| hooks.before_update(&collection, new, &old))?;
             normalize(spec, &mut new);
@@ -1214,7 +1217,7 @@ fn apply(
             let old = read_row(conn, &collection, spec, &id)?
                 .ok_or_else(|| WriteError::NotFound { collection: collection.clone(), id: id.clone() })?;
             // Only the named row's rule, on the stored row before the delete and before its cascades: see `Op::Delete`.
-            allow(conn, schema, &collection, "delete", spec.rules.delete.as_ref(), &old, user, None)?;
+            authorize_delete(conn, schema, &collection, spec, authority, &old)?;
             let start = feed.capture.recorded();
             // A `restrict` failure ends the batch here; its rollback undoes the statement's actions.
             delete_row(conn, &collection, &id)?;
@@ -1225,12 +1228,19 @@ fn apply(
 
 /// One write batch for the writer: who writes, what, at which time, and under which key.
 struct Run<'a> {
-    user: &'a User,
+    authority: &'a Authority,
     ops: Vec<Op>,
     /// The time in milliseconds, for tombstones and for the stored key.
     at: i64,
-    /// The write key and the hash of the payload, for a keyed write.
-    key: Option<(&'a WriteKey, &'a PayloadHash)>,
+    /// The write key, for a keyed write.
+    key: Option<&'a Keyed>,
+}
+
+/// The key of a keyed write: a key is scoped to a user, and the hash of the payload is stored with it.
+struct Keyed {
+    user: User,
+    key: WriteKey,
+    hash: PayloadHash,
 }
 
 /// How a batch ended.
@@ -1291,9 +1301,9 @@ fn write_batch(
     feed: &Feed<'_>,
     run: Run<'_>,
 ) -> Result<Applied, WriteError> {
-    let Run { user, ops, at, key } = run;
+    let Run { authority, ops, at, key } = run;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(write_storage)?;
-    if let Some((key, hash)) = key
+    if let Some(Keyed { user, key, hash }) = key
         && let Some(stored) = lookup_key(&tx, user, key)?
     {
         return replay(stored, hash);
@@ -1301,7 +1311,7 @@ fn write_batch(
     let seq: i64 = tx.query_row("SELECT value + 1 FROM _meta WHERE key = 'seq'", [], |r| r.get(0)).map_err(write_storage)?;
     let mut batch = Batch { seq, deleted: Deleted::default() };
     for op in ops {
-        apply(&tx, schema, hooks, user, feed, &mut batch, op)?;
+        apply(&tx, schema, hooks, authority, feed, &mut batch, op)?;
     }
     let Stamped { stamped, tombstones } = stamp(&tx, feed, seq, at)?;
     let stored: i64 =
@@ -1309,7 +1319,7 @@ fn write_batch(
     if stored != seq {
         return Err(WriteError::Storage(format!("the sequence number moved during the batch: it used {seq}, and stored {stored}")));
     }
-    if let Some((key, hash)) = key {
+    if let Some(Keyed { user, key, hash }) = key {
         tx.execute(
             "INSERT INTO _writes (user, key, hash, seq, at) VALUES (?1, ?2, ?3, ?4, ?5)",
             rusqlite::params![user.id.as_str(), key.as_str(), hash.as_slice(), seq, at],
@@ -1393,7 +1403,7 @@ fn raise_horizon(conn: &Connection) -> rusqlite::Result<u64> {
 
 /// Each command carries the caller's span, so that the writer thread's events keep the caller's context.
 enum WriterCommand {
-    Write { user: User, ops: Vec<Op>, key: Option<(WriteKey, PayloadHash)>, span: tracing::Span, reply: Sender<Result<u64, WriteError>> },
+    Write { authority: Authority, ops: Vec<Op>, key: Option<Keyed>, span: tracing::Span, reply: Sender<Result<u64, WriteError>> },
     Run { job: Box<dyn FnOnce(&mut Connection) + Send>, span: tracing::Span, done: Sender<Result<(), WriterError>> },
     Trim { span: tracing::Span, reply: Sender<Result<TrimReport, WriterError>> },
     Shutdown,
@@ -1529,7 +1539,7 @@ fn writer_loop(
             WriterCommand::Write { ops, reply, .. } if ops.is_empty() => {
                 let _ = reply.send(read_seq(&conn).map_err(write_storage));
             }
-            WriterCommand::Write { user, ops, key, span, reply } => {
+            WriterCommand::Write { authority, ops, key, span, reply } => {
                 let _entered = span.enter();
                 let now = clock.now_ms();
                 // At most once in the interval; a clock that went back trims at once (harmless: the
@@ -1544,7 +1554,7 @@ fn writer_loop(
                 // A change from before this batch must never reach this batch's commit.
                 capture.clear();
                 let feed = Feed { capture: &capture, tables: &tables, columns: &columns };
-                let run = Run { user: &user, ops, at: now, key: key.as_ref().map(|(key, hash)| (key, hash)) };
+                let run = Run { authority: &authority, ops, at: now, key: key.as_ref() };
                 let result = write_batch(&mut conn, &schema, hooks.as_mut(), &feed, run);
                 let answer = match result {
                     Ok(Applied::Replayed(seq)) => {
@@ -1562,8 +1572,8 @@ fn writer_loop(
                     }
                     Err(error) => {
                         capture.clear();
-                        if let (Some((key, hash)), true) = (&key, error.is_decided()) {
-                            store_refusal(&mut conn, &user, key, hash, now, &error);
+                        if let (Some(Keyed { user, key, hash }), true) = (&key, error.is_decided()) {
+                            store_refusal(&mut conn, user, key, hash, now, &error);
                         }
                         Err(error)
                     }
@@ -1660,7 +1670,12 @@ fn select_statement(condition: &Condition<'_>, limit: Option<usize>) -> Result<(
     Ok((format!("SELECT {}, {ROW_ALIAS}.\"_version\" FROM {source} WHERE {sql} ORDER BY {order_by}{limit}", columns.join(", ")), params))
 }
 
-fn select_rows(conn: &Connection, name: &CollectionName, condition: &Condition<'_>, limit: Option<usize>) -> Result<Vec<Row>, QueryError> {
+pub(crate) fn select_rows(
+    conn: &Connection,
+    name: &CollectionName,
+    condition: &Condition<'_>,
+    limit: Option<usize>,
+) -> Result<Vec<Row>, QueryError> {
     let (text, params) = select_statement(condition, limit)?;
     let mut out = Vec::new();
     each_row(conn, name, condition.definition, &text, &params, |row| {
@@ -1728,19 +1743,23 @@ fn children_statement(condition: &Condition<'_>, field: &str, parents: &[&RowId]
     Ok((text, params))
 }
 
-/// A row as `user` may see it (`Collection::project`); a collection with no field read rule gives the row as it is.
-fn project_row(collection: &Collection, user: &User, row: Row) -> Row {
-    if collection.has_field_read_rules() { collection.project(&row, user) } else { row }
+/// A row as `authority` may see it (`Collection::project` for a user); full authority and a collection with
+/// no field read rule give the row as it is.
+pub(crate) fn project_row(collection: &Collection, authority: &Authority, row: Row) -> Row {
+    match authority {
+        Authority::User(user) if collection.has_field_read_rules() => collection.project(&row, user),
+        Authority::User(_) | Authority::Full => row,
+    }
 }
 
 /// The rows of the condition whose id is one of `ids` (distinct, in byte order), projected for `user`,
 /// in id order. The ids are bound in chunks of [`ID_CHUNK`]. Each row goes to `keep` as it is read; an
 /// error of `keep` stops the read.
-fn rows_by_ids(
+pub(crate) fn rows_by_ids(
     conn: &Connection,
     name: &CollectionName,
     condition: &Condition<'_>,
-    user: &User,
+    authority: &Authority,
     ids: &[&RowId],
     mut keep: impl FnMut(&Row) -> Result<(), QueryError>,
 ) -> Result<Vec<Row>, QueryError> {
@@ -1748,7 +1767,7 @@ fn rows_by_ids(
     for chunk in ids.chunks(ID_CHUNK) {
         let (text, params) = ids_statement(condition, chunk)?;
         each_row(conn, name, condition.definition, &text, &params, |row| {
-            let row = project_row(condition.definition, user, row);
+            let row = project_row(condition.definition, authority, row);
             keep(&row)?;
             rows.push(row);
             Ok(())
@@ -1765,7 +1784,7 @@ fn read_children(
     conn: &Connection,
     name: &CollectionName,
     condition: &Condition<'_>,
-    user: &User,
+    authority: &Authority,
     (field, cap): (&str, usize),
     parents: &[&RowId],
     mut keep: impl FnMut(&Row) -> Result<(), QueryError>,
@@ -1785,7 +1804,7 @@ fn read_children(
                 capped.extend(parent);
                 return Ok(());
             }
-            let row = project_row(condition.definition, user, row);
+            let row = project_row(condition.definition, authority, row);
             keep(&row)?;
             rows.push(row);
             Ok(())
@@ -1882,7 +1901,7 @@ impl Expander<'_> {
     /// collection is dependent, when it is not under a field of `only`, when it has more than `node_rows`
     /// rows, or when its rows would make the rows of all nodes pass `bytes`. A node that is left out has
     /// no entry; it is never an error. `rows` do not count toward `bytes`.
-    fn read(&self, conn: &Connection, user: &User, rows: &[Row]) -> Result<Vec<NodeRows>, QueryError> {
+    fn read(&self, conn: &Connection, authority: &Authority, rows: &[Row]) -> Result<Vec<NodeRows>, QueryError> {
         let mut read: Vec<Option<NodeRows>> = Vec::with_capacity(self.plan.nodes.len());
         let mut used = 0_usize;
         for (index, (node, condition)) in self.plan.nodes.iter().zip(&self.conditions).enumerate() {
@@ -1896,7 +1915,7 @@ impl Expander<'_> {
                 continue;
             };
             let budget = self.limits.bytes.saturating_sub(used);
-            match self.read_node(conn, user, index, condition, parent_rows, budget)? {
+            match self.read_node(conn, authority, index, condition, parent_rows, budget)? {
                 Some((rows, bytes)) => {
                     used = used.saturating_add(bytes);
                     read.push(Some(rows));
@@ -1912,7 +1931,7 @@ impl Expander<'_> {
     fn read_node(
         &self,
         conn: &Connection,
-        user: &User,
+        authority: &Authority,
         index: usize,
         condition: &Condition<'_>,
         parent_rows: &[Row],
@@ -1933,12 +1952,12 @@ impl Expander<'_> {
             Link::Forward { field } => {
                 let keys: BTreeSet<RowId> = parent_rows.iter().filter_map(|row| link_value(row, field)).collect();
                 let keys: Vec<&RowId> = keys.iter().collect();
-                rows_by_ids(conn, &node.collection, condition, user, &keys, keep).map(|rows| (rows, Vec::new()))
+                rows_by_ids(conn, &node.collection, condition, authority, &keys, keep).map(|rows| (rows, Vec::new()))
             }
             Link::Back { field } => {
                 let parents: BTreeSet<RowId> = parent_rows.iter().filter_map(|row| link_value(row, "id")).collect();
                 let parents: Vec<&RowId> = parents.iter().collect();
-                read_children(conn, &node.collection, condition, user, (field, self.limits.back_relation_rows), &parents, keep)
+                read_children(conn, &node.collection, condition, authority, (field, self.limits.back_relation_rows), &parents, keep)
             }
         };
         match result {
@@ -2075,33 +2094,38 @@ fn end_value(conn: &Connection, condition: &Condition<'_>, order: CheckedOrder<'
 /// read rule) of the row at `OFFSET limit - 1` (a bound value), ordered by the first term alone. An order
 /// with no term gives an empty column list, which `end_value` never runs.
 fn end_value_statement(condition: &Condition<'_>, order: CheckedOrder<'_>, limit: usize) -> Result<(String, Vec<Scalar>), QueryError> {
-    let Condition { definition, source, sql, params, .. } = condition;
+    let Condition { definition, source, sql, params, masked, .. } = condition;
     let first = order.first_term();
-    let column = first.first().map_or_else(String::new, |term| definition.order_column(&term.field));
-    let order_by = definition.order_terms(first).join(", ");
+    let column = first.first().map_or_else(String::new, |term| definition.order_column(&term.field, *masked));
+    let order_by = definition.order_terms(first, *masked).join(", ");
     let offset = i64::try_from(limit.saturating_sub(1)).map_err(storage)?;
     let mut params = params.clone();
     params.push(Scalar::Int(offset));
     Ok((format!("SELECT {column} FROM {source} WHERE {sql} ORDER BY {order_by} LIMIT 1 OFFSET ?"), params))
 }
 
-/// The rows as `user` may see them (`Collection::project`). A collection with no field read rule gives
-/// its rows as they are, with no copy.
-fn projected(collection: &Collection, user: &User, rows: Vec<Row>) -> Vec<Row> {
-    if !collection.has_field_read_rules() {
-        return rows;
+/// The rows as `authority` may see them (`Collection::project` for a user). Full authority and a collection
+/// with no field read rule give the rows as they are, with no copy.
+pub(crate) fn projected(collection: &Collection, authority: &Authority, rows: Vec<Row>) -> Vec<Row> {
+    match authority {
+        Authority::User(user) if collection.has_field_read_rules() => rows.iter().map(|row| collection.project(row, user)).collect(),
+        Authority::User(_) | Authority::Full => rows,
     }
-    rows.iter().map(|row| collection.project(row, user)).collect()
 }
 
-/// The rows of `condition` projected for `user`, in its order: at most [`MAX_SNAPSHOT_ROWS`], else
+/// The rows of `condition` projected for `authority`, in its order: at most [`MAX_SNAPSHOT_ROWS`], else
 /// `QueryError::TooManyRows`. One row more than the limit is read, to tell a full result from one that is too large.
-fn limited_rows(conn: &Connection, name: &CollectionName, condition: &Condition<'_>, user: &User) -> Result<Vec<Row>, QueryError> {
+fn limited_rows(
+    conn: &Connection,
+    name: &CollectionName,
+    condition: &Condition<'_>,
+    authority: &Authority,
+) -> Result<Vec<Row>, QueryError> {
     let rows = select_rows(conn, name, condition, Some(MAX_SNAPSHOT_ROWS + 1))?;
     if rows.len() > MAX_SNAPSHOT_ROWS {
         return Err(QueryError::TooManyRows { limit: MAX_SNAPSHOT_ROWS });
     }
-    Ok(projected(condition.definition, user, rows))
+    Ok(projected(condition.definition, authority, rows))
 }
 
 /// Logs a key read: the collection, the field, the count of values and of rows, never a value.
@@ -2249,7 +2273,7 @@ impl Database {
 
     /// Takes a reader from the pool, or opens one more when all are in use. Afterwards the pool keeps the
     /// reader, unless it holds `MAX_IDLE_READERS` already: then the reader closes.
-    fn with_reader<T>(&self, work: impl FnOnce(&Connection) -> Result<T, QueryError>) -> Result<T, QueryError> {
+    pub(crate) fn with_reader<T>(&self, work: impl FnOnce(&Connection) -> Result<T, QueryError>) -> Result<T, QueryError> {
         let pooled = self.readers.lock().map_err(storage)?.pop();
         let conn = match pooled {
             Some(conn) => conn,
@@ -2277,7 +2301,7 @@ impl Database {
     }
 
     /// The collection's definition, or `UnknownCollection`.
-    fn definition(&self, collection: &CollectionName) -> Result<&Collection, QueryError> {
+    pub(crate) fn definition(&self, collection: &CollectionName) -> Result<&Collection, QueryError> {
         self.schema.collections.get(collection).ok_or_else(|| QueryError::UnknownCollection(collection.clone()))
     }
 
@@ -2291,20 +2315,27 @@ impl Database {
     /// A query whose SQL would bind more than [`MAX_QUERY_PARAMS`] values is refused with
     /// `ExprError::FilterTooLarge`: `query_ids` binds at most [`ID_CHUNK`] ids more, and the total
     /// stays below SQLite's limit (32 766), so no legal filter gets a storage error.
-    fn condition<'a>(
+    ///
+    /// This is the one place where the read rule of a read goes in: every read of a client and of server
+    /// code (`find_on`, `get_on`) gets its condition here. With [`Authority::Full`] the rule is `(1)` with no
+    /// values and no field is masked; with [`Authority::User`] it is the read rule of that user. The public
+    /// query functions that only the sync server calls take a `&User` and pass `Authority::User` (decision
+    /// D4 of the plan of part 3a), so that their signatures and their about 75 call sites do not change.
+    pub(crate) fn condition<'a>(
         &self,
         definition: &'a Collection,
-        user: &User,
+        authority: &Authority,
         collection: &CollectionName,
         filter: Option<&Expr>,
         order: CheckedOrder<'_>,
     ) -> Result<Condition<'a>, QueryError> {
-        let (rule_sql, rule_params) = match &definition.rules.read {
-            Some(rule) => rule.to_sql(&self.schema, collection, user),
-            None => ("(0)".to_string(), Vec::new()),
+        let (rule_sql, rule_params) = match (authority, &definition.rules.read) {
+            (Authority::Full, _) => ("(1)".to_string(), Vec::new()),
+            (Authority::User(user), Some(rule)) => rule.to_sql(&self.schema, collection, user),
+            (Authority::User(_), None) => ("(0)".to_string(), Vec::new()),
         };
         // The filter sees a field that is hidden from the user as null; the read rule sees the real values.
-        let query_sql = definition.query_sql(&collection.table(), filter, order, user);
+        let query_sql = definition.query_sql(&collection.table(), filter, order, authority);
         let source_params = query_sql.source_params.len();
         let mut params = query_sql.source_params;
         params.extend(rule_params);
@@ -2320,6 +2351,7 @@ impl Database {
             params,
             source_params,
             order_by: query_sql.order_by,
+            masked: authority.user().is_some(),
         })
     }
 
@@ -2329,25 +2361,25 @@ impl Database {
     /// through `check_filter`, whose operator rules are for client filters.
     fn checked_condition(
         &self,
-        user: &User,
+        authority: &Authority,
         collection: &CollectionName,
         filter: Option<&Expr>,
         window: Option<&Window>,
     ) -> Result<Condition<'_>, QueryError> {
         let definition = self.definition(collection)?;
         if let Some(filter) = filter {
-            definition.check_filter(filter, user).map_err(QueryError::InvalidExpression)?;
+            definition.check_filter_for(filter, authority).map_err(QueryError::InvalidExpression)?;
         }
         let Some(window) = window else {
-            return self.condition(definition, user, collection, filter, CheckedOrder::ID);
+            return self.condition(definition, authority, collection, filter, CheckedOrder::ID);
         };
-        definition.check_order(&window.order, &window.extent(), user).map_err(QueryError::InvalidOrder)?;
+        definition.checked_order(&window.order, &window.extent(), authority).map_err(QueryError::InvalidOrder)?;
         let combined = effective_filter(filter, &window.order, &window.end);
         // The in-memory feed evaluates the same tree, and `Expr::eval` is false above the node limit.
         if combined.as_ref().is_some_and(|tree| tree.node_count() > MAX_NODES) {
             return Err(QueryError::InvalidExpression(ExprError::TooLarge));
         }
-        self.condition(definition, user, collection, combined.as_ref(), CheckedOrder::ID)
+        self.condition(definition, authority, collection, combined.as_ref(), CheckedOrder::ID)
     }
 
     /// The rows of `collection` that the read rule lets `user` see and that match `filter`, with the
@@ -2361,7 +2393,7 @@ impl Database {
     /// An unknown collection, a filter that `Collection::check_filter` refuses, more than
     /// [`MAX_SNAPSHOT_ROWS`] rows (`QueryError::TooManyRows`), or a SQLite failure.
     pub fn query(&self, user: &User, collection: &CollectionName, filter: Option<&Expr>) -> Result<Snapshot, QueryError> {
-        self.query_with(user, collection, filter, None)
+        self.query_with(&Authority::User(user.clone()), collection, filter, None)
     }
 
     /// The rows of a live window (`Window`): `query` with the client's `filter` AND the range of the
@@ -2386,24 +2418,24 @@ impl Database {
         filter: Option<&Expr>,
         window: &Window,
     ) -> Result<Snapshot, QueryError> {
-        self.query_with(user, collection, filter, Some(window))
+        self.query_with(&Authority::User(user.clone()), collection, filter, Some(window))
     }
 
     fn query_with(
         &self,
-        user: &User,
+        authority: &Authority,
         collection: &CollectionName,
         filter: Option<&Expr>,
         window: Option<&Window>,
     ) -> Result<Snapshot, QueryError> {
-        let condition = self.checked_condition(user, collection, filter, window)?;
+        let condition = self.checked_condition(authority, collection, filter, window)?;
         let dependent = self.schema.is_dependent(collection);
         let snapshot = self.with_reader(|conn| {
             // The first read of the transaction fixes its snapshot; the rows come from the same one.
             let seq = read_seq(conn)?;
             // One row more than the limit tells a full result from a result that is too large.
             let rows = select_rows(conn, collection, &condition, Some(MAX_SNAPSHOT_ROWS + 1))?;
-            Ok(Snapshot { rows: projected(condition.definition, user, rows), seq })
+            Ok(Snapshot { rows: projected(condition.definition, authority, rows), seq })
         })?;
         if snapshot.rows.len() > MAX_SNAPSHOT_ROWS {
             tracing::debug!(collection = %collection, dependent, limit = MAX_SNAPSHOT_ROWS, "a query has too many rows");
@@ -2439,11 +2471,12 @@ impl Database {
         order: &[OrderTerm],
         extent: &Extent,
     ) -> Result<OrderedSnapshot, QueryError> {
-        let read = self.ordered_read(user, collection, filter, order, extent)?;
+        let authority = &Authority::User(user.clone());
+        let read = self.ordered_read(authority, collection, filter, order, extent)?;
         let snapshot = self.with_reader(|conn| {
             // The first read of the transaction fixes its snapshot; both statements read the same one.
             let seq = read_seq(conn)?;
-            let (rows, end) = self.read_window(conn, user, collection, &read)?;
+            let (rows, end) = self.read_window(conn, authority, collection, &read)?;
             Ok(OrderedSnapshot { rows, seq, end })
         })?;
         let dependent = self.schema.is_dependent(collection);
@@ -2459,7 +2492,7 @@ impl Database {
     /// The checks of `query_ordered`, before its read transaction.
     fn ordered_read<'a>(
         &'a self,
-        user: &User,
+        authority: &Authority,
         collection: &CollectionName,
         filter: Option<&'a Expr>,
         order: &'a [OrderTerm],
@@ -2467,9 +2500,9 @@ impl Database {
     ) -> Result<OrderedRead<'a>, QueryError> {
         let definition = self.definition(collection)?;
         if let Some(filter) = filter {
-            definition.check_filter(filter, user).map_err(QueryError::InvalidExpression)?;
+            definition.check_filter_for(filter, authority).map_err(QueryError::InvalidExpression)?;
         }
-        let order = definition.checked_order(order, extent, user).map_err(QueryError::InvalidOrder)?;
+        let order = definition.checked_order(order, extent, authority).map_err(QueryError::InvalidOrder)?;
         // A `Limit` or an `Until` can add a range to the filter; `All` never does. With a range, the
         // largest window filter (a range with a value) must stay within the node limit (an in-memory
         // evaluation of a larger tree is false), and its SQL within the bound-value budget.
@@ -2478,18 +2511,18 @@ impl Database {
             if widest.as_ref().is_some_and(|tree| tree.node_count() > MAX_NODES) {
                 return Err(QueryError::InvalidExpression(ExprError::TooLarge));
             }
-            self.condition(definition, user, collection, widest.as_ref(), order)?;
+            self.condition(definition, authority, collection, widest.as_ref(), order)?;
         }
-        let base = self.condition(definition, user, collection, filter, order)?;
+        let base = self.condition(definition, authority, collection, filter, order)?;
         Ok(OrderedRead { definition, filter, order, extent, base })
     }
 
     /// The rows of the window of `read` and its end, in the read transaction of `conn`: the end value,
-    /// then at most [`MAX_SNAPSHOT_ROWS`] + 1 rows, projected for `user`.
+    /// then at most [`MAX_SNAPSHOT_ROWS`] + 1 rows, projected for `authority`.
     fn read_window(
         &self,
         conn: &Connection,
-        user: &User,
+        authority: &Authority,
         collection: &CollectionName,
         read: &OrderedRead<'_>,
     ) -> Result<(Vec<Row>, WindowEnd), QueryError> {
@@ -2500,9 +2533,9 @@ impl Database {
             Extent::Limit(limit) => end_value(conn, base, *order, *limit)?,
         };
         let window = effective_filter(*filter, order.terms(), &end);
-        let condition = self.condition(definition, user, collection, window.as_ref(), *order)?;
+        let condition = self.condition(definition, authority, collection, window.as_ref(), *order)?;
         let rows = select_rows(conn, collection, &condition, Some(MAX_SNAPSHOT_ROWS + 1))?;
-        Ok((projected(definition, user, rows), end))
+        Ok((projected(definition, authority, rows), end))
     }
 
     /// An aggregate of the rows of `collection` that the read rule lets `user` see and that match
@@ -2537,10 +2570,11 @@ impl Database {
     ) -> Result<AggregateSnapshot, QueryError> {
         let definition = self.definition(collection)?;
         let aggregate = definition.checked_aggregate(query).map_err(QueryError::InvalidAggregate)?;
+        let authority = &Authority::User(user.clone());
         if let Some(filter) = filter {
-            definition.check_filter(filter, user).map_err(QueryError::InvalidExpression)?;
+            definition.check_filter_for(filter, authority).map_err(QueryError::InvalidExpression)?;
         }
-        let condition = self.condition(definition, user, collection, filter, CheckedOrder::ID)?;
+        let condition = self.condition(definition, authority, collection, filter, CheckedOrder::ID)?;
         let text = aggregate.statement(&condition.source, &condition.sql);
         let mut params = condition.params.clone();
         params.push(Scalar::Int(i64::try_from(MAX_GROUPS + 1).map_err(storage)?));
@@ -2608,7 +2642,7 @@ impl Database {
         filter: Option<&Expr>,
         ids: &[RowId],
     ) -> Result<Snapshot, QueryError> {
-        self.query_ids_with(user, collection, filter, None, ids)
+        self.query_ids_with(&Authority::User(user.clone()), collection, filter, None, ids)
     }
 
     /// `query_ids` for a live window: the rows among `ids` that `query_window` with the same arguments
@@ -2625,24 +2659,24 @@ impl Database {
         window: &Window,
         ids: &[RowId],
     ) -> Result<Snapshot, QueryError> {
-        self.query_ids_with(user, collection, filter, Some(window), ids)
+        self.query_ids_with(&Authority::User(user.clone()), collection, filter, Some(window), ids)
     }
 
     fn query_ids_with(
         &self,
-        user: &User,
+        authority: &Authority,
         collection: &CollectionName,
         filter: Option<&Expr>,
         window: Option<&Window>,
         ids: &[RowId],
     ) -> Result<Snapshot, QueryError> {
-        let condition = self.checked_condition(user, collection, filter, window)?;
+        let condition = self.checked_condition(authority, collection, filter, window)?;
         // Sorted by bytes, as the rows are: the chunks' rows then follow each other in id order.
         let unique: Vec<&RowId> = ids.iter().collect::<BTreeSet<_>>().into_iter().collect();
         let snapshot = self.with_reader(|conn| {
             // The first read of the transaction fixes its snapshot; every chunk reads the same one.
             let seq = read_seq(conn)?;
-            let rows = rows_by_ids(conn, collection, &condition, user, &unique, |_| Ok(()))?;
+            let rows = rows_by_ids(conn, collection, &condition, authority, &unique, |_| Ok(()))?;
             Ok(Snapshot { rows, seq })
         })?;
         let dependent = self.schema.is_dependent(collection);
@@ -2672,25 +2706,26 @@ impl Database {
         plan: &ExpandPlan,
         limits: ExpandLimits,
     ) -> Result<ExpandedSnapshot, QueryError> {
+        let authority = &Authority::User(user.clone());
         let root = match order {
-            None => RootRead::Plain(self.checked_condition(user, collection, filter, None)?),
-            Some((terms, extent)) => RootRead::Ordered(self.ordered_read(user, collection, filter, terms, extent)?),
+            None => RootRead::Plain(self.checked_condition(authority, collection, filter, None)?),
+            Some((terms, extent)) => RootRead::Ordered(self.ordered_read(authority, collection, filter, terms, extent)?),
         };
-        let expander = self.expander(user, collection, plan, None, limits)?;
+        let expander = self.expander(authority, collection, plan, None, limits)?;
         let answer = self.with_reader(|conn| {
             // The first read of the transaction fixes its snapshot; the root and every node read the same one.
             let seq = read_seq(conn)?;
             let (rows, end) = match &root {
-                RootRead::Plain(condition) => (limited_rows(conn, collection, condition, user)?, None),
+                RootRead::Plain(condition) => (limited_rows(conn, collection, condition, authority)?, None),
                 RootRead::Ordered(read) => {
-                    let (rows, end) = self.read_window(conn, user, collection, read)?;
+                    let (rows, end) = self.read_window(conn, authority, collection, read)?;
                     if rows.len() > MAX_SNAPSHOT_ROWS {
                         return Err(QueryError::TooManyRows { limit: MAX_SNAPSHOT_ROWS });
                     }
                     (rows, Some(end))
                 }
             };
-            let nodes = expander.read(conn, user, &rows)?;
+            let nodes = expander.read(conn, authority, &rows)?;
             Ok(ExpandedSnapshot { rows, end, nodes, seq })
         });
         let dependent = self.schema.is_dependent(collection);
@@ -2735,8 +2770,9 @@ impl Database {
         only: Option<&BTreeSet<String>>,
         limits: ExpandLimits,
     ) -> Result<Vec<NodeRows>, QueryError> {
-        let expander = self.expander(user, collection, plan, only, limits)?;
-        let nodes = self.with_reader(|conn| expander.read(conn, user, rows))?;
+        let authority = &Authority::User(user.clone());
+        let expander = self.expander(authority, collection, plan, only, limits)?;
+        let nodes = self.with_reader(|conn| expander.read(conn, authority, rows))?;
         let (node_rows, capped) = node_counts(&nodes);
         tracing::debug!(collection = %collection, rows = rows.len(), nodes = nodes.len(), left_out = plan.nodes.len() - nodes.len(), node_rows, capped, "expanded rows");
         Ok(nodes)
@@ -2746,7 +2782,7 @@ impl Database {
     /// dependent collection gets no condition: it is left out.
     fn expander<'a>(
         &'a self,
-        user: &User,
+        authority: &Authority,
         root: &CollectionName,
         plan: &'a ExpandPlan,
         only: Option<&'a BTreeSet<String>>,
@@ -2761,7 +2797,7 @@ impl Database {
                 if self.schema.is_dependent(&node.collection) {
                     return Ok(None);
                 }
-                self.condition(self.definition(&node.collection)?, user, &node.collection, None, CheckedOrder::ID).map(Some)
+                self.condition(self.definition(&node.collection)?, authority, &node.collection, None, CheckedOrder::ID).map(Some)
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Expander { plan, conditions, only, limits })
@@ -2771,9 +2807,9 @@ impl Database {
     /// `r."<field>" IN (SELECT value FROM json_each(?))`, with `values` bound as one JSON array, in id
     /// order. The key is checked again against this database's schema, so the field in the SQL text is
     /// a name of it.
-    fn key_condition(&self, user: &User, key: &KeyField, values: &[RowId]) -> Result<Condition<'_>, QueryError> {
+    fn key_condition(&self, authority: &Authority, key: &KeyField, values: &[RowId]) -> Result<Condition<'_>, QueryError> {
         let key = self.schema.key_field(key.collection(), key.field()).map_err(QueryError::InvalidKey)?;
-        let mut condition = self.condition(self.definition(key.collection())?, user, key.collection(), None, CheckedOrder::ID)?;
+        let mut condition = self.condition(self.definition(key.collection())?, authority, key.collection(), None, CheckedOrder::ID)?;
         // The field is a name of the schema (`key_field`), so it is safe as a quoted identifier.
         condition.sql = format!("({}) AND ({ROW_ALIAS}.\"{}\" IN (SELECT value FROM json_each(?)))", condition.sql, key.field());
         let list = serde_json::to_string(values).map_err(|error| QueryError::Internal(format!("a key list as JSON: {error}")))?;
@@ -2792,10 +2828,11 @@ impl Database {
     /// A key that does not pass `Schema::key_field` for this database's schema (`QueryError::InvalidKey`),
     /// more than [`MAX_SNAPSHOT_ROWS`] rows (`QueryError::TooManyRows`), or a SQLite failure.
     pub fn query_keys(&self, user: &User, key: &KeyField, values: &[RowId]) -> Result<Snapshot, QueryError> {
-        let condition = self.key_condition(user, key, values)?;
+        let authority = &Authority::User(user.clone());
+        let condition = self.key_condition(authority, key, values)?;
         let snapshot = self.with_reader(|conn| {
             let seq = read_seq(conn)?;
-            Ok(Snapshot { rows: limited_rows(conn, key.collection(), &condition, user)?, seq })
+            Ok(Snapshot { rows: limited_rows(conn, key.collection(), &condition, authority)?, seq })
         });
         log_keys(key, values, snapshot.as_ref().map(|snapshot| (snapshot.rows.len(), snapshot.seq)));
         snapshot
@@ -2817,12 +2854,13 @@ impl Database {
         plan: &ExpandPlan,
         limits: ExpandLimits,
     ) -> Result<ExpandedSnapshot, QueryError> {
-        let condition = self.key_condition(user, key, values)?;
-        let expander = self.expander(user, key.collection(), plan, None, limits)?;
+        let authority = &Authority::User(user.clone());
+        let condition = self.key_condition(authority, key, values)?;
+        let expander = self.expander(authority, key.collection(), plan, None, limits)?;
         let answer = self.with_reader(|conn| {
             let seq = read_seq(conn)?;
-            let rows = limited_rows(conn, key.collection(), &condition, user)?;
-            let nodes = expander.read(conn, user, &rows)?;
+            let rows = limited_rows(conn, key.collection(), &condition, authority)?;
+            let nodes = expander.read(conn, authority, &rows)?;
             Ok(ExpandedSnapshot { rows, end: None, nodes, seq })
         });
         log_keys(key, values, answer.as_ref().map(|answer| (answer.rows.len(), answer.seq)));
@@ -2872,7 +2910,7 @@ impl Database {
     ///
     /// As `query`: an unknown collection, a filter that `Collection::check_filter` refuses, or a SQLite failure.
     pub fn query_delta(&self, user: &User, collection: &CollectionName, filter: Option<&Expr>, since: u64) -> Result<Resume, QueryError> {
-        self.query_delta_with(user, collection, filter, None, since)
+        self.query_delta_with(&Authority::User(user.clone()), collection, filter, None, since)
     }
 
     /// `query_delta` for a live window: the client's `filter` AND the range of the window's end value, as
@@ -2890,19 +2928,19 @@ impl Database {
         window: &Window,
         since: u64,
     ) -> Result<Resume, QueryError> {
-        self.query_delta_with(user, collection, filter, Some(window), since)
+        self.query_delta_with(&Authority::User(user.clone()), collection, filter, Some(window), since)
     }
 
     fn query_delta_with(
         &self,
-        user: &User,
+        authority: &Authority,
         collection: &CollectionName,
         filter: Option<&Expr>,
         window: Option<&Window>,
         since: u64,
     ) -> Result<Resume, QueryError> {
-        let condition = self.checked_condition(user, collection, filter, window)?;
-        self.delta(user, collection, &condition, since, None)
+        let condition = self.checked_condition(authority, collection, filter, window)?;
+        self.delta(authority, collection, &condition, since, None)
     }
 
     /// `query_delta` (no `window`) or `query_window_delta` (with a `window`), and the nodes of `plan` for
@@ -2925,9 +2963,10 @@ impl Database {
         since: u64,
         (plan, limits): (&ExpandPlan, ExpandLimits),
     ) -> Result<Resume, QueryError> {
-        let condition = self.checked_condition(user, collection, filter, window)?;
-        let expander = self.expander(user, collection, plan, None, limits)?;
-        self.delta(user, collection, &condition, since, Some(&expander))
+        let authority = &Authority::User(user.clone());
+        let condition = self.checked_condition(authority, collection, filter, window)?;
+        let expander = self.expander(authority, collection, plan, None, limits)?;
+        self.delta(authority, collection, &condition, since, Some(&expander))
     }
 
     /// What changed for a key subscription after `since` (spec sections 9.4 and 12): 2a's two statements
@@ -2943,8 +2982,9 @@ impl Database {
     /// or a SQLite failure. The refusals of `query_delta` (also [`ResumeRefusal::Dependent`]) are a
     /// [`Resume::Refused`].
     pub fn query_keys_delta(&self, user: &User, key: &KeyField, values: &[RowId], since: u64) -> Result<Resume, QueryError> {
-        let condition = self.key_condition(user, key, values)?;
-        self.delta(user, key.collection(), &condition, since, None)
+        let authority = &Authority::User(user.clone());
+        let condition = self.key_condition(authority, key, values)?;
+        self.delta(authority, key.collection(), &condition, since, None)
     }
 
     /// `query_keys_delta` and the nodes of `plan` for the delta's `rows`, in one read transaction
@@ -2963,16 +3003,17 @@ impl Database {
         plan: &ExpandPlan,
         limits: ExpandLimits,
     ) -> Result<Resume, QueryError> {
-        let condition = self.key_condition(user, key, values)?;
-        let expander = self.expander(user, key.collection(), plan, None, limits)?;
-        self.delta(user, key.collection(), &condition, since, Some(&expander))
+        let authority = &Authority::User(user.clone());
+        let condition = self.key_condition(authority, key, values)?;
+        let expander = self.expander(authority, key.collection(), plan, None, limits)?;
+        self.delta(authority, key.collection(), &condition, since, Some(&expander))
     }
 
     /// The delta of `condition` over `collection` after `since`, and the nodes of its rows when an
     /// expander is given: the body of every delta read.
     fn delta(
         &self,
-        user: &User,
+        authority: &Authority,
         collection: &CollectionName,
         condition: &Condition<'_>,
         since: u64,
@@ -3002,12 +3043,12 @@ impl Database {
             if changed + tombstones.len() > MAX_DELTA_ENTRIES {
                 return Ok(Resume::Refused(ResumeRefusal::TooLarge));
             }
-            let rows = projected(condition.definition, user, rows);
+            let rows = projected(condition.definition, authority, rows);
             // The row decides: an id that is sent as a row is not a delete (a row deleted and made again).
             let kept: BTreeSet<&str> = rows.iter().filter_map(row_id).collect();
             let deletes: BTreeSet<RowId> = other.into_iter().chain(tombstones).filter(|id| !kept.contains(id.as_str())).collect();
             let nodes = match expander {
-                Some(expander) => expander.read(conn, user, &rows)?,
+                Some(expander) => expander.read(conn, authority, &rows)?,
                 None => Vec::new(),
             };
             Ok(Resume::Delta(Delta { rows, deletes: deletes.into_iter().collect(), seq, nodes }))
@@ -3030,9 +3071,25 @@ impl Database {
     /// The first operation that fails ends the batch, and nothing of it is stored. `WriteError::code`
     /// gives the code for the client.
     pub fn write(&self, user: &User, ops: Vec<Op>) -> Result<u64, WriteError> {
+        self.send_write(Authority::User(user.clone()), ops, None)
+    }
+
+    /// [`Database::write`] for `authority`: with [`Authority::User`] it is the write of that user; with
+    /// [`Authority::Full`] (server code) no row rule and no field write rule runs, and every validation step,
+    /// the hooks, the constraints of the table and the commit (its number, `_seq`, tombstones, `on_commit`)
+    /// are as for a user. It has no write key: server code has none (spec section 10.4).
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::write`].
+    pub fn write_as(&self, authority: &Authority, ops: Vec<Op>) -> Result<u64, WriteError> {
+        self.send_write(authority.clone(), ops, None)
+    }
+
+    fn send_write(&self, authority: Authority, ops: Vec<Op>, key: Option<Keyed>) -> Result<u64, WriteError> {
         let (reply, answer) = mpsc::channel();
         self.writer
-            .send(WriterCommand::Write { user: user.clone(), ops, key: None, span: tracing::Span::current(), reply })
+            .send(WriterCommand::Write { authority, ops, key, span: tracing::Span::current(), reply })
             .map_err(|_| WriteError::Storage("the writer thread has stopped".into()))?;
         answer.recv().map_err(|_| WriteError::Storage("the writer thread stopped during the write".into()))?
     }
@@ -3055,12 +3112,8 @@ impl Database {
     ///
     /// As [`Database::write`], and `KeyReused`.
     pub fn write_keyed(&self, user: &User, key: &WriteKey, ops: Vec<Op>) -> Result<u64, WriteError> {
-        let hash = payload_hash(&ops);
-        let (reply, answer) = mpsc::channel();
-        self.writer
-            .send(WriterCommand::Write { user: user.clone(), ops, key: Some((key.clone(), hash)), span: tracing::Span::current(), reply })
-            .map_err(|_| WriteError::Storage("the writer thread has stopped".into()))?;
-        answer.recv().map_err(|_| WriteError::Storage("the writer thread stopped during the write".into()))?
+        let keyed = Keyed { user: user.clone(), key: key.clone(), hash: payload_hash(&ops) };
+        self.send_write(Authority::User(user.clone()), ops, Some(keyed))
     }
 
     /// The schema that the database was opened with.
@@ -3270,13 +3323,17 @@ mod tests {
         User { id: crate::test_id("alice").into(), role: "member".into() }
     }
 
+    fn as_member() -> Authority {
+        Authority::User(member())
+    }
+
     #[test]
     fn the_order_by_has_binary_text_explicit_nulls_and_the_id_last() {
         let schema = window_schema();
         let items = &schema.collections[&CollectionName::parse("app/items").unwrap()];
         let checked = |order: &[OrderTerm]| -> crate::FilterSql {
-            let order = items.checked_order(order, &Extent::All, &member()).unwrap();
-            items.query_sql("app_items", None, order, &member())
+            let order = items.checked_order(order, &Extent::All, &as_member()).unwrap();
+            items.query_sql("app_items", None, order, &as_member())
         };
         let desc_first = |field: &str| OrderTerm { field: field.into(), direction: crate::Direction::Desc, nulls: crate::Nulls::First };
         let asc_first = |field: &str| OrderTerm { field: field.into(), direction: crate::Direction::Asc, nulls: crate::Nulls::First };
@@ -3292,7 +3349,7 @@ mod tests {
         assert_eq!(plain.source, r#""app_items" AS r"#);
         let id_only = checked(&[OrderTerm { field: "id".into(), direction: crate::Direction::Desc, nulls: crate::Nulls::Last }]);
         assert_eq!(id_only.order_by, r#"r."id" COLLATE BINARY DESC NULLS LAST, r."id" COLLATE BINARY ASC"#);
-        assert_eq!(items.query_sql("app_items", None, CheckedOrder::ID, &member()).order_by, r#"r."id" COLLATE BINARY ASC"#);
+        assert_eq!(items.query_sql("app_items", None, CheckedOrder::ID, &as_member()).order_by, r#"r."id" COLLATE BINARY ASC"#);
     }
 
     /// The plans of the two statements of a window, from the statement texts that `end_value` and
@@ -3317,12 +3374,12 @@ mod tests {
         };
         let plans = |field: &str, value: Scalar| {
             let terms = [asc_last(field)];
-            let order = definition.checked_order(&terms, &Extent::Limit(5), &member()).unwrap();
-            let base = db.condition(definition, &member(), &name, None, order).unwrap();
+            let order = definition.checked_order(&terms, &Extent::Limit(5), &as_member()).unwrap();
+            let base = db.condition(definition, &as_member(), &name, None, order).unwrap();
             let (text, params) = end_value_statement(&base, order, 5).unwrap();
             let end = explain(&text, &params);
             let range = effective_filter(None, order.terms(), &WindowEnd::Until(value));
-            let window = db.condition(definition, &member(), &name, range.as_ref(), order).unwrap();
+            let window = db.condition(definition, &as_member(), &name, range.as_ref(), order).unwrap();
             let (text, params) = select_statement(&window, Some(MAX_SNAPSHOT_ROWS + 1)).unwrap();
             (end, explain(&text, &params))
         };
@@ -3387,7 +3444,7 @@ mod tests {
         let condition = |short: &str| {
             let name = CollectionName::parse(&format!("app/{short}")).unwrap();
             let definition = db.definition(&name).unwrap();
-            db.condition(definition, &member(), &name, None, CheckedOrder::ID).unwrap()
+            db.condition(definition, &as_member(), &name, None, CheckedOrder::ID).unwrap()
         };
         let keys = [crate::test_id("a1"), crate::test_id("a2"), crate::test_id("a3")].map(|id| RowId::from(id.as_str()));
         let keys: Vec<&RowId> = keys.iter().collect();
@@ -3451,7 +3508,7 @@ mod tests {
                 ("note", "SEARCH r USING INDEX ix_app_comments:note (note=?)"),
             ] {
                 let key = db.schema().key_field(&comments, field).unwrap();
-                let condition = db.key_condition(&member(), &key, &values).unwrap();
+                let condition = db.key_condition(&as_member(), &key, &values).unwrap();
                 let (text, params) = select_statement(&condition, Some(MAX_SNAPSHOT_ROWS + 1)).unwrap();
                 let suffix =
                     format!(r#" AND (r."{field}" IN (SELECT value FROM json_each(?))) ORDER BY r."id" COLLATE BINARY ASC LIMIT ?"#);
@@ -3504,7 +3561,7 @@ mod tests {
                 ("note", "SEARCH r USING INDEX ix_dep_tasks:note (note=?)"),
             ] {
                 let key = db.schema().key_field(&tasks, field).unwrap();
-                let condition = db.key_condition(&member(), &key, &values).unwrap();
+                let condition = db.key_condition(&as_member(), &key, &values).unwrap();
                 let (text, params) = select_statement(&condition, Some(MAX_SNAPSHOT_ROWS + 1)).unwrap();
                 let plan = explain(&text, &params);
                 assert_eq!(plan.first().map(String::as_str), Some(search), "{field}, {count} values: {plan:?}");
@@ -3540,7 +3597,7 @@ mod tests {
         let masked: Expr = serde_json::from_str(r#"{"secret": {"_neq": 1}}"#).unwrap();
         let window = Window { order: vec![asc_last("title")], end: WindowEnd::Until(Scalar::Text("m".into())) };
         for (filter, window) in [(None, None), (Some(&masked), None), (None, Some(&window)), (Some(&masked), Some(&window))] {
-            let condition = db.checked_condition(&member(), &name, filter, window).unwrap();
+            let condition = db.checked_condition(&as_member(), &name, filter, window).unwrap();
             let (text, params) = delta_statement(&condition, 3, MAX_DELTA_ENTRIES + 1).unwrap();
             let plan = explain(&text, &params);
             // The derived table of a masked field is flattened: SQLite reads its inner alias.

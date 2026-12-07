@@ -6,6 +6,7 @@
 //! [`Database::with_writer`] (the runner is in `ferrobase-migrate`), then queries with [`Database::query`] (or [`Database::query_ordered`] for an ordered window, [`Database::query_delta`] for what changed after a sequence number, and [`Database::query_aggregate`] for the groups of an aggregate, [`Database::query_expanded`] for the root rows and the related rows of an expand plan, [`Database::query_keys`] and [`Database::query_keys_delta`] for the rows whose key field is one of a set of values, and [`Database::expand_rows`] for the related rows of given rows) and writes with [`Database::write`]. Each write
 //! batch that commits goes to [`Options::on_commit`] as a [`Commit`].
 pub mod aggregate;
+mod authority;
 mod capture;
 pub mod database;
 pub mod expand;
@@ -17,6 +18,7 @@ pub mod rule;
 mod rule_sql;
 pub mod scalar;
 pub mod schema;
+mod server_read;
 mod stamp;
 mod wire;
 mod write_key;
@@ -25,6 +27,7 @@ pub use aggregate::{
     AggregateError, AggregateFn, AggregateQuery, AggregateSnapshot, Group, MAX_AGGREGATE_BYTES, MAX_GROUP_FIELDS, MAX_GROUPS,
     MAX_MEASURE_NAME_BYTES, MAX_MEASURES, Measure, group_bytes,
 };
+pub use authority::{Authority, CheckOperation};
 pub use database::{
     Change, Clock, Commit, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WRITE_KEY_RETENTION, Database, DatabaseIdError, Delta, HookError, Hooks,
     HooksFactory, MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, NoHooks, OldRow, Op, OpenError, Options, QueryError, Resume, ResumeRefusal,
@@ -46,5 +49,6 @@ pub use order::{
 pub use rule::{Exists, Operand, ROW_ALIAS, RowRule, RuleTree, UserValue};
 pub use scalar::{MAX_DATE, MAX_INT, MAX_JSON_DEPTH, NotAScalar, Row, Scalar, StoredValueError, User, Value};
 pub use schema::{Collection, Field, FieldType, FilterSql, Index, OnDelete, Rules, Schema, SchemaError};
+pub use server_read::MAX_FIND_ROWS;
 pub use wire::{Json, condition_from_str, read_condition, write_condition};
 pub use write_key::{WriteKey, WriteKeyError};
