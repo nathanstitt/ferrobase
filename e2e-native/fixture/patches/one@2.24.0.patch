@@ -1,0 +1,1091 @@
+diff --git a/android/src/main/java/com/margelo/nitro/one/OneUpdatesLauncher.kt b/android/src/main/java/com/margelo/nitro/one/OneUpdatesLauncher.kt
+index d8d212001da3bef44defb4bedefe278c713385ad..640298f060abbb25f91fb61c2c4f178e10ce99cd 100644
+--- a/android/src/main/java/com/margelo/nitro/one/OneUpdatesLauncher.kt
++++ b/android/src/main/java/com/margelo/nitro/one/OneUpdatesLauncher.kt
+@@ -24,6 +24,79 @@ import kotlin.concurrent.thread
+ import org.json.JSONArray
+ import org.json.JSONObject
+ 
++// ferrobase-ota-patch 1
++// Ferrobase: the pure part of the patch. It has no side effect and uses only the Kotlin and Java
++// standard library.
++// ferrobase-ota-pure-begin
++internal data class FerrobaseRefused(val id: String, val at: Double, val reason: String)
++
++internal object FerrobaseOta {
++    private const val REFUSED_SECONDS = 86_400.0
++    private const val REFUSED_LIMIT = 16
++
++    // the first 32 hex characters of SHA-256 over the runtime version, the launch hash and each
++    // asset in the order of the manifest. the server computes the same id.
++    fun updateId(runtimeVersion: String, launchHash: String, assets: List<Pair<String, String>>): String {
++        val text = StringBuilder("ferrobase-update-1\n")
++        text.append(runtimeVersion).append('\n').append(launchHash).append('\n')
++        for ((path, hash) in assets) text.append(path).append('\n').append(hash).append('\n')
++        val digest = MessageDigest.getInstance("SHA-256").digest(text.toString().toByteArray(Charsets.UTF_8))
++        return digest.joinToString("") { hex(it.toInt() and 0xff, 2) }.take(32)
++    }
++
++    // lower-case hex with no locale.
++    private fun hex(value: Int, digits: Int): String =
++        Integer.toHexString(value).padStart(digits, '0')
++
++    fun refusalMessage(status: Int, body: ByteArray): String {
++        val text = String(body, 0, minOf(body.size, 4096), Charsets.UTF_8)
++        return "{\"status\":$status,\"body\":${jsonString(text)}}"
++    }
++
++    fun badUpdateMessage(id: String, reason: String): String {
++        val bytes = reason.toByteArray(Charsets.UTF_8)
++        val text = String(bytes, 0, minOf(bytes.size, 1024), Charsets.UTF_8)
++        return "{\"id\":${jsonString(id)},\"reason\":${jsonString(text)}}"
++    }
++
++    // drops an entry older than 24 hours, then keeps the newest 16 (the newest first).
++    fun pruneRefused(list: List<FerrobaseRefused>, now: Double): List<FerrobaseRefused> =
++        list.withIndex()
++            .filter { now - it.value.at <= REFUSED_SECONDS }
++            .sortedWith(
++                compareByDescending<IndexedValue<FerrobaseRefused>> { it.value.at }.thenBy { it.index })
++            .take(REFUSED_LIMIT)
++            .map { it.value }
++
++    // the hermes bytecode version: the little-endian u32 at byte 8.
++    fun bytecodeVersion(data: ByteArray): Long? {
++        if (data.size < 12) return null
++        return (data[8].toLong() and 0xff) or
++            ((data[9].toLong() and 0xff) shl 8) or
++            ((data[10].toLong() and 0xff) shl 16) or
++            ((data[11].toLong() and 0xff) shl 24)
++    }
++
++    fun jsonString(text: String): String {
++        val out = StringBuilder("\"")
++        for (char in text) {
++            when {
++                char == '"' -> out.append("\\\"")
++                char == '\\' -> out.append("\\\\")
++                char == '\n' -> out.append("\\n")
++                char == '\r' -> out.append("\\r")
++                char == '\t' -> out.append("\\t")
++                char == '\b' -> out.append("\\b")
++                char == '\u000C' -> out.append("\\f")
++                char.code < 0x20 -> out.append("\\u").append(hex(char.code, 4))
++                else -> out.append(char)
++            }
++        }
++        return out.append('"').toString()
++    }
++}
++// ferrobase-ota-pure-end
++
+ // launch selection, download, rollback, and reaping for One.Updates. the
+ // prebuild patch builds the app's ReactHost on OneUpdatesReactHostDelegate,
+ // whose jsBundleLoader asks this launcher on every access, before React
+@@ -72,7 +145,9 @@ object OneUpdatesLauncher {
+         val createdAtMillis: Long,
+         val runtimeVersion: String,
+         val launchAsset: ManifestAsset,
+-        val assets: List<ManifestAsset>
++        val assets: List<ManifestAsset>,
++        // Ferrobase: metadata.bytecodeVersion when it is a number.
++        val bytecodeVersion: Number? = null
+     )
+ 
+     data class Embedded(
+@@ -94,7 +169,12 @@ object OneUpdatesLauncher {
+ 
+     private data class LauncherState(
+         val updates: MutableMap<String, StoredUpdate>,
+-        var launching: String?
++        var launching: String?,
++        // Ferrobase: the update the server named last, and the one that ran before it.
++        var selected: String? = null,
++        var previous: String? = null,
++        // Ferrobase: the updates that failed before their first proven launch.
++        var refused: List<FerrobaseRefused> = emptyList()
+     )
+ 
+     // MARK: - config and paths
+@@ -111,7 +191,15 @@ object OneUpdatesLauncher {
+         return info.metaData?.getString(name)?.takeIf { it.isNotEmpty() }
+     }
+ 
+-    fun updatesUrl(): String? = metaData(URL_META_DATA)
++    fun updatesUrl(): String? {
++        // Ferrobase: a URL that the app wrote at run time wins over the one in the manifest. An
++        // empty file means "no URL".
++        val override = File(File(context().filesDir, "Documents"), "ferrobase-updates-url")
++        if (override.isFile) {
++            return runCatching { override.readText() }.getOrNull()?.trim()?.takeIf { it.isNotEmpty() }
++        }
++        return metaData(URL_META_DATA)
++    }
+ 
+     fun runtimeVersion(): String? = metaData(RUNTIME_VERSION_META_DATA)
+ 
+@@ -119,7 +207,9 @@ object OneUpdatesLauncher {
+         // build type, not the debuggable flag: a debuggable release build
+         // still takes updates, which is how the suite reaches its files.
+         if (ReactBuildConfig.DEBUG) return false
+-        return updatesUrl() != null && runtimeVersion() != null
++        // Ferrobase: no URL is necessary, so the rollback and the selection are active from the
++        // first start. check() and fetch() reject with no URL.
++        return runtimeVersion() != null
+     }
+ 
+     fun directory(): File = File(context().filesDir, DIRECTORY_NAME)
+@@ -132,7 +222,8 @@ object OneUpdatesLauncher {
+         val base = updatesUrl() ?: return null
+         val version = runtimeVersion() ?: return null
+         val root = if (base.endsWith("/")) base.dropLast(1) else base
+-        return URL("$root/android/$version/manifest.json")
++        // Ferrobase: a URL that the app wrote can be malformed; that is no URL.
++        return runCatching { URL("$root/android/$version/manifest.json") }.getOrNull()
+     }
+ 
+     // MARK: - install
+@@ -263,7 +354,20 @@ object OneUpdatesLauncher {
+             val launching =
+                 if (json.isNull("launching")) null
+                 else json.optString("launching", "").takeIf { it.isNotEmpty() }
+-            LauncherState(state, launching)
++            val refused = mutableListOf<FerrobaseRefused>()
++            val rawRefused = json.optJSONArray("refused") ?: JSONArray()
++            for (index in 0 until rawRefused.length()) {
++                val entry = rawRefused.getJSONObject(index)
++                refused.add(
++                    FerrobaseRefused(entry.getString("id"), entry.getDouble("at"), entry.getString("reason")))
++            }
++            LauncherState(
++                state,
++                launching,
++                json.optString("selected", "").takeIf { it.isNotEmpty() },
++                json.optString("previous", "").takeIf { it.isNotEmpty() },
++                refused
++            )
+         } catch (_: Exception) {
+             LauncherState(mutableMapOf(), null)
+         }
+@@ -286,6 +390,13 @@ object OneUpdatesLauncher {
+         val launching = state.launching
+         if (launching != null) json.put("launching", launching)
+         else json.put("launching", JSONObject.NULL)
++        state.selected?.let { json.put("selected", it) }
++        state.previous?.let { json.put("previous", it) }
++        val refused = JSONArray()
++        for (entry in state.refused) {
++            refused.put(JSONObject().put("id", entry.id).put("at", entry.at).put("reason", entry.reason))
++        }
++        json.put("refused", refused)
+         directory().mkdirs()
+         writeAtomically(stateFile(), json.toString().toByteArray())
+     }
+@@ -328,13 +439,21 @@ object OneUpdatesLauncher {
+             val id = root.getString("id")
+             root.getJSONObject("metadata")
+             if (!isPlainName(id) || !assets.all { isRelativePath(it.path) }) return null
++            val runtimeVersion = root.getString("runtimeVersion")
++            val launchAsset = asset(root.getJSONObject("launchAsset"))
++            // Ferrobase: the id must be the update id of the content, so a server cannot give its
++            // own content the id of another update.
++            val updateId =
++                FerrobaseOta.updateId(runtimeVersion, launchAsset.hash, assets.map { Pair(it.path, it.hash) })
++            if (id != updateId) return null
+             Manifest(
+                 id = id,
+                 createdAt = createdAt,
+                 createdAtMillis = millis,
+-                runtimeVersion = root.getString("runtimeVersion"),
+-                launchAsset = asset(root.getJSONObject("launchAsset")),
+-                assets = assets
++                runtimeVersion = runtimeVersion,
++                launchAsset = launchAsset,
++                assets = assets,
++                bytecodeVersion = root.getJSONObject("metadata").opt("bytecodeVersion") as? Number
+             )
+         } catch (_: Exception) {
+             null
+@@ -368,6 +487,17 @@ object OneUpdatesLauncher {
+         return embedded().createdAtMillis
+     }
+ 
++    private fun nowSeconds(): Double = System.currentTimeMillis() / 1000.0
++
++    // Ferrobase: puts an update that failed before its first proven launch into the refused list.
++    // The caller holds the lock and saves the state.
++    private fun refuse(id: String, reason: String, state: LauncherState) {
++        val bytes = reason.toByteArray(Charsets.UTF_8)
++        val text = String(bytes, 0, minOf(bytes.size, 1024), Charsets.UTF_8)
++        val entry = FerrobaseRefused(id, nowSeconds(), text)
++        state.refused = FerrobaseOta.pruneRefused(state.refused + entry, nowSeconds())
++    }
++
+     // MARK: - selection
+ 
+     // picks the bundle before React Native starts and records launching for a
+@@ -397,6 +527,13 @@ object OneUpdatesLauncher {
+                     val entry = state.updates[launching]
+                     if (entry != null && entry.successes == 0) {
+                         state.updates[launching] = entry.copy(failed = true)
++                        // Ferrobase: an update that stopped the app before its first proven
++                        // launch is refused.
++                        refuse(
++                            launching,
++                            "the app stopped before the first render (a crash, a hang or a kill)",
++                            state
++                        )
+                     }
+                     state.launching = null
+                     dirty = true
+@@ -404,9 +541,8 @@ object OneUpdatesLauncher {
+             }
+ 
+             for ((id, entry) in state.updates.toMap()) {
+-                if (entry.runtimeVersion != embeddedUpdate.runtimeVersion ||
+-                    entry.createdAtMillis < embeddedUpdate.createdAtMillis
+-                ) {
++                // Ferrobase: an update older than the embedded one stays (the server may name it).
++                if (entry.runtimeVersion != embeddedUpdate.runtimeVersion) {
+                     updateDirectory(id).deleteRecursively()
+                     state.updates.remove(id)
+                     dirty = true
+@@ -417,9 +553,7 @@ object OneUpdatesLauncher {
+             skipOnce = null
+             // the embedded update is always a candidate; the newest by
+             // createdAt wins, with the id breaking ties deterministically.
+-            var winner: String? = null
+-            var winnerMillis = embeddedUpdate.createdAtMillis
+-            var winnerId = embeddedUpdate.id
++            val candidates = mutableSetOf<String>()
+             for ((id, entry) in state.updates) {
+                 if (id == skip) continue
+                 if (entry.failed && entry.successes == 0) continue
+@@ -434,14 +568,20 @@ object OneUpdatesLauncher {
+                     dirty = true
+                     continue
+                 }
+-                if (entry.createdAtMillis > winnerMillis ||
+-                    (entry.createdAtMillis == winnerMillis && id > winnerId)
+-                ) {
+-                    winner = id
+-                    winnerMillis = entry.createdAtMillis
+-                    winnerId = id
+-                }
++                candidates.add(id)
+             }
++            // Ferrobase: the update the server named wins, not the newest. When it is set but is
++            // no candidate, the update that ran before it wins when it is a candidate; else the
++            // embedded one.
++            val selected = state.selected
++            val previous = state.previous
++            val winner: String? =
++                when {
++                    selected == null -> null
++                    selected in candidates -> selected
++                    previous != null && previous in candidates -> previous
++                    else -> null
++                }
+ 
+             launchProven = false
+             if (winner != null) {
+@@ -506,6 +646,10 @@ object OneUpdatesLauncher {
+                     "update $launching failed before first render, rolling back: ${error.message}"
+                 )
+                 val entry = state.updates[launching]
++                // Ferrobase: an update that throws before its first proven launch is refused.
++                if (entry != null && entry.successes == 0) {
++                    refuse(launching, error.message ?: error.toString(), state)
++                }
+                 if (entry != null) state.updates[launching] = entry.copy(failed = true)
+                 state.launching = null
+                 saveState(state)
+@@ -585,7 +729,8 @@ object OneUpdatesLauncher {
+                 stagedId = id
+             }
+         }
+-        val keep = setOfNotNull(running, spare, staged)
++        // Ferrobase: keep what the server named and what ran before it, not the newest.
++        val keep = setOfNotNull(running, state.selected, state.previous)
+         for (id in state.updates.keys.toList()) {
+             if (id !in keep) {
+                 updateDirectory(id).deleteRecursively()
+@@ -722,6 +867,28 @@ object OneUpdatesLauncher {
+         data object NotFound : FetchResult
+ 
+         data object Failed : FetchResult
++
++        // Ferrobase: an answer that is not 2xx, with the first 4096 bytes of its body.
++        class Refused(val status: Int, val body: ByteArray) : FetchResult
++    }
++
++    // Ferrobase: at most `limit` bytes of the body of an answer that is not 2xx.
++    private fun errorBody(connection: HttpURLConnection, limit: Int): ByteArray {
++        return try {
++            val stream = connection.errorStream ?: return ByteArray(0)
++            stream.use { input ->
++                val buffer = java.io.ByteArrayOutputStream()
++                val chunk = ByteArray(1024)
++                while (buffer.size() < limit) {
++                    val read = input.read(chunk, 0, minOf(chunk.size, limit - buffer.size()))
++                    if (read < 0) break
++                    buffer.write(chunk, 0, read)
++                }
++                buffer.toByteArray()
++            }
++        } catch (_: Exception) {
++            ByteArray(0)
++        }
+     }
+ 
+     private fun openConnection(url: URL): HttpURLConnection? {
+@@ -737,20 +904,23 @@ object OneUpdatesLauncher {
+         return try {
+             val connection = openConnection(url) ?: return FetchResult.Failed
+             connection.connect()
+-            when (connection.responseCode) {
+-                404 -> {
+-                    connection.disconnect()
+-                    FetchResult.NotFound
+-                }
++            when (val status = connection.responseCode) {
+                 in 200..299 -> {
+                     val bytes = connection.inputStream.use { it.readBytes() }
+                     connection.disconnect()
+                     FetchResult.Downloaded(bytes)
+                 }
+-                else -> {
++                // Ferrobase: each answer that is not 2xx (404 too) is a refusal with its status
++                // and body. responseCode is -1 when the answer is no HTTP answer.
++                -1 -> {
+                     connection.disconnect()
+                     FetchResult.Failed
+                 }
++                else -> {
++                    val body = errorBody(connection, 4096)
++                    connection.disconnect()
++                    FetchResult.Refused(status, body)
++                }
+             }
+         } catch (_: Exception) {
+             FetchResult.Failed
+@@ -788,20 +958,49 @@ object OneUpdatesLauncher {
+ 
+     // MARK: - check and fetch
+ 
++    // Ferrobase: records the server's update as the one to launch; the caller holds the lock.
++    private fun select(id: String, state: LauncherState) {
++        val running = if (runningEmbedded) embedded().id else runningId
++        if (state.selected != id) state.previous = running
++        state.selected = id
++        saveState(state)
++    }
++
++    // Ferrobase: the error for a manifest whose id is in the refused list (pruned first), or null.
++    private fun refusedError(id: String): OneNativeError? {
++        synchronized(lock) {
++            val state = loadState()
++            val pruned = FerrobaseOta.pruneRefused(state.refused, nowSeconds())
++            if (pruned.map { it.id } != state.refused.map { it.id }) {
++                state.refused = pruned
++                saveState(state)
++            }
++            val entry = pruned.firstOrNull { it.id == id } ?: return null
++            return OneNativeError(
++                "E_UPDATES_BAD_UPDATE", FerrobaseOta.badUpdateMessage(entry.id, entry.reason))
++        }
++    }
++
++    // Ferrobase: the error for a manifest answer whose status is not 2xx.
++    private fun refusalError(result: FetchResult.Refused): OneNativeError =
++        OneNativeError("E_UPDATES_REFUSED", FerrobaseOta.refusalMessage(result.status, result.body))
++
++    // Ferrobase: the error when check() or fetch() has no manifest URL.
++    private fun disabledError(name: String): OneNativeError =
++        if (isEnabled()) OneNativeError("E_UPDATES_DISABLED", "Updates.$name: no update URL is set.")
++        else OneNativeError("E_UPDATES_DISABLED", "Updates.$name: updates are disabled in this build.")
++
+     fun check(): Promise<OneUpdatesCheckResult> {
+         val promise = Promise<OneUpdatesCheckResult>()
+         val url = if (isEnabled()) manifestUrl() else null
+         if (url == null) {
+-            promise.reject(
+-                OneNativeError(
+-                    "E_UPDATES_DISABLED", "Updates.check: updates are disabled in this build."))
++            promise.reject(disabledError("check"))
+             return promise
+         }
+         thread(name = "one-updates-check") {
+             when (val result = getBytes(url)) {
+-                is FetchResult.NotFound ->
+-                    promise.resolve(OneUpdatesCheckResult(OneUpdatesCheckType.NONE, null))
+-                is FetchResult.Failed ->
++                is FetchResult.Refused -> promise.reject(refusalError(result))
++                is FetchResult.NotFound, is FetchResult.Failed ->
+                     promise.reject(
+                         OneNativeError(
+                             "E_UPDATES_CHECK", "Updates.check: the update server could not be reached."))
+@@ -819,12 +1018,14 @@ object OneUpdatesLauncher {
+                         promise.resolve(OneUpdatesCheckResult(OneUpdatesCheckType.NONE, null))
+                         return@thread
+                     }
+-                    val (runningMillis, staged) =
+-                        synchronized(lock) {
+-                            val state = loadState()
+-                            Pair(runningCreatedAtMillis(state), stagedIsComplete(manifest.id, state))
+-                        }
+-                    if (manifest.createdAtMillis > runningMillis && !staged) {
++                    // Ferrobase: an update in the refused list is not offered again.
++                    val refused = refusedError(manifest.id)
++                    if (refused != null) {
++                        promise.reject(refused)
++                        return@thread
++                    }
++                    // Ferrobase: available when the server names another update than the running one.
++                    if (manifest.id != currentUpdateId()) {
+                         promise.resolve(OneUpdatesCheckResult(OneUpdatesCheckType.AVAILABLE, json))
+                     } else {
+                         promise.resolve(OneUpdatesCheckResult(OneUpdatesCheckType.NONE, null))
+@@ -839,18 +1040,15 @@ object OneUpdatesLauncher {
+         val promise = Promise<OneUpdatesFetchResult>()
+         val url = if (isEnabled()) manifestUrl() else null
+         if (url == null) {
+-            promise.reject(
+-                OneNativeError(
+-                    "E_UPDATES_DISABLED", "Updates.fetch: updates are disabled in this build."))
++            promise.reject(disabledError("fetch"))
+             return promise
+         }
+         thread(name = "one-updates-fetch") {
+             when (val result = getBytes(url)) {
+-                is FetchResult.NotFound ->
+-                    promise.resolve(OneUpdatesFetchResult(OneUpdatesFetchType.NONE, null))
++                is FetchResult.Refused -> promise.reject(refusalError(result))
+                 // network failures reject check; fetch is reserved for files
+                 // that arrived but failed their integrity check.
+-                is FetchResult.Failed ->
++                is FetchResult.NotFound, is FetchResult.Failed ->
+                     promise.reject(
+                         OneNativeError(
+                             "E_UPDATES_CHECK", "Updates.fetch: the update server could not be reached."))
+@@ -868,15 +1066,40 @@ object OneUpdatesLauncher {
+                         promise.resolve(OneUpdatesFetchResult(OneUpdatesFetchType.NONE, null))
+                         return@thread
+                     }
+-                    val (runningMillis, staged) =
+-                        synchronized(lock) {
+-                            val state = loadState()
+-                            Pair(runningCreatedAtMillis(state), stagedIsComplete(manifest.id, state))
+-                        }
+-                    if (manifest.createdAtMillis <= runningMillis || staged) {
++                    val refused = refusedError(manifest.id)
++                    if (refused != null) {
++                        promise.reject(refused)
++                        return@thread
++                    }
++                    // Ferrobase: the server's update is fetched when it is not the running one; when
++                    // it is already on disk and intact, it is only selected (no download).
++                    if (manifest.id == currentUpdateId()) {
+                         promise.resolve(OneUpdatesFetchResult(OneUpdatesFetchType.NONE, null))
+                         return@thread
+                     }
++                    val known = synchronized(lock) {
++                        val state = loadState()
++                        when {
++                            // Ferrobase: the server names the bundle in the binary. Nothing is
++                            // downloaded: the launch after the next reload takes the embedded bundle.
++                            manifest.id == embedded().id -> {
++                                if (state.selected != null) state.previous = runningId
++                                state.selected = null
++                                saveState(state)
++                                "the embedded update"
++                            }
++                            stagedIsComplete(manifest.id, state) -> {
++                                select(manifest.id, state)
++                                "on disk"
++                            }
++                            else -> null
++                        }
++                    }
++                    if (known != null) {
++                        Log.i("OneUpdates", "ferrobase: ${manifest.id} is $known, selected with no download")
++                        promise.resolve(OneUpdatesFetchResult(OneUpdatesFetchType.FETCHED, json))
++                        return@thread
++                    }
+                     stage(manifest, json, url, promise)
+                 }
+             }
+@@ -884,6 +1107,45 @@ object OneUpdatesLauncher {
+         return promise
+     }
+ 
++    // Ferrobase: true when the manifest has no numeric metadata.bytecodeVersion, or when the
++    // launch file and the embedded bundle both have that version.
++    private fun bytecodeFits(manifest: Manifest, launchFile: File): Boolean {
++        val value = manifest.bytecodeVersion ?: return true
++        val expected = value.toDouble()
++        val embeddedHead =
++            try {
++                context().assets.open(EMBEDDED_BUNDLE_ASSET).use { readHead(it) }
++            } catch (_: Exception) {
++                return false
++            }
++        val launchHead =
++            try {
++                launchFile.inputStream().use { readHead(it) }
++            } catch (_: Exception) {
++                return false
++            }
++        return FerrobaseOta.bytecodeVersion(launchHead)?.toDouble() == expected &&
++            FerrobaseOta.bytecodeVersion(embeddedHead)?.toDouble() == expected
++    }
++
++    // the first 12 bytes of a stream, or fewer when it is shorter.
++    private fun readHead(stream: java.io.InputStream): ByteArray {
++        val head = ByteArray(12)
++        var count = 0
++        while (count < head.size) {
++            val read = stream.read(head, count, head.size - count)
++            if (read < 0) break
++            count += read
++        }
++        return head.copyOf(count)
++    }
++
++    private fun failBytecode(tmp: File, promise: Promise<OneUpdatesFetchResult>) {
++        tmp.deleteRecursively()
++        promise.reject(
++            OneNativeError("E_UPDATES_FETCH", "Updates.fetch: the launch file has another bytecode version."))
++    }
++
+     // downloads every file into a temp directory, hard-linking bytes already
+     // on disk, verifies every hash, then renames into place and records the
+     // update atomically. any failure stages nothing.
+@@ -916,9 +1178,19 @@ object OneUpdatesLauncher {
+         val files = mutableListOf<Pair<ManifestAsset, String>>()
+         files.add(Pair(manifest.launchAsset, BUNDLE_FILE_NAME))
+         manifest.assets.forEach { files.add(Pair(it, it.path)) }
+-        for ((asset, relative) in files) {
++        // Ferrobase: after the launch file (the first file) and before the assets, its bytecode
++        // version must be the version of the manifest and of the embedded bundle.
++        val launchFits = { bytecodeFits(manifest, File(tmp, BUNDLE_FILE_NAME)) }
++        for ((index, file) in files.withIndex()) {
++            val (asset, relative) = file
++            if (index == 1 && !launchFits()) {
++                failBytecode(tmp, promise)
++                return
++            }
+             val destination = File(tmp, relative)
+-            val source = sources[asset.hash]
++            // Ferrobase: reuse a file on disk only when its bytes still have the hash (a damaged
++            // file is downloaded).
++            val source = sources[asset.hash]?.takeIf { sha256Base64Url(it) == asset.hash }
+             if (source != null) {
+                 try {
+                     destination.parentFile?.mkdirs()
+@@ -961,7 +1233,7 @@ object OneUpdatesLauncher {
+                         return
+                     }
+                 }
+-                FetchResult.NotFound, FetchResult.Failed -> {
++                is FetchResult.Refused, FetchResult.NotFound, FetchResult.Failed -> {
+                     tmp.deleteRecursively()
+                     promise.reject(
+                         OneNativeError(
+@@ -971,6 +1243,10 @@ object OneUpdatesLauncher {
+                 }
+             }
+         }
++        if (files.size == 1 && !launchFits()) {
++            failBytecode(tmp, promise)
++            return
++        }
+ 
+         synchronized(lock) {
+             // verify every hash once more over the staged tree, then rename
+@@ -1009,7 +1285,7 @@ object OneUpdatesLauncher {
+                         failed = false,
+                         manifestJson = manifestJson
+                     )
+-                saveState(state)
++                select(manifest.id, state)
+             } catch (_: Exception) {
+                 tmp.deleteRecursively()
+                 promise.reject(
+diff --git a/ios/Nitro/OneUpdatesLauncher.swift b/ios/Nitro/OneUpdatesLauncher.swift
+index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..7eca7876c68c2464461f8e47eb2eebe3073b602e 100644
+--- a/ios/Nitro/OneUpdatesLauncher.swift
++++ b/ios/Nitro/OneUpdatesLauncher.swift
+@@ -3,6 +3,74 @@ import Foundation
+ import NitroModules
+ import React
+ 
++// ferrobase-ota-patch 1
++// Ferrobase: the pure part of the patch. It has no side effect, and the host proof of Ferrobase
++// compiles it alone (tools/ota-patch-check.sh).
++// ferrobase-ota-pure-begin
++struct FerrobaseRefused: Codable { var id: String; var at: Double; var reason: String }
++
++enum FerrobaseOta {
++  static let refusedSeconds: Double = 86_400
++  static let refusedLimit = 16
++
++  // the first 32 hex characters of SHA-256 over the runtime version, the launch hash and each
++  // asset in the order of the manifest. the server computes the same id.
++  static func updateId(
++    runtimeVersion: String, launchHash: String, assets: [(path: String, hash: String)]
++  ) -> String {
++    var text = "ferrobase-update-1\n" + runtimeVersion + "\n" + launchHash + "\n"
++    for asset in assets { text += asset.path + "\n" + asset.hash + "\n" }
++    let hex = SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
++    return String(hex.prefix(32))
++  }
++
++  static func refusalMessage(status: Int, body: Data) -> String {
++    let text = String(decoding: body.prefix(4096), as: UTF8.self)
++    return "{\"status\":\(status),\"body\":\(jsonString(text))}"
++  }
++
++  static func badUpdateMessage(id: String, reason: String) -> String {
++    let text = String(decoding: Data(reason.utf8).prefix(1024), as: UTF8.self)
++    return "{\"id\":\(jsonString(id)),\"reason\":\(jsonString(text))}"
++  }
++
++  // drops an entry older than 24 hours, then keeps the newest 16 (the newest first).
++  static func pruneRefused(_ list: [FerrobaseRefused], now: Double) -> [FerrobaseRefused] {
++    let fresh = list.enumerated().filter { now - $0.element.at <= refusedSeconds }
++    let sorted = fresh.sorted {
++      $0.element.at != $1.element.at ? $0.element.at > $1.element.at : $0.offset < $1.offset
++    }
++    return sorted.prefix(refusedLimit).map(\.element)
++  }
++
++  // the hermes bytecode version: the little-endian u32 at byte 8.
++  static func bytecodeVersion(of data: Data) -> UInt32? {
++    let bytes = [UInt8](data.prefix(12))
++    guard bytes.count == 12 else { return nil }
++    return UInt32(bytes[8]) | UInt32(bytes[9]) << 8 | UInt32(bytes[10]) << 16
++      | UInt32(bytes[11]) << 24
++  }
++
++  static func jsonString(_ text: String) -> String {
++    var out = "\""
++    for scalar in text.unicodeScalars {
++      switch scalar {
++      case "\"": out += "\\\""
++      case "\\": out += "\\\\"
++      case "\n": out += "\\n"
++      case "\r": out += "\\r"
++      case "\t": out += "\\t"
++      case "\u{08}": out += "\\b"
++      case "\u{0C}": out += "\\f"
++      case _ where scalar.value < 0x20: out += String(format: "\\u%04x", scalar.value)
++      default: out.unicodeScalars.append(scalar)
++      }
++    }
++    return out + "\""
++  }
++}
++// ferrobase-ota-pure-end
++
+ // launch selection, download, rollback, and reaping for One.Updates. the
+ // prebuild patch points the release bundleURL at this class, which answers
+ // before React Native starts and is re-read on every reload. there is no
+@@ -75,6 +143,12 @@ struct OneUpdatesStoredUpdate: Codable {
+ struct OneUpdatesStateFile: Codable {
+   var updates: [String: OneUpdatesStoredUpdate]
+   var launching: String?
++  // Ferrobase: the update the server named last, and the one that ran before it.
++  var selected: String?
++  var previous: String?
++  // Ferrobase: the updates that failed before their first proven launch. Optional, so that a state
++  // file of a binary without this field still reads.
++  var refused: [FerrobaseRefused]?
+ }
+ 
+ @objc public final class OneUpdatesLauncher: NSObject {
+@@ -104,7 +178,16 @@ struct OneUpdatesStateFile: Codable {
+   // MARK: - config and paths
+ 
+   static var updatesURL: String? {
+-    Bundle.main.object(forInfoDictionaryKey: "OneUpdatesURL") as? String
++    // Ferrobase: a URL that the app wrote at run time wins over the one in Info.plist. An empty
++    // file means "no URL".
++    let override = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
++      .appendingPathComponent("ferrobase-updates-url")
++    if let text = try? String(contentsOf: override, encoding: .utf8) {
++      let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
++      return trimmed.isEmpty ? nil : trimmed
++    }
++    let value = Bundle.main.object(forInfoDictionaryKey: "OneUpdatesURL") as? String
++    return value?.isEmpty == false ? value : nil
+   }
+ 
+   static var runtimeVersion: String? {
+@@ -115,7 +198,8 @@ struct OneUpdatesStateFile: Codable {
+     #if DEBUG
+     return false
+     #else
+-    guard let url = updatesURL, !url.isEmpty else { return false }
++    // Ferrobase: no URL is necessary, so the fatal handlers and the selection are active from the
++    // first start. check() and fetch() reject with no URL.
+     guard let version = runtimeVersion, !version.isEmpty else { return false }
+     return true
+     #endif
+@@ -213,6 +297,12 @@ struct OneUpdatesStateFile: Codable {
+     guard dateOf(createdAt: manifest.createdAt) != nil else { return nil }
+     guard isPlainName(manifest.id), manifest.assets.allSatisfy({ isRelativePath($0.path) })
+     else { return nil }
++    // Ferrobase: the id must be the update id of the content, so a server cannot give its own
++    // content the id of another update.
++    let id = FerrobaseOta.updateId(
++      runtimeVersion: manifest.runtimeVersion, launchHash: manifest.launchAsset.hash,
++      assets: manifest.assets.map { (path: $0.path, hash: $0.hash) })
++    guard manifest.id == id else { return nil }
+     return manifest
+   }
+ 
+@@ -255,6 +345,16 @@ struct OneUpdatesStateFile: Codable {
+     return dateOf(createdAt: embedded().createdAt) ?? .distantPast
+   }
+ 
++  // Ferrobase: puts an update that failed before its first proven launch into the refused list.
++  // The caller holds the lock and saves the state.
++  static func refuse(id: String, reason: String, state: inout OneUpdatesStateFile) {
++    let entry = FerrobaseRefused(
++      id: id, at: Date().timeIntervalSince1970,
++      reason: String(decoding: Data(reason.utf8).prefix(1024), as: UTF8.self))
++    state.refused = FerrobaseOta.pruneRefused(
++      (state.refused ?? []) + [entry], now: Date().timeIntervalSince1970)
++  }
++
+   // MARK: - selection
+ 
+   // picks the bundle before React Native starts and records launching for a
+@@ -267,7 +367,6 @@ struct OneUpdatesStateFile: Codable {
+     var state = loadState()
+     var dirty = false
+     let embeddedUpdate = embedded()
+-    let embeddedDate = dateOf(createdAt: embeddedUpdate.createdAt) ?? .distantPast
+ 
+     // a crashed fetch leaves its temp directory behind; no fetch runs during
+     // selection, so every temp directory is stale.
+@@ -287,6 +386,11 @@ struct OneUpdatesStateFile: Codable {
+       if let launching = state.launching {
+         if let entry = state.updates[launching], entry.successes == 0 {
+           state.updates[launching]?.failed = true
++          // Ferrobase: an update that stopped the app before its first proven launch is refused.
++          refuse(
++            id: launching,
++            reason: "the app stopped before the first render (a crash, a hang or a kill)",
++            state: &state)
+         }
+         state.launching = nil
+         dirty = true
+@@ -294,8 +398,8 @@ struct OneUpdatesStateFile: Codable {
+     }
+ 
+     for (id, entry) in state.updates {
+-      let entryDate = dateOf(createdAt: entry.createdAt) ?? .distantPast
+-      if entry.runtimeVersion != embeddedUpdate.runtimeVersion || entryDate < embeddedDate {
++      // Ferrobase: an update older than the embedded one stays (the server may name it).
++      if entry.runtimeVersion != embeddedUpdate.runtimeVersion {
+         try? FileManager.default.removeItem(at: updateDirectory(id: id))
+         state.updates[id] = nil
+         dirty = true
+@@ -306,9 +410,7 @@ struct OneUpdatesStateFile: Codable {
+     skipOnce = nil
+     // the embedded update is always a candidate; the newest by createdAt
+     // wins, with the id breaking ties deterministically.
+-    var winner: String?
+-    var winnerDate = embeddedDate
+-    var winnerId = embeddedUpdate.id
++    var candidates: Set<String> = []
+     for (id, entry) in state.updates {
+       if id == skip { continue }
+       if entry.failed && entry.successes == 0 { continue }
+@@ -322,11 +424,16 @@ struct OneUpdatesStateFile: Codable {
+         dirty = true
+         continue
+       }
+-      guard let entryDate = dateOf(createdAt: entry.createdAt) else { continue }
+-      if entryDate > winnerDate || (entryDate == winnerDate && id > winnerId) {
+-        winner = id
+-        winnerDate = entryDate
+-        winnerId = id
++      candidates.insert(id)
++    }
++    // Ferrobase: the update the server named wins, not the newest. When it is set but is no
++    // candidate, the update that ran before it wins when it is a candidate; else the embedded one.
++    var winner: String?
++    if let selected = state.selected {
++      if candidates.contains(selected) {
++        winner = selected
++      } else if let previous = state.previous, candidates.contains(previous) {
++        winner = previous
+       }
+     }
+ 
+@@ -410,6 +517,10 @@ struct OneUpdatesStateFile: Codable {
+   private static func rollBack(launching: String, reason: String) {
+     NSLog("[OneUpdates] update %@ failed before first render, rolling back: %@", launching, reason)
+     var state = loadState()
++    // Ferrobase: an update that throws before its first proven launch is refused.
++    if let entry = state.updates[launching], entry.successes == 0 {
++      refuse(id: launching, reason: reason, state: &state)
++    }
+     state.updates[launching]?.failed = true
+     state.launching = nil
+     saveState(state)
+@@ -464,7 +575,9 @@ struct OneUpdatesStateFile: Codable {
+         stagedId = id
+       }
+     }
+-    let keep: Set<String> = Set([running, spare, staged].compactMap { $0 })
++    // Ferrobase: keep what the server named and what ran before it, not the newest.
++    _ = (spare, staged)
++    let keep: Set<String> = Set([running, state.selected, state.previous].compactMap { $0 })
+     for id in state.updates.keys where !keep.contains(id) {
+       try? FileManager.default.removeItem(at: updateDirectory(id: id))
+       state.updates[id] = nil
+@@ -645,28 +758,65 @@ struct OneUpdatesStateFile: Codable {
+ 
+   // MARK: - check and fetch
+ 
++  // Ferrobase: the id of the running update (the embedded id on an embedded launch).
++  static func runningUpdateId() -> String? { currentUpdateId() }
++
++  // Ferrobase: records the server's update as the one to launch; the caller holds the lock.
++  static func select(id: String, state: inout OneUpdatesStateFile) {
++    let running = runningEmbedded ? embedded().id : runningId
++    if state.selected != id { state.previous = running }
++    state.selected = id
++    saveState(state)
++  }
++
++  // Ferrobase: the error for a manifest whose id is in the refused list (pruned first), or nil.
++  static func refusedError(id: String) -> Error? {
++    lock.lock()
++    defer { lock.unlock() }
++    var state = loadState()
++    let refused = state.refused ?? []
++    let pruned = FerrobaseOta.pruneRefused(refused, now: Date().timeIntervalSince1970)
++    if pruned.map(\.id) != refused.map(\.id) {
++      state.refused = pruned
++      saveState(state)
++    }
++    guard let entry = pruned.first(where: { $0.id == id }) else { return nil }
++    return oneNativeError(
++      "E_UPDATES_BAD_UPDATE", FerrobaseOta.badUpdateMessage(id: entry.id, reason: entry.reason))
++  }
++
++  // Ferrobase: the error for a manifest answer whose status is not 2xx.
++  static func refusalError(status: Int, data: Data?) -> Error {
++    oneNativeError(
++      "E_UPDATES_REFUSED", FerrobaseOta.refusalMessage(status: status, body: data ?? Data()))
++  }
++
++  static func noURLError(_ name: String) -> Error {
++    oneNativeError("E_UPDATES_DISABLED", "Updates.\(name): no update URL is set.")
++  }
++
+   static func check() -> Promise<OneUpdatesCheckResult> {
+-    guard isEnabled, let url = manifestURL() else {
++    guard isEnabled else {
+       return Promise.rejected(
+         withError: oneNativeError(
+           "E_UPDATES_DISABLED", "Updates.check: updates are disabled in this build."))
+     }
++    guard let url = manifestURL() else { return Promise.rejected(withError: noURLError("check")) }
+     let promise = Promise<OneUpdatesCheckResult>()
+     let task = urlSession().dataTask(with: url) { data, response, error in
+-      if error != nil {
++      guard error == nil, let response = response as? HTTPURLResponse else {
+         promise.reject(
+           withError: oneNativeError(
+             "E_UPDATES_CHECK", "Updates.check: the update server could not be reached."))
+         return
+       }
+-      let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+-      if status == 404 {
+-        promise.resolve(withResult: OneUpdatesCheckResult(type: .none, manifestJson: nil))
++      // Ferrobase: each answer that is not 2xx (404 too) is a refusal with its status and body.
++      let status = response.statusCode
++      guard status >= 200 && status < 300 else {
++        promise.reject(withError: refusalError(status: status, data: data))
+         return
+       }
+-      guard status >= 200 && status < 300, let data,
+-        let (manifest, json) = parseManifest(data: data)
+-      else {
++      guard let data, let (manifest, json) = parseManifest(data: data) else {
+         promise.reject(
+           withError: oneNativeError(
+             "E_UPDATES_CHECK", "Updates.check: the server returned an unusable manifest."))
+@@ -676,18 +826,13 @@ struct OneUpdatesStateFile: Codable {
+         promise.resolve(withResult: OneUpdatesCheckResult(type: .none, manifestJson: nil))
+         return
+       }
+-      lock.lock()
+-      let state = loadState()
+-      let runningDate = runningCreatedAt(state: state)
+-      let staged = stagedIsComplete(id: manifest.id, state: state)
+-      lock.unlock()
+-      guard let servedDate = dateOf(createdAt: manifest.createdAt) else {
+-        promise.reject(
+-          withError: oneNativeError(
+-            "E_UPDATES_CHECK", "Updates.check: the server returned an unusable manifest."))
++      // Ferrobase: an update in the refused list is not offered again.
++      if let refused = refusedError(id: manifest.id) {
++        promise.reject(withError: refused)
+         return
+       }
+-      if servedDate > runningDate && !staged {
++      // Ferrobase: available when the server names another update than the running one.
++      if manifest.id != runningUpdateId() {
+         promise.resolve(withResult: OneUpdatesCheckResult(type: .available, manifestJson: json))
+       } else {
+         promise.resolve(withResult: OneUpdatesCheckResult(type: .none, manifestJson: nil))
+@@ -698,27 +843,29 @@ struct OneUpdatesStateFile: Codable {
+   }
+ 
+   static func fetch() -> Promise<OneUpdatesFetchResult> {
+-    guard isEnabled, let url = manifestURL() else {
++    guard isEnabled else {
+       return Promise.rejected(
+         withError: oneNativeError(
+           "E_UPDATES_DISABLED", "Updates.fetch: updates are disabled in this build."))
+     }
++    guard let url = manifestURL() else { return Promise.rejected(withError: noURLError("fetch")) }
+     let promise = Promise<OneUpdatesFetchResult>()
+     let task = urlSession().dataTask(with: url) { data, response, error in
+       // network failures reject check, here and for assets below; fetch is
+       // reserved for files that arrived but failed their integrity check.
+-      if error != nil {
++      guard error == nil, let response = response as? HTTPURLResponse else {
+         promise.reject(
+           withError: oneNativeError(
+             "E_UPDATES_CHECK", "Updates.fetch: the update server could not be reached."))
+         return
+       }
+-      let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+-      if status == 404 {
+-        promise.resolve(withResult: OneUpdatesFetchResult(type: .none, manifestJson: nil))
++      // Ferrobase: each answer that is not 2xx (404 too) is a refusal with its status and body.
++      let status = response.statusCode
++      guard status >= 200 && status < 300 else {
++        promise.reject(withError: refusalError(status: status, data: data))
+         return
+       }
+-      guard status >= 200 && status < 300, let data else {
++      guard let data else {
+         promise.reject(
+           withError: oneNativeError(
+             "E_UPDATES_CHECK", "Updates.fetch: the update server could not be reached."))
+@@ -734,17 +881,38 @@ struct OneUpdatesStateFile: Codable {
+         promise.resolve(withResult: OneUpdatesFetchResult(type: .none, manifestJson: nil))
+         return
+       }
+-      lock.lock()
+-      let state = loadState()
+-      let runningDate = runningCreatedAt(state: state)
+-      let staged = stagedIsComplete(id: manifest.id, state: state)
+-      lock.unlock()
+-      guard let servedDate = dateOf(createdAt: manifest.createdAt), servedDate > runningDate,
+-        !staged
+-      else {
++      if let refused = refusedError(id: manifest.id) {
++        promise.reject(withError: refused)
++        return
++      }
++      // Ferrobase: the server's update is fetched when it is not the running one; when it is
++      // already on disk and intact, it is only selected (no download).
++      guard manifest.id != runningUpdateId() else {
+         promise.resolve(withResult: OneUpdatesFetchResult(type: .none, manifestJson: nil))
+         return
+       }
++      lock.lock()
++      var state = loadState()
++      // Ferrobase: the server names the bundle in the binary. Nothing is downloaded: the launch
++      // after the next reload takes the embedded bundle.
++      if manifest.id == embedded().id {
++        if state.selected != nil { state.previous = runningId }
++        state.selected = nil
++        saveState(state)
++        lock.unlock()
++        NSLog(
++          "[OneUpdates] ferrobase: %@ is the embedded update, selected with no download", manifest.id)
++        promise.resolve(withResult: OneUpdatesFetchResult(type: .fetched, manifestJson: json))
++        return
++      }
++      if stagedIsComplete(id: manifest.id, state: state) {
++        select(id: manifest.id, state: &state)
++        lock.unlock()
++        NSLog("[OneUpdates] ferrobase: %@ is on disk, selected with no download", manifest.id)
++        promise.resolve(withResult: OneUpdatesFetchResult(type: .fetched, manifestJson: json))
++        return
++      }
++      lock.unlock()
+       stage(manifest: manifest, manifestJson: json, manifestURL: url, promise: promise)
+     }
+     task.resume()
+@@ -817,6 +985,16 @@ struct OneUpdatesStateFile: Codable {
+     sources: [String: URL],
+     promise: Promise<OneUpdatesFetchResult>
+   ) {
++    // Ferrobase: after the launch file (the first file) and before the assets, its bytecode
++    // version must be the version of the manifest and of the embedded bundle.
++    let launchFile = tmp.appendingPathComponent(bundleFileName)
++    if index == 1 && !bytecodeFits(manifest: manifest, launchFile: launchFile) {
++      try? FileManager.default.removeItem(at: tmp)
++      promise.reject(
++        withError: oneNativeError(
++          "E_UPDATES_FETCH", "Updates.fetch: the launch file has another bytecode version."))
++      return
++    }
+     if index >= files.count {
+       finishStaging(
+         manifest: manifest, manifestJson: manifestJson, tmp: tmp, promise: promise)
+@@ -829,7 +1007,9 @@ struct OneUpdatesStateFile: Codable {
+         files: files, index: index + 1, manifest: manifest, manifestJson: manifestJson,
+         manifestURL: manifestURL, tmp: tmp, sources: sources, promise: promise)
+     }
+-    if let source = sources[asset.hash] {
++    // Ferrobase: reuse a file on disk only when its bytes still have the hash (a damaged file is
++    // downloaded).
++    if let source = sources[asset.hash], sha256Base64URL(of: source) == asset.hash {
+       do {
+         try FileManager.default.createDirectory(
+           at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+@@ -864,6 +1044,22 @@ struct OneUpdatesStateFile: Codable {
+     }
+   }
+ 
++  // Ferrobase: true when the manifest has no numeric metadata.bytecodeVersion, or when the launch
++  // file and the embedded bundle both have that version.
++  static func bytecodeFits(manifest: OneUpdatesManifest, launchFile: URL) -> Bool {
++    guard case .number(let value)? = manifest.metadata["bytecodeVersion"] else { return true }
++    guard let expected = UInt32(exactly: value) else { return false }
++    guard let embeddedFile = embeddedBundleURL() else { return false }
++    return FerrobaseOta.bytecodeVersion(of: firstBytes(of: launchFile)) == expected
++      && FerrobaseOta.bytecodeVersion(of: firstBytes(of: embeddedFile)) == expected
++  }
++
++  static func firstBytes(of url: URL) -> Data {
++    guard let handle = try? FileHandle(forReadingFrom: url) else { return Data() }
++    defer { try? handle.close() }
++    return handle.readData(ofLength: 12)
++  }
++
+   static func finishStaging(
+     manifest: OneUpdatesManifest,
+     manifestJson: String,
+@@ -902,7 +1098,7 @@ struct OneUpdatesStateFile: Codable {
+         failed: false,
+         manifestJson: manifestJson
+       )
+-      saveState(state)
++      select(id: manifest.id, state: &state)
+     } catch {
+       try? FileManager.default.removeItem(at: tmp)
+       promise.reject(
