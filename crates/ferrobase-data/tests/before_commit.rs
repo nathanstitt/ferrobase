@@ -857,6 +857,30 @@ fn the_records_of_a_transaction_with_no_net_change_are_those_of_the_open_transac
     assert_eq!(state(&fx), start);
 }
 
+/// The caller's last record of a row can show a value that is never stored: a `beforeCommit` hook sets the row back
+/// to its start values, so the commit has no net change, and the caller's record still shows its own value.
+#[test]
+fn a_hook_that_sets_a_row_back_leaves_the_caller_a_record_that_is_never_stored() {
+    let fx = open();
+    let start = state(&fx);
+    let stored_l0 = stored(&fx, "lines", "l0").unwrap();
+    let back = script(|_, tx, session, _| {
+        let reply = tx.serve(full_write(vec![set("lines", "l0", &[("amount", Value::Int(1))])]), session);
+        assert!(matches!(reply, TxReply::Written(_)), "{reply:?}");
+        Ok(HookReply::Done)
+    });
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![back]);
+    let tx = fx.db.transaction(origin("tx-set-back"), session).unwrap();
+    let TxReply::Written(last) = tx.request(full_write(vec![set("lines", "l0", &[("amount", Value::Int(7))])])) else {
+        panic!("the update is written")
+    };
+    assert_eq!(last[0]["amount"], Value::Int(7), "the caller's last record of l0");
+    assert_eq!(committed(tx.request(TxRequest::Commit)), start.seq, "no net change after the hook: no commit");
+    assert_eq!(seen.count(), 1);
+    assert_eq!(stored(&fx, "lines", "l0").unwrap(), stored_l0, "amount 7 was never stored");
+    assert_eq!(state(&fx), start);
+}
+
 /// A batch whose changes cancel out makes no commit either. It answers the current number, its write key holds that
 /// answer (`write_keys.rs` pins the resend), and its records are the stored records as they are (with their stored
 /// `_version`).

@@ -260,6 +260,13 @@ pub struct Index {
     pub unique: bool,
 }
 
+/// The SQL name of the index on `fields` of the table `table`: `ix_<table>:<field1>,<field2>`. The migration makes
+/// each index with this name, and the write path finds an index by it when SQLite names the index in an error.
+#[must_use]
+pub fn index_name(table: &str, fields: &[String]) -> String {
+    format!("ix_{table}:{}", fields.join(","))
+}
+
 /// The access rules of a collection. A missing rule denies: no reads, or no writes of that kind.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Rules {

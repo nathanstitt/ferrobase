@@ -318,8 +318,8 @@ fn keys_are_scoped_to_the_user() {
     let rename =
         |title: &str| vec![Op::Update { collection: name("parents"), id: test_id("p1").into(), set: row(&[("title", text(title))]) }];
     assert_eq!(f.db.write_keyed(&alice, &k, rename("x")).unwrap(), 2);
-    // A write with no key gives the row its first title again, so that Bob's rename below is a change (a write with no
-    // net change makes no commit and stores no key).
+    // A write with no key gives the row its first title again, so that Bob's rename below is a change and makes a
+    // commit (a write with no net change makes none; its key keeps the current number).
     assert_eq!(f.db.write(&alice, rename("a")).unwrap(), 3);
     // Bob's write with the same key and the same payload runs as his own write: a new commit.
     assert_eq!(f.db.write_keyed(&bob, &k, rename("x")).unwrap(), 4);

@@ -473,6 +473,13 @@ fn a_unique_conflict_names_no_row() {
     assert!(!message.contains(&Target::Shared.id()) && !message.contains(&Target::Private.id()), "{message}");
     assert!(message.contains("code"), "the message names the field: {message}");
     assert!(!message.contains("taken"), "the message names no value: {message}");
+    assert_eq!(error.field(), Some("code"), "an index on one field names it as the field at fault");
+    // Server code gets the field in its `DbError` (the JS `FerrobaseError.field`).
+    let tx = fx.db.transaction(origin(), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap();
+    let reply = tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![set_code(Target::Shared, "taken")] });
+    let TxReply::Failed(failed) = reply else { panic!("the write fails: {reply:?}") };
+    assert_eq!((failed.code, failed.field.as_deref()), ("conflict", Some("code")));
+    assert_eq!(tx.request(TxRequest::Rollback), TxReply::Done);
     // An insert with a taken id still names the id that the caller sent.
     let note = seed_note(Target::Public, None, true);
     let error = fx.db.write_as(&Authority::Full, vec![note]).unwrap_err();

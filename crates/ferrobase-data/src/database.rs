@@ -25,7 +25,7 @@ use crate::{
     raw_sql::{RawFailure, SqlCommand, SqlRow, SqlValue, prepare_raw, run_sql_command},
     rule::{ROW_ALIAS, RowRule},
     scalar::{Row, Scalar, User, Value, value_problem},
-    schema::{Collection, FieldType, Schema, SchemaError},
+    schema::{Collection, FieldType, Schema, SchemaError, index_name},
     session::{
         DbError, HookCall, HookInput, HookKind, HookLimits, HookReply, HookSession, Limit, Operation, Origin, TxReply, TxRequest, Written,
         write_error,
@@ -570,12 +570,14 @@ pub enum WriteError {
     /// Another row holds the value of a unique index that the write sets. Its code is `conflict`. The message names
     /// the fields of the index and no row: the write's own row is not the one that "exists", and the row that holds
     /// the value can be one that the user cannot read.
-    #[error("collection \"{collection}\": another row holds this value of the unique fields {fields}")]
+    /// For an index on one field, `field()` is that field (a form puts the error on it); for an index on several
+    /// fields there is no one field at fault: `field()` is `None`, and the message lists the fields.
+    #[error("collection \"{collection}\": another row holds this value of the unique fields {}", .fields.join(", "))]
     Taken {
         /// The collection.
         collection: CollectionName,
-        /// The fields of the unique index, comma-separated, as SQLite names them.
-        fields: String,
+        /// The fields of the unique index, in index order; never empty.
+        fields: Vec<String>,
     },
     /// SQLite failed, or the writer thread stopped; the text holds the cause.
     #[error("storage error: {0}")]
@@ -618,13 +620,15 @@ impl WriteError {
         }
     }
 
-    /// The field at fault, when one field is: of `invalid_row`, `rejected`, and a stored refusal.
+    /// The field at fault, when one field is: of `invalid_row`, `rejected`, a stored refusal, and `Taken` of an index
+    /// on one field.
     #[must_use]
     pub fn field(&self) -> Option<&str> {
         match self {
             WriteError::InvalidRow { field, .. } | WriteError::Rejected { field, .. } | WriteError::Stored { field, .. } => {
                 field.as_deref()
             }
+            WriteError::Taken { fields, .. } if fields.len() == 1 => fields.first().map(String::as_str),
             _ => None,
         }
     }
@@ -1091,14 +1095,15 @@ enum Statement {
 }
 
 /// Maps a constraint failure to the client's code; any other failure is `storage`.
-fn sqlite_error(name: &CollectionName, id: &RowId, statement: Statement, error: rusqlite::Error) -> WriteError {
+/// `spec` is the collection's definition, for the fields of a unique index that SQLite names by its index name.
+fn sqlite_error(name: &CollectionName, id: &RowId, spec: Option<&Collection>, statement: Statement, error: rusqlite::Error) -> WriteError {
     let rusqlite::Error::SqliteFailure(failure, message) = &error else {
         return WriteError::Storage(format!("collection \"{name}\", id \"{id}\": {error}"));
     };
     let detail = || message.clone().unwrap_or_else(|| "a constraint failed".into());
     match failure.extended_code {
         rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY => WriteError::Conflict { collection: name.clone(), id: id.clone() },
-        rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE => unique_failure(name, id, &detail()),
+        rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE => unique_failure(name, id, spec, message.as_deref()),
         // An `ON DELETE RESTRICT` action fails with SQLITE_CONSTRAINT_TRIGGER, and a `NO ACTION` key with
         // SQLITE_CONSTRAINT_FOREIGNKEY; both say "FOREIGN KEY constraint failed" (see tests/sqlite_facts.rs).
         rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY | rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER
@@ -1120,18 +1125,38 @@ fn sqlite_error(name: &CollectionName, id: &RowId, statement: Statement, error: 
     }
 }
 
-/// A UNIQUE failure. SQLite's text is "UNIQUE constraint failed: <table>.<column>, ...". A failure on `id` alone is the
-/// `id` of the write's row (the primary key, as SQLite can report it for a text key): `Conflict` names that id, which
-/// the caller sent. Any other index is `Taken`, which names the fields and no row.
-fn unique_failure(name: &CollectionName, id: &RowId, detail: &str) -> WriteError {
-    let columns: Vec<&str> = detail
-        .strip_prefix("UNIQUE constraint failed: ")
-        .map(|list| list.split(", ").map(|column| column.rsplit('.').next().unwrap_or(column)).collect())
-        .unwrap_or_default();
-    if columns == ["id"] {
+/// A UNIQUE failure. SQLite's text is "UNIQUE constraint failed: <table>.<column>, ..." or, for some indexes,
+/// "UNIQUE constraint failed: index '<name>'": the name is resolved to its fields by the schema (`index_name`). A
+/// failure on `id` alone is the `id` of the write's row (the primary key, as SQLite can report it for a text key):
+/// `Conflict` names that id, which the caller sent. Any other index is `Taken`, which names the fields and no row. When
+/// the fields cannot be found (no text, another form, an index name that the schema does not have), that is a
+/// storage error with the text as its cause: never a `Taken` with no field.
+fn unique_failure(name: &CollectionName, id: &RowId, spec: Option<&Collection>, detail: Option<&str>) -> WriteError {
+    let unknown = || {
+        WriteError::Storage(format!(
+            "collection \"{name}\": a UNIQUE constraint failed, and its fields cannot be found (SQLite said: {})",
+            detail.unwrap_or("nothing")
+        ))
+    };
+    let Some(list) = detail.and_then(|detail| detail.strip_prefix("UNIQUE constraint failed: ")) else { return unknown() };
+    let fields: Vec<String> = match list.strip_prefix("index '").and_then(|rest| rest.strip_suffix('\'')) {
+        Some(index) => {
+            let table = name.table();
+            let found = spec.and_then(|spec| spec.indexes.iter().find(|i| i.unique && index_name(&table, &i.fields) == index));
+            match found {
+                Some(found) => found.fields.clone(),
+                None => return unknown(),
+            }
+        }
+        None => list.split(", ").map(|column| column.rsplit('.').next().unwrap_or(column).to_string()).collect(),
+    };
+    if fields.is_empty() || fields.iter().any(String::is_empty) {
+        return unknown();
+    }
+    if fields == ["id"] {
         return WriteError::Conflict { collection: name.clone(), id: id.clone() };
     }
-    WriteError::Taken { collection: name.clone(), fields: columns.join(", ") }
+    WriteError::Taken { collection: name.clone(), fields }
 }
 
 /// Inserts the row with `_seq` set to the commit's number `seq`.
@@ -1145,7 +1170,7 @@ fn insert_row(conn: &Connection, name: &CollectionName, spec: &Collection, row: 
     let id = id_text(row);
     let (seq_value, version_value) = (Value::Int(seq), Value::Int(version));
     let params = fields.iter().map(|f| &row[*f]).chain([&seq_value, &version_value]);
-    conn.execute(&text, rusqlite::params_from_iter(params)).map_err(|e| sqlite_error(name, &id, Statement::Insert, e))?;
+    conn.execute(&text, rusqlite::params_from_iter(params)).map_err(|e| sqlite_error(name, &id, Some(spec), Statement::Insert, e))?;
     Ok(())
 }
 
@@ -1166,13 +1191,14 @@ fn update_row(conn: &Connection, name: &CollectionName, spec: &Collection, id: &
     let text = format!("UPDATE \"{}\" SET {} WHERE \"id\" = ?", name.table(), assignments.join(", "));
     let (seq_value, id_value) = (Value::Int(seq), Value::Text(id.to_string()));
     let params = fields.iter().map(|f| &new[*f]).chain([&seq_value, &id_value]);
-    let changed = conn.execute(&text, rusqlite::params_from_iter(params)).map_err(|e| sqlite_error(name, id, Statement::Update, e))?;
+    let changed =
+        conn.execute(&text, rusqlite::params_from_iter(params)).map_err(|e| sqlite_error(name, id, Some(spec), Statement::Update, e))?;
     expect_one(changed, name, id)
 }
 
 fn delete_row(conn: &Connection, name: &CollectionName, id: &RowId) -> Result<(), WriteError> {
     let text = format!("DELETE FROM \"{}\" WHERE \"id\" = ?", name.table());
-    let changed = conn.execute(&text, [id.as_str()]).map_err(|e| sqlite_error(name, id, Statement::Delete, e))?;
+    let changed = conn.execute(&text, [id.as_str()]).map_err(|e| sqlite_error(name, id, None, Statement::Delete, e))?;
     expect_one(changed, name, id)
 }
 
@@ -1222,7 +1248,7 @@ fn version_set_null_rows(conn: &Connection, feed: &Feed<'_>, start: usize, seq: 
         let sql = format!("UPDATE \"{}\" SET \"_version\" = \"_version\" + 1, \"{SEQ}\" = ?1 WHERE \"id\" = ?2", name.table());
         conn.prepare_cached(&sql)
             .and_then(|mut statement| statement.execute(rusqlite::params![seq, id]))
-            .map_err(|e| sqlite_error(name, &RowId::from(id.as_str()), Statement::Update, e))?;
+            .map_err(|e| sqlite_error(name, &RowId::from(id.as_str()), None, Statement::Update, e))?;
     }
     // The named row is one of the deletes.
     tracing::debug!(cascaded = deleted.saturating_sub(1), set_null = nulled.len(), "a delete ran its relations' actions");
@@ -1266,7 +1292,8 @@ pub(crate) struct Deadline {
     /// On the clock of the writer's [`HookTimer`]: each check of the writer compares it with `HookTimer::now`.
     pub(crate) at: Instant,
     /// The same end on the real clock, made at the same time as `at`: a session gets it, because a session waits on
-    /// the real clock. With [`SystemTimer`] it is `at`.
+    /// the real clock. It is read from the real clock just after `at` is read from the timer: with [`SystemTimer`]
+    /// it is `at` or a moment later, never earlier.
     pub(crate) real: Instant,
     pub(crate) limit: Limit,
 }
@@ -4262,7 +4289,7 @@ mod tests {
         let name = CollectionName::parse("app/c").unwrap();
         let id = RowId::from(c2.as_str());
         let failed = |sql: &str, params: &[&String], statement: Statement| {
-            sqlite_error(&name, &id, statement, conn.execute(sql, rusqlite::params_from_iter(params)).unwrap_err())
+            sqlite_error(&name, &id, None, statement, conn.execute(sql, rusqlite::params_from_iter(params)).unwrap_err())
         };
         let cases: [(&str, Vec<&String>, Statement, &str, &str); 8] = [
             ("INSERT INTO c (id, p) VALUES (?1, ?2)", vec![&c2, &nobody], Statement::Insert, "invalid_row", "FOREIGN KEY"),
@@ -4279,6 +4306,38 @@ mod tests {
             assert_eq!(error.code(), code, "{sql}: {error}");
             assert!(error.to_string().contains(text), "{sql}: {error}");
         }
+    }
+
+    /// A UNIQUE failure names the fields of its index and no row: from SQLite's column list, or from the index name
+    /// that SQLite gives, resolved by the schema. A failure on `id` names the caller's id. A text with no fields (no
+    /// text, or an index name that the schema does not have) is a storage error with its cause, never an empty list.
+    #[test]
+    fn a_unique_failure_names_the_fields_of_its_index() {
+        let schema = Schema::from_compiled(
+            &crate::PackageName::parse("app").unwrap(),
+            r#"{"formatVersion":4,"collections":{"c":{
+                "fields":{"a":{"type":"text","required":false},"b":{"type":"text","required":false}},
+                "indexes":[{"fields":["a"],"unique":true},{"fields":["a","b"],"unique":true}],
+                "rules":{}}}}"#,
+        )
+        .unwrap();
+        let name = CollectionName::parse("app/c").unwrap();
+        let spec = &schema.collections[&name];
+        let id = RowId::from(crate::test_id("c1").as_str());
+        let failure = |detail: Option<&str>| unique_failure(&name, &id, Some(spec), detail);
+        let taken =
+            |fields: &[&str]| WriteError::Taken { collection: name.clone(), fields: fields.iter().map(ToString::to_string).collect() };
+        assert_eq!(failure(Some("UNIQUE constraint failed: app_c.a")), taken(&["a"]));
+        assert_eq!(failure(Some("UNIQUE constraint failed: app_c.a, app_c.b")), taken(&["a", "b"]));
+        assert_eq!(failure(Some("UNIQUE constraint failed: index 'ix_app_c:a,b'")), taken(&["a", "b"]));
+        assert_eq!(failure(Some("UNIQUE constraint failed: app_c.id")), WriteError::Conflict { collection: name.clone(), id: id.clone() });
+        for detail in [None, Some("UNIQUE constraint failed: index 'ix_app_c:z'"), Some("UNIQUE constraint failed: "), Some("other")] {
+            let error = failure(detail);
+            assert_eq!(error.code(), "storage", "{detail:?}: {error}");
+        }
+        assert_eq!(taken(&["a"]).field(), Some("a"), "an index on one field names it as the field at fault");
+        assert_eq!(taken(&["a", "b"]).field(), None, "an index on several fields has no one field at fault");
+        assert!(taken(&["a", "b"]).to_string().contains("a, b"));
     }
 
     /// `items`: an indexed `title`, an unindexed `rank`, an enum `state`, and `secret`, readable by the
