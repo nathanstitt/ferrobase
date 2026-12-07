@@ -1249,11 +1249,22 @@ pub(crate) struct HookClock {
     collections: BTreeSet<CollectionName>,
 }
 
-/// The deadline of the hooks of one op, and the limit that sets it.
+/// The deadline of the hooks of one op (or the end of an explicit transaction), and the limit that sets it.
 #[derive(Clone, Copy)]
 pub(crate) struct Deadline {
+    /// On the clock of the writer's [`HookTimer`]: each check of the writer compares it with `HookTimer::now`.
     pub(crate) at: Instant,
+    /// The same end on the real clock, made at the same time as `at`: a session gets it, because a session waits on
+    /// the real clock. With [`SystemTimer`] it is `at`.
+    pub(crate) real: Instant,
     pub(crate) limit: Limit,
+}
+
+impl Deadline {
+    /// The deadline `duration` from now, on the clock of `timer` and on the real clock.
+    pub(crate) fn after(timer: &dyn HookTimer, duration: Duration, limit: Limit) -> Deadline {
+        Deadline { at: later(timer.now(), duration), real: later(Instant::now(), duration), limit }
+    }
 }
 
 /// `now + duration`, or a time far away when the sum does not fit in an `Instant`.
@@ -1537,9 +1548,8 @@ fn op_deadline(w: &Writing<'_, '_>, place: &Place<'_>) -> Deadline {
     if let Some(outer) = place.outer {
         return outer;
     }
-    let now = Instant::now();
-    let record = Deadline { at: later(now, w.limits.record), limit: Limit::Record };
-    let transaction = Deadline { at: later(now, w.limits.transaction.saturating_sub(w.batch.clock.used)), limit: Limit::Transaction };
+    let record = Deadline::after(w.timer, w.limits.record, Limit::Record);
+    let transaction = Deadline::after(w.timer, w.limits.transaction.saturating_sub(w.batch.clock.used), Limit::Transaction);
     [Some(transaction), w.cap].into_iter().flatten().fold(record, |earliest, next| if next.at < earliest.at { next } else { earliest })
 }
 
@@ -1639,9 +1649,15 @@ fn call_hook(
         _ => None,
     };
     let started = w.timer.now();
+    // A limit that is used up ends the op before the call: a session that answers at once must not let the hooks of
+    // a batch go on past the transaction limit for hooks, or past the end of `db.transaction`.
+    if started >= deadline.at {
+        tracing::error!(event = "hook_timeout", request_id = %place.origin.request_id, collection = %collection, kind = kind.as_str(), limit = deadline.limit.as_str(), "the time of a hook was used up before its call; its batch fails");
+        return Err(WriteError::HookTimeout { limit: deadline.limit });
+    }
     let result = {
         let mut scope = TxScope::for_hook(&mut *w, &call.origin, deadline, chain, guard);
-        std::panic::catch_unwind(AssertUnwindSafe(|| session.call(call, &mut scope, deadline.at)))
+        std::panic::catch_unwind(AssertUnwindSafe(|| session.call(call, &mut scope, deadline.real)))
     };
     if place.outer.is_none() {
         w.batch.clock.used = w.batch.clock.used.saturating_add(w.timer.now().saturating_duration_since(started));
@@ -2097,15 +2113,16 @@ fn publish(capture: &Capture, feed: &Feed<'_>, schema: &Schema, on_commit: &(dyn
 }
 
 /// After a batch or a transaction the connection must have no open transaction: each end rolls back or commits,
-/// and a transaction that stays open (a failed `ROLLBACK`) would hold the next write in it. `Err` when it stays open
-/// after one more `ROLLBACK`.
-fn close_open_transaction(conn: &Connection) -> Result<(), String> {
+/// and a transaction that stays open (a failed `ROLLBACK`) would hold the next write in it. Returns whether it had
+/// to close one, which is a defect of an end path: the `error` event `transaction_left_open` names the request.
+/// `Err` when the transaction stays open after one more `ROLLBACK`.
+fn close_open_transaction(conn: &Connection, request_id: &str) -> Result<bool, String> {
     if conn.is_autocommit() {
-        return Ok(());
+        return Ok(false);
     }
-    tracing::error!("a transaction is still open on the writer connection; it is rolled back");
+    tracing::error!(event = "transaction_left_open", request_id = %request_id, "an end path left its transaction open on the writer connection; it is rolled back");
     conn.execute_batch("ROLLBACK").map_err(|e| format!("the open transaction does not roll back: {e}"))?;
-    if conn.is_autocommit() { Ok(()) } else { Err("the transaction stays open after ROLLBACK".into()) }
+    if conn.is_autocommit() { Ok(true) } else { Err("the transaction stays open after ROLLBACK".into()) }
 }
 
 fn writer_loop(
@@ -2157,7 +2174,7 @@ fn writer_loop(
                 let result = write_batch(&mut conn, &schema, hooks.as_mut(), &feed, tools, run, session.as_deref_mut());
                 // The session ends with its batch, before the answer goes out.
                 drop(session);
-                if let Err(problem) = close_open_transaction(&conn) {
+                if let Err(problem) = close_open_transaction(&conn, &origin.request_id) {
                     tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a batch; the writer stops");
                     break;
                 }
@@ -2190,7 +2207,7 @@ fn writer_loop(
                 let open = Open { origin: &origin, session: session.as_mut(), requests, begun, ended, at: now };
                 let end = serve_transaction(&mut conn, &schema, hooks.as_mut(), &feed, tools, open);
                 drop(session);
-                if let Err(problem) = close_open_transaction(&conn) {
+                if let Err(problem) = close_open_transaction(&conn, &origin.request_id) {
                     tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a transaction; the writer stops");
                     break;
                 }
@@ -2198,6 +2215,10 @@ fn writer_loop(
                     Ended::Committed { seq, reply } => {
                         // Published before the answer, as for a batch: the owner sees the commit after `on_commit` ran.
                         publish(&capture, &feed, &schema, &*on_commit, seq);
+                        let _ = reply.send(TxReply::Committed(seq));
+                    }
+                    Ended::Unchanged { seq, reply } => {
+                        capture.clear();
                         let _ = reply.send(TxReply::Committed(seq));
                     }
                     Ended::RolledBack => capture.clear(),
@@ -3908,6 +3929,21 @@ mod tests {
         // 2 is FULL, 0 is OFF.
         assert_eq!(synchronous(Options::default()), 2);
         assert_eq!(synchronous(Options { wait_for_disk: false, ..Options::default() }), 0);
+    }
+
+    /// No end path that the tests can reach leaves a transaction open (the integration tests assert that the
+    /// event `transaction_left_open` is absent), so the function itself is tested here with one left open.
+    #[test]
+    fn close_open_transaction_closes_a_transaction_that_an_end_path_left_open_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_writer_connection(dir.path()).unwrap();
+        assert_eq!(close_open_transaction(&conn, "unit"), Ok(false), "nothing to close");
+        conn.execute_batch("BEGIN IMMEDIATE; INSERT INTO _meta (key, value) VALUES ('left', 1);").unwrap();
+        assert!(!conn.is_autocommit());
+        assert_eq!(close_open_transaction(&conn, "unit"), Ok(true), "it had to close one");
+        assert!(conn.is_autocommit());
+        let left: i64 = conn.query_row("SELECT count(*) FROM _meta WHERE key = 'left'", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0, "the open transaction was rolled back, not committed");
     }
 
     #[test]

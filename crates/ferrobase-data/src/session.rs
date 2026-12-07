@@ -342,7 +342,8 @@ pub enum TxReply {
     Allowed(bool),
     /// A request with no result.
     Done,
-    /// The answer of `Commit`: the sequence number of the commit.
+    /// The answer of `Commit`: the sequence number of the commit. A transaction with no change makes no commit (as
+    /// an empty batch): no new number, no stamp and no `on_commit`; the answer is then the current number.
     Committed(u64),
     /// The request failed.
     Failed(DbError),

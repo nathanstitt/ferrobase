@@ -3,12 +3,9 @@
 //! The explicit transaction holds the single writer from "begun" to its end. It ends with a commit, a rollback,
 //! a dropped [`TxHandle`] (also when its owner panics), the limit of `db.transaction`, or a fatal error. Each end
 //! that is not a commit rolls back on the writer thread, and the writer then serves the next command.
-use std::{
-    sync::{
-        Arc, OnceLock,
-        mpsc::{self, Receiver, RecvTimeoutError, Sender},
-    },
-    time::Instant,
+use std::sync::{
+    Arc, OnceLock,
+    mpsc::{self, Receiver, RecvTimeoutError, Sender},
 };
 
 use rusqlite::Connection;
@@ -17,7 +14,7 @@ use crate::{
     authority::{Authority, check_on},
     database::{
         Batch, Begun, Database, Deadline, Feed, Hooks, Op, Place, QueryError, Tools, WriteError, WriterCommand, Writing, apply,
-        begin_batch, finish_batch, later, log_slow, transaction_gone, write_storage,
+        begin_batch, finish_batch, log_slow, transaction_gone, write_storage,
     },
     names::CollectionName,
     scalar::User,
@@ -151,6 +148,12 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         let mut records = Vec::new();
         let mut failure = None;
         for op in ops {
+            // One request cannot hold the writer past its end: the end is checked before each op, also for an op
+            // with no hook.
+            if let Some(late) = self.past_end() {
+                failure = Some(late);
+                break;
+            }
             match apply(self.w, Some(&mut *session), authority, &place, op) {
                 Ok(Some(record)) => records.push(record),
                 Ok(None) => {}
@@ -179,6 +182,17 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         if error.is_decided() { TxReply::Failed(DbError::from(&error)) } else { self.fail(error) }
     }
 
+    /// `hook_timeout` when the time of this scope is over, as the hook timer says: for a hook, its deadline; for an
+    /// explicit transaction, the end of `db.transaction`. The error is not a decision, so it is fatal.
+    fn past_end(&self) -> Option<WriteError> {
+        let end = self.outer.or(self.w.cap)?;
+        if self.w.timer.now() < end.at {
+            return None;
+        }
+        tracing::error!(event = "hook_timeout", request_id = %self.origin.request_id, limit = end.limit.as_str(), "a request of server code came after the end of its time; its transaction fails");
+        Some(WriteError::HookTimeout { limit: end.limit })
+    }
+
     /// A failure that the transaction cannot survive: it is kept in `Batch::fatal` (the first one wins) and goes to
     /// the caller.
     fn fail(&mut self, error: WriteError) -> TxReply {
@@ -191,13 +205,17 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
 impl TxServer for TxScope<'_, '_, '_> {
     /// Serves one request, with three guards of atomicity: a request after a fatal error runs no SQL and gets
     /// that error; a storage error of any request is fatal; and when the transaction is gone after the request
-    /// (SQLite rolled it back by itself), that is fatal too, whatever the request answered.
+    /// (SQLite rolled it back by itself), that is fatal too, whatever the request answered. A request that comes
+    /// after the end of the scope's time (`past_end`) runs nothing and is fatal.
     fn serve(&mut self, request: TxRequest, session: &mut dyn HookSession) -> TxReply {
         if let Some(fatal) = &self.w.batch.fatal {
             return TxReply::Failed(DbError::from(fatal));
         }
         if let Some(refusal) = self.guard_refusal(&request) {
             return refusal;
+        }
+        if let Some(late) = self.past_end() {
+            return self.fail(late);
         }
         let injected = self.w.fault.and_then(|fault| fault(self.w.conn, &request));
         let reply = match injected {
@@ -240,6 +258,9 @@ pub(crate) struct Open<'o> {
 pub(crate) enum Ended {
     /// The commit is durable as `seq`. The writer publishes it and then answers `reply`.
     Committed { seq: u64, reply: Sender<TxReply> },
+    /// A commit with no change: the transaction rolled back, with no number, no stamp and no publish. The writer
+    /// answers `reply` with `Committed(seq)`, the current number.
+    Unchanged { seq: u64, reply: Sender<TxReply> },
     /// Rolled back: nothing to publish. Each answer is sent.
     RolledBack,
 }
@@ -287,7 +308,9 @@ pub(crate) fn serve_transaction(
             return Ended::RolledBack;
         }
     };
-    let end = Deadline { at: later(Instant::now(), limits.db_transaction), limit: Limit::DbTransaction };
+    // Each check of the writer reads the end on the clock of the hook timer; the wait for a request uses the rest of
+    // time that the timer gives, on the real clock.
+    let end = Deadline::after(tools.timer, limits.db_transaction, Limit::DbTransaction);
     if begun.send(Ok(())).is_err() {
         // The caller went away before "begun": nobody can end the transaction.
         roll_back(tx, origin);
@@ -300,7 +323,7 @@ pub(crate) fn serve_transaction(
             tracing::warn!(request_id = %origin.request_id, code = fatal.code(), "a transaction had a fatal error; it is rolled back");
             break Stop::Rollback(None);
         }
-        let now = Instant::now();
+        let now = w.timer.now();
         let message = if now < end.at { requests.recv_timeout(end.at - now) } else { Err(RecvTimeoutError::Timeout) };
         let (request, reply) = match message {
             Ok(envelope) => envelope,
@@ -326,6 +349,18 @@ pub(crate) fn serve_transaction(
     let Writing { batch, .. } = w;
     log_slow(&batch.clock, &limits, origin);
     match stop {
+        // No change, as an empty batch: no stamp, no new number, no publish.
+        Stop::Commit(reply) if feed.capture.recorded() == 0 => {
+            roll_back(tx, origin);
+            match u64::try_from(batch.seq - 1) {
+                Ok(seq) => Ended::Unchanged { seq, reply },
+                Err(error) => {
+                    let error = write_storage(format!("the sequence number {} is out of range: {error}", batch.seq - 1));
+                    let _ = reply.send(TxReply::Failed(DbError::from(&error)));
+                    Ended::RolledBack
+                }
+            }
+        }
         Stop::Commit(reply) => match finish_batch(tx, feed, batch.seq, at, None) {
             Ok(seq) => Ended::Committed { seq, reply },
             Err(error) => {
@@ -405,7 +440,7 @@ impl Database {
 mod tests {
     use std::{
         sync::{Arc, Mutex},
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     use super::*;

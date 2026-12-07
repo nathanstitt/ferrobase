@@ -5,6 +5,8 @@ mod events;
 #[path = "support/scripted.rs"]
 mod scripted;
 mod support;
+#[path = "support/timer.rs"]
+mod timer;
 
 use std::{
     sync::{
@@ -16,10 +18,11 @@ use std::{
 
 use ferrobase_data::{
     Authority, CollectionName, Commit, Database, DbError, HookCall, HookError, HookInput, HookKind, HookLimits, HookReply, HookSession,
-    HookTable, HookTimer, Limit, Op, OpenError, Operation, Options, Origin, PackageName, RequestFault, Row, Schema, TxReply, TxRequest,
-    User, Value, WriteError, WriteKey, Written, test_id,
+    HookTable, Limit, Op, OpenError, Operation, Options, Origin, PackageName, RequestFault, Row, Schema, TxReply, TxRequest, User, Value,
+    WriteError, WriteKey, Written, test_id,
 };
 use scripted::{Script, Scripted, Seen, keeps, never_ends, record_of};
+use timer::TestTimer;
 
 /// `notes`: the create rule refuses the title `frozen`; `secret` is written only by an admin; `count` has no
 /// rule; `author` points to `authors`. `authors`: open rules.
@@ -706,28 +709,28 @@ fn hooks_slow_is_logged_once() {
     assert_eq!(event.fields.get("duration_ms").map(String::as_str), Some("60"), "the hook time is what the timer says");
 }
 
-/// A hook timer that only a test moves.
-struct TestTimer {
-    base: Instant,
-    offset: Mutex<Duration>,
-}
-
-impl Default for TestTimer {
-    fn default() -> Self {
-        TestTimer { base: Instant::now(), offset: Mutex::new(Duration::ZERO) }
-    }
-}
-
-impl TestTimer {
-    fn advance(&self, by: Duration) {
-        *self.offset.lock().unwrap() += by;
-    }
-}
-
-impl HookTimer for TestTimer {
-    fn now(&self) -> Instant {
-        self.base + *self.offset.lock().unwrap()
-    }
+/// The transaction limit for hooks is checked before each hook call: when the hooks of the ops before used it up,
+/// the next op's hooks do not run, also when the session would answer at once (spec section 8.7).
+#[test]
+fn a_batch_whose_hook_time_is_used_up_calls_no_more_hooks() {
+    let timer = Arc::new(TestTimer::default());
+    let fx = open_options(Options {
+        hook_limits: HookLimits { record: Duration::from_secs(7200), transaction: Duration::from_secs(3600), ..HookLimits::default() },
+        hook_timer: timer.clone(),
+        ..Options::default()
+    });
+    let before_state = state(&fx);
+    // The hook of op 1 uses the whole transaction limit for hooks, as the timer says.
+    let slow = script(move |call, _, _, _| {
+        timer.advance(Duration::from_secs(3600));
+        Ok(HookReply::Record(record_of(call).unwrap()))
+    });
+    let (session, seen) = Scripted::boxed(before(&[("notes", Operation::Create, &[0])]), vec![slow]);
+    let error = write(&fx, vec![note("a", "a"), note("b", "b")], session).unwrap_err();
+    assert_eq!(error, WriteError::HookTimeout { limit: Limit::Transaction });
+    assert_eq!(seen.count(), 1, "the hook of op 2 is not called");
+    assert_eq!(state(&fx), before_state);
+    assert_writer_serves(&fx, "next");
 }
 
 /// A test failure point on the writer connection: for a request that `matches`, it runs `ROLLBACK` when `roll_back`

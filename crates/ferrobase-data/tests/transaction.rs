@@ -8,6 +8,8 @@ mod events;
 #[path = "support/scripted.rs"]
 mod scripted;
 mod support;
+#[path = "support/timer.rs"]
+mod timer;
 
 use std::{
     sync::{Arc, Barrier, Mutex, mpsc},
@@ -20,6 +22,7 @@ use ferrobase_data::{
     User, Value, WriteError, test_id,
 };
 use scripted::{Script, Scripted, keeps, never_ends, record_of};
+use timer::TestTimer;
 
 /// A wait for an event that does not come within this time is a hang: the test fails. It is not a time limit
 /// of the code under test.
@@ -124,6 +127,7 @@ fn open_with(limits: HookLimits) -> Fx {
 
 /// Opens with `options`; its `on_commit` is replaced by the recorder of the fixture.
 fn open_options(mut options: Options) -> Fx {
+    events::start();
     let dir = tempfile::tempdir().unwrap();
     let commits = Arc::new(Mutex::new(Vec::new()));
     let sink = commits.clone();
@@ -226,15 +230,28 @@ fn write_on_a_thread(fx: &Fx, ops: Vec<Op>) -> mpsc::Receiver<Result<u64, WriteE
     result
 }
 
-/// The writer serves the next command: the connection has no open transaction (asked on the writer thread,
-/// before the closure's own clean-up), and a plain write from another thread commits.
+/// The writer serves the next command: a plain write from another thread commits.
 fn assert_writer_serves(fx: &Fx, id: &str) {
     let before = fx.db.seq().unwrap();
     let seq = write_on_a_thread(fx, vec![note(id, "plain")]).recv_timeout(HANG_GUARD).expect("the next write is served").unwrap();
     assert_eq!(seq, before + 1);
     assert!(stored_note(fx, id).is_some());
-    let autocommit = fx.db.with_writer(|conn| conn.is_autocommit()).unwrap();
-    assert!(autocommit, "no transaction stays open on the writer connection");
+}
+
+/// The end path of the transaction `request_id` closed its transaction itself: the writer's last check found
+/// nothing to close (no event `transaction_left_open`). Call it after the writer served a later command.
+fn assert_closed_by_its_end(request_id: &str) {
+    let left: Vec<_> = events::with_field("request_id", request_id)
+        .into_iter()
+        .filter(|event| event.fields.get("event").is_some_and(|name| name == "transaction_left_open"))
+        .collect();
+    assert!(left.is_empty(), "an end path left its transaction open: {left:?}");
+}
+
+/// A fixture with a hook timer that only the test moves.
+fn open_timed(limits: HookLimits) -> (Fx, Arc<TestTimer>) {
+    let timer = Arc::new(TestTimer::default());
+    (open_options(Options { hook_limits: limits, hook_timer: timer.clone(), ..Options::default() }), timer)
 }
 
 fn script(
@@ -279,6 +296,7 @@ fn a_transaction_reads_its_own_writes_and_commits_one_commit() {
     assert_eq!(commits[0].changes.len(), 2);
     assert_eq!(fx.db.find_records(&Authority::Full, &name("notes"), None, &[], None).unwrap().len(), 2);
     assert_writer_serves(&fx, "next");
+    assert_closed_by_its_end("own-writes");
 }
 
 #[test]
@@ -315,6 +333,7 @@ fn a_dropped_handle_rolls_back_and_the_writer_serves_the_next_write() {
     assert_eq!(after.seq, before.seq + 1);
     assert_eq!(after.commits, before.commits + 1);
     assert!(stored_note(&fx, "a").is_none());
+    assert_closed_by_its_end("dropped");
 }
 
 #[test]
@@ -329,6 +348,7 @@ fn a_panic_of_the_owner_rolls_back_and_the_writer_serves_the_next_write() {
     assert_writer_serves(&fx, "next");
     assert!(stored_note(&fx, "a").is_none());
     assert_eq!(fx.commits.lock().unwrap().len(), 1, "only the next write is published");
+    assert_closed_by_its_end("panics");
 }
 
 #[test]
@@ -343,6 +363,7 @@ fn a_rollback_publishes_nothing_and_leaves_the_state_as_it_was() {
     assert!(matches!(tx.request(TxRequest::Rollback), TxReply::Done));
     assert_eq!(state(&fx), before);
     assert_writer_serves(&fx, "next");
+    assert_closed_by_its_end("rollback");
 }
 
 #[test]
@@ -407,11 +428,14 @@ fn a_failed_commit_reports_an_error_and_publishes_nothing() {
     assert_eq!(state(&fx), before, "no row, no number and no commit of the failed transaction");
     assert_eq!(failed(tx.request(TxRequest::Commit)).code, "transaction_closed");
     assert_writer_serves(&fx, "next");
+    assert_closed_by_its_end("failed-commit");
 }
 
+/// This test keeps a real limit of 20 ms: the writer waits for the next request with `recv_timeout` on the real
+/// clock, and only a real limit can end that wait. The result does not depend on the speed of the machine: no
+/// request goes to the transaction, and the test waits for the event "the next write got its answer".
 #[test]
 fn the_limit_of_db_transaction_ends_an_idle_transaction() {
-    events::start();
     let fx = open_with(HookLimits { db_transaction: Duration::from_millis(20), ..HookLimits::default() });
     let before = state(&fx);
     // No request goes to the transaction before its limit: a request could come after the limit on a slow machine.
@@ -431,33 +455,135 @@ fn the_limit_of_db_transaction_ends_an_idle_transaction() {
     assert_eq!(logged.len(), 1, "{logged:?}");
     assert_eq!(logged[0].fields.get("limit").map(String::as_str), Some("db_transaction"));
     assert_writer_serves(&fx, "next");
+    assert_closed_by_its_end("tx-idle");
 }
 
-/// The limit of `db.transaction` is 500 ms and not smaller: the write request must reach the writer before the
-/// limit ends, else it gets `transaction_closed` and no hook runs (the count of calls then fails the test).
+/// The hook timer, not the real clock, chooses the limit. The test moves it to one minute before the end of
+/// `db.transaction`, so that limit (1 minute left) ends before the record limit and the transaction limit for hooks
+/// (2 hours each), however slow the machine is.
 #[test]
 fn a_hook_in_a_transaction_gets_the_earliest_of_the_three_limits() {
-    let fx = open_with(HookLimits {
-        record: Duration::from_secs(10),
-        transaction: Duration::from_secs(10),
-        db_transaction: Duration::from_millis(500),
+    let (fx, timer) = open_timed(HookLimits {
+        record: Duration::from_secs(7200),
+        transaction: Duration::from_secs(7200),
+        db_transaction: Duration::from_secs(3600),
         ..HookLimits::default()
     });
     let before = state(&fx);
     let (session, seen) = Scripted::boxed(notes_table(&[], &[0]), vec![never_ends()]);
     let tx = fx.db.transaction(origin("tx-hook"), session).unwrap();
+    timer.advance(Duration::from_secs(3540));
     let error = failed(tx.request(full_write(vec![note("a", "one")])));
     assert_eq!(error.code, "hook_timeout");
     assert_eq!(error.reason.as_deref(), Some("db_transaction"), "the limit of db.transaction ended first");
     assert_eq!(seen.count(), 1);
     let (_, deadline, called) = seen.calls()[0].clone();
-    assert!(deadline.saturating_duration_since(called) <= Duration::from_millis(500), "the deadline is not a hook limit of 10 s");
+    // The session waits on the real clock: it gets the real end of db.transaction (1 hour from "begun"), not a hook
+    // limit (2 hours).
+    assert!(deadline.saturating_duration_since(called) <= Duration::from_secs(3600), "the deadline is the end of db.transaction");
     // A time-out is fatal: the transaction cannot commit.
     let closed = failed(tx.request(TxRequest::Commit));
     assert_eq!(closed.code, "transaction_closed");
     assert_eq!(closed.reason.as_deref(), Some("hook_timeout"));
     assert_eq!(state(&fx), before);
     assert_writer_serves(&fx, "next");
+    assert_closed_by_its_end("tx-hook");
+}
+
+/// One request cannot hold the writer past the end of `db.transaction`: the end is checked before each op, also
+/// before an op with no hook. The `before` hook of op 1 moves the hook timer past the end. Op 2 has no hook, and it
+/// would fail with `conflict` if it ran (its id exists): the reply shows that it did not run.
+#[test]
+fn a_request_past_the_end_of_db_transaction_stops_before_its_next_op() {
+    let (fx, timer) = open_timed(long_limits());
+    fx.db.write_as(&Authority::Full, vec![author("taken")]).unwrap();
+    let before = state(&fx);
+    let passes_the_end = script(move |call, _, _, _| {
+        timer.advance(Duration::from_secs(3601));
+        Ok(HookReply::Record(record_of(call).unwrap()))
+    });
+    let (session, seen) = Scripted::boxed(notes_table(&[], &[0]), vec![passes_the_end]);
+    let tx = fx.db.transaction(origin("past-end-op"), session).unwrap();
+    let error = failed(tx.request(full_write(vec![note("a", "one"), author("taken")])));
+    assert_eq!((error.code, error.reason.as_deref()), ("hook_timeout", Some("db_transaction")), "op 2 did not run");
+    assert_eq!(seen.count(), 1);
+    let closed = failed(tx.request(TxRequest::Commit));
+    assert_eq!((closed.code, closed.reason.as_deref()), ("transaction_closed", Some("hook_timeout")));
+    assert_eq!(state(&fx), before);
+    assert_writer_serves(&fx, "next");
+    assert_closed_by_its_end("past-end-op");
+}
+
+/// A read that comes after the end of `db.transaction` (as the hook timer says) does not run: it ends the
+/// transaction as the fatal `hook_timeout`. The writer waits on the real clock, so it gets the request and checks
+/// the end before it runs it.
+#[test]
+fn a_read_past_the_end_of_db_transaction_does_not_run() {
+    let (fx, timer) = open_timed(long_limits());
+    let before = state(&fx);
+    let tx = begin(&fx, "past-end-read");
+    written(tx.request(full_write(vec![note("a", "one")])));
+    timer.advance(Duration::from_secs(3601));
+    let late = failed(tx.request(all_notes()));
+    assert_eq!((late.code, late.reason.as_deref()), ("hook_timeout", Some("db_transaction")));
+    let closed = failed(tx.request(TxRequest::Commit));
+    assert_eq!((closed.code, closed.reason.as_deref()), ("transaction_closed", Some("hook_timeout")));
+    assert_eq!(state(&fx), before);
+    assert_writer_serves(&fx, "next");
+    assert_closed_by_its_end("past-end-read");
+}
+
+/// A transaction with no change makes no commit: no number, no stamp, no publish. Its `Committed` has the current
+/// number.
+#[test]
+fn a_transaction_with_no_change_makes_no_commit() {
+    let fx = open();
+    fx.db.write_as(&Authority::Full, vec![note("old", "kept")]).unwrap();
+    let before = state(&fx);
+
+    let tx = begin(&fx, "read-only");
+    assert_eq!(records(tx.request(all_notes())).len(), 1);
+    assert_eq!(committed(tx.request(TxRequest::Commit)), before.seq);
+    assert_eq!(state(&fx), before);
+
+    let tx = begin(&fx, "undone-only");
+    let missing = Op::Update { collection: name("notes"), id: test_id("nobody").into(), set: row(&[("title", text("x"))]) };
+    assert_eq!(failed(tx.request(full_write(vec![note("first", "first"), missing]))).code, "not_found");
+    assert_eq!(committed(tx.request(TxRequest::Commit)), before.seq);
+    assert_eq!(state(&fx), before);
+    assert_writer_serves(&fx, "next");
+    assert_closed_by_its_end("read-only");
+    assert_closed_by_its_end("undone-only");
+}
+
+/// `on_commit` runs after the commit: a reader connection that it opens sees the committed rows, for a plain
+/// batch and for an explicit transaction.
+#[test]
+fn on_commit_runs_after_the_commit_is_visible_to_a_reader() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("data").join("data.sqlite");
+    let seen: Arc<Mutex<Vec<i64>>> = Arc::default();
+    let sink = seen.clone();
+    // The table name comes from a validated collection name.
+    let count = format!("SELECT count(*) FROM \"{}\"", name("notes").table());
+    let options = Options {
+        hook_limits: long_limits(),
+        wait_for_disk: false,
+        on_commit: Box::new(move |_| {
+            let reader = rusqlite::Connection::open(&file).unwrap();
+            sink.lock().unwrap().push(reader.query_row(&count, [], |r| r.get(0)).unwrap());
+        }),
+        ..Options::default()
+    };
+    let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
+    let ddl = support::ddl(&schema());
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+
+    db.write_as(&Authority::Full, vec![note("a", "one")]).unwrap();
+    let tx = db.transaction(origin("published"), no_hooks()).unwrap();
+    written(tx.request(full_write(vec![note("b", "two"), note("c", "three")])));
+    committed(tx.request(TxRequest::Commit));
+    assert_eq!(*seen.lock().unwrap(), vec![1, 3]);
 }
 
 #[test]
@@ -612,4 +738,5 @@ fn a_fatal_error_ends_the_transaction_and_it_cannot_commit() {
     assert_eq!(closed.reason.as_deref(), Some("server_error"));
     assert_eq!(state(&fx), before);
     assert_writer_serves(&fx, "next");
+    assert_closed_by_its_end("deep");
 }
