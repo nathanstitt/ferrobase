@@ -3,9 +3,12 @@
 //! The explicit transaction holds the single writer from "begun" to its end. It ends with a commit, a rollback,
 //! a dropped [`TxHandle`] (also when its owner panics), the limit of `db.transaction`, or a fatal error. Each end
 //! that is not a commit rolls back on the writer thread, and the writer then serves the next command.
-use std::sync::{
-    Arc, OnceLock,
-    mpsc::{self, Receiver, RecvTimeoutError, Sender},
+use std::{
+    sync::{
+        Arc, OnceLock,
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    },
+    time::Instant,
 };
 
 use rusqlite::Connection;
@@ -336,8 +339,8 @@ pub(crate) fn serve_transaction(
             return Ended::RolledBack;
         }
     };
-    // Each check of the writer reads the end on the clock of the hook timer; the wait for a request uses the rest of
-    // time that the timer gives, on the real clock.
+    // Each check of the writer reads the end on the clock of the hook timer; the wait for a request ends at the end on
+    // the real clock.
     let end = Deadline::after(tools.timer.as_ref(), limits.db_transaction, Limit::DbTransaction);
     if begun.send(Ok(())).is_err() {
         // The caller went away before "begun": nobody can end the transaction.
@@ -351,8 +354,13 @@ pub(crate) fn serve_transaction(
             tracing::warn!(request_id = %origin.request_id, code = fatal.code(), "a transaction had a fatal error; it is rolled back");
             break Stop::Rollback(None);
         }
-        let now = w.timer.now();
-        let message = if now < end.at { requests.recv_timeout(end.at - now) } else { Err(RecvTimeoutError::Timeout) };
+        // The wait for the next request is on the real clock (`end.real`). With the system timer the two clocks agree.
+        // With an injected timer the end on the timer's clock is checked when a request comes (`past_end`), so a
+        // request after the end gets `hook_timeout` whether the writer began this wait before or after the timer moved.
+        let message = match end.real.checked_duration_since(Instant::now()) {
+            Some(rest) if !rest.is_zero() => requests.recv_timeout(rest),
+            _ => Err(RecvTimeoutError::Timeout),
+        };
         let (request, reply) = match message {
             Ok(envelope) => envelope,
             Err(RecvTimeoutError::Timeout) => {
