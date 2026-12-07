@@ -17,8 +17,11 @@ mod table;
 
 pub use error::LoadError;
 pub use pure::{MAX_RESULT_BYTES, evaluate_pure};
-pub use runtime::{LOG_BUDGET_BYTES, MAX_LOG_TEXT_BYTES, RuntimeSettings, RuntimeThread};
-pub use table::{Bundle, MAX_JOB_ATTEMPTS, RawRegistration, Registration, RegistrationKind, Registrations};
+pub use runtime::{LOG_BUDGET_BYTES, MAX_LOG_TEXT_BYTES, RuntimeSettings, RuntimeThread, THREAD_GRACE, abandoned_threads};
+pub use table::{
+    Bundle, MAX_ADDRESS_BYTES, MAX_JOB_ATTEMPTS, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES, MAX_POSITION_BYTES, MAX_REGISTRATIONS,
+    RawRegistration, Registration, RegistrationKind, Registrations,
+};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

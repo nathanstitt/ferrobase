@@ -3,8 +3,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ferrobase_data::{CollectionName, Operation, PackageName, Schema};
-use ferrobase_js::{Bundle, LoadError, RawRegistration, Registrations, RuntimeSettings, RuntimeThread};
+use ferrobase_data::{CollectionName, HookTimer, Operation, PackageName, Schema};
+use ferrobase_js::{Bundle, LoadError, MAX_REGISTRATIONS, RawRegistration, Registrations, RuntimeSettings, RuntimeThread};
 use tracing_subscriber::layer::SubscriberExt;
 
 /// The compiled schema of the package `notes` (`ferrobase_sync::test_support::notes_harness::SCHEMA`, copied:
@@ -369,7 +369,7 @@ fn a_job_name_twice() {
 #[test]
 fn an_empty_job_name_and_a_job_name_that_is_not_a_text() {
     let (message, _) = refused("import { jobs } from 'ferrobase:server'\njobs.define('', () => {})\n");
-    assert!(message.contains("empty"), "{message}");
+    assert!(message.contains("job name") && message.contains("is not valid"), "{message}");
     let (message, _) = refused("import { jobs } from 'ferrobase:server'\njobs.define(7, () => {})\n");
     assert!(message.contains("not a text"), "{message}");
 }
@@ -423,7 +423,7 @@ fn a_registration_from_a_promise_that_settles_after_the_load_throws_unavailable_
 
 #[test]
 fn each_primitive_throws_unavailable_here_at_load() {
-    let (_runtime, raw) = start(
+    let (runtime, raw) = start(
         "import { db, can, authorize, jobs } from 'ferrobase:server'\n\
          const codes = []\n\
          const attempt = (run) => { try { run(); codes.push('no error') } catch (error) { codes.push(error.code) } }\n\
@@ -432,11 +432,15 @@ fn each_primitive_throws_unavailable_here_at_load() {
          attempt(() => can({ id: 'u', role: 'member' }, 'read', 'notes/notes', {}))\n\
          attempt(() => authorize({ id: 'u', role: 'member' }, 'read', 'notes/notes', {}))\n\
          attempt(() => jobs.enqueue('step', {}))\n\
-         jobs.define(codes.join(','), () => {})\n",
+         globalThis.codes = codes.join(',')\n\
+         jobs.define(codes.length === 5 && codes.every((code) => code === 'unavailable_here') ? 'all-unavailable' : 'not-all', () => {})\n",
     )
     .unwrap();
+    // A job name cannot hold the list of codes (it is at most 64 characters of `[a-z][a-z0-9_.:-]*`), so the list is
+    // also in a global.
+    assert_eq!(eval(&runtime, "codes"), "unavailable_here,unavailable_here,unavailable_here,unavailable_here,unavailable_here");
     assert_eq!(raw.len(), 1);
-    assert_eq!(raw[0].job.as_deref(), Some("unavailable_here,unavailable_here,unavailable_here,unavailable_here,unavailable_here"));
+    assert_eq!(raw[0].job.as_deref(), Some("all-unavailable"));
 }
 
 #[test]
@@ -592,14 +596,12 @@ const GLOBALS: &[&str] = &[
 
 #[test]
 fn global_this_holds_only_the_listed_names() {
-    let runtime = runtime(GOOD);
-    let names = eval(&runtime, "Object.getOwnPropertyNames(globalThis).sort().join(',')");
+    let loaded = runtime(GOOD);
+    let names = eval(&loaded, "Object.getOwnPropertyNames(globalThis).sort().join(',')");
     assert_eq!(names, GLOBALS.join(","));
-    // The bundle sees the same list: nothing of the module's set-up is left for it.
-    let (_runtime, raw) =
-        start("import { jobs } from 'ferrobase:server'\njobs.define(Object.getOwnPropertyNames(globalThis).sort().join(','), () => {})\n")
-            .unwrap();
-    assert_eq!(raw[0].job.as_deref(), Some(GLOBALS.join(",").as_str()));
+    // The bundle sees the same list at its first line: nothing of the module's set-up is left for it.
+    let first_line = runtime("const seen = Object.getOwnPropertyNames(globalThis).sort().join(',')\nglobalThis.seen = seen\n");
+    assert_eq!(eval(&first_line, "seen"), GLOBALS.join(","));
 }
 
 #[test]
@@ -804,11 +806,52 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Collect {
 
 /// The events of the load of `code`; the runtime thread carries the dispatcher of the thread that starts it.
 fn events_of_load(code: &str) -> Vec<Event> {
+    keep_call_sites_open();
     let collect = Collect::default();
     let subscriber = tracing_subscriber::registry().with(collect.clone());
     let started = tracing::subscriber::with_default(subscriber, || start(code).map(|_| ()));
     started.unwrap();
     collect.0.lock().unwrap().clone()
+}
+
+/// A subscriber that wants each call site "sometimes" and no event.
+struct Sometimes;
+
+impl tracing::Subscriber for Sometimes {
+    fn register_callsite(&self, _: &'static tracing::Metadata<'static>) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::sometimes()
+    }
+
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        Some(tracing::level_filters::LevelFilter::TRACE)
+    }
+
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        false
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, _: &tracing::Event<'_>) {}
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// The tests of this binary run at one time on many threads, most with no subscriber. tracing keeps one interest for
+/// each call site: a call site that a thread with no subscriber reaches while no other dispatcher lives can be cached
+/// as "never", and a later test's subscriber then sees none of its events. A second dispatcher that lives for the
+/// whole run and wants each call site "sometimes" makes tracing ask the current dispatcher at each event.
+fn keep_call_sites_open() {
+    static OPEN: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    OPEN.get_or_init(|| tracing::Dispatch::new(Sometimes));
 }
 
 fn server_code(events: &[Event]) -> Vec<&Event> {
@@ -875,4 +918,296 @@ fn the_log_of_one_load_is_bounded_per_call_and_in_total() {
         events.iter().filter(|event| event.fields.iter().any(|(_, value)| value.contains("log_budget_spent"))).collect();
     assert_eq!(spent.len(), 1, "{spent:?}");
     assert_eq!(spent[0].level, tracing::Level::WARN);
+}
+
+/// A `MakeWriter` that keeps what the formatter writes.
+#[derive(Clone, Default)]
+struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Buffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buffer {
+    type Writer = Buffer;
+
+    fn make_writer(&'a self) -> Buffer {
+        self.clone()
+    }
+}
+
+#[test]
+fn a_log_text_with_control_characters_gives_one_line_for_each_call() {
+    keep_call_sites_open();
+    let buffer = Buffer::default();
+    // The fmt layer that the binary uses (`init_tracing`), on a registry as in `events_of_load`.
+    let subscriber = tracing_subscriber::registry().with(tracing_subscriber::fmt::layer().with_writer(buffer.clone()).with_ansi(false));
+    let started = tracing::subscriber::with_default(subscriber, || {
+        start(
+            "import { log } from 'ferrobase:server'\n\
+             log.info('ctx\\nINFO forged', 'msg\\n2026-12-06T00:00:00Z  INFO ferrobase: forged line \\x1b[31mRED\\u2028\\r\\x85', { a: '\\n' })\n\
+             console.log('c\\nINFO forged2\\u2029\\x7f')\n",
+        )
+        .map(|_| ())
+    });
+    started.unwrap();
+    let text = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<&str> = text.lines().filter(|line| line.contains("ferrobase::server_code")).collect();
+    assert_eq!(text.lines().count(), 2, "{text}");
+    assert_eq!(lines.len(), 2, "{text}");
+    assert!(lines[0].contains(r"msg\n2026-12-06T00:00:00Z") && lines[0].contains(r"\u{1b}[31mRED\u{2028}\u{d}\u{85}"), "{text}");
+    assert!(lines[1].contains(r"c\nINFO forged2\u{2029}\u{7f}"), "{text}");
+    assert!(!text.contains('\u{1b}') && !text.contains('\r'), "{text:?}");
+}
+
+#[test]
+fn an_error_message_escapes_the_control_characters_of_server_code() {
+    let error = LoadError::Bundle("a\nb\u{1b}[2J\r".to_string());
+    assert_eq!(error.to_string(), r"the script failed: a\nb\u{1b}[2J\u{d}");
+    let error = check("import { hooks } from 'ferrobase:server'\nhooks.before('notes/\\x1b[2J\\r', 'create', () => {})\n").unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains(r"notes/\u{1b}[2J\u{d}"), "{text}");
+    assert!(!text.chars().any(char::is_control), "{text:?}");
+}
+
+#[test]
+fn a_job_name_must_be_short_and_of_the_allowed_characters() {
+    for name in ["'Send'", "'a b'", "'a\\nb'", "'9lives'", "'x'.repeat(65)", "'é'"] {
+        let (message, _) = refused(&format!("import {{ jobs }} from 'ferrobase:server'\njobs.define({name}, () => {{}})\n"));
+        assert!(message.contains("job name"), "{name}: {message}");
+        assert!(!message.chars().any(char::is_control), "{name}: {message:?}");
+    }
+    let table = check(
+        "import { jobs } from 'ferrobase:server'\njobs.define('send-notice', () => {})\njobs.define('import.step:2', () => {})\njobs.define('a_b', () => {})\njobs.define('x'.repeat(64), () => {})\n",
+    )
+    .unwrap();
+    assert_eq!(table.jobs.len(), 4);
+}
+
+#[test]
+fn a_long_collection_operation_or_job_name_is_refused_and_not_copied() {
+    // 3,000 registrations of 1 MiB each: 3 GiB of Rust memory if each name were copied.
+    let (message, position) = refused(
+        "import { hooks } from 'ferrobase:server'\nconst c = 'x'.repeat(2 ** 20)\nfor (let i = 0; i < 3000; i++) hooks.before(c, 'create', () => {})\n",
+    );
+    assert!(message.contains("collection") && message.contains("longer than 256"), "{message}");
+    assert!(position.starts_with("server/index.js:3:"), "{position}");
+    let (message, _) = refused(
+        "import { jobs } from 'ferrobase:server'\nconst c = 'j'.repeat(2 ** 20)\nfor (let i = 0; i < 3000; i++) jobs.define(c + i, () => {})\n",
+    );
+    assert!(message.contains("job name") && message.contains("longer than 64"), "{message}");
+    let (message, _) = refused("import { hooks } from 'ferrobase:server'\nhooks.after('notes/notes', 'c'.repeat(2 ** 20), () => {})\n");
+    assert!(message.contains("operation") && message.contains("longer than 16"), "{message}");
+}
+
+#[test]
+fn more_registrations_than_the_cap_fail_the_load() {
+    assert_eq!(MAX_REGISTRATIONS, 10_000);
+    let error = load_error(
+        "import { hooks } from 'ferrobase:server'\nconst run = () => {}\nfor (let i = 0; i < 20000; i++) { try { hooks.before('notes/notes', 'create', run) } catch {} }\n",
+    );
+    let LoadError::Registration { message, position } = &error else { panic!("{error:?}") };
+    assert!(message.contains("10000"), "{message}");
+    assert!(position.starts_with("server/index.js:3:"), "{position}");
+    let (_runtime, raw) = start(
+        "import { hooks } from 'ferrobase:server'\nconst run = () => {}\nfor (let i = 0; i < 10000; i++) hooks.before('notes/notes', 'create', run)\n",
+    )
+    .unwrap();
+    assert_eq!(raw.len(), 10_000);
+}
+
+#[test]
+fn a_hooked_stack_does_not_change_the_position_of_a_registration() {
+    let tricks = [
+        "Error.prepareStackTrace = () => 'at (server/index.js:999:1\\x1b[2J\\r\\x07evil)'",
+        "Error.stackTraceLimit = 0",
+        "Object.defineProperty(Error, 'prepareStackTrace', { value: () => 'at (server/index.js:999:1)', configurable: true })",
+        "Object.defineProperty(Error.prototype, 'stack', { get() { return '    at x (server/index.js:999:1)' }, configurable: true })",
+        "String.prototype.slice = function () { return 'A\\x1b[31m' + 'x'.repeat(2 ** 20) }",
+        "String.prototype.split = function () { return ['    at x (server/index.js:999:1)'] }",
+        "String.prototype.indexOf = function () { return -1 }",
+        "Reflect.apply = function () { return 'server/index.js:999:1' }",
+    ];
+    for trick in tricks {
+        let table =
+            check(&format!("import {{ hooks }} from 'ferrobase:server'\n{trick}\nhooks.before('notes/notes', 'create', () => {{}})\n"))
+                .unwrap();
+        let position = &table.all[0].position;
+        assert!(position.starts_with("server/index.js:3:"), "{trick}: {position:?}");
+        assert!(position.len() < 64, "{trick}: {position:?}");
+    }
+}
+
+#[test]
+fn a_position_in_evaluated_code_with_a_source_url_has_no_control_character() {
+    let (_runtime, raw) = start(
+        "import { hooks } from 'ferrobase:server'\n\
+         globalThis.hooks = hooks\n\
+         eval(\"hooks.before('notes/notes', 'create', () => {})\\n//# sourceURL=evil\\x1b[31m\\x07\\x85name.js\")\n",
+    )
+    .unwrap();
+    assert_eq!(raw.len(), 1);
+    // QuickJS-ng does not take `sourceURL`: evaluated code is `<input>`. The escape in Rust stays for an engine that
+    // takes it.
+    assert!(raw[0].position.starts_with("<input>:1:"), "{:?}", raw[0].position);
+    assert!(!raw[0].position.chars().any(char::is_control), "{:?}", raw[0].position);
+    assert!(raw[0].position.len() <= 512, "{}", raw[0].position.len());
+}
+
+#[test]
+fn the_registrations_survive_polluted_prototypes() {
+    let pollutions = [
+        "Object.defineProperty(Array.prototype, '0', { set(v) { globalThis.stolen = v }, configurable: true })",
+        "Map.prototype.set = function () { globalThis.stolen = 'map'; return this }",
+        "Object.prototype.kind = 'job'; Object.prototype.collection = 'notes/drafts'",
+        "Array.prototype.push = function () { globalThis.stolen = 'push' }",
+        "Function.prototype.call = function () { globalThis.stolen = 'call' }; Function.prototype.apply = function () { globalThis.stolen = 'apply' }",
+        "Reflect.apply = function () { globalThis.stolen = 'reflect' }; Reflect.defineProperty = function () { globalThis.stolen = 'define' }",
+        "for (const name of ['kind', 'collection', 'operation', 'job', 'attempts', 'function', 'position', 'tooLong', 'value', 'get', 'set']) {\n\
+             Object.defineProperty(Object.prototype, name, { __proto__: null, get() { globalThis.stolen = name; return 'x' }, configurable: true })\n\
+         }",
+        "Object.defineProperty(Error.prototype, 'name', { set(v) { globalThis.stolen = v }, configurable: true })",
+    ];
+    for pollution in pollutions {
+        let code = format!(
+            "import {{ hooks, jobs }} from 'ferrobase:server'\n{pollution}\nhooks.before('notes/notes', 'create', () => {{}})\njobs.define('step', () => {{}}, {{ attempts: 2 }})\nglobalThis.late = hooks\n"
+        );
+        let (runtime, raw) = start(&code).unwrap_or_else(|error| panic!("{pollution}: {error}"));
+        let table = Registrations::check(raw, &schema()).unwrap_or_else(|error| panic!("{pollution}: {error}"));
+        let notes = CollectionName::parse("notes/notes").unwrap();
+        assert_eq!(table.hooks.before[&(notes, Operation::Create)], vec![0], "{pollution}");
+        assert_eq!((table.jobs["step"], table.all[1].attempts), (1, Some(2)), "{pollution}");
+        let line = 2 + pollution.lines().count();
+        assert!(table.all[0].position.starts_with(&format!("server/index.js:{line}:")), "{pollution}: {}", table.all[0].position);
+        assert_eq!(eval(&runtime, "typeof globalThis.stolen"), "undefined", "{pollution}");
+        let late = eval(&runtime, "try { late.before('notes/notes', 'create', () => {}); 'no error' } catch (error) { error.code }");
+        assert_eq!(late, "unavailable_here", "{pollution}");
+    }
+}
+
+/// A clock for the load that gives `base + offsets[i]` at its i-th read (the last offset again after the end).
+struct ScriptedTimer {
+    base: std::time::Instant,
+    offsets: Mutex<std::collections::VecDeque<Duration>>,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl ScriptedTimer {
+    fn new(offsets: &[Duration]) -> Arc<ScriptedTimer> {
+        Arc::new(ScriptedTimer { base: std::time::Instant::now(), offsets: Mutex::new(offsets.iter().copied().collect()), reads: 0.into() })
+    }
+}
+
+impl HookTimer for ScriptedTimer {
+    fn now(&self) -> std::time::Instant {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut offsets = self.offsets.lock().unwrap();
+        let offset = if offsets.len() > 1 { offsets.pop_front().unwrap() } else { offsets[0] };
+        self.base + offset
+    }
+}
+
+#[test]
+fn a_native_call_that_ends_past_the_deadline_fails_the_load() {
+    let hour = Duration::from_secs(3600);
+    let zero = Duration::ZERO;
+    // The clock reads: the start of the load, the end of the evaluation, the end of the job drain. A check that is past
+    // ends the load, so the second case reads the clock two times.
+    for (offsets, loads, reads) in [(vec![zero, zero, zero], true, 3), (vec![zero, hour], false, 2), (vec![zero, zero, hour], false, 3)] {
+        let timer = ScriptedTimer::new(&offsets);
+        let result = RuntimeThread::start_with_timer(&bundle(GOOD), &RuntimeSettings::default(), timer.clone());
+        assert_eq!(timer.reads.load(std::sync::atomic::Ordering::SeqCst), reads, "{offsets:?}");
+        match result {
+            Ok((_runtime, raw)) => assert!(loads && raw.len() == 6, "{offsets:?}"),
+            Err(error) => {
+                assert!(!loads && matches!(error, LoadError::Timeout(limit) if limit == Duration::from_secs(5)), "{offsets:?}: {error:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn memory_growth_in_a_floating_promise_chain_fails_the_load() {
+    let settings = RuntimeSettings { memory_bytes: 32 * 1024 * 1024, load_limit: Duration::from_secs(3600) };
+    let error = load_error_with("const again = () => Promise.resolve().then(again)\nagain()\n", &settings);
+    assert!(matches!(error, LoadError::MemoryLimit { .. }), "{error:?}");
+}
+
+#[test]
+fn an_unhandled_rejection_at_load_fails_the_load() {
+    let error = load_error("Promise.reject(new Error('lost on the way'))\n");
+    assert!(
+        matches!(&error, LoadError::Bundle(message) if message.contains("not handled") && message.contains("lost on the way")),
+        "{error:?}"
+    );
+    // A rejection that the load handles later is not an error.
+    let (_runtime, raw) = start("import { jobs } from 'ferrobase:server'\nconst late = Promise.reject(new Error('x'))\nawait 0\nlate.catch(() => {})\njobs.define('ok', () => {})\n").unwrap();
+    assert_eq!(raw.len(), 1);
+}
+
+#[test]
+fn the_guarded_functions_give_the_results_of_the_engine() {
+    let runtime = runtime("");
+    let cases = [
+        ("[3, 1, 2].sort().join('-')", "1-2-3"),
+        ("[1, 2, 3].reverse().join()", "3,2,1"),
+        ("const a = [1, 2, 3, 4]; a.splice(1, 2); a.join()", "1,4"),
+        ("[1, 2, 3].slice(1).join() + [1, 2, 3].copyWithin(0, 1).join()", "2,32,3,3"),
+        ("const b = [1, 2]; b.unshift(0); b.shift(); b.join()", "1,2"),
+        ("[1.5, 2].toLocaleString()", "1.5,2"),
+        ("String([1, [2, 3]]) + `${[4]}`", "1,2,34"),
+        ("[1, [2, [3, [4]]]].flat(Infinity).join()", "1,2,3,4"),
+        ("[1, [2, [3]]].flat().length", "3"),
+        ("[, 1, [, 2]].flat().join()", "1,2"),
+        ("[1, 2].flatMap((x, i) => [x, i]).join()", "1,0,2,1"),
+        ("class Mine extends Array {}; Mine.from([1, [2]]).flat() instanceof Mine", "true"),
+        ("[].concat([1], [2, [3]], 4).length", "4"),
+        ("[...[1, 2, 3]].length + Array.from([1, 2].entries()).join(';') + [...[5, 6].keys()].join()", "30,1;1,20,1"),
+        ("const [first, ...rest] = [1, 2, 3]; rest.join()", "2,3"),
+        (
+            "JSON.stringify({ b: 1, a: { b: 2, c: 3 }, c: [{ a: 1, b: 2 }] }, ['a', 'b', 'c'])",
+            r#"{"a":{"b":2,"c":3},"b":1,"c":[{"a":1,"b":2}]}"#,
+        ),
+        (
+            "JSON.stringify({ a: [1, 2], n: new Number(3), s: new String('s'), t: { toJSON() { return 5 } } }, null, 1)",
+            "{\n \"a\": [\n  1,\n  2\n ],\n \"n\": 3,\n \"s\": \"s\",\n \"t\": 5\n}",
+        ),
+        ("JSON.stringify({ a: 1, b: 2 }, (k, v) => (k === 'b' ? undefined : v))", r#"{"a":1}"#),
+        ("JSON.stringify({ 1: 'x', a: 'y' }, [1, new String('a')])", r#"{"1":"x","a":"y"}"#),
+        ("JSON.stringify({ r: JSON.rawJSON('12') }, ['r'])", r#"{"r":12}"#),
+        ("String(JSON.stringify(undefined))", "undefined"),
+        (
+            "[Array.prototype.join.name, Array.prototype.join.length, Array.prototype.flat.length, Array.prototype.flatMap.length, JSON.stringify.length].join()",
+            "join,1,0,1,3",
+        ),
+        ("Array.prototype[Symbol.iterator] === Array.prototype.values && !Object.keys(Array.prototype).length", "true"),
+    ];
+    for (script, expected) in cases {
+        assert_eq!(eval(&runtime, script), expected, "{script}");
+    }
+}
+
+#[test]
+fn a_guarded_function_refuses_a_length_past_the_limit_at_once() {
+    let runtime = runtime("");
+    let cases = [
+        "Array.prototype.join.call({ length: 2 ** 24 + 1 }, '')",
+        "const a = []; a.length = 2 ** 32 - 1; a.sort()",
+        "const a = []; a.length = 2 ** 32 - 1; [...a]",
+        "const a = []; a.length = 2 ** 32 - 1; JSON.stringify([a])",
+        "const a = []; a.length = 2 ** 32 - 1; [[a]].flat(Infinity)",
+        "Array.prototype.reverse.call(new Proxy([], {}))",
+        "Array.prototype.splice.call({ get length() { return 1 } }, 0, 1)",
+    ];
+    for script in cases {
+        let refused = eval(&runtime, &format!("try {{ {script}; 'no error' }} catch (error) {{ `${{error.name}}: ${{error.message}}` }}"));
+        assert!(refused.starts_with("RangeError: ") && refused.contains("cannot stop at the time limit"), "{script}: {refused}");
+    }
 }

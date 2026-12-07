@@ -15,7 +15,7 @@ pub enum LoadError {
     Engine(#[from] rquickjs::Error),
     /// The script threw, or did not parse. The message is the thrown value's text; for a server bundle it also has
     /// the stack, with the positions in the bundle as QuickJS gives them.
-    #[error("the script failed: {0}")]
+    #[error("the script failed: {}", escaped(.0))]
     Bundle(String),
     /// The script ran past its time limit, which is given.
     #[error("the script ran past its time limit of {} ms", .0.as_millis())]
@@ -32,7 +32,7 @@ pub enum LoadError {
         bytes: usize,
     },
     /// The value of a pure script is not a JSON value, or the script left asynchronous work.
-    #[error("the result of the script cannot be used: {0}")]
+    #[error("the result of the script cannot be used: {}", escaped(.0))]
     BadResult(String),
     /// The JSON text of a pure script's result is larger than `MAX_RESULT_BYTES`.
     #[error("the result of the script is {size} bytes of JSON, more than the limit of {limit} bytes")]
@@ -44,13 +44,14 @@ pub enum LoadError {
     },
     /// The fixed glue script, or the module `ferrobase:server`, failed to load: a bug in this crate, or a bundle that
     /// broke a global that the glue needs.
-    #[error("hook glue failed to load: {0}")]
+    #[error("hook glue failed to load: {}", escaped(.0))]
     Glue(String),
     /// A thread panicked while it held the deadline lock.
     #[error("the deadline lock is poisoned")]
     Poisoned,
-    /// A registration of the server bundle is refused (spec 6.1): the message names the collection or the job.
-    #[error("{message} (at {position})")]
+    /// A registration of the server bundle is refused (spec 6.1): the message names the collection or the job. It
+    /// is also the error of a load with more than `MAX_REGISTRATIONS` registrations.
+    #[error("{} (at {})", escaped(message), escaped(position))]
     Registration {
         /// What is wrong, with the collection or the job.
         message: String,
@@ -172,6 +173,31 @@ pub(crate) fn describe(ctx: &Ctx<'_>, error: rquickjs::Error) -> String {
         return message;
     }
     thrown.into_string().and_then(|s| s.to_string().ok()).unwrap_or_else(|| "hook threw a non-error value".into())
+}
+
+/// `text` with each control character escaped, so that a text of server code cannot start a new line or send a
+/// terminal command in the log or in an error message: a line feed becomes the two characters `\n`; each other
+/// character of the C0 and C1 sets, DEL, U+2028 and U+2029 becomes `\u{..}`. The result has at most `limit` bytes; it
+/// never ends in a part of an escape.
+pub(crate) fn escape_control(text: &str, limit: usize) -> String {
+    let mut escaped = String::with_capacity(text.len().min(limit));
+    for character in text.chars() {
+        let piece = match character {
+            '\n' => "\\n".to_string(),
+            c if c.is_control() || c == '\u{2028}' || c == '\u{2029}' => format!("\\u{{{:x}}}", u32::from(c)),
+            c => c.to_string(),
+        };
+        if escaped.len() + piece.len() > limit {
+            break;
+        }
+        escaped.push_str(&piece);
+    }
+    escaped
+}
+
+/// `text` with its control characters escaped, for the `Display` of an error.
+fn escaped(text: &str) -> String {
+    escape_control(text, usize::MAX)
 }
 
 /// `text`, cut to at most `limit` bytes at a character boundary.

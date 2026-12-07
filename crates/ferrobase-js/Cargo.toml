@@ -17,8 +17,8 @@ serde_json.workspace = true
 ferrobase-data = { path = "../ferrobase-data" }
 # The current-thread runtime of each runtime thread (it drives the QuickJS job queue) and its mailbox.
 tokio.workspace = true
-# `crypto.getRandomValues` and `crypto.randomUUID` of server code (the version of Cargo.lock).
-getrandom = { version = "=0.3.4", features = ["std"] }
+# `crypto.getRandomValues` and `crypto.randomUUID` of server code. Cargo.lock pins the version.
+getrandom = { version = "0.3.4", features = ["std"] }
 
 [dev-dependencies]
 ferrobase-js = { path = ".", features = ["test-support"] }

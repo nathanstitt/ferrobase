@@ -4,9 +4,26 @@ use std::collections::BTreeMap;
 use ferrobase_data::{CollectionName, HookTable, Operation, Schema};
 
 use crate::LoadError;
+use crate::error::escape_control;
 
 /// The largest number of attempts that `jobs.define` accepts.
 pub const MAX_JOB_ATTEMPTS: u32 = 100;
+
+/// The largest number of registrations of one load. A load with more fails with `LoadError::Registration`.
+pub const MAX_REGISTRATIONS: usize = 10_000;
+
+/// The longest collection address of a registration, in bytes. The name rules of the schema set no length; a longer
+/// address is refused before the runtime copies it.
+pub const MAX_ADDRESS_BYTES: usize = 256;
+
+/// The longest operation of a registration, in bytes (`create`, `update` and `delete` are shorter).
+pub const MAX_OPERATION_BYTES: usize = 16;
+
+/// The longest job name, in bytes. A job name matches `[a-z][a-z0-9_.:-]*`.
+pub const MAX_JOB_NAME_BYTES: usize = 64;
+
+/// The longest position of a registration, in bytes. A longer position is cut.
+pub const MAX_POSITION_BYTES: usize = 512;
 
 /// The server bundle that a pool loads.
 #[derive(Debug, Clone)]
@@ -90,8 +107,11 @@ pub struct RawRegistration {
     pub attempts: Option<f64>,
     /// True when the handler is a function.
     pub function: bool,
-    /// The position of the call in the bundle, as QuickJS gives it: `server/index.js:12:7`.
+    /// The position of the call in the bundle, as QuickJS gives it: `server/index.js:12:7`; at most
+    /// [`MAX_POSITION_BYTES`], with its control characters escaped.
     pub position: String,
+    /// The first argument (`collection`, `operation` or `job`) that is longer than its limit; it was not copied.
+    pub too_long: Option<&'static str>,
 }
 
 /// One registration call of the entry module.
@@ -130,10 +150,11 @@ impl Registrations {
     ///
     /// # Errors
     ///
-    /// `LoadError::Registration` for the first registration with a collection that does not parse or that the
-    /// schema does not have, an operation that is not `create`, `update` or `delete`, a handler that is not a
-    /// function, a job name that is empty, not a text or given twice, or `attempts` that is not a whole number
-    /// from 1 to [`MAX_JOB_ATTEMPTS`].
+    /// `LoadError::Registration` for the first registration with an argument longer than its limit, a collection that
+    /// does not parse or that the schema does not have, an operation that is not `create`, `update` or `delete`, a
+    /// handler that is not a function, a job name that is not a text, does not match `[a-z][a-z0-9_.:-]*` or is given
+    /// twice, or `attempts` that is not a whole number from 1 to [`MAX_JOB_ATTEMPTS`]. Each text of server code in a
+    /// message has its control characters escaped.
     pub fn check(raw: Vec<RawRegistration>, schema: &Schema) -> Result<Registrations, LoadError> {
         let mut table = Registrations { all: Vec::with_capacity(raw.len()), hooks: HookTable::default(), jobs: BTreeMap::new() };
         for (index, registration) in raw.into_iter().enumerate() {
@@ -174,7 +195,20 @@ impl Registrations {
 }
 
 fn refuse(message: String, position: &str) -> LoadError {
-    LoadError::Registration { message, position: position.to_string() }
+    LoadError::Registration { message, position: escape_control(position, MAX_POSITION_BYTES) }
+}
+
+/// A text of server code for a message: its control characters escaped.
+fn shown(text: &str) -> String {
+    escape_control(text, usize::MAX)
+}
+
+/// True when `name` matches `[a-z][a-z0-9_.:-]*` and has at most `MAX_JOB_NAME_BYTES`.
+fn job_name_ok(name: &str) -> bool {
+    let mut characters = name.chars();
+    name.len() <= MAX_JOB_NAME_BYTES
+        && matches!(characters.next(), Some('a'..='z'))
+        && characters.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_' | '.' | ':' | '-'))
 }
 
 /// The checks of one registration, in the order of its arguments.
@@ -182,12 +216,26 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema) -> Result<Regi
     let function = raw.kind.function_name();
     let position = raw.position;
     let mut checked = Registration { kind: raw.kind, collection: None, operation: None, job: None, attempts: None, index, position };
+    if let Some(argument) = raw.too_long {
+        let (name, limit) = match argument {
+            "collection" => ("collection", MAX_ADDRESS_BYTES),
+            "operation" => ("operation", MAX_OPERATION_BYTES),
+            _ => ("job name", MAX_JOB_NAME_BYTES),
+        };
+        return Err(refuse(format!("{function}: the {name} is longer than {limit} bytes"), &checked.position));
+    }
     if raw.kind == RegistrationKind::Job {
         let Some(job) = raw.job else {
             return Err(refuse(format!("{function}: the job name is not a text"), &checked.position));
         };
-        if job.is_empty() {
-            return Err(refuse(format!("{function}: the job name is empty"), &checked.position));
+        if !job_name_ok(&job) {
+            return Err(refuse(
+                format!(
+                    "{function}: the job name `{}` is not valid: use 1 to {MAX_JOB_NAME_BYTES} characters of `[a-z][a-z0-9_.:-]*`",
+                    shown(&job)
+                ),
+                &checked.position,
+            ));
         }
         checked.attempts = match raw.attempts {
             None => None,
@@ -207,10 +255,11 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema) -> Result<Regi
     let Some(address) = raw.collection else {
         return Err(refuse(format!("{function}: the collection is not a text"), &checked.position));
     };
-    let collection = CollectionName::parse(&address)
-        .ok()
-        .filter(|collection| schema.collections.contains_key(collection))
-        .ok_or_else(|| refuse(format!("{function}: the collection `{address}` does not exist in the schema"), &checked.position))?;
+    let collection =
+        CollectionName::parse(&address).ok().filter(|collection| schema.collections.contains_key(collection)).ok_or_else(|| {
+            refuse(format!("{function}: the collection `{}` does not exist in the schema", shown(&address)), &checked.position)
+        })?;
+    let address = shown(&address);
     if raw.kind.has_operation() {
         let operation = match raw.operation.as_deref() {
             Some("create") => Operation::Create,
@@ -218,7 +267,10 @@ fn check_one(raw: RawRegistration, index: usize, schema: &Schema) -> Result<Regi
             Some("delete") => Operation::Delete,
             Some(other) => {
                 return Err(refuse(
-                    format!("{function}: `{other}` of the collection `{address}` is not an operation: use `create`, `update` or `delete`"),
+                    format!(
+                        "{function}: `{}` of the collection `{address}` is not an operation: use `create`, `update` or `delete`",
+                        shown(other)
+                    ),
                     &checked.position,
                 ));
             }
