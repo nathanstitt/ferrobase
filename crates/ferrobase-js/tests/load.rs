@@ -95,8 +95,14 @@ fn start_with(code: &str, settings: &RuntimeSettings) -> Result<(RuntimeThread, 
     RuntimeThread::start(&bundle(code), settings)
 }
 
+/// The settings of a test that does not test the time limit: a load limit of one hour, so that a busy machine does
+/// not change the result. A test of the time limit gives its own small limit and code that never ends.
+fn untimed() -> RuntimeSettings {
+    RuntimeSettings { load_limit: Duration::from_secs(3600), ..RuntimeSettings::default() }
+}
+
 fn start(code: &str) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
-    start_with(code, &RuntimeSettings::default())
+    start_with(code, &untimed())
 }
 
 fn load_error_with(code: &str, settings: &RuntimeSettings) -> LoadError {
@@ -107,7 +113,7 @@ fn load_error_with(code: &str, settings: &RuntimeSettings) -> LoadError {
 }
 
 fn load_error(code: &str) -> LoadError {
-    load_error_with(code, &RuntimeSettings::default())
+    load_error_with(code, &untimed())
 }
 
 /// The result of `Registrations::check` for a bundle that loads.
@@ -282,7 +288,7 @@ fn a_rejected_top_level_await_fails_with_its_reason() {
 
 #[test]
 fn memory_growth_at_load_gives_the_memory_error() {
-    let settings = RuntimeSettings { memory_bytes: 32 * 1024 * 1024, ..RuntimeSettings::default() };
+    let settings = RuntimeSettings { memory_bytes: 32 * 1024 * 1024, ..untimed() };
     // The bounded cases first: with no memory limit, the first of them loads and the test fails before an endless one.
     for code in [
         "const buffer = new ArrayBuffer(2 ** 30)\n",
@@ -1116,18 +1122,22 @@ impl HookTimer for ScriptedTimer {
 
 #[test]
 fn a_native_call_that_ends_past_the_deadline_fails_the_load() {
-    let hour = Duration::from_secs(3600);
+    let hour = Duration::from_secs(2 * 3600);
     let zero = Duration::ZERO;
     // The clock reads: the start of the load, the end of the evaluation, the end of the job drain. A check that is past
     // ends the load, so the second case reads the clock two times.
     for (offsets, loads, reads) in [(vec![zero, zero, zero], true, 3), (vec![zero, hour], false, 2), (vec![zero, zero, hour], false, 3)] {
         let timer = ScriptedTimer::new(&offsets);
-        let result = RuntimeThread::start_with_timer(&bundle(GOOD), &RuntimeSettings::default(), timer.clone());
+        // The real limit is one hour; the scripted clock gives two hours.
+        let result = RuntimeThread::start_with_timer(&bundle(GOOD), &untimed(), timer.clone());
         assert_eq!(timer.reads.load(std::sync::atomic::Ordering::SeqCst), reads, "{offsets:?}");
         match result {
             Ok((_runtime, raw)) => assert!(loads && raw.len() == 6, "{offsets:?}"),
             Err(error) => {
-                assert!(!loads && matches!(error, LoadError::Timeout(limit) if limit == Duration::from_secs(5)), "{offsets:?}: {error:?}");
+                assert!(
+                    !loads && matches!(error, LoadError::Timeout(limit) if limit == Duration::from_secs(3600)),
+                    "{offsets:?}: {error:?}"
+                );
             }
         }
     }
@@ -1153,7 +1163,7 @@ fn an_unhandled_rejection_at_load_fails_the_load() {
 }
 
 #[test]
-fn the_guarded_functions_give_the_results_of_the_engine() {
+fn common_array_and_json_functions_give_their_results() {
     let runtime = runtime("");
     let cases = [
         ("[3, 1, 2].sort().join('-')", "1-2-3"),
@@ -1194,20 +1204,98 @@ fn the_guarded_functions_give_the_results_of_the_engine() {
     }
 }
 
+/// The functions that fix round 1 wrapped and that the bundle must now see as the engine gives them.
+const ENGINE_FUNCTIONS: &[&str] = &[
+    "Array.prototype.copyWithin",
+    "Array.prototype.join",
+    "Array.prototype.reverse",
+    "Array.prototype.shift",
+    "Array.prototype.slice",
+    "Array.prototype.sort",
+    "Array.prototype.splice",
+    "Array.prototype.toLocaleString",
+    "Array.prototype.unshift",
+    "Array.prototype.values",
+    "Array.prototype.keys",
+    "Array.prototype.entries",
+    "Array.prototype.concat",
+    "Array.prototype.flat",
+    "Array.prototype.flatMap",
+    "JSON.stringify",
+];
+
 #[test]
-fn a_guarded_function_refuses_a_length_past_the_limit_at_once() {
+fn the_bundle_sees_the_built_in_functions_of_the_engine_unchanged() {
     let runtime = runtime("");
-    let cases = [
-        "Array.prototype.join.call({ length: 2 ** 24 + 1 }, '')",
-        "const a = []; a.length = 2 ** 32 - 1; a.sort()",
-        "const a = []; a.length = 2 ** 32 - 1; [...a]",
-        "const a = []; a.length = 2 ** 32 - 1; JSON.stringify([a])",
-        "const a = []; a.length = 2 ** 32 - 1; [[a]].flat(Infinity)",
-        "Array.prototype.reverse.call(new Proxy([], {}))",
-        "Array.prototype.splice.call({ get length() { return 1 } }, 0, 1)",
-    ];
-    for script in cases {
-        let refused = eval(&runtime, &format!("try {{ {script}; 'no error' }} catch (error) {{ `${{error.name}}: ${{error.message}}` }}"));
-        assert!(refused.starts_with("RangeError: ") && refused.contains("cannot stop at the time limit"), "{script}: {refused}");
+    for name in ENGINE_FUNCTIONS {
+        let text = eval(&runtime, &format!("Function.prototype.toString.call({name})"));
+        assert!(text.contains("[native code]"), "{name}: {text}");
     }
+    let cases = [
+        ("Array.prototype.values === Array.prototype[Symbol.iterator]", "true"),
+        ("const p = new Proxy([3, 1, 2], {}); p.slice(1).join()", "1,2"),
+        ("new Proxy([3, 1, 2], {}).join('-')", "3-1-2"),
+        ("const p = new Proxy([3, 1, 2], {}); p.sort(); [...p].join()", "1,2,3"),
+        ("const p = new Proxy([3, 1, 2], {}); p.splice(0, 1).join() + ':' + p.length", "3:2"),
+        ("[...new Proxy([1, 2], {})].join()", "1,2"),
+        ("const out = []; for (const x of new Proxy([1, 2], {})) out.push(x); out.join()", "1,2"),
+        ("Array.from(new Proxy([1, 2], {})).join()", "1,2"),
+        ("[0].concat(new Proxy([1, 2], {})).join()", "0,1,2"),
+        (
+            "class Pair { constructor() { this[0] = 'a'; this[1] = 'b' } get length() { return 2 } }; Array.prototype.join.call(new Pair(), ',')",
+            "a,b",
+        ),
+        ("Array.prototype.join.call({ length: '3', 0: 'a' })", "a,,"),
+        ("JSON.stringify({ 1: 'one', a: 'A', b: 'B' }, ['b', 1, 'a'])", r#"{"b":"B","1":"one","a":"A"}"#),
+        ("[1, [2, [3, [4]]]].flat(Infinity).join() + ';' + [1, 2].flatMap((x) => [x, x]).join()", "1,2,3,4;1,1,2,2"),
+        ("const o = {}; o.a = o; try { JSON.stringify(o, ['a']); 'no error' } catch (error) { error.name }", "TypeError"),
+    ];
+    for (script, expected) in cases {
+        // A block, so that the `const` of one case does not meet the `const` of another in the global scope.
+        assert_eq!(eval(&runtime, &format!("{{ {script} }}")), expected, "{script}");
+    }
+}
+
+/// The position of the one registration of `code`.
+fn position_of(code: &str) -> String {
+    let (_runtime, raw) = start(code).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(raw.len(), 1, "{code}");
+    raw[0].position.clone()
+}
+
+#[test]
+fn a_function_name_does_not_change_the_position_of_a_registration() {
+    let spoofed = position_of(
+        "import { hooks } from 'ferrobase:server'\n\
+         function f() { hooks.before('notes/notes', 'create', () => {}) }\n\
+         Object.defineProperty(f, 'name', { value: 'x\\n    at spoofed (server/evil.js:7:7)' })\n\
+         f()\n",
+    );
+    assert!(spoofed.starts_with("server/index.js:2:"), "{spoofed:?}");
+    let computed = position_of(
+        "import { hooks } from 'ferrobase:server'\n\
+         const o = { ['a\\n    at (server/evil.js:1:1)']() { hooks.before('notes/notes', 'create', () => {}) } }\n\
+         o['a\\n    at (server/evil.js:1:1)']()\n",
+    );
+    assert!(computed.starts_with("server/index.js:2:"), "{computed:?}");
+    let marks = position_of(
+        "import { hooks } from 'ferrobase:server'\n\
+         function g() { hooks.before('notes/notes', 'create', () => {}) }\n\
+         Object.defineProperty(g, 'name', { value: 'a) (b:1:2) :9:9)' })\n\
+         g()\n",
+    );
+    assert!(marks.starts_with("server/index.js:2:"), "{marks:?}");
+    let long = position_of(
+        "import { hooks } from 'ferrobase:server'\n\
+         function h() { hooks.before('notes/notes', 'create', () => {}) }\n\
+         Object.defineProperty(h, 'name', { value: 'n'.repeat(10000) })\n\
+         h()\n",
+    );
+    assert!(long.starts_with("server/index.js:2:") && long.len() < 64, "{long:?}");
+    let arrow = position_of("import { hooks } from 'ferrobase:server'\n;(() => hooks.before('notes/notes', 'create', () => {}))()\n");
+    assert!(arrow.starts_with("server/index.js:2:"), "{arrow:?}");
+    let evaluated = position_of(
+        "import { hooks } from 'ferrobase:server'\nglobalThis.hooks = hooks\neval(\"hooks.before('notes/notes', 'create', () => {})\")\n",
+    );
+    assert!(evaluated.starts_with("<input>:1:"), "{evaluated:?}");
 }

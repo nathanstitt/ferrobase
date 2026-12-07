@@ -1,19 +1,19 @@
 // The JS half of the module `ferrobase:server` (docs/specs/2026-12-06-js-runtime-3-design.md, sections 6 and 14.1).
 // Rust declares this text as the module `ferrobase:server` and evaluates it before the bundle. It also sets the
-// globals of part 3a (section 6.7) and the guards of the native loops. The native functions come from the global
-// `__ferrobaseNative`, which this module takes and removes before any code of the app runs.
+// globals of part 3a (section 6.7). It changes no built-in function of the engine: the bundle sees each one as the
+// engine gives it. The native functions come from the global `__ferrobaseNative`, which this module takes and removes
+// before any code of the app runs.
 //
 // Server code runs after this module and can change each global and each prototype. So this module takes, at its
-// start, each intrinsic that it uses later, and calls it only through these captured references. It does not use a
-// syntax that calls a replaceable method (`for...of`, spread of an array, an array assignment past its end).
+// start, each intrinsic that its own internals use later, and calls it only through these captured references. It
+// does not use a syntax that calls a replaceable method (`for...of`, spread of an array, an array assignment past its
+// end).
 //
 // The native functions:
 // - register(record): the index of the registration, -1 when the table is closed (after the load), -2 past the
 //   largest number of registrations. `record` has no prototype, so Rust reads only its own data properties.
 // - log(level, context, message, extra): one event with the target `ferrobase::server_code`.
 // - randomBytes(count): an ArrayBuffer of `count` random bytes.
-// - isProxy(value): true for a Proxy.
-// - guards: false only in the tests of the native loops.
 
 const native = globalThis.__ferrobaseNative
 delete globalThis.__ferrobaseNative
@@ -24,7 +24,6 @@ const ReflectDefineProperty = Reflect.defineProperty
 const ReflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor
 const ReflectGetPrototypeOf = Reflect.getPrototypeOf
 const ObjectFreeze = Object.freeze
-const ObjectHasOwn = Object.hasOwn
 const StringConstructor = String
 const StringFromCharCode = String.fromCharCode
 const JSONStringify = JSON.stringify
@@ -37,15 +36,6 @@ const Uint8ArrayConstructor = Uint8Array
 const Uint16ArrayConstructor = Uint16Array
 const ArrayBufferIsView = ArrayBuffer.isView
 const ArrayIsArray = Array.isArray
-const ArrayPrototype = Array.prototype
-const ObjectConstructor = Object
-const ReflectConstruct = Reflect.construct
-const MathTrunc = Math.trunc
-const JSONObject = JSON
-const JSONIsRawJSON = JSON.isRawJSON
-const SetConstructor = Set
-const SymbolIterator = Symbol.iterator
-const SymbolSpecies = Symbol.species
 const TypedArrayPrototype = ReflectGetPrototypeOf(Uint8Array.prototype)
 
 /** `fn` as a function that takes its receiver as the first argument. */
@@ -54,10 +44,6 @@ const getter = (object, key) => uncurry(ReflectGetOwnPropertyDescriptor(object, 
 const setter = (object, key) => uncurry(ReflectGetOwnPropertyDescriptor(object, key).set)
 
 const StringSlice = uncurry(String.prototype.slice)
-const StringIndexOf = uncurry(String.prototype.indexOf)
-const StringLastIndexOf = uncurry(String.prototype.lastIndexOf)
-const StringStartsWith = uncurry(String.prototype.startsWith)
-const StringEndsWith = uncurry(String.prototype.endsWith)
 const StringTrim = uncurry(String.prototype.trim)
 const StringToLowerCase = uncurry(String.prototype.toLowerCase)
 const StringToWellFormed = uncurry(String.prototype.toWellFormed)
@@ -66,12 +52,6 @@ const StringCharCodeAt = uncurry(String.prototype.charCodeAt)
 const StringPadStart = uncurry(String.prototype.padStart)
 const NumberToString = uncurry(Number.prototype.toString)
 const MapSet = uncurry(Map.prototype.set)
-const SetAdd = uncurry(Set.prototype.add)
-const SetHas = uncurry(Set.prototype.has)
-const NumberValueOf = uncurry(Number.prototype.valueOf)
-const StringValueOf = uncurry(String.prototype.valueOf)
-const BooleanValueOf = uncurry(Boolean.prototype.valueOf)
-const BigIntValueOf = uncurry(BigInt.prototype.valueOf)
 const TypedArraySet = uncurry(TypedArrayPrototype.set)
 const TypedArrayTag = getter(TypedArrayPrototype, Symbol.toStringTag)
 const TypedArrayBuffer = getter(TypedArrayPrototype, 'buffer')
@@ -90,6 +70,24 @@ const getStackTraceLimit = getter(Error, 'stackTraceLimit')
 const setStackTraceLimit = setter(Error, 'stackTraceLimit')
 const getStack = getter(Error.prototype, 'stack')
 
+// The call-site objects of the engine (QuickJS-ng gives V8's form to a `prepareStackTrace` function). The module
+// reads the place of a frame from them, so the names of functions, which server code sets, never take part.
+const returnSites = (error, sites) => sites
+const sampleSites = (() => {
+    const prepare = getPrepareStackTrace(ErrorConstructor)
+    setPrepareStackTrace(ErrorConstructor, returnSites)
+    try {
+        return getStack(new ErrorConstructor())
+    } finally {
+        setPrepareStackTrace(ErrorConstructor, prepare)
+    }
+})()
+const CallSitePrototype = ReflectGetPrototypeOf(sampleSites[0])
+const CallSiteIsNative = uncurry(CallSitePrototype.isNative)
+const CallSiteFileName = uncurry(CallSitePrototype.getFileName)
+const CallSiteLineNumber = uncurry(CallSitePrototype.getLineNumber)
+const CallSiteColumnNumber = uncurry(CallSitePrototype.getColumnNumber)
+
 /** Defines an own data property that a setter of a prototype cannot see. */
 function defineValue(object, key, value) {
     ReflectDefineProperty(object, key, { __proto__: null, value, writable: true, enumerable: true, configurable: true })
@@ -106,9 +104,6 @@ const MAX_POSITION_UNITS = 512
 
 // The longest text of one log field, in UTF-16 units. Rust also cuts each field to 8 KiB of UTF-8.
 const MAX_LOG_UNITS = 8 * 1024
-
-// The largest length of an array or an array-like that a guarded native function accepts (see the guards below).
-const MAX_NATIVE_LENGTH = 2 ** 24
 
 /** The error of a primitive (spec 14.1): an `Error` with `code`, `message`, and `field` and `reason` when they apply. */
 class FerrobaseError extends ErrorConstructor {
@@ -127,41 +122,33 @@ function unavailable(name, why) {
 
 const AT_LOAD = 'a primitive does not work while the entry module loads, so that each runtime gets the same table'
 
-/** The text of a stack frame's place: `server/index.js:12:7` of `    at name (server/index.js:12:7)`. */
-function placeOf(line) {
-    const frame = StringTrim(line)
-    if (!StringStartsWith(frame, 'at ')) return null
-    const open = StringLastIndexOf(frame, '(')
-    return open >= 0 && StringEndsWith(frame, ')') ? StringSlice(frame, open + 1, frame.length - 1) : StringSlice(frame, 3)
-}
-
 /**
- * The position of the first frame of the stack that is not in this module: the caller of the registration. The stack
- * is made in the engine's own format: a `prepareStackTrace` and a `stackTraceLimit` of server code are set aside for
- * the time of the capture, through the captured accessors.
+ * The position `file:line:column` of the first frame that is not native and not in this module: the caller of the
+ * registration. The frames are the engine's call-site objects: this module's own `prepareStackTrace` returns them,
+ * and it and the `stackTraceLimit` replace those of server code for the time of the capture only, through the captured
+ * accessors. The file, the line and the column come from the call site, not from a text that holds a function name.
  */
 function callerPosition() {
     const prepare = getPrepareStackTrace(ErrorConstructor)
     const limit = getStackTraceLimit(ErrorConstructor)
-    let stack
+    let sites
     try {
-        setPrepareStackTrace(ErrorConstructor, undefined)
+        setPrepareStackTrace(ErrorConstructor, returnSites)
         setStackTraceLimit(ErrorConstructor, 10)
-        stack = getStack(new ErrorConstructor())
+        sites = getStack(new ErrorConstructor())
     } catch {
-        stack = undefined
+        sites = undefined
     } finally {
         setPrepareStackTrace(ErrorConstructor, prepare)
         setStackTraceLimit(ErrorConstructor, limit)
     }
-    if (typeof stack !== 'string') return 'unknown'
-    let start = 0
-    while (start < stack.length) {
-        let end = StringIndexOf(stack, '\n', start)
-        if (end < 0) end = stack.length
-        const place = placeOf(StringSlice(stack, start, end))
-        start = end + 1
-        if (place === null || StringStartsWith(place, 'ferrobase:server:') || place === 'native') continue
+    if (!ArrayIsArray(sites)) return 'unknown'
+    for (let i = 0; i < sites.length; i++) {
+        const site = sites[i]
+        if (CallSiteIsNative(site)) continue
+        const file = CallSiteFileName(site)
+        if (typeof file !== 'string' || file === 'ferrobase:server') continue
+        const place = `${file}:${CallSiteLineNumber(site)}:${CallSiteColumnNumber(site)}`
         return place.length > MAX_POSITION_UNITS ? StringSlice(place, 0, MAX_POSITION_UNITS) : place
     }
     return 'unknown'
@@ -211,8 +198,7 @@ function attemptsOf(options) {
 function logText(value) {
     if (typeof value === 'string') return value
     try {
-        // The guarded form (below): a log call of a huge sparse array must not hold the thread.
-        const json = stringifyJson(value)
+        const json = JSONStringify(value)
         if (json !== undefined) return json
     } catch {}
     try {
@@ -306,7 +292,8 @@ function consoleCall(...args) {
     let line = ''
     for (let i = 0; i < args.length && line.length <= MAX_LOG_UNITS; i++) {
         if (i > 0) line += ' '
-        line += logText(args[i])
+        // Each part is cut first, so that a call costs no more than the cut of its text.
+        line += logCut(logText(args[i]))
     }
     emit('info', 'console', line, undefined)
 }
@@ -556,261 +543,5 @@ for (let i = 0; i < globals.length; i++) {
 // A high-resolution clock is not in the list of section 6.7: `Date` is the clock of server code.
 delete globalThis.performance
 
-// The guards of the native loops. QuickJS-ng runs these functions in a loop in C that does not call the interrupt
-// handler, up to the `length` of the receiver: on a sparse array or an array-like with a length of 2^32 or 2^53 they
-// run past the time limit, and the host must abandon the thread (`RuntimeThread`). The test `tests/native_loops.rs`
-// finds them. A guard refuses, with a `RangeError`, a receiver whose length is more than `MAX_NATIVE_LENGTH`, or whose
-// length it cannot read the same way that the native function reads it next (a proxy, a getter, a value that is not a
-// number). A real array that fits in the memory limit is never that long. The original function is kept only in the
-// guard's closure, so server code cannot call it.
-//
-// - The functions that loop over their receiver only.
-const GUARDED_ARRAY_FUNCTIONS = ObjectFreeze([
-    'copyWithin',
-    'join',
-    'reverse',
-    'shift',
-    'slice',
-    'sort',
-    'splice',
-    'toLocaleString',
-    'unshift',
-    // The iterators: a spread, `Array.from` or a destructuring of the iterator loops in C. The guard checks the
-    // receiver when the iterator is made.
-    'values',
-    'keys',
-    'entries',
-])
-// - `concat` also loops over each argument that it spreads: each object argument is checked.
-// - `flat` and `flatMap` go into each nested array: they are JS (below), with the same length check at each level.
-// - `JSON.stringify` loops over each array of the value: it is called with a replacer function, so that the engine
-//   calls JS for each value (the interrupt then works), and an array longer than the limit is refused.
 
-function refuseLength(name, why) {
-    return new RangeErrorConstructor(
-        `${name}: ${why}; the server refuses it, because this function cannot stop at the time limit (the largest length is ${MAX_NATIVE_LENGTH})`,
-    )
-}
 
-/** Throws when the native function would loop over more than `MAX_NATIVE_LENGTH` elements of `receiver`. */
-function checkLength(receiver, name) {
-    if (receiver === null || receiver === undefined) return
-    if (typeof receiver === 'string') {
-        if (receiver.length > MAX_NATIVE_LENGTH) throw refuseLength(name, `a text of ${receiver.length} units`)
-        return
-    }
-    if (typeof receiver !== 'object' && typeof receiver !== 'function') return
-    if (!native.isProxy(receiver) && TypedArrayTag(receiver) !== undefined) return
-    let holder = receiver
-    while (holder !== null) {
-        if (native.isProxy(holder)) throw refuseLength(name, 'a proxy')
-        const own = ReflectGetOwnPropertyDescriptor(holder, 'length')
-        if (own !== undefined) {
-            if (!ObjectHasOwn(own, 'value')) throw refuseLength(name, 'a length that a getter gives')
-            const length = own.value
-            if (typeof length !== 'number') throw refuseLength(name, 'a length that is not a number')
-            if (length > MAX_NATIVE_LENGTH) throw refuseLength(name, `a length of ${length}`)
-            return
-        }
-        holder = ReflectGetPrototypeOf(holder)
-    }
-}
-
-/** Puts `value` in the place of `key` of `object`, as a method (not enumerable), with the name and length of `like`. */
-function install(object, key, value, like) {
-    ReflectDefineProperty(value, 'length', { __proto__: null, value: like.length, configurable: true })
-    ReflectDefineProperty(object, key, { __proto__: null, value, writable: true, enumerable: false, configurable: true })
-}
-
-/** A function with the name `name` that runs `body` with its receiver and its arguments (not a constructor). */
-function named(name, body) {
-    return {
-        [name](...args) {
-            return body(this, args)
-        },
-    }[name]
-}
-
-function guard(name, checkArguments) {
-    const original = ReflectGetOwnPropertyDescriptor(ArrayPrototype, name).value
-    const label = `Array.prototype.${name}`
-    const wrapper = named(name, (receiver, args) => {
-        checkLength(receiver, label)
-        if (checkArguments) {
-            for (let i = 0; i < args.length; i++) checkLength(args[i], label)
-        }
-        return ReflectApply(original, receiver, args)
-    })
-    install(ArrayPrototype, name, wrapper, original)
-    return wrapper
-}
-
-/** `LengthOfArrayLike` of the specification, refused past `MAX_NATIVE_LENGTH`. */
-function lengthOf(object, name) {
-    const number = +object.length
-    const length = number !== number || number <= 0 ? 0 : MathTrunc(number)
-    if (length > MAX_NATIVE_LENGTH) throw refuseLength(name, `a length of ${length}`)
-    return length
-}
-
-/** `ArraySpeciesCreate(original, 0)` of the specification. */
-function arraySpeciesCreate(original) {
-    if (!ArrayIsArray(original)) return []
-    let constructor = original.constructor
-    if (constructor !== null && (typeof constructor === 'object' || typeof constructor === 'function')) {
-        constructor = constructor[SymbolSpecies]
-        if (constructor === null) constructor = undefined
-    }
-    if (constructor === undefined) return []
-    return ReflectConstruct(constructor, [0])
-}
-
-/** `FlattenIntoArray` of the specification, in JS, so that the interrupt can stop it. */
-function flattenIntoArray(target, source, sourceLength, start, depth, mapper, thisArgument, name) {
-    let targetIndex = start
-    for (let sourceIndex = 0; sourceIndex < sourceLength; sourceIndex++) {
-        const key = `${sourceIndex}`
-        if (!(key in source)) continue
-        let element = source[key]
-        if (mapper !== undefined) element = ReflectApply(mapper, thisArgument, [element, sourceIndex, source])
-        if (depth > 0 && ArrayIsArray(element)) {
-            targetIndex = flattenIntoArray(target, element, lengthOf(element, name), targetIndex, depth - 1, undefined, undefined, name)
-        } else {
-            if (targetIndex >= 2 ** 53 - 1) throw new TypeErrorConstructor(`${name}: the result is too long`)
-            if (!ReflectDefineProperty(target, `${targetIndex}`, { __proto__: null, value: element, writable: true, enumerable: true, configurable: true })) {
-                throw new TypeErrorConstructor(`${name}: the result cannot take an element`)
-            }
-            targetIndex++
-        }
-    }
-    return targetIndex
-}
-
-function toObject(value, name) {
-    if (value === null || value === undefined) throw new TypeErrorConstructor(`${name} called on null or undefined`)
-    return ObjectConstructor(value)
-}
-
-const flat = named('flat', (receiver, args) => {
-    const name = 'Array.prototype.flat'
-    const source = toObject(receiver, name)
-    const sourceLength = lengthOf(source, name)
-    let depth = 1
-    if (args.length > 0 && args[0] !== undefined) {
-        const number = +args[0]
-        depth = number !== number ? 0 : number === Infinity ? Infinity : number === -Infinity ? 0 : MathTrunc(number)
-        if (depth < 0) depth = 0
-    }
-    const target = arraySpeciesCreate(source)
-    flattenIntoArray(target, source, sourceLength, 0, depth, undefined, undefined, name)
-    return target
-})
-
-const flatMap = named('flatMap', (receiver, args) => {
-    const name = 'Array.prototype.flatMap'
-    const source = toObject(receiver, name)
-    const sourceLength = lengthOf(source, name)
-    const mapper = args[0]
-    if (typeof mapper !== 'function') throw new TypeErrorConstructor(`${name}: the mapper is not a function`)
-    const target = arraySpeciesCreate(source)
-    flattenIntoArray(target, source, sourceLength, 0, 1, mapper, args[1], name)
-    return target
-})
-
-/** True for a `Number`, `String`, `Boolean` or `BigInt` object, which JSON writes as its primitive. */
-function isBoxedPrimitive(value) {
-    const unboxers = [NumberValueOf, StringValueOf, BooleanValueOf, BigIntValueOf]
-    for (let i = 0; i < unboxers.length; i++) {
-        try {
-            unboxers[i](value)
-            return true
-        } catch {}
-    }
-    return false
-}
-
-/** True for a `Number` or `String` object: an item of a property list that counts as its text. */
-function isNumberOrStringObject(value) {
-    try {
-        NumberValueOf(value)
-        return true
-    } catch {}
-    try {
-        StringValueOf(value)
-        return true
-    } catch {}
-    return false
-}
-
-/** The property list of an array replacer (`SerializeJSON` of the specification), in its order, with no repeat. */
-function propertyList(replacer) {
-    const seen = new SetConstructor()
-    const keys = []
-    let count = 0
-    const length = lengthOf(replacer, 'JSON.stringify')
-    for (let i = 0; i < length; i++) {
-        const item = replacer[i]
-        let key
-        if (typeof item === 'string') key = item
-        else if (typeof item === 'number') key = `${item}`
-        else if (item !== null && typeof item === 'object' && isNumberOrStringObject(item)) key = StringConstructor(item)
-        if (key !== undefined && !SetHas(seen, key)) {
-            SetAdd(seen, key)
-            defineValue(keys, count++, key)
-        }
-    }
-    return { keys, count }
-}
-
-/** The check of each value that JSON writes: an array longer than the limit is refused before the engine loops on it. */
-function checkJsonValue(value) {
-    if (ArrayIsArray(value) && !native.isProxy(value) && value.length > MAX_NATIVE_LENGTH) {
-        throw refuseLength('JSON.stringify', `an array of length ${value.length}`)
-    }
-}
-
-const JSONStringifyOriginal = JSONStringify
-
-/** `JSON.stringify` with a replacer function in each case, so that the engine calls JS for each value it writes. */
-function stringifyJson(value, replacer, space) {
-    let check
-    if (typeof replacer === 'function') {
-        check = function (key, item) {
-            const replaced = ReflectApply(replacer, this, [key, item])
-            checkJsonValue(replaced)
-            return replaced
-        }
-    } else if (ArrayIsArray(replacer)) {
-        const list = propertyList(replacer)
-        check = (key, item) => {
-            checkJsonValue(item)
-            if (item === null || typeof item !== 'object' || ArrayIsArray(item) || isBoxedPrimitive(item) || JSONIsRawJSON(item)) return item
-            const picked = {}
-            for (let i = 0; i < list.count; i++) {
-                const name = list.keys[i]
-                const property = item[name]
-                if (property !== undefined) defineValue(picked, name, property)
-            }
-            return picked
-        }
-    } else {
-        check = (key, item) => {
-            checkJsonValue(item)
-            return item
-        }
-    }
-    return ReflectApply(JSONStringifyOriginal, JSONObject, [value, check, space])
-}
-
-if (native.guards) {
-    for (let i = 0; i < GUARDED_ARRAY_FUNCTIONS.length; i++) {
-        const name = GUARDED_ARRAY_FUNCTIONS[i]
-        const wrapper = guard(name, false)
-        // `Array.prototype[Symbol.iterator]` is the same function as `values`.
-        if (name === 'values') install(ArrayPrototype, SymbolIterator, wrapper, wrapper)
-    }
-    guard('concat', true)
-    install(ArrayPrototype, 'flat', flat, { length: 0 })
-    install(ArrayPrototype, 'flatMap', flatMap, { length: 1 })
-    install(JSONObject, 'stringify', named('stringify', (receiver, args) => stringifyJson(args[0], args[1], args[2])), { length: 3 })
-}

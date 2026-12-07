@@ -175,10 +175,13 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn state_7_the_memory_limit_ends_each_call_of_the_runtime_and_rolls_back_a_write_session() {
-        let bed = Bed::new(true, false);
+        let mut bed = Bed::new(true, false);
         let pool = start(1, 8, &bed.settings);
         let _open = bed.hook_gate("s1");
-        let (_, written) = bed.write(&pool.runtimes[0].mailbox, "s1", "scope_gate_then_throw", LONG);
+        let (hook, written) = bed.write(&pool.runtimes[0].mailbox, "s1", "scope_gate_then_throw", LONG);
+        // The writer sends the hook call from its own thread. The memory limit must come after the hook runs on the
+        // runtime: else the hook runs on the new runtime (the test below) and waits on its gate to its deadline.
+        assert_eq!(bed.probe.recv().await, Some(hook));
         let (_never_opened, gate) = tokio::sync::oneshot::channel::<()>();
         let (_, other) = call(&pool.runtimes[0].mailbox, "gate_then_handle", "o1", LONG, Some(gate));
         let (_, done) = call(&pool.runtimes[0].mailbox, "cut_oom", "m1", LONG, None);
@@ -187,6 +190,28 @@ mod tests {
         // The recreation answers the hook call as failed: the writer rolls the write session back.
         assert_eq!(written.await.unwrap(), WriteOutcome::Rejected("Recreated".to_string()));
         assert!(!writer::has_row(bed.dir.path(), "s1"));
+        assert_eq!(pool.runtimes[0].recreations.load(Ordering::SeqCst), 1);
+    }
+
+    /// The race that the test above had under CPU load, in a fixed order: the recreation ends before the hook call
+    /// of the write session reaches the runtime. The hook runs on the new runtime, as any later call does, and ends at
+    /// its own deadline (the writer answers `HookTimeout`). The model answers each call that is on the runtime at the
+    /// recreation; a call that comes after it is not one of them.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn state_7_a_hook_call_that_comes_after_the_recreation_runs_on_the_new_runtime() {
+        let mut bed = Bed::new(true, false);
+        let pool = start(1, 8, &bed.settings);
+        let (_never_opened, gate) = tokio::sync::oneshot::channel::<()>();
+        let (_, other) = call(&pool.runtimes[0].mailbox, "gate_then_handle", "o1", LONG, Some(gate));
+        let (_, done) = call(&pool.runtimes[0].mailbox, "cut_oom", "m1", LONG, None);
+        assert_eq!(outcome(done).await, Outcome::OutOfMemory);
+        // The runtime answers `Recreated` in its recreation; the new runtime takes the jobs that the mailbox gives
+        // after it.
+        assert_eq!(outcome(other).await, Outcome::Recreated);
+        let _open = bed.hook_gate("s1");
+        let (hook, written) = bed.write(&pool.runtimes[0].mailbox, "s1", "scope_gate_then_throw", SHORT);
+        assert_eq!(bed.probe.recv().await, Some(hook));
+        assert_eq!(written.await.unwrap(), WriteOutcome::HookTimeout);
         assert_eq!(pool.runtimes[0].recreations.load(Ordering::SeqCst), 1);
     }
 

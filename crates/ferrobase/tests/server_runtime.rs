@@ -97,6 +97,29 @@ async fn a_built_typescript_bundle_loads_and_gives_its_table() {
 }
 
 #[tokio::test]
+async fn a_registration_in_a_helper_module_has_the_position_of_its_call_whatever_the_name() {
+    let app = tempfile::tempdir().unwrap();
+    write(
+        app.path(),
+        "server/index.ts",
+        "import { hooks } from 'ferrobase:server'\nimport { register } from './lib/register'\n\nregister(hooks)\n",
+    );
+    write(
+        app.path(),
+        "server/lib/register.ts",
+        "export function register(hooks: { before: (c: string, o: string, f: () => void) => void }): void {\n\
+         \x20   const inner = () => hooks.before('notes/notes', 'create', () => {})\n\
+         \x20   Object.defineProperty(inner, 'name', { value: 'x\\n    at spoofed (server/evil.js:7:7)' })\n\
+         \x20   inner()\n\
+         }\n",
+    );
+    let bundle = built(app.path()).await;
+    let (_runtime, raw) = RuntimeThread::start(&bundle, &RuntimeSettings::default()).unwrap();
+    assert_eq!(raw.len(), 1);
+    assert!(line_at(&bundle.code, &raw[0].position).contains("hooks.before"), "{}\n{}", raw[0].position, bundle.code);
+}
+
+#[tokio::test]
 async fn a_built_bundle_with_npm_modules_loads() {
     let root = tempfile::tempdir().unwrap();
     let app = root.path().join("app");

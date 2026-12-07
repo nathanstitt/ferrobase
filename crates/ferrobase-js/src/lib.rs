@@ -9,6 +9,13 @@
 //! `RuntimeThread` runs the server bundle of part 3a (`server/index.js`, an ES module) on its own thread, with the
 //! module `ferrobase:server`, and gives its registration table (`Registrations`). `HookRuntime` is the thin slice's
 //! runtime; Task 14 removes it.
+//!
+//! A known open class: the engine does not poll the interrupt handler in some of its native loops (`join`, `sort`, a
+//! spread and others on a sparse array or an array-like with a length of 2^32 or more; `tests/native_loops.rs` lists
+//! them). A load that reaches one ends with `LoadError::Timeout` after its limit plus `THREAD_GRACE`, and its thread is
+//! abandoned. A bounded native call that runs longer than that is abandoned though it would end; such a thread ends
+//! later by itself and frees its runtime. A call in an endless native loop holds one core and its memory until the
+//! process ends. Only a patch of the engine or a runtime in a separate process closes the class; the owner decides.
 
 mod error;
 mod pure;

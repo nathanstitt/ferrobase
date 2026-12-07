@@ -103,8 +103,6 @@ struct Start {
     code: String,
     settings: RuntimeSettings,
     timer: Arc<dyn HookTimer>,
-    /// False only for the tests of the native loops that the guards of `ferrobase:server` refuse.
-    guards: bool,
 }
 
 /// One runtime on its own thread. Dropping it ends the thread.
@@ -112,12 +110,19 @@ struct Start {
 /// The runtime and its context never leave the thread: each request is a message. A pool (Task 12) holds the
 /// runtime threads; `start` gives the raw registration table of the load for `Registrations::check`.
 ///
-/// The host never waits for the thread without a bound. Some native functions of QuickJS-ng run a loop in C that does
-/// not call the interrupt handler (`ferrobase:server` refuses the known ones). When a load does not answer in its
-/// limit plus [`THREAD_GRACE`], or the thread does not end in [`THREAD_GRACE`] after a stop, the host abandons the
-/// thread: it does not join it, it logs the `error` event `runtime_thread_abandoned`, and [`abandoned_threads`] counts
-/// it. An abandoned thread keeps one core busy, and holds its memory, until the process ends: only an interrupt poll
-/// inside the engine's loop, or a runtime in a separate process, can end it.
+/// The host never waits for the thread without a bound. The engine does not poll the interrupt handler in some of its
+/// native loops (`tests/native_loops.rs` lists the known ones: `join`, `sort`, a spread and others on a sparse array or
+/// an array-like with a length of 2^32 or more). When a load does not answer in its limit plus [`THREAD_GRACE`], or
+/// the thread does not end in [`THREAD_GRACE`] after a stop, the host abandons the thread: it does not join it, it logs
+/// the `error` event `runtime_thread_abandoned`, and [`abandoned_threads`] counts it. The load ends with
+/// `LoadError::Timeout`.
+///
+/// - A bounded native call that runs longer than the limit plus the grace is abandoned though it would end. Such a
+///   thread ends later by itself and frees its runtime.
+/// - A call in an endless native loop holds one core and its memory until the process ends.
+///
+/// Only a patch of the engine (an interrupt poll in its loops) or a runtime in a separate process closes this class.
+/// The owner decides.
 pub struct RuntimeThread {
     mailbox: Option<mpsc::UnboundedSender<Message>>,
     thread: Option<JoinHandle<()>>,
@@ -158,21 +163,7 @@ impl RuntimeThread {
         settings: &RuntimeSettings,
         timer: Arc<dyn HookTimer>,
     ) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
-        RuntimeThread::spawn(Start { code: bundle.code.clone(), settings: *settings, timer, guards: true })
-    }
-
-    /// As `start`, with no guards of the native loops (see `server_module.js`): for the tests of the native loops and
-    /// of an abandoned thread only.
-    ///
-    /// # Errors
-    ///
-    /// As for `start`.
-    #[cfg(feature = "test-support")]
-    pub fn start_unguarded_for_tests(
-        bundle: &Bundle,
-        settings: &RuntimeSettings,
-    ) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
-        RuntimeThread::spawn(Start { code: bundle.code.clone(), settings: *settings, timer: Arc::new(SystemTimer), guards: false })
+        RuntimeThread::spawn(Start { code: bundle.code.clone(), settings: *settings, timer })
     }
 
     fn spawn(start: Start) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError> {
@@ -528,7 +519,7 @@ fn random_bytes(ctx: Ctx<'_>, count: usize) -> rquickjs::Result<ArrayBuffer<'_>>
 }
 
 /// Sets the global `__ferrobaseNative`, which the module `ferrobase:server` takes and removes.
-fn set_natives(ctx: &Ctx<'_>, state: &Rc<State>, guards: bool) -> rquickjs::Result<()> {
+fn set_natives(ctx: &Ctx<'_>, state: &Rc<State>) -> rquickjs::Result<()> {
     let natives = Object::new(ctx.clone())?;
     let registrations = state.clone();
     natives.set("register", Function::new(ctx.clone(), move |record: Object<'_>| registrations.register(&record))?)?;
@@ -540,8 +531,6 @@ fn set_natives(ctx: &Ctx<'_>, state: &Rc<State>, guards: bool) -> rquickjs::Resu
         })?,
     )?;
     natives.set("randomBytes", Function::new(ctx.clone(), random_bytes)?)?;
-    natives.set("isProxy", Function::new(ctx.clone(), |value: Value<'_>| value.is_proxy())?)?;
-    natives.set("guards", guards)?;
     ctx.globals().set("__ferrobaseNative", natives)
 }
 
@@ -582,7 +571,7 @@ impl Engine {
         let id = engine.arm(settings.load_limit)?;
         engine.state.open.set(true);
         let result = async {
-            let loading = engine.start_modules(&start.code, settings.memory_bytes, start.guards).await;
+            let loading = engine.start_modules(&start.code, settings.memory_bytes).await;
             // A native call does not stop at the interrupt; it can end after the deadline.
             if past() {
                 return Err(LoadError::Timeout(settings.load_limit));
@@ -611,10 +600,10 @@ impl Engine {
     }
 
     /// Evaluates `ferrobase:server` and the entry module (their synchronous parts).
-    async fn start_modules(&self, code: &str, memory: usize, guards: bool) -> Result<Loading, LoadError> {
+    async fn start_modules(&self, code: &str, memory: usize) -> Result<Loading, LoadError> {
         self.context
             .with(|ctx| -> Result<Loading, LoadError> {
-                set_natives(&ctx, &self.state, guards)?;
+                set_natives(&ctx, &self.state)?;
                 let (_, module) = Module::declare(ctx.clone(), MODULE, SERVER_MODULE)
                     .and_then(Module::eval)
                     .map_err(|error| LoadError::Glue(describe(&ctx, error)))?;
