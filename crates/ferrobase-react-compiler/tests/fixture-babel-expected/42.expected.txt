@@ -1,0 +1,50 @@
+import { c as _c } from "react/compiler-runtime";
+// A catch in a `useMemo` callback that gives an element: the element of the catch is memoised on the sentinel only.
+import { useMemo } from 'react';
+export function A(t0) {
+  const $ = _c(7);
+  const {
+    text
+  } = t0;
+  let t1;
+  ;
+  try {
+    let t3;
+    if ($[0] !== text) {
+      t3 = JSON.parse(text);
+      $[0] = text;
+      $[1] = t3;
+    } else {
+      t3 = $[1];
+    }
+    let t4;
+    if ($[2] !== t3.a) {
+      t4 = <p>{t3.a}</p>;
+      $[2] = t3.a;
+      $[3] = t4;
+    } else {
+      t4 = $[3];
+    }
+    t1 = t4;
+  } catch (t2) {
+    const e = t2;
+    let t3;
+    if ($[4] === Symbol.for("react.memo_cache_sentinel")) {
+      t3 = <p>{e.message}</p>;
+      $[4] = t3;
+    } else {
+      t3 = $[4];
+    }
+    t1 = t3;
+  }
+  const view = t1;
+  let t3;
+  if ($[5] !== view) {
+    t3 = <div>{view}</div>;
+    $[5] = view;
+    $[6] = t3;
+  } else {
+    t3 = $[6];
+  }
+  return t3;
+}

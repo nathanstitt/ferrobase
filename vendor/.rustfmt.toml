@@ -1,0 +1,5 @@
+# rustfmt reads this file for each file below vendor/ (the nearest config wins). `cargo fmt --all` formats the
+# path dependencies of the workspace too, so without this file it checks the vendored crate. The vendored crate is
+# an exact copy of Oxc's source (oxc_react_compiler/VENDORED.md): rustfmt does not format it, with any rustfmt
+# version. `disable_all_formatting` is a stable option.
+disable_all_formatting = true

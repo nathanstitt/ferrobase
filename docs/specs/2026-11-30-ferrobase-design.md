@@ -366,7 +366,7 @@ The Ferrobase client shell, the client code of the installed packages, and the d
 1. Generate the route tree and the package registry from the manifests.
 2. Bundle with Rolldown (Rust crate), with Oxc for TS/JSX transforms and minify.
 3. Resolve platform files (`.web`, `.native`, `.ios`, `.android`).
-4. Run React Compiler through the `oxc_react_compiler` crate, on package and app source only (not on dependencies). It runs first, as a separate parse and print step with its own Oxc version (spike Q4). Not built: parts 5a and 5b do not have it. It is a small part of its own after 5b, for web and native in one change (decision of 2026-12-06).
+4. Run React Compiler through the `oxc_react_compiler` crate, on package and app source only (not on dependencies). Built for web and native in one change (decision of 2026-12-06). The crate `ferrobase-react-compiler` holds the compiler, with a text-in, text-out interface. The step runs first in the `transform` hook, before Rolldown removes TypeScript and JSX (web) and before the view-config codegen, the Flow strip and the worklets transform (native). It reads each `.ts`, `.tsx`, `.js` and `.jsx` file of app code or of a linked package, and no file of `node_modules` or with a `@flow` pragma. It is on by default; `--no-react-compiler` or `"ferrobase": { "reactCompiler": false }` turns it off. `--cache <dir>` (and `<data>/cache` for `serve`) keeps the result of each file. A reference test compares the output with the Babel plugin on a corpus, by class. The compiler is vendored in `vendor/oxc_react_compiler` from the Oxc tag `crates_v0.158.0`, with two recorded local changes (`vendor/oxc_react_compiler/VENDORED.md`): three functions that read the compiler's process-wide counters, and `rename_variables` walks each inner function once (it walked a function nested N deep 2^(N-1) times; the output does not change). Thus the build links one Oxc version, that of Rolldown, until Oxc publishes the crate again.
 5. Run the React Native transforms with Rust crates (spike Q2). Part 5b built them:
    - Flow strip of `react-native` and `@react-native` with SWC's Flow parser. It removes imports as Babel does: on 451 files of React Native's `Libraries/`, the import lists equal Babel's (`crates/ferrobase-build/tests/flow_strip.rs`).
    - Worklets (Reanimated) with a worklets crate. TypeScript is stripped before it. The step runs only when `react-native-worklets` is installed, with its version.
@@ -550,7 +550,7 @@ Agents in scope for v1: (a) a coding agent that builds an app or a package, and 
 - The test server serves the native bundle for the test binary's fingerprint.
 - The control endpoints work the same as for web tests.
 - The app project builds a debug binary one time with its own tools. `ferrobase test native` only installs and starts it. Ferrobase does not call Xcode or Gradle.
-- Built in part 5b: a local runner, `e2e-native/run.sh`. It is not `ferrobase test native` and not a CI job, and it has no test server. It builds the bundle with `build-native` and no Node on `PATH`. It puts the bundle into a copy of the release binary of the fixture app (`e2e-native/fixture`; `e2e-native/build-binaries.sh` builds the binary one time with Xcode or Gradle). Then it runs Maestro flows on the iOS simulator and the Android emulator, and reads the app's log. It stops when the binary is stale (its runtime version is not the current fingerprint). It proves that a bundle of `build-native` starts and runs in a release binary: codegen components, gesture-handler, uniwind styles, assets, One's dependency patches and deep links. A whole run is 21 steps and 180 checks; two runs passed on each platform. Not proved: a real phone, the stale check with a real stale binary, the Android path that finds an app that died by a crash (only an app that `am force-stop` stopped was tried), and a crash during a flow that a restart hides (the app can crash and start again before the step's mark line, and then the step can pass).
+- Built in part 5b: a local runner, `e2e-native/run.sh`. It is not `ferrobase test native` and not a CI job, and it has no test server. It builds the bundle with `build-native` and no Node on `PATH`. It puts the bundle into a copy of the release binary of the fixture app (`e2e-native/fixture`; `e2e-native/build-binaries.sh` builds the binary one time with Xcode or Gradle). Then it runs Maestro flows on the iOS simulator and the Android emulator, and reads the app's log. It stops when the binary is stale (its runtime version is not the current fingerprint). It proves that a bundle of `build-native` starts and runs in a release binary: codegen components, gesture-handler, uniwind styles, assets, One's dependency patches and deep links. With React Compiler (the flows `memo` and `worklet`), a whole run is 24 steps and 210 checks; one run passed on each platform. The earlier run of 21 steps and 180 checks, before React Compiler, passed two times on each platform. Not proved: a real phone, the stale check with a real stale binary, the Android path that finds an app that died by a crash (only an app that `am force-stop` stopped was tried), and a crash during a flow that a restart hides (the app can crash and start again before the step's mark line, and then the step can pass).
 
 ### Dev TLS
 
@@ -589,7 +589,7 @@ Sub-project 5 can start after the thin slice and run in parallel with 1 to 4. It
 | 5d | Web dev mode: `ferrobase dev`, file watch, incremental rebuild with the module cache, React Fast Refresh | 5a | |
 | 5e | Native dev mode: dev server for phones, dev TLS, Fast Refresh on native | 5b, 5d | |
 
-Part 5b did not build: React Compiler (a small part of its own after 5b, for web and native, through `oxc_react_compiler`), One's `one:ios-sdk` resolver, source maps of native bundles, native dev mode and uniwind's dev mode (part 5e), the Android network config by build type, serving bundles and the `check()` patch (part 5c). The native e2e runner is a local command (`e2e-native/run.sh`), not a CI job and not `ferrobase test native`.
+Part 5b did not build: One's `one:ios-sdk` resolver, source maps of native bundles, native dev mode and uniwind's dev mode (part 5e), the Android network config by build type, serving bundles and the `check()` patch (part 5c). The native e2e runner is a local command (`e2e-native/run.sh`), not a CI job and not `ferrobase test native`.
 
 Sub-project 2 is built in four parts (2b is built in two plans). Each part has its own spec, plan and build.
 
@@ -625,6 +625,8 @@ The spike built a small One app with a Rust tool and no Node, and ran it on web,
 | 7 | Fast Refresh from Rust | Full reload on web works; the rest is open |
 | 8 | Native e2e tool | Maestro |
 | 9 | Binary size and start time | 17 MB with a size profile; start below 10 ms |
+
+For question 4: a test proves the source maps through the React Compiler step. A full run of a large app with the output of the compiler is still not proved.
 
 ### Not proved by the spike
 

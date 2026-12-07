@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use rolldown_error::BatchedBuildDiagnostic;
 
 use crate::diagnostic::Diagnostic;
+use crate::react_compiler::ReactCompilerReport;
 
 /// Why `build_web`, `build_server_bundle` or `build_schema_bundle` failed.
 #[derive(Debug, thiserror::Error)]
@@ -239,6 +240,15 @@ pub enum BuildError {
         /// Why.
         reason: String,
     },
+    /// The React Compiler cache directory cannot be used: it is a file, it is inside or around a directory that the
+    /// build replaces (the output, the source maps), or it is inside a source directory of the app.
+    #[error("cannot use {} as the React Compiler cache: {reason}", path.display())]
+    CacheDir {
+        /// The cache directory, as the caller gave it.
+        path: PathBuf,
+        /// Why.
+        reason: String,
+    },
     /// The operating system gave no random bytes for the mark of one build.
     #[error("cannot read random bytes from the operating system")]
     Random {
@@ -328,6 +338,39 @@ pub enum BuildError {
         /// What is wrong.
         reason: String,
     },
+    /// The setting of React Compiler cannot be read: the app's `package.json` is not JSON, its `ferrobase` is not
+    /// an object, or `ferrobase.reactCompiler` is not `true` or `false`; or the `package.json` of the app's
+    /// `react` has no valid `version`.
+    #[error("{reason}")]
+    ReactCompilerConfig {
+        /// What is wrong, with the file first (`package.json: …`).
+        reason: String,
+    },
+    /// React Compiler is on and the app's React cannot run its output: React older than 19, or a React with no
+    /// `react/compiler-runtime` that exports `c`.
+    #[error(
+        "React Compiler needs React 19 or later, with the module react/compiler-runtime and its export `c`; the app has React {version}, which {problem}. Use React 19, or turn the compiler off: \"ferrobase\": {{ \"reactCompiler\": false }} in package.json, or --no-react-compiler"
+    )]
+    ReactCompilerReact {
+        /// The `version` of the app's `react` package.
+        version: String,
+        /// What is wrong with it, as the end of a sentence (`is older than 19`).
+        problem: String,
+    },
+    /// React Compiler compiled a file whose directory finds another `react` package than the app's: the file's
+    /// import of `react/compiler-runtime` resolves from that directory.
+    #[error(
+        "React Compiler compiled {file}, which imports react/compiler-runtime from its own directory, where react is {other}; the app's react is {app_react}. A build has one copy of React: let the package use the app's react (make react a peer dependency of the package and install again), or turn the compiler off: \"ferrobase\": {{ \"reactCompiler\": false }} in package.json, or --no-react-compiler"
+    )]
+    ReactCompilerOtherReact {
+        /// The compiled file, as the report names it.
+        file: String,
+        /// The `react` package of the file's directory: `React <version> at <path from the app>`, or
+        /// `not installed`.
+        other: String,
+        /// The app's `react` package, in the same form.
+        app_react: String,
+    },
 }
 
 impl BuildError {
@@ -365,6 +408,7 @@ impl BuildError {
             BuildError::OutputNotABuild { .. } => "output_not_a_build",
             BuildError::OutputDir { .. } => "output_dir_invalid",
             BuildError::SourceMapsDir { .. } => "source_maps_dir_invalid",
+            BuildError::CacheDir { .. } => "cache_dir_invalid",
             BuildError::Random { .. } => "random_source_failed",
             BuildError::RouteChunk { .. } => "route_chunk_missing",
             BuildError::SchemaBundle { .. } => "schema_bundle_failed",
@@ -376,6 +420,9 @@ impl BuildError {
             BuildError::Hermes { .. } => "hermes",
             BuildError::Fingerprint { .. } => "fingerprint",
             BuildError::NativeAppName { .. } => "native_app_name",
+            BuildError::ReactCompilerConfig { .. } => "react_compiler_config",
+            BuildError::ReactCompilerReact { .. } => "react_compiler_react_version",
+            BuildError::ReactCompilerOtherReact { .. } => "react_compiler_other_react",
         }
     }
 
@@ -421,7 +468,8 @@ impl BuildError {
             | BuildError::NativeTransform { file, .. }
             | BuildError::StalePatch { file, .. }
             | BuildError::PatchPackage { file, .. }
-            | BuildError::NativeAsset { file, .. } => vec![whole(Some(file))],
+            | BuildError::NativeAsset { file, .. }
+            | BuildError::ReactCompilerOtherReact { file, .. } => vec![whole(Some(file))],
             BuildError::ServerCodeImported { importer, .. }
             | BuildError::UnsupportedImport { importer, .. }
             | BuildError::FileRefused { importer, .. } => vec![whole(Some(importer))],
@@ -437,16 +485,64 @@ impl BuildError {
             | BuildError::Hermes { .. }
             | BuildError::Fingerprint { .. }
             | BuildError::NativeAppName { .. }
+            | BuildError::ReactCompilerConfig { .. }
+            | BuildError::ReactCompilerReact { .. }
             | BuildError::BuildScript { .. }
             | BuildError::OutputNotABuild { .. }
             | BuildError::OutputDir { .. }
             | BuildError::SourceMapsDir { .. }
+            | BuildError::CacheDir { .. }
             | BuildError::Random { .. }
             | BuildError::Web(_)
             | BuildError::ServerBundle(_)
             | BuildError::Native(_)
             | BuildError::RouteChunk { .. } => vec![whole(None)],
         }
+    }
+}
+
+/// A build that failed, with what the build had found before the error: the warnings, and the report of React
+/// Compiler when the compiler's bundle run had ended. The result of `build_web_with_report` and
+/// `build_native_with_report`.
+#[derive(Debug)]
+pub struct FailedBuild {
+    /// Why the build stopped.
+    pub error: BuildError,
+    /// The warnings until the error, also those of React Compiler.
+    pub warnings: Vec<Diagnostic>,
+    /// What React Compiler did in the last bundle run; none when the build stopped before a bundle run ended (for
+    /// example on a setting of the compiler that cannot be read).
+    pub react_compiler: Option<ReactCompilerReport>,
+}
+
+/// What a build has found while it runs, so that a failure can give it ([`FailedBuild`]).
+#[derive(Debug, Default)]
+pub(crate) struct Collected {
+    /// The warnings of the build until now.
+    pub warnings: Vec<Diagnostic>,
+    /// The report of React Compiler of the last bundle run.
+    pub react_compiler: Option<ReactCompilerReport>,
+    /// The warnings of React Compiler of the last bundle run, which the build adds to `warnings` when it keeps
+    /// the run's output. A second bundle run replaces them.
+    pub pending: Vec<Diagnostic>,
+}
+
+impl Collected {
+    /// Keeps the report and the warnings of a bundle run that ended, in place of those of an earlier run.
+    pub(crate) fn bundle_run(&mut self, report: ReactCompilerReport, warnings: Vec<Diagnostic>) {
+        self.react_compiler = Some(report);
+        self.pending = warnings;
+    }
+
+    /// Adds the warnings of React Compiler of the last bundle run to the warnings of the build.
+    pub(crate) fn keep_pending(&mut self) {
+        self.warnings.append(&mut self.pending);
+    }
+
+    /// The failure with `error` and all that was found (boxed: the error of a `Result` stays small).
+    pub(crate) fn fail(mut self, error: BuildError) -> Box<FailedBuild> {
+        self.keep_pending();
+        Box::new(FailedBuild { error, warnings: self.warnings, react_compiler: self.react_compiler })
     }
 }
 
@@ -493,6 +589,7 @@ mod tests {
             BuildError::OutputNotABuild { path: "a".into(), unexpected: text() },
             BuildError::OutputDir { path: "a".into(), reason: text() },
             BuildError::SourceMapsDir { path: "a".into(), reason: text() },
+            BuildError::CacheDir { path: "a".into(), reason: text() },
             BuildError::Random { source: getrandom::Error::UNSUPPORTED },
             BuildError::RouteChunk { route: text() },
             BuildError::SchemaBundle { file: text(), reasons: vec![] },
@@ -504,6 +601,9 @@ mod tests {
             BuildError::Hermes { reason: text() },
             BuildError::Fingerprint { reason: text() },
             BuildError::NativeAppName { reason: text() },
+            BuildError::ReactCompilerConfig { reason: text() },
+            BuildError::ReactCompilerReact { version: text(), problem: text() },
+            BuildError::ReactCompilerOtherReact { file: text(), other: text(), app_react: text() },
         ];
         // Compile-time check that the list is complete: this match names every variant.
         for error in &all {
@@ -535,6 +635,7 @@ mod tests {
                 | BuildError::OutputNotABuild { .. }
                 | BuildError::OutputDir { .. }
                 | BuildError::SourceMapsDir { .. }
+                | BuildError::CacheDir { .. }
                 | BuildError::Random { .. }
                 | BuildError::RouteChunk { .. }
                 | BuildError::SchemaBundle { .. }
@@ -545,7 +646,10 @@ mod tests {
                 | BuildError::NativeAsset { .. }
                 | BuildError::Hermes { .. }
                 | BuildError::Fingerprint { .. }
-                | BuildError::NativeAppName { .. } => {}
+                | BuildError::NativeAppName { .. }
+                | BuildError::ReactCompilerConfig { .. }
+                | BuildError::ReactCompilerReact { .. }
+                | BuildError::ReactCompilerOtherReact { .. } => {}
             }
         }
         all

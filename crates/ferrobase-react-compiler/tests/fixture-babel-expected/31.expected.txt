@@ -1,0 +1,41 @@
+import { c as _c } from "react/compiler-runtime";
+// The way out: the try/catch is in a function declared at module level. It is not a component or a hook, and not
+// inside one, so the component is compiled and the call is tested on its argument.
+function parse(text) {
+  try {
+    return {
+      ok: true,
+      value: JSON.parse(text)
+    };
+  } catch (e) {
+    return {
+      ok: false,
+      error: e.message
+    };
+  }
+}
+export function A(t0) {
+  const $ = _c(4);
+  const {
+    text
+  } = t0;
+  let t1;
+  if ($[0] !== text) {
+    t1 = parse(text);
+    $[0] = text;
+    $[1] = t1;
+  } else {
+    t1 = $[1];
+  }
+  const parsed = t1;
+  const t2 = parsed.ok ? "ok" : parsed.error;
+  let t3;
+  if ($[2] !== t2) {
+    t3 = <p>{t2}</p>;
+    $[2] = t2;
+    $[3] = t3;
+  } else {
+    t3 = $[3];
+  }
+  return t3;
+}

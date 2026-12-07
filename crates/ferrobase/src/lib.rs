@@ -19,7 +19,12 @@ mod schema;
 pub mod schema_version;
 mod static_files;
 
-use std::{io::Write, path::Path, sync::Arc, time::Duration};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{Context, bail};
 use app::App;
@@ -96,15 +101,41 @@ pub struct Settings {
     pub sync: SyncSettings,
 }
 
-/// Web build warnings go to stderr, one line each, and do not stop anything.
-async fn build_web(app: &App, out: &Path, minify: bool, source_maps: SourceMaps) -> anyhow::Result<()> {
-    let options = BuildOptions { minify, source_maps, env: ferrobase_build::process_environment(), ..Default::default() };
-    let output = ferrobase_build::build_web(&app.dir, out, &options)
-        .await
-        .with_context(|| format!("the web build of {} failed", app.dir.display()))?;
-    for warning in output.warnings {
-        tracing::warn!(diagnostic = %warning.to_string().replace('\n', " "), code = %warning.code, "web build warning");
+/// The web build of `serve` of the app in `app`, with the React Compiler cache in `cache`. Each warning of the build
+/// is one log line at `warn` and does not stop anything; React Compiler gives at most one warning
+/// `react_compiler_restart` for a build, whose text tells the operator to restart the server. A cache that the build
+/// refuses (`cache_dir_invalid`: a file at its place, or a place inside the app's sources) does not stop the server:
+/// it is one log line at `warn` with the code and the reason, and the build runs with no cache. The build refuses
+/// it before it writes anything. What React Compiler did is one log line at `info`.
+async fn build_web(app: &Path, out: &Path, minify: bool, source_maps: SourceMaps, cache: PathBuf) -> anyhow::Result<()> {
+    let mut options =
+        BuildOptions { minify, source_maps, env: ferrobase_build::process_environment(), cache: Some(cache), ..Default::default() };
+    let output = match ferrobase_build::build_web(app, out, &options).await {
+        Err(error @ ferrobase_build::BuildError::CacheDir { .. }) => {
+            tracing::warn!(
+                code = %error.code(),
+                reason = %build_command::printable(&error.to_string()),
+                "the React Compiler cache is not used: the build runs with no cache"
+            );
+            options.cache = None;
+            ferrobase_build::build_web(app, out, &options).await
+        }
+        result => result,
     }
+    .with_context(|| format!("the web build of {} failed", app.display()))?;
+    for warning in output.warnings {
+        tracing::warn!(diagnostic = %build_command::printable(&warning.to_string()), code = %warning.code, "web build warning");
+    }
+    let report = &output.react_compiler;
+    tracing::info!(
+        state = %report.state,
+        compiled_files = report.compiled_files,
+        skipped_functions = report.skipped_functions,
+        failed_files = report.failed_files,
+        cache_hits = report.cache_hits,
+        cache_misses = report.cache_misses,
+        "react compiler"
+    );
     Ok(())
 }
 
@@ -214,7 +245,8 @@ fn read_ledger(conn: &mut rusqlite::Connection) -> rusqlite::Result<Vec<(String,
 /// verified against its `build.json` (see `ferrobase_build::read_manifest`) and served as it is, and
 /// the server writes nothing there. That covers the web output only: the schema and the server code
 /// still come from `app_dir`, and are built at start. Without it, the web app is built into
-/// `<data>/web` with source maps served.
+/// `<data>/web` with source maps served, and the React Compiler cache is `<data>/cache` (the next start reads it; a
+/// cache that the build refuses is one warning, and the build runs with no cache).
 ///
 /// The order at start: take the data-directory lock; evaluate the schemas (core and packages) and
 /// build the server code; build the web app; open the database; run the pending migrations of core
@@ -261,14 +293,22 @@ pub async fn serve(
     let (site, build_id, source) = match (prebuilt_web, prebuilt) {
         (Some((site, build_id)), Some(dir)) => (site, build_id, format!("prebuilt {}", dir.display())),
         _ => {
-            // The web output is inside the data directory, which the lock holds.
+            // The web output and the React Compiler cache are inside the data directory, which the lock holds. Only
+            // the web build reads and writes `cache`: the database is in `db`.
             let web = data.join("web");
-            build_web(&app, &web, false, if source_maps { SourceMaps::Served } else { SourceMaps::None }).await?;
+            let maps = if source_maps { SourceMaps::Served } else { SourceMaps::None };
+            build_web(&app.dir, &web, false, maps, data.join("cache")).await?;
             let (site, build_id) = load_web(&web).await?;
             (site, build_id, "built now".to_string())
         }
     };
-    tracing::info!(%build_id, files = site.len(), %source, "web files ready");
+    // The build id of a prebuilt directory is text of its `build.json`, and the source names the directory.
+    tracing::info!(
+        build_id = %build_command::printable(&build_id),
+        files = site.len(),
+        source = %build_command::printable(&source),
+        "web files ready"
+    );
 
     let limits = Limits {
         max_connections: sync.max_connections,
@@ -339,7 +379,7 @@ pub async fn serve(
     let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
     tracing::info!(%url, "listening");
     let ready = serde_json::json!({"event": "ready", "url": url, "seq": seq, "buildId": build_id});
-    println!("{ready}");
+    print!("{}", build_command::json_line(&ready));
     std::io::stdout().flush()?;
     axum::serve(ferrobase_sync::server::listener(listener), http::app_router(hub, site)).await?;
     Ok(())
@@ -362,5 +402,58 @@ mod tests {
 
         // Rolldown: the type must link; a build runs in Task 8.
         let _ = rolldown::BundlerOptions::default();
+    }
+
+    /// The log text of the subscriber of [`capture`].
+    #[derive(Clone, Default)]
+    struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy_dir(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    /// A build of `serve` that crosses a bound of React Compiler (the bounds of this thread at zero, so that no file
+    /// compiles) gives the log of `serve` exactly one warning, `react_compiler_restart`, which tells the operator to
+    /// restart.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_build_past_a_bound_of_react_compiler_logs_one_restart_warning() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let app = tempfile::tempdir().unwrap();
+        copy_dir(&manifest.join("../ferrobase-build/tests/fixture-react-compiler"), app.path());
+        std::os::unix::fs::symlink(manifest.join("../../example/node_modules").canonicalize().unwrap(), app.path().join("node_modules"))
+            .unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer.clone()).finish();
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let _bounds = ferrobase_build::compiler_bounds::zero_bounds();
+        super::build_web(app.path(), &data.path().join("web"), false, super::SourceMaps::None, data.path().join("cache")).await.unwrap();
+        let text = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let warnings: Vec<&str> = text.lines().filter(|l| l.contains(" WARN ")).collect();
+        assert_eq!(warnings.len(), 1, "{text}");
+        assert!(warnings[0].contains("code=react_compiler_restart") && warnings[0].contains("Restart the process"), "{text}");
+        let compiler = text.lines().find(|l| l.contains("react compiler")).unwrap_or_else(|| panic!("no log line of the compiler: {text}"));
+        assert!(compiler.contains("compiled_files=0") && compiler.contains("failed_files=4"), "{compiler}");
     }
 }

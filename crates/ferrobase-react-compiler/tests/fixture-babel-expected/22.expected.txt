@@ -1,0 +1,32 @@
+import { c as _c } from "react/compiler-runtime";
+import { useState } from 'react';
+
+// One function that is not compiled (its catch parameter is used in a closure) and one component that is.
+export function useWrap(send: () => void) {
+  const [, setKept] = useState<() => unknown>();
+  const run = () => {
+    try {
+      send();
+    } catch (error) {
+      error = 'wrapped:' + String(error);
+      setKept(() => () => error);
+    }
+  };
+  return run;
+}
+export function Hello(t0) {
+  const $ = _c(2);
+  const {
+    name
+  } = t0;
+  const text = `Hello ${name}`;
+  let t1;
+  if ($[0] !== text) {
+    t1 = <p>{text}</p>;
+    $[0] = text;
+    $[1] = t1;
+  } else {
+    t1 = $[1];
+  }
+  return t1;
+}

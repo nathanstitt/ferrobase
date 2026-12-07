@@ -1,0 +1,1119 @@
+{
+    "crates/ferrobase-react-compiler/tests/corpus/file-no-memo.tsx": {
+        "reason": "A file-level 'use no memo': the two outputs are the source, but Babel's plugin gives no opt-out event (it compiles each function, logs CompileSuccess, and then keeps the file), and the crate counts the 2 functions as opted out. Not a version gap: babel-plugin-react-compiler 1.0.0 gives the same events.",
+        "events": {
+            "rust": { "opted_out": 2, "skipped": [], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [], "notes": [] }
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/loops.tsx": {
+        "reason": "The port memoises the `while` loop that reassigns `total` in a scope of its own. This is facebook/react 0ca9d20 (a loop reassignment counts as the enclosing scope reassigning the variable), which is in the port's revision and is after the plugin's build: the plugin with 0ca9d20 applied gives the port's cache sizes.",
+        "text": {
+            "rust": [6],
+            "babel": [5],
+            "lines": [
+                "rust: const $ = _c(6);",
+                "babel: const $ = _c(5);",
+                "rust: let total;",
+                "rust: total = 0;",
+                "rust: let k = 0;",
+                "rust: while (k < squares.length) {",
+                "rust: total = total + squares[k];",
+                "rust: k++;",
+                "rust: }",
+                "rust: $[2] = total;",
+                "rust: total = $[2];",
+                "babel: let total = 0;",
+                "babel: let k = 0;",
+                "babel: while (k < squares.length) {",
+                "babel: total = total + squares[k];",
+                "babel: k++;",
+                "babel: }",
+                "rust: if ($[3] !== t1 || $[4] !== total) {",
+                "babel: if ($[2] !== t1 || $[3] !== total) {",
+                "rust: $[3] = t1;",
+                "rust: $[4] = total;",
+                "rust: $[5] = t2;",
+                "babel: $[2] = t1;",
+                "babel: $[3] = total;",
+                "babel: $[4] = t2;",
+                "rust: t2 = $[5];",
+                "babel: t2 = $[4];"
+            ],
+            "rust_hash": "730400f06535ec32"
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/using-declaration.tsx": {
+        "reason": "The port skips a function with a `using` or `await using` declaration with no diagnostic (oxc_react_compiler 0.143.0 and 0.158.0, build_hir.rs `lower_variable_declaration` sets `skip_compilation`), because the compiler does not keep the disposal. The plugin lowers `using` as `const` and compiles the function; its output has no `using`, so the value is never disposed. The crate lists Locked as skipped with NO_REASON. A user loses only the memoisation of that function; the output keeps `using` and stays correct. Not a version gap: a choice of the Rust port.",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [7, 8], "diagnostics": [["not compiled; the compiler gave no reason", 7, 8]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [], "notes": [] }
+        },
+        "text": {
+            "rust": [2],
+            "babel": [4, 2],
+            "lines": [
+                "rust: export function Locked({ label }: {",
+                "rust: label: string;",
+                "rust: }) {",
+                "rust: using held = lock();",
+                "babel: export function Locked(t0) {",
+                "babel: const $ = _c(4);",
+                "babel: const { label } = t0;",
+                "babel: let t1;",
+                "babel: if ($[0] === Symbol.for(\"react.memo_cache_sentinel\")) {",
+                "babel: t1 = lock();",
+                "babel: $[0] = t1;",
+                "babel: } else {",
+                "babel: t1 = $[0];",
+                "babel: }",
+                "babel: const held = t1;",
+                "rust: return <p>{label}{count}{String(held)}</p>;",
+                "babel: let t2;",
+                "babel: if ($[1] !== count || $[2] !== label) {",
+                "babel: t2 = <p>{label}{count}{String(held)}</p>;",
+                "babel: $[1] = count;",
+                "babel: $[2] = label;",
+                "babel: $[3] = t2;",
+                "babel: } else {",
+                "babel: t2 = $[3];",
+                "babel: }",
+                "babel: return t2;"
+            ],
+            "rust_hash": "d5374a487ce6e232"
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/outlined-callback.ts": {
+        "reason": "In a compiled function with no memo cache (the compiler only moves its callbacks out), the crate keeps the return type annotation and Babel removes it; the type has no effect at run time. Not a version gap.",
+        "text": {
+            "rust": [],
+            "babel": [],
+            "lines": [
+                "rust: export function useOnline(): boolean {",
+                "babel: export function useOnline() {"
+            ],
+            "rust_hash": "5df428a2e4366075"
+        }
+    },
+    "example/app/index.tsx": {
+        "reason": "In a compiled function with no memo cache (the compiler only moves its callbacks out), the crate keeps the return type annotation and Babel removes it; the type has no effect at run time. Not a version gap.",
+        "text": {
+            "rust": [2, 12, 18, 5, 38, 3, 6, 4, 13, 3, 2, 2, 2, 3, 2, 60],
+            "babel": [2, 12, 18, 5, 38, 3, 6, 4, 13, 3, 2, 2, 2, 3, 2, 60],
+            "lines": [
+                "rust: function useSyncProblem(): string {",
+                "babel: function useSyncProblem() {",
+                "rust: function useCountProblem(): string {",
+                "babel: function useCountProblem() {"
+            ],
+            "rust_hash": "f55456804d0e0f7b"
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/custom-hook.ts": {
+        "reason": "Inside a `useMemo` callback, the port merges a scope with no dependencies (here the arrow `() => setOn(_temp_0)`) into the next scope of the same callback, and gives it the dependencies of that scope (`merge_reactive_scopes_that_invalidate_together.rs`, `can_merge_constant_scope_in_manual_memo`: a change of Oxc after 0.143.0, not in facebook/react 560db51408f4). Babel's plugin memoises the arrow once for each mount (a sentinel slot), so it needs 3 slots and the port 2. Smallest input: `const [on, setOn] = useState(false); return useMemo(() => ({ on, flip: () => setOn(true) }), [on])`. The port makes the arrow again each time `on` changes, as the source does; the plugin keeps the first arrow. No stale value: the arrow reads only `setOn`, which does not change. Not a version gap of the plugin: a choice of the Rust port.",
+        "text": {
+            "rust": [2],
+            "babel": [3],
+            "lines": [
+                "rust: const $ = _c(2);",
+                "babel: const $ = _c(3);",
+                "rust: if ($[0] !== on) {",
+                "rust: t0 = {",
+                "babel: if ($[0] === Symbol.for(\"react.memo_cache_sentinel\")) {",
+                "babel: t0 = () => setOn(_temp_0);",
+                "babel: $[0] = t0;",
+                "babel: } else {",
+                "babel: t0 = $[0];",
+                "babel: }",
+                "babel: let t1;",
+                "babel: if ($[1] !== on) {",
+                "babel: t1 = {",
+                "rust: flip: () => setOn(_temp_0)",
+                "babel: flip: t0",
+                "rust: $[0] = on;",
+                "rust: $[1] = t0;",
+                "babel: $[1] = on;",
+                "babel: $[2] = t1;",
+                "rust: t0 = $[1];",
+                "babel: t1 = $[2];",
+                "rust: const api = t0;",
+                "babel: const api = t1;"
+            ],
+            "rust_hash": "088194fde8f8dece"
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/violation-ref.tsx": {
+        "reason": "For a compound update of a ref in render (`renders.current += 1`), the port gives two Refs diagnostics: one at the ref (4:5) and one at `.current` (4:12). Babel's plugin gives the one at the ref. Smallest input: `const r = useRef(0); r.current += 1` in a component. Both skip the function, so the output is the same (the source). Not a version gap: the diagnostic places of the port (Oxc after 0.143.0).",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [2, 8], "diagnostics": [["Refs", 4, 5], ["Refs", 4, 12], ["Refs", 5, 16]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [{ "function": [2, 8], "diagnostics": [["Refs", 4, 5], ["Refs", 5, 16]] }], "notes": [] }
+        }
+    },
+    "e2e-native/fixture/app/q6.tsx": {
+        "reason": "For a compound update of a ref in render (`renders.current += 1`, line 67), the port gives two Refs diagnostics: one at the ref (67:5) and one at `.current` (67:12). Babel's plugin gives the one at the ref. The same cause as violation-ref.tsx. Both skip the function, so the output is the same (the source).",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [64, 16], "diagnostics": [["Refs", 67, 5], ["Refs", 67, 12]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [{ "function": [64, 16], "diagnostics": [["Refs", 67, 5]] }], "notes": [] }
+        }
+    },
+    "e2e-native/fixture/app/memo.tsx": {
+        "reason": "The lab page of React Compiler (a copy of crates/ferrobase-build/tests/fixture-react-compiler/app/memo.tsx). For the compound update of a ref in render in Violator (`renders.current += 1`, line 64), the port gives two Refs diagnostics: one at the ref (64:5) and one at `.current` (64:12). Babel's plugin gives the one at the ref. The same cause as violation-ref.tsx. Both skip Violator, so its output is the same (the source).",
+        "events": {
+            "rust": { "opted_out": 1, "skipped": [{ "function": [62, 1], "diagnostics": [["Refs", 64, 5], ["Refs", 64, 12]] }], "notes": [] },
+            "babel": { "opted_out": 1, "skipped": [{ "function": [62, 1], "diagnostics": [["Refs", 64, 5]] }], "notes": [] }
+        }
+    },
+    "example/app/memo.tsx": {
+        "reason": "The lab page of React Compiler (a copy of crates/ferrobase-build/tests/fixture-react-compiler/app/memo.tsx). For the compound update of a ref in render in Violator (`renders.current += 1`, line 64), the port gives two Refs diagnostics: one at the ref (64:5) and one at `.current` (64:12). Babel's plugin gives the one at the ref. The same cause as violation-ref.tsx. Both skip Violator, so its output is the same (the source).",
+        "events": {
+            "rust": { "opted_out": 1, "skipped": [{ "function": [62, 1], "diagnostics": [["Refs", 64, 5], ["Refs", 64, 12]] }], "notes": [] },
+            "babel": { "opted_out": 1, "skipped": [{ "function": [62, 1], "diagnostics": [["Refs", 64, 5]] }], "notes": [] }
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/catch-capture-closure-assign.ts": {
+        "reason": "A closure assigns the catch parameter. Both skip the function, so the output is the source; the plugin reports a `Syntax` error at the parameter (9:18), and the crate reports the `Invariant` of its catch-parameter rule at the first use in a nested function (11:17). Not a version gap: the crate's rule (`catch_capture.rs`) keeps the port, which compiles such a function wrongly, from it.",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [4, 8], "diagnostics": [["Invariant", 11, 17]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [{ "function": [4, 8], "diagnostics": [["Syntax", 9, 18]] }], "notes": [] }
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/catch-capture-destructured.tsx": {
+        "reason": "A destructured catch parameter that a closure reads. Both skip the function, so the output is the source; the plugin reports a `Todo` at the pattern (9:26), and the crate reports the `Invariant` of its catch-parameter rule at the first use in a nested function (10:33). Not a version gap: the crate's rule (`catch_capture.rs`).",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [4, 8], "diagnostics": [["Invariant", 10, 33]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [{ "function": [4, 8], "diagnostics": [["Todo", 9, 26]] }], "notes": [] }
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/catch-capture-mixed.tsx": {
+        "reason": "The catch body assigns its parameter and a closure reads it. Both skip that function and compile `Hello`; the plugin places its `Invariant` at the first read in the catch body (10:41), the crate at the first use of the parameter (10:13). Not a version gap: the crate's rule (`catch_capture.rs`).",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [4, 8], "diagnostics": [["Invariant", 10, 13]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [{ "function": [4, 8], "diagnostics": [["Invariant", 10, 41]] }], "notes": [] }
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/catch-capture-reassign.ts": {
+        "reason": "The catch body assigns its parameter and a closure reads it. Both skip the function, so the output is the source; the plugin places its `Invariant` at the first read in the catch body (10:41), the crate at the first use of the parameter (10:13). Not a version gap: the crate's rule (`catch_capture.rs`).",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [4, 8], "diagnostics": [["Invariant", 10, 13]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [{ "function": [4, 8], "diagnostics": [["Invariant", 10, 41]] }], "notes": [] }
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/memo-local-let.ts": {
+        "reason": "A `let` inside a `useCallback` callback that a nested closure reassigns: the plugin's dependency check gives a false missing dependency for a binding local to the callback (an upstream false positive that Oxc corrected), so it skips the function, and the port compiles it. Tested in React 19: same behaviour.",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [{ "function": [3, 8], "diagnostics": [["MemoDependencies", 7, 17]] }], "notes": [] }
+        },
+        "text": {
+            "rust": [2],
+            "babel": [],
+            "lines": [
+                "rust: import { c as _c } from \"react/compiler-runtime\";",
+                "rust: export function useWatch(source) {",
+                "rust: const $ = _c(2);",
+                "rust: let t0;",
+                "rust: if ($[0] !== source) {",
+                "rust: t0 = () => {",
+                "rust: let current;",
+                "rust: const reset = () => {",
+                "rust: if (current == null) {",
+                "rust: return;",
+                "rust: }",
+                "rust: current = undefined;",
+                "rust: };",
+                "rust: source.on(reset);",
+                "babel: export function useWatch(source: {",
+                "babel: on: (f: () => void) => void;",
+                "babel: }) {",
+                "babel: return useCallback(() => {",
+                "babel: let current: number | undefined;",
+                "babel: const reset = () => {",
+                "babel: if (current == null) return;",
+                "babel: current = undefined;",
+                "rust: $[0] = source;",
+                "rust: $[1] = t0;",
+                "rust: } else {",
+                "rust: t0 = $[1];",
+                "rust: }",
+                "rust: return t0;",
+                "babel: source.on(reset);",
+                "babel: }, [source]);"
+            ],
+            "rust_hash": "4b992fa11f8432fd"
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/memo-recursive-local.ts": {
+        "reason": "A recursive local function declaration inside a `useMemo` callback: the plugin's dependency check gives a false missing dependency for a binding local to the callback (an upstream false positive that Oxc corrected), so it skips the function, and the port compiles it. Tested in React 19: same behaviour.",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [{ "function": [3, 8], "diagnostics": [["MemoDependencies", 6, 44]] }], "notes": [] }
+        },
+        "text": {
+            "rust": [2],
+            "babel": [],
+            "lines": [
+                "rust: import { c as _c } from \"react/compiler-runtime\";",
+                "rust: export function useDepth(ids) {",
+                "rust: const $ = _c(2);",
+                "rust: let t0;",
+                "rust: if ($[0] !== ids) {",
+                "rust: function depth(at) {",
+                "babel: export function useDepth(ids: string[]) {",
+                "babel: return useMemo(() => {",
+                "babel: function depth(at: number): number {",
+                "rust: t0 = depth(0);",
+                "rust: $[0] = ids;",
+                "rust: $[1] = t0;",
+                "rust: } else {",
+                "rust: t0 = $[1];",
+                "rust: }",
+                "rust: return t0;",
+                "babel: return depth(0);",
+                "babel: }, [ids]);"
+            ],
+            "rust_hash": "1f6634680f0184ee"
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/set-state-object-in-render.ts": {
+        "reason": "A state setter called during render with an object literal: the plugin compiles the function with no memo slot, and the port memoises the object that it gives to the setter (one cache of 3 slots). Tested in React 19: same behaviour.",
+        "text": {
+            "rust": [3],
+            "babel": [],
+            "lines": [
+                "rust: import { c as _c } from \"react/compiler-runtime\";",
+                "rust: const $ = _c(3);",
+                "rust: let t0;",
+                "rust: if ($[0] !== id || $[1] !== live) {",
+                "rust: t0 = {",
+                "rust: id,",
+                "rust: way: live",
+                "rust: };",
+                "rust: $[0] = id;",
+                "rust: $[1] = live;",
+                "rust: $[2] = t0;",
+                "rust: } else {",
+                "rust: t0 = $[2];",
+                "rust: }",
+                "rust: setFixed(t0);",
+                "babel: setFixed({",
+                "babel: id,",
+                "babel: way: live",
+                "babel: });"
+            ],
+            "rust_hash": "ccadc54d698db2be"
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/catch-outside-closure.tsx": {
+        "reason": "The plugin's output is right here (each value that a memo block reads is in its test). The crate does not compile the function all the same (the own-body rule of `catch_capture.rs`): the cost of the rule. Not a version gap.",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [2, 8], "diagnostics": [["Invariant", 7, 24]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [], "notes": [] }
+        },
+        "text": {
+            "rust": [],
+            "babel": [7],
+            "lines": [
+                "rust: export function Parsed({ text }: {",
+                "rust: text: string;",
+                "rust: }) {",
+                "babel: import { c as _c } from \"react/compiler-runtime\";",
+                "babel: export function Parsed(t0) {",
+                "babel: const $ = _c(7);",
+                "babel: const { text } = t0;",
+                "rust: try {",
+                "rust: shown = JSON.parse(text).name;",
+                "rust: } catch (error) {",
+                "rust: shown = String(error);",
+                "babel: if ($[0] !== text) {",
+                "babel: try {",
+                "babel: shown = JSON.parse(text).name;",
+                "babel: } catch (t1) {",
+                "babel: const error = t1;",
+                "babel: shown = String(error);",
+                "babel: }",
+                "babel: $[0] = text;",
+                "babel: $[1] = shown;",
+                "babel: } else {",
+                "babel: shown = $[1];",
+                "rust: const onClick = () => console.log(shown);",
+                "rust: return <p onClick={onClick}>{shown}</p>;",
+                "babel: let t1;",
+                "babel: if ($[2] !== shown) {",
+                "babel: t1 = () => console.log(shown);",
+                "babel: $[2] = shown;",
+                "babel: $[3] = t1;",
+                "babel: } else {",
+                "babel: t1 = $[3];",
+                "babel: }",
+                "babel: const onClick = t1;",
+                "babel: let t2;",
+                "babel: if ($[4] !== onClick || $[5] !== shown) {",
+                "babel: t2 = <p onClick={onClick}>{shown}</p>;",
+                "babel: $[4] = onClick;",
+                "babel: $[5] = shown;",
+                "babel: $[6] = t2;",
+                "babel: } else {",
+                "babel: t2 = $[6];",
+                "babel: }",
+                "babel: return t2;"
+            ],
+            "rust_hash": "53b0f41eff1d4185"
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/catch-render-call.jsx": {
+        "reason": "The plugin's output is right here (its one memo block reads no value). The crate does not compile the function all the same (the own-body rule of `catch_capture.rs`): the cost of the rule. Not a version gap.",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [3, 8], "diagnostics": [["Invariant", 7, 9]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [], "notes": [] }
+        },
+        "text": {
+            "rust": [],
+            "babel": [1],
+            "lines": [
+                "rust: export function C({ run, report }) {",
+                "babel: import { c as _c } from \"react/compiler-runtime\";",
+                "babel: export function C(t0) {",
+                "babel: const $ = _c(1);",
+                "babel: const { run, report } = t0;",
+                "rust: } catch (e) {",
+                "babel: } catch (t1) {",
+                "babel: let e = t1;",
+                "rust: return <p>x</p>;",
+                "babel: let t2;",
+                "babel: if ($[0] === Symbol.for(\"react.memo_cache_sentinel\")) {",
+                "babel: t2 = <p>x</p>;",
+                "babel: $[0] = t2;",
+                "babel: } else {",
+                "babel: t2 = $[0];",
+                "babel: }",
+                "babel: return t2;"
+            ],
+            "rust_hash": "09bee6c9250a0588"
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/catch-render-compound.jsx": {
+        "reason": "The plugin compiles it with a memo block in the catch body that reads the catch parameter and is tested on the sentinel only: a later render with another error shows the first one (checked with React 19.3 for the read and the reassign shapes; the port gives the same output). The crate does not compile the function (the own-body rule of `catch_capture.rs`). Not a version gap.",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [2, 8], "diagnostics": [["Invariant", 6, 9]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [], "notes": [] }
+        },
+        "text": {
+            "rust": [],
+            "babel": [1],
+            "lines": [
+                "rust: export function C({ run }) {",
+                "babel: import { c as _c } from \"react/compiler-runtime\";",
+                "babel: export function C(t0) {",
+                "babel: const $ = _c(1);",
+                "babel: const { run } = t0;",
+                "rust: } catch (e) {",
+                "rust: e += \"!\";",
+                "rust: return <p>{e}</p>;",
+                "babel: } catch (t1) {",
+                "babel: let e = t1;",
+                "babel: e = e + \"!\";",
+                "babel: let t2;",
+                "babel: if ($[0] === Symbol.for(\"react.memo_cache_sentinel\")) {",
+                "babel: t2 = <p>{e}</p>;",
+                "babel: $[0] = t2;",
+                "babel: } else {",
+                "babel: t2 = $[0];",
+                "babel: }",
+                "babel: return t2;"
+            ],
+            "rust_hash": "9555f7d285e3bddd"
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/catch-render-derived.jsx": {
+        "reason": "The plugin compiles it with a memo block in the catch body that reads the catch parameter and is tested on the sentinel only: a later render with another error shows the first one (checked with React 19.3 for the read and the reassign shapes; the port gives the same output). The crate does not compile the function (the own-body rule of `catch_capture.rs`). Not a version gap.",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [3, 8], "diagnostics": [["Invariant", 7, 9]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [], "notes": [] }
+        },
+        "text": {
+            "rust": [],
+            "babel": [1],
+            "lines": [
+                "rust: export function C({ run }) {",
+                "babel: import { c as _c } from \"react/compiler-runtime\";",
+                "babel: export function C(t0) {",
+                "babel: const $ = _c(1);",
+                "babel: const { run } = t0;",
+                "rust: } catch (e) {",
+                "babel: } catch (t1) {",
+                "babel: let e = t1;",
+                "rust: const shown = e.toUpperCase();",
+                "rust: return <p>{shown}</p>;",
+                "babel: let t2;",
+                "babel: if ($[0] === Symbol.for(\"react.memo_cache_sentinel\")) {",
+                "babel: const shown = e.toUpperCase();",
+                "babel: t2 = <p>{shown}</p>;",
+                "babel: $[0] = t2;",
+                "babel: } else {",
+                "babel: t2 = $[0];",
+                "babel: }",
+                "babel: return t2;"
+            ],
+            "rust_hash": "4fc52fcdb7ab92cd"
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/catch-render-destructured.jsx": {
+        "reason": "The plugin compiles it with a memo block in the catch body that reads the catch parameter and is tested on the sentinel only: a later render with another error shows the first one (checked with React 19.3 for the read and the reassign shapes; the port gives the same output). The crate does not compile the function (the own-body rule of `catch_capture.rs`). Not a version gap.",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [2, 8], "diagnostics": [["Invariant", 6, 9]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [], "notes": [] }
+        },
+        "text": {
+            "rust": [],
+            "babel": [1],
+            "lines": [
+                "rust: export function C({ run }) {",
+                "babel: import { c as _c } from \"react/compiler-runtime\";",
+                "babel: export function C(t0) {",
+                "babel: const $ = _c(1);",
+                "babel: const { run } = t0;",
+                "rust: } catch ({ message }) {",
+                "babel: } catch (t1) {",
+                "babel: let { message } = t1;",
+                "rust: return <p>{message}</p>;",
+                "babel: let t2;",
+                "babel: if ($[0] === Symbol.for(\"react.memo_cache_sentinel\")) {",
+                "babel: t2 = <p>{message}</p>;",
+                "babel: $[0] = t2;",
+                "babel: } else {",
+                "babel: t2 = $[0];",
+                "babel: }",
+                "babel: return t2;"
+            ],
+            "rust_hash": "3696aa6f4ca38582"
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/catch-render-nested-block.jsx": {
+        "reason": "The plugin's output is right here (each value that a memo block reads is in its test). The crate does not compile the function all the same (the own-body rule of `catch_capture.rs`): the cost of the rule. Not a version gap.",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [4, 8], "diagnostics": [["Invariant", 9, 13]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [], "notes": [] }
+        },
+        "text": {
+            "rust": [],
+            "babel": [2],
+            "lines": [
+                "rust: export function C({ run, loud }) {",
+                "babel: import { c as _c } from \"react/compiler-runtime\";",
+                "babel: export function C(t0) {",
+                "babel: const $ = _c(2);",
+                "babel: const { run, loud } = t0;",
+                "rust: } catch (e) {",
+                "babel: } catch (t1) {",
+                "babel: let e = t1;",
+                "rust: return <p>{String(e)}</p>;",
+                "babel: const t2 = String(e);",
+                "babel: let t3;",
+                "babel: if ($[0] !== t2) {",
+                "babel: t3 = <p>{t2}</p>;",
+                "babel: $[0] = t2;",
+                "babel: $[1] = t3;",
+                "babel: } else {",
+                "babel: t3 = $[1];",
+                "babel: }",
+                "babel: return t3;"
+            ],
+            "rust_hash": "a1abb82905114993"
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/catch-render-read.jsx": {
+        "reason": "The plugin compiles it with a memo block in the catch body that reads the catch parameter and is tested on the sentinel only: a later render with another error shows the first one (checked with React 19.3 for the read and the reassign shapes; the port gives the same output). The crate does not compile the function (the own-body rule of `catch_capture.rs`). Not a version gap.",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [2, 8], "diagnostics": [["Invariant", 6, 27]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [], "notes": [] }
+        },
+        "text": {
+            "rust": [],
+            "babel": [1],
+            "lines": [
+                "rust: export function C({ run }) {",
+                "babel: import { c as _c } from \"react/compiler-runtime\";",
+                "babel: export function C(t0) {",
+                "babel: const $ = _c(1);",
+                "babel: const { run } = t0;",
+                "rust: } catch (e) {",
+                "rust: return <p>{String(e)}</p>;",
+                "babel: } catch (t1) {",
+                "babel: const e = t1;",
+                "babel: let t2;",
+                "babel: if ($[0] === Symbol.for(\"react.memo_cache_sentinel\")) {",
+                "babel: t2 = <p>{String(e)}</p>;",
+                "babel: $[0] = t2;",
+                "babel: } else {",
+                "babel: t2 = $[0];",
+                "babel: }",
+                "babel: return t2;"
+            ],
+            "rust_hash": "245909990beb326c"
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/catch-render-reassign.jsx": {
+        "reason": "The plugin compiles it with a memo block in the catch body that reads the catch parameter and is tested on the sentinel only: a later render with another error shows the first one (checked with React 19.3 for the read and the reassign shapes; the port gives the same output). The crate does not compile the function (the own-body rule of `catch_capture.rs`). Not a version gap.",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [3, 8], "diagnostics": [["Invariant", 7, 9]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [], "notes": [] }
+        },
+        "text": {
+            "rust": [],
+            "babel": [1],
+            "lines": [
+                "rust: export function C({ run }) {",
+                "babel: import { c as _c } from \"react/compiler-runtime\";",
+                "babel: export function C(t0) {",
+                "babel: const $ = _c(1);",
+                "babel: const { run } = t0;",
+                "rust: } catch (e) {",
+                "babel: } catch (t1) {",
+                "babel: let e = t1;",
+                "rust: return <p>{e}</p>;",
+                "babel: let t2;",
+                "babel: if ($[0] === Symbol.for(\"react.memo_cache_sentinel\")) {",
+                "babel: t2 = <p>{e}</p>;",
+                "babel: $[0] = t2;",
+                "babel: } else {",
+                "babel: t2 = $[0];",
+                "babel: }",
+                "babel: return t2;"
+            ],
+            "rust_hash": "f530e24006d662d2"
+        }
+    },
+    "e2e-native/fixture/app/depfix.tsx": {
+        "reason": "The plugin memoises the element on the sentinel only and does not test `text`; `text` comes from a constant URL, so it cannot change between renders and the output is right. The crate does not compile the function all the same (the own-body rule of `catch_capture.rs`): the cost of the rule. Not a version gap.",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [6, 16], "diagnostics": [["Invariant", 12, 36]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [], "notes": [] }
+        },
+        "text": {
+            "rust": [],
+            "babel": [3],
+            "lines": [
+                "babel: import { c as _c } from \"react/compiler-runtime\";",
+                "rust: let text: string;",
+                "babel: const $ = _c(3);",
+                "babel: let text;",
+                "rust: const url = new URL(\"https://example.com/é?b=1\");",
+                "rust: text = `url:${url.pathname}:${url.searchParams.get(\"b\")}`;",
+                "rust: } catch (error) {",
+                "babel: let t1;",
+                "babel: let t2;",
+                "babel: if ($[0] === Symbol.for(\"react.memo_cache_sentinel\")) {",
+                "babel: const url = new URL(\"https://example.com/é?b=1\");",
+                "babel: t1 = url.pathname;",
+                "babel: t2 = url.searchParams.get(\"b\");",
+                "babel: $[0] = t1;",
+                "babel: $[1] = t2;",
+                "babel: } else {",
+                "babel: t1 = $[0];",
+                "babel: t2 = $[1];",
+                "babel: }",
+                "babel: text = `url:${t1}:${t2}`;",
+                "babel: } catch (t0) {",
+                "babel: const error = t0;",
+                "rust: return <View style={{",
+                "rust: flex: 1,",
+                "rust: alignItems: \"center\",",
+                "rust: justifyContent: \"center\"",
+                "rust: }}>",
+                "rust: <Text testID=\"depfix-url\">{text}</Text>",
+                "rust: </View>;",
+                "babel: let t1;",
+                "babel: if ($[2] === Symbol.for(\"react.memo_cache_sentinel\")) {",
+                "babel: t1 = <View style={{",
+                "babel: flex: 1,",
+                "babel: alignItems: \"center\",",
+                "babel: justifyContent: \"center\"",
+                "babel: }}><Text testID=\"depfix-url\">{text}</Text></View>;",
+                "babel: $[2] = t1;",
+                "babel: } else {",
+                "babel: t1 = $[2];",
+                "babel: }",
+                "babel: return t1;"
+            ],
+            "rust_hash": "a7b8ca1659abb171"
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/catch-handler.jsx": {
+        "reason": "The plugin compiles it, and its output is right here (no memo block reads the catch parameter). The crate does not compile the function all the same (the catch rule of `catch_capture.rs`: a catch parameter used at any depth): the cost of the rule. Not a version gap.",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [3, 8], "diagnostics": [["Invariant", 8, 20]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [], "notes": [] }
+        },
+        "text": {
+            "rust": [],
+            "babel": [3],
+            "lines": [
+                "rust: export function C({ run, report }) {",
+                "rust: const onClick = () => {",
+                "rust: try {",
+                "rust: run();",
+                "rust: } catch (e) {",
+                "rust: report(e);",
+                "rust: }",
+                "rust: };",
+                "rust: return <p onClick={onClick}>x</p>;",
+                "babel: import { c as _c } from \"react/compiler-runtime\";",
+                "babel: export function C(t0) {",
+                "babel: const $ = _c(3);",
+                "babel: const { run, report } = t0;",
+                "babel: let t1;",
+                "babel: if ($[0] !== report || $[1] !== run) {",
+                "babel: const onClick = () => {",
+                "babel: try {",
+                "babel: run();",
+                "babel: } catch (t2) {",
+                "babel: const e = t2;",
+                "babel: report(e);",
+                "babel: }",
+                "babel: };",
+                "babel: t1 = <p onClick={onClick}>x</p>;",
+                "babel: $[0] = report;",
+                "babel: $[1] = run;",
+                "babel: $[2] = t1;",
+                "babel: } else {",
+                "babel: t1 = $[2];",
+                "babel: }",
+                "babel: return t1;"
+            ],
+            "rust_hash": "d4050f5b2d7ae1ee"
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/catch-helper-inside.jsx": {
+        "reason": "The plugin compiles it, and its output is right here (no memo block reads the catch parameter). The crate does not compile the function all the same (the catch rule of `catch_capture.rs`: a catch parameter used at any depth): the cost of the rule. Not a version gap.",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [3, 8], "diagnostics": [["Invariant", 8, 27]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [], "notes": [] }
+        },
+        "text": {
+            "rust": [],
+            "babel": [4],
+            "lines": [
+                "rust: export function Panel({ load }) {",
+                "rust: function attempt() {",
+                "rust: try {",
+                "rust: return load();",
+                "rust: } catch (failure) {",
+                "rust: return String(failure);",
+                "rust: }",
+                "babel: import { c as _c } from \"react/compiler-runtime\";",
+                "babel: export function Panel(t0) {",
+                "babel: const $ = _c(4);",
+                "babel: const { load } = t0;",
+                "babel: let t1;",
+                "babel: if ($[0] !== load) {",
+                "babel: const attempt = function attempt() {",
+                "babel: try {",
+                "babel: return load();",
+                "babel: } catch (t2) {",
+                "babel: const failure = t2;",
+                "babel: return String(failure);",
+                "babel: }",
+                "babel: };",
+                "babel: t1 = attempt();",
+                "babel: $[0] = load;",
+                "babel: $[1] = t1;",
+                "babel: } else {",
+                "babel: t1 = $[1];",
+                "rust: return <p>{attempt()}</p>;",
+                "babel: let t2;",
+                "babel: if ($[2] !== t1) {",
+                "babel: t2 = <p>{t1}</p>;",
+                "babel: $[2] = t1;",
+                "babel: $[3] = t2;",
+                "babel: } else {",
+                "babel: t2 = $[3];",
+                "babel: }",
+                "babel: return t2;"
+            ],
+            "rust_hash": "56ac3e83fba691cf"
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/catch-iife.jsx": {
+        "reason": "The plugin compiles it and memoises the result of the catch body on the sentinel only: the compiler inlines the IIFE into the function, and a later render with another error gives the first error's value (checked with React 19.3). The crate does not compile the function (the catch rule of `catch_capture.rs`). Not a version gap.",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [2, 8], "diagnostics": [["Invariant", 7, 27]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [], "notes": [] }
+        },
+        "text": {
+            "rust": [],
+            "babel": [5],
+            "lines": [
+                "rust: export function A({ text }) {",
+                "rust: const view = (() => {",
+                "rust: try {",
+                "rust: return JSON.parse(text).a;",
+                "rust: } catch (e) {",
+                "rust: const m = <b>{e.message}</b>;",
+                "rust: return m;",
+                "babel: import { c as _c } from \"react/compiler-runtime\";",
+                "babel: export function A(t0) {",
+                "babel: const $ = _c(5);",
+                "babel: const { text } = t0;",
+                "babel: let t1;",
+                "babel: try {",
+                "babel: let t3;",
+                "babel: if ($[0] !== text) {",
+                "babel: t3 = JSON.parse(text);",
+                "babel: $[0] = text;",
+                "babel: $[1] = t3;",
+                "babel: } else {",
+                "babel: t3 = $[1];",
+                "rust: })();",
+                "rust: return <div>{view}</div>;",
+                "babel: t1 = t3.a;",
+                "babel: } catch (t2) {",
+                "babel: const e = t2;",
+                "babel: let t3;",
+                "babel: if ($[2] === Symbol.for(\"react.memo_cache_sentinel\")) {",
+                "babel: t3 = <b>{e.message}</b>;",
+                "babel: $[2] = t3;",
+                "babel: } else {",
+                "babel: t3 = $[2];",
+                "babel: }",
+                "babel: const m = t3;",
+                "babel: t1 = m;",
+                "babel: }",
+                "babel: const view = t1;",
+                "babel: let t3;",
+                "babel: if ($[3] !== view) {",
+                "babel: t3 = <div>{view}</div>;",
+                "babel: $[3] = view;",
+                "babel: $[4] = t3;",
+                "babel: } else {",
+                "babel: t3 = $[4];",
+                "babel: }",
+                "babel: return t3;"
+            ],
+            "rust_hash": "4bdfd96efda31c39"
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/catch-inner-component.jsx": {
+        "reason": "The plugin compiles it, and its output is right here (the inner component is memoised as a function that reads no changing value, and no memo block reads the catch parameter). The crate does not compile the function all the same (the catch rule of `catch_capture.rs`: a catch parameter used at any depth): the cost of the rule. Not a version gap.",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [2, 8], "diagnostics": [["Invariant", 7, 31]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [], "notes": [] }
+        },
+        "text": {
+            "rust": [],
+            "babel": [3],
+            "lines": [
+                "rust: export function Outer({ text }) {",
+                "rust: function Inner({ value }) {",
+                "rust: try {",
+                "rust: return <b>{JSON.parse(value).a}</b>;",
+                "rust: } catch (e) {",
+                "rust: return <b>{String(e)}</b>;",
+                "rust: }",
+                "babel: import { c as _c } from \"react/compiler-runtime\";",
+                "babel: export function Outer(t0) {",
+                "babel: const $ = _c(3);",
+                "babel: const { text } = t0;",
+                "babel: let t1;",
+                "babel: if ($[0] === Symbol.for(\"react.memo_cache_sentinel\")) {",
+                "babel: t1 = function Inner(t2) {",
+                "babel: const { value } = t2;",
+                "babel: try {",
+                "babel: return <b>{JSON.parse(value).a}</b>;",
+                "babel: } catch (t3) {",
+                "babel: const e = t3;",
+                "babel: return <b>{String(e)}</b>;",
+                "babel: }",
+                "babel: };",
+                "babel: $[0] = t1;",
+                "babel: } else {",
+                "babel: t1 = $[0];",
+                "rust: return <div><Inner value={text} /></div>;",
+                "babel: const Inner = t1;",
+                "babel: let t2;",
+                "babel: if ($[1] !== text) {",
+                "babel: t2 = <div><Inner value={text} /></div>;",
+                "babel: $[1] = text;",
+                "babel: $[2] = t2;",
+                "babel: } else {",
+                "babel: t2 = $[2];",
+                "babel: }",
+                "babel: return t2;"
+            ],
+            "rust_hash": "990eebb3065ff9cc"
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/catch-usecallback.js": {
+        "reason": "The plugin compiles it, and its output is right here (no memo block reads the catch parameter). The crate does not compile the function all the same (the catch rule of `catch_capture.rs`: a catch parameter used at any depth): the cost of the rule. Not a version gap.",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [5, 8], "diagnostics": [["Invariant", 10, 20]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [], "notes": [] }
+        },
+        "text": {
+            "rust": [],
+            "babel": [3],
+            "lines": [
+                "babel: import { c as _c } from \"react/compiler-runtime\";",
+                "rust: return useCallback(() => {",
+                "rust: try {",
+                "rust: send();",
+                "rust: } catch (e) {",
+                "rust: report(e);",
+                "rust: }",
+                "rust: }, [send, report]);",
+                "babel: const $ = _c(3);",
+                "babel: let t0;",
+                "babel: if ($[0] !== report || $[1] !== send) {",
+                "babel: t0 = () => {",
+                "babel: try {",
+                "babel: send();",
+                "babel: } catch (t1) {",
+                "babel: const e = t1;",
+                "babel: report(e);",
+                "babel: }",
+                "babel: };",
+                "babel: $[0] = report;",
+                "babel: $[1] = send;",
+                "babel: $[2] = t0;",
+                "babel: } else {",
+                "babel: t0 = $[2];",
+                "babel: }",
+                "babel: return t0;"
+            ],
+            "rust_hash": "ce17cae0e9b74d95"
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/catch-usememo-jsx.jsx": {
+        "reason": "The plugin compiles it and memoises the result of the catch body on the sentinel only: the compiler inlines the `useMemo` callback into the function, and a later render with another error gives the first error's value (checked with React 19.3). The crate does not compile the function (the catch rule of `catch_capture.rs`). Not a version gap.",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [4, 8], "diagnostics": [["Invariant", 9, 24]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [], "notes": [] }
+        },
+        "text": {
+            "rust": [],
+            "babel": [7],
+            "lines": [
+                "babel: import { c as _c } from \"react/compiler-runtime\";",
+                "rust: export function A({ text }) {",
+                "rust: const view = useMemo(() => {",
+                "rust: try {",
+                "rust: return <p>{JSON.parse(text).a}</p>;",
+                "rust: } catch (e) {",
+                "rust: return <p>{e.message}</p>;",
+                "babel: export function A(t0) {",
+                "babel: const $ = _c(7);",
+                "babel: const { text } = t0;",
+                "babel: let t1;",
+                "babel: try {",
+                "babel: let t3;",
+                "babel: if ($[0] !== text) {",
+                "babel: t3 = JSON.parse(text);",
+                "babel: $[0] = text;",
+                "babel: $[1] = t3;",
+                "babel: } else {",
+                "babel: t3 = $[1];",
+                "rust: }, [text]);",
+                "rust: return <div>{view}</div>;",
+                "babel: let t4;",
+                "babel: if ($[2] !== t3.a) {",
+                "babel: t4 = <p>{t3.a}</p>;",
+                "babel: $[2] = t3.a;",
+                "babel: $[3] = t4;",
+                "babel: } else {",
+                "babel: t4 = $[3];",
+                "babel: }",
+                "babel: t1 = t4;",
+                "babel: } catch (t2) {",
+                "babel: const e = t2;",
+                "babel: let t3;",
+                "babel: if ($[4] === Symbol.for(\"react.memo_cache_sentinel\")) {",
+                "babel: t3 = <p>{e.message}</p>;",
+                "babel: $[4] = t3;",
+                "babel: } else {",
+                "babel: t3 = $[4];",
+                "babel: }",
+                "babel: t1 = t3;",
+                "babel: }",
+                "babel: const view = t1;",
+                "babel: let t3;",
+                "babel: if ($[5] !== view) {",
+                "babel: t3 = <div>{view}</div>;",
+                "babel: $[5] = view;",
+                "babel: $[6] = t3;",
+                "babel: } else {",
+                "babel: t3 = $[6];",
+                "babel: }",
+                "babel: return t3;"
+            ],
+            "rust_hash": "bae61a079e07ce71"
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/catch-usememo-object.js": {
+        "reason": "The plugin compiles it and memoises the result of the catch body on the sentinel only: the compiler inlines the `useMemo` callback into the hook, and a later render with another error returns the first error's message (checked with React 19.3). The crate does not compile the function (the catch rule of `catch_capture.rs`). Not a version gap.",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [5, 8], "diagnostics": [["Invariant", 10, 40]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [], "notes": [] }
+        },
+        "text": {
+            "rust": [],
+            "babel": [5],
+            "lines": [
+                "babel: import { c as _c } from \"react/compiler-runtime\";",
+                "rust: const result = useMemo(() => {",
+                "rust: try {",
+                "rust: return {",
+                "babel: const $ = _c(5);",
+                "babel: let t0;",
+                "babel: try {",
+                "babel: let t2;",
+                "babel: if ($[0] !== text) {",
+                "babel: t2 = JSON.parse(text);",
+                "babel: $[0] = text;",
+                "babel: $[1] = t2;",
+                "babel: } else {",
+                "babel: t2 = $[1];",
+                "babel: }",
+                "babel: let t3;",
+                "babel: if ($[2] !== t2) {",
+                "babel: t3 = {",
+                "rust: value: JSON.parse(text)",
+                "babel: value: t2",
+                "rust: } catch (e) {",
+                "rust: return {",
+                "babel: $[2] = t2;",
+                "babel: $[3] = t3;",
+                "babel: } else {",
+                "babel: t3 = $[3];",
+                "babel: }",
+                "babel: t0 = t3;",
+                "babel: } catch (t1) {",
+                "babel: const e = t1;",
+                "babel: let t2;",
+                "babel: if ($[4] === Symbol.for(\"react.memo_cache_sentinel\")) {",
+                "babel: t2 = {",
+                "babel: $[4] = t2;",
+                "babel: } else {",
+                "babel: t2 = $[4];",
+                "rust: }, [text]);",
+                "babel: t0 = t2;",
+                "babel: }",
+                "babel: const result = t0;"
+            ],
+            "rust_hash": "2a61396c2b2cfc4e"
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/implicit-arguments.js": {
+        "reason": "The plugin compiles a function that reads the implicit `arguments` object and memoises `Array.from(arguments)` on the sentinel only, so a later render with other arguments shows the first ones. The port does not compile it (`UnsupportedSyntax`). Not a version gap.",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [3, 8], "diagnostics": [["UnsupportedSyntax", 4, 30]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [], "notes": [] }
+        },
+        "text": {
+            "rust": [],
+            "babel": [2],
+            "lines": [
+                "babel: import { c as _c } from \"react/compiler-runtime\";",
+                "rust: const items = Array.from(arguments);",
+                "rust: return <p>{items.join(\",\")}</p>;",
+                "babel: const $ = _c(2);",
+                "babel: let t0;",
+                "babel: if ($[0] === Symbol.for(\"react.memo_cache_sentinel\")) {",
+                "babel: t0 = Array.from(arguments);",
+                "babel: $[0] = t0;",
+                "babel: } else {",
+                "babel: t0 = $[0];",
+                "babel: }",
+                "babel: const items = t0;",
+                "babel: let t1;",
+                "babel: if ($[1] === Symbol.for(\"react.memo_cache_sentinel\")) {",
+                "babel: t1 = <p>{items.join(\",\")}</p>;",
+                "babel: $[1] = t1;",
+                "babel: } else {",
+                "babel: t1 = $[1];",
+                "babel: }",
+                "babel: return t1;"
+            ],
+            "rust_hash": "047e41e3c14eaaf8"
+        }
+    },
+    "e2e-native/fixture/app/location.tsx": {
+        "reason": "The plugin compiles it, and its output is right here (no memo block reads the catch parameter: the catch is in an event handler). The crate does not compile the function all the same (the catch rule of `catch_capture.rs`: a catch parameter used at any depth): the cost of the rule. Not a version gap.",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [5, 16], "diagnostics": [["Invariant", 13, 39]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [], "notes": [] }
+        },
+        "text": {
+            "rust": [],
+            "babel": [5],
+            "lines": [
+                "babel: import { c as _c } from \"react/compiler-runtime\";",
+                "babel: const $ = _c(5);",
+                "rust: const read = async () => {",
+                "rust: try {",
+                "rust: const permission = await One.Location.requestWhenInUsePermission();",
+                "rust: const position = await One.Location.getCurrentPosition();",
+                "rust: setResult(`${permission}:${position.latitude.toFixed(2)},${position.longitude.toFixed(2)}`);",
+                "rust: } catch (error) {",
+                "rust: setResult(`error:${String(error)}`);",
+                "rust: }",
+                "rust: };",
+                "rust: return <View style={{",
+                "rust: flex: 1,",
+                "rust: alignItems: \"center\",",
+                "rust: justifyContent: \"center\",",
+                "rust: gap: 12",
+                "rust: }}>",
+                "rust: <Pressable testID=\"location-button\" role=\"button\" onPress={read}>",
+                "rust: <Text>Read position</Text>",
+                "rust: </Pressable>",
+                "rust: <Text testID=\"location-result\">{result}</Text>",
+                "rust: </View>;",
+                "babel: let t0;",
+                "babel: if ($[0] === Symbol.for(\"react.memo_cache_sentinel\")) {",
+                "babel: t0 = async () => {",
+                "babel: try {",
+                "babel: const permission = await One.Location.requestWhenInUsePermission();",
+                "babel: const position = await One.Location.getCurrentPosition();",
+                "babel: setResult(`${permission}:${position.latitude.toFixed(2)},${position.longitude.toFixed(2)}`);",
+                "babel: } catch (t1) {",
+                "babel: const error = t1;",
+                "babel: setResult(`error:${String(error)}`);",
+                "babel: }",
+                "babel: };",
+                "babel: $[0] = t0;",
+                "babel: } else {",
+                "babel: t0 = $[0];",
+                "babel: }",
+                "babel: const read = t0;",
+                "babel: let t1;",
+                "babel: if ($[1] === Symbol.for(\"react.memo_cache_sentinel\")) {",
+                "babel: t1 = {",
+                "babel: flex: 1,",
+                "babel: alignItems: \"center\",",
+                "babel: justifyContent: \"center\",",
+                "babel: gap: 12",
+                "babel: };",
+                "babel: $[1] = t1;",
+                "babel: } else {",
+                "babel: t1 = $[1];",
+                "babel: }",
+                "babel: let t2;",
+                "babel: if ($[2] === Symbol.for(\"react.memo_cache_sentinel\")) {",
+                "babel: t2 = <Pressable testID=\"location-button\" role=\"button\" onPress={read}><Text>Read position</Text></Pressable>;",
+                "babel: $[2] = t2;",
+                "babel: } else {",
+                "babel: t2 = $[2];",
+                "babel: }",
+                "babel: let t3;",
+                "babel: if ($[3] !== result) {",
+                "babel: t3 = <View style={t1}>{t2}<Text testID=\"location-result\">{result}</Text></View>;",
+                "babel: $[3] = result;",
+                "babel: $[4] = t3;",
+                "babel: } else {",
+                "babel: t3 = $[4];",
+                "babel: }",
+                "babel: return t3;"
+            ],
+            "rust_hash": "5f0f1c2d215a43bf"
+        }
+    }
+}

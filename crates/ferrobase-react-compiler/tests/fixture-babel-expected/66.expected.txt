@@ -1,0 +1,31 @@
+import { c as _c } from "react/compiler-runtime";
+import { useCallback, useMemo } from 'react';
+export function Manual(t0) {
+  const $ = _c(6);
+  const {
+    a,
+    b,
+    onPick
+  } = t0;
+  const sum = a + b;
+  let t1;
+  if ($[0] !== onPick || $[1] !== sum) {
+    t1 = () => onPick(sum);
+    $[0] = onPick;
+    $[1] = sum;
+    $[2] = t1;
+  } else {
+    t1 = $[2];
+  }
+  const pick = t1;
+  let t2;
+  if ($[3] !== pick || $[4] !== sum) {
+    t2 = <button onClick={pick}>{sum}</button>;
+    $[3] = pick;
+    $[4] = sum;
+    $[5] = t2;
+  } else {
+    t2 = $[5];
+  }
+  return t2;
+}

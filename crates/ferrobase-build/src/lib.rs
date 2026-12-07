@@ -1,6 +1,8 @@
 //! Builds with Rolldown, with no Node: the server-code bundle, each package's schema bundle, the web SPA
 //! and the React Native bundle; and the runtime fingerprint of an app binary for each platform.
 mod assets;
+#[cfg(feature = "test-support")]
+pub mod compiler_bounds;
 mod css;
 mod depfix;
 mod diagnostic;
@@ -13,31 +15,35 @@ mod native;
 mod output;
 mod public;
 mod quickjs;
+mod react_compiler;
 mod resolve;
 mod routes;
 mod schema_bundle;
 mod server_bundle;
 mod sources;
+mod syntax;
 mod tailwind;
 mod uniwind;
 mod web;
 
-pub use diagnostic::Diagnostic;
+pub use diagnostic::{Diagnostic, hides_text, printable};
 pub use env::{BuildEnv, PUBLIC_PREFIX, process_environment};
-pub use error::BuildError;
+pub use error::{BuildError, FailedBuild};
 pub use fingerprint::{Fingerprint, NativePackage, fingerprint};
 pub use output::{
-    BuildManifest, BuildOptions, Cancel, FORMAT_VERSION, FileEntry, ManifestError, PIPELINE_VERSION, SourceMaps, read_manifest,
+    BuildManifest, BuildOptions, Cancel, FORMAT_VERSION, FileEntry, ManifestError, PIPELINE_VERSION, ReactCompiler, SourceMaps,
+    read_manifest,
 };
 pub use quickjs::{MEMORY_LIMIT, ScriptError};
+pub use react_compiler::{CompileWatch, FailedFile, FunctionDiagnostic, ReactCompilerReport, SLOW_COMPILE, SkippedFunction};
 pub use routes::{Route, RouteKind, RouteScan, route_table_module, scan_routes};
 pub use schema_bundle::{build_schema_bundle, build_schema_bundle_at};
 pub use server_bundle::build_server_bundle;
-pub use web::{EntryCss, WebOutput, build_web, one_artifact_stub, tailwind_entry_css};
+pub use web::{EntryCss, WebOutput, build_web, build_web_with_report, one_artifact_stub, tailwind_entry_css};
 
 pub use native::{
     BYTECODE_VERSION, Bytecode, HERMES_COMMIT, HERMES_TAG, HermesCompiler, NATIVE_FORMAT_VERSION, NativeManifest, NativeOptions,
-    NativeOutput, Platform, build_native, bytecode_version, read_native_manifest,
+    NativeOutput, Platform, build_native, build_native_with_report, bytecode_version, read_native_manifest,
 };
 
 /// The Tailwind version that uniwind's native path of `app` compiles as (the dependency of uniwind's own
@@ -68,8 +74,11 @@ pub async fn uniwind_native_module_for_tests(app: &std::path::Path, platform: Pl
         fingerprint: None,
         env: BuildEnv::new(),
         cancel: Cancel::new(),
+        react_compiler: ReactCompiler::FromApp,
+        cache: None,
+        watch: CompileWatch::default(),
     };
-    native::bundle_native(app, &options)
+    native::bundle_native(app, &options, &[], &mut error::Collected::default())
         .await?
         .styles
         .ok_or_else(|| BuildError::Uniwind { reason: "the app has no uniwind style module: its package.json does not list uniwind".into() })
@@ -86,13 +95,17 @@ pub fn uniwind_components_for_tests() -> &'static [&'static str] {
 
 /// The requests that uniwind's resolver rules changed and kept in the native build of `app` for `platform` (a bundle
 /// in memory, plain JavaScript, not minified), for the tests of the crate. Both lists are empty when the app does not
-/// list uniwind.
+/// list uniwind. `react_compiler` is the React Compiler option of the build.
 ///
 /// # Errors
 ///
 /// As the native build.
 #[doc(hidden)]
-pub async fn uniwind_resolutions_for_tests(app: &std::path::Path, platform: Platform) -> Result<UniwindResolutions, BuildError> {
+pub async fn uniwind_resolutions_for_tests(
+    app: &std::path::Path,
+    platform: Platform,
+    react_compiler: ReactCompiler,
+) -> Result<UniwindResolutions, BuildError> {
     let options = NativeOptions {
         platform,
         minify: false,
@@ -100,8 +113,11 @@ pub async fn uniwind_resolutions_for_tests(app: &std::path::Path, platform: Plat
         fingerprint: None,
         env: BuildEnv::new(),
         cancel: Cancel::new(),
+        react_compiler,
+        cache: None,
+        watch: CompileWatch::default(),
     };
-    Ok(native::bundle_native(app, &options).await?.uniwind_resolutions)
+    Ok(native::bundle_native(app, &options, &[], &mut error::Collected::default()).await?.uniwind_resolutions)
 }
 
 /// The Lightning CSS AST of `code` as JSON in the form of uniwind's `lightningcss` npm package, as uniwind's native
@@ -148,6 +164,57 @@ pub fn one_patch_drift(builtin_dep_patches_ts: &str, lock: &str) -> Vec<String> 
 #[doc(hidden)]
 pub fn native_module_for_tests(id: &str, code: &str, worklets_version: Option<&str>) -> Result<Option<String>, BuildError> {
     native::module_transforms(id, code, worklets_version, || id.to_string())
+}
+
+/// The transforms of the native build on the source of the module `id` (an absolute path) of the app `app` (a
+/// canonical directory), with the React Compiler step on: the compiler, the codegen of a spec, the Flow strip, the
+/// worklets transform with `worklets_version`; and the step's report. The module text is `None` when no step
+/// changed it. For the tests of the crate.
+///
+/// # Errors
+///
+/// A `BuildError::NativeTransform` of the step that failed, and a `BuildError::Io` when `<app>/packages`
+/// cannot be read.
+#[doc(hidden)]
+pub fn native_source_transforms_for_tests(
+    app: &std::path::Path,
+    id: &str,
+    code: &str,
+    worklets_version: Option<&str>,
+) -> Result<(Option<String>, ReactCompilerReport), BuildError> {
+    let step = react_compiler::Step::new(app, false, react_compiler::Build::Native, None)?;
+    let code = native::source_transforms(Some(&step), id, code, worklets_version, || id.to_string())?;
+    Ok((code, step.finish().0))
+}
+
+/// The compiler stage of the native build alone (the `'worklet'` directives when `worklets_version` is given, then
+/// React Compiler) on the module `id` of the app `app` (a canonical directory), and the step's report. `None` when
+/// the compiler changed nothing. For the tests of the crate.
+///
+/// # Errors
+///
+/// A `BuildError::NativeTransform` of the directive step, and a `BuildError::Io` when `<app>/packages` cannot be
+/// read.
+#[doc(hidden)]
+pub fn native_compile_for_tests(
+    app: &std::path::Path,
+    id: &str,
+    code: &str,
+    worklets_version: Option<&str>,
+) -> Result<(Option<String>, ReactCompilerReport), BuildError> {
+    let step = react_compiler::Step::new(app, false, react_compiler::Build::Native, None)?;
+    let module = native::compile(Some(&step), id, code, worklets_version, || id.to_string())?;
+    Ok((module.map(|module| module.code), step.finish().0))
+}
+
+/// The `'worklet'` directives that the native build writes before React Compiler, for the tests of the crate.
+///
+/// # Errors
+///
+/// A `BuildError::NativeTransform` when `code` does not parse.
+#[doc(hidden)]
+pub fn worklet_directives_for_tests(id: &str, code: &str) -> Result<Option<String>, BuildError> {
+    Ok(native::swc::worklet_directives(id, id, code)?.map(|(marked, _)| marked))
 }
 
 /// The view-config codegen of the native build, for the tests of the crate. `id` names the file in an
@@ -226,4 +293,37 @@ pub fn needs_worklets_for_tests(id: &str, code: &str) -> bool {
 #[doc(hidden)]
 pub fn lower_block_scoping_for_tests(code: &str, minify: bool) -> Result<String, BuildError> {
     native::swc::lower_block_scoping(code, minify)
+}
+
+/// Whether the React Compiler step of a build of `app` compiles the module `id` (an absolute path, as Rolldown
+/// gives it), whose text is read from the file, for the tests of the crate.
+///
+/// # Errors
+///
+/// A `BuildError::AppDir` when `app` cannot be made canonical, and a `BuildError::Io` when the file or
+/// `<app>/packages` cannot be read.
+#[doc(hidden)]
+pub fn react_compiler_wants_for_tests(app: &std::path::Path, id: &str) -> Result<bool, BuildError> {
+    let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
+    let step = react_compiler::Step::new(&app, false, react_compiler::Build::Web, None)?;
+    let file = web::split_query(id).0;
+    let code = std::fs::read_to_string(file).map_err(error::io("read", file))?;
+    Ok(step.wants(id, &code))
+}
+
+/// The options text of the React Compiler step of the native build (`native`) or of the web build, for the tests
+/// of the crate.
+#[doc(hidden)]
+#[must_use]
+pub fn react_compiler_options_for_tests(native: bool) -> String {
+    let build = if native { react_compiler::Build::Native } else { react_compiler::Build::Web };
+    react_compiler::ReactCompilerReport { state: "on".into(), ..Default::default() }.id_text(build)
+}
+
+/// The version of the React Compiler step's code in a cache key (`STEP_VERSION`), for the test that records the hash
+/// of that code for each version.
+#[doc(hidden)]
+#[must_use]
+pub fn react_compiler_step_version_for_tests() -> u32 {
+    react_compiler::cache::STEP_VERSION
 }

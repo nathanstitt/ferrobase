@@ -1,0 +1,26 @@
+import { c as _c } from "react/compiler-runtime";
+// The catch body reassigns its parameter and reads it later: the derived value is inside the memo block, which is
+// tested on the sentinel only.
+export function C(t0) {
+  const $ = _c(1);
+  const {
+    run
+  } = t0;
+  ;
+  try {
+    run();
+  } catch (t1) {
+    let e = t1;
+    e = String(e) + "!";
+    let t2;
+    if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+      const shown = e.toUpperCase();
+      t2 = <p>{shown}</p>;
+      $[0] = t2;
+    } else {
+      t2 = $[0];
+    }
+    return t2;
+  }
+  return null;
+}

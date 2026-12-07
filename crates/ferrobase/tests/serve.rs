@@ -845,6 +845,29 @@ fn serve_stops_on_a_web_build_error_and_names_the_file() {
     }
 }
 
+/// A web build error of `serve` names an import with an escape sequence and a right-to-left override. The `error:`
+/// line has both escaped, and no line of stderr has them raw.
+#[test]
+fn serve_escapes_the_control_and_format_characters_of_a_build_error() {
+    let app = example_copy();
+    let index = std::fs::read_to_string(Path::new(EXAMPLE).join("app/index.tsx")).unwrap();
+    let page = format!("import missingFile from './no\u{1b}[31m\u{202e}-file'\n{index}\nexport const probe = missingFile\n");
+    std::fs::write(app.path().join("app/index.tsx"), page).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let output = ferrobase(&["serve", "--app", app.path().to_str().unwrap(), "--data", data.path().to_str().unwrap(), "--port", "0"])
+        .arg("--insecure-dev-auth")
+        .args(dev_users())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.lines().any(|l| l.starts_with("error: ") && l.contains(r"./no\u{1b}[31m\u{202e}-file")),
+        "no escaped error line in: {stderr}"
+    );
+    assert!(!stderr.contains('\u{1b}') && !stderr.contains('\u{202e}'), "a raw character in: {stderr:?}");
+}
+
 #[test]
 fn build_stops_on_a_web_build_error_and_names_the_file() {
     for (case, page, needles) in broken_index_pages() {
@@ -901,6 +924,101 @@ fn serve_with_source_maps_serves_the_maps_with_the_source_text_of_the_client_mod
     let help = ferrobase(&["serve", "--help"]).output().unwrap();
     let help = String::from_utf8_lossy(&help.stdout);
     assert!(help.contains("--source-maps") && help.contains("public"), "{help}");
+}
+
+/// Starts `serve` of `app` on `data`, waits for its ready line, stops it, and gives its log (stderr).
+fn log_of_a_start(app: &Path, data: &Path) -> String {
+    let mut child = serve_command(app, data).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let ready: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line: {line:?}"));
+    assert_eq!(ready["event"], "ready");
+    child.kill().unwrap();
+    String::from_utf8_lossy(&child.wait_with_output().unwrap().stderr).into_owned()
+}
+
+/// The files below `dir`, at any depth.
+fn files_below(dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(files_below(&path));
+        } else {
+            files.push(path);
+        }
+    }
+    files
+}
+
+/// `serve` builds the web app with the React Compiler cache in `<data>/cache`, logs what the compiler did, and the
+/// next start reads the entries.
+#[test]
+fn serve_fills_the_cache_of_its_data_directory() {
+    let app = tempfile::tempdir().unwrap();
+    copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../ferrobase-build/tests/fixture-react-compiler"), app.path());
+    std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.path().join("node_modules")).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let log = log_of_a_start(app.path(), data.path());
+    let cache = data.path().join("cache");
+    assert_eq!(files_below(&cache.join("react-compiler")).len(), 4, "{log}");
+    assert!(cache.join("CACHEDIR.TAG").is_file());
+    let line = log.lines().find(|l| l.contains("react compiler")).unwrap_or_else(|| panic!("no log line of the compiler: {log}"));
+    for field in ["state=on", "compiled_files=3", "skipped_functions=1", "cache_hits=0", "cache_misses=4"] {
+        assert!(line.contains(field), "{field} is not in: {line}");
+    }
+    let again = log_of_a_start(app.path(), data.path());
+    let line = again.lines().find(|l| l.contains("react compiler")).unwrap_or_else(|| panic!("no log line of the compiler: {again}"));
+    assert!(line.contains("cache_hits=4") && line.contains("cache_misses=0"), "{line}");
+}
+
+/// A copy of the React Compiler fixture of the build crate in `app`, with the example's `node_modules`.
+fn compiler_app_in(app: &Path) {
+    copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../ferrobase-build/tests/fixture-react-compiler"), app);
+    std::os::unix::fs::symlink(Path::new(EXAMPLE).join("node_modules").canonicalize().unwrap(), app.join("node_modules")).unwrap();
+}
+
+/// The `WARN` lines of a log.
+fn warnings_of(log: &str) -> Vec<&str> {
+    log.lines().filter(|l| l.contains(" WARN ")).collect()
+}
+
+/// Asserts that `log` has one warning, the refused cache with its code and its reason, and that the build ran with
+/// no cache (the compiler on, no entry read or written).
+fn assert_one_cache_warning(log: &str, reason: &str) {
+    let warnings = warnings_of(log);
+    assert_eq!(warnings.len(), 1, "{log}");
+    assert!(warnings[0].contains("code=cache_dir_invalid") && warnings[0].contains(reason), "{log}");
+    let line = log.lines().find(|l| l.contains("react compiler")).unwrap_or_else(|| panic!("no log line of the compiler: {log}"));
+    for field in ["state=on", "compiled_files=3", "cache_hits=0", "cache_misses=0"] {
+        assert!(line.contains(field), "{field} is not in: {line}");
+    }
+}
+
+/// A file at `<data>/cache` does not stop `serve`: one warning, and the build runs with no cache.
+#[test]
+fn serve_starts_with_no_cache_when_a_file_is_at_the_cache_place() {
+    let app = tempfile::tempdir().unwrap();
+    compiler_app_in(app.path());
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(data.path().join("cache"), "a file").unwrap();
+    let log = log_of_a_start(app.path(), data.path());
+    assert_one_cache_warning(&log, "it is a file, not a directory");
+    assert_eq!(std::fs::read_to_string(data.path().join("cache")).unwrap(), "a file");
+}
+
+/// A data directory whose `cache` is a place that the cache check refuses and the output check does not (the app
+/// directory itself: `--app <dir>/cache --data <dir>`) does not stop `serve`: one warning, and the build runs with no
+/// cache, so nothing is written into the app. (A data directory inside a source directory of the app, as `public/`
+/// or `node_modules/`, is refused for the web output `<data>/web` before the cache, as before the cache existed.)
+#[test]
+fn serve_starts_with_no_cache_when_the_cache_place_is_refused() {
+    let data = tempfile::tempdir().unwrap();
+    let app = data.path().join("cache");
+    compiler_app_in(&app);
+    let log = log_of_a_start(&app, data.path());
+    assert_one_cache_warning(&log, "it is the app directory or around it");
+    assert!(!app.join("react-compiler").exists() && !app.join("CACHEDIR.TAG").exists(), "{log}");
 }
 
 /// The `ready` of a `hello` from alice.

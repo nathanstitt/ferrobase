@@ -342,13 +342,18 @@ fn read_app_file(app: &Path, import: &str, path: &Path) -> Result<(PathBuf, Vec<
 }
 
 /// Each file below the app directory `dir` (links followed), by its path in the app, sorted, with its
-/// bytes. Skipped: [`MACHINE`] names, hidden names (no native build reads a dot-file of these directories)
-/// and `node_modules` (the read rule refuses it). A `build/` directory is not skipped: here it is the app's
+/// bytes. Skipped: [`MACHINE`] names, hidden names (no native build reads a dot-file of these directories),
+/// `node_modules` (the read rule refuses it) and a tagged cache directory (`CACHEDIR.TAG`: the React Compiler
+/// cache, whose entries change with each build). A `build/` directory is not skipped: here it is the app's
 /// source. Each file is read under the read rule of the web build.
 fn app_tree(app: &Path, import: &str, dir: &Path) -> Result<Vec<(String, Vec<u8>)>, BuildError> {
     let walker = walkdir::WalkDir::new(dir).follow_links(true).into_iter().filter_entry(|entry| {
         let name = entry.file_name().to_string_lossy();
-        entry.depth() == 0 || (!MACHINE.contains(&name.as_ref()) && name != "node_modules" && !name.starts_with('.'))
+        entry.depth() == 0
+            || (!MACHINE.contains(&name.as_ref())
+                && name != "node_modules"
+                && !name.starts_with('.')
+                && !(entry.file_type().is_dir() && crate::react_compiler::cache::is_tagged(entry.path())))
     });
     let mut files = vec![];
     for entry in walker {

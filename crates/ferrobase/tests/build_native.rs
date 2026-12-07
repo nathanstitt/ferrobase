@@ -302,3 +302,143 @@ fn a_signal_stops_the_build_and_leaves_no_temporary_compiler() {
         assert!(!out.exists(), "SIG{signal}: an interrupted build wrote its output");
     }
 }
+
+/// A copy of the React Compiler fixture of the build crate in `work/app`, with the example's `node_modules`. The
+/// compiler changes 3 of its files and reads 1 that it does not change.
+fn compiler_fixture(work: &Path) -> PathBuf {
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+    let app = work.join("app");
+    copy(&repo_root().join("crates/ferrobase-build/tests/fixture-react-compiler"), &app);
+    let modules = repo_root().join("example/node_modules").canonicalize().expect("run `pnpm install --frozen-lockfile` in example/");
+    std::os::unix::fs::symlink(modules, app.join("node_modules")).unwrap();
+    app
+}
+
+/// `build-native --platform ios --plain-js --json` with more arguments, which must succeed: its JSON.
+fn built_plain(app: &Path, out: &Path, more: &[&str]) -> Value {
+    let output = build_native(app, out, &[&["--platform", "ios", "--plain-js", "--json"], more].concat());
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    json(&output)
+}
+
+#[test]
+fn the_json_has_the_react_compiler_report() {
+    let work = tempfile::tempdir().unwrap();
+    let app = compiler_fixture(work.path());
+    let value = built_plain(&app, &work.path().join("native"), &[]);
+    let report = &value["reactCompiler"];
+    assert_eq!(report["state"], "on", "{value}");
+    assert_eq!(report["compiledFiles"], 3, "{value}");
+    assert_eq!(report["skipped"][0]["file"], "app/memo.tsx", "{value}");
+    assert!(report.get("omittedSkipped").is_none(), "{value}");
+    // Without --json: the counts on stderr, the output path alone on stdout.
+    let out = work.path().join("text");
+    let output = build_native(&app, &out, &["--platform", "ios", "--plain-js"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), format!("{}\n", out.display()));
+    let text = stderr(&output);
+    assert!(text.lines().any(|l| l == "React Compiler: 3 files compiled, 1 unchanged, 0 failed, 1 functions not compiled"), "{text}");
+}
+
+#[test]
+fn no_react_compiler_changes_the_bundle_id() {
+    let work = tempfile::tempdir().unwrap();
+    let app = compiler_fixture(work.path());
+    let on = built_plain(&app, &work.path().join("on"), &[]);
+    let off = built_plain(&app, &work.path().join("off"), &["--no-react-compiler"]);
+    assert_eq!(on["reactCompiler"]["state"], "on", "{on}");
+    assert_eq!(off["reactCompiler"]["state"], "off (option)", "{off}");
+    assert_ne!(on["bundleId"], off["bundleId"]);
+    let text = build_native(&app, &work.path().join("off-text"), &["--platform", "ios", "--plain-js", "--no-react-compiler"]);
+    assert_eq!(text.status.code(), Some(0), "{}", stderr(&text));
+    assert!(!stderr(&text).contains("React Compiler"), "{}", stderr(&text));
+}
+
+#[test]
+fn the_cache_flag_fills_the_cache_and_the_second_build_reads_it() {
+    let work = tempfile::tempdir().unwrap();
+    let app = compiler_fixture(work.path());
+    let cache = work.path().join("c");
+    let cache = cache.to_str().unwrap();
+    let out = work.path().join("native");
+    let counts = |value: &Value| (value["reactCompiler"]["cacheHits"].as_u64(), value["reactCompiler"]["cacheMisses"].as_u64());
+    let cold = built_plain(&app, &out, &["--cache", cache]);
+    assert_eq!(counts(&cold), (Some(0), Some(4)), "{cold}");
+    let warm = built_plain(&app, &out, &["--cache", cache]);
+    assert_eq!(counts(&warm), (Some(4), Some(0)), "{warm}");
+    assert_eq!(cold["bundleId"], warm["bundleId"]);
+    let strip = |mut value: Value| {
+        let report = value["reactCompiler"].as_object_mut().unwrap();
+        report.remove("cacheHits").unwrap();
+        report.remove("cacheMisses").unwrap();
+        value
+    };
+    assert_eq!(strip(cold), strip(warm));
+}
+
+/// With the compiler off, by the flag or by the key of `package.json`, the build does not touch the `--cache`
+/// directory: it does not check it, create it or tag it. With both, the state is the one of the flag.
+#[test]
+fn with_the_compiler_off_the_cache_is_not_touched() {
+    let work = tempfile::tempdir().unwrap();
+    let app = compiler_fixture(work.path());
+    let out = work.path().join("native");
+    // A file is a place that the build refuses with the compiler on.
+    let file = work.path().join("file");
+    std::fs::write(&file, "not a directory").unwrap();
+    let file = file.to_str().unwrap();
+    let refused = build_native(&app, &out, &["--platform", "ios", "--plain-js", "--json", "--cache", file]);
+    assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+    assert_eq!(json(&refused)["error"]["code"], "cache_dir_invalid", "{}", stdout(&refused));
+    let new = work.path().join("new");
+    let new = new.to_str().unwrap();
+    for cache in [file, new] {
+        let off = built_plain(&app, &out, &["--no-react-compiler", "--cache", cache]);
+        assert_eq!(off["reactCompiler"]["state"], "off (option)", "{off}");
+    }
+    assert!(!work.path().join("new").exists());
+    let package = app.join("package.json");
+    let mut value: Value = serde_json::from_str(&std::fs::read_to_string(&package).unwrap()).unwrap();
+    value["ferrobase"] = serde_json::json!({ "reactCompiler": false });
+    std::fs::write(&package, value.to_string()).unwrap();
+    for cache in [file, new] {
+        let off = built_plain(&app, &out, &["--cache", cache]);
+        assert_eq!(off["reactCompiler"]["state"], "off (package.json)", "{off}");
+    }
+    assert!(!work.path().join("new").exists());
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "not a directory");
+    let both = built_plain(&app, &out, &["--no-react-compiler"]);
+    assert_eq!(both["reactCompiler"]["state"], "off (option)", "{both}");
+}
+
+/// A bundle step that fails after React Compiler ran keeps the report and the warnings in the JSON error.
+#[test]
+fn a_failed_build_keeps_the_react_compiler_report_and_the_warnings() {
+    let work = tempfile::tempdir().unwrap();
+    let app = compiler_fixture(work.path());
+    std::fs::write(app.join("app/index.tsx"), "export default function Home() {\n    return <View>\n}\n").unwrap();
+    let out = work.path().join("native");
+    let output = build_native(&app, &out, &["--platform", "ios", "--plain-js", "--json"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(!out.exists());
+    let value = json(&output);
+    assert_eq!(value["error"]["file"], "app/index.tsx", "{value}");
+    let report = &value["reactCompiler"];
+    assert_eq!(report["state"], "on", "{value}");
+    assert_eq!(report["failedFiles"], 1, "{value}");
+    assert_eq!(report["failed"][0]["file"], "app/index.tsx", "{value}");
+    assert_eq!(report["skipped"][0]["file"], "app/memo.tsx", "{value}");
+    let warnings = value["warnings"].as_array().unwrap_or_else(|| panic!("no warnings: {value}"));
+    assert!(warnings.iter().any(|w| w["code"] == "react_compiler_failed" && w["file"] == "app/index.tsx"), "{value}");
+}

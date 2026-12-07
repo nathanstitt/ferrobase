@@ -1,0 +1,50 @@
+[package]
+name = "ferrobase-react-compiler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+# `compile_without_catch_rule_for_tests`: the compile with the catch rule off, for the guard of stale catch values.
+test-support = []
+
+[dependencies]
+# React Compiler (a Rust port), vendored from Oxc 0.158.0: the crates.io release (0.143.0) gives no source
+# places inside a compiled function. See vendor/oxc_react_compiler/VENDORED.md.
+oxc_react_compiler = { path = "../../vendor/oxc_react_compiler" }
+# The Oxc version of the compiler, which is the Oxc version of Rolldown. This crate still takes text and gives
+# text, so that the build does not depend on the compiler's syntax tree.
+oxc_allocator = "=0.158.0"
+oxc_parser = "=0.158.0"
+oxc_semantic = "=0.158.0"
+oxc_codegen = { version = "=0.158.0", features = ["sourcemap"] }
+oxc_span = "=0.158.0"
+# The program's compile candidates (a copy of the port's discovery), to group the diagnostics by function.
+oxc_ast = "=0.158.0"
+# The type of the compiler's diagnostics.
+oxc_diagnostics = "=0.158.0"
+# Finds the compiled functions in the output's syntax tree (the compiler already needs this crate).
+oxc_ast_visit = "=0.158.0"
+
+[dev-dependencies]
+ferrobase-react-compiler = { path = ".", features = ["test-support"] }
+serde_json = { workspace = true }
+# The hash of the vendored crate (tests/vendored.rs).
+sha2 = { workspace = true }
+# The walk of a large app (examples/corpus.rs) and the trees of its tests.
+walkdir = { workspace = true }
+tempfile = { workspace = true }
+
+# The local run on a large app. `cargo test` also runs its unit tests.
+[[example]]
+name = "corpus"
+test = true
+
+# The stack test runs its tries in child processes of its own program, so it has its own `main`.
+[[test]]
+name = "stack"
+harness = false
+
+[lints]
+workspace = true

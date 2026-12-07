@@ -50,13 +50,21 @@ swc_ecma_transforms_base.workspace = true
 swc_ecma_transforms_typescript.workspace = true
 swc_ecma_transforms_compat.workspace = true
 swc_ecma_visit.workspace = true
+# React Compiler for one file (vendored from Oxc 0.158.0, the Oxc version of Rolldown). Only text crosses its interface.
+ferrobase-react-compiler = { path = "../ferrobase-react-compiler" }
+# Rolldown's source map type (its version): the map of the compiler's output goes to Rolldown in this form.
+oxc_sourcemap.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# The error numbers of a file system with no lock support (`EOPNOTSUPP`, `ENOTSUP`, `ENOLCK`) for the React Compiler
+# cache: they differ between systems, and std gives no kind for them (version of Cargo.lock).
+libc = "=0.2.191"
 
 [dev-dependencies]
 ferrobase-build = { path = ".", features = ["test-support"] }
 # The in-process incremental build of the rolldown crate (`Bundler::incremental_write`) is behind this feature.
 rolldown = { workspace = true, features = ["experimental"] }
 oxc = { workspace = true, features = ["semantic", "transformer", "codegen"] }
-oxc_sourcemap.workspace = true
 # `test_id`: the fixed ULIDs of the test rows.
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 ferrobase-js = { path = "../ferrobase-js" }

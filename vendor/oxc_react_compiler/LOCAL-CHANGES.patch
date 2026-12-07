@@ -1,0 +1,118 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 9405fb9..c0a4a96 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -30,6 +30,10 @@ pub use crate::options::{
+     PanicThreshold, PluginOptions,
+ };
+ pub use crate::react_compiler_hir::Effect;
++pub use crate::react_compiler_inference::infer_mutation_aliasing_effects::next_value_id; // ferrobase: local change, see VENDORED.md
++pub use crate::react_compiler_hir::object_shape::shape_counter; // ferrobase: local change, see VENDORED.md
++pub use crate::react_compiler_validation::validate_no_ref_access_in_render::ref_id_counter; // ferrobase: local change, see VENDORED.md
++pub use crate::react_compiler_reactive_scopes::visitors::hir_function_walks; // ferrobase: local change, see VENDORED.md
+ pub use crate::react_compiler_hir::environment_config::{
+     EnvironmentConfig, ExhaustiveEffectDepsMode, ExternalFunctionConfig, HookConfig,
+     InstrumentationConfig,
+diff --git a/src/react_compiler_hir/object_shape.rs b/src/react_compiler_hir/object_shape.rs
+index 7552348..8977868 100644
+--- a/src/react_compiler_hir/object_shape.rs
++++ b/src/react_compiler_hir/object_shape.rs
+@@ -13,6 +13,8 @@ use std::fmt::Display;
+ use std::fmt::Formatter;
+ use std::fmt::Result as FmtResult;
+ use std::sync::atomic::{AtomicU32, Ordering};
++static COUNTER: AtomicU32 = AtomicU32::new(0); // ferrobase: local change, see VENDORED.md
++pub fn shape_counter() -> u32 { COUNTER.load(Ordering::Relaxed) } // ferrobase: local change, see VENDORED.md
+
+ use oxc_allocator::Allocator;
+ use oxc_str::{Ident, IdentHashMap, format_ident, static_ident};
+@@ -195,7 +197,7 @@ impl<'a> ShapeRegistry<'a> {
+     /// The counter is process-global so ids stay unique across the static base
+     /// build and every per-compilation registry.
+     fn next_anon_id(&self) -> Ident<'a> {
+-        static COUNTER: AtomicU32 = AtomicU32::new(0);
++        // ferrobase: local change, see VENDORED.md (the static COUNTER of this line is now at the module's start)
+         let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+         match self.allocator {
+             Some(allocator) => format_ident!(allocator, "<generated_{id}>"),
+diff --git a/src/react_compiler_inference/infer_mutation_aliasing_effects.rs b/src/react_compiler_inference/infer_mutation_aliasing_effects.rs
+index 3a242c5..25afb10 100644
+--- a/src/react_compiler_inference/infer_mutation_aliasing_effects.rs
++++ b/src/react_compiler_inference/infer_mutation_aliasing_effects.rs
+@@ -282,6 +282,7 @@ struct ValueId(u32);
+ use std::sync::atomic::AtomicU32;
+ use std::sync::atomic::Ordering;
+ static NEXT_VALUE_ID: AtomicU32 = AtomicU32::new(1);
++pub fn next_value_id() -> u32 { NEXT_VALUE_ID.load(Ordering::Relaxed) } // ferrobase: local change, see VENDORED.md
+
+ impl ValueId {
+     fn new() -> Self {
+diff --git a/src/react_compiler_reactive_scopes/rename_variables.rs b/src/react_compiler_reactive_scopes/rename_variables.rs
+index d3509e4..d8ecc7c 100644
+--- a/src/react_compiler_reactive_scopes/rename_variables.rs
++++ b/src/react_compiler_reactive_scopes/rename_variables.rs
+@@ -42,6 +42,7 @@ struct Scopes<'a> {
+     stack: Vec<IdentHashMap<'a, DeclarationId>>,
+     globals: IdentHashSet<'a>,
+     names: IdentHashSet<'a>,
++    walked: rustc_hash::FxHashSet<FunctionId>, // ferrobase: local change, see VENDORED.md
+ }
+
+ impl<'a> Scopes<'a> {
+@@ -51,6 +52,7 @@ impl<'a> Scopes<'a> {
+             stack: vec![IdentHashMap::default()],
+             globals,
+             names: IdentHashSet::default(),
++            walked: rustc_hash::FxHashSet::default(), // ferrobase: local change, see VENDORED.md
+         }
+     }
+
+@@ -135,6 +137,8 @@ impl<'a, 'e> ReactiveFunctionVisitor<'a> for Visitor<'a, 'e> {
+         self.env
+     }
+
++    // `visit_value` and the default walk both reach each inner function, and a second walk names nothing (each name is in `seen`): walk it once. // ferrobase: local change, see VENDORED.md
++    fn should_walk_hir_function(&self, func_id: FunctionId, state: &mut Scopes<'a>) -> bool { state.walked.insert(func_id) } // ferrobase: local change, see VENDORED.md
+     /// TS: `visitParam(place, state) { state.visit(place.identifier) }`
+     fn visit_param(&self, place: &Place, state: &mut Scopes<'a>) {
+         state.visit_identifier(place.identifier, self.env);
+diff --git a/src/react_compiler_reactive_scopes/visitors.rs b/src/react_compiler_reactive_scopes/visitors.rs
+index d0cfc0f..466b332 100644
+--- a/src/react_compiler_reactive_scopes/visitors.rs
++++ b/src/react_compiler_reactive_scopes/visitors.rs
+@@ -19,6 +19,8 @@ use crate::react_compiler_hir::{
+     ReactiveTerminal, ReactiveTerminalStatement, ReactiveValue, environment::Environment,
+ };
+
++thread_local! { static HIR_FUNCTION_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; } // ferrobase: local change, see VENDORED.md
++pub fn hir_function_walks() -> u64 { HIR_FUNCTION_WALKS.with(std::cell::Cell::get) } // ferrobase: local change, see VENDORED.md
+ // =============================================================================
+ // ReactiveFunctionVisitor trait
+ // =============================================================================
+@@ -45,10 +47,14 @@ pub trait ReactiveFunctionVisitor<'a> {
+
+     fn visit_param(&self, _place: &Place, _state: &mut Self::State) {}
+
++    /// Whether `visit_hir_function` walks `func_id`; a visitor that reaches one function on two paths walks it once. // ferrobase: local change, see VENDORED.md
++    fn should_walk_hir_function(&self, _func_id: FunctionId, _state: &mut Self::State) -> bool { true } // ferrobase: local change, see VENDORED.md
+     /// Walk an inner HIR function, visiting params, instructions (with lvalues,
+     /// value-lvalues, operands, and nested functions), and terminal operands.
+     /// TS: `visitHirFunction`
+     fn visit_hir_function(&self, func_id: FunctionId, state: &mut Self::State) {
++        if !self.should_walk_hir_function(func_id, state) { return; } // ferrobase: local change, see VENDORED.md
++        HIR_FUNCTION_WALKS.with(|walks| walks.set(walks.get() + 1)); // ferrobase: local change, see VENDORED.md
+         let inner_func = &self.env().functions[func_id];
+         for param in &inner_func.params {
+             let place = match param {
+diff --git a/src/react_compiler_validation/validate_no_ref_access_in_render.rs b/src/react_compiler_validation/validate_no_ref_access_in_render.rs
+index 2b516a1..120c5b0 100644
+--- a/src/react_compiler_validation/validate_no_ref_access_in_render.rs
++++ b/src/react_compiler_validation/validate_no_ref_access_in_render.rs
+@@ -26,6 +26,7 @@ oxc_index::define_nonmax_u32_index_type! {
+ }
+
+ static REF_ID_COUNTER: AtomicU32 = AtomicU32::new(0);
++pub fn ref_id_counter() -> u32 { REF_ID_COUNTER.load(Ordering::Relaxed) } // ferrobase: local change, see VENDORED.md
+
+ fn next_ref_id() -> RefId {
+     RefId::from_usize(REF_ID_COUNTER.fetch_add(1, Ordering::Relaxed) as usize)

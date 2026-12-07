@@ -186,7 +186,12 @@ async fn send(entry: &Entry, headers: &HeaderMap, head: bool) -> Response {
             Content::Disk(path) => match read_checked(path, entry).await {
                 Ok(bytes) => bytes,
                 Err(reason) => {
-                    tracing::error!(path = %path.display(), %reason, "a file of the build changed after the start");
+                    // The path is a file name of the build's manifest, and the reason can quote it.
+                    tracing::error!(
+                        path = %crate::build_command::printable(&path.display().to_string()),
+                        reason = %crate::build_command::printable(&reason),
+                        "a file of the build changed after the start"
+                    );
                     return server_error();
                 }
             },

@@ -970,7 +970,9 @@ dependencies = [
  "ferrobase-build",
  "ferrobase-data",
  "ferrobase-js",
+ "ferrobase-react-compiler",
  "getrandom 0.3.4",
+ "libc",
  "lightningcss",
  "oxc",
  "oxc_resolver",
@@ -1043,6 +1045,26 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tracing",
+]
+
+[[package]]
+name = "ferrobase-react-compiler"
+version = "0.0.1"
+dependencies = [
+ "ferrobase-react-compiler",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_codegen",
+ "oxc_diagnostics",
+ "oxc_parser",
+ "oxc_react_compiler",
+ "oxc_semantic",
+ "oxc_span",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "walkdir",
 ]
 
 [[package]]
@@ -2411,6 +2433,27 @@ dependencies = [
  "oxc_syntax",
  "rustc-hash",
  "seq-macro",
+]
+
+[[package]]
+name = "oxc_react_compiler"
+version = "0.143.0"
+dependencies = [
+ "cow-utils",
+ "indexmap",
+ "lazy-regex",
+ "oxc_allocator",
+ "oxc_ast",
+ "oxc_ast_visit",
+ "oxc_diagnostics",
+ "oxc_ecmascript",
+ "oxc_index",
+ "oxc_semantic",
+ "oxc_span",
+ "oxc_str",
+ "oxc_syntax",
+ "rustc-hash",
+ "smallvec",
 ]
 
 [[package]]

@@ -6,7 +6,8 @@
 #   JAVA_HOME=<JDK 17> e2e-native/run.sh ios
 #   JAVA_HOME=<JDK 17> ANDROID_HOME=<Android SDK> e2e-native/run.sh android
 #   e2e-native/run.sh ios smoke gesture        only these flows (names below)
-# Flows: smoke native-views gesture styled assets depfix location deep-link q6 (q6 = the 13 uniwind steps).
+# Flows: smoke native-views gesture styled assets depfix memo worklet location deep-link q6 (q6 = the 13 uniwind
+# steps; memo = the React Compiler lab page with the compiler on, then with the compiler off).
 # Needs: Maestro (on PATH or in ~/.maestro/bin), python3, cargo (the caller's CARGO_HOME), the fixture's
 # node_modules (`pnpm install --frozen-lockfile` in e2e-native/fixture), and the release binary of
 # e2e-native/build-binaries.sh <platform>. Device: lib/ios.sh and lib/android.sh (environment variables there).
@@ -17,6 +18,8 @@
 #     environment than TMPDIR and FERROBASE_PUBLIC_E2E_NONCE (it stops when node, bun, deno, npm, npx or pnpm is on
 #     that PATH): no Node in the build. The nonce is new for each run; the build inlines it into the bundle's code,
 #     and the app logs it in its start line: so the checks prove that the running app executes THIS run's bundle.
+#     It runs `build-native` two times: with React Compiler on (the bundle of every step) and with
+#     `--no-react-compiler` (the bundle of the step memo-off only). The JSON of each build must show its state.
 #  3. Stale check of the binary: the binary and its record (bin/<binary>.record, written by build-binaries.sh,
 #     lib/record.sh) must exist, and the record must equal the one of this run's build: the fingerprint (the native
 #     side) and, on Android, the path and SHA-256 of each drawable-*/ and raw/ file (resources of the APK). Also the
@@ -27,7 +30,8 @@
 #     byte, the iOS assets by hash, the manifest id by value. The manifest id alone does not prove the bundle (the
 #     runner writes it); the nonce of the start line does.
 #  5. Starts the device from the command line with no window when none runs (and shuts it down at the end), installs
-#     the copy clean, writes a begin marker into the device log, and runs the flows.
+#     the copy clean, writes a begin marker into the device log, and runs the flows. The flow memo installs the copy
+#     with the bundle of the compiler off for its step memo-off, and then the first copy again.
 # Each flow ends with a mark (maestro/mark.yaml): the app writes `[fixture] mark <n>` after every line of the step and
 # before it shows `mark:<n>`. After the flow, the runner writes its own end marker into the device log and then reads
 # the log: iOS from the simulator's log store with `log show`, which ends by itself (the app's lines are console.error,
@@ -85,14 +89,15 @@ expected_checks() {
         q6-open) echo 42 ;;
         q6-ocean) echo 8 ;;
         q6-sunset | q6-landscape) echo 7 ;;
+        memo | memo-off | worklet) echo 8 ;;
         *) echo 0 ;;
     esac
 }
-ALL_FLOWS=(smoke native-views gesture styled assets depfix location deep-link q6)
-EXPECTED_STEPS_ALL=21
-# 5 checks before the device (bytecode, native.json, warnings, binary record, the copy), 171 of the 21 steps, 3 of
-# the whole log, 1 that steps ran.
-EXPECTED_CHECKS_ALL=180
+ALL_FLOWS=(smoke native-views gesture styled assets depfix memo worklet location deep-link q6)
+EXPECTED_STEPS_ALL=24
+# 8 checks before the device (bytecode, native.json, warnings, React Compiler on, the build with the compiler off,
+# binary record, the copy, the copy with the compiler off), 198 of the 24 steps, 3 of the whole log, 1 that steps ran.
+EXPECTED_CHECKS_ALL=210
 
 rm -rf "$RUN"
 mkdir -p "$RUN/steps"
@@ -163,6 +168,40 @@ echo "fingerprint $RV, bundle id $BUNDLE_ID, bytecode $BYTECODE, nonce $NONCE"
 [ "$WARNINGS" = "$(sort <<< "$EXPECTED_WARNINGS")" ] \
     && record ok "build-native: only the expected warnings ($(tr '\n' ';' <<< "$WARNINGS"))" \
     || record FAIL "build-native warnings: '$(tr '\n' ';' <<< "$WARNINGS")' (want '$(tr '\n' ';' <<< "$EXPECTED_WARNINGS")'; see $RUN/build.err)"
+# The second bundle, for the step memo-off: the same sources, nonce and fingerprint, with React Compiler off.
+"${BUILD_ENV[@]}" "$FB" build-native --app "$FIXTURE" --platform "$PLATFORM" --out "$RUN/bundle-off" \
+    --fingerprint "$RV" --no-react-compiler --json > "$RUN/build-off.json" 2> "$RUN/build-off.err" \
+    || fail_setup "ferrobase build-native --no-react-compiler failed: $(grep -E '^error' "$RUN/build-off.err" | head -5)"
+# Two lines: the result of the check of each build's React Compiler report (`ok <text>` or `FAIL <text>`), then the
+# bundle id of the build with the compiler off. With the compiler on, the compiler skips exactly three functions:
+# Violator of the lab page (it breaks a rule of React on purpose), Home (a dynamic import) and Q6 (a ref in render).
+# So the components of app/worklet.tsx and the other parents of the lab page are compiled.
+COMPILER_FACTS=$(python3 -I - "$RUN/build.json" "$RUN/build-off.json" <<'PY'
+import json, sys
+on, off = (json.load(open(path)) for path in sys.argv[1:])
+report, off_report = on['reactCompiler'], off['reactCompiler']
+skipped = sorted((s['file'], s.get('name')) for s in report['skipped'])
+want = [('app/index.tsx', 'Home'), ('app/memo.tsx', 'Violator'), ('app/q6.tsx', 'Q6')]
+if report['state'] == 'on' and report['compiledFiles'] > 0 and report['failedFiles'] == 0 and skipped == want:
+    print(f"ok build-native: React Compiler on, {report['compiledFiles']} files, skipped {skipped}")
+else:
+    print(f"FAIL build-native: React Compiler state {report['state']!r}, {report['compiledFiles']} files, "
+          f"{report['failedFiles']} failed, skipped {skipped} (want on, more than 0, 0, {want})")
+warnings = lambda result: sorted((w['code'], w.get('file')) for w in result['warnings'])
+if off_report['state'] == 'off (option)' and off_report['compiledFiles'] == 0 and off['bundleId'] != on['bundleId'] \
+        and warnings(off) == warnings(on):
+    print(f"ok build-native --no-react-compiler: React Compiler off (option), bundle id {off['bundleId']}")
+else:
+    print(f"FAIL build-native --no-react-compiler: state {off_report['state']!r}, {off_report['compiledFiles']} files, "
+          f"bundle id {off['bundleId']} (on: {on['bundleId']}), warnings {warnings(off)} (on: {warnings(on)})")
+print(off['bundleId'])
+PY
+) || fail_setup "cannot read the React Compiler reports of $RUN/build.json and $RUN/build-off.json"
+for line in 1 2; do
+    fact=$(sed -n "${line}p" <<< "$COMPILER_FACTS")
+    record "${fact%% *}" "${fact#* }"
+done
+OFF_BUNDLE_ID=$(sed -n 3p <<< "$COMPILER_FACTS")
 
 echo "== the release binary"
 BINARY_RV=$(binary_runtime_version) || fail_setup "cannot read the runtime version of $BINARY"
@@ -178,10 +217,14 @@ fi
     || fail_setup "the release binary is stale: its runtime version is $BINARY_RV, the fingerprint of the sources is $RV; run e2e-native/build-binaries.sh $PLATFORM"
 record ok "the binary record equals this build's (fingerprint $RV$([ "$PLATFORM" = android ] && echo ", $(grep -c '^asset ' "$RUN/binary.record") assets"))"
 # prepare_binary checks each of its steps itself: in a `||` or `!` context, `set -e` does not act inside a function.
-if ! prepare_binary "$RUN/bundle" "$BUNDLE_ID" > "$RUN/prepare.log" 2>&1; then
+if ! prepare_binary "$RUN/bundle" "$BUNDLE_ID" "$RUN/copy" > "$RUN/prepare.log" 2>&1; then
     fail_setup "the copy of the binary failed: $(tail -3 "$RUN/prepare.log" | tr '\n' ' ') (see $RUN/prepare.log)"
 fi
 record ok "the copy holds this run's bundle.hbc (byte for byte), its assets and the bundle id $BUNDLE_ID"
+if ! prepare_binary "$RUN/bundle-off" "$OFF_BUNDLE_ID" "$RUN/copy-off" > "$RUN/prepare-off.log" 2>&1; then
+    fail_setup "the copy of the binary with the compiler off failed: $(tail -3 "$RUN/prepare-off.log" | tr '\n' ' ') (see $RUN/prepare-off.log)"
+fi
+record ok "the copy with the compiler off holds its bundle.hbc (byte for byte), its assets and the bundle id $OFF_BUNDLE_ID"
 
 echo "== device"
 cleanup() {
@@ -197,7 +240,7 @@ device_start
 echo "device $DEVICE (started by this run: $STARTED_DEVICE)"
 appearance light
 orientation_prepare
-install_clean
+install_clean "$RUN/copy"
 # The app's log is read after each step. iOS: from the simulator's log store, by `log show`, which ends by itself (no
 # line can be lost to a stream that was not yet reading, and nothing waits). Android: Maestro clears the log
 # buffers during a flow, so a logcat reader runs for the whole run (lib/android.sh) and the read waits for the end
@@ -210,7 +253,13 @@ PREV_MARKER="e2e-runner begin $NONCE"
 PREV_TIME=$(date '+%Y-%m-%d %H:%M:%S')
 runner_log "begin $NONCE" > /dev/null || fail_setup "cannot write the runner's begin marker to the device log"
 
-START_LINE="^\\[fixture\\] start updateId=$BUNDLE_ID embedded=true runtimeVersion=$RV hbc=99 nonce=$NONCE\$"
+start_line() { # start_line <bundle id>: the start line of a launch of that bundle (a regex)
+    echo "^\\[fixture\\] start updateId=$1 embedded=true runtimeVersion=$RV hbc=99 nonce=$NONCE\$"
+}
+# The start line of a step that launches the app: of the installed copy (memo_steps changes it for memo-off).
+START_LINE=$(start_line "$BUNDLE_ID")
+# Every start line of the run is one of the two bundles'.
+ANY_START_LINE=$(start_line "($BUNDLE_ID|$OFF_BUNDLE_ID)")
 MARK=0
 LAUNCHES=0
 STEPS_RUN=0
@@ -367,6 +416,31 @@ assets_step() {
     step assets assets 1 -- "${checks[@]}"
 }
 
+# The lab page of React Compiler (docs/plans/2026-12-06-build-react-compiler.md, D14) in the bundle of the compiler
+# on, then in the bundle of the compiler off. Only the compiled parent changes its numbers: on, React does not
+# render its child with equal props again. The parents with "use no memo" and with a broken rule are not compiled in
+# the two bundles.
+memo_steps() {
+    local same=('line:^\[fixture\] memo opted-out fixed=4 changing=4$' 'line:^\[fixture\] memo violator fixed=4 changing=4$')
+    step memo memo 1 FIXED_FIRST=1 CHANGING_FIRST=4 FIXED_SECOND=1 CHANGING_SECOND=5 -- \
+        'line:^\[fixture\] memo compiled fixed=1 changing=4$' 'line:^\[fixture\] memo compiled fixed=1 changing=5$' "${same[@]}"
+    [ -z "$STOPPED" ] || return 0
+    if ! install_clean "$RUN/copy-off" > "$RUN/install-off.log" 2>&1; then
+        record FAIL "memo-off: the install of the copy with the compiler off failed (see $RUN/install-off.log); the run stops"
+        STOPPED=1
+        return 0
+    fi
+    START_LINE=$(start_line "$OFF_BUNDLE_ID")
+    step memo-off memo 1 FIXED_FIRST=4 CHANGING_FIRST=4 FIXED_SECOND=6 CHANGING_SECOND=6 -- \
+        'line:^\[fixture\] memo compiled fixed=4 changing=4$' 'line:^\[fixture\] memo compiled fixed=6 changing=6$' "${same[@]}"
+    START_LINE=$(start_line "$BUNDLE_ID")
+    [ -z "$STOPPED" ] || return 0
+    if ! install_clean "$RUN/copy" > "$RUN/install-on.log" 2>&1; then
+        record FAIL "memo-off: the install of the copy with the compiler on failed (see $RUN/install-on.log); the run stops"
+        STOPPED=1
+    fi
+}
+
 run_flow() {
     case "$1" in
         smoke) step smoke smoke 1 -- 'line:^\[fixture\] env FIXTURE_NOT_SET=undefined$' ;;
@@ -375,10 +449,13 @@ run_flow() {
         styled) step styled styled 1 -- ;;
         assets) assets_step ;;
         depfix) step depfix depfix 1 -- ;;
+        memo) memo_steps ;;
+        worklet) step worklet worklet 1 -- 'line:^\[fixture\] worklet box w=50$' 'line:^\[fixture\] worklet box w=100$' \
+            'line:^\[fixture\] worklet box w=120$' 'line:^\[fixture\] worklet entered size=60 finished=true$' ;;
         location) step "location-$PLATFORM" "location-$PLATFORM" 1 -- ;;
         deep-link) step deep-link deep-link 1 -- 'noline:^\[fixture-gesture\] err' ;;
         q6) q6_steps ;;
-        *) record FAIL "unknown flow '$1' (smoke native-views gesture styled assets depfix location deep-link q6)" ;;
+        *) record FAIL "unknown flow '$1' (smoke native-views gesture styled assets depfix memo worklet location deep-link q6)" ;;
     esac
 }
 
@@ -394,7 +471,7 @@ echo "== the whole log"
 : > "$RUN/steps/all.log"
 for log in ${STEP_LOGS[@]+"${STEP_LOGS[@]}"}; do cat "$log" >> "$RUN/steps/all.log"; done
 check_lines all "$RUN/steps/all.log" "noline:$ERRORS" "count:$LAUNCHES:^\\[fixture\\] start " \
-    "every:^\\[fixture\\] start ::$START_LINE"
+    "every:^\\[fixture\\] start ::$ANY_START_LINE"
 [ "$STEPS_RUN" -gt 0 ] && record ok "$STEPS_RUN steps ran" || record FAIL "no step ran"
 if [ "${FLOWS[*]}" = "${ALL_FLOWS[*]}" ]; then
     CHECKS=$(grep -c '^  \(ok\|FAIL\)' "$RESULT" || true)

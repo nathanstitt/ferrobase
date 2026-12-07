@@ -1,0 +1,25 @@
+import { c as _c } from "react/compiler-runtime";
+// A catch in a `useCallback` callback: the callback runs later and holds no memo block. The crate does not compile
+// the hook all the same (the cost of its one catch rule).
+import { useCallback } from 'react';
+export function useSend(send, report) {
+  const $ = _c(3);
+  let t0;
+  if ($[0] !== report || $[1] !== send) {
+    t0 = () => {
+      ;
+      try {
+        send();
+      } catch (t1) {
+        const e = t1;
+        report(e);
+      }
+    };
+    $[0] = report;
+    $[1] = send;
+    $[2] = t0;
+  } else {
+    t0 = $[2];
+  }
+  return t0;
+}

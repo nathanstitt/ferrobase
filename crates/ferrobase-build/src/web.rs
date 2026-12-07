@@ -11,8 +11,8 @@ use rolldown::{
     RawMinifyOptions, SourceMapPathTransform, SourceMapType,
     plugin::{
         __inner::Pluginable, HookBuildEndArgs, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookNoopReturn, HookResolveIdArgs,
-        HookResolveIdOutput, HookResolveIdReturn, HookTransformArgs, HookTransformOutput, HookTransformReturn, HookUsage, Plugin,
-        PluginContext, PluginContextResolveOptions, SharedLoadPluginContext, SharedTransformPluginContext,
+        HookResolveIdOutput, HookResolveIdReturn, HookTransformArgs, HookTransformOutput, HookTransformOutputMap, HookTransformReturn,
+        HookUsage, Plugin, PluginContext, PluginContextResolveOptions, SharedLoadPluginContext, SharedTransformPluginContext,
     },
 };
 use rolldown_common::{Output, ResolvedId, RollupPreRenderedChunk, TsConfig};
@@ -25,9 +25,10 @@ use crate::css;
 use crate::depfix;
 use crate::diagnostic::{Diagnostic, locate_specifier};
 use crate::env::{ClientTarget, DefinedNames, EnvReport, PublicEnv, client_defines, scan_env_uses};
-use crate::error::{BuildError, io};
+use crate::error::{BuildError, Collected, FailedBuild, io};
 use crate::output::{BuildManifest, BuildOptions, Destination, ManifestParts, SourceMaps, write_manifest};
 use crate::public::copy_public;
+use crate::react_compiler::{Build, CompileWatch, ReactCompilerReport, Setting, Step, cache::Cache, off_report};
 use crate::resolve::{Tsconfig, explain_unresolved, web_resolve_options};
 use crate::routes::{RouteScan, chunk_name, route_table_files, route_table_module, scan_routes};
 use crate::sources::{Refusal, check_read, check_script, display, is_hidden_without_extension, path_from};
@@ -56,6 +57,8 @@ pub struct WebOutput {
     pub public_env: Vec<(String, String)>,
     /// The manifest, as written to `build.json`.
     pub manifest: BuildManifest,
+    /// What React Compiler did.
+    pub react_compiler: ReactCompilerReport,
 }
 
 /// The module that One's own server sends for a route artifact that does not exist
@@ -134,6 +137,8 @@ struct OneEntryPlugin {
     defined: DefinedNames,
     /// What app code uses of `process.env` and `import.meta.env`.
     env_report: Arc<Mutex<EnvReport>>,
+    /// The React Compiler step, when the setting is on.
+    react_compiler: Option<Arc<Step>>,
 }
 
 /// The virtual module that the server build gives to the hook files.
@@ -457,10 +462,11 @@ impl Plugin for OneEntryPlugin {
         Ok(Some(HookLoadOutput { code: self.entry_code.clone().into(), ..Default::default() }))
     }
 
-    /// One's dependency patches of the web build (`crate::depfix`) first, then the port of
-    /// `one:remove-server-from-client`: the client has no AsyncLocalStorage.
-    ///
-    /// Also the env checks of app code (see `crate::env`): it reads the source, changes nothing.
+    /// One's dependency patches of the web build (`crate::depfix`) first, then the env checks of app code (see
+    /// `crate::env`: they read the source and change nothing), then React Compiler on app and package source
+    /// (see `crate::react_compiler`), and last the port of `one:remove-server-from-client` (the client has no
+    /// AsyncLocalStorage) or uniwind's `config.js` suffix. The patches and the last two edits are for files of
+    /// `node_modules`, which the compiler never reads. Rolldown removes TypeScript and JSX after this hook.
     async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
         let patched = match depfix::apply(depfix::Target::Web, args.id, args.code) {
             Ok(patched) => patched,
@@ -478,6 +484,19 @@ impl Plugin for OneEntryPlugin {
                 let file = relative(&self.app, Path::new(args.id));
                 self.env_report.lock().unwrap_or_else(std::sync::PoisonError::into_inner).add(&file, &uses, &self.defined);
             }
+        }
+        let compiled = match self.react_compiler.as_ref().map(|step| step.run(args.id, code)).transpose() {
+            Ok(compiled) => compiled.flatten(),
+            Err(error) => {
+                let message = error.to_string();
+                let key = display_name(&self.app, Path::new(args.id));
+                self.unsupported.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, error));
+                return Err(anyhow::anyhow!(message));
+            }
+        };
+        if let Some(module) = compiled {
+            let map = module.map.map_or(HookTransformOutputMap::Null, Into::into);
+            return Ok(Some(HookTransformOutput { code: Some(module.code), map, ..Default::default() }));
         }
         if let Some(suffix) = self.uniwind.as_ref().and_then(|u| u.config_suffix(args.id)) {
             return Ok(Some(HookTransformOutput { code: Some(format!("{code}{suffix}")), ..Default::default() }));
@@ -608,6 +627,8 @@ fn options(
         minify: Some(RawMinifyOptions::Bool(minify)),
         define: Some(defines.into_iter().collect()),
         resolve: Some(web_resolve_options()),
+        // `.js` with JSX, as in the native build (`crate::syntax`).
+        module_types: Some(crate::syntax::module_types()),
         // Only the app's own tsconfig; none above it, so that the build does not depend on the machine.
         tsconfig: Some(tsconfig.map_or(TsConfig::Auto(false), |t| TsConfig::Manual(t.file().to_path_buf()))),
         transform: Some(BundlerTransformOptions {
@@ -674,6 +695,8 @@ struct Bundled {
     css_files: Vec<String>,
     /// One warning for each env name of app code that is not defined.
     env_warnings: Vec<Diagnostic>,
+    /// What React Compiler did in this run (its warnings are in `Collected::pending`).
+    react_compiler: ReactCompilerReport,
 }
 
 /// The module id of each file of the route table (the absolute path that the entry's import resolves
@@ -698,11 +721,30 @@ struct BuildInputs<'a> {
     tsconfig: Option<&'a Tsconfig>,
     public: &'a PublicEnv,
     uniwind: Option<&'a Uniwind>,
+    react_compiler: Setting,
+    /// The React Compiler cache of the build, for both bundle runs.
+    cache: Option<&'a Arc<Cache>>,
+    /// The React Compiler compiles that run now, for both bundle runs.
+    watch: &'a CompileWatch,
 }
 
-async fn bundle(inputs: &BuildInputs<'_>, shim: bool) -> Result<Result<Bundled, Vec<BuildDiagnostic>>, BuildError> {
-    let BuildInputs { app, out, scan, tsconfig, public, uniwind, .. } = *inputs;
+/// One bundle run. Each run has its own React Compiler step, so the report is of the run whose output the
+/// build keeps. When Rolldown has ended, the run gives the report and the warnings of React Compiler to `collected`
+/// (also when the run fails after that), in place of those of an earlier run.
+async fn bundle(
+    inputs: &BuildInputs<'_>,
+    shim: bool,
+    collected: &mut Collected,
+) -> Result<Result<Bundled, Vec<BuildDiagnostic>>, BuildError> {
+    let BuildInputs { app, out, scan, tsconfig, public, uniwind, react_compiler, cache, watch, .. } = *inputs;
     clear_output(out)?;
+    // The step, or the state of the report when the setting is off.
+    let step = match react_compiler {
+        Setting::On => {
+            Ok(Arc::new(Step::new(app, !matches!(inputs.source_maps, SourceMaps::None), Build::Web, cache.cloned())?.watched(watch)))
+        }
+        Setting::Off(state) => Err(state),
+    };
     let assets = Arc::new(AssetSink::new(out));
     let css_files = Arc::new(Mutex::new(BTreeSet::new()));
     let css_order = Arc::new(Mutex::new(Vec::new()));
@@ -728,6 +770,7 @@ async fn bundle(inputs: &BuildInputs<'_>, shim: bool) -> Result<Result<Bundled, 
         unresolved: unresolved.clone(),
         defined: DefinedNames::of(&defines),
         env_report: env_report.clone(),
+        react_compiler: step.as_ref().ok().cloned(),
     });
     let route_chunks = Arc::new(route_chunk_names(app, scan));
     let plugins = vec![Arc::new(plugin)];
@@ -735,6 +778,12 @@ async fn bundle(inputs: &BuildInputs<'_>, shim: bool) -> Result<Result<Bundled, 
     let plugins = plugins.into_iter().chain(crate::module_order::plugin()).collect();
     let mut bundler = Bundler::with_plugins(options(inputs, shim, route_chunks, defines), plugins).map_err(BuildError::Bundler)?;
     let result = bundler.write().await;
+    // The compiler is done with each module that Rolldown read: its report holds also when the run fails below.
+    let (report, react_compiler_warnings) = match &step {
+        Ok(step) => step.finish(),
+        Err(state) => (off_report(state), Vec::new()),
+    };
+    collected.bundle_run(report.clone(), react_compiler_warnings);
     let mut refused = refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     refused.sort();
     if let Some((importer, import)) = refused.into_iter().next() {
@@ -761,6 +810,7 @@ async fn bundle(inputs: &BuildInputs<'_>, shim: bool) -> Result<Result<Bundled, 
             assets: assets.clone(),
             css_files: css_order.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone(),
             env_warnings: env_report.warnings(ClientTarget::Web),
+            react_compiler: report,
         }),
         Err(errors) => Err(errors.into_vec()),
     })
@@ -838,38 +888,58 @@ fn vite_config_warning(app: &Path) -> Option<Diagnostic> {
 ///
 /// A missing app directory, an output or source map directory that is refused or cannot be written
 /// (`OutputNotABuild`, `OutputDir`, `SourceMapsDir`), a route error of `scan_routes`, app
-/// code that imports server code (`BuildError::ServerCodeImported`), or Rolldown errors
+/// code that imports server code (`BuildError::ServerCodeImported`), a React Compiler setting that cannot be
+/// read or an app with React older than 19 (`ReactCompilerConfig`, `ReactCompilerReact`), or Rolldown errors
 /// (`BuildError::Web`, one line for each, with the file and place).
 pub async fn build_web(app: &Path, out: &Path, options: &BuildOptions) -> Result<WebOutput, BuildError> {
+    build_web_with_report(app, out, options).await.map_err(|failed| failed.error)
+}
+
+/// [`build_web`], and on a failure also the warnings and the React Compiler report that the build had before the
+/// error ([`FailedBuild`]): a bundle run that fails after the compiler ran keeps the compiler's report.
+///
+/// # Errors
+///
+/// As [`build_web`].
+pub async fn build_web_with_report(app: &Path, out: &Path, options: &BuildOptions) -> Result<WebOutput, Box<FailedBuild>> {
     let span =
         tracing::info_span!("web_build", app = %app.display(), duration_ms = tracing::field::Empty, warnings = tracing::field::Empty);
     let started = std::time::Instant::now();
-    let result = build_web_in_span(app, out, options).instrument(span.clone()).await;
+    let mut collected = Collected::default();
+    let result = build_web_in_span(app, out, options, &mut collected).instrument(span.clone()).await;
     span.record("duration_ms", u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
     if let Ok(output) = &result {
         span.record("warnings", output.warnings.len());
     }
-    result
+    result.map_err(|error| collected.fail(error))
 }
 
-async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Result<WebOutput, BuildError> {
-    let BuildOptions { minify, env, source_maps, cancel: _ } = options;
+async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, collected: &mut Collected) -> Result<WebOutput, BuildError> {
+    let BuildOptions { minify, env, source_maps, cancel: _, react_compiler, cache, watch } = options;
     let minify = *minify;
     // Rolldown resolves the imports of a dependency against paths that must not depend on the working directory.
     let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
     let app = app.as_path();
-    // Everything that can refuse the destinations comes first, before any file is written.
+    // Everything that can refuse the destinations and the cache comes first, before any file is written.
     let destination = Destination::output(out, app)?;
     let maps_destination = match source_maps {
         SourceMaps::Directory(dir) => Some(Destination::maps(dir, &destination)?),
         SourceMaps::None | SourceMaps::Served => None,
     };
+    let outputs: Vec<&Path> = std::iter::once(out)
+        .chain(match source_maps {
+            SourceMaps::Directory(dir) => Some(dir.as_path()),
+            SourceMaps::None | SourceMaps::Served => None,
+        })
+        .collect();
+    let react_compiler = crate::react_compiler::setting(app, *react_compiler)?;
+    let cache = Cache::open(react_compiler, cache.as_deref(), &outputs, app)?;
     let scan = scan_routes(app)?;
     let tsconfig = Tsconfig::load(app)?;
     let public = PublicEnv::load(app, env)?;
     tracing::debug!(routes = scan.routes.len(), files = route_table_files(&scan.routes).len(), "routes");
-    let mut warnings: Vec<Diagnostic> = scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())).collect();
-    warnings.extend(vite_config_warning(app));
+    collected.warnings.extend(scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
+    collected.warnings.extend(vite_config_warning(app));
     let uniwind = Uniwind::detect(app)?;
     // The build writes into these directories, beside the destinations; a failure deletes them.
     let stage = destination.stage()?;
@@ -881,13 +951,24 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Re
             .map_err(io("write", marker))?;
     }
     let out = stage.path();
-    let inputs =
-        BuildInputs { app, out, minify, source_maps, scan: &scan, tsconfig: tsconfig.as_ref(), public: &public, uniwind: uniwind.as_ref() };
-    let bundled = match bundle(&inputs, false).await? {
+    let inputs = BuildInputs {
+        app,
+        out,
+        minify,
+        source_maps,
+        scan: &scan,
+        tsconfig: tsconfig.as_ref(),
+        public: &public,
+        uniwind: uniwind.as_ref(),
+        react_compiler,
+        cache: cache.as_ref(),
+        watch,
+    };
+    let bundled = match bundle(&inputs, false, collected).await? {
         Ok(bundled) => bundled,
         Err(errors) if errors.iter().all(|d| is_dependency_missing_export(d, app)) => {
-            warnings.extend(errors.iter().map(|d| Diagnostic::from_rolldown(d, app)));
-            bundle(&inputs, true).await?.map_err(|errors| failure(&errors, app))?
+            collected.warnings.extend(errors.iter().map(|d| Diagnostic::from_rolldown(d, app)));
+            bundle(&inputs, true, collected).await?.map_err(|errors| failure(&errors, app))?
         }
         Err(errors) => return Err(failure(&errors, app)),
     };
@@ -901,14 +982,15 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Re
             // right everywhere except on the edited line, so the warning is no news for the user.
             "SOURCEMAP_BROKEN" => {}
             "UNRESOLVED_IMPORT" => fatal.push(warning),
-            _ => warnings.push(Diagnostic::from_rolldown(&warning, app)),
+            _ => collected.warnings.push(Diagnostic::from_rolldown(&warning, app)),
         }
     }
     if !fatal.is_empty() {
         return Err(failure(&fatal, app));
     }
-    warnings.extend(bundled.env_warnings);
-    warnings.extend(component_warnings(app, &scan, &bundled.output.assets));
+    collected.warnings.extend(bundled.env_warnings);
+    collected.keep_pending();
+    collected.warnings.extend(component_warnings(app, &scan, &bundled.output.assets));
     // The chunks that the page loads, the entry among them; a source map is no chunk.
     let chunk_names: Vec<String> =
         bundled.output.assets.iter().map(|a| a.filename().to_string()).filter(|name| !name.ends_with(".map")).collect();
@@ -918,7 +1000,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Re
     // Tailwind entries become their compiled CSS, at their place in the stylesheet.
     let marks = css::UrlMarks::new()?;
     let (compiled, style_warnings) = tailwind_styles(app, &css_files, uniwind.as_ref(), minify, &marks).await?;
-    warnings.extend(style_warnings.into_iter().map(|w| Diagnostic::new("style_warning", w)));
+    collected.warnings.extend(style_warnings.into_iter().map(|w| Diagnostic::new("style_warning", w)));
     let mut stylesheets = Vec::new();
     let maps_wanted = !matches!(source_maps, SourceMaps::None);
     if let Some(sheet) = css::bundle_css(app, &css_files, &compiled, &marks, minify, maps_wanted, &bundled.assets)? {
@@ -952,7 +1034,14 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Re
     let public_env = public.pairs();
     let manifest = write_manifest(
         out,
-        ManifestParts { options, public_env: &public_env, entry: format!("assets/{entry}"), styles: stylesheets.clone(), routes },
+        ManifestParts {
+            options,
+            public_env: &public_env,
+            entry: format!("assets/{entry}"),
+            styles: stylesheets.clone(),
+            routes,
+            react_compiler: &bundled.react_compiler.id_text(Build::Web),
+        },
     )?;
     let mut files: Vec<String> = manifest.files.keys().cloned().collect();
     files.push("build.json".into());
@@ -966,7 +1055,8 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Re
         destination.replace(stage)?;
     }
     destination.replace(stage)?;
-    Ok(WebOutput { files, stylesheets, public_files, warnings, public_env, manifest })
+    let warnings = std::mem::take(&mut collected.warnings);
+    Ok(WebOutput { files, stylesheets, public_files, warnings, public_env, manifest, react_compiler: bundled.react_compiler })
 }
 
 /// One's route key of each route, with the chunk that holds the route's file (`assets/route-...js`).

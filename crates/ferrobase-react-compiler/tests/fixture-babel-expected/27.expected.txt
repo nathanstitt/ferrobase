@@ -1,0 +1,29 @@
+import { c as _c } from "react/compiler-runtime";
+// A catch in an event handler: no memo block is in the handler. The crate does not compile the component all the
+// same (the cost of its one catch rule).
+export function C(t0) {
+  const $ = _c(3);
+  const {
+    run,
+    report
+  } = t0;
+  let t1;
+  if ($[0] !== report || $[1] !== run) {
+    const onClick = () => {
+      ;
+      try {
+        run();
+      } catch (t2) {
+        const e = t2;
+        report(e);
+      }
+    };
+    t1 = <p onClick={onClick}>x</p>;
+    $[0] = report;
+    $[1] = run;
+    $[2] = t1;
+  } else {
+    t1 = $[2];
+  }
+  return t1;
+}

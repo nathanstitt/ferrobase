@@ -531,28 +531,37 @@ fn count(files: &[(String, String)], needle: &str) -> usize {
 }
 
 /// The example's `tsconfig.json` maps `@tanstack/db` (for types) to its `node_modules`. The bundle
-/// must still hold one copy of it and one of React: a second copy breaks collections and hooks.
+/// must still hold one copy of it and one of React: a second copy breaks collections and hooks. With
+/// React Compiler on, the bundle also holds React's `react/compiler-runtime`, which names React's internals
+/// one more time, and the compiled code uses the memo cache sentinel; the build with the compiler off has
+/// React and React DOM alone.
 #[tokio::test]
 async fn the_example_bundle_has_one_copy_of_tanstack_db_and_of_react() {
-    let out = tempfile::tempdir().unwrap();
-    ferrobase_build::build_web(&repo().join("example"), out.path(), &ferrobase_build::BuildOptions { minify: true, ..Default::default() })
-        .await
-        .unwrap();
-    let files = read_all(out.path());
-    // Strings that one copy of each package has once (`@tanstack/db`), and strings that React and
-    // React DOM have in a known number between them: a second copy adds one to each.
-    for (needle, expected) in [
-        ("tanstack.com/db/latest/docs/errors", 1),
-        ("tanstack-db.sync-receipt.accepted", 1),
-        ("tanstack_db_parent_context", 1),
-        ("__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE", 3),
-        ("react.activity", 2),
-        ("react.memo_cache_sentinel", 1),
-    ] {
-        assert_eq!(count(&files, needle), expected, "{needle}");
+    use ferrobase_build::ReactCompiler;
+    for (react_compiler, internals) in [(ReactCompiler::Off, 3), (ReactCompiler::FromApp, 4)] {
+        let out = tempfile::tempdir().unwrap();
+        let options = ferrobase_build::BuildOptions { minify: true, react_compiler, ..Default::default() };
+        let output = ferrobase_build::build_web(&repo().join("example"), out.path(), &options).await.unwrap();
+        assert_eq!(output.react_compiler.compiled_files > 0, react_compiler == ReactCompiler::FromApp, "{:?}", output.react_compiler);
+        let files = read_all(out.path());
+        // Strings that one copy of each package has once (`@tanstack/db`), and strings that React and
+        // React DOM (and React's compiler runtime) have in a known number between them: a second copy adds one
+        // to each.
+        for (needle, expected) in [
+            ("tanstack.com/db/latest/docs/errors", 1),
+            ("tanstack-db.sync-receipt.accepted", 1),
+            ("tanstack_db_parent_context", 1),
+            ("__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE", internals),
+            ("react.activity", 2),
+        ] {
+            assert_eq!(count(&files, needle), expected, "{needle} ({react_compiler:?})");
+        }
+        if react_compiler == ReactCompiler::Off {
+            assert_eq!(count(&files, "react.memo_cache_sentinel"), 1);
+        }
+        let root = repo().join("example").to_string_lossy().into_owned();
+        assert!(files.iter().all(|(name, code)| !code.contains(&root) && !name.contains("node_modules")), "no path of this machine");
     }
-    let root = repo().join("example").to_string_lossy().into_owned();
-    assert!(files.iter().all(|(name, code)| !code.contains(&root) && !name.contains("node_modules")), "no path of this machine");
 }
 
 /// The resolver of the pinned Rolldown always loads project references, so a referenced project's

@@ -120,8 +120,10 @@ fn uniwind_app() -> tempfile::TempDir {
     write(&app, "app/index.tsx", "import { Text } from 'react-native-web'\nexport default function P() { return <Text /> }\n");
     write(&app, "node_modules/one/package.json", "{\"name\": \"one\", \"main\": \"index.js\"}");
     write(&app, "node_modules/one/index.js", "export function createApp() {}\nexport function registerPreloadedRoute() {}\n");
-    write(&app, "node_modules/react/package.json", "{\"name\": \"react\", \"main\": \"index.js\"}");
+    // A React 19 stand-in: the build runs React Compiler, whose output imports `react/compiler-runtime`.
+    write(&app, "node_modules/react/package.json", "{\"name\": \"react\", \"version\": \"19.3.0\", \"main\": \"index.js\"}");
     write(&app, "node_modules/react/index.js", "module.exports = {};\n");
+    write(&app, "node_modules/react/compiler-runtime.js", "exports.c = function c(size) { return new Array(size) };\n");
     write(
         &app,
         "node_modules/react/jsx-runtime.js",
@@ -235,7 +237,9 @@ fn the_web_build_of_a_one_app_with_uniwind_does_not_depend_on_the_order_of_its_m
 }
 
 /// The native build (one chunk) of the generated proof app, for iOS and Android: every forced order of
-/// route files that share components and packages gives the same bytes.
+/// route files that share components and packages gives the same bytes. React Compiler is on: its runtime
+/// module (`react/compiler-runtime.js`) and React's own module are in the orders, so the bytes do not depend on
+/// which of the two the bundler finishes first.
 ///
 /// A guard: today no native resolution of a module has other facts than another resolution of it (the
 /// native `resolve_id` gives its own output only for the entry, the route files of the entry and scaled
@@ -247,7 +251,15 @@ fn the_native_build_does_not_depend_on_the_order_of_its_modules() {
         let app = work.path().join("app");
         generate_app::generate_app(&app, &generate_app::Spec { routes: generate_app::KIND_ROUTES, seed: 1 }).unwrap();
         generate_app::link_node_modules(&app, &manifest_dir().join("../..")).unwrap();
-        let routes = ["app/users/index.tsx", "app/docs/index.tsx", "app/media.tsx", "app/pkg.tsx", "app/styled.tsx"];
+        let routes = [
+            "app/users/index.tsx",
+            "app/docs/index.tsx",
+            "app/media.tsx",
+            "/react/compiler-runtime.js",
+            "/react/cjs/react.production.js",
+            "app/pkg.tsx",
+            "app/styled.tsx",
+        ];
         for platform in [Platform::Ios, Platform::Android] {
             let options = NativeOptions {
                 platform,
@@ -256,12 +268,16 @@ fn the_native_build_does_not_depend_on_the_order_of_its_modules() {
                 fingerprint: None,
                 env: ferrobase_build::BuildEnv::new(),
                 cancel: Cancel::new(),
+                react_compiler: ferrobase_build::ReactCompiler::FromApp,
+                cache: None,
+                watch: ferrobase_build::CompileWatch::default(),
             };
             let mut outputs = Vec::new();
             for order in orders(&routes) {
                 let _order = force_module_order(&order);
                 let out = tempfile::tempdir().unwrap();
-                build_native(&app, &out.path().join("native"), &options).await.unwrap_or_else(|e| panic!("{e}"));
+                let built = build_native(&app, &out.path().join("native"), &options).await.unwrap_or_else(|e| panic!("{e}"));
+                assert!(built.react_compiler.compiled_files > 0, "{platform:?}: {:?}", built.react_compiler);
                 outputs.push((order, read_all(out.path())));
             }
             for (order, files) in &outputs[1..] {
