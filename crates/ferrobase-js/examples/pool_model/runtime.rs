@@ -34,7 +34,8 @@ globalThis.__calls = {
     cut_loop: async (ctx) => {
         // The loop starts when no call of this runtime has an earlier deadline, so that it runs to its own limit:
         // else the interrupt at an earlier deadline (a waiting hook's 100 ms) can stop it first, by chance.
-        while (!ctx.firstToEnd()) await ctx.sleep(1)
+        // The check and the loop are in one turn of the thread, so no call can come between them.
+        while (!ctx.firstToEnd()) await ctx.untilFirstToEnd()
         for (;;) {}
     },
     cut_wait: async (ctx) => { await ctx.never() },
@@ -205,6 +206,8 @@ impl Drop for RuntimeThread {
 struct Deadlines {
     active: Vec<(u64, Instant)>,
     fired: Option<u64>,
+    /// Wakes each waiter of `ctx.untilFirstToEnd()` when a call leaves `active`.
+    left: Arc<tokio::sync::Notify>,
 }
 
 /// A runtime and its shared context.
@@ -534,10 +537,30 @@ fn call_object<'js>(
     object
         .set("opened", Function::new(ctx.clone(), move || for_opened.borrow_mut().as_mut().is_none_or(|gate| gate.try_recv().is_ok()))?)?;
     // Synchronous: true when no other active call of the runtime has an earlier deadline than this call.
-    let (deadlines, call, deadline) = (run.deadlines.clone(), run.call, run.deadline);
+    let (call, deadline) = (run.call, run.deadline);
+    let first_to_end = move |deadlines: &Deadlines| deadlines.active.iter().all(|(other, at)| *other == call || *at >= deadline);
+    let for_check = run.deadlines.clone();
+    object.set("firstToEnd", Function::new(ctx.clone(), move || first_to_end(&for_check.lock().unwrap()))?)?;
+    // Resolves when no other active call of the runtime has an earlier deadline: an event (a call leaves), not a poll.
+    let for_wait = run.deadlines.clone();
     object.set(
-        "firstToEnd",
-        Function::new(ctx.clone(), move || deadlines.lock().unwrap().active.iter().all(|(other, at)| *other == call || *at >= deadline))?,
+        "untilFirstToEnd",
+        Function::new(
+            ctx.clone(),
+            Async(move || {
+                let deadlines = for_wait.clone();
+                async move {
+                    loop {
+                        let left = deadlines.lock().unwrap().left.clone();
+                        let notified = left.notified();
+                        if first_to_end(&deadlines.lock().unwrap()) {
+                            return;
+                        }
+                        notified.await;
+                    }
+                }
+            }),
+        )?,
     )?;
     object.set(
         "gate",
@@ -637,6 +660,7 @@ async fn one_call(engine: &Engine, mut run: Run, reply: Reply, settings: &Settin
     {
         let mut deadlines = engine.deadlines.lock().unwrap();
         deadlines.active.clear();
+        deadlines.left.notify_waiters();
         if deadlines.fired.take().is_some() && matches!(outcome, Outcome::Thrown(_) | Outcome::Timeout) {
             outcome = Outcome::Timeout;
         }
@@ -820,6 +844,7 @@ async fn concurrent_call(engine: &Engine, mut run: Run, settings: &Settings) -> 
     {
         let mut deadlines = engine.deadlines.lock().unwrap();
         deadlines.active.retain(|(call, _)| *call != run.call);
+        deadlines.left.notify_waiters();
         if deadlines.fired == Some(run.call) && matches!(outcome, Outcome::Thrown(_) | Outcome::Timeout) {
             deadlines.fired = None;
             outcome = Outcome::Timeout;

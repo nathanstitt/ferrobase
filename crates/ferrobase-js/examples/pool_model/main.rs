@@ -780,6 +780,17 @@ fn subject(number: &str, run_count: usize, seconds: u64) {
             let rows = interleaved(cells, run_count);
             report::table("Hybrid, subject 1: a `before` hook with one `db.get`, while S slow calls wait", LOAD_COLUMNS, &rows);
         }
+        // Run with `POOL_MODEL_WAIT_FOR_DISK=1`: the pools at S = 512 with a writer that waits for the disk.
+        "hdisk" => {
+            assert_eq!(std::env::var("POOL_MODEL_WAIT_FOR_DISK").as_deref(), Ok("1"), "set POOL_MODEL_WAIT_FOR_DISK=1");
+            let cells = ["a", "b", "h6+2", "h8+2", "hctx6+2"]
+                .map(|name| {
+                    (format!("{name}, S = 512, the writer waits for the disk"), strings(&["load", name, "512", &seconds_text, "hook_get"]))
+                })
+                .into();
+            let rows = interleaved(cells, run_count);
+            report::table("Hybrid, subject 1 with a writer that waits for the disk (`synchronous = FULL`)", LOAD_COLUMNS, &rows);
+        }
         "h3" => {
             let mut cells = Vec::new();
             for slow in [0, 512] {

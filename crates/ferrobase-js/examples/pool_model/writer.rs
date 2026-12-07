@@ -113,9 +113,16 @@ pub fn start(dir: &Path, counters: Arc<Counters>) -> mpsc::Sender<Command> {
     // `synchronous = OFF` for each subject: a commit and an automatic checkpoint do not wait for the disk. With the
     // default (`FULL`), the checkpoints that run inside a commit waited for the disk, and other disk work of the
     // machine stretched them to hundreds of ms: two states of the machine in the numbers (facts file, section 10).
-    // The subject is the pool, not the disk.
+    // The subject is the pool, not the disk. The environment variable `POOL_MODEL_WAIT_FOR_DISK=1` gives `FULL`, for
+    // the one session that measures the pools with a writer that waits for the disk, as the product's default does.
+    let synchronous = if std::env::var("POOL_MODEL_WAIT_FOR_DISK").as_deref() == Ok("1") {
+        "PRAGMA synchronous = FULL"
+    } else {
+        "PRAGMA synchronous = OFF"
+    };
+    conn.execute_batch(synchronous).unwrap();
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL; PRAGMA synchronous = OFF; PRAGMA foreign_keys = ON;
+        "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;
          CREATE TABLE IF NOT EXISTS notes (id TEXT PRIMARY KEY, title TEXT NOT NULL);",
     )
     .unwrap();
