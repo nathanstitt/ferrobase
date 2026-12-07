@@ -5,21 +5,30 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# `RuntimeThread::eval_for_tests` and the other test functions of a runtime thread, for the tests of this crate.
+test-support = []
+
 [dependencies]
 tracing.workspace = true
 thiserror.workspace = true
 rquickjs.workspace = true
 serde_json.workspace = true
 ferrobase-data = { path = "../ferrobase-data" }
+# The current-thread runtime of each runtime thread (it drives the QuickJS job queue) and its mailbox.
+tokio.workspace = true
+# `crypto.getRandomValues` and `crypto.randomUUID` of server code (the version of Cargo.lock).
+getrandom = { version = "=0.3.4", features = ["std"] }
 
 [dev-dependencies]
+ferrobase-js = { path = ".", features = ["test-support"] }
 # `test_id`: the fixed ULIDs of the test rows.
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 tempfile.workspace = true
-# The fact tests of QuickJS (`tests/quickjs_facts.rs`) and the throwaway harness of the pool model
-# (`examples/pool_model`): a current-thread runtime for each QuickJS runtime, and a writer thread on SQLite.
-tokio.workspace = true
+# The throwaway harness of the pool model (`examples/pool_model`): a writer thread on SQLite.
 rusqlite.workspace = true
+# The tests of the log of server code collect the events of a load.
+tracing-subscriber.workspace = true
 
 # The tests of the harness hold the evidence for criteria 1 and 2 of spec 7.8 (the cancel states), so a
 # plain `cargo test` (CI) runs them. The measurement runs only by hand (`cargo run --release --example`).

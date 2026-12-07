@@ -1,0 +1,187 @@
+//! The errors of a load, and what a script threw, read inside its context.
+use std::time::Duration;
+
+use rquickjs::Ctx;
+
+/// The largest text of a thrown value in an error (the message and the stack): 8 KiB. Longer text is cut.
+pub(crate) const MAX_THROWN_BYTES: usize = 8 * 1024;
+
+/// Why a load failed: `HookRuntime::new`, `evaluate_pure`, `RuntimeThread::start` or `Registrations::check`.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum LoadError {
+    /// QuickJS itself failed: making the runtime, the context or the console.
+    #[error("the QuickJS engine failed")]
+    Engine(#[from] rquickjs::Error),
+    /// The script threw, or did not parse. The message is the thrown value's text; for a server bundle it also has
+    /// the stack, with the positions in the bundle as QuickJS gives them.
+    #[error("the script failed: {0}")]
+    Bundle(String),
+    /// The script ran past its time limit, which is given.
+    #[error("the script ran past its time limit of {} ms", .0.as_millis())]
+    Timeout(Duration),
+    /// The script ran past the memory limit of the runtime of `HookRuntime` or `evaluate_pure`. QuickJS throws
+    /// `null` when it has no memory left for an error object, so a script's own `throw null` also gives this error.
+    #[error("the script ran out of memory: the limit is 64 MiB (a thrown null also reads as this)")]
+    OutOfMemory,
+    /// The server bundle ran past the memory limit of its runtime (`RuntimeSettings::memory_bytes`). A thrown
+    /// `null` also reads as this, as for `OutOfMemory`.
+    #[error("the server code ran past the memory limit of {bytes} bytes (a thrown null also reads as this)")]
+    MemoryLimit {
+        /// The memory limit of the runtime, in bytes.
+        bytes: usize,
+    },
+    /// The value of a pure script is not a JSON value, or the script left asynchronous work.
+    #[error("the result of the script cannot be used: {0}")]
+    BadResult(String),
+    /// The JSON text of a pure script's result is larger than `MAX_RESULT_BYTES`.
+    #[error("the result of the script is {size} bytes of JSON, more than the limit of {limit} bytes")]
+    TooLarge {
+        /// The size of the JSON text in bytes.
+        size: usize,
+        /// The limit in bytes.
+        limit: usize,
+    },
+    /// The fixed glue script, or the module `ferrobase:server`, failed to load: a bug in this crate, or a bundle that
+    /// broke a global that the glue needs.
+    #[error("hook glue failed to load: {0}")]
+    Glue(String),
+    /// A thread panicked while it held the deadline lock.
+    #[error("the deadline lock is poisoned")]
+    Poisoned,
+    /// A registration of the server bundle is refused (spec 6.1): the message names the collection or the job.
+    #[error("{message} (at {position})")]
+    Registration {
+        /// What is wrong, with the collection or the job.
+        message: String,
+        /// The position of the registration call in the bundle, as QuickJS gives it: `server/index.js:12:7`.
+        position: String,
+    },
+    /// Two runtimes of one bundle gave different registration tables (spec 7.2): the load used a random value or
+    /// the clock to decide what to register.
+    #[error("the runtimes of the bundle registered different tables: the load must register the same hooks and jobs each time")]
+    RegistrationDiffers,
+    /// The runtime thread could not start, or it ended before its load ended.
+    #[error("the runtime thread failed: {0}")]
+    Thread(String),
+}
+
+impl LoadError {
+    /// The stable code of the error, for the log and for a test.
+    #[must_use]
+    pub fn code(&self) -> &'static str {
+        match self {
+            LoadError::Engine(_) => "engine",
+            LoadError::Bundle(_) => "bundle",
+            LoadError::Timeout(_) => "timeout",
+            LoadError::OutOfMemory | LoadError::MemoryLimit { .. } => "out_of_memory",
+            LoadError::BadResult(_) => "bad_result",
+            LoadError::TooLarge { .. } => "too_large",
+            LoadError::Glue(_) => "glue",
+            LoadError::Poisoned => "poisoned",
+            LoadError::Registration { .. } => "registration",
+            LoadError::RegistrationDiffers => "registration_differs",
+            LoadError::Thread(_) => "thread",
+        }
+    }
+}
+
+/// What a script that failed threw, read inside the context.
+pub(crate) enum Thrown {
+    /// QuickJS threw its own out-of-memory error, or `null`.
+    OutOfMemory,
+    /// The thrown value's text.
+    Message(String),
+}
+
+impl Thrown {
+    /// The thrown value of `error`: the message of an exception.
+    pub(crate) fn of(ctx: &Ctx<'_>, error: rquickjs::Error) -> Thrown {
+        if !matches!(error, rquickjs::Error::Exception) {
+            return Thrown::Message(error.to_string());
+        }
+        Thrown::read(ctx.catch(), false)
+    }
+
+    /// As `of`, with the name and the stack of an exception, cut at `MAX_THROWN_BYTES`.
+    pub(crate) fn with_stack(ctx: &Ctx<'_>, error: rquickjs::Error) -> Thrown {
+        if !matches!(error, rquickjs::Error::Exception) {
+            return Thrown::Message(cut(error.to_string(), MAX_THROWN_BYTES));
+        }
+        Thrown::read(ctx.catch(), true)
+    }
+
+    /// A thrown value: a rejection reason, or the exception of a failed job.
+    pub(crate) fn read(thrown: rquickjs::Value<'_>, stack: bool) -> Thrown {
+        // QuickJS throws `null` when it has no memory left to make the error object. A script's own
+        // `throw null` cannot be told apart from it, and a schema has no reason to throw `null`.
+        if thrown.is_null() {
+            return Thrown::OutOfMemory;
+        }
+        if let Some(exception) = thrown.as_exception() {
+            let name: Option<String> = exception.get("name").ok();
+            let message = exception.message();
+            if name.as_deref() == Some("InternalError") && message.as_deref() == Some("out of memory") {
+                return Thrown::OutOfMemory;
+            }
+            if stack {
+                let mut text = match (name, message) {
+                    (Some(name), Some(message)) => format!("{name}: {message}"),
+                    (None, Some(message)) => message,
+                    (Some(name), None) => name,
+                    (None, None) => "the script threw an error with no message".to_string(),
+                };
+                if let Some(frames) = exception.stack().filter(|frames| !frames.is_empty()) {
+                    text.push('\n');
+                    text.push_str(frames.trim_end());
+                }
+                return Thrown::Message(cut(text, MAX_THROWN_BYTES));
+            }
+            if let Some(message) = message {
+                return Thrown::Message(message);
+            }
+        }
+        let text = thrown_text(thrown);
+        Thrown::Message(if stack { cut(text, MAX_THROWN_BYTES) } else { text })
+    }
+
+    /// A thrown value after an interrupt is the interrupt's own error: the deadline passed.
+    pub(crate) fn into_load_error(self, interrupted: bool, limit: Duration) -> LoadError {
+        match self {
+            _ if interrupted => LoadError::Timeout(limit),
+            Thrown::OutOfMemory => LoadError::OutOfMemory,
+            Thrown::Message(message) => LoadError::Bundle(message),
+        }
+    }
+}
+
+fn thrown_text(thrown: rquickjs::Value<'_>) -> String {
+    if thrown.is_undefined() {
+        return "the script threw undefined".into();
+    }
+    thrown.get::<rquickjs::Coerced<String>>().map_or_else(|_| "the script threw a value with no text".into(), |text| text.0)
+}
+
+/// The message of a thrown JS value, or the Rust-side error text when nothing was thrown.
+pub(crate) fn describe(ctx: &Ctx<'_>, error: rquickjs::Error) -> String {
+    if !matches!(error, rquickjs::Error::Exception) {
+        return error.to_string();
+    }
+    let thrown = ctx.catch();
+    if let Some(message) = thrown.as_exception().and_then(rquickjs::Exception::message) {
+        return message;
+    }
+    thrown.into_string().and_then(|s| s.to_string().ok()).unwrap_or_else(|| "hook threw a non-error value".into())
+}
+
+/// `text`, cut to at most `limit` bytes at a character boundary.
+pub(crate) fn cut(mut text: String, limit: usize) -> String {
+    if text.len() > limit {
+        let mut end = limit;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
+}

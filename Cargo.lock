@@ -1054,6 +1054,8 @@ name = "ferrobase-js"
 version = "0.0.1"
 dependencies = [
  "ferrobase-data",
+ "ferrobase-js",
+ "getrandom 0.3.4",
  "rquickjs",
  "rusqlite",
  "serde_json",
@@ -1061,6 +1063,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

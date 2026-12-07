@@ -5,23 +5,34 @@
 //!
 //! `evaluate_pure` runs one script (a package's schema bundle) in a context with no clock, no random
 //! source and no I/O, and returns its result as JSON text.
+//!
+//! `RuntimeThread` runs the server bundle of part 3a (`server/index.js`, an ES module) on its own thread, with the
+//! module `ferrobase:server`, and gives its registration table (`Registrations`). `HookRuntime` is the thin slice's
+//! runtime; Task 14 removes it.
 
+mod error;
 mod pure;
+mod runtime;
+mod table;
 
+pub use error::LoadError;
 pub use pure::{MAX_RESULT_BYTES, evaluate_pure};
+pub use runtime::{LOG_BUDGET_BYTES, MAX_LOG_TEXT_BYTES, RuntimeSettings, RuntimeThread};
+pub use table::{Bundle, MAX_JOB_ATTEMPTS, RawRegistration, Registration, RegistrationKind, Registrations};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use error::{Thrown, describe};
 use ferrobase_data::{CollectionName, Hooks, Row, Value as RowValue, database::HookError};
-use rquickjs::{Context, Ctx, Function, Runtime};
+use rquickjs::{Context, Function, Runtime};
+use runtime::{CONSOLE, limited_runtime};
 use serde_json::Value;
 
 /// The time that loading a bundle may take. Loading runs once, at start; a short limit would make
 /// the start fail on a loaded machine, so this is separate from (and larger than) the limit for a hook call.
 pub const LOAD_LIMIT: Duration = Duration::from_secs(5);
-const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 
 /// A fixed script; the collection, hook name and rows are arguments, never text.
 const GLUE: &str = r#"
@@ -41,66 +52,6 @@ const GLUE: &str = r#"
 
 /// The keys of the hook table; a missing table has none.
 const HOOK_KEYS: &str = "() => Object.keys(globalThis.__ferrobaseHooks ?? {})";
-
-/// Turns every argument into text in JS so the native function takes one string and cannot throw.
-const CONSOLE: &str = r#"
-(native) => {
-    const text = (value) => {
-        if (typeof value === 'string') return value
-        try {
-            const json = JSON.stringify(value)
-            if (json !== undefined) return json
-        } catch (e) {}
-        try { return String(value) } catch (e) { return '[unprintable]' }
-    }
-    // A log call must never change a hook's result: the native call rejects strings that
-    // are not valid UTF-8 (a lone surrogate), so every failure ends in a fixed ASCII line.
-    const log = (...args) => {
-        try {
-            native(args.map(text).join(' '))
-        } catch (e) {
-            try { native('[unprintable log call]') } catch (e2) {}
-        }
-    }
-    return { log }
-}
-"#;
-
-/// Why `HookRuntime::new`, `with_limits` or `evaluate_pure` failed.
-#[derive(Debug, thiserror::Error)]
-#[non_exhaustive]
-pub enum LoadError {
-    /// QuickJS itself failed: making the runtime, the context or the console.
-    #[error("the QuickJS engine failed")]
-    Engine(#[from] rquickjs::Error),
-    /// The script threw, or did not parse. The message is the thrown value's text.
-    #[error("the script failed: {0}")]
-    Bundle(String),
-    /// The script ran past its time limit, which is given.
-    #[error("the script ran past its time limit of {} ms", .0.as_millis())]
-    Timeout(Duration),
-    /// The script ran past the memory limit of the runtime. QuickJS throws `null` when it has no
-    /// memory left for an error object, so a script's own `throw null` also gives this error.
-    #[error("the script ran out of memory: the limit is 64 MiB (a thrown null also reads as this)")]
-    OutOfMemory,
-    /// The value of a pure script is not a JSON value, or the script left asynchronous work.
-    #[error("the result of the script cannot be used: {0}")]
-    BadResult(String),
-    /// The JSON text of a pure script's result is larger than `MAX_RESULT_BYTES`.
-    #[error("the result of the script is {size} bytes of JSON, more than the limit of {limit} bytes")]
-    TooLarge {
-        /// The size of the JSON text in bytes.
-        size: usize,
-        /// The limit in bytes.
-        limit: usize,
-    },
-    /// The fixed glue script failed to load: a bug in this crate, or a bundle that broke a global it needs.
-    #[error("hook glue failed to load: {0}")]
-    Glue(String),
-    /// A thread panicked while it held the deadline lock.
-    #[error("the deadline lock is poisoned")]
-    Poisoned,
-}
 
 /// A QuickJS runtime with one loaded hook bundle, used as `Hooks` by the database's writer thread.
 ///
@@ -212,79 +163,6 @@ impl Hooks for HookRuntime {
     }
 }
 
-/// The deadline of the running script, `None` when no script runs.
-type Deadline = Arc<Mutex<Option<Instant>>>;
-
-/// A runtime with the memory limit, and an interrupt handler that stops a script at the deadline and
-/// sets the flag, so that a timeout is told apart from a thrown error.
-fn limited_runtime() -> Result<(Runtime, Deadline, Arc<AtomicBool>), LoadError> {
-    let runtime = Runtime::new()?;
-    runtime.set_memory_limit(MEMORY_LIMIT);
-    let deadline: Deadline = Arc::new(Mutex::new(None));
-    let interrupted = Arc::new(AtomicBool::new(false));
-    {
-        let deadline = deadline.clone();
-        let interrupted = interrupted.clone();
-        runtime.set_interrupt_handler(Some(Box::new(move || {
-            let past = deadline.lock().map_or(true, |d| d.is_some_and(|d| Instant::now() >= d));
-            if past {
-                interrupted.store(true, Ordering::SeqCst);
-            }
-            past
-        })));
-    }
-    Ok((runtime, deadline, interrupted))
-}
-
-/// What a script that failed threw, read inside the context.
-enum Thrown {
-    /// QuickJS threw its own out-of-memory error, or `null`.
-    OutOfMemory,
-    /// The thrown value's text.
-    Message(String),
-}
-
-impl Thrown {
-    fn of(ctx: &Ctx<'_>, error: rquickjs::Error) -> Thrown {
-        if !matches!(error, rquickjs::Error::Exception) {
-            return Thrown::Message(error.to_string());
-        }
-        let thrown = ctx.catch();
-        // QuickJS throws `null` when it has no memory left to make the error object. A script's own
-        // `throw null` cannot be told apart from it, and a schema has no reason to throw `null`.
-        if thrown.is_null() {
-            return Thrown::OutOfMemory;
-        }
-        if let Some(exception) = thrown.as_exception() {
-            let name: Option<String> = exception.get("name").ok();
-            let message = exception.message();
-            if name.as_deref() == Some("InternalError") && message.as_deref() == Some("out of memory") {
-                return Thrown::OutOfMemory;
-            }
-            if let Some(message) = message {
-                return Thrown::Message(message);
-            }
-        }
-        Thrown::Message(thrown_text(thrown))
-    }
-
-    /// A thrown value after an interrupt is the interrupt's own error: the deadline passed.
-    fn into_load_error(self, interrupted: bool, limit: Duration) -> LoadError {
-        match self {
-            _ if interrupted => LoadError::Timeout(limit),
-            Thrown::OutOfMemory => LoadError::OutOfMemory,
-            Thrown::Message(message) => LoadError::Bundle(message),
-        }
-    }
-}
-
-fn thrown_text(thrown: rquickjs::Value<'_>) -> String {
-    if thrown.is_undefined() {
-        return "the script threw undefined".into();
-    }
-    thrown.get::<rquickjs::Coerced<String>>().map_or_else(|_| "the script threw a value with no text".into(), |text| text.0)
-}
-
 /// Each value as `Value::from_json` reads it: an array or an object stays a JSON value, and the
 /// database's type check refuses it for a field that is not `json`, as for a client's row.
 fn parse_row(json: &str) -> Result<Row, String> {
@@ -300,16 +178,4 @@ fn to_json(row: &Row) -> Result<String, HookError> {
 
 fn poisoned<T>(_: T) -> HookError {
     HookError::Rejected("hook runtime state is poisoned".into())
-}
-
-/// The message of a thrown JS value, or the Rust-side error text when nothing was thrown.
-fn describe(ctx: &Ctx<'_>, error: rquickjs::Error) -> String {
-    if !matches!(error, rquickjs::Error::Exception) {
-        return error.to_string();
-    }
-    let thrown = ctx.catch();
-    if let Some(message) = thrown.as_exception().and_then(rquickjs::Exception::message) {
-        return message;
-    }
-    thrown.into_string().and_then(|s| s.to_string().ok()).unwrap_or_else(|| "hook threw a non-error value".into())
 }
