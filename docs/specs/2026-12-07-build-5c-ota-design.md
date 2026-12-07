@@ -1,0 +1,514 @@
+# Build pipeline, part 5c: OTA updates: design
+
+Date: 2026-12-07
+Status: draft for review
+Parent: `docs/specs/2026-11-30-ferrobase-design.md`, section 8 ("OTA", "Hermes bytecode") and section 2 ("Version skew"). Builds on part 5b (`docs/plans/2026-12-05-build-5b-native-bundles.md`: `ferrobase build-native`, `ferrobase fingerprint`, `e2e-native/`) and on the two spikes (`spike/answers/Q6-update-url.md`, `spike/answers2/Q3` to `Q5` and `Q7`).
+
+## 1. Goal
+
+A Ferrobase server gives each native app binary the bundle that fits it, and the app runs the bundle that its server names.
+
+- `ferrobase serve --native ios --native android` builds the native bundles of the app and serves them as One.Updates updates, one for each (channel, platform, fingerprint).
+- The app takes its update URL at run time from the server URL that the user typed.
+- The app runs the update that the connected server names: a newer one, an older one (a release rollback, a change of server), or the bundle in the binary. It downloads nothing when it has that update.
+- A binary that the server has no update for gets a refusal, and the app shows "Update the app". It downloads nothing and keeps its bundle.
+- An update that fails before its first screen is not started again, and is not downloaded again in a loop.
+- An operator can release an update to a channel, and go back to an earlier release, with no restart of the server.
+
+## 2. The parts of sub-project 5
+
+| Part | Contents | State |
+|---|---|---|
+| 5a | Production web build | built |
+| 5b | Native bundles, Hermes bytecode, the fingerprint, a local native e2e runner | built |
+| 5c | OTA updates (this document) | |
+| 5d | Web dev mode | |
+| 5e | Native dev mode: the dev server for phones, dev TLS | |
+
+## 3. Not in part 5c
+
+- **A build of the app binary.** Xcode and Gradle stay with the app project (design, "Out of scope"). Part 5c gives the binary build three things: the patch of One, the embedded manifest and the fingerprint (section 12).
+- **The package system.** An install or an upgrade that releases an update (design section 7, step 8) is sub-project 4. It calls the library function of section 8.
+- **An admin API and remote publish.** No HTTP request can change the update store in part 5c (section 13). Sub-project 7 adds an admin API with scoped tokens.
+- **The dev transport for real phones.** `serve` listens on 127.0.0.1 only (`crates/ferrobase/src/lib.rs`, line 378). An iOS simulator and an Android emulator reach it. A listener on a LAN address, dev TLS and the Android network config by build type are part 5e and sub-project 8.
+- **`ferrobase test native` and the test server.** Sub-project 8. Part 5c extends the local runner `e2e-native/run.sh`.
+- **The comparison of the client's bundle id with the server's in `hello`** (sync spec 2a, section 3, gave it to 5c). The native client sends its update id in `hello.bundleId`; the server logs it, as today. The refusal of a stale client needs a web path ("reload") and a protocol version, and only an upgrade makes a stale client. It moves to sub-project 4 (decision 19).
+- **A report of a failed launch to the server.** The client logs it. An unauthenticated write endpoint is not acceptable, and auth is part 1c.
+- **Signed manifests** (design, "Rejected options").
+- **Plain JavaScript in production.** A plain JavaScript bundle is served only with a test flag.
+- **Compression and `Range`** for update files. A later part measures first.
+- **Source maps of native bundles.**
+
+## 4. What exists
+
+| Thing | Where | State |
+|---|---|---|
+| The native bundle: `bundle.hbc`, the assets in One.Updates' layout, `native.json` with `bundleId`, `fingerprint`, `bytecodeVersion`, and the size and SHA-256 of each file | `crates/ferrobase-build/src/native/output.rs` (`build_native`, `read_native_manifest`, `NativeManifest`) | built |
+| The bundle id: a hash of the options, the Hermes tag, the fingerprint, the plain JavaScript and the assets. The bytecode is not an input | `native/output.rs`, `bundle_id` | built; equal on the three CI targets |
+| The fingerprint for each platform | `crates/ferrobase-build/src/fingerprint.rs`; `ferrobase fingerprint` | built |
+| The embedded Hermes compiler; `hermesc::install(data)` writes it to `<data>/hermes/hermesc` | `crates/ferrobase/src/hermesc.rs` | built; `serve` does not call it yet |
+| A static handler that serves only paths of a verified manifest, from an in-memory index | `crates/ferrobase/src/static_files.rs`, `http.rs` | built (web) |
+| The binary of the e2e fixture: `main.jsbundle` is `bundle.hbc`, the runtime version is the fingerprint, the `id` of the embedded manifest is the bundle id, no update URL | `e2e-native/build-binaries.sh` | built |
+| The run-time URL patch of One's two launchers (8 lines each) | `spike/patches/one-2.24.0-updates-runtime-url.patch` | spike; 12 of 12 steps on each platform |
+| The "server's bundle wins" patch, with the `stage()` hash fix (iOS +39/-32, Android +39/-29) | `spike/patches/one-2.24.0-updates-server-wins.patch` | spike; 3 of 3 runs of 8 steps on a simulator and an emulator, and one real iPhone |
+| The refusal: the server answers 426, the app reads it with a `fetch` before One's check | `spike/scripts/update-server.py`, `spike/fixture/lib/spike-updates.ts` | spike; the `check()` patch is not built |
+| `hello.bundleId` | `crates/ferrobase-sync/src/server.rs`, lines 1535 to 1540 | logged only |
+
+Nothing of the spike is product code. The fixture of 5b has no update code (`e2e-native/fixture`, plan 5b Task 13).
+
+## 5. The facts that the design depends on
+
+"One" is the npm package `one` 2.24.0. `swift` is its `ios/Nitro/OneUpdatesLauncher.swift`, `kt` is its `android/src/main/java/com/margelo/nitro/one/OneUpdatesLauncher.kt`, both as published (no patch). Line numbers are of those files.
+
+### Proved
+
+| # | Fact | Evidence |
+|---|---|---|
+| F1 | The manifest request is `GET <url>/<platform>/<runtimeVersion>/manifest.json`. The launcher adds no header and no query. A path prefix in `<url>` stays | `swift` 137-147; `kt` 131-136; spike 2 Q5 ("Wire shape") |
+| F2 | The launch has no network. The launcher reads `state.json` and the embedded manifest, and it runs again at each reload | `swift` 264-348, 356-362, 936-959 |
+| F3 | A manifest must have `id`, `createdAt` (ISO 8601), `runtimeVersion`, `launchAsset`, `assets` and `metadata` (values: text, number or boolean). The `id` must be a plain name. Each asset path must be relative with no `.` or `..` part | `swift` 51-58, 208-228; One's `src/platform/updates/validate.ts` 24-44 |
+| F4 | An asset hash is the SHA-256 of the bytes in base64url with no padding. An asset URL can be relative to the manifest URL | `swift` 198-206, 849; `kt` 944 |
+| F5 | `check()` and `fetch()` refuse a manifest whose `runtimeVersion` is not the binary's | `swift` 675, 733; spike 2 Q4 (table) |
+| F6 | `check()` gives `none` for 404, and rejects with `E_UPDATES_CHECK` for each other status that is not 2xx. The body never reaches JavaScript | `swift` 662-673; `kt` 736-757, 791-807 |
+| F7 | A native error reaches JavaScript as the text `<code>: <message>`. One's `rethrowNativeError` reads the code with the pattern `(E\|ERR)_[A-Z0-9_]+` and keeps the rest as the message. So a new code with a JSON message needs no change of the Nitro spec or of generated code | One's `src/platform/nativeError.ts` 6-14; `ios/Nitro/OneNativeError.swift` 5-7; `src/platform/specs/OneUpdates.nitro.ts` |
+| F8 | One proves a launch when the root layout of the router commits (`markLaunchSuccessful`). Before that, a fatal JavaScript error (iOS) or an instance exception (Android) marks the update `failed`, skips it once and reloads. A cold start that finds `launching` set marks an update with no proven launch as `failed` | `swift` 285-294, 376-429; One's `ios/Nitro/OneUpdatesLauncherBridge.m` 10-62; `kt` 466-534; One's `src/router/useScreens.tsx` 436-439 and `src/platform/updates/launchProof.native.ts` 7-14 |
+| F9 | In the spike's patch, a `selected` update that is `failed` with no proven launch is no candidate, and the launch falls to the embedded bundle, not to `previous` | `spike/patches/one-2.24.0-updates-server-wins.patch` (`select()`); `swift` 314 |
+| F10 | With the spike's patch, a failed update is downloaded again at the next check: `stagedIsComplete` is false for a failed entry, and `finishStaging` writes a new entry with `failed: false` and `successes: 0`. So a bundle that fails at each start is a loop of download, start and failure | `swift` 567-571, 897-904; the patch (`fetch()`) |
+| F11 | The iOS fatal handlers are installed once in a process, and only when updates are enabled at the first launch. `isEnabled` needs an update URL. So a binary with no build-time URL has no handler in the process in which the user first types a server | One's `OneUpdatesLauncherBridge.m` 10-15; `swift` 114-122 |
+| F12 | Updates are off in a debug build | `swift` 114-117; `kt` 118-123 |
+| F13 | The iOS launcher stops a request after 30 s. The Android launcher has a connect limit of 30 s and a read limit of 120 s | `swift` 600-602; `kt` 729-730; spike 2 Q3 |
+| F14 | `stage()` reuses a file on disk by its hash and checks only that the file exists. A damaged update can then never be fetched again. The spike's fix hashes the file first | `swift` 768-782, 832; spike 2 Q4 ("The damaged-file defect") |
+| F15 | The patched launcher runs the update that the server names: newer, older, of another server, and with no download when the update is on disk. With no server, the last selected update runs | spike 2 Q4 (8 steps, 3 runs on each platform); Q7 (one real iPhone) |
+| F16 | A phone can only run the bytecode version of its Hermes runtime; another version is a fatal error at start. The version is the little-endian u32 at byte 8 of the file. The app reads its version as `HermesInternal.getRuntimeProperties()['Bytecode Version']` | spike Q3; `spike/answers2/evidence/q0-wrong-bytecode.log`; `crates/ferrobase-build/src/native/hermes.rs` (`bytecode_version`); spike 2 Q5 |
+| F17 | No list of native modules with versions exists at run time. So the fingerprint is made when the binary is built and is the One.Updates `runtimeVersion` | spike 2 Q5 ("Where the app gets it at run time") |
+| F18 | An equal fingerprint means: the same platform, bytecode version, React Native and Hermes versions, native app name, Vite config files, listed native files, and for each autolinked package the same version and the same native files, and the same pnpm patches of packages with native code (so also the patch of One of this part). It does not cover a package's own `react-native.config.js`, files of React Native that One's prebuild patches in place, or the Xcode and Gradle tools | `crates/ferrobase-build/src/fingerprint.rs` (module text); spike 2 Q5 ("What was NOT checked") |
+| F19 | For the generated app of 300 routes, `bundle.hbc` is byte-equal on Linux x64, Linux arm64 and macOS arm64 | `README.md`, "What CI proves" |
+| F20 | iOS takes each file of an update from the app bundle when the hash is equal; Android downloads each file | `swift` 783-793; spike 2 Q3 |
+
+### Not proved
+
+Each is a first task of the plan (section 17), with what the design does if it is false.
+
+| # | Fact | If it is false |
+|---|---|---|
+| N1 | The refusal carrier works on both devices: a rejection `E_UPDATES_REFUSED: <JSON>` reaches JavaScript with the code and the whole JSON text (F7 is source reading only) | The JSON goes into the `manifestJson` field of a `none` result, which the Nitro spec already has. The patch changes; the client module reads the other field |
+| N2 | A server can name the bundle in the binary, and the launcher then selects it with no download (spike 2 Q4: not checked) | iOS still downloads nothing (F20). Android downloads the files one time. No design change |
+| N3 | The fallback to `previous` and the refused list (section 10, changes 7 and 8) work for the three failures: a JavaScript error before the root layout, a native crash, and a kill before the proof | The launcher falls to the embedded bundle, as the spike's patch does (F9). The refused list stays: it is necessary against the loop (F10) |
+| N4 | The fingerprint of one app is equal on macOS and on Linux (spike 2 Q5: not checked on Linux). `serve --native` on Linux needs it to equal the fingerprint of a binary built on a Mac | Find the input that differs and remove it. Until then, `serve --prebuilt-native` takes the fingerprint from `native.json` |
+| N5 | The bytecode of the e2e fixture, a real app, is byte-equal on the server's machine and on the Mac that built the binary (F19 is one generated app) | The update id of the server is not the id in the binary, and each phone downloads the bundle one time after the install. No design change |
+| N6 | The bundle of `build-native` calls One's launch proof when updates are on. A probe on Linux showed that the call is in the bundle (section 17, S0); a run on a device with updates on is not done | The client module calls the native `markLaunchSuccessful` itself after its first render |
+| N7 | Everything on a real Android phone, and the App Store review of such an app (design: accepted risk) | Owner's checklist; not a gate of this part |
+
+## 6. Terms and ids
+
+- **Bundle:** an output directory of `build-native` (part 5b).
+- **Bundle id:** the id of part 5b, in `native.json`. It names a build: it does not cover the bytecode. The server uses it to find a bundle that it already compiled.
+- **Update:** a bundle as a phone gets it: a One.Updates manifest and the files that the manifest names.
+- **Update id:** the `id` of the manifest. It is a hash of what the phone downloads (below).
+- **Release:** an update that is, or was, the current one of a (channel, platform, fingerprint).
+- **Launcher:** One's native launcher with the Ferrobase patch (section 10).
+- **Release rollback:** the operator makes an earlier release current. **Launch rollback:** the launcher leaves an update that failed.
+
+### The update id
+
+```
+update id = the first 32 hex characters (lower case) of SHA-256 over:
+    "ferrobase-update-1\n"
+    <runtimeVersion> "\n"
+    <launchAsset.hash> "\n"
+    for each asset, in the order of the manifest:  <path> "\n" <hash> "\n"
+```
+
+- The server writes the assets sorted by the bytes of the path. A path with a control character is refused when a bundle enters the store.
+- The launcher computes the same value from each manifest that it reads, and refuses a manifest whose `id` is another value. So an id that two servers name is the same bytes: a server cannot give its own content the id of another server's update (section 13).
+- The id covers the bytecode. Two servers with the same bundle id and byte-equal bytecode have the same update id (F19, N5).
+- `ferrobase_build::update_id(&NativeManifest)` computes it from `native.json` (the SHA-256 of each file is there). `native.json` does not change.
+- This replaces the design's "the app compares the bundle id". The bundle id stays in `metadata.bundleId` for logs.
+
+## 7. Wire format
+
+All paths are under `/ota/v1`. The app writes `<server>/ota/v1/<channel>/hbc-<n>` as its update URL, where `<n>` is the bytecode version of its Hermes runtime. One's launcher adds the rest (F1).
+
+### Requests
+
+| Request | Answer |
+|---|---|
+| `GET /ota/v1/<channel>/hbc-<n>/<platform>/<fingerprint>/manifest.json` | 200 and the manifest; or a refusal |
+| `GET /ota/v1/<channel>/hbc-<n>/<platform>/<fingerprint>/assets/<hash>` | 200 and the bytes; or 404 |
+
+- `HEAD` works for both. Another method is 405.
+- Path parts: `<channel>` matches `[a-z][a-z0-9-]{0,31}`; `<n>` is 1 to 5 digits; `<platform>` is `ios` or `android`; `<fingerprint>` matches `[0-9a-f]{20}`; `<hash>` is 43 characters of base64url. A part that does not match is 400 `invalid_request`. The server looks each part up in memory. It never joins a part to a directory.
+- No request starts a build. Each answer comes from memory or from one file of the store.
+- No auth: the launcher cannot send a header (F1). A bundle is public, as the web bundle is.
+
+### The manifest
+
+```json
+{
+    "id": "5d1f0c3b9a2e47c58d1f0e2b3a4c5d6e",
+    "createdAt": "1970-01-01T00:00:00.000Z",
+    "runtimeVersion": "5e9a21c0075632d98638",
+    "launchAsset": { "hash": "Q7nlV…", "url": "assets/Q7nlV…", "path": "main.jsbundle" },
+    "assets": [{ "hash": "p0Zk…", "url": "assets/p0Zk…", "path": "assets/lib/logo.png" }],
+    "metadata": { "bundleId": "0351b02325de91f4a17a", "bytecodeVersion": 99, "format": 1 }
+}
+```
+
+- `runtimeVersion` is the fingerprint. `assets` holds each file of the bundle other than the launch file and `native.json`, with its path in the bundle (iOS `assets/…`, Android `drawable-<density>/…` and `raw/…`).
+- `createdAt` is a constant. Under "the server's update wins" the date has no meaning, and a constant makes the manifest a pure function of the bundle.
+- The manifest is written one time, when the bundle enters the store. Its bytes do not depend on the channel.
+- Headers: `Content-Type: application/json`, `Cache-Control: no-cache`, a strong `ETag`.
+- An asset answer has `Content-Type: application/octet-stream`, `Cache-Control: public, max-age=31536000, immutable`, a strong `ETag` and `X-Content-Type-Options: nosniff`. No `Range`.
+- An asset is served when its hash is a file of a release that the (channel, platform, fingerprint) keeps (section 8). So a download that began before a new release can end.
+
+### Refusals
+
+A refusal is a JSON object `{"error": <code>, "message": <text>}`, at most 1024 bytes.
+
+| Status | `error` | When | What the app does |
+|---|---|---|---|
+| 426 | `update_app` | The channel has a release for the platform, but none for this fingerprint and bytecode version. The body also has `fingerprint` and `bytecodeVersion` of the request | Shows "Update the app". Downloads nothing, keeps its bundle |
+| 404 | `no_update` | The channel does not exist, or has no release for the platform | Shows "This server has no app for this device" |
+| 400 | `invalid_request` | A path part does not match | Logs it; shows the server error screen |
+
+- The server cannot know if the binary is older or newer than the server. The text of 426 says both: "This version of the app does not fit this server. Install the current version of the app. If the app is current, the server needs an upgrade."
+- The server logs the first 426 of each (platform, fingerprint) since its start at `warn`. The operator then sees that a binary in use needs an update.
+- The server logs each OTA request at `debug` with the path, the status and the bytes. The e2e runner reads these lines.
+
+## 8. The update store
+
+```
+<data>/ota/
+    lock                        an exclusive lock, held only during a change
+    index.json                  the releases; replaced by a rename
+    updates/<update id>/        a copy of a bundle, never changed
+        native.json, bundle.hbc, assets/… or drawable-*/… and raw/…
+        manifest.json           the One.Updates manifest of section 7
+```
+
+`index.json`:
+
+```json
+{
+    "formatVersion": 1,
+    "channels": {
+        "production": {
+            "ios": {
+                "5e9a21c0075632d98638": {
+                    "active": true,
+                    "current": "5d1f0c3b9a2e47c58d1f0e2b3a4c5d6e",
+                    "releases": [
+                        { "updateId": "9a2e…", "bundleId": "0e7e…", "releasedAt": "2026-12-01T10:00:00Z", "source": "serve" },
+                        { "updateId": "5d1f…", "bundleId": "0351…", "releasedAt": "2026-12-07T09:30:00Z", "source": "publish" }
+                    ]
+                }
+            }
+        }
+    }
+}
+```
+
+### Rules
+
+- **Import.** A bundle enters the store through `read_native_manifest` (each file has its listed size and SHA-256, no other file is there). It must have a fingerprint. A plain JavaScript bundle is refused (`plain_js_refused`) without the test flag. The store copies the bundle to a new directory beside `updates/`, writes `manifest.json`, and renames the directory to its update id. An update that is already in the store is not copied again.
+- **Release.** `release(channel, update id, source)` adds the update at the end of `releases` of its (platform, fingerprint) and makes it `current`. When the update is already in the list, only `current` changes, and only for the source `publish`.
+- **A release of `serve` never undoes the operator.** `serve` releases the bundle that it built at start only when the update is not in the list. So a restart after a release rollback keeps the rollback.
+- **One fingerprint for the server's own bundles.** When `serve` releases an update for a new fingerprint, it sets `active: false` for each other fingerprint of that channel and platform. A binary of an old fingerprint then gets 426. Reason: the old bundle was built for other native code and for an older server. An operator who knows that an old binary still fits publishes a bundle for its fingerprint again (`ota publish`), which sets `active: true`.
+- **History.** A list holds at most 10 releases (`MAX_RELEASES`). A release beyond that removes the oldest one that is not `current`. An update directory that no list names is deleted in the same change.
+- **Release rollback.** `rollback` makes the release before `current` in the list the current one, or the release that `--to` names. It refuses when there is none (`no_earlier_release`). A release rollback moves only the client bundle: the server code and the schema stay. The operator must know that the earlier bundle works with the present schema.
+- **Channels.** A channel exists when it has a release. At most 16 channels (`MAX_CHANNELS`). `production` is the default.
+- **A change** takes `lock`, reads `index.json`, writes the new file beside it and renames it. Each step leaves a readable store: a new update directory with no release is swept by the next change.
+- **The server reads a change with no restart.** At each OTA request the server compares the inode, the size and the modification time of `index.json` with the values of its loaded index. When they differ, it loads the index again, verifies each update that it did not hold, and then serves the new index. An index or an update that does not verify is one `error` log line, and the server keeps the old index.
+- The `ferrobase ota` commands do not take the lock of the data directory (`<data>/lock`), which a running server holds. They take only `<data>/ota/lock`.
+
+## 9. The server and the commands
+
+### `ferrobase serve`
+
+| Flag | Meaning |
+|---|---|
+| `--native <ios\|android>` | Build the native bundle of the app for this platform at start, and release it. Any number of times. Default: none |
+| `--native-channel <name>` | The channel of that release. Default `production` |
+| `--prebuilt-native <dir>` | Release this bundle (an output of `build-native --fingerprint`) at start, and build none for its platform. Any number of times. The directory must verify, or the server does not start |
+
+At start, after the web build and before the database opens:
+
+1. With `--native`: install the embedded Hermes compiler in `<data>/hermes` (`hermesc::install`). A binary with no compiler stops with the text of `build-native` (exit 2).
+2. For each platform: compute the fingerprint of the app (`ferrobase_build::fingerprint`), and build the bundle with it into `<data>/native/<platform>`, with the React Compiler cache of the web build.
+3. The Hermes step does not run when the store holds a bundle with the same bundle id: the build takes that bundle's `bundle.hbc`. A bundle id fixes the plain JavaScript and the compiler version, so the bytecode is the same (F19). A start with no change then costs the JavaScript bundle step only (about 0.4 s for each platform in the spike, against 3.4 s for the Hermes step).
+4. Import and release (section 8), source `serve`.
+5. Load the index. The ready line gets `"updates": {"ios": {"fingerprint", "updateId", "bundleId"}, "android": {…}}`.
+
+A failed native build stops the start, as a failed web build does. Without `--native` and `--prebuilt-native`, the server still serves the store as it is: an empty store answers 404 `no_update`.
+
+### `ferrobase ota`
+
+Each command takes `--data <dir>` and `--json`, never asks a question, and works beside a running server. Exit 0: done. Exit 1: failed, with `{"error": {code, message}}` on stdout with `--json`. Exit 2: a usage error.
+
+| Command | Does |
+|---|---|
+| `ota publish (--bundle <dir> \| --id <update id>) [--channel <name>]` | Imports the bundle, or takes an update of the store, and releases it to the channel (source `publish`). `--id` is how an update moves from `staging` to `production` |
+| `ota rollback --platform <p> [--channel <name>] [--fingerprint <f>] [--to <update id>]` | A release rollback. `--fingerprint` is necessary only when the platform has more than one active fingerprint |
+| `ota retire --platform <p> --fingerprint <f> [--channel <name>]` | Sets `active: false` |
+| `ota status` | Prints the index: each channel, platform and fingerprint with its releases and the current one |
+| `ota embed --bundle <dir>` | Prints the embedded manifest of the bundle for the binary build (section 12). Needs no `--data` |
+| `ota patch --app <dir> [--check]` | Writes the patch of One into `<app>/patches/` and prints the `patchedDependencies` line (section 10). With `--check`: exit 1 when the installed One does not have the patch |
+
+`build-native --json` and its text result also give `updateId` when the build has a fingerprint.
+
+## 10. The launcher patch
+
+Ferrobase carries one pnpm patch of `one` for the pinned One version: `crates/ferrobase/src/ota/one-<version>.patch`, embedded in the binary. It changes `OneUpdatesLauncher.swift` and `OneUpdatesLauncher.kt` only. It changes no Nitro spec and no generated file. Each launcher file gets the line `// ferrobase-ota-patch 1`.
+
+| # | Change | From |
+|---|---|---|
+| 1 | **Run-time URL.** The URL is the text of the file `ferrobase-updates-url` in the app's documents directory; else the value of the binary | spike Q6, built |
+| 2 | **The server's update wins.** The state file gets `selected` and `previous`. `check()` is `available` when the manifest id is not the running id. `fetch()` only selects an update that is on disk and intact. `select()` launches `selected`, else the embedded bundle. `reap()` keeps the running, the selected and the previous update | spike 2 Q4, built |
+| 3 | **`stage()` hashes a file before it reuses it** (F14). Also sent to One as a defect fix | spike 2 Q4, built |
+| 4 | **Refusal.** `check()` and `fetch()` reject a manifest answer whose status is not 2xx (404 too) with `E_UPDATES_REFUSED: {"status": <n>, "body": "<the first 4096 bytes>"}`. A request that fails with no answer stays `E_UPDATES_CHECK` | new (F6, F7, N1) |
+| 5 | **The id is the update id.** `parseManifest` refuses a manifest whose `id` is not the update id of its content (section 6) | new |
+| 6 | **The server names the bundle in the binary.** When the manifest id is the embedded id, `fetch()` clears `selected`, sets `previous` and resolves `fetched`. It downloads nothing | new (N2) |
+| 7 | **Fallback.** When `selected` is not a candidate, `select()` launches `previous` when it is a valid candidate, else the embedded bundle | new (F9, N3) |
+| 8 | **Refused list.** An update that fails before its first proven launch (the fatal handler, the instance exception, a stale `launching` at a cold start) goes into `refused` in the state file, with the time and the first 1024 bytes of the reason. `check()` and `fetch()` reject a manifest whose id is in the list with `E_UPDATES_BAD_UPDATE: {"id", "reason"}`, and download nothing. An entry leaves the list after 24 hours, or when the list has more than 16 entries (the oldest first) | new (F10, N3) |
+| 9 | **Bytecode check.** When `metadata.bytecodeVersion` is a number, the u32 at byte 8 of the downloaded launch file and of the embedded launch file must both equal it. Else `fetch()` rejects with `E_UPDATES_FETCH` and stages nothing | new (F16) |
+| 10 | **Enabled with no build-time URL.** `isEnabled` is true in a release build that has a runtime version. With no URL, `check()` and `fetch()` reject with `E_UPDATES_DISABLED`. So the fatal handlers and the selection are active from the first start (F11) | new |
+
+- Size: the spike's two patches are about 45 changed lines for each platform. The whole patch is about 120 lines for each platform (estimate).
+- The patch is a native change: a new patch is a new fingerprint and new store binaries (spike 2 Q5). So a bundle always knows the patch level of its launcher, and the app needs no version value at run time.
+- Each One release needs the patch again. A test holds the SHA-256 of the two unpatched files of the pinned One (`one-ota-patch.lock`); a One version with other files fails the test, and `ota patch` refuses another One version (`unsupported_version`).
+- `ferrobase fingerprint` and `ota embed` refuse an app whose installed One has no marker line (`ota_patch_missing`), so no binary is built without the patch.
+- Changes 1, 2, 3, 4 and 6 are also proposed to One as options (run-time URL; selection by the server; the status and body from `check()`).
+
+## 11. The client module
+
+`@ferrobase/client/updates`: `client/src/updates.native.ts`, and `updates.ts` for web, where each function answers `disabled`. It calls One's `Updates` object and writes the URL file with One's file API, as the spike did.
+
+```ts
+type UpdateState =
+    | { status: 'disabled' }                    // web, a debug binary
+    | { status: 'no-server' }                   // no URL is written
+    | { status: 'current'; updateId: string }
+    | { status: 'staged'; updateId: string }    // downloaded at run time; runs at the next start
+    | { status: 'offline'; code: string; usable: boolean }
+    | { status: 'refused'; reason: 'update_app' | 'no_update' | 'bad_update' | 'server_error'; message: string; httpStatus?: number }
+
+connectUpdates(options: { server: string; channel?: string }): Promise<UpdateState>
+checkUpdates(): Promise<UpdateState>
+applyUpdate(): Promise<void>          // reload onto a staged update
+disconnectUpdates(): Promise<void>    // deletes the URL file
+running: { updateId: string; embedded: boolean; fingerprint: string; bytecodeVersion: number }
+```
+
+### At start
+
+The app shell calls `checkUpdates()` before it opens the app's screens:
+
+1. No URL file: `no-server`. The app shows its "connect to server" screen.
+2. `check()` gives `none`: `current`. The module stores `{url, updateId}` as the last current pair.
+3. `check()` gives `available`: `fetch()`, then `reload()`. The new JavaScript context starts at step 1 and gets `none`.
+4. `E_UPDATES_REFUSED`: `refused`, with the reason from the status and the body (426 `update_app`, 404 `no_update`, else `server_error`).
+5. `E_UPDATES_BAD_UPDATE`: `refused` with `bad_update`. The module logs the id and the reason.
+6. Another error (no network, a slow server, a hash that fails): `offline` with the error code. `usable` is true only when the URL and the running update id are the last current pair.
+
+**The app opens its screens only for `current`, and for `offline` with `usable: true`.** For each other state it shows a screen with the message and a way to change the server. So a bundle of one server never works on the data of another server (section 13).
+
+- The shell waits for the check at most `CHECK_GATE_MS` (3000). After that it goes on as for `offline`, and the check continues. A `fetch` that then ends gives `staged`.
+- `connectUpdates` refuses a URL that is not `https:`, except `http:` to `localhost`, a `.local` name, or an IP address of a private or link-local range. iOS ATS and the Android release config refuse such a URL too (spike 2 Q7); the module gives the error before a request.
+
+### At run time
+
+- When the app comes to the foreground and the last check is older than `CHECK_INTERVAL_MS` (15 minutes), the module checks again. An `available` update is fetched in the background: the launcher selects it, so it runs at the next cold start. The state is `staged`, and the shell can offer "restart now" (`applyUpdate`). The module never reloads a running app by itself: the user can have work that is not saved.
+- When the sync connection stops with `unsupported_protocol`, the shell calls `checkUpdates()` at once, and reloads when an update was fetched.
+- A failed check is logged with its code and tried again at the next start or the next foreground (spike 2 Q3).
+
+### A change of server
+
+`connectUpdates({server, channel})` writes `<server>/ota/v1/<channel>/hbc-<n>` to the URL file and runs the steps "At start". The caller must delete the session of the old server first (section 18). The channel is a run-time value that the app keeps with the server URL; the default is `production`. A deep link can carry both (`<scheme>:///?server=<url>&channel=<name>`).
+
+## 12. The binary
+
+The app project builds its binary with its own tools. For updates it must do this, and `e2e-native/build-binaries.sh` does it for the fixture:
+
+1. Apply the patch of One: `ferrobase ota patch --app <dir>`, then the `patchedDependencies` line, then `pnpm install`.
+2. Set One's `updates: { runtimeVersion }` to the output of `ferrobase fingerprint`, and set no `url`.
+3. Build the bundle with `build-native --fingerprint <value>` and put it into the binary as the launch bundle, with its assets.
+4. Write the output of `ferrobase ota embed --bundle <dir>` as `one-updates-embedded.json`: `{"id": <update id>, "createdAt": "1970-01-01T00:00:00.000Z", "runtimeVersion": <fingerprint>}`.
+
+The embedded id is then the update id of the files in the binary. A server that has the same bundle names that id, and the app downloads nothing (design section 2).
+
+## 13. Security
+
+**Who can publish.** Only a process that can write the data directory: the server itself (`serve --native`, from the app directory that the operator gave), and the `ferrobase ota` commands on the server's machine. No HTTP request changes the store. The store is trusted as the database is: a person who can write `<data>/ota` can give code to each phone.
+
+**Who can read.** Everyone who can reach the server. A bundle holds only what the web bundle holds: no secret (part 5a allows only `FERROBASE_PUBLIC_` values in a bundle).
+
+**How the app knows that an update is authentic.**
+
+1. The manifest comes over public HTTPS from the server that the user typed. There is no signature (design: one store binary serves all orgs, so no org key can be in it).
+2. The launcher checks that the manifest `id` is the update id of the manifest's content (change 5).
+3. The launcher checks the SHA-256 of each file against the manifest: after the download, again over the whole staged directory, and for the launch file again at each launch (F3, F14, change 3).
+
+**How the app knows that an update fits its binary.**
+
+1. The request carries the binary's fingerprint and the bytecode version of its Hermes runtime. The server answers only with an update of that fingerprint and that bytecode version.
+2. The launcher refuses a manifest of another `runtimeVersion` (F5).
+3. The launcher refuses a launch file of another bytecode version before it stages it (change 9).
+4. The limits of the fingerprint are those of F18.
+
+**One binary, many servers.** A bundle is code that runs with the app's rights. Three rules keep a server's bundle away from another server's data:
+
+1. An id is content (change 5). Without it, server A could give its own code the id of server B's update; the app would keep A's code when it changes to B, because B names an id that it has.
+2. The app opens its screens only when the connected server named the running update (section 11).
+3. The caller deletes the old server's session before `connectUpdates` (section 18).
+
+**Accepted risk.** A hostile server's bundle controls the app while it runs. It can refuse to leave: it can show its own "connect to server" screen and read what the user types. Only a path that no bundle controls can end that (a native reset, or a new install). Part 5c has no such path (decision 8). The user typed that server, as a user of a browser opens a site.
+
+**The server.** No request starts a build or writes a file. Each path part is checked by a pattern and looked up in memory. Limits: section 14.
+
+**Development.** Plain HTTP on a local network protects no manifest (design, accepted for development). The update id and the hashes then only prove that the files fit the manifest.
+
+## 14. Bad updates
+
+| Failure | What happens |
+|---|---|
+| A file fails its hash, or the download stops | Nothing is staged. The running update stays. The state is `offline` (F14, spike 2 Q3: 10 fault cases on each platform) |
+| The manifest `id` is not the update id | `E_UPDATES_CHECK`. Nothing is downloaded |
+| The launch file has another bytecode version | `E_UPDATES_FETCH`. Nothing is staged (change 9) |
+| The update throws before the root layout commits | Launch rollback in the same session: the launcher marks the update, puts it into the refused list, and reloads onto `previous`, else the embedded bundle (F8, changes 7 and 8) |
+| The update crashes the app or hangs before the proof | At the next cold start the launcher finds `launching` set, and does the same (F8) |
+| The server still names the refused update | `E_UPDATES_BAD_UPDATE`: no download. The app shows "This update failed on this device" and does not open its screens. After 24 hours the phone tries one time again |
+| An update fails after its first proven launch | It stays a candidate (One's rule: it proved itself). The fix is a new release or a release rollback |
+| The operator finds a bad release | `ferrobase ota rollback`. Each phone gets the earlier update at its next check; a phone that still has it downloads nothing |
+
+A bad update cannot make a phone unusable for ever: the embedded bundle is always a candidate, and the refused list stops the loop of F10.
+
+## 15. Limits and constants
+
+| Name | Value | Where |
+|---|---|---|
+| `MAX_RELEASES` | 10 for each (channel, platform, fingerprint) | store |
+| `MAX_CHANNELS` | 16 | store |
+| Channel name | `[a-z][a-z0-9-]{0,31}` | store, URL |
+| Files of one update | at most 10 000; one file at most 256 MiB | import |
+| Refusal body | at most 1024 bytes (server); the launcher reads at most 4096 bytes | wire, patch |
+| Refused list | 16 entries, 24 hours each | launcher |
+| Updates on a phone | 3 at most: running, selected, previous | launcher (`reap`) |
+| `CHECK_GATE_MS` | 3000 | client module |
+| `CHECK_INTERVAL_MS` | 900 000 | client module |
+| Manifest answer | from memory; no build, no database read | server (F13) |
+
+Update files are read from disk for each request (a bundle can be large), not held in memory. The phone checks each hash.
+
+## 16. Error codes
+
+| Code | Where | Meaning |
+|---|---|---|
+| `update_app`, `no_update`, `invalid_request` | HTTP body | Section 7 |
+| `ota_bundle_invalid` | `ota publish`, `serve --prebuilt-native` | The directory does not verify against its `native.json`; the message has the cause |
+| `ota_no_fingerprint` | import | The bundle was built without `--fingerprint` |
+| `plain_js_refused` | import | A plain JavaScript bundle, without the test flag |
+| `ota_unknown_update` | `publish --id`, `rollback --to` | The store has no such update |
+| `no_earlier_release` | `rollback` | The list has no release before the current one |
+| `ota_ambiguous_fingerprint` | `rollback` | More than one active fingerprint and no `--fingerprint` |
+| `ota_limit` | import, `publish` | A limit of section 15 |
+| `ota_store_invalid` | each command, `serve` | `index.json` does not parse or has another `formatVersion` |
+| `ota_patch_missing` | `fingerprint`, `ota embed`, `ota patch --check` | The installed One does not have the patch |
+| `unsupported_version` | `ota patch` | The installed One is not the pinned version |
+| `E_UPDATES_REFUSED`, `E_UPDATES_BAD_UPDATE` | launcher to JavaScript | Section 10, changes 4 and 8 |
+
+Each `BuildError` and each command error has one stable code, as in parts 5a and 5b.
+
+## 17. Proof
+
+### First tasks of the plan (spikes)
+
+| # | Task | Proves |
+|---|---|---|
+| S0 | Done for this spec: on Linux, `build-native --plain-js --no-minify` of `e2e-native/fixture` and a search of `bundle.js` | N6, the part that needs no device (result below) |
+| S1 | Write the whole patch (section 10) for One 2.24.0, build the fixture's two binaries with it, and run on the simulator and the emulator: a 426 through `check()` with one manifest request in the server log; the embedded id named with no asset request; a bundle that throws before the root layout; a bundle that the test kills before the proof; the same update named again (no download); a launch file of bytecode 98 | N1, N2, N3, N6 |
+| S2 | A CI job that prints `ferrobase fingerprint` of `e2e-native/fixture` for iOS and Android on the three targets and fails when they differ | N4 |
+| S3 | The same job prints the SHA-256 of the fixture's `bundle.hbc` and the update id | N5 |
+
+The result of S0 is in section 21.
+
+### Tests
+
+1. **Update id (Rust, unit).** Fixed vectors: a manifest text and its id. The same vectors are a file that the device test of the launcher reads (S1), so the three implementations (Rust, Swift, Kotlin) agree. An id changes with the runtime version, the launch hash, an asset hash, an asset path and the asset order.
+2. **Manifest (Rust and vitest).** The manifest of a bundle is the same bytes in two directories. One's own `parseUpdateManifest` accepts it (the client test reads a manifest that the Rust test wrote). A path with a control character is refused.
+3. **Store (Rust, integration).** Import twice gives one directory; a changed file is `ota_bundle_invalid`; the 11th release removes the oldest that is not current and its directory; rollback, rollback with `--to`, rollback with no earlier release; `retire`; a `serve` release after a rollback changes nothing; a new fingerprint of `serve` sets the other fingerprints inactive and a `publish` sets one active again; two `publish` processes at the same time both end in the list; a change that stops after each step leaves a store that reads, and the next change sweeps the directory that no list names.
+4. **HTTP (Rust, against `ferrobase serve`).** Each row of the request and refusal tables; `HEAD`; the headers; hostile paths (`..`, an encoded slash, a NUL byte, a long part) give 400 or 404 and never a file; an asset of another fingerprint's update is 404; an `ota publish` beside the running server changes the next manifest answer; an asset of the release before is still served; an `index.json` that does not parse keeps the old answers and logs one error.
+5. **`serve --native` (Rust, on a host with the Hermes compiler: CI).** The ready line has the update of each platform; the manifest's files have the listed hashes; a second start runs no Hermes step (the test counts the `hermes_compile` spans); `--prebuilt-native` with a changed file stops the start.
+6. **Patch (Rust).** The lock of the two unpatched files; `ota patch` writes the patch and `--check` reads the marker; `fingerprint` refuses an app without it.
+7. **Client module (vitest, with a stand-in for One's native object).** Each step of "At start"; the gate; `usable`; the URL rule; `staged` and `applyUpdate`; no reload by the module at run time.
+8. **Devices (local, `e2e-native/run.sh <platform> ota`).** The fixture gets the client module, a "connect" screen and a start line with its update id. The binary has the patch. The server is `ferrobase serve` (two instances for two servers), and the steps use `ferrobase ota`. Each step asserts from the app log and the server log, as in part 5b. Steps: the 8 steps of spike 2 Q4 (first update, newer, release rollback with no download, another server with an older bundle, back with no download, the same again, the server down, a damaged file); the steps of S1; a channel change; a 404 server. Three runs on each platform must pass.
+9. **Real phones.** The owner's checklist of spike 2 Q7 with the product binary: one iPhone, one Android phone. Not a gate of this part.
+
+The Rust tests of items 1 to 4 and 6 need no Hermes compiler: they use plain JavaScript bundles with the test flag, so they run on a host without CMake.
+
+## 18. What later parts need from this part
+
+- **Sub-project 4 (packages).** `ferrobase::ota::Store` with `import`, `release` and `rollback`, in process: step 8 of an install releases the bundle that step 3 built; a failed step before it changes no release. An upgrade that changes native modules changes the fingerprint, and the rule "one fingerprint for the server's own bundles" then gives old binaries 426. Sub-project 4 also takes the refusal of a stale client at `hello`.
+- **Sub-project 7 (admin).** The store functions behind scoped tokens; `ota status` as the OTA state; the 426 log line as the report "a new store binary is necessary".
+- **Sub-project 8 (test server, native e2e).** The plain JavaScript test flag; the request log; a listener that a phone can reach.
+- **Part 5e (native dev mode).** A listener on a LAN address and the HTTP rule of the client module.
+- **Part 1c (auth) and the client shell.** Delete the session and the local data of a server before `connectUpdates` to another server. Open the app's screens only for the states of section 11.
+- **Each One upgrade.** Write the patch again, update the lock, run the device steps.
+
+## 19. Decisions made in this spec
+
+`Ruling`: easy to reverse; the owner can veto. `Owner`: hard to reverse, security-sensitive, a public format, or a product choice.
+
+| # | Decision | Options | Choice | Why | Cost if wrong | Mark |
+|---|---|---|---|---|---|---|
+| 1 | What the manifest `id` is | (a) the bundle id of 5b, compared by the launcher; (b) a hash of the manifest's content that the launcher verifies | (b), the update id | With (a) a server can give its own code another server's id (section 13). (b) is about 15 lines in each launcher (estimate) | A wrong formula is in each store binary: a new binary to change it | Owner |
+| 2 | Auth of the OTA requests | (a) none; (b) a token in the URL path | (a) | The launcher sends no header (F1); a bundle is public as the web bundle is | A bundle with a secret is public; a token in the path needs a new URL form | Owner |
+| 3 | The URL form | (a) `/ota/v1/<channel>/hbc-<n>/<platform>/<fingerprint>/…`; (b) the spike's `/hbc-<n>/…` at the root; (c) the channel as a host name | (a) | A version and a prefix keep the root for the app; One appends the last three parts (F1) | Each store binary holds the form: the server must serve the old form for as long as old binaries exist | Owner |
+| 4 | Which fingerprints a server serves | (a) only the fingerprint of its own app directory, and those that the operator publishes; (b) each fingerprint whose native modules cover the bundle | (a) | No list of native modules exists at run time (F17); (b) needs manifests of sub-project 4 | More "Update the app" answers than necessary; each org must run a package set that fits the store binary | Owner |
+| 5 | Who can publish in 5c | (a) file access to the data directory only; (b) an HTTP endpoint with a token | (a) | No auth exists yet (1c); a wrong endpoint gives code to each phone | Remote publish waits for sub-project 7 | Owner |
+| 6 | Form of the launcher changes | (a) one pnpm patch of One; (b) a fork of One; (c) an own native module that replaces One.Updates | (a) | Decided 2026-12-05; the patch is now about 120 lines for each platform, still in two files | Each One release costs a patch review; (c) later is a new fingerprint | Owner |
+| 7 | Where the channel comes from | (a) a run-time value beside the server URL; (b) a value of the binary | (a) | One store binary serves all orgs; a tester changes the channel with no new binary | A user can ask for `staging`: a channel is not an access rule | Owner |
+| 8 | A native path that ends a hostile bundle | (a) none in 5c; (b) a reset that the launcher handles before it selects a bundle | (a) | (b) needs a change of the app delegate and the activity, outside the two launcher files | A hostile server's bundle keeps the app until a new install | Owner |
+| 9 | A refused update | (a) refused for 24 hours, then one new try; (b) for ever; (c) no list (the spike) | (a) | (c) is a download loop (F10); (b) keeps a good update away after one chance failure | A bundle that always fails costs one download and one failed start each day on each phone | Owner |
+| 10 | The fallback of a failed update | (a) `previous`, else embedded; (b) embedded always (the spike) | (a) | `previous` is nearer to the server's state; the app does not open its screens in both cases | N3 false: (b) | Ruling |
+| 11 | The refusal carrier | (a) a rejection with a code and JSON; (b) JSON in `manifestJson` of a `none` result; (c) a new result type in the Nitro spec | (a) | (c) changes generated C++, Swift and Kotlin; (a) changes two files (F7) | N1 false: (b) | Ruling |
+| 12 | 404 from `check()` | (a) a refusal as each other status; (b) One's `none` | (a) | With `none` the app cannot tell "no app here" from "you have the right update", and would run another server's bundle | None seen | Ruling |
+| 13 | One refusal text for an older and a newer binary | (a) one neutral text; (b) the client sends a build number | (a) | The server knows no order of fingerprints | A user installs the current app and it still does not fit | Ruling |
+| 14 | When the server builds | (a) at start; (b) at the first request (design text); (c) in the background after the listener is up | (a) | The manifest answer must be fast (F13); (b) lets a request with no auth start a build; the web build is at start too | A start is slower by one JavaScript bundle step for each platform | Ruling |
+| 15 | `--native` is off by default | (a) off; (b) on when the app has `react-native` | (a) | A binary can have no Hermes compiler; web tests do not pay for it | One more flag for a native app | Ruling |
+| 16 | `serve` releases its build to the channel by itself | (a) yes, unless the update was released before; (b) only `ota publish` releases | (a) | `serve --native` works alone; a restart does not undo a rollback | A restart with changed source releases at once: no staging step for the server's own build | Ruling |
+| 17 | How a running server sees a change of the store | (a) a file check at each request; (b) a file watcher; (c) a socket in the data directory | (a) | One system call; no thread and no new dependency | A file system with coarse times could miss a change; the inode and the size are also compared | Ruling |
+| 18 | `createdAt` | (a) a constant; (b) the release time | (a) | The date has no meaning under change 2; the manifest stays a pure function of the bundle | One's `getStaged` (by date) gives nothing useful; the client module does not call it | Ruling |
+| 19 | The `hello` comparison | (a) not in 5c; (b) in 5c with a protocol version | (a) | It needs the web path and an upgrade to test against | A stale native client is found only by its next check | Ruling |
+| 20 | An update at run time | (a) fetch in the background, run at the next start, offer a restart; (b) reload at once | (a) | A reload loses work that is not saved | A user stays on an old bundle until a restart | Ruling |
+| 21 | The start gate | (a) wait 3 s for the check, then go on; (b) wait until the check ends; (c) no wait | (a) | (b) blocks an offline start for 30 s (F13); (c) shows the old app and then reloads | A slow network shows the old bundle one more time | Ruling |
+| 22 | Asset URLs | (a) `assets/<hash>` relative to the manifest; (b) one path for all channels | (a) | The spike proved it; the server can bound it to the releases of the key | Longer URLs | Ruling |
+| 23 | History length | 10 | 10 | The design says "the last N" | More disk, or a rollback target that is gone | Ruling |
+| 24 | Plain JavaScript bundles | (a) only with a test flag; (b) never; (c) always | (a) | The design has no plain JavaScript in production; tests on a host with no compiler need it | A test path that production does not use | Ruling |
+| 25 | Where the store lives | (a) files under `<data>/ota`; (b) tables of the database | (a) | A command beside a running server cannot write the database (one writer) | The backup of sub-project 1e must include the directory | Ruling |
+| 26 | The bytecode check | (a) the launcher compares the version of the file, the manifest and the embedded bundle; (b) the server's check only | (a) | A wrong version is a fatal error at start (F16); the check is 10 lines | A binary whose embedded bundle is plain JavaScript refuses bytecode updates | Ruling |
+| 27 | `isEnabled` with no build-time URL | (a) change it in the patch; (b) the scaffold writes a placeholder URL | (a) | A placeholder is a request to a wrong host at the first check | One more changed line of One | Ruling |
+
+## 20. Open risks
+
+1. **The binary is newer than the server.** A new store binary reaches phones before an org upgrades its server. Each such phone gets 426 until the upgrade. The design has no answer other than the text of the refusal (decision 13).
+2. **One upgrades.** The patch touches about 120 lines of each launcher. A One release that reorders that code costs a new patch and a full device run.
+3. **The first failed update run of spike 1** still has no proved cause (spike 2 Q3).
+4. **A release rollback and the schema.** The earlier bundle runs against the present schema. Nothing checks that they fit.
+5. **`previous` can be another server's update.** The rule of section 11 keeps the app's screens closed then. A shell that does not follow the rule breaks it.
+6. **The fingerprint's gaps** (F18).
+7. **Real phones** (N7).
+
+## 21. Results of the first probe
+
+S0, 2026-12-07, Linux x64, the branch of this spec: `pnpm install --frozen-lockfile` in `e2e-native/fixture`, then `ferrobase build-native --app e2e-native/fixture --platform ios --plain-js --no-minify`, then a count of names in `bundle.js`.
+
+| Name | Lines of `bundle.js` that hold it |
+|---|---|
+| `markLaunchSuccessful` | 4 |
+| `launchCanRollBack` | 2 |
+| `E_UPDATES_DISABLED` | 1 |
+
+- The bundle holds the native file of One's launch proof (`launchProof.native.ts`: the function calls `native().markLaunchSuccessful`), not the empty web file.
+- The router's root layout component calls it (`return markLaunchSuccessful();` in an effect), as in One's `useScreens.tsx` 436-439.
+- The bundle holds One's native `Updates` object (the text `E_UPDATES_DISABLED` is in `src/platform/updates/index.native.ts` only).
+- Not proved by this probe: that the call runs on a device with updates on, and that the native side then counts the launch (S1).
