@@ -14,6 +14,7 @@ use crate::{
     expr::Expr,
     names::{CollectionName, RowId},
     order::OrderTerm,
+    raw_sql::{SqlRow, SqlValue},
     scalar::{Row, User},
 };
 
@@ -322,6 +323,15 @@ pub enum TxRequest {
         /// For `Update`: the changed fields.
         set: Option<Row>,
     },
+    /// `sql`: one raw statement of server code with full authority, under the authorizer (spec section 6.5). It runs
+    /// in a savepoint: a refused or failed statement leaves nothing, and the transaction goes on. A guard gets
+    /// `unavailable_here`.
+    Sql {
+        /// The SQL text: the constant parts of the app's template, joined with `?` markers.
+        text: String,
+        /// The value of each `?` marker, in order.
+        params: Vec<SqlValue>,
+    },
     /// Ends an explicit transaction ([`crate::TxHandle`]) with its commit: the answer is [`TxReply::Committed`] after
     /// the commit is durable and published. A hook gets `unavailable_here`: it cannot end the transaction of its write.
     Commit,
@@ -340,6 +350,8 @@ pub enum TxReply {
     Written(Vec<Row>),
     /// The answer of `Check`.
     Allowed(bool),
+    /// The answer of `Sql`: the result rows, keyed by column name (empty for a statement with no result).
+    SqlRows(Vec<SqlRow>),
     /// A request with no result.
     Done,
     /// The answer of `Commit`: the sequence number of the commit. A transaction with no change makes no commit (as

@@ -356,6 +356,10 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::write_keyed", Bound::User),
     ("database::Database::write_as", Bound::Authority),
     ("database::Database::write_keyed_with", Bound::Authority),
+    (
+        "database::Database::sql",
+        Bound::Unruled("raw SQL of server code: full authority only (spec 6.5), under the authorizer; `db.as(user).sql` does not exist"),
+    ),
     ("tx::Database::transaction", Bound::Requests),
     ("authority::Database::check", Bound::User),
     ("server_read::Database::get_record", Bound::Authority),

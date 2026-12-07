@@ -70,6 +70,9 @@ pub struct Capture {
     buffer: Arc<Mutex<Vec<RawChange>>>,
     /// False while `Database::with_writer` runs its closure: the hook records nothing.
     enabled: Arc<AtomicBool>,
+    /// True while a raw statement of server code (or the stamping pass of a commit) runs: the hook records each
+    /// change with `by_record = false`.
+    raw: Arc<AtomicBool>,
     /// The row changes of tables that are not bookkeeping (a name that does not start with `_`; the
     /// core collections such as `users` count) that the hook saw while recording was off.
     unrecorded: Arc<AtomicUsize>,
@@ -77,7 +80,25 @@ pub struct Capture {
 
 impl Default for Capture {
     fn default() -> Self {
-        Capture { buffer: Arc::default(), enabled: Arc::new(AtomicBool::new(true)), unrecorded: Arc::new(AtomicUsize::new(0)) }
+        Capture {
+            buffer: Arc::default(),
+            enabled: Arc::new(AtomicBool::new(true)),
+            raw: Arc::new(AtomicBool::new(false)),
+            unrecorded: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+/// The raw mark of a [`Capture`] while it lives: each change that the hook records is not a record change. The drop
+/// puts the mark back as it was, also when the owner panics.
+pub struct RawMark {
+    raw: Arc<AtomicBool>,
+    before: bool,
+}
+
+impl Drop for RawMark {
+    fn drop(&mut self) {
+        self.raw.store(self.before, Ordering::SeqCst);
     }
 }
 
@@ -97,6 +118,7 @@ impl Capture {
     pub fn install(&self, conn: &Connection) {
         let buffer = self.buffer.clone();
         let enabled = self.enabled.clone();
+        let raw = self.raw.clone();
         let unrecorded = self.unrecorded.clone();
         conn.preupdate_hook(Some(move |_action, _db: &str, table: &str, case: &PreUpdateCase| {
             if table.starts_with('_') {
@@ -119,10 +141,17 @@ impl Capture {
                 ),
                 PreUpdateCase::Unknown => return,
             };
-            // The writer runs no raw statement of server code yet: each change comes from a record write or from a
-            // foreign-key action of one.
-            lock(&buffer).push(RawChange { table: table.to_string(), old, new, by_record: true });
+            // A change while the raw mark is on comes from a raw statement (or a trigger or a foreign-key action
+            // that it fired); any other change from a record write or a foreign-key action of one.
+            let by_record = !raw.load(Ordering::SeqCst);
+            lock(&buffer).push(RawChange { table: table.to_string(), old, new, by_record });
         }));
+    }
+
+    /// Turns the raw mark on until the returned value is dropped.
+    pub fn raw_mark(&self) -> RawMark {
+        let before = self.raw.swap(true, Ordering::SeqCst);
+        RawMark { raw: self.raw.clone(), before }
     }
 
     /// Turns recording on or off. The writer thread is the one caller, so the order is plain.
@@ -199,30 +228,78 @@ pub fn load_columns(conn: &Connection, schema: &Schema) -> rusqlite::Result<BTre
 /// never evaluated on one. `to_changes` keeps the `id` of such an old row ([`OldRow::Unreadable`]); a
 /// new row that does not convert leaves the clients' view, and its snapshot fails with a storage error.
 fn to_row(values: Vec<Stored>, names: &[String], name: &CollectionName, collection: &Collection) -> Option<Row> {
+    match convert_row(values, names, collection) {
+        Ok(row) => Some(row),
+        Err(Unfit { field, reason }) => {
+            tracing::error!(collection = %name, field = %field, error = %reason, "a change has a value that its field cannot hold; its row is not sent");
+            None
+        }
+    }
+}
+
+/// The column of a row that does not convert, and why.
+struct Unfit {
+    field: String,
+    reason: String,
+}
+
+/// The row of `to_row`, or the first column that does not convert.
+fn convert_row(values: Vec<Stored>, names: &[String], collection: &Collection) -> Result<Row, Unfit> {
     let mut row = Row::new();
     for (column, stored) in names.iter().zip(values) {
+        let unfit = |reason: String| Unfit { field: column.clone(), reason };
         let value = if column == "_version" {
             match stored {
                 Stored::Integer(version) => Value::Int(version),
-                _ => {
-                    tracing::error!(collection = %name, field = "_version", "a change has a _version that is not an integer; its row is not sent");
-                    return None;
-                }
+                _ => return Err(unfit("_version is not an integer".into())),
             }
         } else if let Some(field) = collection.fields.get(column) {
-            match Value::from_stored(&field.field_type, ValueRef::from(&stored)) {
-                Ok(value) => value,
-                Err(error) => {
-                    tracing::error!(collection = %name, field = %column, error = %error, "a change has a value that its field cannot hold; its row is not sent");
-                    return None;
-                }
-            }
+            Value::from_stored(&field.field_type, ValueRef::from(&stored)).map_err(|error| unfit(error.to_string()))?
         } else {
             continue;
         };
         row.insert(column.clone(), value);
     }
-    Some(row)
+    Ok(row)
+}
+
+/// Each row of a collection that the changes after the first `start` left (a new row of an insert or an update)
+/// must be one that the change feed can send and that a snapshot can read: a text `id` that is a ULID, and a value
+/// that its field can hold (a finite number for a `real`). A raw write runs no validation of the record path, so
+/// this is the check that keeps a collection readable after it. Reads the capture only: no statement runs.
+///
+/// # Errors
+///
+/// `invalid_row` with the field of the first row that is not so.
+pub(crate) fn check_new_rows(feed: &Feed<'_>, schema: &Schema, start: usize) -> Result<(), WriteError> {
+    let mut problem = None;
+    feed.capture.visit_since(start, |change| {
+        if problem.is_some() {
+            return;
+        }
+        let (Some(name), Some(values)) = (feed.tables.get(&change.table), change.new.as_ref()) else { return };
+        let (Some(collection), Some(names)) = (schema.collections.get(name), feed.columns.get(name)) else { return };
+        let invalid =
+            |field: &str, message: String| WriteError::InvalidRow { collection: name.clone(), message, field: Some(field.into()) };
+        if !id_in(values, names).is_some_and(crate::names::is_ulid) {
+            problem = Some(invalid("id", "a raw write left a row whose id is not a ULID (26 characters, upper case)".into()));
+            return;
+        }
+        match convert_row(values.clone(), names, collection) {
+            Err(Unfit { field, reason }) => {
+                problem = Some(invalid(&field, format!("a raw write left a value that the field \"{field}\" cannot hold: {reason}")));
+            }
+            Ok(row) => {
+                if let Some((field, _)) = row.iter().find(|(_, value)| matches!(value, Value::Real(real) if !real.is_finite())) {
+                    problem = Some(invalid(
+                        field,
+                        format!("a raw write left a value that the field \"{field}\" cannot hold: a real that is not finite"),
+                    ));
+                }
+            }
+        }
+    });
+    problem.map_or(Ok(()), Err)
 }
 
 /// The `id` in a list of values, when it is UTF-8 text.

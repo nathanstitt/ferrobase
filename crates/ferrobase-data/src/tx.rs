@@ -17,6 +17,7 @@ use crate::{
         begin_batch, finish_batch, log_slow, run_before_commit, transaction_gone, write_storage,
     },
     names::CollectionName,
+    raw_sql::{RawFailure, SqlValue, raw_on_writer},
     scalar::User,
     server_read::{find_on, get_on},
     session::{DbError, HookSession, Limit, Origin, TxReply, TxRequest, TxServer},
@@ -78,6 +79,8 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             TxRequest::Write { .. } | TxRequest::Commit | TxRequest::Rollback => {
                 Some(unavailable("a guard cannot write: its database handle is the caller's view"))
             }
+            // Raw SQL needs full authority (spec section 6.5); a guard's handle is the caller's view.
+            TxRequest::Sql { .. } => Some(unavailable("a guard cannot run raw SQL: its database handle is the caller's view")),
             TxRequest::Get { authority, .. } | TxRequest::Find { authority, .. } if !as_caller(authority) => {
                 Some(unavailable("a guard reads only as its caller: use the caller's view"))
             }
@@ -120,6 +123,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
                 }
             }
             TxRequest::Write { authority, ops } => self.write(&authority, ops, session),
+            TxRequest::Sql { text, params } => self.raw(&text, &params),
             // The explicit transaction handles its own end before it calls `serve`: only a hook comes here.
             TxRequest::Commit | TxRequest::Rollback => unavailable("a hook cannot commit or roll back the transaction of its write"),
         }
@@ -182,10 +186,32 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         if error.is_decided() { TxReply::Failed(DbError::from(&error)) } else { self.fail(error) }
     }
 
+    /// A raw statement on the transaction (`raw_on_writer`): no hook and no record validation run. The progress
+    /// handler stops it at the end of this scope's time (`end`). A refusal leaves the transaction usable; the limit
+    /// and a failure of SQLite are fatal.
+    fn raw(&mut self, text: &str, params: &[SqlValue]) -> TxReply {
+        let end = self.end().unwrap_or_else(|| Deadline::after(self.w.timer.as_ref(), self.w.limits.db_transaction, Limit::DbTransaction));
+        let start = self.w.feed.capture.recorded();
+        match raw_on_writer(self.w.conn, self.w.schema, self.w.feed, text, params, end, self.w.timer) {
+            Ok(rows) => TxReply::SqlRows(rows),
+            Err(RawFailure::Refused(error)) => {
+                // The savepoint undid the statement's changes, and the capture forgot them.
+                self.w.batch.deleted.read = self.w.batch.deleted.read.min(start);
+                TxReply::Failed(error)
+            }
+            Err(RawFailure::Fatal(error)) => self.fail(error),
+        }
+    }
+
+    /// The end of this scope's time: for a hook, its deadline; for an explicit transaction, the end of `db.transaction`.
+    fn end(&self) -> Option<Deadline> {
+        self.outer.or(self.w.cap)
+    }
+
     /// `hook_timeout` when the time of this scope is over, as the hook timer says: for a hook, its deadline; for an
     /// explicit transaction, the end of `db.transaction`. The error is not a decision, so it is fatal.
     fn past_end(&self) -> Option<WriteError> {
-        let end = self.outer.or(self.w.cap)?;
+        let end = self.end()?;
         if self.w.timer.now() < end.at {
             return None;
         }
@@ -193,12 +219,11 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         Some(WriteError::HookTimeout { limit: end.limit })
     }
 
-    /// A failure that the transaction cannot survive: it is kept in `Batch::fatal` (the first one wins) and goes to
-    /// the caller.
+    /// A failure that the transaction cannot survive: it is kept in `Batch::fatal` and goes to the caller. The first
+    /// one wins, also in the reply: a transaction that SQLite ended because a raw statement was stopped answers with
+    /// the limit, not with the end of the transaction.
     fn fail(&mut self, error: WriteError) -> TxReply {
-        let reply = TxReply::Failed(DbError::from(&error));
-        self.w.batch.fatal.get_or_insert(error);
-        reply
+        TxReply::Failed(DbError::from(&*self.w.batch.fatal.get_or_insert(error)))
     }
 }
 
@@ -311,7 +336,7 @@ pub(crate) fn serve_transaction(
     };
     // Each check of the writer reads the end on the clock of the hook timer; the wait for a request uses the rest of
     // time that the timer gives, on the real clock.
-    let end = Deadline::after(tools.timer, limits.db_transaction, Limit::DbTransaction);
+    let end = Deadline::after(tools.timer.as_ref(), limits.db_transaction, Limit::DbTransaction);
     if begun.send(Ok(())).is_err() {
         // The caller went away before "begun": nobody can end the transaction.
         roll_back(tx, origin);

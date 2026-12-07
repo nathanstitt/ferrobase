@@ -22,11 +22,12 @@ use crate::{
     keys::{KeyError, KeyField},
     names::{CollectionName, RowId},
     order::{CheckedOrder, Extent, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, effective_filter},
+    raw_sql::{RawFailure, SqlCommand, SqlRow, SqlValue, prepare_raw, run_sql_command},
     rule::{ROW_ALIAS, RowRule},
     scalar::{Row, Scalar, User, Value, value_problem},
     schema::{Collection, FieldType, Schema, SchemaError},
     session::{
-        HookCall, HookInput, HookKind, HookLimits, HookReply, HookSession, Limit, Operation, Origin, TxReply, TxRequest, Written,
+        DbError, HookCall, HookInput, HookKind, HookLimits, HookReply, HookSession, Limit, Operation, Origin, TxReply, TxRequest, Written,
         write_error,
     },
     stamp::{SEQ, Stamped, stamp},
@@ -1377,8 +1378,8 @@ pub(crate) struct Writing<'a, 'f> {
     /// The end of an explicit transaction (`Limit::DbTransaction`): no hook deadline of its ops is later.
     /// `None` for a batch.
     pub(crate) cap: Option<Deadline>,
-    /// Measures the hook time.
-    pub(crate) timer: &'a dyn HookTimer,
+    /// Measures the hook time. Shared, because the progress handler of a raw statement holds a clone.
+    pub(crate) timer: &'a Arc<dyn HookTimer>,
     /// The failure point of tests (`Options::request_fault`); always `None` in the product.
     pub(crate) fault: Option<&'a RequestFault>,
 }
@@ -1388,7 +1389,7 @@ pub(crate) struct Writing<'a, 'f> {
 #[derive(Clone, Copy)]
 pub(crate) struct Tools<'t> {
     pub(crate) limits: HookLimits,
-    pub(crate) timer: &'t dyn HookTimer,
+    pub(crate) timer: &'t Arc<dyn HookTimer>,
     pub(crate) fault: Option<&'t RequestFault>,
 }
 
@@ -1553,8 +1554,8 @@ fn op_deadline(w: &Writing<'_, '_>, place: &Place<'_>) -> Deadline {
     if let Some(outer) = place.outer {
         return outer;
     }
-    let record = Deadline::after(w.timer, w.limits.record, Limit::Record);
-    let transaction = Deadline::after(w.timer, w.limits.transaction.saturating_sub(w.batch.clock.used), Limit::Transaction);
+    let record = Deadline::after(w.timer.as_ref(), w.limits.record, Limit::Record);
+    let transaction = Deadline::after(w.timer.as_ref(), w.limits.transaction.saturating_sub(w.batch.clock.used), Limit::Transaction);
     [Some(transaction), w.cap].into_iter().flatten().fold(record, |earliest, next| if next.at < earliest.at { next } else { earliest })
 }
 
@@ -1702,8 +1703,8 @@ fn call_hook(
 /// earliest of the rest of the commit limit, the rest of the transaction limit for hooks, and in an explicit
 /// transaction the end of `db.transaction` (spec section 8.7). On a tie the earlier limit of that list names it.
 fn commit_deadline(w: &Writing<'_, '_>, used: Duration) -> Deadline {
-    let commit = Deadline::after(w.timer, w.limits.commit.saturating_sub(used), Limit::Commit);
-    let transaction = Deadline::after(w.timer, w.limits.transaction.saturating_sub(w.batch.clock.used), Limit::Transaction);
+    let commit = Deadline::after(w.timer.as_ref(), w.limits.commit.saturating_sub(used), Limit::Commit);
+    let transaction = Deadline::after(w.timer.as_ref(), w.limits.transaction.saturating_sub(w.batch.clock.used), Limit::Transaction);
     [Some(transaction), w.cap].into_iter().flatten().fold(commit, |earliest, next| if next.at < earliest.at { next } else { earliest })
 }
 
@@ -2063,6 +2064,8 @@ pub(crate) enum WriterCommand {
     Write(Box<WriteCommand>),
     /// An explicit transaction of server code: the writer serves its requests until it ends (`crate::tx`).
     Transaction(Box<TransactionCommand>),
+    /// A raw statement of server code that writes, as its own transaction (`crate::raw_sql`).
+    Sql(Box<SqlCommand>),
     Run {
         job: Box<dyn FnOnce(&mut Connection) + Send>,
         span: tracing::Span,
@@ -2085,6 +2088,9 @@ pub struct Database {
     pub(crate) writer: Sender<WriterCommand>,
     writer_thread: Option<JoinHandle<()>>,
     readers: Mutex<Vec<Connection>>,
+    /// The hook timer and the limits of the writer: a raw read on a reader has the same clock and limit.
+    timer: Arc<dyn HookTimer>,
+    limits: HookLimits,
 }
 
 fn db_path(dir: &Path) -> PathBuf {
@@ -2252,7 +2258,7 @@ fn writer_loop(
         Options { hooks, on_commit, tombstone_retention, write_key_retention, clock, wait_for_disk: _, hook_limits, hook_timer },
         request_fault,
     ) = (options, None::<RequestFault>);
-    let tools = Tools { limits: hook_limits, timer: hook_timer.as_ref(), fault: request_fault.as_ref() };
+    let tools = Tools { limits: hook_limits, timer: &hook_timer, fault: request_fault.as_ref() };
     // The factory must run here, on this thread.
     let mut hooks = hooks();
     // The time of the last trim; `None` until the first, so the first write batch trims.
@@ -2326,6 +2332,35 @@ fn writer_loop(
                     }
                     Ended::RolledBack => capture.clear(),
                 }
+            }
+            WriterCommand::Sql(command) => {
+                let _entered = command.span.enter();
+                let now = clock.now_ms();
+                trim_when_due(&mut conn, &mut last_trim, now, tombstone_retention, write_key_retention);
+                capture.clear();
+                let feed = Feed { capture: &capture, tables: &tables, columns: &columns };
+                let result = run_sql_command(&mut conn, &schema, &feed, tools, &command, now);
+                // A statement that the progress handler stopped leaves its transaction open; `run_sql_command` drops
+                // (rolls back) it. This check holds the writer to that before the next command.
+                if let Err(problem) = close_open_transaction(&conn, &command.origin.request_id) {
+                    tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a raw statement; the writer stops");
+                    break;
+                }
+                let answer = match result {
+                    Ok((Some(seq), rows)) => {
+                        publish(&capture, &feed, &schema, &*on_commit, seq, &command.origin);
+                        Ok(rows)
+                    }
+                    Ok((None, rows)) => {
+                        capture.clear();
+                        Ok(rows)
+                    }
+                    Err(error) => {
+                        capture.clear();
+                        Err(error)
+                    }
+                };
+                let _ = command.reply.send(answer);
             }
             WriterCommand::Run { job, span, done } => {
                 let _entered = span.enter();
@@ -2998,6 +3033,7 @@ impl Database {
         let schema = Arc::new(schema);
         let writer_schema = schema.clone();
         let wait_for_disk = options.wait_for_disk;
+        let (timer, limits) = (options.hook_timer.clone(), options.hook_limits);
         let writer_thread = std::thread::Builder::new()
             .name("ferrobase-writer".into())
             .spawn(move || {
@@ -3026,7 +3062,48 @@ impl Database {
             .map_err(OpenError::Spawn)?;
         ready_rx.recv().map_err(|_| OpenError::WriterStopped)??;
         let readers = (0..READERS).map(|_| open_reader(dir)).collect::<Result<Vec<_>, _>>()?;
-        Ok(Database { dir: dir.to_path_buf(), schema, writer, writer_thread: Some(writer_thread), readers: Mutex::new(readers) })
+        Ok(Database {
+            dir: dir.to_path_buf(),
+            schema,
+            writer,
+            writer_thread: Some(writer_thread),
+            readers: Mutex::new(readers),
+            timer,
+            limits,
+        })
+    }
+
+    /// One raw statement of server code, outside a transaction (spec section 6.5), with full authority and under
+    /// the authorizer (`crate::raw_sql`). The text is prepared on a reader first: a read-only statement
+    /// (`sqlite3_stmt_readonly`) runs there, in the reader's transaction; any other statement runs on the writer as
+    /// its own write transaction (`begin_batch`, the statement, `finish_batch`), so it gets a sequence number and one
+    /// [`Commit`] when it changed a row, and none when it changed nothing. Raw SQL runs no hook and no validation of
+    /// the record path; each row that it leaves in a collection must still be one that the change feed can send. The
+    /// progress handler stops the statement at the limit of `db.transaction` (`HookLimits::db_transaction`) from its
+    /// start. `origin` is the origin of the commit.
+    ///
+    /// # Errors
+    ///
+    /// `forbidden_sql` (the authorizer, or not exactly one statement with a value for each `?`), `invalid_row`,
+    /// `conflict`, `too_many_rows`, `hook_timeout` (the limit, with `reason` `db_transaction`), `storage`. The
+    /// message is for server code, which is trusted: it can hold SQLite's message. It never goes to a client as it is
+    /// (spec section 14.2).
+    pub fn sql(&self, origin: Origin, text: &str, params: &[SqlValue]) -> Result<Vec<SqlRow>, DbError> {
+        let end = Deadline::after(self.timer.as_ref(), self.limits.db_transaction, Limit::DbTransaction);
+        let read = self
+            .with_reader(|conn| {
+                Ok(prepare_raw(conn, text, params, end, &self.timer)
+                    .and_then(|prepared| if prepared.readonly() { prepared.run(None).map(Some) } else { Ok(None) }))
+            })
+            .map_err(|error| DbError::from(&error))?;
+        if let Some(rows) = read.map_err(RawFailure::into_db_error)? {
+            return Ok(rows);
+        }
+        let (reply, answer) = mpsc::channel();
+        let command = SqlCommand { origin, text: text.into(), params: params.to_vec(), span: tracing::Span::current(), reply };
+        let stopped = || DbError::from(&WriteError::Storage("the writer thread has stopped".into()));
+        self.writer.send(WriterCommand::Sql(Box::new(command))).map_err(|_| stopped())?;
+        answer.recv().map_err(|_| stopped())?
     }
 
     /// Runs `work` on the writer thread with its connection, between two write batches, and returns
