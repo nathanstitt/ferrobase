@@ -152,7 +152,7 @@ pub const VENDORED_HASH: &str = recorded_hash(include_str!("../../../vendor/oxc_
 /// Oxc parser and printer). A cache key holds it: a change of that code can change the result for a file while
 /// [`COMPILER_VERSION`] and [`VENDORED_HASH`] stay. The test `tests/wrapper_version.rs` records the hash of those files
 /// for each version, and fails when they change and this number does not.
-pub const WRAPPER_VERSION: u32 = 8;
+pub const WRAPPER_VERSION: u32 = 9;
 /// The `name version` of each package that the output of [`compile`] can depend on, one on each line, sorted: the
 /// closure of this crate's dependencies in `Cargo.lock`, which the build script reads (`build.rs`). A cache key holds
 /// it, so a `cargo update` that changes a crate of the compiler (for example `indexmap` or `rustc-hash`, which can
@@ -202,9 +202,9 @@ pub struct Input<'a> {
 /// `each_option_changes_the_options_text`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
-    /// Read `.js`, `.mjs` and `.cjs` with JSX. Set it as the bundler that reads the output does: the native build
-    /// reads `.js` with JSX (React Native apps and packages put JSX in `.js` files); the web build (Rolldown's
-    /// default) does not, and a JSX element there is its syntax error, which it reports at the source's place.
+    /// Read `.js`, `.mjs` and `.cjs` with JSX. Set it as the bundler that reads the output does. Both Ferrobase
+    /// builds read `.js` with JSX (React Native apps and packages put JSX in `.js` files). Rolldown's default reads
+    /// `.js` with no JSX: there, a JSX element is its syntax error, which it reports at the source's place.
     pub jsx_in_js: bool,
     /// Whether the compiler moves a function that reads no local value to a module-level `_temp` (see
     /// [`Outlining`]).
@@ -780,7 +780,7 @@ pub(crate) mod tests {
             let Outcome::Compiled { code, skipped, .. } = run(name, source) else { panic!("{name}: not compiled") };
             assert!(code.contains("_c(2)") && code.contains("<p>{name}</p>"), "{name}: {code}");
             assert_eq!(skipped, vec![], "{name}");
-            // As the web build reads it: JSX is a syntax error in a `.js` file, and the bundler reports it.
+            // With the option off (as Rolldown's default reads `.js`): JSX is a syntax error, and the bundler reports it.
             let input = Input { name, source, map: false, options: Options { jsx_in_js: false, ..OPTIONS } };
             assert!(matches!(compile(&input), Outcome::Failed { reason } if reason.starts_with("cannot parse")), "{name}");
         }

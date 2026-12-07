@@ -26,6 +26,8 @@ const RECORDED: &[(u32, &str)] = &[
     (7, "c37a76ee063d58d5a3dddbc589a204c7f1f96c456f589f6614be19fe10595162"),
     // 8: the feature `test-support` (the compile with the catch rule off, for a test); the module doc of the rule.
     (8, "068e91aa7f6b71a57c035d6b964699c775542c3102c92c45cbb1b488d1e36fc5"),
+    // 9: the doc of `Options::jsx_in_js` (both builds read JSX in `.js`).
+    (9, "66ceb499775f87dda341dc5e3b4c54ca26d14953a5803e041fdadf91a86a42d8"),
 ];
 
 fn crate_dir() -> PathBuf {

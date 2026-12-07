@@ -21,6 +21,7 @@ mod routes;
 mod schema_bundle;
 mod server_bundle;
 mod sources;
+mod syntax;
 mod tailwind;
 mod uniwind;
 mod web;

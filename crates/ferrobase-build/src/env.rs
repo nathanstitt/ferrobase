@@ -56,7 +56,7 @@ use oxc::{
     ast::ast::{Expression, MemberExpression, StaticMemberExpression},
     ast_visit::{Visit, walk},
     parser::Parser,
-    span::{GetSpan, SourceType},
+    span::GetSpan,
 };
 
 use crate::diagnostic::Diagnostic;
@@ -487,10 +487,10 @@ impl<'a> Visit<'a> for Scanner<'_> {
 }
 
 /// The uses of `process.env` and `import.meta.env` in the JavaScript or TypeScript `source` of the file `path`,
-/// in source order. A file that does not parse, or that has an extension that Oxc does not know, has none:
-/// Rolldown reports the error itself.
+/// in source order, read as the client builds read it (`crate::syntax`). A file that does not parse, or that has an
+/// extension that Oxc does not know, has none: Rolldown reports the error itself.
 pub(crate) fn scan_env_uses(path: &str, source: &str) -> Vec<EnvUse> {
-    let Ok(source_type) = SourceType::from_path(path) else { return Vec::new() };
+    let Some(source_type) = crate::syntax::source_type(path) else { return Vec::new() };
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, source_type).parse();
     if !parsed.diagnostics.is_empty() {
@@ -768,6 +768,18 @@ mod tests {
         // A BOM is not a column of the first line; CRLF ends a line.
         assert_eq!(scan("\u{feff}const a = process.env.A"), [named(Process, "A", 1, 11)]);
         assert_eq!(scan("\u{feff}x\r\n  const a = process.env.B"), [named(Process, "B", 2, 13)]);
+    }
+
+    /// The scan reads a file as the bundlers read it: `.js` with JSX, `.mjs` and `.cjs` without.
+    #[test]
+    fn the_scan_reads_jsx_in_a_js_file() {
+        let jsx = "const a = <A b={process.env.B} />";
+        let names = |file| scan_env_uses(file, jsx).into_iter().map(|u| u.name).collect::<Vec<_>>();
+        assert_eq!(names("app/x.js"), [Some("B".to_string())]);
+        assert_eq!(names("app/x.mjs"), Vec::<Option<String>>::new());
+        assert_eq!(names("app/x.cjs"), Vec::<Option<String>>::new());
+        // A `.js` file with no JSX is read as before.
+        assert_eq!(scan_env_uses("app/x.js", "const a = 1 < 2 > process.env.C").len(), 1);
     }
 
     #[test]

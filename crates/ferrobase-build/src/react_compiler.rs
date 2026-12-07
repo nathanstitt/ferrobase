@@ -12,8 +12,7 @@
 //! also through a link) with no `node_modules` below that directory. A Flow file is not compiled and the
 //! report counts it: a file with a `@flow` or `@noflow` pragma in the comments before its first code
 //! ([`has_flow_pragma`]). No file of `node_modules` is compiled. The compiler reads a file as the bundler does:
-//! a `.js` file with JSX in the native build, without JSX in the web build (where JSX in a `.js` file is
-//! Rolldown's syntax error).
+//! a `.js` file with JSX, in both builds (`crate::syntax`).
 //!
 //! **One React.** A compiled file imports `react/compiler-runtime`, which the bundler resolves from the file's
 //! directory. When the `react` package that the file's directory finds is not the app's (a linked package with
@@ -750,14 +749,14 @@ impl Build {
     /// The compiler's options in this build. The step compiles with them, and the id text names them all
     /// ([`options_text`]), so a build id changes when an option changes.
     ///
-    /// - `jsx_in_js`: the compiler must read a file as the bundler does. The native build reads `.js`, `.mjs` and
-    ///   `.cjs` with JSX; the web build does not, so a JSX element there is Rolldown's syntax error, at the place in
-    ///   the source (from the compiler's output, the place would be in the output).
+    /// - `jsx_in_js`: on in both builds. The compiler must read a file as the bundler does, and both bundlers read
+    ///   `.js` with JSX (`crate::syntax`). The option also reads `.mjs` and `.cjs` with JSX, but the step never
+    ///   gives the compiler such a file ([`Step::wants`]).
     /// - `outlining`: off in the native build, where the worklets transform must find each worklet in the place
     ///   where the app wrote it (see [`Outlining`]).
     pub(crate) fn options(self) -> Options {
         match self {
-            Build::Web => Options { jsx_in_js: false, outlining: Outlining::On },
+            Build::Web => Options { jsx_in_js: true, outlining: Outlining::On },
             Build::Native => Options { jsx_in_js: true, outlining: Outlining::Off },
         }
     }

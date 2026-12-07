@@ -419,6 +419,8 @@ const STEP_RECORDED: &[(u32, &str)] = &[
     (5, "260c9cfd253600e025ccbae909a978a425c3c7225cd751956fe2bd1f38990463"),
     // 6: the compile watch (the files that compile now, the line of a slow compile).
     (6, "d175fa8ac45097e5db6bddf7ba95ccfbd30365c595c854fcf450aa40c5cb3d63"),
+    // 7: the web build reads JSX in `.js` (`jsx_in_js` on in both builds).
+    (7, "8be3632b35685e3e517ae77441fe57cd14cea06f777072ea77846c27e1539a35"),
 ];
 
 /// SHA-256 over, for each file of [`STEP_FILES`] below `root`, its path and a line end, then the SHA-256 of its bytes

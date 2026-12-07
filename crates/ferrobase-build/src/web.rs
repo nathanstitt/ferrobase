@@ -627,6 +627,8 @@ fn options(
         minify: Some(RawMinifyOptions::Bool(minify)),
         define: Some(defines.into_iter().collect()),
         resolve: Some(web_resolve_options()),
+        // `.js` with JSX, as in the native build (`crate::syntax`).
+        module_types: Some(crate::syntax::module_types()),
         // Only the app's own tsconfig; none above it, so that the build does not depend on the machine.
         tsconfig: Some(tsconfig.map_or(TsConfig::Auto(false), |t| TsConfig::Manual(t.file().to_path_buf()))),
         transform: Some(BundlerTransformOptions {
@@ -738,7 +740,6 @@ async fn bundle(
     clear_output(out)?;
     // The step, or the state of the report when the setting is off.
     let step = match react_compiler {
-        // Rolldown reads `.js` without JSX on the web (no `module_types` entry for it).
         Setting::On => {
             Ok(Arc::new(Step::new(app, !matches!(inputs.source_maps, SourceMaps::None), Build::Web, cache.cloned())?.watched(watch)))
         }

@@ -405,18 +405,35 @@ fn js_component_app(app: &Path) {
     );
 }
 
-/// The web build reads `.js` without JSX (Rolldown's default), so JSX there is Rolldown's syntax error, at its
-/// place in the source: the compiler reads the file as Rolldown does and leaves it as it is.
+/// The text of the module-level function `name` in the output (no minify): from its declaration to the first line
+/// that starts with `}`.
+fn function_text<'a>(code: &'a str, name: &str) -> &'a str {
+    let start = code.find(&format!("function {name}(")).unwrap_or_else(|| panic!("no function {name} in the output"));
+    let rest = &code[start..];
+    let end = rest.find("\n}").unwrap_or_else(|| panic!("no end of the function {name}: {rest}"));
+    &rest[..end]
+}
+
+/// The web build reads `.js` with JSX, as the native build does: the compiler compiles the component and Rolldown
+/// transforms its JSX.
 #[tokio::test]
-async fn a_js_file_with_jsx_is_the_web_builds_syntax_error_at_its_place() {
+async fn a_js_file_with_jsx_is_compiled_in_the_web_build() {
     let root = tempfile::tempdir().unwrap();
     let app = root.path().join("app");
     js_component_app(&app);
-    let Err(ferrobase_build::BuildError::Web(errors)) = build_web(&app, &root.path().join("out"), &plain()).await else {
-        panic!("the web build read JSX in a .js file")
-    };
-    let places: Vec<_> = errors.iter().map(|e| (e.code.as_str(), e.file.as_deref(), e.line, e.column)).collect();
-    assert_eq!(places, [("syntax_error", Some("lib/js-label.js"), Some(4), Some(12))]);
+    let output = build_web(&app, &root.path().join("out"), &plain()).await.unwrap();
+    let report = &output.react_compiler;
+    // _layout, index, memo, js-host and js-label are compiled.
+    assert_eq!((report.compiled_files, report.unchanged_files, report.failed_files), (5, 1, 0), "{report:?}");
+    assert!(report.skipped.iter().all(|s| s.file != "lib/js-label.js"), "{report:?}");
+    assert!(output.warnings.iter().all(|w| !w.code.starts_with("react_compiler")), "{:?}", output.warnings);
+    let code = scripts(&root.path().join("out"));
+    let label = function_text(&code, "JsLabel");
+    // The compiler's cache (`c` of the runtime, a block that depends on `label`) and Rolldown's JSX call are in the
+    // component; no JSX element is left.
+    assert!(label.contains("import_compiler_runtime.c)(2)") && label.contains("if ($[0] !== label)"), "{label}");
+    assert!(label.contains("import_jsx_runtime.jsxs)(Text") && label.contains("MARKER_JS_LABEL") && !label.contains("<Text"), "{label}");
+
     // A `.js` file with no JSX is compiled on the web: a hook.
     write(
         &app,
