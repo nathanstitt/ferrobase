@@ -108,8 +108,9 @@ The builder (`defineSchema`) and the server (`Schema::from_compiled`) refuse eac
 - a name in `fields` that is not a field, or a field of another type than `text`;
 - a field two times; no field; more than 8 fields;
 - **a field that has a read rule** (section 9.2);
-- an unknown analyzer; a key that `search` does not have;
-- `search` on a core collection from a package. Core declares the search of a core collection.
+- an unknown analyzer; a key that `search` does not have.
+
+A package cannot declare `search` on a core collection: its `schema.ts` declares only its own collections, so the schema check has no such case. Core declares the search of a core collection. The runner's guard for core tables refuses a package migration that adds search objects to a core table (section 7.1).
 
 ### 5.3 Types and the compiled schema
 
@@ -194,7 +195,7 @@ The other options keep the defaults of FTS5 (`detail=full`, `columnsize=1`): a p
 | `search` is removed | `DROP TRIGGER` three times, `DROP TABLE "_<t>:fts"`, then the rebuild of the table into the layout without `_doc`. |
 | `fields`, `analyzer` or `prefixIndex` changes | `DROP TRIGGER` three times, `DROP TABLE "_<t>:fts"`, the new virtual table, the fill, the three triggers. The table is not rebuilt. |
 | The table is rebuilt for another reason (a type, a constraint, a renamed field, a renamed collection) | `DROP TRIGGER` three times and `DROP TABLE "_<old>:fts"` before the rebuild. The copy carries `_doc`. After the rename: the virtual table, the fill, the three triggers. |
-| The collection is dropped (`--allow-drop`) | `DROP TABLE "_<t>:fts"`, then `DROP TABLE "<t>"` (which drops the triggers). |
+| The collection is dropped (`--allow-drop`) | `DROP TRIGGER` three times, `DROP TABLE "_<t>:fts"`, then `DROP TABLE "<t>"`. |
 | A field is added in place, or an index changes | Nothing for the search objects. |
 
 - The triggers are dropped before the virtual table, always (F9).
@@ -451,8 +452,12 @@ pub struct Term { pub text: String, pub prefix: bool }
 pub trait SearchEngine: Send + Sync {
     /// The SQL objects of the index of a table, for the generator: create, fill, drop.
     fn objects(&self, table: &str, index: &SearchIndex) -> IndexObjects;
-    /// Called by the writer in the write transaction, after the last op, with the changes of the
-    /// collections that have an index. This is "index" and "remove".
+    /// What depends on the table name only: the names of the index and of its triggers, and the
+    /// statements that fill, check and drop the index. For the shape reader, for the down of a
+    /// migration (it has the old shape and no `SearchIndex`), and for `data reindex`.
+    fn names(&self, table: &str) -> IndexNames;
+    /// "Index" and "remove", for an engine that does not keep its index with triggers: the changes
+    /// of the collections that have an index, in the write transaction, after the last op.
     fn index(&self, conn: &Connection, changes: &[Change]) -> Result<(), SearchError>;
     /// The condition "the row matches", for all rows or for given ids.
     fn condition(&self, table: &str, index: &SearchIndex, query: &SearchQuery, scope: Scope) -> Sql;
@@ -462,7 +467,8 @@ pub trait SearchEngine: Send + Sync {
 ```
 
 - `Fts5Engine` is the one implementation. Its `objects` gives the statements of section 6. Its `index` does nothing: the triggers did the work. Its `condition` gives the two forms of 8.4.
-- Everything else uses only the trait and the three types: the schema check, the generator, the reading of the user's text (8.2), `Database::query` and its relatives, the server, the wire and the client. FTS5 names (`MATCH`, `tokenize`, `snippet`) are in `Fts5Engine` only. A test reads the source for them.
+- **Part 1d has no call of `index`.** A call needs the engine in the options of the writer and the `Change` values before the commit; the writer makes them after it. No test of section 16 can see a call of a method that does nothing. The engine that needs the call adds the call and its test.
+- Everything else uses only the trait and the three types: the schema check, the generator, the reading of the user's text (8.2), `Database::query` and its relatives, the server, the wire and the client. The words of FTS5 are in the file of `Fts5Engine` only. A test reads the source of each crate for ` MATCH `, `fts5(`, `tokenize=` and `snippet(`.
 - A search is not a node of `Expr`. `Subscription` and the query functions get it as a separate value. So the in-memory evaluator cannot be called on a match: the same position as `RowRule` against `Expr` in part 1b.
 - **What another engine must add.** An engine outside SQLite gives no objects, does its work in `index`, and cannot give a SQL condition. Its `condition` would need a second answer, a list of ids, which the data core binds as `r."id" IN (...)` beside the rule. Part 1d does not build that answer: no code would use it. Such an engine also commits apart from SQLite, so the guarantee of 10.2 would need a new proof.
 
@@ -523,7 +529,7 @@ Each bullet becomes a test. No test asserts an upper bound of a time, polls with
 - **Reconnect:** a `sub` with `search` and `since` on a resumed connection gets a `snapshot`.
 - **Limits:** each cause of `invalid_search`; the 9th search subscription; `limit` 1001.
 - **Snippets:** the split into plain and hit parts; a field left out by `fields`; a null field has no key; a change of the text gives an `update` with the new snippet.
-- **Engine seam:** a test reads the Rust sources and fails when `MATCH`, `fts5`, `tokenize` or `snippet(` is in a file other than the engine's.
+- **Engine seam:** a test reads the Rust sources and fails when ` MATCH `, `fts5(`, `tokenize=` or `snippet(` is in a file other than the engine's.
 - **Command:** `data reindex --check` passes on a good index and exits 1 after a test drops a trigger and changes a row; `data reindex` then repairs it.
 - **Client (vitest, against the real server):** a `ferrobaseSearch` collection shows the hits; another connection edits a title, and the row enters and leaves; `utils.search` replaces the rows with no empty state between (the test records every state of the collection); a reconnect (the test closes the socket from the server side) keeps the rows and then equals a new snapshot; a snippet; a text with no term sends no `sub` (the socket log shows none).
 - **Browser (Playwright, `e2e/`):** Alice types in the search box of the example and sees her matching notes and not Bob's private note with the same word; Bob renames a public note, and it enters Alice's list. No console error.
@@ -586,3 +592,17 @@ Each bullet becomes a test. No test asserts an upper bound of a time, polls with
 - A window of a search grows with inserts into its range, as every window (part 2a, section 20).
 - Each live search costs one id query for each commit that changes its collection.
 - An operator who writes to the database with another tool, with the triggers dropped, makes the index wrong. `ferrobase data reindex --check` finds it.
+
+## 20. Corrections made with the plan (2026-12-07)
+
+The plan `docs/plans/2026-12-07-data-core-1d-fts.md` found these defects. Each is corrected above.
+
+| Section | Was | Is | Why |
+|---|---|---|---|
+| 5.2 | The schema check refuses `search` on a core collection from a package | The runner's guard covers the case | A compiled schema of a package cannot name a core collection (`Schema::from_compiled` makes each name in the package), so no input reaches such a check |
+| 7.2 | A dropped collection: `DROP TABLE "_<t>:fts"`, then the table | Three `DROP TRIGGER`, the virtual table, the table | The same section says that the triggers are dropped before the virtual table, always. One order is one code path |
+| 12 | The trait gives the fill and the drop only with a `SearchIndex` | The method `names(table)` | The down of a migration is written from the old shape, and the shape reader must know the names of the search objects; both have a table name and no `SearchIndex` |
+| 12 | The writer calls `index` in the write transaction | Part 1d has no call | The `Change` values exist only after the commit (`to_changes`), and a call that does nothing has no proof in section 16. The owner can veto (ruling B of the plan) |
+| 12, 16 | The seam test looks for `MATCH`, `fts5`, `tokenize`, `snippet(` | ` MATCH `, `fts5(`, `tokenize=`, `snippet(` | The first three words are in existing files: `lex::tokenize` of `ferrobase-migrate` and the keyword list `SQLITE_KEYWORDS` |
+
+The plan also adds three facts to Task 1 that this spec does not have: F23 (what the authorizer sees for a write to a table with an index), F24 (`REPLACE` and the pre-update hook), F25 (a `trigram` term of fewer than 3 characters beside other terms). It gives fact N2 a number: 1000 ms.
