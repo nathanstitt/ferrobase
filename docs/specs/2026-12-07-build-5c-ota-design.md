@@ -210,7 +210,7 @@ A refusal is a JSON object `{"error": <code>, "message": <text>}`, at most 1024 
 
 ### Rules
 
-- **Import.** A bundle enters the store through `read_native_manifest` (each file has its listed size and SHA-256, no other file is there). It must have a fingerprint. A plain JavaScript bundle is refused (`plain_js_refused`) without the test flag. The store copies the bundle to a new directory beside `updates/`, writes `manifest.json`, and renames the directory to its update id. An update that is already in the store is not copied again.
+- **Import.** A bundle enters the store through `read_native_manifest` (each file has its listed size and SHA-256, no other file is there). It must have a fingerprint. A plain JavaScript bundle is refused (`plain_js_refused`) without the test flag. The store copies the bundle to a new directory beside `updates/`, writes `manifest.json`, and renames the directory to its update id. An update that is already in the store is not copied again. The store verifies an update directory as `read_native_manifest` does, with the one file `manifest.json` permitted beside the files of `native.json`; the bytes of `manifest.json` must be the manifest of that `native.json`.
 - **Release.** `release(channel, update id, source)` adds the update at the end of `releases` of its (platform, fingerprint) and makes it `current`. When the update is already in the list, only `current` changes, and only for the source `publish`.
 - **A release of `serve` never undoes the operator.** `serve` releases the bundle that it built at start only when the update is not in the list. So a restart after a release rollback keeps the rollback.
 - **One fingerprint for the server's own bundles.** When `serve` releases an update for a new fingerprint, it sets `active: false` for each other fingerprint of that channel and platform. A binary of an old fingerprint then gets 426. Reason: the old bundle was built for other native code and for an older server. An operator who knows that an old binary still fits publishes a bundle for its fingerprint again (`ota publish`), which sets `active: true`.
@@ -251,7 +251,7 @@ Each command takes `--data <dir>` and `--json`, never asks a question, and works
 | `ota rollback --platform <p> [--channel <name>] [--fingerprint <f>] [--to <update id>]` | A release rollback. `--fingerprint` is necessary only when the platform has more than one active fingerprint |
 | `ota retire --platform <p> --fingerprint <f> [--channel <name>]` | Sets `active: false` |
 | `ota status` | Prints the index: each channel, platform and fingerprint with its releases and the current one |
-| `ota embed --bundle <dir>` | Prints the embedded manifest of the bundle for the binary build (section 12). Needs no `--data` |
+| `ota embed --app <dir> --bundle <dir>` | Prints the embedded manifest of the bundle for the binary build (section 12). It reads the installed One of the app for the patch check (section 10). Needs no `--data` |
 | `ota patch --app <dir> [--check]` | Writes the patch of One into `<app>/patches/` and prints the `patchedDependencies` line (section 10). With `--check`: exit 1 when the installed One does not have the patch |
 
 `build-native --json` and its text result also give `updateId` when the build has a fingerprint.
@@ -306,12 +306,13 @@ The app shell calls `checkUpdates()` before it opens the app's screens:
 1. No URL file: `no-server`. The app shows its "connect to server" screen.
 2. `check()` gives `none`: `current`. The module stores `{url, updateId}` as the last current pair.
 3. `check()` gives `available`: `fetch()`, then `reload()`. The new JavaScript context starts at step 1 and gets `none`.
-4. `E_UPDATES_REFUSED`: `refused`, with the reason from the status and the body (426 `update_app`, 404 `no_update`, else `server_error`).
+4. `E_UPDATES_REFUSED` with a refusal body of section 7: `refused`, with the reason from the status and the body (426 `update_app`, 404 `no_update`, 400 `server_error`). `E_UPDATES_REFUSED` with another answer (the body is no refusal of section 7: a 502 of a proxy, the page of a captive portal): `offline` with the code `E_UPDATES_REFUSED`, as step 6. That answer is not from the Ferrobase server, so it must not close an app that runs the right update.
 5. `E_UPDATES_BAD_UPDATE`: `refused` with `bad_update`. The module logs the id and the reason.
 6. Another error (no network, a slow server, a hash that fails): `offline` with the error code. `usable` is true only when the URL and the running update id are the last current pair.
 
 **The app opens its screens only for `current`, and for `offline` with `usable: true`.** For each other state it shows a screen with the message and a way to change the server. So a bundle of one server never works on the data of another server (section 13).
 
+- The module reloads at most one time for one update id. Before `reload()` it stores the id. When the next check is `available` for that id again (the launcher did not start it), the module does not reload: the state is `offline` with the code `E_UPDATES_NOT_APPLIED` and `usable: false`. An `E_UPDATES_BAD_UPDATE` clears the stored id: the refused list of the launcher is then the guard.
 - The shell waits for the check at most `CHECK_GATE_MS` (3000). After that it goes on as for `offline`, and the check continues. A `fetch` that then ends gives `staged`.
 - `connectUpdates` refuses a URL that is not `https:`, except `http:` to `localhost`, a `.local` name, or an IP address of a private or link-local range. iOS ATS and the Android release config refuse such a URL too (spike 2 Q7); the module gives the error before a request.
 
@@ -332,7 +333,7 @@ The app project builds its binary with its own tools. For updates it must do thi
 1. Apply the patch of One: `ferrobase ota patch --app <dir>`, then the `patchedDependencies` line, then `pnpm install`.
 2. Set One's `updates: { runtimeVersion }` to the output of `ferrobase fingerprint`, and set no `url`.
 3. Build the bundle with `build-native --fingerprint <value>` and put it into the binary as the launch bundle, with its assets.
-4. Write the output of `ferrobase ota embed --bundle <dir>` as `one-updates-embedded.json`: `{"id": <update id>, "createdAt": "1970-01-01T00:00:00.000Z", "runtimeVersion": <fingerprint>}`.
+4. Write the output of `ferrobase ota embed --app <dir> --bundle <dir>` as `one-updates-embedded.json`: `{"id": <update id>, "createdAt": "1970-01-01T00:00:00.000Z", "runtimeVersion": <fingerprint>}`.
 
 The embedded id is then the update id of the files in the binary. A server that has the same bundle names that id, and the app downloads nothing (design section 2).
 
@@ -512,3 +513,14 @@ S0, 2026-12-07, Linux x64, the branch of this spec: `pnpm install --frozen-lockf
 - The router's root layout component calls it (`return markLaunchSuccessful();` in an effect), as in One's `useScreens.tsx` 436-439.
 - The bundle holds One's native `Updates` object (the text `E_UPDATES_DISABLED` is in `src/platform/updates/index.native.ts` only).
 - Not proved by this probe: that the call runs on a device with updates on, and that the native side then counts the launch (S1).
+
+## 22. Corrections
+
+2026-12-07, found when the plan (`docs/plans/2026-12-07-build-5c-ota.md`) was written:
+
+| Section | Correction | Reason |
+|---|---|---|
+| 9, 12 | `ota embed` takes `--app <dir>` | Sections 10 and 16 say that `ota embed` refuses an app whose installed One has no patch. The command had no app directory to read |
+| 11, step 4 | An `E_UPDATES_REFUSED` whose body is no refusal of section 7 is `offline`, not `refused` | A 502 of a reverse proxy during a server restart, or the page of a captive portal, closed the screens of an app that runs the right update and can work offline |
+| 11 | At most one reload for one update id | Section 1 promises no loop. Changes 7 and 8 stop a loop of failed launches; nothing stopped a loop of reloads when the launcher does not start the update that the module fetched |
+| 8, "Import" | An update directory is verified with `manifest.json` permitted | `read_native_manifest` refuses a file that `native.json` does not list, and the store puts `manifest.json` into the directory |
