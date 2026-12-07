@@ -204,7 +204,7 @@ await db.batch([
 
 - **The query shape is the client's.** `where` is a filter that the builder functions of client code make (section 6.10). The builder's result becomes the filter tree in the public spelling of the 2b revised spec (section 5): the same JSON that a `sub` frame carries. `where` also accepts that JSON. `orderBy` has 1 to 3 terms and `limit` is a row count, as in a `sub`. The server parses them with the same code as a `sub` (`ferrobase_data::Expr`, `OrderTerm`), so a value is always a bound parameter.
 - `db.find` returns at most 10,000 records (`too_many_rows` above that). A larger read uses pages: order by `id`, and `where: gt(note.id, last)`.
-- `db.create` fills `id` with `newId()` when the record has none, and returns the stored record (with defaults and hook changes). `db.update` returns the stored record. A missing record is the error `not_found`.
+- `db.create` fills `id` with `newId()` when the record has none, and returns the stored record (with defaults and hook changes). `db.update` returns the stored record. A missing record is the error `not_found`. For `db.as(user)`, a record that the user cannot read is also `not_found` (section 6.6).
 - `db.batch` runs its operations in one transaction, in order, as a client's `write` frame does. It returns nothing.
 - Each record write runs the validation and the hooks of section 9. A write outside `db.transaction` is its own transaction.
 - A value that is not valid for the schema is the error `invalid_row`, with `field` when one field is at fault.
@@ -265,6 +265,9 @@ await authorize(user, 'update', 'notes/notes', record)
 - The reason: the caller's copy of a record can be wrong. A record that `db.as(user)` read has no hidden fields, and code can change a field of a copy before the check. A rule that ran on such a copy could give `true` where the write gives `rule_denied`. So the check reads the values that the write will read, and `can` and the write always agree. A caller cannot make a check pass with false field values.
 - `authorize(user, operation, collection, record)` has the same arguments, also the fifth, and reads the same record. It returns a promise of nothing, or throws the forbidden error.
 - Inside a transaction, `can` and `authorize` read that transaction.
+- **No existence oracle.** A write of a user (a client write, and a write of `db.as(user)` or `tx.as(user)`) that updates or deletes a record that exists, but that the user cannot read, fails with `not_found`. The user cannot read the record when the read rule refuses it or when the collection has no read rule. The result is the same as for a record that does not exist: the same code, the same message form (the message names the collection and the id that the caller sent), the same answer stored with the write key, no change, no commit, no `before` hook, and a guard gets `old: null`. The read rule runs on the stored record at the step where the write reads it, before the guards in a transaction and before the update or delete rule. Only the time of the answer can differ (the read rule can run a query).
+- **A record that the user can read** and whose update or delete rule (or a field write rule) refuses the write fails with `rule_denied`, as before: the user knows that the record exists, so the refusal tells nothing new.
+- `can` gives `false` for a record that the user cannot read, as for a record that does not exist, and `authorize` throws the forbidden error for both. So the check and the write agree, and neither tells the user that the record exists.
 - **The forbidden error** is the standard error of a refused rule: code `rule_denied`. A client write that a rule refuses gets the same code.
 
 ### 6.7 `reject`, `newId`, and the globals
@@ -609,7 +612,7 @@ To each row, add the time in which the progress handler stops one SQLite stateme
 - **Result.** It returns nothing to allow. It throws `reject(…)` to reject. Any other return value and any other throw fail the batch as a server error: a guard fails closed.
 - **It cannot change the write.** `values` and `old` are frozen.
 - `old` is read on a reader connection, with full authority, before the transaction. The record can change before the transaction reads it again. So a guard is a check of the request against the caller (reject a forged sender); a rule of the data (the last owner) belongs in a `before` hook.
-- A guard runs before the row rule. A user who cannot write the record can so learn from a guard's message that the record exists; an update of a missing record already tells that (`not_found`).
+- A guard runs before the row rule. For a record that the user cannot read, `old` is null, as for a record that does not exist (section 6.6, "No existence oracle"). So a guard cannot tell the user that such a record exists. A user who can read the record but cannot write it can learn from a guard's message what the rule would say; the user knows that the record exists already.
 - For `tx.as(user)` inside a transaction there is no "before the transaction": the guard runs before its op, inside the transaction. Its time counts in the record limit of that op (section 8.7).
 - **Limits.** Section 8.9.
 - Not for full-authority writes, and not for raw SQL.

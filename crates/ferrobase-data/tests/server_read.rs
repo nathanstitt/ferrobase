@@ -461,12 +461,30 @@ fn stored_rows_gives_none_for_a_missing_id_and_keeps_the_order() {
     let db = open(dir.path());
     sample(&db);
     let id = |name: &str| (notes(), RowId::from(test_id(name).as_str()));
-    let rows = db.stored_rows(&[id("b2"), id("none"), id("a1"), id("b2")]).unwrap();
+    let rows = db.stored_rows(&bob(), &[id("b2"), id("none"), id("b1"), id("b2")]).unwrap();
     let got: Vec<Option<Value>> = rows.iter().map(|row| row.as_ref().map(|row| row["id"].clone())).collect();
-    assert_eq!(got, vec![Some(text(&test_id("b2"))), None, Some(text(&test_id("a1"))), Some(text(&test_id("b2")))]);
+    assert_eq!(got, vec![Some(text(&test_id("b2"))), None, Some(text(&test_id("b1"))), Some(text(&test_id("b2")))]);
     // Full rows: also the fields that no member can read.
     assert_eq!(rows[0].as_ref().unwrap()["vault"], text("v"));
-    assert!(db.stored_rows(&[]).unwrap().is_empty());
-    let error = db.stored_rows(&[(CollectionName::parse("app/other").unwrap(), RowId::from(test_id("x").as_str()))]).unwrap_err();
+    assert!(db.stored_rows(&bob(), &[]).unwrap().is_empty());
+    let error = db.stored_rows(&bob(), &[(CollectionName::parse("app/other").unwrap(), RowId::from(test_id("x").as_str()))]).unwrap_err();
     assert_eq!(error.code(), "unknown_collection");
+}
+
+/// No existence oracle (spec section 9.1): the `old` row of a guard is `None` for a row that the user cannot read,
+/// as for a row that does not exist; a row that the user can read is there.
+#[test]
+fn stored_rows_gives_none_for_a_row_that_the_user_cannot_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    sample(&db);
+    let id = |name: &str| (notes(), RowId::from(test_id(name).as_str()));
+    let rows = db.stored_rows(&alice(), &[id("b2"), id("none"), id("b1"), id("a1")]).unwrap();
+    let got: Vec<Option<Value>> = rows.iter().map(|row| row.as_ref().map(|row| row["id"].clone())).collect();
+    assert_eq!(got, vec![None, None, Some(text(&test_id("b1"))), Some(text(&test_id("a1")))]);
+    // A collection with no read rule: no user reads a row of it.
+    let title: Row = [("id", text(&test_id("h1"))), ("title", text("t"))].into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    write(&db, vec![Op::Insert { collection: hidden(), row: title }]);
+    let rows = db.stored_rows(&alice(), &[(hidden(), RowId::from(test_id("h1").as_str()))]).unwrap();
+    assert_eq!(rows, vec![None]);
 }

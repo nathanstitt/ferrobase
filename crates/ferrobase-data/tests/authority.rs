@@ -147,9 +147,19 @@ fn check_agrees_with_the_write_for_each_operation() {
         let answer = db.check(&user, operation, &notes(), &record, set.as_ref()).unwrap();
         assert_eq!(answer, expected, "{operation:?} {set:?}: can");
         let written = db.write(&user, vec![op_of(operation, &record, set.as_ref())]);
+        // A row that the user cannot read is `not_found` (no existence oracle); a row that the user can read and
+        // may not write is `rule_denied`.
+        let readable = db.check(&user, CheckOperation::Read, &notes(), &record, None).unwrap();
         match written {
             Ok(_) => assert!(answer, "{operation:?} passed but can said no"),
-            Err(error) if error.code() == "rule_denied" => assert!(!answer, "{operation:?} was denied but can said yes"),
+            Err(error) if error.code() == "rule_denied" => {
+                assert!(!answer, "{operation:?} was denied but can said yes");
+                assert!(readable || operation == CheckOperation::Create, "{operation:?}: rule_denied for a row that the user cannot read");
+            }
+            Err(error) if error.code() == "not_found" => {
+                assert!(!answer, "{operation:?} was not found but can said yes");
+                assert!(!readable && operation != CheckOperation::Create, "{operation:?}: not_found for a row that the user can read");
+            }
             Err(other) => panic!("{other}"),
         }
         seen += 1;
@@ -364,10 +374,7 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("authority::Database::check", Bound::User),
     ("server_read::Database::get_record", Bound::Authority),
     ("server_read::Database::find_records", Bound::Authority),
-    (
-        "server_read::Database::stored_rows",
-        Bound::Unruled("the `old` rows of a guard: server code reads them with full authority (spec 9.1)"),
-    ),
+    ("server_read::Database::stored_rows", Bound::User),
     ("database::Database::schema", Bound::NoRows),
     ("database::Database::seq", Bound::NoRows),
     ("database::Database::database_id", Bound::NoRows),

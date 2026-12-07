@@ -3,7 +3,8 @@
 use std::path::Path;
 
 use ferrobase_data::{
-    CollectionName, Database, Hooks, Op, Options, PackageName, Row, Schema, User, Value, WriteError, database::HookError, test_id,
+    Authority, CollectionName, Database, Hooks, Op, Options, PackageName, Row, Schema, User, Value, WriteError, database::HookError,
+    test_id,
 };
 use serde_json::json;
 
@@ -384,21 +385,23 @@ fn worker(id: &str) -> User {
     User { id: id.into(), role: "worker".into() }
 }
 
-/// For a user who cannot read the stored row, each write-protected field in `set` is checked whatever its
-/// value: else "same value passes, another value is denied" tells the user the stored value of a field of
-/// a row that the user cannot read, even when the field has no read rule of its own.
+/// A user who cannot read the stored row gets `not_found` whatever the value in `set`, as for a row that does not
+/// exist: else "same value passes, another value is denied" tells the user the stored value of a field of a row
+/// that the user cannot read, and a denial tells that the row exists (spec section 9.1). The update rule alone
+/// would let the user write the row.
 fn assert_no_leak(db: &Database, collection: &str, id: &str) {
     let same = db.write(&worker(&test_id("bob")), vec![set_status(collection, id, "done")]).unwrap_err();
     let other = db.write(&worker(&test_id("bob")), vec![set_status(collection, id, "open")]).unwrap_err();
-    let expected = WriteError::FieldDenied { collection: in_app(collection), field: "status".into() };
+    let expected = WriteError::NotFound { collection: in_app(collection), id: id.into() };
     assert_eq!((&same, &other), (&expected, &expected));
     assert_eq!(same.to_string(), other.to_string());
-    assert_eq!(same.code(), "rule_denied");
-    db.write(&carol(), vec![set_status(collection, id, "open")]).unwrap();
+    assert_eq!(same.code(), "not_found");
+    // The row exists: a full-authority write of it passes.
+    db.write_as(&Authority::Full, vec![set_status(collection, id, "open")]).unwrap();
 }
 
 #[test]
-fn a_user_who_cannot_read_the_row_gets_the_same_denial_for_the_stored_value_and_another_value() {
+fn a_user_who_cannot_read_the_row_gets_not_found_for_the_stored_value_and_another_value() {
     let dir = tempfile::tempdir().unwrap();
     let db = unreadable_db(dir.path());
     let t1 = Op::Insert {
@@ -410,7 +413,7 @@ fn a_user_who_cannot_read_the_row_gets_the_same_denial_for_the_stored_value_and_
 }
 
 #[test]
-fn a_user_who_cannot_read_the_row_by_an_exists_read_rule_gets_the_same_denial_for_each_value() {
+fn a_user_who_cannot_read_the_row_by_an_exists_read_rule_gets_not_found_for_each_value() {
     let dir = tempfile::tempdir().unwrap();
     let db = unreadable_db(dir.path());
     let s1 = Op::Insert {

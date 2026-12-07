@@ -195,7 +195,8 @@ fn id_of(row: &Value) -> String {
 
 /// A compiled schema of the package `notes` with a dependent collection, for the tests of its change
 /// feed. `notes` is readable through membership: a note is visible to a user who has a `members` row
-/// for the note's project. A user reads the own `members` rows. An `admin` creates and deletes projects
+/// for the note's project. A user reads the own `members` rows; an `admin` reads every `members` row (a user
+/// deletes only a row that the user can read). An `admin` creates and deletes projects
 /// and creates and deletes members; a member of a project creates, updates (in the old and in the new
 /// project) and deletes its notes. A project's delete cascades to its members and notes, and sets the
 /// `origin` of a note that names it to null.
@@ -222,7 +223,7 @@ pub const PROJECTS_SCHEMA: &str = r#"{
             },
             "indexes": [{ "fields": ["project"], "unique": false }],
             "rules": {
-                "read": { "user": { "_eq": { "_user": "id" } } },
+                "read": { "_or": [{ "user": { "_eq": { "_user": "id" } } }, { "_user": { "role": { "_eq": "admin" } } }] },
                 "create": { "_user": { "role": { "_eq": "admin" } } },
                 "update": null,
                 "delete": { "_user": { "role": { "_eq": "admin" } } }

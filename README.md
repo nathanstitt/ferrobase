@@ -423,6 +423,8 @@ A row passes through a hook as JavaScript values. An `int` and a `date` are safe
 
 Each collection has four row rules: `read`, `create`, `update` and `delete`. A missing rule denies. A rule is a condition on the row and the user. Rules run on the server only; they are not in the database, so a change of a rule needs no migration.
 
+An update or a delete of a row that the user cannot read fails with `not_found`, the same answer as for a row that does not exist. So a user cannot learn that such a row exists. The `update` and `delete` rules therefore apply only to rows that the user can read: give a user who must change a row a `read` rule that lets the user read it. A row that the user can read and may not change fails with `rule_denied`.
+
 A row rule can read the role of the user:
 
 <!-- test: readme-rules -->
@@ -478,7 +480,7 @@ const staff = collection({
 A field that a field read rule names decides who can read the protected field, so it needs its own write protection. Here every user may update the row: without the write rule on `owner`, any user could set `owner` to the own id and then read `salary`.
 
 - A user who fails the read rule of a field gets the row without that key. The row type marks the field as optional (`salary?: number | null`). When a change of the row makes the field visible or hidden for a user, the user gets the new row.
-- The write rule is checked only when a write changes the value of the field. A client can send back a row that it read. A denied write is `rule_denied`, and the message names the field. For a user who cannot read the field, each write that holds the field is checked, also when it holds the current value: the rule tells the user nothing about the value.
+- The write rule is checked only when a write changes the value of the field. A client can send back a row that it read. A denied write is `rule_denied`, and the message names the field. For a user who cannot read the field, each write that holds the field is checked, also when it holds the current value: the rule tells the user nothing about the value. (A user who cannot read the row gets `not_found` before this check.)
 - Row rules and hooks see every field.
 
 Limits:

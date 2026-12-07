@@ -396,7 +396,8 @@ pub trait ServerCode: Send + Sync {
     /// [`Busy`] when no runtime is free in time.
     fn session(&self, ops: &[Op]) -> Result<Option<Box<dyn HookSession>>, Busy>;
 
-    /// Runs the guards of `ops` before the transaction (spec section 9.1). `old` holds the stored record of each op.
+    /// Runs the guards of `ops` before the transaction (spec section 9.1). `old` holds the stored record of each op,
+    /// from `Database::stored_rows` for `user`: `None` for a row that does not exist and for a row that `user` cannot read.
     ///
     /// # Errors
     ///

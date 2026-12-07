@@ -5,12 +5,12 @@
 use rusqlite::Connection;
 
 use crate::{
-    authority::Authority,
-    database::{Database, QueryError, condition_in, projected, rows_by_ids, select_rows},
+    authority::{Authority, visible_to},
+    database::{Database, QueryError, WriteError, condition_in, projected, rows_by_ids, select_rows},
     expr::Expr,
     names::{CollectionName, RowId},
     order::{CheckedOrder, Extent, OrderError, OrderTerm},
-    scalar::Row,
+    scalar::{Row, User},
     schema::{Collection, Schema},
 };
 
@@ -108,16 +108,33 @@ impl Database {
         self.with_reader(|conn| find_on(conn, self.schema(), authority, collection, filter, order, limit))
     }
 
-    /// The stored rows of `ids`, with full authority, from one read transaction; `None` for an id with no row. For `old` of a guard.
+    /// The stored rows of `ids` for `old` of the guards of a write by `user`, from one read transaction. `None` for
+    /// an id with no row, and for a row that the read rule refuses to `user`: a guard of a row that the user cannot
+    /// read gets what it gets for a row that does not exist, as the write in a transaction does (no existence
+    /// oracle, spec section 9.1).
     ///
-    /// Each row holds every field, with no read rule and no field read rule applied. Never give these rows to
-    /// code that acts as a user, and never send them to a client: a row for a user comes from `get_record` or
+    /// Each row holds every field, with no field read rule applied (a guard is server code). Never give these rows
+    /// to code that acts as a user, and never send them to a client: a row for a user comes from `get_record` or
     /// `find_records` with [`Authority::User`].
     ///
     /// # Errors
     ///
     /// An unknown collection, or a SQLite failure.
-    pub fn stored_rows(&self, ids: &[(CollectionName, RowId)]) -> Result<Vec<Option<Row>>, QueryError> {
-        self.with_reader(|conn| ids.iter().map(|(collection, id)| get_on(conn, self.schema(), &Authority::Full, collection, id)).collect())
+    pub fn stored_rows(&self, user: &User, ids: &[(CollectionName, RowId)]) -> Result<Vec<Option<Row>>, QueryError> {
+        let schema = self.schema();
+        let as_user = Authority::User(user.clone());
+        self.with_reader(|conn| {
+            ids.iter()
+                .map(|(collection, id)| {
+                    let stored = get_on(conn, schema, &Authority::Full, collection, id)?;
+                    let spec = definition(schema, collection)?;
+                    // The read rule fails only on SQLite (`rule_passes`).
+                    visible_to(conn, schema, collection, spec, &as_user, stored).map_err(|error| match error {
+                        WriteError::Storage(cause) => QueryError::Storage(cause),
+                        other => QueryError::Storage(other.to_string()),
+                    })
+                })
+                .collect()
+        })
     }
 }

@@ -73,7 +73,8 @@ pub(crate) fn authorize_insert(
 /// then the field write rules of `set` (normalized), judged on the stored row. In both row checks an `exists`
 /// on this table leaves this row out, so that "no other row has my room and hour" asks about the other rows.
 /// The field write rules come after both row checks, so that a user who cannot update the row learns
-/// nothing from them. Full authority skips each step.
+/// nothing from them. Full authority skips each step. For a user, `old` is a row that the user can read: the
+/// callers make it with `visible_to`, and a row that the user cannot read is `not_found` before this step.
 #[expect(clippy::too_many_arguments, reason = "each argument is one input of the check; a struct would only rename them")]
 pub(crate) fn authorize_update(
     conn: &Connection,
@@ -89,7 +90,7 @@ pub(crate) fn authorize_update(
     let Authority::User(user) = authority else { return Ok(()) };
     allow(conn, schema, collection, "update", spec.rules.update.as_ref(), old, user, Some(id))?;
     allow(conn, schema, collection, "update", spec.rules.update.as_ref(), new, user, Some(id))?;
-    check_field_writes(collection, spec, update_changes(conn, schema, collection, spec, set, old, user)?, old, user)
+    check_field_writes(collection, spec, update_changes(spec, set, old, user), old, user)
 }
 
 /// The rule step of a delete: the delete rule of the named row only, on the stored row `old`, before the
@@ -104,6 +105,39 @@ pub(crate) fn authorize_delete(
 ) -> Result<(), WriteError> {
     let Authority::User(user) = authority else { return Ok(()) };
     allow(conn, schema, collection, "delete", spec.rules.delete.as_ref(), old, user, None)
+}
+
+/// Whether `user` may read the stored row `row`: the read rule passes for it (an `exists` of the rule counts
+/// every row, as a read does). A collection with no read rule lets no user read a row.
+pub(crate) fn readable(
+    conn: &Connection,
+    schema: &Schema,
+    collection: &CollectionName,
+    spec: &Collection,
+    user: &User,
+    row: &Row,
+) -> Result<bool, WriteError> {
+    match spec.rules.read.as_ref() {
+        Some(rule) => rule_passes(conn, schema, collection, rule, user, row, None),
+        None => Ok(false),
+    }
+}
+
+/// The stored row of an update or a delete as the write of `authority` may know it. For a user, a row that the
+/// read rule refuses is `None`, the same as a row that does not exist: the write then gives `not_found`, its guards
+/// get no `old`, and the user cannot learn from the answer that a row they cannot read exists (no existence
+/// oracle, spec section 9.1). A row that the user can read keeps the update and delete rules' own answer
+/// (`rule_denied`), because the user knows that it exists. Full authority sees every row.
+pub(crate) fn visible_to(
+    conn: &Connection,
+    schema: &Schema,
+    collection: &CollectionName,
+    spec: &Collection,
+    authority: &Authority,
+    stored: Option<Row>,
+) -> Result<Option<Row>, WriteError> {
+    let (Authority::User(user), Some(row)) = (authority, &stored) else { return Ok(stored) };
+    Ok(if readable(conn, schema, collection, spec, user, row)? { stored } else { None })
 }
 
 /// The stored row with `set` on it: the row of an update before its hook. `_version` is left out: a write
@@ -139,8 +173,9 @@ fn record_id(collection: &CollectionName, record: &Row) -> Result<RowId, WriteEr
 /// read on `conn` with full authority (`read_row`), and the rule runs on it, never on the caller's copy (which
 /// can lack hidden fields, or hold values that are not stored). For `Update`, `set` (none is an empty `set`)
 /// gives the merged row as the write makes it (`prepare_update`), and `authorize_update` judges the stored and
-/// the merged row. A row that does not exist is `false`, the same answer as a refused row. `Read` runs the
-/// read rule; a collection with no read rule is `false`. It runs no other rule code.
+/// the merged row. A row that does not exist, and a row that the user cannot read (`visible_to`), is `false`, the
+/// same answer as a refused row: the write gives `not_found` for both. `Read` runs the read rule; a collection with
+/// no read rule is `false`. It runs no other rule code.
 ///
 /// # Errors
 ///
@@ -157,22 +192,18 @@ pub(crate) fn check_on(
 ) -> Result<bool, WriteError> {
     let spec = schema.collections.get(collection).ok_or_else(|| WriteError::UnknownCollection(collection.clone()))?;
     let authority = Authority::User(user.clone());
+    // The stored row as the write of the user knows it: a row that the user cannot read is no row (`visible_to`).
     let stored = || -> Result<Option<(RowId, Row)>, WriteError> {
         let id = record_id(collection, record)?;
-        Ok(read_row(conn, collection, spec, &id)?.map(|row| (id, row)))
+        let row = visible_to(conn, schema, collection, spec, &authority, read_row(conn, collection, spec, &id)?)?;
+        Ok(row.map(|row| (id, row)))
     };
     let checked = match operation {
         CheckOperation::Create => {
             let (sent, row) = prepare_insert(spec, record.clone());
             authorize_insert(conn, schema, collection, spec, &authority, &sent, &row)
         }
-        CheckOperation::Read => {
-            let Some((_, stored)) = stored()? else { return Ok(false) };
-            return match spec.rules.read.as_ref() {
-                Some(rule) => rule_passes(conn, schema, collection, rule, user, &stored, None),
-                None => Ok(false),
-            };
-        }
+        CheckOperation::Read => return Ok(stored()?.is_some()),
         CheckOperation::Update => {
             let Some((id, stored)) = stored()? else { return Ok(false) };
             let (set, new) = prepare_update(collection, spec, &stored, set.cloned().unwrap_or_default())?;
@@ -199,7 +230,8 @@ impl Database {
     /// `can` of server code outside a transaction, on a reader connection: whether the write (or the read)
     /// of `operation` by `user` passes the rules. For `Create`, `record` is the candidate row. For `Read`,
     /// `Update` and `Delete` only the id of `record` is used: the rules run on the stored row (and for
-    /// `Update` on the merged row of `set`), as the write runs them; a row that does not exist is `false`.
+    /// `Update` on the merged row of `set`), as the write runs them; a row that does not exist, or that the user
+    /// cannot read, is `false`.
     /// See `check_on`.
     ///
     /// # Errors

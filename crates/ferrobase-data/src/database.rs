@@ -15,7 +15,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::{
     aggregate::{AggregateError, AggregateQuery, AggregateSnapshot, MAX_AGGREGATE_BYTES, MAX_GROUPS, group_bytes, json_bytes},
-    authority::{Authority, authorize_delete, authorize_insert, authorize_update, merged_row},
+    authority::{Authority, authorize_delete, authorize_insert, authorize_update, merged_row, visible_to},
     capture::{Capture, Stored, id_in, load_columns, raw_id, record_changes, table_names, to_changes},
     expand::{ExpandError, ExpandLimits, ExpandPlan, ExpandedSnapshot, Link, NodeRows},
     expr::{Expr, ExprError, MAX_NODES},
@@ -880,40 +880,22 @@ pub(crate) fn check_field_writes<'a>(
 /// with a write rule whose value in `set` differs from the stored value (`same_value`).
 ///
 /// The comparison with the stored value is an answer about that value, so it is made only for a value
-/// that `user` can read. When `user` cannot read the stored row (its read rule is false, or the
-/// collection has none), every field in `set` that has a write rule is checked, whatever the value:
-/// else "the stored value passes, another value is denied" would tell a user the value of a field of a
-/// row that the user cannot read, also of a field with no read rule of its own. When the row is
-/// readable, the same holds for each field that `user` cannot read in it (`visible_fields`). The read
-/// rule runs (with `rule_passes`, and so as a query when it has `exists`) only when `set` names a field
-/// with a write rule. In the read rule an `exists` counts the row itself, as in every read.
-pub(crate) fn update_changes<'a>(
-    conn: &Connection,
-    schema: &Schema,
-    collection: &CollectionName,
-    spec: &Collection,
-    set: &'a Row,
-    old: &Row,
-    user: &User,
-) -> Result<Vec<&'a str>, WriteError> {
+/// that `user` can read. The row `old` is one that `user` can read: for a row that the user cannot read the
+/// write stops before this step with `not_found` (`visible_to`). For each field that `user` cannot read in
+/// the row (`visible_fields`), the field is checked whatever its value: else "the stored value passes,
+/// another value is denied" would tell a user the value of a hidden field.
+pub(crate) fn update_changes<'a>(spec: &Collection, set: &'a Row, old: &Row, user: &User) -> Vec<&'a str> {
     let protected: Vec<(&'a str, &'a Value)> =
         set.iter().filter(|(name, _)| write_rule(spec, name).is_some()).map(|(name, value)| (name.as_str(), value)).collect();
     if protected.is_empty() {
-        return Ok(Vec::new());
-    }
-    let readable = match spec.rules.read.as_ref() {
-        Some(rule) => rule_passes(conn, schema, collection, rule, user, old, None)?,
-        None => false,
-    };
-    if !readable {
-        return Ok(protected.into_iter().map(|(name, _)| name).collect());
+        return Vec::new();
     }
     let visible = spec.visible_fields(old, user);
-    Ok(protected
+    protected
         .into_iter()
         .filter(|(name, value)| !visible.contains(name) || !old.get(*name).is_some_and(|stored| same_value(stored, value)))
         .map(|(name, _)| name)
-        .collect())
+        .collect()
 }
 
 /// Whether two normalized values are the same for a field write rule: `Value` equality (an integer sent
@@ -1486,7 +1468,8 @@ pub(crate) fn apply(
         }
         Op::Update { collection, id, set } => {
             let spec = unknown(w.schema, &collection)?;
-            let stored = read_row(w.conn, &collection, spec, &id)?;
+            // A row that the user cannot read is no row, for the guards and for the answer (`visible_to`).
+            let stored = visible_to(w.conn, w.schema, &collection, spec, authority, read_row(w.conn, &collection, spec, &id)?)?;
             if let (Some(user), Some(session)) = (&guard_user, session.as_deref_mut()) {
                 run_guards(w, session, place, &mut deadline, &collection, Operation::Update, user, Some(&set), stored.as_ref())?;
             }
@@ -1512,7 +1495,7 @@ pub(crate) fn apply(
         }
         Op::Delete { collection, id } => {
             let spec = unknown(w.schema, &collection)?;
-            let stored = read_row(w.conn, &collection, spec, &id)?;
+            let stored = visible_to(w.conn, w.schema, &collection, spec, authority, read_row(w.conn, &collection, spec, &id)?)?;
             if let (Some(user), Some(session)) = (&guard_user, session.as_deref_mut()) {
                 run_guards(w, session, place, &mut deadline, &collection, Operation::Delete, user, None, stored.as_ref())?;
             }
