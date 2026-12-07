@@ -423,6 +423,8 @@ const STEP_RECORDED: &[(u32, &str)] = &[
     (7, "8be3632b35685e3e517ae77441fe57cd14cea06f777072ea77846c27e1539a35"),
     // 8: the module doc of slow compiles.
     (8, "83952dabd3a100c31afb2500165f9cc18bc7ee1bda456c173cd2464d5ec2fcf7"),
+    // 9: long doc lines wrapped.
+    (9, "6d9edf9bb2d31760c172abbfa9e7337d926b9e5f79a09a31306f9433d9708c35"),
 ];
 
 /// SHA-256 over, for each file of [`STEP_FILES`] below `root`, its path and a line end, then the SHA-256 of its bytes

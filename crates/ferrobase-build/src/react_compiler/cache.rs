@@ -44,8 +44,9 @@
 //! cache then removes no temporary file. A write that fails is a warning, never an error of the build.
 //!
 //! **The directory** is checked before the build writes anything ([`Cache::new`]), created, checked again, and
-//! tagged with `CACHEDIR.TAG`. A build with React Compiler off does not touch it ([`Cache::open`]). It may be inside the app root (`<app>/.cache`): each scan of an app skips a tagged
-//! directory, so no entry becomes an input of the class scan or of the fingerprint.
+//! tagged with `CACHEDIR.TAG`. A build with React Compiler off does not touch it ([`Cache::open`]). It may be inside
+//! the app root (`<app>/.cache`): each scan of an app skips a tagged directory, so no entry becomes an input of the
+//! class scan or of the fingerprint.
 //!
 //! **Size.** Nothing removes old entries: the directory grows until the user deletes it (D9).
 //!
@@ -77,7 +78,7 @@ pub(crate) const CACHE_FORMAT: u32 = 1;
 /// `react_compiler.rs`, this file and `native/worklet_sites.rs`. The test `the_step_version_follows_the_source_of_the_step`
 /// (`tests/react_compiler_cache.rs`) records the hash of these files for each version, and fails when they change and
 /// this number does not.
-pub(crate) const STEP_VERSION: u32 = 8;
+pub(crate) const STEP_VERSION: u32 = 9;
 
 /// The start of the name of a temporary file of a write.
 const TEMP_PREFIX: &str = ".tmp-";

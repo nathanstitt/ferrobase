@@ -13,8 +13,8 @@
 //!
 //! A value that is not in the list cannot be in the bundle, because no code ever copies the
 //! environment into it. The fallback defines (`process.env` and `import.meta.env` become `{}`, as
-//! Vite's define plugin does for a client build) make every other name read as `undefined` (`process.env.NAME` compiles to `{}.NAME`): also in a
-//! library, which can probe names freely and never sees the real environment. Rolldown applies
+//! Vite's define plugin does for a client build) make every other name read as `undefined` (`process.env.NAME`
+//! compiles to `{}.NAME`): also in a library, which can probe names freely and never sees the real environment. Rolldown applies
 //! a longer define (`process.env.NAME`) before the shorter fallback.
 //!
 //! # Checks for app code

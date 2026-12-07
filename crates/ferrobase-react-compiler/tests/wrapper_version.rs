@@ -30,6 +30,8 @@ const RECORDED: &[(u32, &str)] = &[
     (9, "66ceb499775f87dda341dc5e3b4c54ca26d14953a5803e041fdadf91a86a42d8"),
     // 10: the docs of slow compiles after the second local change of the vendored copy.
     (10, "af7f694307b9926872690438d2327b5e5d77b605fe837afecca48ead85c7fa53"),
+    // 11: docs: the two local changes (`bounds.rs`), a long doc line wrapped.
+    (11, "b87084d6d47ad080d3f024e711b8b965b0c8151df4d4348f14e9e3cc1a1aa05a"),
 ];
 
 fn crate_dir() -> PathBuf {

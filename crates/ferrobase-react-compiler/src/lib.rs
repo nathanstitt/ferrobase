@@ -1,7 +1,8 @@
 //! React Compiler for one file: text in, text and a source map out.
 //!
 //! The compiler is `oxc_react_compiler` from the source of Oxc 0.158.0, vendored in `vendor/oxc_react_compiler`
-//! as a copy with two recorded local changes (see its `VENDORED.md`): the release on crates.io (0.143.0) gives no source places inside a compiled function.
+//! as a copy with two recorded local changes (see its `VENDORED.md`): the release on crates.io (0.143.0) gives no
+//! source places inside a compiled function.
 //! Oxc 0.158.0 is the Oxc version of Rolldown, so the build links one Oxc version. Only text crosses this
 //! interface all the same: the build does not depend on the compiler's syntax tree.
 //!
@@ -154,7 +155,7 @@ pub const VENDORED_HASH: &str = recorded_hash(include_str!("../../../vendor/oxc_
 /// Oxc parser and printer). A cache key holds it: a change of that code can change the result for a file while
 /// [`COMPILER_VERSION`] and [`VENDORED_HASH`] stay. The test `tests/wrapper_version.rs` records the hash of those files
 /// for each version, and fails when they change and this number does not.
-pub const WRAPPER_VERSION: u32 = 10;
+pub const WRAPPER_VERSION: u32 = 11;
 /// The `name version` of each package that the output of [`compile`] can depend on, one on each line, sorted: the
 /// closure of this crate's dependencies in `Cargo.lock`, which the build script reads (`build.rs`). A cache key holds
 /// it, so a `cargo update` that changes a crate of the compiler (for example `indexmap` or `rustc-hash`, which can

@@ -6,8 +6,8 @@
 //!
 //! **Bundle id.** SHA-256 over the pipeline version, the version of this crate, the platform, `minify`,
 //! the bytecode tag (`plain-js` or [`HERMES_TAG`]), the React Compiler text (`no react compiler`, or the
-//! compiler's name, version and options: see `ReactCompilerReport::id_text`), the fingerprint text when there is one, the SHA-256 of the plain
-//! JavaScript of the bundle, and the path and SHA-256 of each asset file; the first 20 hex characters.
+//! compiler's name, version and options: see `ReactCompilerReport::id_text`), the fingerprint text when there is one,
+//! the SHA-256 of the plain JavaScript of the bundle, and the path and SHA-256 of each asset file; the first 20 hex characters.
 //! Bytecode is no input, so the id does not depend on the compiler binary of the host. Equal inputs give
 //! equal ids; the id depends on no absolute path, no time and no machine.
 use std::{

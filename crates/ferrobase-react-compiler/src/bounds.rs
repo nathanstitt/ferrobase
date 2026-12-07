@@ -1,7 +1,7 @@
 //! The safe range of a process: see "Known limits of the port" in the crate's documentation.
 
-/// The values of the port's three counters for the whole process. The vendored copy has one recorded local change
-/// that makes them readable (`vendor/oxc_react_compiler/VENDORED.md`, "Local changes").
+/// The values of the port's three counters for the whole process. The first recorded local change of the vendored
+/// copy makes them readable (`vendor/oxc_react_compiler/VENDORED.md`, "Local changes", change 1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Counters {
     /// `NEXT_VALUE_ID` (`infer_mutation_aliasing_effects.rs`): it must stay below 2^31.

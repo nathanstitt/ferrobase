@@ -117,10 +117,10 @@ fn a_changed_added_or_deleted_file_changes_the_hash() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// The patch file of the one recorded local change (`VENDORED.md`, "Local changes"), from `vendor/`.
+/// The patch file of the two recorded local changes (`VENDORED.md`, "Local changes"), from `vendor/`.
 const PATCH: &str = "oxc_react_compiler/LOCAL-CHANGES.patch";
 
-/// The hash ("The hash" of `VENDORED.md`) of `vendor/` as it was copied from the tag, before the local change: the
+/// The hash ("The hash" of `VENDORED.md`) of `vendor/` as it was copied from the tag, before the local changes: the
 /// value that `VENDORED.md` recorded for the exact copy.
 const UPSTREAM_HASH: &str = "88afc42d5e2091a83a14aa499bc5e4502c539eb6fcd9e0ee47378385f96f1295";
 
@@ -188,7 +188,7 @@ fn reverse(root: &Path, patch: &str) {
     }
 }
 
-/// The copy is the upstream tag after the one recorded local change: with its patch file applied in reverse and the
+/// The copy is the upstream tag after the two recorded local changes: with their patch file applied in reverse and the
 /// patch file removed, `vendor/` has the hash of the exact copy of the tag. No network is used.
 #[test]
 fn the_copy_is_upstream_after_the_patch_file_is_reversed() {
@@ -203,7 +203,7 @@ fn the_copy_is_upstream_after_the_patch_file_is_reversed() {
     assert_eq!(upstream, UPSTREAM_HASH, "vendor/ with LOCAL-CHANGES.patch reversed is not the copy of the tag");
 }
 
-/// Each line that the local change adds carries the mark that names it, so that a reader of the code sees it.
+/// Each line that the local changes add carries the mark that names it, so that a reader of the code sees it.
 #[test]
 fn each_added_line_of_the_local_change_is_marked() {
     let patch = std::fs::read_to_string(vendor().join(PATCH)).unwrap_or_else(|e| panic!("{PATCH}: {e}"));

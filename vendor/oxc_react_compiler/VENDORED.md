@@ -42,7 +42,7 @@ crate. Three entries of the crate's directory at the tag are not copied:
 - `AGENTS.md`: Oxc's notes for coding agents that work in the Oxc repository. It is not in the `include` list,
   and no build reads it.
 
-Before the local change, `diff -r <tag>/crates/oxc_react_compiler vendor/oxc_react_compiler` gave only these
+Before the local changes, `diff -r <tag>/crates/oxc_react_compiler vendor/oxc_react_compiler` gave only these
 lines: `Only in` the tag for `AGENTS.md`, `fixtures` and `tests`, and `Only in` the copy for `VENDORED.md`. No file
 differed. Now the six files of `LOCAL-CHANGES.patch` differ by that patch, and the copy also has
 `LOCAL-CHANGES.patch`.
