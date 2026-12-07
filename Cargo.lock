@@ -1051,6 +1051,7 @@ dependencies = [
 name = "ferrobase-react-compiler"
 version = "0.0.1"
 dependencies = [
+ "ferrobase-react-compiler",
  "oxc_allocator",
  "oxc_ast",
  "oxc_ast_visit",

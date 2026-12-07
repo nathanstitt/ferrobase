@@ -13,8 +13,10 @@
 //!
 //! The rule also declines a function whose catch is in a callback that runs later (an event handler, a
 //! `useCallback` callback), where no memo block is: that is its cost. A catch with no parameter, or a parameter that
-//! nothing uses, does not decline. A function declared at module level is not a candidate and is not inside one, so
-//! a `try`/`catch` there keeps the components that call it compiled. The check runs before the port, with no change
+//! nothing uses, does not decline. A function declared at module level whose name is not a component name
+//! (capitalised, and it gives JSX) or a hook name (`use…`) is not a candidate and is not inside one, so a
+//! `try`/`catch` there keeps the components that call it compiled. A module-level function with such a name is a
+//! candidate itself, and the rule declines it. The check runs before the port, with no change
 //! of the vendored copy.
 //!
 //! The port has no list of functions to leave out. The way to keep one function from it is the port's own

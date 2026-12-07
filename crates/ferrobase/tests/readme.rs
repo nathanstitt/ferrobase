@@ -211,6 +211,7 @@ fn the_readme_states_the_catch_rule_and_the_column_unit() {
     for text in [
         "A component or hook in which a `catch` parameter is used, at any depth",
         "move the `try`/`catch` into a function declared at module level (outside each component and hook) and call that function",
+        "That function must not have a component name (capitalised, and it gives JSX) or a hook name (`use…`)",
         "In the report, a column counts UTF-16 code units, as editors and source maps do: an emoji counts two.",
     ] {
         assert!(readme.contains(text), "the README does not say: {text}");

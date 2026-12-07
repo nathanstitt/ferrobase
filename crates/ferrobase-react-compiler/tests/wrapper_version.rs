@@ -24,6 +24,8 @@ const RECORDED: &[(u32, &str)] = &[
     (6, "253a6d96100a1bd53270e973ac49bc2debabdfc31b4eccf62ea38682e6417c0c"),
     // 7: one catch rule: a catch parameter used at any depth in a component or hook.
     (7, "c37a76ee063d58d5a3dddbc589a204c7f1f96c456f589f6614be19fe10595162"),
+    // 8: the feature `test-support` (the compile with the catch rule off, for a test); the module doc of the rule.
+    (8, "068e91aa7f6b71a57c035d6b964699c775542c3102c92c45cbb1b488d1e36fc5"),
 ];
 
 fn crate_dir() -> PathBuf {

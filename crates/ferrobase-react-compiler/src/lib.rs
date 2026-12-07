@@ -152,7 +152,7 @@ pub const VENDORED_HASH: &str = recorded_hash(include_str!("../../../vendor/oxc_
 /// Oxc parser and printer). A cache key holds it: a change of that code can change the result for a file while
 /// [`COMPILER_VERSION`] and [`VENDORED_HASH`] stay. The test `tests/wrapper_version.rs` records the hash of those files
 /// for each version, and fails when they change and this number does not.
-pub const WRAPPER_VERSION: u32 = 7;
+pub const WRAPPER_VERSION: u32 = 8;
 /// The `name version` of each package that the output of [`compile`] can depend on, one on each line, sorted: the
 /// closure of this crate's dependencies in `Cargo.lock`, which the build script reads (`build.rs`). A cache key holds
 /// it, so a `cargo update` that changes a crate of the compiler (for example `indexmap` or `rustc-hash`, which can
@@ -373,6 +373,18 @@ pub fn compile(input: &Input<'_>) -> Outcome {
     compile_within(&Bounds::SAFE, input)
 }
 
+/// [`compile`] with the catch rule of `catch_capture.rs` turned off: each candidate goes to the port, also one in which
+/// a catch parameter is used. Only with the feature `test-support` (the crate's own dev-dependency turns it on), for
+/// the test that proves that the guard of stale catch values finds the defect that the rule prevents.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+#[must_use]
+pub fn compile_without_catch_rule_for_tests(input: &Input<'_>) -> Outcome {
+    let input = *input;
+    guard::guard(move || compile_file_with(&input, CatchRule::Off).outcome)
+        .unwrap_or_else(|message| Outcome::Failed { reason: format!("{PANIC_REASON}{message}") })
+}
+
 /// [`compile`] with the bounds `bounds` in place of [`Bounds::SAFE`] (a test gives low ones). The real counters are
 /// read before the compile: when one is not below its bound, the compile is refused and does not run. They are read
 /// again after the compile ends: when one is not below its bound, the result is discarded. Compiles on other threads
@@ -437,7 +449,20 @@ fn parse<'a>(allocator: &'a Allocator, name: &str, source: &'a str, jsx_in_js: b
     Ok(parsed)
 }
 
+/// Whether the catch rule of `catch_capture.rs` runs. Only a test turns it off
+/// ([`compile_without_catch_rule_for_tests`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CatchRule {
+    On,
+    #[cfg_attr(not(feature = "test-support"), expect(dead_code, reason = "only the test-support function builds it"))]
+    Off,
+}
+
 fn compile_file(input: &Input<'_>) -> FileResult {
+    compile_file_with(input, CatchRule::On)
+}
+
+fn compile_file_with(input: &Input<'_>, catch_rule: CatchRule) -> FileResult {
     let Input { name, source, map, options: Options { jsx_in_js, outlining } } = *input;
     let allocator = Allocator::default();
     let mut program = match parse(&allocator, name, source, jsx_in_js) {
@@ -459,9 +484,9 @@ fn compile_file(input: &Input<'_>) -> FileResult {
         let found = vec![compiled::Found::default(); candidates.len()];
         return FileResult { outcome, candidates, found };
     }
-    // A function whose catch parameter a nested function uses is kept from the port, which compiles it wrongly
+    // A function in which a catch parameter is used is kept from the port, which can give a stale value for it
     // (`catch_capture.rs`). The scan needs a catch clause, so a file with no `catch` text skips it.
-    let declined = if source.contains("catch") {
+    let declined = if catch_rule == CatchRule::On && source.contains("catch") {
         let semantic = SemanticBuilder::new().with_build_nodes(true).build(&program).semantic;
         catch_capture::captured(&semantic, &candidates)
     } else {

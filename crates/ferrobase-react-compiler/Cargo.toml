@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# `compile_without_catch_rule_for_tests`: the compile with the catch rule off, for the guard of stale catch values.
+test-support = []
+
 [dependencies]
 # React Compiler (a Rust port), vendored from Oxc 0.158.0: the crates.io release (0.143.0) gives no source
 # places inside a compiled function. See vendor/oxc_react_compiler/VENDORED.md.
@@ -24,6 +28,7 @@ oxc_diagnostics = "=0.158.0"
 oxc_ast_visit = "=0.158.0"
 
 [dev-dependencies]
+ferrobase-react-compiler = { path = ".", features = ["test-support"] }
 serde_json = { workspace = true }
 # The hash of the vendored crate (tests/vendored.rs).
 sha2 = { workspace = true }
