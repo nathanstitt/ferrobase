@@ -1,54 +1,44 @@
 import { c as _c } from "react/compiler-runtime";
-import { One } from 'one';
-import { useState } from 'react';
-import { Pressable, Text, View } from 'react-native';
-export default function LocationScreen() {
+import { forwardRef, memo } from 'react';
+export const Field = forwardRef<HTMLInputElement, {
+  label: string;
+}>(function Field(t0, ref) {
   const $ = _c(5);
-  const [result, setResult] = useState("");
-  let t0;
-  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = async () => {
-      ;
-      try {
-        const permission = await One.Location.requestWhenInUsePermission();
-        const position = await One.Location.getCurrentPosition();
-        setResult(`${permission}:${position.latitude.toFixed(2)},${position.longitude.toFixed(2)}`);
-      } catch (t1) {
-        const error = t1;
-        setResult(`error:${String(error)}`);
-      }
-    };
-    $[0] = t0;
-  } else {
-    t0 = $[0];
-  }
-  const read = t0;
+  const {
+    label
+  } = t0;
   let t1;
-  if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
-    t1 = {
-      flex: 1,
-      alignItems: "center",
-      justifyContent: "center",
-      gap: 12
-    };
+  if ($[0] !== ref) {
+    t1 = <input ref={ref} />;
+    $[0] = ref;
     $[1] = t1;
   } else {
     t1 = $[1];
   }
   let t2;
-  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = <Pressable testID="location-button" role="button" onPress={read}><Text>Read position</Text></Pressable>;
-    $[2] = t2;
+  if ($[2] !== label || $[3] !== t1) {
+    t2 = <label>{label}{t1}</label>;
+    $[2] = label;
+    $[3] = t1;
+    $[4] = t2;
   } else {
-    t2 = $[2];
+    t2 = $[4];
   }
-  let t3;
-  if ($[3] !== result) {
-    t3 = <View style={t1}>{t2}<Text testID="location-result">{result}</Text></View>;
-    $[3] = result;
-    $[4] = t3;
+  return t2;
+});
+export const Badge = memo(t0 => {
+  const $ = _c(2);
+  const {
+    count
+  } = t0;
+  const t1 = count > 99 ? "99+" : count;
+  let t2;
+  if ($[0] !== t1) {
+    t2 = <span>{t1}</span>;
+    $[0] = t1;
+    $[1] = t2;
   } else {
-    t3 = $[4];
+    t2 = $[1];
   }
-  return t3;
-}
+  return t2;
+});

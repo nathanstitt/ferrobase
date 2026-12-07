@@ -17,7 +17,13 @@ crates/ferrobase-build/tests/fixture-routes/app/platform.web.tsx
 crates/ferrobase-build/tests/fixture-routes/lib/shared.tsx
 crates/ferrobase-react-compiler/tests/corpus/array-of-conditional.tsx
 crates/ferrobase-react-compiler/tests/corpus/async-handler.tsx
+crates/ferrobase-react-compiler/tests/corpus/catch-capture-closure-assign.ts
+crates/ferrobase-react-compiler/tests/corpus/catch-capture-destructured.tsx
+crates/ferrobase-react-compiler/tests/corpus/catch-capture-mixed.tsx
+crates/ferrobase-react-compiler/tests/corpus/catch-capture-nested.tsx
+crates/ferrobase-react-compiler/tests/corpus/catch-capture-reassign.ts
 crates/ferrobase-react-compiler/tests/corpus/catch-capture.ts
+crates/ferrobase-react-compiler/tests/corpus/catch-outside-closure.tsx
 crates/ferrobase-react-compiler/tests/corpus/children.tsx
 crates/ferrobase-react-compiler/tests/corpus/conditional-hook.tsx
 crates/ferrobase-react-compiler/tests/corpus/conditional.tsx

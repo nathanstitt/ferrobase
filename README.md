@@ -107,8 +107,11 @@ The line is a log line at the level `warn` (`serve` writes it to its log).
 
 When `--time-limit` (or `--max-memory`, or SIGINT) stops the build, the error ends with `; React Compiler was still compiling <files>`. To fix it, put `"use no memo"` at the top of that file: the compiler then does not read the file. A `"use no memo"` in the function does not help, because the compiler compiles the function and then drops the result. Or turn the compiler off.
 
-**Known differences from the Babel plugin.** CI compares the output with the Babel plugin `babel-plugin-react-compiler` (target `19`) on a corpus (`crates/ferrobase-react-compiler/tests/corpus`; the test `babel_reference`). The last reviewed record (`tests/fixture-babel-expected/counts.json`), by the code: 55 files equal, 20 unchanged by both, 2 equal after the reviewed normalisation, and 5 known differences; by the report: 76 equal and 6 known differences (`differences.json`). The known differences:
+**Known differences from the Babel plugin.** CI compares the output with the Babel plugin `babel-plugin-react-compiler` (target `19`) on a corpus (`crates/ferrobase-react-compiler/tests/corpus`; the test `babel_reference`). The last reviewed record (`tests/fixture-babel-expected/counts.json`, 92 files), by the code: 56 files equal, 25 unchanged by both, 3 equal after the reviewed normalisation, and 8 known differences; by the report: 80 equal and 12 known differences (`differences.json`). The known differences:
 
+- A `let`, or a recursive local function, inside a `useCallback` or `useMemo` callback: the plugin's dependency check reports a missing dependency for a name that is local to the callback, and skips the function. The build compiles it. Tested in React 19: same behaviour.
+- A state setter called during render with an object literal (`setValue({ id, way })`): the build memoizes the object, and the plugin does not. Tested in React 19: same behaviour.
+- A function whose `catch` parameter is used in a nested function is skipped by both (see "Known limits"), but the reason has another place or category: the plugin gives `Syntax` (a closure assigns the parameter), `Todo` (a destructured parameter) or `Invariant` at the first read in the catch body; the build gives `Invariant` at the first use in a nested function.
 - A `while` loop that reassigns a variable gets a memo scope of its own (a newer fix of the React source that the port has and the plugin build does not).
 - Inside a `useMemo` callback, a scope with no dependencies is merged into the next scope, with its dependencies.
 - A function with a `using` or `await using` declaration is not compiled. It is in `skipped` with the reason `not compiled; the compiler gave no reason`. The plugin compiles it and drops the disposal; the build keeps `using`, so the code stays correct and only the memoization is lost.
@@ -116,32 +119,33 @@ When `--time-limit` (or `--max-memory`, or SIGINT) stops the build, the error en
 - A compound update of a ref in render (`ref.current += 1`) gives two `Refs` reasons, not one. The function is skipped by both.
 - A file-level `"use no memo"`: the output is the source for both, but the report counts the functions as `optedOutFunctions`.
 
-**What CI proves.** The ids that the job `build-id-agree` compares between the three targets are ids of the 300-route app with the compiler on, and the job also compares the count of compiled files. The test `babel_reference` keeps the classes above. The web e2e suite runs the lab page (`e2e/react-compiler.spec.ts`): a compiled parent renders a child with fixed props one time, and a parent with `"use no memo"` and one that breaks a rule render it each time; it also runs the page with the compiler off. What CI does not prove: the native lab flow (`memo` in "Native e2e (local)"), and a large real app. For a large app, run this local command (the Babel plugin is in `example/node_modules`):
+**What CI proves.** The ids that the job `build-id-agree` compares between the three targets are ids of the 300-route app with the compiler on, and the job also compares the count of compiled files. The test `babel_reference` keeps the classes above. The web e2e suite runs the lab page (`e2e/react-compiler.spec.ts`): a compiled parent renders a child with fixed props one time, and a parent with `"use no memo"` and one that breaks a rule render it each time; it also runs the page with the compiler off. What CI does not prove: the native lab flow (`memo` in "Native e2e (local)"), and a large real app. For a large app, run this local command. It uses the pinned plugin of the reference test: run `pnpm install --frozen-lockfile` in `tools/react-compiler-reference` first.
 
 ```bash
 R=$(mktemp -d)
 cargo run --release -p ferrobase-react-compiler --example corpus -- <app dir> --report "$R/report.json"
-node tools/react-compiler-corpus-compare.mjs "$R/report.json" example/node_modules
+node tools/react-compiler-corpus-compare.mjs "$R/report.json" tools/react-compiler-reference/node_modules
 ```
 
 The example compiles each `.ts` and `.tsx` file (not `.d.ts`, `*.test.*`, `*.spec.*`, or a file in `node_modules`, `dist`, `build`, `ios`, `android`, `generated`, `tests`, `e2e`, `__tests__`, `pb_data`, `Pods` or a directory whose name starts with a dot). It exits `1` when the compiler panics. The compare script runs the Babel plugin on each file that the example compiled or that it left unchanged (`.tsx`), and exits `1` when the count of memo caches differs (`otherCount`) or only Babel compiled a file (`babelOnly`).
 
-The last result: 2026-12-06, Apple M4 Pro (macOS 27, arm64), TinyCld (the workspace at `b10cc49`, `tinycld` at `dcf8296f`, with changes that were not committed), Ferrobase branch `react-compiler`:
+The last result: 2026-12-06, Apple M4 Pro (macOS 27, arm64), a large private app (about 3,900 source files), Ferrobase branch `react-compiler`:
 
 ```text
-{"files":3931,"compiled":2010,"unchanged":1912,"alreadyCompiled":0,"failed":9,"panics":0,"skippedFunctions":402,"wallMs":311}
-{"compiled":2010,"sameCaches":1972,"otherSize":34,"otherCount":4,"unchanged":228,"babelOnly":0,"babelErrors":0,"renamesOnly":22}
+{"files":3931,"compiled":2010,"unchanged":1912,"alreadyCompiled":0,"failed":9,"panics":0,"skippedFunctions":403,"wallMs":304}
+{"compiled":2010,"sameCaches":1973,"otherSize":34,"otherCount":3,"unchanged":228,"babelOnly":0,"babelErrors":0,"renamesOnly":22}
 ```
 
-- The 9 failed files are the templates of `bootstrap/templates`, which hold `{{PKG_SLUG}}` and are not TypeScript.
-- The 402 functions that were not compiled, by the compiler's category: `Todo` 191 (155 of them a `yield`), `Refs` 156, `Hooks` 38, `Immutability` 10, `MemoDependencies` 4, `PreserveManualMemo` 3.
+- The 9 failed files are template files of the app that hold placeholders such as `{{NAME}}`, so they are not TypeScript.
+- The 403 functions that were not compiled, by the compiler's category: `Todo` 191 (155 of them a `yield`), `Refs` 156, `Hooks` 38, `Immutability` 10, `MemoDependencies` 4, `PreserveManualMemo` 3, and `Invariant` 1 (a catch parameter used in a nested function; see "Known limits").
 - `otherSize` 34: one cache has another size. `renamesOnly` 22: the plugin compiled no function, but its renames of names changed the text.
-- `otherCount` 4, so the command failed. Three patterns, each now a file of the corpus: a `catch` parameter that a closure reads (`catch-capture.ts`; the plugin stops with an internal error, the port compiles); a `let` or a recursive local function inside a `useCallback` or `useMemo` callback (`memo-local-let.ts`, `memo-recursive-local.ts`; the plugin's dependency check finds a missing dependency that is local to the callback, the port compiles); and a `setState` call with an object literal during render (`set-state-object-in-render.ts`; the port memoizes the object). These are not yet reviewed as known differences, so the test `babel_reference` fails until they are.
+- `otherCount` 3: each is one of the first two known differences above (a name local to a `useCallback` or `useMemo` callback, and a state setter called with an object literal during render). The script does not read `differences.json`, so it exits `1` for them; check that each file in its list is a known difference.
 
 **Known limits.**
 
 - The compiler has three counters for the whole process. A long-lived process (`serve`) can reach their limit and must then restart (`react_compiler_restart`; see "The React Compiler cache").
 - A slow compile cannot be stopped (see "A slow compile").
+- A function whose `catch` parameter is read or written in a nested function (`catch (error) { setLater(() => error) }`) is not optimised: it stays as you wrote it, and `skipped` gives the reason. The compiler port gives wrong output for such a function, and the Babel plugin also does not compile it. To get it optimised, copy the parameter into a `const` in the catch body and use the copy in the nested function.
 - JSX in a `.js` file: `build` reads a `.js` file as JavaScript with no JSX, as Rolldown does, so JSX there is the error `syntax_error` at its place. `build-native` reads JSX in a `.js` file, as Metro does, and compiles it. Use `.jsx` or `.tsx` for JSX in an app that also builds for web.
 
 **The vendored compiler.** Oxc does not publish `oxc_react_compiler` after 0.143.0, and that version gives no source places inside a compiled function. Thus `vendor/oxc_react_compiler` is a copy of the crate from the Oxc tag `crates_v0.158.0`, the Oxc version of Rolldown, so the build links one Oxc version. The copy has one local change, in `vendor/oxc_react_compiler/LOCAL-CHANGES.patch`: three functions that read the three process-wide counters. They change no behaviour. A test fails when the copy is not the copy that `vendor/oxc_react_compiler/VENDORED.md` records, and a second test proves that the copy is upstream after the patch is reversed. An upgrade is a new copy, as `VENDORED.md` says, and a run of the large-app command above.
@@ -175,7 +179,7 @@ A generated One app of 300 routes (`crates/ferrobase-build/tests/support/generat
 | `read_manifest` (reads and hashes every file) | 8 ms |
 | Size of the release binary (with the Hermes compiler) | 70,577,824 bytes (67 MiB) |
 
-Run of 2026-12-06, branch `react-compiler`. The compiler adds about 12 ms to a build of this app, and a warm cache saves no time for it. On TinyCld (3,931 files), the compiles of all files took about 0.3 s on all cores (see "React Compiler"). The release binary was 70,746,752 bytes with two Oxc versions (the compiler from crates.io), and 70,157,888 bytes with one (the vendored compiler). A server that builds at start needs about 165 MB of memory for an app of this size. These numbers come from one machine. Other machines differ.
+Run of 2026-12-06, branch `react-compiler`. The compiler adds about 12 ms to a build of this app, and a warm cache saves no time for it. On a large private app (about 3,900 source files), the compiles of all files took about 0.3 s on all cores (see "React Compiler"). The release binary was 70,746,752 bytes with two Oxc versions (the compiler from crates.io), and 70,157,888 bytes with one (the vendored compiler). A server that builds at start needs about 165 MB of memory for an app of this size. These numbers come from one machine. Other machines differ.
 
 ### Output contract
 

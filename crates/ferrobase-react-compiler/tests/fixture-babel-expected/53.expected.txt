@@ -1,17 +1,11 @@
-import { c as _c } from "react/compiler-runtime";
-import { useMemo } from 'react';
-export function Unused(t0) {
-  const $ = _c(2);
-  const {
-    x
-  } = t0;
-  let t1;
-  if ($[0] !== x) {
-    t1 = <p>{x}</p>;
-    $[0] = x;
-    $[1] = t1;
-  } else {
-    t1 = $[1];
-  }
-  return t1;
+import { useSyncExternalStore } from 'react';
+export function useOnline() {
+  return useSyncExternalStore(_temp2, _temp3);
 }
+function _temp3() {
+  return true;
+}
+function _temp2() {
+  return _temp;
+}
+function _temp() {}

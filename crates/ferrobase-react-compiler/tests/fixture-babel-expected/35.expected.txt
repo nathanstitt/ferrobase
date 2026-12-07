@@ -1,32 +1,48 @@
 import { c as _c } from "react/compiler-runtime";
-export function Badge(t0) {
-  const $ = _c(2);
+/* eslint-disable react-hooks/exhaustive-deps */
+import { useEffect, useState } from 'react';
+export function Counter(t0) {
+  const $ = _c(5);
   const {
-    level
+    step
   } = t0;
-  enum Size {
-    Small,
-    Large,
-  }
-  const size = level > 1 ? Size.Large : Size.Small;
+  const [count, setCount] = useState(0);
   let t1;
-  if ($[0] !== size) {
-    t1 = <span>{size}</span>;
-    $[0] = size;
+  if ($[0] !== step) {
+    t1 = () => {
+      setCount(c => c + step);
+    };
+    $[0] = step;
     $[1] = t1;
   } else {
     t1 = $[1];
   }
-  return t1;
+  let t2;
+  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
+    t2 = [];
+    $[2] = t2;
+  } else {
+    t2 = $[2];
+  }
+  useEffect(t1, t2);
+  let t3;
+  if ($[3] !== count) {
+    t3 = <p>{count}</p>;
+    $[3] = count;
+    $[4] = t3;
+  } else {
+    t3 = $[4];
+  }
+  return t3;
 }
-export function Plain(t0) {
+export function Label(t0) {
   const $ = _c(2);
   const {
     text
   } = t0;
   let t1;
   if ($[0] !== text) {
-    t1 = <i>{text}</i>;
+    t1 = <span>{text}</span>;
     $[0] = text;
     $[1] = t1;
   } else {

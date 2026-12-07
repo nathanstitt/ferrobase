@@ -169,5 +169,138 @@
             "rust": { "opted_out": 1, "skipped": [{ "function": [62, 1], "diagnostics": [["Refs", 64, 5], ["Refs", 64, 12]] }], "notes": [] },
             "babel": { "opted_out": 1, "skipped": [{ "function": [62, 1], "diagnostics": [["Refs", 64, 5]] }], "notes": [] }
         }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/catch-capture-closure-assign.ts": {
+        "reason": "A closure assigns the catch parameter. Both skip the function, so the output is the source; the plugin reports a `Syntax` error at the parameter (9:18), and the crate reports the `Invariant` of its catch-parameter rule at the first use in a nested function (11:17). Not a version gap: the crate's rule (`catch_capture.rs`) keeps the port, which compiles such a function wrongly, from it.",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [4, 8], "diagnostics": [["Invariant", 11, 17]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [{ "function": [4, 8], "diagnostics": [["Syntax", 9, 18]] }], "notes": [] }
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/catch-capture-destructured.tsx": {
+        "reason": "A destructured catch parameter that a closure reads. Both skip the function, so the output is the source; the plugin reports a `Todo` at the pattern (9:26), and the crate reports the `Invariant` of its catch-parameter rule at the first use in a nested function (10:33). Not a version gap: the crate's rule (`catch_capture.rs`).",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [4, 8], "diagnostics": [["Invariant", 10, 33]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [{ "function": [4, 8], "diagnostics": [["Todo", 9, 26]] }], "notes": [] }
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/catch-capture-mixed.tsx": {
+        "reason": "The catch body assigns its parameter and a closure reads it. Both skip that function and compile `Hello`; the plugin places its `Invariant` at the first read in the catch body (10:41), the crate at the first use in a nested function (11:33). Not a version gap: the crate's rule (`catch_capture.rs`).",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [4, 8], "diagnostics": [["Invariant", 11, 33]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [{ "function": [4, 8], "diagnostics": [["Invariant", 10, 41]] }], "notes": [] }
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/catch-capture-reassign.ts": {
+        "reason": "The catch body assigns its parameter and a closure reads it. Both skip the function, so the output is the source; the plugin places its `Invariant` at the first read in the catch body (10:41), the crate at the first use in a nested function (11:33). Not a version gap: the crate's rule (`catch_capture.rs`).",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [{ "function": [4, 8], "diagnostics": [["Invariant", 11, 33]] }], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [{ "function": [4, 8], "diagnostics": [["Invariant", 10, 41]] }], "notes": [] }
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/memo-local-let.ts": {
+        "reason": "A `let` inside a `useCallback` callback that a nested closure reassigns: the plugin's dependency check gives a false missing dependency for a binding local to the callback (an upstream false positive that Oxc corrected), so it skips the function, and the port compiles it. Tested in React 19: same behaviour.",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [{ "function": [3, 8], "diagnostics": [["MemoDependencies", 7, 17]] }], "notes": [] }
+        },
+        "text": {
+            "rust": [2],
+            "babel": [],
+            "lines": [
+                "rust: import { c as _c } from \"react/compiler-runtime\";",
+                "rust: export function useWatch(source) {",
+                "rust: const $ = _c(2);",
+                "rust: let t0;",
+                "rust: if ($[0] !== source) {",
+                "rust: t0 = () => {",
+                "rust: let current;",
+                "rust: const reset = () => {",
+                "rust: if (current == null) {",
+                "rust: return;",
+                "rust: }",
+                "rust: current = undefined;",
+                "rust: };",
+                "rust: source.on(reset);",
+                "babel: export function useWatch(source: {",
+                "babel: on: (f: () => void) => void;",
+                "babel: }) {",
+                "babel: return useCallback(() => {",
+                "babel: let current: number | undefined;",
+                "babel: const reset = () => {",
+                "babel: if (current == null) return;",
+                "babel: current = undefined;",
+                "rust: $[0] = source;",
+                "rust: $[1] = t0;",
+                "rust: } else {",
+                "rust: t0 = $[1];",
+                "rust: }",
+                "rust: return t0;",
+                "babel: source.on(reset);",
+                "babel: }, [source]);"
+            ],
+            "rust_hash": "4b992fa11f8432fd"
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/memo-recursive-local.ts": {
+        "reason": "A recursive local function declaration inside a `useMemo` callback: the plugin's dependency check gives a false missing dependency for a binding local to the callback (an upstream false positive that Oxc corrected), so it skips the function, and the port compiles it. Tested in React 19: same behaviour.",
+        "events": {
+            "rust": { "opted_out": 0, "skipped": [], "notes": [] },
+            "babel": { "opted_out": 0, "skipped": [{ "function": [3, 8], "diagnostics": [["MemoDependencies", 6, 44]] }], "notes": [] }
+        },
+        "text": {
+            "rust": [2],
+            "babel": [],
+            "lines": [
+                "rust: import { c as _c } from \"react/compiler-runtime\";",
+                "rust: export function useDepth(ids) {",
+                "rust: const $ = _c(2);",
+                "rust: let t0;",
+                "rust: if ($[0] !== ids) {",
+                "rust: function depth(at) {",
+                "babel: export function useDepth(ids: string[]) {",
+                "babel: return useMemo(() => {",
+                "babel: function depth(at: number): number {",
+                "rust: t0 = depth(0);",
+                "rust: $[0] = ids;",
+                "rust: $[1] = t0;",
+                "rust: } else {",
+                "rust: t0 = $[1];",
+                "rust: }",
+                "rust: return t0;",
+                "babel: return depth(0);",
+                "babel: }, [ids]);"
+            ],
+            "rust_hash": "1f6634680f0184ee"
+        }
+    },
+    "crates/ferrobase-react-compiler/tests/corpus/set-state-object-in-render.ts": {
+        "reason": "A state setter called during render with an object literal: the plugin compiles the function with no memo slot, and the port memoises the object that it gives to the setter (one cache of 3 slots). Tested in React 19: same behaviour.",
+        "text": {
+            "rust": [3],
+            "babel": [],
+            "lines": [
+                "rust: import { c as _c } from \"react/compiler-runtime\";",
+                "rust: const $ = _c(3);",
+                "rust: let t0;",
+                "rust: if ($[0] !== id || $[1] !== live) {",
+                "rust: t0 = {",
+                "rust: id,",
+                "rust: way: live",
+                "rust: };",
+                "rust: $[0] = id;",
+                "rust: $[1] = live;",
+                "rust: $[2] = t0;",
+                "rust: } else {",
+                "rust: t0 = $[2];",
+                "rust: }",
+                "rust: setFixed(t0);",
+                "babel: setFixed({",
+                "babel: id,",
+                "babel: way: live",
+                "babel: });"
+            ],
+            "rust_hash": "ccadc54d698db2be"
+        }
     }
 }

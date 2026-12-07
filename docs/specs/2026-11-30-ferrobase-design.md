@@ -626,7 +626,7 @@ The spike built a small One app with a Rust tool and no Node, and ran it on web,
 | 8 | Native e2e tool | Maestro |
 | 9 | Binary size and start time | 17 MB with a size profile; start below 10 ms |
 
-For question 4: a test proves the source maps through the React Compiler step. A full run of TinyCld with the output of the compiler is still not proved.
+For question 4: a test proves the source maps through the React Compiler step. A full run of a large app with the output of the compiler is still not proved.
 
 ### Not proved by the spike
 

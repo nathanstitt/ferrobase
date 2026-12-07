@@ -1,252 +1,54 @@
 import { c as _c } from "react/compiler-runtime";
-// Reanimated worklets in components that React Compiler compiles (e2e-native/maestro/worklet.yaml). No function has
-// a hand-written 'worklet' directive: each is a worklet by its position (a Reanimated hook argument, a layout
-// animation's `withCallback`), and the native build writes the directive before the compiler runs.
-// - Box: `useAnimatedStyle` reads a shared value and the prop `size`. Each new width comes from the UI runtime;
-//   onLayout writes it to the app log and shows it.
-// - Entering: the `withCallback` callback closes over the prop `onDone`, and the builder chain also depends on the
-//   prop `ms`. The callback runs on the UI runtime and calls `onDone` through `runOnJS`. A plain function in that
-//   position does not run on the UI runtime, so the `entered:` line is the proof that it is a worklet.
+import { One } from 'one';
 import { useState } from 'react';
-import { type LayoutChangeEvent, Pressable, Text, View } from 'react-native';
-import Animated, { FadeIn, runOnJS, useAnimatedStyle, useSharedValue } from 'react-native-reanimated';
-import { log } from '../lib/app-log';
-function Box(t0) {
-  const $ = _c(17);
-  const {
-    size,
-    onWidth
-  } = t0;
-  const scale = useSharedValue(1);
-  const style = useAnimatedStyle(() => ({
-    width: size * scale.value
-  }));
-  let t1;
-  if ($[0] !== scale) {
-    t1 = () => {
-      scale.value = 2;
-    };
-    $[0] = scale;
-    $[1] = t1;
-  } else {
-    t1 = $[1];
-  }
-  const grow = t1;
-  let t2;
-  if ($[2] !== onWidth) {
-    t2 = event => onWidth(Math.round(event.nativeEvent.layout.width));
-    $[2] = onWidth;
-    $[3] = t2;
-  } else {
-    t2 = $[3];
-  }
-  const layout = t2;
-  let t3;
-  if ($[4] === Symbol.for("react.memo_cache_sentinel")) {
-    t3 = {
-      alignItems: "center",
-      gap: 12
-    };
-    $[4] = t3;
-  } else {
-    t3 = $[4];
-  }
-  let t4;
-  if ($[5] === Symbol.for("react.memo_cache_sentinel")) {
-    t4 = {
-      height: 40,
-      backgroundColor: "teal"
-    };
-    $[5] = t4;
-  } else {
-    t4 = $[5];
-  }
-  let t5;
-  if ($[6] !== style) {
-    t5 = [t4, style];
-    $[6] = style;
-    $[7] = t5;
-  } else {
-    t5 = $[7];
-  }
-  let t6;
-  if ($[8] !== layout || $[9] !== t5) {
-    t6 = <Animated.View testID="worklet-box" onLayout={layout} style={t5} />;
-    $[8] = layout;
-    $[9] = t5;
-    $[10] = t6;
-  } else {
-    t6 = $[10];
-  }
-  let t7;
-  if ($[11] === Symbol.for("react.memo_cache_sentinel")) {
-    t7 = <Text>grow</Text>;
-    $[11] = t7;
-  } else {
-    t7 = $[11];
-  }
-  let t8;
-  if ($[12] !== grow) {
-    t8 = <Pressable testID="worklet-grow" role="button" onPress={grow}>{t7}</Pressable>;
-    $[12] = grow;
-    $[13] = t8;
-  } else {
-    t8 = $[13];
-  }
-  let t9;
-  if ($[14] !== t6 || $[15] !== t8) {
-    t9 = <View style={t3}>{t6}{t8}</View>;
-    $[14] = t6;
-    $[15] = t8;
-    $[16] = t9;
-  } else {
-    t9 = $[16];
-  }
-  return t9;
-}
-function Entering(t0) {
-  const $ = _c(8);
-  const {
-    ms,
-    onDone
-  } = t0;
-  let t1;
-  if ($[0] !== ms || $[1] !== onDone) {
-    let t2;
-    if ($[3] !== onDone) {
-      t2 = finished => {
-        runOnJS(onDone)(finished);
-      };
-      $[3] = onDone;
-      $[4] = t2;
-    } else {
-      t2 = $[4];
-    }
-    t1 = FadeIn.duration(ms).withCallback(t2);
-    $[0] = ms;
-    $[1] = onDone;
-    $[2] = t1;
-  } else {
-    t1 = $[2];
-  }
-  let t2;
-  if ($[5] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = <Text>entering</Text>;
-    $[5] = t2;
-  } else {
-    t2 = $[5];
-  }
-  let t3;
-  if ($[6] !== t1) {
-    t3 = <Animated.View testID="worklet-entering" entering={t1}>{t2}</Animated.View>;
-    $[6] = t1;
-    $[7] = t3;
-  } else {
-    t3 = $[7];
-  }
-  return t3;
-}
-export default function WorkletScreen() {
-  const $ = _c(20);
-  const [size, setSize] = useState(50);
-  const [width, setWidth] = useState(0);
-  const [shown, setShown] = useState(false);
-  const [entered, setEntered] = useState("");
+import { Pressable, Text, View } from 'react-native';
+export default function LocationScreen() {
+  const $ = _c(5);
+  const [result, setResult] = useState("");
   let t0;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = next => {
-      log(`worklet box w=${next}`);
-      setWidth(next);
+    t0 = async () => {
+      ;
+      try {
+        const permission = await One.Location.requestWhenInUsePermission();
+        const position = await One.Location.getCurrentPosition();
+        setResult(`${permission}:${position.latitude.toFixed(2)},${position.longitude.toFixed(2)}`);
+      } catch (t1) {
+        const error = t1;
+        setResult(`error:${String(error)}`);
+      }
     };
     $[0] = t0;
   } else {
     t0 = $[0];
   }
-  const onWidth = t0;
+  const read = t0;
   let t1;
-  if ($[1] !== size) {
-    t1 = finished => {
-      log(`worklet entered size=${size} finished=${String(finished)}`);
-      setEntered(`${size}:${String(finished)}`);
-    };
-    $[1] = size;
-    $[2] = t1;
-  } else {
-    t1 = $[2];
-  }
-  const onDone = t1;
-  let t2;
-  if ($[3] !== onDone || $[4] !== shown) {
-    t2 = shown ? <Entering ms={300} onDone={onDone} /> : null;
-    $[3] = onDone;
-    $[4] = shown;
-    $[5] = t2;
-  } else {
-    t2 = $[5];
-  }
-  const entering = t2;
-  let t3;
-  if ($[6] === Symbol.for("react.memo_cache_sentinel")) {
-    t3 = {
+  if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
+    t1 = {
       flex: 1,
       alignItems: "center",
       justifyContent: "center",
       gap: 12
     };
-    $[6] = t3;
+    $[1] = t1;
   } else {
-    t3 = $[6];
+    t1 = $[1];
   }
-  let t4;
-  if ($[7] !== size) {
-    t4 = <Box size={size} onWidth={onWidth} />;
-    $[7] = size;
-    $[8] = t4;
+  let t2;
+  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
+    t2 = <Pressable testID="location-button" role="button" onPress={read}><Text>Read position</Text></Pressable>;
+    $[2] = t2;
   } else {
-    t4 = $[8];
+    t2 = $[2];
   }
-  const t5 = `box w=${width}`;
-  let t6;
-  if ($[9] !== t5) {
-    t6 = <Text testID="worklet-width">{t5}</Text>;
-    $[9] = t5;
-    $[10] = t6;
+  let t3;
+  if ($[3] !== result) {
+    t3 = <View style={t1}>{t2}<Text testID="location-result">{result}</Text></View>;
+    $[3] = result;
+    $[4] = t3;
   } else {
-    t6 = $[10];
+    t3 = $[4];
   }
-  let t7;
-  if ($[11] === Symbol.for("react.memo_cache_sentinel")) {
-    t7 = <Pressable testID="worklet-size" role="button" onPress={() => setSize(60)}><Text>size 60</Text></Pressable>;
-    $[11] = t7;
-  } else {
-    t7 = $[11];
-  }
-  let t8;
-  if ($[12] === Symbol.for("react.memo_cache_sentinel")) {
-    t8 = <Pressable testID="worklet-show" role="button" onPress={() => setShown(true)}><Text>show</Text></Pressable>;
-    $[12] = t8;
-  } else {
-    t8 = $[12];
-  }
-  const t9 = `entered:${entered}`;
-  let t10;
-  if ($[13] !== t9) {
-    t10 = <Text testID="worklet-entered">{t9}</Text>;
-    $[13] = t9;
-    $[14] = t10;
-  } else {
-    t10 = $[14];
-  }
-  let t11;
-  if ($[15] !== entering || $[16] !== t10 || $[17] !== t4 || $[18] !== t6) {
-    t11 = <View style={t3}>{t4}{t6}{t7}{t8}{entering}{t10}</View>;
-    $[15] = entering;
-    $[16] = t10;
-    $[17] = t4;
-    $[18] = t6;
-    $[19] = t11;
-  } else {
-    t11 = $[19];
-  }
-  return t11;
+  return t3;
 }

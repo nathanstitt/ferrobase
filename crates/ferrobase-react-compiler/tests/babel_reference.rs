@@ -11,9 +11,11 @@
 //! - `equal`: the two printed texts are equal.
 //! - `normalised`: the two texts are equal after [`normalise`], and not before.
 //! - `known-difference`: the texts differ after [`normalise`], the two lists of memo cache sizes have one length
-//!   (or the functions differ too, so a function is compiled on one side only and `events` records that),
-//!   and `differences.json` records the file's `text` with the two lists, the exact lines that differ, and a hash
-//!   of the crate's normalised output.
+//!   (or the functions differ too, so a function is compiled on one side only and `events` records that; or the
+//!   plugin compiled a function with no memo slot, so a cache can be on one side only), and `differences.json`
+//!   records the file's `text` with the two lists, the exact lines that differ, and a hash of the crate's
+//!   normalised output. When the plugin changes nothing and the crate compiles a function that the plugin skipped
+//!   (`events` records it), the plugin's text is the source.
 //!
 //! A pragma comment that changes the build (`@jsx…`, `@flow`) must be in both outputs or in neither.
 //!
@@ -547,14 +549,25 @@ fn each_file_is_in_one_class_and_the_counts_are_the_recorded_counts() {
         }
 
         // The text.
-        if present == ["unchanged"] {
-            match ours {
-                Outcome::Unchanged { .. } => *text_counts.entry("unchanged").or_default() += 1,
-                other => failures.push(format!("{file}: Babel changes nothing, the crate gives {other:?}")),
+        let babel = if present == ["unchanged"] {
+            match &ours {
+                Outcome::Unchanged { .. } => {
+                    *text_counts.entry("unchanged").or_default() += 1;
+                    continue;
+                }
+                // The plugin skipped a function that the crate compiled: the plugin's output is the input.
+                Outcome::Compiled { .. } if events_differ => source.clone(),
+                other => {
+                    failures.push(format!("{file}: Babel changes nothing, the crate gives {other:?}"));
+                    continue;
+                }
             }
-            continue;
-        }
-        let babel = read(&expected().join(format!("{n}.expected.txt")));
+        } else {
+            read(&expected().join(format!("{n}.expected.txt")))
+        };
+        // A function that the plugin compiled with no memo slot: a cache on the crate's side only is not a function
+        // that one side did not compile.
+        let babel_compiled_with_no_slot = babel_events.iter().any(|e| e["kind"] == "compiled" && e["memoSlots"].as_u64() == Some(0));
         let Outcome::Compiled { code, .. } = ours else {
             failures.push(format!("{file}: Babel compiles it, the crate gives {ours:?}"));
             continue;
@@ -584,7 +597,10 @@ fn each_file_is_in_one_class_and_the_counts_are_the_recorded_counts() {
             "equal"
         } else if our_normal == babel_normal {
             "normalised"
-        } else if (our_caches.len() == babel_caches.len() || events_differ) && reason_ok && record["text"] == text {
+        } else if (our_caches.len() == babel_caches.len() || events_differ || babel_compiled_with_no_slot)
+            && reason_ok
+            && record["text"] == text
+        {
             // Another count of caches is a known difference only when a function is compiled on one side
             // only, which the file's `events` record also states.
             used.insert((file.clone(), "text"));

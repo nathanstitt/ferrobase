@@ -21,6 +21,7 @@ use oxc_react_compiler::ErrorCategory;
 use crate::{
     CompilerDiagnostic, NO_REASON, Note, Skipped,
     candidates::{Candidate, OPT_OUT_DIRECTIVES, directive_is},
+    catch_capture::Captured,
     place,
 };
 
@@ -96,14 +97,31 @@ pub(crate) fn file_opts_out(program: &Program<'_>) -> bool {
 /// A file with an opt-out directive at its top does not come here: the compiler does not read it
 /// ([`file_opts_out`]). A diagnostic outside each candidate, or with no place, is an entry of its own with no name. A
 /// candidate that is not compiled, not opted out, and has no diagnostic is skipped with the reason [`NO_REASON`].
-pub(crate) fn group(source: &str, candidates: &[Candidate], diagnostics: &Diagnostics, compiled: &[bool]) -> Grouped {
+///
+/// `declined` has, for each candidate, the catch parameter that keeps it from the compiler (`catch_capture.rs`): such
+/// a candidate is skipped with that one diagnostic, and the compiler's diagnostics for it are dropped (the compiler
+/// read it as opted out).
+pub(crate) fn group(
+    source: &str,
+    candidates: &[Candidate],
+    diagnostics: &Diagnostics,
+    compiled: &[bool],
+    declined: &[Option<Captured>],
+) -> Grouped {
     let opted_out = candidates.iter().filter(|candidate| candidate.opts_out).count();
+    let is_declined = |index: usize| !candidates[index].opts_out && declined.get(index).is_some_and(Option::is_some);
 
     let (mut skipped, mut notes) = (Entries::new(candidates), Entries::new(candidates));
+    for (index, captured) in declined.iter().enumerate() {
+        if let Some(captured) = captured.as_ref().filter(|_| is_declined(index)) {
+            let (line, column) = place(source, captured.offset);
+            skipped.add(source, Some(index), CompilerDiagnostic { line, column, reason: captured.reason() });
+        }
+    }
     for diagnostic in diagnostics.iter() {
         let offset = diagnostic.labels.first().map(LabeledSpan::offset);
         let candidate = offset.and_then(|offset| candidates.iter().position(|unit| unit.start <= offset && offset < unit.end));
-        if candidate.is_some_and(|index| candidates[index].opts_out) {
+        if candidate.is_some_and(|index| candidates[index].opts_out || is_declined(index)) {
             continue;
         }
         let (line, column) = offset.map_or((0, 0), |offset| place(source, offset));
@@ -154,7 +172,7 @@ mod tests {
         };
         let candidates = candidates(&program);
         assert_eq!(
-            group(source, &candidates, &diagnostics, &[false]),
+            group(source, &candidates, &diagnostics, &[false], &[None]),
             Grouped {
                 skipped: vec![
                     Skipped { line: 0, column: 0, name: None, diagnostics: vec![at(0, 0, "with no place")] },

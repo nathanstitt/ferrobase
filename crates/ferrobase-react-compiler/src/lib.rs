@@ -51,6 +51,11 @@
 //! A stack overflow in the port or in Oxc is not a panic: it ends the process, and [`compile`] cannot catch
 //! it. The caller must run [`compile`] on a thread with a large enough stack (`tests/stack.rs` measures one).
 //!
+//! **A catch parameter in a nested function.** The port compiles a function whose `catch` parameter is read or
+//! written in a nested function wrongly: when the catch body assigns the parameter, the output assigns a name that it
+//! does not declare. [`compile`] does not give such a function to the port (`catch_capture.rs`): it stays as the app
+//! wrote it, and the report lists it as skipped (`Invariant`). The Babel plugin does not compile it either.
+//!
 //! **Slow compiles.** The time of one compile grows very fast with the depth of nested closures. Measurements
 //! (2026-12-06, Apple M4 Pro, the example `corpus` in a release build), for one small component with 20 locals that an
 //! arrow nested N deep captures: N = 20, 0.5 s; N = 22, 2.1 s; N = 24, 18.6 s; N = 26, 55 s. A debug build takes about
@@ -101,6 +106,7 @@
 //! do). A line ends at LF, CRLF or CR. A byte-order mark at the start of the file is not counted.
 mod bounds;
 mod candidates;
+mod catch_capture;
 mod compiled;
 mod group;
 mod guard;
@@ -142,7 +148,7 @@ pub const VENDORED_HASH: &str = recorded_hash(include_str!("../../../vendor/oxc_
 /// Oxc parser and printer). A cache key holds it: a change of that code can change the result for a file while
 /// [`COMPILER_VERSION`] and [`VENDORED_HASH`] stay. The test `tests/wrapper_version.rs` records the hash of those files
 /// for each version, and fails when they change and this number does not.
-pub const WRAPPER_VERSION: u32 = 4;
+pub const WRAPPER_VERSION: u32 = 5;
 /// The `name version` of each package that the output of [`compile`] can depend on, one on each line, sorted: the
 /// closure of this crate's dependencies in `Cargo.lock`, which the build script reads (`build.rs`). A cache key holds
 /// it, so a `cargo update` that changes a crate of the compiler (for example `indexmap` or `rustc-hash`, which can
@@ -449,6 +455,19 @@ fn compile_file(input: &Input<'_>) -> FileResult {
         let found = vec![compiled::Found::default(); candidates.len()];
         return FileResult { outcome, candidates, found };
     }
+    // A function whose catch parameter a nested function uses is kept from the port, which compiles it wrongly
+    // (`catch_capture.rs`). The scan needs a catch clause, so a file with no `catch` text skips it.
+    let declined = if source.contains("catch") {
+        let semantic = SemanticBuilder::new().with_build_nodes(true).build(&program).semantic;
+        catch_capture::captured(&semantic, &candidates)
+    } else {
+        vec![None; candidates.len()]
+    };
+    let shielded: Vec<(u32, u32)> =
+        candidates.iter().zip(&declined).filter(|(c, d)| d.is_some() && !c.opts_out).map(|(c, _)| (c.start, c.end)).collect();
+    if !shielded.is_empty() {
+        catch_capture::shield(&allocator, &mut program, &shielded);
+    }
     let result = {
         let semantic = SemanticBuilder::new().with_build_nodes(true).build(&program).semantic;
         oxc_react_compiler::compile(&program, &semantic, &allocator, options(outlining))
@@ -464,9 +483,12 @@ fn compile_file(input: &Input<'_>) -> FileResult {
     if let Some(output) = output {
         output.transform(&mut program);
     }
+    if !shielded.is_empty() {
+        catch_capture::unshield(&mut program);
+    }
     let found = compiled::find(&program, &candidates, &bodies);
     let is_compiled: Vec<bool> = found.iter().map(|f| f.compiled()).collect();
-    let group::Grouped { skipped, notes, opted_out } = group::group(source, &candidates, &diagnostics, &is_compiled);
+    let group::Grouped { skipped, notes, opted_out } = group::group(source, &candidates, &diagnostics, &is_compiled, &declined);
     let outcome = if changed {
         let options = CodegenOptions { source_map_path: map.then(|| PathBuf::from(name)), ..CodegenOptions::default() };
         let printed = Codegen::new().with_options(options).with_source_text(source).build(&program);
@@ -837,6 +859,8 @@ pub(crate) mod tests {
         ("crates/ferrobase-react-compiler/tests/corpus/file-no-memo.tsx", (2, 8), "opted-out", "compiled"),
         ("crates/ferrobase-react-compiler/tests/corpus/file-no-memo.tsx", (5, 8), "opted-out", "compiled"),
         ("crates/ferrobase-react-compiler/tests/corpus/using-declaration.tsx", (7, 8), "skipped", "compiled"),
+        ("crates/ferrobase-react-compiler/tests/corpus/memo-local-let.ts", (3, 8), "compiled", "skipped"),
+        ("crates/ferrobase-react-compiler/tests/corpus/memo-recursive-local.ts", (3, 8), "compiled", "skipped"),
     ];
 
     /// Babel's groups from its recorded events: `compiled`, `opted-out`, or `skipped` (an error with no

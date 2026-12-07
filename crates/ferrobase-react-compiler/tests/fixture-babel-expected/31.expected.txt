@@ -1,19 +1,29 @@
 import { c as _c } from "react/compiler-runtime";
-export function makeLabel(prefix: string) {
-  function Label(t0) {
-    const $ = _c(2);
-    const {
-      text
-    } = t0;
-    let t1;
-    if ($[0] !== text) {
-      t1 = <span>{prefix}{text}</span>;
-      $[0] = text;
-      $[1] = t1;
-    } else {
-      t1 = $[1];
-    }
-    return t1;
+import { useMemo, useState } from 'react';
+export function useToggle(initial) {
+  const $ = _c(3);
+  const [on, setOn] = useState(initial);
+  let t0;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t0 = () => setOn(_temp);
+    $[0] = t0;
+  } else {
+    t0 = $[0];
   }
-  return Label;
+  let t1;
+  if ($[1] !== on) {
+    t1 = {
+      on,
+      flip: t0
+    };
+    $[1] = on;
+    $[2] = t1;
+  } else {
+    t1 = $[2];
+  }
+  const api = t1;
+  return api;
+}
+function _temp(v) {
+  return !v;
 }

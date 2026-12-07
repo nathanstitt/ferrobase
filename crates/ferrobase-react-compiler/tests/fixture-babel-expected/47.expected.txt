@@ -1,11 +1,35 @@
-import { useSyncExternalStore } from 'react';
-export function useOnline() {
-  return useSyncExternalStore(_temp2, _temp3);
+import { c as _c } from "react/compiler-runtime";
+export function Squares(t0) {
+  const $ = _c(5);
+  const {
+    n
+  } = t0;
+  let squares;
+  if ($[0] !== n) {
+    squares = [];
+    for (let i = 0; i < n; i++) {
+      squares.push(i * i);
+    }
+    $[0] = n;
+    $[1] = squares;
+  } else {
+    squares = $[1];
+  }
+  let total = 0;
+  let k = 0;
+  while (k < squares.length) {
+    total = total + squares[k];
+    k++;
+  }
+  const t1 = squares.join(",");
+  let t2;
+  if ($[2] !== t1 || $[3] !== total) {
+    t2 = <p>{t1} = {total}</p>;
+    $[2] = t1;
+    $[3] = total;
+    $[4] = t2;
+  } else {
+    t2 = $[4];
+  }
+  return t2;
 }
-function _temp3() {
-  return true;
-}
-function _temp2() {
-  return _temp;
-}
-function _temp() {}

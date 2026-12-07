@@ -198,6 +198,115 @@
             "memoSlots": 5
         }
     ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-capture-closure-assign.ts": [
+        {
+            "kind": "error",
+            "function": [
+                4,
+                8
+            ],
+            "category": "Syntax",
+            "reason": "Unexpected context variable kind",
+            "places": [
+                [
+                    9,
+                    18
+                ]
+            ]
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-capture-destructured.tsx": [
+        {
+            "kind": "error",
+            "function": [
+                4,
+                8
+            ],
+            "category": "Todo",
+            "reason": "Support destructuring of context variables",
+            "places": [
+                [
+                    9,
+                    26
+                ]
+            ]
+        },
+        {
+            "kind": "error",
+            "function": [
+                4,
+                8
+            ],
+            "category": "Todo",
+            "reason": "Support destructuring of context variables",
+            "places": [
+                [
+                    9,
+                    26
+                ]
+            ]
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-capture-mixed.tsx": [
+        {
+            "kind": "error",
+            "function": [
+                4,
+                8
+            ],
+            "category": "Invariant",
+            "reason": "[InferMutationAliasingEffects] Expected value kind to be initialized",
+            "places": [
+                [
+                    10,
+                    41
+                ]
+            ]
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                17,
+                8
+            ],
+            "name": "Hello",
+            "memoSlots": 2
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-capture-nested.tsx": [
+        {
+            "kind": "error",
+            "function": [
+                3,
+                8
+            ],
+            "category": "Invariant",
+            "reason": "Expected all references to a variable to be consistently local or context references",
+            "places": [
+                [
+                    8,
+                    33
+                ]
+            ]
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-capture-reassign.ts": [
+        {
+            "kind": "error",
+            "function": [
+                4,
+                8
+            ],
+            "category": "Invariant",
+            "reason": "[InferMutationAliasingEffects] Expected value kind to be initialized",
+            "places": [
+                [
+                    10,
+                    41
+                ]
+            ]
+        }
+    ],
     "crates/ferrobase-react-compiler/tests/corpus/catch-capture.ts": [
         {
             "kind": "error",
@@ -213,6 +322,17 @@
                     33
                 ]
             ]
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-outside-closure.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                2,
+                8
+            ],
+            "name": "Parsed",
+            "memoSlots": 7
         }
     ],
     "crates/ferrobase-react-compiler/tests/corpus/children.tsx": [

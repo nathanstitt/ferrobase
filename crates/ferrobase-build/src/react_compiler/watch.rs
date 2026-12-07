@@ -15,8 +15,8 @@ use std::{
 
 use crate::diagnostic::printable;
 
-/// The time after which a compile of one file is reported as slow: 10 s. The compiles of a large app (3,931 files of
-/// TinyCld) take about 0.4 s in all.
+/// The time after which a compile of one file is reported as slow: 10 s. The compiles of a large private app (about
+/// 3,900 source files) take about 0.3 s in all.
 pub const SLOW_COMPILE: Duration = Duration::from_secs(10);
 
 /// The React Compiler compiles of a build that run now, and the report of a slow one. A clone is the same watch: the

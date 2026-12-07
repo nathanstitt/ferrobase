@@ -1,52 +1,28 @@
 import { c as _c } from "react/compiler-runtime";
-/* eslint-disable react-hooks/exhaustive-deps */
-import { useEffect, useState } from 'react';
-export function Counter(t0) {
-  const $ = _c(5);
+export function Maybe(t0) {
+  const $ = _c(4);
   const {
-    step
+    on,
+    label
   } = t0;
-  const [count, setCount] = useState(0);
+  if (!on) {
+    return null;
+  }
   let t1;
-  if ($[0] !== step) {
-    t1 = () => {
-      setCount(c => c + step);
-    };
-    $[0] = step;
+  if ($[0] !== label) {
+    t1 = label.toUpperCase();
+    $[0] = label;
     $[1] = t1;
   } else {
     t1 = $[1];
   }
   let t2;
-  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = [];
-    $[2] = t2;
+  if ($[2] !== t1) {
+    t2 = <span>{t1}</span>;
+    $[2] = t1;
+    $[3] = t2;
   } else {
-    t2 = $[2];
+    t2 = $[3];
   }
-  useEffect(t1, t2);
-  let t3;
-  if ($[3] !== count) {
-    t3 = <p>{count}</p>;
-    $[3] = count;
-    $[4] = t3;
-  } else {
-    t3 = $[4];
-  }
-  return t3;
-}
-export function Label(t0) {
-  const $ = _c(2);
-  const {
-    text
-  } = t0;
-  let t1;
-  if ($[0] !== text) {
-    t1 = <span>{text}</span>;
-    $[0] = text;
-    $[1] = t1;
-  } else {
-    t1 = $[1];
-  }
-  return t1;
+  return t2;
 }

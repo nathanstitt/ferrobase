@@ -1,62 +1,108 @@
 import { c as _c } from "react/compiler-runtime";
-import { useEffect } from 'react';
-import { View } from 'react-native';
-import Animated, { useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
-export default function Second() {
-  const $ = _c(7);
-  const width = useSharedValue(40);
-  let t0;
-  let t1;
-  if ($[0] !== width) {
-    t0 = () => {
-      width.value = withTiming(200, {
-        duration: 600
-      });
-    };
-    t1 = [width];
-    $[0] = width;
-    $[1] = t0;
-    $[2] = t1;
-  } else {
-    t0 = $[1];
-    t1 = $[2];
-  }
-  useEffect(t0, t1);
-  const style = useAnimatedStyle(() => {
-    "worklet";
-
+// react-native-gesture-handler 3 on a device: a tap gesture of the legacy API (`Gesture.Tap()`) through the native
+// module and the JS of the bundle. It does not prove Ferrobase's in-memory patch of `getShadowNodeFromRef`: in 3.5.0
+// the only caller of that function is under `__DEV__`, so a release bundle does not call it (the patch matters in
+// dev mode). The probe shows `ok:gesture` after its first render, or `err:gesture` when the detector throws; each
+// tap shows `tap:<n>`.
+import { Component, type ReactNode, useState } from 'react';
+import { Text, View } from 'react-native';
+import { Gesture, GestureDetector, GestureHandlerRootView } from 'react-native-gesture-handler';
+class Probe extends Component<{
+  name: string;
+  children: ReactNode;
+}, {
+  error?: string;
+}> {
+  state: {
+    error?: string;
+  } = {};
+  static getDerivedStateFromError(error: Error) {
     return {
-      width: width.value
+      error: String(error?.message ?? error)
     };
-  });
+  }
+  componentDidCatch(error: Error) {
+    console.error(`[fixture-gesture] err:${this.props.name}: ${error?.message}`);
+  }
+  render() {
+    if (this.state.error) return <Text testID={`probe-${this.props.name}`}>{`err:${this.props.name}`}</Text>;
+    return <View style={{
+      alignItems: 'center',
+      gap: 12
+    }}>
+                {this.props.children}
+                <Text testID={`probe-${this.props.name}`}>{`ok:${this.props.name}`}</Text>
+            </View>;
+  }
+}
+function TapBox() {
+  const $ = _c(5);
+  const [taps, setTaps] = useState(0);
+  let t0;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t0 = Gesture.Tap().runOnJS(true).onEnd(() => {
+      setTaps(_temp);
+    });
+    $[0] = t0;
+  } else {
+    t0 = $[0];
+  }
+  const tap = t0;
+  let t1;
+  if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
+    t1 = {
+      width: 160,
+      height: 160,
+      backgroundColor: "teal",
+      justifyContent: "center"
+    };
+    $[1] = t1;
+  } else {
+    t1 = $[1];
+  }
   let t2;
-  if ($[3] === Symbol.for("react.memo_cache_sentinel")) {
+  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
     t2 = {
+      color: "white",
+      textAlign: "center"
+    };
+    $[2] = t2;
+  } else {
+    t2 = $[2];
+  }
+  const t3 = `tap:${taps}`;
+  let t4;
+  if ($[3] !== t3) {
+    t4 = <GestureDetector gesture={tap}><View testID="gesture-box" style={t1}><Text testID="gesture-taps" style={t2}>{t3}</Text></View></GestureDetector>;
+    $[3] = t3;
+    $[4] = t4;
+  } else {
+    t4 = $[4];
+  }
+  return t4;
+}
+function _temp(n) {
+  return n + 1;
+}
+export default function GestureScreen() {
+  const $ = _c(2);
+  let t0;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t0 = {
       flex: 1,
       alignItems: "center",
       justifyContent: "center"
     };
-    $[3] = t2;
+    $[0] = t0;
   } else {
-    t2 = $[3];
+    t0 = $[0];
   }
-  let t3;
-  if ($[4] === Symbol.for("react.memo_cache_sentinel")) {
-    t3 = {
-      height: 40,
-      backgroundColor: "teal"
-    };
-    $[4] = t3;
+  let t1;
+  if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
+    t1 = <GestureHandlerRootView style={t0}><Probe name="gesture"><TapBox /></Probe></GestureHandlerRootView>;
+    $[1] = t1;
   } else {
-    t3 = $[4];
+    t1 = $[1];
   }
-  let t4;
-  if ($[5] !== style) {
-    t4 = <View style={t2}><Animated.View testID="second-box" style={[t3, style]} /></View>;
-    $[5] = style;
-    $[6] = t4;
-  } else {
-    t4 = $[6];
-  }
-  return t4;
+  return t1;
 }

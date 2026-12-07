@@ -18,6 +18,8 @@ const RECORDED: &[(u32, &str)] = &[
     (3, "5c2216a82ededb410c7c5551936bee79c1d747d8170207c29a7934d064a79fb0"),
     // 4: a file-level opt-out is not given to the compiler; the corpus example and its dev-dependencies.
     (4, "2364103552ac0faaa73c82978bcb730667141b55fcbdcb4fca9fcb6722eb6fa8"),
+    // 5: a function whose catch parameter a nested function uses is not given to the compiler (`catch_capture.rs`).
+    (5, "2ad6bb40d5cfc2463d11e6c18052a308b0c6ddf93c389e812cb36d71360b72d5"),
 ];
 
 fn crate_dir() -> PathBuf {

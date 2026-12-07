@@ -1,32 +1,31 @@
 import { c as _c } from "react/compiler-runtime";
-export function Greeting(t0) {
+import type { ReactNode } from 'react';
+export function Frame(t0) {
   const $ = _c(5);
   const {
-    name: t1,
-    tags: t2
+    children,
+    wide
   } = t0;
-  const name = t1 === undefined ? "guest" : t1;
+  const t1 = wide ? 400 : 200;
+  let t2;
+  if ($[0] !== t1) {
+    t2 = {
+      width: t1
+    };
+    $[0] = t1;
+    $[1] = t2;
+  } else {
+    t2 = $[1];
+  }
+  const style = t2;
   let t3;
-  if ($[0] !== t2) {
-    t3 = t2 === undefined ? [] : t2;
-    $[0] = t2;
-    $[1] = t3;
+  if ($[2] !== children || $[3] !== style) {
+    t3 = <div style={style}>{children}</div>;
+    $[2] = children;
+    $[3] = style;
+    $[4] = t3;
   } else {
-    t3 = $[1];
+    t3 = $[4];
   }
-  const tags = t3;
-  const {
-    length: t4
-  } = tags;
-  const length = t4 === undefined ? 0 : t4;
-  let t5;
-  if ($[2] !== length || $[3] !== name) {
-    t5 = <p>{name} {length}</p>;
-    $[2] = length;
-    $[3] = name;
-    $[4] = t5;
-  } else {
-    t5 = $[4];
-  }
-  return t5;
+  return t3;
 }

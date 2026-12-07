@@ -1,24 +1,43 @@
 import { c as _c } from "react/compiler-runtime";
-import { useState } from 'react';
-export function Counter() {
-  const $ = _c(5);
-  const [n, setN] = useState(0);
-  let t0;
-  if ($[0] !== n) {
-    t0 = () => setN(n + 1);
-    $[0] = n;
-    $[1] = t0;
+export function Summary(t0) {
+  const $ = _c(8);
+  const {
+    a,
+    b
+  } = t0;
+  let parts;
+  if ($[0] !== a || $[1] !== b) {
+    parts = [];
+    parts.push(a);
+    if (b) {
+      parts.push(b);
+    }
+    $[0] = a;
+    $[1] = b;
+    $[2] = parts;
   } else {
-    t0 = $[1];
+    parts = $[2];
   }
-  let t1;
-  if ($[2] !== n || $[3] !== t0) {
-    t1 = <button onClick={t0}>{n}</button>;
-    $[2] = n;
-    $[3] = t0;
-    $[4] = t1;
+  let info;
+  if ($[3] !== parts.length) {
+    info = {
+      count: 0
+    };
+    info.count = parts.length;
+    $[3] = parts.length;
+    $[4] = info;
   } else {
-    t1 = $[4];
+    info = $[4];
   }
-  return t1;
+  const t1 = parts.join(" ");
+  let t2;
+  if ($[5] !== info.count || $[6] !== t1) {
+    t2 = <p title={t1}>{info.count}</p>;
+    $[5] = info.count;
+    $[6] = t1;
+    $[7] = t2;
+  } else {
+    t2 = $[7];
+  }
+  return t2;
 }

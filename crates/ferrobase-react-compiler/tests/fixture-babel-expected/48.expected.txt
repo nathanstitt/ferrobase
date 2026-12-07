@@ -1,35 +1,31 @@
 import { c as _c } from "react/compiler-runtime";
-export function Props(t0) {
-  const $ = _c(7);
+import { useCallback, useMemo } from 'react';
+export function Manual(t0) {
+  const $ = _c(6);
   const {
-    title,
-    count
+    a,
+    b,
+    onPick
   } = t0;
+  const sum = a + b;
   let t1;
-  if ($[0] !== title) {
-    t1 = <h1>{title}</h1>;
-    $[0] = title;
-    $[1] = t1;
+  if ($[0] !== onPick || $[1] !== sum) {
+    t1 = () => onPick(sum);
+    $[0] = onPick;
+    $[1] = sum;
+    $[2] = t1;
   } else {
-    t1 = $[1];
+    t1 = $[2];
   }
-  const t2 = count * 2;
-  let t3;
-  if ($[2] !== t2) {
-    t3 = <p>{t2}</p>;
-    $[2] = t2;
-    $[3] = t3;
+  const pick = t1;
+  let t2;
+  if ($[3] !== pick || $[4] !== sum) {
+    t2 = <button onClick={pick}>{sum}</button>;
+    $[3] = pick;
+    $[4] = sum;
+    $[5] = t2;
   } else {
-    t3 = $[3];
+    t2 = $[5];
   }
-  let t4;
-  if ($[4] !== t1 || $[5] !== t3) {
-    t4 = <section>{t1}{t3}</section>;
-    $[4] = t1;
-    $[5] = t3;
-    $[6] = t4;
-  } else {
-    t4 = $[6];
-  }
-  return t4;
+  return t2;
 }

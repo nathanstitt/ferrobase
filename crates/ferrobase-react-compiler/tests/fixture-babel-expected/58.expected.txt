@@ -1,25 +1,42 @@
 import { c as _c } from "react/compiler-runtime";
-import Animated, { useAnimatedStyle, useSharedValue } from 'react-native-reanimated';
-export function Box(t0) {
+function Row(t0) {
   const $ = _c(2);
   const {
-    size
+    label
   } = t0;
-  const width = useSharedValue(size);
-  const style = useAnimatedStyle(() => {
-    "worklet";
-
-    return {
-      width: width.value
-    };
-  });
   let t1;
-  if ($[0] !== style) {
-    t1 = <Animated.View style={style} />;
-    $[0] = style;
+  if ($[0] !== label) {
+    t1 = <li>{label}</li>;
+    $[0] = label;
     $[1] = t1;
   } else {
     t1 = $[1];
   }
   return t1;
+}
+export function Rows(t0) {
+  const $ = _c(4);
+  const {
+    labels
+  } = t0;
+  let t1;
+  if ($[0] !== labels) {
+    t1 = labels.map(_temp);
+    $[0] = labels;
+    $[1] = t1;
+  } else {
+    t1 = $[1];
+  }
+  let t2;
+  if ($[2] !== t1) {
+    t2 = <ul>{t1}</ul>;
+    $[2] = t1;
+    $[3] = t2;
+  } else {
+    t2 = $[3];
+  }
+  return t2;
+}
+function _temp(label) {
+  return <Row key={label} label={label} />;
 }
