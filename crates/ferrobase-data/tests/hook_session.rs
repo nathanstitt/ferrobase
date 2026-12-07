@@ -16,8 +16,8 @@ use std::{
 
 use ferrobase_data::{
     Authority, CollectionName, Commit, Database, DbError, HookCall, HookError, HookInput, HookKind, HookLimits, HookReply, HookSession,
-    HookTable, Limit, Op, OpenError, Operation, Options, Origin, PackageName, Row, Schema, TxReply, TxRequest, User, Value, WriteError,
-    WriteKey, Written, test_id,
+    HookTable, HookTimer, Limit, Op, OpenError, Operation, Options, Origin, PackageName, RequestFault, Row, Schema, TxReply, TxRequest,
+    User, Value, WriteError, WriteKey, Written, test_id,
 };
 use scripted::{Script, Scripted, Seen, keeps, never_ends, record_of};
 
@@ -84,11 +84,15 @@ struct Fx {
 }
 
 fn open_with(limits: HookLimits) -> Fx {
+    open_options(Options { hook_limits: limits, ..Options::default() })
+}
+
+/// Opens with `options`; its `on_commit` is replaced by the recorder of the fixture.
+fn open_options(mut options: Options) -> Fx {
     let dir = tempfile::tempdir().unwrap();
     let commits = Arc::new(Mutex::new(Vec::new()));
     let sink = commits.clone();
-    let options =
-        Options { hook_limits: limits, on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)), ..Options::default() };
+    options.on_commit = Box::new(move |commit| sink.lock().unwrap().push(commit));
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
@@ -153,12 +157,26 @@ struct State {
     seq: u64,
     commits: usize,
     writes: i64,
+    tombstones: i64,
 }
 
 fn state(fx: &Fx) -> State {
     let all = |collection: &str| fx.db.find_records(&Authority::Full, &name(collection), None, &[], None).unwrap();
-    let writes = fx.db.with_writer(|conn| conn.query_row("SELECT count(*) FROM _writes", [], |r| r.get::<_, i64>(0))).unwrap().unwrap();
-    State { notes: all("notes"), authors: all("authors"), seq: fx.db.seq().unwrap(), commits: fx.commits.lock().unwrap().len(), writes }
+    let count = |table: &'static str| {
+        // The table name is a constant of this test.
+        fx.db
+            .with_writer(move |conn| conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0)))
+            .unwrap()
+            .unwrap()
+    };
+    State {
+        notes: all("notes"),
+        authors: all("authors"),
+        seq: fx.db.seq().unwrap(),
+        commits: fx.commits.lock().unwrap().len(),
+        writes: count("_writes"),
+        tombstones: count("_tombstones"),
+    }
 }
 
 fn stored_note(fx: &Fx, id: &str) -> Option<Row> {
@@ -663,11 +681,16 @@ fn a_write_with_no_session_runs_no_hook_and_returns_the_stored_records() {
 #[test]
 fn hooks_slow_is_logged_once() {
     events::start();
-    let fx = open_with(HookLimits { transaction: Duration::from_millis(100), ..HookLimits::default() });
-    // A slow hook: 30 ms of work, above one fifth of the transaction limit for hooks. It does not read its
-    // deadline, so the result does not depend on the speed of the machine.
-    let slow = script(|call, _, _, _| {
-        std::thread::sleep(Duration::from_millis(30));
+    let timer = Arc::new(TestTimer::default());
+    let fx = open_options(Options {
+        hook_limits: HookLimits { transaction: Duration::from_millis(100), ..HookLimits::default() },
+        hook_timer: timer.clone(),
+        ..Options::default()
+    });
+    // A slow hook: it moves the hook timer by 30 ms, above one fifth of the transaction limit for hooks. No real
+    // time passes, so the result does not depend on the speed of the machine.
+    let slow = script(move |call, _, _, _| {
+        timer.advance(Duration::from_millis(30));
         Ok(HookReply::Record(record_of(call).unwrap()))
     });
     let (session, seen) = Scripted::boxed(before(&[("notes", Operation::Create, &[0])]), vec![slow]);
@@ -680,7 +703,193 @@ fn hooks_slow_is_logged_once() {
     assert_eq!(event.level, tracing::Level::WARN);
     assert_eq!(event.fields.get("calls").map(String::as_str), Some("2"));
     assert!(event.fields.get("collections").is_some_and(|text| text.contains("app/notes")));
-    assert!(event.fields.get("duration_ms").and_then(|ms| ms.parse::<u64>().ok()).is_some_and(|ms| ms >= 60));
+    assert_eq!(event.fields.get("duration_ms").map(String::as_str), Some("60"), "the hook time is what the timer says");
+}
+
+/// A hook timer that only a test moves.
+struct TestTimer {
+    base: Instant,
+    offset: Mutex<Duration>,
+}
+
+impl Default for TestTimer {
+    fn default() -> Self {
+        TestTimer { base: Instant::now(), offset: Mutex::new(Duration::ZERO) }
+    }
+}
+
+impl TestTimer {
+    fn advance(&self, by: Duration) {
+        *self.offset.lock().unwrap() += by;
+    }
+}
+
+impl HookTimer for TestTimer {
+    fn now(&self) -> Instant {
+        self.base + *self.offset.lock().unwrap()
+    }
+}
+
+/// A test failure point on the writer connection: for a request that `matches`, it runs `ROLLBACK` when `roll_back`
+/// (the state that SQLite leaves when SQLITE_FULL, SQLITE_IOERR, SQLITE_NOMEM, SQLITE_BUSY or SQLITE_INTERRUPT
+/// ended the transaction by itself) and gives `error` as the result of the request.
+fn fault(matches: fn(&TxRequest) -> bool, roll_back: bool, error: fn() -> WriteError) -> RequestFault {
+    Box::new(move |conn: &rusqlite::Connection, request: &TxRequest| {
+        if !matches(request) {
+            return None;
+        }
+        if roll_back {
+            conn.execute_batch("ROLLBACK").unwrap();
+        }
+        Some(error())
+    })
+}
+
+fn finds_authors(request: &TxRequest) -> bool {
+    matches!(request, TxRequest::Find { collection, .. } if *collection == name("authors"))
+}
+
+fn disk_full() -> WriteError {
+    WriteError::Storage("database or disk is full".into())
+}
+
+fn not_found() -> WriteError {
+    WriteError::NotFound { collection: name("authors"), id: test_id("x").into() }
+}
+
+/// A keyed write of one note whose hook reads `authors`, ignores what it gets, and keeps the record.
+fn write_with_a_reading_hook(fx: &Fx, k: &str) -> Result<Written, WriteError> {
+    let hook = script(|call, tx, session, _| {
+        let find =
+            TxRequest::Find { authority: Authority::Full, collection: name("authors"), filter: None, order: Vec::new(), limit: None };
+        let _ignored = tx.serve(find, session);
+        Ok(HookReply::Record(record_of(call).unwrap()))
+    });
+    let (session, seen) = Scripted::boxed(before(&[("notes", Operation::Create, &[0])]), vec![hook]);
+    let written = fx.db.write_keyed_with(&as_alice(), origin("fault"), Some(&key(k)), vec![note("a", "a")], Some(session));
+    assert_eq!(seen.count(), 1);
+    written
+}
+
+#[test]
+fn a_hook_find_whose_storage_error_ended_the_transaction_fails_the_batch_and_leaves_nothing() {
+    let fx = open_options(Options { request_fault: Some(fault(finds_authors, true, disk_full)), ..Options::default() });
+    let start = state(&fx);
+    let error = write_with_a_reading_hook(&fx, "fault-find-key-0001").unwrap_err();
+    assert_eq!(error.code(), "storage", "{error}");
+    assert_eq!(state(&fx), start, "no row, no number, no stored key, no tombstone and no commit");
+    assert_writer_serves(&fx, "p");
+}
+
+#[test]
+fn a_storage_error_of_a_read_is_fatal_also_when_the_transaction_lives() {
+    let fx = open_options(Options { request_fault: Some(fault(finds_authors, false, disk_full)), ..Options::default() });
+    let start = state(&fx);
+    let error = write_with_a_reading_hook(&fx, "fault-live-key-0001").unwrap_err();
+    assert_eq!(error.code(), "storage", "{error}");
+    assert_eq!(state(&fx), start);
+    assert_writer_serves(&fx, "p");
+}
+
+#[test]
+fn a_request_that_ended_the_transaction_fails_the_batch_whatever_its_error() {
+    let fx = open_options(Options { request_fault: Some(fault(finds_authors, true, not_found)), ..Options::default() });
+    let start = state(&fx);
+    let error = write_with_a_reading_hook(&fx, "fault-gone-key-0001").unwrap_err();
+    assert_eq!(error.code(), "storage", "{error}");
+    assert_eq!(state(&fx), start);
+    assert_writer_serves(&fx, "p");
+}
+
+fn writes_boom(request: &TxRequest) -> bool {
+    let boom = Value::Text(test_id("boom"));
+    matches!(request, TxRequest::Write { ops, .. } if ops.iter().any(|op| matches!(op, Op::Insert { row, .. } if row.get("id") == Some(&boom))))
+}
+
+#[test]
+fn after_a_nested_write_that_ended_the_transaction_a_later_write_of_the_hook_runs_nowhere() {
+    let fx = open_options(Options { request_fault: Some(fault(writes_boom, true, disk_full)), ..Options::default() });
+    let start = state(&fx);
+    let later: Arc<Mutex<Vec<TxReply>>> = Arc::default();
+    let slot = later.clone();
+    let hook = script(move |call, tx, session, _| {
+        let first = tx.serve(TxRequest::Write { authority: Authority::Full, ops: vec![author("boom")] }, session);
+        assert!(matches!(&first, TxReply::Failed(DbError { code: "storage", .. })), "{first:?}");
+        let mut later = slot.lock().unwrap();
+        later.push(tx.serve(TxRequest::Write { authority: Authority::Full, ops: vec![author("after")] }, session));
+        later.push(tx.serve(TxRequest::Get { authority: Authority::Full, collection: name("notes"), id: test_id("a").into() }, session));
+        Ok(HookReply::Record(record_of(call).unwrap()))
+    });
+    let (session, seen) = Scripted::boxed(before(&[("notes", Operation::Create, &[0])]), vec![hook]);
+    let k = key("fault-nest-key-0001");
+    let error = fx.db.write_keyed_with(&as_alice(), origin("fault"), Some(&k), vec![note("a", "a")], Some(session)).unwrap_err();
+    assert_eq!(error.code(), "storage", "{error}");
+    assert_eq!(seen.count(), 1);
+    let later = later.lock().unwrap();
+    assert_eq!(later.len(), 2);
+    for reply in later.iter() {
+        assert!(matches!(reply, TxReply::Failed(DbError { code: "storage", .. })), "a request after a fatal error is refused: {reply:?}");
+    }
+    assert_eq!(state(&fx), start);
+    assert_writer_serves(&fx, "p");
+}
+
+#[test]
+fn a_guard_cannot_write_and_reads_only_as_its_caller() {
+    let fx = open();
+    let replies: Arc<Mutex<Vec<TxReply>>> = Arc::default();
+    let sink = replies.clone();
+    let guard = script(move |call, tx, session, _| {
+        let HookInput::Guard { user, .. } = &call.input else { panic!("a guard call") };
+        let find = |authority| TxRequest::Find { authority, collection: name("notes"), filter: None, order: Vec::new(), limit: None };
+        let mut replies = sink.lock().unwrap();
+        replies.push(tx.serve(TxRequest::Write { authority: Authority::Full, ops: vec![author("by-guard")] }, session));
+        replies.push(tx.serve(find(Authority::Full), session));
+        replies.push(tx.serve(TxRequest::Get { authority: Authority::Full, collection: name("notes"), id: test_id("x").into() }, session));
+        replies.push(tx.serve(find(Authority::User(User { id: test_id("mallory").into(), role: "admin".into() })), session));
+        replies.push(tx.serve(find(Authority::User(user.clone())), session));
+        Ok(HookReply::Done)
+    });
+    let outer = script(|call, tx, session, _| {
+        let reply = tx.serve(TxRequest::Write { authority: as_alice(), ops: vec![note("inner", "inner")] }, session);
+        assert!(matches!(reply, TxReply::Written(_)), "{reply:?}");
+        Ok(HookReply::Record(record_of(call).unwrap()))
+    });
+    let mut table = before(&[("authors", Operation::Create, &[0])]);
+    table.guard.insert((name("notes"), Operation::Create), vec![1]);
+    let (session, seen) = Scripted::boxed(table, vec![outer, guard]);
+    write(&fx, vec![author("a")], session).unwrap();
+    assert_eq!(seen.count(), 2);
+    let replies = replies.lock().unwrap();
+    assert_eq!(replies.len(), 5);
+    for reply in &replies[..4] {
+        assert!(matches!(reply, TxReply::Failed(DbError { code: "unavailable_here", .. })), "{reply:?}");
+    }
+    assert!(matches!(replies[4], TxReply::Records(_)), "{:?}", replies[4]);
+    assert_eq!(state(&fx).authors.len(), 1, "the guard's write ran nowhere");
+}
+
+#[test]
+fn a_stored_refusal_keeps_at_most_its_byte_caps_and_gives_the_same_answer_again() {
+    let fx = open();
+    // 1 MiB of two-byte characters, so that a cut in the middle of a character would show.
+    let huge = "é".repeat(512 * 1024);
+    assert_eq!(huge.len(), 1024 * 1024);
+    let refuse =
+        script(move |_, _, _, _| Err(HookError::Rejected { reason: huge.clone(), message: huge.clone(), field: Some(huge.clone()) }));
+    let k = key("huge-refusal-key-0001");
+    let send = |hook: Script| {
+        let session = Scripted::boxed(before(&[("notes", Operation::Create, &[0])]), vec![hook]).0;
+        fx.db.write_keyed_with(&as_alice(), origin("huge"), Some(&k), vec![note("a", "a")], Some(session)).unwrap_err()
+    };
+    let first = send(refuse.clone());
+    let message = first.to_string();
+    assert!(!message.is_empty() && message.len() <= 8 * 1024, "{}", message.len());
+    assert!(first.reason().is_some_and(|reason| !reason.is_empty() && reason.len() <= 256));
+    assert!(first.field().is_some_and(|field| !field.is_empty() && field.len() <= 256));
+    let again = send(refuse);
+    assert!(matches!(&again, WriteError::Stored { .. }), "{again:?}");
+    assert_eq!((again.to_string(), again.reason(), again.field()), (message, first.reason(), first.field()));
 }
 
 #[test]

@@ -63,12 +63,11 @@ impl HookSession for Scripted {
     }
 }
 
-/// A hook that never ends: it waits for its deadline and reports a time-out, as a lease does.
+/// A hook that never ends. A lease answers such a call with a time-out at its deadline; here the writer gets the
+/// same answer at once, with no wait: the limit that the time-out names comes from the deadline that the writer
+/// chose, and a test reads that deadline through `Seen`.
 pub fn never_ends() -> Script {
-    Arc::new(|_, _, _, deadline| {
-        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-        Err(HookError::Timeout)
-    })
+    Arc::new(|_, _, _, _| Err(HookError::Timeout))
 }
 
 /// A hook that returns at once and leaves the record as it is.

@@ -16,12 +16,13 @@ use rusqlite::Connection;
 use crate::{
     authority::{Authority, check_on},
     database::{
-        Batch, Begun, Database, Deadline, Feed, Hooks, Op, Place, WriteError, WriterCommand, Writing, apply, begin_batch, finish_batch,
-        later, log_slow, write_storage,
+        Batch, Begun, Database, Deadline, Feed, Hooks, Op, Place, QueryError, Tools, WriteError, WriterCommand, Writing, apply,
+        begin_batch, finish_batch, later, log_slow, transaction_gone, write_storage,
     },
     names::CollectionName,
+    scalar::User,
     server_read::{find_on, get_on},
-    session::{DbError, HookLimits, HookSession, Limit, Origin, TxReply, TxRequest, TxServer},
+    session::{DbError, HookSession, Limit, Origin, TxReply, TxRequest, TxServer},
 };
 
 /// The name of the savepoint of a record write of server code. SQLite nests savepoints of one name.
@@ -43,17 +44,88 @@ pub(crate) struct TxScope<'s, 'a, 'f> {
     outer: Option<Deadline>,
     /// The collection of each hook above the writes of this scope, from the outermost.
     chain: Vec<CollectionName>,
+    /// For a guard: its user. A guard's handle is the caller's view (spec section 9.1): it reads only with the
+    /// authority of that user, and it cannot write.
+    guard: Option<User>,
+}
+
+/// The refusal of a request that does not work in this place (spec section 14.1).
+fn unavailable(message: &str) -> TxReply {
+    TxReply::Failed(DbError { code: "unavailable_here", message: message.into(), field: None, reason: None })
 }
 
 impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
-    /// The scope of a hook call: its writes are one level deeper than the hook and share its deadline.
-    pub(crate) fn for_hook(w: &'s mut Writing<'a, 'f>, hook: &Origin, deadline: Deadline, chain: Vec<CollectionName>) -> Self {
-        TxScope { w, origin: Origin { depth: hook.depth.saturating_add(1), ..hook.clone() }, outer: Some(deadline), chain }
+    /// The scope of a hook call: its writes are one level deeper than the hook and share its deadline. `guard` is
+    /// the user of a guard call.
+    pub(crate) fn for_hook(
+        w: &'s mut Writing<'a, 'f>,
+        hook: &Origin,
+        deadline: Deadline,
+        chain: Vec<CollectionName>,
+        guard: Option<User>,
+    ) -> Self {
+        TxScope { w, origin: Origin { depth: hook.depth.saturating_add(1), ..hook.clone() }, outer: Some(deadline), chain, guard }
     }
 
     /// The scope of an explicit transaction: its writes have the depth of its origin.
     fn for_transaction(w: &'s mut Writing<'a, 'f>, origin: &Origin) -> Self {
-        TxScope { w, origin: origin.clone(), outer: None, chain: Vec::new() }
+        TxScope { w, origin: origin.clone(), outer: None, chain: Vec::new(), guard: None }
+    }
+
+    /// The refusal of a request that a guard may not make: a write, a commit or a rollback, and a read with
+    /// another authority than its caller's.
+    fn guard_refusal(&self, request: &TxRequest) -> Option<TxReply> {
+        let user = self.guard.as_ref()?;
+        let as_caller = |authority: &Authority| authority.user() == Some(user);
+        match request {
+            TxRequest::Write { .. } | TxRequest::Commit | TxRequest::Rollback => {
+                Some(unavailable("a guard cannot write: its database handle is the caller's view"))
+            }
+            TxRequest::Get { authority, .. } | TxRequest::Find { authority, .. } if !as_caller(authority) => {
+                Some(unavailable("a guard reads only as its caller: use the caller's view"))
+            }
+            TxRequest::Get { .. } | TxRequest::Find { .. } | TxRequest::Check { .. } => None,
+        }
+    }
+
+    /// The answer to a failed request whose error is `error`: a storage error is fatal (SQLite can have ended the
+    /// transaction, and a statement after that would commit at once); any other error goes to the caller.
+    fn failure(&mut self, error: WriteError) -> TxReply {
+        if matches!(error, WriteError::Storage(_)) { self.fail(error) } else { TxReply::Failed(DbError::from(&error)) }
+    }
+
+    /// The answer to a failed read: a storage error or an internal error is fatal, as in `failure`.
+    fn read_failure(&mut self, error: QueryError) -> TxReply {
+        match error {
+            QueryError::Storage(text) | QueryError::Internal(text) => self.fail(WriteError::Storage(text)),
+            other => TxReply::Failed(DbError::from(&other)),
+        }
+    }
+
+    /// The request without the guards of `serve`.
+    fn dispatch(&mut self, request: TxRequest, session: &mut dyn HookSession) -> TxReply {
+        let (conn, schema) = (self.w.conn, self.w.schema);
+        match request {
+            TxRequest::Get { authority, collection, id } => match get_on(conn, schema, &authority, &collection, &id) {
+                Ok(record) => TxReply::Record(record),
+                Err(error) => self.read_failure(error),
+            },
+            TxRequest::Find { authority, collection, filter, order, limit } => {
+                match find_on(conn, schema, &authority, &collection, filter.as_ref(), &order, limit) {
+                    Ok(records) => TxReply::Records(records),
+                    Err(error) => self.read_failure(error),
+                }
+            }
+            TxRequest::Check { user, operation, collection, record, set } => {
+                match check_on(conn, schema, &user, operation, &collection, &record, set.as_ref()) {
+                    Ok(allowed) => TxReply::Allowed(allowed),
+                    Err(error) => self.failure(error),
+                }
+            }
+            TxRequest::Write { authority, ops } => self.write(&authority, ops, session),
+            // The explicit transaction handles its own end before it calls `serve`: only a hook comes here.
+            TxRequest::Commit | TxRequest::Rollback => unavailable("a hook cannot commit or roll back the transaction of its write"),
+        }
     }
 
     /// A record write: its ops in order, in a savepoint, so that a write that fails leaves nothing of any of its
@@ -88,6 +160,10 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
                 }
             }
         }
+        // A fatal error of an op, or a transaction that SQLite ended: no savepoint statement runs after it.
+        if let Some(fatal) = self.w.batch.fatal.clone().or_else(|| transaction_gone(self.w.conn)) {
+            return self.fail(fatal);
+        }
         let Some(error) = failure else {
             return match self.w.conn.execute_batch(&format!("RELEASE {NESTED}")) {
                 Ok(()) => TxReply::Written(records),
@@ -113,33 +189,24 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
 }
 
 impl TxServer for TxScope<'_, '_, '_> {
+    /// Serves one request, with three guards of atomicity: a request after a fatal error runs no SQL and gets
+    /// that error; a storage error of any request is fatal; and when the transaction is gone after the request
+    /// (SQLite rolled it back by itself), that is fatal too, whatever the request answered.
     fn serve(&mut self, request: TxRequest, session: &mut dyn HookSession) -> TxReply {
-        let (conn, schema) = (self.w.conn, self.w.schema);
-        match request {
-            TxRequest::Get { authority, collection, id } => match get_on(conn, schema, &authority, &collection, &id) {
-                Ok(record) => TxReply::Record(record),
-                Err(error) => TxReply::Failed(DbError::from(&error)),
-            },
-            TxRequest::Find { authority, collection, filter, order, limit } => {
-                match find_on(conn, schema, &authority, &collection, filter.as_ref(), &order, limit) {
-                    Ok(records) => TxReply::Records(records),
-                    Err(error) => TxReply::Failed(DbError::from(&error)),
-                }
-            }
-            TxRequest::Check { user, operation, collection, record, set } => {
-                match check_on(conn, schema, &user, operation, &collection, &record, set.as_ref()) {
-                    Ok(allowed) => TxReply::Allowed(allowed),
-                    Err(error) => TxReply::Failed(DbError::from(&error)),
-                }
-            }
-            TxRequest::Write { authority, ops } => self.write(&authority, ops, session),
-            // The explicit transaction handles its own end before it calls `serve`: only a hook comes here.
-            TxRequest::Commit | TxRequest::Rollback => TxReply::Failed(DbError {
-                code: "unavailable_here",
-                message: "a hook cannot commit or roll back the transaction of its write".into(),
-                field: None,
-                reason: None,
-            }),
+        if let Some(fatal) = &self.w.batch.fatal {
+            return TxReply::Failed(DbError::from(fatal));
+        }
+        if let Some(refusal) = self.guard_refusal(&request) {
+            return refusal;
+        }
+        let injected = self.w.fault.and_then(|fault| fault(self.w.conn, &request));
+        let reply = match injected {
+            Some(error) => self.failure(error),
+            None => self.dispatch(request, session),
+        };
+        match transaction_gone(self.w.conn) {
+            Some(gone) => self.fail(gone),
+            None => reply,
         }
     }
 }
@@ -185,6 +252,10 @@ enum Stop {
 
 /// Rolls `tx` back and logs a failure. The writer loop then checks that the connection has no open transaction.
 fn roll_back(tx: rusqlite::Transaction<'_>, origin: &Origin) {
+    // SQLite ended the transaction by itself: there is nothing to roll back.
+    if tx.is_autocommit() {
+        return;
+    }
     if let Err(error) = tx.rollback() {
         tracing::error!(request_id = %origin.request_id, error = %error, "the rollback of a transaction failed");
     }
@@ -200,10 +271,11 @@ pub(crate) fn serve_transaction(
     schema: &crate::schema::Schema,
     hooks: &mut dyn Hooks,
     feed: &Feed<'_>,
-    limits: HookLimits,
+    tools: Tools<'_>,
     open: Open<'_>,
 ) -> Ended {
     let Open { origin, session, requests, begun, ended, at } = open;
+    let limits = tools.limits;
     let (tx, seq) = match begin_batch(conn, None) {
         Ok(Begun::Open(tx, seq)) => (tx, seq),
         Ok(Begun::Replayed(_)) => {
@@ -221,7 +293,7 @@ pub(crate) fn serve_transaction(
         roll_back(tx, origin);
         return Ended::RolledBack;
     }
-    let mut w = Writing { conn: &tx, schema, hooks, feed, limits, batch: Batch::new(seq), cap: Some(end) };
+    let mut w: Writing<'_, '_> = tools.writing(&tx, schema, hooks, feed, Batch::new(seq), Some(end));
     let stop = loop {
         if let Some(fatal) = &w.batch.fatal {
             let _ = ended.set(fatal.code());
@@ -342,7 +414,7 @@ mod tests {
         names::PackageName,
         scalar::{Row, Value},
         schema::Schema,
-        session::{HookCall, HookError, HookReply, HookTable, Written},
+        session::{HookCall, HookError, HookLimits, HookReply, HookTable, Written},
     };
 
     /// A wait for an event that does not come within this time is a hang: the test fails.

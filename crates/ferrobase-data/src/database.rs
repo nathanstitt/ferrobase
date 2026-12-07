@@ -25,7 +25,10 @@ use crate::{
     rule::{ROW_ALIAS, RowRule},
     scalar::{Row, Scalar, User, Value, value_problem},
     schema::{Collection, FieldType, Schema, SchemaError},
-    session::{HookCall, HookInput, HookKind, HookLimits, HookReply, HookSession, Limit, Operation, Origin, TxReply, Written, write_error},
+    session::{
+        HookCall, HookInput, HookKind, HookLimits, HookReply, HookSession, Limit, Operation, Origin, TxReply, TxRequest, Written,
+        write_error,
+    },
     stamp::{SEQ, Stamped, stamp},
     tx::{Ended, Open, TransactionCommand, TxScope, serve_transaction},
     write_key::{PayloadHash, WriteKey, payload_hash},
@@ -212,12 +215,42 @@ pub struct Options {
     pub wait_for_disk: bool,
     /// The time limits of the hooks of a session and the hook depth ([`HookLimits::default`]).
     pub hook_limits: HookLimits,
+    /// The timer that measures the hook time of a transaction ([`SystemTimer`]); a test gives its own.
+    pub hook_timer: Arc<dyn HookTimer>,
+    /// A failure point for tests: it runs before each request of server code on the open transaction, on the
+    /// writer's connection. When it gives an error, that error is the result of the request. Only in a build with
+    /// the feature `test-support`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub request_fault: Option<RequestFault>,
+}
+
+/// A failure point of [`Options::request_fault`]: the writer's connection and the request; an error replaces the
+/// result of the request.
+pub type RequestFault = Box<dyn Fn(&Connection, &TxRequest) -> Option<WriteError> + Send + Sync>;
+
+/// What measures the hook time of a transaction (spec section 8.7: `hooks_slow` and the transaction limit for
+/// hooks). The deadlines of hook calls use the real clock, because a session compares them with the real clock.
+pub trait HookTimer: Send + Sync {
+    /// The current time.
+    fn now(&self) -> Instant;
+}
+
+/// The real monotonic clock.
+pub struct SystemTimer;
+
+impl HookTimer for SystemTimer {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
 }
 
 impl Default for Options {
     fn default() -> Self {
         Options {
             hook_limits: HookLimits::default(),
+            hook_timer: Arc::new(SystemTimer),
+            #[cfg(any(test, feature = "test-support"))]
+            request_fault: None,
             hooks: Box::new(|| Box::new(NoHooks)),
             on_commit: Box::new(|_| {}),
             tombstone_retention: DEFAULT_TOMBSTONE_RETENTION,
@@ -606,6 +639,23 @@ impl WriteError {
                 | WriteError::Stored { .. }
         )
     }
+}
+
+/// The most bytes of the message of a stored refusal and of an app's rejection: 8 KiB, the size that spec section 13
+/// gives a stored job error.
+pub(crate) const MAX_STORED_MESSAGE: usize = 8 * 1024;
+
+/// The most bytes of the `reason` (an app's code) and the `field` (a field name) of a stored refusal and of an app's
+/// rejection.
+pub(crate) const MAX_STORED_NAME: usize = 256;
+
+/// `text` cut to at most `max` bytes, at a character boundary.
+pub(crate) fn capped(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let end = (0..=max).rev().find(|index| text.is_char_boundary(*index)).unwrap_or(0);
+    &text[..end]
 }
 
 /// The codes that the writer stores (see `WriteError::is_decided`), to read a stored code back as a
@@ -1311,6 +1361,44 @@ pub(crate) struct Writing<'a, 'f> {
     /// The end of an explicit transaction (`Limit::DbTransaction`): no hook deadline of its ops is later.
     /// `None` for a batch.
     pub(crate) cap: Option<Deadline>,
+    /// Measures the hook time.
+    pub(crate) timer: &'a dyn HookTimer,
+    /// The failure point of tests (`Options::request_fault`); always `None` in the product.
+    pub(crate) fault: Option<&'a RequestFault>,
+}
+
+/// What the writer gives each transaction from its options: the hook limits, the hook timer and the failure point
+/// of tests.
+#[derive(Clone, Copy)]
+pub(crate) struct Tools<'t> {
+    pub(crate) limits: HookLimits,
+    pub(crate) timer: &'t dyn HookTimer,
+    pub(crate) fault: Option<&'t RequestFault>,
+}
+
+impl<'t> Tools<'t> {
+    /// The writer's state for a transaction on `conn`, with `batch` and the end `cap` of an explicit transaction.
+    pub(crate) fn writing<'a, 'f>(
+        self,
+        conn: &'a Connection,
+        schema: &'a Schema,
+        hooks: &'a mut dyn Hooks,
+        feed: &'a Feed<'f>,
+        batch: Batch,
+        cap: Option<Deadline>,
+    ) -> Writing<'a, 'f>
+    where
+        't: 'a,
+    {
+        Writing { conn, schema, hooks, feed, limits: self.limits, batch, cap, timer: self.timer, fault: self.fault }
+    }
+}
+
+/// `storage` when the transaction is gone: SQLite rolled it back by itself (for example after SQLITE_FULL,
+/// SQLITE_IOERR, SQLITE_NOMEM, SQLITE_BUSY or SQLITE_INTERRUPT). After that each statement would run in autocommit
+/// mode and commit at once, so no further statement of the batch may run.
+pub(crate) fn transaction_gone(conn: &Connection) -> Option<WriteError> {
+    conn.is_autocommit().then(|| WriteError::Storage("the transaction ended inside the batch: SQLite rolled it back".into()))
 }
 
 /// Where an op runs: the origin of its write, and for a nested write (a write that a hook makes) the
@@ -1545,13 +1633,18 @@ fn call_hook(
     let (collection, kind) = (call.collection.clone(), call.kind);
     let mut chain = place.chain.to_vec();
     chain.push(collection.clone());
-    let started = Instant::now();
+    // A guard's database handle is the caller's view, with no write (spec section 9.1).
+    let guard = match (&call.kind, &call.input) {
+        (HookKind::Guard, HookInput::Guard { user, .. }) => Some(user.clone()),
+        _ => None,
+    };
+    let started = w.timer.now();
     let result = {
-        let mut scope = TxScope::for_hook(&mut *w, &call.origin, deadline, chain);
+        let mut scope = TxScope::for_hook(&mut *w, &call.origin, deadline, chain, guard);
         std::panic::catch_unwind(AssertUnwindSafe(|| session.call(call, &mut scope, deadline.at)))
     };
     if place.outer.is_none() {
-        w.batch.clock.used = w.batch.clock.used.saturating_add(started.elapsed());
+        w.batch.clock.used = w.batch.clock.used.saturating_add(w.timer.now().saturating_duration_since(started));
     }
     w.batch.clock.calls += 1;
     w.batch.clock.collections.insert(collection.clone());
@@ -1681,16 +1774,17 @@ fn write_batch(
     schema: &Schema,
     hooks: &mut dyn Hooks,
     feed: &Feed<'_>,
-    limits: HookLimits,
+    tools: Tools<'_>,
     run: Run<'_>,
     mut session: Option<&mut (dyn HookSession + 'static)>,
 ) -> Result<(Applied, Vec<Row>), WriteError> {
     let Run { authority, origin, ops, at, key, records: wanted } = run;
+    let limits = tools.limits;
     let (tx, seq) = match begin_batch(conn, key)? {
         Begun::Open(tx, seq) => (tx, seq),
         Begun::Replayed(applied) => return Ok((applied, Vec::new())),
     };
-    let mut w = Writing { conn: &tx, schema, hooks, feed, limits, batch: Batch::new(seq), cap: None };
+    let mut w = tools.writing(&tx, schema, hooks, feed, Batch::new(seq), None);
     let place = Place { origin, outer: None, chain: &[], guards_in_tx: false, records: wanted };
     let mut records = Vec::new();
     let mut failure = None;
@@ -1710,7 +1804,7 @@ fn write_batch(
     }
     let Writing { batch, .. } = w;
     log_slow(&batch.clock, &limits, origin);
-    if let Some(error) = failure.or(batch.fatal) {
+    if let Some(error) = failure.or(batch.fatal).or_else(|| transaction_gone(&tx)) {
         return Err(error);
     }
     let seq = finish_batch(tx, feed, batch.seq, at, key)?;
@@ -1726,6 +1820,10 @@ pub(crate) fn finish_batch(
     at: i64,
     key: Option<&Keyed>,
 ) -> Result<u64, WriteError> {
+    // No statement of the commit may run in autocommit mode: each would commit at once.
+    if let Some(gone) = transaction_gone(&tx) {
+        return Err(gone);
+    }
     let Stamped { stamped, tombstones } = stamp(&tx, feed, seq, at)?;
     let stored: i64 =
         tx.query_row("UPDATE _meta SET value = value + 1 WHERE key = 'seq' RETURNING value", [], |r| r.get(0)).map_err(write_storage)?;
@@ -1757,9 +1855,9 @@ fn store_refusal(conn: &mut Connection, user: &User, key: &WriteKey, hash: &Payl
                 key.as_str(),
                 hash.as_slice(),
                 error.code(),
-                error.to_string(),
-                error.field(),
-                error.reason(),
+                capped(&error.to_string(), MAX_STORED_MESSAGE),
+                error.field().map(|field| capped(field, MAX_STORED_NAME)),
+                error.reason().map(|reason| capped(reason, MAX_STORED_NAME)),
                 at
             ],
         )?;
@@ -2017,7 +2115,24 @@ fn writer_loop(
     commands: mpsc::Receiver<WriterCommand>,
     options: Options,
 ) {
-    let Options { hooks, on_commit, tombstone_retention, write_key_retention, clock, wait_for_disk: _, hook_limits } = options;
+    #[cfg(any(test, feature = "test-support"))]
+    let Options {
+        hooks,
+        on_commit,
+        tombstone_retention,
+        write_key_retention,
+        clock,
+        wait_for_disk: _,
+        hook_limits,
+        hook_timer,
+        request_fault,
+    } = options;
+    #[cfg(not(any(test, feature = "test-support")))]
+    let (
+        Options { hooks, on_commit, tombstone_retention, write_key_retention, clock, wait_for_disk: _, hook_limits, hook_timer },
+        request_fault,
+    ) = (options, None::<RequestFault>);
+    let tools = Tools { limits: hook_limits, timer: hook_timer.as_ref(), fault: request_fault.as_ref() };
     // The factory must run here, on this thread.
     let mut hooks = hooks();
     // The time of the last trim; `None` until the first, so the first write batch trims.
@@ -2039,7 +2154,7 @@ fn writer_loop(
                 capture.clear();
                 let feed = Feed { capture: &capture, tables: &tables, columns: &columns };
                 let run = Run { authority: &authority, origin: &origin, ops, at: now, key: key.as_ref(), records };
-                let result = write_batch(&mut conn, &schema, hooks.as_mut(), &feed, hook_limits, run, session.as_deref_mut());
+                let result = write_batch(&mut conn, &schema, hooks.as_mut(), &feed, tools, run, session.as_deref_mut());
                 // The session ends with its batch, before the answer goes out.
                 drop(session);
                 if let Err(problem) = close_open_transaction(&conn) {
@@ -2073,7 +2188,7 @@ fn writer_loop(
                 capture.clear();
                 let feed = Feed { capture: &capture, tables: &tables, columns: &columns };
                 let open = Open { origin: &origin, session: session.as_mut(), requests, begun, ended, at: now };
-                let end = serve_transaction(&mut conn, &schema, hooks.as_mut(), &feed, hook_limits, open);
+                let end = serve_transaction(&mut conn, &schema, hooks.as_mut(), &feed, tools, open);
                 drop(session);
                 if let Err(problem) = close_open_transaction(&conn) {
                     tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a transaction; the writer stops");
@@ -3628,6 +3743,8 @@ impl Database {
         ops: Vec<Op>,
         session: Option<Box<dyn HookSession>>,
     ) -> Result<Written, WriteError> {
+        // A caller's defect: server code has no write key (spec section 10.4). A release build refuses the write.
+        debug_assert!(key.is_none() || authority.user().is_some(), "write_keyed_with: a write key needs Authority::User");
         let keyed = match (key, authority) {
             (None, _) => None,
             (Some(key), Authority::User(user)) => Some(Keyed { user: user.clone(), key: key.clone(), hash: payload_hash(&ops) }),

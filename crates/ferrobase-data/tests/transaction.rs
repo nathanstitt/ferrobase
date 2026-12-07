@@ -16,8 +16,8 @@ use std::{
 
 use ferrobase_data::{
     Authority, CheckOperation, CollectionName, Commit, Database, DbError, HookCall, HookError, HookKind, HookLimits, HookReply,
-    HookSession, HookTable, Op, Operation, Options, Origin, PackageName, Row, Schema, TxHandle, TxReply, TxRequest, TxServer, User, Value,
-    WriteError, test_id,
+    HookSession, HookTable, Op, Operation, Options, Origin, PackageName, RequestFault, Row, Schema, TxHandle, TxReply, TxRequest, TxServer,
+    User, Value, WriteError, test_id,
 };
 use scripted::{Script, Scripted, keeps, never_ends, record_of};
 
@@ -119,15 +119,16 @@ fn long_limits() -> HookLimits {
 }
 
 fn open_with(limits: HookLimits) -> Fx {
+    open_options(Options { hook_limits: limits, ..Options::default() })
+}
+
+/// Opens with `options`; its `on_commit` is replaced by the recorder of the fixture.
+fn open_options(mut options: Options) -> Fx {
     let dir = tempfile::tempdir().unwrap();
     let commits = Arc::new(Mutex::new(Vec::new()));
     let sink = commits.clone();
-    let options = Options {
-        hook_limits: limits,
-        on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)),
-        wait_for_disk: false,
-        ..Options::default()
-    };
+    options.on_commit = Box::new(move |commit| sink.lock().unwrap().push(commit));
+    options.wait_for_disk = false;
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     // A deferred foreign key is checked at the commit, not at the statement.
     let ddl = support::ddl(&schema()).replace("ON DELETE RESTRICT", "ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED");
@@ -532,6 +533,70 @@ fn a_hook_in_a_transaction_writes_and_cannot_end_the_transaction() {
     let commits = fx.commits.lock().unwrap().clone();
     assert_eq!(commits.len(), 1);
     assert_eq!(commits[0].changes.len(), 2, "the note and the hook's author");
+}
+
+/// A test failure point on the writer connection: a `Find` of `authors` runs `ROLLBACK` (the state that SQLite
+/// leaves when an error such as SQLITE_FULL ended the transaction by itself) and gives `error` as its result.
+fn authors_find_ends_the_transaction(error: fn() -> WriteError) -> RequestFault {
+    Box::new(move |conn: &rusqlite::Connection, request: &TxRequest| {
+        if !matches!(request, TxRequest::Find { collection, .. } if *collection == name("authors")) {
+            return None;
+        }
+        conn.execute_batch("ROLLBACK").unwrap();
+        Some(error())
+    })
+}
+
+/// A case of a test: its name and the error that a failure point gives.
+type ErrorCase = (&'static str, fn() -> WriteError);
+
+fn find_authors() -> TxRequest {
+    TxRequest::Find { authority: Authority::Full, collection: name("authors"), filter: None, order: Vec::new(), limit: None }
+}
+
+#[test]
+fn a_request_that_ended_the_transaction_ends_the_explicit_transaction_and_leaves_nothing() {
+    let errors: [ErrorCase; 2] = [
+        ("a storage error", || WriteError::Storage("database or disk is full".into())),
+        ("another error", || WriteError::NotFound { collection: name("authors"), id: test_id("x").into() }),
+    ];
+    for (case, error) in errors {
+        let fx = open_options(Options {
+            hook_limits: long_limits(),
+            request_fault: Some(authors_find_ends_the_transaction(error)),
+            ..Options::default()
+        });
+        let before = state(&fx);
+        let tx = begin(&fx, "fault");
+        written(tx.request(full_write(vec![note("a", "one")])));
+        assert_eq!(failed(tx.request(find_authors())).code, "storage", "{case}");
+        // The owner goes on: nothing that follows may run outside a transaction.
+        let late = failed(tx.request(full_write(vec![note("b", "two")])));
+        assert_eq!(late.code, "transaction_closed", "{case}");
+        let closed = failed(tx.request(TxRequest::Commit));
+        assert_eq!((closed.code, closed.reason.as_deref()), ("transaction_closed", Some("storage")), "{case}");
+        assert_eq!(state(&fx), before, "{case}: no row, no number and no commit");
+        assert_writer_serves(&fx, "next");
+    }
+}
+
+#[test]
+fn a_guard_in_a_transaction_cannot_write() {
+    let fx = open();
+    let reply: Arc<Mutex<Option<TxReply>>> = Arc::default();
+    let slot = reply.clone();
+    let guard = script(move |_, tx, session, _| {
+        *slot.lock().unwrap() = Some(tx.serve(full_write(vec![author("by-guard")]), session));
+        Ok(HookReply::Done)
+    });
+    let (session, seen) = Scripted::boxed(notes_table(&[0], &[]), vec![guard]);
+    let tx = fx.db.transaction(origin("guard-write"), session).unwrap();
+    written(tx.request(TxRequest::Write { authority: Authority::User(bob()), ops: vec![note("a", "one")] }));
+    assert_eq!(seen.count(), 1);
+    let reply = reply.lock().unwrap().take();
+    assert!(matches!(&reply, Some(TxReply::Failed(DbError { code: "unavailable_here", .. }))), "{reply:?}");
+    committed(tx.request(TxRequest::Commit));
+    assert!(state(&fx).authors.is_empty());
 }
 
 #[test]

@@ -10,7 +10,7 @@ use std::{
 
 use crate::{
     authority::{Authority, CheckOperation},
-    database::{Op, QueryError, WriteError},
+    database::{MAX_STORED_MESSAGE, MAX_STORED_NAME, Op, QueryError, WriteError, capped},
     expr::Expr,
     names::{CollectionName, RowId},
     order::OrderTerm,
@@ -409,14 +409,20 @@ impl ServerCode for NoServerCode {
 pub struct Written {
     /// The sequence number of the commit (for a replayed key: the stored number).
     pub seq: u64,
-    /// The stored record of each insert and update, in op order. Empty for a replayed key and an empty batch.
+    /// The stored record of each insert and update, in op order. Empty for a replayed key (the key stores only the
+    /// number, so a repeat gets the number and no records) and for an empty batch.
     pub records: Vec<Row>,
 }
 
 /// The `WriteError` of a failed hook call. `limit` is the limit whose deadline the call had.
 pub(crate) fn write_error(error: HookError, limit: Limit) -> WriteError {
     match error {
-        HookError::Rejected { reason, message, field } => WriteError::Rejected { reason, message, field },
+        // The same caps as the stored refusal, so that a repeat of a keyed write gets the same answer.
+        HookError::Rejected { reason, message, field } => WriteError::Rejected {
+            reason: capped(&reason, MAX_STORED_NAME).to_string(),
+            message: capped(&message, MAX_STORED_MESSAGE).to_string(),
+            field: field.map(|field| capped(&field, MAX_STORED_NAME).to_string()),
+        },
         HookError::Denied => WriteError::Forbidden,
         HookError::Failed(text) => WriteError::ServerError(text),
         HookError::OutOfMemory => WriteError::ServerError("out of memory".into()),
