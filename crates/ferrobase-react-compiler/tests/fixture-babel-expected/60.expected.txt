@@ -1,18 +1,43 @@
-"use client";
-
 import { c as _c } from "react/compiler-runtime";
-export function Client(t0) {
-  const $ = _c(2);
+export function Summary(t0) {
+  const $ = _c(8);
   const {
-    label
+    a,
+    b
   } = t0;
-  let t1;
-  if ($[0] !== label) {
-    t1 = <p>{label}</p>;
-    $[0] = label;
-    $[1] = t1;
+  let parts;
+  if ($[0] !== a || $[1] !== b) {
+    parts = [];
+    parts.push(a);
+    if (b) {
+      parts.push(b);
+    }
+    $[0] = a;
+    $[1] = b;
+    $[2] = parts;
   } else {
-    t1 = $[1];
+    parts = $[2];
   }
-  return t1;
+  let info;
+  if ($[3] !== parts.length) {
+    info = {
+      count: 0
+    };
+    info.count = parts.length;
+    $[3] = parts.length;
+    $[4] = info;
+  } else {
+    info = $[4];
+  }
+  const t1 = parts.join(" ");
+  let t2;
+  if ($[5] !== info.count || $[6] !== t1) {
+    t2 = <p title={t1}>{info.count}</p>;
+    $[5] = info.count;
+    $[6] = t1;
+    $[7] = t2;
+  } else {
+    t2 = $[7];
+  }
+  return t2;
 }

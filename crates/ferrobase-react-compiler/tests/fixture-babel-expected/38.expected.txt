@@ -1,0 +1,28 @@
+import { c as _c } from "react/compiler-runtime";
+export function Maybe(t0) {
+  const $ = _c(4);
+  const {
+    on,
+    label
+  } = t0;
+  if (!on) {
+    return null;
+  }
+  let t1;
+  if ($[0] !== label) {
+    t1 = label.toUpperCase();
+    $[0] = label;
+    $[1] = t1;
+  } else {
+    t1 = $[1];
+  }
+  let t2;
+  if ($[2] !== t1) {
+    t2 = <span>{t1}</span>;
+    $[2] = t1;
+    $[3] = t2;
+  } else {
+    t2 = $[3];
+  }
+  return t2;
+}

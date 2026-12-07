@@ -149,6 +149,32 @@ fn the_ready_line_has_the_build_id() {
     assert_eq!(started.ready["buildId"], manifest_of(prebuilt()).build_id);
 }
 
+/// The build id of a prebuilt directory is text of `build.json`, which the check of the directory does not compute
+/// again. The ready line and the log escape the characters that move the cursor or hide text: the ready line as JSON
+/// escapes (a parser reads the same value), the log line as Rust writes them.
+#[test]
+fn the_build_id_of_a_prebuilt_directory_is_escaped_in_the_ready_line_and_the_log() {
+    let dir = prebuilt_copy();
+    let hostile = "id\u{1b}[31m\u{202e}\u{9b}";
+    rewrite_manifest(dir.path(), |m| m["buildId"] = serde_json::json!(hostile));
+    let data = tempfile::tempdir().unwrap();
+    let mut child =
+        serve_prebuilt_command(Path::new(EXAMPLE), dir.path(), data.path()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    child.kill().unwrap();
+    let mut stderr = String::new();
+    child.stderr.take().unwrap().read_to_string(&mut stderr).unwrap();
+    child.wait().unwrap();
+    for raw in ['\u{1b}', '\u{202e}', '\u{9b}'] {
+        assert!(!line.contains(raw), "the ready line holds U+{:04X}: {line:?}", u32::from(raw));
+        assert!(!stderr.contains(raw), "the log holds U+{:04X}: {stderr}", u32::from(raw));
+    }
+    let ready: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"));
+    assert_eq!(ready["buildId"], hostile);
+    assert!(stderr.contains(r"build_id=id\u{1b}[31m\u{202e}\u{9b}"), "{stderr}");
+}
+
 #[test]
 fn a_hashed_asset_is_immutable_and_has_a_strong_etag() {
     let started = start_prebuilt(prebuilt());

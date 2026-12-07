@@ -1,43 +1,33 @@
 import { c as _c } from "react/compiler-runtime";
-export function Summary(t0) {
-  const $ = _c(8);
+import { useState } from 'react';
+
+// JSX in a `.js` file, as React Native apps write it.
+export function Counter(t0) {
+  const $ = _c(6);
   const {
-    a,
-    b
+    label
   } = t0;
-  let parts;
-  if ($[0] !== a || $[1] !== b) {
-    parts = [];
-    parts.push(a);
-    if (b) {
-      parts.push(b);
-    }
-    $[0] = a;
-    $[1] = b;
-    $[2] = parts;
+  const [count, setCount] = useState(0);
+  let t1;
+  if ($[0] !== count) {
+    t1 = () => setCount(count + 1);
+    $[0] = count;
+    $[1] = t1;
   } else {
-    parts = $[2];
+    t1 = $[1];
   }
-  let info;
-  if ($[3] !== parts.length) {
-    info = {
-      count: 0
-    };
-    info.count = parts.length;
-    $[3] = parts.length;
-    $[4] = info;
-  } else {
-    info = $[4];
-  }
-  const t1 = parts.join(" ");
   let t2;
-  if ($[5] !== info.count || $[6] !== t1) {
-    t2 = <p title={t1}>{info.count}</p>;
-    $[5] = info.count;
-    $[6] = t1;
-    $[7] = t2;
+  if ($[2] !== count || $[3] !== label || $[4] !== t1) {
+    t2 = <button type="button" onClick={t1}>{label}: {count}</button>;
+    $[2] = count;
+    $[3] = label;
+    $[4] = t1;
+    $[5] = t2;
   } else {
-    t2 = $[7];
+    t2 = $[5];
   }
   return t2;
+}
+export function lessThan(a, b) {
+  return a < b;
 }

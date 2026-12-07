@@ -435,12 +435,9 @@ fn main() -> ExitCode {
             ExitCode::from(outcome.code)
         }
         Err(error) => {
-            // The message can hold a file name or a text of the app: escaped, as each other line of the commands. Some
-            // messages have more than one line (each difference of the tables): each line is escaped, and the line
-            // ends stay.
-            let message = format!("{error:#}");
-            let lines: Vec<String> = message.split('\n').map(ferrobase::build_command::printable).collect();
-            eprintln!("error: {}", lines.join("\n"));
+            // The message can hold a file name or a text of the app: escaped line by line, as each other line of the
+            // commands.
+            eprintln!("error: {}", ferrobase::build_command::printable_lines(&format!("{error:#}")));
             if json {
                 print!("{}", ferrobase::build_command::json_line(&serde_json::json!({"status": "error", "message": format!("{error:#}")})));
             }

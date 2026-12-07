@@ -1,33 +1,32 @@
 import { c as _c } from "react/compiler-runtime";
-import { useState } from 'react';
-
-// JSX in a `.js` file, as React Native apps write it.
-export function Counter(t0) {
-  const $ = _c(6);
+export function Greeting(t0) {
+  const $ = _c(5);
   const {
-    label
+    name: t1,
+    tags: t2
   } = t0;
-  const [count, setCount] = useState(0);
-  let t1;
-  if ($[0] !== count) {
-    t1 = () => setCount(count + 1);
-    $[0] = count;
-    $[1] = t1;
+  const name = t1 === undefined ? "guest" : t1;
+  let t3;
+  if ($[0] !== t2) {
+    t3 = t2 === undefined ? [] : t2;
+    $[0] = t2;
+    $[1] = t3;
   } else {
-    t1 = $[1];
+    t3 = $[1];
   }
-  let t2;
-  if ($[2] !== count || $[3] !== label || $[4] !== t1) {
-    t2 = <button type="button" onClick={t1}>{label}: {count}</button>;
-    $[2] = count;
-    $[3] = label;
-    $[4] = t1;
-    $[5] = t2;
+  const tags = t3;
+  const {
+    length: t4
+  } = tags;
+  const length = t4 === undefined ? 0 : t4;
+  let t5;
+  if ($[2] !== length || $[3] !== name) {
+    t5 = <p>{name} {length}</p>;
+    $[2] = length;
+    $[3] = name;
+    $[4] = t5;
   } else {
-    t2 = $[5];
+    t5 = $[4];
   }
-  return t2;
-}
-export function lessThan(a, b) {
-  return a < b;
+  return t5;
 }

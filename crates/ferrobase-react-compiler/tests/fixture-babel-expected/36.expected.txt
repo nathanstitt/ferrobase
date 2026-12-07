@@ -1,27 +1,28 @@
 import { c as _c } from "react/compiler-runtime";
-import { useState } from 'react';
-
-// eslint-disable-next-line react-hooks/rules-of-hooks
-export function Toggle(t0) {
+import type { ReactNode } from 'react';
+export function Frame(t0) {
   const $ = _c(5);
   const {
-    initial
+    children,
+    wide
   } = t0;
-  const [on, setOn] = useState(initial);
-  let t1;
-  if ($[0] !== on) {
-    t1 = () => setOn(!on);
-    $[0] = on;
-    $[1] = t1;
+  const t1 = wide ? 400 : 200;
+  let t2;
+  if ($[0] !== t1) {
+    t2 = {
+      width: t1
+    };
+    $[0] = t1;
+    $[1] = t2;
   } else {
-    t1 = $[1];
+    t2 = $[1];
   }
-  const t2 = on ? "on" : "off";
+  const style = t2;
   let t3;
-  if ($[2] !== t1 || $[3] !== t2) {
-    t3 = <button onClick={t1}>{t2}</button>;
-    $[2] = t1;
-    $[3] = t2;
+  if ($[2] !== children || $[3] !== style) {
+    t3 = <div style={style}>{children}</div>;
+    $[2] = children;
+    $[3] = style;
     $[4] = t3;
   } else {
     t3 = $[4];

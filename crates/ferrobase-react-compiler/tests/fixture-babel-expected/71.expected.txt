@@ -1,54 +1,47 @@
 import { c as _c } from "react/compiler-runtime";
-import { One } from 'one';
 import { useState } from 'react';
-import { Pressable, Text, View } from 'react-native';
-export default function LocationScreen() {
-  const $ = _c(5);
-  const [result, setResult] = useState("");
-  let t0;
-  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = async () => {
-      ;
-      try {
-        const permission = await One.Location.requestWhenInUsePermission();
-        const position = await One.Location.getCurrentPosition();
-        setResult(`${permission}:${position.latitude.toFixed(2)},${position.longitude.toFixed(2)}`);
-      } catch (t1) {
-        const error = t1;
-        setResult(`error:${String(error)}`);
-      }
-    };
-    $[0] = t0;
-  } else {
-    t0 = $[0];
-  }
-  const read = t0;
+function lock() {
+  return {
+    [Symbol.dispose]() {}
+  };
+}
+export function Locked(t0) {
+  const $ = _c(4);
+  const {
+    label
+  } = t0;
   let t1;
-  if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
-    t1 = {
-      flex: 1,
-      alignItems: "center",
-      justifyContent: "center",
-      gap: 12
-    };
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t1 = lock();
+    $[0] = t1;
+  } else {
+    t1 = $[0];
+  }
+  const held = t1;
+  const [count] = useState(0);
+  let t2;
+  if ($[1] !== count || $[2] !== label) {
+    t2 = <p>{label}{count}{String(held)}</p>;
+    $[1] = count;
+    $[2] = label;
+    $[3] = t2;
+  } else {
+    t2 = $[3];
+  }
+  return t2;
+}
+export function Plain(t0) {
+  const $ = _c(2);
+  const {
+    text
+  } = t0;
+  let t1;
+  if ($[0] !== text) {
+    t1 = <i>{text}</i>;
+    $[0] = text;
     $[1] = t1;
   } else {
     t1 = $[1];
   }
-  let t2;
-  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = <Pressable testID="location-button" role="button" onPress={read}><Text>Read position</Text></Pressable>;
-    $[2] = t2;
-  } else {
-    t2 = $[2];
-  }
-  let t3;
-  if ($[3] !== result) {
-    t3 = <View style={t1}>{t2}<Text testID="location-result">{result}</Text></View>;
-    $[3] = result;
-    $[4] = t3;
-  } else {
-    t3 = $[4];
-  }
-  return t3;
+  return t1;
 }

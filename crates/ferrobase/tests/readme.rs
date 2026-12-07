@@ -199,3 +199,18 @@ fn the_readme_names_each_react_compiler_code_and_option() {
     }
     assert!(readme.contains("oxc_react_compiler"), "the README does not name the compiler crate");
 }
+
+/// What the README says of `"use memo"`: in mode `infer`, an opt-in directive makes a function a compile candidate
+/// whatever its name (`is_candidate` in `crates/ferrobase-react-compiler/src/candidates.rs`, and the row
+/// `function x() { 'use memo'; … }` of its table test).
+#[test]
+fn the_readme_says_what_use_memo_does() {
+    let readme = std::fs::read_to_string(format!("{ROOT}/README.md")).unwrap();
+    assert!(!readme.contains("`\"use memo\"` has no effect"), "the README says that \"use memo\" has no effect");
+    assert!(
+        readme.contains("In a function body, `\"use memo\"` (or `\"use forget\"`) as the first statement makes the compiler compile that function, also when its name is not a component or hook name."),
+        "the README does not say what \"use memo\" does"
+    );
+    let candidates = std::fs::read_to_string(format!("{ROOT}/crates/ferrobase-react-compiler/src/candidates.rs")).unwrap();
+    assert!(candidates.contains("const OPT_IN_DIRECTIVES: &[&str] = &[\"use forget\", \"use memo\"];"));
+}

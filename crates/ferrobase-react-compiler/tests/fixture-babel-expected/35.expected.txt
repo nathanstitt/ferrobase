@@ -1,52 +1,67 @@
 import { c as _c } from "react/compiler-runtime";
-/* eslint-disable react-hooks/exhaustive-deps */
-import { useEffect, useState } from 'react';
-export function Counter(t0) {
-  const $ = _c(5);
+// A catch parameter that nothing reads, a catch with no parameter, and a catch in a callback: compiled.
+export function C(t0) {
+  const $ = _c(1);
   const {
-    step
+    run
   } = t0;
-  const [count, setCount] = useState(0);
-  let t1;
-  if ($[0] !== step) {
-    t1 = () => {
-      setCount(c => c + step);
-    };
-    $[0] = step;
-    $[1] = t1;
-  } else {
-    t1 = $[1];
+  ;
+  try {
+    run();
+  } catch (t1) {
+    let t2;
+    if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+      t2 = <p>failed</p>;
+      $[0] = t2;
+    } else {
+      t2 = $[0];
+    }
+    return t2;
   }
-  let t2;
-  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = [];
-    $[2] = t2;
-  } else {
-    t2 = $[2];
-  }
-  useEffect(t1, t2);
-  let t3;
-  if ($[3] !== count) {
-    t3 = <p>{count}</p>;
-    $[3] = count;
-    $[4] = t3;
-  } else {
-    t3 = $[4];
-  }
-  return t3;
+  return null;
 }
-export function Label(t0) {
-  const $ = _c(2);
+export function D(t0) {
+  const $ = _c(1);
   const {
-    text
+    run
+  } = t0;
+  try {
+    run();
+  } catch {
+    let t1;
+    if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+      t1 = <p>failed</p>;
+      $[0] = t1;
+    } else {
+      t1 = $[0];
+    }
+    return t1;
+  }
+  return null;
+}
+export function E(t0) {
+  const $ = _c(3);
+  const {
+    run,
+    report
   } = t0;
   let t1;
-  if ($[0] !== text) {
-    t1 = <span>{text}</span>;
-    $[0] = text;
-    $[1] = t1;
+  if ($[0] !== report || $[1] !== run) {
+    const onClick = () => {
+      ;
+      try {
+        run();
+      } catch (t2) {
+        const e = t2;
+        report(e);
+      }
+    };
+    t1 = <p onClick={onClick}>x</p>;
+    $[0] = report;
+    $[1] = run;
+    $[2] = t1;
   } else {
-    t1 = $[1];
+    t1 = $[2];
   }
   return t1;
 }

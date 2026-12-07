@@ -1,37 +1,52 @@
 import { c as _c } from "react/compiler-runtime";
-import { useMemo } from 'react';
-export default function Names(t0) {
-  const $ = _c(6);
+/* eslint-disable react-hooks/exhaustive-deps */
+import { useEffect, useState } from 'react';
+export function Counter(t0) {
+  const $ = _c(5);
   const {
-    people
+    step
   } = t0;
+  const [count, setCount] = useState(0);
   let t1;
-  if ($[0] !== people) {
-    t1 = [...people].sort();
-    $[0] = people;
+  if ($[0] !== step) {
+    t1 = () => {
+      setCount(c => c + step);
+    };
+    $[0] = step;
     $[1] = t1;
   } else {
     t1 = $[1];
   }
-  const sorted = t1;
   let t2;
-  if ($[2] !== sorted) {
-    t2 = sorted.map(_temp);
-    $[2] = sorted;
-    $[3] = t2;
+  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
+    t2 = [];
+    $[2] = t2;
   } else {
-    t2 = $[3];
+    t2 = $[2];
   }
+  useEffect(t1, t2);
   let t3;
-  if ($[4] !== t2) {
-    t3 = <ul>{t2}</ul>;
-    $[4] = t2;
-    $[5] = t3;
+  if ($[3] !== count) {
+    t3 = <p>{count}</p>;
+    $[3] = count;
+    $[4] = t3;
   } else {
-    t3 = $[5];
+    t3 = $[4];
   }
   return t3;
 }
-function _temp(name) {
-  return <li key={name}>{name}</li>;
+export function Label(t0) {
+  const $ = _c(2);
+  const {
+    text
+  } = t0;
+  let t1;
+  if ($[0] !== text) {
+    t1 = <span>{text}</span>;
+    $[0] = text;
+    $[1] = t1;
+  } else {
+    t1 = $[1];
+  }
+  return t1;
 }

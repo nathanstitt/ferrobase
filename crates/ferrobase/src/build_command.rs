@@ -136,9 +136,16 @@ pub fn json_line(value: &serde_json::Value) -> String {
     line
 }
 
-/// The line `{kind}: {diagnostic}` of a warning or an error, with [`printable`] text.
+/// `text` for a terminal or a log: each line [`printable`], and the line ends (`\n`) kept. A message can have more
+/// than one line (each difference of the tables, an error that app code throws); each line is escaped as one line.
+#[must_use]
+pub fn printable_lines(text: &str) -> String {
+    text.split('\n').map(printable).collect::<Vec<_>>().join("\n")
+}
+
+/// The line `{kind}: {diagnostic}` of a warning or an error, with [`printable_lines`] text.
 pub(crate) fn diagnostic_line(kind: &str, diagnostic: &Diagnostic) -> String {
-    format!("{kind}: {}\n", printable(&diagnostic.to_string()))
+    format!("{kind}: {}\n", printable_lines(&diagnostic.to_string()))
 }
 
 /// The React Compiler report as text for a person, one line each: the counts, then each function that the compiler

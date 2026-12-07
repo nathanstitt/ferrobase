@@ -22,8 +22,17 @@ crates/ferrobase-react-compiler/tests/corpus/catch-capture-destructured.tsx
 crates/ferrobase-react-compiler/tests/corpus/catch-capture-mixed.tsx
 crates/ferrobase-react-compiler/tests/corpus/catch-capture-nested.tsx
 crates/ferrobase-react-compiler/tests/corpus/catch-capture-reassign.ts
+crates/ferrobase-react-compiler/tests/corpus/catch-capture-shadow.jsx
 crates/ferrobase-react-compiler/tests/corpus/catch-capture.ts
 crates/ferrobase-react-compiler/tests/corpus/catch-outside-closure.tsx
+crates/ferrobase-react-compiler/tests/corpus/catch-render-call.jsx
+crates/ferrobase-react-compiler/tests/corpus/catch-render-compound.jsx
+crates/ferrobase-react-compiler/tests/corpus/catch-render-derived.jsx
+crates/ferrobase-react-compiler/tests/corpus/catch-render-destructured.jsx
+crates/ferrobase-react-compiler/tests/corpus/catch-render-nested-block.jsx
+crates/ferrobase-react-compiler/tests/corpus/catch-render-read.jsx
+crates/ferrobase-react-compiler/tests/corpus/catch-render-reassign.jsx
+crates/ferrobase-react-compiler/tests/corpus/catch-unused-parameter.jsx
 crates/ferrobase-react-compiler/tests/corpus/children.tsx
 crates/ferrobase-react-compiler/tests/corpus/conditional-hook.tsx
 crates/ferrobase-react-compiler/tests/corpus/conditional.tsx

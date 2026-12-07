@@ -15,7 +15,8 @@
 //!   plugin compiled a function with no memo slot, so a cache can be on one side only), and `differences.json`
 //!   records the file's `text` with the two lists, the exact lines that differ, and a hash of the crate's
 //!   normalised output. When the plugin changes nothing and the crate compiles a function that the plugin skipped
-//!   (`events` records it), the plugin's text is the source.
+//!   (`events` records it), the plugin's text is the source; when the crate changes nothing and the plugin compiles
+//!   a function that the crate skipped (`events` records it), the crate's text is the source.
 //!
 //! A pragma comment that changes the build (`@jsx…`, `@flow`) must be in both outputs or in neither.
 //!
@@ -568,9 +569,14 @@ fn each_file_is_in_one_class_and_the_counts_are_the_recorded_counts() {
         // A function that the plugin compiled with no memo slot: a cache on the crate's side only is not a function
         // that one side did not compile.
         let babel_compiled_with_no_slot = babel_events.iter().any(|e| e["kind"] == "compiled" && e["memoSlots"].as_u64() == Some(0));
-        let Outcome::Compiled { code, .. } = ours else {
-            failures.push(format!("{file}: Babel compiles it, the crate gives {ours:?}"));
-            continue;
+        let code = match ours {
+            Outcome::Compiled { code, .. } => code,
+            // The crate skipped a function that the plugin compiled: the crate's output is the input.
+            Outcome::Unchanged { .. } if events_differ => source.clone(),
+            other => {
+                failures.push(format!("{file}: Babel compiles it, the crate gives {other:?}"));
+                continue;
+            }
         };
         if babel.contains("react/compiler-runtime") {
             assert!(!caches(&babel).is_empty(), "{file}: Babel's output imports the runtime and has no cache; the scan of `_c(` is wrong");

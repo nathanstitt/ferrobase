@@ -304,6 +304,21 @@ fn a_server_code_error_has_a_code_and_the_file() {
     assert!(result["error"]["message"].as_str().unwrap().contains("nowhere"), "{result}");
 }
 
+/// A diagnostic with a line end (here the message of an error that the server code throws) keeps its line end on
+/// stderr: each line is escaped, and the text `\n` does not take the place of the line end.
+#[test]
+fn a_diagnostic_with_more_than_one_line_keeps_its_line_ends_on_stderr() {
+    let app = example_copy();
+    write(app.path(), "packages/notes/server.ts", "throw new Error('first line\\nsecond \\u001b[31mline')\nexport default {}\n");
+    let out = tempfile::tempdir().unwrap();
+    let output = build(app.path(), &out.path().join("web"), &[]);
+    assert_eq!(output.status.code(), Some(1));
+    let text = stderr(&output);
+    assert!(text.contains("the script failed: first line\nsecond \\u{1b}[31mline\n"), "{text}");
+    assert!(!text.contains("first line\\n"), "{text}");
+    assert!(!text.contains('\u{1b}'), "{text}");
+}
+
 #[test]
 fn a_directory_that_is_not_a_build_is_refused_and_the_stray_path_is_named() {
     let out = tempfile::tempdir().unwrap();

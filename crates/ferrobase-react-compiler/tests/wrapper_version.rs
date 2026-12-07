@@ -20,6 +20,8 @@ const RECORDED: &[(u32, &str)] = &[
     (4, "2364103552ac0faaa73c82978bcb730667141b55fcbdcb4fca9fcb6722eb6fa8"),
     // 5: a function whose catch parameter a nested function uses is not given to the compiler (`catch_capture.rs`).
     (5, "2ad6bb40d5cfc2463d11e6c18052a308b0c6ddf93c389e812cb36d71360b72d5"),
+    // 6: a function whose own body uses a catch parameter is not given to the compiler either.
+    (6, "253a6d96100a1bd53270e973ac49bc2debabdfc31b4eccf62ea38682e6417c0c"),
 ];
 
 fn crate_dir() -> PathBuf {

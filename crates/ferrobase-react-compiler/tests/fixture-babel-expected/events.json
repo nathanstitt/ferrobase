@@ -307,6 +307,23 @@
             ]
         }
     ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-capture-shadow.jsx": [
+        {
+            "kind": "error",
+            "function": [
+                8,
+                8
+            ],
+            "category": "Invariant",
+            "reason": "[InferMutationAliasingEffects] Expected value kind to be initialized",
+            "places": [
+                [
+                    14,
+                    13
+                ]
+            ]
+        }
+    ],
     "crates/ferrobase-react-compiler/tests/corpus/catch-capture.ts": [
         {
             "kind": "error",
@@ -333,6 +350,112 @@
             ],
             "name": "Parsed",
             "memoSlots": 7
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-render-call.jsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                3,
+                8
+            ],
+            "name": "C",
+            "memoSlots": 1
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-render-compound.jsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                2,
+                8
+            ],
+            "name": "C",
+            "memoSlots": 1
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-render-derived.jsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                3,
+                8
+            ],
+            "name": "C",
+            "memoSlots": 1
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-render-destructured.jsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                2,
+                8
+            ],
+            "name": "C",
+            "memoSlots": 1
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-render-nested-block.jsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                4,
+                8
+            ],
+            "name": "C",
+            "memoSlots": 2
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-render-read.jsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                2,
+                8
+            ],
+            "name": "C",
+            "memoSlots": 1
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-render-reassign.jsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                3,
+                8
+            ],
+            "name": "C",
+            "memoSlots": 1
+        }
+    ],
+    "crates/ferrobase-react-compiler/tests/corpus/catch-unused-parameter.jsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                2,
+                8
+            ],
+            "name": "C",
+            "memoSlots": 1
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                11,
+                8
+            ],
+            "name": "D",
+            "memoSlots": 1
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                20,
+                8
+            ],
+            "name": "E",
+            "memoSlots": 3
         }
     ],
     "crates/ferrobase-react-compiler/tests/corpus/children.tsx": [

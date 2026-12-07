@@ -1,6 +1,12 @@
-//! A compile candidate whose `catch` parameter is read or written in a nested function is not compiled.
+//! A compile candidate whose `catch` parameter is read or written in a nested function, or in the candidate's own
+//! body, is not compiled ([`Place`]).
 //!
-//! The port compiles such a function wrongly. Upstream's `lowerAssignment` refuses an assignment to a context
+//! Own body: the compiler does not take a catch parameter as a value that changes between renders. A memo block in
+//! the catch body that reads it is tested on the sentinel only, so a later render with another error shows the
+//! first one. The plugin gives the same output and compiles such a function, so this rule is a known difference.
+//! A catch clause in a callback is not the own body: the compiler makes no memo block there.
+//!
+//! Nested function: the port compiles such a function wrongly. Upstream's `lowerAssignment` refuses an assignment to a context
 //! variable of the kind `Catch`; the port's `lower_binding_assignment` does not, and its code generator drops the
 //! store. When the catch body assigns the parameter, the output assigns a name that it does not declare
 //! (`catch (t1) { error = … }`): a `ReferenceError` at run time. The Babel plugin does not compile any function
@@ -31,30 +37,59 @@ use crate::candidates::Candidate;
 /// The directive of the port's opt-out that [`shield`] writes.
 const SHIELD: &str = "use no memo";
 
-/// The first use (in source order) of a catch parameter in a function nested in its catch body, in a candidate.
+/// Where a catch parameter is used, of the two places that keep a candidate from the port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Place {
+    /// In a function nested in the catch body: the port's output can assign an undeclared name.
+    Nested,
+    /// In the candidate's own body (the catch clause is not in a nested function): the compiler does not take the
+    /// parameter as a value that changes between renders, so a memo block in the catch body that reads it is tested
+    /// on the sentinel only, and a later render with another error shows the first one. The plugin gives the same
+    /// output (checked with React 19.3: the second render showed the first error's text).
+    OwnBody,
+}
+
+/// The first use (in source order) of a catch parameter that keeps a candidate from the port.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Captured {
     /// The offset of the reference.
     pub(crate) offset: u32,
     /// The name of the parameter's binding (one binding of a destructured parameter).
     pub(crate) name: String,
+    /// Where the reference is.
+    pub(crate) place: Place,
 }
 
 impl Captured {
-    /// The reason of the skipped function. The category is the plugin's, `Invariant`, so that the report gives the
-    /// category that the plugin gives for the same function.
+    /// The reason of the skipped function. The category is `Invariant`, the plugin's category for a function whose
+    /// catch parameter a nested function uses.
     pub(crate) fn reason(&self) -> String {
-        format!(
-            "[ReactCompiler] Invariant: the catch parameter `{}` is used in a nested function; such a function is not compiled",
-            self.name
-        )
+        let name = &self.name;
+        match self.place {
+            Place::Nested => {
+                format!(
+                    "[ReactCompiler] Invariant: the catch parameter `{name}` is used in a nested function; such a function is not compiled"
+                )
+            }
+            Place::OwnBody => format!(
+                "[ReactCompiler] Invariant: the catch parameter `{name}` is used in the function's own body, where the compiler does not track it; such a function is not compiled"
+            ),
+        }
     }
 }
 
-/// For each candidate: the first use of one of its catch parameters in a nested function, or none.
+/// The node is a function or an arrow function.
+fn is_function(kind: AstKind<'_>) -> bool {
+    matches!(kind, AstKind::Function(_) | AstKind::ArrowFunctionExpression(_))
+}
+
+/// For each candidate: the first use of one of its catch parameters in a nested function, or in the candidate's own
+/// body ([`Place`]), or none.
 ///
-/// A reference counts when a function or an arrow function is between it and the catch clause. The catch parameter's
-/// scope is the catch body, so each reference is in that body.
+/// A reference is in a nested function when a function or an arrow function is between it and the catch clause (the
+/// catch parameter's scope is the catch body, so each reference is in that body). Else it is in the candidate's own
+/// body when the nearest function around the catch clause is the candidate. A catch clause in a function that the
+/// candidate holds (a callback) is not the own body: the compiler makes no memo block inside a nested function.
 pub(crate) fn captured(semantic: &Semantic<'_>, candidates: &[Candidate]) -> Vec<Option<Captured>> {
     let nodes = semantic.nodes();
     let mut found: Vec<Option<Captured>> = vec![None; candidates.len()];
@@ -64,19 +99,21 @@ pub(crate) fn captured(semantic: &Semantic<'_>, candidates: &[Candidate]) -> Vec
         let Some(index) = candidates.iter().position(|c| c.start <= clause.span.start && clause.span.end <= c.end) else {
             continue;
         };
+        let around = nodes.ancestor_kinds(node.id()).find(|kind| is_function(*kind)).map(|kind| kind.span());
+        let in_own_body = around.is_some_and(|span| (span.start, span.end) == (candidates[index].start, candidates[index].end));
         for binding in parameter.pattern.get_binding_identifiers() {
             let Some(symbol) = binding.symbol_id.get() else { continue };
             for reference in semantic.symbol_references(symbol) {
-                let in_nested_function = nodes
-                    .ancestor_ids(reference.node_id())
-                    .take_while(|id| *id != node.id())
-                    .any(|id| matches!(nodes.kind(id), AstKind::Function(_) | AstKind::ArrowFunctionExpression(_)));
-                if !in_nested_function {
-                    continue;
-                }
+                let nested =
+                    nodes.ancestor_ids(reference.node_id()).take_while(|id| *id != node.id()).any(|id| is_function(nodes.kind(id)));
+                let place = match (nested, in_own_body) {
+                    (true, _) => Place::Nested,
+                    (false, true) => Place::OwnBody,
+                    (false, false) => continue,
+                };
                 let offset = nodes.kind(reference.node_id()).span().start;
                 if found[index].as_ref().is_none_or(|first| offset < first.offset) {
-                    found[index] = Some(Captured { offset, name: binding.name.to_string() });
+                    found[index] = Some(Captured { offset, name: binding.name.to_string(), place });
                 }
             }
         }

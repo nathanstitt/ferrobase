@@ -150,24 +150,68 @@ fn a_catch_in_a_nested_function_declines_the_compiled_function_around_it() {
     assert_declined(source, &outcome, "Panel", "failure", 6, 33);
 }
 
-/// A catch parameter that only the catch body itself uses, with no nested function: compiled.
+/// `outcome` declines the function `name` because its own body reads the catch parameter `parameter`, at `line` and
+/// `column`.
+fn assert_declined_in_body(outcome: &Outcome, name: &str, parameter: &str, line: u32, column: u32) {
+    let reason = format!(
+        "[ReactCompiler] Invariant: the catch parameter `{parameter}` is used in the function's own body, where the compiler does not track it; such a function is not compiled"
+    );
+    let found = skipped(outcome);
+    assert!(found.contains(&(name.to_string(), line, column, reason)), "{found:?}");
+}
+
+/// A catch parameter that the function's own body reads (not a nested function). The compiler does not take the
+/// parameter as a value that changes between renders: a memo block in the catch body that reads it is tested on
+/// the sentinel only, so a later render with another error shows the first error (the port and the plugin give the
+/// same wrong output). Such a function is not compiled, also when the parameter is reassigned or destructured.
 #[test]
-fn a_catch_parameter_used_outside_each_closure_is_compiled() {
-    let source = "export function Parsed({ text }: { text: string }) {
+fn a_catch_parameter_that_the_own_body_reads_declines_the_function() {
+    let cases = [
+        ("export function C({ run }) { try { run() } catch (e) { return <p>{String(e)}</p> } return null }\n", "e", 74),
+        ("export function C({ run }) { try { run() } catch (e) { e = String(e) + '!'; return <p>{e}</p> } return null }\n", "e", 56),
+        ("export function C({ run }) { try { run() } catch (e) { e += '!'; return <p>{e}</p> } return null }\n", "e", 56),
+        (
+            "export function C({ run }) { try { run() } catch ({ message }) { message = message + '!'; return <p>{message}</p> } return null }\n",
+            "message",
+            66,
+        ),
+    ];
+    for (source, parameter, column) in cases {
+        let outcome = run(source);
+        assert!(matches!(outcome, Outcome::Unchanged { .. }), "{source}: {outcome:?}");
+        assert_declined_in_body(&outcome, "C", parameter, 1, column);
+    }
+    // A value that the catch body derives from the parameter and that the compiled output would read outside any
+    // memo block is right in both compilers; the rule declines the function all the same (its cost).
+    let derived = "export function Parsed({ text }: { text: string }) {
     let shown
     try {
         shown = JSON.parse(text).name
     } catch (error) {
         shown = String(error)
     }
-    const onClick = () => console.log(shown)
-    return <p onClick={onClick}>{shown}</p>
+    return <p>{shown}</p>
 }
 ";
-    let outcome = run(source);
-    let code = compiled(&outcome);
-    assert!(skipped(&outcome).is_empty(), "{outcome:?}");
-    assert!(unresolved(code).is_subset(&unresolved(source)), "{code}");
+    assert_declined_in_body(&run(derived), "Parsed", "error", 6, 24);
+}
+
+/// A catch clause whose parameter the function does not read, a catch with no parameter, and a catch in a callback
+/// that reads its parameter there (no memo block is in a callback): compiled.
+#[test]
+fn a_catch_parameter_that_no_render_code_reads_is_compiled() {
+    for source in [
+        "export function C({ run }) { try { run() } catch (e) { return <p>failed</p> } return null }\n",
+        "export function C({ run }) { try { run() } catch { return <p>failed</p> } return null }\n",
+        "export function C({ run, report }) {\n    const onClick = () => { try { run() } catch (e) { report(e) } }\n    return <p onClick={onClick}>x</p>\n}\n",
+    ] {
+        let outcome = run(source);
+        let code = compiled(&outcome);
+        assert!(skipped(&outcome).is_empty(), "{source}: {outcome:?}");
+        // `Symbol` is the memo cache's sentinel, a global of the language.
+        let added: Vec<_> = unresolved(code).difference(&unresolved(source)).filter(|n| *n != "Symbol").cloned().collect();
+        assert!(added.is_empty(), "{added:?}\n{code}");
+    }
 }
 
 /// The way out that the README gives: a copy of the parameter in a `const`, which the closure reads. Compiled, with

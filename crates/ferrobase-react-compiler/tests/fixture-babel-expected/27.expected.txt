@@ -1,31 +1,41 @@
 import { c as _c } from "react/compiler-runtime";
-import type { ReactNode } from 'react';
-export function Frame(t0) {
-  const $ = _c(5);
+// A catch parameter that no nested function uses: the function is compiled.
+export function Parsed(t0) {
+  const $ = _c(7);
   const {
-    children,
-    wide
+    text
   } = t0;
-  const t1 = wide ? 400 : 200;
+  let shown;
+  if ($[0] !== text) {
+    ;
+    try {
+      shown = JSON.parse(text).name;
+    } catch (t1) {
+      const error = t1;
+      shown = String(error);
+    }
+    $[0] = text;
+    $[1] = shown;
+  } else {
+    shown = $[1];
+  }
+  let t1;
+  if ($[2] !== shown) {
+    t1 = () => console.log(shown);
+    $[2] = shown;
+    $[3] = t1;
+  } else {
+    t1 = $[3];
+  }
+  const onClick = t1;
   let t2;
-  if ($[0] !== t1) {
-    t2 = {
-      width: t1
-    };
-    $[0] = t1;
-    $[1] = t2;
+  if ($[4] !== onClick || $[5] !== shown) {
+    t2 = <p onClick={onClick}>{shown}</p>;
+    $[4] = onClick;
+    $[5] = shown;
+    $[6] = t2;
   } else {
-    t2 = $[1];
+    t2 = $[6];
   }
-  const style = t2;
-  let t3;
-  if ($[2] !== children || $[3] !== style) {
-    t3 = <div style={style}>{children}</div>;
-    $[2] = children;
-    $[3] = style;
-    $[4] = t3;
-  } else {
-    t3 = $[4];
-  }
-  return t3;
+  return t2;
 }

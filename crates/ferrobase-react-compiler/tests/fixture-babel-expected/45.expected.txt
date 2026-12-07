@@ -1,17 +1,30 @@
 import { c as _c } from "react/compiler-runtime";
-/** @jsxImportSource custom-jsx */
-export function Pragma(t0) {
-  const $ = _c(2);
+import { useState } from 'react';
+
+// eslint-disable-next-line react-hooks/rules-of-hooks
+export function Toggle(t0) {
+  const $ = _c(5);
   const {
-    label
+    initial
   } = t0;
+  const [on, setOn] = useState(initial);
   let t1;
-  if ($[0] !== label) {
-    t1 = <p>{label}</p>;
-    $[0] = label;
+  if ($[0] !== on) {
+    t1 = () => setOn(!on);
+    $[0] = on;
     $[1] = t1;
   } else {
     t1 = $[1];
   }
-  return t1;
+  const t2 = on ? "on" : "off";
+  let t3;
+  if ($[2] !== t1 || $[3] !== t2) {
+    t3 = <button onClick={t1}>{t2}</button>;
+    $[2] = t1;
+    $[3] = t2;
+    $[4] = t3;
+  } else {
+    t3 = $[4];
+  }
+  return t3;
 }

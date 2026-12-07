@@ -302,7 +302,13 @@ pub async fn serve(
             (site, build_id, "built now".to_string())
         }
     };
-    tracing::info!(%build_id, files = site.len(), %source, "web files ready");
+    // The build id of a prebuilt directory is text of its `build.json`, and the source names the directory.
+    tracing::info!(
+        build_id = %build_command::printable(&build_id),
+        files = site.len(),
+        source = %build_command::printable(&source),
+        "web files ready"
+    );
 
     let limits = Limits {
         max_connections: sync.max_connections,
@@ -373,7 +379,7 @@ pub async fn serve(
     let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
     tracing::info!(%url, "listening");
     let ready = serde_json::json!({"event": "ready", "url": url, "seq": seq, "buildId": build_id});
-    println!("{ready}");
+    print!("{}", build_command::json_line(&ready));
     std::io::stdout().flush()?;
     axum::serve(ferrobase_sync::server::listener(listener), http::app_router(hub, site)).await?;
     Ok(())
