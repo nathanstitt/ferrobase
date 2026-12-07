@@ -27,7 +27,7 @@ fn schema(wide: usize) -> Schema {
     }
     let all = json!({});
     let compiled = json!({
-        "formatVersion": 3,
+        "formatVersion": 4,
         "collections": { "items": { "fields": fields, "indexes": [], "rules": { "read": all, "create": all, "update": all, "delete": all } } }
     });
     Schema::from_compiled(&PackageName::parse("app").unwrap(), &compiled.to_string()).unwrap()
@@ -111,7 +111,7 @@ fn query_ids_with_a_filter_on_a_row_dependent_hidden_field_is_query_restricted_t
         json!({ "f": { "_eq": 5 } }),
         json!({ "f": { "_gt": 6 } }),
         json!({ "_or": [{ "f": { "_eq": 7 } }, { "status": { "_eq": "zz" } }] }),
-        json!({ "f": { "_nin": [5, null] } }),
+        json!({ "_and": [{ "f": { "_nin": [5] } }, { "f": { "_is_null": false } }] }),
     ];
     for filter in filters {
         let filter = expr(filter);

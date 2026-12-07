@@ -16,7 +16,9 @@ const vectors: Vector[] = JSON.parse(readFileSync(join(import.meta.dirname, '../
 
 const NOT_VALID = 'the tree is not valid'
 const TWO_LITERALS = 'a comparison of two literals has no JSON form'
-const NULL_ORDERING = 'an ordering with null has no JSON form'
+const NULL_COMPARISON = 'a comparison with null has no JSON form'
+const NULL_LIST = 'a list with null has no JSON form'
+const NULL_PAIR = 'a pair of exists with null has no JSON form'
 
 const field = (name: string): Expr => ({ field: name })
 const user = (key: string): Expr => ({ user: key })
@@ -70,9 +72,26 @@ describe('toWire', () => {
         expectWire(toWire({ lte: [user('id'), user('role')] }), { _user: { id: { _lte: { _user: 'role' } } } })
     })
 
-    it('writes null on either side as _is_null', () => {
-        expectWire(toWire({ ne: [value(null), field('a')] }), { a: { _is_null: false } })
-        expectWire(toWire({ ne: [value(null), user('role')] }), { _user: { role: { _is_null: false } } })
+    it('writes isNull as _is_null true and not of isNull as _is_null false', () => {
+        expectWire(toWire({ isNull: field('a') }), { a: { _is_null: true } })
+        expectWire(toWire({ not: { isNull: field('a') } }), { a: { _is_null: false } })
+        expectWire(toWire({ not: { not: { isNull: field('a') } } }), { _not: { a: { _is_null: false } } })
+        expectWire(toWire({ isNull: user('role') }), { _user: { role: { _is_null: true } } })
+        expectWire(ruleToWire({ isNull: { user: 'id' } }), { _user: { id: { _is_null: true } } })
+        for (const tree of [{ isNull: value(null) }, { isNull: value('a') }, { not: { isNull: value(1) } }, { isNull: { eq: [field('a'), value(1)] } }] as Expr[]) {
+            expect(() => toWire(tree), JSON.stringify(tree)).toThrow(new Error(NOT_VALID))
+        }
+    })
+
+    it('refuses a comparison with a null literal and a list with null: the client folds both before it writes', () => {
+        for (const operator of ['eq', 'ne', 'lt']) {
+            const tree = { [operator]: [field('a'), value(null)] } as Expr
+            expect(() => toWire(tree), operator).toThrow(new Error(NULL_COMPARISON))
+            const turned = { [operator]: [value(null), user('role')] } as Expr
+            expect(() => toWire(turned), operator).toThrow(new Error(NULL_COMPARISON))
+        }
+        expect(() => toWire({ in: [field('a'), [value(null)]] })).toThrow(new Error(NULL_LIST))
+        expect(() => toWire({ not: { in: [field('a'), [value('x'), value(null)]] } })).toThrow(new Error(NULL_LIST))
     })
 
     it('writes not(in) as _nin and not(not(in)) as _not of _nin', () => {
@@ -102,9 +121,9 @@ describe('toWire', () => {
         const cases: [Expr, string][] = [
             [{ eq: [value(1), value(2)] }, TWO_LITERALS],
             [{ lt: [value(null), value(1)] }, TWO_LITERALS],
-            [{ lt: [field('a'), value(null)] }, NULL_ORDERING],
-            [{ gte: [value(null), field('a')] }, NULL_ORDERING],
-            [{ gt: [user('role'), value(null)] }, NULL_ORDERING],
+            [{ lt: [field('a'), value(null)] }, NULL_COMPARISON],
+            [{ gte: [value(null), field('a')] }, NULL_COMPARISON],
+            [{ gt: [user('role'), value(null)] }, NULL_COMPARISON],
             [{ in: [value(1), [value(1)]] }, NOT_VALID],
             [{ in: [user('id'), [value('x')]] }, NOT_VALID],
             [{ not: { in: [user('id'), [value('x')]] } }, NOT_VALID],
@@ -174,7 +193,7 @@ describe('toWire', () => {
     })
 
     it('does not change the tree', () => {
-        const tree: Expr = { and: [{ lt: [value(3), field('a')] }, { not: { in: [field('s'), [value(null)]] } }] }
+        const tree: Expr = { and: [{ lt: [value(3), field('a')] }, { not: { in: [field('s'), [value('x')]] } }, { isNull: field('b') }] }
         const copy = JSON.parse(JSON.stringify(tree))
         toWire(tree)
         expect(tree).toEqual(copy)
@@ -206,13 +225,23 @@ describe('ruleToWire', () => {
         expect(JSON.stringify(ruleToWire(rule))).toBe('{"_exists":{"_collection":"members","_on":{"user":{"_user":"id"},"project":{"_field":"project"}}}}')
     })
 
-    it('writes a literal of a pair, null included', () => {
+    it('writes a literal of a pair', () => {
         const rule = members([
-            [{ other: 'kind' }, { value: null }],
+            [{ other: 'kind' }, { value: 'a' }],
             [{ other: 'rank' }, { value: 2 }],
             [{ other: 'role' }, { user: 'role' }],
         ])
-        expectWire(ruleToWire(rule), { _exists: { _collection: 'members', _on: { kind: null, rank: 2, role: { _user: 'role' } } } })
+        expectWire(ruleToWire(rule), { _exists: { _collection: 'members', _on: { kind: 'a', rank: 2, role: { _user: 'role' } } } })
+    })
+
+    // The server refuses a null literal in a pair of `_on` (null spec, section 3.4); the writer refuses it as it refuses
+    // null in an `_in` list.
+    it('refuses a null literal in a pair', () => {
+        const rule = members([
+            [{ other: 'rank' }, { value: 2 }],
+            [{ other: 'kind' }, { value: null }],
+        ])
+        expect(() => ruleToWire(rule)).toThrow(new Error(NULL_PAIR))
     })
 
     it('writes the or of a condition and an exists', () => {
@@ -423,8 +452,10 @@ describe('random trees', () => {
         if (chance(0.04)) {
             return junk()
         }
-        const kinds = depth <= 0 ? ['cmp', 'in'] : ['cmp', 'in', 'and', 'or', 'not', 'exists']
+        const kinds = depth <= 0 ? ['cmp', 'in', 'isNull'] : ['cmp', 'in', 'isNull', 'and', 'or', 'not', 'exists']
         switch (pick(kinds)) {
+            case 'isNull':
+                return { isNull: side() }
             case 'cmp':
                 return { [pick(['eq', 'ne', 'lt', 'lte', 'gt', 'gte'])]: chance(0.03) ? list(side) : [side(), side()] }
             case 'in':
@@ -445,7 +476,7 @@ describe('random trees', () => {
         }
     }
 
-    /** The places where a null may stand: an item of `_in` / `_nin`, and a value of `_on`. */
+    /** The one place where a null may stand: a value of `_on`. */
     function check(value: unknown, nullAllowed: boolean): void {
         if (value === null) {
             expect(nullAllowed).toBe(true)
@@ -475,7 +506,7 @@ describe('random trees', () => {
         for (const [key, item] of Object.entries(value)) {
             if ((key === '_in' || key === '_nin') && Array.isArray(item)) {
                 for (const literal of item) {
-                    check(literal, true)
+                    check(literal, false)
                 }
             } else if (key === '_on' && typeof item === 'object' && item !== null) {
                 for (const operand of Object.values(item)) {
@@ -487,7 +518,7 @@ describe('random trees', () => {
         }
     }
 
-    it('either throws or gives JSON with no hole, no undefined and no null outside a literal list or _on', () => {
+    it('either throws or gives JSON with no hole, no undefined and no null outside _on', () => {
         const next = random(20261204)
         let written = 0
         for (let index = 0; index < 500; index += 1) {

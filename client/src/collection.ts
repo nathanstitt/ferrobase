@@ -46,17 +46,32 @@
 //    `eq gt gte lt lte in like ilike and or not isNull isUndefined upper lower length concat add
 //    subtract multiply divide coalesce caseWhen` and the aggregates (query/builder/functions.ts,
 //    `operators`, line 635); there is no `ne` (it is `not(eq(..))`). The slice translates `eq gt gte
-//    lt lte and or not`, `isNull(field)` and `isUndefined(field)` as `eq(field, null)` (core's cursor
-//    uses both, utils/cursor.ts; a hidden field is absent from the client's row and null to the
-//    server), and `inArray(field, [...])`, which is `Func { name: 'in', args: [PropRef,
+//    lt lte and or not`, `isNull(field)` and `isUndefined(field)` as the node `{ isNull: field }` (core's
+//    cursor uses both, utils/cursor.ts). A hidden field is absent from the client's row and null to the
+//    server, so `isNull` and `not(isNull)` of a hidden field do not give the same rows in TanStack DB and on
+//    the server; `or(isNull(f), isUndefined(f))` does (README, "Known limits"; tests/rules.test.ts). And
+//    `inArray(field, [...])`, which is `Func { name: 'in', args: [PropRef,
 //    Value] }` with the array as the Value's `value` (functions.ts, `inArray`, line 325). `not` of
-//    an `eq` with null becomes `ne` (`{ f: { _is_null: false } }` in the frame). Every other
+//    `isNull` is `{ f: { _is_null: false } }` in the frame. Every other
 //    function, a comparison operand that is not a field or a literal, a nested path, a field name
 //    that is not `[a-z][a-z0-9_]*`, a literal that is not a string, a finite number, a boolean or
 //    null, and an `inArray` with more than 100 values or with a list that is not a literal array fail
 //    with a FerrobaseError (code `unsupported_expression`) that names it: the JSON form of a filter
-//    (spec section 5) has none of them. A comparison of two literals and an ordering with null need no
-//    row: they fold by the rules of the server (fold.ts) to `and` of none (true) or `or` of none (false). A dropped part would show wrong rows, because the filter narrows what the server sends.
+//    (spec section 5) has none of them. A field that the collection's schema does not have, and a json field,
+//    fail the same way. Each operand has a kind: a text, enum or relation field and `id` are text; an int, real
+//    or date field is a number; a bool field is a boolean; a literal has the kind of its JavaScript type. A
+//    comparison of two kinds (a field with a literal, two fields, two literals, a field with an item of its
+//    `inArray` list) fails with the code `kind_mismatch`, which names both operands and the operator: TanStack DB
+//    converts two kinds by JavaScript's rules, and the server does not, so the live query would show other rows
+//    than the server sends (tests/null-fold.test.ts). The logic has three values (true, false, unknown), as in
+//    TanStack DB. A comparison with a null literal is unknown for each row, and a comparison of two
+//    literals needs no row: each folds (fold.ts, `constantOf`) to `and` of none (true) or `or` of none
+//    (false), by the number of `not` above it, so that the filter keeps the same rows (null spec,
+//    section 7.1). The nulls of an `inArray` list are dropped, as TanStack DB drops them. A dropped
+//    part would show wrong rows, because the filter narrows what the server sends. A literal that is
+//    `undefined` at run time (a variable with no value) is the null literal, in a comparison and in a
+//    list: TanStack DB reads both as unknown. An `inArray` list that is `undefined` or null is the empty
+//    list, as TanStack DB reads a list that is not an array.
 //
 // 6. How does an ordered and limited load become a window? (spec section 6, "The adapter"; the real
 //    loads are recorded in tests/facts.test.ts, facts B to E.)
@@ -77,10 +92,10 @@
 import { BasicIndex, type CollectionConfig, type IR, type LoadSubsetOptions } from '@tanstack/db'
 import type { Connection, SubscriptionHandlers, SubscriptionQuery, WindowEnd } from './connection.ts'
 import { Filer, type KeyLoad, winnerOf } from './filing.ts'
-import { compareAsServer, equalAsServer, foldComparison } from './fold.ts'
+import { constantOf, foldComparison, foldList } from './fold.ts'
 import { type ExpandedNode, type Expr, FerrobaseError, type OrderTerm, type Row, type Scalar, type WriteOp } from './protocol.ts'
 import { registryOf } from './registry.ts'
-import type { CollectionHandle, CompiledCollection, ExpandPath, InferInsert, InferRow } from './schema.ts'
+import type { CollectionHandle, CompiledCollection, CompiledField, ExpandPath, InferInsert, InferRow } from './schema.ts'
 import { type CollectionWrite, SubsetRows } from './subset-rows.ts'
 
 type Expression = IR.BasicExpression
@@ -110,37 +125,107 @@ function isScalar(value: unknown): value is Scalar {
 /** The names that a field can have (the server's rule): the JSON form of a filter has no other. */
 const FIELD_NAME = /^[a-z][a-z0-9_]*$/
 
-const ORDERINGS: readonly string[] = ['gt', 'gte', 'lt', 'lte']
+const isNullLiteral = (node: Expr): boolean => 'value' in node && node.value === null
 
-/** `eq(a, b)` with a null literal on one side as `ne(a, b)`: `not(isNull(f))` is "f is not null", `{ f: { _is_null: false } }`. */
-function notOf(inner: Expr): Expr {
-    if ('eq' in inner && inner.eq.some((side) => 'value' in side && side.value === null)) {
-        return { ne: inner.eq }
-    }
-    return { not: inner }
+/**
+ * The kind of a value in a filter. TanStack DB and the server agree on each comparison of two values of one kind. For
+ * two kinds they do not: TanStack DB uses JavaScript's rules, which convert (`'1' > 0`), and the server never finds two
+ * kinds equal or ordered, but reads a boolean as the number 0 or 1. So the adapter refuses a comparison of two kinds.
+ */
+type ValueKind = 'text' | 'number' | 'boolean'
+
+/** The kind of each field type; a json field has none (the server refuses it in a filter). `id` is text. */
+const FIELD_KINDS: Readonly<Record<CompiledField['type'], ValueKind | null>> = {
+    text: 'text',
+    enum: 'text',
+    relation: 'text',
+    int: 'number',
+    real: 'number',
+    date: 'number',
+    bool: 'boolean',
+    json: null,
 }
 
-function translateOperand(node: Expression, operator: string): Expr {
+function literalKind(value: Scalar): ValueKind | null {
+    switch (typeof value) {
+        case 'string':
+            return 'text'
+        case 'number':
+            return 'number'
+        case 'boolean':
+            return 'boolean'
+        default:
+            return null
+    }
+}
+
+/** An operand of a comparison: its node, its kind (null for a null literal), and its name in an error. */
+interface Operand {
+    node: Expr
+    kind: ValueKind | null
+    label: string
+}
+
+function kindMismatch(operator: string, a: Operand, b: Operand): FerrobaseError {
+    return new FerrobaseError(
+        'kind_mismatch',
+        `A where filter compares ${a.label} with ${b.label} in ${operator}; TanStack DB converts values of two kinds and the server does not, so the live query and the server would keep other rows. Compare a field only with a value of its own kind`
+    )
+}
+
+/** Two operands of one comparison must be of one kind; a null literal goes with each kind. */
+function checkKinds(operator: string, a: Operand, b: Operand): void {
+    if (a.kind !== null && b.kind !== null && a.kind !== b.kind) {
+        throw kindMismatch(operator, a, b)
+    }
+}
+
+/** A literal operand. A run-time `undefined` is the null literal: TanStack DB reads both as unknown. */
+function literalOperand(value: unknown, operator: string): Operand {
+    const literal = value === undefined ? null : value
+    if (!isScalar(literal)) {
+        throw unsupported(`the literal of type ${typeof literal} in ${operator}`)
+    }
+    const kind = literalKind(literal)
+    return { node: { value: literal }, kind, label: kind === null ? 'null' : `a ${kind} literal` }
+}
+
+/** A field operand: a field of the collection's schema, whose kind is known. */
+function fieldOperand(node: IR.PropRef, definition: CompiledCollection): Operand {
+    const [name] = node.path
+    if (node.path.length !== 1 || name === undefined) {
+        throw unsupported(`the nested path "${node.path.join('.')}"`)
+    }
+    if (!FIELD_NAME.test(name)) {
+        throw unsupported(`the field "${name}", which is not a name of a field`)
+    }
+    const type = name === 'id' ? 'text' : definition.fields[name]?.type
+    if (type === undefined) {
+        throw unsupported(`the field "${name}", which the schema of the collection does not have`)
+    }
+    const kind = FIELD_KINDS[type]
+    if (kind === null) {
+        throw unsupported(`the ${type} field "${name}"`)
+    }
+    return { node: { field: name }, kind, label: `the ${kind} field "${name}"` }
+}
+
+function translateOperand(node: Expression, operator: string, definition: CompiledCollection): Operand {
     if (node.type === 'ref') {
-        if (node.path.length !== 1 || node.path[0] === undefined) {
-            throw unsupported(`the nested path "${node.path.join('.')}"`)
-        }
-        if (!FIELD_NAME.test(node.path[0])) {
-            throw unsupported(`the field "${node.path[0]}", which is not a name of a field`)
-        }
-        return { field: node.path[0] }
+        return fieldOperand(node, definition)
     }
     if (node.type === 'val') {
-        if (!isScalar(node.value)) {
-            throw unsupported(`the literal of type ${node.value === undefined ? 'undefined' : typeof node.value} in ${operator}`)
-        }
-        return { value: node.value }
+        return literalOperand(node.value, operator)
     }
     throw unsupported(`the function "${node.name}" as an operand of ${operator}`)
 }
 
-/** `inArray(field, [...])`: a field and a literal array of at most `MAX_IN_VALUES` scalars. */
-function translateIn(args: Expression[]): Expr {
+/**
+ * `inArray(field, [...])`: a field and a literal array of at most `MAX_IN_VALUES` scalars, each of the field's kind. A
+ * null or `undefined` item is dropped, as TanStack DB drops it. A list that is `undefined` or null is the empty list:
+ * TanStack DB reads a list that is not an array as false on a value, and as unknown on a null field.
+ */
+function translateIn(args: Expression[], definition: CompiledCollection): Expr {
     const [first, second] = args
     if (args.length !== 2 || !first || !second) {
         throw unsupported(`inArray with ${args.length} arguments`)
@@ -148,7 +233,8 @@ function translateIn(args: Expression[]): Expr {
     if (first.type !== 'ref') {
         throw unsupported('inArray whose first argument is not a field')
     }
-    const list: unknown = second.type === 'val' ? second.value : undefined
+    const field = fieldOperand(first, definition)
+    const list: unknown = second.type !== 'val' ? undefined : second.value === undefined || second.value === null ? [] : second.value
     if (!Array.isArray(list)) {
         throw unsupported('inArray with a list that is not a literal array')
     }
@@ -156,16 +242,17 @@ function translateIn(args: Expression[]): Expr {
     if (values.length > MAX_IN_VALUES) {
         throw unsupported(`inArray with ${values.length} values (at most ${MAX_IN_VALUES})`)
     }
-    const literals = values.map((value): Expr => {
-        if (!isScalar(value)) {
-            throw unsupported(`the literal of type ${value === undefined ? 'undefined' : typeof value} in inArray`)
-        }
-        return { value }
+    const scalars = values.map((value): Scalar => {
+        const literal = literalOperand(value, 'inArray')
+        checkKinds('inArray', field, literal)
+        return (literal.node as { value: Scalar }).value
     })
-    return { in: [translateOperand(first, 'inArray'), literals] }
+    const literals = foldList(scalars).map((value): Expr => ({ value }))
+    return { in: [field.node, literals] }
 }
 
-function translateNode(node: Expression): Expr {
+/** Translates one node; `negated` is true under an odd number of `not` (spec section 7.1). */
+function translateNode(node: Expression, definition: CompiledCollection, negated = false): Expr {
     if (node.type !== 'func') {
         throw unsupported(`a bare ${node.type === 'ref' ? 'field' : 'literal'} as a condition`)
     }
@@ -174,44 +261,48 @@ function translateNode(node: Expression): Expr {
         if (node.args.length !== 2 || !first || !second) {
             throw unsupported(`${node.name} with ${node.args.length} arguments`)
         }
-        const a = translateOperand(first, node.name)
-        const b = translateOperand(second, node.name)
-        // The JSON form has no comparison of two literals and no ordering with null. Neither needs a row, so each folds
-        // by the rules of the server: true is an `and` of none, false an `or` of none (an ordering with null is false).
-        if ('value' in a && 'value' in b) {
-            return foldComparison(node.name, a.value, b.value) ? { and: [] } : { or: [] }
+        const a = translateOperand(first, node.name, definition)
+        const b = translateOperand(second, node.name, definition)
+        checkKinds(node.name, a, b)
+        // A comparison with a null literal is unknown for each row, and a comparison of two literals (of one kind) needs no
+        // row. The JSON form has neither: each becomes the constant that gives the same rows (fold.ts, `constantOf`).
+        if (isNullLiteral(a.node) || isNullLiteral(b.node)) {
+            return constantOf(null, negated)
         }
-        if (ORDERINGS.includes(node.name) && (('value' in a && a.value === null) || ('value' in b && b.value === null))) {
-            return { or: [] }
+        if ('value' in a.node && 'value' in b.node) {
+            return constantOf(foldComparison(node.name, a.node.value, b.node.value), negated)
         }
-        return { [node.name]: [a, b] } as Expr
+        return { [node.name]: [a.node, b.node] } as Expr
     }
     switch (node.name) {
         case 'and':
-            return { and: node.args.map(translateNode) }
+            return { and: node.args.map((part) => translateNode(part, definition, negated)) }
         case 'or':
-            return { or: node.args.map(translateNode) }
+            return { or: node.args.map((part) => translateNode(part, definition, negated)) }
         case 'not':
             if (node.args.length !== 1 || !first) {
                 throw unsupported(`not with ${node.args.length} arguments`)
             }
-            return notOf(translateNode(first))
+            return { not: translateNode(first, definition, !negated) }
         case 'in':
-            return translateIn(node.args)
+            return translateIn(node.args, definition)
         case 'isNull':
         case 'isUndefined':
             if (node.args.length !== 1 || !first || first.type !== 'ref') {
                 throw unsupported(`${node.name} of anything but one field`)
             }
-            return { eq: [translateOperand(first, node.name), { value: null }] }
+            return { isNull: fieldOperand(first, definition).node }
         default:
             throw unsupported(`the operator "${node.name}"`)
     }
 }
 
-/** Translates the `where` of a TanStack DB load into a Ferrobase tree; no `where` is null. */
-export function translateWhere(where: Expression | undefined): Expr | null {
-    return where ? translateNode(where) : null
+/**
+ * Translates the `where` of a TanStack DB load into a Ferrobase tree; no `where` is null. `definition` is the compiled
+ * collection: each field must be in it, and a comparison of two kinds fails with `kind_mismatch`.
+ */
+export function translateWhere(where: Expression | undefined, definition: CompiledCollection): Expr | null {
+    return where ? translateNode(where, definition) : null
 }
 
 /** The most rows that one window can ask for: the server's `MAX_LIMIT`. */
@@ -248,12 +339,12 @@ function translateTerm(clause: IR.OrderByClause): OrderTerm {
  * adapter"). The `where`, and with a cursor `where AND cursor.whereFrom`. The order terms, which must
  * be bare fields and not use a `locale` or `custom` text order. The limit: the load's own with a
  * cursor (its `offset` is ignored), `offset + limit` without one, and none without `orderBy`.
- * Throws a FerrobaseError: `unsupported_expression` for a filter, `unsupported_order` for an order or
- * a limit above 1000 that the server cannot serve.
+ * Throws a FerrobaseError: `unsupported_expression` for a filter, `kind_mismatch` for a comparison of two kinds,
+ * `unsupported_order` for an order or a limit above 1000 that the server cannot serve.
  */
-export function translateLoad(options: LoadSubsetOptions): SubscriptionQuery {
-    const base = translateWhere(options.where)
-    const from = options.cursor ? translateWhere(options.cursor.whereFrom) : null
+export function translateLoad(options: LoadSubsetOptions, definition: CompiledCollection): SubscriptionQuery {
+    const base = translateWhere(options.where, definition)
+    const from = options.cursor ? translateWhere(options.cursor.whereFrom, definition) : null
     const where = from === null ? base : base === null ? from : { and: [base, from] }
     if (!options.orderBy || options.orderBy.length === 0) {
         return { where }
@@ -288,7 +379,7 @@ function equality(node: Expression | undefined): { field: string; value: Scalar 
  * the translated `w` (null for none), `f` and `v`; null for any other load, or a `w` that cannot be
  * translated.
  */
-export function tieOf(options: LoadSubsetOptions): { where: Expr | null; field: string; value: Scalar } | null {
+export function tieOf(options: LoadSubsetOptions, definition: CompiledCollection): { where: Expr | null; field: string; value: Scalar } | null {
     const where = options.where
     if ((options.orderBy && options.orderBy.length > 0) || options.cursor || where?.type !== 'func') {
         return null
@@ -303,7 +394,7 @@ export function tieOf(options: LoadSubsetOptions): { where: Expr | null; field: 
         return null
     }
     try {
-        return { where: translateWhere(rest), ...tie }
+        return { where: translateWhere(rest, definition), ...tie }
     } catch {
         return null
     }
@@ -320,55 +411,62 @@ function operandValue(node: Expr, row: Readonly<Record<string, Scalar>>): Scalar
     return undefined
 }
 
-// `eq` of two operands for `holds`, by the server's `equal`: null equals null, and a comparison with one null is false.
-function equalOperands(left: Expr, right: Expr, row: Readonly<Record<string, Scalar>>): boolean {
-    const a = operandValue(left, row)
-    const b = operandValue(right, row)
-    return a !== undefined && b !== undefined && equalAsServer(a, b)
-}
+/** A condition's value: `null` is unknown. */
+type Truth = boolean | null
 
-// The order of two operands for `holds`, by the server's `compare`: null when either is null or the kinds differ.
-function compareOperands(left: Expr, right: Expr, row: Readonly<Record<string, Scalar>>): number | null {
-    const a = operandValue(left, row)
-    const b = operandValue(right, row)
-    return a === undefined || b === undefined ? null : compareAsServer(a, b)
-}
+const COMPARISON_NAMES = ['eq', 'ne', 'lt', 'lte', 'gt', 'gte'] as const
 
-const ORDER_TESTS = {
-    lt: (order: number) => order < 0,
-    lte: (order: number) => order <= 0,
-    gt: (order: number) => order > 0,
-    gte: (order: number) => order >= 0,
-} as const
-
-/**
- * Evaluates a translated filter for a row of a few fields, as the server does: a comparison with null
- * is false, `eq` with null is "is null", `ne` is not `eq`, and `in` is `eq` with one of its literals. It is
- * for the window ranges and the cursors that the adapter makes, and it takes each node that `translateWhere`
- * makes. It orders and compares with the server's rules (fold.ts): text by the bytes of UTF-8, and a boolean as
- * the number 0 or 1. A node of another kind (`user`, which a filter never has) is false.
- */
-export function holds(node: Expr, row: Readonly<Record<string, Scalar>>): boolean {
-    if ('and' in node) return node.and.every((part) => holds(part, row))
-    if ('or' in node) return node.or.some((part) => holds(part, row))
-    if ('not' in node) return !holds(node.not, row)
-    if ('eq' in node) return equalOperands(node.eq[0], node.eq[1], row)
-    if ('ne' in node) return !equalOperands(node.ne[0], node.ne[1], row)
-    if ('in' in node) return node.in[1].some((literal) => equalOperands(node.in[0], literal, row))
-    for (const name of ['lt', 'lte', 'gt', 'gte'] as const) {
+// The three-valued value of a node (spec section 3.1). A node of another kind (an operand, or `user`, which a
+// filter never has) is unknown.
+function truthOf(node: Expr, row: Readonly<Record<string, Scalar>>): Truth {
+    if ('and' in node) {
+        const parts = node.and.map((part) => truthOf(part, row))
+        return parts.includes(false) ? false : parts.includes(null) ? null : true
+    }
+    if ('or' in node) {
+        const parts = node.or.map((part) => truthOf(part, row))
+        return parts.includes(true) ? true : parts.includes(null) ? null : false
+    }
+    if ('not' in node) {
+        const inner = truthOf(node.not, row)
+        return inner === null ? null : !inner
+    }
+    if ('isNull' in node) {
+        const value = operandValue(node.isNull, row)
+        return value === undefined ? null : value === null
+    }
+    if ('in' in node) {
+        const value = operandValue(node.in[0], row)
+        if (value === undefined || value === null) {
+            return null
+        }
+        return truthOf({ or: node.in[1].map((literal): Expr => ({ eq: [{ value }, literal] })) }, row)
+    }
+    for (const name of COMPARISON_NAMES) {
         if (name in node) {
-            const operands = (node as Record<typeof name, [Expr, Expr]>)[name]
-            const order = compareOperands(operands[0], operands[1], row)
-            return order !== null && ORDER_TESTS[name](order)
+            const [left, right] = (node as Record<typeof name, [Expr, Expr]>)[name]
+            const a = operandValue(left, row)
+            const b = operandValue(right, row)
+            return a === undefined || b === undefined ? null : foldComparison(name, a, b)
         }
     }
-    return false
+    return null
+}
+
+/**
+ * Evaluates a translated filter for a row of a few fields, with the three values of the server (spec section 3):
+ * true only when the filter is true. A comparison with null is unknown, and `not` of unknown is unknown. It is for
+ * the window ranges and the cursors that the adapter makes, and it takes each node that `translateWhere` makes. It
+ * orders and compares with the server's rules (fold.ts): text by the bytes of UTF-8, and a boolean as the number 0 or 1.
+ */
+export function holds(node: Expr, row: Readonly<Record<string, Scalar>>): boolean {
+    return truthOf(node, row) === true
 }
 
 /** The rows from the start of a term's order through the end value (spec section 6, `window_range`). */
 function windowRange(term: OrderTerm, end: Scalar): Expr {
     const field: Expr = { field: term.field }
-    const isNull: Expr = { eq: [field, { value: null }] }
+    const isNull: Expr = { isNull: field }
     if (end === null) {
         return term.nulls === 'first' ? isNull : { and: [] }
     }
@@ -668,6 +766,19 @@ export function keyLoadOf(options: LoadSubsetOptions, definition: CompiledCollec
     }
     const last = keyTerm(where.args[where.args.length - 1])
     return last !== null && last.values.length > MAX_IN_VALUES && isKeyField(definition, last.field) ? last : null
+}
+
+/**
+ * A key load sends only its values: TanStack DB applies the rest of the `where` (the `w` of `and(w, in)`) on the client.
+ * The rest gets the checks of a plain load all the same, with the same errors: a `where` must not pass or fail by the
+ * size of its list.
+ */
+function checkKeyLoadRest(where: Expression | undefined, definition: CompiledCollection): void {
+    if (where?.type === 'func' && where.name === 'and') {
+        for (const part of where.args.slice(0, -1)) {
+            translateNode(part, definition)
+        }
+    }
 }
 
 /**
@@ -1009,6 +1120,7 @@ export function adapterConfig<C extends CollectionHandle>(
                     }
                     let load: KeyLoad
                     try {
+                        checkKeyLoadRest(loadOptions.where, definition)
                         load = filing.load({ address, field: keys.field, paths: expandOf(loadOptions) }, keys.values, loadOptions.signal)
                     } catch (error) {
                         return Promise.reject(error)
@@ -1022,14 +1134,14 @@ export function adapterConfig<C extends CollectionHandle>(
                     let query: SubscriptionQuery
                     const expand = expandOf(loadOptions)
                     try {
-                        query = translateLoad(loadOptions)
+                        query = translateLoad(loadOptions, definition)
                     } catch (error) {
                         return Promise.reject(error)
                     }
                     if (expand.length > 0) {
                         query = { ...query, expand }
                     }
-                    const tie = tieOf(loadOptions)
+                    const tie = tieOf(loadOptions, definition)
                     const covering = tie ? coveringWindow({ ...tie, expand }) : undefined
                     if (covering) {
                         covering.refs += 1
@@ -1073,8 +1185,8 @@ export function adapterConfig<C extends CollectionHandle>(
                         key,
                         owner,
                         query,
-                        base: translateWhere(loadOptions.where),
-                        from: loadOptions.cursor ? translateWhere(loadOptions.cursor.whereFrom) : null,
+                        base: translateWhere(loadOptions.where, definition),
+                        from: loadOptions.cursor ? translateWhere(loadOptions.cursor.whereFrom, definition) : null,
                         end: null,
                         ended: false,
                         refs: 1,

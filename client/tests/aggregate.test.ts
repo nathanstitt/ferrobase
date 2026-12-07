@@ -3,11 +3,29 @@
 // the real server. Each wait is on a frame, a row or a status, never on a time; the fake clock is for the
 // behaviours that are a time (pacing, the garbage collection of a collection).
 
-import { createCollection, MissingDeleteHandlerError, MissingInsertHandlerError, MissingUpdateHandlerError } from '@tanstack/db'
+import {
+    createCollection,
+    createLiveQueryCollection,
+    eq as dbEq,
+    MissingDeleteHandlerError,
+    MissingInsertHandlerError,
+    MissingUpdateHandlerError,
+    not as dbNot,
+} from '@tanstack/db'
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
 import schema from '../../example/packages/notes/schema.ts'
 import { type Proxy, startProxy } from '../../e2e/proxy.ts'
-import { type AggregateGroup, type Connection, compileFilter, connect, type Expr, ferrobaseAggregate, FerrobaseError, RECONNECT_DELAYS_MS } from '../src/index.ts'
+import {
+    type AggregateGroup,
+    type Connection,
+    compileFilter,
+    connect,
+    type Expr,
+    ferrobaseAggregate,
+    ferrobaseCollection,
+    FerrobaseError,
+    RECONNECT_DELAYS_MS,
+} from '../src/index.ts'
 import { and, collection, core, defineSchema, eq, exists, gt, gte, inList, isNull, lt, lte, ne, not, or, text, user } from '../src/schema.ts'
 import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
 import kinds from './fixtures/kinds/schema.ts'
@@ -37,7 +55,7 @@ describe('compileFilter', () => {
         expect(compile((n) => lt(n.title, 'm'))).toEqual({ lt: [{ field: 'title' }, { value: 'm' }] })
         expect(compile((n) => lte(n.title, 'm'))).toEqual({ lte: [{ field: 'title' }, { value: 'm' }] })
         expect(compile((n) => gt(n.title, 'm'))).toEqual({ gt: [{ field: 'title' }, { value: 'm' }] })
-        expect(compile((n) => isNull(n.title))).toEqual({ eq: [{ field: 'title' }, { value: null }] })
+        expect(compile((n) => isNull(n.title))).toEqual({ isNull: { field: 'title' } })
         expect(compile((n) => inList(n.owner, [ALICE, BOB]))).toEqual({ in: [{ field: 'owner' }, [{ value: ALICE }, { value: BOB }]] })
         expect(compile((n) => eq(n.id, testId('n1')))).toEqual({ eq: [{ field: 'id' }, { value: testId('n1') }] })
         expect(compile((n) => and(eq(n.private, false), or(eq(n.owner, ALICE), not(ne(n.title, 'x')))))).toEqual({
@@ -78,15 +96,20 @@ describe('compileFilter', () => {
         expect(() => compileFilter(odd.odd, (row) => eq(row.Title, 'x'))).toThrow(/no JSON form \(the tree is not valid\)/)
         // A comparison of two literals folds, by the server's rules: true is an empty and, false an empty or.
         expect(compile((n) => and(eq(n.private, false), eq(1, 1), gt(1, 2)))).toEqual({ and: [{ eq: [{ field: 'private' }, { value: false }] }, { and: [] }, { or: [] }] })
-        // An ordering with a null literal is false, as the live query's adapter folds it: with a second literal
-        // and with a field.
+        // A comparison with a null literal is unknown, as the live query's adapter folds it: false at an even number
+        // of not, true at an odd number. With a second literal and with a field.
         expect(compile(() => lt(null as never, 1))).toEqual({ or: [] })
         expect(compile(() => gte(null as never, null as never))).toEqual({ or: [] })
         expect(compile((n) => or(eq(n.private, false), gt(n.title, null as never), lte(null as never, n.title)))).toEqual({
             or: [{ eq: [{ field: 'private' }, { value: false }] }, { or: [] }, { or: [] }],
         })
-        // A null with eq and ne is "is null" and "is not null", not a fold.
-        expect(compile((n) => ne(n.title, null))).toEqual({ ne: [{ field: 'title' }, { value: null }] })
+        expect(compile((n) => ne(n.title, null))).toEqual({ or: [] })
+        expect(compile((n) => not(ne(n.title, null)))).toEqual({ not: { and: [] } })
+        expect(compile((n) => not(or(eq(n.title, 'x'), not(eq(n.owner, null)))))).toEqual({ not: { or: [{ eq: [{ field: 'title' }, { value: 'x' }] }, { not: { or: [] } }] } })
+        // isNull is its own node, and a null of a list is dropped.
+        expect(compile((n) => isNull(n.title))).toEqual({ isNull: { field: 'title' } })
+        expect(compile((n) => not(isNull(n.title)))).toEqual({ not: { isNull: { field: 'title' } } })
+        expect(compile((n) => inList(n.title, ['a', null] as never))).toEqual({ in: [{ field: 'title' }, [{ value: 'a' }]] })
     })
 
     it('refuses what the server refuses, with invalid_expression', () => {
@@ -924,6 +947,30 @@ describe('ferrobaseAggregate against the real server', () => {
         await withFalse.preload()
         expect(withTrue.toArray.map(plain)).toEqual([{ key: '[]', notes: 2 }])
         expect(withFalse.toArray.map(plain)).toEqual([{ key: '[]', notes: 0 }])
+    })
+
+    // Spec 9.8: the count of a filter with `not` over rows where the field is null equals the length of the live
+    // query's result. A comparison with null is unknown, and `not` of unknown is unknown: the row is not counted.
+    it('the count of not(eq(value, x)) over rows with null equals the rows of the same live query', async () => {
+        const alice = open('alice')
+        const rows = [
+            { id: testId('w1'), user: 'ann', value: 'x' },
+            { id: testId('w2'), user: 'ann', value: null },
+            { id: testId('w3'), user: null, value: 'x' },
+            { id: testId('w4'), user: null, value: null },
+            { id: testId('w5'), user: 'bea', value: 'y' },
+            { id: testId('w6'), user: 'cat', value: '' },
+        ]
+        await alice.write(rows.map((row) => ({ op: 'insert' as const, collection: 'kinds/words', row })))
+        const counted = createCollection(
+            ferrobaseAggregate({ connection: alice, package: 'kinds', collection: kinds.words, where: (word) => not(eq(word.value, 'x')), measures: [{ fn: 'count', as: 'words' }] })
+        )
+        const words = createCollection(ferrobaseCollection({ connection: alice, package: 'kinds', collection: kinds.words }))
+        const view = createLiveQueryCollection((q) => q.from({ word: words }).where(({ word }) => dbNot(dbEq(word.value, 'x'))))
+        await counted.preload()
+        await view.preload()
+        expect(view.toArray.length).toBe(2)
+        expect(counted.toArray.map(plain)).toEqual([{ key: '[]', words: view.toArray.length }])
     })
 
     it('groups by owner with a count and the last title: a group appears, changes, and leaves with its last row', async () => {

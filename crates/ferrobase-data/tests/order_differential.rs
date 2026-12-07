@@ -32,7 +32,7 @@ use proptest::{
 mod support;
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 3,
+    "formatVersion": 4,
     "collections": {
         "parents": {
             "fields": {},
@@ -178,7 +178,7 @@ fn filter() -> impl Strategy<Value = Option<Expr>> {
         json(r#"{"h": {"_is_null": true}}"#),
         json(r#"{"h": {"_gte": 0}}"#),
         json(r#"{"n": {"_gte": 0}}"#),
-        json(r#"{"e": {"_in": ["a", "B", null]}}"#),
+        json(r#"{"_or": [{"e": {"_in": ["a", "B"]}}, {"e": {"_is_null": true}}]}"#),
     ])
 }
 

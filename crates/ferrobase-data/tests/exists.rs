@@ -12,9 +12,11 @@ use proptest::prelude::*;
 use rusqlite::Connection;
 
 mod support;
+#[path = "support/two_valued.rs"]
+mod two_valued;
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 3,
+    "formatVersion": 4,
     "collections": {
         "projects": { "fields": { "name": { "type": "text", "required": false } }, "indexes": [], "rules": {} },
         "members": {
@@ -127,9 +129,10 @@ fn matching(conn: &Connection, schema: &Schema, rule: &RowRule, user: &User) -> 
     let mut ids = Vec::new();
     for row in rows {
         let (id, value) = row.unwrap();
+        // A condition part is 1, 0 or NULL (unknown); only 1 keeps the row.
         match value {
             Some(1) => ids.push(id),
-            Some(0) => {}
+            Some(0) | None => {}
             other => panic!("the condition gave {other:?} for {id}: {condition}"),
         }
     }
@@ -238,12 +241,56 @@ fn null_equals_null_on_either_side_and_on_both() {
     // a null on the other side only does not match a value: n4's rank 3 is not m2's null level.
     let same_rank = rule(exists("members", vec![("level", field("rank"))]));
     assert_eq!(matching(&conn, &schema, &same_rank, &alice()), ids(&["n1", "n2", "n3"]));
-    // a null literal matches a null of the other table
-    let null_admin = rule(exists("members", vec![("admin", literal(Scalar::Null))]));
-    assert_eq!(matching(&conn, &schema, &null_admin, &alice()), ids(&["n1", "n2", "n3", "n4"]));
+    // a null literal in a pair is refused (`RowRule::check`, which `Schema::validate` runs)
+    let mut refused = schema.clone();
+    let notes_collection = refused.collections.get_mut(&notes()).expect("the notes collection");
+    notes_collection.rules.read = Some(RowRule::new(exists("members", vec![("admin", literal(Scalar::Null))])));
+    let error = refused.validate().unwrap_err().to_string();
+    assert!(error.contains(r#"a pair of "_on" cannot hold a null literal"#), "{error}");
     // a null on the row side only: n3's owner is null, and every member with a null user (m3) matches it
     let same_user = rule(exists("members", vec![("user", field("owner"))]));
     assert_eq!(matching(&conn, &schema, &same_user, &alice()), ids(&["n1", "n2", "n3"]));
+}
+
+/// SQLite binds a NaN as NULL, so a NaN literal in a pair would match a null column: `RowRule::check` refuses
+/// it, and the SQL fails closed for a tree built in code.
+#[test]
+fn a_nan_literal_in_a_pair_is_refused_and_fails_closed() {
+    let (schema, conn) = fixture();
+    let nan = || exists("members", vec![("score", literal(Scalar::Real(f64::NAN)))]);
+    let mut refused = schema.clone();
+    let notes_collection = refused.collections.get_mut(&notes()).expect("the notes collection");
+    notes_collection.rules.read = Some(RowRule::new(nan()));
+    let error = refused.validate().unwrap_err().to_string();
+    assert!(error.contains("a number literal cannot be NaN"), "{error}");
+    for tree in [nan(), RuleTree::Not(Box::new(nan()))] {
+        assert_eq!(rule(tree.clone()).to_sql(&schema, &notes(), &alice()), ("(0)".to_string(), vec![]), "{tree:?}");
+        assert_eq!(matching(&conn, &schema, &rule(tree), &alice()), ids(&[]));
+    }
+}
+
+/// As `eq` has it: an integer literal against a real column is the nearest double (ties to even), so a whole
+/// number at or above 2^53 that the client sends as a double matches the real it was read from. An integer
+/// column and a real literal still compare exactly.
+#[test]
+fn an_integer_literal_in_a_pair_compares_with_a_real_column_as_its_nearest_double() {
+    let (schema, conn) = fixture();
+    let two_53 = 9_007_199_254_740_992.0;
+    insert(&conn, "members", &[("id", text(&test_id("m9"))), ("score", Scalar::Real(two_53)), ("level", Scalar::Int(1))]);
+    let score = |value: i64| rule(exists("members", vec![("score", literal(Scalar::Int(value)))]));
+    let all = ids(&["n1", "n2", "n3", "n4"]);
+    // 2^53 + 1 is a tie between 2^53 and 2^53 + 2: it rounds to the even 2^53
+    assert_eq!(matching(&conn, &schema, &score(9_007_199_254_740_993), &alice()), all);
+    assert_eq!(matching(&conn, &schema, &score(9_007_199_254_740_992), &alice()), all);
+    assert_eq!(matching(&conn, &schema, &score(9_007_199_254_740_995), &alice()), ids(&[]), "2^53 + 4");
+    let row = row(&[("id", Value::Text(test_id("c")))]);
+    assert!(candidate(&conn, &schema, &score(9_007_199_254_740_993), &alice(), &row), "the write path");
+    assert!(!candidate(&conn, &schema, &score(9_007_199_254_740_995), &alice(), &row));
+    // a real literal and an integer column stay exact
+    let exact = rule(exists("members", vec![("level", literal(Scalar::Real(1.0))), ("score", literal(Scalar::Real(two_53)))]));
+    assert_eq!(matching(&conn, &schema, &exact, &alice()), all);
+    let level_big = rule(exists("members", vec![("level", literal(Scalar::Int(9_007_199_254_740_993)))]));
+    assert_eq!(matching(&conn, &schema, &level_big, &alice()), ids(&[]));
 }
 
 #[test]
@@ -325,7 +372,9 @@ fn exists_under_not_and_under_or_with_a_plain_comparison() {
         condition(eq(Expr::Field("flag".into()), Expr::Value(Scalar::Bool(false)))),
         exists("members", vec![("project", field("project"))]),
     ]))));
-    assert_eq!(matching(&conn, &schema, &not_both, &alice()), ids(&["n1", "n3", "n4"]));
+    // n3's flag is null: `flag = false` is unknown, the exists is true (null project matches m3), so `_and` is
+    // unknown and `_not` of it stays unknown (spec 3.1): n3 is not kept.
+    assert_eq!(matching(&conn, &schema, &not_both, &alice()), ids(&["n1", "n4"]));
 }
 
 #[test]
@@ -396,6 +445,10 @@ fn a_pair_of_one_storage_class_is_plain_is_and_another_pair_is_guarded_or_false(
     plain(sql(vec![("admin", literal(Scalar::Bool(true)))]), "(o0.\"admin\" COLLATE BINARY IS ?)", 1);
     plain(sql(vec![("score", literal(Scalar::Real(1.5)))]), "(o0.\"score\" COLLATE BINARY IS ?)", 1);
     plain(sql(vec![("score", literal(Scalar::Null))]), "(o0.\"score\" COLLATE BINARY IS ?)", 1);
+    // an integer literal against a real column binds its nearest double
+    let (big, params) = sql(vec![("score", literal(Scalar::Int(9_007_199_254_740_993)))]);
+    assert_eq!(pair_text(&big), "(o0.\"score\" COLLATE BINARY IS ?)", "{big}");
+    assert_eq!(params, vec![Scalar::Real(9_007_199_254_740_992.0)]);
     // a candidate field binds its value, with the value's class
     let project = |value: Value| row(&[("project", value)]);
     plain(candidate(vec![("project", field("project"))], project(Value::Text(test_id("p1")))), "(o0.\"project\" COLLATE BINARY IS ?)", 1);
@@ -405,10 +458,12 @@ fn a_pair_of_one_storage_class_is_plain_is_and_another_pair_is_guarded_or_false(
     plain(sql(vec![("user", literal(Scalar::Int(1)))]), "(0)", 0);
     plain(sql(vec![("level", literal(text("1")))]), "(0)", 0);
     plain(candidate(vec![("project", field("project"))], project(Value::Int(1))), "(0)", 0);
-    // int against real, and two columns of different classes (both can be null): the guarded form
+    // a field or a real literal against a column of the other number class, and two columns of different
+    // classes (both can be null): the guarded form. A field compares exactly, also when it is bound.
     for guarded in [
         sql(vec![("level", field("weight"))]),
-        sql(vec![("score", literal(Scalar::Int(1)))]),
+        sql(vec![("score", field("rank"))]),
+        candidate(vec![("score", field("rank"))], row(&[("rank", Value::Int(9_007_199_254_740_993))])),
         sql(vec![("level", literal(Scalar::Real(2.0)))]),
         sql(vec![("user", field("rank"))]),
         candidate(vec![("level", field("weight"))], row(&[("weight", Value::Real(1.0))])),
@@ -465,15 +520,26 @@ fn a_nocase_column_still_compares_by_bytes_in_a_plain_pair() {
 
 // ---- Candidate rows ----
 
-/// The rule's candidate SQL for `row`, on `conn`. Panics when it is not 0 or 1.
-fn candidate(conn: &Connection, schema: &Schema, rule: &RowRule, user: &User, row: &Row) -> bool {
+/// A value that SQLite gave for a rule: 1, 0 or NULL (unknown). Panics for another value.
+fn sql_truth(value: Option<i64>, condition: &str) -> Option<bool> {
+    match value {
+        None => None,
+        Some(value @ (0 | 1)) => Some(value == 1),
+        other => panic!("the condition gave {other:?}: {condition}"),
+    }
+}
+
+/// The rule's candidate SQL for `row`, on `conn`: true, false or unknown (`None`).
+fn candidate_truth(conn: &Connection, schema: &Schema, rule: &RowRule, user: &User, row: &Row) -> Option<bool> {
     let (condition, params) = rule.to_candidate_sql(schema, &notes(), user, row, None);
     let value: Option<i64> =
         conn.query_row(&format!("SELECT {condition}"), rusqlite::params_from_iter(params.iter()), |r| r.get(0)).unwrap();
-    match value {
-        Some(value @ (0 | 1)) => value == 1,
-        other => panic!("the candidate condition gave {other:?}: {condition}"),
-    }
+    sql_truth(value, &condition)
+}
+
+/// The rule's candidate SQL for `row`, on `conn`: true only when the SQL gives 1.
+fn candidate(conn: &Connection, schema: &Schema, rule: &RowRule, user: &User, row: &Row) -> bool {
+    candidate_truth(conn, schema, rule, user, row) == Some(true)
 }
 
 fn row(cells: &[(&str, Value)]) -> Row {
@@ -584,6 +650,8 @@ fn a_candidate_with_an_excluded_id_leaves_that_row_out_of_an_exists_on_its_own_c
 const NOTE_COLUMNS: &[&str] = &["id", "owner", "project", "rank", "weight", "flag", "parent"];
 const MEMBER_COLUMNS: &[&str] = &["id", "user", "project", "level", "score", "admin"];
 const PROJECT_COLUMNS: &[&str] = &["id", "name"];
+/// The columns of type `real` of the three collections.
+const REAL_COLUMNS: &[&str] = &["score", "weight"];
 
 /// The texts of the user and owner columns: ids of users and of rows, and three texts that are not ids
 /// (one of them a role).
@@ -606,7 +674,7 @@ fn roles() -> Vec<String> {
 fn id_pool(names: &[&str]) -> Vec<String> {
     names.iter().map(|name| test_id(name)).collect()
 }
-const REALS: &[f64] = &[0.0, -0.0, 1.0, 1.5, 2.0];
+const REALS: &[f64] = &[0.0, -0.0, 1.0, 1.5, 2.0, 9_007_199_254_740_992.0];
 
 fn columns(collection: &str) -> &'static [&'static str] {
     match collection {
@@ -616,17 +684,21 @@ fn columns(collection: &str) -> &'static [&'static str] {
     }
 }
 
-/// A value of the column's type, or null.
-fn cell(column: &str) -> BoxedStrategy<Scalar> {
-    let value: BoxedStrategy<Scalar> = match column {
+/// A value of the column's type, never null: a literal of a pair cannot be null.
+fn value_of(column: &str) -> BoxedStrategy<Scalar> {
+    match column {
         "user" | "owner" | "name" => proptest::sample::select(texts()).prop_map(|value| text(&value)).boxed(),
         "project" => proptest::sample::select(id_pool(&["p1", "p2", "p3"])).prop_map(|value| text(&value)).boxed(),
         "parent" => proptest::sample::select(id_pool(&["n0", "n1", "n2", "c"])).prop_map(|value| text(&value)).boxed(),
         "level" | "rank" => (-1i64..3).prop_map(Scalar::Int).boxed(),
         "score" | "weight" => proptest::sample::select(REALS).prop_map(Scalar::Real).boxed(),
         _ => any::<bool>().prop_map(Scalar::Bool).boxed(),
-    };
-    prop_oneof![1 => Just(Scalar::Null), 2 => value].boxed()
+    }
+}
+
+/// A value of the column's type, or null.
+fn cell(column: &str) -> BoxedStrategy<Scalar> {
+    prop_oneof![1 => Just(Scalar::Null), 2 => value_of(column)].boxed()
 }
 
 /// A row of the collection: its id is set by the caller.
@@ -652,9 +724,9 @@ fn table(collection: &'static str, prefix: &'static str, rows: std::ops::RangeIn
     })
 }
 
+/// A literal of a pair or of a pure comparison: never null, which `RowRule::check` and `Expr::check` refuse.
 fn scalar() -> impl Strategy<Value = Scalar> {
     prop_oneof![
-        Just(Scalar::Null),
         any::<bool>().prop_map(Scalar::Bool),
         (-1i64..3).prop_map(Scalar::Int),
         proptest::sample::select(REALS).prop_map(Scalar::Real),
@@ -670,8 +742,14 @@ fn operand() -> impl Strategy<Value = Operand> {
         1 => Just(Operand::User(UserValue::Id)),
         1 => Just(Operand::User(UserValue::Role)),
         2 => scalar().prop_map(literal),
+        // whole numbers at and above 2^53, which a real column holds only as their nearest double
+        1 => proptest::sample::select(BIG_INTS).prop_map(|value| literal(Scalar::Int(value))),
     ]
 }
+
+/// 2^53, 2^53 + 1 (nearest double 2^53) and 2^53 + 3 (nearest double 2^53 + 4). Only pair literals: a pure
+/// condition with them is the subject of `expr_differential`.
+const BIG_INTS: &[i64] = &[9_007_199_254_740_992, 9_007_199_254_740_993, 9_007_199_254_740_995];
 
 /// The note column whose values come from the same pool as the column of `target`: a pair of the two
 /// is often true.
@@ -698,15 +776,18 @@ fn matching_pair(target: &'static str) -> impl Strategy<Value = (&'static str, O
         let user_id = u32::from(own == "owner");
         // an integer column against a real one, and the reverse: a guarded pair that is often true
         let (cross, numeric) = match own {
-            "rank" => ("weight", 2),
-            "weight" => ("rank", 2),
+            "rank" => ("weight", 4),
+            "weight" => ("rank", 4),
             _ => (own, 0),
         };
+        // a whole number at or above 2^53 against a real column: often equal to its 2^53 as the nearest double
+        let big = 2 * u32::from(own == "weight");
         prop_oneof![
             3 => Just(field(own)),
             numeric => Just(field(cross)),
-            2 => cell(column).prop_map(literal),
+            2 => value_of(column).prop_map(literal),
             user_id => Just(Operand::User(UserValue::Id)),
+            big => proptest::sample::select(BIG_INTS).prop_map(|value| literal(Scalar::Int(value))),
         ]
         .prop_map(move |operand| (column, operand))
     })
@@ -770,19 +851,32 @@ fn calling_user() -> impl Strategy<Value = User> {
     (proptest::sample::select(user_ids()), proptest::sample::select(roles())).prop_map(|(id, role)| user(&id, &role))
 }
 
-/// The documented equality: the crate's in-memory `eq` on two literals. The model shares only this with the implementation.
+/// The equality of a pair: null-safe. Two nulls are the same; else `eq` of the two literals by the two-valued
+/// evaluator of before the change (`support/two_valued.rs`), which is apart from the code under test: so
+/// `model_before` does not follow a change of `Expr::eval`.
 fn same(a: &Scalar, b: &Scalar, user: &User) -> bool {
-    eq(Expr::Value(a.clone()), Expr::Value(b.clone())).eval(&Row::new(), user)
+    match (a, b) {
+        (Scalar::Null, Scalar::Null) => true,
+        _ => two_valued::eval_two_valued(&eq(Expr::Value(a.clone()), Expr::Value(b.clone())), &Row::new(), user),
+    }
 }
 
 fn to_row(cells: &Cells) -> Row {
     cells.iter().map(|(name, value)| (name.clone(), Value::from(value.clone()))).collect()
 }
 
-/// The model: an exists scans the other table's rows in Rust.
-fn model(tree: &RuleTree, row: &Cells, tables: &BTreeMap<&str, &[Cells]>, user: &User) -> bool {
+/// The model: an exists scans the other table's rows in Rust. `None` is unknown. `condition` gives the value of
+/// a pure condition. An exists is never unknown, and its pairs are null-safe (`same`).
+fn model_with(
+    tree: &RuleTree,
+    row: &Cells,
+    tables: &BTreeMap<&str, &[Cells]>,
+    user: &User,
+    condition: &dyn Fn(&Expr, &Row, &User) -> Option<bool>,
+) -> Option<bool> {
+    let part = |item: &RuleTree| model_with(item, row, tables, user, condition);
     match tree {
-        RuleTree::Condition(expr) => expr.eval(&to_row(row), user),
+        RuleTree::Condition(expr) => condition(expr, &to_row(row), user),
         RuleTree::Exists(node) => {
             let operand = |operand: &Operand| match operand {
                 Operand::Field(name) => row.get(name).cloned().unwrap_or(Scalar::Null),
@@ -790,14 +884,58 @@ fn model(tree: &RuleTree, row: &Cells, tables: &BTreeMap<&str, &[Cells]>, user: 
                 Operand::User(UserValue::Role) => text(&user.role),
                 Operand::Value(value) => value.clone(),
             };
-            tables[node.collection.short()]
-                .iter()
-                .any(|other| node.pairs.iter().all(|(column, op)| same(other.get(column).unwrap_or(&Scalar::Null), &operand(op), user)))
+            // an integer literal against a real column is its nearest double (ties to even)
+            #[expect(clippy::cast_precision_loss, reason = "the nearest double is the rule")]
+            let paired = |column: &str, op: &Operand| match op {
+                Operand::Value(Scalar::Int(int)) if REAL_COLUMNS.contains(&column) => Scalar::Real(*int as f64),
+                _ => operand(op),
+            };
+            Some(tables[node.collection.short()].iter().any(|other| {
+                node.pairs.iter().all(|(column, op)| same(other.get(column).unwrap_or(&Scalar::Null), &paired(column, op), user))
+            }))
         }
-        RuleTree::And(items) => items.iter().all(|item| model(item, row, tables, user)),
-        RuleTree::Or(items) => items.iter().any(|item| model(item, row, tables, user)),
-        RuleTree::Not(inner) => !model(inner, row, tables, user),
+        RuleTree::And(items) => {
+            let parts: Vec<_> = items.iter().map(part).collect();
+            if parts.contains(&Some(false)) {
+                Some(false)
+            } else if parts.contains(&None) {
+                None
+            } else {
+                Some(true)
+            }
+        }
+        RuleTree::Or(items) => {
+            let parts: Vec<_> = items.iter().map(part).collect();
+            if parts.contains(&Some(true)) {
+                Some(true)
+            } else if parts.contains(&None) {
+                None
+            } else {
+                Some(false)
+            }
+        }
+        RuleTree::Not(inner) => part(inner).map(|value| !value),
     }
+}
+
+/// The three values of a pure condition, read through the public `eval`.
+fn truth(expr: &Expr, row: &Row, user: &User) -> Option<bool> {
+    match (expr.eval(row, user), Expr::Not(Box::new(expr.clone())).eval(row, user)) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        (false, false) => None,
+        (true, true) => panic!("a condition and its negation are both true: {expr:?}"),
+    }
+}
+
+/// The rule's value with three-valued conditions: what the server gives now.
+fn model(tree: &RuleTree, row: &Cells, tables: &BTreeMap<&str, &[Cells]>, user: &User) -> Option<bool> {
+    model_with(tree, row, tables, user, &truth)
+}
+
+/// The rule's value before the change: two-valued conditions, and the same exists.
+fn model_before(tree: &RuleTree, row: &Cells, tables: &BTreeMap<&str, &[Cells]>, user: &User) -> bool {
+    model_with(tree, row, tables, user, &|expr, row, user| Some(two_valued::eval_two_valued(expr, row, user))) == Some(true)
 }
 
 fn store(conn: &Connection, collection: &str, table: &[Cells]) {
@@ -834,7 +972,7 @@ proptest! {
         let tables = BTreeMap::from([("members", members.as_slice()), ("notes", notes.as_slice()), ("projects", projects.as_slice())]);
         let expected: Vec<String> = notes
             .iter()
-            .filter(|row| model(&tree, row, &tables, &user))
+            .filter(|row| model(&tree, row, &tables, &user) == Some(true))
             .map(|row| match &row["id"] { Scalar::Text(id) => id.clone(), other => panic!("{other:?}") })
             .collect();
         prop_assert_eq!(matching(&conn, &schema, &rule, &user), expected, "tree: {:?}", tree);
@@ -855,13 +993,13 @@ proptest! {
         let rule = rule(tree.clone());
         let mut cells = BTreeMap::from([("id".to_string(), text(&test_id("c")))]);
         cells.extend(NOTE_COLUMNS[1..].iter().map(ToString::to_string).zip(new));
-        let before = candidate(&conn, &schema, &rule, &user, &to_row(&cells));
+        let before = candidate_truth(&conn, &schema, &rule, &user, &to_row(&cells));
         store(&conn, "notes", std::slice::from_ref(&cells));
         let (condition, params) = rule.to_sql(&schema, &name("notes"), &user);
         let sql = format!("SELECT {condition} FROM \"{}\" AS r WHERE r.\"id\" = ?", name("notes").table());
         let bound = params.iter().cloned().chain([text(&test_id("c"))]);
-        let stored: i64 = conn.query_row(&sql, rusqlite::params_from_iter(bound), |r| r.get(0)).unwrap();
-        prop_assert_eq!(before, stored == 1, "tree: {:?}", tree);
+        let stored: Option<i64> = conn.query_row(&sql, rusqlite::params_from_iter(bound), |r| r.get(0)).unwrap();
+        prop_assert_eq!(before, sql_truth(stored, &condition), "tree: {:?}", tree);
         let tables = BTreeMap::from([("members", members.as_slice()), ("notes", notes.as_slice()), ("projects", projects.as_slice())]);
         prop_assert_eq!(before, model(&tree, &cells, &tables, &user), "tree: {:?}", tree);
     }
@@ -882,10 +1020,180 @@ proptest! {
         let rule = rule(tree.clone());
         let mut cells = BTreeMap::from([("id".to_string(), text(&test_id("c")))]);
         cells.extend(NOTE_COLUMNS[1..].iter().map(ToString::to_string).zip(new));
-        let answer = candidate(&conn, &schema, &rule, &user, &to_row(&cells));
+        let answer = candidate_truth(&conn, &schema, &rule, &user, &to_row(&cells));
         let tables = BTreeMap::from([("members", members.as_slice()), ("notes", notes.as_slice()), ("projects", projects.as_slice())]);
         prop_assert_eq!(answer, model(&tree, &cells, &tables, &user), "tree: {:?}, row: {:?}", tree, cells);
     }
+
+    /// Spec 3.3 for a row rule with `_exists`, and with `_not` over `_exists`: each note that the rule lets the
+    /// user read now, it let the user read before. So does the candidate form, for a new row, and for a stored row
+    /// with its own id left out (the two checks of an update): an exists on `notes`, the rule's own collection, is
+    /// the bookings shape, and it then sees only the other notes.
+    #[test]
+    fn a_rule_with_exists_never_allows_more(
+        tree in rule_tree(&["members", "notes", "projects"]),
+        user in calling_user(),
+        members in table("members", "m", 0..=4),
+        notes in table("notes", "n", 1..=4),
+        projects in table("projects", "p", 0..=2),
+        new in cells("notes"),
+    ) {
+        let (schema, conn) = populated(&members, &notes, &projects);
+        let rule = rule(tree.clone());
+        let tables = BTreeMap::from([("members", members.as_slice()), ("notes", notes.as_slice()), ("projects", projects.as_slice())]);
+        let allowed_before: Vec<String> = notes
+            .iter()
+            .filter(|row| model_before(&tree, row, &tables, &user))
+            .map(|row| match &row["id"] { Scalar::Text(id) => id.clone(), other => panic!("{other:?}") })
+            .collect();
+        for id in matching(&conn, &schema, &rule, &user) {
+            prop_assert!(allowed_before.contains(&id), "allowed only after the change: {} by {:?}", id, tree);
+        }
+        let mut cells = BTreeMap::from([("id".to_string(), text(&test_id("c")))]);
+        cells.extend(NOTE_COLUMNS[1..].iter().map(ToString::to_string).zip(new));
+        if candidate(&conn, &schema, &rule, &user, &to_row(&cells)) {
+            prop_assert!(model_before(&tree, &cells, &tables, &user), "a new row allowed only after the change: {:?}", tree);
+        }
+        for row in &notes {
+            let others: Vec<Cells> = notes.iter().filter(|other| other["id"] != row["id"]).cloned().collect();
+            let without = BTreeMap::from([("members", members.as_slice()), ("notes", others.as_slice()), ("projects", projects.as_slice())]);
+            let now = excluded_truth(&conn, &schema, &rule, &user, row);
+            prop_assert_eq!(now, model(&tree, row, &without, &user), "tree: {:?}, row: {:?}", tree, row);
+            if now == Some(true) {
+                prop_assert!(model_before(&tree, row, &without, &user), "an update allowed only after the change: {:?}", tree);
+            }
+        }
+    }
+}
+
+/// The rule's candidate SQL for the stored note `row` with its own id left out, as the two checks of an update
+/// run it: true, false or unknown (`None`).
+fn excluded_truth(conn: &Connection, schema: &Schema, rule: &RowRule, user: &User, row: &Cells) -> Option<bool> {
+    let Some(Scalar::Text(id)) = row.get("id") else { panic!("a stored note has a text id: {row:?}") };
+    let id = ferrobase_data::RowId::from(id.as_str());
+    let (condition, params) = rule.to_candidate_sql(schema, &notes(), user, &to_row(row), Some(&id));
+    let value: Option<i64> =
+        conn.query_row(&format!("SELECT {condition}"), rusqlite::params_from_iter(params.iter()), |r| r.get(0)).unwrap();
+    sql_truth(value, &condition)
+}
+
+/// True when an exists of `tree` reads `notes`, the rule's own collection.
+fn has_self_exists(tree: &RuleTree) -> bool {
+    exists_of(tree).iter().any(|node| node.collection.short() == "notes")
+}
+
+/// True when a `Not` of `tree` has an `Exists` below it.
+fn has_not_over_exists(tree: &RuleTree) -> bool {
+    match tree {
+        RuleTree::Condition(_) | RuleTree::Exists(_) => false,
+        RuleTree::And(items) | RuleTree::Or(items) => items.iter().any(has_not_over_exists),
+        RuleTree::Not(inner) => !exists_of(inner).is_empty(),
+    }
+}
+
+/// True when a pair of an exists of `tree` compares a null field of `row` with a null column of a row of the
+/// other table: the null-safe match that the pair keeps.
+fn has_null_pair(tree: &RuleTree, row: &Cells, tables: &BTreeMap<&str, &[Cells]>) -> bool {
+    exists_of(tree).iter().any(|node| {
+        node.pairs.iter().any(|(column, operand)| {
+            let Operand::Field(name) = operand else { return false };
+            row.get(name).is_none_or(|value| *value == Scalar::Null)
+                && tables[node.collection.short()].iter().any(|other| other.get(column).is_none_or(|value| *value == Scalar::Null))
+        })
+    })
+}
+
+/// The draws of `a_rule_with_exists_never_allows_more` reach the cases of spec 3.3: `_not` over `_exists`, a
+/// pair whose two values are null, a rule that is unknown now and was true before, an exists on the rule's own
+/// collection, and a stored row whose result changes when its own id is left out (the update checks).
+#[test]
+fn the_exists_proof_reaches_not_over_exists_and_null_pairs() {
+    use proptest::strategy::ValueTree;
+    let mut runner = proptest::test_runner::TestRunner::deterministic();
+    let strategy = (
+        rule_tree(&["members", "notes", "projects"]),
+        calling_user(),
+        table("members", "m", 0..=4),
+        table("notes", "n", 1..=4),
+        table("projects", "p", 0..=2),
+    );
+    let (mut negated, mut null_pairs, mut lost, mut own, mut excluded) = (0_usize, 0_usize, 0_usize, 0_usize, 0_usize);
+    for _ in 0..500 {
+        let (tree, user, members, notes, projects) = strategy.new_tree(&mut runner).unwrap().current();
+        let tables = BTreeMap::from([("members", members.as_slice()), ("notes", notes.as_slice()), ("projects", projects.as_slice())]);
+        negated += usize::from(has_not_over_exists(&tree));
+        null_pairs += usize::from(notes.iter().any(|row| has_null_pair(&tree, row, &tables)));
+        lost +=
+            usize::from(notes.iter().any(|row| model(&tree, row, &tables, &user).is_none() && model_before(&tree, row, &tables, &user)));
+        own += usize::from(has_self_exists(&tree));
+        excluded += usize::from(notes.iter().any(|row| {
+            let others: Vec<Cells> = notes.iter().filter(|other| other["id"] != row["id"]).cloned().collect();
+            let without =
+                BTreeMap::from([("members", members.as_slice()), ("notes", others.as_slice()), ("projects", projects.as_slice())]);
+            model(&tree, row, &without, &user) != model(&tree, row, &tables, &user)
+        }));
+    }
+    eprintln!(
+        "in 500 draws: {negated} with not over exists, {null_pairs} with a null pair, {lost} unknown now and true before, \
+         {own} with an exists on notes, {excluded} where leaving the row out changes the result"
+    );
+    assert!(
+        negated >= 10 && null_pairs >= 10 && lost >= 10 && own >= 50 && excluded >= 10,
+        "{negated} not over exists, {null_pairs} null pairs, {lost} lost, {own} own, {excluded} excluded"
+    );
+}
+
+/// The bookings example of spec 3.3: the create rule "no stored row has the same room and hour", as
+/// `not(exists(members, _on {project, level}))` with `project` as the room and `level` (`rank` of the note) as
+/// the hour. A stored row with a null hour denies a second row with the same room and a null hour, before
+/// the change and after it: a pair stays null-safe.
+#[test]
+fn bookings_with_a_null_hour_stay_denied() {
+    let free = RuleTree::Not(Box::new(exists("members", vec![("project", field("project")), ("level", field("rank"))])));
+    let stored = BTreeMap::from([
+        ("id".to_string(), text(&test_id("m1"))),
+        ("project".to_string(), text(&test_id("p1"))),
+        ("level".to_string(), Scalar::Null),
+    ]);
+    let members = vec![stored];
+    let (schema, conn) = populated(&members, &[], &[]);
+    let tables = BTreeMap::from([("members", members.as_slice()), ("notes", &[][..]), ("projects", &[][..])]);
+    let booking = |rank: Scalar| {
+        BTreeMap::from([("id".to_string(), text(&test_id("c"))), ("project".to_string(), text(&test_id("p1"))), ("rank".to_string(), rank)])
+    };
+    let same_hour = booking(Scalar::Null);
+    assert!(!candidate(&conn, &schema, &rule(free.clone()), &alice(), &to_row(&same_hour)), "denied after the change");
+    assert!(!model_before(&free, &same_hour, &tables, &alice()), "denied before the change");
+    let other_hour = booking(Scalar::Int(2));
+    assert!(candidate(&conn, &schema, &rule(free.clone()), &alice(), &to_row(&other_hour)));
+    assert!(model_before(&free, &other_hour, &tables, &alice()));
+}
+
+/// The ban list of spec section 9: the read rule "the user has no ban for the note's project", as
+/// `not(exists(members, _on {user, project}))`. A ban with a null project denies the note with a null project,
+/// before the change and after it.
+#[test]
+fn a_ban_with_a_null_pair_value_denies_before_and_after() {
+    let not_banned =
+        RuleTree::Not(Box::new(exists("members", vec![("user", Operand::User(UserValue::Id)), ("project", field("project"))])));
+    let ban = BTreeMap::from([
+        ("id".to_string(), text(&test_id("m1"))),
+        ("user".to_string(), text(&test_id("alice"))),
+        ("project".to_string(), Scalar::Null),
+    ]);
+    let note = |id: &str, project: Scalar| BTreeMap::from([("id".to_string(), text(&test_id(id))), ("project".to_string(), project)]);
+    let (null_note, p1_note) = (note("n1", Scalar::Null), note("n2", text(&test_id("p1"))));
+    let members = vec![ban];
+    let notes = vec![null_note.clone(), p1_note.clone()];
+    let (schema, conn) = populated(&members, &notes, &[]);
+    let tables = BTreeMap::from([("members", members.as_slice()), ("notes", notes.as_slice()), ("projects", &[][..])]);
+    let banned = rule(not_banned.clone());
+    assert_eq!(matching(&conn, &schema, &banned, &alice()), ids(&["n2"]));
+    assert!(!model_before(&not_banned, &null_note, &tables, &alice()), "denied before the change");
+    assert!(model_before(&not_banned, &p1_note, &tables, &alice()));
+    let mut both = ids(&["n1", "n2"]);
+    both.sort();
+    assert_eq!(matching(&conn, &schema, &banned, &user(&test_id("bob"), "member")), both);
 }
 
 /// A candidate row of the collection whose values are, for a quarter of the fields, any scalar: often
@@ -945,7 +1253,7 @@ fn the_differential_strategy_makes_an_exists_true_and_false_often() {
         let tables = BTreeMap::from([("members", members.as_slice()), ("notes", notes.as_slice()), ("projects", projects.as_slice())]);
         for node in exists_of(&tree) {
             for row in &notes {
-                if model(&RuleTree::Exists(node.clone()), row, &tables, &user) {
+                if model(&RuleTree::Exists(node.clone()), row, &tables, &user) == Some(true) {
                     yes += 1;
                 } else {
                     no += 1;

@@ -253,7 +253,7 @@ async fn dev_users_are_added_once_and_a_hello_by_a_user_that_is_not_in_users_is_
     // The create rule needs the owner to be the caller, so a note of a user that is not in `users` cannot
     // be written any more: the hello of that user is refused.
     let mut carol = Client::connect_raw(server.port()).await;
-    carol.send(json!({"t": "hello", "protocol": 4, "userId": test_id("carol")})).await;
+    carol.send(json!({"t": "hello", "protocol": 5, "userId": test_id("carol")})).await;
     assert_eq!(carol.next().await["code"], "unknown_user");
     drop((alice, carol, server));
     // A second start with the same users adds none and keeps the note.
@@ -1024,7 +1024,7 @@ fn serve_starts_with_no_cache_when_the_cache_place_is_refused() {
 /// The `ready` of a `hello` from alice.
 async fn ready_of_alice(server: &Server) -> serde_json::Value {
     let mut client = Client::connect_raw(server.port()).await;
-    client.send(json!({"t": "hello", "protocol": 4, "userId": test_id("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 5, "userId": test_id("alice")})).await;
     let ready = client.next().await;
     assert_eq!(ready["t"], "ready", "{ready}");
     ready
@@ -1120,7 +1120,7 @@ async fn the_connection_limits_of_the_flags_are_in_force_and_ready_tells_the_fra
     assert_eq!(ready["limits"]["writeKeyRetentionSeconds"], 7 * 24 * 3600);
     let _a2 = Client::connect(port, &test_id("alice")).await;
     let mut a3 = Client::connect_raw(port).await;
-    a3.send(json!({"t": "hello", "protocol": 4, "userId": test_id("alice")})).await;
+    a3.send(json!({"t": "hello", "protocol": 5, "userId": test_id("alice")})).await;
     assert_eq!(a3.next().await["code"], "too_many_connections");
     assert_eq!(a3.read_close().await.map(|(code, _)| code), Some(1013));
     drop(a3);

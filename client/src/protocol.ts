@@ -9,9 +9,10 @@ import type { Condition } from './wire.ts'
  * spec section 5 (`{"owner": {"_eq": "x"}}`); the server reads no other form. Version 3 also has expand
  * (the `expand` of `sub`). Version 4 adds key subscriptions (a `sub` with `keys`, the `keys` message and its
  * `keyed` answer, the `n` of an error that answers a `keys`), puts `expanded` on `delta`, `change` and `keyed`,
- * and removes `cap` and the `path` of `change` (2b spec section 8).
+ * and removes `cap` and the `path` of `change` (2b spec section 8). Version 5 reads a `where` with three
+ * values: a comparison with a field that is null is unknown, and `_is_null` is the only test for null.
  */
-export const PROTOCOL_VERSION = 4
+export const PROTOCOL_VERSION = 5
 
 export type Scalar = string | number | boolean | null
 /** The value of a `json` field: any value that JSON can carry. */
@@ -37,6 +38,8 @@ export type Expr =
     | { and: Expr[] }
     | { or: Expr[] }
     | { not: Expr }
+    /** The operand is null: true or false, never unknown. */
+    | { isNull: Expr }
 
 /**
  * One term of the order of an ordered `sub`: a field (`id` or a field of the collection), its
@@ -276,7 +279,8 @@ export class FerrobaseError extends Error {
      * A `ServerErrorCode`, or a code of the client: `offline`, `unknown_outcome`, `frame_too_large` (a write
      * or a `where` whose frame is larger than the server takes, which `ready.limits.maxFrameBytes` tells),
      * `unsupported_expression`
-     * (a `where` that the adapter cannot send), `unsupported_order` (an order that the adapter cannot
+     * (a `where` that the adapter cannot send), `kind_mismatch` (a `where` that compares values of two kinds: text,
+     * number, boolean), `unsupported_order` (an order that the adapter cannot
      * send: a term that is not one field, a `locale` or `custom` text order, or more than 1000 rows),
      * `unregistered_collection` (an expand path names a collection that is not registered with
      * `createFerrobaseCollection` on the connection), `invalid_expand` also from the client (a

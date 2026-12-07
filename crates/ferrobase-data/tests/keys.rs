@@ -19,7 +19,7 @@ const ALL: &str = r#""create": {}, "update": {}, "delete": {}"#;
 fn schema_json() -> String {
     format!(
         r#"{{
-        "formatVersion": 3,
+        "formatVersion": 4,
         "collections": {{
             "teams": {{
                 "fields": {{ "name": {{ "type": "text", "required": false }} }},

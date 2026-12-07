@@ -5,7 +5,8 @@
 //! reading the canonical form gives the same tree back.
 //!
 //! The reader refuses what has no meaning in the grammar (an unknown key, a wrong kind of value, `null`
-//! as an operand of a comparison, a duplicate key). The input is read from text into `Json`, never from a
+//! as an operand of a comparison, in a list of `_in` or `_nin`, or in a pair of `_on`, a duplicate key).
+//! An is-null test is `_is_null`, which reads as `Expr::IsNull`. The input is read from text into `Json`, never from a
 //! `serde_json::Value`: a `Value` keeps only the last entry of a duplicate key, so the reader could not see it. The limits that need the schema or the whole tree
 //! (`MAX_NODES`, the fields of the collection, `MAX_EXISTS`) stay with `Expr::check` and `RowRule::check`.
 //! A message names a key (a field or an operator), never a literal of the input.
@@ -19,7 +20,7 @@ use serde::{
 use crate::{
     expr::{Expr, MAX_LITERALS, USER_KEYS},
     names::{CollectionName, short_name_ok},
-    rule::{Exists, MAX_PAIRS, Operand, Resolve, RuleTree, UserValue},
+    rule::{Exists, MAX_PAIRS, NULL_PAIR, Operand, Resolve, RuleTree, UserValue},
     scalar::Scalar,
 };
 
@@ -286,8 +287,8 @@ fn read_operator(left: &Expr, operator: &str, value: &Json) -> Result<Expr, Stri
             Ok(if operator == "_in" { in_list } else { Expr::Not(Box::new(in_list)) })
         }
         "_is_null" => match value {
-            Json::Literal(Scalar::Bool(true)) => Ok(Expr::Eq(left_box(), Box::new(Expr::Value(Scalar::Null)))),
-            Json::Literal(Scalar::Bool(false)) => Ok(Expr::Ne(left_box(), Box::new(Expr::Value(Scalar::Null)))),
+            Json::Literal(Scalar::Bool(true)) => Ok(Expr::IsNull(left_box())),
+            Json::Literal(Scalar::Bool(false)) => Ok(Expr::Not(Box::new(Expr::IsNull(left_box())))),
             _ => Err(r#""_is_null" takes true or false"#.into()),
         },
         _ if NOT_SUPPORTED.contains(&operator) => Err(format!("{} is not supported", shown_key(operator))),
@@ -295,14 +296,21 @@ fn read_operator(left: &Expr, operator: &str, value: &Json) -> Result<Expr, Stri
     }
 }
 
-/// The list of `_in` or `_nin`: literals, `null` among them, at most `MAX_LITERALS`.
+/// The list of `_in` or `_nin`: literals, no `null`, at most `MAX_LITERALS`.
 fn read_literals(operator: &str, value: &Json) -> Result<Vec<Scalar>, String> {
     let message = || format!("{} takes a list of literals", shown_key(operator));
     let Json::List(items) = value else { return Err(message()) };
     if items.len() > MAX_LITERALS {
         return Err(format!("{} takes at most {MAX_LITERALS} literals", shown_key(operator)));
     }
-    items.iter().map(|item| if let Json::Literal(literal) = item { Ok(literal.clone()) } else { Err(message()) }).collect()
+    items
+        .iter()
+        .map(|item| match item {
+            Json::Literal(Scalar::Null) => Err(r#"a list cannot hold null: use "_is_null""#.to_string()),
+            Json::Literal(literal) => Ok(literal.clone()),
+            _ => Err(message()),
+        })
+        .collect()
 }
 
 /// A literal (`null` too: each caller decides about it), `{"_field": name}` or `{"_user": "id" | "role"}`.
@@ -351,6 +359,7 @@ fn read_exists(value: &Json, resolve: &dyn Fn(&str) -> Result<CollectionName, St
             Expr::Field(name) => Operand::Field(name),
             Expr::User(name) if name == "id" => Operand::User(UserValue::Id),
             Expr::User(_) => Operand::User(UserValue::Role),
+            Expr::Value(Scalar::Null) => return Err(NULL_PAIR.into()),
             Expr::Value(literal) => Operand::Value(literal),
             _ => return Err(OPERAND.into()),
         };
@@ -363,11 +372,11 @@ fn read_exists(value: &Json, resolve: &dyn Fn(&str) -> Result<CollectionName, St
 ///
 /// # Errors
 ///
-/// A comparison of two literals, an ordering with a null literal, a masked operand, a real that is not
-/// finite, or a tree that
+/// A comparison of two literals, a comparison with a null literal, a list with null, a masked operand,
+/// a real that is not finite, or a tree that
 /// `Expr::check_shape` would refuse (an operand that is a condition, a condition that is an operand,
-/// an `In` whose first part is not a field, a user value other than `id` and `role`, a field name that
-/// does not match `^[a-z][a-z0-9_]*$`).
+/// an `In` whose first part is not a field, an `IsNull` of a literal or a condition, a user value other
+/// than `id` and `role`, a field name that does not match `^[a-z][a-z0-9_]*$`).
 pub fn write_condition(expr: &Expr) -> Result<serde_json::Value, String> {
     let list = |items: &[Expr]| items.iter().map(write_condition).collect::<Result<Vec<_>, _>>();
     match expr {
@@ -376,9 +385,11 @@ pub fn write_condition(expr: &Expr) -> Result<serde_json::Value, String> {
         Expr::Or(items) => Ok(serde_json::json!({ "_or": list(items)? })),
         Expr::Not(inner) => match &**inner {
             Expr::In(left, literals) => write_in(left, literals, "_nin"),
+            Expr::IsNull(operand) => write_is_null(operand, false),
             _ => Ok(serde_json::json!({ "_not": write_condition(inner)? })),
         },
         Expr::In(left, literals) => write_in(left, literals, "_in"),
+        Expr::IsNull(operand) => write_is_null(operand, true),
         Expr::Eq(a, b) => write_comparison(a, b, "_eq", "_eq"),
         Expr::Ne(a, b) => write_comparison(a, b, "_neq", "_neq"),
         Expr::Lt(a, b) => write_comparison(a, b, "_lt", "_gt"),
@@ -413,7 +424,21 @@ fn write_entry(left: &Expr, operator: &str, value: serde_json::Value) -> Result<
     }
 }
 
+/// `{left: {"_is_null": value}}`; the operand is a field or a user value.
+fn write_is_null(operand: &Expr, value: bool) -> Result<serde_json::Value, String> {
+    match operand {
+        Expr::Masked { .. } => Err(MASKED.into()),
+        Expr::Field(name) if !short_name_ok(name) => Err(NOT_VALID.into()),
+        Expr::User(key) if !USER_KEYS.contains(&key.as_str()) => Err(NOT_VALID.into()),
+        Expr::Field(_) | Expr::User(_) => write_entry(operand, "_is_null", serde_json::Value::Bool(value)),
+        _ => Err(NOT_VALID.into()),
+    }
+}
+
 fn write_in(left: &Expr, literals: &[Scalar], operator: &str) -> Result<serde_json::Value, String> {
+    if literals.iter().any(|literal| matches!(literal, Scalar::Null)) {
+        return Err("a list with null has no JSON form".into());
+    }
     match left {
         Expr::Masked { .. } => Err(MASKED.into()),
         Expr::Field(name) if short_name_ok(name) => {
@@ -449,12 +474,10 @@ fn write_comparison(a: &Expr, b: &Expr, operator: &str, turned: &str) -> Result<
         (Expr::Field(_), _) | (Expr::User(_), Expr::User(_) | Expr::Value(_)) => (a, b, operator),
         _ => (b, a, turned),
     };
-    match (right, operator) {
-        (Expr::Value(Scalar::Null), "_eq") => write_entry(left, "_is_null", serde_json::Value::Bool(true)),
-        (Expr::Value(Scalar::Null), "_neq") => write_entry(left, "_is_null", serde_json::Value::Bool(false)),
-        (Expr::Value(Scalar::Null), _) => Err("an ordering with null has no JSON form".into()),
-        _ => write_entry(left, operator, write_operand(right)?),
+    if matches!(right, Expr::Value(Scalar::Null)) {
+        return Err("a comparison with null has no JSON form".into());
     }
+    write_entry(left, operator, write_operand(right)?)
 }
 
 #[cfg(test)]
@@ -524,7 +547,9 @@ mod tests {
         let expected = exists(vec![("project", Operand::Field("project".into())), ("user", Operand::User(UserValue::Id))]);
         assert_eq!(rule(text), Ok(expected.clone()));
         let null = rule(r#"{"_exists":{"_on":{"kind":null,"role":{"_user":"role"}},"_collection":"members"}}"#);
-        assert_eq!(null, Ok(exists(vec![("kind", Operand::Value(Scalar::Null)), ("role", Operand::User(UserValue::Role))])));
+        assert_eq!(null, Err(r#"a pair of "_on" cannot hold a null literal: compare with a field of the row or a user value"#.to_string()));
+        let kind = rule(r#"{"_exists":{"_on":{"kind":1,"role":{"_user":"role"}},"_collection":"members"}}"#);
+        assert_eq!(kind, Ok(exists(vec![("kind", Operand::Value(Scalar::Int(1))), ("role", Operand::User(UserValue::Role))])));
         let either = format!(r#"{{"_or":[{{"owner":{{"_eq":{{"_user":"id"}}}}}},{text}]}}"#);
         let owner = Expr::Eq(Box::new(Expr::Field("owner".into())), Box::new(Expr::User("id".into())));
         assert_eq!(rule(&either), Ok(RuleTree::Or(vec![RuleTree::Condition(owner.clone()), expected.clone()])));
@@ -577,7 +602,7 @@ mod tests {
         let comparison = |name: &str, value: Scalar| Expr::Eq(Box::new(Expr::Field(name.into())), Box::new(Expr::Value(value)));
         let expected = Expr::And(vec![
             Expr::Not(Box::new(Expr::Or(vec![comparison("a", Scalar::Int(1)), Expr::And(vec![comparison("b", Scalar::Int(2))])]))),
-            comparison("c", Scalar::Null),
+            Expr::IsNull(Box::new(Expr::Field("c".into()))),
         ]);
         assert_eq!(expr, expected);
         assert_eq!(tree.to_expr(), Some(expected));

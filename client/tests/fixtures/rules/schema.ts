@@ -1,6 +1,6 @@
 // A package of the client tests' own app (tests/global-setup.ts copies it into the copy of the
 // example as `packages/rules`): one collection for each rule form of part 1b, used by tests/rules.test.ts.
-import { and, collection, defineSchema, enumOf, eq, exists, inList, int, or, relation, text, user } from '@ferrobase/client/schema'
+import { and, bool, collection, defineSchema, enumOf, eq, exists, inList, int, isNull, not, or, relation, text, user } from '@ferrobase/client/schema'
 
 const isAdmin = () => eq(user.role, 'admin')
 
@@ -78,4 +78,16 @@ const tickets = collection({
     },
 })
 
-export default defineSchema({ projects, members, tasks, reports, staff, tickets })
+// A row of `locks` is updated only when it is not locked: `not(eq(locked, true))` is unknown when `locked` is
+// null, so the update is denied (section 4 of the null design). `locks2` has the rewritten rule, which allows it.
+const locks = collection({
+    fields: { locked: bool(), title: text() },
+    rules: { read: () => and(), create: () => and(), update: (row) => not(eq(row.locked, true)), delete: () => and() },
+})
+
+const locks2 = collection({
+    fields: { locked: bool(), title: text() },
+    rules: { read: () => and(), create: () => and(), update: (row) => or(isNull(row.locked), eq(row.locked, false)), delete: () => and() },
+})
+
+export default defineSchema({ projects, members, tasks, reports, staff, tickets, locks, locks2 })

@@ -17,7 +17,7 @@ import type { Condition } from '../src/wire.ts'
 import { coreSchema } from '../src/schema.ts'
 import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
 import schema from './fixtures/expand/schema.ts'
-import { nameOf, testId, untilChanged, waitFor } from './helpers.ts'
+import { mounted, nameOf, testId, untilChanged, waitFor } from './helpers.ts'
 import { FrameGate } from './frame-gate.ts'
 import { Gate } from './sockets.ts'
 import { startServer, type TestServer } from './server.ts'
@@ -2032,6 +2032,36 @@ describe('expand on a fake socket', () => {
             watch.unsubscribe()
         })
 
+        it('and(w, inArray) checks w as a plain load does: a comparison of two kinds or an unknown field fails at 2 and at 101 values, and sends nothing', async () => {
+            const s = setup()
+            const watch = s.comments.subscribeChanges(() => {}, { includeInitialState: false })
+            const few = [testId('n1'), testId('n2')]
+            const many = Array.from({ length: 101 }, (_, index) => testId(`n${index}`))
+            const twoKinds = new IR.Func('gt', [new IR.PropRef(['body']), new IR.Value(0)])
+            const unknown = new IR.Func('eq', [new IR.PropRef(['missing']), new IR.Value('x')])
+            const outcomes: string[] = []
+            for (const [w, list] of [
+                [twoKinds, few],
+                [twoKinds, many],
+                [unknown, few],
+                [unknown, many],
+            ] as const) {
+                const result = s.comments._sync.loadSubset({ where: new IR.Func('and', [w, inArray('note', list)]) })
+                const error = await Promise.resolve(result).then(
+                    () => null,
+                    (failure: unknown) => failure
+                )
+                outcomes.push(error instanceof FerrobaseError ? `${error.code}: ${error.message.slice(0, 60)}` : String(error))
+            }
+            await tick()
+            expect(outcomes.map((outcome) => outcome.split(':')[0])).toEqual(['kind_mismatch', 'kind_mismatch', 'unsupported_expression', 'unsupported_expression'])
+            // The same error at both sizes of the list.
+            expect(outcomes[0]).toBe(outcomes[1])
+            expect(outcomes[2]).toBe(outcomes[3])
+            expect(s.subs()).toEqual([])
+            watch.unsubscribe()
+        })
+
         it('an inArray on a field that is not a key field (no index) is a plain sub', async () => {
             const s = setup()
             const watch = s.notes.subscribeChanges(() => {}, { includeInitialState: false })
@@ -2162,7 +2192,7 @@ describe('expand against the real server', () => {
         const writer = open('bob')
         await seed(writer)
         const alice = open('alice')
-        const query = createLiveQueryCollection((q) => q.from({ note: alice.notes.fetchRelations('author', 'comments_via_note', 'comments_via_note.author') }))
+        const query = mounted(createLiveQueryCollection((q) => q.from({ note: alice.notes.fetchRelations('author', 'comments_via_note', 'comments_via_note.author') })))
         await query.preload()
         expect(ids(query)).toEqual([testId('n1'), testId('n2')])
         expect(ids(alice.authors)).toEqual([testId('ann'), testId('bo')])
@@ -2218,15 +2248,17 @@ describe('expand against the real server', () => {
         const writer = open('bob')
         await seed(writer)
         const alice = open('alice')
-        const query = createLiveQueryCollection((q) =>
-            q
-                .from({ note: alice.notes.fetchRelations('author', 'comments_via_note') })
-                .join({ author: alice.authors }, ({ note, author }) => eq(note.author, author.id), 'left')
-                .select(({ note, author }) => ({
-                    id: note.id,
-                    name: author?.name,
-                    comments: toArray(q.from({ comment: alice.comments }).where(({ comment }) => eq(comment.note, note.id))),
-                }))
+        const query = mounted(
+            createLiveQueryCollection((q) =>
+                q
+                    .from({ note: alice.notes.fetchRelations('author', 'comments_via_note') })
+                    .join({ author: alice.authors }, ({ note, author }) => eq(note.author, author.id), 'left')
+                    .select(({ note, author }) => ({
+                        id: note.id,
+                        name: author?.name,
+                        comments: toArray(q.from({ comment: alice.comments }).where(({ comment }) => eq(comment.note, note.id))),
+                    }))
+            )
         )
         await query.preload()
         const shown = () => Object.fromEntries([...query.toArray].map((row) => [nameOf(row.id), [row.name ?? null, row.comments.map((c) => nameOf(c.id)).sort()]]))
@@ -2251,14 +2283,16 @@ describe('expand against the real server', () => {
         const writer = open('bob')
         await seed(writer)
         const alice = open('alice')
-        const first = createLiveQueryCollection((q) => q.from({ note: alice.notes.fetchRelations('author') }).where(({ note }) => eq(note.title, 'one')))
+        const first = mounted(createLiveQueryCollection((q) => q.from({ note: alice.notes.fetchRelations('author') }).where(({ note }) => eq(note.title, 'one'))))
         await first.preload()
-        const second = createLiveQueryCollection((q) =>
-            q
-                .from({ note: alice.notes })
-                .where(({ note }) => eq(note.author, testId('ann')))
-                .join({ author: alice.authors }, ({ note, author }) => eq(note.author, author.id), 'left')
-                .select(({ note, author }) => ({ id: note.id, name: author?.name }))
+        const second = mounted(
+            createLiveQueryCollection((q) =>
+                q
+                    .from({ note: alice.notes })
+                    .where(({ note }) => eq(note.author, testId('ann')))
+                    .join({ author: alice.authors }, ({ note, author }) => eq(note.author, author.id), 'left')
+                    .select(({ note, author }) => ({ id: note.id, name: author?.name }))
+            )
         )
         await second.preload()
         await waitFor(() => second.toArray[0]?.name === 'Ann', 'n1 with Ann')
@@ -2334,7 +2368,7 @@ describe('expand against the real server', () => {
         await seed(writer)
         const gate = new Gate()
         const alice = open('alice', gate)
-        const query = createLiveQueryCollection((q) => q.from({ note: alice.notes.fetchRelations('author', 'comments_via_note', 'comments_via_note.author') }))
+        const query = mounted(createLiveQueryCollection((q) => q.from({ note: alice.notes.fetchRelations('author', 'comments_via_note', 'comments_via_note.author') })))
         await query.preload()
         await untilChanged([alice.comments, alice.authors], () => alice.comments.has(testId('c1')) && alice.authors.has(testId('bo')))
         const readies = gate.delivered.filter((frame) => frame === 'ready').length

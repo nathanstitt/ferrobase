@@ -19,7 +19,7 @@ mod support;
 /// user. A row is readable when `e` is not `draft`, or by its owner. `notes` is dependent: a note is
 /// readable by a member of its project.
 const SCHEMA: &str = r#"{
-    "formatVersion": 3,
+    "formatVersion": 4,
     "collections": {
         "parents": {
             "fields": {},
@@ -614,10 +614,13 @@ fn a_filter_on_a_field_with_a_read_rule_sees_null_where_it_is_hidden() {
     insert(
         &db,
         vec![
-            ("x1", vec![("h", Scalar::Int(5)), ("n", Scalar::Int(1))]),
-            ("x2", vec![("h", Scalar::Int(5)), ("n", Scalar::Int(10)), ("owner", text(&test_id("bob")))]),
-            ("x3", vec![("n", Scalar::Int(100)), ("owner", text(&test_id("bob")))]),
+            // `e` is not null on x1 to x3, so the row rule `e _neq "draft"` is true for each user.
+            ("x1", vec![("h", Scalar::Int(5)), ("n", Scalar::Int(1)), ("e", text("a"))]),
+            ("x2", vec![("h", Scalar::Int(5)), ("n", Scalar::Int(10)), ("owner", text(&test_id("bob"))), ("e", text("a"))]),
+            ("x3", vec![("n", Scalar::Int(100)), ("owner", text(&test_id("bob"))), ("e", text("a"))]),
             ("x4", vec![("h", Scalar::Int(7)), ("n", Scalar::Int(1_000)), ("owner", text(&test_id("bob"))), ("e", text("draft"))]),
+            // `e` is null on x5: `e _neq "draft"` is unknown, so only its owner bob reads x5 (spec 3.1, section 4).
+            ("x5", vec![("n", Scalar::Int(10_000)), ("owner", text(&test_id("bob")))]),
         ],
     );
     let request = query(&[], vec![count(), measure(AggregateFn::Sum, Some("n"), "sum")]);
@@ -627,13 +630,13 @@ fn a_filter_on_a_field_with_a_read_rule_sees_null_where_it_is_hidden() {
     let expect = |count: i64, sum: Option<i64>| -> BTreeMap<String, Scalar> {
         [("count".to_string(), Scalar::Int(count)), ("sum".to_string(), sum.map_or(Scalar::Null, Scalar::Int))].into()
     };
-    // alice reads h of x1 only (her row); x4 is a draft of bob that she cannot read.
+    // alice reads h of x1 only (her row); x4 is a draft of bob and x5 a row of bob with no `e`, which she cannot read.
     assert_eq!(values(&alice(), &is_five), expect(1, Some(1)));
     assert_eq!(values(&alice(), &is_null), expect(2, Some(110)));
-    // bob reads h of x2, x3 and x4.
+    // bob reads h of x2, x3, x4 and x5.
     assert_eq!(values(&user("bob"), &is_five), expect(1, Some(10)));
-    assert_eq!(values(&user("bob"), &is_null), expect(2, Some(101)));
-    // carol reads no h and no draft.
+    assert_eq!(values(&user("bob"), &is_null), expect(3, Some(10_101)));
+    // carol reads no h, no draft and not x5.
     assert_eq!(values(&user("carol"), &is_five), expect(0, None));
     assert_eq!(values(&user("carol"), &is_null), expect(3, Some(111)));
 }

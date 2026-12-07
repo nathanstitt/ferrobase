@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 /// `notes`: readable when not private or owned by the user; `secret` is readable by the row's owner.
 /// `tasks` is dependent: a member of its project reads it.
 const SCHEMA: &str = r#"{
-    "formatVersion": 3,
+    "formatVersion": 4,
     "collections": {
         "notes": {
             "fields": {

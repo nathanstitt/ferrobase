@@ -17,7 +17,7 @@ mod support;
 /// an admin only: hidden from a member in every row). `notes` is dependent: a member of its project
 /// reads it.
 const SCHEMA: &str = r#"{
-    "formatVersion": 3,
+    "formatVersion": 4,
     "collections": {
         "parents": {
             "fields": {},
@@ -173,7 +173,7 @@ fn literal(value: Scalar) -> Box<Expr> {
 #[test]
 fn window_range_is_the_table_of_the_spec_and_selects_the_rows_at_or_before_the_end() {
     let v = || Scalar::Int(2);
-    let is_null = || Expr::Eq(field("f"), literal(Scalar::Null));
+    let is_null = || Expr::IsNull(field("f"));
     let cells: [(Direction, Nulls, Scalar, Expr, [bool; 4]); 8] = [
         (Direction::Asc, Nulls::First, v(), Expr::Or(vec![is_null(), Expr::Lte(field("f"), literal(v()))]), [true, true, true, false]),
         (Direction::Asc, Nulls::First, Scalar::Null, is_null(), [true, false, false, false]),
@@ -357,6 +357,52 @@ fn descending_and_nulls_first_and_last_order_the_window() {
         assert_eq!(window.end, end, "{order:?} limit {limit}");
         let again = ordered(&db, &alice(), std::slice::from_ref(&order), &Extent::Until(scalar_of(&end)));
         assert_eq!(again.rows, window.rows, "{order:?}: until gives the window of the limit");
+    }
+}
+
+/// Spec 7.4, proof 7: 9 rows, 3 with a null title. For each order, each window is a prefix of the
+/// full order with its whole tie at the end, and the window of a null end holds exactly the null rows.
+#[test]
+fn windows_over_a_sort_field_with_nulls_are_prefixes_of_the_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let titles = [None, None, None, Some("a"), Some("a"), Some("b"), Some("c"), Some("c"), Some("d")];
+    let ops =
+        titles.iter().enumerate().map(|(index, title)| item(&test_id(&format!("w{index}")), *title, 0, &test_id("alice"), 0)).collect();
+    db.write(&alice(), ops).unwrap();
+    let null_ids = [test_id("w0"), test_id("w1"), test_id("w2")];
+    let title_of = |row: &Row| row.get("title").cloned().unwrap_or(Value::Null);
+    for direction in [Direction::Asc, Direction::Desc] {
+        for nulls in [Nulls::First, Nulls::Last] {
+            let order = [term("title", direction, nulls)];
+            let all = ordered(&db, &alice(), &order, &Extent::All);
+            assert_eq!(all.rows.len(), 9, "{order:?}: the full order holds the 9 rows");
+            let assert_prefix = |window: &OrderedSnapshot, what: &str| {
+                let length = window.rows.len();
+                assert!(length > 0 && length <= all.rows.len(), "{order:?} {what}: {length} rows");
+                assert_eq!(window.rows, all.rows[..length], "{order:?} {what}: a prefix of the full order");
+                if let Some(next) = all.rows.get(length) {
+                    let last = &window.rows[length - 1];
+                    assert_ne!(title_of(next), title_of(last), "{order:?} {what}: the whole tie of the end value");
+                }
+            };
+            let first = ordered(&db, &alice(), &order, &Extent::Limit(2));
+            assert_prefix(&first, "limit 2");
+            let again = ordered(&db, &alice(), &order, &Extent::Until(scalar_of(&first.end)));
+            assert_prefix(&again, "until the end of limit 2");
+            assert_eq!(again.rows, first.rows, "{order:?}: until gives the window of the limit");
+            if nulls == Nulls::First {
+                assert_eq!(first.end, WindowEnd::Until(Scalar::Null), "{order:?}: the end of limit 2 is null");
+                let mut got = ids(&first.rows);
+                got.sort();
+                assert_eq!(got, null_ids, "{order:?}: a null end holds exactly the null rows");
+            }
+            for limit in [4, 6, 8] {
+                assert_prefix(&ordered(&db, &alice(), &order, &Extent::Limit(limit)), &format!("limit {limit}"));
+            }
+            let last = ordered(&db, &alice(), &order, &Extent::Limit(10));
+            assert_eq!(last.rows, all.rows, "{order:?}: limit 10 holds the 9 rows");
+        }
     }
 }
 

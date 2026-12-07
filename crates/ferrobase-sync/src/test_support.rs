@@ -203,7 +203,7 @@ fn id_of(row: &Value) -> String {
 /// `threads` is dependent on itself: a row is readable by a user who has a row of the same `thread`. Every
 /// user creates and deletes rows.
 pub const PROJECTS_SCHEMA: &str = r#"{
-    "formatVersion": 3,
+    "formatVersion": 4,
     "collections": {
         "projects": {
             "fields": { "name": { "type": "text", "required": false } },
@@ -707,7 +707,7 @@ pub const PACKAGE: &str = "notes";
 
 /// The compiled core schema: the `users` collection, with its `role`. It must equal `crates/ferrobase/core/schema.compiled.json`;
 /// a test of the `ferrobase` crate compares them.
-pub const CORE_SCHEMA: &str = r#"{"formatVersion":3,"collections":{"users":{"fields":{"role":{"type":"text","required":true,"default":"member"}},"indexes":[],"rules":{"read":{"id":{"_eq":{"_user":"id"}}},"create":null,"update":null,"delete":null}}}}"#;
+pub const CORE_SCHEMA: &str = r#"{"formatVersion":4,"collections":{"users":{"fields":{"role":{"type":"text","required":true,"default":"member"}},"indexes":[],"rules":{"read":{"id":{"_eq":{"_user":"id"}}},"create":null,"update":null,"delete":null}}}}"#;
 
 /// The names of the users that the test server has in `users`, as `--dev-user` gives them to the real
 /// server. The id of each is [`test_id`] of its name.
@@ -1032,12 +1032,14 @@ impl Client {
     }
 
     /// The next message. Panics when the socket is closed, or when none comes within `HANG_GUARD` (a hang).
+    /// The guard runs from the call: a ping or a pong of the keepalive does not start it again.
     pub async fn next(&mut self) -> Value {
         if let Some(message) = self.backlog.pop_front() {
             return message;
         }
+        let end = tokio::time::Instant::now() + HANG_GUARD;
         loop {
-            let frame = tokio::time::timeout(HANG_GUARD, self.socket.next())
+            let frame = tokio::time::timeout_at(end, self.socket.next())
                 .await
                 .expect("no message within the hang guard")
                 .expect("the socket closed")
@@ -1209,7 +1211,7 @@ pub mod notes_harness {
 
     /// The compiled schema of the package `notes` (see the module).
     pub const SCHEMA: &str = r#"{
-    "formatVersion": 3,
+    "formatVersion": 4,
     "collections": {
         "authors": {
             "fields": {
