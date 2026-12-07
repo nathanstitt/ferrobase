@@ -346,9 +346,10 @@ fn a_since_equal_to_the_current_number_gives_an_empty_delta_at_that_number() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     let alice = user(&test_id("alice"));
-    db.write(&alice, vec![item(&test_id("a"), None, &test_id("alice"), false, None), delete(&test_id("a"))]).unwrap();
-    let delta = delta_of(&db, &alice, 1);
-    assert_eq!((delta.rows.len(), delta.deletes.len(), delta.seq), (0, 0, 1));
+    db.write(&alice, vec![item(&test_id("a"), None, &test_id("alice"), false, None)]).unwrap(); // seq 1
+    db.write(&alice, vec![delete(&test_id("a"))]).unwrap(); // seq 2
+    let delta = delta_of(&db, &alice, 2);
+    assert_eq!((delta.rows.len(), delta.deletes.len(), delta.seq), (0, 0, 2));
 }
 
 #[test]
@@ -433,7 +434,8 @@ fn a_delta_of_more_than_10000_entries_is_refused_and_10000_is_not() {
         db.query_delta(&alice, &items(), None, 3).unwrap(),
         Resume::Delta(Delta { rows: Vec::new(), deletes: deletes_of(1, MAX_DELTA_ENTRIES), seq: 4, nodes: Vec::new() })
     );
-    db.write(&alice, vec![item(&test_id("z"), None, &test_id("alice"), false, None), delete(&test_id("z"))]).unwrap(); // seq 5: one more tombstone
+    db.write(&alice, vec![item(&test_id("z"), None, &test_id("alice"), false, None)]).unwrap(); // seq 5
+    db.write(&alice, vec![delete(&test_id("z"))]).unwrap(); // seq 6: one more tombstone
     assert_eq!(db.query_delta(&alice, &items(), None, 3).unwrap(), Resume::Refused(ResumeRefusal::TooLarge));
 }
 

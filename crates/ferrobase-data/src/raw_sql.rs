@@ -36,7 +36,7 @@ use rusqlite::{
 };
 
 use crate::{
-    capture::{Capture, RawMark, check_new_rows},
+    capture::{Capture, RawMark, check_new_rows, has_net_change},
     database::{Begun, Deadline, Feed, HookTimer, Tools, WriteError, begin_batch, finish_batch, transaction_gone, write_storage},
     scalar::MAX_INT,
     schema::Schema,
@@ -683,8 +683,8 @@ pub(crate) struct SqlCommand {
 }
 
 /// Runs one raw statement as its own write transaction: `begin_batch`, `raw_on_writer`, `finish_batch`. Its time ends
-/// at the limit of `db.transaction` from its start. Returns the commit's number (`None` when the statement changed no
-/// row: no commit, as an empty batch) and the rows. On an error the transaction rolls back when it is dropped.
+/// at the limit of `db.transaction` from its start. Returns the commit's number (`None` when the statement left each
+/// row as it was, `has_net_change`: no commit, as an empty batch) and the rows. On an error the transaction rolls back when it is dropped.
 ///
 /// # Errors
 ///
@@ -704,8 +704,9 @@ pub(crate) fn run_sql_command(
     };
     let end = Deadline::after(tools.timer.as_ref(), tools.limits.db_transaction, Limit::DbTransaction);
     let rows = raw_on_writer(&tx, schema, feed, &command.text, &command.params, end, tools.timer).map_err(RawFailure::into_db_error)?;
-    if feed.capture.recorded() == 0 {
-        // "No change, no commit": the transaction rolls back when it is dropped.
+    if !has_net_change(feed) {
+        // "No change, no commit", also when the statement left each row as it was: the transaction rolls back when it
+        // is dropped.
         return Ok((None, rows));
     }
     let seq = finish_batch(tx, feed, seq, at, None, Some((end, tools.timer.as_ref()))).map_err(|error| DbError::from(&error))?;

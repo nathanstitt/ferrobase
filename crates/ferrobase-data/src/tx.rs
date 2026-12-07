@@ -12,6 +12,7 @@ use rusqlite::Connection;
 
 use crate::{
     authority::{Authority, check_on},
+    capture::has_net_change,
     database::{
         Batch, Begun, Database, Deadline, Feed, Hooks, Op, Place, QueryError, Tools, WriteError, WriterCommand, Writing, apply,
         begin_batch, finish_batch, log_slow, run_before_commit, transaction_gone, write_storage,
@@ -283,7 +284,8 @@ pub(crate) struct Open<'o> {
 pub(crate) enum Ended {
     /// The commit is durable as `seq`. The writer publishes it and then answers `reply`.
     Committed { seq: u64, reply: Sender<TxReply> },
-    /// A commit with no change: the transaction rolled back, with no number, no stamp and no publish. The writer
+    /// A commit with no net change (none, or changes that cancel out): the transaction rolled back, with no number, no
+    /// stamp and no publish. The writer
     /// answers `reply` with `Committed(seq)`, the current number.
     Unchanged { seq: u64, reply: Sender<TxReply> },
     /// Rolled back: nothing to publish. Each answer is sent.
@@ -372,9 +374,10 @@ pub(crate) fn serve_transaction(
             }
         }
     };
-    // The `beforeCommit` hooks run at the commit, when there is a change; their time counts in `hooks_slow`.
+    // The `beforeCommit` hooks run at the commit, when there is a net change (`has_net_change`: changes that cancel
+    // out are none); their time counts in `hooks_slow`.
     let refused = match &stop {
-        Stop::Commit(_) if feed.capture.recorded() > 0 => {
+        Stop::Commit(_) if has_net_change(feed) => {
             run_before_commit(&mut w, Some(&mut *session), origin).err().or_else(|| w.batch.fatal.clone())
         }
         Stop::Commit(_) | Stop::Rollback(_) => None,
@@ -389,8 +392,8 @@ pub(crate) fn serve_transaction(
             let _ = reply.send(TxReply::Failed(DbError::from(&error)));
             Ended::RolledBack
         }
-        // No change, as an empty batch: no stamp, no new number, no publish.
-        (Stop::Commit(reply), None) if feed.capture.recorded() == 0 => {
+        // No net change (also after the `beforeCommit` hooks), as an empty batch: no stamp, no new number, no publish.
+        (Stop::Commit(reply), None) if !has_net_change(feed) => {
             roll_back(tx, origin);
             match u64::try_from(batch.seq - 1) {
                 Ok(seq) => Ended::Unchanged { seq, reply },

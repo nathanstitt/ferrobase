@@ -329,12 +329,12 @@ fn the_changes_of_one_record_merge_into_one_entry() {
         vec![RecordChange { operation: Operation::Update, id: id("l1x"), record: stored(&fx, "lines", "l1x"), old: Some(before) }]
     );
 
-    // An insert, then a delete: no change of the record, so the hook has nothing and is not called. The batch still
-    // commits, as a batch with no hook does.
+    // An insert, then a delete: no change of the record, so the hook has nothing and is not called. The batch has no
+    // net change, so it makes no commit (`a_batch_whose_changes_cancel_out_makes_no_commit`).
     let seq = fx.db.seq().unwrap();
     let seen = run("merge-insert-delete", vec![line("l9", "e1", 1), delete("lines", "l9")]);
     assert_eq!(seen.count(), 0, "a record that the transaction made and removed is not a change");
-    assert_eq!(fx.db.seq().unwrap(), seq + 1);
+    assert_eq!(fx.db.seq().unwrap(), seq);
 }
 
 #[test]
@@ -805,6 +805,85 @@ fn a_transaction_with_no_record_change_runs_no_before_commit_hook() {
     committed(tx.request(TxRequest::Commit));
     assert_eq!(seen.count(), 0);
     assert!(stored(&fx, "lines", "l9").is_none());
+}
+
+/// A transaction whose changes cancel out has no change, as an empty one (spec section 10.4): no new number, no stamp,
+/// no tombstone, no `Commit` for the subscribers, and no `beforeCommit` hook runs. The two forms: a record made and
+/// removed, and a record changed back to its stored values (only `_version` and `_seq` would differ).
+#[test]
+fn a_transaction_whose_changes_cancel_out_makes_no_commit() {
+    let fx = open();
+    let start = state(&fx);
+    let cases: [(&str, Vec<Op>, Vec<Op>); 2] = [
+        ("tx-made-gone", vec![line("l9", "e1", 1)], vec![delete("lines", "l9")]),
+        ("tx-back", vec![set("lines", "l0", &[("amount", Value::Int(7))])], vec![set("lines", "l0", &[("amount", Value::Int(1))])]),
+    ];
+    for (case, first, second) in cases {
+        let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![done()]);
+        let tx = fx.db.transaction(origin(case), session).unwrap();
+        assert!(matches!(tx.request(full_write(first)), TxReply::Written(_)), "{case}");
+        assert!(matches!(tx.request(full_write(second)), TxReply::Written(_)), "{case}");
+        assert_eq!(committed(tx.request(TxRequest::Commit)), start.seq, "{case}: the current number");
+        assert_eq!(seen.count(), 0, "{case}: no beforeCommit hook runs");
+        assert_eq!(state(&fx), start, "{case}: no commit, no stamp, no tombstone");
+    }
+    assert_writer_serves(&fx, "after-tx");
+}
+
+/// A batch whose changes cancel out makes no commit either. It answers the current number, stores no write key (as
+/// an empty batch), and its records are the stored records as they are (with their stored `_version`).
+#[test]
+fn a_batch_whose_changes_cancel_out_makes_no_commit() {
+    let fx = open();
+    let start = state(&fx);
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![done()]);
+    let written = write(&fx, "batch-gone", vec![line("l9", "e1", 1), delete("lines", "l9")], session).unwrap();
+    assert_eq!(written.seq, start.seq);
+    assert_eq!(written.records, Vec::<Row>::new(), "the made record is gone");
+    assert_eq!(seen.count(), 0, "no beforeCommit hook runs");
+    assert_eq!(state(&fx), start);
+
+    let key = WriteKey::parse("0123456789abcdef").unwrap();
+    let back = vec![set("lines", "l0", &[("amount", Value::Int(7))]), set("lines", "l0", &[("amount", Value::Int(1))])];
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![done()]);
+    let written = fx.db.write_keyed_with(&Authority::User(alice()), origin("batch-back"), Some(&key), back, Some(session)).unwrap();
+    assert_eq!(written.seq, start.seq);
+    let l0 = stored(&fx, "lines", "l0").unwrap();
+    assert_eq!(written.records, vec![l0.clone(), l0], "the stored record, for each update");
+    assert_eq!(seen.count(), 0);
+    assert_eq!(state(&fx), start, "no write key is stored");
+
+    // One update to the stored value is no change too.
+    let same = fx.db.write_as(&Authority::Full, vec![set("entries", "e1", &[("title", text("one"))])]).unwrap();
+    assert_eq!(same, start.seq);
+    assert_eq!(state(&fx), start);
+    assert_writer_serves(&fx, "after-batch");
+}
+
+/// A `beforeCommit` hook whose write cancels the changes of the batch: the hook runs one time, and then the
+/// transaction has no change, so it makes no commit.
+#[test]
+fn a_before_commit_hook_that_cancels_the_changes_leaves_no_commit() {
+    let fx = open();
+    let start = state(&fx);
+    let removes = script(|_, tx, session, _| {
+        assert!(matches!(tx.serve(full_write(vec![delete("lines", "l9")]), session), TxReply::Written(_)));
+        Ok(HookReply::Done)
+    });
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![removes]);
+    let written = write(&fx, "hook-cancels", vec![line("l9", "e1", 1)], session).unwrap();
+    assert_eq!(seen.count(), 1);
+    assert_eq!(written.seq, start.seq);
+    assert_eq!(state(&fx), start);
+}
+
+/// A raw statement that leaves each row as it was makes no commit.
+#[test]
+fn a_raw_statement_that_leaves_each_row_as_it_was_makes_no_commit() {
+    let fx = open();
+    let start = state(&fx);
+    fx.db.sql(origin("raw-same"), "UPDATE app_lines SET amount = amount", &[]).unwrap();
+    assert_eq!(state(&fx), start);
 }
 
 #[test]

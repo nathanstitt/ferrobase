@@ -759,7 +759,12 @@ async fn run(case: Case) {
         clients.push((name, client, until, held));
     }
     for change in &case.changes {
+        let before = server.database.seq().unwrap();
         let Ok(seq) = server.write_as(&alice(), json!([op(collection, change)])) else { continue };
+        // An update to the stored values is no change: no commit, and no frame comes for it.
+        if seq == before {
+            continue;
+        }
         for (name, client, until, held) in &mut clients {
             for frame in changes_until_commit(client, seq).await {
                 match frame["event"].as_str() {

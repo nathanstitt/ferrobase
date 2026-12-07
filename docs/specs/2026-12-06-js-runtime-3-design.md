@@ -694,6 +694,8 @@ The query functions today take a reader connection (`with_reader`). Their bodies
 ### 10.4 The change feed
 
 - A transaction of server code commits through `finish_batch`, so it gets a sequence number, `_seq` stamps, tombstones and one `Commit` for the sync hub, exactly as a client batch.
+- **No change, no commit.** A transaction with no net change makes no commit: it rolls back, and it gets no sequence number, no stamp, no tombstone and no `Commit`. Its answer is the current sequence number. A transaction has no net change when it changed no row, and also when its changes cancel out: each row that it made it also removed, and each other row that it changed has at the end the values that it had at the start (only `_version` and `_seq` would differ, and the rollback keeps them as they were). This applies to a client batch, a write of server code, `db.transaction` and a raw statement outside a transaction. A batch with no net change stores no write key, as an empty batch; its stored records are read again after the rollback (a record that the batch made and removed is not in the answer).
+- The check runs at the commit. When the ops leave no net change, no `beforeCommit` hook runs. When the ops leave a change, the hooks run; when the hooks' writes cancel the change, the transaction makes no commit either.
 - `Commit` gets the `Origin`. Each `Change` gets a flag that tells whether a record write (or a foreign-key action of one) touched the row, or only raw SQL. The writer sets a mark on the capture (`crates/ferrobase-data/src/capture.rs`) while a raw statement runs. `beforeCommit` and `after` hooks skip a change with only raw SQL.
 - Server code has no write key.
 

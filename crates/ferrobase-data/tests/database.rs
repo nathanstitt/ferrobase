@@ -1711,12 +1711,14 @@ fn a_row_with_several_changes_in_one_commit_has_one_change() {
         if let Some(name) = before {
             db.write(&alice(), vec![put(name)]).unwrap();
         }
+        let published = commits.lock().unwrap().len();
         db.write(&alice(), batch).unwrap();
-        let commit = last_commit(&commits);
         let Some((old, new)) = expected else {
-            assert!(commit.changes.is_empty(), "{case}: {:?}", commit.changes);
+            // No net change: no commit (as an empty batch).
+            assert_eq!(commits.lock().unwrap().len(), published, "{case}: no commit");
             continue;
         };
+        let commit = last_commit(&commits);
         assert_eq!(commit.changes.len(), 1, "{case}: {:?}", commit.changes);
         let change = &commit.changes[0];
         let old_name = change.old.row().map(|row| row["name"].clone());

@@ -310,19 +310,22 @@ fn keys_are_scoped_to_the_user() {
     let rename =
         |title: &str| vec![Op::Update { collection: name("parents"), id: test_id("p1").into(), set: row(&[("title", text(title))]) }];
     assert_eq!(f.db.write_keyed(&alice, &k, rename("x")).unwrap(), 2);
+    // A write with no key gives the row its first title again, so that Bob's rename below is a change (a write with no
+    // net change makes no commit and stores no key).
+    assert_eq!(f.db.write(&alice, rename("a")).unwrap(), 3);
     // Bob's write with the same key and the same payload runs as his own write: a new commit.
-    assert_eq!(f.db.write_keyed(&bob, &k, rename("x")).unwrap(), 3);
+    assert_eq!(f.db.write_keyed(&bob, &k, rename("x")).unwrap(), 4);
     // With another payload it is no `key_reused` for Bob while his own key has the first one only.
     let k2 = key("fedcba9876543210");
-    assert_eq!(f.db.write_keyed(&alice, &k2, rename("y")).unwrap(), 4);
-    assert_eq!(f.db.write_keyed(&bob, &k2, rename("z")).unwrap(), 5);
+    assert_eq!(f.db.write_keyed(&alice, &k2, rename("y")).unwrap(), 5);
+    assert_eq!(f.db.write_keyed(&bob, &k2, rename("z")).unwrap(), 6);
     // Each gets back her own answer, and her own key is guarded by her own payload.
     assert_eq!(f.db.write_keyed(&alice, &k, rename("x")).unwrap(), 2);
-    assert_eq!(f.db.write_keyed(&bob, &k, rename("x")).unwrap(), 3);
+    assert_eq!(f.db.write_keyed(&bob, &k, rename("x")).unwrap(), 4);
     assert_eq!(f.db.write_keyed(&alice, &k2, rename("z")).unwrap_err(), WriteError::KeyReused);
     assert_eq!(f.db.write_keyed(&bob, &k2, rename("y")).unwrap_err(), WriteError::KeyReused);
     assert_eq!(stored_keys(&f.db), 4);
-    assert_eq!(f.db.seq().unwrap(), 5);
+    assert_eq!(f.db.seq().unwrap(), 6);
 }
 
 #[test]

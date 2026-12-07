@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use crate::{
     aggregate::{AggregateError, AggregateQuery, AggregateSnapshot, MAX_AGGREGATE_BYTES, MAX_GROUPS, group_bytes, json_bytes},
     authority::{Authority, authorize_delete, authorize_insert, authorize_update, merged_row, visible_to},
-    capture::{Capture, Stored, id_in, load_columns, raw_id, record_changes, table_names, to_changes},
+    capture::{Capture, Stored, has_net_change, id_in, load_columns, raw_id, record_changes, table_names, to_changes},
     expand::{ExpandError, ExpandLimits, ExpandPlan, ExpandedSnapshot, Link, NodeRows},
     expr::{Expr, ExprError, MAX_NODES},
     keys::{KeyError, KeyField},
@@ -1798,6 +1798,9 @@ pub(crate) enum Applied {
     Committed(u64),
     /// The key had the same payload before: this is the stored number, and nothing ran.
     Replayed(u64),
+    /// The batch left no net change (`has_net_change`): it rolled back, as an empty batch, and this is the current
+    /// number. No key is stored.
+    Unchanged(u64),
 }
 
 /// What `_writes` holds for a key.
@@ -1883,15 +1886,19 @@ fn write_batch(
     };
     let mut w = tools.writing(&tx, schema, hooks, feed, Batch::new(seq), None);
     let place = Place { origin, outer: None, chain: &[], guards_in_tx: false, records: wanted };
-    let mut records = Vec::new();
+    // Each stored record with its collection, so that a batch with no net change can read it again after its rollback.
+    let mut records: Vec<(CollectionName, Row)> = Vec::new();
     let mut failure = None;
     for op in ops {
         let current: Option<&mut dyn HookSession> = match session.as_mut() {
             Some(session) => Some(&mut **session),
             None => None,
         };
+        let collection = match &op {
+            Op::Insert { collection, .. } | Op::Update { collection, .. } | Op::Delete { collection, .. } => collection.clone(),
+        };
         match apply(&mut w, current, authority, &place, op) {
-            Ok(Some(record)) => records.push(record),
+            Ok(Some(record)) => records.push((collection, record)),
             Ok(None) => {}
             Err(error) => {
                 failure = Some(error);
@@ -1900,7 +1907,8 @@ fn write_batch(
         }
     }
     let mut failure = failure.or_else(|| w.batch.fatal.clone()).or_else(|| transaction_gone(&tx));
-    if failure.is_none() {
+    // The `beforeCommit` hooks run when the ops left a net change (changes that cancel out are none).
+    if failure.is_none() && has_net_change(feed) {
         let current: Option<&mut dyn HookSession> = match session.as_mut() {
             Some(session) => Some(&mut **session),
             None => None,
@@ -1913,9 +1921,29 @@ fn write_batch(
     if let Some(error) = failure.or(batch.fatal).or_else(|| transaction_gone(&tx)) {
         return Err(error);
     }
+    if !has_net_change(feed) {
+        // No net change, as an empty batch: no stamp, no new number, no stored key, no publish.
+        drop(tx);
+        let current = batch.seq - 1;
+        let current = u64::try_from(current).map_err(|e| write_storage(format!("the sequence number {current} is out of range: {e}")))?;
+        return Ok((Applied::Unchanged(current), records_after_rollback(conn, schema, &records)?));
+    }
     // A batch has no limit for its own statements (spec section 8.7): its stamp has no end.
     let seq = finish_batch(tx, feed, batch.seq, at, key, None)?;
-    Ok((Applied::Committed(seq), records))
+    Ok((Applied::Committed(seq), records.into_iter().map(|(_, record)| record).collect()))
+}
+
+/// The records of a batch with no net change, read again after its rollback: each record as it is stored, with its
+/// stored `_version`, in op order; a record that the batch made and removed is left out.
+fn records_after_rollback(conn: &Connection, schema: &Schema, records: &[(CollectionName, Row)]) -> Result<Vec<Row>, WriteError> {
+    let mut stored = Vec::new();
+    for (collection, record) in records {
+        let spec = unknown(schema, collection)?;
+        if let Some(row) = read_row(conn, collection, spec, &id_text(record))? {
+            stored.push(row);
+        }
+    }
+    Ok(stored)
 }
 
 /// Ends a batch whose ops and `beforeCommit` hooks (`run_before_commit`) all passed: `stamp`, the stored sequence
@@ -2280,6 +2308,10 @@ fn writer_loop(
                     Ok((Applied::Replayed(seq), _)) => {
                         capture.clear();
                         Ok(Written { seq, records: Vec::new() })
+                    }
+                    Ok((Applied::Unchanged(seq), records)) => {
+                        capture.clear();
+                        Ok(Written { seq, records })
                     }
                     Ok((Applied::Committed(seq), records)) => {
                         publish(&capture, &feed, &schema, &*on_commit, seq, &origin);
@@ -3889,8 +3921,8 @@ impl Database {
     }
 
     /// Applies the operations in one transaction and returns the commit's sequence number.
-    /// Blocks until the writer thread answers; `on_commit` has run by then. An empty batch makes no
-    /// commit and returns the current sequence number.
+    /// Blocks until the writer thread answers; `on_commit` has run by then. An empty batch, and a batch
+    /// whose changes cancel out (`has_net_change`), makes no commit and returns the current sequence number.
     ///
     /// # Errors
     ///
@@ -3993,7 +4025,8 @@ impl Database {
     /// - A refusal that is a decision about the ops is stored with the key: `rule_denied`,
     ///   `invalid_row`, `hook_rejected`, `rejected`, `not_found`, `conflict`, `unknown_collection`. `storage`,
     ///   `server_error`, `hook_timeout` and `server_busy` are not stored, so a retry runs the batch again.
-    /// - An empty batch makes no commit and stores no key; it returns the current number.
+    /// - An empty batch, and a batch whose changes cancel out, makes no commit and stores no key; it returns the
+    ///   current number.
     ///
     /// A key is kept for [`Options::write_key_retention`]; after the trim a repeat is a new write.
     ///

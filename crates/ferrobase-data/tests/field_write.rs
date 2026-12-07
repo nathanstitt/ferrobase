@@ -133,10 +133,12 @@ fn an_update_with_the_stored_value_or_without_the_field_passes() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     sample(&db);
-    db.write(&alice(), vec![update(&test_id("p1"), &[("salary", Value::Int(100))])]).unwrap();
+    let seq = db.seq().unwrap();
+    // The stored value passes the field write rule; the update changes nothing, so it makes no commit.
+    assert_eq!(db.write(&alice(), vec![update(&test_id("p1"), &[("salary", Value::Int(100))])]).unwrap(), seq);
     db.write(&alice(), vec![update(&test_id("p1"), &[("title", text("b"))])]).unwrap();
     let row = stored(&db, &test_id("p1")).unwrap();
-    assert_eq!((row["title"].clone(), row["salary"].clone(), row["_version"].clone()), (text("b"), Value::Int(100), Value::Int(3)));
+    assert_eq!((row["title"].clone(), row["salary"].clone(), row["_version"].clone()), (text("b"), Value::Int(100), Value::Int(2)));
 }
 
 #[test]

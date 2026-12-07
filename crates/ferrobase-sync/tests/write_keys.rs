@@ -154,6 +154,29 @@ async fn a_refused_write_sent_again_gets_the_same_refusal_and_no_hook_runs() {
     assert_eq!(server.database.seq().unwrap(), 0);
 }
 
+/// A batch whose changes cancel out (an insert, then a delete of the row) has no change: its `writeResult` has the
+/// current number, and no `commit` frame comes for it. The next write gets the next number, and its `commit` is the
+/// next frame after the `commit` of the first write.
+#[tokio::test]
+async fn a_batch_whose_changes_cancel_out_answers_the_current_seq_and_sends_no_commit() {
+    let (server, _calls) = serve().await;
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    assert_eq!(alice.write("w1", insert(&test_id("n1"), "a", &test_id("alice"))).await["seq"], 1);
+    let mut gone = insert(&test_id("n2"), "b", &test_id("alice"));
+    gone.as_array_mut().unwrap().push(json!({"op": "delete", "collection": "notes/notes", "id": test_id("n2")}));
+    let result = alice.write_keyed("w2", KEY, gone.clone()).await;
+    assert_eq!((result["ok"].as_bool(), result["seq"].as_u64()), (Some(true), Some(1)), "{result}");
+    assert_eq!(server.database.seq().unwrap(), 1);
+    assert_eq!(alice.next().await, json!({"t": "commit", "seq": 1}));
+    // A marker commit: its frame is the next one, so no frame came for the batch with no change.
+    assert_eq!(alice.write("w3", insert(&test_id("n3"), "c", &test_id("alice"))).await["seq"], 2);
+    assert_eq!(alice.next().await, json!({"t": "commit", "seq": 2}));
+    // No key was stored: the same key with the same batch runs again, and again has no change.
+    let again = alice.write_keyed("w4", KEY, gone).await;
+    assert_eq!((again["ok"].as_bool(), again["seq"].as_u64()), (Some(true), Some(2)), "{again}");
+    assert_eq!(rows(&server), 2);
+}
+
 #[tokio::test]
 async fn a_key_that_does_not_fit_or_is_missing_is_invalid_message() {
     let (server, calls) = serve().await;

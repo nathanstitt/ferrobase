@@ -176,6 +176,11 @@ impl Capture {
         lock(&self.buffer).iter().skip(start).for_each(visit);
     }
 
+    /// A copy of the changes recorded so far, in order.
+    pub fn all(&self) -> Vec<RawChange> {
+        lock(&self.buffer).clone()
+    }
+
     /// A copy of the changes recorded so far of the table `table`, in order.
     pub fn changes_of(&self, table: &str) -> Vec<RawChange> {
         lock(&self.buffer).iter().filter(|change| change.table == table).cloned().collect()
@@ -405,6 +410,32 @@ pub fn to_changes(
             (old != OldRow::Absent || new.is_some()).then(|| Change { old, new, collection: change.name, by_record: change.by_record })
         })
         .collect()
+}
+
+/// Whether the changes recorded so far leave a row other than it was at the start of the transaction. A row that the
+/// transaction made and removed is no change, and so is a row whose values at the end are its values at the start,
+/// apart from the bookkeeping columns (a name that starts with `_`: `_version` and `_seq`, which only the write path
+/// sets). A transaction with no net change makes no commit, as an empty one: its rollback leaves every row as it was,
+/// with its `_version` and `_seq`. A change of a table that is not a collection (or whose columns are not known)
+/// counts as a change. Reads the capture only: no statement runs.
+pub(crate) fn has_net_change(feed: &Feed<'_>) -> bool {
+    let raw = feed.capture.all();
+    let known = |table: &str| feed.tables.get(table).and_then(|name| feed.columns.get(name)).is_some();
+    if raw.iter().any(|change| !known(&change.table)) {
+        return true;
+    }
+    merge(raw, feed.tables, feed.columns).iter().any(|merged| match (&merged.old, &merged.new) {
+        (None, None) => false,
+        (Some(old), Some(new)) => feed.columns.get(&merged.name).is_none_or(|names| !same_values(old, new, names)),
+        _ => true,
+    })
+}
+
+/// Whether two value lists of one table hold the same values in each column whose name does not start with `_`.
+fn same_values(old: &[Stored], new: &[Stored], names: &[String]) -> bool {
+    old.len() == names.len()
+        && new.len() == names.len()
+        && names.iter().zip(old.iter().zip(new)).all(|(name, (old, new))| name.starts_with('_') || old == new)
 }
 
 /// The changes of `collection` so far, as a `beforeCommit` hook gets them (spec section 9.3): the capture's view

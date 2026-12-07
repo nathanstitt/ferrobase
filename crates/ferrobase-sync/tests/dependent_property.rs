@@ -591,8 +591,12 @@ async fn run(case: Case, coverage: &Coverage) {
         };
         let allowed = if batch.fitted { allowed_writers(&server, &users, &writes[0]) } else { Vec::new() };
         let writer = if allowed.is_empty() { batch.user } else { allowed[batch.user % allowed.len()] };
+        let before = server.database.seq().unwrap();
         let result = server.write_as(&users[writer], Value::Array(writes.iter().map(op).collect()));
-        if let Ok(seq) = result {
+        // A batch whose changes cancel out makes no commit: it answers the current number, and no frame comes for it.
+        if let Ok(seq) = result
+            && seq > before
+        {
             // A note id is used again after its delete; the model client must know of each delete.
             for write in &writes {
                 let deleted = match write {
