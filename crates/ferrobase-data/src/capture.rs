@@ -410,11 +410,22 @@ pub fn to_changes(
 /// The changes of `collection` so far, as a `beforeCommit` hook gets them (spec section 9.3): the capture's view
 /// (the merge of `to_changes`), one entry for each record that a record write or a foreign-key action of one
 /// touched, in the order of each record's first change. A record that the transaction made and removed is no
-/// change. Reads the capture only: no statement runs.
+/// change. A row that only raw SQL changed is left out before its values are read. Reads the capture only: no
+/// statement runs.
+///
+/// A row with a value that its field cannot hold can only come from outside server code (`Database::with_writer`,
+/// a migration, an edit of the file): a raw statement that leaves such a value is refused with `invalid_row`
+/// (`check_new_rows`). For such a row:
+/// - A record update or delete of it fails before this function, when `read_row` reads it (`storage`).
+/// - A foreign-key action of a record write (a cascade delete, a set-null) on it gets here when its collection has a
+///   `beforeCommit` hook: the hook input cannot be built, so the write fails with `ServerError` and rolls back. With
+///   no hook the commit stands, and its change has the old row as `OldRow::Unreadable`.
+/// - A raw statement can repair it: a raw change is left out here, so its unreadable old row is never read. A record
+///   write of the same row in the same transaction merges with the raw change and fails as above.
 ///
 /// # Errors
 ///
-/// `ServerError` when a changed row has no text id, or a value that its field cannot hold (raw SQL wrote it): the
+/// `ServerError` when a row that a record write touched has no text id, or a value that its field cannot hold: the
 /// hook must not get a record that is not the stored one.
 pub(crate) fn record_changes(feed: &Feed<'_>, schema: &Schema, collection: &CollectionName) -> Result<Vec<RecordChange>, WriteError> {
     let (Some(spec), Some(names)) = (schema.collections.get(collection), feed.columns.get(collection)) else { return Ok(Vec::new()) };

@@ -16,13 +16,14 @@ use std::{
 
 use ferrobase_data::{
     Authority, CollectionName, Commit, Database, DbError, HookCall, HookError, HookInput, HookKind, HookLimits, HookReply, HookSession,
-    HookTable, Limit, Op, Operation, Options, Origin, PackageName, RecordChange, RequestFault, Row, RowId, Schema, TxReply, TxRequest,
-    TxServer, User, Value, WriteError, WriteKey, Written, test_id,
+    HookTable, Limit, OldRow, Op, Operation, Options, Origin, PackageName, RecordChange, RequestFault, Row, RowId, Schema, SqlValue,
+    TxReply, TxRequest, TxServer, User, Value, WriteError, WriteKey, Written, test_id,
 };
 use scripted::{Script, Scripted, Seen, keeps, never_ends};
 use timer::TestTimer;
 
-/// `lines` belong to an entry and go with it (`cascade`); `tags` lose their entry (`setNull`). All rules are open.
+/// `lines` belong to an entry and go with it (`cascade`); `tags` lose their entry (`setNull`). All rules are open. The
+/// text `memo` of a line can hold bytes that are not UTF-8 when a test writes them on the raw connection.
 const SCHEMA: &str = r#"{
     "formatVersion": 4,
     "collections": {
@@ -37,7 +38,8 @@ const SCHEMA: &str = r#"{
         "lines": {
             "fields": {
                 "entry": { "type": "relation", "target": "entries", "required": true, "onDelete": "cascade" },
-                "amount": { "type": "int", "required": true }
+                "amount": { "type": "int", "required": true },
+                "memo": { "type": "text", "required": false }
             },
             "indexes": [],
             "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
@@ -849,4 +851,258 @@ fn a_batch_with_no_before_commit_hook_runs_the_same_statements_as_before() {
     assert_eq!((other, calls), (plain.clone(), Some(0)));
     let (called, calls) = run("s4", Some(Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![done()])));
     assert_eq!((called, calls), (plain, Some(1)));
+}
+
+/// The detail of the late-change error of `error`, which must be a server error.
+fn late_detail(error: &WriteError) -> &str {
+    match error {
+        WriteError::ServerError(detail) => detail,
+        other => panic!("expected a server error, got {other:?}"),
+    }
+}
+
+/// A hook that sends `ops` as one full-authority write and asserts that it passed.
+fn writes(ops: fn() -> Vec<Op>) -> Script {
+    script(move |_, tx, session, _| {
+        let reply = tx.serve(full_write(ops()), session);
+        assert!(matches!(reply, TxReply::Written(_)), "{reply:?}");
+        Ok(HookReply::Done)
+    })
+}
+
+/// The `before` hook of a tag insert that a `beforeCommit` hook of `lines` makes changes an entry: the change of
+/// `entries` is late, and the error names the `beforeCommit` hook whose call made it.
+#[test]
+fn a_late_change_by_a_before_hook_of_a_hook_s_write_names_both_hooks() {
+    let fx = open();
+    let start = state(&fx);
+    let mut table = commit_hooks(&[(0, "entries"), (1, "lines")]);
+    table.before.insert((name("tags"), Operation::Create), vec![2]);
+    let sets_total_of_the_tag = script(|call, tx, session, _| {
+        let reply = tx.serve(full_write(vec![set("entries", "e1", &[("total", Value::Int(3))])]), session);
+        assert!(matches!(reply, TxReply::Written(_)), "{reply:?}");
+        let HookInput::Before { record, .. } = &call.input else { panic!("a before call") };
+        Ok(HookReply::Record(record.clone()))
+    });
+    let (session, seen) = Scripted::boxed(table, vec![done(), writes(|| vec![tag("t2", "e1")]), sets_total_of_the_tag]);
+    let error = write(&fx, "late-indirect", vec![line("l1", "e1", 1)], session).unwrap_err();
+    assert_eq!(order(&seen), vec![(1, name("lines")), (2, name("tags"))]);
+    assert!(late_detail(&error).contains("register the hook of app/entries after the hook of app/lines"), "{error:?}");
+    assert_eq!(state(&fx), start);
+}
+
+/// A `beforeCommit` hook of `tags` deletes an entry; the cascade deletes lines after the hook of `lines` had its turn.
+#[test]
+fn a_late_change_by_a_cascade_names_both_hooks() {
+    let fx = open();
+    let start = state(&fx);
+    let table = commit_hooks(&[(0, "lines"), (1, "tags")]);
+    let (session, seen) = Scripted::boxed(table, vec![done(), writes(|| vec![delete("entries", "e1")])]);
+    let error = write(&fx, "late-cascade", vec![line("l1", "e1", 1), tag("t2", "e1")], session).unwrap_err();
+    assert_eq!(order(&seen), vec![(0, name("lines")), (1, name("tags"))]);
+    assert!(late_detail(&error).contains("register the hook of app/lines after the hook of app/tags"), "{error:?}");
+    assert_eq!(state(&fx), start);
+}
+
+#[test]
+fn a_late_change_at_the_commit_of_an_explicit_transaction_ends_it() {
+    let fx = open();
+    let start = state(&fx);
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "entries"), (1, "lines")]), vec![done(), sets_total(5)]);
+    let tx = fx.db.transaction(origin("tx-late"), session).unwrap();
+    assert!(matches!(tx.request(full_write(vec![line("l1", "e1", 1)])), TxReply::Written(_)));
+    let error = failed(tx.request(TxRequest::Commit));
+    assert_eq!(error.code, "server_error");
+    assert!(!error.message.contains("register"), "server code gets the fixed text: {error:?}");
+    assert_eq!(seen.count(), 1);
+    assert_eq!(state(&fx), start);
+    let after = failed(tx.request(TxRequest::Commit));
+    assert_eq!((after.code, after.reason.as_deref()), ("transaction_closed", Some("server_error")));
+    assert_eq!(events_named("tx-late", "before_commit_late_change").len(), 1);
+}
+
+#[test]
+fn a_rollback_runs_no_before_commit_hook() {
+    let fx = open();
+    let start = state(&fx);
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![done()]);
+    let tx = fx.db.transaction(origin("tx-rollback"), session).unwrap();
+    assert!(matches!(tx.request(full_write(vec![line("l1", "e1", 1)])), TxReply::Written(_)));
+    assert_eq!(tx.request(TxRequest::Rollback), TxReply::Done);
+    assert_eq!(seen.count(), 0);
+    assert_eq!(state(&fx), start);
+}
+
+fn raw(text: &str, params: Vec<SqlValue>) -> TxRequest {
+    TxRequest::Sql { text: text.into(), params }
+}
+
+/// Puts bytes that are not UTF-8 in the `memo` of the line `short`, on the writer's raw connection: a stored value
+/// that its text field cannot hold. No path of server code can write it (see the raw-SQL test below).
+fn break_memo(fx: &Fx, short: &str) {
+    let row_id = test_id(short);
+    let changed = fx
+        .db
+        .with_writer(move |conn| conn.execute("UPDATE app_lines SET memo = CAST(x'ff' AS TEXT) WHERE id = ?1", [row_id.as_str()]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(changed, 1);
+    assert!(fx.db.get_record(&Authority::Full, &name("lines"), &id(short)).is_err(), "the row does not convert");
+}
+
+/// The number and the commit count: `state` cannot read a collection with a row that does not convert.
+fn seq_and_commits(fx: &Fx) -> (u64, usize) {
+    (fx.db.seq().unwrap(), fx.commits.lock().unwrap().len())
+}
+
+/// (i) and (ii): a record update or delete of a row that does not convert fails when it reads the stored row
+/// (`storage`), before any rule or hook, with a session or with none.
+#[test]
+fn a_record_write_of_a_row_that_does_not_convert_fails_before_its_hooks() {
+    let fx = open();
+    break_memo(&fx, "l0");
+    let start = seq_and_commits(&fx);
+    let ops = [("update", set("lines", "l0", &[("memo", text("ok"))])), ("delete", delete("lines", "l0"))];
+    for (case, op) in ops {
+        let mut table = commit_hooks(&[(0, "lines")]);
+        table.before.insert((name("lines"), Operation::of(&op)), vec![1]);
+        let (session, seen) = Scripted::boxed(table, vec![done(), keeps()]);
+        let error = write(&fx, &format!("bad-{case}"), vec![op.clone()], session).unwrap_err();
+        assert_eq!((error.code(), seen.count()), ("storage", 0), "{case}: {error}");
+        let error = fx.db.write_as(&Authority::Full, vec![op]).unwrap_err();
+        assert_eq!(error.code(), "storage", "{case} with no session: {error}");
+        assert_eq!(seq_and_commits(&fx), start, "{case}");
+    }
+}
+
+/// (i) and (ii) for a foreign-key action: a cascade delete of a row that does not convert. With a `beforeCommit` hook
+/// on its collection the hook input cannot be built: `server_error`, and nothing changes. With no hook the commit
+/// stands, and its change has the old row as `Unreadable` with its id: each sync subscriber of the collection gets a
+/// delete of that id (`matching::event_with`).
+#[test]
+fn a_cascade_of_a_row_that_does_not_convert_fails_with_a_hook_and_commits_without_one() {
+    let fx = open();
+    break_memo(&fx, "l0");
+    let start = seq_and_commits(&fx);
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![done()]);
+    let error = write(&fx, "bad-cascade", vec![delete("entries", "e1")], session).unwrap_err();
+    assert_eq!((error.code(), seen.count()), ("server_error", 0), "{error}");
+    assert_eq!(error.to_string(), "the server could not do this write");
+    assert_eq!(seq_and_commits(&fx), start);
+
+    let seq = fx.db.write_as(&Authority::Full, vec![delete("entries", "e1")]).unwrap();
+    let commit = fx.commits.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(commit.seq, seq);
+    let line = commit.changes.iter().find(|change| change.collection == name("lines")).unwrap();
+    assert_eq!(line.old, OldRow::Unreadable { id: id("l0") });
+    assert_eq!((line.new.as_ref(), line.by_record), (None, true));
+}
+
+/// (iii): raw SQL cannot make a row that does not convert, but it can repair one, also in a transaction whose
+/// collection has a `beforeCommit` hook: a raw change gives no hook input, so its unreadable old row is not read.
+#[test]
+fn raw_sql_cannot_make_a_row_that_does_not_convert_and_can_repair_one() {
+    let fx = open();
+    fx.db.write_as(&Authority::Full, vec![line("l1", "e1", 1)]).unwrap();
+    let bad_update = fx
+        .db
+        .sql(origin("raw-bad-update"), "UPDATE app_lines SET memo = CAST(x'ff' AS TEXT) WHERE id = ?", &[SqlValue::Text(test_id("l1"))])
+        .unwrap_err();
+    assert_eq!((bad_update.code, bad_update.field.as_deref()), ("invalid_row", Some("memo")));
+    let bad_insert = fx
+        .db
+        .sql(
+            origin("raw-bad-insert"),
+            "INSERT INTO app_lines (id, entry, amount, memo) VALUES (?, ?, 1, CAST(x'ff' AS TEXT))",
+            &[SqlValue::Text(test_id("l2")), SqlValue::Text(test_id("e1"))],
+        )
+        .unwrap_err();
+    assert_eq!((bad_insert.code, bad_insert.field.as_deref()), ("invalid_row", Some("memo")));
+    assert_eq!(stored(&fx, "lines", "l1").unwrap()["memo"], Value::Null);
+    assert!(stored(&fx, "lines", "l2").is_none());
+
+    break_memo(&fx, "l0");
+    let repair = || raw("UPDATE app_lines SET memo = ? WHERE id = ?", vec![SqlValue::Text("ok".into()), SqlValue::Text(test_id("l0"))]);
+    // A record write of the repaired row in the same transaction merges with the raw change: its first old row does
+    // not convert, so the hook input cannot be built.
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![done()]);
+    let tx = fx.db.transaction(origin("raw-repair-and-write"), session).unwrap();
+    assert!(matches!(tx.request(repair()), TxReply::SqlRows(_)));
+    assert!(matches!(tx.request(full_write(vec![set("lines", "l0", &[("amount", Value::Int(4))])])), TxReply::Written(_)));
+    assert_eq!((failed(tx.request(TxRequest::Commit)).code, seen.count()), ("server_error", 0));
+    assert!(fx.db.get_record(&Authority::Full, &name("lines"), &id("l0")).is_err(), "rolled back: the row is still bad");
+
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![done()]);
+    let tx = fx.db.transaction(origin("raw-repair"), session).unwrap();
+    let repaired = tx.request(repair());
+    assert!(matches!(repaired, TxReply::SqlRows(_)), "{repaired:?}");
+    assert!(matches!(tx.request(full_write(vec![line("l3", "e1", 3)])), TxReply::Written(_)));
+    committed(tx.request(TxRequest::Commit));
+    assert_eq!(seen.count(), 1);
+    let changes = changes_of(&seen.calls()[0].0);
+    assert_eq!(changes.iter().map(|change| change.id.clone()).collect::<Vec<_>>(), vec![id("l3")], "the raw repair is not hook input");
+    let commit = fx.commits.lock().unwrap().last().cloned().unwrap();
+    let repair = commit.changes.iter().find(|change| change.old == OldRow::Unreadable { id: id("l0") }).unwrap();
+    assert_eq!((repair.new.as_ref().map(|row| row["memo"].clone()), repair.by_record), (Some(text("ok")), false));
+
+    // The repaired row takes record writes again, with its hook.
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![done()]);
+    write(&fx, "after-repair", vec![set("lines", "l0", &[("amount", Value::Int(5))])], session).unwrap();
+    assert_eq!(seen.count(), 1);
+}
+
+/// A hook of `entries` inserts a line with raw SQL: the change of `lines` is not by a record write, so the hook of
+/// `lines` gets no call for it (spec section 9.3: the list "does not include a row that only raw SQL changed").
+#[test]
+fn a_collection_with_only_raw_changes_gets_no_before_commit_call() {
+    let fx = open();
+    let raw_line = script(|_, tx, session, _| {
+        let reply = tx.serve(
+            raw(
+                "INSERT INTO app_lines (id, entry, amount) VALUES (?, ?, 7)",
+                vec![SqlValue::Text(test_id("l7")), SqlValue::Text(test_id("e1"))],
+            ),
+            session,
+        );
+        assert!(matches!(reply, TxReply::SqlRows(_)), "{reply:?}");
+        Ok(HookReply::Done)
+    });
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "entries"), (1, "lines")]), vec![raw_line, done()]);
+    write(&fx, "raw-only", vec![entry("e2", "two")], session).unwrap();
+    assert_eq!(order(&seen), vec![(0, name("entries"))]);
+    assert!(stored(&fx, "lines", "l7").is_some());
+    let commit = fx.commits.lock().unwrap().last().cloned().unwrap();
+    let l7 = commit.changes.iter().find(|change| change.collection == name("lines")).unwrap();
+    assert!(!l7.by_record);
+
+    // An explicit transaction whose only change is raw.
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![done()]);
+    let tx = fx.db.transaction(origin("raw-only-tx"), session).unwrap();
+    let reply = tx.request(raw("UPDATE app_lines SET amount = 8 WHERE id = ?", vec![SqlValue::Text(test_id("l7"))]));
+    assert!(matches!(reply, TxReply::SqlRows(_)), "{reply:?}");
+    let seq = committed(tx.request(TxRequest::Commit));
+    assert_eq!(seen.count(), 0);
+    assert_eq!(fx.commits.lock().unwrap().last().unwrap().seq, seq, "the raw change commits");
+}
+
+/// A later hook's raw change to a collection whose hook had its turn is not late: that hook never gets raw changes,
+/// so it misses nothing (spec section 9.3).
+#[test]
+fn a_raw_change_by_a_later_hook_is_not_late() {
+    let fx = open();
+    let raw_line = script(|_, tx, session, _| {
+        let reply = tx.serve(
+            raw(
+                "INSERT INTO app_lines (id, entry, amount) VALUES (?, ?, 7)",
+                vec![SqlValue::Text(test_id("l7")), SqlValue::Text(test_id("e1"))],
+            ),
+            session,
+        );
+        assert!(matches!(reply, TxReply::SqlRows(_)), "{reply:?}");
+        Ok(HookReply::Done)
+    });
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines"), (1, "entries")]), vec![done(), raw_line]);
+    write(&fx, "raw-not-late", vec![line("l1", "e1", 1), entry("e2", "two")], session).unwrap();
+    assert_eq!(order(&seen), vec![(0, name("lines")), (1, name("entries"))]);
+    assert!(stored(&fx, "lines", "l7").is_some());
 }
