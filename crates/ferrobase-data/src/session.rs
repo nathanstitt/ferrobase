@@ -260,13 +260,14 @@ pub struct DbError {
 }
 
 impl From<&WriteError> for DbError {
+    /// For `hook_timeout`, `reason` is the limit that ended (`Limit::as_str`), so that server code can tell the
+    /// limit of `db.transaction` from a hook limit. A client does not get it (spec section 14.2).
     fn from(error: &WriteError) -> DbError {
-        DbError {
-            code: error.code(),
-            message: error.to_string(),
-            field: error.field().map(str::to_string),
-            reason: error.reason().map(str::to_string),
-        }
+        let reason = match error {
+            WriteError::HookTimeout { limit } => Some(limit.as_str().to_string()),
+            _ => error.reason().map(str::to_string),
+        };
+        DbError { code: error.code(), message: error.to_string(), field: error.field().map(str::to_string), reason }
     }
 }
 
@@ -321,6 +322,11 @@ pub enum TxRequest {
         /// For `Update`: the changed fields.
         set: Option<Row>,
     },
+    /// Ends an explicit transaction ([`crate::TxHandle`]) with its commit: the answer is [`TxReply::Committed`] after
+    /// the commit is durable and published. A hook gets `unavailable_here`: it cannot end the transaction of its write.
+    Commit,
+    /// Ends an explicit transaction with a rollback: the answer is [`TxReply::Done`]. A hook gets `unavailable_here`.
+    Rollback,
 }
 
 /// The answer to a [`TxRequest`].
@@ -336,6 +342,8 @@ pub enum TxReply {
     Allowed(bool),
     /// A request with no result.
     Done,
+    /// The answer of `Commit`: the sequence number of the commit.
+    Committed(u64),
     /// The request failed.
     Failed(DbError),
 }

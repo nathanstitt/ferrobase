@@ -21,6 +21,7 @@ pub mod schema;
 mod server_read;
 mod session;
 mod stamp;
+mod tx;
 mod wire;
 mod write_key;
 
@@ -55,5 +56,6 @@ pub use session::{
     Busy, DbError, HookCall, HookError, HookInput, HookKind, HookLimits, HookReply, HookSession, HookTable, Limit, NoServerCode, Operation,
     Origin, RecordChange, ServerCode, TxReply, TxRequest, TxServer, Written,
 };
+pub use tx::TxHandle;
 pub use wire::{Json, condition_from_str, read_condition, write_condition};
 pub use write_key::{WriteKey, WriteKeyError};

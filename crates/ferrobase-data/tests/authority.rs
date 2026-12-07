@@ -288,9 +288,13 @@ fn a_user_authority_write_is_the_write_of_that_user() {
     assert_eq!(Authority::Full.user(), None);
 }
 
-/// The text of the function `name` in `source`: from `fn name(` to the first line that is `}`.
+/// The text of the top-level function `name` in `source` (private or `pub(crate)`): from `fn name(` to the first
+/// line that is `}`.
 fn function_text<'a>(source: &'a str, name: &str) -> &'a str {
-    let start = source.find(&format!("\nfn {name}(")).unwrap_or_else(|| panic!("no fn {name}"));
+    let start = [format!("\nfn {name}("), format!("\npub(crate) fn {name}(")]
+        .iter()
+        .find_map(|head| source.find(head.as_str()))
+        .unwrap_or_else(|| panic!("no fn {name}"));
     let end = source[start..].find("\n}\n").unwrap_or_else(|| panic!("fn {name} has no end"));
     &source[start..start + end]
 }
@@ -320,6 +324,9 @@ enum Bound {
     Unruled(&'static str),
     /// It reads no row of a collection.
     NoRows,
+    /// It opens a transaction and returns its handle: each request on the handle carries its own authority
+    /// (`TxRequest`), as a request of a hook does.
+    Requests,
 }
 
 /// Each public entry that the scan finds (`support/scan.rs`), by module path and name, with how it is bound
@@ -349,6 +356,7 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::write_keyed", Bound::User),
     ("database::Database::write_as", Bound::Authority),
     ("database::Database::write_keyed_with", Bound::Authority),
+    ("tx::Database::transaction", Bound::Requests),
     ("authority::Database::check", Bound::User),
     ("server_read::Database::get_record", Bound::Authority),
     ("server_read::Database::find_records", Bound::Authority),
@@ -385,6 +393,9 @@ fn each_public_row_access_takes_an_authority() {
             Bound::User => assert!(signature.contains("user: &User"), "{}: {signature}", entry.key),
             Bound::Unruled(why) => assert!(!why.is_empty()),
             Bound::NoRows => assert!(!signature.contains("Vec<Op>") && !signature.contains("Expr"), "{}: {signature}", entry.key),
+            Bound::Requests => {
+                assert!(signature.contains("-> Result<TxHandle,") && !signature.contains("Vec<Op>"), "{}: {signature}", entry.key);
+            }
         }
     }
     for (listed, _) in ENTRIES {

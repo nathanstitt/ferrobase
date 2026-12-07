@@ -15,7 +15,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::{
     aggregate::{AggregateError, AggregateQuery, AggregateSnapshot, MAX_AGGREGATE_BYTES, MAX_GROUPS, group_bytes, json_bytes},
-    authority::{Authority, authorize_delete, authorize_insert, authorize_update, check_on, merged_row},
+    authority::{Authority, authorize_delete, authorize_insert, authorize_update, merged_row},
     capture::{Capture, Stored, id_in, load_columns, raw_id, table_names, to_changes},
     expand::{ExpandError, ExpandLimits, ExpandPlan, ExpandedSnapshot, Link, NodeRows},
     expr::{Expr, ExprError, MAX_NODES},
@@ -25,12 +25,9 @@ use crate::{
     rule::{ROW_ALIAS, RowRule},
     scalar::{Row, Scalar, User, Value, value_problem},
     schema::{Collection, FieldType, Schema, SchemaError},
-    server_read::{find_on, get_on},
-    session::{
-        DbError, HookCall, HookInput, HookKind, HookLimits, HookReply, HookSession, Limit, Operation, Origin, TxReply, TxRequest, TxServer,
-        Written, write_error,
-    },
+    session::{HookCall, HookInput, HookKind, HookLimits, HookReply, HookSession, Limit, Operation, Origin, TxReply, Written, write_error},
     stamp::{SEQ, Stamped, stamp},
+    tx::{Ended, Open, TransactionCommand, TxScope, serve_transaction},
     write_key::{PayloadHash, WriteKey, payload_hash},
 };
 
@@ -712,7 +709,7 @@ fn chain_text(error: &dyn std::error::Error) -> String {
     text
 }
 
-fn write_storage(error: impl std::fmt::Display) -> WriteError {
+pub(crate) fn write_storage(error: impl std::fmt::Display) -> WriteError {
     WriteError::Storage(error.to_string())
 }
 
@@ -1173,19 +1170,26 @@ fn version_set_null_rows(conn: &Connection, feed: &Feed<'_>, start: usize, seq: 
 
 /// What the ops of one batch share: the commit's number, the versions of the rows that it deleted, the hook
 /// time so far, and an error that fails the transaction whatever a hook does with it.
-struct Batch {
-    seq: i64,
-    deleted: Deleted,
-    clock: HookClock,
+pub(crate) struct Batch {
+    pub(crate) seq: i64,
+    pub(crate) deleted: Deleted,
+    pub(crate) clock: HookClock,
     /// Set when a nested write fails in a way that is not a decision about its ops (a time-out, a depth above
     /// the limit, a failure of the session or of SQLite): a hook can catch the error of its database call, but
     /// the transaction still rolls back.
-    fatal: Option<WriteError>,
+    pub(crate) fatal: Option<WriteError>,
+}
+
+impl Batch {
+    /// The state of a new transaction whose commit gets the number `seq`.
+    pub(crate) fn new(seq: i64) -> Batch {
+        Batch { seq, deleted: Deleted::default(), clock: HookClock::default(), fatal: None }
+    }
 }
 
 /// The hook time of one transaction (spec section 8.7).
 #[derive(Default)]
-struct HookClock {
+pub(crate) struct HookClock {
     /// The wall time of the outermost hook calls so far, from the send to the result. A nested call is
     /// inside the time of the call that made it, so it does not count again.
     used: Duration,
@@ -1197,19 +1201,19 @@ struct HookClock {
 
 /// The deadline of the hooks of one op, and the limit that sets it.
 #[derive(Clone, Copy)]
-struct Deadline {
-    at: Instant,
-    limit: Limit,
+pub(crate) struct Deadline {
+    pub(crate) at: Instant,
+    pub(crate) limit: Limit,
 }
 
 /// `now + duration`, or a time far away when the sum does not fit in an `Instant`.
-fn later(now: Instant, duration: Duration) -> Instant {
+pub(crate) fn later(now: Instant, duration: Duration) -> Instant {
     const FAR: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
     now.checked_add(duration).or_else(|| now.checked_add(FAR)).unwrap_or(now)
 }
 
 /// Logs `hooks_slow` when the hook time of the transaction is above one fifth of the transaction limit for hooks.
-fn log_slow(clock: &HookClock, limits: &HookLimits, origin: &Origin) {
+pub(crate) fn log_slow(clock: &HookClock, limits: &HookLimits, origin: &Origin) {
     if clock.used <= limits.transaction / 5 {
         return;
     }
@@ -1229,9 +1233,9 @@ fn log_slow(clock: &HookClock, limits: &HookLimits, origin: &Origin) {
 /// commit keeps: a client applies "the higher `_version` wins", so the version of an id never goes down
 /// while the server remembers the id.
 #[derive(Default)]
-struct Deleted {
+pub(crate) struct Deleted {
     /// The capture's changes up to here are read.
-    read: usize,
+    pub(crate) read: usize,
     versions: HashMap<(CollectionName, String), i64>,
 }
 
@@ -1296,29 +1300,32 @@ pub(crate) fn prepare_update(collection: &CollectionName, spec: &Collection, old
 }
 
 /// The writer's state for the ops of one transaction: its connection, the schema, the old hooks, the capture,
-/// the hook limits and the batch.
-struct Writing<'a, 'f> {
-    conn: &'a Connection,
-    schema: &'a Schema,
-    hooks: &'a mut dyn Hooks,
-    feed: &'a Feed<'f>,
-    limits: HookLimits,
-    batch: Batch,
+/// the hook limits, the batch, and the deadline of `db.transaction` for an explicit transaction.
+pub(crate) struct Writing<'a, 'f> {
+    pub(crate) conn: &'a Connection,
+    pub(crate) schema: &'a Schema,
+    pub(crate) hooks: &'a mut dyn Hooks,
+    pub(crate) feed: &'a Feed<'f>,
+    pub(crate) limits: HookLimits,
+    pub(crate) batch: Batch,
+    /// The end of an explicit transaction (`Limit::DbTransaction`): no hook deadline of its ops is later.
+    /// `None` for a batch.
+    pub(crate) cap: Option<Deadline>,
 }
 
 /// Where an op runs: the origin of its write, and for a nested write (a write that a hook makes) the
 /// deadline of that hook and the chain of the collections of the hooks above it.
-struct Place<'p> {
-    origin: &'p Origin,
+pub(crate) struct Place<'p> {
+    pub(crate) origin: &'p Origin,
     /// `None` at nesting 0. A nested write has the deadline of the hook that made it: no limit of its own.
-    outer: Option<Deadline>,
+    pub(crate) outer: Option<Deadline>,
     /// The collection of each hook of the chain, from the outermost.
-    chain: &'p [CollectionName],
+    pub(crate) chain: &'p [CollectionName],
     /// Run the guards of a user's op inside the transaction (`tx.as(user)`, a hook's write of `db.as(user)`).
     /// A client batch never sets it: its guards ran before the transaction.
-    guards_in_tx: bool,
+    pub(crate) guards_in_tx: bool,
     /// Read the stored record of each insert and update for the caller.
-    records: bool,
+    pub(crate) records: bool,
 }
 
 /// The id-change refusal of the hook path: the rule ran on the row with the first id.
@@ -1334,7 +1341,7 @@ fn changed_id(collection: CollectionName) -> WriteError {
 /// check again; the field write rules do not apply to them (spec section 9.2: a hook is full-trust code).
 ///
 /// Returns the stored record of an insert or an update, read as `read_row` reads it, when `place.records`.
-fn apply(
+pub(crate) fn apply(
     w: &mut Writing<'_, '_>,
     mut session: Option<&mut dyn HookSession>,
     authority: &Authority,
@@ -1435,20 +1442,17 @@ fn stored_record(
         .ok_or_else(|| WriteError::Storage(format!("collection \"{collection}\": the row \"{id}\" is not there after its statement")))
 }
 
-/// The deadline of an op's hooks: for a nested write the deadline of the hook that made it; else the earlier of
-/// the record limit from now and the rest of the transaction limit for hooks from now.
+/// The deadline of an op's hooks: for a nested write the deadline of the hook that made it; else the earliest of
+/// the record limit from now, the rest of the transaction limit for hooks from now, and in an explicit transaction
+/// the end of `db.transaction` (spec section 8.7). On a tie the earlier limit of that list names the time-out.
 fn op_deadline(w: &Writing<'_, '_>, place: &Place<'_>) -> Deadline {
     if let Some(outer) = place.outer {
         return outer;
     }
     let now = Instant::now();
-    let record = later(now, w.limits.record);
-    let transaction = later(now, w.limits.transaction.saturating_sub(w.batch.clock.used));
-    if record <= transaction {
-        Deadline { at: record, limit: Limit::Record }
-    } else {
-        Deadline { at: transaction, limit: Limit::Transaction }
-    }
+    let record = Deadline { at: later(now, w.limits.record), limit: Limit::Record };
+    let transaction = Deadline { at: later(now, w.limits.transaction.saturating_sub(w.batch.clock.used)), limit: Limit::Transaction };
+    [Some(transaction), w.cap].into_iter().flatten().fold(record, |earliest, next| if next.at < earliest.at { next } else { earliest })
 }
 
 /// Runs the `before` hooks of `collection` and `operation`, in registration order: each gets the record as the
@@ -1528,7 +1532,7 @@ fn wrong_reply(collection: &CollectionName, operation: Operation, what: &str) ->
 }
 
 /// Sends one hook call to the session and waits for its result, while the session sends the hook's database
-/// requests to a [`HookScope`]. A panic in the session fails only this batch. The wall time of an outermost call
+/// requests to a [`TxScope`]. A panic in the session fails only this batch. The wall time of an outermost call
 /// counts in the hook time of the transaction. After the call, an error that a nested write left in
 /// `Batch::fatal` fails the op, whatever the hook answered.
 fn call_hook(
@@ -1543,7 +1547,7 @@ fn call_hook(
     chain.push(collection.clone());
     let started = Instant::now();
     let result = {
-        let mut scope = HookScope { w: &mut *w, origin: call.origin.clone(), deadline, chain };
+        let mut scope = TxScope::for_hook(&mut *w, &call.origin, deadline, chain);
         std::panic::catch_unwind(AssertUnwindSafe(|| session.call(call, &mut scope, deadline.at)))
     };
     if place.outer.is_none() {
@@ -1557,10 +1561,10 @@ fn call_hook(
             let error = write_error(error, deadline.limit);
             match &error {
                 WriteError::HookTimeout { limit } => {
-                    tracing::error!(event = "hook_timeout", collection = %collection, kind = kind.as_str(), limit = limit.as_str(), "a hook did not end in time; its batch fails");
+                    tracing::error!(event = "hook_timeout", request_id = %place.origin.request_id, collection = %collection, kind = kind.as_str(), limit = limit.as_str(), "a hook did not end in time; its batch fails");
                 }
                 WriteError::ServerError(detail) => {
-                    tracing::error!(event = "hook_failed", collection = %collection, kind = kind.as_str(), detail = %detail, "a hook failed; its batch fails");
+                    tracing::error!(event = "hook_failed", request_id = %place.origin.request_id, collection = %collection, kind = kind.as_str(), detail = %detail, "a hook failed; its batch fails");
                 }
                 _ => {}
             }
@@ -1578,100 +1582,6 @@ fn call_hook(
     }
 }
 
-/// The transaction as a hook sees it while its call runs: the writer serves each database request of the hook
-/// here, on the open transaction, with the hook's origin, deadline and chain.
-struct HookScope<'s, 'a, 'f> {
-    w: &'s mut Writing<'a, 'f>,
-    origin: Origin,
-    deadline: Deadline,
-    chain: Vec<CollectionName>,
-}
-
-/// The name of the savepoint of a nested write. SQLite nests savepoints of one name.
-const NESTED: &str = "nested_write";
-
-impl HookScope<'_, '_, '_> {
-    /// A record write of the hook: its ops in order, one level deeper, in a savepoint, so that a write that fails
-    /// leaves nothing and the hook can go on. A failure that is not a decision about the ops is also put in
-    /// `Batch::fatal`, so the transaction rolls back.
-    fn write(&mut self, authority: &Authority, ops: Vec<Op>, session: &mut dyn HookSession) -> TxReply {
-        let depth = self.origin.depth.saturating_add(1);
-        if depth > self.w.limits.depth {
-            let chain: Vec<String> = self.chain.iter().map(ToString::to_string).collect();
-            tracing::error!(depth, limit = self.w.limits.depth, chain = %chain.join(" > "), "a hook chain is too deep; its batch fails");
-            let error = WriteError::ServerError(format!(
-                "a write at depth {depth} is above the hook depth limit of {}; the chain of hooks: {}",
-                self.w.limits.depth,
-                chain.join(" > ")
-            ));
-            return self.fail(error);
-        }
-        let start = self.w.feed.capture.recorded();
-        if let Err(error) = self.w.conn.execute_batch(&format!("SAVEPOINT {NESTED}")) {
-            return self.fail(write_storage(error));
-        }
-        let origin = Origin { depth, ..self.origin.clone() };
-        let place = Place { origin: &origin, outer: Some(self.deadline), chain: &self.chain, guards_in_tx: true, records: true };
-        let mut records = Vec::new();
-        let mut failure = None;
-        for op in ops {
-            match apply(self.w, Some(&mut *session), authority, &place, op) {
-                Ok(Some(record)) => records.push(record),
-                Ok(None) => {}
-                Err(error) => {
-                    failure = Some(error);
-                    break;
-                }
-            }
-        }
-        let Some(error) = failure else {
-            return match self.w.conn.execute_batch(&format!("RELEASE {NESTED}")) {
-                Ok(()) => TxReply::Written(records),
-                Err(error) => self.fail(write_storage(error)),
-            };
-        };
-        if let Err(undo) = self.w.conn.execute_batch(&format!("ROLLBACK TO {NESTED}; RELEASE {NESTED}")) {
-            return self.fail(write_storage(undo));
-        }
-        // The capture forgets the changes that the savepoint undid, so that the commit does not send them.
-        self.w.feed.capture.truncate(start);
-        self.w.batch.deleted.read = self.w.batch.deleted.read.min(start);
-        if error.is_decided() { TxReply::Failed(DbError::from(&error)) } else { self.fail(error) }
-    }
-
-    /// A failure that the transaction cannot survive: it is kept in `Batch::fatal` (the first one wins) and goes to the hook.
-    fn fail(&mut self, error: WriteError) -> TxReply {
-        let reply = TxReply::Failed(DbError::from(&error));
-        self.w.batch.fatal.get_or_insert(error);
-        reply
-    }
-}
-
-impl TxServer for HookScope<'_, '_, '_> {
-    fn serve(&mut self, request: TxRequest, session: &mut dyn HookSession) -> TxReply {
-        let (conn, schema) = (self.w.conn, self.w.schema);
-        match request {
-            TxRequest::Get { authority, collection, id } => match get_on(conn, schema, &authority, &collection, &id) {
-                Ok(record) => TxReply::Record(record),
-                Err(error) => TxReply::Failed(DbError::from(&error)),
-            },
-            TxRequest::Find { authority, collection, filter, order, limit } => {
-                match find_on(conn, schema, &authority, &collection, filter.as_ref(), &order, limit) {
-                    Ok(records) => TxReply::Records(records),
-                    Err(error) => TxReply::Failed(DbError::from(&error)),
-                }
-            }
-            TxRequest::Check { user, operation, collection, record, set } => {
-                match check_on(conn, schema, &user, operation, &collection, &record, set.as_ref()) {
-                    Ok(allowed) => TxReply::Allowed(allowed),
-                    Err(error) => TxReply::Failed(DbError::from(&error)),
-                }
-            }
-            TxRequest::Write { authority, ops } => self.write(&authority, ops, session),
-        }
-    }
-}
-
 /// One write batch for the writer: who writes, what, at which time, and under which key.
 struct Run<'a> {
     authority: &'a Authority,
@@ -1686,14 +1596,14 @@ struct Run<'a> {
 }
 
 /// The key of a keyed write: a key is scoped to a user, and the hash of the payload is stored with it.
-struct Keyed {
+pub(crate) struct Keyed {
     user: User,
     key: WriteKey,
     hash: PayloadHash,
 }
 
 /// How a batch ended.
-enum Applied {
+pub(crate) enum Applied {
     /// The batch committed as this number.
     Committed(u64),
     /// The key had the same payload before: this is the stored number, and nothing ran.
@@ -1740,7 +1650,7 @@ fn replay(stored: StoredWrite, hash: &PayloadHash) -> Result<Applied, WriteError
 
 /// What `begin_batch` gives: the open transaction and the batch's sequence number, or the answer of a key that
 /// was used before.
-enum Begun<'c> {
+pub(crate) enum Begun<'c> {
     Open(rusqlite::Transaction<'c>, i64),
     Replayed(Applied),
 }
@@ -1751,7 +1661,7 @@ enum Begun<'c> {
 /// before the first op is the number that it stores at the end: each row that the batch changes gets
 /// it in `_seq`, and each row that it deletes a tombstone with it (`stamp`). A keyed batch looks its key up
 /// in the same transaction: a repeat runs nothing, no hook either.
-fn begin_batch<'c>(conn: &'c mut Connection, key: Option<&Keyed>) -> Result<Begun<'c>, WriteError> {
+pub(crate) fn begin_batch<'c>(conn: &'c mut Connection, key: Option<&Keyed>) -> Result<Begun<'c>, WriteError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(write_storage)?;
     if let Some(Keyed { user, key, hash }) = key
         && let Some(stored) = lookup_key(&tx, user, key)?
@@ -1780,8 +1690,7 @@ fn write_batch(
         Begun::Open(tx, seq) => (tx, seq),
         Begun::Replayed(applied) => return Ok((applied, Vec::new())),
     };
-    let batch = Batch { seq, deleted: Deleted::default(), clock: HookClock::default(), fatal: None };
-    let mut w = Writing { conn: &tx, schema, hooks, feed, limits, batch };
+    let mut w = Writing { conn: &tx, schema, hooks, feed, limits, batch: Batch::new(seq), cap: None };
     let place = Place { origin, outer: None, chain: &[], guards_in_tx: false, records: wanted };
     let mut records = Vec::new();
     let mut failure = None;
@@ -1810,7 +1719,13 @@ fn write_batch(
 
 /// Ends a batch whose ops all passed: `stamp`, the stored sequence number, the write key (in the same
 /// transaction, so that the commit and its key exist together or not at all), and the commit.
-fn finish_batch(tx: rusqlite::Transaction<'_>, feed: &Feed<'_>, seq: i64, at: i64, key: Option<&Keyed>) -> Result<u64, WriteError> {
+pub(crate) fn finish_batch(
+    tx: rusqlite::Transaction<'_>,
+    feed: &Feed<'_>,
+    seq: i64,
+    at: i64,
+    key: Option<&Keyed>,
+) -> Result<u64, WriteError> {
     let Stamped { stamped, tombstones } = stamp(&tx, feed, seq, at)?;
     let stored: i64 =
         tx.query_row("UPDATE _meta SET value = value + 1 WHERE key = 'seq' RETURNING value", [], |r| r.get(0)).map_err(write_storage)?;
@@ -1914,7 +1829,7 @@ fn raise_horizon(conn: &Connection) -> rusqlite::Result<u64> {
 }
 
 /// A write batch for the writer thread.
-struct WriteCommand {
+pub(crate) struct WriteCommand {
     authority: Authority,
     origin: Origin,
     ops: Vec<Op>,
@@ -1927,10 +1842,19 @@ struct WriteCommand {
 }
 
 /// Each command carries the caller's span, so that the writer thread's events keep the caller's context.
-enum WriterCommand {
+pub(crate) enum WriterCommand {
     Write(Box<WriteCommand>),
-    Run { job: Box<dyn FnOnce(&mut Connection) + Send>, span: tracing::Span, done: Sender<Result<(), WriterError>> },
-    Trim { span: tracing::Span, reply: Sender<Result<TrimReport, WriterError>> },
+    /// An explicit transaction of server code: the writer serves its requests until it ends (`crate::tx`).
+    Transaction(Box<TransactionCommand>),
+    Run {
+        job: Box<dyn FnOnce(&mut Connection) + Send>,
+        span: tracing::Span,
+        done: Sender<Result<(), WriterError>>,
+    },
+    Trim {
+        span: tracing::Span,
+        reply: Sender<Result<TrimReport, WriterError>>,
+    },
     Shutdown,
 }
 
@@ -1941,7 +1865,7 @@ enum WriterCommand {
 pub struct Database {
     dir: PathBuf,
     schema: Arc<Schema>,
-    writer: Sender<WriterCommand>,
+    pub(crate) writer: Sender<WriterCommand>,
     writer_thread: Option<JoinHandle<()>>,
     readers: Mutex<Vec<Connection>>,
 }
@@ -2046,6 +1970,46 @@ fn restore_writer(conn: &Connection) -> Result<(), String> {
     }
 }
 
+/// Trims at most once in the interval, before a write. A clock that went back trims at once (harmless: the
+/// horizon only rises).
+fn trim_when_due(
+    conn: &mut Connection,
+    last_trim: &mut Option<i64>,
+    now: i64,
+    tombstone_retention: Duration,
+    write_key_retention: Duration,
+) {
+    if last_trim.is_none_or(|last| now < last || now - last >= millis(TRIM_INTERVAL)) {
+        *last_trim = Some(now);
+        if let Err(error) = trim(conn, now, tombstone_retention, write_key_retention) {
+            // The write still runs: a late trim keeps old tombstones longer, which is safe.
+            tracing::error!(error = %error, "the trim failed");
+        }
+    }
+}
+
+/// Sends the commit `seq` of the capture's changes to `on_commit`. The commit is durable: a failing listener must
+/// not turn it into an error.
+fn publish(capture: &Capture, feed: &Feed<'_>, schema: &Schema, on_commit: &(dyn Fn(Arc<Commit>) + Send), seq: u64) {
+    let raw = capture.take();
+    let commit = Arc::new(Commit { seq, changes: to_changes(raw, schema, feed.tables, feed.columns) });
+    if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| on_commit(commit))) {
+        tracing::error!(seq, panic = %panic_message(payload), "the on_commit callback panicked");
+    }
+}
+
+/// After a batch or a transaction the connection must have no open transaction: each end rolls back or commits,
+/// and a transaction that stays open (a failed `ROLLBACK`) would hold the next write in it. `Err` when it stays open
+/// after one more `ROLLBACK`.
+fn close_open_transaction(conn: &Connection) -> Result<(), String> {
+    if conn.is_autocommit() {
+        return Ok(());
+    }
+    tracing::error!("a transaction is still open on the writer connection; it is rolled back");
+    conn.execute_batch("ROLLBACK").map_err(|e| format!("the open transaction does not roll back: {e}"))?;
+    if conn.is_autocommit() { Ok(()) } else { Err("the transaction stays open after ROLLBACK".into()) }
+}
+
 fn writer_loop(
     mut conn: Connection,
     schema: Arc<Schema>,
@@ -2070,15 +2034,7 @@ fn writer_loop(
                 let WriteCommand { authority, origin, ops, key, mut session, records, span, reply } = *write;
                 let _entered = span.enter();
                 let now = clock.now_ms();
-                // At most once in the interval; a clock that went back trims at once (harmless: the
-                // horizon only rises).
-                if last_trim.is_none_or(|last| now < last || now - last >= millis(TRIM_INTERVAL)) {
-                    last_trim = Some(now);
-                    if let Err(error) = trim(&mut conn, now, tombstone_retention, write_key_retention) {
-                        // The batch still runs: a late trim keeps old tombstones longer, which is safe.
-                        tracing::error!(error = %error, "the trim failed");
-                    }
-                }
+                trim_when_due(&mut conn, &mut last_trim, now, tombstone_retention, write_key_retention);
                 // A change from before this batch must never reach this batch's commit.
                 capture.clear();
                 let feed = Feed { capture: &capture, tables: &tables, columns: &columns };
@@ -2086,18 +2042,17 @@ fn writer_loop(
                 let result = write_batch(&mut conn, &schema, hooks.as_mut(), &feed, hook_limits, run, session.as_deref_mut());
                 // The session ends with its batch, before the answer goes out.
                 drop(session);
+                if let Err(problem) = close_open_transaction(&conn) {
+                    tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a batch; the writer stops");
+                    break;
+                }
                 let answer = match result {
                     Ok((Applied::Replayed(seq), _)) => {
                         capture.clear();
                         Ok(Written { seq, records: Vec::new() })
                     }
                     Ok((Applied::Committed(seq), records)) => {
-                        let raw = capture.take();
-                        let commit = Arc::new(Commit { seq, changes: to_changes(raw, &schema, &tables, &columns) });
-                        // The commit is durable: a failing listener must not turn it into an error.
-                        if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| on_commit(commit))) {
-                            tracing::error!(seq, panic = %panic_message(payload), "the on_commit callback panicked");
-                        }
+                        publish(&capture, &feed, &schema, &*on_commit, seq);
                         Ok(Written { seq, records })
                     }
                     Err(error) => {
@@ -2109,6 +2064,29 @@ fn writer_loop(
                     }
                 };
                 let _ = reply.send(answer);
+            }
+            WriterCommand::Transaction(command) => {
+                let TransactionCommand { origin, mut session, requests, begun, ended, span } = *command;
+                let _entered = span.enter();
+                let now = clock.now_ms();
+                trim_when_due(&mut conn, &mut last_trim, now, tombstone_retention, write_key_retention);
+                capture.clear();
+                let feed = Feed { capture: &capture, tables: &tables, columns: &columns };
+                let open = Open { origin: &origin, session: session.as_mut(), requests, begun, ended, at: now };
+                let end = serve_transaction(&mut conn, &schema, hooks.as_mut(), &feed, hook_limits, open);
+                drop(session);
+                if let Err(problem) = close_open_transaction(&conn) {
+                    tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a transaction; the writer stops");
+                    break;
+                }
+                match end {
+                    Ended::Committed { seq, reply } => {
+                        // Published before the answer, as for a batch: the owner sees the commit after `on_commit` ran.
+                        publish(&capture, &feed, &schema, &*on_commit, seq);
+                        let _ = reply.send(TxReply::Committed(seq));
+                    }
+                    Ended::RolledBack => capture.clear(),
+                }
             }
             WriterCommand::Run { job, span, done } => {
                 let _entered = span.enter();
@@ -3667,6 +3645,21 @@ impl Database {
         session: Option<Box<dyn HookSession>>,
         records: bool,
     ) -> Result<Written, WriteError> {
+        let answer = self.enqueue_write(authority, origin, ops, key, session, records)?;
+        answer.recv().map_err(|_| WriteError::Storage("the writer thread stopped during the write".into()))?
+    }
+
+    /// Puts the write in the writer's queue and returns the channel of its answer: when it returns, the command
+    /// is in the queue, after each command that was sent before it.
+    pub(crate) fn enqueue_write(
+        &self,
+        authority: Authority,
+        origin: Origin,
+        ops: Vec<Op>,
+        key: Option<Keyed>,
+        session: Option<Box<dyn HookSession>>,
+        records: bool,
+    ) -> Result<mpsc::Receiver<Result<Written, WriteError>>, WriteError> {
         let (reply, answer) = mpsc::channel();
         self.writer
             .send(WriterCommand::Write(Box::new(WriteCommand {
@@ -3680,7 +3673,7 @@ impl Database {
                 reply,
             })))
             .map_err(|_| WriteError::Storage("the writer thread has stopped".into()))?;
-        answer.recv().map_err(|_| WriteError::Storage("the writer thread stopped during the write".into()))?
+        Ok(answer)
     }
 
     /// Like [`Database::write`], under a write key (spec section 9), so that a write sent again applies
