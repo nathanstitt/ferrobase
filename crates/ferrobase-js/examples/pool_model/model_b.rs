@@ -30,7 +30,7 @@ use crate::runtime::Settings;
 /// A pool of model (b): `count` runtimes with `places` calls each.
 pub fn start(count: usize, places: usize, settings: &Settings) -> Pool {
     assert!(settings.concurrent);
-    Pool::start(count, places, 0, settings)
+    Pool::start(count, places, 0, 0, settings)
 }
 
 #[cfg(test)]

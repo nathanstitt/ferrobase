@@ -17,9 +17,15 @@ use crate::pool::Pool;
 use crate::runtime::Settings;
 
 /// A pool of model (a): `count` runtimes, one call at a time each; the first `write_share` take only write sessions.
+#[cfg(test)]
 pub fn start(count: usize, write_share: usize, settings: &Settings) -> Pool {
+    start_fair(count, write_share, 0, settings)
+}
+
+/// As `start`; the last `others_first` runtimes, when free, serve a waiting call that is not a write session first.
+pub fn start_fair(count: usize, write_share: usize, others_first: usize, settings: &Settings) -> Pool {
     assert!(!settings.concurrent && !settings.context_per_call);
-    Pool::start(count, 1, write_share, settings)
+    Pool::start(count, 1, write_share, others_first, settings)
 }
 
 #[cfg(test)]
@@ -27,7 +33,7 @@ mod tests {
     use std::sync::atomic::Ordering;
     use std::time::Duration;
 
-    use super::start;
+    use super::{start, start_fair};
     use crate::pool::Class;
     use crate::pool::test_support::{Bed, call, outcome};
     use crate::runtime::Outcome;
@@ -120,6 +126,27 @@ mod tests {
         let (_, done) = call(&pool.runtimes[0].mailbox, "hook_empty", "next", LONG, None);
         assert_eq!(outcome(done).await, Outcome::Ok);
         assert_eq!(pool.runtimes[0].recreations.load(Ordering::SeqCst), 1);
+    }
+
+    /// `a_fair`: a runtime of the share for the other calls, when it becomes free, goes to a waiting call that is
+    /// not a write session, although a write session waits longer; any other runtime goes to the write session.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_fair_a_runtime_of_the_share_for_other_calls_goes_to_a_waiting_other_call_first() {
+        let bed = Bed::new(false, false);
+        let pool = start_fair(2, 0, 1, &bed.settings);
+        let first = pool.acquire(Class::Other).await.unwrap();
+        let second = pool.acquire(Class::Other).await.unwrap();
+        assert_eq!((first.index, second.index), (0, 1));
+        let mut write = std::pin::pin!(pool.acquire(Class::Write));
+        let mut other = std::pin::pin!(pool.acquire(Class::Other));
+        // One poll each puts the two in the queue, the write session first.
+        assert!(std::future::poll_fn(|cx| std::task::Poll::Ready(write.as_mut().poll(cx).is_pending())).await);
+        assert!(std::future::poll_fn(|cx| std::task::Poll::Ready(other.as_mut().poll(cx).is_pending())).await);
+        drop(second);
+        let given = other.await.unwrap();
+        assert_eq!(given.index, 1);
+        drop(first);
+        assert_eq!(write.await.unwrap().index, 0);
     }
 
     /// The single writer: while a hook holds the writer and awaits, another call (on another runtime) can

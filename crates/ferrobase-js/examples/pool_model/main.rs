@@ -3,11 +3,13 @@
 //! deletes it. The results are in `docs/plans/2026-12-06-js-runtime-3a-facts.md`.
 //!
 //! `cargo run --release -p ferrobase-js --example pool_model -- <subject> [--runs N] [--seconds N]`, where
-//! the subject is 1 to 7, `all`, or `calibrate`. Each run of a configuration is its own process (`child`),
-//! so its memory and its thread count are its own.
+//! the subject is 1 to 7, `all`, `calibrate`, or `hybrid` (the hybrid and `a_fair` against the baselines of
+//! subjects 1, 3 and 4; also `h1`, `h3`, `h4` for one of them). Each run of a configuration is its own process
+//! (`child`), so its memory and its thread count are its own.
 //!
 //! What the harness does not model: real hooks and their rule checks, the sync server and its sockets,
 //! subscriptions and the change feed, reader connections, and the real limits code of the pool.
+mod hybrid;
 mod model_a;
 mod model_b;
 mod pool;
@@ -19,7 +21,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use pool::{Class, Pool};
+use hybrid::Pools;
+use pool::Class;
 use report::Numbers;
 use runtime::{CallRequest, Job, Outcome, Settings};
 use writer::{Command, Counters, Op, WriteOutcome};
@@ -34,6 +37,51 @@ const RUNTIME_CALLS: usize = 128;
 const CONNECTIONS: usize = 16;
 /// The memory limit of a runtime (spec 13).
 const MEMORY: usize = 128 * 1024 * 1024;
+/// The four cuts of subject 4.
+const CUTS: [&str; 4] = ["cut_loop", "cut_wait", "cut_oom", "cut_never"];
+/// The columns of subjects 1, 3 and 4.
+const LOAD_COLUMNS: &[&str] = &[
+    "writes/s",
+    "p50 ms",
+    "p99 ms",
+    "server_busy",
+    "other failures",
+    "slow calls done",
+    "RSS MiB",
+    "threads",
+    "load",
+    "other cores",
+    "busy runs thrown away",
+];
+const MEMORY_COLUMNS: &[&str] = &[
+    "load",
+    "other cores",
+    "busy runs thrown away",
+    "rest RSS MiB",
+    "rest threads",
+    "rest JS MiB",
+    "slow calls that wait",
+    "RSS MiB",
+    "threads",
+    "RSS KiB per waiting call",
+    "JS MiB",
+    "JS KiB per waiting call",
+];
+const CUT_COLUMNS: &[&str] = &[
+    "cut ms",
+    "longest slow call ms",
+    "longest job ms",
+    "failed writes",
+    "failed slow calls",
+    "failed jobs",
+    "rollbacks",
+    "recreations",
+    "ms to 20 writes in a row",
+    "failures before the cut",
+    "load",
+    "other cores",
+    "busy runs thrown away",
+];
 
 static NEXT_CALL: AtomicU64 = AtomicU64::new(1);
 
@@ -49,20 +97,36 @@ struct Variant {
     runtimes: usize,
     places: usize,
     write_share: usize,
+    /// `a_fair`: the runtimes that serve a waiting call that is not a write session first.
+    others_first: usize,
+    /// The hybrid: the shared runtimes of model (b); `runtimes` are then the write runtimes of model (a).
+    shared: usize,
 }
 
 fn variant(name: &str, slow: usize) -> Variant {
-    let a = Variant { concurrent: false, context_per_call: false, runtimes: POOL, places: 1, write_share: 0 };
-    let b = Variant { concurrent: true, context_per_call: false, runtimes: POOL, places: RUNTIME_CALLS, write_share: 0 };
+    let a = Variant { concurrent: false, context_per_call: false, runtimes: POOL, places: 1, write_share: 0, others_first: 0, shared: 0 };
+    let b = Variant { concurrent: true, places: RUNTIME_CALLS, ..a };
+    let quarter = (POOL / 4).max(1);
     match name {
         "a" => a,
         // A quarter of the runtimes, at least 1 (spec 7.8).
-        "a_share" => Variant { write_share: (POOL / 4).max(1), ..a },
+        "a_share" => Variant { write_share: quarter, ..a },
+        // The share for write sessions, and a quarter that serves the other calls first: a queue that does not starve.
+        "a_fair" => Variant { write_share: quarter, others_first: quarter, ..a },
         // Model (a) with a runtime for each slow call (spec 7.8, subject 3).
         "a_big" => Variant { runtimes: POOL + slow, ..a },
         "b" => b,
         "b_ctx" => Variant { context_per_call: true, ..b },
-        other => panic!("unknown variant {other}"),
+        // The hybrid `h<W>+<N>`: W write runtimes and N shared runtimes (handles only); `hctx<W>+<N>`: a context for
+        // each call on the shared runtimes.
+        other => {
+            let (context_per_call, sizes) = match other.strip_prefix("hctx") {
+                Some(sizes) => (true, sizes),
+                None => (false, other.strip_prefix('h').unwrap_or_else(|| panic!("unknown variant {other}"))),
+            };
+            let (writes, shared) = sizes.split_once('+').unwrap_or_else(|| panic!("unknown variant {other}"));
+            Variant { context_per_call, runtimes: writes.parse().unwrap(), shared: shared.parse().unwrap(), ..a }
+        }
     }
 }
 
@@ -72,7 +136,7 @@ struct Bench {
     writer: mpsc::Sender<Command>,
     counters: Arc<Counters>,
     settings: Settings,
-    pool: Arc<Pool>,
+    pools: Arc<Pools>,
 }
 
 fn bench(variant: Variant, slow: Duration) -> Bench {
@@ -91,12 +155,14 @@ fn bench(variant: Variant, slow: Duration) -> Bench {
         slow_changed: Arc::default(),
         gates: Arc::default(),
     };
-    let pool = if variant.concurrent {
-        model_b::start(variant.runtimes, variant.places, &settings)
+    let pools = if variant.shared > 0 {
+        hybrid::start(variant.runtimes, variant.shared, &settings)
+    } else if variant.concurrent {
+        Pools::one(model_b::start(variant.runtimes, variant.places, &settings))
     } else {
-        model_a::start(variant.runtimes, variant.write_share, &settings)
+        Pools::one(model_a::start_fair(variant.runtimes, variant.write_share, variant.others_first, &settings))
     };
-    Bench { _dir: Arc::new(dir), writer, counters, settings, pool: Arc::new(pool) }
+    Bench { _dir: Arc::new(dir), writer, counters, settings, pools: Arc::new(pools) }
 }
 
 impl Bench {
@@ -112,7 +178,7 @@ impl Bench {
 
     /// One client write of one row with `hook`, from the send to the result (`None`: `server_busy`).
     async fn write(&self, id: String, hook: &'static str) -> Option<WriteOutcome> {
-        let lease = self.pool.acquire(Class::Write).await?;
+        let lease = self.pools.of(Class::Write).acquire(Class::Write).await?;
         let (reply, outcome) = tokio::sync::oneshot::channel();
         let ops = vec![Op { call: next_call(), id }];
         self.writer.send(Command::Write { ops, session: Some((lease.mailbox.clone(), hook)), limit: writer::RECORD_LIMIT, reply }).unwrap();
@@ -121,7 +187,7 @@ impl Bench {
 
     /// Makes sure that each runtime has made its engine: one empty call on each.
     async fn settle(&self) {
-        for runtime in &self.pool.runtimes {
+        for runtime in self.pools.runtimes() {
             assert_eq!(self.call(&runtime.mailbox, "hook_empty", Duration::from_secs(10)).await, Outcome::Ok);
         }
     }
@@ -131,7 +197,7 @@ impl Bench {
         let done = Arc::new(AtomicU64::new(0));
         let tasks = (0..count)
             .map(|_| {
-                let (pool, stop, done) = (self.pool.clone(), stop.clone(), done.clone());
+                let (pool, stop, done) = (self.pools.of(Class::Other).clone(), stop.clone(), done.clone());
                 let this = self.clone_handle();
                 tokio::spawn(async move {
                     while !stop.load(Ordering::SeqCst) {
@@ -162,13 +228,20 @@ impl Bench {
             writer: self.writer.clone(),
             counters: self.counters.clone(),
             settings: self.settings.clone(),
-            pool: self.pool.clone(),
+            pools: self.pools.clone(),
         }
     }
 
     /// The slow calls that can wait at one time without `server_busy` for a write.
     fn slow_capacity(&self, variant: Variant, slow: usize) -> usize {
-        if variant.concurrent { slow } else { slow.min(variant.runtimes - variant.write_share) }
+        if variant.shared > 0 {
+            assert!(slow <= hybrid::SHARED_CALLS);
+            slow
+        } else if variant.concurrent {
+            slow
+        } else {
+            slow.min(variant.runtimes - variant.write_share)
+        }
     }
 }
 
@@ -266,7 +339,7 @@ async fn load(name: &str, slow: usize, seconds: u64, hook: &'static str) -> Numb
 /// The JS memory of all runtimes (QuickJS `malloc_size`), in MiB. Model (a) answers after its call.
 async fn js_memory(bench: &Bench) -> f64 {
     let mut total = 0;
-    for runtime in &bench.pool.runtimes {
+    for runtime in bench.pools.runtimes() {
         let (answer, size) = tokio::sync::oneshot::channel();
         if runtime.mailbox.send(Job::Measure(answer)).is_ok() {
             total += size.await.unwrap_or(0);
@@ -298,7 +371,7 @@ async fn memory(name: &str, slow: usize) -> Numbers {
     if slow > 0 {
         numbers.insert("RSS KiB per waiting call".to_string(), (rss - rest_rss) * 1024.0 / count(waiting.max(1)));
     }
-    if variant.concurrent && slow > 0 {
+    if (variant.concurrent || variant.shared > 0) && slow > 0 {
         let js = js_memory(&bench).await;
         numbers.insert("JS MiB".to_string(), js);
         numbers.insert("JS KiB per waiting call".to_string(), (js - rest_js) * 1024.0 / count(slow));
@@ -309,13 +382,17 @@ async fn memory(name: &str, slow: usize) -> Numbers {
 /// What a background call reported, with the time of its result.
 struct Report {
     kind: &'static str,
+    /// The loop of the call: 0 to 15 are the write connections, 16 to 63 the slow calls and the jobs.
+    source: usize,
     ok: bool,
     detail: String,
+    started: Instant,
     at: Instant,
 }
 
 /// Subject 4: one cut with 64 other calls in flight (16 write connections, 32 slow calls of 2 s, 16 jobs).
-async fn cut(name: &str, kind: &'static str) -> Numbers {
+/// `place` is the class of the cut's place: a write session's runtime, or (the hybrid) a shared runtime.
+async fn cut(name: &str, kind: &'static str, place: Class) -> Numbers {
     // Model (a) gets a runtime for each of the 64 other calls and one for the cut, so that the 64 are in flight.
     let variant = variant(name, 65);
     let bench = bench(variant, Duration::from_secs(2));
@@ -329,30 +406,35 @@ async fn cut(name: &str, kind: &'static str) -> Numbers {
             let mut n = 0;
             while !stop.load(Ordering::SeqCst) {
                 n += 1;
+                let started = Instant::now();
                 let outcome = this.write(format!("c{connection}-{n}"), "hook_get").await;
                 let ok = outcome == Some(WriteOutcome::Committed);
-                let _ = reports.send(Report { kind: "write", ok, detail: format!("{outcome:?}"), at: Instant::now() });
+                let detail = format!("{outcome:?}");
+                let _ = reports.send(Report { kind: "write", source: connection, ok, detail, started, at: Instant::now() });
             }
         }));
     }
-    for (calls, kind_of, call_kind) in [(32, "slow", "slow"), (16, "job", "job")] {
-        for _ in 0..calls {
-            let (this, stop, reports) = (bench.clone_handle(), stop.clone(), reports.clone());
-            tasks.push(tokio::spawn(async move {
-                while !stop.load(Ordering::SeqCst) {
-                    let Some(lease) = this.pool.acquire(Class::Other).await else { continue };
-                    let outcome = this.call(&lease.mailbox, call_kind, Duration::from_secs(10)).await;
-                    drop(lease);
-                    let _ = reports.send(Report {
-                        kind: kind_of,
-                        ok: outcome == Outcome::Ok,
-                        detail: format!("{outcome:?}"),
-                        at: Instant::now(),
-                    });
-                }
-            }));
-        }
+    let others = [("slow", 32), ("job", 16)].into_iter().flat_map(|(kind, calls)| std::iter::repeat_n(kind, calls));
+    for (source, call_kind) in (CONNECTIONS..).zip(others) {
+        let (this, stop, reports) = (bench.clone_handle(), stop.clone(), reports.clone());
+        tasks.push(tokio::spawn(async move {
+            while !stop.load(Ordering::SeqCst) {
+                let started = Instant::now();
+                let Some(lease) = this.pools.of(Class::Other).acquire(Class::Other).await else { continue };
+                let outcome = this.call(&lease.mailbox, call_kind, Duration::from_secs(10)).await;
+                drop(lease);
+                let _ = reports.send(Report {
+                    kind: call_kind,
+                    source,
+                    ok: outcome == Outcome::Ok,
+                    detail: format!("{outcome:?}"),
+                    started,
+                    at: Instant::now(),
+                });
+            }
+        }));
     }
+    let loops = CONNECTIONS + 48;
     // Warm-up: 200 committed writes; a failure before the cut is counted on its own.
     let (mut committed, mut failed_before) = (0, 0);
     while committed < 200 {
@@ -362,14 +444,19 @@ async fn cut(name: &str, kind: &'static str) -> Numbers {
     }
     let rollbacks_before = bench.counters.rollbacks.load(Ordering::SeqCst);
     let cut_started = Instant::now();
-    let lease = bench.pool.acquire(Class::Write).await.unwrap();
+    let lease = bench.pools.of(place).acquire(place).await.unwrap();
     let cut_outcome = bench.call(&lease.mailbox, kind, Duration::from_secs(2)).await;
     drop(lease);
     let cut_ended = Instant::now();
-    // The other calls that failed from the start of the cut, until 20 writes in a row commit after its end.
+    // The other calls that failed from the start of the cut, until each of the 64 loops has reported a call that
+    // started after the end of the cut (so each call that was in flight during the cut has reported), and 20 writes
+    // in a row committed after its end. The longest slow call and job in that window show what the cut stopped.
     let mut failed = std::collections::BTreeMap::<String, usize>::new();
     let mut in_a_row = 0;
-    let recovered = loop {
+    let mut recovered = None;
+    let mut fresh = std::collections::HashSet::new();
+    let mut longest = std::collections::BTreeMap::<&str, Duration>::new();
+    while recovered.is_none() || fresh.len() < loops {
         let report = reported.recv().await.unwrap();
         if report.at < cut_started {
             continue;
@@ -377,18 +464,28 @@ async fn cut(name: &str, kind: &'static str) -> Numbers {
         if !report.ok {
             *failed.entry(format!("{} {}", report.kind, report.detail)).or_default() += 1;
         }
-        if report.kind == "write" {
+        if report.started >= cut_ended {
+            fresh.insert(report.source);
+        }
+        let took = longest.entry(report.kind).or_default();
+        *took = (*took).max(report.at - report.started);
+        if report.kind == "write" && recovered.is_none() {
             in_a_row = if report.ok && report.at >= cut_ended { in_a_row + 1 } else { 0 };
             if in_a_row == 20 {
-                break report.at;
+                recovered = Some(report.at);
             }
         }
-    };
+    }
+    let recovered = recovered.unwrap();
     stop.store(true, Ordering::SeqCst);
-    let recreations: usize = bench.pool.runtimes.iter().map(|r| r.recreations.load(Ordering::SeqCst)).sum();
+    let recreations: usize = bench.pools.runtimes().map(|r| r.recreations.load(Ordering::SeqCst)).sum();
     eprintln!("{name} {kind}: the cut {cut_outcome:?}; other calls that failed: {failed:?}");
     let failed_of = |kind: &str| count(failed.iter().filter(|(k, _)| k.starts_with(kind)).map(|(_, n)| *n).sum());
+    let longest_of = |kind: &str| longest.get(kind).copied().map_or(0.0, ms);
     Numbers::from([
+        ("longest write ms".to_string(), longest_of("write")),
+        ("longest slow call ms".to_string(), longest_of("slow")),
+        ("longest job ms".to_string(), longest_of("job")),
         ("cut ms".to_string(), ms(cut_ended - cut_started)),
         ("failed writes".to_string(), failed_of("write")),
         ("failed slow calls".to_string(), failed_of("slow")),
@@ -411,7 +508,7 @@ async fn batch(name: &str) -> Numbers {
         format!("r{n}")
     };
     let mut batch_of = async |hook: Option<&'static str>, size: usize| {
-        let lease = bench.pool.acquire(Class::Write).await.unwrap();
+        let lease = bench.pools.of(Class::Write).acquire(Class::Write).await.unwrap();
         let ops: Vec<Op> = (0..size).map(|_| Op { call: next_call(), id: ids() }).collect();
         let (reply, outcome) = tokio::sync::oneshot::channel();
         let session = hook.map(|hook| (lease.mailbox.clone(), hook));
@@ -487,13 +584,70 @@ fn sqlite_cost() -> Numbers {
     numbers
 }
 
-/// Runs one configuration in a child process and reads its numbers.
+/// The load average of the last minute (`sysctl vm.loadavg`; macOS).
+fn load_average() -> f64 {
+    let output = std::process::Command::new("sysctl").args(["-n", "vm.loadavg"]).output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.trim().trim_start_matches('{').split_whitespace().next().unwrap().parse().unwrap()
+}
+
+/// The CPU of all other processes (the sum of `ps` `%cpu`, a decaying average over about the last minute), in
+/// cores. The harness's own parent process is left out; its child has ended when this is read.
+fn other_cpu() -> f64 {
+    let own = std::process::id().to_string();
+    let output = std::process::Command::new("ps").args(["-Ao", "pid=,pcpu="]).output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    let percent: f64 = text
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let (pid, cpu) = (parts.next()?, parts.next()?);
+            (pid != own).then(|| cpu.parse::<f64>().ok()).flatten()
+        })
+        .sum();
+    percent / 100.0
+}
+
+/// A quiet machine for a run: other processes use less than this many cores. The machine's own services use about
+/// 2.5 when nothing else runs.
+const QUIET_CORES: f64 = 4.0;
+
+/// Waits until the machine is quiet (`QUIET_CORES`), and gives the CPU of the other processes then.
+fn wait_quiet() -> f64 {
+    loop {
+        let cpu = other_cpu();
+        if cpu < QUIET_CORES {
+            return cpu;
+        }
+        eprintln!("the machine is busy (other processes: {cpu:.1} cores, load {:.1}); waiting", load_average());
+        std::thread::sleep(Duration::from_secs(20));
+    }
+}
+
+/// Runs one configuration in a child process and reads its numbers, with the load average before the run. A run
+/// starts on a quiet machine; when other processes used `QUIET_CORES` or more during it, the run is thrown away and
+/// made again (the count is in the column "busy runs thrown away").
 fn child(arguments: &[String]) -> Numbers {
-    let output = std::process::Command::new(std::env::current_exe().unwrap()).arg("child").args(arguments).output().unwrap();
-    assert!(output.status.success(), "{arguments:?}: {}", String::from_utf8_lossy(&output.stderr));
-    eprint!("{}", String::from_utf8_lossy(&output.stderr));
-    let line = String::from_utf8_lossy(&output.stdout).lines().find_map(|l| l.strip_prefix("RESULT ").map(str::to_string)).unwrap();
-    serde_json::from_str(&line).unwrap()
+    let mut thrown_away = 0;
+    loop {
+        let cpu_before = wait_quiet();
+        let load = load_average();
+        let output = std::process::Command::new(std::env::current_exe().unwrap()).arg("child").args(arguments).output().unwrap();
+        assert!(output.status.success(), "{arguments:?}: {}", String::from_utf8_lossy(&output.stderr));
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
+        let cpu_after = other_cpu();
+        if cpu_after >= QUIET_CORES {
+            eprintln!("thrown away: other processes used {cpu_after:.1} cores during the run");
+            thrown_away += 1;
+            continue;
+        }
+        let line = String::from_utf8_lossy(&output.stdout).lines().find_map(|l| l.strip_prefix("RESULT ").map(str::to_string)).unwrap();
+        let mut numbers: Numbers = serde_json::from_str(&line).unwrap();
+        numbers.insert("load".to_string(), load);
+        numbers.insert("other cores".to_string(), cpu_before.max(cpu_after));
+        numbers.insert("busy runs thrown away".to_string(), count(thrown_away));
+        return numbers;
+    }
 }
 
 fn runs(arguments: &[String], runs: usize) -> Vec<Numbers> {
@@ -527,11 +681,7 @@ fn subject(number: &str, run_count: usize, seconds: u64) {
                     ));
                 }
             }
-            report::table(
-                "Subject 1: a `before` hook with one `db.get`, while S slow calls wait",
-                &["writes/s", "p50 ms", "p99 ms", "server_busy", "other failures", "slow calls done", "RSS MiB", "threads"],
-                &rows,
-            );
+            report::table("Subject 1: a `before` hook with one `db.get`, while S slow calls wait", LOAD_COLUMNS, &rows);
         }
         "2" => {
             let rows: Vec<_> = ["a", "b", "b_ctx"]
@@ -559,43 +709,60 @@ fn subject(number: &str, run_count: usize, seconds: u64) {
                     rows.push((label, runs(&strings(&["memory", name, &slow.to_string()]), run_count)));
                 }
             }
-            report::table(
-                "Subject 3: memory at rest and with S slow calls that wait",
-                &[
-                    "rest RSS MiB",
-                    "rest threads",
-                    "rest JS MiB",
-                    "slow calls that wait",
-                    "RSS MiB",
-                    "threads",
-                    "RSS KiB per waiting call",
-                    "JS MiB",
-                    "JS KiB per waiting call",
-                ],
-                &rows,
-            );
+            report::table("Subject 3: memory at rest and with S slow calls that wait", MEMORY_COLUMNS, &rows);
         }
         "4" => {
             let mut rows = Vec::new();
-            for kind in ["cut_loop", "cut_wait", "cut_oom", "cut_never"] {
+            for kind in CUTS {
                 for name in ["a_big", "b", "b_ctx"] {
                     rows.push((format!("{name}, {kind}"), runs(&strings(&["cut", name, kind]), run_count)));
                 }
             }
-            report::table(
-                "Subject 4: what a cut call takes down (64 other calls in flight)",
-                &[
-                    "cut ms",
-                    "failed writes",
-                    "failed slow calls",
-                    "failed jobs",
-                    "rollbacks",
-                    "recreations",
-                    "ms to 20 writes in a row",
-                    "failures before the cut",
-                ],
-                &rows,
-            );
+            report::table("Subject 4: what a cut call takes down (64 other calls in flight)", CUT_COLUMNS, &rows);
+        }
+        "hybrid" => {
+            for part in ["h1", "h3", "h4"] {
+                subject(part, run_count, seconds);
+            }
+        }
+        // The hybrid and `a_fair`, with the baselines of Task 1 run again in the same session.
+        "h1" => {
+            let mut cells: Vec<(&str, usize)> = Vec::new();
+            for slow in [0, 512] {
+                cells.extend(["a", "a_share", "a_fair", "b"].map(|name| (name, slow)));
+            }
+            for slow in SLOW_COUNTS {
+                cells.extend(["h6+2", "h8+2"].map(|name| (name, slow)));
+            }
+            cells.extend([("h8+1", 0), ("h8+1", 512), ("hctx6+2", 512)]);
+            let rows: Vec<_> = cells
+                .into_iter()
+                .map(|(name, slow)| {
+                    let s = slow.to_string();
+                    (format!("{name}, S = {slow}"), runs(&strings(&["load", name, &s, &seconds_text, "hook_get"]), run_count))
+                })
+                .collect();
+            report::table("Hybrid, subject 1: a `before` hook with one `db.get`, while S slow calls wait", LOAD_COLUMNS, &rows);
+        }
+        "h3" => {
+            let mut rows = Vec::new();
+            for slow in [0, 512] {
+                for name in ["a", "b", "h6+2", "h8+2", "hctx6+2"] {
+                    rows.push((format!("{name}, S = {slow}"), runs(&strings(&["memory", name, &slow.to_string()]), run_count)));
+                }
+            }
+            report::table("Hybrid, subject 3: memory at rest and with S slow calls that wait", MEMORY_COLUMNS, &rows);
+        }
+        "h4" => {
+            let mut rows = Vec::new();
+            for kind in CUTS {
+                rows.push((format!("b, {kind}"), runs(&strings(&["cut", "b", kind]), run_count)));
+                rows.push((format!("h6+2, {kind} on a shared runtime"), runs(&strings(&["cut", "h6+2", kind, "shared"]), run_count)));
+            }
+            for kind in ["cut_loop", "cut_oom"] {
+                rows.push((format!("h6+2, {kind} on a write runtime"), runs(&strings(&["cut", "h6+2", kind]), run_count)));
+            }
+            report::table("Hybrid, subject 4: what a cut call takes down (64 other calls in flight)", CUT_COLUMNS, &rows);
         }
         "5" => println!("\nSubject 5 is the tests: `cargo test -p ferrobase-js --example pool_model`."),
         "6" => {
@@ -644,7 +811,8 @@ fn run_child(arguments: &[String]) -> Numbers {
                     "cut_oom" => "cut_oom",
                     _ => "cut_never",
                 };
-                cut(argument(1), kind).await
+                let place = if arguments.get(3).map(String::as_str) == Some("shared") { Class::Other } else { Class::Write };
+                cut(argument(1), kind, place).await
             }
             "batch" => batch(argument(1)).await,
             "sqlite" => sqlite_cost(),

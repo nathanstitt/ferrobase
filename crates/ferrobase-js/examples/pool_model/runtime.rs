@@ -56,6 +56,14 @@ globalThis.__calls = {
     },
     scope_gate_then_throw: async (ctx) => { __probe(ctx.call); await ctx.gate(); throw new Error('the hook rejects the write') },
     other_global_put: async (ctx) => { await ctx.gate(); await db.put(ctx.id, 'from another call', ctx.call) },
+    other_global_put_now: async (ctx) => {
+        await ctx.gate()
+        const put = db.put(ctx.id, 'from another call', ctx.call)
+        __probe(ctx.call)
+        await put
+    },
+    scope_probe_gate: async (ctx) => { __probe(ctx.call); await ctx.gate() },
+    spin_until_gate: (ctx) => { __probe(ctx.call); while (!ctx.opened()) {} },
     floating: (ctx) => {
         ctx.sleep(5).then(() => db.get(ctx.id, ctx.call)).catch(() => {}).finally(() => __probe(ctx.call))
     },
@@ -511,6 +519,10 @@ fn call_object<'js>(
         Function::new(ctx.clone(), Async(|ms: u32| async move { tokio::time::sleep(Duration::from_millis(u64::from(ms))).await }))?,
     )?;
     object.set("never", Function::new(ctx.clone(), Async(std::future::pending::<()>))?)?;
+    // Synchronous: JS that loops on it holds the thread until the test opens the gate (no gate: open at once).
+    let for_opened = gate.clone();
+    object
+        .set("opened", Function::new(ctx.clone(), move || for_opened.borrow_mut().as_mut().is_none_or(|gate| gate.try_recv().is_ok()))?)?;
     object.set(
         "gate",
         Function::new(

@@ -2,6 +2,8 @@
 //! the calls for each runtime). A call takes the runtime with the fewest calls. The queue serves write
 //! sessions first (spec 7.5); a write session waits at most 5 s and the queue holds at most 1,000 of
 //! them, else `server_busy`. The first `write_only` runtimes take only write sessions (model (a)'s share).
+//! The last `others_first` runtimes, when they become free, serve a waiting call that is not a write session
+//! first (`a_fair`: a share of the queue for the other calls, so that they do not starve).
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -28,6 +30,7 @@ struct State {
     active: Vec<usize>,
     places: usize,
     write_only: usize,
+    others_first: usize,
     writes: VecDeque<oneshot::Sender<usize>>,
     others: VecDeque<oneshot::Sender<usize>>,
 }
@@ -65,14 +68,22 @@ fn release(state: &Arc<Mutex<State>>, index: usize) {
     let mut state = state.lock().unwrap();
     state.active[index] -= 1;
     let write_only = index < state.write_only;
+    let others_first = index >= state.active.len() - state.others_first;
     loop {
-        let waiter = match state.writes.pop_front() {
-            Some(waiter) => waiter,
-            None if write_only => return,
-            None => match state.others.pop_front() {
+        let waiter = if others_first {
+            match state.others.pop_front().or_else(|| state.writes.pop_front()) {
                 Some(waiter) => waiter,
                 None => return,
-            },
+            }
+        } else {
+            match state.writes.pop_front() {
+                Some(waiter) => waiter,
+                None if write_only => return,
+                None => match state.others.pop_front() {
+                    Some(waiter) => waiter,
+                    None => return,
+                },
+            }
         };
         // A waiter that gave up (its receiver dropped) is skipped.
         if waiter.send(index).is_ok() {
@@ -83,10 +94,12 @@ fn release(state: &Arc<Mutex<State>>, index: usize) {
 }
 
 impl Pool {
-    /// A pool of `count` runtime threads with `places` places each; the first `write_only` take only write sessions.
-    pub fn start(count: usize, places: usize, write_only: usize, settings: &Settings) -> Self {
+    /// A pool of `count` runtime threads with `places` places each; the first `write_only` take only write sessions,
+    /// and the last `others_first` serve a waiting call that is not a write session first.
+    pub fn start(count: usize, places: usize, write_only: usize, others_first: usize, settings: &Settings) -> Self {
+        assert!(write_only + others_first <= count);
         let runtimes = (0..count).map(|i| RuntimeThread::start(i, settings.clone())).collect();
-        let state = State { active: vec![0; count], places, write_only, writes: VecDeque::new(), others: VecDeque::new() };
+        let state = State { active: vec![0; count], places, write_only, others_first, writes: VecDeque::new(), others: VecDeque::new() };
         Self { state: Arc::new(Mutex::new(state)), runtimes }
     }
 
