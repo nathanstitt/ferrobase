@@ -374,7 +374,17 @@ pub(crate) fn serve_transaction(
             }
         };
         match request {
-            TxRequest::Commit => break Stop::Commit(reply),
+            // The limit of `db.transaction` counts to the commit (spec section 8.7): a commit that comes after the end
+            // is refused as any request after it is (fatal `hook_timeout`, reason `db_transaction`), and the next turn
+            // of the loop rolls the transaction back.
+            TxRequest::Commit => match TxScope::for_transaction(&mut w, origin).past_end() {
+                Some(late) => {
+                    let answer = TxReply::Failed(DbError::from(&*w.batch.fatal.get_or_insert(late)));
+                    let _ = reply.send(answer);
+                }
+                None => break Stop::Commit(reply),
+            },
+            // A rollback after the end gets what it asks for: the transaction rolls back, and the answer is `Done`.
             TxRequest::Rollback => break Stop::Rollback(Some(reply)),
             request => {
                 let answer = TxScope::for_transaction(&mut w, origin).serve(request, &mut *session);

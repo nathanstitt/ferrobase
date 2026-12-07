@@ -533,6 +533,59 @@ fn a_read_past_the_end_of_db_transaction_does_not_run() {
     assert_closed_by_its_end("past-end-read");
 }
 
+/// A commit that comes after the end of `db.transaction` is refused as any request after it (spec section 8.7: the
+/// limit counts to the commit): `hook_timeout` with the reason `db_transaction`, nothing is stored, and the
+/// transaction is closed. A rollback after the end answers `Done`: the transaction rolls back, as asked.
+#[test]
+fn a_commit_after_the_end_of_db_transaction_is_refused_and_a_rollback_is_done() {
+    let (fx, timer) = open_timed(long_limits());
+    let before = state(&fx);
+    let tx = begin(&fx, "late-commit");
+    written(tx.request(full_write(vec![note("a", "one")])));
+    timer.advance(Duration::from_secs(3601));
+    let late = failed(tx.request(TxRequest::Commit));
+    assert_eq!((late.code, late.reason.as_deref()), ("hook_timeout", Some("db_transaction")));
+    let closed = failed(tx.request(TxRequest::Commit));
+    assert_eq!((closed.code, closed.reason.as_deref()), ("transaction_closed", Some("hook_timeout")));
+    assert_eq!(state(&fx), before, "nothing is stored");
+    assert_writer_serves(&fx, "next");
+
+    let before = state(&fx);
+    let tx = begin(&fx, "late-rollback");
+    written(tx.request(full_write(vec![note("b", "two")])));
+    timer.advance(Duration::from_secs(3601));
+    assert_eq!(tx.request(TxRequest::Rollback), TxReply::Done);
+    assert_eq!(state(&fx), before);
+}
+
+/// The order that `a_read_past_the_end_of_db_transaction_does_not_run` leaves to the threads, made fixed: the timer moves on the writer thread, inside a
+/// read (in its request fault: after the read's own end check, before the writer begins its wait for the next
+/// request). The read runs. The next request comes after the end and gets `hook_timeout`; the wait for it does not
+/// end the transaction at once as an idle one (`transaction_closed`).
+#[test]
+fn a_request_after_the_timer_moved_before_the_writer_waits_gets_hook_timeout() {
+    let timer = Arc::new(TestTimer::default());
+    let mover = timer.clone();
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let trigger = armed.clone();
+    let fault: RequestFault = Box::new(move |_conn: &rusqlite::Connection, request: &TxRequest| {
+        if matches!(request, TxRequest::Find { .. }) && trigger.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            mover.advance(Duration::from_secs(3601));
+        }
+        None
+    });
+    let fx = open_options(Options { hook_limits: long_limits(), hook_timer: timer, request_fault: Some(fault), ..Options::default() });
+    let before = state(&fx);
+    let tx = begin(&fx, "moved-in-read");
+    written(tx.request(full_write(vec![note("a", "one")])));
+    armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(records(tx.request(all_notes())).len(), 1, "the read ran: its end check came before the move");
+    let late = failed(tx.request(all_notes()));
+    assert_eq!((late.code, late.reason.as_deref()), ("hook_timeout", Some("db_transaction")));
+    assert_eq!(state(&fx), before);
+    assert_writer_serves(&fx, "next");
+}
+
 /// A transaction with no change makes no commit: no number, no stamp, no publish. Its `Committed` has the current
 /// number.
 #[test]
