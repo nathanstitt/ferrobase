@@ -30,7 +30,7 @@ use crate::{
         DbError, HookCall, HookInput, HookKind, HookLimits, HookReply, HookSession, Limit, Operation, Origin, TxReply, TxRequest, Written,
         write_error,
     },
-    stamp::{SEQ, Stamped, stamp},
+    stamp::{SEQ, StampEnd, Stamped, stamp},
     tx::{Ended, Open, TransactionCommand, TxScope, serve_transaction},
     write_key::{PayloadHash, WriteKey, payload_hash},
 };
@@ -1926,25 +1926,27 @@ fn write_batch(
     if let Some(error) = failure.or(batch.fatal).or_else(|| transaction_gone(&tx)) {
         return Err(error);
     }
-    let seq = finish_batch(tx, feed, batch.seq, at, key)?;
+    // A batch has no limit for its own statements (spec section 8.7): its stamp has no end.
+    let seq = finish_batch(tx, feed, batch.seq, at, key, None)?;
     Ok((Applied::Committed(seq), records))
 }
 
 /// Ends a batch whose ops and `beforeCommit` hooks (`run_before_commit`) all passed: `stamp`, the stored sequence
 /// number, the write key (in the same transaction, so that the commit and its key exist together or not at all), and
-/// the commit.
+/// the commit. `end` is the end of the time of an explicit transaction or of a raw statement: the stamp stops there.
 pub(crate) fn finish_batch(
     tx: rusqlite::Transaction<'_>,
     feed: &Feed<'_>,
     seq: i64,
     at: i64,
     key: Option<&Keyed>,
+    end: StampEnd<'_>,
 ) -> Result<u64, WriteError> {
     // No statement of the commit may run in autocommit mode: each would commit at once.
     if let Some(gone) = transaction_gone(&tx) {
         return Err(gone);
     }
-    let Stamped { stamped, tombstones } = stamp(&tx, feed, seq, at)?;
+    let Stamped { stamped, tombstones } = stamp(&tx, feed, seq, at, end)?;
     let stored: i64 =
         tx.query_row("UPDATE _meta SET value = value + 1 WHERE key = 'seq' RETURNING value", [], |r| r.get(0)).map_err(write_storage)?;
     if stored != seq {

@@ -7,13 +7,20 @@
 //! a savepoint, a write to a table whose name starts with `_` or `sqlite_` or that is not in `main`, an update of
 //! `_seq` or `_version`, and each function that is not on [`ALLOWED_SQL_FUNCTIONS`]. A statement that the authorizer
 //! does not see at all (an empty text, a comment, `VACUUM`) is refused too. Reads are permitted, also of the
-//! server's tables and of `sqlite_schema`: spec section 15.2 forbids only a raw write to them.
+//! server's tables and of `sqlite_schema`: spec section 15.2 forbids only a raw write to them. Raw SQL cannot set
+//! `_seq` or `_version`: an `INSERT` can name them (SQLite's insert action has no columns), so the commit writes both
+//! for each row that a raw statement made or changed (`crate::stamp`).
 //!
-//! The authorizer and the progress handler are on from before the statement is prepared until it is finalized (a
-//! [`Fence`] removes them when it is dropped, also on an error or a panic). No statement of the server is prepared
-//! in that time, so the server's own statements never run under them; and a statement that SQLite prepares again
-//! while it runs (after a change of the schema by another connection) is prepared again under them. A raw
-//! statement is always prepared with `prepare`, never taken from the statement cache.
+//! The authorizer, the progress handler and the limits of `raw_limits` are on from before the statement is prepared
+//! until it is finalized (a [`Fence`] removes them when it is dropped, also on an error or a panic). No statement of
+//! the server is prepared or runs in that time, so the server's own statements never run under them; and a statement
+//! that SQLite prepares again while it runs (after a change of the schema by another connection) is prepared again
+//! under them. A raw statement is always prepared through `Batch`, never taken from the statement cache.
+//!
+//! The cost to the server's statements: SQLite expires each prepared statement of the connection when the authorizer
+//! is set or removed (`sqlite3_set_authorizer`). So after each raw statement, each statement in the cache of the
+//! connection is prepared again by SQLite at its next use, one time. rusqlite has no call that sets the authorizer
+//! without this.
 use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex, PoisonError, mpsc::Sender},
@@ -21,8 +28,10 @@ use std::{
 };
 
 use rusqlite::{
-    Connection, ErrorCode, Statement,
+    Batch, Connection, ErrorCode, Statement,
+    fallible_iterator::FallibleIterator as _,
     hooks::{AuthAction, AuthContext, Authorization, TransactionOperation},
+    limits::Limit as SqlLimit,
     types::{ToSqlOutput, ValueRef},
 };
 
@@ -68,6 +77,9 @@ pub type SqlRow = serde_json::Map<String, serde_json::Value>;
 /// The most bytes of the result of one raw statement: the column names and the values, as a JSON text counts them
 /// about. A larger result is `too_many_rows`: the caller narrows it as it narrows too many rows.
 pub const MAX_SQL_RESULT_BYTES: usize = 16 * 1_048_576;
+
+/// The most bytes of the text of one raw statement: 256 KiB, the size that spec section 13 gives a job payload.
+pub const MAX_SQL_TEXT_BYTES: usize = 256 * 1024;
 
 /// The functions that a raw statement may call: SQLite's built-in functions that read only their arguments, the
 /// database and the clock. The lists cover each function of the bundled SQLite (`pragma_function_list`); a test
@@ -322,16 +334,49 @@ fn judge(context: &AuthContext<'_>) -> Result<(), String> {
     }
 }
 
-/// The authorizer and the progress handler on a connection while it lives. The drop removes both, also when the
-/// owner returns early or panics.
+/// The most bytes of the pattern of `LIKE` and `GLOB` in a raw statement. SQLite's default is 50,000; the match of a
+/// pattern with many `%` costs time inside one call, where the progress handler does not run.
+const MAX_LIKE_PATTERN_BYTES: i32 = 1000;
+
+/// The most `?` markers of a raw statement. SQLite's default is 32,766; the text of server code is a template, so
+/// its count of values is fixed in the source.
+const MAX_SQL_VALUES: i32 = 1000;
+
+/// The limits of SQLite that the fence sets while a raw statement is prepared and runs, with their values. Each is
+/// put back when the fence is dropped. The other limits stay at their defaults: `EXPR_DEPTH` (1,000),
+/// `COMPOUND_SELECT` (500), `FUNCTION_ARG` (127), `TRIGGER_DEPTH` (1,000; recursive triggers are off), `COLUMN`
+/// (2,000) and `VDBE_OP` are bounded already, and their cost at prepare is bounded by the length of the text;
+/// `ATTACHED` does not apply (`ATTACH` is refused); `WORKER_THREADS` is 0.
+fn raw_limits() -> [(SqlLimit, i32); 4] {
+    let bytes = |count: usize| i32::try_from(count).unwrap_or(i32::MAX);
+    [
+        // A value larger than a result can hold is refused when SQLite makes it, before any memory is taken for it
+        // (`printf`, `randomblob`, `zeroblob`, `group_concat` check this limit).
+        (SqlLimit::SQLITE_LIMIT_LENGTH, bytes(MAX_SQL_RESULT_BYTES)),
+        (SqlLimit::SQLITE_LIMIT_SQL_LENGTH, bytes(MAX_SQL_TEXT_BYTES)),
+        (SqlLimit::SQLITE_LIMIT_LIKE_PATTERN_LENGTH, MAX_LIKE_PATTERN_BYTES),
+        (SqlLimit::SQLITE_LIMIT_VARIABLE_NUMBER, MAX_SQL_VALUES),
+    ]
+}
+
+/// The authorizer, the progress handler and the limits of `raw_limits` on a connection while it lives. The drop
+/// removes the two handlers and puts each limit back, also when the owner returns early or panics.
 struct Fence<'c> {
     conn: &'c Connection,
     seen: Arc<Mutex<Seen>>,
+    /// Each limit that the fence changed, with the value that it had before.
+    limits: Vec<(SqlLimit, i32)>,
 }
 
 impl<'c> Fence<'c> {
-    /// Installs the authorizer and a progress handler that stops a statement at `end` on the clock of `timer`.
-    fn install(conn: &'c Connection, end: Instant, timer: Arc<dyn HookTimer>) -> Fence<'c> {
+    /// Installs the authorizer, a progress handler that stops a statement at `end` on the clock of `timer`, and the
+    /// limits of `raw_limits`.
+    ///
+    /// # Errors
+    ///
+    /// A fatal `storage` error when SQLite refuses a limit (it does not for a valid category): the statement must not
+    /// run without it. The limits set before it are put back.
+    fn install(conn: &'c Connection, end: Instant, timer: Arc<dyn HookTimer>) -> Result<Fence<'c>, RawFailure> {
         let seen = Arc::new(Mutex::new(Seen::default()));
         let sink = seen.clone();
         conn.authorizer(Some(move |context: AuthContext<'_>| {
@@ -346,7 +391,12 @@ impl<'c> Fence<'c> {
             }
         }));
         conn.progress_handler(PROGRESS_STEP, Some(move || timer.now() >= end));
-        Fence { conn, seen }
+        let mut fence = Fence { conn, seen, limits: Vec::new() };
+        for (limit, value) in raw_limits() {
+            let before = conn.set_limit(limit, value).map_err(|error| RawFailure::Fatal(write_storage(error)))?;
+            fence.limits.push((limit, before));
+        }
+        Ok(fence)
     }
 
     /// The count of actions so far and the first refusal.
@@ -360,6 +410,10 @@ impl Drop for Fence<'_> {
     fn drop(&mut self) {
         self.conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
         self.conn.progress_handler(PROGRESS_STEP, None::<fn() -> bool>);
+        for (limit, before) in self.limits.drain(..).rev() {
+            // SQLite refuses no value that it gave back for a valid category; a failure leaves nothing to do here.
+            let _ = self.conn.set_limit(limit, before);
+        }
     }
 }
 
@@ -371,13 +425,39 @@ pub(crate) struct Prepared<'c> {
     _fence: Fence<'c>,
 }
 
+/// The error of a failed prepare. The progress handler runs during a prepare too: a prepare that it stopped is the
+/// fatal `hook_timeout` of a stopped step (the time of the transaction is over, so its next request would fail at
+/// once). A text longer than SQLite's limit is `forbidden_sql`. Any other failure (a syntax error, an unknown table)
+/// is a `storage` refusal: nothing ran, and the transaction goes on.
+fn prepare_error(error: &rusqlite::Error, limit: Limit) -> RawFailure {
+    match error.sqlite_error_code() {
+        Some(ErrorCode::OperationInterrupted) => {
+            tracing::error!(
+                event = "hook_timeout",
+                limit = limit.as_str(),
+                "a raw statement did not end its prepare in time; it is stopped"
+            );
+            RawFailure::Fatal(WriteError::HookTimeout { limit })
+        }
+        Some(ErrorCode::TooBig) => forbidden(format!("the text is longer than {MAX_SQL_TEXT_BYTES} bytes")),
+        _ => refused("storage", format!("the statement cannot be prepared: {error}"), None),
+    }
+}
+
 /// Prepares `text` under the authorizer and binds `params`. The progress handler stops the statement at `end`.
+///
+/// The text must hold one statement. `Batch` prepares the first statement (it skips empty statements and comments
+/// before it). A second step of `Batch` then prepares at most one more statement of the rest, under the authorizer, and
+/// it never runs: the rest must give none, so it can hold only white space, comments and empty statements. This
+/// takes two prepares at most, with no recursion (`Connection::prepare` checks the rest by preparing it again and
+/// again, one level of recursion for each statement), and rusqlite 0.37 gives no other way to find the end of the
+/// first statement: `Batch` keeps its position private, and `Statement` does not give its text.
 ///
 /// # Errors
 ///
-/// `forbidden_sql` for a refused action, for a text that is not exactly one statement, and for values that do not
-/// fit the statement's `?` markers (each marker must be a plain `?`); `storage` (a refusal: nothing ran) when SQLite
-/// cannot prepare the text.
+/// `forbidden_sql` for a text longer than [`MAX_SQL_TEXT_BYTES`] or with a NUL byte (SQLite stops at a NUL and
+/// ignores the rest), for a refused action, for a text that is not exactly one statement, and for values that do not
+/// fit the statement's `?` markers (each marker must be a plain `?`); the errors of `prepare_error`.
 pub(crate) fn prepare_raw<'c>(
     conn: &'c Connection,
     text: &str,
@@ -385,17 +465,27 @@ pub(crate) fn prepare_raw<'c>(
     end: Deadline,
     timer: &Arc<dyn HookTimer>,
 ) -> Result<Prepared<'c>, RawFailure> {
-    let fence = Fence::install(conn, end.at, timer.clone());
-    let prepared = conn.prepare(text);
+    if text.len() > MAX_SQL_TEXT_BYTES {
+        return Err(forbidden(format!("the text is longer than {MAX_SQL_TEXT_BYTES} bytes")));
+    }
+    if text.contains('\0') {
+        return Err(forbidden("the text holds a NUL byte: SQLite would ignore the text after it"));
+    }
+    let fence = Fence::install(conn, end.at, timer.clone())?;
+    let mut batch = Batch::new(conn, text);
+    let first = batch.next();
     let (actions, denied) = fence.seen();
     if let Some(message) = denied {
         return Err(forbidden(message));
     }
-    let mut statement = match prepared {
-        Ok(statement) => statement,
-        Err(rusqlite::Error::MultipleStatement) => return Err(forbidden("one statement for each call")),
-        Err(error) => return Err(refused("storage", format!("the statement cannot be prepared: {error}"), None)),
+    let mut statement = match first {
+        Ok(Some(statement)) => statement,
+        Ok(None) => return Err(forbidden("one statement for each call: the text has no statement")),
+        Err(error) => return Err(prepare_error(&error, end.limit)),
     };
+    if !matches!(batch.next(), Ok(None)) {
+        return Err(forbidden("one statement for each call: the text has more after its first statement"));
+    }
     if actions == 0 {
         // An empty text or a comment has no statement; `VACUUM` has no action that the authorizer sees.
         return Err(forbidden("one statement for each call: the text has no statement that the authorizer can check"));
@@ -433,10 +523,10 @@ fn json_value(column: &str, value: ValueRef<'_>) -> Result<serde_json::Value, Ra
     }
 }
 
-/// About the bytes of a value in a JSON text.
-fn json_size(value: &serde_json::Value) -> usize {
+/// About the bytes of a value in a JSON text, read from SQLite's value before any copy.
+fn value_size(value: ValueRef<'_>) -> usize {
     match value {
-        serde_json::Value::String(text) => text.len() + 2,
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => bytes.len() + 2,
         _ => 8,
     }
 }
@@ -452,6 +542,11 @@ fn step_error(error: rusqlite::Error, limit: Limit) -> RawFailure {
         (ErrorCode::OperationInterrupted, _) => {
             tracing::error!(event = "hook_timeout", limit = limit.as_str(), "a raw statement did not end in time; it is stopped");
             RawFailure::Fatal(WriteError::HookTimeout { limit })
+        }
+        // SQLite's length limit, which the fence sets to the result bound: the statement stopped and changed nothing
+        // (its savepoint and the transaction check of the caller still run).
+        (ErrorCode::TooBig, _) => {
+            refused("too_many_rows", format!("a value of the statement is larger than {MAX_SQL_RESULT_BYTES} bytes"), None)
         }
         (_, rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY | rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE) => {
             refused("conflict", format!("a raw statement broke a key of its table: {}", detail()), None)
@@ -503,12 +598,12 @@ impl Prepared<'_> {
             let mut object = SqlRow::new();
             for (index, name) in names.iter().enumerate() {
                 let value = row.get_ref(index).map_err(|error| RawFailure::Fatal(write_storage(error)))?;
-                let value = json_value(name, value)?;
-                bytes = bytes.saturating_add(name.len() + 4 + json_size(&value));
-                object.insert(name.clone(), value);
-            }
-            if bytes > MAX_SQL_RESULT_BYTES {
-                return Err(refused("too_many_rows", format!("the result has more than {MAX_SQL_RESULT_BYTES} bytes"), None));
+                // Counted before the value is copied.
+                bytes = bytes.saturating_add(name.len() + 4 + value_size(value));
+                if bytes > MAX_SQL_RESULT_BYTES {
+                    return Err(refused("too_many_rows", format!("the result has more than {MAX_SQL_RESULT_BYTES} bytes"), None));
+                }
+                object.insert(name.clone(), json_value(name, value)?);
             }
             out.push(object);
         }
@@ -613,7 +708,7 @@ pub(crate) fn run_sql_command(
         // "No change, no commit": the transaction rolls back when it is dropped.
         return Ok((None, rows));
     }
-    let seq = finish_batch(tx, feed, seq, at, None).map_err(|error| DbError::from(&error))?;
+    let seq = finish_batch(tx, feed, seq, at, None, Some((end, tools.timer.as_ref()))).map_err(|error| DbError::from(&error))?;
     Ok((Some(seq), rows))
 }
 
@@ -649,20 +744,70 @@ mod tests {
         assert_eq!(run_raw(&conn, "SELECT 1 AS one", &[], far(), &timer(), None).unwrap().len(), 1);
         conn.execute_batch("CREATE TABLE after_success (a)").expect("no authorizer after a success");
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _fence = Fence::install(&conn, Instant::now(), timer());
+            let _fence = Fence::install(&conn, Instant::now(), timer()).unwrap();
             panic!("a panic while the fence is on");
         }));
         assert!(panicked.is_err());
         conn.execute_batch("CREATE TABLE after_panic (a)").expect("no authorizer after a panic");
         // A deadline that passed: with the handler left on, this statement would be stopped.
         let past = Deadline::after(&SystemTimer, Duration::ZERO, Limit::DbTransaction);
-        drop(Fence::install(&conn, past.at, timer()));
+        drop(Fence::install(&conn, past.at, timer()).unwrap());
         let count: i64 = conn
             .query_row("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 100000) SELECT count(*) FROM c", [], |r| {
                 r.get(0)
             })
             .expect("no progress handler after the fence");
         assert_eq!(count, 100_000);
+    }
+
+    /// The fence sets each limit of `raw_limits` while it lives, and puts the old value back after a refusal, a
+    /// success and a panic; a statement of the server after it is not limited.
+    #[test]
+    fn the_limits_are_on_only_while_the_fence_lives() {
+        let conn = connection();
+        let before: Vec<i32> = raw_limits().iter().map(|(limit, _)| conn.limit(*limit).unwrap()).collect();
+        assert!(before.iter().zip(raw_limits()).all(|(old, (_, value))| *old > value), "each limit is lower than SQLite's default");
+        {
+            let _fence = Fence::install(&conn, far().at, timer()).unwrap();
+            for (limit, value) in raw_limits() {
+                assert_eq!(conn.limit(limit).unwrap(), value, "{limit:?}");
+            }
+        }
+        let now = |conn: &Connection| -> Vec<i32> { raw_limits().iter().map(|(limit, _)| conn.limit(*limit).unwrap()).collect() };
+        assert_eq!(now(&conn), before);
+        let big = run_raw(&conn, "SELECT randomblob(999999999) AS a", &[], far(), &timer(), None).unwrap_err();
+        assert!(matches!(big, RawFailure::Refused(DbError { code: "too_many_rows", .. })), "{big:?}");
+        assert_eq!(now(&conn), before, "after a refusal");
+        assert_eq!(run_raw(&conn, "SELECT 1 AS one", &[], far(), &timer(), None).unwrap().len(), 1);
+        assert_eq!(now(&conn), before, "after a success");
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _fence = Fence::install(&conn, far().at, timer()).unwrap();
+            panic!("a panic while the fence is on");
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(now(&conn), before, "after a panic");
+        let length: i64 =
+            conn.query_row("SELECT length(zeroblob(?1))", [i64::try_from(MAX_SQL_RESULT_BYTES).unwrap() * 2], |r| r.get(0)).unwrap();
+        assert_eq!(length, i64::try_from(MAX_SQL_RESULT_BYTES).unwrap() * 2, "a server statement is not limited");
+    }
+
+    /// A prepare that the progress handler stops is the fatal `hook_timeout` of its limit, as a stopped step; a text
+    /// longer than SQLite's limit is `forbidden_sql`; another failure of a prepare is a refusal.
+    #[test]
+    fn a_stopped_prepare_is_the_hook_timeout_of_its_limit() {
+        let failure = |code| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+        assert_eq!(
+            prepare_error(&failure(rusqlite::ffi::SQLITE_INTERRUPT), Limit::Record),
+            RawFailure::Fatal(WriteError::HookTimeout { limit: Limit::Record })
+        );
+        assert!(matches!(
+            prepare_error(&failure(rusqlite::ffi::SQLITE_TOOBIG), Limit::Record),
+            RawFailure::Refused(DbError { code: "forbidden_sql", .. })
+        ));
+        assert!(matches!(
+            prepare_error(&failure(rusqlite::ffi::SQLITE_ERROR), Limit::Record),
+            RawFailure::Refused(DbError { code: "storage", .. })
+        ));
     }
 
     /// A reader connection is opened with `query_only`: a write that came to it by a defect of the routing still

@@ -401,7 +401,8 @@ pub(crate) fn serve_transaction(
                 }
             }
         }
-        (Stop::Commit(reply), None) => match finish_batch(tx, feed, batch.seq, at, None) {
+        // The stamp of the commit stops at the end of `db.transaction`, as each statement of the transaction does.
+        (Stop::Commit(reply), None) => match finish_batch(tx, feed, batch.seq, at, None, Some((end, tools.timer.as_ref()))) {
             Ok(seq) => Ended::Committed { seq, reply },
             Err(error) => {
                 // `finish_batch` dropped the transaction, which rolled it back.

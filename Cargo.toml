@@ -13,7 +13,7 @@ license = "MIT"
 [workspace.dependencies]
 anyhow = "1"
 tokio = { version = "1", features = ["full"] }
-rusqlite = { version = "0.37", features = ["bundled", "preupdate_hook"] }
+rusqlite = { version = "0.37", features = ["bundled", "preupdate_hook", "limits"] }
 # `futures`: the async runtime (`AsyncRuntime`, `AsyncContext`, `Async` functions) of the runtime pool
 # (docs/plans/2026-12-06-js-runtime-3a-facts.md).
 rquickjs = { version = "=0.15.0", features = ["futures"] }

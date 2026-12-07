@@ -1015,3 +1015,200 @@ fn each_function_of_sqlite_is_in_the_allow_list_or_the_deny_list() {
         assert_eq!(error.code, "forbidden_sql", "{function}: {}", error.message);
     }
 }
+
+/// The variable that makes this test binary, started again by a test, run the body of that test in the child.
+const CHILD: &str = "FERROBASE_RAW_SQL_CHILD";
+
+/// Runs the test `name` of this binary again in a child process, with `CHILD` set, and asserts that the child
+/// passed. A body that overflows its stack aborts the child, not this run: the test then fails.
+fn in_child(name: &str) {
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--test-threads", "1"])
+        .env(CHILD, "1")
+        .status()
+        .unwrap();
+    assert!(status.success(), "the child run of {name} did not pass: {status}");
+}
+
+/// A stack that is much smaller than a thread's default: a check that recursed once for each statement of the text
+/// would overflow it.
+const SMALL_STACK: usize = 512 * 1024;
+
+/// A text with many statements is refused with no recursion: the check of the tail does not prepare one statement
+/// after the other. The body runs in a child process on a thread with a small stack, so that a recursion makes this
+/// test fail and does not abort the test binary.
+#[test]
+fn many_statements_in_one_text_are_refused_with_no_recursion() {
+    if std::env::var_os(CHILD).is_none() {
+        in_child("many_statements_in_one_text_are_refused_with_no_recursion");
+        return;
+    }
+    let fx = open();
+    let db = fx.db.clone();
+    let codes = std::thread::Builder::new()
+        .stack_size(SMALL_STACK)
+        .spawn(move || {
+            [7_000, 1_000_000].map(|count| db.sql(origin(), &"SELECT 1;".repeat(count), &[]).map(|_| ()).unwrap_err().code).to_vec()
+        })
+        .unwrap()
+        .join()
+        .expect("the check ran on the small stack");
+    assert_eq!(codes, vec!["forbidden_sql", "forbidden_sql"]);
+    let tx = fx.transaction();
+    let TxReply::Failed(error) = tx.request(sql(&"SELECT 1;".repeat(7_000), Vec::new())) else { panic!("not refused") };
+    assert_eq!(error.code, "forbidden_sql");
+}
+
+/// After the one statement, white space, comments and empty statements are allowed, also a comment that does not
+/// end; any other text is a second statement.
+#[test]
+fn a_tail_of_white_space_and_comments_is_allowed_and_any_other_tail_is_refused() {
+    let fx = open();
+    let one = vec![row_of(&[("one", 1.into())])];
+    for text in [
+        "SELECT 1 AS one",
+        "SELECT 1 AS one;",
+        "SELECT 1 AS one; -- the end",
+        "SELECT 1 AS one;\n\t/* a */ -- b\r\n  ",
+        "SELECT 1 AS one; /* a comment that does not end",
+        "SELECT 1 AS one; /* DROP TABLE app_notes; still in the comment",
+        "-- first a comment\nSELECT 1 AS one",
+        // An empty statement is no statement for SQLite.
+        "SELECT 1 AS one;;",
+        "; SELECT 1 AS one",
+    ] {
+        assert_eq!(fx.rows(text, &[]), one, "{text:?}");
+    }
+    for text in [
+        "SELECT 1 AS one; SELECT 2",
+        "SELECT 1 AS one; /* a */ SELECT 2",
+        "SELECT 1 AS one; -- a\nSELECT 2",
+        "SELECT 1 AS one;; DELETE FROM _meta",
+        "SELECT 1 AS one; x",
+        "SELECT 1 AS one; 'text'",
+        "SELECT 1 AS one; /* a */ VACUUM",
+    ] {
+        let error = fx.refused(text, &[]);
+        assert_eq!(error.code, "forbidden_sql", "{text:?}: {}", error.message);
+        assert!(error.message.contains("one statement for each call"), "{text:?}: {}", error.message);
+    }
+}
+
+/// A text longer than `MAX_SQL_TEXT_BYTES` is refused before SQLite reads it; one of that length passes the bound.
+#[test]
+fn a_text_longer_than_the_bound_is_refused() {
+    let fx = open();
+    let max = ferrobase_data::MAX_SQL_TEXT_BYTES;
+    let at_bound = format!("SELECT 1 AS one -- {}", "x".repeat(max - 19));
+    assert_eq!(at_bound.len(), max);
+    assert_eq!(fx.rows(&at_bound, &[]).len(), 1);
+    let error = fx.refused(&format!("{at_bound}x"), &[]);
+    assert_eq!(error.code, "forbidden_sql");
+    assert!(error.message.contains("longer than"), "{}", error.message);
+}
+
+/// SQLite stops reading at a NUL byte and ignores the rest with no error: a text with a NUL is refused.
+#[test]
+fn a_text_with_a_nul_byte_is_refused() {
+    let fx = open();
+    for text in ["SELECT 1 AS one\0; DROP TABLE app_notes", "SELECT 1 AS one\0", "\0"] {
+        let error = fx.refused(text, &[]);
+        assert_eq!(error.code, "forbidden_sql", "{text:?}");
+        assert!(error.message.contains("NUL"), "{}", error.message);
+    }
+}
+
+/// One function call cannot make a value larger than `MAX_SQL_RESULT_BYTES` (SQLite's length limit while a raw
+/// statement runs): `too_many_rows`, a refusal, and the transaction goes on.
+#[test]
+fn a_function_call_cannot_make_a_value_larger_than_the_result_bound() {
+    let fx = open();
+    // SQLite's printf stops at the limit and gives NULL, for each width above it: no memory is taken for the value.
+    for width in [999_999_999, 20 * 1_048_576] {
+        assert_eq!(fx.rows("SELECT printf('%.*c', ?, 'x') AS a", &[SqlValue::Int(width)]), vec![row_of(&[("a", serde_json::Value::Null)])]);
+    }
+    let big = [
+        "SELECT printf('%.*c', ?, 'x') || printf('%.*c', ?, 'y') AS a",
+        "SELECT randomblob(999999999) AS a",
+        "SELECT hex(zeroblob(500000000)) AS a",
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 3000) \
+         SELECT group_concat(printf('%.*c', 10000, 'x')) AS a FROM c",
+    ];
+    for text in big {
+        // The first statement joins two texts of 10 MiB, each below the limit.
+        let half = SqlValue::Int(10 * 1_048_576);
+        let params: Vec<SqlValue> = if text.contains('?') { vec![half.clone(), half] } else { Vec::new() };
+        let error = fx.refused(text, &params);
+        assert_eq!(error.code, "too_many_rows", "{text}: {}", error.message);
+    }
+    let tx = fx.transaction();
+    let TxReply::Failed(error) = tx.request(sql(big[1], Vec::new())) else { panic!("not refused") };
+    assert_eq!(error.code, "too_many_rows");
+    assert_eq!(tx.request(sql("UPDATE app_notes SET n = 1", Vec::new())), TxReply::SqlRows(Vec::new()), "the transaction goes on");
+    assert!(matches!(tx.request(TxRequest::Commit), TxReply::Committed(2)));
+}
+
+/// Raw SQL cannot reach `_version` (spec 15.2): whatever a raw statement writes there, the commit stores one above
+/// the highest version that the server knew for the id (a tombstone included), and a later record write works.
+#[test]
+fn the_commit_writes_the_version_of_each_raw_row_whatever_the_statement_wrote() {
+    let fx = open();
+    let max = SqlValue::Int(i64::MAX);
+    fx.rows("INSERT INTO app_notes (id, title, _version) VALUES (?, 'x', ?)", &[SqlValue::Text(test_id("n2")), max.clone()]);
+    assert_eq!(fx.version("n2"), 1);
+    assert_eq!(fx.last().changes[0].new.as_ref().unwrap().get("_version"), Some(&Value::Int(1)), "the feed sends the stamped version");
+    let set: Row = [("title".to_string(), text("by record"))].into();
+    fx.db.write_as(&Authority::Full, vec![Op::Update { collection: name("notes"), id: id("n2"), set }]).expect("a record update works");
+    assert_eq!(fx.version("n2"), 2);
+
+    // REPLACE over a stored row: one above its version.
+    fx.rows("REPLACE INTO app_notes (id, title, _version) VALUES (?, 'r', 1000)", &[SqlValue::Text(test_id("n2"))]);
+    assert_eq!(fx.version("n2"), 3);
+    // An upsert: its insert names a version, its update changes the row.
+    fx.rows(
+        "INSERT INTO app_notes (id, title, _version) VALUES (?, 'u', 77) ON CONFLICT (id) DO UPDATE SET n = 5",
+        &[SqlValue::Text(test_id("n2"))],
+    );
+    assert_eq!(fx.stored("notes", "n2").unwrap().get("n"), Some(&Value::Int(5)));
+    assert_eq!(fx.version("n2"), 4);
+    fx.rows(
+        "INSERT INTO app_notes (id, title, _version) VALUES (?, 'u', 77) ON CONFLICT (id) DO NOTHING",
+        &[SqlValue::Text(test_id("n3"))],
+    );
+    assert_eq!(fx.version("n3"), 1);
+    // Over a tombstone: one above the tombstone's version, also when the statement wrote a higher one.
+    fx.db.write_as(&Authority::Full, vec![Op::Delete { collection: name("notes"), id: id("n2") }]).unwrap();
+    fx.rows("INSERT INTO app_notes (id, title, _version) VALUES (?, 'again', 5000)", &[SqlValue::Text(test_id("n2"))]);
+    assert_eq!(fx.version("n2"), 5);
+    // A negative version; a NULL and a text version break the column's constraints.
+    fx.rows("INSERT INTO app_notes (id, title, _version) VALUES (?, 'neg', -9)", &[SqlValue::Text(test_id("n4"))]);
+    assert_eq!(fx.version("n4"), 1);
+    for value in [SqlValue::Null, SqlValue::Text("abc".into())] {
+        let error = fx.refused("INSERT INTO app_notes (id, title, _version) VALUES (?, 'bad', ?)", &[SqlValue::Text(test_id("n5")), value]);
+        assert_eq!(error.code, "invalid_row");
+    }
+    // `_seq` too: a raw insert that names the commit's own number, or another one, keeps the commit's number.
+    let next = i64::try_from(fx.db.seq().unwrap()).unwrap() + 1;
+    for (short, seq) in [("n6", next), ("n7", 0)] {
+        fx.rows("INSERT INTO app_notes (id, title, _seq) VALUES (?, 's', ?)", &[SqlValue::Text(test_id(short)), SqlValue::Int(seq)]);
+        assert_eq!(fx.seq_of(short), i64::try_from(fx.last().seq).unwrap());
+    }
+}
+
+/// The stamp of a raw statement that changed many rows stops at the end of the statement's time, as the statement
+/// does: the commit is `hook_timeout` and nothing is stored; outside and inside a transaction.
+#[test]
+fn the_stamp_of_many_raw_rows_stops_at_the_end_of_the_time() {
+    let fx = open_stepping(HookLimits { db_transaction: Duration::from_secs(3600), ..long_limits() });
+    let many = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 200) \
+                INSERT INTO app_audit (id, note) SELECT printf('7%025d', x), 'n' FROM c";
+    let db = fx.db.clone();
+    let error = answer_of(move || db.sql(origin(), many, &[])).unwrap_err();
+    assert_eq!((error.code, error.reason.as_deref()), ("hook_timeout", Some("db_transaction")), "{}", error.message);
+    let tx = fx.transaction();
+    assert_eq!(tx.request(sql(many, Vec::new())), TxReply::SqlRows(Vec::new()));
+    let TxReply::Failed(error) = tx.request(TxRequest::Commit) else { panic!("the commit is not stopped") };
+    assert_eq!((error.code, error.reason.as_deref()), ("hook_timeout", Some("db_transaction")));
+    assert_eq!(fx.rows("SELECT count(*) AS n FROM app_audit", &[]), vec![row_of(&[("n", 0.into())])]);
+    assert_eq!(fx.commits().len(), 1);
+}
