@@ -12,8 +12,8 @@ Part 5d has two stages. Each stage is complete and can ship alone.
 
 | Stage | Contents | Depends on the unproved facts |
 |---|---|---|
-| 1 | The command, the watcher, the incremental rebuild, the dev client with full reload, stylesheet update, the error overlay, the server and schema procedure | U3, U4 (section 22) |
-| 2 | React Fast Refresh | U1, U2, U5 |
+| 1 | The command, the watcher, the incremental rebuild, the dev client with full reload, stylesheet update, the error overlay, the server and schema procedure | U3, U4, U6, U7, U8, U10, and U9 for a lazy chunk (section 22) |
+| 2 | React Fast Refresh | U1, U2, U5, and U9 for a patch |
 
 Stage 1 is the v1 minimum of the main design. If the spike of stage 2 fails, stage 1 stays and the owner decides.
 
@@ -115,6 +115,8 @@ Stderr has the log, as `serve`. Stdout has one JSON line for each event. The lin
 | `applied` | `client`, `build`, `result` (`refresh`, `css`, `none`, `reload`) | A page reported what it did with an update |
 
 `action` in `built` is what the server sent. A page can still change `refresh` into `reload` (section 11); `applied` says what the page did.
+
+`build` is the number of the last good build whose output a page can see. It is 1 after a good first build, and 0 when the first build failed. A good batch adds 1 when its action is not `none`. A failed batch and a batch with the action `none` keep the number, so a page that got no frame still has the current number at its next `hello` (section 13).
 
 ## 6. The dev session
 
@@ -271,7 +273,7 @@ For each batch the session sends at most one message to each page. The rules, in
 
 - Rule 1 sends no reload: the page keeps its code and shows the overlay. After a failed batch, the next good batch follows the same rules; the engine sends its patch also when the output is the same as before the error (fact R4, the exception).
 - An `update` with both parts: the page loads the new stylesheet first and applies the JavaScript after the stylesheet has loaded, so a new class is never on the page without its rule.
-- The `action` of the `built` event is the strongest action that any page got (`reload`, then `refresh`, then `css`, then `none`). With no page connected, it is the action that a page would get.
+- The `action` of the `built` event is the strongest action that any page got (`reload`, then `refresh`, then `css`, then `none`). With no page connected, it is the action that a page would get. The engine makes an update only for a registered client (`rolldown_dev-1.3.2/src/bundling_task.rs:246-263`: one input for each client session), so the web engine always has one observer client that is no page: its update gives this action, and it is in no frame.
 - A page that connects after the build gets nothing: it loads the current output.
 
 ## 11. React Fast Refresh
@@ -380,7 +382,7 @@ What the developer sees:
 
 - A build error has the form of `ferrobase build`: `{code, message, file?, line?, column?}`, with paths relative to the app, and the same codes. The session makes it from Rolldown's diagnostic with the code that exists (`Diagnostic::from_rolldown`).
 - The terminal gets one `error:` line for each error on stderr, and the `failed` event on stdout.
-- Each page gets `error` with the same list. The overlay shows the kind, and for each error the code, the message, the place and up to five lines of the source around it. The page writes each text as text, never as HTML.
+- Each page gets `error` with the same list. The overlay shows the kind, and for each error the code, the message, the place and up to five lines of the source around it. The server reads those lines and puts them into the frame (`source`, a list of `{line, text}` for each error), only for a file inside the app that is not hidden; the page reads no file. The page writes each text as text, never as HTML.
 - The overlay of the kinds `build` and `backend` covers the page and cannot be closed: the code on the page is older than the source. The overlay of the kinds `schema` and `update` is a bar that the developer can close.
 - The next good build sends its normal message; the page removes the overlay when it gets `update`, `reload` or `clear`.
 - **A failed build at start.** The server still listens and prints `ready` with `state: "failed"` and the `failed` event. Each page path gives the shell page with the overlay. The first good build sends `reload`.
@@ -396,7 +398,7 @@ A batch with a Server path runs this procedure after its web task:
 1. Evaluate the schemas of core and each package, and build and load the server bundle once in a scratch runtime (the checks of `serve`). A failure: `backend failed`, an `error` of the kind `backend` to each page; the running backend stays.
 2. When the compiled schemas, the server bundle and the list of migration files are all equal to those of the running backend: `backend unchanged`. Nothing else happens.
 3. When there is no new migration file: compare the tables with the new schemas on the running database (`check_shape`, a read). A difference: `backend pending`, an `error` of the kind `schema` with the differences and the command `ferrobase migrate generate --app <app> --package <p> --name <name>`; the running backend stays, with the old schema.
-4. Else start the backend again: hold new sync upgrades; close each sync socket with the code 1012 (a new function of the hub); drop the database; open it with the new schemas and the new hooks; run the pending migrations in one transaction; compare the tables; add the dev users; make the new hub; let the held upgrades go on.
+4. Else start the backend again: hold new sync upgrades; close each sync socket with the code 1012 and wait until each connection task has ended (a new function of the hub); stop the writer thread of the database (a new function, `Database::shutdown`, which the drop also calls: the hub and a late query can still hold the database, so its drop is not an event that the procedure can wait for); open it with the new schemas and the new hooks; run the pending migrations in one transaction; compare the tables; add the dev users; make the new hub; let the held upgrades go on.
 5. A failure in step 4 before the migrations are committed (a migration that fails, an applied migration file that changed): the database is as it was, so the session starts the old backend again; `backend failed` with the message.
 6. A difference between the tables and the schemas after the migrations are committed: no backend can start. `backend failed`; the sync path answers 503; the overlay of the kind `backend` shows the differences. The next Server batch tries again.
 7. Success: `backend restarted` with the schema version. When the version is not the version before: `reload` to each page (rule 3 of section 10). Else the pages get nothing: each sync client connects again and resumes with deltas (fact B2), and the page keeps its state.
@@ -567,3 +569,13 @@ Each is a task before the task that depends on it. The task records "Proved", "R
 - The main design, section 8, "Dev mode": the watcher is Ferrobase's change source, not the watcher of `rolldown_dev`; routes are lazy compiles in dev mode; the dev client and its socket exist.
 - The plan of 2026-12-06 (D16) and the README ("Not supported in this version") name part 5e for React Compiler in dev mode and with Fast Refresh. This spec puts it into part 5d.
 - The README gets a section for `ferrobase dev`: the flags, the events, the rules of sections 10 and 11, the security rules, and the limits.
+
+## 24. Corrections after the plan was written
+
+Made on 2026-12-07 with the plan `docs/plans/2026-12-07-build-5d-web-dev.md`. Each is a defect of the first text, with its reason.
+
+- **Section 1, the stage table.** Stage 1 named only U3 and U4. The watcher (U10), the backend restart (U7), the compiler counts of the `built` event (U6), the memory test (U8) and the map of a lazy chunk (U9) are also stage 1.
+- **Section 5, the build number.** The text did not say when the number grows. A number that grows for a batch with the action `none` makes a page that got no frame reload at its next `hello` (D34).
+- **Section 10, no page connected.** The engine gives no update when no client is registered, so "the action that a page would get" had no source. The observer client is that source. Fact U4 has the test (`u4_with_no_client_the_engine_gives_no_update`).
+- **Section 14, the source lines of the overlay.** The `error` frame had only the diagnostics, and a page cannot read a source file. The server puts the lines into the frame.
+- **Section 15, step 4.** "Drop the database" is not a step that the procedure can do: each connection task holds the hub, and the hub holds the database. The procedure stops the writer thread with a function, and does not depend on the last holder. Fact U7 has the test.
