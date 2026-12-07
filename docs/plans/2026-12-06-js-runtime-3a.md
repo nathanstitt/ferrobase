@@ -2,11 +2,13 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**This plan is the first of two.** Part 3a has 26 tasks, which is too many for one plan. The seam is the commit: plan 1 ends with a server that runs `guard`, `before` and `beforeCommit` hooks on a runtime pool, with the database primitive, the authority checks and protocol version 6. Plan 2 (`docs/plans/2026-12-06-js-runtime-3a-part2.md`) adds all that runs after a commit or outside a write: `after` hooks, jobs, the log, stack traces, the settings, the swap, the example app, the fixture app, the fault tests and the documents. Plan 2 starts only when each task of plan 1 is merged.
+**This plan is the first of two.** Part 3a has 31 tasks (20 in this plan, 11 in plan 2), which is too many for one plan. The seam is the commit: plan 1 ends with a server that runs `guard`, `before` and `beforeCommit` hooks on a runtime pool, with the database primitive, the authority checks and protocol version 6. Plan 2 (`docs/plans/2026-12-06-js-runtime-3a-part2.md`) adds all that runs after a commit or outside a write: `after` hooks, jobs, the log, stack traces, the settings, the swap, the example app, the fixture app, the fault tests and the documents. Plan 2 starts only when each task of plan 1 is merged.
 
 **Goal:** Package server code in `<app>/server/` runs in a pool of QuickJS runtimes, reads and writes the database through `db` with full authority or with the rules of a user, and changes or rejects a client's write inside its transaction.
 
-**Architecture:** `ferrobase build` bundles `<app>/server/index.ts` into one ES module in the build output, under the build id. `ferrobase-js` gets a pool: one OS thread for each runtime, a mailbox, limits, and a `Lease` that implements the trait `HookSession` of `ferrobase-data`. JS never runs on the writer thread: the writer sends a hook call to the lease and serves the database requests of that hook on the open transaction (`TxServer`) until the result comes. The rule checks of `db.as(user)`, `can` and `authorize` are the three functions `authorize_insert`, `authorize_update` and `authorize_delete`, which `apply` calls for a client's write.
+**The state of this plan (2026-12-07).** Tasks 1 to 11 are built. The owner decided the pool model on 2026-12-07: the hybrid with a context for each call (spec sections 7.1 to 7.8 and 18.1), and the rule of the writer and the disk (spec section 8.10). So the tasks that are not built were written again. Their order is: **11W, 12A, 12B, 12, 12C, 12D, 13, 14, 15**. The section "Pre-flight scan" lists each pair of tasks that share a file or an interface, with a ruling for each conflict.
+
+**Architecture:** `ferrobase build` bundles `<app>/server/index.ts` into one ES module in the build output, under the build id. `ferrobase-js` gets a pool of two kinds of runtime, each runtime on its own OS thread with a mailbox and limits. A **write runtime** runs the hooks of one write at a time; a `Lease` of it implements the trait `HookSession` of `ferrobase-data`. A **shared runtime** runs each other call (in this plan: a test entry; in plan 2: `after` runs and jobs), many at one time, each in its own JS context; a `Place` runs one such call. A write or a transaction of a call on a shared runtime takes a write runtime for its hooks (a server session). JS never runs on the writer thread: the writer sends a hook call to the lease and serves the database requests of that hook on the open transaction (`TxServer`) until the result comes. The rule checks of `db.as(user)`, `can` and `authorize` are the three functions `authorize_insert`, `authorize_update` and `authorize_delete`, which `apply` calls for a client's write.
 
 **Tech Stack:** Rust 1.100.1 (edition 2024), rquickjs =0.15.0 (features decided by Task 1), rusqlite 0.37 (bundled SQLite; `preupdate_hook`, which turns on `hooks`), rolldown =1.3.2, oxc_sourcemap =9.0.0, tokio 1, tracing 0.1, proptest; TypeScript, vitest, Playwright; pnpm.
 
@@ -14,14 +16,15 @@
 
 ## Global Constraints
 
-- Work in the worktree that the runner names (the plan was written in `/Users/nas/code/ferrobase-sp3`). Use absolute paths. Do not touch a different `/Users/nas/code/ferrobase*` directory or `/Users/nas/code/tinycld`. The instruction files of TinyCld do not apply. `/Users/nas/code/omnidoc` is read-only.
+- Work in the worktree that the runner names. Use absolute paths. Do not touch a different checkout of this repository or of a different project. The instruction files of a different project do not apply. The checkout of the omnidoc Rust port, when the runner names one, is read-only.
 - **The base is the code after the merge of `null-logic`.** The first step of Task 1 checks it: `PROTOCOL_VERSION` is 5 (`crates/ferrobase-sync/src/protocol.rs`) and `FORMAT_VERSION` is 4 (`crates/ferrobase-data/src/schema.rs`). If not, STOP and report. Part 3a takes protocol version 6. It does not change the format of the compiled schema.
-- Each Cargo command is `CARGO_HOME=$HOME/code/vendor/cargo cargo …`. Do not set `RUSTFLAGS`.
+- Each Cargo command is `CARGO_HOME=$HOME/code/vendor/cargo cargo …`. Do not set `RUSTFLAGS`. From Task 11W on, each Cargo command of a task has the full environment of the project: `CARGO_HOME=$HOME/code/vendor/cargo CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo …`. The two `CARGO_PROFILE_…` values keep the debug data of a test build small.
 - Use pnpm or npm only. Never use Bun. Start no container. No Node, Bun or Deno in the build path or in the server.
 - Playwright runs with `FERROBASE_E2E_PORT=4300`.
 - Test first: each task writes its failing tests, sees them fail, and then writes the code.
 - A failing check is fixed at its root cause. Never get a pass by a second run, a larger time-out, a serial run or a skip. Do not ask if a failure is older than the task.
-- No test asserts an upper bound on elapsed time. No test polls with a deadline. A test waits on an event: a frame, a `commit` of a known number, a gate that the test opens, a log event, a channel message. A time limit is tested with a small setting and with code that never ends.
+- No test asserts an upper bound on elapsed time. No test polls with a deadline. No test sleeps. A test waits on an event: a frame, a `commit` of a known number, a gate that the test opens, a log event, a channel message, a count of the pool (`Pool::wait_for_counts`). A time limit is tested with a small setting and with code that never ends, or with an injected timer that only the test moves (`HookTimer` through `RuntimeThread::start_with_timer`, `Pool::start_with_timer` and `Options::hook_timer`; `TestTimer`). A hang guard (a wait that fails the test after 60 s) is permitted: it is a failure path only, and no passing test reaches it.
+- **Each task from 11W on states these rules again in one line ("Test rules") and its tests obey them.** A reviewer refuses a test that sleeps, that polls, or that asserts that a thing took less than a time.
 - A check that passes because a step did not run is a failed check. A test that reads a fixture, a list or a set of generated cases asserts that it is not empty. A scripted hook counts its calls, and the test asserts the count.
 - SQL text is never built from a variable value. Bind each value. An identifier in SQL text comes only from a validated schema name or a constant. The text of `db.sql` is the constant parts of the app's template, joined with `?` markers by Rust; a value never goes into it.
 - No `unwrap()`, no `expect()` and no `#[allow]` on a production path. Workspace lints stay: `unsafe_code = "forbid"`, `missing_docs`, pedantic clippy. Each public item has a doc comment.
@@ -40,7 +43,7 @@ Each decision is the owner's to overturn. "Cost" is the effect if the decision i
 
 | # | Decision | Reason | Cost if wrong |
 |---|---|---|---|
-| D1 | Part 3a is two plan files. Between the plans, `after` hooks and `jobs.define` register and pass the checks, an `after` hook does not run, and `jobs.enqueue` throws `unavailable_here`. No build of that state is released. | 26 tasks. The seam is the commit: plan 1 is all that runs before it. | Plan 2 cannot start early. |
+| D1 | Part 3a is two plan files. Between the plans, `after` hooks and `jobs.define` register and pass the checks, an `after` hook does not run, and `jobs.enqueue` throws `unavailable_here`. No build of that state is released. | 31 tasks. The seam is the commit: plan 1 is all that runs before it. | Plan 2 cannot start early. |
 | D2 | The harness of Task 1 is `crates/ferrobase-js/examples/pool_model/`. It has its own small writer thread on `rusqlite` (a dev-dependency of the example) and 16 tokio tasks in the place of 16 sockets. It measures from the send of a write to its result, with no WebSocket. The last task of plan 2 deletes it. | Spec 7.8 puts the small models in `ferrobase-js`. The write path with sessions does not exist before Task 7, and the socket cost is the same in the two models. | The numbers of subject 1 are lower than those of a real server by the same amount for the two models. The criteria compare ratios. |
 | D3 | The old hook path stays until Task 14. `apply` runs the old `Hooks` call and then the new `before` hooks. `build_server_bundle` (IIFE) stays beside the new `build_server_module`. Task 14 removes `Hooks`, `NoHooks`, `HooksFactory`, `Options::hooks`, `HookRuntime`, `crates/ferrobase/src/hooks.rs`, `defineHooks` and `packages/*/server.ts`. | The tree builds and each suite is green after each task. The example's title hook works at each commit. | Seven tasks carry two hook paths. Task 14 has a test that greps for each removed name. |
 | D4 | The public query functions of `Database` that only the sync server calls keep their `&User` parameter. The inner functions (`condition`, `project_row`, `Collection::check_filter`, `apply`) take `&Authority`. Server code reads through two new functions, `get_record` and `find_records`, which take `&Authority` and use the same `condition`. | Spec 10.2 wants one code path for the rule, which is `condition`. A change of each `query_*` signature touches about 75 call sites and proves nothing more. | A later reader of spec 8.3 looks for `Authority` in `query_ordered`. The doc comment of `condition` names this decision. |
@@ -50,8 +53,13 @@ Each decision is the owner's to overturn. "Cost" is the effect if the decision i
 | D8 | A record crosses the thread border as JSON text, as today. The JS half of `ferrobase:server` is one fixed script, `crates/ferrobase-js/src/server_module.js`. Each primitive is one native function that takes one JSON text and returns a Promise of one JSON text. | No value becomes script text, and the native function cannot throw on a value type. | One JSON encode and decode for each request. Task 1 measures it (risk 4). |
 | D9 | Tests that need a built TypeScript bundle are in `crates/ferrobase/tests/` (that crate depends on the build crate). Tests of the pool in `crates/ferrobase-js/tests/` load an ES module that is written by hand in the test. | `ferrobase-js` and `ferrobase-sync` must not depend on Rolldown: the CI part `sync` would build it. | None. |
 | D10 | New code of the data core is in new files: `session.rs` (the traits and their types), `authority.rs` (`Authority`, `authorize_*`, `check`), `tx.rs` (`TxScope`, the transaction command), `raw_sql.rs` (the authorizer, the progress handler, the raw statement), `server_read.rs` (`get_record`, `find_records`). `database.rs` keeps `apply` and the writer loop and is not split. | `database.rs` has 3,576 lines. A split of it is a different change. | None. |
-| D11 | The share of the runtimes that only write sessions can take (spec 7.8) is a field of `PoolSettings` from Task 12, with the default 0. The default after Task 1 is open: the owner's decision. Task 1 found that the write share keeps write sessions free of `server_busy`, but under constant write load the queue of spec 7.5 starves the other calls (the facts file, section 3.1). | The task list is then valid for the two results of model (a). | None. |
-| D12 | The primitives of `ferrobase:server` are not frozen against the app: server code is trusted (spec 15.1). The module object is frozen, so a wrong assignment (`db.get = …`) throws. | Spec 7.3: nothing is isolated between two calls on one runtime. | None. |
+| D11 | Removed on 2026-12-07. It gave `PoolSettings` a share of the runtimes for write sessions (`write_share`). Under the hybrid, the write runtimes are that share, and no such field exists. | The owner's decision for the hybrid. | None. |
+| D12 | The primitives of `ferrobase:server` are not frozen against the app: server code is trusted (spec 15.1). The module object is frozen, so a wrong assignment (`db.get = …`) throws. | Spec 7.3: nothing is isolated between two calls on one write runtime. | None. |
+| D13 | One call engine for the two kinds of runtime (`RuntimeKind::Write`, `RuntimeKind::Shared`), in `crates/ferrobase-js/src/engine.rs`. The runtime thread serves its mailbox one message at a time, holds the resolve function of each primitive's promise, and runs the JS of one call at a time. No future of a call is spawned into the runtime. | Spec 7.1 and 18.1 (Q9, Q11). It gives the right deadline to the interrupt handler, the span of a call at each turn, the log budget of a call, and "no JS of a cut call after the cut". It also removes the lost wake-up of facts section 7, item 9. | If `rquickjs` cannot hold a resolve function (Task 12A proves it), the owner decides the fallback before Task 12B. |
+| D14 | A call names its function with `CallTarget` of `ferrobase-js` (`Hook`, `After`, `Job`). `HookKind` of the data core keeps its three kinds (`Guard`, `Before`, `BeforeCommit`): the data core never calls an `after` hook or a job. | The plans as written had no interface to call an `after` hook or a job (spec 18.1, X3). | A rename. |
+| D15 | Each top-level call on a shared runtime goes through `Place::run(TopCall)`. A record write or a transaction of such a call takes its write runtime through `Pool::server_session`, before its command goes to the writer. | Spec 8.2 (the lock order), 8.4, 8.5. | A deadlock class; test J17 holds the order. |
+| D16 | Task 11W (the writer and the disk) comes before Task 12A. It touches only the data core, the sync client and `serve`, and no file of the pool. | It does not depend on the pool, and the pool tasks then run against the writer that the product has. | None. |
+| D17 | The engine patch for the native loops is on hold (the owner, 2026-12-07). No task depends on it. A native loop ends by the watchdog and the abandonment of its thread (Tasks 12B and 12C). | Spec 7.4. | An abandoned thread holds one core until the process ends. |
 
 ## Review Focus
 
@@ -63,18 +71,16 @@ Each line names an input that the spec implies and that no proof of spec section
 4. **A hook that catches the error of a database call and goes on.** `try { await ctx.db.as(user).update(…) } catch {}` gets `rule_denied`; the transaction is still usable, the hook's later write is stored, and the batch commits. [Task 13, test J11]
 5. **A read in a hook sees the batch so far.** In a batch of two inserts, the `before` hook of the second finds the first with `ctx.db.find`, and does not find its own record. [Task 13, test J12]
 
-## If the owner chooses model (b)
+## The pool model is decided
 
-The working assumption is model (a). Task 1 ends with the owner's choice. The task list is valid for the two models. Under model (b), these tasks change, and no other:
+The owner chose the hybrid with a context for each call on 2026-12-07 (spec 7.8 and 18.1). This section replaces "If the owner chooses model (b)". The words of the tasks:
 
-| Task | Under model (a) | Under model (b) |
-|---|---|---|
-| 11 | One context for each runtime. The runtime thread knows its one top-level call | The mechanism that Task 1 proved for criterion 1 (an own context for each call, or handles only). `RuntimeThread` holds a map from the call id to its state |
-| 12 | A lease is a whole runtime. The queue gives a free runtime. A cut call recreates the runtime, and no other call fails | A lease is one place on a runtime (`PoolSettings::runtime_calls`). The queue gives the runtime with the fewest calls. A recreation ends each call of the runtime: tests P4 and P5 also assert the stated result for the other calls (a client write is not stored; its retry runs). A write session shares a runtime with other calls only if criterion 2 passed |
-| 13 | The writer scope is a state of the runtime | The writer scope is a state of the call. Test J7 runs two calls at one time on one runtime, one in the scope and one not |
-| Plan 2, Tasks 1, 3, 4, 6, 10 | See plan 2 | See plan 2 |
+- A **write runtime** runs write sessions: the guards, the `before` hooks and the `beforeCommit` hooks of one batch or of one explicit transaction. One top-level call at a time, one context for the life of the runtime.
+- A **shared runtime** runs each other top-level call. Each call has its own context. A **place** is the right to run one call there.
+- A **server session** is a write runtime that the write or the transaction of a call on a shared runtime holds for its guards and hooks.
+- A **turn** is the JS of one call between two waits.
 
-Tasks 2 to 10, 14 and 15 do not change: the traits `HookSession`, `TxServer` and `ServerCode`, the API of section 6 and the errors are the same in the two models (spec 7.8).
+Tasks 2 to 10 are built and do not change: the traits `HookSession`, `TxServer` and `ServerCode`, the API of spec section 6 and the errors are the same under the hybrid. Task 11 is built; Task 12B changes its runtime thread.
 
 ## File Map
 
@@ -91,8 +97,13 @@ Tasks 2 to 10, 14 and 15 do not change: the traits `HookSession`, `TxServer` and
 | 9 | `crates/ferrobase-data/tests/before_commit.rs` | `crates/ferrobase-data/src/database.rs`, `capture.rs`, `tx.rs` |
 | 10 | `crates/ferrobase-data/src/raw_sql.rs`; `crates/ferrobase-data/tests/raw_sql.rs` | `crates/ferrobase-data/src/tx.rs`, `capture.rs`, `stamp.rs`, `database.rs` |
 | 11 | `crates/ferrobase-js/src/{runtime.rs,server_module.js,table.rs,error.rs}`; `crates/ferrobase-js/tests/load.rs` | `crates/ferrobase-js/src/lib.rs`, `Cargo.toml` |
-| 12 | `crates/ferrobase-js/src/{pool.rs,lease.rs,queue.rs}`; `crates/ferrobase-js/tests/{pool.rs,limits.rs}`, `tests/support/mod.rs` | `crates/ferrobase-js/src/runtime.rs`, `lib.rs` |
-| 13 | `crates/ferrobase-js/src/primitives.rs`; `crates/ferrobase-js/tests/primitives.rs` | `crates/ferrobase-js/src/server_module.js`, `runtime.rs`, `lease.rs`, `pool.rs` |
+| 11W | `crates/ferrobase-data/tests/{durability.rs,wal_ceiling.rs}` | `crates/ferrobase-data/src/{database.rs,session.rs,tx.rs,raw_sql.rs,lib.rs}`, `crates/ferrobase-data/tests/sqlite_facts.rs`, each file that names `wait_for_disk`; `crates/ferrobase-sync/src/test_support.rs`, `crates/ferrobase-sync/tests/reconnect.rs`; `crates/ferrobase/src/{lib.rs,main.rs}`, `crates/ferrobase/Cargo.toml`, `crates/ferrobase/tests/serve.rs`; `client/src/{connection.ts,key-subscriptions.ts}`, `client/tests/{connection.test.ts,keys.test.ts,aggregate.test.ts}`; `README.md` (one sentence, if a README test needs it) |
+| 12A | — | `crates/ferrobase-js/tests/quickjs_facts.rs`; `docs/plans/2026-12-06-js-runtime-3a-facts.md` (section 12); the spec (section 21, risk 9) |
+| 12B | `crates/ferrobase-js/src/{engine.rs,call.rs}`; `crates/ferrobase-js/tests/engine.rs`, `tests/support/mod.rs` | `crates/ferrobase-js/src/{runtime.rs,server_module.js,error.rs,lib.rs}` |
+| 12 | `crates/ferrobase-js/src/{pool.rs,lease.rs,queue.rs}`; `crates/ferrobase-js/tests/{pool.rs,limits.rs}` | `crates/ferrobase-js/src/lib.rs`, `Cargo.toml` (`ferrobase-data` as a dependency, if it is not one), `tests/support/mod.rs` |
+| 12C | `crates/ferrobase-js/src/{shared.rs,watchdog.rs}`; `crates/ferrobase-js/tests/{shared_pool.rs,shared_abandon.rs}`; `crates/ferrobase-js/examples/context_load.rs` | `crates/ferrobase-js/src/{pool.rs,queue.rs,lib.rs}`, `Cargo.toml` (the example); the facts file (section 13); the spec (section 21, risk 10) |
+| 12D | `crates/ferrobase-js/tests/server_sessions.rs` | `crates/ferrobase-js/src/{pool.rs,queue.rs,lease.rs}` |
+| 13 | `crates/ferrobase-js/src/primitives.rs`; `crates/ferrobase-js/tests/primitives.rs` | `crates/ferrobase-js/src/{server_module.js,engine.rs,lease.rs,shared.rs,pool.rs}`; `crates/ferrobase-js/tests/pool.rs` (test P7); `client/src/filter-core.ts`, `client/tests/filter.test.ts` |
 | 14 | `crates/ferrobase-sync/tests/hooks.rs`, `example/server/index.ts`, `example/server/ferrobase-env.d.ts`, `example/server/ferrobase-fields.ts` | `crates/ferrobase-sync/src/{server.rs,protocol.rs,test_support.rs}`, `crates/ferrobase/src/lib.rs`, `client/src/protocol.ts`, `connection.ts`; each sync test that calls `start`; removes the files of D3 |
 | 15 | `crates/ferrobase/tests/authority_property.rs`, `crates/ferrobase/tests/server_sql.rs`, `crates/ferrobase/tests/server_filters.rs`, `crates/ferrobase/tests/fixtures/authority/` | — |
 
@@ -108,8 +119,13 @@ Tasks 2 to 10, 14 and 15 do not change: the traits `HookSession`, `TxServer` and
 | `TxScope`, `Database::transaction`, `TxHandle` | Task 8 | 9, 10, 13 |
 | `RecordChange`, `Change::by_record`, `Commit::origin` | Task 9 | 13; plan 2 |
 | `SqlValue`, `forbidden_sql` | Task 10 | 13, 15 |
-| `Bundle`, `LoadError`, `Registrations`, `Registration`, `RuntimeThread` | Task 11 | 12, 13; plan 2 |
-| `Pool`, `PoolSettings`, `PoolError`, `Lease`, `Class`, `Pool::attach` | Task 12 | 13, 14, 15; plan 2 |
+| `Bundle`, `LoadError`, `Registrations`, `Registration`, `RawRegistration`, `RuntimeThread`, `RuntimeSettings` (of `ferrobase-js`: the limits of one runtime), `THREAD_GRACE`, `abandoned_threads()` | Task 11 | 12B, 12, 12C; plan 2 |
+| `Durability`, `Options::{durability, wal_ceiling}`, `DEFAULT_WAL_CEILING`, `QueryError::Stopped` (code `server_busy`), `Database::close`, `Database::stop_unclean_for_tests`, `Database::read_for_tests`, `TestServer::restart_unclean` | Task 11W | 13, 14; plan 2 (Tasks 6, 10) |
+| `RuntimeKind`, `CallTarget`, `CallStart`, `CallEvent`, `CallEnd`, `TimeoutOf`, `ThreadGone`, `RuntimeThread::{start_kind, begin, answer, cut, running, recreations}`; `tests/support/mod.rs`: `Driver`, `TestTimer`, `Gate`, `collect_events`, `HANG_GUARD` | Task 12B | 12, 12C, 12D, 13; plan 2 |
+| `Pool`, `PoolSettings`, `PoolCounts`, `PoolError`, `Lease`, `Pool::{start, start_with_timer, attach, registrations, lease, counts, wait_for_counts}` | Task 12 | 12C, 12D, 13, 14, 15; plan 2 |
+| `Class`, `TopCall`, `CallError`, `Place`, `Pool::{place, run_for_tests}` | Task 12C | 13, 15; plan 2 |
+| `SessionFor`, `Pool::{server_session, no_hooks_session}` | Task 12D | 13; plan 2 (Task 7) |
+| `CallScope`, `Outside`, `serve_outside`, `hook_request` (all `pub(crate)`) | Task 13 | plan 2 (Tasks 1, 2, 3) |
 | `ErrorBody { code, message, field, reason }`, `PROTOCOL_VERSION = 6`, `Hub::attach_server_code`, `test_support::start_with_server_code` | Task 14 | 15; plan 2 |
 
 A task that finds an earlier interface wrong stops and reports. It does not change the interface alone.
@@ -130,13 +146,20 @@ A task that finds an earlier interface wrong stops and reports. It does not chan
 | 6.8 (jobs and the log) | plan 2 |
 | 6.9 (types) | 2 (declarations), 5 (`ferrobase types`) |
 | 6.10 (filters) | 2 (builder), 13 (the `db` call), 15 (proof) |
-| 7.1 to 7.5 (the pool) | 11, 12. The `after` class and the job class of the queue: the order of the three classes is in 12; their callers are in plan 2 |
+| 7.1 (the two kinds, one call at a time on a thread) | 12A (the engine facts), 12B (the engine), 12 (write runtimes), 12C (shared runtimes) |
+| 7.2 (loading; the load of a context for a call) | 11; 12B |
+| 7.3 (what survives; the end of a call) | 12B (the end of a call, module state), 12 and 12C (through the pool) |
+| 7.4 (limits and recreation) | 12B (the interrupt handler, the turn limit, the memory rule, the log budget), 12 (a write runtime), 12C (a shared runtime, the watchdog) |
+| 7.5 (the queues) | 12 (client sessions), 12C (places, the share of `after` runs), 12D (server sessions). The `after` backlog and the job permit: plan 2 |
 | 7.6, 7.7 (the swap, `settled`) | plan 2 |
-| 7.8 (the pool model) | 1 |
-| 8.1 to 8.4, 8.7, 8.8 (the write path, limits, depth) | 7 |
-| 8.5 (an explicit transaction) | 8 |
+| 7.8 (the pool model) | 1 (the measurement); the decision is in the spec |
+| 8.1, 8.3, 8.7, 8.8 (the write path, limits, depth) | 7 |
+| 8.2 (the lock order) | 7 (runtime, then writer); 12D and 13 (a place, then a write runtime, then the writer; test J17) |
+| 8.4 (one batch; a write of server code) | 7 (a batch); 12D and 13 (a server session) |
+| 8.5 (an explicit transaction) | 8 (the writer); 13 (the session before the command; the wait for "begun") |
 | 8.6 (the writer scope) | 13 |
-| 8.9 (guards, back-pressure) | 12 (queue), 14 (guards, back-pressure through the server) |
+| 8.9 (guards, back-pressure) | 12 (queue), 12D (server sessions), 14 (guards, back-pressure through the server) |
+| 8.10 (the writer and the disk) | 11W |
 | 9.1 (`guard`) | 7 (inside a transaction), 12 (`Pool::guard`), 14 (a client batch) |
 | 9.2 (`before`) | 7, 13 |
 | 9.3 (`beforeCommit`) | 9 |
@@ -144,13 +167,92 @@ A task that finds an earlier interface wrong stops and reports. It does not chan
 | 9.5 (order) | 7, 9 |
 | 10 (the database primitive in Rust) | 6, 8, 9, 10 |
 | 11, 12 (jobs, logging) | plan 2. The JS `log` and `console` make plain `tracing` events from Task 11 |
-| 13 (settings) | `HookLimits` in 7, `PoolSettings` in 12; the flags of `serve` in plan 2 |
-| 14 (errors and codes) | 7 (`WriteError`), 13 (`FerrobaseError` in JS), 14 (the wire, the client) |
+| 13 (settings) | `HookLimits` in 7, `PoolSettings` in 12; `--wal-ceiling-mb` in 11W; the other flags of `serve` in plan 2 |
+| 14 (errors and codes) | 7 (`WriteError`), 11W (`server_busy` of a stopped read, and the client's retry), 13 (`FerrobaseError` in JS, `server_busy` in JS), 14 (the wire, the client) |
 | 15 (security) | 3 (the bundle), 4 (never served), 10 and 15 (the authorizer), 15 (the proof of one rule path) |
-| 16.1 | 11, 12; the swap and the source map in plan 2 |
-| 16.2 | 7, 8, 9, 10, 14, 15 |
-| 16.3, 16.4, 16.5 | plan 2; the build fixtures of 16.3 in 3 and 5 |
-| 21 (risks) | 1 (all), and again where the code is: 2 (risk 8), 3 (risk 7) |
+| 16.1 | 11, 12A, 12B, 12, 12C, 12D, 13; the swap, the source map and the pool model tests in plan 2 |
+| 16.2 | 7, 8, 9, 10, 14, 15; "the writer and the disk" in 11W |
+| 16.3, 16.4, 16.5 | plan 2; the build fixtures of 16.3 in 3 and 5; "a stop that was not clean" of 16.4 in 11W |
+| 18.1 (the decisions of 2026-12-07) | Q1, Q2, Q17, Q18: 12, 12C. Q3, Q4, Q6, Q21: 12D, 13. Q5: 12D. Q7 to Q16, Q20, Q22: 12B, 12C. Q19: 12C. Q23, Q24: no code (plan 2, Task 11 writes the table into the README). Q25: plan 2, Task 7. Q26: no code. W1 to W9: 11W. X1: plan 2, Task 2. X2: plan 2, Task 6. X3: 12B |
+| 21 (risks) | 1 (risks 1 to 8), and again where the code is: 2 (risk 8), 3 (risk 7); 12A (risk 9); 12C (risks 10 and 11); 11W (risk 12) |
+
+## Pre-flight scan
+
+Written on 2026-12-07, for the tasks that are not built (11W to 15, and plan 2), against each other and against the code of Tasks 1 to 11 as it is in the tree. "Built" means: the signature was read in the code. Part A has each file that two tasks or more touch. Part B has each interface that one task produces and another consumes. A row with **Conflict** or **Gap** has a ruling, and the task that owns the ruling has its text. An executor who finds a row false stops and reports.
+
+### Part A: files that two tasks or more touch
+
+| # | File | Tasks | Result | Ruling |
+|---|---|---|---|---|
+| A1 | `crates/ferrobase-data/src/database.rs` | Built 6 to 10; 11W; plan 2 Tasks 2, 3 | **Conflict** (order): 11W reads the WAL size after each commit; plan 2 Task 2 changes when a transaction commits; plan 2 Task 3 adds a field to `Options` | 11W first. Plan 2 Task 2 keeps the read of the WAL size after its commit path. `Options` gets `durability` and `wal_ceiling` (11W) and `failed_job_retention` (plan 2 Task 3): different fields |
+| A2 | `crates/ferrobase-data/src/session.rs` | Built 7; 11W (doc comments only); plan 2 Task 2 (`TxRequest::Enqueue`) | Agrees | — |
+| A3 | `crates/ferrobase-data/src/tx.rs` | Built 8; 11W (`wait_for_disk` in its test module); plan 2 Task 2 (the commit of a transaction that enqueued) | Agrees. Task 13 does not change it: the wait for "begun" is bounded at the caller | — |
+| A4 | `crates/ferrobase-data/src/raw_sql.rs` | Built 10; 11W (an interrupt of a stopped read is `server_busy`); plan 2 Task 2 (a test's hand-made `_jobs` table goes) | Agrees | — |
+| A5 | `crates/ferrobase-data/tests/sqlite_facts.rs` | Built 1; 11W | Agrees (additions) | — |
+| A6 | `crates/ferrobase-sync/src/test_support.rs` | Built; 11W (`restart_unclean`, `Durability::Off`); 14 (the `hooks` parameter goes; `start_with_pool`); plan 2 Tasks 1, 3 | **Conflict** (order): 14 rewrites each `start*` function | 11W first; 14 keeps `restart_unclean` |
+| A7 | `crates/ferrobase/src/lib.rs` | Built 4, 5; 11W (`Settings::storage`, the orderly stop); 14 (`serve` with the pool); plan 2 Tasks 1, 3, 6 (`Settings::server_code`), 7 (the reload) | **Conflict** (order): each rewrites a part of `serve` | The orderly stop of 11W stays through 14 and plan 2 Task 7: `SIGHUP` joins the same wait as `SIGTERM` and `SIGINT`. `Settings` gets `storage` (11W) and `server_code` (plan 2 Task 6) |
+| A8 | `crates/ferrobase/src/main.rs` | 11W (`--wal-ceiling-mb`); plan 2 Task 6 (25 flags, `--log-format`) | Agrees: the flag of 11W is not one of the 25 | — |
+| A9 | `client/src/connection.ts` | 11W (`server_busy` of a `sub` and an `agg` goes out again); 14 (protocol 6, `field` and `reason`, the codes of a write) | Agrees: 14's rule for `server_busy` of a write is another branch of `handleError` | 14 adds `server_busy` to `ServerErrorCode` only when 11W did not |
+| A10 | `crates/ferrobase-js/src/runtime.rs` | Built 11; 12B | **Conflict under the hybrid**: the built thread has one context, no call message, a handler that stops at any past deadline, a log budget that is never set back, and a drop that does not stop JS | 12B changes each; its tests N5, N6, N9, N14 |
+| A11 | `crates/ferrobase-js/src/server_module.js` | Built 11; 12B (the bridge, `__test`); 13 (the API); plan 2 Tasks 1, 2, 4 | Agrees (in this order) | — |
+| A12 | `crates/ferrobase-js/tests/support/mod.rs` | 12B (creates it); 12 (`MemoryTx`); plan 2 Task 4 (the collector moves to `ferrobase_testlog`) | **Conflict in the plan as written**: Task 12 created it, but Task 12B needs it first | 12B creates it |
+| A13 | `crates/ferrobase-js/src/pool.rs`, `queue.rs` | 12 (creates); 12C; 12D; 13 (`pool.rs`); plan 2 Tasks 1, 5, 7 | Agrees (in this order) | — |
+| A14 | `crates/ferrobase-js/src/lease.rs` | 12 (creates); 12D; 13 (the parser of a hook's requests); plan 2 Task 4 | Agrees | — |
+| A15 | `crates/ferrobase-js/src/engine.rs`, `shared.rs` | 12B and 12C (create); 13 (the scope of a call, `serve_outside`); plan 2 Task 4 (`CallStart::trace`, the span at each turn) | Agrees | — |
+| A16 | `crates/ferrobase-js/tests/pool.rs`, `tests/limits.rs` | 12 (creates); 13 (P7 and L8 use the real `db`) | Agrees | — |
+| A17 | `crates/ferrobase-js/tests/primitives.rs` | 13 (creates); plan 2 Task 2 (E1 to E7) | Agrees | — |
+| A18 | `crates/ferrobase-js/tests/quickjs_facts.rs` | Built 1; 12A | Agrees (additions) | — |
+| A19 | `docs/plans/2026-12-06-js-runtime-3a-facts.md` | Built 1; the writer measurement (section 11, written); 12A; 12C | **Conflict** (the drafts gave section 11 to 12A) | Section 11 is the writer; 12A writes section 12; 12C writes section 13 |
+| A20 | `client/src/filter-core.ts` | Built 2; 13 (the JSON writer under `Symbol.for('ferrobase.filter')`) | **Conflict in the plan as written**: Task 13 named `client/src/filter.ts`, which only exports since the fix of Task 2 | 13 changes `filter-core.ts` |
+| A21 | `crates/ferrobase-js/Cargo.toml` | Built 11; 12C (the example `context_load`); plan 2 Tasks 5, 11 | Agrees. Plan 2 Task 11 deletes the example `pool_model` and keeps `context_load` | — |
+| A22 | `crates/ferrobase-js/examples/pool_model/` | Built 1; plan 2 Task 10 (its tests move to the real pool), Task 11 (deleted) | Agrees. No task of this plan changes it | — |
+
+### Part B: interfaces
+
+| # | Producer | What it produces | Consumer | Result | Ruling |
+|---|---|---|---|---|---|
+| B1 | Built 7 | `HookSession::call(&mut self, HookCall, &mut dyn TxServer, Instant) -> Result<HookReply, HookError>` | 12 (`impl HookSession for Lease`) | Agrees | — |
+| B2 | Built 7 | `HookKind { Guard, Before, BeforeCommit }`: no `after` hook, no job | Plan 2 Tasks 1, 3 ("takes a lease and calls the function") | **Conflict in the plans as written**: no interface could call an `after` hook or a job | `CallTarget` (12B) and `Place::run(TopCall)` (12C). `HookKind` does not change (D14) |
+| B3 | Built 7 | `ServerCode::session(&self, &[Op])`, `guard(&self, &mut dyn HookSession, &User, &[Op], &[Option<Row>])` | 12, 13, 14 | Agrees | — |
+| B4 | Built 6 (owner fixes) | `Database::stored_rows(&User, &[(CollectionName, RowId)])` | 12 (the caller of `guard`), 13, 14 | Agrees. The first text of Task 6 had no user: each consumer passes the user | — |
+| B5 | Built 8 | `Database::transaction(Origin, Box<dyn HookSession>)`: the session is not optional | 13 | **Conflict under the hybrid**: `Lease::nested` is gone, and a transaction with no hook needs a session with no runtime | `Pool::server_session` and `Pool::no_hooks_session` (12D) |
+| B6 | Built 8 | `started.recv()` in `Database::transaction` has no time-out | 13 | **Gap** (the ledger's note) | 13 bounds the wait at the caller, by the end of the call, and drops the handle; test J21. `tx.rs` does not change |
+| B7 | Built 7 | `Database::write_keyed_with(&Authority, Origin, Option<&WriteKey>, Vec<Op>, Option<Box<dyn HookSession>>) -> Result<Written, WriteError>` | 13, 14 | Agrees | — |
+| B8 | Built 7 | `Written.records` is empty for a replayed key | 14 | **Gap** (the ledger's note) | 14 has the rule and the test `a_repeat_of_a_keyed_write_answers_with_no_records_and_no_hook_call` |
+| B9 | Built (owner fixes) | `WriteError::Taken { collection, fields }`, `field()` | 14 (`ErrorBody::of`) | **Gap** (the ledger's note for protocol 6) | 14 has the rule and the test `a_unique_conflict_of_one_field_names_its_field` |
+| B10 | Built 11 | `RuntimeThread::start(&Bundle, &RuntimeSettings)`, `start_with_timer(…, Arc<dyn HookTimer>)` | 12B | Agrees: `start_kind` is an addition; the two mean `RuntimeKind::Write` | — |
+| B11 | Built 11 | `ferrobase_js::RuntimeSettings { memory_bytes, load_limit }` | Plan 2 Task 6: a type of the same name in `crates/ferrobase/src/lib.rs` | **Conflict in the plans as written**: two public types with one name in two crates | The type of the binary is `ServerCodeSettings` (plan 2 Task 6; spec 13). The built type keeps its name: it is in the code and in its tests, and it is the limits of one runtime, as its name says |
+| B12 | Built 11 | `LOG_BUDGET_BYTES` for "one run"; the count is never set back | 12B; plan 2 Task 4 | **Gap** (the ledger's note) | 12B: the budget is for each top-level call; test N9 |
+| B13 | Built 11 | `Drop for RuntimeThread` sends `Stop` and does not stop JS | 12 (the drop of the pool), 12C | **Gap** (the ledger's note) | 12B: the stop flag; tests N14 and P9 |
+| B14 | Built 11 | `abandoned_threads()` (a count of the process) | 12C (`PoolCounts::abandoned`, the watchdog) | Agrees: the pool has its own count | — |
+| B15 | Built 11 | `RawRegistration` with `attempts: Option<f64>` (no `Hash`) | 12B (a hash of the raw table of each context) | Agrees with the rule "hash a canonical text" | — |
+| B16 | Built 11 | The interrupt handler stops at any past deadline, on the real clock | 12B | **Conflict under the hybrid** | 12B: the end of the call that runs, on the thread's `HookTimer`; tests N5, N6 |
+| B17 | Built 8 | The writer gives a hook call its deadline on the real clock (`Deadline::real`) | 12 (`Lease::call` → `CallStart::deadline`, on the timer's clock) | **Conflict** (two clocks) | 12: the lease gives `timer.now() + (deadline − Instant::now())`. 12B: a `cut` also stops a call that runs, so the caller's real clock always ends a call |
+| B18 | Built 11 | A runtime whose thread ended on a panic stays dead | 12, 12C | **Gap** (the ledger's note) | 12: the next lease starts the slot again (test P8); 12C: the same for a shared slot (test H8) |
+| B19 | 12 (the first text) | `Pool::lease(class: Class)`, `Class { Write, After, Job }` | Plan 2 Tasks 1, 3 | **Conflict under the hybrid** | `Pool::lease()` (12) and `Pool::place(Class)` with `Class { After, Job }` (12C) |
+| B20 | 12 (the first text) | `Lease::nested()` | 13 | **Conflict under the hybrid** | Removed; `Pool::server_session` (12D) |
+| B21 | 12 (the first text) | `PoolSettings::size`, `write_share` | 14 (`size: 2`), plan 2 Tasks 1, 6, 10 | **Conflict under the hybrid** | `write_runtimes`, `shared_runtimes`; each consumer has the new name |
+| B22 | 12 (the first text) | `counts().recreations`; `counts()` with no field list; `wait_for_counts` named only in a test | P6, L1; plan 2 A8, R7, F1, F2 | **Conflict and gap** | `PoolCounts` has its fields in Task 12's "Produces"; `write_recreations`, `shared_recreations`; `wait_for_counts` is produced |
+| B23 | 13 (the first text) | `Pool::run_for_tests(source_index)`, named only in a rule | 13, 15 | **Gap in the plan as written** | Produced by 12C: `run_for_tests(job: &str, input: &str) -> Result<String, CallError>` |
+| B24 | 13 (the first text) | `CallScope::Outside { database, lease, origin }`, `serve_primitive` | Plan 2 Tasks 1, 2, 3 | **Conflict under the hybrid** | `CallScope` is a state of the call; `serve_outside` (13). The consumers need "the global `db` works in an `after` run and a job", which `Place::run` gives |
+| B25 | 12B | `__test.{wait, mark, block, loads, flag}` | 12, 12C, 12D, 13; plan 2 (gates) | Agrees. The first text of Task 12 named `__test.request('update')`: it is `__test.mark('update')` now | — |
+| B26 | 12B | `CallEnd`, `TimeoutOf` | 12 (the map to `HookError`), 12C (the map to `CallError`) | Agrees: each variant has its row in the two maps | — |
+| B27 | 12C | `CallError`, `CallError::{outcome, reason}`, `Place::run` | Plan 2 Tasks 1, 3, 4, 10 | Agrees | — |
+| B28 | 12D | `Pool::server_session` | 13; plan 2 Task 7 (a server session is of the current generation) | Agrees with spec 7.6 | — |
+| B29 | 11W | `Options::wait_for_disk` is removed | Built call sites (17 uses in 9 files) | **Conflict** (a removed field) | 11W changes each to `durability: Durability::Off` |
+| B30 | 11W | `QueryError::Stopped` (code `server_busy`) | 13 (`serve_outside`), 14 (`stored_rows` of a client batch) | Agrees: each has its rule | — |
+| B31 | 11W | `Database::close`; a drop is an orderly stop | Plan 2 Task 10 (`Built::restart` drops the server) | Agrees: a restart of a test is clean and keeps the database id. A test of "not clean" uses `stop_unclean_for_tests` | — |
+| B32 | Plan 2 Task 2 | `TxRequest::Enqueue`; "a job was added" | Built (owner fixes): a commit with no net change rolls back (`has_net_change`) | **Conflict in the plans as written** (the ledger's note): a transaction that only enqueues would lose its job | Plan 2 Task 2: an enqueue counts as a change; the transaction commits and takes a sequence number (spec 10.4) |
+| B33 | Plan 2 Task 3 (the first text) | The job context `{ payload, db, jobId, attempt }` | Built 2: `JobContext { payload, job: { id, name, attempt }, db }` (`client/src/server.d.ts`) | **Conflict in the plans as written** | Plan 2 Task 3 follows the declaration; 12B builds the context object |
+| B34 | Plan 2 Task 4 | `TraceContext`; "the thread runs the call inside it" | 12B (`CallStart`) | **Conflict under the hybrid** | Plan 2 Task 4 adds `CallStart::trace` and enters the span at each turn |
+| B35 | Plan 2 Task 7 | `Pool::swap`; "a generation is the set of runtimes" | 12, 12C | **Conflict under the hybrid** | Plan 2 Task 7: a generation has the two kinds |
+| B36 | Plan 2 Task 5 | `start_built(fixture, PoolSettings, JobSettings)` | Plan 2 Tasks 9, 10 | Agrees | — |
+| B37 | Plan 2 Task 3 | `Clock::sleep_until`, `TestClock::advance` | Built `TestClock(Arc<AtomicI64>)` and `start_with_clock` (`test_support.rs`) | Agrees: Task 3 changes `TestClock` | — |
+| B38 | 14 | `test_support::start(schema_json)` | Built `start(schema_json, hooks: HooksFactory)` | Agrees with Task 14: it changes each call site | — |
+| B39 | 14 | `Database::store_refusal_for`, `Database::stored_answer` | Built: a private `store_refusal`; `_writes` has `seq`, `code`, `message`, `field`, `reason` | Agrees: the stored row has each part of a guard's rejection | — |
+| B40 | Plan 2 Task 3 | `JobSettings::concurrency` default "4 for each shared runtime" | 12 (`PoolSettings::shared_runtimes`) | **Gap**: a default that needs another type's value | Plan 2 Task 3: `JobSettings::for_pool(&PoolSettings)`; `Default` uses `PoolSettings::default()` |
+
+**The count:** 22 rows of files and 40 rows of interfaces. Conflicts and gaps: A1, A6, A7, A10, A12, A19, A20; B2, B5, B6, B8, B9, B11, B12, B13, B16 to B24, B29, B32 to B35, B40. Four of them were in the plans before the hybrid: B2 (no interface to call an `after` hook or a job), B32 (an enqueue-only transaction), B33 (the job context), B11 (two types named `RuntimeSettings`).
 
 ---
 
@@ -956,7 +1058,7 @@ fn the_authorizer_refuses_each_forbidden_statement() {
 
 ## Stage D: the pool
 
-Tasks 11 to 13 start after the owner's answer to Task 1. They are written for model (a); the section "If the owner chooses model (b)" says what changes.
+Task 11 is built (for one runtime with one context). Task 11W is the writer; it is here because it must come before the pool tasks, and it touches no file of the pool. Tasks 12A to 13 are written for the hybrid with a context for each call (the section "The pool model is decided"). Their order is 12A, 12B, 12, 12C, 12D, 13. Task 12A ends with a STOP for the owner when an engine fact is false; no later task of this stage starts before it passes.
 
 ### Task 11: One runtime: the load, the module `ferrobase:server`, the registration table
 
@@ -1000,8 +1102,6 @@ pub struct RuntimeSettings { pub memory_bytes: usize, pub load_limit: Duration }
 - `Registrations::check`: an address that does not parse or that the schema does not have, an operation that is not `create`, `update` or `delete`, a function that is not a function, a job name twice, an empty job name → `LoadError::Registration` with a message that names the collection or the job, and the position. Several hooks for one collection and operation are permitted, in order.
 - The functions stay in the runtime, in an array of the module; a call names its function by `index`.
 
-**Under model (b):** see the table at the top.
-
 - [ ] **Step 1: Write the failing tests** in `crates/ferrobase-js/tests/load.rs`. The helper `schema()` gives the notes schema of `ferrobase_sync::test_support` (copy the JSON text into the test file; `ferrobase-js` does not depend on `ferrobase-sync`).
 
 ```rust
@@ -1042,73 +1142,417 @@ fn a_good_bundle_gives_its_table_in_registration_order() {
 - [ ] **Step 4: Run** `CARGO_HOME=$HOME/code/vendor/cargo cargo test -p ferrobase-js` — Expected: all pass (the old `tests/hooks.rs` and `hook_rows.rs` too).
 - [ ] **Step 5: fmt, clippy, commit** `js: one runtime thread, the module ferrobase:server and the registration table`.
 
-### Task 12: The pool: leases, the queue, limits and recreation
+### Task 11W: The writer and the disk
+
+Spec section 8.10; the measurement is in the facts file, section 11. This task does not depend on the pool.
 
 **Files:**
-- Create: `crates/ferrobase-js/src/pool.rs`, `lease.rs`, `queue.rs`; `crates/ferrobase-js/tests/pool.rs`, `tests/limits.rs`, `tests/support/mod.rs` (a scripted `TxServer`, gates)
-- Modify: `crates/ferrobase-js/src/runtime.rs` (the call message, the idle check), `lib.rs`
+- Create: `crates/ferrobase-data/tests/durability.rs`, `crates/ferrobase-data/tests/wal_ceiling.rs`
+- Modify: `crates/ferrobase-data/src/database.rs` (`Options`, `open_writer_connection`, `writer_loop`, `with_reader`, `QueryError`, `replace_database_id`, `Database::open`, `Drop for Database`), `session.rs` (the doc comments of `TxRequest::Commit` and `TxReply::Committed`: they say "durable"), `tx.rs`, `raw_sql.rs`, `lib.rs`; `crates/ferrobase-data/tests/sqlite_facts.rs`
+- Modify (each names `wait_for_disk`; 17 uses in 9 files): `crates/ferrobase-data/src/{database.rs,raw_sql.rs,tx.rs}`, `crates/ferrobase-data/tests/{before_commit.rs,check.rs,raw_sql.rs,server_read.rs,transaction.rs}`, `crates/ferrobase-sync/src/test_support.rs`
+- Modify: `crates/ferrobase-sync/src/test_support.rs` (`restart_unclean`), `crates/ferrobase-sync/tests/reconnect.rs`
+- Modify: `crates/ferrobase/src/lib.rs` (`Settings`, `serve`), `main.rs` (the flag), `crates/ferrobase/Cargo.toml` (the `nix` feature `signal`, as a dev-dependency for Unix), `crates/ferrobase/tests/serve.rs`
+- Modify: `client/src/connection.ts`, `client/src/key-subscriptions.ts`; `client/tests/connection.test.ts`, `client/tests/keys.test.ts`, `client/tests/aggregate.test.ts`
 
 **Interfaces:**
-- Consumes: `RuntimeThread`, `Registrations`, `Bundle` (Task 11); `HookSession`, `HookCall`, `HookReply`, `HookError`, `TxServer`, `TxRequest`, `TxReply`, `ServerCode`, `Busy`, `HookLimits` (Task 7).
+- Consumes (each one read in the code):
+  - `pub fn replace_database_id(conn: &mut Connection) -> Result<(u64, u64), DatabaseIdError>` (`database.rs`; it opens its own transaction).
+  - `fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError>` and `fn writer_loop(conn, schema, columns, commands, options)` (`database.rs`); `WriterCommand::Shutdown`; `impl Drop for Database` (it sends `Shutdown` and joins the writer thread).
+  - `pub(crate) fn with_reader<T>(&self, work: impl FnOnce(&Connection) -> Result<T, QueryError>) -> Result<T, QueryError>` (`database.rs`): each read on a reader connection goes through it, inside `BEGIN DEFERRED` … `ROLLBACK`.
+  - `Options::wait_for_disk: bool` (`database.rs`); the test `a_commit_waits_for_the_disk_unless_the_options_say_otherwise` in the same file.
+  - `QueryError::code()` and `impl From<&QueryError> for DbError` (`database.rs`, `session.rs`); `WriterError`.
+  - `rusqlite::Connection::get_interrupt_handle() -> InterruptHandle`, `InterruptHandle::interrupt()`, `Connection::progress_handler` (rusqlite 0.37).
+  - `ferrobase_sync::server::session_fingerprint(database_id: u64, schema_version: &str, user: &User) -> String`; `TestServer::restart(self, schema_version: &str, restore: Option<PathBuf>) -> TestServer` (`test_support.rs`).
+  - `pub async fn serve(app_dir, data, port, dev_users, source_maps, prebuilt, settings: Settings) -> anyhow::Result<()>` and `pub struct Settings { pub retention: Retention, pub sync: SyncSettings }` (`crates/ferrobase/src/lib.rs`); the signal code of `build_command::Interrupt::listen` (`tokio::signal::unix`, `SignalKind::interrupt()` and `terminate()`).
+  - Client: `RATE_RETRY_MS`, `afterRateRetry(then, retries)`, `handleError` (`client/src/connection.ts`); `STORAGE_RETRY_ATTEMPTS`, `TRANSIENT_KEY_CODES` (`client/src/key-subscriptions.ts`).
+- Produces:
+
+```rust
+// crates/ferrobase-data
+/// How a commit of the writer waits for the disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Durability {
+    /// `synchronous = NORMAL`: the server. A crash of the process loses no commit; a power loss can lose the last commits.
+    #[default]
+    Normal,
+    /// `synchronous = OFF`: for tests only, whose commit rate must not depend on the disk.
+    Off,
+}
+/// The default ceiling of the WAL file: 256 MiB.
+pub const DEFAULT_WAL_CEILING: u64 = 256 * 1024 * 1024;
+pub struct Options {
+    // … the fields of today, without `wait_for_disk` …
+    /// How a commit waits for the disk.
+    pub durability: Durability,
+    /// The size of the WAL file above which the writer stops the reads that run (spec section 8.10).
+    pub wal_ceiling: u64,
+}
+pub enum QueryError {
+    // … the variants of today …
+    /// The writer stopped this read to free the WAL. `code()` is `server_busy`.
+    Stopped,
+}
+impl Database {
+    /// Stops the writer in order: it ends the command that runs, removes the mark of an open database, and ends its
+    /// thread. Each later command of the writer fails with "the writer thread has stopped". A drop does the same.
+    pub fn close(&self) -> Result<(), WriterError>;
+    /// Ends the writer thread and leaves the mark, as a kill of the process does.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn stop_unclean_for_tests(self);
+    /// Runs `work` as a read on a reader connection, as each read of the database runs.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn read_for_tests<T>(&self, work: impl FnOnce(&rusqlite::Connection) -> Result<T, QueryError>) -> Result<T, QueryError>;
+}
+// crates/ferrobase-sync, test_support
+impl TestServer {
+    /// As `restart` with no restore, but the database ends with `stop_unclean_for_tests`.
+    pub async fn restart_unclean(self, schema_version: &str) -> TestServer;
+}
+// crates/ferrobase
+pub struct Settings { pub retention: Retention, pub sync: SyncSettings, pub storage: StorageSettings }
+/// The settings of the writer and the disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StorageSettings { /** `Options::wal_ceiling`; the default is `DEFAULT_WAL_CEILING`. */ pub wal_ceiling: u64 }
+```
+
+- Client: `sub`, `keys` and `agg` frames that get the error code `server_busy` go out again (below). No new export.
+
+**Test rules:** no assertion on an upper bound of elapsed time; no poll with a deadline; no sleep; a test waits on an event (a channel message, a join, a frame, a log event); vitest tests use fake timers; a check that passes because a step did not run is a failed check, so each "is stopped" test has a twin that is not stopped.
+
+**Rules:**
+- **The setting.** `open_writer_connection` leaves `journal_mode = WAL` and `wal_autocheckpoint` as they are (1,000 pages). After the open mark (below), the writer thread sets `synchronous = NORMAL` for `Durability::Normal` and `synchronous = OFF` for `Durability::Off`, and `journal_size_limit` to `wal_ceiling` (a bound value in a `PRAGMA` is not possible: the text is made from the `u64`, which is not a value of a user; say so in a comment). No checkpoint thread. No `PRAGMA wal_checkpoint` of the writer. No `fullfsync`.
+- **The open mark** (spec 8.10, "How the server knows"). A new function `mark_open(conn: &mut Connection, durability: Durability) -> Result<Option<(u64, u64)>, OpenError>` runs on the writer thread, after `open_writer_connection` and before `load_columns`:
+  1. `PRAGMA synchronous = FULL` (for `Durability::Off`: skip this step and step 4; the mark works in the same way).
+  2. One transaction: `SELECT 1 FROM _meta WHERE key = 'open'`; when the row is there, replace the database id; then `INSERT OR REPLACE INTO _meta (key, value) VALUES ('open', 1)`; commit.
+  3. The result is the old id and the new id when the id was replaced. The writer thread then logs the `warn` event `unclean_stop` with `old_id` and `new_id` (they are no values of a record).
+  4. `PRAGMA synchronous = NORMAL`.
+  - `replace_database_id` keeps its signature. Its body moves to `fn replace_id_in(tx: &rusqlite::Transaction<'_>) -> Result<(u64, u64), DatabaseIdError>`, which `mark_open` calls inside its transaction.
+- **The orderly stop.** When `writer_loop` ends by `WriterCommand::Shutdown`, the writer runs `mark_closed(conn)`: `PRAGMA synchronous = FULL`; `DELETE FROM _meta WHERE key = 'open'`; then the connection is dropped. When the loop ends in any other way (the `break` after a transaction that stays open, a panic), the mark stays. `Database::close` sends `Shutdown` with a reply channel and waits for it; `Drop` does the same when the thread still runs. `stop_unclean_for_tests` sends a second, test-only command that ends the loop with no `mark_closed`, and joins the thread.
+- **The words "durable".** The doc comments of `TxRequest::Commit`, `TxReply::Committed`, `TxHandle::request` and `Options::durability` say: a commit survives a crash of the process; a power loss can lose it (spec 8.10).
+- **The WAL ceiling.**
+  - `Database` and the writer share a registry of the reads that run: for each read, the `InterruptHandle` of its connection and a flag `stopped`. `with_reader` adds the entry before `BEGIN DEFERRED` and removes it, under the lock of the registry, before the connection goes back to the pool. When `work` gave an error and the flag is set, the result is `QueryError::Stopped`.
+  - After each commit of a write batch, of an explicit transaction and of a raw statement, the writer reads the size of `<db>-wal` with `std::fs::metadata`. A file that is absent has the size 0. When the size is above `wal_ceiling` and above the mark of the last round, the writer runs a **stop round**: under the lock of the registry it sets `stopped` and calls `interrupt()` for each entry; it logs the `warn` event `reads_stopped` with `reads` (the count) and `wal_bytes`; it sets the mark of the last round to the size plus one quarter of `wal_ceiling`. A size at or below `wal_ceiling` sets the mark back to 0.
+  - `QueryError::Stopped`: `code()` is `server_busy`; the message is `the server stopped this read; send it again`. `DbError::from(&QueryError::Stopped)` has the code `server_busy`.
+  - A raw read of server code (`Database::sql`) sets its own progress handler on the reader (`raw_sql.rs`). An interrupt ends it with `OperationInterrupted`, which `raw_sql.rs` reads as its own time-out today: when the flag `stopped` of the read is set, the result is `server_busy`, not `hook_timeout`.
+- **`serve`.** `Options` gets `durability: Durability::Normal` (the default) and `wal_ceiling: settings.storage.wal_ceiling`. `serve` keeps an `Arc<Database>` and waits on the first of: the end of `axum::serve`, `SIGTERM`, `SIGINT`. On a signal it logs the `info` event `stopping`, calls `database.close()`, and returns `Ok(())`. It does not wait for a connection or for a call of server code.
+- **The flag** `--wal-ceiling-mb <n>` of `serve` (default 256; 0 is refused by clap with a message that names the flag).
+- **The client.** In `handleError`: a `sub` and an `agg` that get `server_busy` go out again through `afterRateRetry`, as for `rate_limited`, with a count for each subscription or aggregate; the count goes back to 0 at its next answer that is not `server_busy`; at the sixth `server_busy` in a row the error goes to the app (`endSubscription`, `endAggregate`). `TRANSIENT_KEY_CODES` gets `server_busy`, with the bound of `storage` (`STORAGE_RETRY_ATTEMPTS`). The protocol number does not change in this task (Task 14 changes it; nothing is live).
+- **A fact that is false is an OWNER STOP.** Step 1 proves the facts of SQLite that the rules use. When one fails, the task stops and reports; it does not choose another design. The known other design for fact 3: a WAL hook of the writer that records the number of pages and runs the same PASSIVE checkpoint at 1,000 pages (`rusqlite::Connection::wal_hook`).
+
+- [ ] **Step 1: Prove the facts of SQLite** in `crates/ferrobase-data/tests/sqlite_facts.rs` (plain `rusqlite` connections on a temporary file, in WAL mode; no `Database`):
+  - `normal_is_1_and_the_default_automatic_checkpoint_is_1000_pages`: after `PRAGMA synchronous = NORMAL`, `PRAGMA synchronous` gives 1; `PRAGMA wal_autocheckpoint` gives 1000.
+  - `a_read_that_holds_its_view_keeps_the_wal_file_growing`: a second connection runs `BEGIN` and one `SELECT` (it holds its view). The first connection commits 3,000 rows of 4 KiB, one commit for each row. Assert: the size of the `-wal` file is above 8 MiB (two times the 1,000 pages at which a checkpoint would start it again). The twin in the same test: with no held read, the same commits leave a `-wal` file below 8 MiB.
+  - `journal_size_limit_cuts_the_wal_file_back_when_the_wal_starts_again`: as above with the held read and `PRAGMA journal_size_limit = 1048576` on the writer; then the reader runs `ROLLBACK`; the writer commits 10 more rows. Assert: the size of the `-wal` file is at most 1 MiB. Mutation of the test (apply one time, revert): no `journal_size_limit` → the file stays above 8 MiB.
+  - `an_interrupt_stops_a_statement_that_runs_and_the_connection_reads_again`: a reader on a thread runs `BEGIN`, then `WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c`. Its progress handler sends one message at its first call. The test waits for that message, calls `interrupt()` on the handle, and joins the thread. Assert: the statement ended with `ErrorCode::OperationInterrupted`; after it, `ROLLBACK` and `SELECT 1` work on the same connection.
+  - `an_interrupt_with_no_statement_running_stops_no_later_statement`: `interrupt()` on an idle connection; then `SELECT 1` gives 1.
+- [ ] **Step 2: Run:** `CARGO_HOME=$HOME/code/vendor/cargo CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo test -p ferrobase-data --test sqlite_facts` — Expected: PASS (the tests prove facts of SQLite, not code of this task). A failure is a fact that is false: STOP and report (Rules).
+- [ ] **Step 3: Write the failing tests of the data core.**
+
+`crates/ferrobase-data/tests/durability.rs` (the helper `open(dir, options)` gives a `Database` with an empty schema; `events` is the collector of `tests/support/events.rs`):
+  - U1 `the_writer_runs_with_normal_and_the_default_automatic_checkpoint`: with `Options::default()`, `with_writer` reads `PRAGMA synchronous` = 1, `PRAGMA wal_autocheckpoint` = 1000 and `PRAGMA journal_size_limit` = `DEFAULT_WAL_CEILING`; with `Durability::Off`, `PRAGMA synchronous` = 0. Expected failure before the change: a compile error (`Durability` does not exist). This test replaces `a_commit_waits_for_the_disk_unless_the_options_say_otherwise` of `database.rs`; delete that test.
+  - U2 `a_database_that_was_closed_in_order_keeps_its_id`: open; `database_id()` gives A; `with_writer` finds the row `open` in `_meta`; drop; a plain `rusqlite` connection finds no row `open`; open again: the id is A, and the log has no event `unclean_stop`.
+  - U3 `a_database_that_was_not_closed_in_order_gets_a_new_id_at_the_next_open`: open; the id is A; `stop_unclean_for_tests()`; open again inside the collector: the id is B, B differs from A, and the log has one `warn` event `unclean_stop`. Drop; open again: the id is B. Mutation: `mark_open` does not read the row → B equals A.
+  - U4 `a_commit_survives_a_stop_of_the_process_that_was_not_clean`: open; one insert through `write_as(&Authority::Full, …)` into a collection of the test schema; `stop_unclean_for_tests()`; open again: `get_record` gives the row.
+  - U5 `close_ends_the_writer_and_a_later_write_fails`: `close()` gives `Ok`; a later `write_as` gives `WriteError::Storage`; a plain connection finds no row `open`.
+  - In `database.rs` (`#[cfg(test)]`, it needs the private function): `the_open_mark_commits_with_full_before_the_connection_changes_to_normal`: a connection with the statement trace of `rusqlite` (the dev-dependency has the feature `trace`) runs `mark_open(&mut conn, Durability::Normal)`. Assert the order of these traced statements: `PRAGMA synchronous = FULL`, the `INSERT OR REPLACE` of the mark, `COMMIT`, `PRAGMA synchronous = NORMAL`. Mutation: NORMAL is set before the transaction → the order differs.
+
+`crates/ferrobase-data/tests/wal_ceiling.rs` (each `Database` has `durability: Durability::Off`, `wal_ceiling: 1 MiB`, and `hook_limits.db_transaction: 1 h`; `row()` is a note with a text field of 64 KiB):
+  - C1 `a_read_that_holds_the_wal_above_the_ceiling_is_stopped_with_server_busy`: a thread runs `read_for_tests`: its closure runs `SELECT count(*) FROM notes_notes` (it takes its view), sends "began" on a channel, and then runs the recursive statement of Step 1 that never ends. The test waits for "began", then commits 64 rows, one commit for each (4 MiB: the first round at 1 MiB, and one more round for each 256 KiB after it). It joins the thread: the result is `Err(QueryError::Stopped)`, and `code()` is `server_busy`. The log has at least one `warn` event `reads_stopped` whose `reads` is 1. Then the test commits 10 more rows and asserts that the `-wal` file is at most 1 MiB. Mutation: no stop round → the join never ends, and the hang guard (a `recv_timeout` of 60 s on the thread's result channel) fails the test.
+  - C2 (the twin of C1) `a_read_below_the_ceiling_is_not_stopped`: the same test with `wal_ceiling: DEFAULT_WAL_CEILING` and a closure whose second statement is `SELECT count(*) FROM notes_notes`, which the closure runs after a gate that the test opens after its 64 commits: the result is `Ok`, and the log has no event `reads_stopped`.
+  - C3 `a_stopped_raw_read_of_server_code_is_server_busy_and_not_a_time_out`: `Options::hook_timer` is a test timer that sends one message on a channel for each call of `now()`. `Database::sql` runs on a thread with the recursive statement (a read-only statement, so it runs on a reader). The progress handler of a raw statement reads the timer at each of its steps, so messages keep coming while the statement runs: the test receives 8 messages (each `recv` has the hang guard), and then commits 64 rows. The result of `sql` is a `DbError` with the code `server_busy`. Mutation: `raw_sql.rs` reads each interrupt as its time-out → the code is `hook_timeout`.
+  - C4 `stopped_has_the_code_server_busy`: `QueryError::Stopped.code()` and `DbError::from(&QueryError::Stopped).code`.
+- [ ] **Step 4: Run:** `CARGO_HOME=$HOME/code/vendor/cargo CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo test -p ferrobase-data --test durability --test wal_ceiling` — Expected: a compile error (`Durability`, `wal_ceiling`, `QueryError::Stopped`, `read_for_tests` do not exist).
+- [ ] **Step 5: Implement the data core.** Replace each `wait_for_disk: false` with `durability: Durability::Off`.
+- [ ] **Step 6: Run** `CARGO_HOME=$HOME/code/vendor/cargo CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo test -p ferrobase-data` — Expected: all pass. Apply the mutations of U3, of the trace test and of C1 one time each; see each test fail; revert.
+- [ ] **Step 7: Write the failing tests of the sync server, of `serve` and of the client.**
+  - `crates/ferrobase-sync/tests/reconnect.rs`: `a_client_of_a_server_that_did_not_stop_in_order_is_not_resumed_and_takes_snapshots`: a client connects, subscribes to `notes/notes`, gets its snapshot and keeps `ready.session` and the `seq`; the test drops the client and calls `restart_unclean`; a new `hello` with `resume: session` gets `ready` with `resumed: false` and another `session`; a `sub` with `since` gets a `snapshot` frame. The twin in the same test, on a second server: `restart` (clean) gives `resumed: true`, and the same `sub` gets a `delta` frame. Expected failure before the change: a compile error (`restart_unclean` does not exist).
+  - `crates/ferrobase/tests/serve.rs` (Unix only): `serve_keeps_the_database_id_over_sigterm_and_changes_it_over_a_kill`: start the binary on a copy of the example and wait for the ready line; send `SIGTERM` (`nix::sys::signal::kill`); wait for the exit of the process (its status is success); read the id A and the absence of the row `open` from `<data>/db/data.sqlite` with a plain `rusqlite` connection. Start again; wait for the ready line; `SIGTERM`; wait: the id is A. Start again; wait for the ready line; kill the process (`Child::kill`, which is `SIGKILL`); wait: the row `open` is there. Start again; wait for the ready line; `SIGTERM`; wait: the id differs from A. Expected failure before the change: the first `SIGTERM` ends the process with the status of the signal, not success.
+  - `crates/ferrobase/src/main.rs` (the parser's unit tests): `the_wal_ceiling_flag_sets_the_storage_setting` (`--wal-ceiling-mb 64` gives `64 * 1024 * 1024`; the default is `DEFAULT_WAL_CEILING`) and `a_wal_ceiling_of_zero_is_refused`.
+  - `client/tests/connection.test.ts` (the fake socket of `client/tests/fake-socket.ts`, vitest fake timers): `a sub that the server stopped goes out again and its load ends well`: the server answers the `sub` with an `error` frame `server_busy`; no error reaches the app; after the timers run for `RATE_RETRY_MS`, a second `sub` frame is on the wire with a new id; the server answers it with a snapshot; the load resolves with the rows. `after six server_busy answers in a row the app gets the error`: five frames go out again (the waits double), and the sixth answer rejects the load with the code `server_busy`. `client/tests/aggregate.test.ts`: the same two tests for an `agg`. `client/tests/keys.test.ts`: `a keys frame that the server stopped goes out again`, with the bound of `storage`. Expected failure before the change: the first `server_busy` rejects the load.
+- [ ] **Step 8: Run:** `CARGO_HOME=$HOME/code/vendor/cargo CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo test -p ferrobase-sync --test reconnect` and `cd client && pnpm exec vitest run tests/connection.test.ts tests/aggregate.test.ts tests/keys.test.ts` — Expected: FAIL as each test says.
+- [ ] **Step 9: Implement** the sync test support, `serve`, the flag and the client.
+- [ ] **Step 10: Run** `CARGO_HOME=$HOME/code/vendor/cargo CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo test -p ferrobase-data -p ferrobase-sync -p ferrobase`; `CARGO_HOME=$HOME/code/vendor/cargo CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo build --release -p ferrobase`; `cd client && pnpm exec vitest run && pnpm exec tsc --noEmit` — Expected: all pass. If a test of `crates/ferrobase/tests/readme.rs` fails for a sentence of the README about the wait for the disk, correct that sentence.
+- [ ] **Step 11: fmt, clippy, commit** `data: the writer does not wait for the disk at each commit; a new database id after a stop that was not clean; a ceiling for the WAL`. The commit message body has the three mutation results of Step 6.
+
+### Task 12A: The facts of a context for each call
+
+Spec section 21, risk 9. The call engine of Task 12B needs three facts of the engine that no test proves today. This task proves them with `rquickjs` alone, before any code of the pool. It writes no production code.
+
+**Files:**
+- Modify: `crates/ferrobase-js/tests/quickjs_facts.rs` (five tests); `docs/plans/2026-12-06-js-runtime-3a-facts.md` (a new section 12, "The facts of a context for each call"); the spec (section 21, risk 9: one line "What the task found")
+
+**Interfaces:**
+- Consumes: `rquickjs` =0.15.0 with the feature `futures` (facts file, section 7, item 2): `AsyncRuntime`, `AsyncContext::full`, `Module::declare`, `Module::eval`, `Persistent`, `Promise`, `Function`, `AsyncRuntime::idle`, `AsyncRuntime::memory_usage`, `AsyncRuntime::run_gc`, `AsyncRuntime::set_interrupt_handler`; the helpers `fn on_one_thread<T>(work: impl Future<Output = T>) -> T` and `fn caught(ctx: &Ctx<'_>) -> (Option<String>, Option<String>, Option<String>)` of `tests/quickjs_facts.rs`. Read the built tests `a_nested_call_runs_while_the_first_call_waits` and `the_memory_limit_is_shared_by_the_contexts_of_a_runtime` in that file first: the new tests follow their form.
+- Produces: no production code. The facts file gets section 12 with one row for each fact: confirmed, or false with what happens.
+
+**Test rules:** no assertion on an upper bound of elapsed time; no poll; no sleep; each test ends by the return of `idle()` or of an evaluation; a check that passes because a step did not run is a failed check, so each test has a mutation that makes it fail (Step 3).
+
+**Rules:**
+- Each proof is a test that fails when the fact is false.
+- **A fact that is false is an OWNER STOP.** The task reports which fact is false and what the engine does, and Task 12B does not start. The known fallback for fact 2 is the way of the harness of Task 1 (spawned futures, a driver task, refused primitives of a cut call) with the turn limit; then "a cut call runs no JS after the cut" becomes "a cut call makes no primitive call after the cut", and the owner decides (spec 18.1, Q9).
+- The three facts: (1) an ES module loads in a second context of one runtime, with its own module state (tests 1); (2) Rust can hold the resolve function of a promise, resolve it later, and so choose which call goes on, and the JS that follows one resolve belongs to one context (tests 2 and 3); (3) a dropped context with a promise that nothing resolves runs no JS later and frees its memory (test 4). Test 5 proves a fact that the turn limit needs: an interrupt in one context leaves the other contexts of the runtime usable.
+
+- [ ] **Step 1: Write the five tests** in `crates/ferrobase-js/tests/quickjs_facts.rs`.
+  - `an_es_module_loads_in_a_second_context_with_its_own_module_state`: one `AsyncRuntime`, two `AsyncContext::full`. In each context: declare a module `m` with the text `let count = 0; export const next = () => ++count`, and an entry module that imports it and sets `globalThis.next = next`. Call `next()` two times in the first context and one time in the second. Assert the results 1, 2 and 1.
+  - `rust_resolves_a_promise_that_it_holds_and_the_js_goes_on`: a native function `wait()` makes a promise, keeps its resolve function as a `Persistent`, and returns the promise. JS: `globalThis.out = 'before'; wait().then((v) => { globalThis.out = v })`. After the evaluation and `runtime.idle()`: `out` is `before`. Then Rust restores the function, calls it with `'after'`, and runs `runtime.idle()`: `out` is `after`.
+  - `the_jobs_of_one_resolve_run_before_the_next_resolve`: two contexts, each with a held promise as above and a native `mark(n)` that pushes to one Rust list. Context A: `wait().then(() => { mark(1); return 0 }).then(() => mark(2))`. Context B: the same with 3 and 4. Resolve A, `idle()`: the list is `[1, 2]`. Resolve B, `idle()`: the list is `[1, 2, 3, 4]`.
+  - `a_dropped_context_with_a_promise_that_nothing_resolves_runs_no_js_and_frees_its_memory`: context A holds 8 MiB in a global array and awaits a held promise whose `then` calls `mark(9)`. Record `runtime.memory_usage().malloc_size` as `held`. Drop the `Persistent` values of A and the context A; run `runtime.run_gc()` and `runtime.idle()`. Assert: the list of marks is empty; `malloc_size` is below `held` less 4 MiB; context B of the same runtime evaluates `1 + 1` to 2.
+  - `an_interrupt_in_one_context_leaves_the_other_context_usable`: the interrupt handler returns true while a flag is set. The handler sets the flag at its third call. Context A runs `for (;;) {}`: it throws. The test clears the flag. Context B evaluates `1 + 1` to 2, and context A evaluates `2 + 2` to 4.
+- [ ] **Step 2: Run:** `CARGO_HOME=$HOME/code/vendor/cargo CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo test -p ferrobase-js --test quickjs_facts` — Expected: the five tests pass with the nine tests that are there. A test that does not pass is a fact that is false: STOP (Rules).
+- [ ] **Step 3: Prove that each test can fail.** One mutation of the test for each, applied one time by hand and reverted: (1) the two contexts get the same `next` function (declare the module one time): the third result is 3; (2) Rust resolves before the first `idle()`: `out` is `after` too early; (3) Rust resolves B together with A, before the first `idle()`: the list after the first `idle()` is not `[1, 2]`; (4) the test does not drop context A: `malloc_size` is not below the bound; (5) the test does not clear the flag: B throws. Write the five results in the commit message body.
+- [ ] **Step 4: Write section 12 of the facts file** (one row for each fact, with the name of its test and "confirmed"), and the line "What the task found" under risk 9 of spec section 21.
+- [ ] **Step 5: fmt, clippy, commit** `js: the facts of a context for each call`.
+- [ ] **Step 6: OWNER STOP when a fact is false.** With each fact confirmed, Task 12B starts with no stop.
+
+### Task 12B: The call engine: one runtime thread, many calls, one at a time
+
+Spec sections 7.1 to 7.4. The built runtime thread has no call message and one context (`enum Message` and `struct Engine` in `crates/ferrobase-js/src/runtime.rs`). This task gives it calls.
+
+**Files:**
+- Create: `crates/ferrobase-js/src/engine.rs` (the calls of a thread, their contexts, the resume rule), `call.rs` (the types of a call); `crates/ferrobase-js/tests/engine.rs`, `tests/support/mod.rs` (`Driver`, `TestTimer`, `Gate`, `collect_events`, `HANG_GUARD`)
+- Modify: `crates/ferrobase-js/src/runtime.rs` (the mailbox messages, the kind of the thread, the turn clock, the stop flag; `struct Engine` moves to `engine.rs`), `server_module.js` (the bridge of a primitive: one native `request(text)` that returns a promise; the test-only object `__test`), `error.rs`, `lib.rs`
+
+**Interfaces:**
+- Consumes (each one read in the code):
+  - `pub fn RuntimeThread::start(bundle: &Bundle, settings: &RuntimeSettings) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError>` and `pub fn start_with_timer(bundle, settings, timer: Arc<dyn HookTimer>) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError>` (`runtime.rs`).
+  - `pub struct RuntimeSettings { pub memory_bytes: usize, pub load_limit: Duration }`, `LOG_BUDGET_BYTES`, `THREAD_GRACE`, `pub fn abandoned_threads() -> usize`, `RuntimeThread::{eval_for_tests, panic_in_host_for_tests, ended_for_tests}` (feature `test-support`) (`runtime.rs`).
+  - In `runtime.rs`, private: `enum Message { Stop, Eval, PanicInHost }`; `struct Deadlines` and `fn interrupt(deadlines: &Mutex<Deadlines>) -> bool` (it stops JS when any active deadline is past, on the real clock); `struct State` with `logged` and `spent` (the log budget, never set back); `Engine::{load, start_modules, settle}`; `fn set_natives`; `impl Drop for RuntimeThread` (it sends `Stop` and does not stop JS that runs); `RuntimeThread::abandon`.
+  - `RawRegistration` (`table.rs`; its field `attempts` is an `Option<f64>`, so the type has no `Hash`); `LoadError` and `LoadError::code()` (`error.rs`).
+  - `ferrobase_data::{HookTimer, SystemTimer, HookKind, Origin}` (`database.rs`, `session.rs`). `HookKind` is `Guard`, `Before`, `BeforeCommit`.
+  - The facts of Task 12A.
+- Produces:
+
+```rust
+// call.rs
+/// How a runtime thread gives contexts to its calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuntimeKind {
+    /// One context for the life of the runtime. One top-level call at a time, with its nested calls.
+    Write,
+    /// A context for each call. Up to `calls` top-level calls at one time. JS of one call runs at most `turn_limit`
+    /// with no wait. Up to `idle_contexts` contexts of calls that ended clean are kept for the next call.
+    Shared { calls: usize, turn_limit: Duration, idle_contexts: usize },
+}
+/// The function of a call, by its index in the registrations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallTarget {
+    /// A guard, a `before` hook or a `beforeCommit` hook.
+    Hook { kind: HookKind, index: usize },
+    /// An `after` hook.
+    After { index: usize },
+    /// A job function.
+    Job { index: usize },
+}
+/// One call for a runtime thread.
+#[derive(Debug)]
+pub struct CallStart {
+    /// The id of the call: the caller makes it; it is not used again on this thread.
+    pub id: u64,
+    /// On a write runtime: the call that waits on the write whose hook this is. `None` for a top-level call.
+    pub parent: Option<u64>,
+    pub target: CallTarget,
+    /// The context object of the function, as JSON text.
+    pub input: String,
+    pub origin: Origin,
+    /// The end of the call, on the clock of the thread's `HookTimer`.
+    pub deadline: Instant,
+    pub events: std::sync::mpsc::Sender<CallEvent>,
+}
+/// What a call sends to its caller.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CallEvent {
+    /// The thread is about to run the first JS of the call (on a shared runtime: the load of its context).
+    Started,
+    /// A primitive call of the JS: the caller answers with `RuntimeThread::answer`.
+    Request { request: u64, text: String },
+    /// The last event of the call.
+    Ended(CallEnd),
+}
+/// How a call ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CallEnd {
+    /// The JSON text of the result (`undefined` is the text `null`), and for a create or update `before` hook the
+    /// record after the call.
+    Done { result: String, record: Option<String> },
+    /// A thrown value. `code`, `reason` and `field` are those of a `FerrobaseError`.
+    Thrown { code: Option<String>, reason: Option<String>, field: Option<String>, message: String, stack: String },
+    OutOfMemory,
+    Timeout(TimeoutOf),
+    /// The promise of the call is pending, and no job and no request of the call is left.
+    NeverEnds,
+    /// The call ended and left work behind. The result of the call is inside.
+    Floating(Box<CallEnd>),
+    /// The load of the context of the call failed; the text is the reason (`registration_differs` for a table that differs).
+    LoadFailed(String),
+    /// The runtime of the call was recreated for another cause; the text is the reason: `out_of_memory` or `panic`.
+    Recreated(&'static str),
+}
+/// Which limit ended a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeoutOf { Call, Turn, Load }
+/// The runtime thread ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadGone;
+// runtime.rs
+impl RuntimeThread {
+    /// As `start_with_timer`, for a kind. `start` and `start_with_timer` stay and mean `RuntimeKind::Write`.
+    pub fn start_kind(bundle: &Bundle, settings: &RuntimeSettings, kind: RuntimeKind, timer: Arc<dyn HookTimer>) -> Result<(RuntimeThread, Vec<RawRegistration>), LoadError>;
+    /// Starts a call. The events of the call come on `call.events`.
+    pub fn begin(&self, call: CallStart) -> Result<(), ThreadGone>;
+    /// The answer to a `CallEvent::Request`. An answer for a call that ended or was cut is dropped.
+    pub fn answer(&self, call: u64, request: u64, text: String) -> Result<(), ThreadGone>;
+    /// Ends a call. When it waits: no JS of it runs after this. When it runs: the interrupt handler stops its JS.
+    /// The call sends `Ended(Timeout(TimeoutOf::Call))`. A cut of a call that ended does nothing.
+    pub fn cut(&self, call: u64) -> Result<(), ThreadGone>;
+    /// The call and the end of the turn that runs now; `None` when the thread runs no JS. For the watchdog.
+    pub fn running(&self) -> Option<(u64, Instant)>;
+    /// Wakes `waker` at each start of a turn of this thread. For the watchdog.
+    pub fn on_turn(&self, waker: Arc<tokio::sync::Notify>);
+    /// How many times the thread made its runtime again.
+    pub fn recreations(&self) -> u64;
+}
+```
+
+**Test rules:** no assertion on an upper bound of elapsed time; no poll with a deadline; no sleep; a test waits on the events of a call (`Driver::next`) or on a gate; time is a `TestTimer` that only the test moves, or a small limit with code that never ends; `HANG_GUARD` (60 s) is a failure path only; a check that passes because a step did not run is a failed check.
+
+**Rules:**
+- **One engine, two kinds (spec 18.1, Q11).** `Write`: the context of the load is the context of each call. `Shared`: the context of the load is kept only for the raw table; each call gets a new `AsyncContext::full`, its own natives (`set_natives`), and a load of the bundle (as `Engine::start_modules` and `Engine::settle` do today), inside the call's time and under `settings.load_limit`. The number of registrations and a hash of the raw table of the context must equal those of the first load; else the call ends `LoadFailed("registration_differs")` with the `error` event `registration_differs`. The hash is over a canonical text of each `RawRegistration` (its `Debug` text is not canonical for NaN: write the fields by hand, with `attempts` as its bit pattern). A load that throws or that runs past the load limit ends its call `LoadFailed(reason)` or `Timeout(TimeoutOf::Load)`, with the `warn` event `context_load_failed`; it recreates nothing (spec 7.2).
+- **One call runs at a time, and the thread knows it (spec 7.1; Q9).** A primitive of `server_module.js` calls the native `request(text)`. The native makes a promise, keeps its resolve and reject functions under `(call, request)`, sends `CallEvent::Request`, and returns the promise. The thread serves its mailbox one message at a time. For `begin`: it sends `Started`, sets the running call, runs the load (shared) and the function of the target with its input, runs the job queue until it is empty (`runtime.idle()`), and clears the running call. For `answer`: when the call lives, it sets the running call, resolves that promise in the call's context, runs the job queue until it is empty, and clears the running call. After each turn it reads the state of the call's promise (next rule). No future of a call is spawned into the runtime, and no call polls the runtime.
+- **The state of a call after each turn.** Settled, and no request of it is open: `Ended(Done)` or `Ended(Thrown)`. Settled with a request open: `Ended(Floating(…))`, and the `warn` event `floating_promise`. Pending with no request open: `Ended(NeverEnds)`. Pending with a request open: the call waits.
+- **After the end of a call or a cut:** the open requests of the call are dropped, so no JS of it runs again. `Shared`: the context is dropped; when the call ended `Done` with no request open, and `idle_contexts` permits, the context goes to the idle list, and the next call takes it with no load (Q7). `Write`: after `Timeout`, `OutOfMemory`, `NeverEnds`, `Floating` and a panic in a native, the thread makes its runtime again with a new load (spec 7.4), counts it, and logs `runtime_recreated` with `kind = "write"`, the reason and `calls`.
+- **The interrupt handler reads one end (Q14):** the end of the turn that runs. `Write`: the earliest deadline of the running call and of its parents. `Shared`: the earlier of the call's deadline and the start of the turn plus `turn_limit`. It reads the time from the thread's `HookTimer` (today `interrupt` reads the real clock). When it fires, the call ends `Timeout(Turn)` when the turn limit ended first, else `Timeout(Call)`, and for a load `Timeout(Load)`. A stop flag (set by `Drop`) makes the handler fire too, and so does a `cut` of the call that runs (a flag that `cut` sets from the caller's thread; the mailbox message of the cut comes after the turn). So the caller's side, which reads the real clock, can always end a call, also when the thread's timer is a test timer that did not move.
+- **Memory on a shared runtime (Q12).** An out-of-memory error in a call, at a load or at a turn: that call ends `OutOfMemory`; each other call that has sent `Started` ends `Recreated("out_of_memory")`; the thread makes its runtime again; `runtime_recreated` has `kind = "shared"`, the reason and `calls`. A panic in a native: each started call ends `Recreated("panic")` when the thread can still send; else the next rule.
+- **The log budget is for each top-level call (Q16; the ledger's note).** `State::logged` and `State::spent` move into the state of a call and start at 0. A nested call uses the budget of its top-level call. The load at the start of a runtime keeps its own budget.
+- **The stop before the join (the ledger's note).** `Drop` sets the stop flag before it sends `Stop`, so that a call that runs is stopped before the join. Today `Drop` does not stop JS that runs.
+- **A thread that ended (the ledger's note).** A thread that ended on a panic drops each `events` sender. The caller reads the disconnect of its receiver as "the thread ended"; `begin`, `answer` and `cut` give `ThreadGone`. The pool starts the slot again (Task 12).
+- **The engine patch is on hold (D17).** A native loop of the engine does not poll the interrupt handler, so the stop flag and the turn limit do not end it. `running()` then shows a turn whose end is past; the watchdog of Task 12C acts on it, and `Drop` abandons the thread after `THREAD_GRACE` as today.
+- `server_module.js` in this task: the bridge, and the test-only object `__test` (feature `test-support`): `__test.wait(name)` is a request that the test answers; `__test.mark(name)` is a request whose answer the JS does not await; `__test.block(name)` sends the event `Request { text: "block:<name>" }` and then blocks the thread on a `std::sync::mpsc` channel until the test opens the gate `name`; `__test.loads()` is the number of loads of the thread; `__test.flag(name)` is a boolean that the test sets and clears (`TestFlags` of `tests/support/mod.rs`). The functions of `__test` work at a load too.
+- **The context object of a call.** `server_module.js` parses `input` and adds `db`: for a guard the reader view, for a `before` and a `beforeCommit` hook the view of the transaction, for an `after` hook and a job the global `db`. In this task each `db` call still throws `unavailable_here` (Task 13 fills them). For `CallTarget::Job` the input is `{ payload, job: { id, name, attempt } }`, so the function gets `{ payload, job: { id, name, attempt }, db }`: the declared `JobContext` of `client/src/server.d.ts`.
+
+- [ ] **Step 1: Write the failing tests** in `crates/ferrobase-js/tests/engine.rs`. `Driver` (in `tests/support/mod.rs`) owns the `events` receiver of each call: `driver.next(call)` gives the next event of a call with `recv_timeout(HANG_GUARD)`; a time-out there is a panic that names the call. `TestTimer` implements `HookTimer` with a time that only `advance` moves (the form of `crates/ferrobase-data/tests/support/timer.rs`). `far()` is one hour ahead of the timer.
+  - N1 `a_write_runtime_keeps_module_state_and_a_shared_runtime_gives_each_call_a_new_context`: the bundle has `let count = 0` and a job that returns `++count`. `Write`: two calls give 1 and 2. `Shared` with `idle_contexts: 0`: two calls give 1 and 1.
+  - N2 `two_calls_on_a_shared_runtime_take_turns_at_a_wait`: call A does `await __test.wait('a')`; the test sees A's `Started` and then A's `Request`; it begins B, which returns `'b'`; the test sees B's `Ended(Done)` before it answers A; then it answers A and sees A's `Ended(Done)`.
+  - N3 `a_cut_call_runs_no_js_and_makes_no_request_after_the_cut`: A does `await __test.wait('a'); __test.mark('late')`. The test sees the request, calls `cut(A)`, sees `Ended(Timeout(Call))`, and then calls `answer(A, request, …)`. It begins B, which returns, and sees B end. Then `driver.next(A)` is a disconnect: A sent no `Request` for `late`. Mutation: `answer` does not check that the call lives → the event `Request` with the text of `late` comes.
+  - N4 `work_left_behind_ends_the_call_as_floating_and_is_never_served`: the job calls `__test.wait('x')` with no `await` and returns `'done'`: `Ended(Floating(Done { result: "\"done\"", .. }))`; one `warn` event `floating_promise`. `Shared`: `recreations()` is 0. `Write`: `recreations()` is 1. A later `answer` for `x` gives no event (the next event of a new call B is B's own `Started`).
+  - N5 `a_loop_ends_at_the_turn_limit_and_fails_only_its_call`: `Shared { turn_limit: 30 ms }` with the real clock; A waits at `__test.wait`; B runs `for (;;) {}` with a deadline one hour ahead: `Ended(Timeout(Turn))` for B. The test answers A: `Ended(Done)`. `recreations()` is 0. Mutation: the handler reads no turn end → B never ends, and the hang guard fails the test.
+  - N6 `a_deadline_that_passes_while_another_call_runs_does_not_stop_that_call`: a `TestTimer`; A has a deadline 1 s ahead and waits at `__test.wait`; B has a deadline 1 h ahead, a turn limit of 1 h, and runs `__test.block('g'); for (let i = 0; i < 1e6; i++) {}; return 'ran'`. The test sees B's event `block:g`, advances the timer by 2 s, and opens the gate. B ends `Done` with `ran`. Mutation: the handler stops at any deadline that is past (the rule of today) → B ends `Timeout`.
+  - N7 `the_memory_limit_ends_each_started_call_of_a_shared_runtime`: `memory_bytes: 16 MiB`; A waits; B fills memory (`const a = []; for (;;) a.push('x'.repeat(1 << 16) + a.length)`): B ends `OutOfMemory`, A ends `Recreated("out_of_memory")`, `recreations()` is 1, one `warn` event `runtime_recreated` with `kind = "shared"` and `calls = 2`, and a new call C ends `Done`.
+  - N8 `a_call_that_can_never_end_fails_at_once_while_another_call_waits`: A waits at `__test.wait`; B does `await new Promise(() => {})` with a deadline 1 h ahead: B ends `NeverEnds`; A still waits (the test then answers A and sees `Done`).
+  - N9 `the_log_budget_is_for_each_call`: on a `Write` runtime, call A logs 17 times a text of 64 KiB: one `warn` event `log_budget_spent`. Call B logs one line: the capture has B's line. Mutation: the budget is not set back → B's line is absent.
+  - N10 `a_context_load_that_throws_fails_only_its_call`: the bundle's top level has `if (__test.loads() === 3) throw new Error('third load')`. The start is load 1. Call A (load 2) ends `Done`; call B (load 3) ends `LoadFailed`, with the `warn` event `context_load_failed`; call C (load 4) ends `Done`; `recreations()` is 0.
+  - N11 `a_context_whose_table_differs_fails_its_call`: the bundle has `jobs.define('j' + __test.loads(), () => {})`. A call ends `LoadFailed("registration_differs")`, with the `error` event `registration_differs`.
+  - N12 `an_idle_context_is_used_again_only_after_a_clean_end` (Q7): `idle_contexts: 1`; the job returns `++count`. Call 1 gives 1; call 2 gives 2 (the same context); call 3 is cut while it waits; call 4 gives 1 (a new context). `__test.loads()` read by call 4 is 3 (the start, call 1, call 4): call 2 and call 3 took the idle context with no load.
+  - N13 `a_nested_call_on_a_write_runtime_runs_while_its_parent_waits`: a `before` hook A does `await __test.wait('w')`; the test begins B with `parent: Some(A)`; B ends; the test answers A; A ends `Done`. Then the same with a cut of B while A waits: A ends `Done` after its answer (the lost wake-up of facts section 7, item 9, cannot occur).
+  - N14 `a_drop_stops_a_running_call_before_the_join`: a call runs `for (;;) {}` with a deadline and a turn limit of 1 h. The test takes `ended_for_tests()`, drops the `RuntimeThread`, and waits on the receiver: it disconnects. `abandoned_threads()` is the value of before the test. Mutation: no stop flag → the thread loops, the drop abandons it after the grace, and the receiver never disconnects (hang guard).
+  - N15 `a_thread_that_ended_on_a_panic_disconnects_each_call`: A waits; `panic_in_host_for_tests()`; `driver.next(A)` is a disconnect; `begin` gives `ThreadGone`.
+- [ ] **Step 2: Run:** `CARGO_HOME=$HOME/code/vendor/cargo CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo test -p ferrobase-js --features test-support --test engine` — Expected: a compile error (`CallStart` does not exist).
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run** `CARGO_HOME=$HOME/code/vendor/cargo CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo test -p ferrobase-js --features test-support` — Expected: all pass, also `tests/load.rs`, `tests/native_loops.rs` and the examples. Apply the mutations of N3, N5, N6, N9 and N14 one time each; see each test fail; revert. Write the five results in the commit message body.
+- [ ] **Step 5: fmt, clippy, commit** `js: the call engine of a runtime thread, with a context for each call on a shared runtime`.
+
+### Task 12: The write runtimes: leases, the queue, limits and recreation
+
+Spec sections 7.1, 7.4, 7.5 (client sessions), 8.3 and 9.1. Only write sessions run on a write runtime. The shared runtimes come in Task 12C.
+
+**Files:**
+- Create: `crates/ferrobase-js/src/pool.rs`, `lease.rs`, `queue.rs`; `crates/ferrobase-js/tests/pool.rs`, `tests/limits.rs`
+- Modify: `crates/ferrobase-js/src/lib.rs`; `tests/support/mod.rs` (`MemoryTx`: a `TxServer` over a `BTreeMap` of rows, which records each request)
+
+**Interfaces:**
+- Consumes (each one read in the code, or produced by Task 12B):
+  - `RuntimeThread::{start_kind, begin, answer, cut, recreations}`, `CallStart`, `CallEvent`, `CallEnd`, `CallTarget`, `RuntimeKind`, `ThreadGone` (Task 12B); `Registrations::check(raw: Vec<RawRegistration>, schema: &Schema) -> Result<Registrations, LoadError>`, `Registrations { all, hooks: HookTable, jobs }`, `Bundle`, `LoadError::RegistrationDiffers`, `RuntimeSettings` (Task 11).
+  - Of `crates/ferrobase-data/src/session.rs` (Task 7): `trait HookSession: Send { fn table(&self) -> &HookTable; fn call(&mut self, call: HookCall, tx: &mut dyn TxServer, deadline: Instant) -> Result<HookReply, HookError>; }`; `trait TxServer { fn serve(&mut self, request: TxRequest, session: &mut dyn HookSession) -> TxReply; }`; `trait ServerCode: Send + Sync { fn session(&self, ops: &[Op]) -> Result<Option<Box<dyn HookSession>>, Busy>; fn guard(&self, session: &mut dyn HookSession, user: &User, ops: &[Op], old: &[Option<Row>]) -> Result<(), WriteError>; }`; `HookCall { kind, index, collection, operation, input, origin }`; `HookInput`; `HookReply { Done, Record(Row) }`; `HookError { Rejected { reason, message, field }, Denied, Failed(String), OutOfMemory, Timeout }`; `HookLimits`; `Limit::{Guard, GuardBatch}`; `Busy`; `TxRequest`; `TxReply`.
+  - `Database::get_record(&Authority, &CollectionName, &RowId) -> Result<Option<Row>, QueryError>`, `Database::find_records(&Authority, &CollectionName, Option<&Expr>, &[OrderTerm], Option<usize>) -> Result<Vec<Row>, QueryError>` (Task 6). `Database::stored_rows(&User, &[(CollectionName, RowId)]) -> Result<Vec<Option<Row>>, QueryError>` takes the user (the owner-fixes round): the caller of `guard` uses it for `old`.
+  - `ferrobase_data::{HookTimer, SystemTimer}`.
 - Produces:
 
 ```rust
 #[derive(Debug, Clone)]
 pub struct PoolSettings {
-    pub size: usize,                 // CPU cores, at least 2
-    pub runtime: RuntimeSettings,
-    pub call_limit: Duration,        // 10 s: after hook, job step
-    pub queue_limit: usize,          // 1,000 waiting write sessions
-    pub queue_wait: Duration,        // 5 s
-    pub after_backlog: usize,        // 10,000
-    pub write_share: usize,          // runtimes that only write sessions take (D11)
-    pub guard_limits: HookLimits,    // `guard` for one op, `transaction` for the guards of one batch
+    pub write_runtimes: usize,         // CPU cores less `shared_runtimes`, at least 2
+    pub shared_runtimes: usize,        // a quarter of the CPU cores, at least 1
+    pub shared_calls: usize,           // calls at one time on one shared runtime: 256
+    pub runtime: RuntimeSettings,      // a write runtime: 128 MiB; the load limit of each runtime and context: 5 s
+    pub shared_memory_bytes: usize,    // a shared runtime: 256 MiB
+    pub turn_limit: Duration,          // 1 s
+    pub idle_contexts: usize,          // 0
+    pub call_limit: Duration,          // 10 s: after hook, job step
+    pub queue_limit: usize,            // 1,000 waiting client sessions
+    pub queue_wait: Duration,          // 5 s
+    pub server_sessions: usize,        // half of `write_runtimes`, at least 1
+    pub after_backlog: usize,          // 10,000
+    pub after_calls: usize,            // half of the places (`shared_runtimes * shared_calls / 2`), at least 1
+    pub guard_limits: HookLimits,      // `guard` for one op, `transaction` for the guards of one batch
 }
 impl Default for PoolSettings
 #[derive(Debug, thiserror::Error)] pub enum PoolError { Load(#[from] LoadError), Spawn(std::io::Error) }
-/// The class of a call in the queue, served in this order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Class { Write, After, Job }
 pub struct Pool { /* … */ }
 impl Pool {
-    /// Loads `bundle` into `settings.size` runtimes and checks the table against `schema`. Each runtime must give the same table.
+    /// Loads `bundle` into the write runtimes (Task 12C adds the shared runtimes) and checks the table against
+    /// `schema`. Each runtime must give the same table.
     pub fn start(bundle: Bundle, schema: Arc<Schema>, settings: PoolSettings) -> Result<Arc<Pool>, PoolError>;
+    /// As `start`, with the clock of the deadlines and of the turns.
+    pub fn start_with_timer(bundle: Bundle, schema: Arc<Schema>, settings: PoolSettings, timer: Arc<dyn HookTimer>) -> Result<Arc<Pool>, PoolError>;
     /// Gives the pool the database that its primitives use outside a transaction, and that `guard` reads.
     pub fn attach(&self, database: Arc<Database>);
     pub fn registrations(&self) -> Arc<Registrations>;
-    /// Takes a runtime for a call of `class`. A write session waits at most `queue_wait`; `Busy` beyond the queue limit or the wait.
-    pub fn lease(self: &Arc<Self>, class: Class) -> Result<Lease, Busy>;
-    /// For tests and for the log: free runtimes, waiting sessions, recreations so far.
+    /// Takes a write runtime for the session of a client batch. It waits at most `queue_wait`; `Busy` beyond the
+    /// queue limit or the wait.
+    pub fn lease(self: &Arc<Self>) -> Result<Lease, Busy>;
     pub fn counts(&self) -> PoolCounts;
+    /// Blocks until `done` is true for the counts. It waits on the condition variable of the pool. For tests.
+    pub fn wait_for_counts(&self, done: impl Fn(&PoolCounts) -> bool);
+    /// Makes the thread of the write runtime `slot` end by a panic in a native function.
+    #[cfg(feature = "test-support")]
+    pub fn panic_runtime_for_tests(&self, slot: usize);
+}
+/// The state of the pool, for tests and for the log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PoolCounts {
+    pub free_write: usize,              // write runtimes that no session holds
+    pub waiting_sessions: usize,        // client sessions in the queue
+    pub server_sessions: usize,         // write runtimes that server sessions hold (Task 12D)
+    pub waiting_server_sessions: usize, // (Task 12D)
+    pub shared_calls: usize,            // calls that hold a place (Task 12C)
+    pub waiting_calls: usize,           // calls that wait for a place (Task 12C)
+    pub after_running: usize,           // (plan 2, Task 1)
+    pub after_queued: usize,            // (plan 2, Task 1)
+    pub write_recreations: u64,
+    pub shared_recreations: u64,        // (Task 12C)
+    pub abandoned: usize,               // threads that this pool abandoned (Task 12C)
 }
 impl ServerCode for Pool
-/// One runtime, held for one top-level call or one transaction. Dropping it frees the runtime.
+/// One write runtime, held for one transaction. Dropping it frees the runtime.
 pub struct Lease { /* … */ }
 impl HookSession for Lease
-impl Lease { /** A second handle to the same runtime, for the hooks of a write that the call on this runtime makes (spec 8.4). */ pub fn nested(&self) -> Lease; }
 ```
 
+`Class` is produced by Task 12C. `Lease::nested`, `PoolSettings::size` and `PoolSettings::write_share` do not exist. The fields of `PoolCounts` that a later task fills are 0 until then.
+
+**Test rules:** no assertion on an upper bound of elapsed time; no poll with a deadline; no sleep; a test waits on `wait_for_counts`, on a gate, or on the result of a call; a time limit is a small setting with code that never ends, or a `TestTimer`; `HANG_GUARD` is a failure path only; a check that passes because a step did not run is a failed check.
+
 **Rules:**
-- `Pool::start` loads each runtime; a load failure or a refused table fails the start. Two runtimes with different raw tables: `LoadError::RegistrationDiffers`.
-- `Lease::call` (spec 8.3): send the call (kind, index, the input as JSON text, the origin, the deadline) to the runtime's mailbox; loop on the reply channel with `recv_timeout(deadline − now)`: a `TxRequest` of the hook → `tx.serve(request, self)` → send the reply back; the hook's result ends the loop; a time-out ends it with `HookError::Timeout`. The loop does not wait for the JS to stop.
-- On the runtime thread, a call: push the deadline to the shared list, call the function by index with the context object, drive the job queue until the call's promise settles, pop the deadline. **The wake-up (Task 1).** `rquickjs` 0.15 keeps one waker for the spawned futures of a runtime: the waker of the last poll. When a future that polled the runtime is dropped (a nested call that is cut while its parent waits, or a call of model (b)), the wake-up of the others is lost (`a_dropped_poller_takes_the_wake_up_of_the_runtime_with_it`). So one task polls the runtime for its whole life (`AsyncRuntime::drive`, restarted after each recreation), and a call awaits its promise through a future that is spawned into the runtime; or the runtime thread polls the runtime after each cut. A test cuts a nested call while its parent waits and asserts that the parent ends. The reply to a create or update `before` hook is the record after the call, as JSON text. A return value other than `undefined` from a `before` hook is `HookError::Failed("a before hook must change record in place and return nothing")`. A guard that returns a value, or throws something other than `reject(…)`, is `Failed`: a guard fails closed. A thrown `FerrobaseError` with the code `rejected` → `HookError::Rejected`; with the code `rule_denied` → `HookError::Denied`; QuickJS's out-of-memory error (`Thrown::of` reads it; Task 1: at the limit QuickJS throws `null`) → `OutOfMemory`; any other throw → `Failed` with the message and the stack.
-- **The end of a call (spec 7.3).** When the call's promise settled, the runtime must be idle: no pending job and no primitive call in flight. If not: cancel the primitive calls (their requests get no answer; a late `TxRequest` is dropped by the lease, which no longer loops), log the `warn` event `floating_promise`, and recreate the runtime. A call whose promise is pending while the runtime has no job and no primitive call in flight fails at once with `Failed("the call awaits a promise that nothing resolves")`, and the runtime is recreated.
-- **Recreation (spec 7.4)** after: a time-out, an out-of-memory error, a call that could never end, a floating promise, a panic in a primitive. The thread is dropped (it ends when its interrupt fires) and a new `RuntimeThread::start` loads the bundle. A `warn` event `runtime_recreated` has `reason`. A recreation that fails to load leaves the slot empty; the next lease of that slot tries again. A pool with no live runtime answers `Busy`. A call that ends with a throw or a rejection does not recreate.
-- **The queue (spec 7.5).** One queue with three classes, served in the order `Write`, `After`, `Job`. `write_share` runtimes are taken only by `Write`. At most `queue_limit` write sessions wait; a session waits at most `queue_wait`; beyond either: `Busy`, at once for the queue limit. The wait is a `Condvar::wait_timeout` on the queue's state: an event with a limit, not a poll. **Open: the owner's decision (Task 1).** With strict "write sessions first", 16 connections that write all the time kept the write queue full, and no slow call started again after the first ones ended (the facts file, section 3.1). The owner decides whether `After` and `Job` get a share of the service (for example, a runtime that a free `Job` or `After` call takes before a waiting write), and the default of `write_share`.
-- `ServerCode::session(ops)`: `Ok(None)` when no collection of `ops` has a guard or a `before` hook and the table has no `beforeCommit` hook; else `lease(Class::Write)`.
+- **Only sessions run on a write runtime.** `Pool::start` starts `write_runtimes` threads with `RuntimeThread::start_kind(…, RuntimeKind::Write, timer)`; a load failure or a refused table fails the start. Two runtimes with different raw tables: `LoadError::RegistrationDiffers`.
+- `Lease::call` (spec 8.3): `begin` a `CallStart` with `target: CallTarget::Hook { kind, index }`, the input as JSON text, the origin, the deadline, and `parent` set for a nested call (the lease keeps the id of the hook call that waits on the write). Loop on the events of the call with `recv_timeout(deadline − now)`: `Request` → parse the text into a `TxRequest` → `tx.serve(request, self)` → `answer` with the reply as text (in this task the only requests are those of `__test`; Task 13 gives the parser, `hook_request`); `Ended` ends the loop; a time-out of the wait ends it with `HookError::Timeout`, and the lease calls `cut`. The loop does not wait for the JS to stop. **The clock of the deadline.** `HookSession::call` gets its deadline on the real clock (the writer gives `Deadline::real`: Task 8). `CallStart::deadline` is on the clock of the thread's `HookTimer`. So the lease gives `timer.now() + (deadline − Instant::now())`; with the system timer the two are the same instant.
+- **The map from `CallEnd` to the result of `call`:** `Done` → `HookReply::Record` for a create or update `before` hook (the record after the call), else `HookReply::Done`; `Thrown` with the code `rejected` → `HookError::Rejected`; with the code `rule_denied` → `HookError::Denied`; each other `Thrown` → `HookError::Failed` with the message and the stack; `OutOfMemory` → `HookError::OutOfMemory`; `Timeout(_)` → `HookError::Timeout`; `NeverEnds` → `Failed("the call awaits a promise that nothing resolves")`; `Floating(inner)` → the result of `inner`; `LoadFailed`, `Recreated` and a disconnect of the events → `Failed`. A `before` hook whose `result` is not `null` is `Failed("a before hook must change record in place and return nothing")`. A guard that returns a value, or throws something other than `reject(…)`, is `Failed`: a guard fails closed.
+- **The end of a call and the recreation (spec 7.3, 7.4)** are the engine's (Task 12B): a write runtime makes its runtime again after a time-out, an out-of-memory error, a call that could never end, work left behind and a panic in a native. The pool reads `RuntimeThread::recreations()` into `PoolCounts::write_recreations` when a lease ends.
+- **A slot whose thread ended (the ledger's note).** When a lease finds `ThreadGone` or a disconnect, the pool marks the slot dead. The next lease of that slot starts a new thread first. A start that fails leaves the slot dead; the next lease tries again. With no live write runtime: `Busy`. A recreation of the engine that fails to load ends the thread, so it takes the same path.
+- **The queue (spec 7.5).** One queue for the write runtimes, in arrival order. At most `queue_limit` client sessions wait; a session waits at most `queue_wait`; beyond either: `Busy`, at once for the queue limit. The wait is a `Condvar::wait_timeout` on the queue's state: an event with a limit, not a poll. `queue_wait` is wall time: it counts the time that the sessions before it hold their runtimes while they wait for the writer and for the disk (spec 7.5, 8.10). There are no classes on this queue and no `write_share`.
+- **The drop of the pool (the ledger's note).** `Pool` drops each `RuntimeThread`; the stop flag of Task 12B ends a call that runs before the join. A lease that still exists holds its runtime until its own drop.
+- `ServerCode::session(ops)`: `Ok(None)` when no collection of `ops` has a guard or a `before` hook and the table has no `beforeCommit` hook; else `lease()`. One function, `needs_session(table: &HookTable, ops: &[Op]) -> bool`, holds the rule; Task 12D uses it too.
 - `ServerCode::guard(session, user, ops, old)`: for each op with guards, in order, `session.call(HookCall { kind: Guard, … }, &mut reader_server, deadline)`. The deadline of the guards of one op is `guard_limits.guard`; of the batch, `guard_limits.transaction`, with its own count. `reader_server` is a `TxServer` that serves only `Get` and `Find` with `Authority::User(user)` on the attached database (`get_record`, `find_records`) and answers `unavailable_here` for each other request. Errors map as in Task 7; a time-out is `WriteError::HookTimeout { limit: Limit::Guard }` or `GuardBatch`.
 
-**Under model (b):** see the table at the top.
-
-- [ ] **Step 1: Write the failing tests.** `tests/support/mod.rs` has `MemoryTx` (a `TxServer` over a `BTreeMap` of rows, which records each request) and `Gate` (a pair of `std::sync::mpsc` channels: the JS side calls a test-only native function `__test.wait(name)` that blocks its Rust future until the test opens the gate; the function exists only with the crate feature `test-support`).
+- [ ] **Step 1: Write the failing tests.** `tests/support/mod.rs` (Task 12B) gets `MemoryTx`: a `TxServer` over a `BTreeMap` of rows, which records each request. A hook waits at a gate with `await __test.wait(name)`: the lease loop of this task gives a `__test` request to a test server of `tests/support/mod.rs`, which answers it when the test opens the gate `name` (`Gate::open`). In each test, the pool has `shared_runtimes: 0` until Task 12C.
 
 `tests/pool.rs`:
-  - P1 `module_level_state_stays_on_one_runtime`: the bundle has `let count = 0` and a guard that rejects with `String(++count)`; with `size: 2`, hold one lease, call on the two leases: the two runtimes count apart.
+  - P1 `module_level_state_stays_on_one_write_runtime`: the bundle has `let count = 0` and a guard that rejects with `String(++count)`; with `write_runtimes: 2`, hold one lease, call on the two leases: the two runtimes count apart.
   - P2 `two_runtimes_with_different_tables_refuse_the_bundle`: the bundle has `jobs.define(crypto.randomUUID(), () => {})`, so each runtime registers a different job name → `LoadError::RegistrationDiffers`.
-  - P3 `a_write_session_beyond_the_queue_limit_is_busy_at_once`: `size: 2`, `queue_limit: 1`, `queue_wait: 1 h`; two gates hold the two runtimes; a third `lease(Write)` on a thread waits (the test waits on the event `counts().waiting == 1` through a `Condvar` that `Pool` exposes for tests as `wait_for_counts(|c| …)`); a fourth is `Busy` at once. Open a gate: the third gets its lease. Mutation: the queue limit not checked → the fourth call blocks and the test hangs at its hang guard.
-  - P4 `the_three_classes_are_served_in_order`: all runtimes held; queue a `Job`, an `After` and a `Write` lease in that order (each on its own thread, each seen in `counts()` before the next); free one runtime at a time; the order of the grants is `Write`, `After`, `Job`.
-  - P5 `the_write_share_is_not_taken_by_a_job` (`write_share: 1`, `size: 2`).
-  - P6 `a_recreated_runtime_has_fresh_state_and_the_next_call_works` (after test L1's time-out, the counter of P1 starts again at 1; `counts().recreations == 1`).
+  - P3 `a_write_session_beyond_the_queue_limit_is_busy_at_once`: `write_runtimes: 2`, `queue_limit: 1`, `queue_wait: 1 h`; two gates hold the two runtimes; a third `lease()` on a thread waits (the test waits on `wait_for_counts(|c| c.waiting_sessions == 1)`); a fourth is `Busy` at once. Open a gate: the third gets its lease. Mutation: the queue limit not checked → the fourth call blocks and the test hangs at its hang guard.
+  - P4 `waiting_sessions_get_a_runtime_in_arrival_order`: the two runtimes held by gates; three `lease()` calls on three threads, each seen in `counts()` (`waiting_sessions` is 1, then 2, then 3) before the next starts; the test opens one gate at a time; each granted lease sends its number on a channel: the numbers come as 1, 2, 3.
+  - P5 `a_session_that_waits_longer_than_the_queue_wait_is_busy`: `queue_wait: 20 ms`; the runtimes held by gates that the test opens only after the result: `lease()` returns `Busy`. The twin: with a free runtime, `lease()` returns a lease with the same setting.
+  - P6 `a_recreated_runtime_has_fresh_state_and_the_next_call_works` (after test L1's time-out, the counter of P1 starts again at 1; `counts().write_recreations == 1`).
+  - P8 `a_runtime_whose_thread_ended_is_started_again_at_the_next_lease`: `write_runtimes: 2`; a lease on slot 0; `panic_runtime_for_tests(0)`; the call on the lease fails with `HookError::Failed`; the test drops the lease; two more leases at one time both work, and a guard call on each ends (the slot lives again). Mutation: no restart → the second lease waits for ever (hang guard).
+  - P9 `dropping_the_pool_stops_a_call_that_runs`: a lease whose hook loops with a deadline 1 h ahead, called on a thread; the test drops its `Arc<Pool>` handles; the thread's call returns `HookError::Timeout` or `HookError::Failed`, and the join of the thread ends. Mutation: no stop flag → the join never ends (hang guard).
   - P7 (Review Focus 1) `a_floating_promise_makes_no_write_after_the_call_ended`:
 
 ```rust
@@ -1121,7 +1565,7 @@ fn a_floating_promise_makes_no_write_after_the_call_ended() {
         })
     ");
     let (logs, result) = collect_events(|| {
-        let mut lease = pool.lease(Class::Write).unwrap();
+        let mut lease = pool.lease().unwrap();
         let mut tx = MemoryTx::default();
         let reply = lease.call(before_create(note("n1", "first")), &mut tx, far());
         (reply, tx.requests())
@@ -1131,53 +1575,234 @@ fn a_floating_promise_makes_no_write_after_the_call_ended() {
     // The update was sent before the hook returned, or never: it is not served after the call ended.
     assert!(requests.len() <= 1, "{requests:?}");
     assert_eq!(logs.iter().filter(|e| e.message == "floating_promise").count(), 1);
-    assert_eq!(pool.counts().recreations, 1);
+    assert_eq!(pool.counts().write_recreations, 1);
     // A late request finds no server: the lease is gone, and the transaction (here the map) does not change.
     let mut tx = MemoryTx::default();
-    pool.lease(Class::Write).unwrap().call(before_create(note("n2", "second")), &mut tx, far()).unwrap();
+    pool.lease().unwrap().call(before_create(note("n2", "second")), &mut tx, far()).unwrap();
+    assert!(tx.requests().is_empty(), "the second call saw a request of the first: {:?}", tx.requests());
 }
 ```
 
-  (Task 13 gives `db.update`; in this task the hook calls a test-only primitive `__test.request('update')` that sends one `TxRequest::Write`. Task 13 changes the test to the real `db.update`.)
+  (Task 13 gives `db.update`; in this task the hook calls the test-only primitive `__test.mark('update')`, a request whose answer the JS does not await; the test server of the lease loop records it in `tx`. Task 13 changes the test to the real `db.update`.)
 
 `tests/limits.rs` (spec 16.1; each with a small setting and code that never ends):
-  - L1 `a_loop_that_never_ends_times_out_in_each_kind_of_call`: `for (;;) {}` in a guard, a `before` hook and a `beforeCommit` hook; each `lease.call(…, deadline = now + 30 ms)` gives `HookError::Timeout`; the runtime is recreated each time (assert the count is 3). Mutation: the interrupt handler reads no deadline → the old thread never ends; the test's `Pool` drop then hangs at the hang guard.
+  - L1 `a_loop_that_never_ends_times_out_in_each_kind_of_hook`: `for (;;) {}` in a guard, a `before` hook and a `beforeCommit` hook; each `lease.call(…, deadline = now + 30 ms)` gives `HookError::Timeout`; the runtime is recreated each time (assert that `write_recreations` is 3). Mutation: the interrupt handler reads no end → the call's JS never stops; the next lease of that slot never gets its runtime (hang guard). The same loop in a job on a shared runtime is test H5 of Task 12C.
   - L2 `a_call_that_awaits_a_promise_that_nothing_resolves_fails_at_once` — the deadline is one hour away; the test returns with `Failed`, so the failure did not wait.
   - L3 `a_hook_that_fills_memory_gives_the_memory_error_and_a_recreated_runtime` — `memory_bytes: 16 MiB`; `const a = []; for (;;) a.push('x'.repeat(1 << 16) + a.length)` → `HookError::OutOfMemory`; the next call on the pool works. Mutation: no `set_memory_limit` → the process grows until the deadline, and the result is `Timeout`, not `OutOfMemory`.
   - L4 `a_throw_does_not_recreate_the_runtime`.
   - L5 `two_active_deadlines_the_earlier_one_stops_the_js`: a `before` hook that makes a nested call (through `MemoryTx`, which calls the session again with an earlier deadline) and loops in the nested call.
   - L6 `a_guard_that_returns_a_value_or_throws_a_plain_error_fails_closed`.
   - L7 `the_guards_of_one_op_share_the_guard_limit` (`guard: 30 ms`, two guards, the second never ends → `HookTimeout { limit: Limit::Guard }`).
-- [ ] **Step 2: Run:** `CARGO_HOME=$HOME/code/vendor/cargo cargo test -p ferrobase-js --test pool --test limits` — Expected: compile error.
+  - L8 `a_guard_reads_as_the_user_and_cannot_write`: a guard does `await ctx.db.find('notes/notes')` through the `reader_server` on an attached database with two notes, of which the user can read one: the guard sees one record (it rejects with the count as its message). A `TxRequest::Write` from a guard gets `unavailable_here`. (In this task the guard sends the two requests through `__test`; Task 13 changes the test to `ctx.db`.)
+- [ ] **Step 2: Run:** `CARGO_HOME=$HOME/code/vendor/cargo CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo test -p ferrobase-js --features test-support --test pool --test limits` — Expected: a compile error (`Pool` does not exist).
 - [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run** `CARGO_HOME=$HOME/code/vendor/cargo cargo test -p ferrobase-js` — Expected: all pass.
-- [ ] **Step 5: fmt, clippy, commit** `js: the runtime pool with leases, a queue of three classes, limits and recreation`.
+- [ ] **Step 4: Run** `CARGO_HOME=$HOME/code/vendor/cargo CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo test -p ferrobase-js --features test-support` — Expected: all pass. Apply the mutations of P3, P8, P9, L1 and L3 one time each; see each test fail; revert. Write the results in the commit message body.
+- [ ] **Step 5: fmt, clippy, commit** `js: the write runtimes of the pool, with leases, a queue, limits and recreation`.
+
+### Task 12C: The shared runtimes: places, the route of a call, the watchdog, and the cost of a context
+
+Spec sections 7.1, 7.4 (a shared runtime, the watchdog), 7.5 (places) and 21 (risks 10 and 11).
+
+**Files:**
+- Create: `crates/ferrobase-js/src/shared.rs` (the places and the run of a call), `watchdog.rs`; `crates/ferrobase-js/tests/shared_pool.rs`, `tests/shared_abandon.rs`; `crates/ferrobase-js/examples/context_load.rs` (the measurement)
+- Modify: `crates/ferrobase-js/src/pool.rs`, `queue.rs`, `lib.rs`; `crates/ferrobase-js/Cargo.toml` (the `[[example]]` entry `context_load`); `docs/plans/2026-12-06-js-runtime-3a-facts.md` (a new section 13); the spec (section 21, risk 10: "What the task found"; section 13, the two provisional defaults, only on the owner's word)
+
+**Interfaces:**
+- Consumes: `RuntimeThread::{start_kind, begin, answer, cut, running, on_turn, recreations}`, `RuntimeKind::Shared`, `CallStart`, `CallEvent`, `CallEnd`, `CallTarget`, `TimeoutOf`, `ThreadGone` (Task 12B); `Pool`, `PoolSettings::{shared_runtimes, shared_calls, shared_memory_bytes, turn_limit, idle_contexts, call_limit, after_calls}`, `PoolCounts`, `Pool::wait_for_counts` (Task 12); `THREAD_GRACE`, `abandoned_threads()`, the abandonment of a thread at its drop (`RuntimeThread::abandon`, private in `runtime.rs`; `Drop` reaches it after `THREAD_GRACE`) (Task 11); `ferrobase_data::Origin`; the tests of the harness as the pattern (`crates/ferrobase-js/examples/pool_model/hybrid.rs`: `a_write_session_gets_its_runtime_while_the_shared_runtimes_are_full`, `a_loop_on_a_shared_runtime_stops_the_calls_of_that_runtime_and_no_write_session`, `the_memory_limit_on_a_shared_runtime_ends_its_calls_and_no_write_session`); the child-process form of `crates/ferrobase-js/tests/native_loops.rs` (`in_child`, the environment variable `FERROBASE_CHILD`, the watchdog of a child).
+- Produces:
+
+```rust
+/// The class of a call on the shared runtimes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class { After, Job }
+/// One top-level call for a shared runtime.
+#[derive(Debug, Clone)]
+pub struct TopCall { pub target: CallTarget, pub input: String, pub origin: Origin, pub limit: Duration }
+/// Why a top-level call failed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CallError {
+    Thrown { code: Option<String>, message: String, stack: String },
+    Timeout(TimeoutOf),
+    OutOfMemory,
+    NeverEnds,
+    LoadFailed(String),
+    /// Another call or the thread made the runtime end; the text is the reason: `out_of_memory`, `panic`,
+    /// `thread_ended` or `thread_abandoned`.
+    Recreated(&'static str),
+    /// The call ran in a thread that was abandoned.
+    Abandoned,
+}
+impl CallError {
+    /// The `outcome` of the span: `error`, `timeout`, `out_of_memory`, `recreated` or `abandoned`.
+    pub fn outcome(&self) -> &'static str;
+    /// The `reason` of the span: `call`, `turn` or `load` for a time-out; the text of `Recreated`; else `None`.
+    pub fn reason(&self) -> Option<&'static str>;
+}
+/// One place on a shared runtime. Dropping it frees the place.
+pub struct Place { /* … */ }
+impl Place {
+    /// Runs one call and gives its result as JSON text. A call that left work behind gives its own result.
+    pub async fn run(self, call: TopCall) -> Result<String, CallError>;
+}
+impl Pool {
+    /// Waits for a place of `class`. `None` when the pool ends.
+    pub async fn place(self: &Arc<Self>, class: Class) -> Option<Place>;
+    /// Runs the registered job `job` as a top-level call on a shared runtime, with the limit `settings.call_limit`.
+    /// The function gets `{ payload: <input>, job: { id: "test", name: <job>, attempt: 1 }, db }`; `input` is JSON text.
+    /// A name that is not a registered job gives `CallError::Thrown` with the code `unknown_job`.
+    #[cfg(feature = "test-support")]
+    pub async fn run_for_tests(self: &Arc<Self>, job: &str, input: &str) -> Result<String, CallError>;
+    /// The number of calls on each shared runtime.
+    #[cfg(feature = "test-support")]
+    pub fn calls_of_shared_for_tests(&self) -> Vec<usize>;
+}
+```
+
+**Test rules:** no assertion on an upper bound of elapsed time; no poll with a deadline; no sleep; a test waits on `wait_for_counts`, on a gate, on the result of a call, or on the lines of a child process; a time limit is a small setting with code that never ends; `HANG_GUARD` and the watchdog of a child are failure paths only; a check that passes because a step did not run is a failed check; the measurement of Step 5 is not a test, and no test asserts it.
+
+**Rules:**
+- `Pool::start` also starts `shared_runtimes` threads with `RuntimeKind::Shared { calls: shared_calls, turn_limit, idle_contexts }` and `RuntimeSettings { memory_bytes: shared_memory_bytes, load_limit: runtime.load_limit }`. Their raw tables must equal those of the write runtimes (`LoadError::RegistrationDiffers`). `shared_runtimes: 0` is permitted for a test of the write runtimes: `place` then waits until the pool ends.
+- **A place (spec 7.5).** A call takes the shared runtime with the fewest calls. A class has a largest number of places at one time: `After`: `after_calls`; `Job`: no cap here (the job runner has its permit: plan 2, Task 3). A call that finds no place, or whose class is at its cap, waits on a `tokio::sync::Notify` of the pool: an event, not a poll. There is no order between the classes.
+- **`Place::run`.** It makes a `CallStart` (`parent: None`, `deadline: timer.now() + limit`, `target`, `input`, `origin`) and awaits the events of the call without blocking a thread of the server: a small bridge thread of the pool for each shared runtime reads the `std::sync::mpsc` events of its calls and sends them to a `tokio::sync::mpsc` channel of each call. When `limit` has passed with no `Ended` (a `tokio::time::sleep(limit)` beside the events; a test uses a small `limit` with a call that never ends), it calls `cut` and returns `Timeout(TimeoutOf::Call)`. A `Request` event goes to the primitive server of the call: in this task a test server that answers `__test` requests; Task 13 gives the real one (`serve_outside`). The map from `CallEnd`: `Done` → `Ok(result)`; `Floating(inner)` → the result of `inner`; `Thrown` → `CallError::Thrown`; `OutOfMemory`, `Timeout`, `NeverEnds`, `LoadFailed`, `Recreated` → the same name; a disconnect of the events → `Recreated("thread_ended")`.
+- **A recreation and the calls (Q20).** A call that has a place and for which the thread has not sent `CallEvent::Started` is put back at the head of the waiting calls when its runtime is recreated or its thread ends; it is not failed, and it starts on a runtime that lives. A call that has sent `Started` ends by the rule of the engine (Task 12B). `PoolCounts::shared_recreations` counts each recreation and each new thread of a shared slot.
+- **The watchdog (Q19; D17).** One task of the pool, on its own small tokio runtime thread, for the shared runtimes and the write runtimes. It reads `RuntimeThread::running()` of each thread. A turn whose end is past by `THREAD_GRACE` makes the thread stuck: the pool takes the thread out of its slot and drops it on a helper thread (the drop abandons it after `THREAD_GRACE`, logs `runtime_thread_abandoned` and counts it in `abandoned_threads()`), answers the call that ran with `CallError::Abandoned` (for a hook call of a lease: `HookError::Timeout`, which the lease returned already at its deadline), answers each other started call of a shared runtime with `Recreated("thread_abandoned")`, raises `PoolCounts::abandoned`, and starts a new thread in the slot. The watchdog waits on a `tokio::time::sleep_until` of the earliest "end plus grace" of the turns that run, and on the `Notify` of `on_turn`: an event with a limit, not a poll. It reads the time from the pool's `HookTimer`.
+- A slot whose restart fails is empty; the next call tries again. With no live shared runtime, `place` waits.
+- **The cost of a context (spec 21, risk 10; the owner's decision Q7).** Step 5 measures it with the real engine and real bundles. The numbers go into the facts file, and the owner decides the defaults of `idle_contexts` and `shared_memory_bytes` from them. Until the owner's word, the defaults stay 0 and 256 MiB.
+
+- [ ] **Step 1: Write the failing tests.**
+
+`tests/shared_pool.rs` (each bundle has jobs that the tests name; a job waits at a gate with `await __test.wait(name)`):
+  - H1 `a_call_takes_the_shared_runtime_with_the_fewest_calls`: `shared_runtimes: 2`; two calls wait at gates; `wait_for_counts(|c| c.shared_calls == 2)`; `calls_of_shared_for_tests()` is `[1, 1]`.
+  - H2 `a_write_session_gets_its_runtime_while_each_place_is_taken`: `shared_runtimes: 1`, `shared_calls: 2`; two calls hold the places; a third `place(Class::Job)` waits (`wait_for_counts(|c| c.waiting_calls == 1)`); `pool.lease()` returns a lease, and a guard call on it ends `Ok`.
+  - H3 `a_loop_on_a_shared_runtime_holds_only_the_calls_of_that_runtime_until_the_turn_limit`: `write_runtimes: 2`, `shared_runtimes: 1`, `turn_limit: 30 ms`; call A waits at a gate; call B loops; a hook call on a lease ends `Ok` (the test reads the hook's result first, and then B's result `Timeout(TimeoutOf::Turn)`); the test opens A's gate and A ends `Ok`; `counts().shared_recreations == 0`.
+  - H4 `the_memory_limit_on_a_shared_runtime_ends_its_calls_and_no_write_session`: `shared_memory_bytes: 16 MiB`; a hook on a lease waits at a gate with a `MemoryTx`; call A waits at a gate; call B fills memory: B is `OutOfMemory`, A is `Recreated("out_of_memory")`; the test opens the hook's gate and the hook ends `Ok`; `shared_recreations == 1`, `write_recreations == 0`.
+  - H5 `a_job_that_never_ends_times_out_and_frees_its_place`: three jobs, one after the other: `for (;;) {}` with `turn_limit: 30 ms` (`Timeout(TimeoutOf::Turn)`), a wait at a gate that the test never opens with `limit: 30 ms` (`Timeout(TimeoutOf::Call)`), and `await new Promise(() => {})` with `limit: 1 h` (`NeverEnds`). After each, `wait_for_counts(|c| c.shared_calls == 0)`, and `shared_recreations == 0`. Then a job that returns `'ok'` ends `Ok`.
+  - H6 `a_call_that_did_not_start_is_not_failed_by_a_recreation`: `shared_runtimes: 1`, `shared_calls: 2`, 16 MiB. Call A blocks the thread at `__test.block('g')` and then fills memory. The test sees A's block event, and then starts call B, which takes the second place while the thread is blocked (`wait_for_counts(|c| c.shared_calls == 2)`; its JS cannot start). The test opens the gate: A is `OutOfMemory`; B ends `Ok` on the new runtime. Mutation: the recreation fails each call with a place → B is `Recreated`.
+  - H7 `after_runs_take_at_most_their_share_of_the_places`: `shared_calls: 4`, `after_calls: 2`; three `place(Class::After)`: two get a place and one waits (`wait_for_counts(|c| c.shared_calls == 2 && c.waiting_calls == 1)`); a `place(Class::Job)` gets a place at once (`shared_calls == 3`). The test drops one `After` place: the third gets its place.
+  - H8 `a_slot_whose_restart_fails_is_empty_and_the_next_call_tries_again`: `shared_runtimes: 1`, 16 MiB; the bundle throws at its load when `__test.flag('fail-load')` is true. Call A blocks at `__test.block('g')` and then fills memory. The test sees A's block event, sets the flag and opens the gate: A is `OutOfMemory`, and the restart of the slot fails. Call B starts and waits, because no shared runtime lives (`wait_for_counts(|c| c.waiting_calls == 1)`). The test clears the flag and starts call C: the pool tries the slot again, and B and C end `Ok`. Mutation: an empty slot is never tried again → B and C wait for ever (hang guard).
+  - H9 `two_calls_at_one_time_do_not_see_the_globals_of_the_other`: A sets `globalThis.x = 'a'` and waits at a gate; B returns `typeof globalThis.x`: `"undefined"`. The test opens A's gate.
+  - H11 `run_for_tests_of_an_unknown_job_is_an_error`: `CallError::Thrown` with the code `unknown_job`; `run_for_tests` of a job that returns its payload gives the payload.
+
+`tests/shared_abandon.rs` (the case runs in a child process of the test binary, as `tests/native_loops.rs` does; the child has the watchdog of that file):
+  - H10 `a_native_loop_on_a_shared_runtime_abandons_the_thread_and_answers_each_call`: `turn_limit: 30 ms`, `shared_runtimes: 1`; call A waits at a gate; call B runs a native loop of the table of `native_loops.rs` whose class is `abandoned` (the test takes the first such row from the table and asserts that the table has one). The child prints one line for each fact: B is `Abandoned`; A is `Recreated("thread_abandoned")`; a call C ends `Ok`; `counts().abandoned == 1`; the capture has one `error` event `runtime_thread_abandoned`. The parent asserts the five lines. Mutation: no watchdog → the child never prints, and its watchdog ends it with status 3.
+- [ ] **Step 2: Run:** `CARGO_HOME=$HOME/code/vendor/cargo CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo test -p ferrobase-js --features test-support --test shared_pool --test shared_abandon` — Expected: a compile error (`Place` does not exist).
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run** `CARGO_HOME=$HOME/code/vendor/cargo CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo test -p ferrobase-js --features test-support` — Expected: all pass. Apply the mutations of H6 and H10 one time each; see each test fail; revert.
+- [ ] **Step 5: Measure the cost of a context for a call, with real bundles.** Write `crates/ferrobase-js/examples/context_load.rs`: `context_load <module file> <count>` starts one `RuntimeThread` with `RuntimeKind::Shared { calls: 1, turn_limit: 1 h, idle_contexts: 0 }` on the module file, registers nothing more, and runs `count` calls of the first job of the bundle, one after the other. A bundle with no job gets one: the example appends `jobs.define('context-load', () => {})` to a copy of the module text. It prints: the median and the 99th percentile of the microseconds from `begin` to `Ended`, for `idle_contexts: 0` and for `idle_contexts: 1`; and the resident memory of the process with 0, 64 and 256 calls that wait at a gate (three numbers, for the memory of one loaded context). Build the bundles with the release binary: `ferrobase build --app example --out <dir>` (the example app), and `ferrobase build` on a copy of `crates/ferrobase-build/tests/fixture-server-pure` (the fixture with a pure npm module). Run the example in a release build, 3 times for each bundle, `count` 10,000:
+
+  `CARGO_HOME=$HOME/code/vendor/cargo cargo run --release -p ferrobase-js --features test-support --example context_load -- <dir>/server/index.js 10000`
+
+  Write section 13 of the facts file: the machine, its load, the two bundles with their sizes in bytes, and for each bundle the median of the 3 runs of each number, with the lowest and the highest. State the limit: the example app's server code is small until plan 2, Task 8; that task runs the example again and adds its numbers. Write the line "What the task found" under risk 10 of spec section 21.
+- [ ] **Step 6: fmt, clippy, commit** `js: the shared runtimes of the pool, with places for calls and a watchdog; the cost of a context for a call`. The commit message body has the mutation results of Step 4.
+- [ ] **Step 7: OWNER STOP with the numbers of Step 5.** The owner decides the defaults of `idle_contexts` (`--shared-idle-contexts`) and of `shared_memory_bytes` (`--shared-runtime-memory-mb`). The task after this one starts when the owner answered; a change of a default is one edit of `PoolSettings::default()` and of spec section 13.
+
+### Task 12D: Server sessions: a write runtime for the write of a call on a shared runtime
+
+Spec sections 7.5 (server sessions), 8.2, 8.4 and 8.5.
+
+**Files:**
+- Create: `crates/ferrobase-js/tests/server_sessions.rs`
+- Modify: `crates/ferrobase-js/src/pool.rs`, `queue.rs`, `lease.rs`
+
+**Interfaces:**
+- Consumes: `Pool`, `Lease`, `PoolSettings::{server_sessions, queue_wait, queue_limit}`, `PoolCounts::{free_write, waiting_sessions, server_sessions, waiting_server_sessions}`, `needs_session` (Task 12); `ferrobase_data::{Op, HookTable, HookSession, HookCall, HookReply, HookError, TxServer, Busy, HookTimer}` (Task 7; `HookTable { guard, before, before_commit, after }`).
+- Produces:
+
+```rust
+/// What a write of server code needs a session for.
+#[derive(Debug, Clone, Copy)]
+pub enum SessionFor<'a> {
+    /// One record write: a session only when a client batch of these ops gets one.
+    Write(&'a [Op]),
+    /// An explicit transaction: a session when the bundle has a guard, a `before` hook or a `beforeCommit` hook.
+    Transaction,
+}
+impl Pool {
+    /// A write runtime for the guards and hooks of a write or a transaction that a call on a shared runtime makes.
+    /// `Ok(None)`: no hook can run, so no runtime is taken. It blocks until `until` at most (on the clock of the
+    /// pool's timer), and `queue_wait` at most.
+    pub fn server_session(self: &Arc<Self>, what: SessionFor<'_>, until: Instant) -> Result<Option<Lease>, Busy>;
+    /// A session with the table of the pool and no runtime, for a transaction when `server_session` gave `None`.
+    pub fn no_hooks_session(&self) -> Box<dyn HookSession>;
+}
+```
+
+**Test rules:** no assertion on an upper bound of elapsed time; no poll with a deadline; no sleep; a test waits on `wait_for_counts`, on a gate or on a result; a wait limit is a small setting with a runtime that a gate holds; a check that passes because a step did not run is a failed check.
+
+**Rules (spec 18.1: Q4, Q5, Q6):**
+- `SessionFor::Write(ops)` uses `needs_session` (the rule of `ServerCode::session`: one function for the two). `SessionFor::Transaction` needs a session when `HookTable::guard`, `before` or `before_commit` is not empty.
+- At most `server_sessions` leases of this kind are held at one time. One beyond that number waits, also when a write runtime is free.
+- One queue for client sessions and server sessions, in arrival order. A server session that waits for the cap has no position in the arrival order: it joins the order at the moment when one of its kind ends.
+- A waiting server session does not count in `queue_limit`.
+- The wait ends at the earlier of `until` and `queue_wait`: `Busy`. An `until` that is past gives `Busy` at once.
+- A lease of a server session is a `Lease` as each other: it runs a hook by its index, with nested calls. Its drop frees the runtime and one server session of the cap.
+- `no_hooks_session`: its `table()` is the pool's `HookTable`; its `call` returns `HookError::Failed("a session with no runtime got a hook call")`. It is used only when the table has no guard, no `before` hook and no `beforeCommit` hook, so `call` is never reached; a `debug_assert!` says so.
+- The caller blocks: Task 13 calls `server_session` on tokio's blocking pool.
+- **The lock order (spec 8.2):** a caller takes its server session before it sends a command to the writer, and never while its command holds the writer. This task gives the function; Task 13 holds the order, with test J17.
+
+- [ ] **Step 1: Write the failing tests** in `crates/ferrobase-js/tests/server_sessions.rs` (each bundle has one `before` hook on `notes/notes` that waits at a gate; `far()` is one hour ahead; "held" means that a client lease runs a hook that waits at a gate):
+  - V1 `a_write_of_a_collection_with_no_hook_takes_no_session`: ops on `notes/authors`: `Ok(None)`; the same ops with a bundle that has a `beforeCommit` hook: `Ok(Some(_))`; `SessionFor::Transaction` with a bundle of only an `after` hook: `Ok(None)`; `SessionFor::Transaction` with the `before` hook: `Ok(Some(_))`.
+  - V2 `at_most_server_sessions_write_runtimes_serve_calls_of_shared_runtimes`: `write_runtimes: 2`, `server_sessions: 1`. One server session is held. A second `server_session` on a thread waits (`wait_for_counts(|c| c.waiting_server_sessions == 1)`), while `counts().free_write == 1`. `pool.lease()` gets the free runtime at once. The test drops the first server session: the second gets its lease when the test drops the client lease (the test reads the grant on a channel after that drop).
+  - V3 `a_server_session_whose_end_is_past_is_busy_at_once`: the two runtimes held; `server_session(.., until = timer.now())` is `Busy`. The same with `queue_wait: 20 ms` and `until = far()`: `Busy`. The twin: with a free runtime and the same settings, `Ok(Some(_))`.
+  - V4 `client_sessions_and_server_sessions_get_a_runtime_in_arrival_order`: `write_runtimes: 1`, `server_sessions: 1`; the runtime is held; in this order, each seen in `counts()` before the next: a client `lease()`, a `server_session`, a client `lease()`. The grants come in that order as the test frees the runtime three times (each grant sends its number on a channel).
+  - V5 `waiting_server_sessions_do_not_count_in_the_queue_limit`: `queue_limit: 1`; the runtimes held; two server sessions wait; one client session waits; the next client session is `Busy` at once (the limit counts 1 client session, not 3). The twin: with `queue_limit: 2`, that client session waits (`waiting_sessions == 2`).
+  - V6 `a_server_session_runs_a_hook_by_its_index_on_its_write_runtime`: the bundle has `let count = 0` and a `before` hook that sets `record.title = String(++count)`. With `write_runtimes: 1`: a client lease runs the hook (the title is `1`), then a server session runs it (the title is `2`): the two kinds use the same runtime and the same function.
+- [ ] **Step 2: Run:** `CARGO_HOME=$HOME/code/vendor/cargo CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo test -p ferrobase-js --features test-support --test server_sessions` — Expected: a compile error (`SessionFor` does not exist).
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run** `CARGO_HOME=$HOME/code/vendor/cargo CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo test -p ferrobase-js --features test-support` — Expected: all pass.
+- [ ] **Step 5: fmt, clippy, commit** `js: a write or a transaction of a call on a shared runtime takes a write runtime for its hooks`.
 
 ### Task 13: The database primitive in JS, and the writer scope
 
 **Files:**
 - Create: `crates/ferrobase-js/src/primitives.rs`; `crates/ferrobase-js/tests/primitives.rs`
-- Modify: `crates/ferrobase-js/src/server_module.js`, `runtime.rs`, `lease.rs`, `pool.rs`; `crates/ferrobase-js/tests/pool.rs` (test P7 uses `db.update`)
+- Modify: `crates/ferrobase-js/src/server_module.js`, `engine.rs`, `lease.rs` (the lease loop parses the requests of a hook), `shared.rs` (the primitive server of `Place::run`), `pool.rs`; `crates/ferrobase-js/tests/pool.rs` (test P7 uses `db.update`), `tests/limits.rs` (test L8 uses `ctx.db`); `client/src/filter-core.ts` and `client/tests/filter.test.ts` (the JSON writer of a filter object, below)
 
 **Interfaces:**
-- Consumes: `Database::{get_record, find_records, check, sql, transaction, write_keyed_with}`, `TxHandle`, `TxRequest`, `TxReply`, `DbError`, `SqlValue` (Tasks 6 to 10); `ferrobase_data::condition_from_str` and `OrderTerm` (the reader of a `sub`); `Lease::nested`; `toFilterJson`, `filterAddress`, `isFilter` of `@ferrobase/client/filter` (the bundle brings them; `server_module.js` gets them through one registration hook: the filter module is not in `ferrobase-js`, so `db.find` accepts a filter object that has the brand method… see the rule below).
+- Consumes (each one read in the code, or produced by an earlier task of this stage):
+  - `Database::get_record(&Authority, &CollectionName, &RowId) -> Result<Option<Row>, QueryError>`; `Database::find_records(&Authority, &CollectionName, Option<&Expr>, &[OrderTerm], Option<usize>) -> Result<Vec<Row>, QueryError>`; `Database::check(&User, CheckOperation, &CollectionName, record: &Row, set: Option<&Row>) -> Result<bool, WriteError>`; `Database::stored_rows(&User, &[(CollectionName, RowId)]) -> Result<Vec<Option<Row>>, QueryError>` (it takes the user; a row that the user cannot read is `None`); `Database::sql(&self, origin: Origin, text: &str, params: &[SqlValue]) -> Result<Vec<SqlRow>, DbError>`; `Database::write_keyed_with(&self, authority: &Authority, origin: Origin, key: Option<&WriteKey>, ops: Vec<Op>, session: Option<Box<dyn HookSession>>) -> Result<Written, WriteError>`; `Database::transaction(&self, origin: Origin, session: Box<dyn HookSession>) -> Result<TxHandle, WriteError>` (the session is not optional; the function waits for "begun" with `started.recv()`, which has no time-out: the ledger's note); `TxHandle::request(&self, request: TxRequest) -> TxReply` (a dropped handle rolls the transaction back on the writer thread; a caller that went away before "begun" does too) (Tasks 6 to 10).
+  - `TxRequest::{Get, Find, Write, Check, Sql, Commit, Rollback}`, `TxReply`, `DbError { code, message, field, reason }`, `SqlValue`; `ferrobase_data::condition_from_str(text: &str) -> Result<Expr, String>` and `OrderTerm` (the reader of a `sub`).
+  - `QueryError::Stopped` with the code `server_busy` (Task 11W): a read outside a transaction can get it.
+  - `Pool::server_session(what: SessionFor<'_>, until: Instant) -> Result<Option<Lease>, Busy>`, `SessionFor`, `Pool::no_hooks_session() -> Box<dyn HookSession>` (Task 12D); `Place::run`, `Pool::run_for_tests`, `CallError` (Task 12C); the lease loop of `Lease::call` and `ServerCode::guard` (Task 12); `CallEvent::Request`, `RuntimeThread::answer`, the context object of a call (Task 12B). `Lease::nested` does not exist.
+  - `toFilterJson`, `filterAddress`, `isFilter` of the filter module of the client (Task 2: the implementation is in `client/src/filter-core.ts`; `client/src/filter.ts` exports the public names). The bundle brings the module; `server_module.js` cannot import it, so a filter object carries its JSON writer (the first rule below).
 - Produces: the JS API of spec 6.3 to 6.7 in `server_module.js`; in Rust:
 
 ```rust
-/// One request of a primitive, as the JS half sends it (JSON text), and its answer.
-pub(crate) fn serve_primitive(scope: &CallScope, request: &str) -> impl Future<Output = String>;
-/// Where a call is, for the writer scope (spec 8.6).
-pub(crate) enum CallScope { Load, InTransaction { requests: /* to the lease loop or to a TxHandle */ }, Outside { database: Arc<Database>, lease: Lease, origin: Origin } }
+/// Where a call is, for the route of its requests and for the writer scope (spec 8.6). It is a state of one call.
+pub(crate) enum CallScope {
+    /// A guard: `ctx.db` reads as the caller, through the lease loop.
+    Guard,
+    /// A `before` or `beforeCommit` hook: `ctx.db` goes to the lease loop, which serves it on the write's transaction.
+    Hook,
+    /// A call on a shared runtime, outside a transaction.
+    Outside,
+    /// The same call inside its `db.transaction`: a request on `tx` goes to the handle.
+    InTransaction { tx: TxHandle },
+}
+/// What the primitives of a call on a shared runtime use.
+pub(crate) struct Outside { pub database: Arc<Database>, pub pool: Arc<Pool>, pub origin: Origin, /** The end of the call, on the clock of the pool's timer. */ pub ends: Instant }
+/// Serves one request of a call on a shared runtime, and changes `scope` at the begin and the end of a transaction.
+/// The answer is the JSON text for the JS half.
+pub(crate) async fn serve_outside(scope: &mut CallScope, outside: &Outside, request: &str) -> String;
+/// Turns one request of a guard or a hook into a `TxRequest`, or gives the refusal as the answer text.
+pub(crate) fn hook_request(scope: &CallScope, request: &str) -> Result<TxRequest, String>;
 ```
 
+**Test rules:** no assertion on an upper bound of elapsed time; no poll with a deadline; no sleep; a test waits on a result, on a gate, or on `wait_for_counts`; a wait limit is a small setting with a runtime or a writer that a gate holds; `HANG_GUARD` is a failure path only; a check that passes because a step did not run is a failed check.
+
 **Rules:**
-- **How the filter builder meets the module.** `server_module.js` cannot import `@ferrobase/client/filter`. A filter object carries its JSON writer: Task 2's `made()` gives each expression a non-enumerable, frozen method under the registered symbol `Symbol.for('ferrobase.filter')` that returns `{ json, address }` (it calls `toFilterJson` and `filterAddress`). `db.find` calls that method when `where` has it; else `where` must be a plain object and is sent as it is. Add this to `client/src/filter.ts` in this task, with a vitest test (`F7 a filter carries its JSON writer under Symbol.for('ferrobase.filter')`). A `where` whose address differs from the collection of the call is `invalid_expression`, thrown before any request.
+- **How the filter builder meets the module.** `server_module.js` cannot import `@ferrobase/client/filter`. A filter object carries its JSON writer: Task 2's `made()` gives each expression a non-enumerable, frozen method under the registered symbol `Symbol.for('ferrobase.filter')` that returns `{ json, address }` (it calls `toFilterJson` and `filterAddress`). `db.find` calls that method when `where` has it; else `where` must be a plain object and is sent as it is. Add this to `client/src/filter-core.ts` in this task, with a vitest test (`F7 a filter carries its JSON writer under Symbol.for('ferrobase.filter')`). A `where` whose address differs from the collection of the call is `invalid_expression`, thrown before any request.
 - A request is one JSON text: `{ op, authority, collection, … }`. Rust parses `where` with `condition_from_str` (the reader of a `sub`: each value is a bound parameter, and a null literal and `_user` are refused with `invalid_expression`), `orderBy` with the deserializer of `OrderTerm`, and the collection with `CollectionName::parse`.
 - `db.get/find/create/update/delete/batch`, `db.as(user)` (the same six, with `Authority::User`; no `sql`, no `transaction`), `db.transaction(run)`, `db.sql` (a tagged template only: `strings` must be a frozen array with a `raw` property, else a `TypeError`; the text is `strings.join` with `?1`, `?2`, … markers; a value is `null`, a boolean, a number, a string, or an array or plain object, which is sent as its JSON text), `can`, `authorize`, `reject(code, message, { field })` (returns a `FerrobaseError` with `code: 'rejected'`, `reason: code`; a `code` that is not `snake_case` is a `TypeError`), `newId()` (Rust makes the ULID: add `ferrobase_data::names::new_ulid(now_ms, random)` with the encoding of `client/src/id.ts`, and a test that `is_ulid` accepts it and that two ids of one millisecond go up).
 - `db.create` fills `id` with `newId()` when the record has none. `db.update` of a missing record is `not_found`. `db.batch` maps `{ create, record }`, `{ update, id, set }`, `{ delete, id }` to `Op` values, in order, in one `Write` request, and returns nothing.
 - `user` must be an object with a string `id` and a string `role`, else a `TypeError` (D6).
-- **Routing.** In a `before` or `beforeCommit` hook, `ctx.db` sends each request to the lease loop, which serves it on the write's transaction. In a guard, `ctx.db` has `get` and `find` only, as the user. Outside a transaction (an `after` hook and a job of plan 2; in this plan a test-only top-level call `Pool::run_for_tests(source_index)`), `db` calls the attached `Database` on tokio's blocking pool; a record write there is `Database::write_keyed_with(authority, origin, None, ops, Some(Box::new(lease.nested())))`, and for `db.as(user)` the guards run first through `Pool::guard` with `Database::stored_rows(user, ids)` for `old` (pass the user of `db.as(user)`: a row that the user cannot read is `None`). `db.transaction(run)` is `Database::transaction(origin, Box::new(lease.nested()))`; `tx` sends to the `TxHandle`; the callback's result is the result; a throw sends `Rollback` and is thrown again; a `tx` call after the end throws `transaction_closed`.
-- **The writer scope (spec 8.6).** While a transaction of the call is open, the global `db`, `fetch` and the timers throw `unavailable_here` before they do anything, with a message that names the primitive and the reason (`db is not available while a transaction is open: use ctx.db or tx; the call holds the single writer`). `can`, `authorize`, `log`, `reject`, `newId` and the filter functions work; `can` and `authorize` read the transaction (`TxRequest::Check`). `jobs.enqueue` throws `unavailable_here` in this plan (D1).
+- **Routing in a guard and a hook (a write runtime).** In a `before` or `beforeCommit` hook, `ctx.db` sends each request to the lease loop (`hook_request`), which serves it on the write's transaction. In a guard, `ctx.db` has `get` and `find` only, as the user; the lease loop gives them to the `reader_server` of Task 12.
+- **Routing outside a transaction (a shared runtime: an `after` hook and a job of plan 2; in this plan `Pool::run_for_tests`).** `serve_outside` serves each request:
+  - A read (`get`, `find`, a read-only `sql`, `can`, `authorize`) calls the attached `Database` on tokio's blocking pool. A `QueryError::Stopped` gives the JS a `FerrobaseError` with the code `server_busy`.
+  - A record write: on the blocking pool, `pool.server_session(SessionFor::Write(&ops), outside.ends)`. `Busy` → the JS gets a `FerrobaseError` with the code `server_busy` and the message `no write runtime was free in time for the hooks of this write`. With a session and `db.as(user)`: the guards run first through `ServerCode::guard(&mut session, user, &ops, &old)`, with `old` from `Database::stored_rows(user, ids)` (pass the user of `db.as(user)`: a row that the user cannot read is `None`). Then `Database::write_keyed_with(&authority, origin, None, ops, session)`, where `session` is `Some(Box::new(lease))` or `None`.
+- **`db.transaction(run)` (spec 8.5; the lock order of spec 8.2).** In this order: (1) on the blocking pool, `pool.server_session(SessionFor::Transaction, outside.ends)`; for `Ok(None)`, `pool.no_hooks_session()`; `Busy` → `server_busy` in JS. (2) `Database::transaction(origin, session)` in a `spawn_blocking` closure whose result is the `TxHandle`. The call awaits the closure until `outside.ends` at most. When the end of the call comes first, the call ends as a time-out and does not wait longer; the closure still gets its `TxHandle` when the writer reaches the command, and it drops the handle at once (the closure sees a flag "the call ended"), so the writer rolls the transaction back. This bounds the wait for "begun", which `tx.rs` does not bound (the ledger's note for Task 12). (3) The scope becomes `InTransaction { tx }`. (4) `run(tx)`: each `tx` call sends a `TxRequest` to the handle on the blocking pool. (5) The callback's result → `Commit`; a throw → `Rollback`, and the throw is thrown again. The scope becomes `Outside`. A `tx` call after the end throws `transaction_closed`. The session is never taken after step 2: a session that is taken while the command holds the writer can deadlock the pool (spec 8.2).
+- **A call that ends** (any `CallEnd`, also `Recreated`) drops its `CallScope`: an open `TxHandle` is dropped, and the writer rolls the transaction back.
+- **The writer scope (spec 8.6) is a state of the call**, not of the runtime. With the scope `Hook` or `InTransaction`, a request of the global `db`, of `fetch` or of a timer is refused in Rust with `unavailable_here` before anything runs. Another call on the same shared runtime has its own scope. While a transaction of the call is open, the global `db`, `fetch` and the timers throw `unavailable_here` before they do anything, with a message that names the primitive and the reason (`db is not available while a transaction is open: use ctx.db or tx; the call holds the single writer`). `can`, `authorize`, `log`, `reject`, `newId` and the filter functions work; `can` and `authorize` read the transaction (`TxRequest::Check`). `jobs.enqueue` throws `unavailable_here` in this plan (D1).
 - **The record across the border.** A record goes to JS with `JSON.parse` and comes back with a strict writer in `server_module.js`: a value that is `undefined`, a function, a symbol, a `bigint`, a number that is not finite, or an object that is not a plain object or an array (a `Date`, a `Map`) throws a `FerrobaseError` `invalid_row` with `field`. The data core then runs `check_types` as for a client's row; an integer outside ±(2^53 − 1) is `invalid_row` with `field` there.
 - `authorize` throws a `FerrobaseError` with the code `rule_denied` and the message `this write is not permitted`.
 - Each error of a database call is a `FerrobaseError` with the code of `DbError`.
@@ -1187,9 +1812,9 @@ pub(crate) enum CallScope { Load, InTransaction { requests: /* to the lease loop
   - J2 `db_as_user_obeys_the_rules_in_a_hook` — `ctx.db.as(ctx.user).find(…)` gives only bob's rows; `ctx.db.as(ctx.user).update(alices note)` throws `rule_denied`; the hook's uncaught error gives the client `rule_denied` with the fixed message.
   - J3 `can_and_authorize_agree_with_db_as_user` (a fixed table of 6 cases; the property test is Task 15).
   - J4 `sql_takes_only_a_template_and_binds_each_value` — `db.sql('SELECT 1')` and `db.sql(['SELECT ', ''], 1)` throw a `TypeError`; a template with the value `"'; DROP TABLE notes_notes; --"` returns it as a value; an array value works with `json_each`; `db.as(user).sql` is `undefined`, and a call of it throws.
-  - J5 `a_transaction_commits_its_result_and_rolls_back_on_a_throw` (through `Pool::run_for_tests`); `a_tx_call_after_the_end_throws_transaction_closed`.
+  - J5 `a_transaction_commits_its_result_and_rolls_back_on_a_throw` (a job through `Pool::run_for_tests`: it runs on a shared runtime, and its `db.transaction` takes a server session); `a_tx_call_after_the_end_throws_transaction_closed`; `a_transaction_of_a_bundle_with_no_hook_takes_no_write_runtime` (each write runtime held by a gate; the job's `db.transaction` commits).
   - J6 `reject_gives_the_client_code_reason_message_and_field`.
-  - J7 `the_writer_scope_refuses_the_global_db_fetch_and_the_timers` — in a `before` hook, in a `beforeCommit` hook and in a `db.transaction` callback: each of `db.get`, `fetch`, `setTimeout` throws `unavailable_here` with the primitive's name in the message; `can`, `authorize`, `newId`, `log.info` and `eq(…)` work. The test asserts 3 × 3 refusals from a list that the hook returns.
+  - J7 `the_writer_scope_refuses_the_global_db_fetch_and_the_timers` — in a `before` hook, in a `beforeCommit` hook and in a `db.transaction` callback (the third in a job through `Pool::run_for_tests`): each of `db.get`, `fetch`, `setTimeout` throws `unavailable_here` with the primitive's name in the message; `can`, `authorize`, `newId`, `log.info` and `eq(…)` work. The test asserts 3 × 3 refusals from a list that the hook returns.
   - J8 `a_filter_of_another_collection_and_a_null_literal_are_refused_with_invalid_expression` — the two forms (the builder, bundled by hand in the test as a small module with the `Symbol.for` method; and the JSON form `{ author: { _eq: null } }`), with full authority and with `db.as(user)`; the message has the hint `use isNull(x), or not(isNull(x))`.
   - J9 (Review Focus 2) `a_before_hook_that_returns_the_record_is_a_server_error`: `hooks.before('notes/notes', 'create', ({ record }) => ({ ...record, title: 'x' }))` → the write fails with the code `server_error` and the fixed message; no row is stored; one `error` event whose text holds `change record in place`.
   - J10 (Review Focus 3) `a_value_that_cannot_be_stored_is_invalid_row_with_its_field`: four hooks that set `record.title` to `undefined`, `NaN`, `new Date()`, and `record.count = 2 ** 53 + 1`; each write fails with `invalid_row` and `field` (`title`, `title`, `title`, `count`); after each, `db.get_record` gives no row. Mutation: `JSON.stringify` in the place of the strict writer → `undefined` drops the key and the row is stored with the old title.
@@ -1197,10 +1822,21 @@ pub(crate) enum CallScope { Load, InTransaction { requests: /* to the lease loop
   - J12 (Review Focus 5) `a_read_in_a_hook_sees_the_batch_so_far_and_not_its_own_record`: a batch of two inserts; the hook stores `(await ctx.db.find('notes/notes')).length` in `record.count`; the stored counts are 0 and 1.
   - J13 `new_id_is_a_ulid` and `db_create_fills_the_id`.
   - J14 `a_wrong_argument_type_is_a_type_error_that_names_the_primitive` (D6).
-- [ ] **Step 2: Run:** `CARGO_HOME=$HOME/code/vendor/cargo cargo test -p ferrobase-js --test primitives` — Expected: FAIL (`db.get` throws `unavailable_here`).
+
+  The tests of the hybrid (each job runs through `Pool::run_for_tests`, on a thread of the test's tokio runtime, so that the test can open gates while the job runs):
+  - J7b `two_calls_on_one_shared_runtime_have_each_their_own_writer_scope`: `shared_runtimes: 1`. Job A opens `db.transaction`, writes a note and waits at a gate inside the callback. Job B does `await db.get('notes/notes', id)` with the global `db` and returns `'read'`. B's result comes while A's gate is closed. The test opens the gate; A commits. Inside its callback, A also calls the global `db.get` in a `try` and returns the code: `unavailable_here`. Mutation: the scope is a state of the runtime → B gets `unavailable_here`.
+  - J15 `a_hooked_write_of_a_job_runs_its_hooks_on_a_write_runtime`: the bundle has `let seen = 'fresh'`, a `before` hook on `notes/notes` that waits at a gate and sets `record.title = seen`, and a job that sets `seen = 'job'` and then creates a note. The test waits on `wait_for_counts(|c| c.server_sessions == 1)`, and opens the gate. The stored title is `fresh`. Mutation: the hook runs in the context of the job → the title is `job`.
+  - J16 `a_write_with_no_hooked_collection_takes_no_write_runtime`: each write runtime is held by a gate (a client lease in a hook); a job creates a `notes/authors` row (no hook on it, and no `beforeCommit` hook in the bundle): the job ends `Ok` and the row is stored, while `counts().free_write == 0`.
+  - J17 `a_transaction_of_a_job_takes_its_write_runtime_before_the_writer` (the lock order, spec 8.2): `write_runtimes: 2`, `server_sessions: 1`. Job T opens `db.transaction` and waits at a gate inside it: it holds the writer and one write runtime. Two client writes of `notes/notes` are sent, each on its own thread: `wait_for_counts(|c| c.free_write == 0 && c.waiting_sessions == 1)` (one holds the second runtime and waits for the writer; one waits in the queue). The test opens the gate; T creates a note in its transaction (the hook runs on T's write runtime) and commits; then the two client writes commit. Assert the three results and that the `seq` of T is below the two others. Mutation: the session of the transaction is taken at its first hook call → the two client writes hold the two runtimes, T waits for a runtime while it holds the writer, and T ends with `server_busy` or `hook_timeout`.
+  - J18 `no_write_runtime_in_time_throws_server_busy_in_the_job`: each write runtime is held by a gate that the test opens only after the result; `queue_wait: 20 ms`; the job does `try { await db.create('notes/notes', …) } catch (e) { return e.code }`: `server_busy`. No row is stored. The twin: with a free write runtime and the same setting, the job returns the id of the stored note.
+  - J19 `a_recreation_rolls_back_the_open_transaction_of_a_job_and_the_writer_goes_on`: `shared_runtimes: 1`, `shared_memory_bytes: 16 MiB`. Job A opens `db.transaction`, creates note `n1` and waits at a gate. Job B fills memory. B is `OutOfMemory`, A is `Recreated("out_of_memory")`. A client write of note `n2` commits (its result is the event). `n1` is absent. Mutation: the `TxHandle` outlives its call → the client write waits for the 1 s of `db.transaction`, and the log has the `hook_timeout` event of the transaction; the test asserts that this event is absent.
+  - J20 `the_guards_of_a_db_as_user_write_of_a_job_run_before_its_transaction`: a guard on `notes/notes` rejects a title `no`, and for an update it rejects with `old === null ? 'none' : 'some'` as its reason. A job does `db.as(user).create(…)` with the title `no`: the code is `rejected`; no row. A job updates a note that the user can read: the reason is `some`; one that the user cannot read: `none`.
+  - J21 `a_transaction_that_waits_for_the_writer_ends_with_its_call`: a client write holds the writer in a hook at a gate; a job with `call_limit: 30 ms` calls `db.transaction`: the job ends `Timeout(TimeoutOf::Call)`. The test opens the gate; the client write commits; a second client write commits, and its `seq` is the first `seq` plus 1 (the transaction that the job left made no commit). `counts().server_sessions` goes back to 0 (`wait_for_counts`).
+  - J22 `a_read_that_the_writer_stopped_throws_server_busy_in_the_job`: the database has `wal_ceiling: 1 MiB`; a job runs a read-only `db.sql` with the recursive statement of Task 11W's Step 1 in a `try` and returns the code; the test commits rows as in test C3 of Task 11W: the code is `server_busy`.
+- [ ] **Step 2: Run:** `CARGO_HOME=$HOME/code/vendor/cargo CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo test -p ferrobase-js --features test-support --test primitives` — Expected: FAIL (`db.get` throws `unavailable_here`).
 - [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run** `CARGO_HOME=$HOME/code/vendor/cargo cargo test -p ferrobase-js -p ferrobase-data` and `cd client && pnpm exec vitest run tests/filter.test.ts` — Expected: all pass.
-- [ ] **Step 5: fmt, clippy, commit** `js: the database primitive, the authority checks and the writer scope`.
+- [ ] **Step 4: Run** `CARGO_HOME=$HOME/code/vendor/cargo CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo test -p ferrobase-js -p ferrobase-data --features ferrobase-js/test-support` and `cd client && pnpm exec vitest run tests/filter.test.ts` — Expected: all pass. Apply the mutations of J7b, J10, J15, J17 and J19 one time each; see each test fail; revert. Write the results in the commit message body.
+- [ ] **Step 5: fmt, clippy, commit** `js: the database primitive, the authority checks and the writer scope of a call`.
 
 ---
 
@@ -1215,7 +1851,8 @@ pub(crate) enum CallScope { Load, InTransaction { requests: /* to the lease loop
 - Delete: `crates/ferrobase/src/hooks.rs`, `crates/ferrobase-build/src/server_bundle.rs` (its `package_dirs` moves to where `schema_bundle.rs` needs it), `crates/ferrobase-build/tests/build.rs`'s tests of `defineHooks`, `crates/ferrobase-js/tests/hooks.rs`, `hook_rows.rs`, `example/packages/notes/server.ts`, `example/ferrobase-server.d.ts`; in the data core `Hooks`, `NoHooks`, `HooksFactory`, `Options::hooks`, `run_hook`, `WriteError::HookRejected`, `HookPanicked`; in `ferrobase-js` `HookRuntime`, `GLUE`, `HOOK_KEYS`
 
 **Interfaces:**
-- Consumes: `Pool`, `ServerCode`, `NoServerCode`, `Database::write_keyed_with`, `Database::stored_rows`, `Origin`, `WriteError::{field, reason}`, `build_server_module`, `load_build`.
+- Consumes: `Pool::{start, attach, registrations}`, `PoolSettings::{write_runtimes, shared_runtimes, queue_limit}`, `PoolCounts` (Task 12; the shared runtimes of Task 12C start with the pool); `ServerCode::{session, guard}`, `NoServerCode`, `Busy`; `Database::write_keyed_with(&Authority, Origin, Option<&WriteKey>, Vec<Op>, Option<Box<dyn HookSession>>) -> Result<Written, WriteError>`; `Database::stored_rows(&User, &[(CollectionName, RowId)]) -> Result<Vec<Option<Row>>, QueryError>` (it takes the user); `Written { seq, records }` (`records` is empty for a replayed key); `WriteError::{field(), reason()}` and `WriteError::Taken { collection, fields }` (`field()` gives the field of a one-field index); `QueryError::Stopped`, `Database::close`, `Options::{durability, wal_ceiling}` (Task 11W); `Origin`; `build_server_module`, `load_build`. The sync server reaches a write runtime only through `ServerCode::session`: it names no kind of runtime, no `Lease` and no `Place`.
+- **Test rules:** no assertion on an upper bound of elapsed time; no poll with a deadline; no sleep; a test waits on a frame, on a gate, or on `wait_for_counts`; a check that passes because a step did not run is a failed check.
 - Produces:
 
 ```rust
@@ -1230,13 +1867,16 @@ pub async fn start_with_server_code(schema_json: &str, code: Arc<dyn ServerCode>
 pub async fn start_with_pool(schema_json: &str, bundle: &str, settings: PoolSettings) -> (TestServer, Arc<Pool>);   // behind the feature `test-support`, which gets `dep:ferrobase-js`
 ```
 
-- Client: `PROTOCOL_VERSION = 6`; `FerrobaseError` gets `readonly field?: string` and `readonly reason?: string`; `ServerErrorCode` loses `hook_rejected` and gets `rejected`, `server_error`, `server_busy`.
+- Client: `PROTOCOL_VERSION = 6`; `FerrobaseError` gets `readonly field?: string` and `readonly reason?: string`; `ServerErrorCode` loses `hook_rejected` and gets `rejected`, `server_error`, `server_busy` (`server_busy` is in the type already when Task 11W added it for a stopped read: then this task adds only the two others).
 
 **Rules:**
 - `Connection::write` (spec 8.4): make the request id (a ULID, `new_ulid`) and record it on the `write` span as `request_id`; `code.session(&ops)` inside `blocking` (it can wait); `Busy` → `server_busy`, not stored. With a session: read `old` with `Database::stored_rows(user, ids)` (pass the connection's user: a row that the user cannot read is `None`) for the update and delete ops (an id that an earlier op of the batch inserts gives `None`); `code.guard(…)`; a rejection ends the batch here and is stored with the write key (run `write_keyed_with` with the stored refusal: add `Database::store_refusal_for(user, key, ops, &error)` that stores a decided refusal under the key with the payload hash, so that the same key gives the same answer with no guard call; and before the guards, look the key up with `Database::stored_answer(user, key, &ops)`, which gives the stored answer of a repeat). Then `write_keyed_with(Authority::User(user), origin, Some(&key), ops, session)`.
-- The lock order is runtime, then writer: the session is taken before `write_keyed_with` sends the command.
+- The lock order is a write runtime, then the writer: the session is taken before `write_keyed_with` sends the command.
+- **A stopped read (Task 11W).** When `Database::stored_rows` gives `QueryError::Stopped`, the write fails with `server_busy`, which is not stored with the key.
+- **A repeat of a keyed write (the ledger's note).** A replayed key gives `Written { records: [] }`: the key stores only the number. `Connection::write` must not read a record from a replay, and it runs no guard and no hook for it.
+- **`field` of a unique conflict (the ledger's note for protocol 6).** `ErrorBody::of` puts `field` for `WriteError::Taken` when `WriteError::field()` gives one (an index on one field); for an index on several fields it puts none.
 - The wire (spec 14.2): the table of the spec, row by row. `ErrorBody::of`: `server_error` and `hook_timeout` and `server_busy` have their fixed messages; `rejected` has the app's message, `reason` and `field`; `invalid_row` has `field` when one field is at fault; an uncaught forbidden error is `rule_denied` with `this write is not permitted`. The full error of a server error is one `error` event in the `write` span, with `request_id`.
-- `serve`: `load_build` gives the `Bundle`; `Pool::start(bundle, schema, PoolSettings::default())` before the database opens and before a migration runs (a bundle that fails stops the start, as today); `Options` has no `hooks`; `pool.attach(database)`; `hub.attach_server_code(pool)`. `ferrobase build` loads the built module one time with `Pool::start` and a pool of size 2 (the check of `registration_differs` needs two) to check it, and drops the pool.
+- `serve`: `load_build` gives the `Bundle`; `Pool::start(bundle, schema, PoolSettings::default())` before the database opens and before a migration runs (a bundle that fails stops the start, as today); `Options` has no `hooks`; `pool.attach(database)`; `hub.attach_server_code(pool)`. `Pool::start` starts the two kinds of runtime. The orderly stop of Task 11W stays: on a signal, `serve` closes the database; it does not wait for a call of the pool. `ferrobase build` loads the built module one time with `Pool::start` and `PoolSettings { write_runtimes: 1, shared_runtimes: 1, ..PoolSettings::default() }` (two loads, so the check of `registration_differs` has two tables) to check it, and drops the pool.
 - `example/server/index.ts` is the smallest port of the old hook, so that the e2e suite is green at this commit; plan 2 gives the example its real server code:
 
 ```ts
@@ -1281,21 +1921,23 @@ async fn a_rejection_has_the_shape_of_a_validation_error_and_a_throw_has_no_deta
 }
 ```
 
-  - `a_stored_rejection_answers_a_repeat_with_no_hook_call` (the bundle counts its calls in a module variable and puts the count in the message: the repeat has the same message, so the hook did not run); the same for a guard's rejection.
-  - `a_server_error_a_timeout_and_busy_are_not_stored` — the same key after each runs again (the count in the message goes up).
+  - `a_stored_rejection_answers_a_repeat_with_no_hook_call` (`write_runtimes: 1`, so that each hook call is on one runtime; the bundle counts its calls in a module variable and puts the count in the message: the repeat has the same message; then a write with a new key is rejected with the next count, which proves that a second run changes the message); the same for a guard's rejection.
+  - `a_server_error_a_timeout_and_busy_are_not_stored` — the hook logs one event `ran` at its start (`log.info`), and the test counts these events in its capture: a time-out recreates the runtime, so a module variable cannot count the runs. After each of the three refusals, the same key again gives the same code, and the count of `ran` events went up by 1 for the server error and for the time-out (for `server_busy` no hook runs: the test asserts that the write got a session at its repeat, with the runtimes free again, and committed).
   - `a_guard_runs_before_the_row_rule` — bob updates alice's note: the guard's rejection comes, not `rule_denied`.
   - `a_guard_gets_old_and_null_for_a_row_that_the_batch_makes`.
-  - `a_batch_with_no_hooked_collection_takes_no_runtime` — with each runtime held by a gate, a write to `notes/authors` (no hook, and the bundle has no `beforeCommit` hook) commits.
-  - `back_pressure` (spec 16.2): `size: 2`, `queue_limit: 1`; a gate holds one transaction in a `before` hook; 2 write sessions hold the 2 runtimes (one in the hook, one waits for the writer); the third waits in the queue; the fourth gets `server_busy` at once; a write with no hook commits after the gate opens; `_writes` holds no row with the code `server_busy` (read with `with_writer`).
+  - `a_batch_with_no_hooked_collection_takes_no_runtime` — with each write runtime held by a gate, a write to `notes/authors` (no hook, and the bundle has no `beforeCommit` hook) commits.
+  - `back_pressure` (spec 16.2): `write_runtimes: 2`, `queue_limit: 1`; a gate holds one transaction in a `before` hook; 2 write sessions hold the 2 write runtimes (one in the hook, one waits for the writer); the third waits in the queue (`wait_for_counts(|c| c.waiting_sessions == 1)`); the fourth gets `server_busy` at once; a write with no hook commits after the gate opens; `_writes` holds no row with the code `server_busy` (read with `with_writer`).
+  - `a_repeat_of_a_keyed_write_answers_with_no_records_and_no_hook_call`: `write_runtimes: 1`; a keyed insert whose hook counts its calls in a module variable and writes the count into the title; the same frame again: `ok` with the same `seq`; the stored title is still `1`; a third write with a new key gets the title `2` (the hook did not run for the repeat).
+  - `a_unique_conflict_of_one_field_names_its_field`: a schema with a unique index on one field and one on two fields; a second insert with a taken value of the first gets `conflict` with `field`; of the second, `conflict` with no `field`, and a message that lists the two fields.
   - `an_older_client_gets_unsupported_protocol` (`Client::connect_with_protocol(port, "alice", 5)`).
   - `invalid_row_names_its_field`.
   - A source test, `the_thin_slices_hook_path_is_gone`: none of `HooksFactory`, `NoHooks`, `HookRuntime`, `defineHooks`, `__ferrobaseHooks`, `hook_rejected`, `HookPanicked` is in a `.rs`, `.ts` or `.js` file under `crates/`, `client/src`, `example/` (walk the tree; assert that the walk saw more than 100 files; `docs/` is not walked).
   - Client (`client/tests/protocol.test.ts`): a `writeResult` with `field` and `reason` gives a `FerrobaseError` with them; `write-retry.test.ts`: `server_busy`, `hook_timeout` and `server_error` are sent again with the same key, and `rejected` is not (read the file first: follow the list of codes that it retries today).
-- [ ] **Step 2: Run:** `CARGO_HOME=$HOME/code/vendor/cargo cargo test -p ferrobase-sync --test hooks` — Expected: compile error (`start_with_pool` does not exist).
+- [ ] **Step 2: Run:** `CARGO_HOME=$HOME/code/vendor/cargo CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo test -p ferrobase-sync --features test-support --test hooks` — Expected: a compile error (`start_with_pool` does not exist).
 - [ ] **Step 3: Implement**, in this order: `protocol.rs` and the client; `Hub::attach_server_code` and `Connection::write`; `test_support`; `serve` and `build_command`; the example; then the deletions, with the mechanical change of each `start(…)` call.
 - [ ] **Step 4: Run all suites.**
 
-Run: `CARGO_HOME=$HOME/code/vendor/cargo cargo test --workspace`; `CARGO_HOME=$HOME/code/vendor/cargo cargo build --release -p ferrobase`; `cd client && pnpm exec vitest run && pnpm exec tsc --noEmit`; `cd example && pnpm exec tsc --noEmit`; `cd e2e && FERROBASE_E2E_PORT=4300 pnpm exec playwright test`
+Run: `CARGO_HOME=$HOME/code/vendor/cargo CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo test --workspace`; `CARGO_HOME=$HOME/code/vendor/cargo cargo build --release -p ferrobase`; `cd client && pnpm exec vitest run && pnpm exec tsc --noEmit`; `cd example && pnpm exec tsc --noEmit`; `cd e2e && FERROBASE_E2E_PORT=4300 pnpm exec playwright test`
 Expected: all pass. The e2e test of the empty title reads the new message `A note needs a title`.
 - [ ] **Step 5: fmt, clippy, commit** `sync: client writes run guards and hooks on the pool; protocol 6; the thin slice's hook runtime is removed`.
 
@@ -1314,11 +1956,12 @@ Expected: all pass. The e2e test of the empty title reads the new message `A not
 **Rules of the test:**
 - One compiled schema for each case: a collection `items` with three scalar fields, one nullable relation to `users`, a `secret` field with a field read rule and a field write rule, and row rules (`read`, `create`, `update`, `delete`) that the generator draws from: owner equals the user, a role test, a comparison of two fields, `isNull`, `not`, `and`/`or` of these, a missing rule, and one `exists` on a `members` collection. The generator of `expr_differential.rs` makes the trees; the schema JSON is made from the tree with `write_condition`.
 - Users: three, with the roles `member`, `member`, `admin`. Rows: 0 to 6, seeded with full authority.
-- The server bundle is one fixed module for all cases (the schema changes, the code does not). It registers one job-like test entry through `Pool::run_for_tests`: a function that takes `{ user, operation, id, record, set, filter }` and returns `{ find, get, write, can }`: `find` is the ids and the full records of `db.as(user).find('app/items', { where: filter })`; `get` is `db.as(user).get`; `can` is `await can(user, operation, 'app/items', record, set)`; `write` is `'ok'` or the error code of `db.as(user).create/update/delete`, run inside `db.transaction` that the function then rolls back by a throw, so that the state is the same for the client's turn.
+- **Test rules:** no assertion on an upper bound of elapsed time; no poll with a deadline; no sleep; a test waits on a frame or on the result of `Pool::run_for_tests`; a check that passes because a step did not run is a failed check (the tally below).
+- The server bundle is one fixed module for all cases (the schema changes, the code does not). It defines one job, `check`, which the test runs with `Pool::run_for_tests("check", input) -> Result<String, CallError>` (Task 12C). The job runs on a shared runtime; its `db.transaction` takes a server session when the bundle has a hook (Tasks 12D and 13; the owner permits `db.transaction` there: spec 18.1, Q3). The bundle also has one guard on `app/items` that rejects a `create` whose `note` field is the text `guarded`, so that the guards of a `db.as(user)` write outside a transaction are in the comparison. The job's function takes its payload `{ user, operation, id, record, set, filter }` and returns `{ find, get, write, can }`: `find` is the ids and the full records of `db.as(user).find('app/items', { where: filter })`; `get` is `db.as(user).get`; `can` is `await can(user, operation, 'app/items', record, set)`; `write` is `'ok'` or the error code of `db.as(user).create/update/delete`, run inside `db.transaction` that the function then rolls back by a throw, so that the state is the same for the client's turn.
 - For each case and each user: (1) the client subscribes with the same `where` and gets a snapshot: its rows equal `find` (the same ids, the same fields, the same values: a hidden field is absent in both); (2) the client sends the same op as a `write` frame: `ok` or its error code equals `write`; (3) `can` is true exactly when the two writes passed, for the ops whose only possible refusal is a rule (the generator makes type-valid rows with existing relation targets; a case that fails with a code other than `rule_denied` on the two sides is counted and must agree on the code); (4) `can(user, 'read', …)` is true exactly when the row is in the client's snapshot with an empty filter.
 - 256 cases in CI (`PROPTEST_CASES` is not read: the count is in the test). The test counts, over all cases, the ops that passed and the ops that were denied, for each of the three operations, and asserts that each of the six counts is above 0: a generator that only denies proves nothing.
 - A failure prints the schema JSON, the rows, the user, the op and the two results. A regression file is committed.
-- Mutation that must make it fail (name it in the test's doc comment; the implementer applies each one time by hand, sees the failure, and reverts): (a) `authorize_update` skips the check on the merged row; (b) `find_on` passes `Authority::Full` for a user; (c) `check_on` returns `true` for a missing rule; (d) `project_row` hides no field for `Authority::User`.
+- Mutation that must make it fail (name it in the test's doc comment; the implementer applies each one time by hand, sees the failure, and reverts): (a) `authorize_update` skips the check on the merged row; (b) `find_on` passes `Authority::Full` for a user; (c) `check_on` returns `true` for a missing rule; (d) `project_row` hides no field for `Authority::User`; (e) `serve_outside` does not call `ServerCode::guard` for a `db.as(user)` write outside a transaction → the server side passes a write that the client side gets `rejected`. For (e) the job has a second mode: with `outside: true` in its payload it runs the write with no `db.transaction` (the test then removes the row with a full-authority write), and the generator makes that mode and the `guarded` text in some cases; the tally counts the cases where the guard rejected, and asserts that the count is above 0.
 
 - [ ] **Step 1: Write `authority_property.rs`.** The core of the comparison:
 
@@ -1371,8 +2014,8 @@ fn zz_the_generator_made_allowed_and_denied_writes_of_each_operation() {
 
 - [ ] **Step 4: Run.**
 
-Run: `CARGO_HOME=$HOME/code/vendor/cargo cargo test -p ferrobase --test authority_property --test server_sql --test server_filters`
-Expected: PASS. Then apply each of the four mutations of the property one time: each must fail the property. Write the four results in the commit message body. Revert each.
+Run: `CARGO_HOME=$HOME/code/vendor/cargo CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo test -p ferrobase --test authority_property --test server_sql --test server_filters`
+Expected: PASS. Then apply each of the five mutations of the property one time: each must fail the property. Write the five results in the commit message body. Revert each.
 
 - [ ] **Step 5: fmt, clippy, commit** `tests: db.as(user) equals a client of that user; raw SQL stays out of the server's tables`.
 
@@ -1383,7 +2026,7 @@ Expected: PASS. Then apply each of the four mutations of the property one time: 
 1. Run the whole proof one time, in this order, and keep the output: `CARGO_HOME=$HOME/code/vendor/cargo cargo test --workspace`; `CARGO_HOME=$HOME/code/vendor/cargo cargo fmt --all --check`; `CARGO_BUILD_WARNINGS=deny CARGO_HOME=$HOME/code/vendor/cargo cargo clippy --workspace --all-targets`; `CARGO_HOME=$HOME/code/vendor/cargo cargo build --release -p ferrobase`; in `client/`: `pnpm exec vitest run` and `pnpm exec tsc --noEmit`; in `example/`: `pnpm exec tsc --noEmit`; in `e2e/`: `FERROBASE_E2E_PORT=4300 pnpm exec playwright test` and the prebuilt config.
 2. Check the state that D1 names: a bundle with an `after` hook and a job loads; the `after` hook does not run; `jobs.enqueue` throws `unavailable_here`. Write these three facts at the top of plan 2's first task as "the base".
 3. Do not edit `README.md` in this plan: plan 2's last task writes the documents for all of part 3a. The exception is a sentence of the README that a test of `crates/ferrobase/tests/readme.rs` checks and that Task 14 made false: fix that sentence in Task 14.
-4. Report to the owner: the commits, the numbers of Task 1 and the chosen model, each decision of this plan that an implementer had to change, and each fact of Task 1 that was false.
+4. Report to the owner: the commits, the numbers of Task 1 and the chosen model, the facts of Task 12A, the numbers of Task 12C (the cost of a context) with the owner's answer for the two provisional defaults, each decision of this plan that an implementer had to change, each ruling of spec section 18.1 that the build showed to be wrong, and each fact of Task 1 that was false.
 5. Start plan 2.
 
 ## Self-review record
@@ -1392,3 +2035,15 @@ Expected: PASS. Then apply each of the four mutations of the property one time: 
 - **Placeholders:** none. Each test is named with its inputs and its expected result; the tests that carry a decision are written out.
 - **Types:** `HookSession::call(&mut self, HookCall, &mut dyn TxServer, Instant)` and `TxServer::serve(&mut self, TxRequest, &mut dyn HookSession)` are the same in Tasks 7, 8, 9, 12 and 13. `Database::write_keyed_with` has one signature in Tasks 7, 13 and 14. `Limit` has six values in Tasks 7, 8, 9 and 12. `ErrorBody` has four fields in Task 14 and in the client.
 - **Review Focus:** each of the five lines has a test: P7 (Task 12), J9, J10, J11, J12 (Task 13).
+
+### Self-review of 2026-12-07 (the hybrid, and the writer)
+
+Made after Tasks 11W to 15 were written again. What the review checked, and what it found and corrected:
+
+- **Each requirement of the changed spec has a task.** The table "Where each part of the spec is" has rows for 7.1 to 7.5, 8.2, 8.4, 8.5, 8.10 and 18.1. Each row of spec 18.1 (A, Q1 to Q26, W1 to W9, X1 to X3) names its task there, or says "no code". Each new line of spec 16.1 has a test: the engine facts (12A), module state on the two kinds (N1, P1, H9), the loop of a job (N5, H5), the memory limit of a job (N7, H4), a deadline that passes while another call runs (N6), the queues (P3, P4, V2, V4, V5, H7), server sessions (J15, J16, J17, J18, J7b), the watchdog (H10). Each line of "the writer and the disk" of spec 16.2 has a test in Task 11W. The four new rows of spec 16.4 are tests F9 to F12 of plan 2, Task 10; the row "a stop that was not clean" is U3 and the `serve` test of Task 11W.
+- **Each name of a later task equals the name that an earlier task produces.** Checked by the section "Pre-flight scan", part B. Found and corrected: (1) Task 12's first text created `tests/support/mod.rs`, which Task 12B needs first (A12); (2) the drafts gave section 11 of the facts file to Task 12A, but the writer measurement has it (A19); (3) Task 13 named `client/src/filter.ts`, which only exports names since the fix of Task 2 (A20); (4) the deadline of `HookSession::call` is on the real clock and `CallStart::deadline` is on the timer's clock (B17); (5) `__test.request('update')` of test P7 did not exist in the engine's test object (B25); (6) test N12 of the draft counted the loads of an idle context wrong (the count is 3; the text says why); (7) test H8 of the draft counted loads across a thread that ends: it uses a flag of the test now; (8) `JobSettings` had a default that needs `PoolSettings` (B40); (9) the draft's Task 12A measured the load of a context with `rquickjs` alone: the owner asked for the measurement in the task that builds the shared runtimes, with the real engine, so it is Step 5 of Task 12C; (10) three tests of Task 14 counted hook runs in a module variable with more than one write runtime, or over a recreation: the count could stay the same though the hook ran again, so the check could pass for the wrong reason. They now use one write runtime, or count log events.
+- **The four conflicts that were in the plans before the hybrid** have their rulings: B2 (`CallTarget`, `Place::run`), B32 (an enqueue is a change), B33 (the job context), B11 (`ServerCodeSettings`).
+- **The notes of the ledger** are in the tasks that own them: the log budget for each call (12B, N9); a runtime whose thread ended is started again (12, P8; 12C, H8); a call that runs is stopped before the join (12B, N14; 12, P9); `started.recv()` with no time-out (13, J21); `abandoned_threads()` (12C); `stored_rows` takes the user (12, 13, 14); a replay gives empty `Written.records` (14); the `field` key of a `writeResult` error (14).
+- **Placeholders:** none in Tasks 11W to 15. Each test has its name, its inputs, its expected result, and for a test that carries a decision its mutation. Each step that runs a command has the command with the Cargo environment of the project. A search of the text of those tasks for "TBD", "similar to" and "edge case" finds nothing.
+- **The engine patch** (on hold): no task consumes it. The behaviour without it is in Task 12B (the stop flag and the turn limit do not end a native loop) and Task 12C (the watchdog abandons the thread).
+- **What the review could not prove from the documents:** that `rquickjs` can do what Task 12A tests (that task is the proof); the facts of SQLite of Task 11W, Step 1 (that step is the proof); that a small bridge thread for the events of each shared runtime adds no lost wake-up (test N13 covers the engine side; H2 to H6 cover the pool side).
