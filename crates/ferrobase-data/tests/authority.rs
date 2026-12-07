@@ -121,7 +121,8 @@ fn cases(alice: &User, bob: &User) -> Vec<(User, CheckOperation, Record, Option<
         (bob.clone(), CheckOperation::Create, Record::New(note("n4", alice)), None, false),
         (alice.clone(), CheckOperation::Create, Record::New(pinned(true)), None, false),
         (bob.clone(), CheckOperation::Update, Record::Stored, set(&[("title", text("b"))]), false),
-        // The merged row passes (bob would own it); the stored row does not.
+        // bob cannot read alice's row: the write is `not_found` before the update rule runs (the merged row would pass,
+        // bob would own it). `can` says no.
         (bob.clone(), CheckOperation::Update, Record::Stored, set(&[("owner", text(bob.id.as_str()))]), false),
         (alice.clone(), CheckOperation::Update, Record::Stored, set(&[("owner", text(bob.id.as_str()))]), false),
         (alice.clone(), CheckOperation::Update, Record::Stored, set(&[("pinned", Value::Bool(true))]), false),

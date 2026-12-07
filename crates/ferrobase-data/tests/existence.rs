@@ -29,9 +29,10 @@ const SCHEMA: &str = r#"{
                 "owner": { "type": "text", "required": true },
                 "editor": { "type": "text", "required": false },
                 "shared": { "type": "bool", "required": true, "default": false },
-                "title": { "type": "text", "required": true }
+                "title": { "type": "text", "required": true },
+                "code": { "type": "text", "required": false }
             },
-            "indexes": [],
+            "indexes": [{ "fields": ["code"], "unique": true }],
             "rules": {
                 "read": { "_or": [{ "owner": { "_eq": { "_user": "id" } } }, { "shared": { "_eq": true } }] },
                 "create": { "owner": { "_eq": { "_user": "id" } } },
@@ -152,7 +153,8 @@ fn open() -> Fx {
         ..Options::default()
     };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
-    let ddl = support::ddl(&schema());
+    // `support::ddl` makes no index: the unique index of the schema, as a migration makes it.
+    let ddl = format!("{}\nCREATE UNIQUE INDEX notes_code ON \"{}\" (\"code\");", support::ddl(&schema()), name("notes").table());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
     let bob = user("bob");
     db.write_as(
@@ -430,4 +432,49 @@ fn check_says_no_for_a_row_that_the_user_cannot_read() {
             assert_eq!(in_tx, TxReply::Allowed(expected), "{kind:?} {target:?} in a transaction");
         }
     }
+}
+
+/// A batch whose first op is valid and whose second op names a row that bob cannot read fails as with a row that does
+/// not exist: the same error value (the second op's `not_found`; an error carries no op position), and the first op
+/// rolls back with it.
+#[test]
+fn a_batch_with_a_valid_op_then_an_op_on_a_row_that_the_user_cannot_read_fails_as_with_an_absent_row() {
+    let bob = user("bob");
+    let untouched = state(&open());
+    for kind in [Kind::Update, Kind::Delete] {
+        let outcome = |target: Target| {
+            let fx = open();
+            let error = fx.db.write(&bob, vec![Kind::Update.op(Target::Shared), kind.op(target)]).unwrap_err();
+            assert_eq!(error, WriteError::NotFound { collection: name("notes"), id: target.id().as_str().into() }, "{kind:?} {target:?}");
+            (of_write_error(&error, target), state(&fx))
+        };
+        let gone = outcome(Target::Gone);
+        assert_eq!(gone.1, untouched, "{kind:?}: the first op rolled back");
+        assert_eq!(outcome(Target::Secret), gone, "{kind:?}");
+        assert_eq!(outcome(Target::Private), gone, "{kind:?}");
+    }
+}
+
+/// A unique index cannot hide that a value is taken (the owner's list of remaining oracles), but its `conflict`
+/// message names no row: not the user's own row (which does not "exist already"), and not the row that holds the
+/// value, which the user cannot read.
+#[test]
+fn a_unique_conflict_names_no_row() {
+    let fx = open();
+    let set_code = |target: Target, code: &str| Op::Update {
+        collection: name("notes"),
+        id: target.id().as_str().into(),
+        set: [("code".to_string(), text(code))].into_iter().collect(),
+    };
+    fx.db.write_as(&Authority::Full, vec![set_code(Target::Private, "taken")]).unwrap();
+    let error = fx.db.write(&user("bob"), vec![set_code(Target::Shared, "taken")]).unwrap_err();
+    assert_eq!(error.code(), "conflict");
+    let message = error.to_string();
+    assert!(!message.contains(&Target::Shared.id()) && !message.contains(&Target::Private.id()), "{message}");
+    assert!(message.contains("code"), "the message names the field: {message}");
+    assert!(!message.contains("taken"), "the message names no value: {message}");
+    // An insert with a taken id still names the id that the caller sent.
+    let note = seed_note(Target::Public, None, true);
+    let error = fx.db.write_as(&Authority::Full, vec![note]).unwrap_err();
+    assert_eq!(error, WriteError::Conflict { collection: name("notes"), id: Target::Public.id().as_str().into() });
 }

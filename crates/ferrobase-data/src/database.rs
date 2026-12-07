@@ -567,6 +567,16 @@ pub enum WriteError {
         /// The `id` that is taken.
         id: RowId,
     },
+    /// Another row holds the value of a unique index that the write sets. Its code is `conflict`. The message names
+    /// the fields of the index and no row: the write's own row is not the one that "exists", and the row that holds
+    /// the value can be one that the user cannot read.
+    #[error("collection \"{collection}\": another row holds this value of the unique fields {fields}")]
+    Taken {
+        /// The collection.
+        collection: CollectionName,
+        /// The fields of the unique index, comma-separated, as SQLite names them.
+        fields: String,
+    },
     /// SQLite failed, or the writer thread stopped; the text holds the cause.
     #[error("storage error: {0}")]
     Storage(String),
@@ -601,7 +611,7 @@ impl WriteError {
             WriteError::HookTimeout { .. } => "hook_timeout",
             WriteError::Busy => "server_busy",
             WriteError::NotFound { .. } => "not_found",
-            WriteError::Conflict { .. } | WriteError::Referenced { .. } => "conflict",
+            WriteError::Conflict { .. } | WriteError::Referenced { .. } | WriteError::Taken { .. } => "conflict",
             WriteError::Storage(_) => "storage",
             WriteError::KeyReused => "key_reused",
             WriteError::Stored { code, .. } => code,
@@ -1087,9 +1097,8 @@ fn sqlite_error(name: &CollectionName, id: &RowId, statement: Statement, error: 
     };
     let detail = || message.clone().unwrap_or_else(|| "a constraint failed".into());
     match failure.extended_code {
-        rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY | rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE => {
-            WriteError::Conflict { collection: name.clone(), id: id.clone() }
-        }
+        rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY => WriteError::Conflict { collection: name.clone(), id: id.clone() },
+        rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE => unique_failure(name, id, &detail()),
         // An `ON DELETE RESTRICT` action fails with SQLITE_CONSTRAINT_TRIGGER, and a `NO ACTION` key with
         // SQLITE_CONSTRAINT_FOREIGNKEY; both say "FOREIGN KEY constraint failed" (see tests/sqlite_facts.rs).
         rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY | rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER
@@ -1109,6 +1118,20 @@ fn sqlite_error(name: &CollectionName, id: &RowId, statement: Statement, error: 
         }
         _ => WriteError::Storage(format!("collection \"{name}\", id \"{id}\": {error}")),
     }
+}
+
+/// A UNIQUE failure. SQLite's text is "UNIQUE constraint failed: <table>.<column>, ...". A failure on `id` alone is the
+/// `id` of the write's row (the primary key, as SQLite can report it for a text key): `Conflict` names that id, which
+/// the caller sent. Any other index is `Taken`, which names the fields and no row.
+fn unique_failure(name: &CollectionName, id: &RowId, detail: &str) -> WriteError {
+    let columns: Vec<&str> = detail
+        .strip_prefix("UNIQUE constraint failed: ")
+        .map(|list| list.split(", ").map(|column| column.rsplit('.').next().unwrap_or(column)).collect())
+        .unwrap_or_default();
+    if columns == ["id"] {
+        return WriteError::Conflict { collection: name.clone(), id: id.clone() };
+    }
+    WriteError::Taken { collection: name.clone(), fields: columns.join(", ") }
 }
 
 /// Inserts the row with `_seq` set to the commit's number `seq`.
@@ -1799,7 +1822,8 @@ pub(crate) enum Applied {
     /// The key had the same payload before: this is the stored number, and nothing ran.
     Replayed(u64),
     /// The batch left no net change (`has_net_change`): it rolled back, as an empty batch, and this is the current
-    /// number. No key is stored.
+    /// number. The writer then stores the key with this number (`store_unchanged`), outside the rolled-back
+    /// transaction.
     Unchanged(u64),
 }
 
@@ -1922,7 +1946,7 @@ fn write_batch(
         return Err(error);
     }
     if !has_net_change(feed) {
-        // No net change, as an empty batch: no stamp, no new number, no stored key, no publish.
+        // No net change, as an empty batch: no stamp, no new number, no publish. The writer stores the key after this.
         drop(tx);
         let current = batch.seq - 1;
         let current = u64::try_from(current).map_err(|e| write_storage(format!("the sequence number {current} is out of range: {e}")))?;
@@ -2002,6 +2026,29 @@ fn store_refusal(conn: &mut Connection, user: &User, key: &WriteKey, hash: &Payl
     })();
     if let Err(failure) = stored {
         tracing::error!(error = %failure, code = error.code(), "a refusal was not stored with its write key");
+    }
+}
+
+/// Stores the answer of a keyed batch with no net change (`Applied::Unchanged`): the key with its payload hash and the
+/// current number `seq`, in its own small transaction after the batch's rollback, as `store_refusal` does. So a resend
+/// of the key gets this answer and does not run again, and the key with another payload is `key_reused` (spec 2a
+/// section 9). It writes only `_writes`: no row of a collection, no new number, no stamp, no `Commit` (the capture
+/// skips tables whose name starts with `_`). The writer is one thread, so no command runs between the rollback and
+/// this. A failure is logged and the answer still goes to the caller; a resend then runs the batch again, which has
+/// no net change again unless another write came in between.
+fn store_unchanged(conn: &mut Connection, keyed: &Keyed, seq: u64, at: i64) {
+    let Keyed { user, key, hash } = keyed;
+    let stored = (|| {
+        let seq = i64::try_from(seq).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO _writes (user, key, hash, seq, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![user.id.as_str(), key.as_str(), hash.as_slice(), seq, at],
+        )?;
+        tx.commit()
+    })();
+    if let Err(failure) = stored {
+        tracing::error!(error = %failure, "the answer of a batch with no change was not stored with its write key");
     }
 }
 
@@ -2285,7 +2332,8 @@ fn writer_loop(
     let tables = table_names(&schema);
     while let Ok(command) = commands.recv() {
         match command {
-            WriterCommand::Write(write) if write.ops.is_empty() => {
+            // An empty batch with a key runs the path below: its key must hold its answer (spec 2a section 9).
+            WriterCommand::Write(write) if write.ops.is_empty() && write.key.is_none() => {
                 let _ = write.reply.send(read_seq(&conn).map(|seq| Written { seq, records: Vec::new() }).map_err(write_storage));
             }
             WriterCommand::Write(write) => {
@@ -2311,6 +2359,9 @@ fn writer_loop(
                     }
                     Ok((Applied::Unchanged(seq), records)) => {
                         capture.clear();
+                        if let Some(keyed) = &key {
+                            store_unchanged(&mut conn, keyed, seq, now);
+                        }
                         Ok(Written { seq, records })
                     }
                     Ok((Applied::Committed(seq), records)) => {
@@ -4025,8 +4076,8 @@ impl Database {
     /// - A refusal that is a decision about the ops is stored with the key: `rule_denied`,
     ///   `invalid_row`, `hook_rejected`, `rejected`, `not_found`, `conflict`, `unknown_collection`. `storage`,
     ///   `server_error`, `hook_timeout` and `server_busy` are not stored, so a retry runs the batch again.
-    /// - An empty batch, and a batch whose changes cancel out, makes no commit and stores no key; it returns the
-    ///   current number.
+    /// - An empty batch, and a batch whose changes cancel out, makes no commit; it returns the current number,
+    ///   and the key is stored with that number (a resend gets it; another payload is `key_reused`).
     ///
     /// A key is kept for [`Options::write_key_retention`]; after the trim a repeat is a new write.
     ///

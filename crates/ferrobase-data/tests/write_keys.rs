@@ -27,6 +27,14 @@ fn schema() -> Schema {
             "locked": {{
                 "fields": {{ "title": {{ "type": "text", "required": true }} }}, "indexes": [],
                 "rules": {{ "read": {{}}, "create": null, "update": null, "delete": null }}
+            }},
+            "shared": {{
+                "fields": {{
+                    "title": {{ "type": "text", "required": true }},
+                    "hidden": {{ "type": "bool", "required": true, "default": false }}
+                }},
+                "indexes": [],
+                "rules": {{ "read": {{ "hidden": {{ "_eq": false }} }}, "create": {{}}, "update": {{}}, "delete": {{}} }}
             }}
         }}
     }}"#
@@ -377,13 +385,61 @@ fn a_trimmed_key_makes_the_write_a_new_write() {
     assert!(f.db.write_keyed(&alice, &k2, vec![parent("p3", "c")]).is_ok());
 }
 
+/// An empty batch under a key makes no commit, and its key holds its answer (spec 2a section 9): the same key
+/// again gives that answer, and the key with another payload is `key_reused`.
 #[test]
-fn an_empty_batch_with_a_key_stores_nothing() {
+fn an_empty_batch_with_a_key_stores_its_answer_and_makes_no_commit() {
     let f = fixture();
     let alice = user("alice");
+    let k = key("0123456789abcdef");
     f.db.write(&alice, vec![parent("p1", "a")]).unwrap();
-    assert_eq!(f.db.write_keyed(&alice, &key("0123456789abcdef"), Vec::new()).unwrap(), 1);
-    assert_eq!(stored_keys(&f.db), 0);
+    assert_eq!(f.db.write_keyed(&alice, &k, Vec::new()).unwrap(), 1);
+    assert_eq!((stored_keys(&f.db), f.db.seq().unwrap(), f.commits.lock().unwrap().len()), (1, 1, 1), "a key, no commit");
+    f.db.write(&alice, vec![parent("p2", "b")]).unwrap();
+    assert_eq!(f.db.write_keyed(&alice, &k, Vec::new()).unwrap(), 1, "the stored answer");
+    assert_eq!(f.db.write_keyed(&alice, &k, vec![parent("p3", "c")]).unwrap_err(), WriteError::KeyReused);
+    assert_eq!(parents(&f.db), 2);
+}
+
+fn shared(id: &str, title: &str) -> Op {
+    insert("shared", &[("id", text(&test_id(id))), ("title", text(title))])
+}
+
+fn set_shared(id: &str, fields: &[(&str, Value)]) -> Op {
+    Op::Update { collection: name("shared"), id: test_id(id).into(), set: row(fields) }
+}
+
+fn shared_title(db: &Database, id: &str) -> Value {
+    db.get_record(&ferrobase_data::Authority::Full, &name("shared"), &test_id(id).into()).unwrap().unwrap()["title"].clone()
+}
+
+/// A keyed batch with no net change (an update to the stored value) makes no commit, and its key holds its answer.
+/// A resend of the key after another write changed the row gets the stored answer and changes nothing: it is not
+/// applied again (no lost update). The key with another payload is `key_reused`. A resend after the row became one
+/// that the user cannot read still gets the stored answer, not `not_found`.
+#[test]
+fn a_keyed_batch_with_no_net_change_stores_its_answer() {
+    let f = fixture();
+    let alice = user("alice");
+    let k = key("0123456789abcdef");
+    let full = ferrobase_data::Authority::Full;
+    f.db.write_as(&full, vec![shared("s1", "sh")]).unwrap();
+    let same = vec![set_shared("s1", &[("title", text("sh"))])];
+    assert_eq!(f.db.write_keyed(&alice, &k, same.clone()).unwrap(), 1, "the current number");
+    assert_eq!((stored_keys(&f.db), f.db.seq().unwrap(), f.commits.lock().unwrap().len()), (1, 1, 1), "a key, no commit");
+
+    f.db.write_as(&full, vec![set_shared("s1", &[("title", text("y"))])]).unwrap();
+    assert_eq!(f.db.write_keyed(&alice, &k, same.clone()).unwrap(), 1, "the stored answer");
+    assert_eq!(shared_title(&f.db, "s1"), text("y"), "the resend is not applied again");
+    assert_eq!(f.db.seq().unwrap(), 2);
+
+    let other = vec![set_shared("s1", &[("title", text("z"))])];
+    assert_eq!(f.db.write_keyed(&alice, &k, other).unwrap_err(), WriteError::KeyReused);
+
+    f.db.write_as(&full, vec![set_shared("s1", &[("hidden", Value::Bool(true))])]).unwrap();
+    assert_eq!(f.db.write_keyed(&alice, &k, same).unwrap(), 1, "the stored answer, not not_found");
+    assert_eq!(shared_title(&f.db, "s1"), text("y"));
+    assert_eq!(stored_keys(&f.db), 1);
 }
 
 /// The cost of the key that spec section 16 (risk 6) asks to measure. Run it with

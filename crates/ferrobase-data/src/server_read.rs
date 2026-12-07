@@ -5,8 +5,8 @@
 use rusqlite::Connection;
 
 use crate::{
-    authority::{Authority, visible_to},
-    database::{Database, QueryError, WriteError, condition_in, projected, rows_by_ids, select_rows},
+    authority::Authority,
+    database::{Database, QueryError, condition_in, projected, rows_by_ids, select_rows},
     expr::Expr,
     names::{CollectionName, RowId},
     order::{CheckedOrder, Extent, OrderError, OrderTerm},
@@ -123,16 +123,13 @@ impl Database {
     pub fn stored_rows(&self, user: &User, ids: &[(CollectionName, RowId)]) -> Result<Vec<Option<Row>>, QueryError> {
         let schema = self.schema();
         let as_user = Authority::User(user.clone());
+        // The user's read decides (the read rule in the SQL of a read, as `db.as(user).get` has it); the full read gives
+        // the row with every field. Both are reads, so each error is the read's own `QueryError`.
         self.with_reader(|conn| {
             ids.iter()
-                .map(|(collection, id)| {
-                    let stored = get_on(conn, schema, &Authority::Full, collection, id)?;
-                    let spec = definition(schema, collection)?;
-                    // The read rule fails only on SQLite (`rule_passes`).
-                    visible_to(conn, schema, collection, spec, &as_user, stored).map_err(|error| match error {
-                        WriteError::Storage(cause) => QueryError::Storage(cause),
-                        other => QueryError::Storage(other.to_string()),
-                    })
+                .map(|(collection, id)| match get_on(conn, schema, &as_user, collection, id)? {
+                    Some(_) => get_on(conn, schema, &Authority::Full, collection, id),
+                    None => Ok(None),
                 })
                 .collect()
         })

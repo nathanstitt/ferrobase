@@ -171,9 +171,11 @@ async fn a_batch_whose_changes_cancel_out_answers_the_current_seq_and_sends_no_c
     // A marker commit: its frame is the next one, so no frame came for the batch with no change.
     assert_eq!(alice.write("w3", insert(&test_id("n3"), "c", &test_id("alice"))).await["seq"], 2);
     assert_eq!(alice.next().await, json!({"t": "commit", "seq": 2}));
-    // No key was stored: the same key with the same batch runs again, and again has no change.
+    // The key holds the first answer: a resend gets it, and the key with another payload is `key_reused`.
     let again = alice.write_keyed("w4", KEY, gone).await;
-    assert_eq!((again["ok"].as_bool(), again["seq"].as_u64()), (Some(true), Some(2)), "{again}");
+    assert_eq!((again["ok"].as_bool(), again["seq"].as_u64()), (Some(true), Some(1)), "{again}");
+    let other = alice.write_keyed("w5", KEY, insert(&test_id("n4"), "d", &test_id("alice"))).await;
+    assert_eq!(other["error"]["code"], "key_reused", "{other}");
     assert_eq!(rows(&server), 2);
 }
 

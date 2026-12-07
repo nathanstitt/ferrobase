@@ -830,8 +830,36 @@ fn a_transaction_whose_changes_cancel_out_makes_no_commit() {
     assert_writer_serves(&fx, "after-tx");
 }
 
-/// A batch whose changes cancel out makes no commit either. It answers the current number, stores no write key (as
-/// an empty batch), and its records are the stored records as they are (with their stored `_version`).
+/// What a caller of `db.transaction` gets when the transaction has no net change (spec section 10.4): each write
+/// answers the record as the open transaction holds it; at the commit the transaction rolls back, so the stored record
+/// keeps its `_version`. The last record answered for the row has the stored field values; only `_version` differs.
+#[test]
+fn the_records_of_a_transaction_with_no_net_change_are_those_of_the_open_transaction() {
+    let fx = open();
+    let start = state(&fx);
+    let stored_l0 = stored(&fx, "lines", "l0").unwrap();
+    let tx = fx.db.transaction(origin("tx-records"), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap();
+    let version = |record: &Row| record["_version"].clone();
+    let TxReply::Written(first) = tx.request(full_write(vec![set("lines", "l0", &[("amount", Value::Int(7))])])) else {
+        panic!("the first update is written")
+    };
+    let TxReply::Written(last) = tx.request(full_write(vec![set("lines", "l0", &[("amount", Value::Int(1))])])) else {
+        panic!("the second update is written")
+    };
+    assert_eq!((first[0]["amount"].clone(), version(&first[0])), (Value::Int(7), Value::Int(2)), "the open transaction's record");
+    assert_eq!(version(&last[0]), Value::Int(3));
+    assert_eq!(committed(tx.request(TxRequest::Commit)), start.seq);
+    let after = stored(&fx, "lines", "l0").unwrap();
+    assert_eq!(after, stored_l0, "the stored record is as before, with its _version");
+    let without_version =
+        |record: &Row| record.iter().filter(|(k, _)| *k != "_version").map(|(k, v)| (k.clone(), v.clone())).collect::<Row>();
+    assert_eq!(without_version(&last[0]), without_version(&after), "the last answer has the stored field values");
+    assert_eq!(state(&fx), start);
+}
+
+/// A batch whose changes cancel out makes no commit either. It answers the current number, its write key holds that
+/// answer (`write_keys.rs` pins the resend), and its records are the stored records as they are (with their stored
+/// `_version`).
 #[test]
 fn a_batch_whose_changes_cancel_out_makes_no_commit() {
     let fx = open();
@@ -851,7 +879,8 @@ fn a_batch_whose_changes_cancel_out_makes_no_commit() {
     let l0 = stored(&fx, "lines", "l0").unwrap();
     assert_eq!(written.records, vec![l0.clone(), l0], "the stored record, for each update");
     assert_eq!(seen.count(), 0);
-    assert_eq!(state(&fx), start, "no write key is stored");
+    assert_eq!(state(&fx), State { writes: start.writes + 1, ..start }, "only the write key is stored");
+    let start = state(&fx);
 
     // One update to the stored value is no change too.
     let same = fx.db.write_as(&Authority::Full, vec![set("entries", "e1", &[("title", text("one"))])]).unwrap();

@@ -79,7 +79,7 @@ collection({
 - A field rule is a condition on the user and the row. No `exists`. It cannot name a `json` field.
 - `id` has no field rules.
 - A field rule (read or write) cannot name a field that has a read rule, itself included: such a rule would show or hide its field, or allow or deny a write, by a hidden value, and so leak a predicate on it. A field rule names only `id`, fields without a read rule, and the user's id and role; row rules may name any field. (So "only the owner may change `locked`" needs an `owner` field without a read rule.)
-- A field write rule that names a plain field answers a predicate on the stored row, also for a row that the user cannot read: the same position as the row update rule. Rule authors should treat the fields that write rules name as visible to anyone who may update the row.
+- A field write rule that names a plain field answers a predicate on the stored row: the same position as the row update rule. (Replaced 2026-12-07 for a row that the user cannot read: the JS runtime spec, section 6.6, "No existence oracle", makes such an update `not_found` before any rule step, so no field write rule answers for it.) Rule authors should treat the fields that write rules name as visible to anyone who may update the row.
 
 - A field that a field read rule names decides who can read the protected field, so it needs its own write protection: a field write rule, or an update rule that keeps it. (With `salary.read = owner or admin` and an update rule that lets any user change `owner`, any user can set `owner` to the own id and then read `salary`.) Schema validation cannot decide this in general, so it gives no warning.
 
@@ -170,7 +170,7 @@ Each line is a ruling of the build that changed or refined this design. The body
 - A unique index cannot hold a field that has a read rule: `conflict` on a guessed value would tell that some row holds it.
 - A masked filter reads each hidden field once, from a derived table, and a query that would bind more than 20 000 values is refused with `invalid_expression`.
 - A write that changes only fields that a subscriber cannot read gives that subscriber no frame; the subscriber's `_version` then skips numbers at the next visible change.
-- When the user cannot read the stored row, each field write rule of a field in `set` is checked whatever the value; and `json` values compare by value for "the value differs", not by number text.
+- When the user cannot read the stored row, the update is `not_found` (replaced 2026-12-07, JS runtime spec section 6.6; before, each field write rule of a field in `set` was checked whatever the value); and `json` values compare by value for "the value differs", not by number text.
 
 ## 11. Decisions made in this spec
 
