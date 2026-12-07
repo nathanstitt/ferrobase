@@ -825,7 +825,7 @@ async fn start_with_options(
         write_key_retention,
         tombstone_retention,
         clock: clock.clone(),
-        wait_for_disk: false,
+        durability: ferrobase_data::Durability::Off,
         ..Options::default()
     };
     let schema = test_schema(schema_json);
@@ -894,6 +894,20 @@ impl TestServer {
     /// For a server of `serve_again`, when a connection does not end within `HANG_GUARD`, or when the
     /// database does not open again.
     pub async fn restart(self, schema_version: &str, restore: Option<PathBuf>) -> TestServer {
+        self.restart_after(schema_version, restore, true).await
+    }
+
+    /// As `restart` with no restore, but the database ends with `stop_unclean_for_tests`: the mark of an open
+    /// database stays, as after a kill of the process, so the next open gives the database a new id.
+    ///
+    /// # Panics
+    ///
+    /// As `restart`.
+    pub async fn restart_unclean(self, schema_version: &str) -> TestServer {
+        self.restart_after(schema_version, None, false).await
+    }
+
+    async fn restart_after(self, schema_version: &str, restore: Option<PathBuf>, clean: bool) -> TestServer {
         let TestServer { hub, database, serve, reopen, _dir: dir, .. } = self;
         let reopen = reopen.expect("restart a server of start, not of serve_again");
         serve.abort();
@@ -916,7 +930,11 @@ impl TestServer {
         })
         .await
         .expect("every connection ends after its client has gone");
-        drop(database);
+        if clean {
+            drop(database);
+        } else {
+            database.stop_unclean_for_tests();
+        }
         let data = dir.path().join("data");
         if let Some(backup) = restore {
             for name in ["data.sqlite-wal", "data.sqlite-shm"] {
@@ -929,7 +947,7 @@ impl TestServer {
             on_commit: hub.on_commit(),
             tombstone_retention: reopen.tombstone_retention,
             clock: reopen.clock.clone(),
-            wait_for_disk: false,
+            durability: ferrobase_data::Durability::Off,
             ..Options::default()
         };
         let database = Arc::new(Database::open(&data, test_schema(&reopen.schema_json), options).unwrap());

@@ -285,7 +285,7 @@ pub(crate) struct Open<'o> {
 
 /// How an explicit transaction ended.
 pub(crate) enum Ended {
-    /// The commit is durable as `seq`. The writer publishes it and then answers `reply`.
+    /// The transaction committed as `seq`. The writer publishes it and then answers `reply`.
     Committed { seq: u64, reply: Sender<TxReply> },
     /// A commit with no net change (none, or changes that cancel out): the transaction rolled back, with no number, no
     /// stamp and no publish. The writer
@@ -452,8 +452,9 @@ pub struct TxHandle {
 }
 
 impl TxHandle {
-    /// Sends one request and waits for its reply. `Commit` answers `Committed(seq)` after the commit is durable and
-    /// `on_commit` has run; `Rollback` answers `Done`. After the transaction ended (a commit, a rollback, the
+    /// Sends one request and waits for its reply. `Commit` answers `Committed(seq)` after the commit and after
+    /// `on_commit` has run; the commit survives a crash of the process, and a power loss can lose it (spec section
+    /// 8.10). `Rollback` answers `Done`. After the transaction ended (a commit, a rollback, the
     /// limit of `db.transaction`, a fatal error, a failed commit) each request gets
     /// `DbError { code: "transaction_closed", .. }` and does nothing; when the transaction ended by itself, the
     /// `reason` names why (`db_transaction`, or the code of the error).
@@ -545,7 +546,7 @@ mod tests {
         let sink = commits.clone();
         let options = Options {
             on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)),
-            wait_for_disk: false,
+            durability: crate::Durability::Off,
             hook_limits: HookLimits { db_transaction: Duration::from_secs(3600), ..HookLimits::default() },
             ..Options::default()
         };

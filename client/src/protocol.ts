@@ -246,6 +246,8 @@ export type ServerMessage =
  * `invalid_keys`: the server refuses the field or the values of a key subscription (a value that is not a ULID,
  * an empty `values` in `sub`, more than 10 000 values or 1 MiB of value text, a field that is not allowed).
  * `forbidden`: the user may not read what a `keys` asks for.
+ * `server_busy`: the server did not do the request now (for a read: it stopped it to free its WAL). The client sends a
+ * `sub`, a `keys` frame or an `agg` again, 5 times at most in a row, and then the app gets the error.
  */
 export type ServerErrorCode =
     | 'invalid_message'
@@ -272,6 +274,7 @@ export type ServerErrorCode =
     | 'invalid_keys'
     | 'forbidden'
     | 'rate_limited'
+    | 'server_busy'
     | 'unsupported_protocol'
 
 export class FerrobaseError extends Error {

@@ -11,7 +11,8 @@ use ferrobase_sync::test_support::test_id;
 
 pub const EXAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../example");
 
-/// A running server; dropping it stops the process.
+/// A running server; dropping it stops the process in order (SIGTERM), as an operator does, so that the next
+/// start keeps the database id. A test that needs a stop that is not clean kills `child` itself.
 pub struct Server {
     pub child: Child,
     pub url: String,
@@ -25,6 +26,20 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
+        // A child that a test has waited for already: its pid can belong to another process now.
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            let sent = i32::try_from(self.child.id())
+                .ok()
+                .map(|pid| nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::SIGTERM));
+            if !matches!(sent, Some(Ok(()))) {
+                let _ = self.child.kill();
+            }
+        }
+        #[cfg(not(unix))]
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

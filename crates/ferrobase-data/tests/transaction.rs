@@ -132,7 +132,7 @@ fn open_options(mut options: Options) -> Fx {
     let commits = Arc::new(Mutex::new(Vec::new()));
     let sink = commits.clone();
     options.on_commit = Box::new(move |commit| sink.lock().unwrap().push(commit));
-    options.wait_for_disk = false;
+    options.durability = ferrobase_data::Durability::Off;
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     // A deferred foreign key is checked at the commit, not at the statement.
     let ddl = support::ddl(&schema()).replace("ON DELETE RESTRICT", "ON DELETE NO ACTION DEFERRABLE INITIALLY DEFERRED");
@@ -621,7 +621,7 @@ fn on_commit_runs_after_the_commit_is_visible_to_a_reader() {
     let count = format!("SELECT count(*) FROM \"{}\"", name("notes").table());
     let options = Options {
         hook_limits: long_limits(),
-        wait_for_disk: false,
+        durability: ferrobase_data::Durability::Off,
         on_commit: Box::new(move |_| {
             let reader = rusqlite::Connection::open(&file).unwrap();
             sink.lock().unwrap().push(reader.query_row(&count, [], |r| r.get(0)).unwrap());

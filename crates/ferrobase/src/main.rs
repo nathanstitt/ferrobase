@@ -179,6 +179,11 @@ enum Command {
         /// last query, in ms (0 or more; 0 runs it at the first free turn of its connection).
         #[arg(long, value_name = "MS", hide = true)]
         aggregate_interval_ms: Option<u64>,
+        /// The ceiling of the WAL file of the database, in MiB (at least 1). While a long read holds the WAL and the
+        /// file grows above it, the server stops the reads that run (a client sends them again), and SQLite cuts the
+        /// file back to it.
+        #[arg(long, value_name = "MB", default_value_t = 256, value_parser = clap::value_parser!(u64).range(1..))]
+        wal_ceiling_mb: u64,
     },
     /// Write, check, list and reverse migrations.
     Migrate {
@@ -397,6 +402,11 @@ fn parse_seconds(text: &str) -> Result<f64, String> {
     }
 }
 
+/// The storage settings of `--wal-ceiling-mb`.
+fn storage_settings(wal_ceiling_mb: u64) -> ferrobase::StorageSettings {
+    ferrobase::StorageSettings { wal_ceiling: wal_ceiling_mb.saturating_mul(1024 * 1024) }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Command::Serve { insecure_dev_auth: false, dev_user, .. } = &cli.command
@@ -489,6 +499,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             ping_interval_ms,
             idle_timeout_ms,
             aggregate_interval_ms,
+            wal_ceiling_mb,
         } => {
             if !insecure_dev_auth {
                 bail!(
@@ -509,7 +520,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
                 idle_timeout,
                 aggregate_interval: aggregate_interval_ms.map_or(defaults.aggregate_interval, std::time::Duration::from_millis),
             };
-            let settings = ferrobase::Settings { retention, sync };
+            let settings = ferrobase::Settings { retention, sync, storage: storage_settings(wal_ceiling_mb) };
             ferrobase::serve(&app, &data, port, &dev_user, source_maps, prebuilt.as_deref(), settings).await.map(done)
         }
         Command::Migrate { command } => match command {
@@ -527,5 +538,35 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             (Some(app), Some(package)) if !core => migrate::print_schema(&app, &package, pretty).await,
             _ => Ok(migrate::print_core_schema()),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn serve_args(extra: &[&str]) -> Result<Cli, clap::Error> {
+        let mut args = vec!["ferrobase", "serve", "--app", "app", "--data", "data", "--insecure-dev-auth"];
+        args.extend_from_slice(extra);
+        Cli::try_parse_from(args)
+    }
+
+    fn storage_of(cli: Cli) -> ferrobase::StorageSettings {
+        match cli.command {
+            Command::Serve { wal_ceiling_mb, .. } => storage_settings(wal_ceiling_mb),
+            _ => panic!("a serve command"),
+        }
+    }
+
+    #[test]
+    fn the_wal_ceiling_flag_sets_the_storage_setting() {
+        assert_eq!(storage_of(serve_args(&["--wal-ceiling-mb", "64"]).unwrap()).wal_ceiling, 64 * 1024 * 1024);
+        assert_eq!(storage_of(serve_args(&[]).unwrap()).wal_ceiling, ferrobase_data::DEFAULT_WAL_CEILING);
+    }
+
+    #[test]
+    fn a_wal_ceiling_of_zero_is_refused() {
+        let Err(error) = serve_args(&["--wal-ceiling-mb", "0"]) else { panic!("0 is refused") };
+        assert!(error.to_string().contains("--wal-ceiling-mb"), "{error}");
     }
 }

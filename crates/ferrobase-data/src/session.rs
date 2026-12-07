@@ -333,7 +333,8 @@ pub enum TxRequest {
         params: Vec<SqlValue>,
     },
     /// Ends an explicit transaction ([`crate::TxHandle`]) with its commit: the answer is [`TxReply::Committed`] after
-    /// the commit is durable and published. A hook gets `unavailable_here`: it cannot end the transaction of its write.
+    /// the commit and its publish. The commit survives a crash of the process; a power loss can lose it (spec section
+    /// 8.10). A hook gets `unavailable_here`: it cannot end the transaction of its write.
     Commit,
     /// Ends an explicit transaction with a rollback: the answer is [`TxReply::Done`]. A hook gets `unavailable_here`.
     Rollback,
@@ -355,7 +356,8 @@ pub enum TxReply {
     /// A request with no result.
     Done,
     /// The answer of `Commit`: the sequence number of the commit. A transaction with no change makes no commit (as
-    /// an empty batch): no new number, no stamp and no `on_commit`; the answer is then the current number.
+    /// an empty batch): no new number, no stamp and no `on_commit`; the answer is then the current number. The commit
+    /// survives a crash of the process; a power loss can lose it (spec section 8.10).
     Committed(u64),
     /// The request failed.
     Failed(DbError),

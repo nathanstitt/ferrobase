@@ -5,6 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Sender},
     },
     thread::JoinHandle,
@@ -214,11 +215,12 @@ pub struct Options {
     pub write_key_retention: Duration,
     /// The time of the writer ([`SystemClock`]); a test gives its own.
     pub clock: Arc<dyn Clock>,
-    /// Each commit waits until the disk has it (SQLite's `synchronous = FULL`), the default. `false` gives
-    /// `synchronous = OFF`: a commit does not wait for the disk, and a crash of the operating system or a power
-    /// loss can lose the last commits (a crash of the process loses none). For tests only, whose commit rate must
-    /// not depend on the disk of the machine: the server always waits.
-    pub wait_for_disk: bool,
+    /// How a commit waits for the disk ([`Durability::Normal`], the default). A commit survives a crash of the
+    /// process; a power loss or a crash of the operating system can lose it (spec section 8.10).
+    pub durability: Durability,
+    /// The size of the WAL file above which the writer stops the reads that run ([`DEFAULT_WAL_CEILING`]; spec
+    /// section 8.10). It is also SQLite's `journal_size_limit`.
+    pub wal_ceiling: u64,
     /// The time limits of the hooks of a session and the hook depth ([`HookLimits::default`]).
     pub hook_limits: HookLimits,
     /// The timer that measures the hook time of a transaction ([`SystemTimer`]); a test gives its own.
@@ -262,10 +264,24 @@ impl Default for Options {
             tombstone_retention: DEFAULT_TOMBSTONE_RETENTION,
             write_key_retention: DEFAULT_WRITE_KEY_RETENTION,
             clock: Arc::new(SystemClock),
-            wait_for_disk: true,
+            durability: Durability::Normal,
+            wal_ceiling: DEFAULT_WAL_CEILING,
         }
     }
 }
+
+/// How a commit of the writer waits for the disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Durability {
+    /// `synchronous = NORMAL`: the server. A crash of the process loses no commit; a power loss can lose the last commits.
+    #[default]
+    Normal,
+    /// `synchronous = OFF`: for tests only, whose commit rate must not depend on the disk.
+    Off,
+}
+
+/// The default ceiling of the WAL file: 256 MiB.
+pub const DEFAULT_WAL_CEILING: u64 = 256 * 1024 * 1024;
 
 /// What a trim removed, and the horizon after it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -414,6 +430,10 @@ pub enum QueryError {
     /// connection on it, as on a failure of SQLite.
     #[error("internal error: {0}")]
     Internal(String),
+    /// The writer stopped this read to free the WAL (spec section 8.10, "A stop round"). Its code is `server_busy`:
+    /// the caller sends the read again.
+    #[error("the server stopped this read; send it again")]
+    Stopped,
 }
 
 impl QueryError {
@@ -421,6 +441,7 @@ impl QueryError {
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {
+            QueryError::Stopped => "server_busy",
             QueryError::UnknownCollection(_) => "unknown_collection",
             QueryError::InvalidExpression(_) => "invalid_expression",
             QueryError::TooManyRows { .. } => "too_many_rows",
@@ -2166,19 +2187,94 @@ pub(crate) enum WriterCommand {
         span: tracing::Span,
         reply: Sender<Result<TrimReport, WriterError>>,
     },
-    Shutdown,
+    /// The orderly stop: the writer removes the mark of an open database (`mark_closed`), closes its connection, and
+    /// then answers `reply`.
+    Shutdown {
+        reply: Sender<Result<(), WriterError>>,
+    },
+    /// Ends the loop with no `mark_closed`, as a kill of the process does.
+    #[cfg(any(test, feature = "test-support"))]
+    StopUnclean,
+}
+
+/// The reads that run on reader connections, so that a stop round of the writer can interrupt them (spec section
+/// 8.10). Each entry is added before the read's `BEGIN` and removed before its connection goes back to the pool.
+#[derive(Default)]
+pub(crate) struct Reads {
+    next: u64,
+    running: BTreeMap<u64, RunningRead>,
+}
+
+struct RunningRead {
+    handle: rusqlite::InterruptHandle,
+    stopped: Arc<AtomicBool>,
+}
+
+/// The registry of the reads that run, shared by the `Database` and its writer thread.
+type ReadRegistry = Arc<Mutex<Reads>>;
+
+impl Reads {
+    /// Sets `stopped` and interrupts each read that runs; returns how many there were.
+    fn stop_all(&self) -> usize {
+        for read in self.running.values() {
+            read.stopped.store(true, Ordering::SeqCst);
+            read.handle.interrupt();
+        }
+        self.running.len()
+    }
+}
+
+/// The WAL ceiling of the writer (spec section 8.10, "A long read and the WAL").
+struct WalCeiling {
+    /// The `-wal` file of the database.
+    path: PathBuf,
+    ceiling: u64,
+    /// The size above which the next stop round runs: 0 until the first round, then the size at the last round plus
+    /// a quarter of the ceiling.
+    next_round: u64,
+    reads: ReadRegistry,
+}
+
+impl WalCeiling {
+    /// Reads the size of the WAL file after a commit and runs a stop round when it is above the ceiling and above the
+    /// mark of the last round.
+    fn after_commit(&mut self) {
+        let size = match std::fs::metadata(&self.path) {
+            Ok(meta) => meta.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => {
+                tracing::error!(error = %error, wal = %self.path.display(), "the size of the WAL file cannot be read");
+                return;
+            }
+        };
+        if size <= self.ceiling {
+            self.next_round = 0;
+            return;
+        }
+        if size <= self.next_round {
+            return;
+        }
+        let reads = match self.reads.lock() {
+            Ok(reads) => reads.stop_all(),
+            Err(poisoned) => poisoned.into_inner().stop_all(),
+        };
+        tracing::warn!(event = "reads_stopped", reads, wal_bytes = size, wal = %self.path.display(), "the WAL file is above its ceiling; the reads that run are stopped");
+        self.next_round = size.saturating_add(self.ceiling / 4);
+    }
 }
 
 /// A SQLite database: one writer thread for all writes, a small pool of reader connections for queries
 /// (it opens more readers under load, and keeps at most `MAX_IDLE_READERS` idle).
 ///
-/// Dropping it stops the writer thread after the commands that are queued.
+/// Dropping it stops the writer thread in order after the commands that are queued ([`Database::close`]).
 pub struct Database {
     dir: PathBuf,
     schema: Arc<Schema>,
     pub(crate) writer: Sender<WriterCommand>,
     writer_thread: Option<JoinHandle<()>>,
     readers: Mutex<Vec<Connection>>,
+    /// The reads that run on reader connections, for the stop rounds of the writer.
+    reads: ReadRegistry,
     /// The hook timer and the limits of the writer: a raw read on a reader has the same clock and limit.
     timer: Arc<dyn HookTimer>,
     limits: HookLimits,
@@ -2186,6 +2282,11 @@ pub struct Database {
 
 fn db_path(dir: &Path) -> PathBuf {
     dir.join("data.sqlite")
+}
+
+/// The WAL file of the database, next to it.
+fn wal_path(dir: &Path) -> PathBuf {
+    dir.join("data.sqlite-wal")
 }
 
 fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
@@ -2255,6 +2356,57 @@ fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
     Ok(conn)
 }
 
+/// The mark of an open database (spec section 8.10, "How the server knows that a stop was not clean"). When the row
+/// `open` of `_meta` is there, the last stop was not clean, and the transaction replaces the database id; then it
+/// writes the row. With [`Durability::Normal`] the transaction commits with `synchronous = FULL`, so the row is on
+/// the disk before the first commit of this run is published, and the connection changes to `NORMAL` after it. With
+/// [`Durability::Off`] the two pragmas are left out; the mark works in the same way.
+///
+/// Returns the old and the new id when the id was replaced.
+fn mark_open(conn: &mut Connection, durability: Durability) -> Result<Option<(u64, u64)>, OpenError> {
+    let path = PathBuf::from(conn.path().unwrap_or_default());
+    let setup = |source| OpenError::Setup { path: path.clone(), source };
+    let normal = durability == Durability::Normal;
+    if normal {
+        conn.execute_batch("PRAGMA synchronous = FULL").map_err(setup)?;
+    }
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(setup)?;
+    let unclean = tx.query_row("SELECT 1 FROM _meta WHERE key = 'open'", [], |_| Ok(())).optional().map_err(setup)?.is_some();
+    let replaced = if unclean {
+        Some(replace_id_in(&tx).map_err(|error| match error {
+            DatabaseIdError::Storage(source) => setup(source),
+            DatabaseIdError::Random(source) => OpenError::Random(source),
+        })?)
+    } else {
+        None
+    };
+    tx.execute("INSERT OR REPLACE INTO _meta (key, value) VALUES ('open', 1)", []).map_err(setup)?;
+    tx.commit().map_err(setup)?;
+    if normal {
+        conn.execute_batch("PRAGMA synchronous = NORMAL").map_err(setup)?;
+    }
+    Ok(replaced)
+}
+
+/// The setting of the writer connection after the mark: `synchronous` of `durability`, and `journal_size_limit` at
+/// the WAL ceiling, so that SQLite cuts the WAL file back to it when the WAL starts again.
+fn set_disk(conn: &Connection, durability: Durability, wal_ceiling: u64) -> Result<(), OpenError> {
+    let synchronous = match durability {
+        Durability::Normal => "NORMAL",
+        Durability::Off => "OFF",
+    };
+    // A PRAGMA takes no bound value. The text is made from a `u64` of the server's settings, never from a value of a
+    // user, so it is a number and nothing else.
+    let limit = i64::try_from(wal_ceiling).unwrap_or(i64::MAX);
+    conn.execute_batch(&format!("PRAGMA synchronous = {synchronous}; PRAGMA journal_size_limit = {limit};"))
+        .map_err(|source| OpenError::Setup { path: PathBuf::from(conn.path().unwrap_or_default()), source })
+}
+
+/// The orderly stop of the writer: `synchronous = FULL`, so that the delete reaches the disk, and the row `open` goes.
+fn mark_closed(conn: &Connection) -> Result<(), WriterError> {
+    conn.execute_batch("PRAGMA synchronous = FULL; DELETE FROM _meta WHERE key = 'open';").map_err(WriterError::Storage)
+}
+
 fn open_reader(dir: &Path) -> Result<Connection, OpenError> {
     let path = db_path(dir);
     let conn = Connection::open(&path).map_err(|source| OpenError::Reader { path: path.clone(), source })?;
@@ -2302,8 +2454,8 @@ fn trim_when_due(
     }
 }
 
-/// Sends the commit `seq` of the capture's changes to `on_commit`. The commit is durable: a failing listener must
-/// not turn it into an error.
+/// Sends the commit `seq` of the capture's changes to `on_commit`. The commit is done: a failing listener must not
+/// turn it into an error.
 fn publish(capture: &Capture, feed: &Feed<'_>, schema: &Schema, on_commit: &(dyn Fn(Arc<Commit>) + Send), seq: u64, origin: &Origin) {
     let raw = capture.take();
     let commit = Arc::new(Commit { seq, changes: to_changes(raw, schema, feed.tables, feed.columns), origin: origin.clone() });
@@ -2331,6 +2483,7 @@ fn writer_loop(
     mut columns: BTreeMap<CollectionName, Vec<String>>,
     commands: mpsc::Receiver<WriterCommand>,
     options: Options,
+    mut wal: WalCeiling,
 ) {
     #[cfg(any(test, feature = "test-support"))]
     let Options {
@@ -2339,16 +2492,30 @@ fn writer_loop(
         tombstone_retention,
         write_key_retention,
         clock,
-        wait_for_disk: _,
+        durability: _,
+        wal_ceiling: _,
         hook_limits,
         hook_timer,
         request_fault,
     } = options;
     #[cfg(not(any(test, feature = "test-support")))]
     let (
-        Options { hooks, on_commit, tombstone_retention, write_key_retention, clock, wait_for_disk: _, hook_limits, hook_timer },
+        Options {
+            hooks,
+            on_commit,
+            tombstone_retention,
+            write_key_retention,
+            clock,
+            durability: _,
+            wal_ceiling: _,
+            hook_limits,
+            hook_timer,
+        },
         request_fault,
     ) = (options, None::<RequestFault>);
+    // The answer of an orderly stop; `None` when the loop ends in any other way, which leaves the mark of an open
+    // database (spec section 8.10).
+    let mut shutdown = None;
     let tools = Tools { limits: hook_limits, timer: &hook_timer, fault: request_fault.as_ref() };
     // The factory must run here, on this thread.
     let mut hooks = hooks();
@@ -2393,6 +2560,7 @@ fn writer_loop(
                     }
                     Ok((Applied::Committed(seq), records)) => {
                         publish(&capture, &feed, &schema, &*on_commit, seq, &origin);
+                        wal.after_commit();
                         Ok(Written { seq, records })
                     }
                     Err(error) => {
@@ -2423,6 +2591,7 @@ fn writer_loop(
                     Ended::Committed { seq, reply } => {
                         // Published before the answer, as for a batch: the owner sees the commit after `on_commit` ran.
                         publish(&capture, &feed, &schema, &*on_commit, seq, &origin);
+                        wal.after_commit();
                         let _ = reply.send(TxReply::Committed(seq));
                     }
                     Ended::Unchanged { seq, reply } => {
@@ -2448,6 +2617,7 @@ fn writer_loop(
                 let answer = match result {
                     Ok((Some(seq), rows)) => {
                         publish(&capture, &feed, &schema, &*on_commit, seq, &command.origin);
+                        wal.after_commit();
                         Ok(rows)
                     }
                     Ok((None, rows)) => {
@@ -2522,8 +2692,22 @@ fn writer_loop(
                 last_trim = Some(now);
                 let _ = reply.send(trim(&mut conn, now, tombstone_retention, write_key_retention).map_err(WriterError::Storage));
             }
-            WriterCommand::Shutdown => break,
+            WriterCommand::Shutdown { reply } => {
+                shutdown = Some(reply);
+                break;
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            WriterCommand::StopUnclean => break,
         }
+    }
+    if let Some(reply) = shutdown {
+        let closed = mark_closed(&conn);
+        if let Err(error) = &closed {
+            tracing::error!(error = %chain_text(error), "the mark of an open database was not removed; the next open replaces the database id");
+        }
+        drop(capture);
+        drop(conn);
+        let _ = reply.send(closed);
     }
 }
 
@@ -3063,6 +3247,13 @@ pub enum DatabaseIdError {
 /// A database with no `_meta` table or no `database_id` row, a failed write, or no random bytes.
 pub fn replace_database_id(conn: &mut Connection) -> Result<(u64, u64), DatabaseIdError> {
     let tx = conn.transaction().map_err(DatabaseIdError::Storage)?;
+    let ids = replace_id_in(&tx)?;
+    tx.commit().map_err(DatabaseIdError::Storage)?;
+    Ok(ids)
+}
+
+/// The body of [`replace_database_id`], inside the caller's transaction: the old id and the new one.
+fn replace_id_in(tx: &rusqlite::Transaction<'_>) -> Result<(u64, u64), DatabaseIdError> {
     let old: i64 = tx.query_row("SELECT value FROM _meta WHERE key = 'database_id'", [], |r| r.get(0)).map_err(DatabaseIdError::Storage)?;
     let new = loop {
         let candidate = random_database_id().map_err(DatabaseIdError::Random)?;
@@ -3071,7 +3262,6 @@ pub fn replace_database_id(conn: &mut Connection) -> Result<(u64, u64), Database
         }
     };
     tx.execute("UPDATE _meta SET value = ?1 WHERE key = 'database_id'", [new]).map_err(DatabaseIdError::Storage)?;
-    tx.commit().map_err(DatabaseIdError::Storage)?;
     Ok((u64::from_le_bytes(old.to_le_bytes()), u64::from_le_bytes(new.to_le_bytes())))
 }
 
@@ -3131,23 +3321,31 @@ impl Database {
         let data_dir = dir.to_path_buf();
         let schema = Arc::new(schema);
         let writer_schema = schema.clone();
-        let wait_for_disk = options.wait_for_disk;
+        let (durability, wal_ceiling) = (options.durability, options.wal_ceiling);
         let (timer, limits) = (options.hook_timer.clone(), options.hook_limits);
+        let reads = ReadRegistry::default();
+        let wal = WalCeiling { path: wal_path(dir), ceiling: wal_ceiling, next_round: 0, reads: reads.clone() };
         let writer_thread = std::thread::Builder::new()
             .name("ferrobase-writer".into())
             .spawn(move || {
-                let opened = open_writer_connection(&data_dir).and_then(|conn| {
-                    if !wait_for_disk {
-                        conn.execute_batch("PRAGMA synchronous = OFF")
-                            .map_err(|source| OpenError::Setup { path: db_path(&data_dir), source })?;
+                let opened = open_writer_connection(&data_dir).and_then(|mut conn| {
+                    if let Some((old_id, new_id)) = mark_open(&mut conn, durability)? {
+                        tracing::warn!(
+                            event = "unclean_stop",
+                            old_id,
+                            new_id,
+                            "the last stop of the database was not clean; it has a new id, and each client takes new snapshots"
+                        );
                     }
+                    set_disk(&conn, durability, wal_ceiling)?;
                     let columns = load_columns(&conn, &writer_schema).map_err(OpenError::Columns)?;
                     Ok((conn, columns))
                 });
                 match opened {
                     Ok((conn, columns)) => {
                         let _ = ready_tx.send(Ok(()));
-                        let run = std::panic::catch_unwind(AssertUnwindSafe(|| writer_loop(conn, writer_schema, columns, commands, options)));
+                        let run =
+                            std::panic::catch_unwind(AssertUnwindSafe(|| writer_loop(conn, writer_schema, columns, commands, options, wal)));
                         if let Err(payload) = run {
                             // The callers see a storage error: their reply channel closes.
                             tracing::error!(panic = %panic_message(payload), "the writer thread panicked; the database takes no more writes");
@@ -3167,9 +3365,47 @@ impl Database {
             writer,
             writer_thread: Some(writer_thread),
             readers: Mutex::new(readers),
+            reads,
             timer,
             limits,
         })
+    }
+
+    /// Stops the writer in order: it ends the command that runs, removes the mark of an open database, and ends its
+    /// thread. Each later command of the writer fails with "the writer thread has stopped". A drop does the same.
+    ///
+    /// # Errors
+    ///
+    /// [`WriterError::Stopped`] when the writer had stopped already; [`WriterError::Storage`] when the mark could not
+    /// be removed (the next open then replaces the database id, which is safe).
+    pub fn close(&self) -> Result<(), WriterError> {
+        let (reply, answer) = mpsc::channel();
+        self.writer.send(WriterCommand::Shutdown { reply }).map_err(|_| WriterError::Stopped)?;
+        answer.recv().map_err(|_| WriterError::Stopped)?
+    }
+
+    /// Ends the writer thread and leaves the mark, as a kill of the process does.
+    ///
+    /// # Panics
+    ///
+    /// When the writer thread panicked.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn stop_unclean_for_tests(mut self) {
+        // A writer that stopped already has no receiver; the join below still waits for its end.
+        let _ = self.writer.send(WriterCommand::StopUnclean);
+        if let Some(handle) = self.writer_thread.take() {
+            handle.join().expect("the writer thread ends");
+        }
+    }
+
+    /// Runs `work` as a read on a reader connection, as each read of the database runs.
+    ///
+    /// # Errors
+    ///
+    /// The error of `work`; [`QueryError::Stopped`] when a stop round stopped the read.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn read_for_tests<T>(&self, work: impl FnOnce(&rusqlite::Connection) -> Result<T, QueryError>) -> Result<T, QueryError> {
+        self.with_reader(work)
     }
 
     /// One raw statement of server code, outside a transaction (spec section 6.5), with full authority and under
@@ -3190,8 +3426,8 @@ impl Database {
     pub fn sql(&self, origin: Origin, text: &str, params: &[SqlValue]) -> Result<Vec<SqlRow>, DbError> {
         let end = Deadline::after(self.timer.as_ref(), self.limits.db_transaction, Limit::DbTransaction);
         let read = self
-            .with_reader(|conn| {
-                Ok(prepare_raw(conn, text, params, end, &self.timer)
+            .with_watched_reader(|conn, stopped| {
+                Ok(prepare_raw(conn, text, params, end, &self.timer, Some(stopped))
                     .and_then(|prepared| if prepared.readonly() { prepared.run(None).map(Some) } else { Ok(None) }))
             })
             .map_err(|error| DbError::from(&error))?;
@@ -3232,20 +3468,50 @@ impl Database {
 
     /// Takes a reader from the pool, or opens one more when all are in use. Afterwards the pool keeps the
     /// reader, unless it holds `MAX_IDLE_READERS` already: then the reader closes.
+    ///
+    /// The read is in the registry of the reads that run while it holds its view: a stop round of the writer (spec
+    /// section 8.10) interrupts it, and an error of the read then is [`QueryError::Stopped`].
     pub(crate) fn with_reader<T>(&self, work: impl FnOnce(&Connection) -> Result<T, QueryError>) -> Result<T, QueryError> {
+        self.with_watched_reader(|conn, _| work(conn))
+    }
+
+    /// As `with_reader`; `work` also gets the flag that a stop round sets, for a read that reads its own errors.
+    pub(crate) fn with_watched_reader<T>(
+        &self,
+        work: impl FnOnce(&Connection, &Arc<AtomicBool>) -> Result<T, QueryError>,
+    ) -> Result<T, QueryError> {
         let pooled = self.readers.lock().map_err(storage)?.pop();
         let conn = match pooled {
             Some(conn) => conn,
             None => open_reader(&self.dir).map_err(|e| storage(chain_text(&e)))?,
         };
+        let stopped = Arc::new(AtomicBool::new(false));
+        let entry = {
+            let mut reads = self.reads.lock().map_err(storage)?;
+            let entry = reads.next;
+            reads.next += 1;
+            reads.running.insert(entry, RunningRead { handle: conn.get_interrupt_handle(), stopped: stopped.clone() });
+            entry
+        };
         let result = (|| {
             conn.execute_batch("BEGIN DEFERRED").map_err(storage)?;
-            let out = work(&conn);
+            let out = work(&conn, &stopped);
+            // Out of the registry before the end of the transaction: no later round interrupts the `ROLLBACK`.
+            self.reads.lock().map_err(storage)?.running.remove(&entry);
             let ended = conn.execute_batch("ROLLBACK").map_err(storage);
             let out = out?;
             ended?;
             Ok(out)
         })();
+        // Also when `BEGIN` failed; under the lock, so that no round interrupts the connection after this.
+        match self.reads.lock() {
+            Ok(mut reads) => reads.running.remove(&entry),
+            Err(poisoned) => poisoned.into_inner().running.remove(&entry),
+        };
+        let result = match result {
+            Err(_) if stopped.load(Ordering::SeqCst) => Err(QueryError::Stopped),
+            other => other,
+        };
         // A connection that failed to end its transaction is not safe to reuse.
         if !conn.is_autocommit() {
             return result;
@@ -4185,8 +4451,13 @@ impl Database {
 }
 
 impl Drop for Database {
+    /// The orderly stop of [`Database::close`] when the writer still runs; a writer that stopped has no receiver,
+    /// and the send fails at once.
     fn drop(&mut self) {
-        let _ = self.writer.send(WriterCommand::Shutdown);
+        let (reply, answer) = mpsc::channel();
+        if self.writer.send(WriterCommand::Shutdown { reply }).is_ok() {
+            let _ = answer.recv();
+        }
         if let Some(handle) = self.writer_thread.take() {
             let _ = handle.join();
         }
@@ -4197,18 +4468,32 @@ impl Drop for Database {
 mod tests {
     use super::*;
 
+    thread_local! {
+        static TRACED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    fn trace(event: rusqlite::trace::TraceEvent<'_>) {
+        if let rusqlite::trace::TraceEvent::Stmt(_, statement) = event {
+            TRACED.with(|traced| traced.borrow_mut().push(statement.to_string()));
+        }
+    }
+
     #[test]
-    fn a_commit_waits_for_the_disk_unless_the_options_say_otherwise() {
-        let synchronous = |options: Options| {
-            let dir = tempfile::tempdir().unwrap();
-            let schema =
-                Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":4,"collections":{}}"#).unwrap();
-            let db = Database::open(dir.path(), schema, options).unwrap();
-            db.with_writer(|conn| conn.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0)).unwrap()).unwrap()
-        };
-        // 2 is FULL, 0 is OFF.
-        assert_eq!(synchronous(Options::default()), 2);
-        assert_eq!(synchronous(Options { wait_for_disk: false, ..Options::default() }), 0);
+    fn the_open_mark_commits_with_full_before_the_connection_changes_to_normal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = open_writer_connection(dir.path()).unwrap();
+        conn.trace_v2(rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT, Some(trace));
+        assert_eq!(mark_open(&mut conn, Durability::Normal).unwrap(), None, "a new database was not open");
+        conn.trace_v2(rusqlite::trace::TraceEventCodes::empty(), None);
+        let traced = TRACED.with(|traced| traced.borrow().clone());
+        let wanted = [
+            "PRAGMA synchronous = FULL",
+            "INSERT OR REPLACE INTO _meta (key, value) VALUES ('open', 1)",
+            "COMMIT",
+            "PRAGMA synchronous = NORMAL",
+        ];
+        let order: Vec<&str> = traced.iter().map(String::as_str).filter(|statement| wanted.contains(statement)).collect();
+        assert_eq!(order, wanted, "all traced statements: {traced:?}");
     }
 
     /// No end path that the tests can reach leaves a transaction open (the integration tests assert that the

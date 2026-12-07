@@ -490,6 +490,51 @@ fn a_retention_of_0_days_is_a_usage_error_and_1_day_starts() {
     start_and_stop(data.path(), &["--tombstone-retention-days", "1", "--write-key-retention-days", "30"]);
 }
 
+/// Sends SIGTERM to the server and waits for its end: an orderly stop ends the process with success.
+#[cfg(unix)]
+fn stop_with_sigterm(mut server: Server) {
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(server.child.id()).unwrap());
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+    let status = server.child.wait().unwrap();
+    assert!(status.success(), "SIGTERM ends serve with success: {status:?}");
+}
+
+/// Whether `_meta` has the row `open`: the mark of a database that is open, or that did not close in order.
+#[cfg(unix)]
+fn open_mark(data: &Path) -> bool {
+    meta(data, "open").is_some()
+}
+
+/// The id of the database, as `_meta` holds it.
+#[cfg(unix)]
+fn database_id(data: &Path) -> i64 {
+    meta(data, "database_id").expect("the database has an id")
+}
+
+/// Spec section 8.10: SIGTERM is an orderly stop, which keeps the database id; a kill leaves the mark of an open
+/// database, and the next start gives the database a new id.
+#[cfg(unix)]
+#[test]
+fn serve_keeps_the_database_id_over_sigterm_and_changes_it_over_a_kill() {
+    let app = example_copy();
+    let data = tempfile::tempdir().unwrap();
+    stop_with_sigterm(start_app(app.path(), data.path()));
+    let a = database_id(data.path());
+    assert!(!open_mark(data.path()), "an orderly stop removes the row `open`");
+
+    stop_with_sigterm(start_app(app.path(), data.path()));
+    assert_eq!(database_id(data.path()), a, "an orderly stop keeps the id");
+
+    let mut killed = start_app(app.path(), data.path());
+    killed.child.kill().unwrap();
+    killed.child.wait().unwrap();
+    assert!(open_mark(data.path()), "a kill leaves the row `open`");
+
+    stop_with_sigterm(start_app(app.path(), data.path()));
+    assert_ne!(database_id(data.path()), a, "the start after a kill gives a new id");
+    assert!(!open_mark(data.path()));
+}
+
 #[test]
 fn a_negative_or_text_aggregate_interval_is_a_usage_error() {
     let data = tempfile::tempdir().unwrap();

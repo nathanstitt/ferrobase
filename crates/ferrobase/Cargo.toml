@@ -40,5 +40,9 @@ ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
 # `test_id`: the fixed ULIDs of the test rows and users.
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 
+# `tests/serve.rs` sends SIGTERM to the server (`nix::sys::signal::kill`).
+[target.'cfg(unix)'.dev-dependencies]
+nix = { version = "=0.30.1", default-features = false, features = ["signal"] }
+
 [lints]
 workspace = true

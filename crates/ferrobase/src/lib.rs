@@ -26,7 +26,7 @@ use anyhow::{Context, bail};
 use app::App;
 use dev_users::DevUser;
 use ferrobase_build::{BuildOptions, SourceMaps};
-use ferrobase_data::{CollectionName, Database, Options, User, UserId};
+use ferrobase_data::{CollectionName, Database, Durability, Options, User, UserId};
 use ferrobase_js::HookRuntime;
 use ferrobase_migrate::{PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, up};
 use ferrobase_sync::{
@@ -88,14 +88,30 @@ impl Default for SyncSettings {
     }
 }
 
-/// The settings of `serve` that have a default: how long the database keeps its records, and what the
-/// sync server limits.
+/// The settings of the writer and the disk (`--wal-ceiling-mb`; spec section 8.10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StorageSettings {
+    /// `Options::wal_ceiling`: the size of the WAL file above which the writer stops the reads that run. The default
+    /// is [`ferrobase_data::DEFAULT_WAL_CEILING`].
+    pub wal_ceiling: u64,
+}
+
+impl Default for StorageSettings {
+    fn default() -> Self {
+        StorageSettings { wal_ceiling: ferrobase_data::DEFAULT_WAL_CEILING }
+    }
+}
+
+/// The settings of `serve` that have a default: how long the database keeps its records, what the sync server
+/// limits, and the ceiling of the WAL.
 #[derive(Debug, Clone, Default)]
 pub struct Settings {
     /// Tombstones and write keys.
     pub retention: Retention,
     /// Connections, origins and times.
     pub sync: SyncSettings,
+    /// The writer and the disk.
+    pub storage: StorageSettings,
 }
 
 /// Web build warnings go to stderr, one line each, and do not stop anything.
@@ -310,7 +326,7 @@ pub async fn serve(
     prebuilt: Option<&Path>,
     settings: Settings,
 ) -> anyhow::Result<()> {
-    let Settings { retention, sync } = settings;
+    let Settings { retention, sync, storage } = settings;
     // First, before anything reads or writes the data directory; held until the process ends.
     let _lock = lock_data_dir(data)?;
     tracing::info!(data = %data.display(), "data directory locked");
@@ -368,6 +384,8 @@ pub async fn serve(
         on_commit: hub.on_commit(),
         tombstone_retention: retention.tombstones,
         write_key_retention: retention.write_keys,
+        durability: Durability::Normal,
+        wal_ceiling: storage.wal_ceiling,
         ..Options::default()
     };
     let db_dir = data.join("db");
@@ -415,17 +433,61 @@ pub async fn serve(
     let version = schema_version::schema_version(&app.compiled, &ledger);
     tracing::info!(schema_version = %version, "schema version");
     let seq = database.seq().map_err(|e| anyhow::anyhow!("cannot read the sequence number: {e}"))?;
-    hub.attach(Arc::new(database), version);
+    let database = Arc::new(database);
+    hub.attach(database.clone(), version);
 
     let listener =
         tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
     let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
+    // Before the ready line: a signal after it must reach the orderly stop.
+    let stop = stop_signal().context("cannot catch SIGTERM and SIGINT")?;
     tracing::info!(%url, "listening");
     let ready = serde_json::json!({"event": "ready", "url": url, "seq": seq, "buildId": build_id});
     println!("{ready}");
     std::io::stdout().flush()?;
-    axum::serve(ferrobase_sync::server::listener(listener), http::app_router(hub, site)).await?;
+    tokio::select! {
+        served = axum::serve(ferrobase_sync::server::listener(listener), http::app_router(hub, site)).into_future() => served?,
+        signal = stop => {
+            // The listener stops with the dropped server. No connection and no call of server code is waited for
+            // (spec section 8.10): the writer ends the command that runs and removes the mark of an open database.
+            tracing::info!(event = "stopping", signal, "a signal stops the server");
+            tokio::task::spawn_blocking(move || database.close())
+                .await
+                .context("the stop of the database did not end")?
+                .context("the database did not close in order")?;
+        }
+    }
     Ok(())
+}
+
+/// The first SIGTERM or SIGINT from the call on, by its name. On a system with no Unix signals: Ctrl-C.
+///
+/// # Errors
+///
+/// A signal handler that cannot be installed.
+fn stop_signal() -> std::io::Result<impl std::future::Future<Output = &'static str>> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut int = signal(SignalKind::interrupt())?;
+        let mut term = signal(SignalKind::terminate())?;
+        Ok(async move {
+            tokio::select! {
+                _ = int.recv() => "SIGINT",
+                _ = term.recv() => "SIGTERM",
+            }
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(async {
+            // A failed wait for Ctrl-C leaves the server to its other end.
+            match tokio::signal::ctrl_c().await {
+                Ok(()) => "SIGINT",
+                Err(_) => std::future::pending().await,
+            }
+        })
+    }
 }
 
 #[cfg(test)]

@@ -24,6 +24,7 @@ import {
     type KeyUnanswered,
     MAX_KEY_SET_BYTES,
     MAX_KEY_VALUES,
+    STORAGE_RETRY_ATTEMPTS,
     shareKeyProbe,
 } from './key-subscriptions.ts'
 import { type Condition, toWire } from './wire.ts'
@@ -259,6 +260,8 @@ interface Subscription {
     appliedSeq: number | null
     // The answer to the `sub` on the current socket (a `snapshot` or a `delta`) has come.
     answered: boolean
+    // How many times in a row the `sub` went again after `server_busy` (see BUSY_RETRY_ATTEMPTS).
+    busyRetries: number
 }
 
 interface LiveAggregate {
@@ -273,6 +276,8 @@ interface LiveAggregate {
     established: boolean
     // The `aggSnapshot` of the current `agg` has come: a change before it cannot be applied.
     answered: boolean
+    // How many times in a row the `agg` went again after `server_busy` (see BUSY_RETRY_ATTEMPTS).
+    busyRetries: number
 }
 
 interface PendingWrite {
@@ -322,6 +327,10 @@ export const RATE_MARGIN = 0.8
  * subscription keeps its load.
  */
 export const RATE_RETRY_MS = 1000
+
+// How many times in a row a `sub` or an `agg` goes again after `server_busy` (spec section 8.10): the bound that the
+// client has for `storage`. The answer after the last one goes to the app.
+const BUSY_RETRY_ATTEMPTS = STORAGE_RETRY_ATTEMPTS
 
 // The client's copy of the server's message bucket, from `ready.limits`, with the margin of RATE_MARGIN.
 interface SendBucket {
@@ -1269,6 +1278,7 @@ export function connect(options: ConnectOptions): Connection {
                     }
                     sub.established = true
                     sub.answered = true
+                    sub.busyRetries = 0
                     unanswered.delete(message.sub)
                     // The rows replace the subscription's rows: the number is the snapshot's.
                     const expanded = message.expanded
@@ -1288,6 +1298,7 @@ export function connect(options: ConnectOptions): Connection {
                 const sub = subByWireId.get(message.sub)
                 if (sub) {
                     sub.answered = true
+                    sub.busyRetries = 0
                     unanswered.delete(message.sub)
                     const expanded = message.expanded
                     sub.appliedSeq = callHandler(() =>
@@ -1341,6 +1352,7 @@ export function connect(options: ConnectOptions): Connection {
                     unanswered.delete(message.agg)
                     agg.established = true
                     agg.answered = true
+                    agg.busyRetries = 0
                     callHandler(() => agg.handlers.onSnapshot(message.groups))
                 }
                 break
@@ -1470,6 +1482,22 @@ export function connect(options: ConnectOptions): Connection {
         }
     }
 
+    // Whether an error of a `sub` or an `agg` sends it again, and after how many doublings of the wait: `rate_limited`
+    // always, with the plain wait; `server_busy` (the server stopped the read to free its WAL) at most
+    // BUSY_RETRY_ATTEMPTS times in a row, each wait twice the one before. Null: the error goes to the app.
+    function retriesFor(target: { busyRetries: number }, code: string): number | null {
+        if (code === 'rate_limited') {
+            target.busyRetries = 0
+            return 0
+        }
+        if (code !== 'server_busy' || target.busyRetries >= BUSY_RETRY_ATTEMPTS) {
+            target.busyRetries = 0
+            return null
+        }
+        target.busyRetries += 1
+        return target.busyRetries - 1
+    }
+
     function handleError(message: { code: string; message: string; id?: string; n?: number; limit?: ErrorLimit }) {
         const error = new FerrobaseError(message.code, message.message, message.limit)
         if (message.code === 'unknown_user' || message.code === 'unsupported_protocol') {
@@ -1477,7 +1505,8 @@ export function connect(options: ConnectOptions): Connection {
             return
         }
         const agg = message.id === undefined ? undefined : aggByWireId.get(message.id)
-        if (agg && message.code === 'rate_limited' && message.id !== undefined) {
+        const aggRetries = agg ? retriesFor(agg, message.code) : null
+        if (agg && aggRetries !== null && message.id !== undefined) {
             // As for a `sub`: not an error for the app. The `agg` goes out again, with a new id, after a wait.
             const wireId = message.id
             unanswered.delete(wireId)
@@ -1486,7 +1515,7 @@ export function connect(options: ConnectOptions): Connection {
                     aggByWireId.delete(wireId)
                     sendAgg(agg)
                 }
-            })
+            }, aggRetries)
             return
         }
         if (agg) {
@@ -1497,7 +1526,8 @@ export function connect(options: ConnectOptions): Connection {
             return
         }
         const sub = message.id === undefined ? undefined : subByWireId.get(message.id)
-        if (sub && message.code === 'rate_limited' && message.id !== undefined) {
+        const subRetries = sub ? retriesFor(sub, message.code) : null
+        if (sub && subRetries !== null && message.id !== undefined) {
             // Not an error for the app: the server did not take the `sub`. It goes out again as the same
             // subscription; its load stays pending, and so do the writes that wait for the resumed answers.
             const wireId = message.id
@@ -1508,7 +1538,7 @@ export function connect(options: ConnectOptions): Connection {
                     awaitedSnapshots.delete(wireId)
                     sendSub(sub)
                 }
-            })
+            }, subRetries)
             return
         }
         if (sub) {
@@ -1570,7 +1600,18 @@ export function connect(options: ConnectOptions): Connection {
                 return failLater(handlers.onError, failure)
             }
             const key = nextId++
-            const sub: Subscription = { collection, query, where: written.where, end: null, handlers, wireId: null, established: false, appliedSeq: null, answered: false }
+            const sub: Subscription = {
+                collection,
+                query,
+                where: written.where,
+                end: null,
+                handlers,
+                wireId: null,
+                established: false,
+                appliedSeq: null,
+                answered: false,
+                busyRetries: 0,
+            }
             subs.set(key, sub)
             if (isReady) {
                 sendSub(sub)
@@ -1614,7 +1655,7 @@ export function connect(options: ConnectOptions): Connection {
                 return failLater(handlers.onError, failure)
             }
             const key = nextId++
-            const agg: LiveAggregate = { collection, query, where: written.where, handlers, wireId: null, established: false, answered: false }
+            const agg: LiveAggregate = { collection, query, where: written.where, handlers, wireId: null, established: false, answered: false, busyRetries: 0 }
             aggs.set(key, agg)
             if (isReady) {
                 sendAgg(agg)

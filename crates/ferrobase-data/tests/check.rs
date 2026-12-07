@@ -91,7 +91,8 @@ fn admin() -> User {
 }
 
 fn open(dir: &Path) -> Database {
-    let db = Database::open(&dir.join("data"), schema(), Options { wait_for_disk: false, ..Options::default() }).unwrap();
+    let db =
+        Database::open(&dir.join("data"), schema(), Options { durability: ferrobase_data::Durability::Off, ..Options::default() }).unwrap();
     let ddl = support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
     db

@@ -23,7 +23,11 @@
 //! without this.
 use std::{
     collections::BTreeSet,
-    sync::{Arc, Mutex, PoisonError, mpsc::Sender},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+        mpsc::Sender,
+    },
     time::Instant,
 };
 
@@ -37,7 +41,9 @@ use rusqlite::{
 
 use crate::{
     capture::{Capture, RawMark, check_new_rows, has_net_change},
-    database::{Begun, Deadline, Feed, HookTimer, Tools, WriteError, begin_batch, finish_batch, transaction_gone, write_storage},
+    database::{
+        Begun, Deadline, Feed, HookTimer, QueryError, Tools, WriteError, begin_batch, finish_batch, transaction_gone, write_storage,
+    },
     scalar::MAX_INT,
     schema::Schema,
     server_read::MAX_FIND_ROWS,
@@ -422,7 +428,15 @@ impl Drop for Fence<'_> {
 pub(crate) struct Prepared<'c> {
     statement: Statement<'c>,
     limit: Limit,
+    /// The flag of a read on a reader that a stop round of the writer sets (spec section 8.10).
+    stopped: Option<Arc<AtomicBool>>,
     _fence: Fence<'c>,
+}
+
+/// A read on a reader that a stop round of the writer interrupted (spec section 8.10): `server_busy`, not the time-out
+/// of the statement. `None` when the read was not stopped, and for a statement on the writer (`stopped` is `None`).
+fn stopped_read(stopped: Option<&Arc<AtomicBool>>) -> Option<RawFailure> {
+    stopped.filter(|flag| flag.load(Ordering::SeqCst)).map(|_| RawFailure::Refused(DbError::from(&QueryError::Stopped)))
 }
 
 /// The error of a failed prepare. The progress handler runs during a prepare too: a prepare that it stopped is the
@@ -464,6 +478,7 @@ pub(crate) fn prepare_raw<'c>(
     params: &[SqlValue],
     end: Deadline,
     timer: &Arc<dyn HookTimer>,
+    stopped: Option<&Arc<AtomicBool>>,
 ) -> Result<Prepared<'c>, RawFailure> {
     if text.len() > MAX_SQL_TEXT_BYTES {
         return Err(forbidden(format!("the text is longer than {MAX_SQL_TEXT_BYTES} bytes")));
@@ -481,7 +496,7 @@ pub(crate) fn prepare_raw<'c>(
     let mut statement = match first {
         Ok(Some(statement)) => statement,
         Ok(None) => return Err(forbidden("one statement for each call: the text has no statement")),
-        Err(error) => return Err(prepare_error(&error, end.limit)),
+        Err(error) => return Err(stopped_read(stopped).unwrap_or_else(|| prepare_error(&error, end.limit))),
     };
     if !matches!(batch.next(), Ok(None)) {
         return Err(forbidden("one statement for each call: the text has more after its first statement"));
@@ -502,7 +517,7 @@ pub(crate) fn prepare_raw<'c>(
             .raw_bind_parameter(index + 1, value)
             .map_err(|error| refused("storage", format!("a value cannot be bound: {error}"), None))?;
     }
-    Ok(Prepared { statement, limit: end.limit, _fence: fence })
+    Ok(Prepared { statement, limit: end.limit, stopped: stopped.cloned(), _fence: fence })
 }
 
 /// The JSON value of one result column, or `invalid_row` that names the column.
@@ -590,7 +605,7 @@ impl Prepared<'_> {
             let row = match rows.next() {
                 Ok(Some(row)) => row,
                 Ok(None) => break,
-                Err(error) => return Err(step_error(error, limit)),
+                Err(error) => return Err(stopped_read(self.stopped.as_ref()).unwrap_or_else(|| step_error(error, limit))),
             };
             if out.len() == MAX_FIND_ROWS {
                 return Err(refused("too_many_rows", format!("the result has more than {MAX_FIND_ROWS} rows"), None));
@@ -625,7 +640,7 @@ pub(crate) fn run_raw(
     timer: &Arc<dyn HookTimer>,
     capture: Option<&Capture>,
 ) -> Result<Vec<SqlRow>, RawFailure> {
-    prepare_raw(conn, text, params, end, timer)?.run(capture)
+    prepare_raw(conn, text, params, end, timer, None)?.run(capture)
 }
 
 /// A raw statement on the writer's open transaction, in a savepoint: the changes of a refused or failed statement
@@ -816,8 +831,12 @@ mod tests {
     #[test]
     fn a_write_on_a_reader_fails_because_the_reader_is_query_only() {
         let dir = tempfile::tempdir().unwrap();
-        let db = crate::Database::open(dir.path(), Schema::default(), crate::Options { wait_for_disk: false, ..crate::Options::default() })
-            .unwrap();
+        let db = crate::Database::open(
+            dir.path(),
+            Schema::default(),
+            crate::Options { durability: crate::Durability::Off, ..crate::Options::default() },
+        )
+        .unwrap();
         db.with_writer(|conn| conn.execute_batch("CREATE TABLE app_notes (id TEXT PRIMARY KEY, title TEXT)")).unwrap().unwrap();
         let failure = db
             .with_reader(|conn| Ok(run_raw(conn, "INSERT INTO app_notes (id, title) VALUES ('a', 'b')", &[], far(), &timer(), None)))

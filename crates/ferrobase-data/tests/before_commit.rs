@@ -130,7 +130,7 @@ fn open_options(mut options: Options) -> Fx {
     let commits = Arc::new(Mutex::new(Vec::new()));
     let sink = commits.clone();
     options.on_commit = Box::new(move |commit| sink.lock().unwrap().push(commit));
-    options.wait_for_disk = false;
+    options.durability = ferrobase_data::Durability::Off;
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
