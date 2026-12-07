@@ -1,7 +1,7 @@
 # Sync, part 2c: offline write queue and local persistence: design
 
 Date: 2026-12-07
-Status: design. Not built. No plan yet.
+Status: design. Not built. Plan: `docs/plans/2026-12-07-sync-2c-offline.md`. Section 20 lists the corrections that were made with the plan.
 Parent: `docs/specs/2026-11-30-ferrobase-design.md`, section 5 ("Writes", "Perhaps Later"). Builds on part 2a (`docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md`, section 9: idempotent writes; section 8: reconnect).
 
 ## 1. Goal
@@ -88,6 +88,8 @@ Each fact that the design depends on, and how it is known. "OT" is `@tanstack/of
 | 20 | React Native has no IndexedDB, no Web Locks and no BroadcastChannel | NOT PROVED (not read). The design uses none of them on native. | — |
 | 21 | The unmerged write path: `ok` with the current number for no net change; `not_found` for a row that the user cannot read; a new database id after a stop that was not clean | The first two: read in the commits. The third: the owner's note. | Section 3 |
 | 22 | Node 25 has a built-in SQLite module that the SQL adapter's tests can use | NOT PROVED (not read). If false: a SQLite package for Node as a dev dependency of the client. | Checked in the first task, with S2 |
+| 23 | `indexedDB.databases()` lists the databases of the origin by name, in Chromium, Firefox and WebKit (the purge of another user's store and the format check need the list) | NOT PROVED. If false: one more database that lists the scopes. | Spike S2 |
+| 24 | `navigator.locks.query()` lists the locks that other pages hold, by name | NOT PROVED. If false: a living owner answers the post of a new owner with its own id. | Spike S3 |
 
 ### Spikes: the first task of the plan
 
@@ -143,7 +145,7 @@ interface WriteQueue {
     dismiss(key: string): Promise<void>
     /** Removes an entry that is not on the wire now. Its change leaves the screen. */
     discard(key: string): Promise<void>
-    /** Resolves when the queue holds no entry. For tests and for "all changes saved". */
+    /** Resolves when the queue holds no entry and no write of the queue waits for its settlement. For tests and for "all changes saved". */
     whenIdle(): Promise<void>
 }
 interface QueueStatus {
@@ -166,6 +168,8 @@ interface RefusedWrite {
 ```
 
 - `connection.signOut(): Promise<void>` closes the connection and deletes the user's store (section 8).
+- `memoryQueue()` is a storage in memory, for tests: `connect({ url, userId, queue: memoryQueue() })`. Its `mode` is `memory`.
+- `discard` of an entry that is on the wire rejects with `discard_refused`. `discard` and `dismiss` of an unknown key resolve.
 - `writeMutations(connection)` is a mutation function for `createTransaction`. It sends the mutations of all Ferrobase collections of the transaction as one batch, and it gives the queue what it needs to show them again after a restart. A transaction whose own mutation function calls `connection.write(ops)` is queued too, but after a restart its change is not on the screen until the server answers.
 
 ## 7. The queue
@@ -224,7 +228,15 @@ interface QueueStorage {
     /** Opens the store of one server and one user. Deletes the stores of other users of that server (see below). */
     open(scope: { server: string; user: string }, owner: string): Promise<QueueStore>
 }
+interface NewEntry { key: string; ops: string; mutations: string; createdAt: number; sentUnder: number | null; bytes: number }
+interface StoredEntry extends NewEntry { n: number; owner: string }
+interface StoredLimits { maxFrameBytes: number; writeKeyRetentionSeconds: number }
+interface QueueNotice { code: 'queue_unavailable' | 'queue_format' | 'queue_purged'; entries: number }
 interface QueueStore {
+    readonly mode: 'persistent' | 'memory'
+    /** What the open found: a deleted store of another format or of another user (with the count of its entries), or no usable storage. */
+    readonly notices: readonly QueueNotice[]
+    durable(): Promise<boolean | null>
     /** Takes the entries of every owner that no longer lives, and gives them with the refused writes and the record. */
     load(): Promise<{ entries: StoredEntry[]; refused: RefusedWrite[]; limits: StoredLimits | null }>
     /** Resolves with `n` when the entry is on the storage medium. */
@@ -242,7 +254,7 @@ interface QueueStore {
 }
 ```
 
-A failed read rejects: it never looks like an empty queue.
+A failed read rejects: it never looks like an empty queue. When the open or the load fails, the connection reports `queue_storage` one time, refuses each write with `queue_storage`, and sends no write. The stored entries stay for the next start.
 
 ### Web: IndexedDB
 
@@ -257,7 +269,8 @@ A failed read rejects: it never looks like an empty queue.
 
 - `sqliteQueue(open)` takes a small driver: open a file, run a statement, run statements in a transaction, delete the file. The documented binding is `@op-engineering/op-sqlite` (spike S4). The same module can serve the local row cache later (fact 12).
 - One file for each scope, in the app's own data directory. Tables `entries` (`n INTEGER PRIMARY KEY AUTOINCREMENT`), `refused`, `meta`. `journal_mode = WAL`, `synchronous = FULL`.
-- One process, one owner: `load` takes every entry.
+- The scope text (a URL and a user id) is not a file name. One index file, `ferrobase-queue-v1-index.sqlite`, gives each scope a number, and the file of a scope is `ferrobase-queue-v1-<number>.sqlite`. The purge of another user's store reads the index.
+- One process, one owner: `load` takes every entry. When an app has two connections on one storage object, `load` does not take the entries of the other open connection.
 - The SQL of the adapter runs in the test suite against Node's SQLite through the same driver interface, so its logic is proved without a device.
 
 ### Size
@@ -276,8 +289,8 @@ An entry holds wire ops. After an app update the server decides each one: an op 
 
 - A store belongs to one server and one user. The client opens only the store of the `userId` of `connect`.
 - `connection.signOut()` closes the connection, rejects the entries that are not answered with `signed_out`, and deletes the store: the entries, the refused writes and the record. The app reads `status().entries` first and asks the user when it is not 0.
-- `connection.close()` keeps the store. The same user gets the entries at the next `connect`.
-- **A change of user deletes.** `open` for user B deletes every store of the same server that belongs to another user, unless a live connection of that user holds it (its lock is held: another account in another tab). The deleted entries are lost. `queue_purged` is reported with the count. So the next user cannot read the rows of the user before, also not with the browser's tools.
+- `connection.close()` keeps the store. The same user gets the entries at the next `connect`. The promise of each write with no answer rejects with `closed`.
+- **A change of user deletes.** `open` for user B deletes every store of the same server that belongs to another user, unless a live connection of that user holds it (its lock is held: another account in another tab). On web, each open store also holds the shared lock `ferrobase-queue:<scope>`; the purge asks for that lock in exclusive mode with `ifAvailable` and deletes inside it. It finds the stores with `indexedDB.databases()` (fact 23). The deleted entries are lost. `queue_purged` is reported with the count. So the next user cannot read the rows of the user before, also not with the browser's tools.
 - The stored rows are plain text. A person with access to the device's files or to the browser's tools during a session can read them, as they can read the page.
 
 ## 9. Replay at reconnect
@@ -300,10 +313,13 @@ An entry holds wire ops. After an app update the server decides each one: an op 
 | `key_reused` | The stored payload differs. This is a defect or a damaged store. | As a refusal. Never a new key. | As a refusal |
 | `storage`, `hook_timeout` | The server did not run the batch | Keeps the entry. Sends it again with the same key after 1, 2, 5, 10, 30, then every 60 s. The later entries wait behind it. After 3 attempts `status().stalled` is set. | The change stays. The app can show "not saved yet" and offer `discard`. |
 | `rate_limited` | The server did not run the batch | As 2a: again after 1 s, the later entries wait | The change stays |
+| `storage`, `hook_timeout` or `rate_limited`, and then `ok` for a later entry of the same connection that was on the wire | The later entry overtook this one | As 2a's rule for an overtaken write: a refusal with the code of the wait. It is not sent again, because the server would apply it after the later entry. | As a refusal |
 | The socket closes before the answer | Not known | Keeps the entry with its `sentUnder`. Sends it again after the next `ready`. | The change stays |
 | The key is no longer kept | The server cannot say this: it would run the batch again | The queue never sends such an entry (section 11). It removes it and adds a refused write with `unknown_outcome`. | The change leaves the screen. The rows from the server show what is true. |
 | `unsupported_protocol`, `unknown_user` | The connection stops | Keeps every entry. A new app version, or `signOut`, decides. | The changes stay until then |
 | The frame is larger than the limit of this server | The limit went down after the entry was made | As a refusal, with `frame_too_large` | As a refusal |
+
+The rule for a code that the table does not name: `rate_limited` is as 2a; `storage`, `hook_timeout`, `server_busy` and `server_error` are transient (the last two come with part 3a); every other code of a failed write is a refusal (also `rejected`, which replaces `hook_rejected` in part 3a).
 
 ### How optimistic state is rolled back
 
@@ -322,7 +338,7 @@ An entry holds wire ops. After an app update the server decides each one: an op 
 - **Each entry has one owner at a time.** An owner is one connection. It has a random id and holds the Web Lock `ferrobase-queue:<scope>:<owner>` until it closes or its page goes away.
 - **A tab stores and sends its own writes.** Every tab stores its entries in the shared store, so a write of any tab survives. Each tab sends its own entries on its own socket.
 - **Adoption.** At `load`, the store asks for the lock of each other owner that has entries, with `ifAvailable`. A lock that it gets belongs to a dead owner. It moves the entries of all dead owners to itself in one transaction and gives them in `n` order. For each living owner it queues a lock request. When the request is granted, that owner died: the store moves its entries and calls `onAdopted`. The connection shows them and sends them.
-- **New owners.** Each owner posts its id on the `BroadcastChannel` `ferrobase-queue:<scope>` when it opens. The others then queue a request for its lock.
+- **New owners.** Each owner posts its id on the `BroadcastChannel` `ferrobase-queue:<scope>` when it opens. The others then queue a request for its lock. A new owner reads `navigator.locks.query()` (fact 24) and queues a request for the lock of each living owner, also of one that has no entry yet.
 - **Two tabs that start at the same time:** only one gets the lock of a dead owner. The other waits in the queue of that lock and then finds no entry.
 - There is no leader and no election. No tab waits for another tab to send its write, so a background tab that the browser slows down delays only its own entries.
 - **What the other tabs see.** A tab does not show the unsent changes of another tab. It gets each change from the server after it is applied, as today.
@@ -362,7 +378,7 @@ The queue does the same as at any reconnect: it sends every entry, with its key,
 
 | Name | Value | Where |
 |---|---|---|
-| `PROTOCOL_VERSION` | 6: `ready.time` | `ferrobase-sync` `protocol.rs`, `client/src/protocol.ts` |
+| `PROTOCOL_VERSION` | 6: `ready.time`. Part 3a (not merged) also takes 6. The part that merges first changes the number; the second adds its fields to version 6. | `ferrobase-sync` `protocol.rs`, `client/src/protocol.ts` |
 | `MAX_QUEUE_ENTRIES`, `MAX_QUEUE_BYTES` | 10 000, 64 MiB | `client/src/queue.ts` |
 | `MAX_REFUSED` | 100 | `client/src/queue.ts` |
 | `EXPIRY_MARGIN_MS` | 3 600 000 | `client/src/queue.ts` |
@@ -376,9 +392,11 @@ New codes of the client (no new code of the server):
 | Code | Given to | Meaning |
 |---|---|---|
 | `queue_full` | The write | The queue holds `MAX_QUEUE_ENTRIES` or `MAX_QUEUE_BYTES` |
-| `queue_storage` | The write | The storage refused the entry (a full quota, a failed transaction) |
+| `queue_storage` | The write; and `onProtocolError`, one time | The storage refused the entry (a full quota, a failed transaction); the open or the load failed; a removal failed |
 | `signed_out` | The write | `signOut` ended it before the server answered |
+| `closed` | The write | `close()` ended the connection before the server answered; the entry stays in the store |
 | `discarded` | The write | The app called `discard` |
+| `discard_refused` | `discard` | The entry is on the wire |
 | `queue_unavailable` | `onProtocolError`, one time | No usable storage: `memory` mode |
 | `queue_format` | `onProtocolError`, one time | A store of another format was deleted, with the count of entries |
 | `queue_purged` | `onProtocolError`, one time | The stores of other users were deleted, with the count of entries |
@@ -502,3 +520,19 @@ The design then changes as follows. Sections 7 to 12 keep their rules where the 
 - The executor gets: a storage adapter of Ferrobase (IndexedDB with strict durability and no swallowed errors; SQLite on native); an online detector that follows `ready`; `shouldRetry` by error code; a mutation function that checks the age (section 11) and calls `connection.write` with the library's `idempotencyKey` as the write key; `beforeRetry` that sets each entry's `createdAt` from a stored counter, so that the order survives a restart.
 - Known limits that stay: a write of a tab that is not the leader is not stored; one entry is on the wire at a time; the refused list and `discard` need the library's outbox calls.
 - A first task proves that OT 1.2.1 runs with DB rc.1.6 and the adapter (it was built against rc.1.5).
+
+## 20. Corrections made with the plan (2026-12-07)
+
+Each one was found when the plan was written. None changes a decision of section 17.
+
+| # | Where | Correction | Reason |
+|---|---|---|---|
+| 1 | Section 8, the interface | `NewEntry`, `StoredEntry`, `StoredLimits` and `QueueNotice` are defined; `QueueStore` gets `mode`, `notices` and `durable()` | The interface used three types that it did not define, and gave the queue no way to learn the mode, the durability, or the counts of `queue_format` and `queue_purged` |
+| 2 | Section 8, a failed read | A failed open or load is reported as `queue_storage`, and the connection then refuses each write | Section 14 requires that the connection reports it and does not start with an empty queue, but no code and no behaviour was given |
+| 3 | Section 8, a change of user; facts 23 | The scope lock, and `indexedDB.databases()` | "Its lock is held" named the owner locks, which a purge cannot list without the owner ids; and the purge needs the list of stores, which was not a fact |
+| 4 | Section 8, native | The index file and numbered scope files; two connections on one storage object | A URL is not a file name; and the contract suite needs the same owner rule for each adapter |
+| 5 | Section 9, the table | The row for an entry that a later entry overtook | Section 7 says that the write order invariant of 2a holds unchanged. Without the row, a transient refusal of an entry while a later entry is on the wire lets the server apply the earlier one after the later one |
+| 6 | Section 9 | The rule for a code that the table does not name | Part 3a changes the codes of a failed write; the queue must be correct with both sets |
+| 7 | Section 10; fact 24 | A new owner reads the held locks | A new tab did not learn of a living tab that had no entry yet; the entries that such a tab made later were not adopted when it died |
+| 8 | Sections 6, 8 and 13 | The codes `closed` and `discard_refused`; `memoryQueue()`; `whenIdle` | `close()` left the promises of unanswered writes with no result (`offline` is not given with a queue); `discard` of an entry on the wire had no result; section 14 used `memoryQueue()`, which section 6 did not name; the property test needs "no write waits" |
+| 9 | Section 13 | Protocol 6 is shared with part 3a | Two unmerged branches took the same number |
