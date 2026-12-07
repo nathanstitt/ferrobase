@@ -8,6 +8,8 @@ use ferrobase_data::{
     test_id,
 };
 
+#[path = "support/scan.rs"]
+mod scan;
 mod support;
 
 /// `notes`: each rule is "the row's owner is the user"; `pinned` is writable by an admin only. `tags`
@@ -160,21 +162,24 @@ fn check_of_a_read_runs_the_read_rule_and_a_missing_rule_is_no() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     let (alice, bob) = (member("alice"), member("bob"));
+    seed(&db, &alice, "n1");
     let record = note("n1", &alice);
     assert!(db.check(&alice, CheckOperation::Read, &notes(), &record, None).unwrap());
     assert!(!db.check(&bob, CheckOperation::Read, &notes(), &record, None).unwrap());
-    // `tags` has no rule: each operation is no.
+    // `tags` has no rule: each operation is no, also on a stored row.
     let tag = row(&[("id", text(&test_id("t1"))), ("note", text(&test_id("n1")))]);
+    db.write_as(&Authority::Full, vec![Op::Insert { collection: tags(), row: tag.clone() }]).unwrap();
     for operation in [CheckOperation::Read, CheckOperation::Create, CheckOperation::Update, CheckOperation::Delete] {
         assert!(!db.check(&alice, operation, &tags(), &tag, None).unwrap(), "{operation:?}");
     }
 }
 
 #[test]
-fn check_of_an_update_without_set_runs_the_rule_on_the_record_only() {
+fn check_of_an_update_without_set_runs_the_rule_on_the_stored_row() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     let (alice, bob) = (member("alice"), member("bob"));
+    seed(&db, &alice, "n1");
     let record = note("n1", &alice);
     assert!(db.check(&alice, CheckOperation::Update, &notes(), &record, None).unwrap());
     assert!(!db.check(&bob, CheckOperation::Update, &notes(), &record, None).unwrap());
@@ -317,112 +322,71 @@ enum Bound {
     NoRows,
 }
 
-/// Each public function of `Database`, and each public function of the crate that takes a SQLite
-/// connection, with how it is bound to the rules. A new entry fails `each_public_row_access_takes_an_authority`
-/// until it is in this table.
+/// Each public entry that the scan finds (`support/scan.rs`), by module path and name, with how it is bound
+/// to the rules. A new entry fails `each_public_row_access_takes_an_authority` until it is in this table.
 const ENTRIES: &[(&str, Bound)] = &[
-    ("open", Bound::NoRows),
+    ("database::Database::open", Bound::NoRows),
     (
-        "with_writer",
+        "database::Database::with_writer",
         Bound::Unruled("the migration runner and set-up: the raw writer connection, with capture off; not for serving clients"),
     ),
-    ("query", Bound::User),
-    ("query_window", Bound::User),
-    ("query_ordered", Bound::User),
-    ("query_aggregate", Bound::User),
-    ("query_ids", Bound::User),
-    ("query_window_ids", Bound::User),
-    ("query_expanded", Bound::User),
-    ("expand_rows", Bound::User),
-    ("query_keys", Bound::User),
-    ("query_keys_expanded", Bound::User),
-    ("query_delta", Bound::User),
-    ("query_window_delta", Bound::User),
-    ("query_delta_expanded", Bound::User),
-    ("query_keys_delta", Bound::User),
-    ("query_keys_delta_expanded", Bound::User),
-    ("write", Bound::User),
-    ("write_keyed", Bound::User),
-    ("write_as", Bound::Authority),
-    ("check", Bound::User),
-    ("get_record", Bound::Authority),
-    ("find_records", Bound::Authority),
-    ("stored_rows", Bound::Unruled("the `old` rows of a guard: server code reads them with full authority (spec 9.1)")),
-    ("schema", Bound::NoRows),
-    ("seq", Bound::NoRows),
-    ("database_id", Bound::NoRows),
-    ("horizon", Bound::NoRows),
-    ("raise_horizon", Bound::NoRows),
-    ("trim_now", Bound::Unruled("deletes old tombstones and write keys, tables of the server only")),
-    ("replace_database_id", Bound::Unruled("writes `_meta` only, for a copy of a data directory")),
+    ("database::Database::query", Bound::User),
+    ("database::Database::query_window", Bound::User),
+    ("database::Database::query_ordered", Bound::User),
+    ("database::Database::query_aggregate", Bound::User),
+    ("database::Database::query_ids", Bound::User),
+    ("database::Database::query_window_ids", Bound::User),
+    ("database::Database::query_expanded", Bound::User),
+    ("database::Database::expand_rows", Bound::User),
+    ("database::Database::query_keys", Bound::User),
+    ("database::Database::query_keys_expanded", Bound::User),
+    ("database::Database::query_delta", Bound::User),
+    ("database::Database::query_window_delta", Bound::User),
+    ("database::Database::query_delta_expanded", Bound::User),
+    ("database::Database::query_keys_delta", Bound::User),
+    ("database::Database::query_keys_delta_expanded", Bound::User),
+    ("database::Database::write", Bound::User),
+    ("database::Database::write_keyed", Bound::User),
+    ("database::Database::write_as", Bound::Authority),
+    ("authority::Database::check", Bound::User),
+    ("server_read::Database::get_record", Bound::Authority),
+    ("server_read::Database::find_records", Bound::Authority),
+    (
+        "server_read::Database::stored_rows",
+        Bound::Unruled("the `old` rows of a guard: server code reads them with full authority (spec 9.1)"),
+    ),
+    ("database::Database::schema", Bound::NoRows),
+    ("database::Database::seq", Bound::NoRows),
+    ("database::Database::database_id", Bound::NoRows),
+    ("database::Database::horizon", Bound::NoRows),
+    ("database::Database::raise_horizon", Bound::NoRows),
+    ("database::Database::drop", Bound::NoRows),
+    ("database::Database::trim_now", Bound::Unruled("deletes old tombstones and write keys, tables of the server only")),
+    ("database::replace_database_id", Bound::Unruled("writes `_meta` only, for a copy of a data directory")),
 ];
 
-/// The signatures of the public functions in `text`: of each `impl Database` block (flag `true`), and each
-/// other that names `Connection` (flag `false`). The signature is the text from `pub fn` to its body.
-fn public_entries(text: &str) -> Vec<(String, String, bool)> {
-    let mut entries = Vec::new();
-    let mut in_database = false;
-    for (index, line) in text.lines().enumerate() {
-        if line.starts_with("impl Database {") {
-            in_database = true;
-        } else if line == "}" {
-            in_database = false;
-        }
-        let trimmed = line.trim_start();
-        let Some(rest) = trimmed.strip_prefix("pub fn ") else { continue };
-        let mut signature = String::new();
-        for line in text.lines().skip(index) {
-            signature.push_str(line.trim());
-            signature.push(' ');
-            if line.trim_end().ends_with('{') {
-                break;
-            }
-        }
-        let name: String = rest.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
-        if in_database || signature.contains("Connection") {
-            entries.push((name, signature, in_database));
-        }
-    }
-    entries
-}
-
 /// Point 1 of the task: no public entry of the crate reads or writes rows of a collection without an
-/// authority or a user, except the entries that the table names and justifies. A signature test: each
-/// public function of `Database` and each public function that takes a connection must be in `ENTRIES`,
-/// and its signature must hold what the table says. A method of `Database` is public in each module; a
-/// free function of a private module counts only when `lib.rs` exports it.
+/// authority or a user, except the entries that the table names and justifies. A signature test over the
+/// scan of `support/scan.rs` (each `src` file, sub-directories too): each method of `Database` (any
+/// qualifier, any impl header, trait impls too) and each other public function whose signature names
+/// `Database`, `Connection`, `Transaction` or `Collection` must be in `ENTRIES` under its module path and
+/// name, and its signature must hold what the table says.
 #[test]
 fn each_public_row_access_takes_an_authority() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let lib = std::fs::read_to_string(src.join("lib.rs")).unwrap();
-    let mut found = Vec::new();
-    for file in std::fs::read_dir(&src).unwrap() {
-        let path = file.unwrap().path();
-        let module = path.file_stem().unwrap().to_string_lossy().to_string();
-        let text = std::fs::read_to_string(&path).unwrap();
-        let private = lib.contains(&format!("\nmod {module};"));
-        let exported = |name: &str| {
-            lib.split(&format!("pub use {module}::")).skip(1).any(|block| block.split(';').next().is_some_and(|block| block.contains(name)))
-        };
-        for (name, signature, method) in public_entries(&text) {
-            if method || !private || exported(&name) {
-                found.push((module.clone(), name, signature));
-            }
-        }
-    }
-    assert!(found.len() >= ENTRIES.len(), "the scan finds the entries: {found:?}");
-    for (module, name, signature) in &found {
-        let Some((_, bound)) = ENTRIES.iter().find(|(listed, _)| listed == name) else {
-            panic!("{module}::{name} is a public entry that is not in ENTRIES: {signature}");
-        };
+    let found = scan::scan_crate(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
+    let unlisted: Vec<&scan::Entry> = found.iter().filter(|entry| !ENTRIES.iter().any(|(key, _)| *key == entry.key)).collect();
+    assert!(unlisted.is_empty(), "public entries that are not in ENTRIES:\n{unlisted:#?}");
+    for entry in &found {
+        let Some((_, bound)) = ENTRIES.iter().find(|(key, _)| *key == entry.key) else { continue };
+        let signature = &entry.signature;
         match bound {
-            Bound::Authority => assert!(signature.contains("authority: &Authority"), "{name}: {signature}"),
-            Bound::User => assert!(signature.contains("user: &User"), "{name}: {signature}"),
+            Bound::Authority => assert!(signature.contains("authority: &Authority"), "{}: {signature}", entry.key),
+            Bound::User => assert!(signature.contains("user: &User"), "{}: {signature}", entry.key),
             Bound::Unruled(why) => assert!(!why.is_empty()),
-            Bound::NoRows => assert!(!signature.contains("Vec<Op>") && !signature.contains("Expr"), "{name}: {signature}"),
+            Bound::NoRows => assert!(!signature.contains("Vec<Op>") && !signature.contains("Expr"), "{}: {signature}", entry.key),
         }
     }
     for (listed, _) in ENTRIES {
-        assert!(found.iter().any(|(_, name, _)| name == listed), "{listed} is in ENTRIES and not in the crate");
+        assert!(found.iter().any(|entry| entry.key == *listed), "{listed} is in ENTRIES and not in the crate");
     }
 }

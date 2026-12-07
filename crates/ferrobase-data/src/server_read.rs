@@ -104,6 +104,10 @@ impl Database {
 
     /// The stored rows of `ids`, with full authority, from one read transaction; `None` for an id with no row. For `old` of a guard.
     ///
+    /// Each row holds every field, with no read rule and no field read rule applied. Never give these rows to
+    /// code that acts as a user, and never send them to a client: a row for a user comes from `get_record` or
+    /// `find_records` with [`Authority::User`].
+    ///
     /// # Errors
     ///
     /// An unknown collection, or a SQLite failure.

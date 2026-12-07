@@ -866,7 +866,7 @@ fn check_types(name: &CollectionName, spec: &Collection, row: &Row, complete: bo
 /// Refuses a new row whose id is no ULID. Only an insert is checked: the merged row of an update keeps
 /// the stored id, and a row that exists is not checked again. The message does not hold the id. An id
 /// that is not text is refused before, by the type check.
-fn check_new_id(name: &CollectionName, row: &Row) -> Result<(), WriteError> {
+pub(crate) fn check_new_id(name: &CollectionName, row: &Row) -> Result<(), WriteError> {
     match row.get("id") {
         Some(Value::Text(id)) if !crate::names::is_ulid(id) => {
             Err(WriteError::InvalidRow { collection: name.clone(), message: "the id must be a ULID (26 characters, upper case)".into() })
@@ -950,7 +950,8 @@ fn check_relations(conn: &Connection, name: &CollectionName, spec: &Collection, 
     Ok(())
 }
 
-fn read_row(conn: &Connection, name: &CollectionName, spec: &Collection, id: &RowId) -> Result<Option<Row>, WriteError> {
+/// The stored row `id` with every field and `_version`, with no rule: for the write path and `check_on`.
+pub(crate) fn read_row(conn: &Connection, name: &CollectionName, spec: &Collection, id: &RowId) -> Result<Option<Row>, WriteError> {
     let condition = Condition {
         definition: spec,
         source: plain_source(name),
@@ -1157,6 +1158,19 @@ pub(crate) fn prepare_insert(spec: &Collection, mut row: Row) -> (BTreeSet<Strin
     (sent, row)
 }
 
+/// The changed fields and the merged row of an update of the stored row `old`, before its rule steps: `set`
+/// normalized, and `old` with `set` on it (`merged_row`). A `set` with `id` is refused: a change of id is a
+/// fault of the request's shape, not of the data, so it is refused before the rules, whatever the user may do.
+/// `apply` and `check_on` both call it, so that `can` judges the rows that the write judges.
+pub(crate) fn prepare_update(collection: &CollectionName, spec: &Collection, old: &Row, mut set: Row) -> Result<(Row, Row), WriteError> {
+    if set.contains_key("id") {
+        return Err(WriteError::InvalidRow { collection: collection.clone(), message: "field \"id\" cannot be changed".into() });
+    }
+    normalize(spec, &mut set);
+    let new = merged_row(old, &set);
+    Ok((set, new))
+}
+
 /// Applies one op of the batch, for `authority`. The rule steps are the three `authorize_*` functions
 /// (`crate::authority`); the validation steps run for each authority.
 fn apply(
@@ -1188,17 +1202,11 @@ fn apply(
             let version = batch.deleted.version_after(conn, feed, &collection, &id)?;
             insert_row(conn, &collection, spec, &row, batch.seq, version)
         }
-        Op::Update { collection, id, mut set } => {
+        Op::Update { collection, id, set } => {
             let spec = unknown(schema, &collection)?;
             let old = read_row(conn, &collection, spec, &id)?
                 .ok_or_else(|| WriteError::NotFound { collection: collection.clone(), id: id.clone() })?;
-            // A change of id is a fault of the request's shape, not of the data: it is refused before the
-            // rules, whatever the user may do.
-            if set.contains_key("id") {
-                return Err(WriteError::InvalidRow { collection, message: "field \"id\" cannot be changed".into() });
-            }
-            normalize(spec, &mut set);
-            let new = merged_row(&old, &set);
+            let (set, new) = prepare_update(&collection, spec, &old, set)?;
             // The rules run before the hook, on the stored row and on the merged row; the table still holds
             // the old version of this row. Then the type check of `set`.
             authorize_update(conn, schema, &collection, spec, authority, &id, &old, &set, &new)?;

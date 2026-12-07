@@ -8,10 +8,11 @@ use rusqlite::Connection;
 
 use crate::{
     database::{
-        Database, WriteError, allow, check_field_writes, id_text, insert_changes, normalize, prepare_insert, rule_passes, update_changes,
+        Database, WriteError, allow, check_field_writes, check_new_id, insert_changes, prepare_insert, prepare_update, read_row,
+        rule_passes, update_changes,
     },
     names::{CollectionName, RowId},
-    scalar::{Row, User},
+    scalar::{Row, User, Value},
     schema::{Collection, Schema},
 };
 
@@ -114,18 +115,36 @@ pub(crate) fn merged_row(old: &Row, set: &Row) -> Row {
     new
 }
 
-/// The answer of `can`: runs `authorize_*` (or the read rule) on `conn` and maps `rule_denied` to `false`.
+/// The id of the record of a check: a text that is a ULID, else `invalid_row` (the error of a write whose
+/// row has such an id).
+fn record_id(collection: &CollectionName, record: &Row) -> Result<RowId, WriteError> {
+    match record.get("id") {
+        Some(Value::Text(id)) => {
+            check_new_id(collection, record)?;
+            Ok(RowId::from(id.as_str()))
+        }
+        _ => Err(WriteError::InvalidRow {
+            collection: collection.clone(),
+            message: "the record has no id; a check needs the id of the row".into(),
+        }),
+    }
+}
+
+/// The answer of `can`: runs the rule steps of the write (or the read rule) on `conn` and maps `rule_denied`
+/// to `false`.
 ///
-/// `record` is the row as the caller has it: the new row for `Create`, the stored row for the others. The
-/// row is prepared as `apply` prepares it, so that the answer is the answer of the write: for `Create`,
-/// the defaults and the normalization (`prepare_insert`); for `Update` with `set`, the normalized `set`
-/// on the record (`merged_row`). `Update` without `set` runs the update rule on the record only. `Read`
-/// runs the read rule; a collection with no read rule is `false`. It runs no other rule code.
+/// What `record` is used for: for `Create` it is the candidate row, prepared as the write prepares it
+/// (`prepare_insert`). For `Read`, `Update` and `Delete` only its id is used: the stored row with that id is
+/// read on `conn` with full authority (`read_row`), and the rule runs on it, never on the caller's copy (which
+/// can lack hidden fields, or hold values that are not stored). For `Update`, `set` (none is an empty `set`)
+/// gives the merged row as the write makes it (`prepare_update`), and `authorize_update` judges the stored and
+/// the merged row. A row that does not exist is `false`, the same answer as a refused row. `Read` runs the
+/// read rule; a collection with no read rule is `false`. It runs no other rule code.
 ///
 /// # Errors
 ///
-/// An unknown collection, `set` with an `id` (`invalid_row`, as the write), or a SQLite failure of a
-/// rule with `exists`.
+/// An unknown collection; for `Read`, `Update` and `Delete` a record with no id or with an id that is not a
+/// ULID (`invalid_row`); `set` with an `id` (`invalid_row`, as the write); or a SQLite failure.
 pub(crate) fn check_on(
     conn: &Connection,
     schema: &Schema,
@@ -137,31 +156,37 @@ pub(crate) fn check_on(
 ) -> Result<bool, WriteError> {
     let spec = schema.collections.get(collection).ok_or_else(|| WriteError::UnknownCollection(collection.clone()))?;
     let authority = Authority::User(user.clone());
-    let checked = match (operation, set) {
-        (CheckOperation::Read, _) => {
-            return match spec.rules.read.as_ref() {
-                Some(rule) => rule_passes(conn, schema, collection, rule, user, record, None),
-                None => Ok(false),
-            };
-        }
-        (CheckOperation::Create, _) => {
+    let stored = || -> Result<Option<(RowId, Row)>, WriteError> {
+        let id = record_id(collection, record)?;
+        Ok(read_row(conn, collection, spec, &id)?.map(|row| (id, row)))
+    };
+    let checked = match operation {
+        CheckOperation::Create => {
             let (sent, row) = prepare_insert(spec, record.clone());
             authorize_insert(conn, schema, collection, spec, &authority, &sent, &row)
         }
-        (CheckOperation::Update, Some(set)) => {
-            if set.contains_key("id") {
-                return Err(WriteError::InvalidRow { collection: collection.clone(), message: "field \"id\" cannot be changed".into() });
-            }
-            let mut set = set.clone();
-            normalize(spec, &mut set);
-            let new = merged_row(record, &set);
-            authorize_update(conn, schema, collection, spec, &authority, &id_text(record), record, &set, &new)
+        CheckOperation::Read => {
+            let Some((_, stored)) = stored()? else { return Ok(false) };
+            return match spec.rules.read.as_ref() {
+                Some(rule) => rule_passes(conn, schema, collection, rule, user, &stored, None),
+                None => Ok(false),
+            };
         }
-        (CheckOperation::Update, None) => {
-            allow(conn, schema, collection, "update", spec.rules.update.as_ref(), record, user, Some(&id_text(record)))
+        CheckOperation::Update => {
+            let Some((id, stored)) = stored()? else { return Ok(false) };
+            let (set, new) = prepare_update(collection, spec, &stored, set.cloned().unwrap_or_default())?;
+            authorize_update(conn, schema, collection, spec, &authority, &id, &stored, &set, &new)
         }
-        (CheckOperation::Delete, _) => authorize_delete(conn, schema, collection, spec, &authority, record),
+        CheckOperation::Delete => {
+            let Some((_, stored)) = stored()? else { return Ok(false) };
+            authorize_delete(conn, schema, collection, spec, &authority, &stored)
+        }
     };
+    denied_is_false(checked)
+}
+
+/// `true` for a rule step that passed, `false` for one that a rule refused, and every other error as it is.
+fn denied_is_false(checked: Result<(), WriteError>) -> Result<bool, WriteError> {
     match checked {
         Ok(()) => Ok(true),
         Err(error) if error.code() == "rule_denied" => Ok(false),
@@ -170,12 +195,16 @@ pub(crate) fn check_on(
 }
 
 impl Database {
-    /// `can` of server code outside a transaction: [`CheckOperation`] for `user` on `record` (and `set` for
-    /// an update), on a reader connection. See `check_on`: it runs the same rule steps as a write.
+    /// `can` of server code outside a transaction, on a reader connection: whether the write (or the read)
+    /// of `operation` by `user` passes the rules. For `Create`, `record` is the candidate row. For `Read`,
+    /// `Update` and `Delete` only the id of `record` is used: the rules run on the stored row (and for
+    /// `Update` on the merged row of `set`), as the write runs them; a row that does not exist is `false`.
+    /// See `check_on`.
     ///
     /// # Errors
     ///
-    /// An unknown collection, `set` with an `id`, or a SQLite failure.
+    /// An unknown collection, a record with no id or a bad id (not for `Create`), `set` with an `id`, or a
+    /// SQLite failure.
     pub fn check(
         &self,
         user: &User,
