@@ -34,8 +34,9 @@
 //! **Slow compiles.** The time of one compile grows with the size of a component and the depth of its nested closures
 //! (the crate's "Known limits of the port"), and a thread cannot be stopped from outside. While a compile runs, the
 //! build's [`CompileWatch`] has its file: a compile that runs longer than the watch's threshold ([`SLOW_COMPILE`])
-//! gives one log line at `warn` for the file, and a caller that stops the build (a time limit) can name the files that were still compiling. A file with a file-level
-//! `"use no memo"` is not given to the compiler (the crate's "Known limits of the port").
+//! gives one log line at `warn` for the file, and a caller that stops the build (a time limit) can name the files
+//! that were still compiling. A file with a file-level `"use no memo"` is not given to the compiler (the crate's
+//! "Known limits of the port").
 //!
 //! **The report.** Each file that the step reads is compiled, unchanged, already compiled (it imports the
 //! memo cache function: the compiler reads none of its functions) or failed. A function that the compiler did
@@ -80,6 +81,7 @@ use crate::diagnostic::Diagnostic;
 use crate::error::BuildError;
 use crate::output::ReactCompiler;
 use crate::sources::{display, node_package_root, path_from};
+use crate::syntax;
 use crate::web::{is_app_code, split_query};
 
 /// The stack size of the thread of one compile: 64 MiB, room for about 8,000 levels of nested JSX in a debug
@@ -749,15 +751,14 @@ impl Build {
     /// The compiler's options in this build. The step compiles with them, and the id text names them all
     /// ([`options_text`]), so a build id changes when an option changes.
     ///
-    /// - `jsx_in_js`: on in both builds. The compiler must read a file as the bundler does, and both bundlers read
-    ///   `.js` with JSX (`crate::syntax`). The option also reads `.mjs` and `.cjs` with JSX, but the step never
-    ///   gives the compiler such a file ([`Step::wants`]).
+    /// - `jsx_in_js`: [`syntax::JSX_IN_JS`] in both builds. The compiler must read a file as the bundler does: JSX in
+    ///   `.js`, not in `.mjs` or `.cjs` (`crate::syntax`, which also tests that the two agree).
     /// - `outlining`: off in the native build, where the worklets transform must find each worklet in the place
     ///   where the app wrote it (see [`Outlining`]).
     pub(crate) fn options(self) -> Options {
         match self {
-            Build::Web => Options { jsx_in_js: true, outlining: Outlining::On },
-            Build::Native => Options { jsx_in_js: true, outlining: Outlining::Off },
+            Build::Web => Options { jsx_in_js: syntax::JSX_IN_JS, outlining: Outlining::On },
+            Build::Native => Options { jsx_in_js: syntax::JSX_IN_JS, outlining: Outlining::Off },
         }
     }
 
@@ -827,7 +828,7 @@ impl Step {
             return false;
         }
         let path = split_query(id).0;
-        let script = Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|ext| matches!(ext, "ts" | "tsx" | "js" | "jsx"));
+        let script = Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|ext| syntax::COMPILED_EXTENSIONS.contains(&ext));
         script && (is_app_code(&self.app, path) || self.package_of(Path::new(path)).is_some())
     }
 

@@ -120,7 +120,7 @@ mod guard;
 
 pub use bounds::{Bounds, Counters, LIMIT_REASON, counters};
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use oxc_allocator::Allocator;
 use oxc_codegen::{Codegen, CodegenOptions, CommentOptions};
@@ -155,7 +155,7 @@ pub const VENDORED_HASH: &str = recorded_hash(include_str!("../../../vendor/oxc_
 /// Oxc parser and printer). A cache key holds it: a change of that code can change the result for a file while
 /// [`COMPILER_VERSION`] and [`VENDORED_HASH`] stay. The test `tests/wrapper_version.rs` records the hash of those files
 /// for each version, and fails when they change and this number does not.
-pub const WRAPPER_VERSION: u32 = 11;
+pub const WRAPPER_VERSION: u32 = 12;
 /// The `name version` of each package that the output of [`compile`] can depend on, one on each line, sorted: the
 /// closure of this crate's dependencies in `Cargo.lock`, which the build script reads (`build.rs`). A cache key holds
 /// it, so a `cargo update` that changes a crate of the compiler (for example `indexmap` or `rustc-hash`, which can
@@ -205,7 +205,8 @@ pub struct Input<'a> {
 /// `each_option_changes_the_options_text`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
-    /// Read `.js`, `.mjs` and `.cjs` with JSX. Set it as the bundler that reads the output does. Both Ferrobase
+    /// Read `.js` with JSX. `.mjs` and `.cjs` stay JavaScript with no JSX, as in the Ferrobase builds (their Rolldown
+    /// `module_types` entry is for `.js` only). Set it as the bundler that reads the output does. Both Ferrobase
     /// builds read `.js` with JSX (React Native apps and packages put JSX in `.js` files). Rolldown's default reads
     /// `.js` with no JSX: there, a JSX element is its syntax error, which it reports at the source's place.
     pub jsx_in_js: bool,
@@ -434,10 +435,11 @@ fn parse<'a>(allocator: &'a Allocator, name: &str, source: &'a str, jsx_in_js: b
     let Ok(source_type) = SourceType::from_path(name) else {
         return Err("the file name has no script extension".to_string());
     };
-    // With `jsx_in_js`, JSX in `.js`, `.mjs` and `.cjs` too. In JavaScript, JSX only adds syntax (an expression does
-    // not start with `<`), so a file with no JSX parses the same. TypeScript stays as its extension says: `<T>x`
+    // With `jsx_in_js`, JSX in `.js` too (not in `.mjs` or `.cjs`). In JavaScript, JSX only adds syntax (an expression
+    // does not start with `<`), so a file with no JSX parses the same. TypeScript stays as its extension says: `<T>x`
     // is a cast in `.ts`.
-    let source_type = if jsx_in_js && source_type.is_javascript() { source_type.with_jsx(true) } else { source_type };
+    let js = Path::new(name).extension().is_some_and(|e| e == "js");
+    let source_type = if jsx_in_js && js { source_type.with_jsx(true) } else { source_type };
     let parsed = Parser::new(allocator, source, source_type).parse();
     if parsed.fatal_error || parsed.diagnostics.has_errors() {
         let reason = parsed.diagnostics.errors().next().map_or_else(
@@ -775,17 +777,22 @@ pub(crate) mod tests {
 
     #[test]
     fn a_js_file_with_jsx_is_compiled() {
-        // React Native apps and packages put JSX in `.js` files, and the native build parses them with JSX.
+        // React Native apps and packages put JSX in `.js` files, and both builds parse them with JSX.
         let component = "function Hello({ name }) {\n    return <p>{name}</p>\n}\n";
         let module = format!("{component}export {{ Hello }}\n");
         let common = format!("{component}module.exports = {{ Hello }}\n");
-        for (name, source) in [("app/hello.js", &module), ("app/hello.mjs", &module), ("app/hello.cjs", &common)] {
-            let Outcome::Compiled { code, skipped, .. } = run(name, source) else { panic!("{name}: not compiled") };
-            assert!(code.contains("_c(2)") && code.contains("<p>{name}</p>"), "{name}: {code}");
-            assert_eq!(skipped, vec![], "{name}");
-            // With the option off (as Rolldown's default reads `.js`): JSX is a syntax error, and the bundler reports it.
-            let input = Input { name, source, map: false, options: Options { jsx_in_js: false, ..OPTIONS } };
-            assert!(matches!(compile(&input), Outcome::Failed { reason } if reason.starts_with("cannot parse")), "{name}");
+        let Outcome::Compiled { code, skipped, .. } = run("app/hello.js", &module) else { panic!("not compiled") };
+        assert!(code.contains("_c(2)") && code.contains("<p>{name}</p>"), "{code}");
+        assert_eq!(skipped, vec![]);
+        // With the option off (as Rolldown's default reads `.js`): JSX is a syntax error, and the bundler reports it.
+        // `.mjs` and `.cjs` never get JSX, as the bundlers read them.
+        let failed = |name, source, jsx_in_js| {
+            let input = Input { name, source, map: false, options: Options { jsx_in_js, ..OPTIONS } };
+            matches!(compile(&input), Outcome::Failed { reason } if reason.starts_with("cannot parse"))
+        };
+        assert!(failed("app/hello.js", &module, false));
+        for (name, source) in [("app/hello.mjs", &module), ("app/hello.cjs", &common)] {
+            assert!(failed(name, source, true) && failed(name, source, false), "{name}");
         }
         // `.jsx` and TypeScript keep the syntax of their extension.
         let jsx = Input { name: "app/hello.jsx", source: &module, map: false, options: Options { jsx_in_js: false, ..OPTIONS } };

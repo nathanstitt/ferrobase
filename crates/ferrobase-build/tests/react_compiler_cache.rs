@@ -425,6 +425,8 @@ const STEP_RECORDED: &[(u32, &str)] = &[
     (8, "83952dabd3a100c31afb2500165f9cc18bc7ee1bda456c173cd2464d5ec2fcf7"),
     // 9: long doc lines wrapped.
     (9, "6d9edf9bb2d31760c172abbfa9e7337d926b9e5f79a09a31306f9433d9708c35"),
+    // 10: the step takes its extensions and `jsx_in_js` from `crate::syntax`; a long doc line wrapped.
+    (10, "2a6227d03ab58a29b18424b4b50d975c5a1d1781b1472655da4893b9346cfe3a"),
 ];
 
 /// SHA-256 over, for each file of [`STEP_FILES`] below `root`, its path and a line end, then the SHA-256 of its bytes

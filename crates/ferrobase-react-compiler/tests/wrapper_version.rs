@@ -32,6 +32,8 @@ const RECORDED: &[(u32, &str)] = &[
     (10, "af7f694307b9926872690438d2327b5e5d77b605fe837afecca48ead85c7fa53"),
     // 11: docs: the two local changes (`bounds.rs`), a long doc line wrapped.
     (11, "b87084d6d47ad080d3f024e711b8b965b0c8151df4d4348f14e9e3cc1a1aa05a"),
+    // 12: `jsx_in_js` gives JSX to `.js` only (not `.mjs`, `.cjs`), as the bundlers read them.
+    (12, "709a9d0bb2272cf9167bb4908be1bcb4744d0551471601062921ceec44996774"),
 ];
 
 fn crate_dir() -> PathBuf {

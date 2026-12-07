@@ -446,6 +446,43 @@ async fn a_js_file_with_jsx_is_compiled_in_the_web_build() {
     assert_eq!((report.compiled_files, report.unchanged_files, report.failed_files), (5, 1, 0), "{report:?}");
 }
 
+/// JSX in a `.mjs` or a `.cjs` file is the bundler's `syntax_error` at its place in the source, in both builds: these
+/// files are JavaScript with no JSX.
+#[tokio::test]
+async fn jsx_in_an_mjs_or_cjs_file_is_a_syntax_error_at_its_place_in_both_builds() {
+    let module =
+        "import { Text } from 'react-native'\n\nexport default function JsLabel({ label }) {\n    return <Text>{label}</Text>\n}\n";
+    let common =
+        "const { Text } = require('react-native')\n\nmodule.exports = function JsLabel({ label }) {\n    return <Text>{label}</Text>\n}\n";
+    for (ext, source) in [("mjs", module), ("cjs", common)] {
+        let root = tempfile::tempdir().unwrap();
+        let app = root.path().join("app");
+        js_component_app(&app);
+        std::fs::remove_file(app.join("lib/js-label.js")).unwrap();
+        write(&app, &format!("lib/js-label.{ext}"), source);
+        write(
+            &app,
+            "app/js-host.tsx",
+            format!(
+                "import JsLabel from '../lib/js-label.{ext}'\n\nexport default function JsHost() {{\n    return <JsLabel label=\"x\" />\n}}\n"
+            ),
+        );
+        let file = format!("lib/js-label.{ext}");
+        let expected = [("syntax_error", Some(file.as_str()), Some(4), Some(12))];
+
+        let Err(ferrobase_build::BuildError::Web(errors)) = build_web(&app, &root.path().join("out"), &plain()).await else {
+            panic!("{ext}: the web build read JSX")
+        };
+        let places: Vec<_> = errors.iter().map(|e| (e.code.as_str(), e.file.as_deref(), e.line, e.column)).collect();
+        assert_eq!(places, expected, "{ext} web");
+
+        let native = build_native(&app, &root.path().join("native"), &native_options(Platform::Android, ReactCompiler::FromApp)).await;
+        let Err(ferrobase_build::BuildError::Native(errors)) = native else { panic!("{ext}: the native build read JSX") };
+        let places: Vec<_> = errors.iter().map(|e| (e.code.as_str(), e.file.as_deref(), e.line, e.column)).collect();
+        assert_eq!(places, expected, "{ext} native");
+    }
+}
+
 // The native build.
 
 #[tokio::test]
