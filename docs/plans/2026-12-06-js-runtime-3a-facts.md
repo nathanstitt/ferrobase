@@ -318,6 +318,8 @@ What the data does not show:
 
 ## 8. What the owner must decide
 
+**Status 2026-12-07:** the owner decided items 1 to 3: the hybrid with a context for each call (option D of section 9.6), arrival order on the write runtimes, and no `write_share`. The list below is the record of the questions.
+
 1. **The pool model.** Criterion 2 is false for each measured form of (b). Model (a) with the queue of spec 7.5 starves the slow calls (and, by the code, jobs and `after` runs) under constant write load. The hybrid and model (a) with a queue that does not starve (`a_fair`) were measured on 2026-12-07: section 9 has the options and their costs.
 2. **The queue.** Whether calls that are not write sessions get a share of the service in model (a), so that they run under write load. Section 9.2 has the measured share (`a_fair`) and what it does not solve.
 3. **The default of `write_share`.** The data does not answer whether the share keeps the hook p99 below 2 × while slow calls wait (section 5). Under the hybrid, the write runtimes are the share, and `write_share` is not necessary (section 9.6).
@@ -551,3 +553,68 @@ With `FULL`, a commit waits for the disk, and an automatic checkpoint inside a c
 - **The effect depends on the model (by reading).** A write session takes its place first and then the writer (spec 8.2, the lock order). While the writer waits for the disk, each write session that holds a place waits too. In model (a) and in the write runtimes of a hybrid, a place is a whole runtime: when all of them are held, a new write waits in the queue, and after 5 s it gets `server_busy` (spec 7.5), although no JS is slow. In model (b), a place is one of 8 × 128, and the thread of the runtime stays free while its sessions wait, so the queue fills much later. So with a writer that waits for the disk, `server_busy` would rank model (b) best, then model (a) and a hybrid with 8 write runtimes, then `h6+2` (6 write runtimes) worst. The 10 `server_busy` of the first session came from `h6+2` at S = 0: 16 connections less 6 write runtimes.
 - **What a session with the disk in showed (measured, section 9.7).** In 10 runs for each of `b`, `h6+2`, `h8+2` and `hctx6+2` at S = 512, no run had a stall of 5 s, so no run had `server_busy`: the ranking above is not measured. The p99 of `b` was lower than that of the hybrids in most runs.
 - So the 5 s queue limit of spec 7.5 counts the disk's time as well as the time of the hooks. A `server_busy` is then not proof that the pool is too small or that a hook is slow. The log events for `server_busy` should be read with this in mind, and the owner can decide whether the limit, the checkpoint policy (for example a checkpoint off the write path) or the `wait_for_disk` default needs a decision. Under the hybrid, the shared runtimes are not held by write sessions, but their calls still wait for the writer when they write.
+
+**Decided 2026-12-07.** The owner chose the pool model (option D of section 9.6) and the rule of the writer. Section 11 has the measurement for the writer, and spec section 8.10 has the rule.
+
+## 11. The writer and the disk, measured on Linux (2026-12-07)
+
+**Why.** Section 10 found that the single writer waits for the disk. This section measures the choices for the writer on the production system (Linux), with no pool and no JS. The owner's decision from it is in spec section 8.10: `synchronous = NORMAL`, the automatic checkpoint in line (SQLite's default), no checkpoint thread, and a new database id after a stop that was not clean.
+
+**The machine and the method (measured on one machine).** Debian 13, ext4, a hardware RAID controller, SQLite 3.46.1. One writer. One insert and one commit for each row. Each variant ran 20 s, 3 rounds; each figure is the median of the 3 rounds. The raw log of the runs is not a tracked file.
+
+**The variants.**
+
+| Name | What it is |
+|---|---|
+| FULL, in line | `synchronous = FULL`, SQLite's automatic checkpoint at 1,000 pages, inside the writer's commit (the product before the decision) |
+| NORMAL, in line | `synchronous = NORMAL`, the same automatic checkpoint (the decision) |
+| NORMAL, in line at 8,000 pages | As above, with `wal_autocheckpoint = 8000` |
+| A checkpoint thread alone | `wal_autocheckpoint = 0` on the writer; a second connection on its own thread runs PASSIVE checkpoints |
+| A checkpoint thread with a ceiling | As above, and the writer runs a checkpoint itself when the WAL has 8,000 frames |
+
+**With no other load on the disk (measured).**
+
+| Variant | Commits/s | p99 of a commit, ms | Longest commit, ms | The WAL |
+|---|---|---|---|---|
+| FULL, in line | 4286 | 0.41 | 2 | starts again |
+| NORMAL, in line | 15101 | 0.108 | 5 | starts again |
+| NORMAL, in line at 8,000 pages | 18198 | – | 26 | starts again |
+| FULL, a checkpoint thread alone | 1133 | – | – | never starts again: 193 MiB in 20 s |
+| NORMAL, a checkpoint thread alone | – | – | – | never starts again: 3.4 to 4.0 GiB in 20 s |
+| FULL, a checkpoint thread with a ceiling | 3676 | – | – | the writer ran the checkpoint itself almost each time |
+| NORMAL, a checkpoint thread with a ceiling | 12250 | – | – | the writer ran the checkpoint itself almost each time |
+
+**With other load on the disk (measured).**
+
+| Variant | Commits/s | p99 of a commit, ms | Longest commit, ms |
+|---|---|---|---|
+| FULL, in line | 2288 | 13.7 | – |
+| NORMAL, in line | 11745 | 0.112 | 34 |
+
+**The longest commit of all variants and all rounds (measured):** 75 ms. No commit took more than 100 ms in any variant.
+
+**What this shows (measured, on this machine).**
+
+- NORMAL in line makes about 3.5 times the commits of FULL in line with no other load (15101 against 4286), and about 5 times with other load on the disk (11745 against 2288). Its p99 does not change with the other load (0.108 and 0.112 ms); the p99 of FULL goes from 0.41 to 13.7 ms.
+- A separate checkpoint thread alone is not a solution: its PASSIVE checkpoints never let the WAL start again, so the WAL file grows without an end (193 MiB with FULL, 3.4 to 4.0 GiB with NORMAL, in 20 s), and FULL falls to 1133 commits/s.
+- A checkpoint thread with a ceiling on the writer's side gives fewer commits than the in-line checkpoint (3676 against 4286 with FULL, 12250 against 15101 with NORMAL): the writer ran the checkpoint itself almost each time, so the thread only adds cost.
+- A larger `wal_autocheckpoint` (8,000 pages) gives more commits (18198) and a longer longest commit (26 ms against 5 ms). The owner's decision: no larger `wal_autocheckpoint`.
+
+**The limits of this measurement.**
+
+- One machine. Its RAID controller makes a sync fast (about 0.2 ms). On storage with a slow sync, each figure of FULL is lower, and a checkpoint (which syncs under each setting) takes longer.
+- A small database and short runs (20 s). A large database has larger checkpoints.
+- The storage of a production system is not known.
+- No reader ran. A long read holds the WAL (spec section 8.10, the ceiling); the growth of a WAL that cannot start again is the figure of the checkpoint thread alone.
+- macOS is not measured here: Linux is the production system.
+
+**What the decision means for durability (by reading SQLite's documentation; not measured).** With NORMAL in WAL mode, SQLite does not sync at each commit. It syncs the WAL before each checkpoint. So a power loss or a crash of the operating system can lose the commits after the last such sync, and the database stays consistent. A crash of the server process loses no commit. Spec section 8.10 says what the server does after a stop that was not clean.
+
+**What each fact changes in the plan.**
+
+| Fact | Result | Task that it changes |
+|---|---|---|
+| NORMAL in line is the fastest variant that keeps the WAL small | The writer's setting | Plan 1, Task 11W |
+| A published `seq` can roll back at a power loss | A new database id after a stop that was not clean | Plan 1, Task 11W |
+| A WAL that cannot start again grows by gigabytes in seconds at the full write rate | A ceiling for the WAL file, above which the writer stops the reads that run | Plan 1, Task 11W (it proves the facts of SQLite that the ceiling uses, first) |
+| No commit over 100 ms on this machine | The 5 s wait for a write runtime stays; it is wall time, and the spec says so | None |
