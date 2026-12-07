@@ -260,8 +260,10 @@ await authorize(user, 'update', 'notes/notes', record)
 
 - `user` is an object with `id` and `role`: the caller of a context (`ctx.user`), or a record of `users`.
 - `db.as(user)` reads through the read rule and the field read rules, and writes through the row rules, the field write rules and the guards, exactly as a client of that user does (section 10.2).
-- `can(user, operation, collection, record)` returns a promise of `true` or `false`. `operation` is `'read'`, `'create'`, `'update'` or `'delete'`. For `'update'`, a fifth argument is the changed fields; the check then also runs the rule on the merged record and the field write rules.
-- `authorize(user, operation, collection, record)` has the same arguments, also the fifth. It returns a promise of nothing, or throws the forbidden error.
+- `can(user, operation, collection, record)` returns a promise of `true` or `false`. `operation` is `'read'`, `'create'`, `'update'` or `'delete'`. For `'update'`, a fifth argument is the changed fields.
+- **Which record the check uses.** For `'create'`, `record` is the candidate record, and the check prepares it as the write does (defaults, normalization). For `'read'`, `'update'` and `'delete'`, the check uses only `record.id`. It reads the STORED record with that id (with full authority, on the same connection or transaction) and runs the rule on the stored record. For `'update'`, it also makes the merged record from the stored record and the fifth argument, as the write does, and runs the rule on the merged record and the field write rules. When no record has that id, the answer is `false`, the same answer as a refusal. A record with no `id`, or with an `id` that is not a ULID, is the error `invalid_row`.
+- The reason: the caller's copy of a record can be wrong. A record that `db.as(user)` read has no hidden fields, and code can change a field of a copy before the check. A rule that ran on such a copy could give `true` where the write gives `rule_denied`. So the check reads the values that the write will read, and `can` and the write always agree. A caller cannot make a check pass with false field values.
+- `authorize(user, operation, collection, record)` has the same arguments, also the fifth, and reads the same record. It returns a promise of nothing, or throws the forbidden error.
 - Inside a transaction, `can` and `authorize` read that transaction.
 - **The forbidden error** is the standard error of a refused rule: code `rule_denied`. A client write that a rule refuses gets the same code.
 
@@ -678,7 +680,7 @@ The JS functions of `db` are thin: they check their arguments and send one reque
 
 - A write of `db.as(user)` becomes the same `Op` values as a client's write, with `Authority::User(user)`, and runs the same `apply`. A full-authority write runs the same `apply` with `Authority::Full`.
 - In `apply`, the rule steps move into three functions: `authorize_insert`, `authorize_update` and `authorize_delete`. They hold the calls of `allow` and `check_field_writes` that `apply` has today, in the same order. With `Authority::Full` they do nothing. The validation steps (`apply_defaults`, `normalize`, `check_types`, `check_new_id`, `check_relations`) run for both.
-- `can` and `authorize` call the same three functions (and `rule_passes` on the read rule for `'read'`), through `TxServer::check` in a transaction or `Database::check` on a reader. They run no other rule code.
+- `can` and `authorize` call the same three functions (and `rule_passes` on the read rule for `'read'`), through `TxServer::check` in a transaction or `Database::check` on a reader. They run no other rule code. For `'read'`, `'update'` and `'delete'` they run the rules on the stored record of `record.id`, never on the caller's copy (section 6.6).
 - A read of `db.as(user)` calls the query functions that a `sub` calls (`Database::query_ordered` and the others), with the user: the read rule and the field read rules (`project_row`) apply. With `Authority::Full` the condition has no rule and no field is hidden.
 - So there is no second rule engine and no copy of a rule check. A differential test (section 16) holds this in place.
 

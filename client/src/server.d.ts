@@ -225,7 +225,12 @@ declare module 'ferrobase:server' {
     /** The database with full authority. */
     export const db: Db
 
-    /** True when the rules let `user` do `operation` on `record`. For `'update'`, `set` is the changed fields. */
+    /**
+     * True when the rules let `user` do `operation` on `record`. For `'update'`, `set` is the changed fields.
+     * For `'create'`, `record` is the candidate record. For `'read'`, `'update'` and `'delete'`, only `record.id`
+     * is used: the rules run on the stored record with that id (and for `'update'` on the stored record with
+     * `set` on it), never on this copy. When no record has that id, the answer is `false`.
+     */
     export function can<A extends Address>(
         user: User,
         operation: 'read' | Operation,
@@ -234,7 +239,7 @@ declare module 'ferrobase:server' {
         set?: Readonly<Partial<New<NoInfer<A>>>>
     ): Promise<boolean>
 
-    /** As `can`, but it throws the forbidden error (`rule_denied`) when the answer is no. */
+    /** As `can` (the same record is read), but it throws the forbidden error (`rule_denied`) when the answer is no. */
     export function authorize<A extends Address>(
         user: User,
         operation: 'read' | Operation,
