@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ferrobase_data::{CollectionName, HookError, Hooks, Row, Value as RowValue};
+use ferrobase_data::{CollectionName, Hooks, Row, Value as RowValue, database::HookError};
 use rquickjs::{Context, Ctx, Function, Runtime};
 use serde_json::Value;
 

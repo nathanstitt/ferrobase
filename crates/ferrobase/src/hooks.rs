@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use ferrobase_data::{CollectionName, HookError, Hooks, HooksFactory, Row};
+use ferrobase_data::{CollectionName, Hooks, HooksFactory, Row, database::HookError};
 use ferrobase_js::HookRuntime;
 
 /// Written by the factory when the bundle fails to load.

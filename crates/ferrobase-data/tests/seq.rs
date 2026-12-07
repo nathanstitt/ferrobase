@@ -12,8 +12,8 @@ use std::{
 };
 
 use ferrobase_data::{
-    Clock, CollectionName, Commit, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WRITE_KEY_RETENTION, Database, Expr, HookError, Hooks, Op, Options,
-    PackageName, Row, Schema, SchemaError, TRIM_INTERVAL, User, Value, WriteError, test_id,
+    Clock, CollectionName, Commit, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WRITE_KEY_RETENTION, Database, Expr, Hooks, Op, Options,
+    PackageName, Row, Schema, SchemaError, TRIM_INTERVAL, User, Value, WriteError, database::HookError, test_id,
 };
 
 use rusqlite::OptionalExtension;

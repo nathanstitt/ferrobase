@@ -4,7 +4,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use ferrobase_data::{CollectionName, HookError, Hooks, HooksFactory, Row, User, Value};
+use ferrobase_data::{CollectionName, Hooks, HooksFactory, Row, User, Value, database::HookError};
 use ferrobase_sync::test_support::{Client, TestServer, start, test_id};
 use serde_json::{Value as Json, json};
 

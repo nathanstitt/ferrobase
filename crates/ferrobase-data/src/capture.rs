@@ -141,6 +141,11 @@ impl Capture {
         lock(&self.buffer).iter().skip(start).for_each(visit);
     }
 
+    /// Forgets the changes after the first `len`: a savepoint that rolled back undid them.
+    pub fn truncate(&self, len: usize) {
+        lock(&self.buffer).truncate(len);
+    }
+
     pub fn clear(&self) {
         lock(&self.buffer).clear();
     }

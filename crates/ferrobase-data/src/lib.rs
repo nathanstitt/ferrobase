@@ -19,6 +19,7 @@ mod rule_sql;
 pub mod scalar;
 pub mod schema;
 mod server_read;
+mod session;
 mod stamp;
 mod wire;
 mod write_key;
@@ -29,9 +30,9 @@ pub use aggregate::{
 };
 pub use authority::{Authority, CheckOperation};
 pub use database::{
-    Change, Clock, Commit, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WRITE_KEY_RETENTION, Database, DatabaseIdError, Delta, HookError, Hooks,
-    HooksFactory, MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, NoHooks, OldRow, Op, OpenError, Options, QueryError, Resume, ResumeRefusal,
-    Snapshot, SystemClock, TRIM_INTERVAL, TrimReport, WriteError, WriterError, replace_database_id,
+    Change, Clock, Commit, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WRITE_KEY_RETENTION, Database, DatabaseIdError, Delta, Hooks, HooksFactory,
+    MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, NoHooks, OldRow, Op, OpenError, Options, QueryError, Resume, ResumeRefusal, Snapshot,
+    SystemClock, TRIM_INTERVAL, TrimReport, WriteError, WriterError, replace_database_id,
 };
 pub use expand::{
     ExpandError, ExpandLimits, ExpandNode, ExpandPlan, ExpandedSnapshot, Link, MAX_BACK_RELATION_ROWS, MAX_EXPAND_DEPTH,
@@ -50,5 +51,9 @@ pub use rule::{Exists, Operand, ROW_ALIAS, RowRule, RuleTree, UserValue};
 pub use scalar::{MAX_DATE, MAX_INT, MAX_JSON_DEPTH, NotAScalar, Row, Scalar, StoredValueError, User, Value};
 pub use schema::{Collection, Field, FieldType, FilterSql, Index, OnDelete, Rules, Schema, SchemaError};
 pub use server_read::MAX_FIND_ROWS;
+pub use session::{
+    Busy, DbError, HookCall, HookError, HookInput, HookKind, HookLimits, HookReply, HookSession, HookTable, Limit, NoServerCode, Operation,
+    Origin, RecordChange, ServerCode, TxReply, TxRequest, TxServer, Written,
+};
 pub use wire::{Json, condition_from_str, read_condition, write_condition};
 pub use write_key::{WriteKey, WriteKeyError};

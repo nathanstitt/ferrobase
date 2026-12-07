@@ -6,8 +6,8 @@ use std::{
 };
 
 use ferrobase_data::{
-    Collection, CollectionName, Commit, Database, Expr, Field, FieldType, HookError, Hooks, Op, Options, PackageName, QueryError, Row,
-    Rules, Scalar, Schema, Snapshot, User, Value, WriteError, test_id,
+    Collection, CollectionName, Commit, Database, Expr, Field, FieldType, Hooks, Op, Options, PackageName, QueryError, Row, Rules, Scalar,
+    Schema, Snapshot, User, Value, WriteError, database::HookError, test_id,
 };
 
 const SCHEMA: &str = r#"{

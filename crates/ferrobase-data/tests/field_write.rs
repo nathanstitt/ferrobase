@@ -2,7 +2,9 @@
 //! row for an update and on the new row for an insert, after the row rule and before the type check.
 use std::path::Path;
 
-use ferrobase_data::{CollectionName, Database, HookError, Hooks, Op, Options, PackageName, Row, Schema, User, Value, WriteError, test_id};
+use ferrobase_data::{
+    CollectionName, Database, Hooks, Op, Options, PackageName, Row, Schema, User, Value, WriteError, database::HookError, test_id,
+};
 use serde_json::json;
 
 mod support;

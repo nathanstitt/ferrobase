@@ -1,7 +1,7 @@
 //! The hook runtime: hook calls, time limits, console output and load errors.
 use std::time::{Duration, Instant};
 
-use ferrobase_data::{CollectionName, HookError, Hooks, Row, Value};
+use ferrobase_data::{CollectionName, Hooks, Row, Value, database::HookError};
 use ferrobase_js::HookRuntime;
 
 const BUNDLE: &str = r#"

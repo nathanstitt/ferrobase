@@ -126,6 +126,7 @@ fn record_id(collection: &CollectionName, record: &Row) -> Result<RowId, WriteEr
         _ => Err(WriteError::InvalidRow {
             collection: collection.clone(),
             message: "the record has no id; a check needs the id of the row".into(),
+            field: Some("id".into()),
         }),
     }
 }

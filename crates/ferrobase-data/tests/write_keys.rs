@@ -11,8 +11,8 @@ use std::{
 };
 
 use ferrobase_data::{
-    Clock, CollectionName, Commit, DEFAULT_WRITE_KEY_RETENTION, Database, HookError, Hooks, Op, Options, PackageName, Row, Schema, User,
-    Value, WriteError, WriteKey, test_id,
+    Clock, CollectionName, Commit, DEFAULT_WRITE_KEY_RETENTION, Database, Hooks, Limit, Op, Options, PackageName, Row, Schema, User, Value,
+    WriteError, WriteKey, database::HookError, test_id,
 };
 
 const ALL: &str = r#"{ "read": {}, "create": {}, "update": {}, "delete": {} }"#;
@@ -223,7 +223,7 @@ fn a_hook_timeout_is_not_stored_and_the_retry_runs_and_succeeds() {
     let k = key("0123456789abcdef");
     f.behaviour.slow_times_out.store(true, Ordering::SeqCst);
     let error = f.db.write_keyed(&alice, &k, vec![parent("p1", "slow")]).unwrap_err();
-    assert_eq!(error, WriteError::HookTimeout);
+    assert_eq!(error, WriteError::HookTimeout { limit: Limit::Record });
     assert_eq!(stored_keys(&f.db), 0);
     f.behaviour.slow_times_out.store(false, Ordering::SeqCst);
     let seq = f.db.write_keyed(&alice, &k, vec![parent("p1", "slow")]).unwrap();
@@ -264,7 +264,7 @@ fn a_batch_that_fails_on_its_last_op_stores_no_key_and_no_row_and_a_later_write_
     f.behaviour.slow_times_out.store(true, Ordering::SeqCst);
     // Two good rows, then the hook fails on the last op (an unstored refusal).
     let ops = vec![parent("p1", "a"), parent("p2", "b"), parent("p3", "slow")];
-    assert_eq!(f.db.write_keyed(&alice, &k, ops.clone()).unwrap_err(), WriteError::HookTimeout);
+    assert_eq!(f.db.write_keyed(&alice, &k, ops.clone()).unwrap_err(), WriteError::HookTimeout { limit: Limit::Record });
     assert_eq!((parents(&f.db), stored_keys(&f.db), f.db.seq().unwrap()), (0, 0, 0));
     f.behaviour.slow_times_out.store(false, Ordering::SeqCst);
     assert_eq!(f.db.write_keyed(&alice, &k, ops).unwrap(), 1);

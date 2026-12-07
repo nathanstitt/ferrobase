@@ -348,6 +348,7 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::write", Bound::User),
     ("database::Database::write_keyed", Bound::User),
     ("database::Database::write_as", Bound::Authority),
+    ("database::Database::write_keyed_with", Bound::Authority),
     ("authority::Database::check", Bound::User),
     ("server_read::Database::get_record", Bound::Authority),
     ("server_read::Database::find_records", Bound::Authority),
