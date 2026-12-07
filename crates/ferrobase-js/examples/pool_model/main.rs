@@ -666,6 +666,8 @@ fn child(arguments: &[String]) -> Numbers {
         numbers.insert("load".to_string(), load);
         numbers.insert("other cores".to_string(), cpu_before.max(cpu_after));
         numbers.insert("busy runs thrown away".to_string(), count(thrown_away));
+        // The numbers of each run, for a table whose spread is too large for a median to rank.
+        eprintln!("RUN {} {}", arguments.join(" "), serde_json::to_string(&numbers).unwrap());
         return numbers;
     }
 }
