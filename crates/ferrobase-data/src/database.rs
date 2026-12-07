@@ -1701,9 +1701,12 @@ struct Turn {
 /// The late-change error: `late` had its turn before `by` changed its collection (spec section 9.3). The detail goes
 /// to the log and to `ServerError`; the client gets the fixed message of `server_error`.
 fn late_change(origin: &Origin, late: &CollectionName, by: &CollectionName) -> WriteError {
-    let detail = format!(
+    let mut detail = format!(
         "a beforeCommit hook of \"{by}\" changed \"{late}\" after the beforeCommit hook of \"{late}\" had its turn; register the hook of {late} after the hook of {by}"
     );
+    if late == by {
+        detail.push_str(" (two hooks of one collection: register the hook that writes first, or merge the two hooks)");
+    }
     tracing::error!(event = "before_commit_late_change", request_id = %origin.request_id, hook = %late, by = %by, detail = %detail, "a beforeCommit hook changed a collection whose hook had its turn; the transaction fails");
     WriteError::ServerError(detail)
 }
@@ -1714,7 +1717,8 @@ fn late_change(origin: &Origin, late: &CollectionName, by: &CollectionName) -> W
 /// the commit limit, and their time counts in the transaction limit for hooks. A write of a hook runs in the
 /// transaction, with its own guards and `before` hooks under the deadline of the hook. After each call a fatal
 /// error, a transaction that SQLite ended, and a change to the collection of a hook that had its turn (a late
-/// change) fail the transaction. A hook's writes to its own collection are not late.
+/// change) fail the transaction. A hook's writes to its own collection during its own run are not late; they are
+/// late for an earlier hook of the same collection, which had its turn and would miss them.
 ///
 /// With no session or no `beforeCommit` hook it does nothing. The walk itself reads only the capture: it runs no
 /// statement.
@@ -1754,13 +1758,13 @@ pub(crate) fn run_before_commit(w: &mut Writing<'_, '_>, session: Option<&mut dy
             if let Some(gone) = transaction_gone(w.conn) {
                 return Err(gone);
             }
+            // Each earlier turn is a hook that would miss a change of its collection now, also an earlier hook of this
+            // hook's own collection. This hook's own turn is not in `turns` yet: its writes to its own collection
+            // during its run are not late.
             let now = |name: &CollectionName| w.feed.capture.count_by_record(&name.table());
-            if let Some(late) = turns.iter().find(|turn| turn.collection != collection && now(&turn.collection) != turn.count) {
+            if let Some(late) = turns.iter().find(|turn| now(&turn.collection) != turn.count) {
                 return Err(late_change(origin, &late.collection, &collection));
             }
-            // The hook's writes to its own collection are not late, also for an earlier hook of that collection.
-            let own = now(&collection);
-            turns.iter_mut().filter(|turn| turn.collection == collection).for_each(|turn| turn.count = own);
         }
         let count = w.feed.capture.count_by_record(&collection.table());
         turns.push(Turn { collection, count });

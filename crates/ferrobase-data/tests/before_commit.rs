@@ -579,27 +579,64 @@ fn a_late_change_fails_and_names_both_hooks() {
     assert_eq!(state(&fx), start);
 }
 
-/// A hook's writes to its own collection are not late, also when another hook of that collection ran before it, and
-/// no hook runs a second time to see them.
+/// A hook that adds the line `l9` of `e1`.
+fn adds_line() -> Script {
+    script(|_, tx, session, _| {
+        assert!(matches!(tx.serve(full_write(vec![line("l9", "e1", 9)]), session), TxReply::Written(_)));
+        Ok(HookReply::Done)
+    })
+}
+
+/// A hook's writes to its own collection during its own run are not late, and no hook runs a second time to see them.
 #[test]
 fn a_hook_s_writes_to_its_own_collection_are_not_late_and_no_hook_runs_twice() {
     let fx = open();
-    let adds_line = script(|_, tx, session, _| {
-        assert!(matches!(tx.serve(full_write(vec![line("l9", "e1", 9)]), session), TxReply::Written(_)));
-        Ok(HookReply::Done)
-    });
-    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![adds_line.clone()]);
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![adds_line()]);
     write(&fx, "own", vec![line("l1", "e1", 1)], session).unwrap();
     assert_eq!(seen.count(), 1);
     assert!(stored(&fx, "lines", "l9").is_some());
     let commit = fx.commits.lock().unwrap().last().cloned().unwrap();
     assert_eq!(commit.changes.len(), 2, "the line of the batch and the line of the hook");
 
-    // A hook of another collection after them finds no late change.
-    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines"), (1, "lines"), (2, "entries")]), vec![done(), adds_line, done()]);
+    // The first hook of `lines` writes `lines`, and the second hook sees its write; a hook of another collection
+    // after them finds no late change.
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines"), (1, "lines"), (2, "entries")]), vec![adds_line(), done(), done()]);
     fx.db.write_as(&Authority::Full, vec![delete("lines", "l9")]).unwrap();
-    write(&fx, "own-second", vec![entry("e2", "two"), line("l2", "e2", 1)], session).unwrap();
+    write(&fx, "own-first", vec![entry("e2", "two"), line("l2", "e2", 1)], session).unwrap();
     assert_eq!(order(&seen), vec![(0, name("lines")), (1, name("lines")), (2, name("entries"))]);
+    let lines = changes_of(&seen.calls()[1].0);
+    assert_eq!(lines.len(), 2, "the second hook of lines sees the write of the first");
+}
+
+/// Two hooks of one collection: when the second writes that collection after the first had its turn, the first
+/// misses the change. That is a late change, the same error as when a hook of another collection makes it.
+#[test]
+fn a_write_of_the_second_hook_of_one_collection_to_that_collection_is_a_late_change() {
+    let fx = open();
+    let start = state(&fx);
+    // The same write by a hook of another collection, for the comparison.
+    let (session, other) = Scripted::boxed(commit_hooks(&[(0, "lines"), (1, "entries")]), vec![done(), adds_line()]);
+    let by_other = write(&fx, "late-other", vec![entry("e2", "two"), line("l1", "e1", 1)], session).unwrap_err();
+    assert_eq!(other.count(), 2);
+    assert_eq!(state(&fx), start);
+
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines"), (1, "lines")]), vec![done(), adds_line()]);
+    let error = write(&fx, "late-same", vec![line("l1", "e1", 1)], session).unwrap_err();
+    assert_eq!(seen.count(), 2, "each hook runs one time");
+    assert_eq!(order(&seen), vec![(0, name("lines")), (1, name("lines"))]);
+    let (WriteError::ServerError(detail), WriteError::ServerError(_)) = (&error, &by_other) else {
+        panic!("expected two server errors, got {error:?} and {by_other:?}")
+    };
+    assert_eq!(error.code(), by_other.code());
+    assert_eq!(error.to_string(), by_other.to_string(), "the client gets the same fixed message");
+    assert!(detail.contains("register the hook of app/lines after the hook of app/lines"), "{detail}");
+    let logged = events_named("late-same", "before_commit_late_change");
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert_eq!(logged[0].level, tracing::Level::ERROR);
+    assert_eq!(logged[0].fields.get("hook").map(String::as_str), Some("app/lines"));
+    assert_eq!(logged[0].fields.get("by").map(String::as_str), Some("app/lines"));
+    assert_eq!(state(&fx), start, "the transaction rolled back");
+    assert_writer_serves(&fx, "after-same");
 }
 
 #[test]
