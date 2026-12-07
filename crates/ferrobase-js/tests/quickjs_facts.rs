@@ -251,9 +251,11 @@ fn the_memory_limit_with_pending_promises_throws_and_the_runtime_still_drops() {
             })
             .await;
         println!("the thrown value at the memory limit: name {name:?}, message {message:?}");
-        // QuickJS has no memory left to make the error object, so it throws `null`. `Thrown::of` reads `null`
-        // (and `InternalError: out of memory`) as out of memory.
-        assert_eq!((name.as_deref(), message.as_deref()), (None, Some("null")));
+        // Whether QuickJS has memory left to make the error object depends on the allocator of the system: on macOS
+        // it has none and throws `null`; on Linux (glibc) it throws `InternalError: out of memory`. `Thrown::of`
+        // reads each of the two as out of memory, and no other value.
+        let thrown = (name.as_deref(), message.as_deref());
+        assert!(thrown == (None, Some("null")) || thrown == (Some("InternalError"), Some("out of memory")), "{thrown:?}");
         assert_eq!(after, 2);
         drop(context);
         drop(runtime);
