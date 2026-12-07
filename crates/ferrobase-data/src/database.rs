@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use crate::{
     aggregate::{AggregateError, AggregateQuery, AggregateSnapshot, MAX_AGGREGATE_BYTES, MAX_GROUPS, group_bytes, json_bytes},
     authority::{Authority, authorize_delete, authorize_insert, authorize_update, merged_row},
-    capture::{Capture, Stored, id_in, load_columns, raw_id, table_names, to_changes},
+    capture::{Capture, Stored, id_in, load_columns, raw_id, record_changes, table_names, to_changes},
     expand::{ExpandError, ExpandLimits, ExpandPlan, ExpandedSnapshot, Link, NodeRows},
     expr::{Expr, ExprError, MAX_NODES},
     keys::{KeyError, KeyField},
@@ -111,6 +111,9 @@ pub struct Change {
     /// The row after the change, with the schema's fields and `_version`; `None` for a delete, and
     /// when a stored value of the row does not convert (the row then leaves the clients' view).
     pub new: Option<Row>,
+    /// True when a record write, or a foreign-key action of one, touched the row in this commit; false when only raw
+    /// SQL changed it (spec section 10.4). `beforeCommit` and `after` hooks skip a change that is not `by_record`.
+    pub by_record: bool,
 }
 
 /// The changes of one write batch, sent to `Options::on_commit` after the transaction commits.
@@ -121,6 +124,8 @@ pub struct Commit {
     /// The row changes, one per row, in the order of each row's first change. They include the rows
     /// that SQLite's foreign-key actions deleted or nulled.
     pub changes: Vec<Change>,
+    /// Where the write of the commit came from: its request, its caller and the depth of its hook chain.
+    pub origin: Origin,
 }
 
 /// Why a hook of the old path (`Hooks`) refused a row. It is `ferrobase_data::database::HookError`: the name
@@ -1664,8 +1669,8 @@ fn call_hook(
     }
     w.batch.clock.calls += 1;
     w.batch.clock.collections.insert(collection.clone());
-    let reply = match result {
-        Ok(Ok(reply)) => reply,
+    let outcome = match result {
+        Ok(Ok(reply)) => Ok(reply),
         Ok(Err(error)) => {
             let error = write_error(error, deadline.limit);
             match &error {
@@ -1677,18 +1682,106 @@ fn call_hook(
                 }
                 _ => {}
             }
-            return Err(error);
+            Err(error)
         }
         Err(payload) => {
             let message = panic_message(payload);
             tracing::error!(collection = %collection, kind = kind.as_str(), panic = %message, "a hook session panicked; its batch fails");
-            return Err(WriteError::ServerError(format!("the hook session panicked: {message}")));
+            Err(WriteError::ServerError(format!("the hook session panicked: {message}")))
         }
     };
+    // The fatal error of a nested write is the cause, also when the hook threw something else after it (the error
+    // of its database call again, or another error).
     match &w.batch.fatal {
         Some(fatal) => Err(fatal.clone()),
-        None => Ok(reply),
+        None => outcome,
     }
+}
+
+/// The deadline of the next `beforeCommit` hook of a collection whose hooks used `used` of the commit limit so far: the
+/// earliest of the rest of the commit limit, the rest of the transaction limit for hooks, and in an explicit
+/// transaction the end of `db.transaction` (spec section 8.7). On a tie the earlier limit of that list names it.
+fn commit_deadline(w: &Writing<'_, '_>, used: Duration) -> Deadline {
+    let commit = Deadline::after(w.timer, w.limits.commit.saturating_sub(used), Limit::Commit);
+    let transaction = Deadline::after(w.timer, w.limits.transaction.saturating_sub(w.batch.clock.used), Limit::Transaction);
+    [Some(transaction), w.cap].into_iter().flatten().fold(commit, |earliest, next| if next.at < earliest.at { next } else { earliest })
+}
+
+/// One turn of the walk of the `beforeCommit` hooks: the collection of the hook, and the number of its changes by
+/// record writes at the end of the turn.
+struct Turn {
+    collection: CollectionName,
+    count: usize,
+}
+
+/// The late-change error: `late` had its turn before `by` changed its collection (spec section 9.3). The detail goes
+/// to the log and to `ServerError`; the client gets the fixed message of `server_error`.
+fn late_change(origin: &Origin, late: &CollectionName, by: &CollectionName) -> WriteError {
+    let detail = format!(
+        "a beforeCommit hook of \"{by}\" changed \"{late}\" after the beforeCommit hook of \"{late}\" had its turn; register the hook of {late} after the hook of {by}"
+    );
+    tracing::error!(event = "before_commit_late_change", request_id = %origin.request_id, hook = %late, by = %by, detail = %detail, "a beforeCommit hook changed a collection whose hook had its turn; the transaction fails");
+    WriteError::ServerError(detail)
+}
+
+/// Runs the `beforeCommit` hooks of the transaction, before `finish_batch` (spec section 9.3). The walk goes one
+/// time through `HookTable::before_commit`, in registration order. At a hook's turn, the hook runs when its
+/// collection has record changes so far, with all of them; so no hook runs twice. The hooks of one collection share
+/// the commit limit, and their time counts in the transaction limit for hooks. A write of a hook runs in the
+/// transaction, with its own guards and `before` hooks under the deadline of the hook. After each call a fatal
+/// error, a transaction that SQLite ended, and a change to the collection of a hook that had its turn (a late
+/// change) fail the transaction. A hook's writes to its own collection are not late.
+///
+/// With no session or no `beforeCommit` hook it does nothing. The walk itself reads only the capture: it runs no
+/// statement.
+pub(crate) fn run_before_commit(w: &mut Writing<'_, '_>, session: Option<&mut dyn HookSession>, origin: &Origin) -> Result<(), WriteError> {
+    let Some(session) = session else { return Ok(()) };
+    if session.table().before_commit.is_empty() {
+        return Ok(());
+    }
+    let hooks = session.table().before_commit.clone();
+    if let Some(error) = w.batch.fatal.clone().or_else(|| transaction_gone(w.conn)) {
+        return Err(error);
+    }
+    let place = Place { origin, outer: None, chain: &[], guards_in_tx: false, records: false };
+    let mut used: BTreeMap<CollectionName, Duration> = BTreeMap::new();
+    let mut turns: Vec<Turn> = Vec::new();
+    for (index, collection) in hooks {
+        let changes = record_changes(w.feed, w.schema, &collection)?;
+        if !changes.is_empty() {
+            let deadline = commit_deadline(w, used.get(&collection).copied().unwrap_or_default());
+            let call = HookCall {
+                kind: HookKind::BeforeCommit,
+                index,
+                collection: collection.clone(),
+                operation: None,
+                input: HookInput::BeforeCommit { changes },
+                origin: origin.clone(),
+            };
+            let started = w.timer.now();
+            let reply = call_hook(w, session, call, deadline, &place);
+            let spent = w.timer.now().saturating_duration_since(started);
+            let total = used.entry(collection.clone()).or_default();
+            *total = total.saturating_add(spent);
+            if let HookReply::Record(_) = reply? {
+                tracing::error!(collection = %collection, "a beforeCommit hook returned a value; it can only write through its transaction or reject");
+                return Err(WriteError::ServerError(format!("collection \"{collection}\", beforeCommit: a hook returned a value")));
+            }
+            if let Some(gone) = transaction_gone(w.conn) {
+                return Err(gone);
+            }
+            let now = |name: &CollectionName| w.feed.capture.count_by_record(&name.table());
+            if let Some(late) = turns.iter().find(|turn| turn.collection != collection && now(&turn.collection) != turn.count) {
+                return Err(late_change(origin, &late.collection, &collection));
+            }
+            // The hook's writes to its own collection are not late, also for an earlier hook of that collection.
+            let own = now(&collection);
+            turns.iter_mut().filter(|turn| turn.collection == collection).for_each(|turn| turn.count = own);
+        }
+        let count = w.feed.capture.count_by_record(&collection.table());
+        turns.push(Turn { collection, count });
+    }
+    Ok(())
 }
 
 /// One write batch for the writer: who writes, what, at which time, and under which key.
@@ -1782,8 +1875,8 @@ pub(crate) fn begin_batch<'c>(conn: &'c mut Connection, key: Option<&Keyed>) -> 
 }
 
 /// Runs the whole batch in one transaction, as the commit with the next sequence number: `begin_batch`, `apply`
-/// for each op, `finish_batch`. The transaction rolls back when it is dropped without a commit, so a refused
-/// op, a failed hook, a time-out and a panic in the session leave nothing. Returns how the batch ended and the
+/// for each op, `run_before_commit`, `finish_batch`. The transaction rolls back when it is dropped without a commit,
+/// so a refused op, a failed hook, a time-out and a panic in the session leave nothing. Returns how the batch ended and the
 /// stored record of each insert and update (when `run.records`).
 fn write_batch(
     conn: &mut Connection,
@@ -1818,7 +1911,16 @@ fn write_batch(
             }
         }
     }
+    let mut failure = failure.or_else(|| w.batch.fatal.clone()).or_else(|| transaction_gone(&tx));
+    if failure.is_none() {
+        let current: Option<&mut dyn HookSession> = match session.as_mut() {
+            Some(session) => Some(&mut **session),
+            None => None,
+        };
+        failure = run_before_commit(&mut w, current, origin).err();
+    }
     let Writing { batch, .. } = w;
+    // After the `beforeCommit` hooks, so that their time counts.
     log_slow(&batch.clock, &limits, origin);
     if let Some(error) = failure.or(batch.fatal).or_else(|| transaction_gone(&tx)) {
         return Err(error);
@@ -1827,8 +1929,9 @@ fn write_batch(
     Ok((Applied::Committed(seq), records))
 }
 
-/// Ends a batch whose ops all passed: `stamp`, the stored sequence number, the write key (in the same
-/// transaction, so that the commit and its key exist together or not at all), and the commit.
+/// Ends a batch whose ops and `beforeCommit` hooks (`run_before_commit`) all passed: `stamp`, the stored sequence
+/// number, the write key (in the same transaction, so that the commit and its key exist together or not at all), and
+/// the commit.
 pub(crate) fn finish_batch(
     tx: rusqlite::Transaction<'_>,
     feed: &Feed<'_>,
@@ -2104,9 +2207,9 @@ fn trim_when_due(
 
 /// Sends the commit `seq` of the capture's changes to `on_commit`. The commit is durable: a failing listener must
 /// not turn it into an error.
-fn publish(capture: &Capture, feed: &Feed<'_>, schema: &Schema, on_commit: &(dyn Fn(Arc<Commit>) + Send), seq: u64) {
+fn publish(capture: &Capture, feed: &Feed<'_>, schema: &Schema, on_commit: &(dyn Fn(Arc<Commit>) + Send), seq: u64, origin: &Origin) {
     let raw = capture.take();
-    let commit = Arc::new(Commit { seq, changes: to_changes(raw, schema, feed.tables, feed.columns) });
+    let commit = Arc::new(Commit { seq, changes: to_changes(raw, schema, feed.tables, feed.columns), origin: origin.clone() });
     if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| on_commit(commit))) {
         tracing::error!(seq, panic = %panic_message(payload), "the on_commit callback panicked");
     }
@@ -2184,7 +2287,7 @@ fn writer_loop(
                         Ok(Written { seq, records: Vec::new() })
                     }
                     Ok((Applied::Committed(seq), records)) => {
-                        publish(&capture, &feed, &schema, &*on_commit, seq);
+                        publish(&capture, &feed, &schema, &*on_commit, seq, &origin);
                         Ok(Written { seq, records })
                     }
                     Err(error) => {
@@ -2214,7 +2317,7 @@ fn writer_loop(
                 match end {
                     Ended::Committed { seq, reply } => {
                         // Published before the answer, as for a batch: the owner sees the commit after `on_commit` ran.
-                        publish(&capture, &feed, &schema, &*on_commit, seq);
+                        publish(&capture, &feed, &schema, &*on_commit, seq, &origin);
                         let _ = reply.send(TxReply::Committed(seq));
                     }
                     Ended::Unchanged { seq, reply } => {

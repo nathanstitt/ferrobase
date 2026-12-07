@@ -1,0 +1,852 @@
+//! The `beforeCommit` hooks (spec sections 8.7, 9.3, 9.5 and 10.4), the origin of a commit and the mark of a
+//! record change, with a scripted `HookSession` and no JS. Each test asserts the number of hook calls. A test that
+//! needs time moves a `TestTimer`; no real time passes.
+#[path = "support/events.rs"]
+mod events;
+#[path = "support/scripted.rs"]
+mod scripted;
+mod support;
+#[path = "support/timer.rs"]
+mod timer;
+
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use ferrobase_data::{
+    Authority, CollectionName, Commit, Database, DbError, HookCall, HookError, HookInput, HookKind, HookLimits, HookReply, HookSession,
+    HookTable, Limit, Op, Operation, Options, Origin, PackageName, RecordChange, RequestFault, Row, RowId, Schema, TxReply, TxRequest,
+    TxServer, User, Value, WriteError, WriteKey, Written, test_id,
+};
+use scripted::{Script, Scripted, Seen, keeps, never_ends};
+use timer::TestTimer;
+
+/// `lines` belong to an entry and go with it (`cascade`); `tags` lose their entry (`setNull`). All rules are open.
+const SCHEMA: &str = r#"{
+    "formatVersion": 4,
+    "collections": {
+        "entries": {
+            "fields": {
+                "title": { "type": "text", "required": true },
+                "total": { "type": "int", "required": false }
+            },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        },
+        "lines": {
+            "fields": {
+                "entry": { "type": "relation", "target": "entries", "required": true, "onDelete": "cascade" },
+                "amount": { "type": "int", "required": true }
+            },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        },
+        "tags": {
+            "fields": {
+                "entry": { "type": "relation", "target": "entries", "required": false, "onDelete": "setNull" },
+                "label": { "type": "text", "required": false }
+            },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        }
+    }
+}"#;
+
+/// A wait for an event that does not come within this time is a hang: the test fails. It is not a limit of the code.
+const HANG_GUARD: Duration = Duration::from_secs(60);
+
+fn schema() -> Schema {
+    Schema::from_compiled(&PackageName::parse("app").unwrap(), SCHEMA).unwrap()
+}
+
+fn name(collection: &str) -> CollectionName {
+    CollectionName::parse(&format!("app/{collection}")).unwrap()
+}
+
+fn alice() -> User {
+    User { id: test_id("alice").into(), role: "member".into() }
+}
+
+fn text(value: &str) -> Value {
+    Value::Text(value.into())
+}
+
+fn row(fields: &[(&str, Value)]) -> Row {
+    fields.iter().map(|(field, value)| ((*field).to_string(), value.clone())).collect()
+}
+
+fn id(short: &str) -> RowId {
+    test_id(short).into()
+}
+
+fn entry(short: &str, title: &str) -> Op {
+    Op::Insert { collection: name("entries"), row: row(&[("id", text(&test_id(short))), ("title", text(title))]) }
+}
+
+fn line(short: &str, entry: &str, amount: i64) -> Op {
+    Op::Insert {
+        collection: name("lines"),
+        row: row(&[("id", text(&test_id(short))), ("entry", text(&test_id(entry))), ("amount", Value::Int(amount))]),
+    }
+}
+
+fn tag(short: &str, entry: &str) -> Op {
+    Op::Insert { collection: name("tags"), row: row(&[("id", text(&test_id(short))), ("entry", text(&test_id(entry)))]) }
+}
+
+fn set(collection: &str, short: &str, fields: &[(&str, Value)]) -> Op {
+    Op::Update { collection: name(collection), id: id(short), set: row(fields) }
+}
+
+fn delete(collection: &str, short: &str) -> Op {
+    Op::Delete { collection: name(collection), id: id(short) }
+}
+
+struct Fx {
+    db: Arc<Database>,
+    commits: Arc<Mutex<Vec<Arc<Commit>>>>,
+    _dir: tempfile::TempDir,
+}
+
+/// Limits for a test that is not about a limit: long, so that no test passes because a limit ended a write.
+fn long_limits() -> HookLimits {
+    HookLimits {
+        record: Duration::from_secs(3600),
+        commit: Duration::from_secs(3600),
+        transaction: Duration::from_secs(4 * 3600),
+        db_transaction: Duration::from_secs(3600),
+        ..HookLimits::default()
+    }
+}
+
+/// Opens with `options`; its `on_commit` is replaced by the recorder of the fixture. The entry `e1` with the line
+/// `l0` and the tag `t1` is there, as commit 1.
+fn open_options(mut options: Options) -> Fx {
+    events::start();
+    let dir = tempfile::tempdir().unwrap();
+    let commits = Arc::new(Mutex::new(Vec::new()));
+    let sink = commits.clone();
+    options.on_commit = Box::new(move |commit| sink.lock().unwrap().push(commit));
+    options.wait_for_disk = false;
+    let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
+    let ddl = support::ddl(&schema());
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    db.write_as(&Authority::Full, vec![entry("e1", "one"), line("l0", "e1", 1), tag("t1", "e1")]).unwrap();
+    Fx { db: Arc::new(db), commits, _dir: dir }
+}
+
+fn open() -> Fx {
+    open_options(Options { hook_limits: long_limits(), ..Options::default() })
+}
+
+/// A fixture with a hook timer that only the test moves.
+fn open_timed(limits: HookLimits) -> (Fx, Arc<TestTimer>) {
+    let timer = Arc::new(TestTimer::default());
+    (open_options(Options { hook_limits: limits, hook_timer: timer.clone(), ..Options::default() }), timer)
+}
+
+fn origin(request_id: &str) -> Origin {
+    Origin { request_id: request_id.into(), caller: Some(alice()), depth: 0 }
+}
+
+/// A client write of alice with a session.
+fn write(fx: &Fx, request_id: &str, ops: Vec<Op>, session: Box<dyn HookSession>) -> Result<Written, WriteError> {
+    fx.db.write_keyed_with(&Authority::User(alice()), origin(request_id), None, ops, Some(session))
+}
+
+fn script(
+    f: impl Fn(&HookCall, &mut dyn TxServer, &mut dyn HookSession, Instant) -> Result<HookReply, HookError> + Send + Sync + 'static,
+) -> Script {
+    Arc::new(f)
+}
+
+/// A table whose `beforeCommit` hooks are `hooks` (index, collection), in this order.
+fn commit_hooks(hooks: &[(usize, &str)]) -> HookTable {
+    HookTable { before_commit: hooks.iter().map(|(index, collection)| (*index, name(collection))).collect(), ..HookTable::default() }
+}
+
+/// The changes that a `beforeCommit` call got.
+fn changes_of(call: &HookCall) -> Vec<RecordChange> {
+    match &call.input {
+        HookInput::BeforeCommit { changes } => changes.clone(),
+        other => panic!("expected a beforeCommit call, got {other:?}"),
+    }
+}
+
+/// The calls of `seen`, as (index, collection) pairs.
+fn order(seen: &Seen) -> Vec<(usize, CollectionName)> {
+    seen.calls().into_iter().map(|(call, _, _)| (call.index, call.collection)).collect()
+}
+
+/// A hook that does nothing.
+fn done() -> Script {
+    script(|_, _, _, _| Ok(HookReply::Done))
+}
+
+/// A hook that sets the total of the entry `e1` with a full-authority write, and asserts that the write passed.
+fn sets_total(total: i64) -> Script {
+    script(move |_, tx, session, _| {
+        let reply = tx.serve(
+            TxRequest::Write { authority: Authority::Full, ops: vec![set("entries", "e1", &[("total", Value::Int(total))])] },
+            session,
+        );
+        assert!(matches!(reply, TxReply::Written(_)), "{reply:?}");
+        Ok(HookReply::Done)
+    })
+}
+
+fn stored(fx: &Fx, collection: &str, short: &str) -> Option<Row> {
+    fx.db.get_record(&Authority::Full, &name(collection), &id(short)).unwrap()
+}
+
+/// What the database holds, the commits that it sent and the stored write keys: a refused write leaves it as it was.
+#[derive(Debug, PartialEq)]
+struct State {
+    entries: Vec<Row>,
+    lines: Vec<Row>,
+    tags: Vec<Row>,
+    seq: u64,
+    commits: usize,
+    writes: i64,
+    tombstones: i64,
+}
+
+fn state(fx: &Fx) -> State {
+    let all = |collection: &str| fx.db.find_records(&Authority::Full, &name(collection), None, &[], None).unwrap();
+    let count = |table: &'static str| {
+        // The table name is a constant of this test.
+        fx.db
+            .with_writer(move |conn| conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get::<_, i64>(0)))
+            .unwrap()
+            .unwrap()
+    };
+    State {
+        entries: all("entries"),
+        lines: all("lines"),
+        tags: all("tags"),
+        seq: fx.db.seq().unwrap(),
+        commits: fx.commits.lock().unwrap().len(),
+        writes: count("_writes"),
+        tombstones: count("_tombstones"),
+    }
+}
+
+/// The writer serves the next command: a plain write from another thread commits.
+fn assert_writer_serves(fx: &Fx, short: &str) {
+    let before = fx.db.seq().unwrap();
+    let (sent, result) = std::sync::mpsc::channel();
+    let db = fx.db.clone();
+    let op = entry(short, "plain");
+    std::thread::spawn(move || {
+        let _ = sent.send(db.write_as(&Authority::Full, vec![op]));
+    });
+    let seq = result.recv_timeout(HANG_GUARD).expect("the next write is served").unwrap();
+    assert_eq!(seq, before + 1);
+    assert!(stored(fx, "entries", short).is_some());
+}
+
+fn failed(reply: TxReply) -> DbError {
+    match reply {
+        TxReply::Failed(error) => error,
+        other => panic!("expected a failure, got {other:?}"),
+    }
+}
+
+fn committed(reply: TxReply) -> u64 {
+    match reply {
+        TxReply::Committed(seq) => seq,
+        other => panic!("expected a commit, got {other:?}"),
+    }
+}
+
+fn full_write(ops: Vec<Op>) -> TxRequest {
+    TxRequest::Write { authority: Authority::Full, ops }
+}
+
+/// The events of the request `request_id` whose field `event` is `name`.
+fn events_named(request_id: &str, name: &str) -> Vec<events::Logged> {
+    events::with_field("request_id", request_id)
+        .into_iter()
+        .filter(|event| event.fields.get("event").is_some_and(|text| text == name))
+        .collect()
+}
+
+#[test]
+fn the_hook_runs_once_with_one_entry_for_each_record() {
+    let fx = open();
+    let l0 = stored(&fx, "lines", "l0").unwrap();
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![done()]);
+    let ops = vec![line("l1", "e1", 5), set("lines", "l1", &[("amount", Value::Int(6))]), line("l2", "e1", 7), delete("lines", "l0")];
+    write(&fx, "once", ops, session).unwrap();
+
+    let calls = seen.calls();
+    assert_eq!(calls.len(), 1, "one call for the whole batch");
+    let call = &calls[0].0;
+    assert_eq!(call.kind, HookKind::BeforeCommit);
+    assert_eq!(call.operation, None);
+    assert_eq!(call.collection, name("lines"));
+    assert_eq!(call.origin, origin("once"));
+    let changes = changes_of(call);
+    let expected = vec![
+        RecordChange { operation: Operation::Create, id: id("l1"), record: stored(&fx, "lines", "l1"), old: None },
+        RecordChange { operation: Operation::Create, id: id("l2"), record: stored(&fx, "lines", "l2"), old: None },
+        RecordChange { operation: Operation::Delete, id: id("l0"), record: None, old: Some(l0) },
+    ];
+    assert_eq!(changes, expected);
+    assert_eq!(changes[0].record.as_ref().unwrap()["amount"], Value::Int(6), "the record after the last change");
+}
+
+/// The capture's view of each record: the record before its first change and after its last.
+#[test]
+fn the_changes_of_one_record_merge_into_one_entry() {
+    let fx = open();
+    let l0 = stored(&fx, "lines", "l0").unwrap();
+    let run = |request_id: &str, ops: Vec<Op>| {
+        let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![done()]);
+        write(&fx, request_id, ops, session).unwrap();
+        seen
+    };
+
+    // An update, then a delete: one delete with the first old record.
+    let seen = run("merge-update-delete", vec![set("lines", "l0", &[("amount", Value::Int(9))]), delete("lines", "l0")]);
+    assert_eq!(seen.count(), 1);
+    assert_eq!(
+        changes_of(&seen.calls()[0].0),
+        vec![RecordChange { operation: Operation::Delete, id: id("l0"), record: None, old: Some(l0.clone()) }]
+    );
+
+    // A delete, then an insert of the same id: one update from the old record to the new one.
+    let seen = run("merge-insert", vec![line("l1x", "e1", 3)]);
+    assert_eq!(seen.count(), 1, "a plain insert");
+    let before = stored(&fx, "lines", "l1x").unwrap();
+    let seen = run("merge-delete-insert-2", vec![delete("lines", "l1x"), line("l1x", "e1", 4)]);
+    assert_eq!(seen.count(), 1);
+    assert_eq!(
+        changes_of(&seen.calls()[0].0),
+        vec![RecordChange { operation: Operation::Update, id: id("l1x"), record: stored(&fx, "lines", "l1x"), old: Some(before) }]
+    );
+
+    // An insert, then a delete: no change of the record, so the hook has nothing and is not called. The batch still
+    // commits, as a batch with no hook does.
+    let seq = fx.db.seq().unwrap();
+    let seen = run("merge-insert-delete", vec![line("l9", "e1", 1), delete("lines", "l9")]);
+    assert_eq!(seen.count(), 0, "a record that the transaction made and removed is not a change");
+    assert_eq!(fx.db.seq().unwrap(), seq + 1);
+}
+
+#[test]
+fn a_cascaded_row_is_in_the_changes_and_fires_no_before_hook() {
+    let fx = open();
+    fx.db.write_as(&Authority::Full, vec![line("l1", "e1", 2)]).unwrap();
+    let (e1, l0, l1, t1) = (
+        stored(&fx, "entries", "e1").unwrap(),
+        stored(&fx, "lines", "l0").unwrap(),
+        stored(&fx, "lines", "l1").unwrap(),
+        stored(&fx, "tags", "t1").unwrap(),
+    );
+    let mut table = commit_hooks(&[(2, "lines"), (3, "tags"), (4, "entries")]);
+    table.before.insert((name("lines"), Operation::Delete), vec![0]);
+    table.before.insert((name("tags"), Operation::Update), vec![1]);
+    table.before.insert((name("entries"), Operation::Delete), vec![5]);
+    let (session, seen) = Scripted::boxed(table, vec![keeps(), keeps(), done(), done(), done(), keeps()]);
+    write(&fx, "cascade", vec![delete("entries", "e1")], session).unwrap();
+
+    let calls = seen.calls();
+    let indexes: Vec<usize> = calls.iter().map(|(call, _, _)| call.index).collect();
+    assert_eq!(indexes, vec![5, 2, 3, 4], "the before hook of the named row, then one beforeCommit call for each collection");
+    let mut lines = changes_of(&calls[1].0);
+    lines.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut expected = vec![
+        RecordChange { operation: Operation::Delete, id: id("l0"), record: None, old: Some(l0) },
+        RecordChange { operation: Operation::Delete, id: id("l1"), record: None, old: Some(l1) },
+    ];
+    expected.sort_by(|a, b| a.id.cmp(&b.id));
+    assert_eq!(lines, expected, "the rows that the cascade deleted");
+    let tags = changes_of(&calls[2].0);
+    let mut nulled = t1.clone();
+    nulled.insert("entry".into(), Value::Null);
+    nulled.insert("_version".into(), Value::Int(2));
+    assert_eq!(tags, vec![RecordChange { operation: Operation::Update, id: id("t1"), record: Some(nulled.clone()), old: Some(t1) }]);
+    assert_eq!(stored(&fx, "tags", "t1"), Some(nulled), "the hook saw the row as it is stored");
+    assert_eq!(changes_of(&calls[3].0), vec![RecordChange { operation: Operation::Delete, id: id("e1"), record: None, old: Some(e1) }]);
+    let commit = fx.commits.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(commit.changes.len(), 4);
+    assert!(commit.changes.iter().all(|change| change.by_record), "a foreign-key action of a record write counts as a record write");
+}
+
+#[test]
+fn a_hook_can_write_and_the_write_is_in_the_commit() {
+    let fx = open();
+    let depth: Arc<Mutex<Vec<u8>>> = Arc::default();
+    let slot = depth.clone();
+    let before_entry = script(move |call, _, _, _| {
+        slot.lock().unwrap().push(call.origin.depth);
+        let HookInput::Before { record, .. } = &call.input else { panic!("a before call") };
+        Ok(HookReply::Record(record.clone()))
+    });
+    let mut table = commit_hooks(&[(0, "lines"), (1, "entries")]);
+    table.before.insert((name("entries"), Operation::Update), vec![2]);
+    let (session, seen) = Scripted::boxed(table, vec![sets_total(42), done(), before_entry]);
+    let seq = write(&fx, "writes", vec![line("l1", "e1", 42)], session).unwrap().seq;
+
+    assert_eq!(order(&seen), vec![(0, name("lines")), (2, name("entries")), (1, name("entries"))]);
+    assert_eq!(*depth.lock().unwrap(), vec![1], "the write of a beforeCommit hook is one level deeper, with its before hooks");
+    let entries = changes_of(&seen.calls()[2].0);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].operation, Operation::Update);
+    assert_eq!(entries[0].record.as_ref().unwrap()["total"], Value::Int(42));
+    assert_eq!(stored(&fx, "entries", "e1").unwrap()["total"], Value::Int(42));
+    let commit = fx.commits.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(commit.seq, seq);
+    let collections: Vec<&CollectionName> = commit.changes.iter().map(|change| &change.collection).collect();
+    assert_eq!(collections, vec![&name("lines"), &name("entries")], "one commit with the hook's write");
+}
+
+/// The stamp runs after the hooks: a row that a hook deletes gets its tombstone with the commit's number, and a row
+/// that it changes gets that number in `_seq`.
+#[test]
+fn the_writes_of_a_hook_are_stamped_with_the_commit() {
+    let fx = open();
+    let hook = script(|_, tx, session, _| {
+        let reply = tx.serve(full_write(vec![delete("tags", "t1"), set("entries", "e1", &[("total", Value::Int(2))])]), session);
+        assert!(matches!(reply, TxReply::Written(_)), "{reply:?}");
+        Ok(HookReply::Done)
+    });
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![hook]);
+    let seq = write(&fx, "stamped", vec![line("l1", "e1", 2)], session).unwrap().seq;
+    assert_eq!(seen.count(), 1);
+    let t1 = test_id("t1");
+    let e1 = test_id("e1");
+    let (tombstone, entry_seq) = fx
+        .db
+        .with_writer(move |conn| {
+            let tombstone: i64 = conn.query_row("SELECT seq FROM _tombstones WHERE id = ?1", [t1.as_str()], |r| r.get(0)).unwrap();
+            let entry_seq: i64 = conn.query_row("SELECT _seq FROM app_entries WHERE id = ?1", [e1.as_str()], |r| r.get(0)).unwrap();
+            (tombstone, entry_seq)
+        })
+        .unwrap();
+    assert_eq!((tombstone, entry_seq), (i64::try_from(seq).unwrap(), i64::try_from(seq).unwrap()));
+}
+
+/// What a `beforeCommit` hook does after its own write: each outcome fails the write.
+fn outcomes() -> Vec<(&'static str, Script, &'static str)> {
+    let after_write = |then: fn() -> Result<HookReply, HookError>| {
+        script(move |_, tx, session, _| {
+            let reply = tx.serve(full_write(vec![set("entries", "e1", &[("total", Value::Int(7))])]), session);
+            assert!(matches!(reply, TxReply::Written(_)), "{reply:?}");
+            then()
+        })
+    };
+    vec![
+        (
+            "reject",
+            after_write(|| Err(HookError::Rejected { reason: "unbalanced".into(), message: "no".into(), field: Some("amount".into()) })),
+            "rejected",
+        ),
+        ("forbidden", after_write(|| Err(HookError::Denied)), "rule_denied"),
+        ("error", after_write(|| Err(HookError::Failed("TypeError at server/index.ts:3".into()))), "server_error"),
+        ("memory", after_write(|| Err(HookError::OutOfMemory)), "server_error"),
+        ("time-out", after_write(|| Err(HookError::Timeout)), "hook_timeout"),
+        ("session gone", after_write(|| Err(HookError::Failed("the runtime's channel is closed".into()))), "server_error"),
+        ("panic", after_write(|| panic!("a session defect")), "server_error"),
+        ("a record", after_write(|| Ok(HookReply::Record(Row::new()))), "server_error"),
+    ]
+}
+
+#[test]
+fn a_reject_rolls_the_whole_transaction_back() {
+    let fx = open();
+    let cases = outcomes();
+    assert_eq!(cases.len(), 8);
+    for (case, hook, code) in cases {
+        let start = state(&fx);
+        let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![hook]);
+        let error = write(&fx, &format!("batch-{case}"), vec![line("l1", "e1", 1), delete("lines", "l0")], session).unwrap_err();
+        assert_eq!(error.code(), code, "{case}: {error}");
+        assert_eq!(seen.count(), 1, "{case}");
+        assert_eq!(state(&fx), start, "{case}: no row, no number, no key, no tombstone and no commit");
+    }
+    assert_writer_serves(&fx, "after-batch");
+}
+
+#[test]
+fn a_refusal_at_the_commit_of_an_explicit_transaction_rolls_it_back() {
+    let fx = open();
+    let cases = outcomes();
+    assert_eq!(cases.len(), 8);
+    for (case, hook, code) in cases {
+        let start = state(&fx);
+        let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![hook]);
+        let tx = fx.db.transaction(origin(&format!("tx-{case}")), session).unwrap();
+        assert!(matches!(tx.request(full_write(vec![line("l1", "e1", 1), delete("lines", "l0")])), TxReply::Written(_)));
+        let error = failed(tx.request(TxRequest::Commit));
+        assert_eq!(error.code, code, "{case}: {error:?}");
+        assert_eq!(seen.count(), 1, "{case}");
+        assert_eq!(state(&fx), start, "{case}");
+        let after = failed(tx.request(TxRequest::Commit));
+        assert_eq!(after.code, "transaction_closed", "{case}");
+        assert_eq!(after.reason.as_deref(), Some(code), "{case}");
+    }
+    assert_writer_serves(&fx, "after-tx");
+}
+
+/// A refusal is a decision about the payload: it is stored with the key and given again with no hook. A time-out
+/// is not: the same key runs again.
+#[test]
+fn a_keyed_refusal_of_a_before_commit_hook_is_stored_and_a_time_out_is_not() {
+    let fx = open();
+    let rejects =
+        script(|_, _, _, _| Err(HookError::Rejected { reason: "unbalanced".into(), message: "no".into(), field: Some("amount".into()) }));
+    let send = |k: &str, hook: Script| {
+        let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![hook]);
+        let key = WriteKey::parse(k).unwrap();
+        let result =
+            fx.db.write_keyed_with(&Authority::User(alice()), origin("keyed"), Some(&key), vec![line("l1", "e1", 1)], Some(session));
+        (result, seen.count())
+    };
+    let (first, calls) = send("refused-key-00001", rejects.clone());
+    let first = first.unwrap_err();
+    assert_eq!((first.code(), first.reason(), first.field(), calls), ("rejected", Some("unbalanced"), Some("amount"), 1));
+    let (again, calls) = send("refused-key-00001", rejects);
+    let again = again.unwrap_err();
+    assert_eq!((again.code(), again.reason(), again.field(), calls), ("rejected", Some("unbalanced"), Some("amount"), 0));
+    assert_eq!(again.to_string(), first.to_string());
+
+    let (timed_out, calls) = send("timeout-key-00001", never_ends());
+    assert_eq!((timed_out.unwrap_err().code(), calls), ("hook_timeout", 1));
+    let (retry, calls) = send("timeout-key-00001", done());
+    assert_eq!(calls, 1, "a time-out is not stored: the retry runs");
+    assert_eq!(retry.unwrap().seq, fx.db.seq().unwrap());
+}
+
+#[test]
+fn hooks_run_in_registration_order_and_a_hook_with_no_changes_does_not_run() {
+    let fx = open();
+    let table = commit_hooks(&[(0, "lines"), (1, "tags"), (2, "entries"), (3, "lines")]);
+    let (session, seen) = Scripted::boxed(table, vec![done(), done(), done(), done()]);
+    write(&fx, "order", vec![entry("e2", "two"), line("l1", "e2", 1)], session).unwrap();
+    assert_eq!(order(&seen), vec![(0, name("lines")), (2, name("entries")), (3, name("lines"))]);
+
+    // A batch with no op and a session: no change, no hook.
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![done()]);
+    let seq = fx.db.seq().unwrap();
+    assert_eq!(write(&fx, "empty", Vec::new(), session).unwrap().seq, seq);
+    assert_eq!(seen.count(), 0);
+}
+
+#[test]
+fn a_change_for_a_hook_that_has_not_had_its_turn_reaches_it() {
+    let fx = open();
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines"), (1, "entries")]), vec![sets_total(5), done()]);
+    write(&fx, "in-order", vec![line("l1", "e1", 5)], session).unwrap();
+    assert_eq!(order(&seen), vec![(0, name("lines")), (1, name("entries"))]);
+    let entries = changes_of(&seen.calls()[1].0);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].record.as_ref().unwrap()["total"], Value::Int(5));
+}
+
+#[test]
+fn a_late_change_fails_and_names_both_hooks() {
+    let fx = open();
+    let start = state(&fx);
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "entries"), (1, "lines")]), vec![done(), sets_total(5)]);
+    let error = write(&fx, "late-ran", vec![entry("e2", "two"), line("l1", "e1", 5)], session).unwrap_err();
+    assert_eq!(seen.count(), 2, "each hook runs one time");
+    let WriteError::ServerError(detail) = &error else { panic!("expected a server error, got {error:?}") };
+    assert!(detail.contains("register the hook of app/entries after the hook of app/lines"), "{detail}");
+    assert_eq!(error.to_string(), "the server could not do this write", "the client gets no detail");
+    assert!(!DbError::from(&error).message.contains("register"));
+    let logged = events_named("late-ran", "before_commit_late_change");
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert_eq!(logged[0].level, tracing::Level::ERROR);
+    assert!(
+        logged[0].fields["detail"].contains("register the hook of app/entries after the hook of app/lines"),
+        "the detail is in the log"
+    );
+    assert_eq!(logged[0].fields.get("hook").map(String::as_str), Some("app/entries"));
+    assert_eq!(logged[0].fields.get("by").map(String::as_str), Some("app/lines"));
+    assert_eq!(state(&fx), start);
+
+    // The hook of `entries` had its turn with no change, so it did not run; the change after it is still late.
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "entries"), (1, "lines")]), vec![done(), sets_total(5)]);
+    let error = write(&fx, "late-idle", vec![line("l1", "e1", 5)], session).unwrap_err();
+    assert_eq!(seen.count(), 1);
+    let WriteError::ServerError(detail) = &error else { panic!("expected a server error, got {error:?}") };
+    assert!(detail.contains("register the hook of app/entries after the hook of app/lines"), "{detail}");
+    assert_eq!(state(&fx), start);
+}
+
+/// A hook's writes to its own collection are not late, also when another hook of that collection ran before it, and
+/// no hook runs a second time to see them.
+#[test]
+fn a_hook_s_writes_to_its_own_collection_are_not_late_and_no_hook_runs_twice() {
+    let fx = open();
+    let adds_line = script(|_, tx, session, _| {
+        assert!(matches!(tx.serve(full_write(vec![line("l9", "e1", 9)]), session), TxReply::Written(_)));
+        Ok(HookReply::Done)
+    });
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![adds_line.clone()]);
+    write(&fx, "own", vec![line("l1", "e1", 1)], session).unwrap();
+    assert_eq!(seen.count(), 1);
+    assert!(stored(&fx, "lines", "l9").is_some());
+    let commit = fx.commits.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(commit.changes.len(), 2, "the line of the batch and the line of the hook");
+
+    // A hook of another collection after them finds no late change.
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines"), (1, "lines"), (2, "entries")]), vec![done(), adds_line, done()]);
+    fx.db.write_as(&Authority::Full, vec![delete("lines", "l9")]).unwrap();
+    write(&fx, "own-second", vec![entry("e2", "two"), line("l2", "e2", 1)], session).unwrap();
+    assert_eq!(order(&seen), vec![(0, name("lines")), (1, name("lines")), (2, name("entries"))]);
+}
+
+#[test]
+fn the_commit_limit_ends_a_hook_that_never_ends() {
+    let fx = open_options(Options {
+        hook_limits: HookLimits { db_transaction: Duration::from_secs(3600), ..HookLimits::default() },
+        ..Options::default()
+    });
+    let start = state(&fx);
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![never_ends()]);
+    let error = write(&fx, "commit-limit", vec![line("l1", "e1", 1)], session).unwrap_err();
+    assert_eq!(error, WriteError::HookTimeout { limit: Limit::Commit });
+    assert_eq!(seen.count(), 1);
+    let logged = events_named("commit-limit", "hook_timeout");
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert_eq!(logged[0].fields.get("limit").map(String::as_str), Some("commit"));
+    assert_eq!(logged[0].fields.get("kind").map(String::as_str), Some("before_commit"));
+    assert_eq!(state(&fx), start);
+
+    // The before hook of a write that a beforeCommit hook makes has the commit limit too.
+    let mut table = commit_hooks(&[(0, "lines")]);
+    table.before.insert((name("entries"), Operation::Update), vec![1]);
+    let (session, seen) = Scripted::boxed(table, vec![sets_total_and_pass_the_error(), never_ends()]);
+    let error = write(&fx, "commit-limit-nested", vec![line("l1", "e1", 1)], session).unwrap_err();
+    assert_eq!(error, WriteError::HookTimeout { limit: Limit::Commit });
+    assert_eq!(seen.count(), 2);
+    assert_eq!(state(&fx), start);
+    assert_writer_serves(&fx, "after-limit");
+}
+
+/// A hook that sets the total of `e1` and gives back the error of that write.
+fn sets_total_and_pass_the_error() -> Script {
+    script(|_, tx, session, _| match tx.serve(full_write(vec![set("entries", "e1", &[("total", Value::Int(1))])]), session) {
+        TxReply::Failed(error) => Err(HookError::Failed(error.code.into())),
+        _ => Ok(HookReply::Done),
+    })
+}
+
+/// A hook that moves the timer by `by` and ends.
+fn takes(timer: &Arc<TestTimer>, by: Duration) -> Script {
+    let timer = timer.clone();
+    script(move |_, _, _, _| {
+        timer.advance(by);
+        Ok(HookReply::Done)
+    })
+}
+
+#[test]
+fn the_hooks_of_one_collection_share_the_commit_limit_and_each_collection_has_its_own() {
+    let limits = HookLimits { commit: Duration::from_millis(100), ..long_limits() };
+    let (fx, timer) = open_timed(limits);
+    let start = state(&fx);
+    let (session, seen) =
+        Scripted::boxed(commit_hooks(&[(0, "lines"), (1, "lines")]), vec![takes(&timer, Duration::from_millis(100)), done()]);
+    let error = write(&fx, "shared", vec![line("l1", "e1", 1)], session).unwrap_err();
+    assert_eq!(error, WriteError::HookTimeout { limit: Limit::Commit });
+    assert_eq!(seen.count(), 1, "the second hook of the collection is not called: the limit is used up");
+    assert_eq!(state(&fx), start);
+
+    let table = commit_hooks(&[(0, "lines"), (1, "entries")]);
+    let (session, seen) = Scripted::boxed(table, vec![takes(&timer, Duration::from_millis(90)), takes(&timer, Duration::from_millis(90))]);
+    write(&fx, "each", vec![entry("e2", "two"), line("l1", "e2", 1)], session).unwrap();
+    assert_eq!(seen.count(), 2);
+}
+
+#[test]
+fn the_time_of_before_commit_hooks_counts_in_the_transaction_limit_for_hooks() {
+    let limits = HookLimits { transaction: Duration::from_millis(150), ..long_limits() };
+    let (fx, timer) = open_timed(limits);
+    let start = state(&fx);
+    let mut table = commit_hooks(&[(1, "lines")]);
+    table.before.insert((name("lines"), Operation::Create), vec![0]);
+    let slow_before = {
+        let timer = timer.clone();
+        script(move |call, _, _, _| {
+            timer.advance(Duration::from_millis(150));
+            let HookInput::Before { record, .. } = &call.input else { panic!("a before call") };
+            Ok(HookReply::Record(record.clone()))
+        })
+    };
+    let (session, seen) = Scripted::boxed(table, vec![slow_before, done()]);
+    let error = write(&fx, "used-up", vec![line("l1", "e1", 1)], session).unwrap_err();
+    assert_eq!(error, WriteError::HookTimeout { limit: Limit::Transaction });
+    assert_eq!(seen.count(), 1, "the beforeCommit hook is not called: the transaction limit for hooks is used up");
+    assert_eq!(state(&fx), start);
+
+    // The other way: the beforeCommit hooks of two collections use up the limit together.
+    let table = commit_hooks(&[(0, "lines"), (1, "entries")]);
+    let (session, seen) = Scripted::boxed(table, vec![takes(&timer, Duration::from_millis(150)), done()]);
+    let error = write(&fx, "used-up-2", vec![entry("e2", "two"), line("l1", "e2", 1)], session).unwrap_err();
+    assert_eq!(error, WriteError::HookTimeout { limit: Limit::Transaction });
+    assert_eq!(seen.count(), 1);
+    assert_eq!(state(&fx), start);
+}
+
+#[test]
+fn hooks_slow_is_logged_after_the_before_commit_hooks_and_counts_their_time() {
+    let limits = HookLimits { commit: Duration::from_secs(2), ..HookLimits::default() };
+    let (fx, timer) = open_timed(limits);
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![takes(&timer, Duration::from_millis(1100))]);
+    write(&fx, "slow-commit", vec![line("l1", "e1", 1)], session).unwrap();
+    assert_eq!(seen.count(), 1);
+    let logged = events_named("slow-commit", "hooks_slow");
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert_eq!(logged[0].level, tracing::Level::WARN);
+    assert_eq!(logged[0].fields.get("duration_ms").map(String::as_str), Some("1100"));
+    assert_eq!(logged[0].fields.get("calls").map(String::as_str), Some("1"));
+    assert_eq!(logged[0].fields.get("collections").map(String::as_str), Some("app/lines"));
+}
+
+#[test]
+fn a_before_commit_hook_runs_one_time_at_the_commit_of_an_explicit_transaction() {
+    let fx = open();
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![sets_total(3)]);
+    let tx = fx.db.transaction(origin("tx-commit"), session).unwrap();
+    assert!(matches!(tx.request(full_write(vec![line("l1", "e1", 1)])), TxReply::Written(_)));
+    assert!(matches!(tx.request(full_write(vec![line("l2", "e1", 2)])), TxReply::Written(_)));
+    assert_eq!(seen.count(), 0, "not before the commit");
+    let seq = committed(tx.request(TxRequest::Commit));
+    assert_eq!(seen.count(), 1);
+    assert_eq!(changes_of(&seen.calls()[0].0).len(), 2, "the changes of all requests");
+    let commit = fx.commits.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(commit.seq, seq);
+    assert_eq!(commit.changes.len(), 3, "two lines and the hook's entry");
+    assert_eq!(commit.origin, origin("tx-commit"));
+}
+
+#[test]
+fn the_end_of_db_transaction_limits_a_before_commit_hook() {
+    let limits = HookLimits {
+        record: Duration::from_secs(7200),
+        commit: Duration::from_secs(7200),
+        transaction: Duration::from_secs(7200),
+        db_transaction: Duration::from_secs(3600),
+        ..HookLimits::default()
+    };
+    let (fx, timer) = open_timed(limits);
+    let start = state(&fx);
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![never_ends()]);
+    let tx = fx.db.transaction(origin("tx-cap"), session).unwrap();
+    assert!(matches!(tx.request(full_write(vec![line("l1", "e1", 1)])), TxReply::Written(_)));
+    timer.advance(Duration::from_secs(59 * 60));
+    let error = failed(tx.request(TxRequest::Commit));
+    assert_eq!((error.code, error.reason.as_deref()), ("hook_timeout", Some("db_transaction")));
+    assert_eq!(seen.count(), 1);
+    assert_eq!(state(&fx), start);
+}
+
+#[test]
+fn a_transaction_with_no_record_change_runs_no_before_commit_hook() {
+    let fx = open();
+    let start = state(&fx);
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![done()]);
+    let tx = fx.db.transaction(origin("tx-read"), session).unwrap();
+    let find = TxRequest::Find { authority: Authority::Full, collection: name("lines"), filter: None, order: Vec::new(), limit: None };
+    assert!(matches!(tx.request(find), TxReply::Records(_)));
+    assert_eq!(committed(tx.request(TxRequest::Commit)), start.seq);
+    assert_eq!(seen.count(), 0);
+    assert_eq!(state(&fx), start);
+
+    // A record that the transaction made and removed is not a change of it: the hook is not called.
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![done()]);
+    let tx = fx.db.transaction(origin("tx-cancel"), session).unwrap();
+    assert!(matches!(tx.request(full_write(vec![line("l9", "e1", 1)])), TxReply::Written(_)));
+    assert!(matches!(tx.request(full_write(vec![delete("lines", "l9")])), TxReply::Written(_)));
+    committed(tx.request(TxRequest::Commit));
+    assert_eq!(seen.count(), 0);
+    assert!(stored(&fx, "lines", "l9").is_none());
+}
+
+#[test]
+fn a_commit_carries_its_origin() {
+    let fx = open();
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![done()]);
+    write(&fx, "origin-1", vec![line("l1", "e1", 1)], session).unwrap();
+    assert_eq!(seen.count(), 1);
+    fx.db.write(&alice(), vec![line("l2", "e1", 1)]).unwrap();
+    let commits = fx.commits.lock().unwrap().clone();
+    assert_eq!(commits.len(), 3);
+    assert_eq!(commits[1].origin, origin("origin-1"));
+    assert_eq!(commits[2].origin, Origin { request_id: String::new(), caller: Some(alice()), depth: 0 });
+    assert_eq!(commits[0].origin, Origin { request_id: String::new(), caller: None, depth: 0 });
+    assert!(commits.iter().flat_map(|commit| &commit.changes).all(|change| change.by_record));
+}
+
+/// A storage error inside a `beforeCommit` hook fails the write, also when the hook ignores it: nothing is stamped,
+/// stored or published.
+#[test]
+fn a_storage_error_in_a_before_commit_hook_is_fatal() {
+    let fault: RequestFault = Box::new(|conn: &rusqlite::Connection, request: &TxRequest| {
+        if !matches!(request, TxRequest::Find { collection, .. } if *collection == name("tags")) {
+            return None;
+        }
+        conn.execute_batch("ROLLBACK").unwrap();
+        Some(WriteError::Storage("database or disk is full".into()))
+    });
+    let fx = open_options(Options { hook_limits: long_limits(), request_fault: Some(fault), ..Options::default() });
+    let reads_tags = || {
+        script(|_, tx, session, _| {
+            let find =
+                TxRequest::Find { authority: Authority::Full, collection: name("tags"), filter: None, order: Vec::new(), limit: None };
+            let _ignored = tx.serve(find, session);
+            Ok(HookReply::Done)
+        })
+    };
+    let start = state(&fx);
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![reads_tags()]);
+    let error = write(&fx, "fault-batch", vec![line("l1", "e1", 1)], session).unwrap_err();
+    assert_eq!((error.code(), seen.count()), ("storage", 1), "{error}");
+    assert_eq!(state(&fx), start);
+
+    let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![reads_tags()]);
+    let tx = fx.db.transaction(origin("fault-tx"), session).unwrap();
+    assert!(matches!(tx.request(full_write(vec![line("l1", "e1", 1)])), TxReply::Written(_)));
+    let error = failed(tx.request(TxRequest::Commit));
+    assert_eq!((error.code, seen.count()), ("storage", 1));
+    assert_eq!(state(&fx), start);
+    assert_writer_serves(&fx, "after-fault");
+}
+
+/// The statements that the writer connection runs, recorded by the trace callback of one test.
+static STATEMENTS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn record_statement(event: rusqlite::trace::TraceEvent<'_>) {
+    if let rusqlite::trace::TraceEvent::Stmt(_, sql) = event {
+        STATEMENTS.lock().unwrap().push(sql.to_string());
+    }
+}
+
+/// The walk of the `beforeCommit` hooks runs no statement of its own: with no session, with no hook, with a hook
+/// whose collection has no change, and with a hook that makes no database request, a batch runs the same statements.
+#[test]
+fn a_batch_with_no_before_commit_hook_runs_the_same_statements_as_before() {
+    let fx = open();
+    // The first batch of a writer trims; this one is not traced.
+    fx.db.write_as(&Authority::Full, vec![entry("warm", "w")]).unwrap();
+    fx.db.with_writer(|conn| conn.trace_v2(rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT, Some(record_statement))).unwrap();
+    let run = |short: &str, session: Option<(Box<dyn HookSession>, Seen)>| {
+        STATEMENTS.lock().unwrap().clear();
+        let (session, seen) = session.unzip();
+        fx.db.write_keyed_with(&Authority::User(alice()), origin(short), None, vec![line(short, "e1", 1)], session).unwrap();
+        (std::mem::take(&mut *STATEMENTS.lock().unwrap()), seen.map(|seen| seen.count()))
+    };
+    let (plain, _) = run("s1", None);
+    assert!(!plain.is_empty(), "the trace records the statements of a batch");
+    let (empty, calls) = run("s2", Some(Scripted::boxed(HookTable::default(), Vec::new())));
+    assert_eq!((empty, calls), (plain.clone(), Some(0)));
+    let (other, calls) = run("s3", Some(Scripted::boxed(commit_hooks(&[(0, "tags")]), vec![done()])));
+    assert_eq!((other, calls), (plain.clone(), Some(0)));
+    let (called, calls) = run("s4", Some(Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![done()])));
+    assert_eq!((called, calls), (plain, Some(1)));
+}

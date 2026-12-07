@@ -14,7 +14,7 @@ use crate::{
     authority::{Authority, check_on},
     database::{
         Batch, Begun, Database, Deadline, Feed, Hooks, Op, Place, QueryError, Tools, WriteError, WriterCommand, Writing, apply,
-        begin_batch, finish_batch, log_slow, transaction_gone, write_storage,
+        begin_batch, finish_batch, log_slow, run_before_commit, transaction_gone, write_storage,
     },
     names::CollectionName,
     scalar::User,
@@ -284,8 +284,9 @@ fn roll_back(tx: rusqlite::Transaction<'_>, origin: &Origin) {
 
 /// Runs an explicit transaction on the writer thread: `begin_batch`, "begun", then each request until the end. The
 /// requests come with `recv_timeout` until the end of `db.transaction` (`limits.db_transaction` from "begun"). The
-/// transaction ends at `Commit` (`finish_batch`), `Rollback`, a closed channel (the handle was dropped), the
-/// limit, or the first fatal error of a request; each end but a commit rolls back here. The receiver of the
+/// transaction ends at `Commit` (`run_before_commit` when there is a change, then `finish_batch`), `Rollback`, a
+/// closed channel (the handle was dropped), the limit, or the first fatal error of a request; each end but a commit
+/// rolls back here. The receiver of the
 /// requests is dropped at the end, so a later request gets `transaction_closed`.
 pub(crate) fn serve_transaction(
     conn: &mut Connection,
@@ -346,11 +347,25 @@ pub(crate) fn serve_transaction(
             }
         }
     };
+    // The `beforeCommit` hooks run at the commit, when there is a change; their time counts in `hooks_slow`.
+    let refused = match &stop {
+        Stop::Commit(_) if feed.capture.recorded() > 0 => {
+            run_before_commit(&mut w, Some(&mut *session), origin).err().or_else(|| w.batch.fatal.clone())
+        }
+        Stop::Commit(_) | Stop::Rollback(_) => None,
+    };
     let Writing { batch, .. } = w;
     log_slow(&batch.clock, &limits, origin);
-    match stop {
+    match (stop, refused) {
+        (Stop::Commit(reply), Some(error)) => {
+            let _ = ended.set(error.code());
+            tracing::warn!(request_id = %origin.request_id, code = error.code(), "a beforeCommit hook failed the commit of a transaction; it is rolled back");
+            roll_back(tx, origin);
+            let _ = reply.send(TxReply::Failed(DbError::from(&error)));
+            Ended::RolledBack
+        }
         // No change, as an empty batch: no stamp, no new number, no publish.
-        Stop::Commit(reply) if feed.capture.recorded() == 0 => {
+        (Stop::Commit(reply), None) if feed.capture.recorded() == 0 => {
             roll_back(tx, origin);
             match u64::try_from(batch.seq - 1) {
                 Ok(seq) => Ended::Unchanged { seq, reply },
@@ -361,7 +376,7 @@ pub(crate) fn serve_transaction(
                 }
             }
         }
-        Stop::Commit(reply) => match finish_batch(tx, feed, batch.seq, at, None) {
+        (Stop::Commit(reply), None) => match finish_batch(tx, feed, batch.seq, at, None) {
             Ok(seq) => Ended::Committed { seq, reply },
             Err(error) => {
                 // `finish_batch` dropped the transaction, which rolled it back.
@@ -371,7 +386,7 @@ pub(crate) fn serve_transaction(
                 Ended::RolledBack
             }
         },
-        Stop::Rollback(reply) => {
+        (Stop::Rollback(reply), _) => {
             roll_back(tx, origin);
             if let Some(reply) = reply {
                 let _ = reply.send(TxReply::Done);

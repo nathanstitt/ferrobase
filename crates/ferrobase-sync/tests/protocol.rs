@@ -950,13 +950,18 @@ async fn a_change_to_another_users_row_does_not_reach_a_subscription_to_users() 
     let row = |id: &str, version: i64| -> BTreeMap<String, Data> {
         BTreeMap::from([("id".to_string(), Data::Text(id.to_string())), ("_version".to_string(), Data::Int(version))])
     };
-    let change =
-        |id: &str| Change { collection: CollectionName::parse("users").unwrap(), old: OldRow::Row(row(id, 1)), new: Some(row(id, 2)) };
+    let change = |id: &str| Change {
+        collection: CollectionName::parse("users").unwrap(),
+        old: OldRow::Row(row(id, 1)),
+        new: Some(row(id, 2)),
+        by_record: true,
+    };
+    let origin = || ferrobase_data::Origin { request_id: String::new(), caller: None, depth: 0 };
     // No client can change a user, so the commits are given to the hub by hand, as the writer thread does.
     let on_commit = server.hub.on_commit();
-    on_commit(Arc::new(Commit { seq: 1, changes: vec![change(&test_id("bob"))] }));
+    on_commit(Arc::new(Commit { seq: 1, changes: vec![change(&test_id("bob"))], origin: origin() }));
     assert_eq!(alice.next().await, json!({"t": "commit", "seq": 1}));
-    on_commit(Arc::new(Commit { seq: 2, changes: vec![change(&test_id("alice"))] }));
+    on_commit(Arc::new(Commit { seq: 2, changes: vec![change(&test_id("alice"))], origin: origin() }));
     let own = alice.next().await;
     assert_eq!((own["t"].as_str(), own["row"]["id"].as_str()), (Some("change"), Some(test_id("alice").as_str())), "{own}");
     assert_eq!(alice.next().await, json!({"t": "commit", "seq": 2}));

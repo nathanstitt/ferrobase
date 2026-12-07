@@ -10,10 +10,11 @@ use std::{
 use rusqlite::{Connection, hooks::PreUpdateCase, types::ValueRef};
 
 use crate::{
-    database::{Change, OldRow},
+    database::{Change, Feed, OldRow, WriteError},
     names::{CollectionName, RowId},
     scalar::{Row, Value},
     schema::{Collection, Schema},
+    session::{Operation, RecordChange},
 };
 
 /// One value as SQLite reported it. Text is kept as its bytes: SQLite does not check that text is
@@ -58,6 +59,9 @@ pub struct RawChange {
     pub table: String,
     pub old: Option<Vec<Stored>>,
     pub new: Option<Vec<Stored>>,
+    /// True when a record write, or a foreign-key action of one, made the change; false for a change that only raw
+    /// SQL made (spec section 10.4). `beforeCommit` and `after` hooks see only the rows that a record write touched.
+    pub by_record: bool,
 }
 
 /// The buffer that the preupdate hook fills. The writer thread takes it after a commit.
@@ -115,7 +119,9 @@ impl Capture {
                 ),
                 PreUpdateCase::Unknown => return,
             };
-            lock(&buffer).push(RawChange { table: table.to_string(), old, new });
+            // The writer runs no raw statement of server code yet: each change comes from a record write or from a
+            // foreign-key action of one.
+            lock(&buffer).push(RawChange { table: table.to_string(), old, new, by_record: true });
         }));
     }
 
@@ -139,6 +145,16 @@ impl Capture {
     /// the calls, so `visit` must run no SQL on the writer connection: the hook would wait for the lock.
     pub fn visit_since(&self, start: usize, visit: impl FnMut(&RawChange)) {
         lock(&self.buffer).iter().skip(start).for_each(visit);
+    }
+
+    /// A copy of the changes recorded so far of the table `table`, in order.
+    pub fn changes_of(&self, table: &str) -> Vec<RawChange> {
+        lock(&self.buffer).iter().filter(|change| change.table == table).cloned().collect()
+    }
+
+    /// The number of changes recorded so far of the table `table` that a record write made (`by_record`).
+    pub fn count_by_record(&self, table: &str) -> usize {
+        lock(&self.buffer).iter().filter(|change| change.by_record && change.table == table).count()
     }
 
     /// Forgets the changes after the first `len`: a savepoint that rolled back undid them.
@@ -234,8 +250,8 @@ pub fn split_moved(change: RawChange, names: &[String]) -> Vec<RawChange> {
     if !moved {
         return vec![change];
     }
-    let RawChange { table, old, new } = change;
-    vec![RawChange { table: table.clone(), old, new: None }, RawChange { table, old: None, new }]
+    let RawChange { table, old, new, by_record } = change;
+    vec![RawChange { table: table.clone(), old, new: None, by_record }, RawChange { table, old: None, new, by_record }]
 }
 
 /// The changes of one row in a commit, merged: the values before the first change and after the last.
@@ -244,23 +260,14 @@ struct Merged {
     id: Option<String>,
     old: Option<Vec<Stored>>,
     new: Option<Vec<Stored>>,
+    /// True when a record write touched the row in one of its changes at least.
+    by_record: bool,
 }
 
-/// Maps the captured value lists to rows, one change per row, in the order of each row's first
-/// change. A table that is not a collection is skipped.
-///
-/// A row that SQLite changed more than once in the commit (a batch that inserts and then updates it,
-/// a set-null update and the version raise of `Database::write`, or a delete then an insert of the same
-/// `id`) gets one change: the row before its first change and the row after its last. So an insert
-/// then an update is an insert of the last row, an update then a delete is a delete of the first old
-/// row, an insert then a delete is no change, and a delete then an insert is an update. A row whose
-/// `id` is not text is not merged; the write path never stores one.
-pub fn to_changes(
-    raw: Vec<RawChange>,
-    schema: &Schema,
-    tables: &BTreeMap<String, CollectionName>,
-    columns: &BTreeMap<CollectionName, Vec<String>>,
-) -> Vec<Change> {
+/// One change for each row, in the order of each row's first change: the values before its first change and after
+/// its last. A table that is not a collection is skipped. A row whose `id` is not text is not merged; the write
+/// path never stores one.
+fn merge(raw: Vec<RawChange>, tables: &BTreeMap<String, CollectionName>, columns: &BTreeMap<CollectionName, Vec<String>>) -> Vec<Merged> {
     let mut merged: Vec<Merged> = Vec::new();
     let mut positions: BTreeMap<(CollectionName, String), usize> = BTreeMap::new();
     for change in raw {
@@ -271,15 +278,35 @@ pub fn to_changes(
             let key = id.clone().map(|id| (name.clone(), id));
             if let Some(&position) = key.as_ref().and_then(|key| positions.get(key)) {
                 merged[position].new = change.new;
+                merged[position].by_record |= change.by_record;
                 continue;
             }
             if let Some(key) = key {
                 positions.insert(key, merged.len());
             }
-            merged.push(Merged { name: name.clone(), id, old: change.old, new: change.new });
+            merged.push(Merged { name: name.clone(), id, old: change.old, new: change.new, by_record: change.by_record });
         }
     }
     merged
+}
+
+/// Maps the captured value lists to rows, one change per row, in the order of each row's first
+/// change. A table that is not a collection is skipped.
+///
+/// A row that SQLite changed more than once in the commit (a batch that inserts and then updates it,
+/// a set-null update and the version raise of `Database::write`, or a delete then an insert of the same
+/// `id`) gets one change: the row before its first change and the row after its last. So an insert
+/// then an update is an insert of the last row, an update then a delete is a delete of the first old
+/// row, an insert then a delete is no change, and a delete then an insert is an update. A row whose
+/// `id` is not text is not merged; the write path never stores one. The change is `by_record` when a record
+/// write touched the row in one of its changes.
+pub fn to_changes(
+    raw: Vec<RawChange>,
+    schema: &Schema,
+    tables: &BTreeMap<String, CollectionName>,
+    columns: &BTreeMap<CollectionName, Vec<String>>,
+) -> Vec<Change> {
+    merge(raw, tables, columns)
         .into_iter()
         .filter_map(|change| {
             let collection = schema.collections.get(&change.name)?;
@@ -298,9 +325,44 @@ pub fn to_changes(
                 },
             };
             // No row before and none to send after: no client holds it.
-            (old != OldRow::Absent || new.is_some()).then(|| Change { old, new, collection: change.name })
+            (old != OldRow::Absent || new.is_some()).then(|| Change { old, new, collection: change.name, by_record: change.by_record })
         })
         .collect()
+}
+
+/// The changes of `collection` so far, as a `beforeCommit` hook gets them (spec section 9.3): the capture's view
+/// (the merge of `to_changes`), one entry for each record that a record write or a foreign-key action of one
+/// touched, in the order of each record's first change. A record that the transaction made and removed is no
+/// change. Reads the capture only: no statement runs.
+///
+/// # Errors
+///
+/// `ServerError` when a changed row has no text id, or a value that its field cannot hold (raw SQL wrote it): the
+/// hook must not get a record that is not the stored one.
+pub(crate) fn record_changes(feed: &Feed<'_>, schema: &Schema, collection: &CollectionName) -> Result<Vec<RecordChange>, WriteError> {
+    let (Some(spec), Some(names)) = (schema.collections.get(collection), feed.columns.get(collection)) else { return Ok(Vec::new()) };
+    let unreadable =
+        || WriteError::ServerError(format!("collection \"{collection}\": a changed row cannot be read for its beforeCommit hook"));
+    let mut changes = Vec::new();
+    for merged in merge(feed.capture.changes_of(&collection.table()), feed.tables, feed.columns) {
+        if !merged.by_record {
+            continue;
+        }
+        let row = |values: Option<Vec<Stored>>| match values {
+            None => Ok(None),
+            Some(values) => to_row(values, names, collection, spec).map(Some).ok_or_else(unreadable),
+        };
+        let (old, record) = (row(merged.old)?, row(merged.new)?);
+        let operation = match (&old, &record) {
+            (None, None) => continue,
+            (None, Some(_)) => Operation::Create,
+            (Some(_), Some(_)) => Operation::Update,
+            (Some(_), None) => Operation::Delete,
+        };
+        let id = merged.id.ok_or_else(unreadable)?;
+        changes.push(RecordChange { operation, id: RowId::from(id.as_str()), record, old });
+    }
+    Ok(changes)
 }
 
 #[cfg(test)]
@@ -329,7 +391,7 @@ mod tests {
     }
 
     fn raw(old: Option<Vec<Stored>>, new: Option<Vec<Stored>>) -> RawChange {
-        RawChange { table: "app_items".into(), old, new }
+        RawChange { table: "app_items".into(), old, new, by_record: true }
     }
 
     fn convert(raw: Vec<RawChange>) -> Vec<Change> {
@@ -350,7 +412,21 @@ mod tests {
     }
 
     fn change(old: OldRow, new: Option<Row>) -> Change {
-        Change { collection: items(), old, new }
+        Change { collection: items(), old, new, by_record: true }
+    }
+
+    #[test]
+    fn a_merged_change_is_by_record_when_one_of_its_changes_is() {
+        let raw_sql = |old, new| RawChange { by_record: false, ..raw(old, new) };
+        let a1 = || stored("i1", "a", 0, 1);
+        let b2 = || stored("i1", "b", 0, 2);
+        let only_raw = convert(vec![raw_sql(None, Some(a1())), raw_sql(Some(a1()), Some(b2()))]);
+        assert_eq!(only_raw, vec![Change { by_record: false, ..change(OldRow::Absent, Some(row("i1", "b", 2))) }]);
+        for mixed in
+            [vec![raw(None, Some(a1())), raw_sql(Some(a1()), Some(b2()))], vec![raw_sql(None, Some(a1())), raw(Some(a1()), Some(b2()))]]
+        {
+            assert_eq!(convert(mixed), vec![change(OldRow::Absent, Some(row("i1", "b", 2)))]);
+        }
     }
 
     #[test]
