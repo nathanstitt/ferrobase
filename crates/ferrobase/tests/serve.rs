@@ -536,8 +536,12 @@ fn sigterm_during_the_start_is_an_orderly_stop() {
         }
     }
     assert!(log.contains("database open"), "{log}");
+    // `Child::wait` closes the child's stdin before it waits, and the end of stdin also ends the hold. Held here, stdin
+    // stays open until the child ends, so only the signal can end the start.
+    let stdin = child.stdin.take();
     sigterm(&child);
     let status = wait_guarded(&mut child).unwrap_or_else(|message| panic!("{message}"));
+    drop(stdin);
     let mut rest = String::new();
     std::io::Read::read_to_string(&mut lines, &mut rest).unwrap();
     assert!(status.success(), "SIGTERM during the start ends serve with success: {status:?}\n{log}{rest}");
