@@ -33,7 +33,7 @@ The status is "Proved" when SQLite does what the spec states, "Refuted" when it 
 | F23 | What the authorizer sees for a write to a table with an index | Proved | `f23_what_the_authorizer_sees_for_a_write_to_a_table_with_an_index`, `f23_an_authorizer_that_refuses_top_level_access_to_underscore_tables_refuses_the_first_insert` | See below |
 | F24 | `REPLACE` reports a delete and an insert to the preupdate hook | Proved | `f24_replace_reports_a_delete_and_an_insert_to_the_preupdate_hook` | `t:delete`, `t:insert`; the new row has another `_doc`; `integrity-check` passes. With `recursive_triggers` off, the hook also sees `t:delete`, `t:insert` (printed) |
 | F25 | A `trigram` term of fewer than three characters | Proved | `f25_a_trigram_term_of_fewer_than_three_characters` | See below |
-| N1 | `recursive_triggers = ON` changes nothing else | open | Task 3 | |
+| N1 | `recursive_triggers = ON` changes nothing else | True | Task 3: the whole workspace suite; `search_write.rs` | Same results before and after, plus the 4 new tests. See "N1" below |
 | N2 | The time of a snapshot of a search | False | `n2_a_snapshot_of_a_search_on_one_million_rows` (`fts_measure.rs`) | A word in 50 % of the rows: 1462 to 1506 ms (median) for each order; a word in 10 %: 459 to 483 ms. See "N2" below |
 | N3 | The generator holds the `_doc` layout | open | Task 4 | |
 | N4 | A TanStack DB collection with `utils` | open | Task 5 | |
@@ -80,6 +80,29 @@ With `trigram`, a term of fewer than three characters matches no row when it is 
 - `("fox" "zz")` gives the row (`zz` is not in the row and is ignored), while `("fox" "zzz")` gives no row;
 - `("fox" OR "zz")` gives the row;
 - `(("fox") NOT ("ox"))` gives the row: the short term excludes nothing. `(("fox") NOT ("fox"))` gives no row.
+
+## N1: `recursive_triggers = ON` on each connection that writes
+
+**N1: true.** With the pragma on, every test of the workspace that passed before passes, and no test changed its result.
+
+The change (commit `b07136f`): `ferrobase_data::search::WRITER_PRAGMAS` (`PRAGMA recursive_triggers = ON;`) runs on the writer connection after its set-up batch (`open_writer_connection`), again after each `with_writer` closure that turned it off (`restore_write_pragmas`, called by `restore_writer`), before `BEGIN IMMEDIATE` of each migration transaction (`in_migration_transaction`), and after the open of `migrate down` and `data new-id`. The product has no trigger before part 1d, so the pragma has no effect on any write of the product today.
+
+The commands, on the Linux build machine `brokkr` (Rust 1.100.1, Node 26.14.0, pnpm 12), first on `b950a7b` (before) and then on `b07136f` (after), each state in one run:
+
+1. `cargo test --workspace --no-fail-fast`
+2. `sh -c 'cargo build --release -p ferrobase && cd client && pnpm exec vitest run'`
+3. `sh -c 'cd e2e && pnpm exec playwright test'`
+
+| Command | Before (`b950a7b`) | After (`b07136f`) |
+|---|---|---|
+| Cargo: test binaries | 127 | 128 (new: `search_write`) |
+| Cargo: tests | 2058 passed, 0 failed, 8 ignored | 2062 passed, 0 failed, 8 ignored (new: the 3 tests of `search_write.rs` and `a_migration_runs_with_recursive_triggers_on`) |
+| Client (vitest) | 46 files, 944 passed | 46 files, 944 passed |
+| Browser (Playwright) | 60 passed | 60 passed |
+
+The new tests: the writer reads `recursive_triggers` 1; a closure that turns it off gets it back for the next closure; an `INSERT OR REPLACE` in a closure on a table with the index of the facts fixture keeps `integrity-check` passing (before the change it failed, as F4 says); a migration's data step runs with the pragma on.
+
+A first run of the "before" state on the old build machine (Xeon X5650, under load) had one failure in another crate: `ferrobase --test serve`, `the_connection_limits_of_the_flags_are_in_force_and_ready_tells_the_frame_limit`, got HTTP 503 for the connection of `bob`. The test sends `hello` on a third socket of `alice`, reads the refusal and its close frame, and then opens the socket of `bob`; the server frees the place of the refused socket only when its connection task ends (`serve` holds `SocketSlot` until it returns), which can be after the client has read the close frame. So the test races the server on a slow machine. It has no trigger and no write, and it is not an effect of the pragma (it failed before the change). It passed in both runs on `brokkr`. It is reported to the owner; part 1d does not change it.
 
 ## N2: the time of a snapshot of a search
 
