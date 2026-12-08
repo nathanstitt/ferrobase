@@ -1,4 +1,4 @@
-// The functions that the storage facts tests (e2e/storage/facts.spec.ts) call in a page. e2e/storage/serve.ts bundles
+// The functions that the storage facts tests (e2e/storage/facts.spec.ts, locks.spec.ts) call in a page. e2e/storage/serve.ts bundles
 // this file with esbuild as the global `ferrobaseTest`; a test calls `page.evaluate(() => ferrobaseTest.<name>(...))`.
 // Each function returns JSON. A page opens each database one time and keeps the connection until the page closes, as
 // the queue does: two pages of one origin then hold two connections of one database at the same time.
@@ -102,6 +102,131 @@ export async function fill(db: string, bytes: number): Promise<'done' | { name: 
         if (failure !== null) return failure
     }
     return 'done'
+}
+
+// The Web Locks and BroadcastChannel facts (e2e/storage/locks.spec.ts).
+
+/** A random id of this document. A page that shows the same id after `goBack()` is the same document. */
+const thisDocument = crypto.randomUUID()
+
+/**
+ * The `persisted` value of each `pageshow` event of this document, in order. Each event is also a console message
+ * `pageshow <persisted> <document id>`, on which a test waits: a page that the back/forward cache restores has no
+ * `load` event.
+ */
+const pageShows: boolean[] = []
+addEventListener('pageshow', (event) => {
+    pageShows.push(event.persisted)
+    console.debug(`pageshow ${event.persisted} ${thisDocument}`)
+})
+
+/** The names of the locks whose callback runs in this document (the page's own view, not the browser's). */
+const holding = new Set<string>()
+
+function holdIn(name: string, mode: LockMode): Promise<'held'> {
+    return new Promise<'held'>((resolve, reject) => {
+        navigator.locks
+            .request(name, { mode }, () => {
+                holding.add(name)
+                resolve('held')
+                // The callback never ends: the page keeps the lock for its whole life.
+                return new Promise<never>(() => undefined)
+            })
+            .catch(reject)
+    })
+}
+
+/** Takes the exclusive lock `name` and keeps it for the life of the page. Resolves when the lock is granted. */
+export function hold(name: string): Promise<'held'> {
+    return holdIn(name, 'exclusive')
+}
+
+/** Takes the shared lock `name` and keeps it for the life of the page. Resolves when the lock is granted. */
+export function holdShared(name: string): Promise<'held'> {
+    return holdIn(name, 'shared')
+}
+
+/** Asks for the exclusive lock `name` with `ifAvailable`; true when it was granted (it is released at once). */
+export function tryLock(name: string): Promise<boolean> {
+    return navigator.locks.request(name, { ifAvailable: true }, (lock) => lock !== null)
+}
+
+/** A queued request for the exclusive lock `name`. Resolves when it is granted, and releases the lock. */
+export function waitLock(name: string): Promise<'granted'> {
+    return navigator.locks.request(name, () => 'granted' as const)
+}
+
+/** The names of the held locks of the origin, from `navigator.locks.query()`, sorted. */
+export async function heldLocks(): Promise<string[]> {
+    const snapshot = await navigator.locks.query()
+    return (snapshot.held ?? []).flatMap((lock) => (lock.name === undefined ? [] : [lock.name])).sort()
+}
+
+/** The names of the locks whose callback runs in this document, sorted (the page's own view). */
+export function heldHere(): string[] {
+    return [...holding].sort()
+}
+
+/**
+ * What a page knows after a navigation back: its document id, the `persisted` value of each `pageshow` event, and, in
+ * Chromium, the reasons why the back/forward cache did not restore the page (null where the browser has no such API).
+ */
+export function documentState(): { id: string; pageShows: boolean[]; notRestoredReasons: string | null } {
+    const [navigation] = performance.getEntriesByType('navigation')
+    const reasons = navigation !== undefined && 'notRestoredReasons' in navigation ? navigation.notRestoredReasons : null
+    return {
+        id: thisDocument,
+        pageShows: [...pageShows],
+        notRestoredReasons: reasons === null || reasons === undefined ? null : JSON.stringify(reasons),
+    }
+}
+
+const ballasts: Uint8Array[] = []
+
+/** Keeps `bytes` of written memory for the life of the page: a mark that makes the page's process the largest. */
+export function ballast(bytes: number): void {
+    ballasts.push(new Uint8Array(bytes).fill(1))
+}
+
+/** `document.visibilityState` of the page. */
+export function visibility(): DocumentVisibilityState {
+    return document.visibilityState
+}
+
+interface Listener {
+    channel: BroadcastChannel
+    messages: string[]
+    waiters: { count: number; resolve: (messages: string[]) => void }[]
+}
+
+const listeners = new Map<string, Listener>()
+
+/** Opens the `BroadcastChannel` `channel` in this page and keeps each text message that it receives. */
+export function listen(channel: string): void {
+    if (listeners.has(channel)) throw new Error(`the page listens on ${channel} already`)
+    const listener: Listener = { channel: new BroadcastChannel(channel), messages: [], waiters: [] }
+    listener.channel.onmessage = (event: MessageEvent<string>) => {
+        listener.messages.push(event.data)
+        const done = listener.waiters.filter((waiter) => listener.messages.length >= waiter.count)
+        listener.waiters = listener.waiters.filter((waiter) => listener.messages.length < waiter.count)
+        for (const waiter of done) waiter.resolve([...listener.messages])
+    }
+    listeners.set(channel, listener)
+}
+
+/** Resolves when the page received `count` messages on `channel` (at once for 0), with all the messages so far. */
+export function heard(channel: string, count: number): Promise<string[]> {
+    const listener = listeners.get(channel)
+    if (listener === undefined) return Promise.reject(new Error(`the page does not listen on ${channel}`))
+    if (listener.messages.length >= count) return Promise.resolve([...listener.messages])
+    return new Promise((resolve) => listener.waiters.push({ count, resolve }))
+}
+
+/** Posts `text` on `channel` with the page's own channel object (the one that `listen` made). */
+export function say(channel: string, text: string): void {
+    const listener = listeners.get(channel)
+    if (listener === undefined) throw new Error(`the page does not listen on ${channel}`)
+    listener.channel.postMessage(text)
 }
 
 /** The page's secure context, Web Locks, and the persistence of its storage (null where `navigator.storage` is missing). */
