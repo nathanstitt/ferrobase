@@ -8,8 +8,9 @@
 //! does.
 //!
 //! The dev build always shims a missing export (a second bundle run, as the production build does, is not possible
-//! inside one engine). Rolldown then reports a missing export as `SHIMMED_EXPORT`; one whose importer is app code is
-//! still an error.
+//! inside one engine). Rolldown then reports a missing export only as `SHIMMED_EXPORT`, with no importer; `exports`
+//! finds the importers and gives the diagnostics of `ferrobase build`, so a missing export of app code is the same
+//! error at the same place in both.
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -32,8 +33,10 @@ use crate::resolve::Tsconfig;
 use crate::routes::scan_routes;
 use crate::uniwind::Uniwind;
 use crate::web::{
-    self, BuildInputs, Mode, PluginState, RouteState, app_name, is_app_code, is_dependency_missing_export, react_compiler_step,
+    self, BuildInputs, Mode, PluginState, Resolutions, RouteState, app_name, is_dependency_missing_export, react_compiler_step,
 };
+
+mod exports;
 
 /// The kind of a file change, as the engine and the session name it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -157,6 +160,8 @@ pub struct DevWeb {
     /// The React Compiler step, or the state of its report when the setting is off.
     step: Result<Arc<Step>, &'static str>,
     pending: Arc<Mutex<Pending>>,
+    /// The importer search of the missing exports, and what it parsed.
+    exports: Mutex<exports::Cache>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -236,7 +241,7 @@ impl DevWeb {
             },
         )
         .map_err(BuildError::Bundler)?;
-        let dev = DevWeb { engine, app, state, step, pending };
+        let dev = DevWeb { engine, app, state, step, pending, exports: Mutex::default() };
         dev.engine.run().await.map_err(BuildError::Bundler)?;
         let mut task = dev.take_task();
         task.warnings.splice(0..0, scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
@@ -268,8 +273,6 @@ impl DevWeb {
     pub async fn full_build(&self) -> Result<Task, BuildError> {
         let scan = scan_routes(&self.app)?;
         *lock(&self.state.routes) = RouteState::of(&self.app, &scan);
-        // A full build loads every module again: the CSS files are those that it loads.
-        lock(&self.state.css_files).clear();
         self.engine.trigger_full_build().map_err(BuildError::Bundler)?;
         self.engine.wait_for_ongoing_bundle().await.map_err(BuildError::Bundler)?;
         let mut task = self.take_task();
@@ -280,6 +283,20 @@ impl DevWeb {
     /// Registers the client `client`: the HMR stage of each later task gives it one update.
     pub async fn register_client(&self, client: &str) {
         self.engine.register_client(client.to_string()).await;
+    }
+
+    /// The count of the parses of the importer search since the start (for the measurement test).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn importer_parses(&self) -> usize {
+        lock(&self.exports).parses
+    }
+
+    /// The count of the importers of the module `file` in the engine's graph (for the measurement test).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn importers_of(&self, file: &Path) -> usize {
+        self.engine.get_module_info(&file.to_string_lossy()).map_or(0, |info| info.importers.len())
     }
 
     /// Closes the engine.
@@ -313,17 +330,23 @@ impl DevWeb {
                 if let Some(error) = pending.hmr_error {
                     errors.extend(error.into_vec().iter().map(|d| Diagnostic::from_rolldown(d, app)));
                 }
-                for warning in rolldown_warnings {
+                let (shims, rolldown_warnings): (Vec<BuildDiagnostic>, Vec<BuildDiagnostic>) =
+                    rolldown_warnings.into_iter().partition(|w| w.kind().to_string() == "SHIMMED_EXPORT");
+                let mut explained = self.explain(&shims);
+                for warning in explained.found.into_iter().chain(rolldown_warnings) {
                     match sort_warning(&warning, app) {
                         Kind::Dropped => {}
                         Kind::Error => errors.push(Diagnostic::from_rolldown(&warning, app)),
-                        Kind::Warning(code) => {
-                            let mut found = Diagnostic::from_rolldown(&warning, app);
-                            if let Some(code) = code {
-                                found.code = code.to_string();
-                            }
-                            warnings.push(found);
-                        }
+                        Kind::Warning => warnings.push(Diagnostic::from_rolldown(&warning, app)),
+                    }
+                }
+                errors.append(&mut explained.unexplained);
+                for (exporter, name) in &explained.shims {
+                    let shim = shims.iter().find(|d| d.exporter().as_ref() == Some(exporter) && d.binding().as_ref() == Some(name));
+                    if let Some(shim) = shim {
+                        let mut found = Diagnostic::from_rolldown(shim, app);
+                        found.code = "missing_export".into();
+                        warnings.push(found);
                     }
                 }
                 warnings.extend(env_report.warnings(ClientTarget::Web));
@@ -353,6 +376,16 @@ impl DevWeb {
         }
     }
 
+    /// The importers of the missing exports that `shims` (Rolldown's `SHIMMED_EXPORT` warnings) name: see `exports`.
+    fn explain(&self, shims: &[BuildDiagnostic]) -> exports::Explained {
+        let shims: Vec<(String, String)> = shims.iter().filter_map(|shim| shim.exporter().zip(shim.binding())).collect();
+        if shims.is_empty() {
+            return exports::Explained::default();
+        }
+        let graph = EngineGraph { engine: &self.engine, resolved: &self.state.resolved };
+        exports::explain(&shims, &graph, &self.app, &mut lock(&self.exports))
+    }
+
     /// The files of `assets` and of the asset sink, by `assets/<name>`.
     fn output(&self, assets: &[Output]) -> DevOutput {
         let mut files = self.state.assets.files();
@@ -378,22 +411,39 @@ impl DevWeb {
 enum Kind {
     Dropped,
     Error,
-    /// A warning; with a code in place of Rolldown's when it is `Some`.
-    Warning(Option<&'static str>),
+    Warning,
 }
 
-/// The rules of the production build (`build_web_in_span`) for a run with shims: a directive and a broken map are
-/// dropped; an unresolved import is an error; a missing export is a warning when its importer is library code and an
+/// The rules of the production build (`build_web_in_span`): a directive and a broken map are dropped; an unresolved
+/// import is an error; a missing export (found by `exports`) is a warning when its importer is library code and an
 /// error when it is app code.
 fn sort_warning(warning: &BuildDiagnostic, app: &Path) -> Kind {
     match warning.kind().to_string().as_str() {
         "MODULE_LEVEL_DIRECTIVE" | "SOURCEMAP_BROKEN" => Kind::Dropped,
         "UNRESOLVED_IMPORT" => Kind::Error,
-        "MISSING_EXPORT" if is_dependency_missing_export(warning, app) => Kind::Warning(None),
+        "MISSING_EXPORT" if is_dependency_missing_export(warning, app) => Kind::Warning,
         "MISSING_EXPORT" => Kind::Error,
-        "SHIMMED_EXPORT" if warning.id().is_some_and(|importer| is_app_code(app, &importer)) => Kind::Error,
-        "SHIMMED_EXPORT" => Kind::Warning(Some("missing_export")),
-        _ => Kind::Warning(None),
+        _ => Kind::Warning,
+    }
+}
+
+/// The engine's graph and the plugin's record of the resolutions, for `exports`.
+struct EngineGraph<'a> {
+    engine: &'a DevEngine,
+    resolved: &'a Mutex<Resolutions>,
+}
+
+impl exports::Graph for EngineGraph<'_> {
+    fn importers(&self, id: &str) -> Option<Vec<String>> {
+        self.engine.get_module_info(id).map(|info| info.importers.iter().map(ToString::to_string).collect())
+    }
+
+    fn code(&self, id: &str) -> Option<String> {
+        self.engine.get_module_info(id).and_then(|info| info.code.as_ref().map(ToString::to_string))
+    }
+
+    fn resolved(&self, importer: &str, specifier: &str) -> Option<String> {
+        lock(self.resolved).get(importer).and_then(|imports| imports.get(specifier).cloned())
     }
 }
 

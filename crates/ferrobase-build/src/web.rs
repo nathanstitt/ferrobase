@@ -141,12 +141,32 @@ pub(crate) struct OneEntryPlugin {
     env_report: Arc<Mutex<EnvReport>>,
     /// The React Compiler step, when the setting is on.
     react_compiler: Option<Arc<Step>>,
+    /// The kind of the build.
+    mode: Mode,
+    /// In dev mode, what each import resolved to (see [`Resolutions`]).
+    resolved: Arc<Mutex<Resolutions>>,
 }
+
+/// What each import of each module resolved to: importer id, then the specifier as written, then the module id.
+/// Only dev mode fills it: the dev build finds the importer of a missing export with it.
+pub(crate) type Resolutions = std::collections::HashMap<String, BTreeMap<String, String>>;
 
 /// The virtual module that the server build gives to the hook files.
 pub(crate) const SERVER_MODULE: &str = "ferrobase:server";
 
 impl OneEntryPlugin {
+    /// In dev mode, records that `specifier` of `importer` resolved to the module `id`.
+    fn record(&self, importer: &str, specifier: &str, id: &str) {
+        if matches!(self.mode, Mode::Dev { .. }) {
+            self.resolved
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(importer.to_string())
+                .or_default()
+                .insert(specifier.to_string(), id.to_string());
+        }
+    }
+
     fn refuse(&self, importer: &str, specifier: &str) -> anyhow::Error {
         let importer = display_name(&self.app, Path::new(importer));
         let error = BuildError::ServerCodeImported { importer: importer.clone(), import: specifier.to_string() };
@@ -357,6 +377,7 @@ impl Plugin for OneEntryPlugin {
             return Err(self.refuse(importer, args.specifier));
         }
         if let Some(output) = self.uniwind_rule(ctx, importer, args).await? {
+            self.record(importer, args.specifier, &output.id);
             return Ok(Some(output));
         }
         let app_code = is_app_code(&self.app, importer);
@@ -367,6 +388,9 @@ impl Plugin for OneEntryPlugin {
         let url_form = query == "url" && (extension(path) == "css" || is_asset_extension(&extension(path)));
         let specifier = if url_form { path } else { args.specifier };
         let resolution = ctx.resolve(specifier, Some(importer), Some(options)).await?;
+        if let Ok(resolved) = &resolution {
+            self.record(importer, args.specifier, resolved.id.as_str());
+        }
         // The read rule covers every real file, scripts included: a script is no exception (an extensionless
         // file such as `.env` is valid JavaScript). The server-code guard below speaks first for a server file.
         if let Ok(resolved) = &resolution
@@ -472,6 +496,10 @@ impl Plugin for OneEntryPlugin {
     /// `node_modules`, which the compiler never reads. Rolldown removes TypeScript and JSX after this hook.
     async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
         self.transformed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(relative(&self.app, Path::new(args.id)));
+        // The module is read again, so its imports are resolved again after this hook: the old ones may be gone.
+        if matches!(self.mode, Mode::Dev { .. }) {
+            self.resolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(args.id);
+        }
         let patched = match depfix::apply(depfix::Target::Web, args.id, args.code) {
             Ok(patched) => patched,
             Err(error) => {
@@ -515,7 +543,8 @@ impl Plugin for OneEntryPlugin {
 
     /// The CSS files in import order: depth-first through the static imports, from the entry, then from
     /// each route file in route order, each file once, at its first place. A file that no walk reached
-    /// (a dynamic import of a module that is no route) follows, sorted by path.
+    /// (a dynamic import of a module that is no route) follows, sorted by path. A file that no static or dynamic
+    /// import reaches is not in the list: in an incremental build of dev mode, a file whose import was removed.
     async fn build_end(&self, ctx: &PluginContext, _args: Option<&HookBuildEndArgs<'_>>) -> HookNoopReturn {
         let css = self.css_files.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         let roots = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).roots.clone();
@@ -534,7 +563,17 @@ impl Plugin for OneEntryPlugin {
                 }
             }
         }
-        order.extend(css.into_iter().filter(|id| !seen.contains(id)));
+        let mut reachable: BTreeSet<String> = BTreeSet::new();
+        let mut stack = roots;
+        while let Some(id) = stack.pop() {
+            if !reachable.insert(id.clone()) {
+                continue;
+            }
+            if let Some(info) = ctx.get_module_info(&id) {
+                stack.extend(info.imported_ids.iter().chain(&info.dynamically_imported_ids).map(ToString::to_string));
+            }
+        }
+        order.extend(css.into_iter().filter(|id| !seen.contains(id) && reachable.contains(id)));
         *self.css_order.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = order;
         Ok(())
     }
@@ -817,6 +856,7 @@ pub(crate) struct PluginState {
     pub(crate) env_report: Arc<Mutex<EnvReport>>,
     pub(crate) routes: Arc<Mutex<RouteState>>,
     pub(crate) transformed: Arc<Mutex<BTreeSet<String>>>,
+    pub(crate) resolved: Arc<Mutex<Resolutions>>,
 }
 
 impl PluginState {
@@ -832,6 +872,7 @@ impl PluginState {
             env_report: Arc::default(),
             routes: Arc::new(Mutex::new(routes)),
             transformed: Arc::default(),
+            resolved: Arc::default(),
         }
     }
 
@@ -895,6 +936,8 @@ pub(crate) fn plugin(inputs: &BuildInputs<'_>, state: &PluginState, step: Option
         defined: DefinedNames::of(&client_defines(ClientTarget::Web, &app_name(app), public)),
         env_report: state.env_report.clone(),
         react_compiler: step,
+        mode: inputs.mode,
+        resolved: state.resolved.clone(),
     })
 }
 
