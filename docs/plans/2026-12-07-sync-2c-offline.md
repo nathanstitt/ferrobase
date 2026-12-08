@@ -4,13 +4,15 @@
 
 **Goal:** A write that the app makes with no connection is stored on the device, stays on the screen, survives a reload and a restart, and is applied one time when the connection comes back. A write that the server refuses leaves the screen, and the app learns why. Web and native.
 
-**Architecture:** The queue is a part of `@ferrobase/client`, under `connection.write`, where every write passes. A `QueueStorage` (IndexedDB on web, SQLite on native, memory for tests) holds one entry for each `write` frame: the write key of 2a, the JSON text of the ops, and the mutations that show the change again. The connection stores an entry before it sends it, sends the entries in creation order, and removes an entry at the server's answer. `ready` gets the server's clock (`time`), with which the client refuses to send an old entry whose key the server can have deleted. After a start, each stored change shows again as a TanStack DB transaction in the state `persisting`. Each browser tab stores and sends its own entries and adopts the entries of a tab that died (Web Locks).
+**Architecture:** The queue is a part of `@ferrobase/client`, under `connection.write`, where every write passes. A `QueueStorage` (IndexedDB on web, SQLite on native, memory for tests) holds one entry for each `write` frame: the write key of 2a, the JSON text of the ops, and the mutations that show the change again. The connection stores an entry before it sends it, sends the entries in creation order, and removes an entry at the server's answer. `ready` gets the server's clock (`time`), with which the client refuses to send an old entry whose key the server can have deleted. The change of each entry is on the screen as an overlay: a TanStack DB transaction that is never committed (state `pending`), which holds no frame of the server back. The transaction of the app completes when the entry is stored. After a start, each stored change shows again as such an overlay. Each browser tab stores and sends its own entries and adopts the entries of a tab that died (Web Locks).
 
 **Tech stack:** Rust 1.100.1 (edition 2024), axum 0.8, tokio; TypeScript, `@tanstack/db` 1.0.0-rc.1.6 (exact), vitest 5, Playwright (Chromium, Firefox, WebKit), esbuild (a test tool of `e2e/`), Node's `node:sqlite` (a test tool), `@op-engineering/op-sqlite` (the native fixture only); pnpm.
 
-**Spec:** `docs/specs/2026-12-07-sync-2c-offline-design.md` (binding), with its section 20 "Corrections made with the plan". It builds on `docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md` (sections 8, 9, 10).
+**Spec:** `docs/specs/2026-12-07-sync-2c-offline-design.md` (binding), with its section 20 "Corrections made with the plan" and "Corrections made after the spikes S1 and S2". It builds on `docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md` (sections 8, 9, 10).
 
 **Facts file:** `docs/plans/2026-12-07-sync-2c-offline-facts.md`. Tasks 1 to 4 write it. It does not exist before Task 1.
+
+**State on 2026-12-07:** Tasks 1 and 2 are done (commits `31a8440`, `12cebfc`, and the commits that brought the overlay facts). Task 1 found that a TanStack DB transaction in the state `persisting` holds every frame of the server for its collections (facts S1.0 to S1.0f). The design changed to the overlay (spec section 9, "How a change stays on the screen"; spec decisions 24 and 28 to 32). Tasks 1, 8, 10 to 18 and 20 below have the text for that design.
 
 ## Owner decisions that this plan assumes
 
@@ -26,6 +28,17 @@ The owner has not answered the `Owner` rows of spec section 17. The plan follows
 | 18 | A change of user deletes the store of the user before | Keep it | Tasks 7, 8 and 9 (no purge at `open`, contract cases 14 to 16 go), Task 10 (no `queue_purged`), Task 14 (one test), Task 20 |
 | 23 | The store is plain text | Encrypted | Blocked on part 1c (no key exists). Tasks 8 and 9 would get a codec for `ops` and `mutations`. |
 
+Rulings that were made after the spikes S1 and S2, under the owner's standing rule (spec section 17, mark `Ruling`). The owner can veto each one:
+
+| # | The plan assumes | If the owner decides otherwise | Tasks that change |
+|---|---|---|---|
+| 24 | A change of the queue is on the screen as an overlay (a transaction that is never committed), for live and restored entries | A transaction that persists until the answer, with a limit after which the write rejects (facts file, "The options": the collection takes no data of the server until then) | Task 15 (no overlay for a live write; `showQueued` only for restored entries, with a `commit()`), Task 11 (no `stored` promise), Task 13 (a wait limit), Task 16 (no invariant 5), Task 1 (S1.1 to S1.4 back to the held form). A new design step first. |
+| 28 | With `queue`, the transaction of a collection write settles when the entry is stored on the device. A refusal of the server comes through `onRefused` and `refused()`. A direct `connection.write(ops)` settles with the answer of the server. | The transaction settles at the answer, or after a short limit | Task 15 (the handler returns a race of `answered` and a timer, and makes the overlay at the timer), Tasks 17 and 20 (the documents). The hold of fact 11a then lasts for the limit. |
+| 29 | Without `queue`, the behaviour of 2a does not change (a write with no answer holds its collections for at most 60 s) | The overlay also with no queue | Task 15: the handler makes the overlay with no queue too, and resolves at once; the tests of 2a that read a rejected transaction change. A new task. |
+| 30 | `connection.queue.answered(transaction)` is part of 2c | Not in 2c | Tasks 10 and 11 (no `track`, no `answered`), Task 15 (two tests go), Tasks 17 and 20. |
+| 31 | The overlay uses the internals of TanStack DB that the facts file lists, also the two that `@tanstack/offline-transactions` does not use (`TransactionScope`, the order fields). Facts tests pin each one. No agent posts to the TanStack project. | Only the internals that the library uses | Task 15: no own scope (then a failed write of the app removes the overlays of the same row, and the queue must show them again: one more rule and test), no order fields (then the storage steps must settle in order: Task 10's chain gives that, and fact O6 becomes a limit). |
+| 32 | The client's tests run on Node 25 or later, also in CI, so that `node:sqlite` prints no warning | Node 22 in CI | Task 8: the dev dependency `better-sqlite3` and the same driver file, no change of CI. |
+
 ## Global Constraints
 
 - Work only in the worktree `/Users/nas/code/ferrobase-2c`, branch `offline-2c`. Use absolute paths in every command: the shell's working directory resets to another project. Never write in `/Users/nas/code/tinycld`, and ignore its `CLAUDE.md`. Never touch `/Users/nas/code/ferrobase` or another `/Users/nas/code/ferrobase-*` worktree.
@@ -36,7 +49,7 @@ The owner has not answered the `Owner` rows of spec section 17. The plan follows
 - **No backward compatibility.** Nothing is live: no reader of an old format, no shim, no protocol version below the current one.
 - pnpm or npm only, never Bun. No Docker. No simulator and no emulator, except where a task says so with the owner's permission (Tasks 4 and 19: the owner runs the device command, not an agent).
 - **Web and native must both work.** No module of `client/src` reads `indexedDB`, `navigator`, `BroadcastChannel`, `window` or `document` at import time. Only `client/src/idb-queue.ts` uses them, inside functions. `client/src/queue-storage.ts`, `memory-queue.ts`, `sqlite-queue.ts`, `idb-queue.ts` and `client/tests/queue-contract.ts` import nothing from npm (the browser bundle of the storage tests reads them with no `node_modules`). `connection.ts` does not import `@tanstack/db`.
-- **Heavy commands run on the Linux machine.** Once: `/Users/nas/code/vendor/bin/buri-setup /Users/nas/code/ferrobase-2c` (again after a change of a `pnpm-lock.yaml`). Then each command is `BURI <command>`, where `BURI` is `/Users/nas/code/vendor/bin/buri-run /Users/nas/code/ferrobase-2c --` (Rust 1.100.1, Node 25, pnpm 12). Heavy: every Cargo build and suite, every Playwright run, and every vitest run (the client's global setup needs `target/release/ferrobase`, which is built only there: `BURI cargo build --release -p ferrobase`). Chromium, Firefox and WebKit: `BURI sh -c 'cd e2e && pnpm exec playwright install --with-deps chromium firefox webkit'` (sudo works there). The copy to the Linux machine deletes what is not in the worktree: run `pnpm add` on the Mac, in the worktree, never through `BURI`.
+- **Heavy commands run on the Linux machine.** Once: `/Users/nas/code/vendor/bin/buri-setup /Users/nas/code/ferrobase-2c` (again after a change of a `pnpm-lock.yaml`). Then each command is `BURI <command>`, where `BURI` is `/Users/nas/code/vendor/bin/buri-run /Users/nas/code/ferrobase-2c --` (Rust 1.100.1, Node 25, pnpm 12). Heavy: every Cargo build and suite, every Playwright run, and every vitest run (the client's global setup needs `target/release/ferrobase`, which is built only there: `BURI cargo build --release -p ferrobase`). Chromium, Firefox and WebKit are installed on the Linux machine with their system packages; `sudo` does not exist there, so no task runs `playwright install --with-deps` on it (plain `pnpm exec playwright ...` works; the helper sets `PLAYWRIGHT_BROWSERS_PATH`). Since 2026-12-07 the helper runs on a new machine with Node 26 and pnpm 12.26; its first call for a worktree runs the set-up and builds from nothing. A result that differs from an earlier run on the old machine (Node 25) is a finding to report with both outputs, not a reason to run again. The copy to the Linux machine deletes what is not in the worktree: run `pnpm add` on the Mac, in the worktree, never through `BURI`.
 - On the Mac: `pnpm exec tsc --noEmit`, `pnpm add`, and a small single Rust test with `CARGO_HOME=$HOME/code/vendor/cargo CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo test -p <crate> --test <file> <name>`, with no `RUSTFLAGS`.
 - Playwright on the Linux machine runs with `FERROBASE_E2E_PORT=4320`.
 - **Every task ends with these green** (the task's own commands first, then): a task that touches `crates/`: `BURI cargo fmt --all --check`, `BURI env CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets`, `BURI cargo test -p <each crate it touched>`. A task that touches `client/`: `pnpm exec tsc --noEmit` in `client/` (Mac), `BURI sh -c 'cd client && pnpm exec vitest run'`, `BURI sh -c 'cd client && pnpm run test:react-native'`. A task that touches `example/` or `e2e/`: `pnpm exec tsc --noEmit` in each (Mac), `BURI sh -c 'cd e2e && FERROBASE_E2E_PORT=4320 pnpm exec playwright test'` and, when it touched `e2e/storage/` or a storage adapter, `BURI sh -c 'cd e2e && pnpm exec playwright test -c playwright.storage.config.ts'`. The last task of each PR group also runs `BURI cargo test --workspace`.
@@ -75,11 +88,17 @@ Other meeting points with `js-runtime-3a`, each correct in both orders:
 4. **`discard` of an entry that is on the wire** rejects with the new client code `discard_refused`. `discard` and `dismiss` of an unknown key resolve.
 5. **A failed open or load** is reported one time with `queue_storage`; the connection then refuses each write with `queue_storage` and sends none. The stored entries stay for the next start. Only a missing API (`indexedDB`, `navigator.locks`) gives `memory` mode.
 6. **After `unsupported_protocol` or `unknown_user`** the stored entries and their promises stay (spec section 9). A new `write` rejects with that error, as it does today.
-7. **`whenIdle()`** resolves when the store holds no entry and no write of the queue waits for its settlement (the spec's sentence, made exact: the property test needs "no optimistic state left").
-8. **Restoration needs a registered collection** (`createFerrobaseCollection`). A stored change of a collection made with `createCollection(ferrobaseCollection(...))` is sent and not shown.
+7. **`whenIdle()`** resolves when the store holds no entry, no write of the queue waits for its answer, and no overlay of the queue is on the screen (the spec's sentence, made exact: the property test needs "no optimistic state left"). The overlay module tells the core of each overlay with `QueueLink.shown()`.
+8. **Restoration needs a registered collection** (`createFerrobaseCollection`). A stored change of a collection made with `createCollection(ferrobaseCollection(...))` is sent and not shown after a restart. A live write of such a collection has its overlay (the handler has the collection of each mutation).
 9. **The scope lock.** Each open store of the IndexedDB adapter also holds the shared Web Lock `ferrobase-queue:<server>:<user>`. The purge of another user's store asks for that lock in exclusive mode with `ifAvailable` and deletes inside it.
 10. **Native file names.** The scope text is not a file name. The SQL adapter keeps one index file that gives each scope a number.
 11. **Spike S4 has two parts.** Task 4 proves early that `op-sqlite` builds, runs and keeps rows over a stop of the app. Task 19 proves the queue itself on the device.
+12. **The queue link.** `connection.ts` does not import `@tanstack/db`, and `collection.ts` must give the queue the mutations, get the two promises of a write (stored, answered), and read the restored entries. One internal object, `queueLinkOf(connection)` (Task 11), is that seam. It is not exported from the package. It replaces `restoredWritesOf` of the first plan.
+13. **A queued write has two promises.** `stored` resolves when the entry is on the device (it rejects with `queue_full`, `queue_storage` or `frame_too_large`). `answered` is the promise of 2a: the answer of the server, at the commit. `connection.write(ops)` returns `answered`. A collection handler returns `stored`.
+14. **The overlay of a live write is made in the handler, before the write goes to the queue**, and ended when `stored` rejects. So a write that the queue does not take shows for some microtasks and then leaves the screen with the rollback of the app's transaction: one visible change, as in 2a.
+15. **`answered(transaction)` of an unknown transaction resolves.** The queue cannot tell a transaction that made no ops from one of another library.
+16. **The subscription that keeps a collection** is `collection.subscribeChanges(() => {}, { includeInitialState: false })` on the TanStack DB collection of the mutation, one for each collection that has an overlay.
+17. **The overlay tests on fake sockets.** The hand-over, the order, the scope, the garbage collection, a stalled entry and `answered` are tested with collections on fake sockets (`client/tests/queue-overlay.test.ts`, Task 15): the test gives each frame of the server by hand, so each step is an event. The restart and the real answers are tested against the real server (`client/tests/queue-restore.test.ts`, Task 15).
 
 ## Review Focus
 
@@ -89,27 +108,28 @@ Each item is a failure that hurts a user and that the tests of a task would not 
 2. **Two tabs offline together.** One closes or crashes: the other shows and sends its entries. Both start at the same time: one adopts. A page comes back from the back/forward cache after another tab adopted its entries: no write is applied twice. Tests: Task 3 (the facts), Task 9 (`idb-tabs.spec.ts`), Task 14 (two connections on one storage), Task 18 (browser test 6).
 3. **The browser's storage fails.** A quota error on `add`, a failed `settle` after `ok`, a failed read at the start. No failure looks like an empty queue, and no failure sends a write that is not stored. Tests: Task 2 (a quota error is an event), Task 9 (a quota error in Chromium), Task 10 and Task 14.
 4. **The server's state changed while the entry waited.** The row was deleted (`not_found`), the insert before was refused, the database id changed, the key is past the retention, a transient refusal came while later entries were on the wire. Tests: Task 6, Task 12 (the refusals, the age rule), Task 13 (the overtaken rule), Task 18 (browser test 5).
-5. **The user changes with unsent writes.** User B never sees and never sends a write of user A. A sign-out with an entry on the wire deletes the store and the entry is not sent again. A second account in another tab keeps its store. Tests: Task 7 (contract cases 14 to 16), Task 9, Task 14, Task 18 (browser test 7).
+5. **The lists stop while a write waits.** A transaction of TanStack DB that persists holds every frame of the server for its collections (facts S1.0). An entry that is offline, slow, rate-limited or stalled must not do that, and its change must not leave the screen at the hand-over or at the answer. Tests: Task 1 (the facts), Task 15 (`queue-overlay.test.ts`: the hand-over in the handler, the stalled entry, two entries on one row, a failed write of the app, the garbage collection), Task 16 (invariant 5 and its meta-test), Task 18 (browser test 9).
+6. **The user changes with unsent writes.** User B never sees and never sends a write of user A. A sign-out with an entry on the wire deletes the store and the entry is not sent again. A second account in another tab keeps its store. Tests: Task 7 (contract cases 14 to 16), Task 9, Task 14, Task 18 (browser test 7).
 
 ## File map
 
 | Task | Creates | Modifies |
 |---|---|---|
-| 1 | `docs/plans/2026-12-07-sync-2c-offline-facts.md`, `client/tests/queue-facts.test.ts`, `client/tests/restore-probe.ts` | — |
+| 1 | `docs/plans/2026-12-07-sync-2c-offline-facts.md`, `client/tests/queue-facts.test.ts`, `client/tests/restore-probe.ts`, `client/tests/overlay-kit.ts`, `client/tests/hold-facts.test.ts`, `client/tests/overlay-facts.test.ts`, `client/tests/overlay-options-facts.test.ts`, `client/tests/overlay-adapter-facts.test.ts` | — |
 | 2 | `e2e/playwright.storage.config.ts`, `e2e/storage/serve.ts`, `e2e/storage/facts.spec.ts`, `client/tests/browser/storage-facts-entry.ts`, `client/tests/node-sqlite-facts.test.ts` | `e2e/package.json`, `e2e/pnpm-lock.yaml`, `e2e/playwright.config.ts`, `e2e/tsconfig.json`, `.github/workflows/ci.yml`, the facts file |
 | 3 | `e2e/storage/locks.spec.ts` | `client/tests/browser/storage-facts-entry.ts`, the facts file |
 | 4 | `e2e-native/fixture/app/sqlite.tsx`, `e2e-native/maestro/sqlite.yaml`, `e2e-native/maestro/sqlite-again.yaml` | `e2e-native/fixture/package.json`, `e2e-native/fixture/pnpm-lock.yaml`, `e2e-native/fixture/app/index.tsx`, `e2e-native/run.sh`, the facts file |
 | 5 | — | `crates/ferrobase-data/src/database.rs`, `crates/ferrobase-data/tests/seq.rs`; `crates/ferrobase-sync/src/protocol.rs`, `server.rs`, `tests/envelope.rs`; with base 5 also the literal `5` in `crates/ferrobase-sync/tests/protocol.rs`, `limits.rs`, `aggregates.rs`, `crates/ferrobase/tests/serve.rs`, `readme.rs`, `e2e/reconnect.spec.ts`; `client/src/protocol.ts`, `connection.ts`; `client/tests/fake-socket.ts`, `protocol.test.ts`, `socket-events.test.ts`; `README.md` ("Sync protocol") |
 | 6 | `crates/ferrobase-sync/tests/new_database_id.rs` | — |
 | 7 | `client/src/queue-storage.ts`, `client/src/memory-queue.ts`, `client/tests/queue-contract.ts`, `client/tests/faulty-storage.ts`, `client/tests/queue-memory.test.ts` | — |
-| 8 | `client/src/sqlite-queue.ts`, `client/tests/node-sqlite-driver.ts`, `client/tests/queue-sqlite.test.ts` | — |
+| 8 | `client/src/sqlite-queue.ts`, `client/tests/node-sqlite-driver.ts`, `client/tests/queue-sqlite.test.ts` | `client/tests/node-sqlite-facts.test.ts`, `.github/workflows/ci.yml` (the jobs `client` and `react-native`: Node 25) |
 | 9 | `client/src/idb-queue.ts`, `client/tests/browser/contract-entry.ts`, `e2e/storage/idb-contract.spec.ts`, `e2e/storage/idb-tabs.spec.ts` | — |
 | 10 | `client/src/queue.ts`, `client/tests/queue-core.test.ts` | — |
 | 11 | `client/tests/queue-write.test.ts` | `client/src/connection.ts` |
 | 12 | `client/tests/queue-answers.test.ts` | `client/src/connection.ts` |
 | 13 | `client/tests/queue-transient.test.ts` | `client/src/connection.ts` |
 | 14 | `client/tests/queue-lifecycle.test.ts` | `client/src/connection.ts` |
-| 15 | `client/src/restore.ts`, `client/tests/queue-restore.test.ts` | `client/src/collection.ts`, `registry.ts`, `registered.ts`, `connection.ts`; `client/tests/queue-facts.test.ts`; deletes `client/tests/restore-probe.ts` |
+| 15 | `client/src/restore.ts`, `client/tests/queue-overlay.test.ts`, `client/tests/queue-restore.test.ts` | `client/src/collection.ts`, `registry.ts`, `registered.ts`; `client/tests/queue-facts.test.ts`, `overlay-kit.ts`, `overlay-facts.test.ts`, `overlay-options-facts.test.ts`, `overlay-adapter-facts.test.ts` (their imports); deletes `client/tests/restore-probe.ts` |
 | 16 | `client/tests/queue-property.test.ts` | `client/tests/server.ts`, `.github/workflows/ci.yml` |
 | 17 | `client/tests/queue-types.test.ts` | `client/src/index.ts`, `client/package.json`, `client/vitest.config.ts` |
 | 18 | `e2e/offline.spec.ts` | `e2e/proxy.ts`, `example/lib/db.ts`, `example/app/index.tsx` |
@@ -136,7 +156,10 @@ One row for each pair of tasks that share a file or an interface, and one row fo
 
 | Tasks | Shared | Produced against consumed | Result |
 |---|---|---|---|
-| 1, 15 | `client/tests/restore-probe.ts`, `queue-facts.test.ts` | 1 makes the probe `restoreProbe(collection, mutations, settled)`; 15 makes `client/src/restore.ts` with the same steps | Agrees. 15 deletes the probe and points the facts test at `showRestored` of `restore.ts`, so the facts stay in the suite. |
+| 1, 15 | `client/tests/restore-probe.ts`, the five facts test files, `overlay-kit.ts` | 1 makes the probe: `showOverlay(mutations, place)`, `dropOverlay`, `refuseOverlay`, `restoreProbe(collection, mutations, settled)`; 15 makes `client/src/restore.ts` with the same steps (`showQueued`, `dropShown`, `refuseShown`) | Agrees. 15 deletes the probe and points every facts file at `restore.ts` (a small adapter in `overlay-kit.ts` maps a `PlacedMutation` to the arguments of `showQueued`), so the facts stay in the suite and pin the product code. |
+| 1, 15 | The internals of TanStack DB (facts file, "Internals of TanStack DB that the overlay uses") | 15's `restore.ts` uses exactly these | Agrees. A facts test fails when a version of TanStack DB changes one. `restore.ts` reads no other name of `collection._state`. |
+| 1, 15 | Fact O12: the handler's transaction is the object that the write call returned | 15's handler calls `link.track(transaction, answered)` with it | Agrees. |
+| 1, 11, 15 | Fact S1.0: a `persisting` transaction holds the sync | 11 gives `stored`; 15's handler returns it | Agrees. The hold lasts for one storage step. Task 16's invariant 5 proves it over random runs. |
 | 1, 15 | The fact "`collection.utils.ferrobase` is readable from a mutation" | 15's `writeMutations` reads it | Agrees. If Task 1 refutes it, the facts file gives the fallback (a `WeakMap` filled in `sync`), and 15 uses it. |
 | 2, 3, 9 | `e2e/storage/serve.ts`, `e2e/playwright.storage.config.ts`, `client/tests/browser/storage-facts-entry.ts` | 2 defines `startStoragePage(entry)`; 3 adds functions to the same entry; 9 adds its own entry | Agrees. |
 | 2, 18 | `e2e/playwright.config.ts` | 2 adds `testIgnore: 'storage/**'`; 18 adds `offline.spec.ts` in the root | Agrees. `playwright.prebuilt.config.ts` spreads the base config and has its own `testMatch`. |
@@ -156,7 +179,13 @@ One row for each pair of tasks that share a file or an interface, and one row fo
 | 11, 12 | A failed `writeResult` of a write with an entry | 11 leaves the old branch (the promise rejects, the entry stays in the store) | **Conflict:** between the two tasks a refused entry would be sent again at each start. **Ruling:** it is one PR group, and Task 11's tests do not cover a refusal. Task 12 owns every failed answer. |
 | 12, 13 | The kind `transient` | 12 must do something with it before 13 exists | **Conflict:** as a refusal it would delete the user's work. **Ruling:** in Task 12 a transient code takes the `rate` branch (held back, again after `RATE_RETRY_MS`, the same key). Task 13 replaces the delay and adds `stalled`, `discard` and the overtaken refusal. |
 | 11, 13 | `PendingWrite.refusedForRate` | 13 renames it to `heldBack` | Agrees: only `connection.ts` uses the name (checked with `grep -rn refusedForRate client/`). 11 and 12 do not rename. |
-| 11, 15 | `WriteOptions.mutations`, `restoredWritesOf(connection)` | 11 stores what it gets and lists the restored writes; 15 fills the option in `persist` and reads the list | Agrees. |
+| 11, 15 | `WriteOptions.mutations`, `queueLinkOf(connection)` (`write`, `restored`, `shown`, `track`) | 11 stores what it gets, gives the two promises of a write and lists the restored writes; 15 fills the option in `persist`, returns `stored`, ends the overlay with `answered`, and reads the list | Agrees. |
+| 10, 11, 15 | `WriteQueue.answered`, `QueueCore.track`, `QueueCore.shown` | 10 defines; 11 puts `track` and `shown` in the link; 15 calls them | Agrees. |
+| 12, 13, 14, 15 | The end of an overlay at a refusal, a discard, `close`, `signOut` | 12, 13 and 14 reject `answered` of the write (the code paths of the connection); 15 ends the overlay when `answered` settles | Agrees: no task of 12 to 14 knows the overlay. Their tests assert the promise; 15's tests assert the screen for one case of each (refusal, discard, close). |
+| 13, 15 | "A row of another user shows while the first entry is stalled" | 13 sets `stalled`; the test needs a collection | Agrees: the test is in 15's `queue-overlay.test.ts` (fake sockets with a collection). |
+| 8, 2 | `client/tests/node-sqlite-facts.test.ts`, `.github/workflows/ci.yml` | 2 made the facts test and found the `ExperimentalWarning` on Node 22 and 24; 8 adds the test "no warning" and moves the two client jobs to Node 25 | Agrees (spec decision 32). |
+| 3, 2 | `client/tests/browser/storage-facts-entry.ts` | 2 made, with the functions of its brief, `keys(db): Promise<number[]>` and `durabilityOf(db)`, and `context()` as an async function (`navigator.storage.persisted()` is a promise); 3 adds its functions | Agrees. A function of the entry that reads a promise of the browser is async. |
+| 9, 2 | `e2e/pnpm-workspace.yaml` | 2 set `allowBuilds: esbuild: false` (pnpm 12 refuses the install with `ERR_PNPM_IGNORED_BUILDS` else) | Agrees: 9 adds no package with an install script. |
 | 14, 3a | A new write after a permanent failure | Decision 6 | Agrees with today's code. |
 | 15, 17 | `writeMutations`, `FiledTarget.collection` | 15 defines; 17 exports `writeMutations` | Agrees. |
 | 16, 7 | `faulty`, `stopAt` | 16 uses them | Agrees. |
@@ -170,14 +199,14 @@ One row for each pair of tasks that share a file or an interface, and one row fo
 
 | Task | Check | Result |
 |---|---|---|
-| 1 | Each fact is a test that can fail (it asserts a row or its absence after an event), and the "if false" branch is in the facts file | Agrees. |
+| 1 | Each fact is a test that can fail (it asserts a row or its absence after an event), and the "if false" branch is in the facts file | Agrees, after one correction: the first S1.9 advanced 60 s of fake time, less than the 5 minutes after which TanStack DB cleans a collection up, so it could not fail. S1.9 is now two tests with 6 minutes, and each fails when the other's result occurs. |
 | 2 | The quota fact needs a quota override, which only Chromium has | Agrees: the test is `test.skip(browserName !== 'chromium')` with the reason in the facts file. This is the one permitted skip: the fact is about one engine. |
 | 3 | "A page that crashed" needs `chrome://crash` | Agrees: Chromium only, as the spec says. |
 | 4 | An agent cannot prove the device part | Agrees: the task's own checks are the bundle build and the type check; the device command is the owner's. |
 | 5 | The test of the constants passes before the change when 3a merged first | Agrees: the task says which tests fail first in each order. |
 | 6 | Both tests pass with no production change if the server is already correct | Agrees: they are proofs (spec section 14, "Server"). The task makes each fail one time by a planted change (a new key in the resend) and records it. |
 | 7 | Contract case 12 needs "an owner closes while another is open" | Agrees for the three adapters (memory: `close()`; SQL: `close()`; IndexedDB: `close()` releases the lock). |
-| 8 | `node:sqlite` under Node 22 (CI) and Node 25 | Depends on fact 22 (Task 2). If refuted: the dev dependency `better-sqlite3` and the same driver file. |
+| 8 | `node:sqlite` under the Node of CI | Fact 22 is proved (Task 2). Node 22 and 24 print `ExperimentalWarning` one time for each process; Node 25 prints none. **Ruling (spec decision 32):** Task 8 adds the test `the built-in SQLite prints no warning` and moves the CI jobs `client` and `react-native` to `node-version: 25`. The warning is not hidden. |
 | 9 | The contract runs in the page, the asserts are the contract's own | Agrees: the spec file only reads the result list and asserts that each case ran (a count), so a case that did not run fails. |
 | 10 | 10 000 entries and 64 MiB in a unit test | Agrees: `create` only counts; the byte test uses two texts of 33 554 432 characters. |
 | 11 | "No write frame before the add resolves" passes if the write is never sent | Agrees: the same test releases the add and waits for the frame. |
@@ -185,6 +214,10 @@ One row for each pair of tasks that share a file or an interface, and one row fo
 | 13 | The delays | Agrees: fake timers; each step asserts no frame 1 ms before the delay and the frame at the delay. |
 | 14 | "The store is deleted" | Agrees: the test opens the storage again and asserts an empty load, after it asserted the entry before the sign-out. |
 | 15 | "Shows before any socket is open" | Agrees: the `FrameGate` holds `ready`; the test asserts the row and that `gate.delivered` is empty. |
+| 15 | "No event at the hand-over" passes if the handler made no overlay and the transaction never completed | Agrees: the test first asserts that the app's transaction is `completed` and that the row has `$hasPendingWrites` true (an overlay shows it), then that the list of events has exactly the one update. |
+| 15 | "The collection is not cleaned up" passes if the garbage collection never ran | Agrees: the same test ends the entry, advances the fake time again, and asserts `cleaned-up`. |
+| 15 | "A row of another user shows while the first entry is stalled" passes if the entry is not stalled | Agrees: the test asserts `status().stalled` with `attempts: 3` before it gives the `change` frame. |
+| 16 | Invariant 5 passes if it is never checked while an entry waits | Agrees: the run counts the checks that were made with `status().entries > 0`, and the count test asserts it above 0. |
 | 16 | A property that never makes a refusal or a crash would pass empty | Agrees: the test counts the refusals, the restarts and the lost answers over all seeds and asserts each count above 0. |
 | 17 | A type test does nothing at run time | Agrees: the file is in `typecheck.include` of `vitest.config.ts`. |
 | 18 | "Each test runs with no console error" | Agrees: `afterEach` asserts `errors` empty; the expected `not_found` is shown in the page, not logged. |
@@ -209,45 +242,74 @@ The facts file has this form (Task 1 creates it):
 
 ### Task 1: Spike S1: a stored change shows again with the real adapter
 
+**Done.** The task ran in two rounds. Round 1 (commit `31a8440`) made the probe with a `commit()` and found fact S1.0: a transaction that persists holds the sync of its collections. Round 2 made the probe an overlay (no `commit()`), put S1.1 to S1.4 back to the form of the table below, made S1.9 able to fail, and added the facts H1 to H7, O1 to O12, T1 to T4 and the facts of the options that were not taken. The text below is the task as it is now in the suite.
+
 **Files:**
-- Create: `docs/plans/2026-12-07-sync-2c-offline-facts.md`, `client/tests/queue-facts.test.ts`, `client/tests/restore-probe.ts`
+- Create: `docs/plans/2026-12-07-sync-2c-offline-facts.md`, `client/tests/restore-probe.ts`, `client/tests/overlay-kit.ts`, `client/tests/queue-facts.test.ts`, `client/tests/hold-facts.test.ts`, `client/tests/overlay-facts.test.ts`, `client/tests/overlay-options-facts.test.ts`, `client/tests/overlay-adapter-facts.test.ts`
 
 **Interfaces:**
-- Consumes: `createFerrobaseCollection`, `connect`, `FrameGate` (`client/tests/frame-gate.ts`), `startServer`, `mounted`, `untilChanged`, `testId`; `@tanstack/db`: `createTransaction({ autoCommit: false, mutationFn })`, `Transaction.applyMutations(mutations)`, `Transaction.commit()`, `collection._state.trackTransaction(transaction)`, `collection._state.recomputeOptimisticState(true)` (`node_modules/@tanstack/db/src/transactions.ts` 320, 567; `collection/state.ts` 583, 666; `collection/mutations.ts` 185).
-- Produces (a test tool; Task 15 moves it to `client/src/restore.ts`):
+- Consumes: `createFerrobaseCollection`, `connect`, `FrameGate` (`client/tests/frame-gate.ts`), `startServer`, `mounted`, `untilChanged`, `untilLoaded`, `testId`; `@tanstack/db`: `createTransaction({ autoCommit: false, mutationFn })`, `new TransactionScope().createTransaction(config)`, `Transaction.applyMutations(mutations)`, `Transaction.completeWithoutCommit()`, `Transaction.touchCollection()`, `Transaction.rollback({ isSecondaryRollback: true })`, the fields `Transaction.createdAt` and `Transaction.sequenceNumber`, `collection._state.trackTransaction(transaction)`, `collection._state.recomputeOptimisticState(true)`, `collection._state.pendingSyncedTransactions` (read only), `collection.base` (`node_modules/@tanstack/db/src/transactions.ts` 25 to 35, 112 to 131, 412 to 416, 639 to 676; `collection/state.ts` 666 to 674, 1126 to 1171; `collection/mutations.ts` 185). No test reads `_state.optimisticUpserts` or `_state.optimisticDeletes`: a newer build of TanStack DB mangles these names.
+- Produces (test tools; Task 15 moves the overlay to `client/src/restore.ts`):
 
 ```ts
 // client/tests/restore-probe.ts
-import type { Collection, PendingMutation, Transaction } from '@tanstack/db'
+import type { Collection, Transaction } from '@tanstack/db'
 export interface ProbeMutation { type: 'insert' | 'update' | 'delete'; key: string; modified: Record<string, unknown>; original: Record<string, unknown>; changes: Record<string, unknown> }
-/** Shows `mutations` on `collection` as one transaction in the state `persisting`; it settles as `settled` does. */
+export interface PlacedMutation extends ProbeMutation { collection: Collection }
+/** `of`: the place of that transaction of the app. `order`: before every transaction of this run, by the queue's number. `scope: 'default'`: a transaction of the default scope (only the test of the scope uses it). */
+export type OverlayPlace = { of: { createdAt: Date; sequenceNumber: number } } | { order: number } | { scope: 'default' }
+/** Shows `mutations` as one transaction that is never committed: it stays `pending` and holds no sync transaction back. */
+export function showOverlay(mutations: readonly PlacedMutation[], place?: OverlayPlace): Transaction
+/** The server accepted the entry: the overlay goes and the synced rows show. */
+export function dropOverlay(transaction: Transaction): void
+/** The server refused the entry: the overlay goes; no other transaction is rolled back with it. */
+export function refuseOverlay(transaction: Transaction): void
+/** One overlay on `collection`; a resolve of `settled` drops it, a reject refuses it. */
 export function restoreProbe(collection: Collection, mutations: readonly ProbeMutation[], settled: Promise<void>): Transaction
+
+// client/tests/overlay-kit.ts: a TanStack DB collection whose sync the test drives by hand (no adapter, no server)
+export interface Item { id: string; title: string; rank: number; owner?: string; _version?: number }
+export type Handler = (context: { transaction: HandledTransaction }) => Promise<void>
+export interface Probe { collection: ItemCollection; sync(changes: Array<Item | { delete: string }>): true | Promise<void>; truncate(rows: Item[]): void; waits: Array<{ resolve(): void; reject(error: Error): void }> }
+export function probeCollection(name: string, options?: { handler?: 'waits' | 'resolves' | Handler; gcTime?: number }): Probe
+export function stored(mutations: readonly HandledMutation[]): PlacedMutation[]
+export function record(collection: ItemCollection, id: string): string[]
 ```
 
-The body: `createTransaction({ autoCommit: false, mutationFn: () => settled })`; for each mutation a `PendingMutation` with `mutationId: 'probe-<index>'`, `globalKey: 'KEY::' + JSON.stringify([collection.id, 'string', key])`, `metadata: undefined`, `syncMetadata: {}`, `optimistic: true`, `createdAt` and `updatedAt` a `new Date(0)`, and `collection`; then `transaction.applyMutations(pending)`, `collection._state.trackTransaction(transaction)`, `collection._state.recomputeOptimisticState(true)`, `transaction.commit().catch(() => {})`. The one permitted cast: `createFerrobaseCollection(...) as unknown as Collection` in the test.
+The body of `showOverlay`: a transaction of a module-level `new TransactionScope()` (`scope.createTransaction({ autoCommit: false, mutationFn: () => Promise.resolve() })`; with `scope: 'default'`, `createTransaction` of `@tanstack/db`); its place: with `of`, `createdAt` and `sequenceNumber` of that transaction; with `order`, `createdAt = new Date(0)` and `sequenceNumber = order`; with no place, `order` is a counter of the module. For each mutation a `PendingMutation` with `mutationId: 'overlay-<number of the overlay>-<index>'` (unique in the run), `globalKey: 'KEY::' + JSON.stringify([collection.id, 'string', key])`, `metadata: undefined`, `syncMetadata: {}`, `optimistic: true`, `createdAt` and `updatedAt` a `new Date(0)`, and `collection`; then `transaction.applyMutations(pending)`, and for each collection of the mutations `collection._state.trackTransaction(transaction)` and `collection._state.recomputeOptimisticState(true)`. **No `commit()`.** `dropOverlay`: when the state is `pending`, `completeWithoutCommit()` and `touchCollection()`. `refuseOverlay`: when the state is `pending`, a `catch` on `when('settled')`, then `rollback({ isSecondaryRollback: true })`. The one permitted cast in each test file and in `overlay-kit.ts`: a collection `as unknown as Collection`.
 
-- [ ] **Step 1: Write the facts tests** in `client/tests/queue-facts.test.ts`. One real server for the file (`startServer()` in `beforeAll`), one `FrameGate` for each test, the user alice, the collections `notes/notes` and `notes/authors` of the example. A second connection (bob, no gate) changes rows on the server. Each test mounts its live query with `mounted` and waits with `untilChanged`.
+- [x] **Step 1: Write the facts tests** in `client/tests/queue-facts.test.ts`. One real server for the file (`startServer()` in `beforeAll`), one `FrameGate` for each test, the user alice, the collections `notes/notes` and `notes/authors` of the example. A second connection (bob, no gate) changes rows on the server. Each test mounts its live query with `mounted` and waits with `untilChanged`.
 
 | Id | Test name | What it asserts |
 |---|---|---|
-| S1.1 | `a restored insert shows before the first frame and stays after the snapshot` | With every server frame held (`gate.delivered.length === 0`), after `restoreProbe` of an insert the live query of all notes has the row. After `gate.releaseAll()` and the snapshot (a row of bob in the query is the event), the row is still there. |
-| S1.2 | `a restored update of a row that the store does not hold shows the new value` | Bob made the note before. With the frames held, the probe of an update (`modified` with the new title) shows a row with the new title in a query `where id = <id>`. After the snapshot the row has the new title, not the server's. |
-| S1.3 | `a restored delete of a row that the store does not hold hides the row after the snapshot` | Bob made the note. The probe of a delete; after the snapshot (another note of bob is the event) the row is not in the query. |
+| S1.1 | `a restored insert shows before the first frame and stays after the snapshot` | With every server frame held (`gate.delivered.length === 0`), after `restoreProbe` of an insert the live query of all notes has the row. After `ready` and the first snapshot are released (a row of bob in the query is the event), the row is still there, the overlay is `pending`, and the collection holds no committed sync transaction back. After the write of the same insert is answered, the row has the server's `_version` and the overlay is `completed`. |
+| S1.2 | `a restored update of a row that the store does not hold shows the new value` | Alice made the note before, in another session (the answer needs a write that the server accepts). With the frames held, the probe of an update (`modified` with the new title) shows a row with the new title in a query `where id = <id>`. After the snapshot (another note of bob is the event) `collection.base` has the server's title and the row shows the new title. After the answer the row has the new title and `_version` 2. |
+| S1.3 | `a restored delete of a row that the store does not hold hides the row after the snapshot` | Alice made the note. The probe of a delete; after the snapshot (a note of bob is the event) `collection.base` has the row and the query does not. After the answer the row is in neither, and it has no pending write. |
 | S1.4 | `a reject removes the restored changes` | For each of the three kinds: `settled` rejects; then the insert is gone, the update shows the server's title, the deleted row shows again. The event is the change of the query. |
-| S1.5 | `a resolve after the stream reached the commit leaves no optimistic state` | The test sends the same ops with `connection.write(ops)` and resolves `settled` with that promise. Then the row is in the query with the server's `_version`, and `collection._state.optimisticUpserts.size` and `optimisticDeletes.size` are 0. |
+| S1.5 | `a resolve after the stream reached the commit leaves no optimistic state` | The test sends the same ops with `connection.write(ops)` and resolves `settled` with that promise. Then the row is in the query with the server's `_version`, it is in `collection.base`, and it has no pending write (`$hasPendingWrites` is not true). |
 | S1.6 | `a row that a key set holds is kept after a restored update of it settles, by resolve and by reject` | The query is `notesCollection.fetchRelations('author')` joined with `authorsCollection` (the example's query). The probe updates the author row. After the resolve the join still shows the author with the new name; after a reject (a second run) with the old name. In both the author row is in `authorsCollection`. |
-| S1.7 | `a restored transaction stays when a later transaction on the same row fails` | The probe updates note X (state `persisting`). Then `notesCollection.update(X, ...)` with a value that the server refuses (a title of only spaces: the example's hook). When that transaction rejects (`when('settled')`), the query still shows the probe's title. |
+| S1.7 | `a restored transaction stays when a later transaction on the same row fails` | The probe updates note X of bob (the overlay is `pending`, in its own scope). Then `notesCollection.update(X, ...)`, which the server refuses with `rule_denied` (the example's hook refuses a title of only spaces at create only). When that transaction rejects (`when('settled')`), the query shows the probe's title again and the overlay is `pending`. |
 | S1.8 | `the app can change a row that only a restored insert holds` | The probe inserts X with the frames held. `notesCollection.update(X, draft => { draft.title = 'edited' })` does not throw, and the query shows `edited`. |
-| S1.9 | `a restored transaction on a collection with no subscriber stays until a query mounts` | Fake timers. The probe inserts X; no query is mounted; `vi.advanceTimersByTime(60_000)` (past TanStack DB's `gcTime` of 5 s); then the query mounts and has X. |
+| S1.9a | `a collection with an overlay and no subscriber is cleaned up, and the overlay is lost` | A query on the notes is ready and then loses its subscriber. Fake timers (`toFake` with `performance`: the cleanup queue of TanStack DB reads `performance.now()`). The probe inserts X. `await vi.advanceTimersByTimeAsync(6 * 60_000)` (past `DEFAULT_GC_TIME_MS`, 5 minutes): the collection's status is `cleaned-up`. Real timers. A new query of X and of a new note of bob: bob's note shows (the event) and X does not. |
+| S1.9b | `a subscription that the queue holds keeps the collection and the overlay until a query mounts` | The same start, and `notes.subscribeChanges(() => {}, { includeInitialState: false })` before the last subscriber leaves. After the 6 minutes the status is `ready`; a new query has X; after the write of X is answered the overlay is `completed`. |
 | S1.10 | `the global key of a real mutation has the form of the probe` | A real `notesCollection.insert` with a recording `onInsert` (a second collection made with `createCollection({ ...ferrobaseCollection(options), onInsert })`): `mutation.globalKey === 'KEY::' + JSON.stringify([collection.id, 'string', id])`. The same for a view (`fetchRelations('author')`): the key holds the id of the base collection. |
 | S1.11 | `a mutation handler gets original, modified and changes` | For an update through the recording handler: `original` is the row before, `modified` the row after, `changes` only the changed field; for an insert `original` is `{}`. |
 | S1.12 | `a config key utils.ferrobase is readable as mutation.collection.utils.ferrobase` | A collection made with `createCollection({ ...ferrobaseCollection(options), utils: { ferrobase: { address: 'notes/notes' } } })`: in the handler `mutation.collection.utils.ferrobase.address === 'notes/notes'`. |
 | S1.13 | `createTransaction with a mutation function over two collections calls it one time with the mutations of both, in the order of the calls` | `createTransaction({ mutationFn: record })`, `tx.mutate(() => { authors.insert(a); notes.insert(n) })`, `tx.commit()`: one call; `mutations.map(m => m.type + ':' + m.key)` is the two inserts in that order. |
 
-- [ ] **Step 2: Run.** `BURI sh -c 'cd client && pnpm exec vitest run tests/queue-facts.test.ts'`. Expected before the probe file exists: FAIL, `Cannot find module './restore-probe.ts'`. Write the probe. Run again. Expected: 13 tests, each passes or fails as a fact.
-- [ ] **Step 3: Write the facts file** with one row for each of S1.1 to S1.13.
-- [ ] **Step 4: STOP rule.** If S1.1 to S1.7 all pass: go on. If one of S1.2, S1.3, S1.6, S1.7 fails: STOP for the owner. The spec's fallback (section 5, S1) applies: the restore replays the ops through `collection.insert`, `update` and `delete` inside a transaction, and Tasks 15 and 16 change (an update or a delete of a row that the store does not hold shows nothing until the server answers). Do not delete a failing facts test: change its name to say what is true, assert that, and record it. S1.8 or S1.9 false: STOP (a user-visible limit that the owner must accept). S1.10 to S1.13 false: record the fallback in the facts file (S1.12: a `WeakMap<object, AdapterInfo>` that the adapter's `sync` fills) and go on.
-- [ ] **Step 5: All checks of a client task. Commit** `test(client): facts of a restored optimistic change with the Ferrobase adapter`.
+- [x] **Step 1b: The facts tests of TanStack DB alone and of the adapter under a write that waits.** No server for the first three files: the test drives the sync of a collection by hand (`overlay-kit.ts`).
+
+| File | Ids | What the tests assert |
+|---|---|---|
+| `client/tests/hold-facts.test.ts` | H1 to H7 | A `persisting` transaction holds the sync transactions of each collection that it changes, from `commit()` to its settlement (resolve and reject); a `pending` one holds nothing; another collection is free; a truncate goes through; a join shows the free collection's rows only; a second `persisting` transaction keeps the hold. |
+| `client/tests/overlay-facts.test.ts` | O1 to O12 | The facts file, "The overlay with DB alone": the hand-over with no event; a refusal; insert and delete; a server change of the same row; the scope (O5); two entries on one row with storage steps that settle out of order (O6); live queries; two collections; `$hasPendingWrites`; the garbage collection without and with a subscription (O10, O11); the handler's transaction is the object that the write call returned (O12). |
+| `client/tests/overlay-options-facts.test.ts` | 9 tests | Each option that 2c did not take, with its verdict in the test name (facts file, "The options"). |
+| `client/tests/overlay-adapter-facts.test.ts` | T1a, T1b, T2, T3, T4 | The real server. A write that waits: the gate's `holdWrites`. T1: without a queue the hold exists and ends at the answer or at the wait limit. T2 to T4: overlays with the adapter while three writes wait; a refusal; a row of a key set. |
+
+- [x] **Step 2: Run.** `BURI sh -c 'cd client && pnpm exec vitest run tests/queue-facts.test.ts tests/hold-facts.test.ts tests/overlay-facts.test.ts tests/overlay-options-facts.test.ts tests/overlay-adapter-facts.test.ts'`. Result: 47 tests pass (14, 7, 12, 9, 5).
+- [x] **Step 3: Write the facts file** with one row for each fact.
+- [x] **Step 4: STOP rule.** Round 1 stopped: S1.1 to S1.4 failed in the first form, because of fact S1.0. The ruling is the overlay (spec decision 24). No fact of round 2 is false.
+- [x] **Step 5: All checks of a client task. Commits** `test(client): facts of a restored optimistic change with the Ferrobase adapter` (round 1) and `test(client): facts of the hold of a persisting transaction and of the overlay` (round 2).
 
 ### Task 2: Spike S2: IndexedDB in three browsers, and SQLite in Node
 
@@ -582,6 +644,12 @@ export const CONTRACT: readonly ContractCase[]
 
 **Files:**
 - Create: `client/src/sqlite-queue.ts`, `client/tests/node-sqlite-driver.ts`, `client/tests/queue-sqlite.test.ts`
+- Modify: `client/tests/node-sqlite-facts.test.ts`, `.github/workflows/ci.yml`
+
+**The Node version (spec decision 32; Task 2's report).** `node:sqlite` loads with no flag on Node 22, 24 and 25. Node 22 and 24 print `ExperimentalWarning: SQLite is an experimental feature and might change at any time` one time for each process that loads it; Node 25 prints none. The warning is removed at its source: the client's tests run on Node 25 or later. No code hides a warning (`--no-warnings`, `NODE_NO_WARNINGS` and a `process.on('warning')` filter are not permitted).
+
+- [ ] **Step 0a: The test of the warning**, in `client/tests/node-sqlite-facts.test.ts`: `the built-in SQLite prints no warning`. It runs `spawnSync(process.execPath, ['-e', "require('node:sqlite')"], { encoding: 'utf8' })` (a new process, because the warning comes one time for each process) and asserts `status === 0` and `stderr === ''`. Run it with Node 22: `BURI sh -c 'cd client && npx --yes -p node@22 -- node node_modules/vitest/vitest.mjs run tests/node-sqlite-facts.test.ts'` (the form `npx --yes node@22` does not run Node 22: Task 2's report). Expected: FAIL, `stderr` holds `ExperimentalWarning`. Run it with the Node of the Linux machine (25): `BURI sh -c 'cd client && pnpm exec vitest run tests/node-sqlite-facts.test.ts'`. Expected: 2 pass.
+- [ ] **Step 0b: CI.** In `.github/workflows/ci.yml`, the jobs `client` and `react-native` (the two jobs that run the client's vitest suites) get `node-version: 25` in their `actions/setup-node` step. No other job changes. Check that the file parses (`ruby -ryaml -e 'YAML.load_file(".github/workflows/ci.yml")'` on the Mac). The first run of the change is the pull request of group C: a failure there is a defect of this step.
 
 **Interfaces:**
 - Consumes: Task 7's types and `CONTRACT`; fact 22 (Task 2); the facts file row S4.0 (the call form of `op-sqlite`).
@@ -737,6 +805,8 @@ export interface WriteQueue {
     onRefused(listener: (refused: RefusedWrite) => void): () => void
     dismiss(key: string): Promise<void>
     discard(key: string): Promise<void>
+    /** The answer of the server for the entry of `transaction` (`QueueCore.track`); resolved for a transaction that the queue does not know. The same promise for each call. */
+    answered(transaction: object): Promise<void>
     whenIdle(): Promise<void>
 }
 /** One entry as the connection holds it. */
@@ -788,6 +858,10 @@ export interface QueueCore {
     onAdopted(listener: (entries: QueueEntry[]) => void): void
     /** The connection calls it when a write of the queue settled: `whenIdle` checks again. */
     poke(): void
+    /** `api.answered(transaction)` gives `answered` from now. The core holds the pair in a `WeakMap`, and adds a `catch` of its own, so that a refusal that no code reads is not an unhandled rejection. */
+    track(transaction: object, answered: Promise<void>): void
+    /** An overlay of the queue is on the screen until the returned function runs (a second call of it does nothing): `whenIdle` waits for it. */
+    shown(): () => void
     /** Deletes the store, after the storage operations that wait. */
     signOut(): Promise<void>
     /** Ends the owner, after the storage operations that wait. */
@@ -805,7 +879,8 @@ Rules:
 - `start`: `storage.open(scope, owner)`; each notice is reported one time as a `FerrobaseError` with the notice's code and the count in the message (`queue_format`: "A stored queue of another format was deleted; <n> writes were lost"; `queue_purged`: "The stored queue of another user was deleted; <n> writes were lost"; `queue_unavailable`: "This platform has no usable storage; the offline queue is in memory and is lost at a reload"); `mode` and `durable()` go into the status; `load`; the entries become `QueueEntry` values (a `mutations` text that does not parse gives no mutations and one `queue_storage` report: "The stored mutations of <n> writes cannot be read; the writes are sent and not shown").
 - `settle` with a refusal builds the `RefusedWrite`: `ops` parsed from the entry's text (an empty list when it does not parse), `refusedAt: now()`.
 - `discard(key)`: an unknown key resolves; `hooks.onWire(key)` rejects with `discard_refused` ("The write is on the wire; wait for the answer of the server"); else, after the entry's `add` (the chain), `store.settle(n, null)`, then `hooks.drop(key, new FerrobaseError('discarded', 'The app discarded this write before the server took it'))`.
-- `whenIdle()` resolves when `entries === 0` and `hooks.settled()`; it checks at each status change and each `poke`.
+- `whenIdle()` resolves when `entries === 0`, `hooks.settled()`, and no overlay is shown (the count of `shown()` calls whose end function did not run is 0); it checks at each status change, each `poke`, and each end of a `shown()`.
+- `answered(transaction)`: the promise that `track` got for that object; for an object that `track` never got, one resolved promise.
 - A listener that throws does not stop the queue: the error is reported as `handler_failed`.
 
 - [ ] **Step 1: Tests** in `client/tests/queue-core.test.ts` (with `memoryQueue()`, `faulty`, and hooks that the test controls):
@@ -831,6 +906,10 @@ Rules:
 | `mode and durable come from the store` | A stub with `mode: 'memory'`, `durable()` false: the status has them after `start`, and a subscribe listener ran. |
 | `mutations text that does not parse gives an entry with no mutation and one report` | A stored entry with `mutations: '{'`. |
 | `whenIdle resolves at once with no entry` / `whenIdle waits for the last settle in the store and for the connection's writes` | With `settle` held it is pending; after the release and with `settled()` false it is pending; after `poke()` with `settled()` true it resolves. |
+| `whenIdle waits for each overlay that is shown` | No entry, `settled()` true, two `shown()` calls: `whenIdle()` is pending (a `Promise.race` with a resolved marker gives the marker); after the first end function it is pending; after the second it resolves. A second call of an end function does not make the count negative: one more `shown()` makes `whenIdle()` pending again. |
+| `answered gives the promise of track for that transaction, and the same promise each time` | `track(t, deferred)`: `answered(t) === answered(t)`; it is pending; after the resolve it resolves. A second transaction whose promise rejects with a `FerrobaseError` `rule_denied`: `answered` rejects with it. |
+| `a refusal that no code reads is not an unhandled rejection` | `track(t, rejected)` with no call of `answered`: a `process.on('unhandledRejection')` listener of the test got nothing after `await whenIdle()`; then `answered(t)` still rejects with the code (positive control). |
+| `answered of a transaction that the queue does not know resolves` | `await answered({})`. |
 | `discard of an entry on the wire rejects with discard_refused and changes nothing` | `onWire` true. |
 | `discard removes the entry and drops the write with discarded` | `drop` got the key and the code; the store has no entry. |
 | `discard and dismiss of an unknown key resolve` | — |
@@ -865,11 +944,28 @@ export interface Connection {
     /** The offline write queue; absent when `connect` got no `queue`. */
     readonly queue?: WriteQueue
 }
-/** A stored write that the connection loaded or adopted and that has no answer yet. */
-export interface RestoredWrite { key: string; mutations: readonly StoredMutation[]; createdAt: number; settled: Promise<void> }
+/** A stored write that the connection loaded or adopted and that has no answer yet. `n` is its order number in the store. `settled` is the answer of the server (as `QueuedWrite.answered`). */
+export interface RestoredWrite { key: string; n: number; mutations: readonly StoredMutation[]; createdAt: number; settled: Promise<void> }
 export interface RestoredWrites { list(): RestoredWrite[]; subscribe(listener: (write: RestoredWrite) => void): () => void }
-/** The restored writes of a connection that `connect` made with a queue; undefined for any other connection. Not exported from the package. */
-export function restoredWritesOf(connection: Connection): RestoredWrites | undefined
+/** One write that went to the queue. */
+export interface QueuedWrite {
+    readonly key: string
+    /** Resolves when the entry is on the device. Rejects with `queue_full`, `queue_storage`, `frame_too_large`, or the error of a connection that stopped. */
+    readonly stored: Promise<void>
+    /** The answer of the server, as the promise of `connection.write`: it resolves when the stream reached the commit, and rejects with the code of a refusal, `discarded`, `closed` or `signed_out`. It has a `catch` of its own. */
+    readonly answered: Promise<void>
+}
+/** What the collection adapter and the overlay need of a connection with a queue (plan decision 12). Not exported from the package. */
+export interface QueueLink {
+    /** As `connection.write`, with both promises. `connection.write(ops, options)` of a connection with a queue is `link.write(ops, options).answered` without the `catch`. */
+    write(ops: WriteOp[], options?: WriteOptions): QueuedWrite
+    readonly restored: RestoredWrites
+    /** `QueueCore.shown` and `QueueCore.track`. */
+    shown(): () => void
+    track(transaction: object, answered: Promise<void>): void
+}
+/** The link of a connection that `connect` made with a queue; undefined for any other connection. */
+export function queueLinkOf(connection: Connection): QueueLink | undefined
 ```
 
 - `PendingWrite` gets `entry: QueueEntry | null` (null with no queue), `stored: boolean` (true with no queue; with a queue true after `store` resolved) and `sentOn: number` (the number of the socket on which it was last put in the send queue; 0 for none). The connection counts its sockets in `epoch` (1 for the first).
@@ -879,6 +975,8 @@ Rules (with `options.queue`; with none, the code paths of today do not change):
 - `connect` makes the core with `scope: { server: options.url, user: options.userId }`, `owner: newWriteKey()`, the connection's `now` and `report`, and calls `core.start()` at once. Until `start` settles, a call of `write` is kept in a list `beforeLoad` in call order (its promise is returned at once) and runs after the loaded entries are in `writes`. So the loaded entries are before every write of the app.
 - A loaded entry becomes a `PendingWrite` with `stored: true`, `firstSentAt: entry.sentUnder === null ? null : entry.createdAt` (so that its first send on this connection counts as a repeat when another connection sent it), no timer, and a deferred whose promise is the `settled` of its `RestoredWrite`. `settled` gets a `.catch(() => {})` of its own, so that a refusal with no listener is not an unhandled rejection.
 - `write(ops, options)`: the checks of today (`checkWriteOps`, the permanent failure, `stopped`); `opsText = JSON.stringify(ops)`; the frame-size check against `core.maxFrameBytes()` (reject with `frame_too_large`, nothing stored); `core.refusalOf(bytes)` (reject, nothing stored); `core.create(newWriteKey(), opsText, options?.mutations ?? [])`; a `PendingWrite` with no timer, in `writes`; `core.store(entry, isReady ? readyTime : null)`; when it resolves: `stored = true`, `drain()`; when it rejects: the write leaves `writes` and rejects with the error (`queue_storage`).
+- The two promises of a write (plan decision 13). The body of `write` is one internal function `queued(ops, options): QueuedWrite`. `answered` is the promise of the `PendingWrite` (the promise of 2a). `stored` resolves when `core.store` resolved. Each check that rejects before the storage step (`checkWriteOps`, the permanent failure, `stopped`, `frame_too_large`, `core.refusalOf`), and a rejected `core.store`, reject both promises with the same error. A write that waits in `beforeLoad` has both promises pending until it runs. `connection.write` returns `queued(ops, options).answered`; `QueueLink.write` returns the `QueuedWrite`, after it added `answered.catch(() => {})`. `stored` never rejects after it resolved, and it resolves before `answered` settles: a `writeResult` cannot come for a write that is not stored, because `drain()` sends only a stored write.
+- `queueLinkOf(connection)` reads a module-level `WeakMap<Connection, QueueLink>` that `connect` fills when it has a queue. `link.shown` and `link.track` call the core.
 - The `write` frame of an entry is built from the stored text: `'{"t":"write","id":' + JSON.stringify(wireId) + ',"key":"' + key + '","ops":' + entry.ops + '}'`.
 - `drain()` replaces the loop at `ready` that sends the writes with no answer, and runs at `ready` (after the subscriptions and the aggregates), after each `store` and after each `markSent`. It does nothing unless the socket is ready and the load is done, and nothing while a `markSent` of this socket is in flight. It goes through `writes` in order and takes each write with an entry, with `seq === null` and `sentOn !== epoch`: (a) a write that is not `stored` ends the pass (the later writes wait: order); (b) a write whose `entry.sentUnder` is null: collect it and every later stored write with a null `sentUnder`, call `core.markSent(them, readyTime)` one time, end the pass; when it resolves and `epoch` is the same, set their `sentUnder` and run `drain()` again; (c) else `sendWrite`, `sentOn = epoch`.
 - `ok`: `core.settle(entry, null)` at once; the rest as today (`seq`, the carried rule for a repeat, `settleWrites`).
@@ -921,7 +1019,11 @@ it('a write is stored before it is sent', async () => {
 | `write 10 001 rejects with queue_full and is not stored` | 10 000 writes with no socket (the storage is a stub whose `add` resolves with a counter); the next rejects with the code; `status().entries === 10_000`. |
 | `connection.queue is absent with no queue option, and a write then waits 60 s as before` | `connection.queue === undefined`; after `MAX_WRITE_WAIT_MS` the write rejects with `offline`. |
 | `the status counts an entry from the write until its answer is in the store` | 0, 1 after `write`, 0 after the `ok` and `untilDone('settle', 1)`. |
-| `restoredWritesOf lists the loaded entries with no answer, and its subscribers get an adopted entry` | The list has the 2 keys with their mutations; it is empty after their `ok`. |
+| `the link lists the loaded entries with no answer, with their numbers` | `queueLinkOf(connection).restored.list()` has the 2 keys with their mutations and with `n` in rising order; it is empty after their `ok`. `queueLinkOf` of a connection with no queue is undefined. |
+| `stored resolves when the add is in the store, with no socket and before any answer` | No socket. `faults.held.add('add')`; `const write = link.write(insert('n1'))`; `await faults.untilHeld('add')`; a `Promise.race` of `write.stored` with a resolved marker gives the marker; `faults.release()`; `await write.stored`; `write.answered` is still pending (the same race). Then `online`, the frame, `ok` and `commit`: `await write.answered`. |
+| `a write that the queue does not take rejects stored and answered with the same error` | `it.each`: a write larger than the frame limit (`frame_too_large`); write 10 001 (`queue_full`); `failing.add('add')` (`queue_storage`). Both promises reject with the code; `faults.log` has no `add` for the first two; then a small write resolves `stored` (positive control). |
+| `a refusal of the server rejects answered after stored resolved` | `await write.stored`; the failed `writeResult` (`rule_denied`); `write.answered` rejects with the code; a `process.on('unhandledRejection')` listener of the test got nothing though the test attached no handler before the refusal (the link's own `catch`). |
+| `connection.write is the answered promise` | `connection.write(insert('n1'))` is pending after `untilDone('add', 1)` with no socket, and resolves at the commit. |
 
   **Crash points** (Review Focus 1), one test for each row, by a loop over a table:
 
@@ -962,6 +1064,7 @@ Rules (for a write with an entry):
 - `sendWrite` of a frame that is larger than the limit of this `ready` → `refuseQueued(..., 'frame_too_large', <the message of frameTooLarge('write')>)`.
 - A close 1009 (`failRefusedFrame`) whose first unanswered frame is a write with an entry → `refuseQueued(..., 'frame_too_large', ...)`.
 - `key_reused` is a refusal as any other. No code path makes a new key for an entry.
+- "The promise rejects" in this task is the promise `answered` of the write (the promise of `connection.write`, and `QueuedWrite.answered` of the link). `stored` of that write resolved before: a refusal never rejects it. The transaction of a collection write is not known here; Task 15 ends its overlay when `answered` rejects, and that transaction completed at `stored` (spec decision 28).
 
 - [ ] **Step 1: Tests** in `client/tests/queue-answers.test.ts` (fake sockets, `memoryQueue`, `faulty`):
 
@@ -980,6 +1083,8 @@ Rules (for a write with an entry):
 | `a transient code does not refuse the entry` | `storage`: the store still has the entry, the refused list is empty, the promise is pending, and the key goes out again after `RATE_RETRY_MS` (the full rule is Task 13's). |
 | `the stored limits of a ready are the frame limit of the next start` | `ready` with `maxFrameBytes: 5000`; `faults.kill()`; a new connection with no socket yet: a write of 6000 characters rejects with `frame_too_large`. |
 | `dismiss removes a refused write for the next start too` | — |
+| `a refusal rejects answered and leaves stored resolved` | `const write = queueLinkOf(connection).write(insert('n1'))`; `await write.stored`; the failed `writeResult` with `not_found`: `write.answered` rejects with the code; `await write.stored` still resolves (it is the same settled promise). |
+| `an entry past the retention rejects the settled promise of its restored write` | The stored entry of the age test: `queueLinkOf(connection).restored.list()[0].settled` rejects with `unknown_outcome` (Task 15 ends the overlay with it). |
 
 - [ ] **Step 2: Run** `BURI sh -c 'cd client && pnpm exec vitest run tests/queue-answers.test.ts'`. Expected: FAIL in the first test: the store still has the entry (`expected 1 to be 0`), because Task 11 left the old branch.
 - [ ] **Step 3: Implement. Run again**, then the whole client suite.
@@ -1004,6 +1109,7 @@ Rules (for a write with an entry):
 - Any other answer to that write, its discard, and a close of the socket clear `stalled` (`core.setStalled(null)`). A close keeps `transient.attempts`; the next `ready` sends every entry in order at once (the rule of 2a), and the next transient refusal counts on.
 - **Overtaken:** `rejectOvertakenWrites(applied)` for a held-back write with an entry calls `refuseQueued` with the code of its wait (`transient.code`, or `rate_limited`) and the message "The server did not run this write, and a later write was applied first; this write was not stored".
 - `discard` works through the hooks of Task 11: `onWire` is true only for a write in `unanswered`; a held-back write and a write that waits for the socket can be discarded. After `drop`, `resendRefusedWrites()` and `flushOutbox()` run, so that the entries behind it go.
+- **No hold while an entry waits.** A held-back entry keeps `answered` pending and `stored` resolved. So the transaction of a collection write completed long before, and the collection takes every frame of the server while the entry waits, is retried, or is stalled (spec section 9). This task changes no code for that; its proof with a collection is Task 15's test `a row of another user shows while the first entry is stalled`. The proof at the level of the connection is the test `a subscription gets its frames while the first entry is stalled` below.
 
 - [ ] **Step 2: Tests** in `client/tests/queue-transient.test.ts` (fake timers; a helper `refuse(socket, frame, code)` gives the failed `writeResult`):
 
@@ -1021,6 +1127,8 @@ Rules (for a write with an entry):
 | `an entry that waits while a later entry is applied ends as a refusal with its code` | A and B are on the wire; A gets `storage`, then B gets `ok`: A's promise rejects with `storage`; the refused list has A; A's key is never sent again (a third write C is sent: the only new frame). The same with `rate_limited`. |
 | `an entry that waits while a later entry is refused is sent again` | A gets `storage`, B gets `not_found`: after 1000 ms A's key goes out again. |
 | `with no queue, storage rejects the write at once` | Only in the case "no match" of Step 1. |
+| `a subscription gets its frames while the first entry is stalled` | A subscription made with `connection.subscribe` is live (its snapshot came). Write A gets `storage` three times (`status().stalled.attempts === 3`). The test gives a `change` frame (an insert of a row of another user) and a `commit`: the subscription's handler got the row; `stalled` is still set and A's `answered` is pending. |
+| `discard rejects answered with discarded, and stored stays resolved` | `queueLinkOf(connection).write(...)`: after the discard of the stalled entry, `answered` rejects with `discarded`. |
 
 - [ ] **Step 3: Run** `BURI sh -c 'cd client && pnpm exec vitest run tests/queue-transient.test.ts'`. Expected: FAIL in `the waits are ...` at the second step (`RATE_RETRY_MS` doubles by the old rule or stays 1000) and in the `stalled` tests (`expected null`).
 - [ ] **Step 4: Implement. Run again**, then the whole client suite (`write-retry.test.ts` and `pacing.test.ts` cover the rename).
@@ -1053,7 +1161,8 @@ Rules:
 - `signOut()`: as `close()`, but the code is `signed_out` ("The user signed out before the server answered; the write was deleted"), and then `await core.signOut()`. A second call resolves.
 - `failPermanently` with a queue: a write with an entry and `seq === null` stays in `writes` with its promise pending. The error is reported one time. A new `write` rejects with the permanent error (as today). `signOut()` after it deletes the store and rejects them with `signed_out`.
 - A failed start (`core.start()` gives null): the writes of `beforeLoad` and each later write reject with `queue_storage` (from `refusalOf`); no `write` frame is ever sent by this connection; subscriptions work.
-- `core.onAdopted(entries)`: each entry becomes a `PendingWrite` at the end of `writes` (as a loaded entry), its `RestoredWrite` goes to the subscribers of `restoredWritesOf`, and `drain()` runs.
+- `core.onAdopted(entries)`: each entry becomes a `PendingWrite` at the end of `writes` (as a loaded entry), its `RestoredWrite` (with its `n`) goes to the subscribers of `queueLinkOf(connection).restored`, and `drain()` runs.
+- The overlays (Task 15) follow the promises of this task and need no code here: `close()` and `signOut()` reject `answered` of each write with no answer, so each overlay is rolled back; after `unsupported_protocol` or `unknown_user` the promises stay pending, so the overlays stay.
 
 - [ ] **Step 1: Tests** in `client/tests/queue-lifecycle.test.ts`:
 
@@ -1061,6 +1170,7 @@ Rules:
 |---|---|
 | `close rejects the writes with no answer with closed and keeps them in the store` | One write on the wire and one that waits: both reject with `closed`; a new connection of the same user over the same storage sends both keys in order. |
 | `close resolves a write that the server answered ok` | — |
+| `close and signOut reject answered of the link's writes, and the restored writes' settled` | `queueLinkOf(connection).write(...)` with no socket, and one loaded entry: after `close()`, `answered` and the `settled` of the restored write reject with `closed` (after `signOut()`: `signed_out`); `stored` of the live write resolved before. After `unsupported_protocol` both stay pending (a `Promise.race` with a resolved marker). |
 | `signOut rejects the writes with signed_out and deletes the store` | Before: the storage (opened by the test with another owner after the sign-out) — first `status().entries === 2` on the connection; after `await signOut()`: a new open of the scope loads no entry, no refused write and null limits; `faults.log` ends with `destroy`. |
 | `signOut with an entry on the wire: the entry is not sent again by a later connection` | A new connection of the user sends only its own write. |
 | `signOut with no queue closes the connection and resolves` | `status() === 'closed'`. |
@@ -1072,21 +1182,23 @@ Rules:
 | `a failed add rejects that write with queue_storage; the entries before it stay and are sent` | `failing.add('add')` after one good write. |
 | `the notice queue_unavailable is reported one time and the status says memory` | A stub storage whose store has the notice and `mode: 'memory'`. |
 | `two connections on one storage each send their own entries` | Two connections of alice, both offline, two writes each; after both are ready, each socket carries only its own two keys. |
-| `when a connection dies, the other one adopts its entries and sends them with the same keys` | A is killed with 2 entries (both offline before); B is ready: B's socket carries A's two keys after its own; `B.queue.status().entries` counted them; `restoredWritesOf(B)` gave them to a subscriber. |
+| `when a connection dies, the other one adopts its entries and sends them with the same keys` | A is killed with 2 entries (both offline before); B is ready: B's socket carries A's two keys after its own; `B.queue.status().entries` counted them; `queueLinkOf(B).restored` gave them, with their `n`, to a subscriber. |
 | `an entry that two connections hold is sent with one key` | The case of a page that came back from the back/forward cache. A and B are open and offline; A makes one write; `await faultsOfA.loseOwnership()`: B adopts the entry while A's connection still holds its write. Both become ready. Both sockets carry the key, and no other key is on either socket. Each gets `ok` with the same number (the test's fake server answers the second with the stored number). A's promise resolves; `A.queue.whenIdle()` and `B.queue.whenIdle()` resolve (the `settle` of a number that is gone is nothing); the storage has no entry. |
 
 - [ ] **Step 2: Run** `BURI sh -c 'cd client && pnpm exec vitest run tests/queue-lifecycle.test.ts'`. Expected: FAIL in the first test: the writes reject with `unknown_outcome` and `offline` (the old codes), not `closed`.
 - [ ] **Step 3: Implement. Run again**, then the whole client suite.
 - [ ] **Step 4: All checks. Commit** `feat(client): close keeps the queue, sign-out deletes it, and a connection adopts the entries of one that died`.
 
-### Task 15: The mutations of an entry, `writeMutations`, and the restore
+### Task 15: The overlay: the mutations of an entry, the handler, `writeMutations`, and the restore
+
+This task puts each change of the queue on the screen as an overlay (spec section 9, "How a change stays on the screen"), for a live write and for a restored entry, and makes the transaction of a collection write settle when the entry is stored (spec decision 28).
 
 **Files:**
-- Create: `client/src/restore.ts`, `client/tests/queue-restore.test.ts`
-- Modify: `client/src/collection.ts`, `registry.ts`, `registered.ts`, `connection.ts` (only if `restoredWritesOf` needs a change: then STOP and report first); `client/tests/queue-facts.test.ts`; delete `client/tests/restore-probe.ts`
+- Create: `client/src/restore.ts`, `client/tests/queue-overlay.test.ts`, `client/tests/queue-restore.test.ts`
+- Modify: `client/src/collection.ts`, `registry.ts`, `registered.ts`; `connection.ts` only if `queueLinkOf` needs a change: then STOP and report first; `client/tests/queue-facts.test.ts`, `overlay-kit.ts`, `overlay-facts.test.ts`, `overlay-options-facts.test.ts`, `overlay-adapter-facts.test.ts` (the import of the overlay); delete `client/tests/restore-probe.ts`
 
 **Interfaces:**
-- Consumes: the facts of Task 1; `restoredWritesOf`, `RestoredWrite`, `WriteOptions.mutations` (Task 11); `registryOf`, `FiledTarget`.
+- Consumes: the facts of Task 1 (S1.0 to S1.13, O1 to O12, T1 to T4, and the list "Internals of TanStack DB that the overlay uses" of the facts file); `queueLinkOf`, `QueueLink`, `QueuedWrite`, `RestoredWrite`, `WriteOptions.mutations` (Task 11); `WriteQueue.answered`, `whenIdle` (Task 10); `registryOf`, `FiledTarget`; `fakeSockets`, `ready` (`client/tests/fake-socket.ts`).
 - Produces:
 
 ```ts
@@ -1095,38 +1207,124 @@ Rules:
 export interface AdapterInfo { connection: Connection; address: string; definition: CompiledCollection; jsonFields: ReadonlySet<string> }
 /**
  * A mutation function for `createTransaction`: it sends the mutations of all Ferrobase collections of the transaction as one
- * batch, in the order of the mutations, and gives the queue what it needs to show them again after a restart.
+ * batch, in the order of the mutations, and gives the queue what it needs to keep them on the screen, also after a restart.
+ * With a queue it resolves when the entry is stored; with none, when the server answered.
  */
-export function writeMutations(connection: Connection): (params: { transaction: { mutations: readonly MutationLike[] } }) => Promise<void>
-// MutationLike gets `original: object` and `collection: { utils: Record<string, unknown> }`.
+export function writeMutations(connection: Connection): (params: { transaction: HandledTransaction }) => Promise<void>
+/** What a handler reads of its transaction: the mutations, and its place in the order of the collection's transactions. */
+export interface HandledTransaction { mutations: readonly MutationLike[]; createdAt: Date; sequenceNumber: number }
+// MutationLike gets `original: object` and `collection: Collection` (TanStack DB's general type; it has `utils`).
 // adapterConfig adds `utils: { ferrobase: info }` to the config that it returns.
 export function storedMutation(address: string, mutation: MutationLike): StoredMutation
 // registry.ts: FiledTarget gets
     /** The TanStack DB collection of the target, for the restore. */
     collection?(): Collection
-// restore.ts
-/** Shows `mutations` on `collection` as one transaction in the state `persisting` that settles as `settled` does (Task 1's probe). */
-export function showRestored(collection: Collection, mutations: readonly StoredMutation[], settled: Promise<void>, id: string): Transaction
+// restore.ts (the only module of client/src that reads `collection._state` for the overlay)
+/** One stored mutation with the collection that shows it. */
+export interface ShownMutation { type: 'insert' | 'update' | 'delete'; key: string; modified: Record<string, unknown>; original: Record<string, unknown>; changes: Record<string, unknown>; collection: Collection }
+/** `of`: the place of that transaction of the app (a live write). `order`: before every transaction of this run, by the entry's number (a restored entry). */
+export type OverlayPlace = { of: { createdAt: Date; sequenceNumber: number } } | { order: number }
+/**
+ * Shows `mutations` as one overlay: a transaction of the module's own `TransactionScope` that is never committed. It
+ * holds one subscription of each collection of the mutations until it ends, and it counts in `link.shown()` until it ends.
+ */
+export function showQueued(link: QueueLink, mutations: readonly ShownMutation[], place: OverlayPlace): Transaction
+/** The server accepted the entry: `completeWithoutCommit()`, `touchCollection()`; the subscriptions and the count end. Nothing for an overlay that ended. */
+export function dropShown(transaction: Transaction): void
+/** A refusal, a discard, a close: `rollback({ isSecondaryRollback: true })`; the subscriptions and the count end. Nothing for an overlay that ended. */
+export function refuseShown(transaction: Transaction): void
+/** Ends the overlay as `answered` settles: a resolve drops it, a reject refuses it. */
+export function endWith(transaction: Transaction, answered: Promise<void>): void
 /** Shows each restored write of the connection on the registered collections, now and when a collection registers later. */
-export function createRestorer(writes: RestoredWrites, target: (address: string) => Collection | undefined): { registered(address: string): void; stop(): void }
+export function createRestorer(link: QueueLink, target: (address: string) => Collection | undefined): { registered(address: string): void; stop(): void }
 ```
+
+The end of an overlay is kept in a module-level `WeakMap<Transaction, () => void>` (the function ends the subscriptions and calls the end function of `link.shown()`); `dropShown` and `refuseShown` call it one time.
 
 Rules:
 
 - `storedMutation`: `collection` is the address, `key` is `String(mutation.key)`; `modified`, `original` and `changes` are copies without the keys that start with `$` and without `undefined` values (`_version` stays: the screen shows the row as it was).
-- `persist` (the handler of `onInsert`, `onUpdate`, `onDelete`) passes `mutations: transaction.mutations.map(m => storedMutation(address, m))` in the `WriteOptions`.
-- `writeMutations`: for each mutation read `mutation.collection.utils.ferrobase` (or the fallback of fact S1.12). A mutation with no info, or with the info of another connection, rejects with `new FerrobaseError('unregistered_collection', 'writeMutations got a mutation of a collection that is not a Ferrobase collection of this connection')` and sends nothing. Else: the ops of each mutation by `toWriteOps` of its own address, in mutation order; for the ops of each collection, `checkOps` with its definition and `checkWriteOps` with its own `jsonFields` (a problem rejects and sends nothing); no op: resolve; then `connection.write(ops, { jsonFields: union, mutations })`, where `union` is the union of the `jsonFields` of the transaction's collections (the exact check for each collection ran before; the connection's own check with the union cannot refuse what they passed).
-- `registryOf(connection)` makes one restorer for the connection when `restoredWritesOf(connection)` is defined, with `target: address => targets.get(address)?.collection?.()`. `register` calls `restorer.registered(address)` after it stored the target.
-- The restorer: for each restored write (those of `list()` at its creation, and each one that `subscribe` gives): group its mutations by address; for each address with a registered collection, `showRestored` (one transaction for each write and collection, with the id `restored-<key>-<address>`); the addresses with no collection wait in a map by address, and `registered(address)` shows them if the write's `settled` is still pending. A write with no mutation is nothing.
+- `persist` (the handler of `onInsert`, `onUpdate`, `onDelete`) with no queue (`queueLinkOf(connection)` is undefined): as today, `connection.write(ops, { jsonFields })`; the transaction persists until the answer (spec decision 29).
+- `persist` with a queue, in this order and in the tick of the call (the handler runs inside `commit()` of the app's transaction: DB `transactions.ts` 751 to 762):
+  1. The checks of today (`toWriteOps`, `checkOps`): a problem rejects; no op resolves. Nothing is shown and nothing is stored.
+  2. `const mutations = transaction.mutations.map(m => storedMutation(address, m))`.
+  3. `const overlay = showQueued(link, <the stored mutations, each with `m.collection`>, { of: transaction })`.
+  4. `const write = link.write(ops, { jsonFields, mutations })`.
+  5. `link.track(transaction, write.answered)`.
+  6. `write.stored.catch(() => refuseShown(overlay))`; `endWith(overlay, write.answered)`.
+  7. `return write.stored`.
+- So the app's transaction completes at "stored", and TanStack DB then drops its optimistic state while the overlay shows the same rows at the same place in the order (facts O1, O6). A write that the queue does not take: `stored` rejects, the overlay is refused, and the handler's reject rolls the app's transaction back (plan decision 14).
+- `writeMutations`: for each mutation read `mutation.collection.utils.ferrobase` (or the fallback of fact S1.12). A mutation with no info, or with the info of another connection, rejects with `new FerrobaseError('unregistered_collection', 'writeMutations got a mutation of a collection that is not a Ferrobase collection of this connection')` and sends nothing. Else: the ops of each mutation by `toWriteOps` of its own address, in mutation order; for the ops of each collection, `checkOps` with its definition and `checkWriteOps` with its own `jsonFields` (a problem rejects and sends nothing); no op: resolve; then, with no queue, `connection.write(ops, { jsonFields: union, mutations })`, and with a queue the steps 2 to 7 of `persist` with these ops and with one overlay over all collections of the transaction; `union` is the union of the `jsonFields` of the transaction's collections (the exact check for each collection ran before; the connection's own check with the union cannot refuse what they passed).
+- `showQueued`: the body of Task 1's `showOverlay` (plan Task 1, "The body of `showOverlay`"), with these differences: the mutation ids are `queued-<a counter of the module>-<index>`; there is no place `scope: 'default'`; after the transaction is tracked, for each collection of the mutations `collection.subscribeChanges(() => {}, { includeInitialState: false })`, and `link.shown()`.
+- `endWith(overlay, answered)`: `answered.then(() => dropShown(overlay), () => refuseShown(overlay))`. `answered` resolves when the stream reached the commit, so the server's rows are in the collection before the overlay goes (facts O1, T2, S1.5).
+- `registryOf(connection)` makes one restorer for the connection when `queueLinkOf(connection)` is defined, with `target: address => targets.get(address)?.collection?.()`. `register` calls `restorer.registered(address)` after it stored the target.
+- The restorer: for each restored write (those of `link.restored.list()` at its creation, and each one that `subscribe` gives): group its mutations by address; for each address with a registered collection, `showQueued(link, <the mutations of that address>, { order: write.n })` and `endWith(it, write.settled)` (one overlay for each write and collection); the addresses with no collection wait in a map by address, and `registered(address)` shows them if the write's `settled` is still pending. A write with no mutation is nothing.
 - `registered.ts` gives `collection: () => made$() as unknown as Collection` (the one permitted cast).
+- `restore.ts` reads no name of `collection._state` but `trackTransaction` and `recomputeOptimisticState`. A test reads the synced rows through `collection.base` and the optimistic state through `$hasPendingWrites`; "a committed sync transaction waits" is `collection._state.pendingSyncedTransactions.some(t => t.committed)` (pinned by the facts tests).
 
-- [ ] **Step 1: Tests** in `client/tests/queue-restore.test.ts` (the real server, one `FrameGate` for each connection, `memoryQueue` with `faulty`; the user alice; bob with no gate reads the server's rows through a live query; every wait is `untilChanged`, `whenIdle()` or a gate event):
+- [ ] **Step 0: The hand-over inside the real adapter handler (STOP rule).** Task 1 proved the hand-over with TanStack DB alone (fact O1), not with the adapter's handler. Write this one test first, in `client/tests/queue-overlay.test.ts`, then the smallest code that it needs (the rules of `persist` above, `showQueued`, `dropShown`, `refuseShown`, `endWith`):
+
+```ts
+it('the hand-over in the handler: the row makes no event, the transaction completes at stored, and the collection is free', async () => {
+    const { connection, sockets, faults, notes } = openedWithNotes(memoryQueue())   // fake sockets; `notes` is createFerrobaseCollection
+    const query = mounted(createLiveQueryCollection((q) => q.from({ note: notes })))
+    await snapshotOf(sockets[0], [NOTE_1])                                         // `ready`, then the snapshot of the query's sub with one row
+    const seen = titlesOf(query, NOTE_1.id)                                        // the titles of the row, with no repeat
+    faults.held.add('add')
+    const transaction = notes.update(NOTE_1.id, (draft) => {
+        draft.title = 'local'
+    })
+    await faults.untilHeld('add')
+    expect(transaction.state).toBe('persisting')
+    faults.release()
+    await transaction.when('settled')
+    expect(transaction.state).toBe('completed')
+    expect(sockets[0].frames().filter((frame) => frame.t === 'writeResult')).toHaveLength(0)
+    expect(notes.get(NOTE_1.id)).toMatchObject({ title: 'local', $hasPendingWrites: true })
+    expect(seen).toEqual([NOTE_1.title, 'local'])
+    // The collection is free: a row of another user shows while the write has no answer.
+    changeOf(sockets[0], 'insert', NOTE_2, 1)                                      // a `change` frame and its `commit`
+    await untilChanged([query], () => query.toArray.some((row) => row.id === NOTE_2.id))
+    expect(notes._state.pendingSyncedTransactions.some((sync) => sync.committed)).toBe(false)
+    // The answer: the server's row comes with the commit, then the overlay goes.
+    const frame = await sockets[0].sentFrame((sent) => sent.t === 'write')
+    sockets[0].receive({ t: 'writeResult', id: frame.id, ok: true, seq: 2 })
+    changeOf(sockets[0], 'update', { ...NOTE_1, title: 'local', _version: 2 }, 2)
+    await connection.queue?.answered(transaction)
+    expect(notes.get(NOTE_1.id)).toMatchObject({ title: 'local', _version: 2, $hasPendingWrites: false })
+    expect(seen).toEqual([NOTE_1.title, 'local'])
+})
+```
+
+  The helpers `openedWithNotes`, `snapshotOf`, `changeOf` and `titlesOf` are in the test file; `snapshotOf` and `changeOf` build the frames as `client/tests/expand.test.ts` does for a collection on a fake socket. Run: `BURI sh -c 'cd client && pnpm exec vitest run tests/queue-overlay.test.ts'`. Expected before the code: FAIL, the test's time-out at `await transaction.when('settled')` (the handler of today waits for the answer of the server, and no answer comes). After the code: pass. **STOP** and report to the controller, with the list `seen` and the failing line, when after the code (a) `seen` holds the server's title between `local` and `local`, or (b) the row of the other user does not show before the answer, or (c) the overlay cannot be made in the tick of the handler. Do not go on with the task: the design of spec section 9 does not hold with the adapter.
+
+- [ ] **Step 1a: Tests** in `client/tests/queue-overlay.test.ts` (fake sockets, `memoryQueue` with `faulty`, the collections `notes/notes` and `notes/authors` made with `createFerrobaseCollection`; the test gives each frame of the server by hand; every wait is `untilChanged`, a promise of the write, `faults.untilHeld` or `untilDone`, or `whenIdle()`; fake timers only where the row says so):
+
+| Test name | What it asserts |
+|---|---|
+| `the transaction of a collection write settles when the entry is stored, with no socket` | No socket is open. `notes.insert(row)`: `await transaction.when('settled')` resolves after `untilDone('add', 1)`; the row is in the query with `$hasPendingWrites` true; `status().entries === 1`; `connection.queue.answered(transaction)` is pending (a `Promise.race` with a resolved marker gives the marker). |
+| `an insert and a delete show from the write to the answer` | Offline: an insert of A and a delete of the synced row B; both transactions are `completed`; the query has A and no B. After `ready`, the two frames, their `ok` and the `change` frames with the commits: A has the server's `_version`, B is in no list, no row has `$hasPendingWrites` true, and `whenIdle()` resolves. The titles that A showed have no gap (A never left the query: its recorded events hold no `delete`). |
+| `two entries on one row keep their order when the storage steps settle out of order` | A storage wrapper of the test whose `add` promises the test resolves by hand. `notes.update(X, title one)`, then `notes.update(X, title two)`. The test resolves the second `add` first: the second transaction completes while the first is `persisting`, and the row shows `two`. It resolves the first `add`: the row shows `two`. After the answers in order (each `ok`, then its `change` and `commit`): the row shows `two` with the last `_version`. The recorded titles of the row, with no repeat, are the server's title, `one`, `two`. (The core's chain gives the adds in order; this test proves that the screen does not depend on it.) |
+| `a failed transaction of the app on the same row leaves the overlay of an entry that waits` | Offline: `notes.update(X, title queued)` is stored (its overlay shows). Then `failing.add('add')` and `notes.update(X, title lost)`: that transaction rejects with `queue_storage`. After the reject the row shows `queued` with `$hasPendingWrites` true, and `status().entries === 1`. Positive control in the same test: before the reject settled, the row showed `lost` (the recorded titles end with `queued`, `lost`, `queued`). |
+| `a write that the queue does not take leaves the screen` | `it.each`: a row larger than the frame limit (`frame_too_large`), and `queue_full` (a stub storage whose status is full). The transaction rejects with the code; the row is not in the query after it; `status().entries` did not change; `whenIdle()` resolves (no overlay is left). |
+| `a row of another user shows while the first entry is stalled` | Fake timers. Online; `notes.update(X, ...)`; its `write` frame gets `storage` three times (the timer steps of `TRANSIENT_RETRY_DELAYS_MS`): `status().stalled` is `{ key, code: 'storage', attempts: 3 }`. The test gives a `change` frame with an insert of a row of bob and its `commit`: the row is in the query (the wait is `untilChanged`); X still shows the local title with `$hasPendingWrites` true; `notes._state.pendingSyncedTransactions.some(t => t.committed)` is false. A new live query of bob's row is made after it and `await preload()` resolves. |
+| `a refusal of the server rolls the overlay back, rejects answered, and does not reject the transaction` | Online; `notes.update(X, ...)`; `await transaction.when('settled')` resolves; the failed `writeResult` with `rule_denied`: `answered(transaction)` rejects with the code; the row shows the server's title with `$hasPendingWrites` false; `transaction.state` is `completed`; `onRefused` ran one time. |
+| `the refusal of one entry leaves the overlay of a later entry on the same row` | Two updates of X (title, then rank). The first is refused: the row still has the rank of the second and `$hasPendingWrites` true. The second gets `ok` with its `change`: the row is the server's row. |
+| `discard rolls the overlay back` | Offline; an insert; `await connection.queue.discard(key)` (the key from `status()` and the store): the row is not in the query; `answered(transaction)` rejects with `discarded`. |
+| `close rolls every overlay back, and the entries stay in the store` | Offline; two inserts; `connection.close()`: both rows left the query; `answered` of each rejects with `closed`; the inner storage has 2 entries. |
+| `a collection with an entry that waits is not cleaned up, and it is cleaned up after the answer` | Fake timers with `performance` (as S1.9). A query on the notes is ready; offline; `notes.insert(A)`; the query's subscription ends; `await vi.advanceTimersByTimeAsync(6 * 60_000)`: `notes.status` is `ready` and `notes.get(A.id)` is the row. Then `ready`, the frame, `ok`, the `change` and `commit`; `await answered(transaction)`; the fake time advances 6 minutes again: `notes.status` is `cleaned-up`. |
+| `one transaction of writeMutations over two collections is one overlay and one entry` | `createTransaction({ mutationFn: writeMutations(connection) })` with an insert into `authors` and one into `notes`: after `when('settled')` the store has one entry; both rows show; a `change` frame for another note shows at once; a refusal of the entry removes both rows. |
+| `answered resolves when the stream reached the commit, not at the writeResult` | Online; an insert; after the `ok` with `seq: 5` and before the `commit` frame, `answered(transaction)` is pending (the race with a marker) and the row has `$hasPendingWrites` true; after the `change` and `commit` of 5 it resolves and the row has `$hasPendingWrites` false. |
+| `with no queue the handler is the handler of 2a` | A connection with no `queue`: `notes.update(X, ...)` is `persisting` until the `ok` and the commit; a refusal rejects `when('settled')` with the code (the test of today's behaviour, kept as a guard of spec decision 29). |
+
+- [ ] **Step 1b: Tests** in `client/tests/queue-restore.test.ts` (the real server, one `FrameGate` for each connection, `memoryQueue` with `faulty`; the user alice; bob with no gate reads the server's rows through a live query; every wait is `untilChanged`, `whenIdle()` or a gate event):
 
 | Test name | What it asserts |
 |---|---|
 | `the handler gives the queue the mutations of its transaction` | With the frames held, `notes.insert(row)` and then `notes.update(id, ...)`: the two stored entries have a `mutations` text whose parsed form is `[{ collection: 'notes/notes', type: 'insert', key, modified, original: {}, changes }]` and the update's with `original` (the row before) and `changes` (one field). No key starts with `$`. |
 | `after a restart the stored insert, update and delete show before any frame comes` | Bob made the notes B and C before. Connection 1: its gate releases frames until the snapshot of the query is in (B and C are in the collection), then `gate.drop()` and the gate holds every later frame, so the connection is never ready again. Alice inserts A, changes the title of B and deletes C. `faults.kill()`, `connection.close()`. Connection 2 over the same storage, with a new gate that holds every frame: the live query of all notes has A, has B with the new title (the stored update is an upsert of its `modified` row), and has no C; `gate.delivered` is empty. |
-| `after the release each restored write is applied one time and no optimistic state is left` | The same, then `gate.releaseAll()` and `await connection.queue.whenIdle()`: bob's query has A, B with the new title and no C; alice's collection equals bob's by id and title; `optimisticUpserts.size` and `optimisticDeletes.size` of alice's collection are 0; the gate's log has exactly three `write` frames. |
+| `after the release each restored write is applied one time and no optimistic state is left` | The same, then `gate.releaseAll()` and `await connection.queue.whenIdle()`: bob's query has A, B with the new title and no C; alice's collection equals bob's by id and title; no row of alice's collection has `$hasPendingWrites` true, and `collection.has(id) === collection.base.has(id)` for A, B and C; the gate's log has exactly three `write` frames. |
+| `after a restart the snapshot shows while the restored entries wait for their answers` | The same restart, with a note D that bob made before. The gate of connection 2 has `holdWrites` (the `write` frames wait on the uplink). It releases `ready` and the snapshot: D is in alice's query (the event), A, B and C still show as restored, and the collection holds no committed sync transaction back. Then the uplink is sent and `whenIdle()` resolves. |
 | `a restored write that the server refuses leaves the screen and is in the refused list` | A stored update of a note that bob deletes before the release: after `whenIdle()` the note is not in alice's query and `refused()` has one write with `not_found`. |
 | `a collection that registers after the load gets its restored entries` | Connection 2 is made; `whenIdle` is not awaited; the collection is created after `faults.untilDone('load', 1)`: its query has the restored insert. |
 | `a transaction of writeMutations over two collections is one entry, one frame, and shows again in both` | `createTransaction({ mutationFn: writeMutations(connection) })` with an insert into `authors` and one into `notes` that names the author: the store has one entry; after a restart both rows show; after the release the gate's log has one `write` frame with two ops in that order; bob's join shows the note with the author's name. |
@@ -1135,11 +1333,11 @@ Rules:
 | `an entry of a collection that the app does not register is sent and not shown` | A stored entry with a mutation of the address `notes/authors` while only `notes` is registered: `whenIdle()` resolves after the release, and bob sees the author row. |
 | `the app can change a restored row, and both writes arrive in order` | After a restart with a stored insert of A: `notes.update(A, ...)`; after the release the log has the insert's key before the update's; bob sees the new title. |
 | `an adopted entry shows in the connection that adopts it` | Two connections of alice on one storage; A inserts a note offline and is killed; B's query (frames held) gets the row. |
-| `the facts of Task 1 hold with showRestored` | `client/tests/queue-facts.test.ts` imports `showRestored` from `../src/restore.ts` in place of the probe (a small adapter in the test maps a `ProbeMutation` to a `StoredMutation`). |
+| `the facts of Task 1 hold with the overlay of restore.ts` | `client/tests/restore-probe.ts` is deleted. `client/tests/overlay-kit.ts` gets the four names that the facts files import (`showOverlay`, `dropOverlay`, `refuseOverlay`, `restoreProbe`) as small adapters over `showQueued`, `dropShown` and `refuseShown` of `../src/restore.ts`, with a `QueueLink` of the test whose `shown()` counts. The place `scope: 'default'` of fact O5 stays a tool of the test (it is the case that the product does not have). The five facts files import from `overlay-kit.ts`. All 47 facts tests pass with no other change. |
 
-- [ ] **Step 2: Run** `BURI sh -c 'cd client && pnpm exec vitest run tests/queue-restore.test.ts'`. Expected: FAIL in the first test: the stored `mutations` text is `[]`.
-- [ ] **Step 3: Implement. Run again**, then the whole client suite and the React Native run.
-- [ ] **Step 4: All checks. Commit** `feat(client): a stored change shows again after a restart; writeMutations sends a transaction as one entry`.
+- [ ] **Step 2: Run** `BURI sh -c 'cd client && pnpm exec vitest run tests/queue-overlay.test.ts tests/queue-restore.test.ts'`. Expected after Step 0 and before the rest of the code: `queue-overlay.test.ts`: the test of Step 0 passes; `one transaction of writeMutations ...` fails (`writeMutations` is not exported); `a collection with an entry that waits is not cleaned up ...` fails at `ready` (`cleaned-up`) if Step 0 left the subscription out. `queue-restore.test.ts`: FAIL in `after a restart the stored insert, update and delete show before any frame comes` (the query has no row: no restorer).
+- [ ] **Step 3: Implement. Run again**, then the five facts files (`BURI sh -c 'cd client && pnpm exec vitest run tests/queue-facts.test.ts tests/hold-facts.test.ts tests/overlay-facts.test.ts tests/overlay-options-facts.test.ts tests/overlay-adapter-facts.test.ts'`: 47 pass, through `restore.ts`), then the whole client suite and the React Native run. The tests of 2a pass unchanged: with no queue the handler did not change.
+- [ ] **Step 4: All checks. Commit** `feat(client): a queued change stays on the screen as an overlay, live and after a restart; writeMutations sends a transaction as one entry`.
 
 ### Task 16: The property test (the core proof)
 
@@ -1172,14 +1370,17 @@ The model and the run:
 - At the end of a run: every gate releases; `await Promise.all([alice.queue.whenIdle(), bob.queue.whenIdle()])`. Then:
   1. The server's rows (a new client of each user, no queue, a snapshot) equal the union of the two models' rows.
   2. For each client: the ops texts of `refused()` (a multiset) equal the ops texts of the entries that the model refuses, and no key is two times in the list. In the gate logs of all sockets of the client, every `writeResult` with `ok: true` of one key has the same `seq`; each key with an `ok` is the key of a `write` frame whose ops text is an accepted entry of the model; and each accepted entry of the model has exactly one such key.
-  3. Each client's collection, by id and title, equals the new client's collection, and its `optimisticUpserts` and `optimisticDeletes` are empty.
+  3. Each client's collection, by id and title, equals the new client's collection, and it has no optimistic state: no row has `$hasPendingWrites` true, and for each id of the two pools `collection.has(id) === collection.base.has(id)`.
   4. Each `memoryQueue()` has no entry (a new store of a new owner loads none).
-- 40 seeds, 30 steps each. One more test, `the runs made refusals, lost answers, client restarts and server restarts with a new id`: the counts over all seeds are each above 0.
+- **Invariant 5, after each step** (the hold of fact S1.0 never lasts longer than a storage step): for each client, when `transaction.when('settled')` of each write that the step made has settled (then no transaction of the app persists: only a storage step keeps one in that state), `collection._state.pendingSyncedTransactions.some(t => t.committed)` is false for the client's collection. The run counts the checks that it made while `status().entries > 0` for that client (`checksWithEntries`).
+- The write step makes each write through the collection (`notes.insert`, `update`, `delete`), and the test awaits `transaction.when('settled')` of each (it settles at "stored"); a write that a `stopAt` of the storage kills rejects, and the model knows it. The model takes the server's answer of an entry from `refused()` and the gate log, as before, not from the transaction.
+- 40 seeds, 30 steps each. One more test, `the runs made refusals, lost answers, client restarts, server restarts with a new id, and checks of the hold while entries waited`: the counts over all seeds are each above 0, also `checksWithEntries`.
 - A meta-test, `a planted defect fails the property`: a storage wrapper that gives each loaded entry a new key (the defect "a new key after a restart") makes check 1 or 2 fail for a fixed seed; the test asserts that the run throws.
+- A second meta-test, `a transaction that persists until the answer fails invariant 5`: for a fixed seed whose run has a `hold` step with an entry that waits, the client's collection is made with `createCollection({ ...ferrobaseCollection(options), onInsert: wait, onUpdate: wait, onDelete: wait })`, where `wait` sends the ops with `connection.write(ops)` and returns that promise (the handler of the first design); the test asserts that the run throws at invariant 5.
 - A failing seed writes its frame log to `client/.vitest/queue-property-<seed>.txt`. Add that pattern to the artifact paths of the `client` and `react-native` jobs of `.github/workflows/ci.yml`.
 
 - [ ] **Step 1: Write** `restartWithNewId` and the test file.
-- [ ] **Step 2: Run** `BURI sh -c 'cd client && pnpm exec vitest run tests/queue-property.test.ts'`. Expected: the 40 seeds pass, the count test passes, the meta-test passes. A failing seed is a defect of Tasks 10 to 15: fix it at its cause in that task's file, add a unit test of the exact case to that task's test file, and record the seed. Do not change the generator to avoid the seed.
+- [ ] **Step 2: Run** `BURI sh -c 'cd client && pnpm exec vitest run tests/queue-property.test.ts'`. Expected: the 40 seeds pass, the count test passes, the two meta-tests pass. A failing seed is a defect of Tasks 10 to 15: fix it at its cause in that task's file, add a unit test of the exact case to that task's test file, and record the seed. Do not change the generator to avoid the seed.
 - [ ] **Step 3: All checks**, with `BURI cargo test --workspace`. **Commit** `test(client): the property of the offline queue against the real server`.
 
 **PR group D ends here.**
@@ -1191,9 +1392,9 @@ The model and the run:
 - Modify: `client/src/index.ts`, `client/package.json` (`"./sqlite-queue": "./src/sqlite-queue.ts"` in `exports`), `client/vitest.config.ts` (`typecheck.include` gets the new file), `client/src/connection.ts` (the doc comment of `ConnectOptions.queue` loses "Not public yet")
 
 **Interfaces:**
-- Produces, from `@ferrobase/client`: `indexedDbQueue`, `memoryQueue`, `writeMutations`, the constants `MAX_QUEUE_ENTRIES`, `MAX_QUEUE_BYTES`, `MAX_REFUSED`, `EXPIRY_MARGIN_MS`, `TRANSIENT_RETRY_DELAYS_MS`, `STALLED_AFTER`, `QUEUE_FORMAT`, and the types `WriteQueue`, `QueueStatus`, `RefusedWrite`, `QueueStorage`, `QueueStore`, `QueueScope`, `NewEntry`, `StoredEntry`, `StoredLimits`, `StoredMutation`, `QueueNotice`. From `@ferrobase/client/sqlite-queue`: `sqliteQueue`, `sqlQueue`, and the types `SqlDriver`, `SqlDatabase`, `SqlRunner`, `SqlValue`, `OpSqliteOpen`. `FerrobaseError`'s doc comment lists the client codes `queue_full`, `queue_storage`, `signed_out`, `discarded`, `closed`, `discard_refused`, `queue_unavailable`, `queue_format`, `queue_purged`.
+- Produces, from `@ferrobase/client`: `indexedDbQueue`, `memoryQueue`, `writeMutations`, the constants `MAX_QUEUE_ENTRIES`, `MAX_QUEUE_BYTES`, `MAX_REFUSED`, `EXPIRY_MARGIN_MS`, `TRANSIENT_RETRY_DELAYS_MS`, `STALLED_AFTER`, `QUEUE_FORMAT`, and the types `WriteQueue`, `QueueStatus`, `RefusedWrite`, `QueueStorage`, `QueueStore`, `QueueScope`, `NewEntry`, `StoredEntry`, `StoredLimits`, `StoredMutation`, `QueueNotice`. From `@ferrobase/client/sqlite-queue`: `sqliteQueue`, `sqlQueue`, and the types `SqlDriver`, `SqlDatabase`, `SqlRunner`, `SqlValue`, `OpSqliteOpen`. Not exported: `queueLinkOf`, `QueueLink`, `QueuedWrite`, and everything of `restore.ts` (a test, `the package does not export the queue link or the overlay`, reads `Object.keys(await import('../src/index.ts'))` and asserts that it holds none of `queueLinkOf`, `showQueued`, `dropShown`, `refuseShown`, `endWith`, `createRestorer`, and that it holds `writeMutations`: in `client/tests/queue-memory.test.ts`). The doc comment of `WriteQueue` says what `transaction.when('settled')` means with a queue (stored on the device) and names `answered`. `FerrobaseError`'s doc comment lists the client codes `queue_full`, `queue_storage`, `signed_out`, `discarded`, `closed`, `discard_refused`, `queue_unavailable`, `queue_format`, `queue_purged`.
 
-- [ ] **Step 1: Tests** in `client/tests/queue-types.test.ts` (`expectTypeOf`; checked by tsc): `connect({ url, userId, queue: indexedDbQueue() }).queue` is `WriteQueue | undefined`; `status()` is `QueueStatus`; `status` and `subscribe` fit `useSyncExternalStore`'s two parameters (`(onChange: () => void) => () => void` and `() => QueueStatus`); `refused()` is `Promise<RefusedWrite[]>`; `signOut` is `(() => Promise<void>) | undefined`; `sqliteQueue` takes a function of the form of row S4.0; an object with only `open` is a `QueueStorage`. And one run-time test in `client/tests/queue-memory.test.ts`: `the package's main entry needs no browser global and no SQLite` (`await import('../src/index.ts')` in the Node suite and in the React Native run).
+- [ ] **Step 1: Tests** in `client/tests/queue-types.test.ts` (`expectTypeOf`; checked by tsc): `connect({ url, userId, queue: indexedDbQueue() }).queue` is `WriteQueue | undefined`; `status()` is `QueueStatus`; `answered` is `(transaction: object) => Promise<void>` and takes the result of `notes.insert(row)` and of `createTransaction(...)`; `writeMutations(connection)` is assignable to the `mutationFn` of `createTransaction`; `status` and `subscribe` fit `useSyncExternalStore`'s two parameters (`(onChange: () => void) => () => void` and `() => QueueStatus`); `refused()` is `Promise<RefusedWrite[]>`; `signOut` is `(() => Promise<void>) | undefined`; `sqliteQueue` takes a function of the form of row S4.0; an object with only `open` is a `QueueStorage`. And one run-time test in `client/tests/queue-memory.test.ts`: `the package's main entry needs no browser global and no SQLite` (`await import('../src/index.ts')` in the Node suite and in the React Native run).
 - [ ] **Step 2: Run** `pnpm exec tsc --noEmit` in `client/`. Expected: errors `Module '"../src/index.ts"' has no exported member 'indexedDbQueue'`.
 - [ ] **Step 3: Implement. All checks. Commit** `feat(client): the offline queue is public: indexedDbQueue, sqliteQueue, memoryQueue, writeMutations`.
 
@@ -1210,6 +1411,8 @@ The model and the run:
 // e2e/proxy.ts: Proxy gets
     /** New WebSocket connections wait until `release`; other new connections go through (a reload still loads the page). The proxy reads the head of each new connection up to the empty line and looks for an `Upgrade: websocket` header. */
     holdSockets(): void
+    /** The bytes that the browser sends on each open connection of the proxy wait until `release`; the bytes of the server still go to the browser. So a `write` frame does not reach the server, and the changes of other users still reach the page. */
+    holdUplink(): void
 ```
 
 - `example/lib/db.ts`: `connect({ url: wsUrl, userId, queue: indexedDbQueue() })`.
@@ -1221,7 +1424,7 @@ The model and the run:
   - A `Pressable` `testID="sign-out"` that calls `connection.signOut()` and then shows `<Text testID="signed-out">signed out</Text>`.
   - The list of notes shows its rows also before the first load ends (the rows of the queue are there with no server). Read the render: if the rows are hidden until `isReady`, show them when `notes.length > 0` too. `notes-count` keeps its rule.
 
-- [ ] **Step 1: The proxy.** A test first, in `e2e/facts.spec.ts` (it has the proxy's tests): `holdSockets holds a WebSocket and lets a page load`: with `holdSockets()`, `page.goto` through the proxy loads the document (the `load` event), and the page's `websocket` event comes with no `framereceived`; after `release()` a frame comes. Expected before the change: a type error, `holdSockets` does not exist.
+- [ ] **Step 1: The proxy.** A test first, in `e2e/facts.spec.ts` (it has the proxy's tests): `holdSockets holds a WebSocket and lets a page load`: with `holdSockets()`, `page.goto` through the proxy loads the document (the `load` event), and the page's `websocket` event comes with no `framereceived`; after `release()` a frame comes. Expected before the change: a type error, `holdSockets` does not exist. And `holdUplink holds what the page sends and lets the server's frames through`: a page with an open socket; `holdUplink()`; a second page (not through the proxy) adds a note; the first page's socket gets a `framereceived` with that note's title (the event); the first page adds a note: the second page does not get its title before `release()` (the wait is a third note that the second page adds and sees, with the first page's title absent then), and gets it after. Expected before the change: a type error, `holdUplink` does not exist.
 - [ ] **Step 2: `e2e/offline.spec.ts`.** The helpers `open`, `add`, `rowWithTitle`, `titles` have the form of `reconnect.spec.ts` (copy them; the page's sockets and errors are recorded the same way), with one change: `open` takes `{ wait: 'count' | 'none' }`, because a page that starts offline never shows `notes-count`. Each test uses titles with `test.info().testId`. `afterEach` asserts `errors` empty for each page. "Alice goes offline": `proxy.holdSockets(); proxy.cut()` and the wait for the close of her socket. "The release": `proxy.release()`.
 
 | # | Test name | What it asserts |
@@ -1234,9 +1437,10 @@ The model and the run:
 | 6 | `a tab that closes with unsent notes: the other tab shows them and sends them` | Two pages of alice in one context, both through the proxy, both offline. Tab A adds two notes and closes. Tab B shows both titles and `queue-entries` 2; release; bob sees each one time; tab B's socket sent the two keys. |
 | 7 | `sign-out deletes the queue of the origin` | Offline, one add; `sign-out`; `signed-out` is visible; `page.evaluate(() => indexedDB.databases())` has no name that starts with `ferrobase-queue-`; release; bob never gets the title: the wait is a second note that carol adds after the release and bob sees, and the first title is not in bob's list then. |
 | 8 | `queue-mode shows persistent` | The mode of a normal page. |
+| 9 | `a change of another user shows while an own change waits for its answer` | Alice (through the proxy) and bob have note X of alice. `proxy.holdUplink()`. Alice toggles X: her row has the label "Make public" and `queue-entries` shows 1. Bob adds note Y. Y is visible in alice's list (Playwright's `expect(locator)` is the wait) while `queue-entries` still shows 1 and X still has the label "Make public". `proxy.release()`: `queue-entries` shows 0, and bob's row of X has the private state. Before 2c's overlay this test fails at Y: alice's list takes no frame of the server while her write has no answer. |
 
 - [ ] **Step 3: Run** `BURI sh -c 'cd e2e && FERROBASE_E2E_PORT=4320 pnpm exec playwright test offline.spec.ts'`. Expected: FAIL in each test at `queue-entries` (the element does not exist).
-- [ ] **Step 4: Implement** the proxy mode and the example. `pnpm exec tsc --noEmit` in `example/` and `e2e/`. Run again: 8 pass. Then the whole browser suite and the prebuilt run (`BURI sh -c 'cd e2e && FERROBASE_E2E_PORT=4320 pnpm exec playwright test -c playwright.prebuilt.config.ts'`): the tests of 2a still pass with the queue on in the example. A test of `reconnect.spec.ts` that expects `unknown_outcome` or `offline` for a write of the page after 60 s now sees a queued write: change that test to the new behaviour and say so in the report with the test's name; do not delete it.
+- [ ] **Step 4: Implement** the proxy mode and the example. `pnpm exec tsc --noEmit` in `example/` and `e2e/`. Run again: 9 pass. The example's write code must not read a refusal of the server from `when('settled')` or from a `catch` around a collection write: with the queue on, such code never runs for a refusal (spec decision 28). Read `example/app/index.tsx` for it (`grep -n "when('settled')\|isPersisted\|catch" /Users/nas/code/ferrobase-2c/example/app/index.tsx`); a place that shows a write error of the server moves to the refused list of `useQueue()`. Say in the report which places changed. Then the whole browser suite and the prebuilt run (`BURI sh -c 'cd e2e && FERROBASE_E2E_PORT=4320 pnpm exec playwright test -c playwright.prebuilt.config.ts'`): the tests of 2a still pass with the queue on in the example. A test of `reconnect.spec.ts` that expects `unknown_outcome` or `offline` for a write of the page after 60 s now sees a queued write: change that test to the new behaviour and say so in the report with the test's name; do not delete it.
 - [ ] **Step 5: All checks**, with `BURI cargo test --workspace` (the build tests read `example/`). **Commit** `feat(example): the offline queue in the example app, and its browser tests`.
 
 ### Task 19: Spike S4, part 2: the queue on a device
@@ -1276,8 +1480,8 @@ Proved when the last line is `ios: <n> checks ok, 0 failed` and `e2e-native/out/
 **Files:**
 - Modify: `README.md`, `docs/specs/2026-12-07-sync-2c-offline-design.md`, `docs/specs/2026-11-30-ferrobase-design.md`
 
-- [ ] **Step 1: README.** A new section "Offline writes" after "Reconnect", in task order: how to turn the queue on (web, native, tests); what changes for a write (no wait limit; the form of an app that closes its form at once); `connection.queue` (`status` with `useSyncExternalStore`, `refused`, `onRefused`, `dismiss`, `discard`, `whenIdle`) with one short example each; `writeMutations`; `signOut` and the change of user; the table of the server's answers (spec section 9) in short form; the codes (`queue_full`, `queue_storage`, `signed_out`, `discarded`, `closed`, `discard_refused`, `queue_unavailable`, `queue_format`, `queue_purged`, and `unknown_outcome` for an old sent entry); tabs; `navigator.storage.persist()` and when to call it; the known limits of spec section 16, each as one line; restoration needs `createFerrobaseCollection`. "Reconnect": the last bullet says that it holds with no queue. "Sync errors" and "Limits and flags": the new constants. "Layout" and "Documents": the new files and the spec. "Native e2e (local)": the flows `sqlite` and `queue` and the new counts of a whole run.
-- [ ] **Step 2: The spec.** Status: "built", with a section "Changes made during the build" that lists each ruling of this plan that the build changed, and the facts file's results for facts 11, 13, 14, 16 to 20 and 22 in the table of section 5.
+- [ ] **Step 1: README.** A new section "Offline writes" after "Reconnect", in task order: how to turn the queue on (web, native, tests); what changes for a write (the transaction of a collection write settles when the entry is stored on the device, so a form closes at once; a refusal of the server does not reject it and comes through `onRefused` and `refused()`; `answered(transaction)` for code that needs the answer of one write; a direct `connection.write` settles with the answer; no wait limit; the lists take the data of the server while a change waits; `$hasPendingWrites` marks a row with a change that waits); a short part "Without a queue" that says what stays as in 2a (a write with no answer holds the data of the server for its collections for at most 60 s); `connection.queue` (`status` with `useSyncExternalStore`, `refused`, `onRefused`, `dismiss`, `discard`, `answered`, `whenIdle`) with one short example each; `writeMutations` (and why a mutation function that returns `connection.write(ops)` must not be used with a queue: its transaction persists until the answer); `signOut` and the change of user; the table of the server's answers (spec section 9) in short form; the codes (`queue_full`, `queue_storage`, `signed_out`, `discarded`, `closed`, `discard_refused`, `queue_unavailable`, `queue_format`, `queue_purged`, and `unknown_outcome` for an old sent entry); tabs; `navigator.storage.persist()` and when to call it; the known limits of spec section 16, each as one line; restoration needs `createFerrobaseCollection`. "Reconnect": the last bullet says that it holds with no queue. "Sync errors" and "Limits and flags": the new constants. "Layout" and "Documents": the new files and the spec. "Native e2e (local)": the flows `sqlite` and `queue` and the new counts of a whole run.
+- [ ] **Step 2: The spec.** Status: "built", with a section "Changes made during the build" that lists each ruling of this plan that the build changed, and the facts file's results for facts 13, 14, 16 to 20 and 23 in the table of section 5 (facts 11, 11a to 11d and 22 have their results already). The rulings 24 and 28 to 32 of section 17 keep the mark `Ruling` unless the owner has decided them; an owner decision is written in the row.
 - [ ] **Step 3: The parent design**, section 5: the sentence that names `@tanstack/offline-transactions` becomes "The offline write queue is a part of the client (part 2c)", with a link to the spec. Only when the owner has answered question 1 with yes; else leave it and say so in the report.
 - [ ] **Step 4:** `BURI sh -c 'cd client && pnpm exec vitest run tests/readme-rules.test.ts'` and `BURI cargo test -p ferrobase --test readme`. All checks. **Commit** `docs: offline writes in the README; the 2c spec is built`.
 
