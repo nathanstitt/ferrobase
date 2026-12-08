@@ -12,6 +12,8 @@
 
 **Facts file:** `docs/plans/2026-12-07-data-core-1d-fts-facts.md`. Task 1 makes it. Each spike task writes its answer there.
 
+**State of the spikes (2026-12-07):** N2 is false (Task 2). The budget is set: rulings D and E below, spec section 8.7. So Task 14 may start after the spikes (Tasks 1 to 5); it no longer waits for the owner's answer on N2.
+
 ## Owner decisions that this plan assumes
 
 The owner has not answered the `Owner` rows of section 17. The plan uses the recommendation of the spec for each. If the owner decides otherwise, these tasks change:
@@ -23,16 +25,18 @@ The owner has not answered the `Owner` rows of section 17. The plan uses the rec
 | 3 | Terms, quoted phrases, `-term`, an optional prefix; every text is valid; no `OR` | The FTS5 query language, or more operators | 6 (the reading), 7 (the MATCH text), 15 (the model), 20 (`hasTerm`), the fixture `search-texts.json` |
 | 4 | No relevance rank and no count of matches | A rank from the row alone, in one small crate with unsafe code | New tasks (the crate, an order term, a wire member); 14, 17, 20 and 23 get additions; no task is removed |
 | 5 | A field with a read rule is refused in an index | One index query for each set of visible fields | 12 and 13 (the refusal goes), 14 to 16 (the SQL and the proof), 18 |
-| 6 | The time of a search can tell how common a word is; it is in the README | Pad or bound the time | 14 (a bound in the statement), 23; Task 2 gives the numbers |
+| 6 | The time of a search can tell how common a word is; it is in the README. The budget of ruling D tells it as one bit (`too_many_rows` for a word in more than about 200 000 rows) | Pad or bound the time | 14 (a bound in the statement; the budget of ruling D is a bound in operations, not in time), 23; Task 2 gave the numbers |
 | 7 | `ferrobaseSearch`: a read-only collection of rows with `utils.search(text)` | A collection of hit ids that the app joins | 19, 20, 22 |
 
-Three rulings of this plan have no row in section 17. The owner can veto each:
+These rulings of the plan and of its controller are not `Owner` rows of section 17. The owner can veto each:
 
 | # | Ruling of the plan | Why | Tasks that change on a veto |
 |---|---|---|---|
-| A | Fact N2 is "false" when one of its six cases needs more than 1000 ms for the two statements of the snapshot (the median of 5 runs, release build, the Linux machine) | The spec says "acceptable" and gives no number | 2 (the criterion); then 14 and 17 get the step budget of section 4.2 |
+| A | Replaced by D. (It was: fact N2 is "false" when a case needs more than 1000 ms. Task 2 used it: N2 is false, 1462 to 1506 ms for a word in 50 % of 1 000 000 rows.) | A number in milliseconds depends on the machine; the budget is in operations | — |
 | B | Part 1d has no call of `SearchEngine::index`. The trait has the method; `Fts5Engine::index` does nothing | A call needs an engine handle in `Options` and the `Change` values before the commit (`to_changes` makes them after it, `database.rs:1556`). Both are edits of `write_batch` and `writer_loop`, which the branch `js-runtime-3a` changes. No test of section 16 can see a call of a method that does nothing | 7; a new task adds `Options::search_engine`, the call in `write_batch` and a test with a recording engine |
 | C | Fact N5 has no spike | The spec says that nothing depends on it | A new spike task |
+| D | Part 1d ships the form of spec 8.4 only, with a budget of 5 000 000 progress-handler operations for each answer of a search and `too_many_rows` with `"limit": "search"` above it (spec 8.7, decisions 31 and 32). The choice of an index walk (a bounded probe, a walk with `INDEXED BY` under its own budget, then the 8.4 form) is a later improvement | A count that does not depend on machine speed; the 8.4 form is correct for every case. The walk needs a choice on the server and a bare window range, which changes the window code that part 2a shares | 14, 15 (the budget); 17, 18 (the setting, the limit name); 20 and 23 (the client and the README text); a veto to build the walk adds new tasks after 15 |
+| E | The default `limit` of `ferrobaseSearch` is 50 (was 100) | 50 rows fill a screen; a later walk costs more for a larger limit | 20 (`DEFAULT_SEARCH_LIMIT`, the test of the defaults) |
 
 ## Global Constraints
 
@@ -49,7 +53,7 @@ Three rulings of this plan have no row in section 17. The owner can veto each:
 - **No backward compatibility:** nothing is live. The binary reads `formatVersion` 5 only and serves protocol 6 only. No reader of an older form stays.
 - **Privacy:** an error message, a log line, a span field and a `Debug` output hold no search text and no row value. They hold ids, names, counts and codes.
 - **FTS5 words** (` MATCH `, `fts5(`, `tokenize=`, `snippet(`) are only in `crates/ferrobase-data/src/search/fts5.rs`. Task 7 has the test.
-- **Exact values:** `MAX_SEARCH_FIELDS` 8; `MAX_SEARCH_TEXT_BYTES` 256; `MAX_SEARCH_TERMS` 16; `MIN_PREFIX_CHARS` 2; `MAX_SNIPPETS` 2; `MAX_SNIPPET_TOKENS` 64; `MAX_SEARCH_SUBSCRIPTIONS` 8 for each connection; `PROTOCOL_VERSION` 6 and `MIN_PROTOCOL_VERSION` 6; `FORMAT_VERSION` 5; `MAX_LIMIT` 1000 (exists); the default limit of the client 100; the system column `_doc`; the index name `_<table>:fts`; the trigger names `_<table>:fts_ai`, `_<table>:fts_ad`, `_<table>:fts_au`; the snippet marks U+0001 and U+0002 and the ellipsis `…`.
+- **Exact values:** `MAX_SEARCH_FIELDS` 8; `MAX_SEARCH_TEXT_BYTES` 256; `MAX_SEARCH_TERMS` 16; `MIN_PREFIX_CHARS` 2; `MAX_SNIPPETS` 2; `MAX_SNIPPET_TOKENS` 64; `MAX_SEARCH_SUBSCRIPTIONS` 8 for each connection; `PROTOCOL_VERSION` 6 and `MIN_PROTOCOL_VERSION` 6; `FORMAT_VERSION` 5; `MAX_LIMIT` 1000 (exists); the default limit of the client 50 (`DEFAULT_SEARCH_LIMIT`); `MAX_SEARCH_OPS` 5 000 000 and `SEARCH_OPS_INTERVAL` 1000 (progress-handler operations); the limit name `search` of `too_many_rows`; the system column `_doc`; the index name `_<table>:fts`; the trigger names `_<table>:fts_ai`, `_<table>:fts_ad`, `_<table>:fts_au`; the snippet marks U+0001 and U+0002 and the ellipsis `…`.
 - **Documents and comments:** ASD-STE100 Simplified Technical English. A commit message and tracked text hold no mention of an AI tool and no attribution line.
 - **Commits:** one or more for each task, a conventional prefix, explicit paths (`git -C /Users/nas/code/ferrobase-1d add <paths>`). An agent does not push.
 - **Edits of `crates/ferrobase-data/src/database.rs` stay small and local** (the list is below). A task that needs another edit of that file stops and reports.
@@ -159,9 +163,10 @@ One row for each pair of tasks that share a file or an interface, and one row fo
 | 12, 20 | `SearchFieldsOf<C>` | 12 defines it. 20 uses it for `fields` and `snippets` | No conflict |
 | 13, 17, 22 | `FORMAT_VERSION` 5 | 13 changes the server, the core file and the fixtures. 12 changes the builder | 12 and 13 are in one PR; Task 12 runs only the builder tests |
 | 14, 15, 17 | `Database::search`, `search_window`, `search_window_ids`, `CheckedSearch` | 14 defines `search` and `checked_search`. 15 defines the two others. 17 calls the three | No conflict |
-| 14, 17 | `QueryError::InvalidSearch` | 14 defines it with the code `invalid_search`. 17 sends it | Conflict found: `search` with `keys`, `expand` or `until` is known only to the server. Ruling: `SearchError::Shape(&'static str)` carries those messages, so one code path makes the frame |
+| 14, 15, 16, 17, 18 | the budget: the parameter `budget: u64` of the three functions, `with_budget`, `MAX_SEARCH_OPS`, `SEARCH_OPS_INTERVAL` | 14 defines `with_budget`, the constants and the parameter of `search`. 15 adds the parameter to its two functions. 16 and 18 pass `MAX_SEARCH_OPS`. 17 passes `Limits::search_ops` | Ruling D. The data layer has no setting of its own (part 1d does not edit `Options`): the caller passes the budget, and the sync server owns the setting |
+| 14, 17 | `QueryError::InvalidSearch`, `QueryError::SearchBudget` | 14 defines them with the codes `invalid_search` and `too_many_rows`. 17 sends them; `query_limit` gives `Limit::Search` for `SearchBudget` | Conflict found: `search` with `keys`, `expand` or `until` is known only to the server. Ruling: `SearchError::Shape(&'static str)` carries those messages, so one code path makes the frame |
 | 17, 18 | `test_support.rs` | 17: `Client::sub_search`. 18: `SearchHeld`, the model client | Each adds helpers. No conflict |
-| 17, 19, 20 | the wire: `sub.search`, `_snippets`, `PROTOCOL_VERSION` 6 | 17: the server, and in `client/src/protocol.ts` the version, the types and the code `invalid_search`. 19: `SubscriptionQuery.search`. 20: the adapter | Conflict found: the connection sends `until` in place of `limit` on a later `sub`, and a `sub` with `search` cannot have `until`. Ruling: Task 19 keeps `limit` and sends no `since` and no `until` for a search |
+| 17, 19, 20 | the wire: `sub.search`, `_snippets`, `ignored`, the limit name `search`, `PROTOCOL_VERSION` 6 | 17: the server, and in `client/src/protocol.ts` the version, the types, the code `invalid_search` and the limit `search`. 19: `SubscriptionQuery.search`. 20: the adapter, which does not split or send again a `sub` refused with the limit `search` | Conflict found: the connection sends `until` in place of `limit` on a later `sub`, and a `sub` with `search` cannot have `until`. Ruling: Task 19 keeps `limit` and sends no `since` and no `until` for a search |
 | 5, 20 | the answer of N4 | 5 writes it. 20 builds `utils.search` on it | If N4 is false, Task 20 stops until the owner answers |
 | 21, 22, 23 | the README and the example | 21: the command. 22: the example. 23 writes the text | No conflict |
 
@@ -170,7 +175,7 @@ One row for each pair of tasks that share a file or an interface, and one row fo
 | Task | Its tests against its code | Conflict and ruling |
 |---|---|---|
 | 1 | Each fact is an assertion on the bundled SQLite | Conflict found: F7's probe result (`VACUUM` kept the rowids) is not a promise. Ruling: the test prints it and asserts only the documented part |
-| 2 | An `#[ignore]` test that prints; no assertion on a time | — |
+| 2 | An `#[ignore]` test that prints; no assertion on a time. The follow-up added a second `#[ignore]` test (the forms that can stop early) | — |
 | 3 | The pragma test fails before the edit (reads 0) | Conflict found: a test of "nothing else changes" cannot be written. Ruling: the proof is the whole workspace suite, plus the fixed tests of `REPLACE` |
 | 4 | The fixed tests fail first with "needs a decision" for `_doc` | — |
 | 5 | The test asserts the states that TanStack DB shows | — |
@@ -182,7 +187,7 @@ One row for each pair of tasks that share a file or an interface, and one row fo
 | 11 | `integrity-check` after each batch; the counts of each kind of write above zero | — |
 | 12 | Compiled output and type tests | — |
 | 13 | Each refusal names the collection and the field | Conflict found: "search on a core collection from a package" has no input: a compiled schema of a package cannot name a core collection. Ruling: Task 8's runner test covers it (a package migration that adds search objects to a core table fails); the spec is corrected |
-| 14 | Fixed tests of the snapshot and of snippets | — |
+| 14 | Fixed tests of the snapshot and of snippets; the budget tests assert on the count of operations | Conflict found: "a search reads at most the budget" cannot be timed (no assertion on time). Ruling: `SearchBudget` carries the count, and the unit tests of `with_budget` read the count of each statement |
 | 15 | The model decides each row; both forms equal it | Conflict found: the model splits at spaces, and FTS5 with `words` splits at each character that is not a letter or a digit. Ruling: the alphabet of the model's words is `a` to `f` only |
 | 16 | The rows of a search equal the rows of `Database::query` kept by the model | — |
 | 17 | Protocol tests wait on frames | — |
@@ -274,8 +279,8 @@ SELECT r."id", r."title", r."body", r."_version" FROM "t" AS r WHERE ((r."owner"
 
   For each case the test runs the pair 5 times and prints the median of `Instant::elapsed` for the pair, the number of rows, the virtual-machine steps of each statement, and `EXPLAIN QUERY PLAN` of each. It also prints the time of the id query (the `EXISTS` form with `r."id" IN (?, ?, ?)`). It asserts only that each statement gives at least one row (a statement that reads nothing is not a measurement).
 - [ ] **Step 3: Run.** `BR cargo test --release -p ferrobase-data --test fts_measure -- --ignored --nocapture`. Expected: `test result: ok. 1 passed`, with 6 blocks of numbers.
-- [ ] **Step 4: Write the answer.** Copy the 6 blocks into the facts file under "N2". Write "N2: true" when each median is at most 1000 ms (ruling A of this plan), else "N2: false".
-- [ ] **Step 5: STOP if N2 is false.** Report the numbers to the owner and do not start Task 14. The spec's path for "false" is a step budget on the snapshot statement (SQLite's progress handler) and the answer `too_many_rows` with the message "narrow the search"; the owner decides the budget, and Tasks 14 and 17 get it.
+- [x] **Step 4: Write the answer.** Copy the 6 blocks into the facts file under "N2". (Done: "N2: false". The criterion of 1000 ms that this step used is replaced by ruling D, a budget in operations.)
+- [x] **Step 5: STOP if N2 is false.** (Done. A follow-up measurement compared other forms; the budget is set by ruling D and spec 8.7, and Tasks 14, 15, 17, 18, 20 and 23 carry it. Task 14 may start.)
 - [ ] **Step 6: Checks and commit.** `test(data): the time of a search snapshot on one million rows, as a measurement`.
 
 ---
@@ -808,10 +813,10 @@ impl SearchIndex {
 
 **Files:**
 - Create: `crates/ferrobase-data/src/database/search_read.rs`, `crates/ferrobase-data/tests/search_query.rs`
-- Modify: `crates/ferrobase-data/src/database.rs` (`mod search_read;`, `QueryError::InvalidSearch`, its arm in `code`), `search.rs`, `lib.rs`
+- Modify: `crates/ferrobase-data/src/database.rs` (`mod search_read;`, `QueryError::InvalidSearch` and `QueryError::SearchBudget`, their arms in `code`), `search.rs`, `lib.rs`
 
 **Interfaces:**
-- Consumes: `read_text`, `SearchError` (Task 6); `engine().condition`, `engine().snippet`, `Scope` (Task 7); `Collection.search` (Task 13); the private items of `database.rs` in the list near the top of this plan; `OrderedSnapshot`, `WindowEnd`, `Extent`, `effective_filter`; `search_fixture` (Task 11).
+- Consumes: `read_text`, `SearchError` (Task 6); `engine().condition`, `engine().snippet`, `Scope` (Task 7); `Collection.search` (Task 13); the private items of `database.rs` in the list near the top of this plan; `OrderedSnapshot`, `WindowEnd`, `Extent`, `effective_filter`; `search_fixture` (Task 11); the budget of spec section 8.7 (Task 2, the facts file).
 - Produces:
 
 ```rust
@@ -840,13 +845,20 @@ impl Collection {
     /// `DuplicateField` for `fields`; `TooManySnippets`, `UnknownField`, `DuplicateField`, `SnippetTokens` for `snippets`.
     pub fn checked_search(&self, name: &CollectionName, spec: &SearchSpec) -> Result<CheckedSearch, SearchError>;
 }
+/// The budget of one answer of a search (spec section 8.7), in operations of SQLite's progress handler.
+pub const MAX_SEARCH_OPS: u64 = 5_000_000;
+/// The progress handler runs after each this many operations. An answer reads at most its budget plus this.
+pub const SEARCH_OPS_INTERVAL: u64 = 1_000;
 // ferrobase-data::database
 QueryError::InvalidSearch(SearchError)       // #[error("invalid search: {0}")]; code "invalid_search"
+/// A search passed its budget (spec 8.7). `ops` is the count when the handler stopped it.
+QueryError::SearchBudget { budget: u64, ops: u64 }   // #[error("the search reads too many rows; narrow the search")]; code "too_many_rows"
 impl Database {   // in database/search_read.rs
-    /// The window of a search (spec sections 8.4 and 8.5): the rows that `user` may read, that match `filter` and that match `search`,
-    /// in the order of `order` then `id`, from the start through the first-term value of the `limit`-th row, ties included.
+    /// The window of a search (spec sections 8.4, 8.5 and 8.7): the rows that `user` may read, that match `filter` and that match `search`,
+    /// in the order of `order` then `id`, from the start through the first-term value of the `limit`-th row, ties included. The two
+    /// statements together read at most `budget` operations (plus one interval), else `QueryError::SearchBudget`.
     pub fn search(&self, user: &User, collection: &CollectionName, filter: Option<&Expr>, search: &CheckedSearch,
-                  order: &[OrderTerm], limit: usize) -> Result<OrderedSnapshot, QueryError>;
+                  order: &[OrderTerm], limit: usize, budget: u64) -> Result<OrderedSnapshot, QueryError>;
 }
 ```
 
@@ -854,7 +866,7 @@ What `Database::search` does:
 1. `self.ordered_read(user, collection, filter, order, &Extent::Limit(limit))`: the checks of `query_ordered` (an unknown collection, the filter, the order, `limit` 1 to 1000 as `QueryError::InvalidOrder`).
 2. A collection whose `search` is `None`: `QueryError::InvalidSearch(SearchError::NoIndex { .. })`.
 3. `!search.has_term()`: one read transaction reads `seq`; the answer is `OrderedSnapshot { rows: vec![], seq, end: WindowEnd::Open }`. No statement names the index.
-4. Else, in one read transaction: `seq`; the end value with `end_value` over the base condition AND the `Scope::All` condition; the condition of `effective_filter(filter, order, &end)` AND the `Scope::All` condition; the rows with `search_select`, at most `MAX_SNAPSHOT_ROWS + 1`; more is `QueryError::TooManyRows`.
+4. Else, in one read transaction and under one budget (`with_budget`): `seq`; the end value with `end_value` over the base condition AND the `Scope::All` condition; the condition of `effective_filter(filter, order, &end)` AND the `Scope::All` condition; the rows with `search_select`, at most `MAX_SNAPSHOT_ROWS + 1`; more is `QueryError::TooManyRows`. A statement that the handler stops (`SQLITE_INTERRUPT`) gives `QueryError::SearchBudget { budget, ops }`; the read transaction ends as for any error.
 5. Each row is projected (`projected`). With snippets, each row then gets the key `_snippets`: `Value::Json` of an object with one key for each asked field whose snippet is not NULL; the value is the list of `split_snippet`.
 
 Private items of `search_read.rs`:
@@ -867,7 +879,13 @@ fn with_condition<'a>(condition: &Condition<'a>, extra: SearchSql) -> Condition<
 fn search_select(condition: &Condition<'_>, snippets: &[(String, SearchSql)], limit: Option<usize>) -> Result<(String, Vec<Scalar>), QueryError>;
 /// The parts of the output of the engine's snippet: plain text at the places 0, 2, 4 and hits at 1, 3, 5. It splits at U+0001 and U+0002.
 fn split_snippet(text: &str) -> Vec<String>;
+/// Runs `read` with SQLite's progress handler on `conn`: one counter for all statements of `read`, an interval of
+/// `SEARCH_OPS_INTERVAL`; the handler stops a statement when the counter passes `budget`. A guard removes the handler
+/// when it drops, also on an error or a panic. Gives the result and the operations counted.
+fn with_budget<T>(conn: &Connection, budget: u64, read: impl FnOnce(&Connection) -> Result<T, QueryError>) -> (Result<T, QueryError>, u64);
 ```
+
+The handler counts in steps of `SEARCH_OPS_INTERVAL`, so a read of fewer operations than one interval counts 0. `QueryError::SearchBudget` holds no search text: its message is the fixed text above.
 
 - [ ] **Step 1: Write the fixed tests (`search_query.rs`)**, on `notes_schema(Words)` of Task 11 with a read rule `private = false OR owner = user.id` and a field read rule on `state` (not an index field):
   - `a_search_gives_the_matching_rows_in_the_order_with_the_end_of_the_window`: 5 notes with `fox`, order `id` descending, limit 2: 2 rows, `end` is `Until(<id of the second>)`.
@@ -884,9 +902,19 @@ fn split_snippet(text: &str) -> Vec<String>;
   - `debug_of_a_request_holds_no_text`: `format!("{:?}")` of `SearchSpec` and `CheckedSearch` for the text `zebra-secret` does not hold `zebra`.
   - `a_short_trigram_term_is_ignored_and_named`: on `notes_schema(Trigram)` with the note `the fox jumps`: `fox zz` gives the note and `ignored() == ["zz"]`; `fox -ox` gives the note and `ignored() == ["ox"]`; `zz` alone gives no row, no error and `ignored() == ["zz"]`; `fox zzz` gives no row and `ignored()` is empty. On `notes_schema(Words)`, `fox zz` has `ignored()` empty.
   - `the_snapshot_and_seq_are_one_read_transaction`: a writer thread commits notes with `fox` in a loop while the test checks that the rows of each `search` (limit 1000) equal the rows of `query` at the same `seq` that hold `fox` (the method of part 1b); the loop ends on a channel message, not on a time.
+  - The other tests of this file call `search` with `MAX_SEARCH_OPS`.
+- [ ] **Step 1b: Write the budget tests (spec 8.7).** No test asserts a time; each asserts on the count of operations. The data: 4000 public notes with the word `many` and 20 with the word `few`, inserted by one `with_writer` closure.
+  - In `search_query.rs`, `a_search_under_the_budget_passes`: `few`, order `id` descending, limit 50, budget 100 000: 20 rows.
+  - `a_search_over_the_budget_is_too_many_rows`: `many`, budget 20 000: `Err(QueryError::SearchBudget { budget: 20_000, ops })` with `20_000 < ops <= 20_000 + SEARCH_OPS_INTERVAL`; `code()` is `too_many_rows`; `to_string()` is `the search reads too many rows; narrow the search` and holds no search text. The same search with `MAX_SEARCH_OPS` passes (50 rows).
+  - `a_rule_that_refuses_most_rows_does_not_let_a_search_read_past_the_budget`: 4000 private notes of Bob with `many` and one public note with `many`; Alice searches `many` with budget 20 000: `SearchBudget` with `ops <= 20_000 + SEARCH_OPS_INTERVAL`, although Alice can read one row. (The `IN` form reads every row of the word before the rule tests it.)
+  - `a_failed_search_leaves_the_reader_usable`: after `SearchBudget`, a `query` and a `search` under `MAX_SEARCH_OPS` on the same `Database` pass (the guard removed the handler, and the read transaction ended).
+  - Unit tests in `search_read.rs` (they see `with_budget` and the statements):
+    - `the_budget_counts_the_statement_pair`: with `with_budget(conn, u64::MAX, ..)`, run the end-value statement of `many` alone (its count `e`) and the rows statement alone (its count `r`); assert `e` and `r` are each 5 intervals or more. Then with the budget `b = max(e, r) + (min(e, r) / 2)`: each statement alone passes under `b`, and the pair under `b` (as `search` runs it) gives `SearchBudget`.
+    - `the_id_query_is_not_affected`: the `Scope::Ids` statement for 3 ids of `many` notes, under the budget `SEARCH_OPS_INTERVAL`: `Ok` with 3 rows, and the count is 0 (fewer operations than one interval; the measurement gave 109).
+    - `the_handler_is_removed_after_a_read`: after `with_budget` with the budget 1 on a statement that passes it, a long statement on the same connection (a `WITH RECURSIVE` count to 1 000 000) runs to its end.
 - [ ] **Step 2: Run and see them fail.** `BR cargo test -p ferrobase-data --test search_query`. Expected: a compile error, `no method named search found for struct Database`.
-- [ ] **Step 3: Write the code.** If fact N2 is false and the owner chose the step budget, this step adds it (see Task 2). Run again. Expected: all pass.
-- [ ] **Step 4: Checks and commit.** `feat(data): the snapshot of a search under the read rule, with snippets`.
+- [ ] **Step 3: Write the code.** The budget is part of it (spec 8.7). Run again. Expected: all pass, also `BR cargo test -p ferrobase-data --lib search_read`.
+- [ ] **Step 4: Checks and commit.** `feat(data): the snapshot of a search under the read rule and a budget, with snippets`.
 
 ---
 
@@ -903,18 +931,20 @@ fn split_snippet(text: &str) -> Vec<String>;
 ```rust
 impl Database {   // in database/search_read.rs
     /// The rows of a live search window, in id order: the full query of the change feed. At most `MAX_SNAPSHOT_ROWS`, else `TooManyRows`.
+    /// Under `budget` (spec 8.7), as `search`.
     pub fn search_window(&self, user: &User, collection: &CollectionName, filter: Option<&Expr>, search: &CheckedSearch,
-                         window: &Window) -> Result<Snapshot, QueryError>;
+                         window: &Window, budget: u64) -> Result<Snapshot, QueryError>;
     /// The rows among `ids` that `search_window` with the same arguments gives: the id query of the change feed. No row limit.
+    /// All chunks of ids together run under `budget`.
     pub fn search_window_ids(&self, user: &User, collection: &CollectionName, filter: Option<&Expr>, search: &CheckedSearch,
-                             window: &Window, ids: &[RowId]) -> Result<Snapshot, QueryError>;
+                             window: &Window, ids: &[RowId], budget: u64) -> Result<Snapshot, QueryError>;
 }
 // tests/support/search_model.rs
 /// True when the row matches the query, by the rules of spec section 8.2, for text whose words are letters `a` to `f` with single spaces.
 pub fn matches(fields: &BTreeMap<String, Option<String>>, index: &SearchIndex, query: &SearchQuery) -> bool;
 ```
 
-`search_window` uses `self.checked_condition(user, collection, filter, Some(window))` AND the `Scope::All` condition. `search_window_ids` uses the same condition AND the `Scope::Ids` condition AND `r."id" IN (?, ...)`, in chunks of `ID_CHUNK`, all in one read transaction, with the ids sorted and distinct. Both give the snippets as `search` does. With `!search.has_term()` both give no row and the current `seq`.
+Both run their statements inside `with_budget` (Task 14) and give `QueryError::SearchBudget` when they pass it. `search_window` uses `self.checked_condition(user, collection, filter, Some(window))` AND the `Scope::All` condition. `search_window_ids` uses the same condition AND the `Scope::Ids` condition AND `r."id" IN (?, ...)`, in chunks of `ID_CHUNK`, all in one read transaction, with the ids sorted and distinct. Both give the snippets as `search` does. With `!search.has_term()` both give no row and the current `seq`.
 
 The model: for `Words` and `English`, the tokens of a field are its text cut at spaces; a term of several words matches a field when its words are side by side in that order in the field; a prefix term matches when its last word is a prefix of the token at that place. For `Trigram`, a term matches a field when the field's text holds the term's text. A row matches when each term matches one of the searched fields and no excluded term matches a searched field. A NULL field matches nothing.
 
@@ -923,7 +953,7 @@ The model: for `Words` and `English`, the tokens of a field are its text cut at 
   - `words`: `unicode` finds a row with `Ünïcödé`; `STRASSE` does not find `Straße`; `fox` does not find `foxes`; `東京` does not find `東京都に住んでいます`; `مرحبا` finds a row with `مرحبا بالعالم`; `שלום` finds `שלום עולם`; a text of one emoji gives no row and no error.
   - `english`: `fox` finds `foxes`; `running` finds `run`.
   - `trigram`: `東京都` finds `東京都に住んでいます`; `ox ju` finds `fox jumps`; with `prefix: true` the MATCH text has no `*` and the result equals `prefix: false`; a term of 2 characters alone, beside a longer term, and as an excluded term: each assertion is the sentence of fact F25.
-- [ ] **Step 3: Write the window tests** in `search_query.rs`: `the_id_query_keeps_the_window`: a row that matches and whose first-term value is after the end of the window is absent from `search_window_ids`; a row inside is present; `an_id_that_does_not_exist_or_that_the_user_cannot_read_gives_no_row`; `the_id_query_gives_the_snippets`.
+- [ ] **Step 3: Write the window tests** in `search_query.rs` (the differential test and these use `MAX_SEARCH_OPS`, except where stated): `a_live_window_over_the_budget_is_too_many_rows`: on the data of Task 14's budget tests, `search_window` for `many` with budget 20 000 gives `SearchBudget` with `ops <= 20_000 + SEARCH_OPS_INTERVAL`, and `search_window_ids` for 3 of those ids with the budget `SEARCH_OPS_INTERVAL` gives the 3 rows; `the_id_query_keeps_the_window`: a row that matches and whose first-term value is after the end of the window is absent from `search_window_ids`; a row inside is present; `an_id_that_does_not_exist_or_that_the_user_cannot_read_gives_no_row`; `the_id_query_gives_the_snippets`.
 - [ ] **Step 4: Run and see them fail.** `BR cargo test -p ferrobase-data --test search_differential --test search_query`. Expected: a compile error, `no method named search_window_ids`.
 - [ ] **Step 5: Write the code.** Run again. Expected: all pass. A difference between a form and the model is a defect of the code or of the reading of the text, never of the test's tolerance: there is none.
 - [ ] **Step 6: Checks and commit.** `feat(data): the search of a live window and of changed ids, proved against a model`.
@@ -939,7 +969,7 @@ The model: for `Words` and `English`, the tokens of a field are its text cut at 
 - Consumes: `Database::search`, `search_window_ids` (Tasks 14 and 15); `Database::query`; `matches` (Task 15); `search_fixture` (Task 11).
 - Produces: the bullet "Rules" of section 16: the security proof. No production code.
 
-- [ ] **Step 1: Write the property test** `a_search_gives_exactly_the_readable_rows_that_match` (proptest, 500 cases). A case has: a schema `app/notes` (title, body: text, in the index; state, secret: text; private: bool; owner, project: relation) and `app/members` (project, user); a random read rule from a small set (`private = false`, `owner = user.id`, `user.role = 'admin'`, `exists(members where project = notes.project and user = user.id)`, and `or` / `and` / `not` of two of them); random field read rules on `state` and `secret` (none, `owner = user.id`, `user.role = 'admin'`); 3 users with roles; 0 to 30 notes and 0 to 10 members rows with words of `a` to `f`; a search (as in Task 15) with snippets with probability 1/2; a filter with probability 1/2 (`state = <word>`, `secret = <word>`, `private = true`). For each user, assert:
+- [ ] **Step 1: Write the property test** `a_search_gives_exactly_the_readable_rows_that_match` (proptest, 500 cases). A case has: a schema `app/notes` (title, body: text, in the index; state, secret: text; private: bool; owner, project: relation) and `app/members` (project, user); a random read rule from a small set (`private = false`, `owner = user.id`, `user.role = 'admin'`, `exists(members where project = notes.project and user = user.id)`, and `or` / `and` / `not` of two of them); random field read rules on `state` and `secret` (none, `owner = user.id`, `user.role = 'admin'`); 3 users with roles; 0 to 30 notes and 0 to 10 members rows with words of `a` to `f`; a search (as in Task 15) with snippets with probability 1/2; a filter with probability 1/2 (`state = <word>`, `secret = <word>`, `private = true`). Each call has the budget `MAX_SEARCH_OPS`; a `SearchBudget` error fails the case (30 rows cannot reach it). For each user, assert:
   1. The rows of `search` (order `id` ascending, limit 1000), with the key `_snippets` removed, equal the rows of `Database::query(user, collection, filter)` that the model keeps: the same ids and the same projected rows.
   2. For a random subset of all ids of the table, the rows of `search_window_ids` equal the same rows restricted to the subset.
   3. No row has a key other than a field of the collection, `_version` and `_snippets`; `_snippets` has only keys of index fields.
@@ -967,7 +997,9 @@ pub const MIN_PROTOCOL_VERSION: u32 = 6;
 ClientMessage::Sub { /* as before */ #[serde(default, deserialize_with = "present")] search: Option<SearchSpec> }
 // ferrobase-sync::limits
 pub const MAX_SEARCH_SUBSCRIPTIONS: usize = 8;
-pub struct Limits { /* as before */ pub search_subscriptions: usize }      // Default: MAX_SEARCH_SUBSCRIPTIONS
+pub struct Limits { /* as before */ pub search_subscriptions: usize, pub search_ops: u64 }   // Defaults: MAX_SEARCH_SUBSCRIPTIONS, MAX_SEARCH_OPS
+// ferrobase-sync::protocol: the limit that a `too_many_rows` of a search budget names (spec 8.7); serialized "search"
+Limit::Search
 // ferrobase-sync::server (private)
 struct SubRequest { /* as before */ search: Option<SearchSpec> }
 struct Subscription { /* as before */ search: Option<CheckedSearch> }      // Some: tracking is always `Queried`, `window` is always Some
@@ -982,7 +1014,8 @@ ResumeRefusal::Search          // reason "search"
 export const PROTOCOL_VERSION = 6
 export interface SnippetSpec { field: string; tokens: number }
 export interface SearchSpec { text: string; prefix?: boolean; fields?: string[]; snippets?: SnippetSpec[] }
-// ClientMessage 'sub' gains `search?: SearchSpec`; ServerErrorCode gains 'invalid_search'; the 'snapshot' message gains `ignored?: string[]`
+// ClientMessage 'sub' gains `search?: SearchSpec`; ServerErrorCode gains 'invalid_search'; the 'snapshot' message gains `ignored?: string[]`;
+// the `limit` of an 'error' gains 'search'
 ```
 
 The rules of `Connection::subscribe` for a `sub` with `search`, after the collection is found and before the filter is read, in this order:
@@ -991,7 +1024,7 @@ The rules of `Connection::subscribe` for a `sub` with `search`, after the collec
 3. `definition.checked_search(&collection, &spec)`: an error is `invalid_search` with the id.
 4. `since` is ignored: `resume_from` is `None`, and the span field `no_delta` is `ResumeRefusal::Search.reason()` when the `sub` had `since`.
 
-`answer_sub` with a search calls `database.search(user, collection, filter, &search, &terms, limit)` and gives `Answer::Snapshot` with `window: Some(Window { order: terms, end })`. The `snapshot` frame of a search gets the member `ignored` (a list of strings, `#[serde(skip_serializing_if = "Vec::is_empty")]`) from `CheckedSearch::ignored` (spec 8.2, decision 30); a `snapshot` of a `sub` with no search never has it. `finish_sub` uses `Tracking::Queried` when the collection is dependent or the `sub` has a search (`sent` from the rows with `fingerprint`, which covers `_snippets` because it is a key of the row); the limit `queried_rows` applies. In `follow`, a `Query` with a search calls `search_window` for `Requery::Full` and `search_window_ids` for `Requery::Ids`. `requery_for` does not change. The span of a `sub` gets `search = true`, `terms` and `snippets` (numbers), never the text.
+`answer_sub` with a search calls `database.search(user, collection, filter, &search, &terms, limit, limits.search_ops)` and gives `Answer::Snapshot` with `window: Some(Window { order: terms, end })`. The `snapshot` frame of a search gets the member `ignored` (a list of strings, `#[serde(skip_serializing_if = "Vec::is_empty")]`) from `CheckedSearch::ignored` (spec 8.2, decision 30); a `snapshot` of a `sub` with no search never has it. `finish_sub` uses `Tracking::Queried` when the collection is dependent or the `sub` has a search (`sent` from the rows with `fingerprint`, which covers `_snippets` because it is a key of the row); the limit `queried_rows` applies. In `follow`, a `Query` with a search calls `search_window` for `Requery::Full` and `search_window_ids` for `Requery::Ids`, each with `limits.search_ops`. `requery_for` does not change. `QueryError::SearchBudget` becomes the frame `error` with `too_many_rows`, the message of the error, the sub's id and `"limit": "search"` (`query_limit` gives `Limit::Search` for it, at a `sub` and in `follow`); in `follow` it ends the subscription, as `too_many_rows` does today. The span of a `sub` gets `search = true`, `terms` and `snippets` (numbers), never the text.
 
 - [ ] **Step 1: Write the protocol tests (`tests/search.rs`),** on a schema with `notes` (`title`, `body`: text, with search on both; `archived`, `private`: bool; `rank`: int; `owner`, `project`: relation; the read rule `private = false OR owner = user.id`), `plain` (no search) and a dependent collection `tasks` (search on `title`; the read rule has `exists` on `members`). A helper `Client::sub_search(id, address, where, search, order_by, limit)` in `test_support.rs`. Each test waits on frames.
   - `the_json_of_the_spec_parses_and_the_snapshot_has_snippets`: the `sub` of section 8.1 gets a `snapshot` whose rows have `_snippets.body` as a list, and `until`.
@@ -1010,9 +1043,11 @@ The rules of `Connection::subscribe` for a `sub` with `search`, after the collec
   - `a_text_with_no_term_gets_an_empty_snapshot_and_stays_empty`: `-fox`: the snapshot has no row; a later insert of a matching note gives the `commit` and no `change`.
   - `a_sub_with_search_and_since_on_a_resumed_connection_gets_a_snapshot`.
   - `too_many_rows_ends_a_live_search`: `Limits::queried_rows` 3 through `HubConfig`: the 4th row that enters gives `error` with `too_many_rows` and the id.
-- [ ] **Step 2: Write the client protocol tests** in `client/tests/protocol.test.ts`: `PROTOCOL_VERSION` is 6; a `snapshot` whose row has `_snippets` parses and keeps it; a `snapshot` with `ignored` parses and keeps it; an `error` with `invalid_search` parses.
+  - `a_search_over_its_budget_is_too_many_rows_with_limit_search`: `Limits::search_ops` 20 000 through `HubConfig`, 4000 public notes with `many` and 20 with `few`: the `sub` for `many` gets `error` with `too_many_rows`, the id, `"limit":"search"` and the message `the search reads too many rows; narrow the search` (no search text); the `sub` for `few` gets a `snapshot`.
+  - `a_live_search_that_passes_its_budget_ends_with_the_error`: on the dependent collection `tasks`, `Limits::search_ops` 20 000. Alice's search for `many` starts with 20 such tasks (a `snapshot`). Then 40 write batches of 100 tasks with `many` each, in a project of which Alice is not a member: each batch's id query (about 36 operations for each id) stays under the budget, and each `commit` comes with no `change`. Then a `members` row makes Alice a member: the full query reads the 4020 rows of the word and passes the budget: the next frame for the sub is `error` with `too_many_rows` and `"limit":"search"`, and a later write gives no `change` for it (the test waits for that write's `commit`, then `ping` and `pong`).
+- [ ] **Step 2: Write the client protocol tests** in `client/tests/protocol.test.ts`: `PROTOCOL_VERSION` is 6; a `snapshot` whose row has `_snippets` parses and keeps it; a `snapshot` with `ignored` parses and keeps it; an `error` with `invalid_search` parses; an `error` with `too_many_rows` and `"limit":"search"` parses and keeps the limit.
 - [ ] **Step 3: Run and see them fail.** `BR cargo test -p ferrobase-sync --test search`. Expected: the first test fails with `invalid_message` (the unknown key `search`).
-- [ ] **Step 4: Write the code.** Update `envelope.rs` and `limits.rs` for the version range and the new field of `Limits`. Run again. Expected: all pass.
+- [ ] **Step 4: Write the code.** Update `envelope.rs` and `limits.rs` for the version range and the new fields of `Limits`. Run again. Expected: all pass.
 - [ ] **Step 5: Checks and commit.** All checks, with the client and e2e commands (every client test and browser test now runs on protocol 6). `feat(sync): protocol 6 with a live search subscription`.
 
 ---
@@ -1025,7 +1060,7 @@ The rules of `Connection::subscribe` for a `sub` with `search`, after the collec
 
 **Interfaces:**
 - Consumes: everything of Task 17; `Held`, `Client::apply_until_commit`, `TestServer::write_as`, `window_rows_of` (as they are).
-- Produces (test support): `TestServer::search_window_rows_of(&self, user: &User, address: &str, filter: &Value, search: &Value, order: &Value, end: Option<&Value>) -> Result<BTreeMap<String, Value>, QueryError>`, which calls `Database::search_window` with the window that the client holds (`Held::window_end`). The bullet "Feed" of section 16.
+- Produces (test support): `TestServer::search_window_rows_of(&self, user: &User, address: &str, filter: &Value, search: &Value, order: &Value, end: Option<&Value>) -> Result<BTreeMap<String, Value>, QueryError>`, which calls `Database::search_window` with the window that the client holds (`Held::window_end`) and the budget `MAX_SEARCH_OPS`. The bullet "Feed" of section 16. The server of the property test keeps the default `Limits::search_ops` (`MAX_SEARCH_OPS`): with at most a few hundred rows no search reaches it, and an `error` frame with `"limit":"search"` fails the case.
 
 - [ ] **Step 1: Write the property test** `after_every_commit_a_search_holds_the_rows_of_a_new_query` (proptest, 200 cases). A case: the schema of Task 17; 3 users; 1 to 4 subscriptions with `search` by random users (a random text of words `a` to `f`, a prefix flag, `fields`, snippets with probability 1/3, a filter with probability 1/2, an order on `id` or on `rank` with a limit of 1 to 5, on `notes` or on the dependent `tasks`); then 1 to 15 batches by random users: an insert, an update of an index field, of the filter field, of the rule field, of `rank`; a delete; a delete of a project (a cascade); an insert or a delete of a `members` row; and, between batches, with probability 1/8, a disconnect and a reconnect with `resume` and `since`. After each batch the model client applies frames until the `commit` of the batch's `seq` (`apply_until_commit`); then, for each subscription, its rows equal `search_window_rows_of` for its user, also the `_snippets` of each row. The test counts the `insert`, `update` and `delete` frames, the snapshots after a reconnect, the moves across the end of a window and the full queries (a dependency change), and one fixed-seed test asserts each count above zero.
 - [ ] **Step 2: Run.** `BR cargo test -p ferrobase-sync --test search_property`, and `BR cargo test --release -p ferrobase-sync --test search_property` with its time in the report (not asserted). Expected: `2 passed`. A failure is a defect of the code under test: fix it at its cause and keep the regression file. No wait in the test is a time.
@@ -1078,7 +1113,7 @@ A subscription whose query has `search`:
 export const MAX_SEARCH_TEXT_BYTES = 256
 export const MAX_SNIPPETS = 2
 export const MAX_SNIPPET_TOKENS = 64
-export const DEFAULT_SEARCH_LIMIT = 100
+export const DEFAULT_SEARCH_LIMIT = 50
 /** True when the text has a term (spec section 8.2): a piece that is not an excluded term. The server reads the text the same way. */
 export function hasTerm(text: string): boolean
 export interface SearchUtils extends UtilsRecord {
@@ -1118,17 +1153,19 @@ Behaviour (the form of `utils` follows the answer of N4):
 - `change` frames of the current subscription are applied as they come. Frames of a subscription that is no longer current are dropped.
 - After a reconnect, the connection sends the `sub` again, and the snapshot replaces the rows in one transaction.
 - Errors follow `ferrobaseAggregate`: a refusal of the first `sub` is `fail(error)` (status `error`); an error after the first ready is `reportError(error)`, and the rows stay.
+- `too_many_rows` with `"limit": "search"` (spec 8.7) is a `FerrobaseError` with that code and the server's message ("narrow the search"), on the same paths: the status `error` for the first `sub`, a rejected `utils.search` promise (the rows of the old text stay), `health.failureReason` for a live search that the server ends. The adapter does not send the `sub` again and does not split it: only another text can cure it.
 - `cleanup` ends the subscription.
 
 - [ ] **Step 1: Write the unit tests (`search.test.ts`, fake socket).**
   - `has_term_agrees_with_the_fixture`: for each row of `search-texts.json` that has `hasTerm`, `hasTerm(text)` equals it.
-  - `the_first_sub_carries_the_options_and_the_defaults`: the frame has `search: { text, prefix, fields, snippets }`, `orderBy: [{ field: 'id', direction: 'desc', nulls: 'last' }]`, `limit: 100`, and `where` from `compileFilter`.
+  - `the_first_sub_carries_the_options_and_the_defaults`: the frame has `search: { text, prefix, fields, snippets }`, `orderBy: [{ field: 'id', direction: 'desc', nulls: 'last' }]`, `limit: 50`, and `where` from `compileFilter`.
   - `the_rows_of_the_snapshot_are_the_rows_and_changes_apply`.
   - `utils_search_replaces_the_rows_in_one_transaction_and_then_unsubscribes_the_old_text`: a `subscribeChanges` listener records each batch and `collection.size` in it: between the two texts there is exactly one batch, the size is never 0, and the socket log has the new `sub` before the `unsub` of the old id.
   - `a_second_call_before_the_first_answer_wins`: the rows of the first new text never show; both promises resolve after the snapshot of the second text; the first new subscription is unsubscribed.
   - `utils_ignored_gives_the_ignored_terms_of_the_shown_rows`: a fake `snapshot` with `"ignored":["zz"]` makes `utils.ignored()` give `['zz']` when its rows are in the store; the next snapshot with no `ignored` makes it `[]`.
   - `a_text_with_no_term_sends_no_sub`: as the first text (the socket log has no `sub`, the status is `ready`, the size is 0) and through `utils.search` (the log gets an `unsub` and no `sub`).
   - `a_refused_new_text_rejects_and_keeps_the_rows`; `a_refused_first_sub_is_the_status_error`; `an_error_after_ready_goes_to_health_and_the_rows_stay`.
+  - `a_search_over_the_budget_rejects_with_too_many_rows_and_is_not_sent_again`: a fake `error` with `too_many_rows` and `"limit":"search"` for the `sub` of `utils.search('many')` rejects the promise with a `FerrobaseError` whose code is `too_many_rows` and whose message is the server's; the rows of the old text stay; the socket log has no second `sub` for that text.
   - `the_checks_throw_invalid_search_before_a_frame_is_sent`: one case for each check; the message does not hold the text.
   - `a_write_throws`: `insert`, `update` and `delete` on the collection throw (fact A-b of the aggregates plan).
   - `a_reconnect_snapshot_replaces_the_rows_by_a_diff`.
@@ -1209,7 +1246,7 @@ The command takes the data-directory lock and opens the file read-write, with `W
 - Produces: documents that agree with the code.
 
 - [ ] **Step 1: Measure the size of an index on text that is not random.** In `fts_measure.rs`, a second `#[ignore]` test `the_size_of_an_index_on_text_with_common_words`: 200 000 rows of 100 words drawn from 20 000 words with a Zipf distribution (the word of rank k has the weight 1/k), a file database; print `PRAGMA page_count * page_size` before the index objects exist and after the fill, for `words` with and without the prefix index and for `trigram`. `BR cargo test --release -p ferrobase-data --test fts_measure the_size -- --ignored --nocapture`. The spec asks for a measurement of the example; the example has too few notes to measure, so this text stands for it, and the README says what was measured.
-- [ ] **Step 2: README.** A section "Search" after "Aggregates": the `search` option with the example of section 5.1, the three analyzers and what each finds (with the sentence of fact F25 for `trigram`), what the schema check refuses; the text that a user types (section 8.2, with the table of 8.3 without the MATCH column); `ferrobaseSearch` with the example of section 11.1, `utils.search`, snippets as a list of plain and hit parts; what a search never gives (section 9.3) and that the time of a search can tell how common a word is (section 9.5); the limits and `invalid_search`; the cost of a first `search` on a table with rows (the fill, with the numbers of F11 and of Step 1). A section "Check and repair a search index: `ferrobase data reindex`" after "Restore a data directory". "Sync protocol": version 6, `search` on `sub`, `_snippets`. "Change the schema": the generator writes the index and names each fill. "Limits and flags" and "Sync errors": the new constants and the code. The known limits of section 19.
+- [ ] **Step 2: README.** A section "Search" after "Aggregates": the `search` option with the example of section 5.1, the three analyzers and what each finds (with the sentence of fact F25 for `trigram`), what the schema check refuses; the text that a user types (section 8.2, with the table of 8.3 without the MATCH column); `ferrobaseSearch` with the example of section 11.1, `utils.search`, snippets as a list of plain and hit parts; what a search never gives (section 9.3) and that the time of a search can tell how common a word is (section 9.5); the limits and `invalid_search`; the budget of a search (spec 8.7: 5 000 000 operations, what it limits and what it does not, `too_many_rows` with `"limit": "search"`, a word in more than about 200 000 rows) and the default limit 50; the cost of a first `search` on a table with rows (the fill, with the numbers of F11 and of Step 1). A section "Check and repair a search index: `ferrobase data reindex`" after "Restore a data directory". "Sync protocol": version 6, `search` on `sub`, `_snippets`. "Change the schema": the generator writes the index and names each fill. "Limits and flags" and "Sync errors": the new constants and the code. The known limits of section 19.
 - [ ] **Step 3: The main design.** Section 4, "FTS": "built (part 1d)", with the engine interface as built and no rank. Section 5: one sentence for `search` on `sub`. Section 12: the 1d row says "built". Change nothing else.
 - [ ] **Step 4: The 1d spec.** `Status: built`. A section "Changes made during the build" with: the answers of N1 to N4 and of F23 to F25; each ruling of the build that changed the design; what the merge with `js-runtime-3a` must do (the section of this plan, with the recorded facts).
 - [ ] **Step 5: Run the README checks.** `BR cargo test -p ferrobase --test readme` and `cd /Users/nas/code/ferrobase-1d/client && pnpm exec vitest run tests/readme-rules.test.ts`. Expected: pass.
