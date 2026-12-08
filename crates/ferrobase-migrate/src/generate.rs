@@ -63,7 +63,20 @@
 //! - a new column: its `--backfill` literal when it is `NOT NULL` with no default; else it is left out
 //!   of the column list, and SQLite writes its default or null.
 //!
-//! `id`, `_version` and `_seq` copy as they are. Every value goes through [`crate::sql::literal`].
+//! `id`, `_version`, `_seq` and `_doc` copy as they are. Every value goes through [`crate::sql::literal`].
+//!
+//! # `_doc`
+//!
+//! The table of a collection with search has the document key `_doc` ([`crate::DOC_COLUMN`]), its
+//! `INTEGER PRIMARY KEY`, and `id` is `NOT NULL UNIQUE` (see [`crate::create_statements`]). The search
+//! index refers to a row by `_doc`, so a rebuild must keep it. The rules of a rebuild:
+//!
+//! - When the old and the new table have `_doc`, the copy has `"_doc"`: each row keeps its key.
+//! - When only the new table has it (search is added), the copy leaves it out and SQLite assigns it, in
+//!   the order in which the copy reads the old rows.
+//! - When only the old table has it (search is removed), the copy leaves it out. It is never a gone
+//!   column: it needs no `--allow-drop` and is not in `loses_on_up` or `loses_on_down`.
+//! - It is never a new column that a gone column may be renamed to, and never added in place.
 //!
 //! # `_seq`
 //!
@@ -150,9 +163,9 @@ use ferrobase_data::{Field, FieldType, MAX_DATE, MAX_INT, PackageName, Schema, V
 use crate::{
     compare::{Difference, compare},
     ddl::{
-        DdlError, SEQ_COLUMN, addable_in_place, automatic, column_definitions, create_table_statement, index_statement, index_statements,
-        range_check, schema_field, schema_index, seq_index_name, seq_index_statement, shape_column_addable, shape_column_definition,
-        shape_index_statement, shape_table_statement, wanted_shape,
+        DOC_COLUMN, DdlError, SEQ_COLUMN, addable_in_place, automatic, column_definitions, create_table_statement, index_statement,
+        index_statements, range_check, schema_field, schema_index, seq_index_name, seq_index_statement, shape_column_addable,
+        shape_column_definition, shape_index_statement, shape_table_statement, wanted_shape,
     },
     decisions::{Alternative, Decisions, Needed, Path, backfill_flag, rename_flag, value_text},
     lex::{self, TokenKind},
@@ -640,7 +653,8 @@ impl Source<'_> {
             Source::Schema(schema) => match column.name.as_str() {
                 // System columns with a default.
                 "_version" | SEQ_COLUMN => true,
-                "id" => false,
+                // `_doc` is the primary key, which `ADD COLUMN` cannot add.
+                "id" | DOC_COLUMN => false,
                 name => schema_field(schema, table, name).is_some_and(addable_in_place),
             },
             Source::Shape(_) => shape_column_addable(column),
@@ -920,13 +934,20 @@ impl Planner<'_> {
             })
             .collect();
         let kept: BTreeSet<&str> = sources.iter().filter_map(|(_, source)| source.map(|s| s.name.as_str())).collect();
-        let fresh: Vec<&Column> = sources.iter().filter(|(_, source)| source.is_none()).map(|(column, _)| *column).collect();
+        // `_doc` is never a rename target: SQLite assigns it.
+        let fresh: Vec<&Column> =
+            sources.iter().filter(|(column, source)| source.is_none() && column.name != DOC_COLUMN).map(|(column, _)| *column).collect();
         let mut rebuild = old != new || !renamed.is_empty();
         // The new columns that an undecided gone column may be renamed to: a backfill for one of them
         // is asked only after the decision, which may make it unused.
         let mut offered: BTreeSet<String> = BTreeSet::new();
         for gone in current.columns.iter().filter(|column| !kept.contains(column.name.as_str())) {
             rebuild = true;
+            // A gone `_doc` (the collection no longer has search) needs no decision and loses no data:
+            // it is a key that SQLite assigned, and only the search index refers to it.
+            if gone.name == DOC_COLUMN {
+                continue;
+            }
             match &self.choices.explicit {
                 Some(explicit) if !explicit.drop_columns.contains(&(old.to_string(), gone.name.clone())) => {
                     let kind = Kind::of(gone);

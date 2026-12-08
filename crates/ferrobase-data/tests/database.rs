@@ -145,7 +145,7 @@ fn hand_built(collection: &str, field: &str) -> Schema {
     let fields = BTreeMap::from([("id".to_string(), text.clone()), (field.to_string(), text)]);
     let name = CollectionName::parse(collection).unwrap();
     let mut schema = Schema::default();
-    schema.collections.insert(name, Collection { fields, indexes: Vec::new(), rules: Rules::default() });
+    schema.collections.insert(name, Collection { fields, indexes: Vec::new(), rules: Rules::default(), search: None });
     schema
 }
 

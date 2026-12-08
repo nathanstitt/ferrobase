@@ -7,7 +7,9 @@
 //! tiny reals).
 use std::collections::BTreeMap;
 
-use ferrobase_data::{Collection, CollectionName, Field, FieldType, Index, OnDelete, PackageName, Rules, Schema, Value};
+use ferrobase_data::{
+    Analyzer, Collection, CollectionName, Field, FieldType, Index, OnDelete, PackageName, Rules, Schema, SearchIndex, Value,
+};
 
 use super::pick::Picker;
 
@@ -150,6 +152,49 @@ fn random_index(collection: &Collection, p: &mut Picker) -> Option<Index> {
     (!collection.indexes.iter().any(|i| i.fields == index.fields)).then_some(index)
 }
 
+/// The fields that a search index may hold: the `text` fields with no read rule (the rules of the
+/// schema check of part 1d).
+fn searchable(collection: &Collection) -> Vec<String> {
+    collection
+        .fields
+        .iter()
+        .filter(|(n, f)| *n != "id" && f.field_type == FieldType::Text && f.read.is_none())
+        .map(|(n, _)| n.clone())
+        .collect()
+}
+
+/// A random search index of the collection: 1 to 8 of its searchable fields, each one time, in random
+/// order, a random analyzer and `prefix_index` (always false for `trigram`). `None` when the
+/// collection has no searchable field.
+fn random_search(collection: &Collection, p: &mut Picker) -> Option<SearchIndex> {
+    let mut candidates = searchable(collection);
+    if candidates.is_empty() {
+        return None;
+    }
+    let count = 1 + p.below(candidates.len().min(8));
+    let mut fields = Vec::new();
+    while fields.len() < count {
+        fields.push(candidates.remove(p.below(candidates.len())));
+    }
+    let analyzer = *p.pick(&[Analyzer::Words, Analyzer::English, Analyzer::Trigram]);
+    let prefix_index = analyzer != Analyzer::Trigram && p.chance(1, 2);
+    Some(SearchIndex { fields, analyzer, prefix_index })
+}
+
+/// Keeps the search index of each collection valid after an edit: a field that is gone or no longer
+/// searchable leaves the index, and an index with no field is removed.
+fn fix_search(schema: &mut Schema) {
+    for collection in schema.collections.values_mut() {
+        let allowed = searchable(collection);
+        if let Some(search) = &mut collection.search {
+            search.fields.retain(|field| allowed.contains(field));
+            if search.fields.is_empty() {
+                collection.search = None;
+            }
+        }
+    }
+}
+
 fn random_collection(p: &mut Picker, targets: &[CollectionName], max_fields: usize) -> Collection {
     let mut fields = BTreeMap::from([("id".to_string(), id_field())]);
     let count = p.below(max_fields + 1);
@@ -160,11 +205,14 @@ fn random_collection(p: &mut Picker, targets: &[CollectionName], max_fields: usi
             entry.insert(field_of_kind(kind, p, targets));
         }
     }
-    let mut collection = Collection { fields, indexes: Vec::new(), rules: Rules::default() };
+    let mut collection = Collection { fields, indexes: Vec::new(), rules: Rules::default(), search: None };
     for _ in 0..p.below(4) {
         if let Some(index) = random_index(&collection, p) {
             collection.indexes.push(index);
         }
+    }
+    if p.chance(1, 3) {
+        collection.search = random_search(&collection, p);
     }
     collection
 }
@@ -182,9 +230,10 @@ pub fn schema_a(count: usize, seed: u64) -> Schema {
     let mut all: Vec<CollectionName> = shorts.iter().map(|s| name(s)).collect();
     all.push(users());
     let mut schema = Schema::default();
-    schema
-        .collections
-        .insert(users(), Collection { fields: BTreeMap::from([("id".into(), id_field())]), indexes: Vec::new(), rules: Rules::default() });
+    schema.collections.insert(
+        users(),
+        Collection { fields: BTreeMap::from([("id".into(), id_field())]), indexes: Vec::new(), rules: Rules::default(), search: None },
+    );
     for short in &shorts {
         schema.collections.insert(name(short), random_collection(&mut p, &all, 6));
     }
@@ -200,10 +249,10 @@ pub fn package_collections(schema: &Schema) -> Vec<CollectionName> {
 /// One random edit: its kind (`0..EDITS`) and the seed of its choices.
 pub type EditSpec = (u8, u64);
 
-/// The number of edit kinds: the fourteen of `apply_edit`, and four more that repeat a type change
+/// The number of edit kinds: the fourteen of `apply_edit`, four more that repeat a type change
 /// (twice), a change of `required` and a change of a default, the edits that the cast matrix and
-/// the fills of values depend on.
-pub const EDITS: u8 = 18;
+/// the fills of values depend on, and "search added or removed".
+pub const EDITS: u8 = 19;
 
 /// What one edit did, for the messages of a failure.
 pub type EditNote = String;
@@ -274,11 +323,10 @@ pub fn apply_edit(schema: &Schema, (kind, seed): EditSpec) -> Option<(Schema, Ed
             let new = free_field(collection, &mut p)?;
             let field = collection.fields.remove(&old)?;
             collection.fields.insert(new.clone(), field);
-            for index in &mut collection.indexes {
-                for f in &mut index.fields {
-                    if *f == old {
-                        f.clone_from(&new);
-                    }
+            let search_fields = collection.search.iter_mut().flat_map(|search| search.fields.iter_mut());
+            for f in collection.indexes.iter_mut().flat_map(|index| index.fields.iter_mut()).chain(search_fields) {
+                if *f == old {
+                    f.clone_from(&new);
                 }
             }
             format!("rename {c}.{old} to {new}")
@@ -426,6 +474,17 @@ pub fn apply_edit(schema: &Schema, (kind, seed): EditSpec) -> Option<(Schema, Ed
             }
             format!("drop collection {c}")
         }
+        // Add a search index, or remove it.
+        18 => {
+            let c = chosen?;
+            let collection = out.collections.get_mut(&c)?;
+            if collection.search.take().is_some() {
+                format!("remove search of {c}")
+            } else {
+                collection.search = Some(random_search(collection, &mut p)?);
+                format!("add search of {c}: {:?}", collection.search)
+            }
+        }
         // Rename a collection; the relations to it follow, also its own.
         _ => {
             let c = chosen?;
@@ -448,6 +507,7 @@ pub fn apply_edit(schema: &Schema, (kind, seed): EditSpec) -> Option<(Schema, Ed
             format!("rename collection {c} to {new}")
         }
     };
+    fix_search(&mut out);
     out.validate().ok()?;
     (out != *schema).then_some((out, note))
 }

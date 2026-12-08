@@ -35,7 +35,7 @@ The status is "Proved" when SQLite does what the spec states, "Refuted" when it 
 | F25 | A `trigram` term of fewer than three characters | Proved | `f25_a_trigram_term_of_fewer_than_three_characters` | See below |
 | N1 | `recursive_triggers = ON` changes nothing else | True | Task 3: the whole workspace suite; `search_write.rs` | Same results before and after, plus the 4 new tests. See "N1" below |
 | N2 | The time of a snapshot of a search | False | `n2_a_snapshot_of_a_search_on_one_million_rows` (`fts_measure.rs`) | A word in 50 % of the rows: 1462 to 1506 ms (median) for each order; a word in 10 %: 459 to 483 ms. See "N2" below |
-| N3 | The generator holds the `_doc` layout | open | Task 4 | |
+| N3 | The generator holds the `_doc` layout | False as stated; true with the four copy rules | Task 4: `generate.rs` (the `doc` tests), `generate_property.rs` | `search removed` asked for `--allow-drop notes._doc`. See "N3" below |
 | N4 | A TanStack DB collection with `utils` | open | Task 5 | |
 
 ## F23: the authorizer
@@ -103,6 +103,35 @@ The commands, on the Linux build machine `brokkr` (Rust 1.100.1, Node 26.14.0, p
 The new tests: the writer reads `recursive_triggers` 1; a closure that turns it off gets it back for the next closure; an `INSERT OR REPLACE` in a closure on a table with the index of the facts fixture keeps `integrity-check` passing (before the change it failed, as F4 says); a migration's data step runs with the pragma on.
 
 A first run of the "before" state on the old build machine (Xeon X5650, under load) had one failure in another crate: `ferrobase --test serve`, `the_connection_limits_of_the_flags_are_in_force_and_ready_tells_the_frame_limit`, got HTTP 503 for the connection of `bob`. The test sends `hello` on a third socket of `alice`, reads the refusal and its close frame, and then opens the socket of `bob`; the server frees the place of the refused socket only when its connection task ends (`serve` holds `SocketSlot` until it returns), which can be after the client has read the close frame. So the test races the server on a slow machine. It has no trigger and no write, and it is not an effect of the pragma (it failed before the change). It passed in both runs on `brokkr`. It is reported to the owner; part 1d does not change it.
+
+## N3: the generator and the `_doc` layout
+
+**N3 as the spec states it is false.** At `b07136f` (the generator code is as at `d8c70a8`), with only the canonical DDL of section 6.1 in place (`column_definitions` writes the `_doc` layout for a collection with search), the generator:
+
+- asked for a decision when a collection loses search: `notes._doc: the schema no longer has this field; pass --allow-drop notes._doc` (test `search_removed_rebuilds_into_the_plain_layout_with_no_decision`);
+- listed `notes_notes._doc` in `loses_on_down` of a migration that adds search (test `search_added_rebuilds_into_the_doc_layout_with_no_decision`);
+- offered `_doc` as a rename target of a gone `int` field: `--rename notes.n:notes._doc or --allow-drop notes.n` (test `a_gone_int_field_is_not_offered_a_rename_to_doc`).
+
+The copy itself was already right: a column that both tables have is copied (`"_doc"`), and a column that only one table has is left out of the copy, so SQLite assigns `_doc` to the rows of a table that gains it.
+
+**With the four copy rules of Task 4 the property holds.** The rules, in `Planner::table` and `Source::addable` (`crates/ferrobase-migrate/src/generate.rs`):
+
+1. `_doc` is never a gone column: no decision and no entry in `loses_on_up` or `loses_on_down`; the table is still rebuilt.
+2. `_doc` is never a new column that a gone column may be renamed to.
+3. The copy keeps `_doc` when both tables have it, and leaves it out when only one has it (no code change was needed).
+4. `Source::addable` is `false` for `_doc` (it was already false through `schema_field`; the arm makes it explicit).
+
+The fixed tests (`crates/ferrobase-migrate/tests/generate.rs`): the canonical text of section 6.1; search added (no decision, no loss, `_doc` assigned in the rowid order of the old table: rows inserted as n3, n1, n2 get 1, 2, 3 in that order); search removed (no decision, no loss); a rebuild for a type change keeps `_doc` 1, 5 and 9 (rows deleted between); no rename to `_doc` is offered; the down of "search added" gives the first shape and rows back.
+
+The property test (`generate_property.rs`): a collection gets a search index with the chance 1 in 3 when it has a `text` field (1 to 8 such fields, a random analyzer and `prefix_index`); the edit "search added or removed" is new (`EDITS` is 19); an edit that removes, renames or retypes an indexed field keeps the index valid. The rows of a table with search have keys with gaps (1, 4, 7, ...), so a rebuild that let SQLite assign the keys again would not keep them; with that defect put into the copy on purpose, the property failed (`app_a_b._doc ...: expected Exact(Integer(4)), found Integer(2)`). After `up` and after `down`, each row of a table that has `_doc` before and after keeps its `_doc`, and each table with `_doc` has a distinct integer key in each row. The hand-written DDL of a table with search is `id text not null, ..., _doc integer primary key, unique (id)`.
+
+The counters of the two fixed-seed tests (`the_strategy_reaches_every_arm_...`), each asserted above zero:
+
+| Counter | Canonical A (500 cases) | Hand-written A (200 cases) |
+|---|---|---|
+| cases with search added | 13 | 4 |
+| cases with search removed | 11 | 4 |
+| cases with a rebuild that keeps _doc | 31 | 14 |
 
 ## N2: the time of a snapshot of a search
 

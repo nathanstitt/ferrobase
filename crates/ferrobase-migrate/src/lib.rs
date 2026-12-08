@@ -24,8 +24,8 @@ pub mod sql;
 
 pub use compare::{ColumnChange, Difference, compare};
 pub use ddl::{
-    DdlError, SEQ_COLUMN, addable_in_place, column_definition, create_from_shape, create_statements, index_name, index_statement,
-    seq_index_name, wanted_shape,
+    DOC_COLUMN, DdlError, SEQ_COLUMN, addable_in_place, column_definition, create_from_shape, create_statements, index_name,
+    index_statement, seq_index_name, wanted_shape,
 };
 pub use decisions::{Alternative, Decisions, FlagError, Needed, Path};
 pub use file::{FORMAT, FileError, ParsedMigration, parse, render};

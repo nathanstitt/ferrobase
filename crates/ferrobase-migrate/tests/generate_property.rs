@@ -9,7 +9,8 @@
 //!    `up` then `down`, every value of a field in both schemas that neither direction lists as lost
 //!    is the original value; after `up`, rows that the app writes with B's nulls (probe rows) keep, in
 //!    `down`, the value of every field of the same kind that `down` does not list as lost; rows are
-//!    never lost or duplicated;
+//!    never lost or duplicated; a row of a table that has `_doc` (a collection with search) before
+//!    and after keeps its `_doc`, and a table that gains `_doc` has a distinct integer key in each row;
 //! 4. `generate` on the result is `Ok(None)`, `generate` is deterministic, and `render` then `parse`
 //!    gives the same statements.
 //!
@@ -125,7 +126,13 @@ fn run_fixed(name: &str, cases: u32, hand: bool) {
             "{name}: {arm} takes {count} of {cases} cases: the strategy is too weak there"
         );
     }
+    for counter in SEARCH_COUNTERS {
+        assert!(stats.get(counter) > 0, "{name}: no case reaches '{counter}'");
+    }
 }
+
+/// The changes of the table layout with `_doc` that the fixed-seed runs must reach.
+const SEARCH_COUNTERS: [&str; 3] = ["cases with search added", "cases with search removed", "cases with a rebuild that keeps _doc"];
 
 #[test]
 fn a_generated_migration_reaches_the_new_schema_keeps_the_values_and_reverses() {
@@ -330,6 +337,51 @@ fn arm_of(error: &str, prediction: Prediction) -> Option<&'static str> {
     }
 }
 
+/// The tables of `schema` with search whose `_doc` is null or not distinct in the rows.
+fn doc_problems(schema: &Schema, rows: &Rows) -> Vec<String> {
+    let mut out = Vec::new();
+    for (name, collection) in schema.collections.iter().filter(|(_, c)| c.search.is_some()) {
+        let t = name.table();
+        let mut seen = BTreeSet::new();
+        for row in &rows[&t] {
+            match row.get("_doc") {
+                Some(Sql::Integer(doc)) if seen.insert(*doc) => {}
+                other => out.push(format!("{t} {:?}: _doc {other:?} (a key of another row, or not an integer)", row["id"])),
+            }
+        }
+        if collection.fields.contains_key("_doc") {
+            out.push(format!("{t}: a field named _doc"));
+        }
+    }
+    out
+}
+
+/// Counts the cases where a table of A gets search in B, loses it, or keeps it through a rebuild that
+/// copies `_doc`.
+fn count_search_changes(a: &Schema, b: &Schema, up: &Mapping, migration: &Migration, stats: &Stats) {
+    let (mut added, mut removed, mut kept) = (false, false, false);
+    for (name, collection) in &b.collections {
+        let t = name.table();
+        let Some(source) = up.tables.get(&t).and_then(|source| collection_of(a, source)) else { continue };
+        let copy = format!("INSERT INTO \"_new_{t}\"");
+        match (source.search.is_some(), collection.search.is_some()) {
+            (false, true) => added = true,
+            (true, false) => removed = true,
+            (true, true) => {
+                kept |= migration.up.iter().any(|statement| statement.starts_with(&copy) && statement.contains("\"_doc\""));
+            }
+            (false, false) => {}
+        }
+    }
+    for (flag, counter) in
+        [(added, "cases with search added"), (removed, "cases with search removed"), (kept, "cases with a rebuild that keeps _doc")]
+    {
+        if flag {
+            stats.add(counter);
+        }
+    }
+}
+
 fn arm_name(arm: &str, step: &str) -> String {
     let what = match arm {
         "(i)" => "fails foreign_key_check",
@@ -375,6 +427,8 @@ fn one_case(input: &Case, hand: bool, stats: &Stats) -> Result<(), String> {
         return Err(format!("the wanted shape of A cannot be made: {:?}{}", wanted_shape(&a).err(), context(None, None)));
     }
     let conn = database_at(&a, Some(&rows), hand);
+    // The rows as the database holds them: with the `_doc` that SQLite assigned to a table with search.
+    let rows = db::read_rows(&conn, &a);
     if hand {
         match generate(&read_shape(&conn).expect("read"), &a, &package(), &Decisions::default()) {
             Ok(None) => {}
@@ -449,7 +503,12 @@ fn one_case(input: &Case, hand: bool, stats: &Stats) -> Result<(), String> {
     if !wrong.is_empty() {
         return Err(ctx(format!("the values after up are not the model's: {wrong:#?}")));
     }
+    let wrong = doc_problems(&b, &after_up);
+    if !wrong.is_empty() {
+        return Err(ctx(format!("the document keys after up are wrong: {wrong:#?}")));
+    }
     stats.add("cases with values checked after up");
+    count_search_changes(&a, &b, &up_map, &migration, stats);
     match generate(&read_shape(&conn).expect("read"), &b, &package(), &Decisions::default()) {
         Ok(None) => {}
         other => return Err(ctx(format!("generate after up is not Ok(None): {other:?}"))),
@@ -506,6 +565,10 @@ fn one_case(input: &Case, hand: bool, stats: &Stats) -> Result<(), String> {
             let wrong = row_differences(&a, &expected_down, &after_down);
             if !wrong.is_empty() {
                 return Err(ctx(format!("the values after down are not the model's: {wrong:#?}")));
+            }
+            let wrong = doc_problems(&a, &after_down);
+            if !wrong.is_empty() {
+                return Err(ctx(format!("the document keys after down are wrong: {wrong:#?}")));
             }
             let wrong = round_trip(&a, &b, &up_map, &migration, &rows, &after_down);
             if !wrong.is_empty() {

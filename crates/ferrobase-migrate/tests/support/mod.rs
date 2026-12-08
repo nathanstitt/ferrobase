@@ -29,7 +29,7 @@ fn id_field() -> Field {
 /// A collection with these fields and the implicit `id`, and no rules.
 pub fn collection(mut fields: BTreeMap<String, Field>, indexes: Vec<Index>) -> Collection {
     fields.insert("id".into(), id_field());
-    Collection { fields, indexes, rules: Rules::default() }
+    Collection { fields, indexes, rules: Rules::default(), search: None }
 }
 
 /// The raw choices for one field; `build_field` turns them into a `Field`.

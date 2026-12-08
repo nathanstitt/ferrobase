@@ -17,6 +17,21 @@
 //! writer of `ferrobase-data` sets it, and a reconnect reads the rows changed after a number through
 //! its index. Like `_version` it is not a field. Its index comes after the schema's indexes.
 //!
+//! A collection with search has the layout with the document key `_doc` ([`DOC_COLUMN`]):
+//!
+//! ```sql
+//! CREATE TABLE "<table>" (
+//!     "id" TEXT NOT NULL UNIQUE,
+//!     <one line per field, in name order>,
+//!     "_version" INTEGER NOT NULL DEFAULT 1,
+//!     "_seq" INTEGER NOT NULL DEFAULT 0,
+//!     "_doc" INTEGER PRIMARY KEY
+//! ) STRICT;
+//! ```
+//!
+//! `_doc` is the rowid of the table under a name: SQLite assigns it on insert, and the search index
+//! refers to a row by it. `id` stays unique and not null, so a relation references `"id"` as before.
+//!
 //! Decisions:
 //! - The fields come in name order: the schema model is a `BTreeMap` and keeps no declaration order,
 //!   and name order makes the output deterministic. A later `ALTER TABLE ADD COLUMN` appends, so the
@@ -104,6 +119,10 @@ fn check_name(table: &str, field: &str) -> String {
 /// the row. Like `_version`, it is not a field: no field name can start with `_`.
 pub const SEQ_COLUMN: &str = "_seq";
 
+/// The system column of the table of a collection with search: the document key, the rowid of the
+/// table under a name, by which the search index refers to a row. Like `_seq`, it is not a field.
+pub const DOC_COLUMN: &str = "_doc";
+
 /// The name of the index on [`SEQ_COLUMN`]: `ix_<table>:_seq`. A field name cannot start with `_`, so
 /// no index of the schema has this name.
 #[must_use]
@@ -190,15 +209,20 @@ fn collection_of<'s>(schema: &'s Schema, table: &str) -> Option<&'s Collection> 
 }
 
 /// The column definitions of a table of the schema, in table order: `id`, the fields in name order,
-/// `_version`, `_seq`.
+/// `_version`, `_seq`, and [`DOC_COLUMN`] for a collection with search.
 pub(crate) fn column_definitions(schema: &Schema, table: &str) -> Result<Vec<(String, String)>, DdlError> {
     let collection = collection_of(schema, table).ok_or_else(|| DdlError::NoTable { table: table.to_string() })?;
-    let mut columns = vec![("id".to_string(), format!("{} TEXT PRIMARY KEY NOT NULL", ident("id")))];
+    let searched = collection.search.is_some();
+    let id = if searched { "TEXT NOT NULL UNIQUE" } else { "TEXT PRIMARY KEY NOT NULL" };
+    let mut columns = vec![("id".to_string(), format!("{} {id}", ident("id")))];
     for (name, field) in collection.fields.iter().filter(|(name, _)| *name != "id") {
         columns.push((name.clone(), column_definition(table, name, field)?));
     }
     columns.push(("_version".to_string(), format!("{} INTEGER NOT NULL DEFAULT 1", ident("_version"))));
     columns.push((SEQ_COLUMN.to_string(), format!("{} INTEGER NOT NULL DEFAULT 0", ident(SEQ_COLUMN))));
+    if searched {
+        columns.push((DOC_COLUMN.to_string(), format!("{} INTEGER PRIMARY KEY", ident(DOC_COLUMN))));
+    }
     Ok(columns)
 }
 

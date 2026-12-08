@@ -47,5 +47,6 @@ pub use order::{
 pub use rule::{Exists, Operand, ROW_ALIAS, RowRule, RuleTree, UserValue};
 pub use scalar::{MAX_DATE, MAX_INT, MAX_JSON_DEPTH, NotAScalar, Row, Scalar, StoredValueError, User, Value};
 pub use schema::{Collection, Field, FieldType, FilterSql, Index, OnDelete, Rules, Schema, SchemaError};
+pub use search::{Analyzer, SearchIndex};
 pub use wire::{Json, condition_from_str, read_condition, write_condition};
 pub use write_key::{WriteKey, WriteKeyError};

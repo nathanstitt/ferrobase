@@ -2,7 +2,8 @@
 //! generator's canonical DDL. Lower-case keywords, unquoted identifiers, another column order
 //! (`_seq` and `_version` first, the fields in reverse order, `id` last), unnamed `CHECK`s (on the column for
 //! every second field, as a table constraint for the others; `+` before the upper bound of an int), a column-level `UNIQUE` in place of a
-//! unique index of one field, and other index names.
+//! unique index of one field, and other index names. A collection with search gets `_doc integer primary key` and the
+//! table constraint `unique (id)`.
 use ferrobase_data::{FieldType, MAX_DATE, MAX_INT, OnDelete, Schema, Value};
 use ferrobase_migrate::sql::literal;
 use rusqlite::Connection;
@@ -60,7 +61,14 @@ pub fn statements(schema: &Schema) -> Vec<String> {
             }
             lines.push(line);
         }
-        lines.push("id text not null primary key".into());
+        if collection.search.is_some() {
+            // The layout with the document key: `id` is unique by a table constraint.
+            lines.push("id text not null".into());
+            lines.push("_doc integer primary key".into());
+            table_checks.push("unique (id)".into());
+        } else {
+            lines.push("id text not null primary key".into());
+        }
         lines.extend(table_checks);
         out.push(format!("create table {table} (\n  {}\n) strict", lines.join(",\n  ")));
         for (number, index) in collection.indexes.iter().enumerate() {

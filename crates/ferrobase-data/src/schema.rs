@@ -12,6 +12,7 @@ use crate::{
     order::{CheckedOrder, Direction, Nulls},
     rule::{ROW_ALIAS, RowRule, parse_field_rule, parse_row_rule},
     scalar::{Row, Scalar, User, Value, value_problem},
+    search::SearchIndex,
     wire::{Json, shown_key},
 };
 
@@ -291,6 +292,9 @@ pub struct Collection {
     pub indexes: Vec<Index>,
     /// The access rules.
     pub rules: Rules,
+    /// The search index, or `None` for a collection that a user cannot search. A collection with an
+    /// index has the table layout with the document key `_doc`.
+    pub search: Option<SearchIndex>,
 }
 
 impl Collection {
@@ -999,7 +1003,8 @@ impl Schema {
                 update: row_rule("update", rules.update)?,
                 delete: row_rule("delete", rules.delete)?,
             };
-            let collection = Collection { fields, indexes, rules };
+            // The compiled form has no `search` yet.
+            let collection = Collection { fields, indexes, rules, search: None };
             check_collection(&name, &collection)?;
             collections.insert(name, collection);
         }

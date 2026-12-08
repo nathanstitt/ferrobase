@@ -360,7 +360,7 @@ fn collection(rules: &[Option<Expr>]) -> Collection {
             (column.to_string(), field)
         })
         .collect();
-    Collection { fields, indexes: Vec::new(), rules: Rules::default() }
+    Collection { fields, indexes: Vec::new(), rules: Rules::default(), search: None }
 }
 
 /// The model of a masked row: each field that the user may not read is null.
@@ -622,7 +622,7 @@ fn a_filter_on_a_masked_field_can_match_more_and_shows_no_value() {
     let rule = Expr::Ne(Box::new(Expr::Field("owner".into())), Box::new(Expr::User("id".into())));
     let text = |read: Option<Expr>| Field { field_type: FieldType::Text, required: false, default: None, read, write: None };
     let fields: BTreeMap<String, Field> = [("owner".to_string(), text(None)), ("secret".to_string(), text(Some(rule.clone())))].into();
-    let collection = Collection { fields, indexes: Vec::new(), rules: Rules::default() };
+    let collection = Collection { fields, indexes: Vec::new(), rules: Rules::default(), search: None };
     let row: Row = [("owner".to_string(), Value::Null), ("secret".to_string(), Value::from(Scalar::Text("s".into())))].into();
     let user = User { id: test_id("alice").as_str().into(), role: "member".into() };
     let filter = Expr::IsNull(Box::new(Expr::Field("secret".into())));
