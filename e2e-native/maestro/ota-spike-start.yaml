@@ -1,0 +1,10 @@
+# OTA spike (e2e-native/ota-spike.sh): stop the app and start it with no link and with its data kept. The app runs
+# its update flow with the URL that it wrote before; the flow waits until that update flow ended with no reload.
+appId: ${APP_ID}
+---
+- launchApp:
+    stopApp: true
+    clearState: false
+- extendedWaitUntil:
+    visible: "ota:end"
+    timeout: 60000

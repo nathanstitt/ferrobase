@@ -11,16 +11,22 @@
 # The binary embeds the bundle of `ferrobase build-native` (Hermes bytecode), not One's Metro bundle:
 #   iOS      bin/Fixture-release.app   (simulator, arm64 and x86_64; main.jsbundle = bundle.hbc)
 #   Android  bin/fixture-release.apk   (four ABIs, signed with the generated project's debug keystore)
-# Its runtimeVersion is `ferrobase fingerprint --platform <p>` of the fixture on a clean install, and the `id` of
-# its embedded manifest (one-updates-embedded.json) is the bundle id of `ferrobase build-native`.
+# Its runtimeVersion is `ferrobase fingerprint --platform <p>` of the fixture on a clean install. Its embedded
+# manifest (one-updates-embedded.json) has the `id` = the update id of the bundle (tools/ota-update-id.py, design 5c
+# section 6) and the `createdAt` 1970-01-01T00:00:00.000Z, so that a server that names this bundle names the
+# binary's own bundle (e2e-native/ota-spike.sh, N2).
+# The fixture's node_modules has the launcher patch of One (patches/one@2.24.0.patch, part 5c): updates are on in
+# the release binary, with no build-time update URL.
 #
 # Needs: pnpm, cargo (the caller's CARGO_HOME is used), Xcode and CocoaPods for iOS, JAVA_HOME (JDK 17) and
 # ANDROID_HOME for Android, about 18 GB of free disk. Took about 7 min (iOS) and 9 min (Android) on an M-series Mac.
 # The native app name is `Fixture` in two places that must agree: native.app.name in vite.config.ts (One's
 # prebuild) and ferrobase.nativeAppName in package.json (build-native); crates/ferrobase-build/tests/native.rs
 # checks it. The scheme is `ferrobasefixture`, the bundle identifier `org.ferrobase.e2e.fixture`.
-# Not in this script: the update URL (no updates are served; part 5c) and the Android network config by build
-# type (open decision): the Android binary has the network config of One's generated project.
+# Not in this script: a build-time update URL (the app writes its URL at run time) and the Android network config
+# by build type (open decision). The Android binary allows cleartext HTTP (android:usesCleartextTraffic="true",
+# lib/android-cleartext.py) for the local test server of ota-spike.sh ONLY: that server is plain HTTP on the host.
+# A product binary must not copy this setting.
 set -euo pipefail
 
 PLATFORM="${1:-}"
@@ -101,12 +107,18 @@ BUNDLE_ID=$(sed -n 's/.*"bundleId":"\([0-9a-f]*\)".*/\1/p' "$OUT.json")
 [ -f "$OUT/bundle.hbc" ] || { echo "error: no $OUT/bundle.hbc" >&2; exit 1; }
 echo "bundle id ($PLATFORM): $BUNDLE_ID"
 # The embedded manifest of One.Updates; One's bundle phase would write a random UUID as the id.
-CREATED_AT=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
-EMBEDDED="{\"id\":\"$BUNDLE_ID\",\"createdAt\":\"$CREATED_AT\",\"runtimeVersion\":\"$RV\"}"
+UPDATE_ID=$(python3 -I "$REPO/tools/ota-update-id.py" "$OUT")
+[ ${#UPDATE_ID} = 32 ] || { echo "error: no update id for $OUT" >&2; exit 1; }
+echo "update id ($PLATFORM): $UPDATE_ID"
+EMBEDDED="{\"id\":\"$UPDATE_ID\",\"createdAt\":\"1970-01-01T00:00:00.000Z\",\"runtimeVersion\":\"$RV\"}"
 
 step "one prebuild --platform $PLATFORM"
 # vite.config.ts reads the runtimeVersion from FIXTURE_RUNTIME_VERSION (the fingerprint hashes vite.config.ts).
 FIXTURE_RUNTIME_VERSION="$RV" pnpm exec one prebuild --platform "$PLATFORM"
+if [ "$PLATFORM" = android ]; then
+    # For the local test server only (see the header).
+    python3 -I "$HERE/lib/android-cleartext.py" set "$FIXTURE/android/app/src/main/AndroidManifest.xml"
+fi
 
 START=$(date +%s)
 if [ "$PLATFORM" = ios ]; then
@@ -176,8 +188,8 @@ GRADLE
     [ "$(unzip -p "$DST" assets/one-updates-embedded.json)" = "$EMBEDDED" ] \
         || { echo "error: the APK's embedded manifest is not the one of this script" >&2; exit 1; }
     # The newest build-tools by version order (a text sort puts 9.0.0 after 36.0.0).
-    BUILD_TOOLS=$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)
-    AAPT2="$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2"
+    BUILD_TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+    AAPT2="$BUILD_TOOLS/aapt2"
     "$AAPT2" dump resources "$DST" > "$LOGS/android-resources.txt"
     grep -A1 "string/one_updates_runtime_version" "$LOGS/android-resources.txt" | grep -q "\"$RV\"" \
         || { echo "error: the APK's runtime version is not $RV" >&2; exit 1; }
@@ -189,10 +201,11 @@ GRADLE
             || { echo "error: the APK has no $kind resource for $asset" >&2; exit 1; }
     done
     # The manifest first (an aapt2 failure stops the script), then the test of its text.
-    MANIFEST_TREE=$("$AAPT2" dump xmltree --file AndroidManifest.xml "$DST")
-    case "$MANIFEST_TREE" in
+    "$AAPT2" dump xmltree --file AndroidManifest.xml "$DST" > "$LOGS/android-manifest-tree.txt"
+    case "$(cat "$LOGS/android-manifest-tree.txt")" in
         *dev.onejs.updates.url*) echo "error: the APK has an update URL" >&2; exit 1 ;;
     esac
+    python3 -I "$HERE/lib/android-cleartext.py" check "$LOGS/android-manifest-tree.txt"
 fi
 echo "native build: $(( $(date +%s) - START )) s"
 
@@ -207,4 +220,4 @@ binary_record "$PLATFORM" "$RV" "$OUT" > "$RECORD.tmp"
 mv "$RECORD.tmp" "$RECORD"
 echo "record: $RECORD ($(grep -c . "$RECORD") lines)"
 du -sh "$DST" | sed 's/^/size: /'
-echo "$PLATFORM: $DST runtimeVersion=$RV bundleId=$BUNDLE_ID"
+echo "$PLATFORM: $DST runtimeVersion=$RV bundleId=$BUNDLE_ID updateId=$UPDATE_ID"

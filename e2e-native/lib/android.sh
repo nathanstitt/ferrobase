@@ -1,4 +1,5 @@
-# The Android emulator half of e2e-native/run.sh (sourced; bash). Port of spike/scripts/android-try.sh and the
+# shellcheck shell=bash
+# The Android emulator half of e2e-native/run.sh and e2e-native/ota-spike.sh (sourced; bash). Port of spike/scripts/android-try.sh and the
 # Android parts of check-native.sh and q6-device.sh.
 #
 # Device: the running emulator (FERROBASE_E2E_ANDROID_SERIAL, default the first `emulator-*` of `adb devices`), or
@@ -16,13 +17,16 @@ APP_END_PATTERN="Process ${APP_ID//./\\.} \\(pid [0-9]+\\) has died|FATAL EXCEPT
 # run), so a Java crash counts by the `Process: <app id>, PID:` line that follows its FATAL EXCEPTION line, and React
 # Native's own fatal lines by their tag.
 APP_FATAL="Process: ${APP_ID//./\\.}, PID:|^[A-Z]/ReactNative(JS)? *\\(.*FATAL"
+# The host's address as the app sees it (ota-spike.sh): the emulator's alias of the host's loopback interface.
+OTA_SERVER_HOST=10.0.2.2
 
 platform_tools() {
     [ -n "${ANDROID_HOME:-}" ] || fail_setup "set ANDROID_HOME to the Android SDK"
     ADB="$ANDROID_HOME/platform-tools/adb"
     [ -x "$ADB" ] || fail_setup "no adb in $ANDROID_HOME/platform-tools"
     # The newest build-tools by version order (a text sort puts 9.0.0 after 36.0.0).
-    BUILD_TOOLS="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+    BUILD_TOOLS=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+    [ -n "$BUILD_TOOLS" ] || fail_setup "no directory in $ANDROID_HOME/build-tools"
     [ -x "$BUILD_TOOLS/aapt2" ] && [ -x "$BUILD_TOOLS/zipalign" ] && [ -x "$BUILD_TOOLS/apksigner" ] \
         || fail_setup "no aapt2, zipalign or apksigner in $BUILD_TOOLS"
     # zipalign with no arguments prints its usage and exits 2: read the text, not the exit.
@@ -41,6 +45,11 @@ binary_runtime_version() {
     [ -f "$BINARY" ] || return 0
     "$BUILD_TOOLS/aapt2" dump resources "$BINARY" > "$RUN/apk-resources.txt" || return 1
     grep -A1 "string/one_updates_runtime_version" "$RUN/apk-resources.txt" | sed -n 's/.*"\(.*\)".*/\1/p' | head -1
+}
+
+# The id of the binary's embedded manifest (assets/one-updates-embedded.json).
+binary_embedded_id() {
+    unzip -p "$BINARY" assets/one-updates-embedded.json | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["id"])'
 }
 
 # prepare_binary <build-native out dir> <bundle id> <copy dir>: a copy of the release APK in <copy dir> with the new
@@ -158,6 +167,11 @@ appearance() {
     local night=no
     [ "$1" = dark ] && night=yes
     adb_device shell cmd uimode night "$night" > /dev/null
+}
+
+# Ends the app's process (as the system does; no clean exit of the app).
+app_stop() {
+    adb_device shell am force-stop "$APP_ID"
 }
 
 # Maestro's setOrientation needs the automatic rotation off.

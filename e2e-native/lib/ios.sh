@@ -1,4 +1,5 @@
-# The iOS simulator half of e2e-native/run.sh (sourced; bash). Port of spike/scripts/ios-try.sh and the iOS parts of
+# shellcheck shell=bash
+# The iOS simulator half of e2e-native/run.sh and e2e-native/ota-spike.sh (sourced; bash). Port of spike/scripts/ios-try.sh and the iOS parts of
 # check-native.sh and q6-device.sh.
 #
 # Device: FERROBASE_E2E_IOS_DEVICE (a name or a UDID), default "iPhone 17 Pro Max" of the newest iOS runtime.
@@ -10,6 +11,8 @@ IOS_DEVICE_NAME="${FERROBASE_E2E_IOS_DEVICE:-iPhone 17 Pro Max}"
 APP_END_PATTERN=
 # A fatal error of the app (the log has only the app's process and the runner's markers).
 APP_FATAL='FATAL'
+# The host's address as the app sees it (ota-spike.sh): a simulator app uses the Mac's network.
+OTA_SERVER_HOST=127.0.0.1
 
 platform_tools() {
     command -v xcrun > /dev/null || fail_setup "xcrun not found: install Xcode"
@@ -19,6 +22,11 @@ platform_tools() {
 binary_runtime_version() {
     [ -f "$BINARY/Info.plist" ] || return 0
     plutil -extract OneUpdatesRuntimeVersion raw "$BINARY/Info.plist"
+}
+
+# The id of the binary's embedded manifest (one-updates-embedded.json).
+binary_embedded_id() {
+    python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["id"])' "$BINARY/one-updates-embedded.json"
 }
 
 # The sorted `<path> <sha256>` list of the files below a directory.
@@ -126,12 +134,17 @@ runner_log() {
 
 # The host process id of the running app (a simulator app is a process of the Mac), or nothing.
 app_pid() {
-    xcrun simctl spawn "$DEVICE" launchctl list | awk -v app="UIKitApplication:$APP_ID[" \
+    xcrun simctl spawn "$DEVICE" launchctl list | awk -v app="UIKitApplication:${APP_ID}[" \
         'index($3, app) == 1 && $1 ~ /^[0-9]+$/ { print $1; exit }'
 }
 
 appearance() {
     xcrun simctl ui "$DEVICE" appearance "$1"
+}
+
+# Ends the app's process (as the system does; no clean exit of the app).
+app_stop() {
+    xcrun simctl terminate "$DEVICE" "$APP_ID" > /dev/null
 }
 
 orientation_prepare() { :; }

@@ -1094,7 +1094,16 @@
         {
             "kind": "compiled",
             "function": [
-                13,
+                20,
+                1
+            ],
+            "name": "OtaStatus",
+            "memoSlots": 5
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                37,
                 1
             ],
             "name": "MarkButton",
@@ -1103,7 +1112,7 @@
         {
             "kind": "compiled",
             "function": [
-                32,
+                56,
                 16
             ],
             "name": "Layout",
@@ -1373,6 +1382,7 @@
     "e2e-native/fixture/lib/cycle-a.ts": [],
     "e2e-native/fixture/lib/cycle-b.ts": [],
     "e2e-native/fixture/lib/lazy.ts": [],
+    "e2e-native/fixture/lib/ota-spike.ts": [],
     "e2e-native/fixture/lib/platform.native.ts": [],
     "e2e-native/fixture/lib/platform.web.ts": [],
     "e2e-native/fixture/lib/render-log.ts": [],

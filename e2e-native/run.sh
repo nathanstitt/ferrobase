@@ -61,7 +61,11 @@ ASSERT=(python3 -I "$HERE/lib/assert-log.py")
 # caught, a crash of the app (APP_FATAL, from the platform's file: on Android the log also has other processes).
 ERRORS='View config (not found|getter)|both static and native view config are missing|Failed to find native component|Unhandled JS'
 # The build warnings that the fixture has on purpose or from a dependency; any other warning is a failed check.
+# lib/app-log.ts reads three names that this build does not set: FIXTURE_NOT_SET, and the two values of the OTA spike
+# bundles (FERROBASE_PUBLIC_E2E_LABEL and FERROBASE_PUBLIC_E2E_FAIL, e2e-native/ota-spike.sh).
 EXPECTED_WARNINGS='eval node_modules/react-native-worklets/src/memory/valueUnpacker.native.ts
+env_not_public lib/app-log.ts
+env_not_public lib/app-log.ts
 env_not_public lib/app-log.ts'
 STARTED_AT=$(date +%s)
 
@@ -161,27 +165,37 @@ PY
 read -r BUNDLE_ID BYTECODE MANIFEST_ID MANIFEST_RV <<< "$(head -1 <<< "$BUILD_FACTS")"
 WARNINGS=$(grep '^warning ' <<< "$BUILD_FACTS" | cut -d' ' -f2- | sort || true)
 echo "fingerprint $RV, bundle id $BUNDLE_ID, bytecode $BYTECODE, nonce $NONCE"
-[ "$BYTECODE" = 99 ] && record ok "build-native: bytecode 99" || record FAIL "build-native: bytecode $BYTECODE (want 99)"
-[ "$MANIFEST_ID" = "$BUNDLE_ID" ] && [ "$MANIFEST_RV" = "$RV" ] \
-    && record ok "native.json: bundle id $MANIFEST_ID and fingerprint $MANIFEST_RV" \
-    || record FAIL "native.json: bundle id $MANIFEST_ID / fingerprint $MANIFEST_RV (want $BUNDLE_ID / $RV)"
-[ "$WARNINGS" = "$(sort <<< "$EXPECTED_WARNINGS")" ] \
-    && record ok "build-native: only the expected warnings ($(tr '\n' ';' <<< "$WARNINGS"))" \
-    || record FAIL "build-native warnings: '$(tr '\n' ';' <<< "$WARNINGS")' (want '$(tr '\n' ';' <<< "$EXPECTED_WARNINGS")'; see $RUN/build.err)"
+if [ "$BYTECODE" = 99 ]; then
+    record ok "build-native: bytecode 99"
+else
+    record FAIL "build-native: bytecode $BYTECODE (want 99)"
+fi
+if [ "$MANIFEST_ID" = "$BUNDLE_ID" ] && [ "$MANIFEST_RV" = "$RV" ]; then
+    record ok "native.json: bundle id $MANIFEST_ID and fingerprint $MANIFEST_RV"
+else
+    record FAIL "native.json: bundle id $MANIFEST_ID / fingerprint $MANIFEST_RV (want $BUNDLE_ID / $RV)"
+fi
+if [ "$WARNINGS" = "$(sort <<< "$EXPECTED_WARNINGS")" ]; then
+    record ok "build-native: only the expected warnings ($(tr '\n' ';' <<< "$WARNINGS"))"
+else
+    record FAIL "build-native warnings: '$(tr '\n' ';' <<< "$WARNINGS")' (want '$(tr '\n' ';' <<< "$EXPECTED_WARNINGS")'; see $RUN/build.err)"
+fi
 # The second bundle, for the step memo-off: the same sources, nonce and fingerprint, with React Compiler off.
 "${BUILD_ENV[@]}" "$FB" build-native --app "$FIXTURE" --platform "$PLATFORM" --out "$RUN/bundle-off" \
     --fingerprint "$RV" --no-react-compiler --json > "$RUN/build-off.json" 2> "$RUN/build-off.err" \
     || fail_setup "ferrobase build-native --no-react-compiler failed: $(grep -E '^error' "$RUN/build-off.err" | head -5)"
 # Two lines: the result of the check of each build's React Compiler report (`ok <text>` or `FAIL <text>`), then the
-# bundle id of the build with the compiler off. With the compiler on, the compiler skips exactly three functions:
-# Violator of the lab page (it breaks a rule of React on purpose), Home (a dynamic import) and Q6 (a ref in render).
+# bundle id of the build with the compiler off. With the compiler on, the compiler skips exactly five functions:
+# Violator of the lab page (it breaks a rule of React on purpose), Home (a dynamic import), Q6 (a ref in render), and
+# Depfix and LocationScreen (each uses a catch parameter: the stale-catch guard of crates/ferrobase-react-compiler).
 # So the components of app/worklet.tsx and the other parents of the lab page are compiled.
 COMPILER_FACTS=$(python3 -I - "$RUN/build.json" "$RUN/build-off.json" <<'PY'
 import json, sys
 on, off = (json.load(open(path)) for path in sys.argv[1:])
 report, off_report = on['reactCompiler'], off['reactCompiler']
 skipped = sorted((s['file'], s.get('name')) for s in report['skipped'])
-want = [('app/index.tsx', 'Home'), ('app/memo.tsx', 'Violator'), ('app/q6.tsx', 'Q6')]
+want = [('app/depfix.tsx', 'Depfix'), ('app/index.tsx', 'Home'), ('app/location.tsx', 'LocationScreen'),
+        ('app/memo.tsx', 'Violator'), ('app/q6.tsx', 'Q6')]
 if report['state'] == 'on' and report['compiledFiles'] > 0 and report['failedFiles'] == 0 and skipped == want:
     print(f"ok build-native: React Compiler on, {report['compiledFiles']} files, skipped {skipped}")
 else:
@@ -254,7 +268,7 @@ PREV_TIME=$(date '+%Y-%m-%d %H:%M:%S')
 runner_log "begin $NONCE" > /dev/null || fail_setup "cannot write the runner's begin marker to the device log"
 
 start_line() { # start_line <bundle id>: the start line of a launch of that bundle (a regex)
-    echo "^\\[fixture\\] start updateId=$1 embedded=true runtimeVersion=$RV hbc=99 nonce=$NONCE\$"
+    echo "^\\[fixture\\] start updateId=$1 embedded=true runtimeVersion=$RV hbc=99 nonce=$NONCE label=undefined\$"
 }
 # The start line of a step that launches the app: of the installed copy (memo_steps changes it for memo-off).
 START_LINE=$(start_line "$BUNDLE_ID")
@@ -472,12 +486,18 @@ echo "== the whole log"
 for log in ${STEP_LOGS[@]+"${STEP_LOGS[@]}"}; do cat "$log" >> "$RUN/steps/all.log"; done
 check_lines all "$RUN/steps/all.log" "noline:$ERRORS" "count:$LAUNCHES:^\\[fixture\\] start " \
     "every:^\\[fixture\\] start ::$ANY_START_LINE"
-[ "$STEPS_RUN" -gt 0 ] && record ok "$STEPS_RUN steps ran" || record FAIL "no step ran"
+if [ "$STEPS_RUN" -gt 0 ]; then
+    record ok "$STEPS_RUN steps ran"
+else
+    record FAIL "no step ran"
+fi
 if [ "${FLOWS[*]}" = "${ALL_FLOWS[*]}" ]; then
     CHECKS=$(grep -c '^  \(ok\|FAIL\)' "$RESULT" || true)
-    [ "$STEPS_RUN" = "$EXPECTED_STEPS_ALL" ] && [ "$CHECKS" = "$EXPECTED_CHECKS_ALL" ] \
-        && record ok "a whole run: $STEPS_RUN steps and $CHECKS checks" \
-        || record FAIL "a whole run: $STEPS_RUN steps and $CHECKS checks, want $EXPECTED_STEPS_ALL steps and $EXPECTED_CHECKS_ALL checks"
+    if [ "$STEPS_RUN" = "$EXPECTED_STEPS_ALL" ] && [ "$CHECKS" = "$EXPECTED_CHECKS_ALL" ]; then
+        record ok "a whole run: $STEPS_RUN steps and $CHECKS checks"
+    else
+        record FAIL "a whole run: $STEPS_RUN steps and $CHECKS checks, want $EXPECTED_STEPS_ALL steps and $EXPECTED_CHECKS_ALL checks"
+    fi
 fi
 
 OK=$(grep -c '^  ok' "$RESULT" || true)

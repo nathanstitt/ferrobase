@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # The binary record (sourced by build-binaries.sh and run.sh; bash): what a release binary of the fixture was built
 # from, as far as a new bundle cannot change it. build-binaries.sh writes it beside the binary
 # (bin/<binary>.record); run.sh computes it from its own build-native output and stops as stale when the two differ.
