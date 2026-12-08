@@ -533,29 +533,89 @@ fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     files
 }
 
+/// The time of day of a log line, in seconds: each line of the log starts with its UTC time
+/// (`2026-12-08T00:09:36.064618Z`). `None` for a line with no time.
+fn log_seconds(line: &str) -> Option<f64> {
+    let time = line.split_whitespace().next()?.split_once('T')?.1.strip_suffix('Z')?;
+    let mut parts = time.split(':');
+    let hours: f64 = parts.next()?.parse().ok()?;
+    let minutes: f64 = parts.next()?.parse().ok()?;
+    let seconds: f64 = parts.next()?.parse().ok()?;
+    Some(hours * 3600.0 + minutes * 60.0 + seconds)
+}
+
+/// The time from the first line of `log` to the first line that holds `needle`, in seconds (across midnight too).
+/// The first line is the event "loading the app", logged right after the limit's clock started.
+fn log_offset(log: &str, needle: &str) -> Option<f64> {
+    let start = log.lines().find_map(log_seconds)?;
+    let at = log.lines().find(|line| line.contains(needle)).and_then(log_seconds)?;
+    Some((at - start).rem_euclid(86_400.0))
+}
+
+/// The time from the first line of `log` to its last line with a time, in seconds.
+fn log_span(log: &str) -> Option<f64> {
+    let start = log.lines().find_map(log_seconds)?;
+    let end = log.lines().filter_map(log_seconds).last()?;
+    Some((end - start).rem_euclid(86_400.0))
+}
+
+/// A limit text that no earlier run of a sweep used: each run of a sweep has its own limit.
+fn new_limit(seconds: f64, tried: &mut Vec<String>) -> String {
+    let mut millis = (seconds * 1000.0).round().max(10.0);
+    loop {
+        let limit = format!("{}", millis / 1000.0);
+        if !tried.contains(&limit) {
+            tried.push(limit.clone());
+            return limit;
+        }
+        millis += 10.0;
+    }
+}
+
+/// The most runs of a sweep. Each run aims from the evidence of the runs before it, so a sweep that needs more
+/// runs than this shows a machine whose step times change by more than the window at each run.
+const SWEEP_RUNS: usize = 40;
+
+/// The time limit stops the build in the web step, and the output and its parent stay as they were. The window is
+/// the web step, whose length depends on the machine and its load: the first build (no limit) is the evidence that
+/// aims the first limit at the middle of the web step, and each run that misses the window gives the evidence for
+/// the next limit. A run that ended in an earlier step moves the limit later by one eighth (at least 20 ms); a run
+/// that passed the web step (the build ended) aims again at the middle of the web step of that run.
 #[test]
 fn the_time_limit_stops_the_build_and_leaves_the_output_as_it_was() {
     let app = example_copy();
     let parent = tempfile::tempdir().unwrap();
     let target = parent.path().join("web");
-    assert_eq!(build(app.path(), &target, &[]).status.code(), Some(0));
-    let before = snapshot(&target);
+    let first = build(app.path(), &target, &[]);
+    assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
+    let mut before = snapshot(&target);
     let entries = |dir: &Path| -> Vec<_> {
         let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name()).collect();
         names.sort();
         names
     };
     let parent_before = entries(parent.path());
-    // A sweep of real limits on a real build, from short to long. The steps run in their own task, so a limit fires
-    // while a step is still computing; the sweep goes on until one limit stops the build in the web step.
-    let mut stopped_in_web = false;
-    for millis in (20..3000).step_by(20) {
-        let limit = format!("{}", f64::from(millis) / 1000.0);
+    // The middle of the web step of a build that ran to its end.
+    let aim = |log: &str| -> f64 {
+        let web = log_offset(log, "building the web app").unwrap_or_else(|| panic!("no start of the web step in the log:\n{log}"));
+        let end = log_span(log).unwrap_or(web);
+        web + (end - web) / 2.0
+    };
+    let mut seconds = aim(&stderr(&first));
+    let mut tried = Vec::new();
+    let mut runs = Vec::new();
+    for _ in 0..SWEEP_RUNS {
+        let limit = new_limit(seconds, &mut tried);
         let output = build(app.path(), &target, &["--json", "--time-limit", &limit]);
+        let log = stderr(&output);
         if output.status.code() == Some(0) {
-            break;
+            // The limit came after the web step of this run: the build wrote its output again (the same files).
+            runs.push(format!("{limit} s: the build ended"));
+            before = snapshot(&target);
+            seconds = aim(&log);
+            continue;
         }
-        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        assert_eq!(output.status.code(), Some(1), "{log}");
         let error = json(&output)["error"].clone();
         assert_eq!(error["code"], "time_limit", "{error}");
         let message = error["message"].as_str().unwrap();
@@ -563,13 +623,14 @@ fn the_time_limit_stops_the_build_and_leaves_the_output_as_it_was() {
         assert_eq!(snapshot(&target), before, "the output changed at {limit} s");
         assert_eq!(entries(parent.path()), parent_before, "a temporary directory is left at {limit} s");
         if message.contains("building the web app") {
-            stopped_in_web = true;
-            break;
+            // 0 means no limit.
+            assert_eq!(build(app.path(), &target, &["--time-limit", "0"]).status.code(), Some(0));
+            return;
         }
+        runs.push(format!("{limit} s: {message}"));
+        seconds += (seconds / 8.0).max(0.02);
     }
-    assert!(stopped_in_web, "no limit stopped the build inside the web step");
-    // 0 means no limit.
-    assert_eq!(build(app.path(), &target, &["--time-limit", "0"]).status.code(), Some(0));
+    panic!("no limit stopped the build inside the web step in {SWEEP_RUNS} runs: {runs:#?}");
 }
 
 /// After a limit the process exits at once: a blocking task that still runs does not hold the exit. The
@@ -577,30 +638,57 @@ fn the_time_limit_stops_the_build_and_leaves_the_output_as_it_was() {
 /// load limit (5 s), and the `schema_evaluation` span closes on that thread when the evaluation ends. The proof is
 /// by events, not by a clock: the limit stopped the build while the evaluation ran (the bundle of the schema was
 /// done, and the result is `time_limit`, not the schema's own timeout), and the process ended before the
-/// evaluation did (no `schema_evaluation` line). The limit sweeps from short to long until it fires after the
-/// bundle: a limit that fires before it proves nothing, because then no blocking task runs.
+/// evaluation did (no `schema_evaluation` line). A close line of the bundle with its `duration_ms` shows that the
+/// bundle future ended, and the evaluation starts in the same poll (no wait between the two); a bundle that a limit
+/// stopped closes with no `duration_ms`. A limit that fires before the end of the bundle proves nothing, because
+/// then no blocking task runs; one that fires after the evaluation's own limit (5 s after the bundle) gives the
+/// schema's error, not `time_limit`. The bundle time depends on the machine and its load, so the limit is aimed
+/// from evidence: a first run with no limit (the schema's own limit ends it) shows when the bundle ended, the limit
+/// is aimed one second after that, and each run that misses the window gives the evidence for the next limit.
 #[test]
 fn a_limit_ends_the_process_promptly() {
     let app = example_copy();
     write(app.path(), "packages/notes/schema.ts", "let n = 0\nwhile (n >= 0) {\n    n++\n}\nexport default n\n");
     let parent = tempfile::tempdir().unwrap();
     let target = parent.path().join("web");
-    for limit in ["0.25", "1", "3"] {
-        let output = build(app.path(), &target, &["--json", "--time-limit", limit]);
+    let bundle_closed = |log: &str| log.lines().any(|line| line.contains("schema_bundle{package=\"notes\" duration_ms="));
+    // One second after the end of the bundle of a run that passed the window.
+    let aim = |log: &str| -> f64 {
+        log_offset(log, "schema_bundle{package=\"notes\" duration_ms=").unwrap_or_else(|| panic!("no end of the bundle in the log:\n{log}"))
+            + 1.0
+    };
+    let mut limit_seconds = None;
+    let mut tried = Vec::new();
+    let mut runs = Vec::new();
+    for _ in 0..SWEEP_RUNS {
+        let limit = match limit_seconds {
+            Some(seconds) => new_limit(seconds, &mut tried),
+            None => "0".to_string(),
+        };
+        let output = build(app.path(), &target, &["--json", "--time-limit", &limit]);
         let log = stderr(&output);
         assert_eq!(output.status.code(), Some(1), "{log}");
+        assert!(!target.exists());
         let error = json(&output)["error"].clone();
-        assert_eq!(error["code"], "time_limit", "the limit of {limit} s did not stop the build: {error}\n{log}");
-        assert!(error["message"].as_str().unwrap().contains("loading the app"), "{error}");
-        let bundled = log.lines().any(|line| line.contains("schema_bundle{package=\"notes\" ") && line.contains("schema_bundle: close"));
-        if !bundled {
+        if error["code"] != "time_limit" {
+            // The window was passed: the evaluation ran to its own limit. Its log shows when the bundle ended.
+            assert_eq!(error["code"], "app_invalid", "{error}\n{log}");
+            assert!(error["message"].as_str().unwrap().contains("time limit of 5000 ms"), "{error}");
+            assert!(log.contains("schema_evaluation"), "{log}");
+            runs.push(format!("{limit} s: the evaluation ended by its own limit"));
+            limit_seconds = Some(aim(&log));
             continue;
         }
+        assert!(error["message"].as_str().unwrap().contains("loading the app"), "{error}");
         assert!(!log.contains("schema_evaluation"), "the process waited for the evaluation to end:\n{log}");
-        assert!(!target.exists());
-        return;
+        if bundle_closed(&log) {
+            return;
+        }
+        // The limit fired before the end of the bundle: one more second, less than the 5 s window.
+        runs.push(format!("{limit} s: the limit fired before the end of the bundle"));
+        limit_seconds = limit_seconds.map(|seconds| seconds + 1.0);
     }
-    panic!("no limit fired after the bundle of the schema was done");
+    panic!("no limit fired after the bundle of the schema was done in {SWEEP_RUNS} runs: {runs:#?}");
 }
 
 #[test]
