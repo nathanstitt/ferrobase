@@ -192,6 +192,27 @@ fn a_package_with_no_files_and_no_packages_change_nothing() {
     assert!(ledger(&conn).is_empty());
 }
 
+/// A search index needs the delete trigger of an `INSERT OR REPLACE` in the data step of a migration too.
+#[test]
+fn a_migration_runs_with_recursive_triggers_on() {
+    let mut conn = open();
+    let app = PackageName::parse("app").expect("package");
+    let probe = file(
+        "0001_probe.sql",
+        r#"CREATE TABLE "app_probe" ("x" INTEGER) STRICT; INSERT INTO "app_probe" SELECT recursive_triggers FROM pragma_recursive_triggers;"#,
+        None,
+    );
+    up(&mut conn, &[package(&app, vec![probe])]).expect("up");
+    let found: Vec<i64> = conn
+        .prepare(r#"SELECT "x" FROM "app_probe""#)
+        .expect("prepare")
+        .query_map([], |r| r.get(0))
+        .expect("query")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    assert_eq!(found, [1]);
+}
+
 /// Each refusal of `up`, on a database where core and notes 0001 are applied. Nothing changes.
 fn refused(packages: &[PackageMigrations], needles: &[&str]) {
     let mut conn = open();

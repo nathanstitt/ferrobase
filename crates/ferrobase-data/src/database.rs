@@ -1456,6 +1456,7 @@ fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
          INSERT OR IGNORE INTO _meta (key, value) VALUES ('horizon', (SELECT value FROM _meta WHERE key = 'seq'));",
     )
     .map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    conn.execute_batch(crate::search::WRITER_PRAGMAS).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     // The id is made once, at creation: the OS gives random bytes only when the row is missing. The 8
     // random bytes are stored as the bits of an i64, as `_meta.value` is an INTEGER.
     let stored: Option<i64> = conn
@@ -1488,13 +1489,14 @@ fn open_reader(dir: &Path) -> Result<Connection, OpenError> {
 }
 
 /// Puts the writer connection back in the state that the write path needs, after a `with_writer`
-/// closure: no open transaction, and foreign keys on (else cascades and set-null actions stop with no
-/// error). `Err` says what could not be restored.
+/// closure: no open transaction, the pragmas of `search::WRITER_PRAGMAS`, and foreign keys on (else
+/// cascades and set-null actions stop with no error). `Err` says what could not be restored.
 fn restore_writer(conn: &Connection) -> Result<(), String> {
     if !conn.is_autocommit() {
         tracing::warn!("a closure on the writer thread left a transaction open; it is rolled back");
         conn.execute_batch("ROLLBACK").map_err(|e| format!("the open transaction does not roll back: {e}"))?;
     }
+    crate::search::restore_write_pragmas(conn)?;
     let read = || {
         conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0)).map_err(|e| format!("PRAGMA foreign_keys cannot be read: {e}"))
     };
@@ -2227,8 +2229,8 @@ impl Database {
     ///
     /// Change capture is off while `work` runs: its writes make no commit, do not move the sequence
     /// number, do not reach `on_commit`, and leave nothing for the next commit. Afterwards, also when
-    /// `work` panicked, the writer rolls back a transaction that `work` left open, turns foreign keys on
-    /// again if `work` turned them off, and reads the table columns again, for the tables that `work`
+    /// `work` panicked, the writer rolls back a transaction that `work` left open, turns foreign keys and
+    /// recursive triggers on again if `work` turned them off, and reads the table columns again, for the tables that `work`
     /// made or changed.
     ///
     /// # Errors

@@ -736,8 +736,8 @@ impl Drop for Restore<'_> {
 }
 
 /// The foreign-key procedure: (a) no open transaction; (b) foreign keys off; (c) read back as off;
-/// (d) `BEGIN IMMEDIATE`; (e) the work; (f) `foreign_key_check`; (g) `COMMIT`; (h) on every path out,
-/// a rollback if the transaction is still open, and foreign keys on, read back. `files` are the
+/// then the pragmas of `ferrobase_data::search::WRITER_PRAGMAS`; (d) `BEGIN IMMEDIATE`; (e) the work;
+/// (f) `foreign_key_check`; (g) `COMMIT`; (h) on every path out, a rollback if the transaction is still open, and foreign keys on, read back. `files` are the
 /// migration files that `work` runs, for the error of (f).
 fn in_migration_transaction<T>(
     conn: &Connection,
@@ -754,6 +754,7 @@ fn in_migration_transaction<T>(
         if found != 0 {
             return Err(RunError::ForeignKeysNotOff { found });
         }
+        conn.execute_batch(ferrobase_data::search::WRITER_PRAGMAS).map_err(step("turn recursive triggers on"))?;
         conn.execute_batch("BEGIN IMMEDIATE").map_err(step("begin the migration transaction"))?;
         let out = work(conn)?;
         check_foreign_keys(conn, files)?;

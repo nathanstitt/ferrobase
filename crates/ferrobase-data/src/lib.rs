@@ -17,6 +17,7 @@ pub mod rule;
 mod rule_sql;
 pub mod scalar;
 pub mod schema;
+pub mod search;
 mod stamp;
 mod wire;
 mod write_key;

@@ -28,6 +28,7 @@ pub fn new_id(data: &Path, json: bool) -> anyhow::Result<Outcome> {
     let _lock = crate::lock_data_dir(data)?;
     let mut conn = Connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .with_context(|| format!("cannot open {}", file.display()))?;
+    conn.execute_batch(ferrobase_data::search::WRITER_PRAGMAS).with_context(|| format!("cannot set the pragmas of {}", file.display()))?;
     let (old, new) =
         ferrobase_data::replace_database_id(&mut conn).with_context(|| format!("cannot change the id of {}", file.display()))?;
     let stdout = if json {
