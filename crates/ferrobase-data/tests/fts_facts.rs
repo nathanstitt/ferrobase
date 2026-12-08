@@ -718,7 +718,7 @@ fn f23_an_authorizer_that_refuses_top_level_access_to_underscore_tables_refuses_
     println!("F23: refused: {error}");
     match error {
         rusqlite::Error::SqliteFailure(failure, _) => {
-            assert_eq!(failure.code, rusqlite::ErrorCode::AuthorizationForStatementDenied, "{failure:?}")
+            assert_eq!(failure.code, rusqlite::ErrorCode::AuthorizationForStatementDenied, "{failure:?}");
         }
         other => panic!("another error: {other:?}"),
     }

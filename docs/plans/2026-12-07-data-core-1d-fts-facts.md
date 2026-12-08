@@ -128,4 +128,118 @@ SQLite reads all rows of the word from the index, reads each of these rows from 
 
 - The cost is linear in the number of rows of the table that hold the word, including rows that the user cannot read. On this machine, 1000 ms is about 6 600 000 steps (10 % cases) to 10 300 000 steps (50 % cases). A budget in steps is the measure to set, not one in milliseconds.
 - The path of spec section 4.2 for "false" applies: a step budget on the snapshot statement (SQLite's progress handler), and `too_many_rows` with the message "narrow the search". The owner sets the budget; Tasks 14 and 17 use it.
-- Not measured: when the `IN` term cannot drive the loop (`+r."_doc" IN (...)`), the plan of the end-value statement is `SCAN r USING INDEX ix_t:rank` with the `IN` list as a probe (seen with the sqlite3 shell 3.54.0, not with the bundled 3.50.2 and not timed). That plan still reads all rows of the word from the index into the list, but it reads only the table rows up to the 50th match, and it does not sort.
+- The forms that can stop early are measured below ("N2 follow-up").
+
+## N2 follow-up: query forms that can stop early
+
+**N2 stays false** for the form of spec section 8.4. This section measures other forms on the bundled SQLite 3.50.2 and recommends a step budget. Nothing in the product changed.
+
+### Method
+
+- The test `n2_query_forms_that_can_stop_early` in `fts_measure.rs` (`#[ignore]`, release build, run by name on the Linux machine). It builds the same data as above, with two additions: the word `rare` in each 10 000th row (100 rows, 0.01 %), and a column `team` that is `t1` in each 100th row (1 %). These rows are all `tenth` and `half` rows, so the 1 % rule keeps 10 % of the rows of those words. The fill took 224 s this time.
+- The rules: "owner" (`r."owner" = 'u1'`, 33 % of rows) and "team + filter" (`r."team" = 't1' AND r."plain" < 500000`: a rule that passes 1 % of rows, with a filter in the same statement).
+- The windows: limit 50 from the start of the order, and limit 50 from the middle (a cursor: `r."rank" > 500000`, `r."id" < '…500000'`, `r."plain" > 500000`, `r."_doc" < 500000`). The window range in the rows statement is a bare comparison (`r."rank" <= :end`), which the index can use; see "the range form" below. With fewer than 50 readable matches the window is open, and the rows statement has no range.
+- The cost measure: the operations that SQLite's progress handler counts (`ops`, in steps of 1000), for both statements together. Unlike `SQLITE_STMTSTATUS_VM_STEP` of the top statement, it includes FTS5's own statements, and it is the counter that a budget in the product would use. A pair that reaches 50 000 000 operations is stopped ("capped"). The work that FTS5 does in C (reading a doclist) is not counted: see "Concerns".
+- Each case ran 5 times (median, low, high), except a capped case, which ran one time. The load (1 minute) was 7 to 16 for the "owner" cases and 7 to 185 for the "team + filter" cases (other builds started); the times of the second half are less reliable than the operations, which do not change with load.
+
+The forms:
+
+| Form | SQL |
+|---|---|
+| `IN` | `r."_doc" IN (SELECT rowid FROM "_t:fts" WHERE "_t:fts" MATCH :match)`, the form of 8.4 |
+| `+IN` | `+r."_doc" IN (...)`: the list does not drive the loop |
+| `EXISTS` | `EXISTS (SELECT 1 FROM "_t:fts" WHERE "_t:fts" MATCH :match AND rowid = r."_doc")` |
+| join `INDEXED BY` | `FROM "t" AS r INDEXED BY "<the order's index>" CROSS JOIN "_t:fts" AS f WHERE f."_t:fts" MATCH :match AND f.rowid = r."_doc"` |
+| FTS-driven | `FROM "_t:fts" AS f CROSS JOIN "t" AS r WHERE f."_t:fts" MATCH :match AND r."_doc" = f.rowid ... ORDER BY f.rowid DESC`: only for the order by `_doc` |
+
+### The plans
+
+| Form | Plan (end-value statement) |
+|---|---|
+| `IN` | `SEARCH r USING INTEGER PRIMARY KEY (rowid=?) \| LIST SUBQUERY 1 \| SCAN _t:fts VIRTUAL TABLE INDEX 0:M2 \| CREATE BLOOM FILTER \| USE TEMP B-TREE FOR ORDER BY`, for every order |
+| `+IN` | rank: `SCAN r USING INDEX ix_t:rank \| LIST SUBQUERY 1 ...`; id from the start: `SCAN r ... USE TEMP B-TREE FOR ORDER BY` (the planner does not take the id index) |
+| `EXISTS` | rank: `SCAN r USING INDEX ix_t:rank \| CORRELATED SCALAR SUBQUERY 1 \| SCAN _t:fts VIRTUAL TABLE INDEX 0:=M2`; id from the start and `plain`: `SCAN r ... USE TEMP B-TREE FOR ORDER BY` (every row of the table is probed) |
+| join `INDEXED BY` | `SCAN r USING INDEX ix_t:rank \| SCAN f VIRTUAL TABLE INDEX 0:=M2` (id: `sqlite_autoindex_t_1`); with a cursor, `SEARCH r USING INDEX ... (rank>?)` |
+| FTS-driven | `SCAN f VIRTUAL TABLE INDEX 192:M2 \| SEARCH r USING INTEGER PRIMARY KEY (rowid=?)`: no sort |
+
+The rows statement has the same plan with the range (`SEARCH r USING INDEX ix_t:rank (rank<?)`), and `USE TEMP B-TREE FOR LAST TERM OF ORDER BY` for the tie on `id`.
+
+### The numbers: operations (thousands) of the pair; median time in ms
+
+Rule "owner" (33 %), window from the start:
+
+| Word | Order | `IN` | `+IN` | `EXISTS` | join `INDEXED BY` | FTS-driven |
+|---|---|---|---|---|---|---|
+| `rare` 0.01 % | rank | 3 (0.5 ms) | 18 002 (231) | capped (>17 s) | capped (>14 s) | |
+| `rare` 0.01 % | id desc | 2 (0.6) | 13 002 (566) | capped | capped | |
+| `rare` 0.01 % | plain | 2 (0.6) | | capped | | |
+| `rare` 0.01 % | `_doc` desc | 2 (0.5) | 10 001 (732) | | | 2 (0.4) |
+| `tenth` 10 % | rank | 2 435 (483) | 1 024 (54) | 184 (62) | 178 (63) | |
+| `tenth` 10 % | id desc | 2 566 (500) | 6 347 (458) | capped | 215 (76) | |
+| `tenth` 10 % | plain | 2 435 (479) | | capped | | |
+| `tenth` 10 % | `_doc` desc | 1 666 (279) | 1 018 (55) | | | 2 (0.5) |
+| `half` 50 % | rank | 12 171 (1635) | 5 008 (292) | 40 (15) | 40 (15) | |
+| `half` 50 % | id desc | 12 835 (1613) | 11 671 (1642) | capped | 43 (38) | |
+| `half` 50 % | plain | 12 170 (1497) | | capped | | |
+| `half` 50 % | `_doc` desc | 8 335 (1296) | 5 005 (287) | | | 1 (0.5) |
+
+From the middle (a cursor), rule "owner": the same picture. `half`: `IN` 12 252 (1578), `+IN` 5 009, `EXISTS` 40, join 38 for rank; join 43, `EXISTS` 44 for id (with the cursor the planner takes the id index for `EXISTS` too). `rare`: `IN` 2; `EXISTS` and join capped.
+
+Rule "team + filter" (1 % and a filter), window from the start:
+
+| Word | Order | `IN` | `+IN` | `EXISTS` | join `INDEXED BY` | FTS-driven |
+|---|---|---|---|---|---|---|
+| `rare` | rank | 3 (0.6) | 18 003 (234) | 12 144 (6642) | 12 084 (6759) | |
+| `rare` | id desc | 4 (0.6) | 11 052 (515) | 9 144 (3009) | 10 082 (3549) | |
+| `tenth` | rank | 2 276 (526) | 1 222 (74) | 141 (88) | 140 (88) | |
+| `tenth` | id desc | 2 295 (748) | 4 191 (805) | 4 181 (1322) | 108 (68) | |
+| `tenth` | plain | 2 276 (872) | | 7 143 (1956) | | |
+| `half` | rank | 11 078 (2607) | 5 252 (628) | 141 (153) | 140 (152) | |
+| `half` | id desc | 11 097 (2524) | 8 204 (797) | 4 181 (773) | 108 (24) | |
+| `half` | plain | 11 078 (1603) | | 7 143 (1121) | | |
+| `half` | `_doc` desc | 8 062 (1384) | 5 081 (349) | | | 59 (11) |
+
+(`rare` with this rule has 10 readable rows, so the window is open and a walk reads the whole index. The `rare` walks stop at the end of the index here, before the cap, because the 1 % rule is cheap to test; with the "owner" rule they reach the cap.)
+
+The estimates, for each word:
+
+| Word | `fts5vocab` row count (`SELECT doc FROM vocab WHERE term = ?`) | probe `SELECT count(*) FROM (SELECT 1 ... MATCH ? LIMIT 1000)` |
+|---|---|---|
+| `rare` | 100; 0.09 ms; 13 VM steps; 0 operations | 100; 0.09 ms; 717 VM steps |
+| `tenth` | 100 000; 3.8 ms; 13 VM steps; 0 operations | 1000; 0.20 ms; 7016 VM steps; 7000 operations |
+| `half` | 500 000; 19.3 ms; 13 VM steps; 1000 operations | 1000; 0.20 ms; 7016 VM steps; 7000 operations |
+
+`fts5vocab` reads the whole doclist of the term in C: its time grows with the count (about 40 ns for each row) and the progress handler does not see it. The bounded probe costs at most about 7 operations for each row up to its limit, and works for any MATCH text (several terms, a prefix, a phrase).
+
+The range form: with the product's window range (the kind guard of `window_range(..).to_sql(..)`) in the rows statement, the index cannot bound the rows statement (`SCAN r USING INDEX ix_t:rank` with no range), and the rows statement walks to the end of the index: `+IN`, rank, rule "owner": 18 002 → 18 002 (`rare`), 1 024 → 24 020 (`tenth`), 5 008 → 28 007 (`half`) operations.
+
+### What the numbers show
+
+- `IN` (the form of 8.4) costs about 24 operations for each row that holds the word (12.2 M for 500 000 rows, 2.4 M for 100 000), whatever the order, the window and the rule. It is the best form for a rare word (a few thousand operations) and the only good form for an order with no index.
+- A walk of the order's index with a probe of the index for each row (`EXISTS` or the join) stops after `limit` readable matches. It visits about `limit / (share of the word × share of rule and filter)` rows in each statement. A visited row costs about 7 operations when the rule or the filter rejects it (SQLite tests them before it probes the index) and about 60 when the index is probed ("owner": 600 visits, 40 000 operations; "team + filter": 20 000 visits, 140 000 operations). It is the best form for a common word with an indexed order (40 000 operations for `half` against 12.2 M). When few readable rows match (a rare word, or a strict rule), it visits the whole index: 10 M to over 50 M operations.
+- `EXISTS` alone is not safe: the planner walks the index only for `rank` and for `id` with a cursor; for `id` from the start, and for `plain`, it scans the table and sorts, and probes every row (capped). The join with `INDEXED BY` makes the walk certain.
+- `+IN` is never the best: it builds the whole list of the word (as `IN`) and then walks the index.
+- The FTS-driven form is cheap for every word (at most 70 000 operations), because FTS5 gives the rows in rowid order. It serves only an order by `_doc` (the order of insert), which no field of the schema is. A newest-first search on `id` gives nearly this order with ULID ids, but not exactly.
+
+**No one form is safe for all cases.** `IN` is linear in the rows that hold the word; the walk is linear in the rows that it visits, which is the whole index when few readable rows match. The server must choose, and a wrong choice costs from about 300 times (`IN` for `half` where the walk takes 40 000) to over 10 000 times (a walk for `rare` where `IN` takes 3 000).
+
+### Recommendation
+
+1. **Choose by a bounded probe, then fall back under a budget.** For an order whose first term has an index:
+   - Probe: `SELECT count(*) FROM (SELECT 1 FROM "<fts>" WHERE "<fts>" MATCH ? LIMIT 1000)`: at most about 7 000 operations, 0.2 ms here. Fewer than 1000 rows: run `IN` (at most about 24 000 operations).
+   - Else run the walk (the join with `INDEXED BY`) under a walk budget of 1 000 000 operations. If the walk passes it, stop the walk and run `IN`.
+   - For an order with no index on its first term: `IN`.
+   - The rule's share is not known before the statement runs, so the walk budget is what bounds a wrong choice: the worst case costs the walk budget plus the `IN` cost.
+   - `fts5vocab` is not recommended as the estimate: it needs one more object for each index, it gives the count of one term only, and its cost (in C, outside the budget) grows with the count.
+2. **The step budget: 5 000 000 operations** for the `IN` statement pair (and 1 000 000 for a walk attempt; so at most about 6 000 000 for one snapshot). Then `too_many_rows`, "narrow the search".
+   - Why: `IN` costs about 24 operations for each row that holds the word, so 5 000 000 lets a search read a word in about 200 000 rows: 20 % of a table of 1 000 000 rows, or any word in a table of up to 200 000 rows. With an indexed order and a common word the walk answers well inside its budget (40 000 to 215 000 operations above), so a word in 50 % of 1 000 000 rows is permitted. A search fails only when the word is in more than about 200 000 rows and the walk also passes its budget: at limit 50 that needs more than about 8 000 probed rows or more than about 70 000 visited rows in each statement, so a share of matches among the rows that pass the rule and filter below about 0.6 % (or a share of readable matches among all visited rows below about 0.07 %).
+   - On this machine 5 000 000 operations of `IN` take about 0.6 to 1 s, and 1 000 000 operations of a walk about 0.35 s (a walk does more C work for each operation). A current server is several times faster.
+3. **The default `limit`: 50.** The walk's cost grows with the limit (it visits `limit / share` rows); the `IN` cost does not. Doubling the limit doubles the visits, so at 100 the walk falls back to `IN` at twice the share of readable matches that 50 needs. 50 rows fill a screen. `MAX_LIMIT` (1000) stays; a larger limit falls back to `IN` sooner.
+4. **The window range must be a form that the index can use** in the rows statement of a walk (a bare comparison on a column whose storage class the `STRICT` table fixes), or the rows statement walks to the end of the index. This touches the shared window code of part 2a (`window_range`, `expr.rs`), not only search.
+
+### Concerns
+
+- The progress handler counts VM operations only. FTS5 reads doclists in C: a MATCH of a common prefix or of several common terms can do much C work before the first VM operation that the budget sees. The budget bounds the rows read; it does not bound the time exactly.
+- The rule's share was a plain column test here. A rule with `exists` makes each visited row cost more, and the budget then stops a walk sooner (which is safe: it falls back to `IN`).
+- No `ANALYZE` statistics exist (the product does not run `ANALYZE`); the planner's choices above are those without statistics.
+- The data adds `rare` and `team` to the rows of the first measurement. The first measurement ran on the data without them (100 extra words in 105 000 000; no effect on its numbers).

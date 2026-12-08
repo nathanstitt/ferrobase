@@ -6,10 +6,15 @@
 //!
 //! The data: each row has a body of 100 words, drawn with a uniform distribution from 20 000 made-up words by
 //! a linear congruential generator with a fixed seed, and a title of 5 such words. Each 10th row also has the
-//! word `tenth`, each 2nd row the word `half` (so each `tenth` row is a `half` row). `owner` is `u1` for each
-//! 3rd row, which the read rule of the snapshot asks for. `rank` (with an index) and `plain` (with no index)
-//! are pseudo-random in 0 to 999 999. Real text has a Zipf distribution of words and rows of many lengths;
-//! this data does not.
+//! word `tenth`, each 2nd row the word `half` (so each `tenth` row is a `half` row), and each 10 000th row the
+//! word `rare`. `owner` is `u1` for each 3rd row, which the read rule of the snapshot asks for; `team` is `t1`
+//! for each 100th row (all of them `tenth` rows). `rank` (with an index) and `plain` (with no index) are
+//! pseudo-random in 0 to 999 999. Real text has a Zipf distribution of words and rows of many lengths; this
+//! data does not.
+//!
+//! The second test, `n2_query_forms_that_can_stop_early`, measures other forms of the match (a walk of the
+//! order's index, a join, an order by the index's own rowid) and two estimates of a word's row count. Its cost
+//! measure is the count of the progress handler, which a step budget in the product would use.
 //!
 //! A snapshot is the two statements of a window (`Database::query_ordered`, `database.rs`): the end value,
 //! then the rows up to the end value. The match is the `IN` form of spec section 8.4. The window range is
@@ -37,8 +42,8 @@ const ROW_LIMIT: i64 = 10_001;
 const RUNS: usize = 5;
 
 const TABLE: &str = r#"
-    CREATE TABLE "t" ("id" TEXT NOT NULL UNIQUE, "title" TEXT, "body" TEXT, "owner" TEXT NOT NULL, "rank" INTEGER NOT NULL,
-        "plain" INTEGER NOT NULL, "_version" INTEGER NOT NULL DEFAULT 1, "_seq" INTEGER NOT NULL DEFAULT 0,
+    CREATE TABLE "t" ("id" TEXT NOT NULL UNIQUE, "title" TEXT, "body" TEXT, "owner" TEXT NOT NULL, "team" TEXT NOT NULL,
+        "rank" INTEGER NOT NULL, "plain" INTEGER NOT NULL, "_version" INTEGER NOT NULL DEFAULT 1, "_seq" INTEGER NOT NULL DEFAULT 0,
         "_doc" INTEGER PRIMARY KEY) STRICT;
     CREATE INDEX "ix_t:rank" ON "t" ("rank");
 "#;
@@ -91,7 +96,7 @@ fn build(conn: &Connection) {
     let mut random = Lcg(20_261_207);
     let started = Instant::now();
     let mut statement = conn
-        .prepare(r#"INSERT INTO "t"("id", "title", "body", "owner", "rank", "plain") VALUES (?1, ?2, ?3, ?4, ?5, ?6)"#)
+        .prepare(r#"INSERT INTO "t"("id", "title", "body", "owner", "team", "rank", "plain") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"#)
         .expect("prepare");
     for first in (0..ROWS).step_by(usize::try_from(BATCH).expect("a batch size")) {
         conn.execute_batch("BEGIN").expect("begin");
@@ -107,10 +112,14 @@ fn build(conn: &Connection) {
             if row % 2 == 0 {
                 body.push("half");
             }
+            if row % 10_000 == 10 {
+                body.push("rare");
+            }
             let owner = if row % 3 == 0 { "u1" } else { "u2" };
+            let team = if row % 100 == 10 { "t1" } else { "t2" };
             let rank = i64::try_from(random.next(1_000_000)).expect("a rank");
             let plain = i64::try_from(random.next(1_000_000)).expect("a value");
-            statement.execute(params![format!("{row:026}"), title, body.join(" "), owner, rank, plain]).expect("insert");
+            statement.execute(params![format!("{row:026}"), title, body.join(" "), owner, team, rank, plain]).expect("insert");
         }
         conn.execute_batch("COMMIT").expect("commit");
     }
@@ -275,9 +284,9 @@ fn median(times: &mut [Duration]) -> (f64, f64, f64) {
     (ms(times[times.len() / 2]), ms(times[0]), ms(times[times.len() - 1]))
 }
 
-#[test]
-#[ignore = "a measurement: run it by name in a release build"]
-fn n2_a_snapshot_of_a_search_on_one_million_rows() {
+/// The database of `build` in a temporary directory, with the extra objects that `writer_extra` makes, and a
+/// reader as `open_reader` makes it: default page cache (2 MB), no mmap.
+fn measured_database(writer_extra: &str) -> (tempfile::TempDir, Connection) {
     let dir = tempfile::TempDir::new().expect("a temporary directory");
     let path = dir.path().join("data.db");
     println!("database: {}", path.display());
@@ -285,11 +294,18 @@ fn n2_a_snapshot_of_a_search_on_one_million_rows() {
     {
         let writer = Connection::open(&path).expect("open the writer");
         build(&writer);
+        writer.execute_batch(writer_extra).expect("extra objects");
     }
-    // A reader as `open_reader` makes it: default page cache (2 MB), no mmap.
     let reader = Connection::open(&path).expect("open a reader");
     reader.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON").expect("pragmas");
     println!("file size: {} bytes", std::fs::metadata(&path).expect("metadata").len());
+    (dir, reader)
+}
+
+#[test]
+#[ignore = "a measurement: run it by name in a release build"]
+fn n2_a_snapshot_of_a_search_on_one_million_rows() {
+    let (_dir, reader) = measured_database("");
 
     for (text, share) in [(r#"("tenth")"#, "10 %"), (r#"("half")"#, "50 %")] {
         for order in &ORDERS {
@@ -337,5 +353,388 @@ fn n2_a_snapshot_of_a_search_on_one_million_rows() {
             result.0, result.1
         );
         println!("plan: {}", plan(&reader, &sql, &[&"u1", &text, &ids[0], &ids[1], &ids[2]]).join(" | "));
+    }
+}
+
+// ---- The forms that can stop early (the follow-up of N2) ----
+
+/// How the match joins the base table.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Form {
+    /// `r."_doc" IN (SELECT rowid ... MATCH ?)`: the form of spec section 8.4.
+    In,
+    /// `+r."_doc" IN (...)`: the `+` stops the list from driving the loop.
+    PlusIn,
+    /// `EXISTS (SELECT 1 ... MATCH ? AND rowid = r."_doc")` for each row.
+    Exists,
+    /// `"t" AS r INDEXED BY <the order's index> CROSS JOIN "_t:fts" AS f`: the base table drives.
+    JoinIndexedBy,
+    /// `"_t:fts" AS f CROSS JOIN "t" AS r`, ordered by `f.rowid`: the index drives, in its own order.
+    FtsDriven,
+}
+
+/// The order of a case of the follow-up.
+struct WalkOrder {
+    name: &'static str,
+    /// The first term's column, as the end value and the range read it.
+    column: &'static str,
+    /// The `ORDER BY` list of the rows statement.
+    order_by: &'static str,
+    /// The `ORDER BY` of the end-value statement: the first term alone.
+    first_term: &'static str,
+    /// The comparison of the window range.
+    operator: &'static str,
+    /// The condition of a window that starts in the middle (a cursor), a constant.
+    cursor: &'static str,
+    /// The index that `INDEXED BY` names, when the order has one.
+    index: Option<&'static str>,
+    forms: &'static [Form],
+}
+
+const WALK_ORDERS: [WalkOrder; 4] = [
+    WalkOrder {
+        name: "rank asc (index)",
+        column: r#"r."rank""#,
+        order_by: r#"r."rank" ASC NULLS LAST, r."id" COLLATE BINARY ASC"#,
+        first_term: r#"r."rank" ASC NULLS LAST"#,
+        operator: "<=",
+        cursor: r#"r."rank" > 500000"#,
+        index: Some("ix_t:rank"),
+        forms: &[Form::In, Form::PlusIn, Form::Exists, Form::JoinIndexedBy],
+    },
+    WalkOrder {
+        name: "id desc (unique index)",
+        column: r#"r."id""#,
+        order_by: r#"r."id" COLLATE BINARY DESC NULLS LAST, r."id" COLLATE BINARY ASC"#,
+        first_term: r#"r."id" COLLATE BINARY DESC NULLS LAST"#,
+        operator: ">=",
+        cursor: r#"r."id" < '00000000000000000000500000'"#,
+        index: Some("sqlite_autoindex_t_1"),
+        forms: &[Form::In, Form::PlusIn, Form::Exists, Form::JoinIndexedBy],
+    },
+    WalkOrder {
+        name: "plain asc (no index)",
+        column: r#"r."plain""#,
+        order_by: r#"r."plain" ASC NULLS LAST, r."id" COLLATE BINARY ASC"#,
+        first_term: r#"r."plain" ASC NULLS LAST"#,
+        operator: "<=",
+        cursor: r#"r."plain" > 500000"#,
+        index: None,
+        forms: &[Form::In, Form::Exists],
+    },
+    WalkOrder {
+        name: "_doc desc (the index's order)",
+        column: r#"r."_doc""#,
+        order_by: r#"r."_doc" DESC"#,
+        first_term: r#"r."_doc" DESC"#,
+        operator: ">=",
+        cursor: r#"r."_doc" < 500000"#,
+        index: None,
+        forms: &[Form::In, Form::PlusIn, Form::FtsDriven],
+    },
+];
+
+/// The read rules (and filter) of the follow-up: a text with the named values `:owner` and `:team`.
+const WALK_RULES: [(&str, &str); 2] = [
+    ("rule owner (33 %)", r#"(r."owner" = :owner)"#),
+    ("rule team (1 %) and filter plain < 500000", r#"(r."team" = :team) AND (r."plain" < 500000)"#),
+];
+
+const WALK_WORDS: [(&str, &str); 3] = [(r#"("rare")"#, "0.01 %"), (r#"("tenth")"#, "10 %"), (r#"("half")"#, "50 %")];
+
+/// The cap of one pair, in virtual-machine operations that the progress handler counts (also those of FTS5's own
+/// statements). A pair that reaches it is stopped and reported as capped.
+const CAP_OPS: u64 = 50_000_000;
+/// The progress handler runs each this many operations.
+const OPS_PER_CALL: u64 = 1_000;
+
+/// One statement of a case: the text, for the end value (`end` true) or for the rows.
+fn walk_sql(form: Form, order: &WalkOrder, rule: &str, middle: bool, end: bool, range: Option<&str>) -> String {
+    let fts_driven = form == Form::FtsDriven;
+    let rewrite = |text: &str| if fts_driven { text.replace(r#"r."_doc""#, "f.rowid") } else { text.to_string() };
+    let mut conditions = vec![rule.to_string()];
+    if middle {
+        conditions.push(rewrite(order.cursor));
+    }
+    if let Some(range) = range {
+        conditions.push(range.to_string());
+    }
+    let (select, order_by, limit) = if end {
+        (rewrite(order.column), rewrite(order.first_term), "LIMIT 1 OFFSET :offset")
+    } else {
+        (r#"r."id", r."title", r."body", r."_version""#.to_string(), rewrite(order.order_by), "LIMIT :limit")
+    };
+    let conditions = conditions.join(" AND ");
+    match form {
+        Form::In | Form::PlusIn | Form::Exists => {
+            let matched = match form {
+                Form::In => r#"r."_doc" IN (SELECT rowid FROM "_t:fts" WHERE "_t:fts" MATCH :match)"#,
+                Form::PlusIn => r#"+r."_doc" IN (SELECT rowid FROM "_t:fts" WHERE "_t:fts" MATCH :match)"#,
+                _ => r#"EXISTS (SELECT 1 FROM "_t:fts" WHERE "_t:fts" MATCH :match AND rowid = r."_doc")"#,
+            };
+            format!(r#"SELECT {select} FROM "t" AS r WHERE {conditions} AND {matched} ORDER BY {order_by} {limit}"#)
+        }
+        Form::JoinIndexedBy => {
+            let index = order.index.expect("an order with an index");
+            format!(
+                r#"SELECT {select} FROM "t" AS r INDEXED BY "{index}" CROSS JOIN "_t:fts" AS f
+                   WHERE f."_t:fts" MATCH :match AND f.rowid = r."_doc" AND {conditions} ORDER BY {order_by} {limit}"#
+            )
+        }
+        Form::FtsDriven => format!(
+            r#"SELECT {select} FROM "_t:fts" AS f CROSS JOIN "t" AS r
+               WHERE f."_t:fts" MATCH :match AND r."_doc" = f.rowid AND {conditions} ORDER BY {order_by} {limit}"#
+        ),
+    }
+}
+
+/// Binds each named value that the statement has.
+fn bind_named(statement: &mut rusqlite::Statement<'_>, values: &[(&str, Value)]) {
+    for (name, value) in values {
+        if let Some(index) = statement.parameter_index(name).expect("a parameter name") {
+            statement.raw_bind_parameter(index, value).expect("bind");
+        }
+    }
+}
+
+fn interrupted(error: &rusqlite::Error) -> bool {
+    matches!(error, rusqlite::Error::SqliteFailure(failure, _) if failure.code == rusqlite::ErrorCode::OperationInterrupted)
+}
+
+/// One run of a case: the time, the rows, the end value, the steps of each statement, the operations that the
+/// progress handler counted, and if the cap stopped it.
+#[derive(Debug)]
+struct Walk {
+    elapsed: Duration,
+    rows: usize,
+    end: Option<Value>,
+    vm: (i32, i32),
+    ops: u64,
+    capped: bool,
+}
+
+/// The rows statement for an end value (`Value::Null` for an open window), and its range values by name.
+type RowsSql<'a> = &'a dyn Fn(&Value) -> (String, Vec<(String, Value)>);
+
+/// The two statements of a window: the end-value statement, then the rows statement that `statements.1` gives
+/// for the end value.
+fn walk(
+    conn: &Connection,
+    ops: &std::sync::Arc<std::sync::atomic::AtomicU64>,
+    statements: (&str, RowsSql<'_>),
+    values: &[(&str, Value)],
+) -> Walk {
+    use std::sync::atomic::Ordering;
+    ops.store(0, Ordering::SeqCst);
+    let started = Instant::now();
+    let mut statement = conn.prepare(statements.0).expect("prepare");
+    bind_named(&mut statement, values);
+    let mut rows = statement.raw_query();
+    let end = match rows.next() {
+        Ok(Some(row)) => Some(row.get::<_, Value>(0).expect("an end value")),
+        Ok(None) => None,
+        Err(error) if interrupted(&error) => {
+            drop(rows);
+            let vm = statement.get_status(StatementStatus::VmStep);
+            return Walk { elapsed: started.elapsed(), rows: 0, end: None, vm: (vm, 0), ops: ops.load(Ordering::SeqCst), capped: true };
+        }
+        Err(error) => panic!("end value: {error}"),
+    };
+    drop(rows);
+    let first = statement.get_status(StatementStatus::VmStep);
+    let (sql, range_values) = match &end {
+        Some(value) => statements.1(value),
+        None => statements.1(&Value::Null),
+    };
+    let mut statement = conn.prepare(&sql).expect("prepare");
+    bind_named(&mut statement, values);
+    let named: Vec<(&str, Value)> = range_values.iter().map(|(name, value)| (name.as_str(), value.clone())).collect();
+    bind_named(&mut statement, &named);
+    let mut rows = statement.raw_query();
+    let mut count = 0;
+    let mut capped = false;
+    loop {
+        match rows.next() {
+            Ok(Some(row)) => {
+                let _: (String, Option<String>, Option<String>, i64) =
+                    (row.get(0).expect("id"), row.get(1).expect("title"), row.get(2).expect("body"), row.get(3).expect("version"));
+                count += 1;
+            }
+            Ok(None) => break,
+            Err(error) if interrupted(&error) => {
+                capped = true;
+                break;
+            }
+            Err(error) => panic!("rows: {error}"),
+        }
+    }
+    drop(rows);
+    let second = statement.get_status(StatementStatus::VmStep);
+    Walk { elapsed: started.elapsed(), rows: count, end, vm: (first, second), ops: ops.load(Ordering::SeqCst), capped }
+}
+
+/// The plan of a statement with named values.
+fn named_plan(conn: &Connection, sql: &str, values: &[(&str, Value)]) -> String {
+    let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).expect("prepare");
+    bind_named(&mut statement, values);
+    let details: Vec<String> = statement.raw_query().mapped(|r| r.get::<_, String>(3)).collect::<Result<_, _>>().expect("rows");
+    details.join(" | ")
+}
+
+/// The product's window range (`window_range(..).to_sql(..)`, as in `range`) with its `?` marks named `:g1`, `:g2`, ...
+fn guarded_rank_range(end: &Value) -> (String, Vec<(String, Value)>) {
+    let (text, values) = range(&ORDERS[0], Range::Product, end);
+    let mut named = String::new();
+    let mut count = 0;
+    for character in text.chars() {
+        if character == '?' {
+            count += 1;
+            named.push_str(&format!(":g{count}"));
+        } else {
+            named.push(character);
+        }
+    }
+    let values = values.into_iter().enumerate().map(|(i, value)| (format!(":g{}", i + 1), value)).collect();
+    (named, values)
+}
+
+fn report(label: &str, runs: &[Walk]) {
+    let mut times: Vec<Duration> = runs.iter().map(|run| run.elapsed).collect();
+    let (middle, low, high) = median(&mut times);
+    let run = &runs[0];
+    println!(
+        "B| {label} | median {middle:.1} | low {low:.1} | high {high:.1} | runs {} | rows {} | end {:?} | vm {} + {} | ops {} | capped {} | load {}",
+        runs.len(),
+        run.rows,
+        run.end,
+        run.vm.0,
+        run.vm.1,
+        run.ops,
+        run.capped,
+        load()
+    );
+}
+
+#[test]
+#[ignore = "a measurement: run it by name in a release build"]
+fn n2_query_forms_that_can_stop_early() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+    let (_dir, reader) = measured_database(r#"CREATE VIRTUAL TABLE "vocab_t" USING fts5vocab('_t:fts', 'row');"#);
+    let ops = Arc::new(AtomicU64::new(0));
+    let counter = ops.clone();
+    reader.progress_handler(
+        i32::try_from(OPS_PER_CALL).expect("a count"),
+        Some(move || counter.fetch_add(OPS_PER_CALL, Ordering::SeqCst) + OPS_PER_CALL >= CAP_OPS),
+    );
+
+    // The estimates: the row count of a term in `fts5vocab`, and a bounded first probe.
+    for (text, share) in WALK_WORDS {
+        let term = text.trim_matches(|c| c == '(' || c == ')' || c == '"');
+        for (name, sql, value) in [
+            ("fts5vocab doc count", r#"SELECT "doc" FROM "vocab_t" WHERE "term" = :term"#, Value::Text(term.into())),
+            (
+                "probe of at most 1000 rows",
+                r#"SELECT count(*) FROM (SELECT 1 FROM "_t:fts" WHERE "_t:fts" MATCH :match LIMIT 1000)"#,
+                Value::Text(text.into()),
+            ),
+        ] {
+            let mut times = Vec::new();
+            let mut answer = 0_i64;
+            let mut vm = 0;
+            for _ in 0..RUNS {
+                ops.store(0, Ordering::SeqCst);
+                let started = Instant::now();
+                let mut statement = reader.prepare(sql).expect("prepare");
+                bind_named(&mut statement, &[(":term", value.clone()), (":match", value.clone())]);
+                answer = statement.raw_query().next().expect("a row").expect("a row").get(0).expect("a count");
+                times.push(started.elapsed());
+                vm = statement.get_status(StatementStatus::VmStep);
+            }
+            let (middle, low, high) = median(&mut times);
+            println!(
+                "E| {share} | {name} | answer {answer} | median {middle:.3} ms | low {low:.3} | high {high:.3} | vm {vm} | ops {} | plan {}",
+                ops.load(Ordering::SeqCst),
+                named_plan(&reader, sql, &[(":term", value.clone()), (":match", value.clone())])
+            );
+        }
+    }
+
+    for (rule_name, rule) in WALK_RULES {
+        for (text, share) in WALK_WORDS {
+            for order in &WALK_ORDERS {
+                for middle in [false, true] {
+                    for &form in order.forms {
+                        let values = [
+                            (":owner", Value::Text("u1".into())),
+                            (":team", Value::Text("t1".into())),
+                            (":match", Value::Text(text.into())),
+                            (":offset", Value::Integer(LIMIT - 1)),
+                            (":limit", Value::Integer(ROW_LIMIT)),
+                        ];
+                        let end_sql = walk_sql(form, order, rule, middle, true, None);
+                        let rows_sql = |end: &Value| {
+                            if matches!(end, Value::Null) {
+                                return (walk_sql(form, order, rule, middle, false, None), Vec::new());
+                            }
+                            let column = if form == Form::FtsDriven { "f.rowid" } else { order.column };
+                            let range = format!("{column} {} :end", order.operator);
+                            (walk_sql(form, order, rule, middle, false, Some(&range)), vec![(":end".to_string(), end.clone())])
+                        };
+                        let mut runs = vec![walk(&reader, &ops, (&end_sql, &rows_sql), &values)];
+                        if !runs[0].capped {
+                            for _ in 1..RUNS {
+                                runs.push(walk(&reader, &ops, (&end_sql, &rows_sql), &values));
+                            }
+                            assert!(runs.iter().all(|run| run.rows == runs[0].rows && run.vm == runs[0].vm), "{runs:?}");
+                        }
+                        let window = if middle { "middle" } else { "start" };
+                        let label = format!("{rule_name} | {share} | {} | {window} | {form:?}", order.name);
+                        report(&label, &runs);
+                        if share == "50 %" {
+                            let (rows_text, range_values) = rows_sql(&Value::Integer(0));
+                            let mut all: Vec<(&str, Value)> = values.to_vec();
+                            all.extend(range_values.iter().map(|(name, value)| (name.as_str(), value.clone())));
+                            println!("P| {label} | end: {}", named_plan(&reader, &end_sql, &values));
+                            println!("P| {label} | rows: {}", named_plan(&reader, &rows_text, &all));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // The product's range (with the kind guard) in the rows statement of a form that walks the index.
+    let order = &WALK_ORDERS[0];
+    let (rule_name, rule) = WALK_RULES[0];
+    for (text, share) in WALK_WORDS {
+        let values = [
+            (":owner", Value::Text("u1".into())),
+            (":match", Value::Text(text.into())),
+            (":offset", Value::Integer(LIMIT - 1)),
+            (":limit", Value::Integer(ROW_LIMIT)),
+        ];
+        let end_sql = walk_sql(Form::PlusIn, order, rule, false, true, None);
+        let rows_sql = |end: &Value| {
+            if matches!(end, Value::Null) {
+                return (walk_sql(Form::PlusIn, order, rule, false, false, None), Vec::new());
+            }
+            let (range, range_values) = guarded_rank_range(end);
+            (walk_sql(Form::PlusIn, order, rule, false, false, Some(&format!("({range})"))), range_values)
+        };
+        let mut runs = vec![walk(&reader, &ops, (&end_sql, &rows_sql), &values)];
+        if !runs[0].capped {
+            for _ in 1..RUNS {
+                runs.push(walk(&reader, &ops, (&end_sql, &rows_sql), &values));
+            }
+        }
+        let label = format!("{rule_name} | {share} | {} | start | PlusIn with the product's range", order.name);
+        report(&label, &runs);
+        let (rows_text, range_values) = rows_sql(&Value::Integer(0));
+        let mut all: Vec<(&str, Value)> = values.to_vec();
+        all.extend(range_values.iter().map(|(name, value)| (name.as_str(), value.clone())));
+        println!("P| {label} | rows: {}", named_plan(&reader, &rows_text, &all));
     }
 }
