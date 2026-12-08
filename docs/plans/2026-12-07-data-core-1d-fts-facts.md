@@ -18,7 +18,7 @@ The status is "Proved" when SQLite does what the spec states, "Refuted" when it 
 | F8 | The `_doc` layout behaves as the `id` primary key | Changed | `f8_the_doc_layout_behaves_as_the_id_primary_key` | Same plan text (`SEARCH t USING INDEX sqlite_autoindex_t_1 (id=?)`) and same message (`UNIQUE constraint failed: t.id`). The extended code differs: `SQLITE_CONSTRAINT_UNIQUE` (2067) for the `_doc` layout, `SQLITE_CONSTRAINT_PRIMARYKEY` (1555) for today's layout. `database.rs:977` maps both codes the same way |
 | F9 | Drop of the content table drops the triggers and keeps the index | Proved | `f9_drop_of_the_content_table_drops_the_triggers_and_keeps_the_index` | A rebuild that copies `_doc` passes `integrity-check`; one that does not copy `_doc` fails it. After `DROP TABLE "_t:fts"`, an insert fails: `no such table: main._t:fts` |
 | F10 | The objects are made, filled and dropped in one transaction | Proved | `f10_the_objects_are_made_filled_and_dropped_in_one_transaction` | `COMMIT` passes |
-| F11 | Cost of a fill | Open | none | Task 2 prints the costs |
+| F11 | Cost of a fill | Measured | `n2_a_snapshot_of_a_search_on_one_million_rows` (`fts_measure.rs`) | 1 000 000 rows of 105 words: fill 288 s, `integrity-check` 35 s, inserts 27 s; 179 512 pages before the fill, 499 118 after (page size 4096). See "N2" below |
 | F12 | `EXISTS` is cheap for ids; `IN` is cheap for all rows | Proved | `f12_exists_is_cheap_for_ids_and_in_is_cheap_for_all_rows` | 3 ids, `common`: `EXISTS` 89 steps, `IN` 519 544 steps (the spec has 519 543). All rows, `rare`: `IN` 220 steps, `EXISTS` 316 053 steps |
 | F13 | Both forms are 0 or 1 and work over a derived table | Proved | `f13_both_forms_are_0_or_1_and_work_over_a_derived_table` | `integer:1`, `integer:0`, `integer:0` for each form and each source |
 | F14 | A quoted string is one phrase | Proved | `f14_a_quoted_string_is_one_phrase` | A NUL: `unterminated string`; an empty text: `fts5: syntax error near ""` |
@@ -34,7 +34,7 @@ The status is "Proved" when SQLite does what the spec states, "Refuted" when it 
 | F24 | `REPLACE` reports a delete and an insert to the preupdate hook | Proved | `f24_replace_reports_a_delete_and_an_insert_to_the_preupdate_hook` | `t:delete`, `t:insert`; the new row has another `_doc`; `integrity-check` passes. With `recursive_triggers` off, the hook also sees `t:delete`, `t:insert` (printed) |
 | F25 | A `trigram` term of fewer than three characters | Proved | `f25_a_trigram_term_of_fewer_than_three_characters` | See below |
 | N1 | `recursive_triggers = ON` changes nothing else | open | Task 3 | |
-| N2 | The time of a snapshot of a search | open | Task 2 | |
+| N2 | The time of a snapshot of a search | False | `n2_a_snapshot_of_a_search_on_one_million_rows` (`fts_measure.rs`) | A word in 50 % of the rows: 1462 to 1506 ms (median) for each order; a word in 10 %: 459 to 483 ms. See "N2" below |
 | N3 | The generator holds the `_doc` layout | open | Task 4 | |
 | N4 | A TanStack DB collection with `utils` | open | Task 5 | |
 
@@ -55,3 +55,52 @@ An authorizer that refuses top-level access to a table whose name starts with `_
 ## F25: a short trigram term
 
 With `trigram`, a term of fewer than three characters matches no row when it is alone, and it is ignored beside other terms and after `NOT`: for the row `the fox jumps`, `("ox")` gives no row, `("fox" "ox")` gives the row, and `(("fox") NOT ("ox"))` gives the row.
+
+## N2: the time of a snapshot of a search
+
+**N2: false.** With the limit of ruling A (1000 ms), the three cases of a word in 50 % of the rows fail. The cases of a word in 10 % of the rows pass.
+
+### Method
+
+- The test `n2_a_snapshot_of_a_search_on_one_million_rows` in `crates/ferrobase-data/tests/fts_measure.rs`, `#[ignore]`, release build: `cargo test --release -p ferrobase-data --test fts_measure -- --ignored --nocapture`.
+- The machine: the Linux build machine, Xeon X5650 (2010), 24 threads, 125 GB of memory. Other builds ran at the same time. The load (1 minute) was 152 when the command started (the build of the data) and 14 to 8 during the measured cases; 3 to 5 tasks were running at each case. The cores of this machine are several times slower than those of a current server: the times are an upper estimate. The step counts do not depend on the machine.
+- The database: one file in WAL mode in a `TempDir`. `/tmp` on that machine is a `tmpfs`, so the file is in memory and no read goes to a disk. The reader is a new connection as `open_reader` makes it (default page cache of 2 MB, no mmap), opened after a `wal_checkpoint(TRUNCATE)`. The measurements are warm: a cold start that reads from a disk is slower.
+- The data: 1 000 000 rows. `body` is 100 words drawn with a uniform distribution from 20 000 made-up words (a linear congruential generator with a fixed seed); `title` is 5 such words. Each 10th row also has the word `tenth`, each 2nd row the word `half`. `owner` is `u1` for each 3rd row; `rank` (with the index `ix_t:rank`) and `plain` (no index) are pseudo-random in 0 to 999 999. Real text has a Zipf distribution of words and rows of many lengths. The cost depends on the number of rows that the word is in, so the shape of the other words changes little.
+- The index: `unicode61 remove_diacritics 2`, `prefix='2 3'`. The rows were inserted first; then the objects were made and filled with `'rebuild'` in one transaction.
+- A snapshot is the two statements of `query_ordered`: the end value (`LIMIT 1 OFFSET ?`, bound to 49, ordered by the first term), then the rows up to the end value (`LIMIT ?`, bound to 10 001). The read rule is `(r."owner" = ?)`, bound to `u1`. The match is the `IN` form of spec section 8.4. The window range has the form that the product makes today (`window_range(..).to_sql(..)`, with the kind guard of `expr.rs`). A second form, a bare comparison (`r."rank" <= ?`), was also measured.
+- Each case ran the pair 5 times. The time is from the first `prepare` to the last row read. "Steps" is `SQLITE_STMTSTATUS_VM_STEP` of each statement; no statement made a full scan (`FULLSCAN_STEP` 0), and each sorted one time (`SORT` 1).
+
+### The numbers (the product's range form)
+
+| Word | Order | Median (ms) | Low | High | Rows | Steps: end value | Steps: rows | Steps: pair |
+|---|---|---|---|---|---|---|---|---|
+| `tenth` (10 %) | `rank` asc (index) | 459.5 | 458.5 | 472.9 | 50 | 1 267 770 | 1 767 504 | 3 035 274 |
+| `tenth` (10 %) | `plain` asc (no index) | 483.2 | 465.2 | 529.5 | 50 | 1 267 755 | 1 767 504 | 3 035 259 |
+| `tenth` (10 %) | `id` desc | 470.2 | 468.6 | 471.6 | 50 | 1 399 981 | 1 467 509 | 2 867 490 |
+| `half` (50 %) | `rank` asc (index) | 1465.8 | 1441.8 | 1479.6 | 50 | 6 334 666 | 8 834 164 | 15 168 830 |
+| `half` (50 %) | `plain` asc (no index) | 1462.3 | 1459.6 | 1464.5 | 50 | 6 334 690 | 8 834 164 | 15 168 854 |
+| `half` (50 %) | `id` desc | 1506.2 | 1495.5 | 1514.5 | 50 | 6 999 978 | 7 334 172 | 14 334 150 |
+
+With the bare range form, the rows statement takes 1 167 490 steps (10 %) and 5 834 156 steps (50 %) for each order, and the medians are 446 to 460 ms (10 %) and 1389 to 1500 ms (50 %). The kind guard is about one third of the steps of the rows statement and 0 % to 8 % of the time of the pair.
+
+The id query of a commit (the `EXISTS` form, 3 ids): 109 steps, median 0.42 ms (`tenth`) and 0.29 ms (`half`), 3 rows. Plan: `SEARCH r USING INDEX sqlite_autoindex_t_1 (id=?) | CORRELATED SCALAR SUBQUERY 1 | SCAN _t:fts VIRTUAL TABLE INDEX 0:=M2`.
+
+### The plans
+
+All 12 statements of the six cases have the same plan, for each order and each range form:
+
+```
+SEARCH r USING INTEGER PRIMARY KEY (rowid=?)
+LIST SUBQUERY 1
+  SCAN _t:fts VIRTUAL TABLE INDEX 0:M2
+  CREATE BLOOM FILTER
+USE TEMP B-TREE FOR ORDER BY
+```
+
+SQLite reads all rows of the word from the index, reads each of these rows from the table, applies the read rule and the range, and sorts what is left. It does not use `ix_t:rank`, also for the order on `rank`. So the cost grows with the number of rows that hold the word, not with the limit; the order and the index change nearly nothing. For each row that holds the word, the end-value statement takes about 13 steps (14 for `id`) and the rows statement about 18 (15 for `id`; 12 with the bare range form).
+
+### What follows
+
+- The cost is linear in the number of rows of the table that hold the word, including rows that the user cannot read. On this machine, 1000 ms is about 6 600 000 steps (10 % cases) to 10 300 000 steps (50 % cases). A budget in steps is the measure to set, not one in milliseconds.
+- The path of spec section 4.2 for "false" applies: a step budget on the snapshot statement (SQLite's progress handler), and `too_many_rows` with the message "narrow the search". The owner sets the budget; Tasks 14 and 17 use it.
+- Not measured: when the `IN` term cannot drive the loop (`+r."_doc" IN (...)`), the plan of the end-value statement is `SCAN r USING INDEX ix_t:rank` with the `IN` list as a probe (seen with the sqlite3 shell 3.54.0, not with the bundled 3.50.2 and not timed). That plan still reads all rows of the word from the index into the list, but it reads only the table rows up to the 50th match, and it does not sort.

@@ -18,7 +18,11 @@ fn int(conn: &Connection, sql: &str) -> i64 {
     conn.query_row(sql, [], |r| r.get(0)).expect("query")
 }
 
-const TOKENIZE_WORDS: &str = "unicode61 remove_diacritics 2";
+#[path = "support/fts_fixture.rs"]
+mod fts_fixture;
+
+use fts_fixture::{TOKENIZE_WORDS, TRIGGERS, index_sql};
+
 const TOKENIZE_ENGLISH: &str = "porter unicode61 remove_diacritics 2";
 const TOKENIZE_TRIGRAM: &str = "trigram remove_diacritics 1";
 
@@ -28,33 +32,9 @@ const TABLES: &str = r#"
         "_version" INTEGER NOT NULL DEFAULT 1, "_seq" INTEGER NOT NULL DEFAULT 0, "_doc" INTEGER PRIMARY KEY) STRICT;
 "#;
 
-/// The three triggers of spec section 6.2, for the table `t`.
-const TRIGGERS: &str = r#"
-    CREATE TRIGGER "_t:fts_ai" AFTER INSERT ON "t" BEGIN
-        INSERT INTO "_t:fts"(rowid, "title", "body") VALUES (new."_doc", new."title", new."body");
-    END;
-    CREATE TRIGGER "_t:fts_ad" AFTER DELETE ON "t" BEGIN
-        INSERT INTO "_t:fts"("_t:fts", rowid, "title", "body") VALUES ('delete', old."_doc", old."title", old."body");
-    END;
-    CREATE TRIGGER "_t:fts_au" AFTER UPDATE OF "title", "body", "_doc" ON "t"
-    WHEN old."title" IS NOT new."title" OR old."body" IS NOT new."body" OR old."_doc" IS NOT new."_doc" BEGIN
-        INSERT INTO "_t:fts"("_t:fts", rowid, "title", "body") VALUES ('delete', old."_doc", old."title", old."body");
-        INSERT INTO "_t:fts"(rowid, "title", "body") VALUES (new."_doc", new."title", new."body");
-    END;
-"#;
-
 const DROP_INDEX: &str = r#"
     DROP TRIGGER "_t:fts_ai"; DROP TRIGGER "_t:fts_ad"; DROP TRIGGER "_t:fts_au"; DROP TABLE "_t:fts";
 "#;
-
-/// The SQL that makes the index of `t` and its triggers.
-fn index_sql(tokenize: &str, prefix: Option<&str>) -> String {
-    let prefix = prefix.map(|p| format!(", prefix='{p}'")).unwrap_or_default();
-    format!(
-        r#"CREATE VIRTUAL TABLE "_t:fts" USING fts5("title", "body", content='t', content_rowid='_doc', tokenize='{tokenize}'{prefix});
-        {TRIGGERS}"#
-    )
-}
 
 /// Makes the fixture of the brief on `conn`.
 fn setup(conn: &Connection, tokenize: &str, prefix: Option<&str>) {
