@@ -910,6 +910,348 @@ fn a_module_that_rust_declares_is_imported_by_an_es_module() {
     });
 }
 
+/// An interrupt handler that stops JS always.
+async fn interrupt_always(runtime: &AsyncRuntime) {
+    runtime.set_interrupt_handler(Some(Box::new(|| true))).await;
+}
+
+/// Facts file, section 13.1, J4: the interrupt counter of a context starts at 0, so a new context polls the handler
+/// at its first function entry. With a handler that says "stop", no statement of the first evaluation runs.
+#[test]
+fn a_new_context_polls_the_interrupt_handler_at_its_first_entry() {
+    on_one_thread(async {
+        let runtime = AsyncRuntime::new().unwrap();
+        interrupt_always(&runtime).await;
+        let marks = Marks::default();
+        let context = AsyncContext::full(&runtime).await.unwrap();
+        let failed = context
+            .with(|ctx| {
+                set_mark(&ctx, &marks);
+                let failed = ctx.eval::<(), _>("mark(1)").is_err();
+                drop(ctx.catch());
+                failed
+            })
+            .await;
+        assert!(failed, "the first evaluation of a new context was not stopped");
+        assert!(marks.borrow().is_empty(), "a statement ran before the first poll: {:?}", marks.borrow());
+    });
+}
+
+/// When the handler stops JS in a test of `no_js_catches_the_interrupt`.
+#[derive(Clone, Copy, PartialEq)]
+enum StopAt {
+    /// During the evaluation of the source.
+    Evaluation,
+    /// During the first `idle()` after the evaluation.
+    Jobs,
+}
+
+/// Runs `source` in a new runtime whose context ran `0` first (a new context polls at its first entry), with the
+/// handler at "stop" during `at`. After it, the handler is off and `idle()` runs until `Ok`. Gives the marks and the
+/// state of the global promise `p` (`None` when the source sets none).
+async fn stopped_source(at: StopAt, source: &str) -> (Vec<i32>, Option<PromiseState>) {
+    let runtime = AsyncRuntime::new().unwrap();
+    let interrupt = interrupt_while_set(&runtime).await;
+    let marks = Marks::default();
+    let context = AsyncContext::full(&runtime).await.unwrap();
+    context
+        .with(|ctx| {
+            set_mark(&ctx, &marks);
+            ctx.eval::<(), _>("0").unwrap();
+            if at == StopAt::Evaluation {
+                interrupt.store(true, Ordering::SeqCst);
+            }
+            if ctx.eval::<(), _>(source).is_err() {
+                drop(ctx.catch());
+            }
+        })
+        .await;
+    interrupt.store(at == StopAt::Jobs, Ordering::SeqCst);
+    let _ = runtime.idle().await;
+    interrupt.store(false, Ordering::SeqCst);
+    while runtime.idle().await.is_err() {}
+    let state = context
+        .with(|ctx| ctx.globals().get::<_, rquickjs::Value>("p").ok().and_then(rquickjs::Value::into_promise).map(|p| p.state()))
+        .await;
+    let marks = marks.borrow().clone();
+    drop(context);
+    (marks, state)
+}
+
+/// Facts file, section 13.1, J6: no JS sees the interrupt: no `catch`, no `finally`, no promise handler, no async
+/// function before or after an `await`, no outer async function, no generator `finally` and no microtask. The
+/// promise of a stopped job stays pending. `LOOP` is the loop that the interrupt stops.
+#[test]
+fn no_js_catches_the_interrupt() {
+    const LOOP: &str = "for (;;) {}";
+    const PENDING: Option<PromiseState> = Some(PromiseState::Pending);
+    // The third column is the state of `p`. The source of the fourth row sets `p` after the async function returns its
+    // promise; the interrupt stops the function before that, so `p` is never set.
+    let cases = [
+        (StopAt::Evaluation, "try { LOOP } catch (e) { mark(1) } finally { mark(2) }; mark(3)", None),
+        (StopAt::Jobs, "globalThis.p = Promise.resolve().then(() => { LOOP }).catch(() => mark(1)).finally(() => mark(2))", PENDING),
+        (
+            StopAt::Jobs,
+            "globalThis.p = (async () => { try { await null; LOOP } catch (e) { mark(1) } finally { mark(2) } })(); p.catch(() => mark(3))",
+            PENDING,
+        ),
+        (
+            StopAt::Evaluation,
+            "globalThis.p = (async () => { try { LOOP } catch (e) { mark(1) } finally { mark(2) } })(); p.catch(() => mark(3))",
+            None,
+        ),
+        (
+            StopAt::Jobs,
+            "const inner = async () => { await null; LOOP }; globalThis.p = (async () => { try { await inner() } catch (e) { mark(1) } finally { mark(2) } })()",
+            PENDING,
+        ),
+        (StopAt::Evaluation, "function* g() { try { yield 1; LOOP } finally { mark(1) } }; for (const x of g()) {}; mark(2)", None),
+        (StopAt::Jobs, "queueMicrotask(() => { try { LOOP } catch (e) { mark(1) } finally { mark(2) } })", None),
+    ];
+    on_one_thread(async {
+        for (at, source, expected) in cases {
+            let (marks, state) = stopped_source(at, &source.replace("LOOP", LOOP)).await;
+            assert!(marks.is_empty(), "{source}: JS ran after the interrupt: {marks:?}");
+            assert_eq!(state, expected, "{source}");
+        }
+    });
+}
+
+/// Facts file, section 13.1, J8: server code can throw an error that its own `catch` and `finally` do not see. So an
+/// error that JS cannot catch does not mean that the interrupt fired: the engine reads its own flag.
+#[test]
+fn server_code_can_throw_an_error_that_it_cannot_catch() {
+    on_one_thread(async {
+        let runtime = AsyncRuntime::new().unwrap();
+        let marks = Marks::default();
+        let context = AsyncContext::full(&runtime).await.unwrap();
+        let failed = context
+            .with(|ctx| {
+                set_mark(&ctx, &marks);
+                let failed = ctx
+                    .eval::<(), _>("try { throw new InternalError('mine') } catch (e) { mark(1) } finally { mark(2) }; mark(3)")
+                    .is_err();
+                drop(ctx.catch());
+                failed
+            })
+            .await;
+        assert!(failed, "the evaluation did not fail");
+        assert!(marks.borrow().is_empty(), "{:?}", marks.borrow());
+    });
+}
+
+/// Facts file, section 13.1, J9: `idle()` returns at the first job that throws, and the later jobs stay in the
+/// queue. A loop of `idle()` until `Ok` runs each of them.
+#[test]
+fn idle_returns_at_a_job_that_throws_and_leaves_the_next_jobs() {
+    on_one_thread(async {
+        let runtime = AsyncRuntime::new().unwrap();
+        let marks = Marks::default();
+        let context = AsyncContext::full(&runtime).await.unwrap();
+        context
+            .with(|ctx| {
+                set_mark(&ctx, &marks);
+                ctx.eval::<(), _>("queueMicrotask(() => { throw new Error('x') }); Promise.resolve().then(() => mark(1))").unwrap();
+            })
+            .await;
+        let first = runtime.idle().await;
+        assert!(first.is_err(), "the first idle() did not stop at the job that throws");
+        assert!(runtime.is_job_pending().await, "no job is left after the job that throws");
+        assert!(marks.borrow().is_empty(), "{:?}", marks.borrow());
+        while runtime.idle().await.is_err() {}
+        assert_eq!(*marks.borrow(), [1]);
+    });
+}
+
+/// Facts file, section 13.1, J10: `rquickjs` keeps the exception of a failed job in the runtime, and the exception
+/// holds its context. So after the drop of the context of a call whose microtask threw, the objects of that context
+/// are still counted. The runtime still drops with no abort (`rquickjs` frees the kept exceptions first).
+#[test]
+fn a_job_error_keeps_the_context_of_its_call_in_the_runtime() {
+    on_one_thread(async {
+        let runtime = AsyncRuntime::new().unwrap();
+        let first = AsyncContext::full(&runtime).await.unwrap();
+        let before = collected(&runtime).await;
+        let second = AsyncContext::full(&runtime).await.unwrap();
+        second
+            .with(|ctx| {
+                ctx.eval::<(), _>("globalThis.big = ['x'.repeat(8 << 20)]; queueMicrotask(() => { throw new Error('x') })").unwrap();
+            })
+            .await;
+        let idle = runtime.idle().await;
+        assert!(idle.is_err(), "the microtask did not throw");
+        drop(idle);
+        drop(second);
+        let after = collected(&runtime).await;
+        println!("obj_count {} before the second context, {} after its drop", before.obj_count, after.obj_count);
+        assert!(after.obj_count > before.obj_count, "{} {}", after.obj_count, before.obj_count);
+        drop(first);
+        drop(runtime);
+    });
+}
+
+/// Facts file, section 13.1, J15: a call that the interrupt stopped leaves jobs in the queue (a plain job, an async
+/// loop, a loop that forks). With the jobs in the queue the object count is above 0. The context and then the runtime
+/// drop with no abort, and no job runs.
+#[test]
+fn a_runtime_drops_with_jobs_in_its_queue_and_runs_none() {
+    on_one_thread(async {
+        let runtime = AsyncRuntime::new().unwrap();
+        let interrupt = interrupt_while_set(&runtime).await;
+        let marks = Marks::default();
+        let context = AsyncContext::full(&runtime).await.unwrap();
+        let source = "Promise.resolve().then(() => mark(1)); (async () => { for (;;) await null })(); \
+                      async function f() { for (;;) { await null; f(); f() } }; f(); for (;;) {}";
+        let failed = context
+            .with(|ctx| {
+                set_mark(&ctx, &marks);
+                ctx.eval::<(), _>("0").unwrap();
+                interrupt.store(true, Ordering::SeqCst);
+                let failed = ctx.eval::<(), _>(source).is_err();
+                drop(ctx.catch());
+                failed
+            })
+            .await;
+        assert!(failed, "the interrupt did not stop the source");
+        assert!(runtime.is_job_pending().await, "the stopped call left no job");
+        drop(context);
+        let left = collected(&runtime).await;
+        assert!(left.obj_count > 0, "{}", left.obj_count);
+        drop(runtime);
+        assert!(marks.borrow().is_empty(), "a job of the dropped runtime ran: {:?}", marks.borrow());
+    });
+}
+
+/// The source of a call that ends clean: a `FinalizationRegistry`, a `WeakRef`, cyclic garbage, and an async
+/// function that awaits the promise of `wait()`.
+const CLEAN_CALL: &str = "globalThis.fr = new FinalizationRegistry((v) => v); globalThis.w = new WeakRef({}); \
+                          (function () { const o = {}; o.self = o; fr.register(o, 77) })(); \
+                          for (let i = 0; i < 1000; i++) { const o = { i }; o.self = o }; \
+                          (async () => { await wait() })()";
+
+/// Runs `CLEAN_CALL` in a new context of `runtime`, runs the jobs, and drops the context. `held` keeps the resolve
+/// function of `wait()`.
+async fn clean_call(runtime: &AsyncRuntime, held: &Held) {
+    let context = AsyncContext::full(runtime).await.unwrap();
+    context
+        .with(|ctx| {
+            set_wait(&ctx, held);
+            ctx.eval::<(), _>(CLEAN_CALL).unwrap();
+        })
+        .await;
+    runtime.idle().await.unwrap();
+    assert!(held.borrow().is_some(), "the call awaits the held promise");
+    drop(context);
+}
+
+/// Facts file, section 13.1, J16: an empty runtime has the object count 0, and a call that ends clean leaves 0 after
+/// the drop of the resolve function that Rust held and of its context, and a GC.
+#[test]
+fn a_clean_call_leaves_no_object_after_the_drop_of_its_context() {
+    on_one_thread(async {
+        let empty = AsyncRuntime::new().unwrap();
+        assert_eq!(collected(&empty).await.obj_count, 0);
+        drop(empty);
+        let runtime = AsyncRuntime::new().unwrap();
+        let held = Held::default();
+        let context = AsyncContext::full(&runtime).await.unwrap();
+        context
+            .with(|ctx| {
+                set_wait(&ctx, &held);
+                ctx.eval::<(), _>(CLEAN_CALL).unwrap();
+            })
+            .await;
+        runtime.idle().await.unwrap();
+        drop(held.borrow_mut().take());
+        drop(context);
+        let left = collected(&runtime).await.obj_count;
+        if left != 0 {
+            // A leftover aborts the drop of the runtime.
+            std::mem::forget(held);
+            std::mem::forget(runtime);
+            panic!("the clean call left {left} objects");
+        }
+        drop(runtime);
+    });
+}
+
+/// Facts file, section 13.1, J16 and J17: a resolve function that Rust still holds is seen in the object count after
+/// the drop of its context. A runtime that is kept (never dropped) does not abort.
+#[test]
+fn a_leftover_resolve_function_is_seen_in_obj_count_and_a_kept_runtime_does_not_abort() {
+    on_one_thread(async {
+        let runtime = AsyncRuntime::new().unwrap();
+        let held = Held::default();
+        clean_call(&runtime, &held).await;
+        let left = collected(&runtime).await.obj_count;
+        std::mem::forget(held);
+        std::mem::forget(runtime);
+        assert!(left > 0, "the held resolve function is not counted: {left}");
+    });
+}
+
+/// Facts file, section 13.5: two runtimes on one thread with a limit of 16 MiB each. A fills its heap inside a
+/// `try`/`catch`: the evaluation fails (the error is not caught), the thrown value is out of memory, and A is not past
+/// its limit. B's heap does not change, and B can still allocate.
+#[test]
+fn the_memory_limit_of_one_runtime_does_not_touch_another_runtime_of_the_thread() {
+    const LIMIT: usize = 16 * 1024 * 1024;
+    let fill = "let r = 'not caught'; try { const a = []; for (;;) a.push('x'.repeat(1 << 16) + a.length) } catch (e) { r = 'caught' } r";
+    on_one_thread(async {
+        let a = AsyncRuntime::new().unwrap();
+        a.set_memory_limit(LIMIT).await;
+        let b = AsyncRuntime::new().unwrap();
+        b.set_memory_limit(LIMIT).await;
+        let a_context = AsyncContext::full(&a).await.unwrap();
+        let b_context = AsyncContext::full(&b).await.unwrap();
+        b_context.with(|ctx| ctx.eval::<(), _>("globalThis.held = 'b'.repeat(8 << 20)").unwrap()).await;
+        let b_before = b.memory_usage().await.malloc_size;
+        let thrown = a_context
+            .with(|ctx| match ctx.eval::<String, _>(fill) {
+                Ok(value) => Err(value),
+                Err(error) => {
+                    assert!(matches!(error, rquickjs::Error::Exception), "{error}");
+                    let (name, message, _) = caught(&ctx);
+                    Ok((name, message))
+                }
+            })
+            .await;
+        let Ok((name, message)) = thrown else { panic!("the evaluation of A did not fail: {thrown:?}") };
+        println!("the thrown value at the memory limit of A: name {name:?}, message {message:?}");
+        let out_of_memory =
+            matches!((name.as_deref(), message.as_deref()), (None, Some("null")) | (Some("InternalError"), Some("out of memory")));
+        assert!(out_of_memory, "{name:?} {message:?}");
+        let a_size = a.memory_usage().await.malloc_size;
+        assert!(a_size <= i64::try_from(LIMIT).unwrap(), "{a_size}");
+        assert_eq!(b.memory_usage().await.malloc_size, b_before, "the heap of B changed");
+        let allocated: i32 = b_context.with(|ctx| ctx.eval("'c'.repeat(4 << 20).length").unwrap()).await;
+        assert_eq!(allocated, 4 << 20);
+    });
+}
+
+/// Facts file, section 13.3 and section 12, fact 1b: two runtimes on one thread, with one `AsyncContext::full` each.
+/// Each context is the first of its runtime, so each has `DOMException`, and `ferrobase:server` loads in each with
+/// its own table.
+#[test]
+fn the_first_context_of_each_runtime_has_dom_exception_and_loads_the_server_module() {
+    on_one_thread(async {
+        let first_runtime = AsyncRuntime::new().unwrap();
+        let second_runtime = AsyncRuntime::new().unwrap();
+        let first = AsyncContext::full(&first_runtime).await.unwrap();
+        let second = AsyncContext::full(&second_runtime).await.unwrap();
+        let mut tables = Vec::new();
+        for context in [&first, &second] {
+            let kind: String = context.with(|ctx| ctx.eval("typeof DOMException").unwrap()).await;
+            assert_eq!(kind, "function");
+            let table = Rc::new(RefCell::new(Vec::new()));
+            assert_eq!(load_server_module(context, &table).await, Ok(()));
+            tables.push(table);
+        }
+        let tables: Vec<Vec<String>> = tables.iter().map(|table| table.borrow().clone()).collect();
+        assert_eq!(tables, [["notes/notes"], ["notes/notes"]]);
+    });
+}
+
 /// Spec 7.2 and 7.3: a module whose top-level `await` never resolves is seen as "pending with no job":
 /// its promise is pending after the job queue is empty, and the runtime has no job.
 #[test]
