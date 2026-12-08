@@ -21,6 +21,11 @@ A collection declares the text fields that a user can search. A client subscribe
 - **Synonyms, stop words, spelling correction, a language for each row.**
 - **An index build while the server serves.** An index is filled inside the migration transaction (section 7.3).
 - **A second engine.** Part 1d builds the interface and the FTS5 engine. Tantivy is sub-project 6.
+- **The index walk (a later improvement of the cost of a search).** Part 1d has one statement form (8.4) and the budget of 8.7. For an order whose first term has an index, a walk of that index that probes the search index for each row stops after `limit` readable matches. In the measurement (the facts file, "N2 follow-up") it read a word in 50 % of 1 000 000 rows with 40 000 operations, against 12 200 000 for the 8.4 form: about 300 times less. But when few readable rows match (a rare word, a strict rule), the walk reads the whole order index: more than 50 000 000 operations, against 3 000 for the 8.4 form, so a wrong choice costs more than 10 000 times. No one form is safe for every case: the server must choose for each search. What a later part needs first:
+  - A window range that an index can use (a bare comparison) in the shared window code of part 2a. The range of `window_range(..).to_sql(..)` has a kind guard that stops the index from bounding the rows statement (the facts file, "Finding for the owner").
+  - The walk as a join with `INDEXED BY` on the order's index. `EXISTS` without `INDEXED BY` is not safe: for `id` descending from the start and for a field with no index, SQLite scans the table, sorts, and probes the index for every row.
+  - A choice by a bounded probe (`SELECT count(*) FROM (SELECT 1 FROM <index> WHERE <index> MATCH ? LIMIT 1000)`, about 7 000 operations), then the walk under its own budget, then the 8.4 form. The share of rows that the rule passes is not known before the statement runs, so the walk budget is what bounds a wrong choice.
+  - Not `fts5vocab` as the estimate: it counts one term only, and its work (in C, growing with the count) is not seen by the budget.
 
 ## 3. What exists
 
@@ -71,7 +76,7 @@ Each is a spike task at the start of the plan. The design does not change before
 | # | Fact | Spike | If it is false |
 |---|---|---|---|
 | N1 | `PRAGMA recursive_triggers = ON` on the writing connections changes nothing else in the product. | Set the pragma and run every test of the workspace. | The writer keeps the pragma off, and the guard of sub-project 3 for raw SQL refuses `REPLACE` on a collection with search. |
-| N2 | The time of a snapshot of a search is acceptable when the text matches a large part of a large table. | Measure, on 1 000 000 rows: a word in 10 % and in 50 % of the rows, with `orderBy` on an indexed field, on a field with no index and on `id`, with `limit` 50. Record the numbers and the query plans. | The snapshot statement gets a step budget (SQLite's progress handler). A search that passes it ends with `too_many_rows` and the message "narrow the search". |
+| N2 | The time of a snapshot of a search is acceptable when the text matches a large part of a large table. | Measure, on 1 000 000 rows: a word in 10 % and in 50 % of the rows, with `orderBy` on an indexed field, on a field with no index and on `id`, with `limit` 50. Record the numbers and the query plans. | The snapshot statement gets a step budget (SQLite's progress handler). A search that passes it ends with `too_many_rows` and the message "narrow the search". **Result: false** (Task 2; the facts file). The budget of 8.7 applies. |
 | N3 | The generator's table rebuild and its copy expressions hold a table whose system column `_doc` is the primary key: the copy keeps `_doc` when the old table has it and leaves it out when not. | Extend the generator property test with the `_doc` layout before any search code. | The plan changes the copy rules (`generate.rs:642`); the design stays. |
 | N4 | A TanStack DB 1.0.0-rc.1.6 collection can carry `utils`, with types, from the options that an adapter returns, and the adapter can replace the collection's rows in one transaction when the search text changes. | A client test with a model server. | `ferrobaseSearch` makes one collection for each text (the pattern of `ferrobaseAggregate`, which is proved). The app sets `gcTime`, and the spike records how soon TanStack DB then sends the `unsub`. |
 | N5 | A live query of TanStack DB can hold a function of the app in its `where`, which the adapter sees in `loadSubset` and which the local evaluation takes as true. | Read `@tanstack/db` and test. | Nothing changes: the design does not use it. If it is true, a later part can put a match into the `where` of the base collection (section 11.4). |
@@ -333,6 +338,20 @@ ORDER BY <terms>, r."id" COLLATE BINARY ASC LIMIT ?;
 - An index field has no read rule (5.2), so each user who reads the row may read the snippet.
 - `_snippets` is in the fingerprint of the row, so a change of the snippet is an `update`.
 
+### 8.7 The cost bound of a search
+
+Fact N2 is false (the facts file, section "N2"): the statements of 8.4 read every row that holds a word, and then sort. A word in 50 % of 1 000 000 rows took 1.5 s on the build machine, whatever the order and the limit. So a search has a budget.
+
+- **The unit** is the operations that SQLite's progress handler counts (`sqlite3_progress_handler`): the instructions of SQLite's virtual machine, for the statement and for the statements that FTS5 runs for it. The count does not depend on the speed of the machine.
+- **What it limits:** the rows that SQLite's virtual machine reads, sorts and tests. **What it does not limit:** the work that FTS5 does in C (it reads the list of rows of a term before the virtual machine sees one), and time. A count of operations is not a number of milliseconds: on the build machine of the measurement, 5 000 000 operations of the 8.4 form took about 0.6 to 1 s; a current server is several times faster.
+- **The value:** `MAX_SEARCH_OPS` = 5 000 000 for each answer of a search: the two statements of a snapshot together (the end value and the rows), and each query of a live search (10.2, 10.4). The sync server's setting is `Limits::search_ops` (default `MAX_SEARCH_OPS`); a test can make it small.
+- **How:** the server installs the progress handler on the reader connection for the statements of one answer, with an interval of 1000 operations, and removes it after them. When the count passes the budget, the handler stops the statement (`SQLITE_INTERRUPT`), the read transaction ends, and the answer is the error `too_many_rows` with `"limit": "search"` and the message "the search reads too many rows; narrow the search". A statement can read at most the budget plus one interval.
+- **What a user gets:** the 8.4 form costs about 24 operations for each row that holds the word (the facts file). So a word in up to about 200 000 rows can be searched, in a table of any size; in a collection of 1 000 000 rows, a word in more than about 20 % of the rows gives `too_many_rows`. A longer text with a rarer second term passes, because FTS5 gives only the rows that hold every term.
+- **The client:** a first `sub` that gets `too_many_rows` puts the search collection in the status `error`; a refusal of the `sub` of `utils.search(text)` rejects the promise with a `FerrobaseError` of the code `too_many_rows`, and the rows of the old text stay. A live search that passes the budget later ends with the error in `health.failureReason`, and its rows stay. The client does not split or send again a `sub` with `"limit": "search"`: only another text can cure it. The app shows the message ("narrow the search").
+- **Visible to the user:** `too_many_rows` tells that a word is in more than about 200 000 rows of the collection, also rows that the user cannot read. This is the information of 9.5 (the time of a search), given as one bit. Decision 31 accepts it.
+- The id query of a commit (the `EXISTS` form, 109 operations for 3 ids in the measurement) runs under the same budget and does not reach it in practice.
+- `too_many_rows` for more than `MAX_SNAPSHOT_ROWS` readable rows (9.3) stays as it is.
+
 ## 9. Rules
 
 ### 9.1 Row rules
@@ -362,7 +381,7 @@ ORDER BY <terms>, r."id" COLLATE BINARY ASC LIMIT ?;
 
 ### 9.5 What stays visible
 
-The time of a search grows with the number of rows that match, also the rows that the user cannot read. A user who measures the time can estimate how common a word is in the collection. Every index scan under a rule has this property. The design accepts it (section 17, decision 6).
+The time of a search grows with the number of rows that match, also the rows that the user cannot read. A user who measures the time can estimate how common a word is in the collection. Every index scan under a rule has this property. The design accepts it (section 17, decision 6). The budget of 8.7 tells the same thing as one bit: `too_many_rows` for a word in more than about 200 000 rows (decision 31).
 
 ## 10. Live queries
 
@@ -391,6 +410,7 @@ A subscription with `search` takes a snapshot after a reconnect, as a dependent 
 
 - Each commit that changes the collection costs one id query for each live search on it. A connection holds at most `MAX_SEARCH_SUBSCRIPTIONS` (8) subscriptions with `search`; more is `too_many_subscriptions`.
 - `sent` holds at most `MAX_SNAPSHOT_ROWS` ids, as today.
+- Each query of a live search (the id query and the full query) runs under the budget of 8.7. A full query that passes it ends the subscription with `too_many_rows` and `"limit": "search"`.
 - A later part can skip the id query for a change that touches no index field, no filter field and no rule field of a row that is not in `sent`. Part 1d does not: the property test must pass first on the simple path.
 
 ## 11. The client
@@ -420,7 +440,7 @@ await hits.utils.search('quick fo')
 
 - `ferrobaseSearch` gives the options of a read-only TanStack DB collection, as `ferrobaseAggregate` does. Its rows are the rows of the search. Its key is `id`.
 - `where` is written with the filter builder of `@ferrobase/client/schema` and compiled by `compileFilter`, as for an aggregate.
-- `orderBy` and `limit` are optional: the defaults are `id` descending and 100.
+- `orderBy` and `limit` are optional: the defaults are `id` descending and 50 (`DEFAULT_SEARCH_LIMIT`). 50 rows fill a screen; a later index walk (section 2) costs more for a larger limit.
 - `utils.search(text)` changes the text. The adapter sends a new `sub`, and when its snapshot is in, it replaces the rows in one transaction and sends `unsub` for the old one. So the list is never empty between two texts. The promise resolves when the rows of that text are in; a later call wins over an earlier one.
 - A text with no term (8.2) sends no `sub`: the collection is empty.
 - After a reconnect the adapter sends the `sub` again, and the snapshot replaces the rows in one transaction.
@@ -502,6 +522,8 @@ pub trait SearchEngine: Send + Sync {
 | `MIN_PREFIX_CHARS` | 2 | `ferrobase-data` |
 | `MAX_SNIPPETS`, `MAX_SNIPPET_TOKENS` | 2, 64 | `ferrobase-data`; `client/src/search.ts` |
 | `MAX_SEARCH_SUBSCRIPTIONS` | 8 for each connection | `ferrobase-sync` `Limits` |
+| `MAX_SEARCH_OPS` | 5 000 000 progress-handler operations for each answer of a search (8.7) | `ferrobase-data`; `ferrobase-sync` `Limits::search_ops` |
+| `DEFAULT_SEARCH_LIMIT` | 50 | `client/src/search.ts` |
 | `PROTOCOL_VERSION`, `MIN_PROTOCOL_VERSION` | 6, 6 | `ferrobase-sync`; `client/src/protocol.ts` |
 | `FORMAT_VERSION` | 5 | `ferrobase-data`; `client/src/schema.ts` |
 
@@ -511,7 +533,7 @@ pub trait SearchEngine: Send + Sync {
 |---|---|---|
 | `invalid_search` | `error` with the sub's id; a `FerrobaseError` of the client | The collection has no search index. `search` came with `keys`, `expand` or `until`, or without `orderBy` or `limit`. The text is longer than 256 bytes, has a NUL, or has more than 16 pieces. A name of `fields` or `snippets` is not a field of the index, or is there two times. `fields` is empty. More than 2 snippets. `tokens` is outside 1 to 64. |
 
-`too_many_subscriptions` gains one cause: more than 8 subscriptions with `search` on a connection. `too_many_rows` and `invalid_order` apply as for any `sub`. A schema error of 5.2 fails `serve`, `build` and `migrate`, with the file and the reason, as every schema error.
+`too_many_subscriptions` gains one cause: more than 8 subscriptions with `search` on a connection. `too_many_rows` and `invalid_order` apply as for any `sub`. `too_many_rows` gains one cause: a search that passes its budget (8.7), with the new limit name `"limit": "search"` and the message "the search reads too many rows; narrow the search". A schema error of 5.2 fails `serve`, `build` and `migrate`, with the file and the reason, as every schema error.
 
 ## 16. Proof
 
@@ -530,6 +552,7 @@ Each bullet becomes a test. No test asserts an upper bound of a time, polls with
 - **Feed (Rust, protocol-level property test with a model client):** subscriptions with `search` (with a filter, a window, a dependent collection), random batches by random users: a change of an index field, of a filter field, of a rule field, a delete, a cascade, a move across the window's end. When the stream is idle (the `commit` of the last write), the model client's rows equal the snapshot statement for that user. The test counts `insert`, `update` and `delete` frames and asserts that each happens.
 - **Reconnect:** a `sub` with `search` and `since` on a resumed connection gets a `snapshot`.
 - **Limits:** each cause of `invalid_search`; the 9th search subscription; `limit` 1001.
+- **Budget (8.7):** with a small budget, a word under it passes and a word over it gives `too_many_rows` with `"limit": "search"`; the operations counted stay at most the budget plus one interval (an assertion on the count, not on a time); the budget counts the two statements of a snapshot together; a rule that refuses most rows does not let a search read past it; the id query is not affected; a live search whose full query passes it ends with the error.
 - **Snippets:** the split into plain and hit parts; a field left out by `fields`; a null field has no key; a change of the text gives an `update` with the new snippet.
 - **Engine seam:** a test reads the Rust sources and fails when ` MATCH `, `fts5(`, `tokenize=` or `snippet(` is in a file other than the engine's.
 - **Command:** `data reindex --check` passes on a good index and exits 1 after a test drops a trigger and changes a row; `data reindex` then repairs it.
@@ -572,6 +595,8 @@ Each bullet becomes a test. No test asserts an upper bound of a time, polls with
 | 28 | The repair command | (a) `data reindex` with `--check`; (b) none | (a) | An operator can prove and repair an index after work with another tool. | One more command. | Ruling |
 | 29 | Logs | (a) no search text in a log or an error message; (b) log it | (a) | A search text is private. | Harder debugging. | Ruling |
 | 30 | A `trigram` term of 1 or 2 characters | (a) valid, ignored, and named in the snapshot's `ignored`; (b) `invalid_search`; (c) ignored with no sign | (a) | "Every text is valid" (8.2) stays true, and the user is not misled: the app can say why `-ox` excluded nothing (F25). | One member of the snapshot frame. | Ruling |
+| 31 | The cost bound of a search | (a) a budget of 5 000 000 progress-handler operations for each answer, then `too_many_rows`; (b) a bound in milliseconds; (c) no bound | (a) | A count that does not depend on machine speed; the simple form (8.4) is correct for every case. (b) gives different answers on different machines and under load. (c) lets one common word hold a reader for seconds (N2). | A very common word in a large collection gives `too_many_rows` until the index walk is built (section 2). `too_many_rows` tells that a word is in more than about 200 000 rows (9.5). | Ruling |
+| 32 | The form of a search statement | (a) the 8.4 form only in part 1d; (b) a choice for each search between the 8.4 form and an index walk | (a) | (b) needs a choice on the server and a bare window range, which changes the window code that part 2a shares. | A common word with an indexed order costs about 300 times more than the walk would (measured); a later part adds (b). A wrong choice in (b) costs more than 10 000 times (measured), so (b) needs its probe and its own budget. | Ruling |
 
 ## 18. Open decisions for the owner
 
@@ -592,6 +617,8 @@ Each bullet becomes a test. No test asserts an upper bound of a time, polls with
 - A first `search` on a collection with rows rebuilds its table and fills the index at the next start. The start is longer by the time of 7.3.
 - An index with `prefixIndex` on random text was larger than its table in the probe (F11). Real text gives a smaller index; the plan measures the example.
 - The time of a search depends on all rows that match, also the rows that the user cannot read (9.5).
+- A word in more than about 200 000 rows of a collection (more than about 20 % of 1 000 000 rows) gives `too_many_rows`, whatever the order and the limit (8.7). A longer text with a rarer term passes. The index walk of section 2 is the later improvement.
+- The budget counts SQLite's operations, not FTS5's own work in C and not time (8.7).
 - A window of a search grows with inserts into its range, as every window (part 2a, section 20).
 - Each live search costs one id query for each commit that changes its collection.
 - An operator who writes to the database with another tool, with the triggers dropped, makes the index wrong. `ferrobase data reindex --check` finds it.
@@ -609,5 +636,6 @@ The plan `docs/plans/2026-12-07-data-core-1d-fts.md` found these defects. Each i
 | 12, 16 | The seam test looks for `MATCH`, `fts5`, `tokenize`, `snippet(` | ` MATCH `, `fts5(`, `tokenize=`, `snippet(` | The first three words are in existing files: `lex::tokenize` of `ferrobase-migrate` and the keyword list `SQLITE_KEYWORDS` |
 | 4.1 | F12: the `IN` form ran 519 543 steps | 519 544 | The test of Task 1 measured 519 544 |
 | 8.2, 17, 19 | "A row matches when it holds every term and no excluded term" | With `trigram`, a term of 1 or 2 characters is ignored, and the snapshot names it in `ignored`; decision 30 | F25: FTS5 ignores such a term, also after `NOT`, so the old sentence was false for `trigram` |
+| 4.2, 8.7, 2, 10.4, 11.1, 14, 15, 17, 19 | N2 open; "the time is acceptable"; the client's default limit 100 | N2 false; a budget of 5 000 000 progress-handler operations for each answer of a search, then `too_many_rows` with `"limit": "search"` (decision 31); the 8.4 form only, the index walk later (decision 32); default limit 50 | The measurement of Task 2 and its follow-up (the facts file) |
 
-The plan also adds three facts to Task 1 that this spec does not have: F23 (what the authorizer sees for a write to a table with an index), F24 (`REPLACE` and the pre-update hook), F25 (a `trigram` term of fewer than 3 characters beside other terms). It gives fact N2 a number: 1000 ms.
+The plan also adds three facts to Task 1 that this spec does not have: F23 (what the authorizer sees for a write to a table with an index), F24 (`REPLACE` and the pre-update hook), F25 (a `trigram` term of fewer than 3 characters beside other terms). For N2 it first used a limit of 1000 ms for the two statements; the measurement replaced it with the budget of 8.7, in operations.
