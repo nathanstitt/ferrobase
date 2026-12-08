@@ -659,3 +659,131 @@ The abort is in release builds too: `rquickjs-sys` defines `NDEBUG` only with it
 
 1. **Fact 3:** "a dropped context with no job in the queue runs no JS; a job left in the queue by a stopped call runs at the start of the next turn", on the clock of that turn, and it holds the next turn's own job when it is stopped. So "a cut call runs no JS after the cut" (spec 7.3, 18.1 Q9) is not true of the engine as it is. **Task 12B waits for the owner's decision** on the remedy (options are being probed); this task designs none.
 2. **Fact 1b:** a second `AsyncContext::full` context of a runtime has no `DOMException`, so the product's `ferrobase:server` does not load in it. The context of a call needs another way to get `DOMException` (for example, `custom` with the intrinsics that the product needs); the choice is for the owner or Task 12B, and this task makes none.
+
+**Decided 2026-12-07 (the owner, with section 13):** a runtime for each call on the shared threads. The two differences above then do not occur between calls: each call has its own job queue, and its one context is the first full context of its runtime.
+
+## 13. The job queue, the remedies, and a runtime for each call (2026-12-07)
+
+**Why.** Section 12, fact 3: a job that a stopped call leaves in the queue runs in the turn of the next call. This section holds the probes of the engine's job queue, the five remedies that were examined, and the measurement that the owner used for the decision.
+
+**The method.** Probe tests in a scratch copy of commit 25394d1 (`tests/jobs_drain.rs`, `tests/jobs_aborts.rs`, `tests/rt_cost.rs`), with `rquickjs` =0.15.0 (QuickJS-ng 0.18.0) alone. The scratch copy is not kept: section 13.7 names the probes that Task 12B adds to `tests/quickjs_facts.rs`. A probe that calls `rquickjs::qjs::*` needs `unsafe`; the workspace forbids it, so no such probe goes into the product. Each probe ran on macOS and on Linux. "By reading" means a line of `quickjs.c` in `rquickjs-sys` 0.15.0 or of `rquickjs-core` 0.15.0, and no probe.
+
+**The machines.** macOS: Apple M4 Pro, 14 cores; load average 5 to 18 during the runs; a JS loop of 10^7 turns takes 65 ms. Linux: Debian 13, Intel Xeon X5650 (2010), 24 threads; load average 15 at the start, 11 at the end; the same loop takes 261 ms.
+
+### 13.1 The facts of the engine
+
+| # | Fact | Evidence | macOS | Linux |
+|---|---|---|---|---|
+| J1 | A job holds a plain pointer to its context, with no reference count (`e->ctx = ctx`). The values of the job keep their own contexts alive, not the context that queued it | By reading: `quickjs.c:2577` | – | – |
+| J2 | The context of the job at the head of the queue is readable before the job runs: `JS_GetPendingJobContext`. `JS_ExecutePendingJob` gives the context only after the run, and `rquickjs` gives it to the caller only for a failed job | By reading: `quickjs.c:2593`, `2603`; `rquickjs-core/src/runtime/job_error.rs:135`. Probe `a6` | true | true |
+| J3 | No function removes a job from the queue. Only `JS_FreeRuntime` frees the queue | By reading: `quickjs.c:2725` to `2731` | – | – |
+| J4 | The interrupt counter belongs to a context. It starts at 0, so a new context polls the handler at its first function entry. Each poll sets it to 10,000. A poll point is each entry of `JS_CallInternal` (also for a native function) and each backward jump of a loop | By reading: `quickjs.c:573`, `8899` to `8918`, `18344`, `19421`. Probe `a1a` | true | true |
+| J5 | With the handler at "stop" all the time, a job of a context that was stopped before made 4,999 host calls (`for (;;) mark(i)`) before it stopped | Probe `a1b` | 4,999 | 4,999 |
+| J6 | JS cannot catch the interrupt: `try`/`catch`/`finally`, a promise `catch` and `finally`, an async function before and after an `await`, an outer async function that awaits the stopped one, a generator `finally`, a microtask. The promise of the stopped job stays pending | By reading: `quickjs.c:21194`, `21800`, `56178`. Probe `a2` (7 cases, no mark) | true | true |
+| J7 | A host function can throw an error that JS cannot catch (`JS_ThrowInternalError`, then `Err(rquickjs::Error::Exception)`) | By reading: `quickjs.c:8735`. Probe `a2b` (3 cases, no mark) | true | true |
+| J8 | Server code can throw such an error itself: `throw new InternalError('x')` is not caught by its own `catch`. So "an error that JS cannot catch" does not mean "the interrupt fired": the engine reads its own flag | By reading: `quickjs.c:43281`. Probe `a2c` | true | true |
+| J9 | `AsyncRuntime::idle()` returns at the first job that throws, and the later jobs stay in the queue. With no interrupt and no cut: a microtask of A throws, and A's next job runs at the next `idle()` | By reading: `rquickjs-core/src/runtime/async.rs:263`. Probe `a4c` (marks `[1, 2]`) | true | true |
+| J10 | `rquickjs` keeps the exception of each failed job in the runtime (the last 32). The exception holds its context. The 8 MiB of an ended call stay until 32 more jobs fail | By reading: `job_error.rs:25`, `opaque.rs:252`. Probes `a5b`, `a5c` (`obj_count` 187 before, 377 and 373 after), `a5d` (free after 32 more errors) | true | true |
+| J11 | A `FinalizationRegistry` callback is a job of the context that made the registry. A GC that A's allocation starts puts B's callback into the queue in A's turn, and it runs there | By reading: `quickjs.c:64001`. Probe `a4b` (the head job is B's; mark 77) | true | true |
+| J12 | When A calls the resolve function of a promise of B (Rust gave it to A), the job has A's pointer and B's values (J1). After the drop of A the job points to freed memory | Probes `a1c`, `x1` | the process ends with `SIGSEGV` | no crash: a new context gets the freed address and the job runs (silent use of freed memory) |
+| J13 | At a stop inside a turn, each job of the queue has the context of the stopped call, for jobs of a promise, of `queueMicrotask`, of an async function, of a dynamic `import()` and of a rejection with no handler, while another call waits on a promise that Rust holds. J11 is the known exception | Probe `a4a` (5 jobs, 1 context) | true | true |
+| J14 | A stopped call can leave jobs that never end under the handler at "stop": a loop that forks (`f(); f()` after each `await`) still had jobs after 200,000 jobs. One loop ends: `for (;;) await null` after 2,500 jobs, a promise chain after 1,667, a native microtask loop after 3,334, 16 async loops after 40,000 | Probe `a3` | 336 MB after 200,000 jobs (1.6 s, debug build) | 384 MB (6.0 s) |
+| J15 | A runtime with jobs in its queue (a plain job, an async loop, a loop that forks, a `FinalizationRegistry`) drops with no abort after the drop of its context; no job runs. With the jobs in the queue, `obj_count` is not 0 (208) | By reading: J3. Probe `x4` | true | true |
+| J16 | A call that ends clean leaves `obj_count` 0 after the drop of its context and a GC, also with a `FinalizationRegistry`, a `WeakRef` and cyclic garbage; an empty runtime has `obj_count` 0. A resolve function that Rust still holds leaves 196 | Probes `x2`, `x5` | true | true |
+| J17 | A runtime that is kept (`std::mem::forget`) with a leftover does not abort. The drop of that runtime aborts (`SIGABRT`, `quickjs.c:2776`), in a debug and in a release build | Probes `x2`, `x3`; section 12, the drop order | true | true |
+
+Thus fact 3 of section 12 has two more causes than the interrupt (J9, J11), and a second context has no `DOMException` (section 12, fact 1b).
+
+### 13.2 The five remedies
+
+| Design | Verdict | Evidence |
+|---|---|---|
+| A. Drain: mark the call dead, the handler at "stop", run the queue to its end, drop the context | Works with conditions. Probe `e1`: the next turn runs only its own job, and `obj_count` is back to the value before the call (macOS and Linux). It needs the engine's own job loop with `unsafe` FFI (J2, J9, J10), natives that refuse (J7), and a bound, because a drain can have no end (J14). Up to 10,000 poll points of JS run before each stop (J4, J5) | `e1`, `a1b`, `a3`, `a5a` |
+| B. Recreate the shared runtime after a stop that leaves a job | Works, and ends each other started call of the runtime (up to 255). A loop in an async function is the common cause. It does not cure J9, J10, J11 or `DOMException` | Section 13.3, the last row |
+| C. A hook of the runtime for jobs | Fails: no supported function removes or tags a job (J3). `JS_SetPromiseHook` and `JS_SetHostPromiseRejectionTracker` only tell. A patch of about 14 lines of C (`JS_DropJobsOfContext`) would do it; the owner holds engine patches back | By reading |
+| D. The fallback of spec 18.1, Q9 (spawned futures, refused primitives) | Fails for the harm that was proved: JS of a cut call still runs on the clock of another call (section 12, fact 3; J5) | Section 12 |
+| E. A runtime for each call, many runtimes on one OS thread | Works. The queue, the heap, the memory limit, the interrupt handler and the GC belong to one call; the drop of the runtime frees its jobs (J3, J15). Costs: section 13.3 and 13.4 | `rt_cost`, `x2`, `x4`, `x5`, `m1` |
+
+**The decision (2026-12-07, the owner): design E.** The memory limit of a call on a shared thread is 16 MiB. A shared thread has a total cap. 139 to 758 MiB for 512 waiting calls is accepted.
+
+### 13.3 The cost of a runtime for a call
+
+Release build, median of 20 with the lowest and the highest. "Set-up" is: make it, set the natives, load `ferrobase:server` (20,896 bytes) and the entry module, run the jobs. The natives of the probe are stubs. "Small" is an entry module of 335 bytes with 6 registrations. "Big" is a made module of 153,005 bytes (the small one and 1,500 small functions); no real app bundle exists yet. C is a context in a runtime that lives; R is a new runtime with one context.
+
+| Number | macOS C | macOS R | R/C | Linux C | Linux R | R/C |
+|---|---|---|---|---|---|---|
+| Set-up, small, µs | 325 (321–495) | 388 (371–509) | 1.19 | 1,394 (1,373–1,472) | 1,484 (1,470–1,681) | 1.06 |
+| Set-up, big, µs | 4,710 (4,655–5,692) | 4,748 (4,689–5,740) | 1.01 | 18,362 (18,179–21,075) | 19,276 (18,656–30,033) | 1.05 |
+| `AsyncContext::full` alone, µs | 33 (27–122) | – | – | 171 (131–423) | – | – |
+| `AsyncRuntime::new` with limits and handlers, µs | – | 7 (6–18) | – | – | 24 (23–33) | – |
+| The end of a call, small, 1 other call alive, µs | 40 (39–120) | 36 (35–71) | 0.9 | 181 (179–207) | 146 (144–148) | 0.8 |
+| The end of a call with the others alive (256 small), µs | 6,391 (5,380–8,557) | 36 | 0.006 | 54,501 (40,268–66,391) | 146 | 0.003 |
+| The end of a call with the others alive (128 big), µs | 23,650 (21,744–27,449) | 312 (303–357) | 0.013 | 82,255 (72,208–102,500) | 983 (961–1,394) | 0.012 |
+| One GC, small: the runtime with 256 contexts, against one runtime, µs | 7,337 (6,237–8,565) | 15 (14–33) | – | 56,699 (55,778–95,795) | 363 (324–698) | – |
+| One GC, big: the runtime with 128 contexts, against one runtime, µs | 26,242 (24,453–28,090) | 93 (83–177) | – | 83,833 (81,657–84,889) | 599 (491–659) | – |
+| `malloc_size` for each call, small, bytes | 127,190 | 193,192 | 1.52 | 134,498 | 203,840 | 1.52 |
+| `malloc_size` for each call, big, bytes | 1,049,616 | 1,351,864 | 1.29 | 1,112,774 | 1,437,152 | 1.29 |
+| `RuntimeThread::start` (thread, runtime, context, the real natives, load), small and big, µs | – | 434 (401–553); 4,840 (4,698–5,629) | – | – | 1,705 (1,575–4,974); 20,032 (19,544–20,499) | – |
+
+- The load of the bundle is the cost in the two forms. A runtime adds 5 to 19 % to the set-up.
+- **A finding against a shared heap.** The end of a context needs a GC of the whole runtime (the context is a cycle), and each GC walks the heap of each call. With 256 small contexts one GC takes 7 ms on macOS and 57 ms on Linux, inside the turn of one call. 256 contexts of the big bundle (346 MB) do not fit in the 256 MiB limit of a shared runtime.
+
+### 13.4 The memory of 512 calls that wait
+
+Each number is from its own process; resident memory from `ps`, after the 512 loads. The runtimes had a limit of 32 MiB each; the one runtime of the contexts had no limit.
+
+| Bundle | 512 runtimes, macOS | 512 runtimes, Linux | 512 contexts in one runtime, macOS | 512 contexts in one runtime, Linux |
+|---|---|---|---|---|
+| Small | +144.1 MiB (288 KiB for each; `malloc_size` 94.3 MiB) | +139.2 MiB (278 KiB; 99.5 MiB) | +71.4 MiB (142 KiB; 62.2 MiB) | +69.1 MiB (138 KiB; 65.7 MiB) |
+| Big | +773.1 MiB (1,546 KiB; 660.1 MiB) | +758.0 MiB (1,516 KiB; 701.8 MiB) | +569.8 MiB (1,139 KiB; 512.8 MiB) | +560.6 MiB (1,121 KiB; 543.7 MiB) |
+
+A runtime for each call costs 2.0 times the resident memory of a context for the small bundle and 1.35 times for the big one. The resident memory did not fall after the drop of the 512 runtimes, on the two systems: the allocator keeps it for the next calls.
+
+### 13.5 The memory limit of one runtime
+
+Probe `m1`: two runtimes on one thread, each with a limit of 16 MiB; B holds 8 MiB; A fills its heap with strings of 64 KiB. The results are the same on macOS and on Linux, but for the two numbers of the first row.
+
+| Subject | Result |
+|---|---|
+| Is the limit exact? | It is never passed. The allocation that fails leaves `malloc_size` 23,736 bytes (macOS) and 41,632 bytes (Linux) below the limit |
+| What the call sees | `InternalError: out of memory`. Section 2 (risk 2) records that macOS can throw `null` when no memory is left for the error object: the engine reads the two forms as out of memory |
+| Can the call catch it? | No: a `try`/`catch` in A around the allocation does not run its `catch` |
+| The call after the error | `1 + 1` runs. After A frees its data, an allocation of 8 MiB works again |
+| The other runtime on the thread | Its `malloc_size` does not change (8,508,696 on macOS, 8,501,896 on Linux), and an allocation of 4 MiB there works |
+| The drop of a runtime at its limit | `obj_count` is 0 after the drop of its context; no abort |
+
+Not measured: a total cap by a shared allocator (`AsyncRuntime::new_with_alloc`). The total of a thread is at most its count of runtimes times the limit.
+
+### 13.6 The guard at the end of a call
+
+A leftover `Persistent` aborts the process at the drop of its runtime (J17). With a runtime for each call that drop comes at the end of each call. The guard, from J15 and J16: the engine drops each `Persistent` that it holds, drops the context, and, when the queue has no job, runs the GC and reads `obj_count`. 0: it drops the runtime. Not 0: it keeps the runtime and does not drop it. When the queue has a job (a stopped call), `obj_count` is not 0 for that reason (J15), so the guard cannot judge: the engine drops the runtime, which frees the jobs. What stays open: a leftover in a stopped call that left a job aborts the process; the tests of the engine prove that a stopped call leaves no `Persistent`.
+
+### 13.7 The facts tests that Task 12B adds
+
+The probes that state lasting facts of the engine go into `crates/ferrobase-js/tests/quickjs_facts.rs` as the first step of Task 12B. Each uses the safe API only.
+
+| Test | Fact | Probe |
+|---|---|---|
+| `a_new_context_polls_the_interrupt_handler_at_its_first_entry` | J4: with the handler at "stop", `mark(1)` in a new context fails and makes no mark | `a1a` |
+| `no_js_catches_the_interrupt` | J6: the 7 cases; no mark; the promise is pending | `a2` |
+| `server_code_can_throw_an_error_that_it_cannot_catch` | J8 | `a2c` |
+| `idle_returns_at_a_job_that_throws_and_leaves_the_next_jobs` | J9: after the first `idle()` a job is pending; a loop of `idle()` until `Ok` runs each job (marks `[1]`) | `a4c` |
+| `a_job_error_keeps_the_context_of_its_call_in_the_runtime` | J10: `obj_count` after the drop of the context is above its value before the context | `a5c` |
+| `a_runtime_drops_with_jobs_in_its_queue_and_runs_none` | J15: a stopped call with a job, an async loop and a loop that forks; the context and the runtime drop; no mark; `obj_count` is not 0 before the drop of the runtime | `x4` |
+| `a_clean_call_leaves_no_object_after_the_drop_of_its_context` | J16: `obj_count` 0, also with a `FinalizationRegistry`, a `WeakRef` and cyclic garbage; and 0 for an empty runtime | `x2`, `x5` |
+| `a_leftover_resolve_function_is_seen_in_obj_count_and_a_kept_runtime_does_not_abort` | J16, J17: `obj_count` above 0; the test forgets the runtime | `x2` |
+| `the_memory_limit_of_one_runtime_does_not_touch_another_runtime_of_the_thread` | Section 13.5: the limit is not passed; the error is not caught; the other runtime allocates | `m1` |
+| `the_first_context_of_each_runtime_has_dom_exception_and_loads_the_server_module` | Two runtimes on one thread, one `full` context each: each has `DOMException`, and `ferrobase:server` loads in each with its own table | `rt_cost` |
+
+The abort of J17 has its tests (section 12, the drop order). J2, J5, J11, J12, J13 and J14 are facts of a runtime that many calls share; the product has no such runtime for calls, and the write runtimes have one context, so these get no test.
+
+### 13.8 What the facts change in the plan
+
+| Fact | Change |
+|---|---|
+| The decision for design E | Spec 7.1 to 7.5, 7.8, 13, 18.1; Tasks 12B, 12C and 12D |
+| J9 | Each turn of each kind of runtime calls `idle()` again until it returns `Ok` or the interrupt fired (Task 12B) |
+| J10 | On a write runtime the kept exceptions hold values of the one context; they are freed at a recreation. On a shared thread they go with the runtime of the call |
+| J15, J16, J17 | The guard of section 13.6 at each drop of a runtime (Task 12B) |
+| Section 13.5 | An out-of-memory error ends one call on a shared thread; no recreation there (spec 7.4, Q12) |
+| Section 13.3, the GC | No shared heap for calls. The cost of a call with a real bundle is still not measured (Task 12C, step 5) |
