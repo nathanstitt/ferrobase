@@ -44,6 +44,10 @@ def update_id_of_directory(directory):
         raise ValueError("the bundle has no fingerprint: build it with --fingerprint")
     files = native["files"]
     launch = native["launch"]
+    # The field rule of design 5c, section 6: no control character, so the id text names one list of fields.
+    for text in [fingerprint, *files]:
+        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in text):
+            raise ValueError(f"{text!r} has a control character")
     launch_hash = asset_hash(files[launch]["sha256"])
     paths = sorted((path for path in files if path != launch), key=lambda path: path.encode("utf-8"))
     assets = [(path, asset_hash(files[path]["sha256"])) for path in paths]

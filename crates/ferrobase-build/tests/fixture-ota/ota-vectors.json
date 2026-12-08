@@ -1,307 +1,131 @@
 {
     "updateId": [
-        {
-            "name": "no-assets",
-            "runtimeVersion": "5e9a21c0075632d98638",
-            "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-            "assets": [],
-            "id": "eeedd242e89ac6f7db121b6cdb17ae73"
-        },
-        {
-            "name": "two-assets",
-            "runtimeVersion": "5e9a21c0075632d98638",
-            "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-            "assets": [
-                {
-                    "path": "assets/lib/logo.png",
-                    "hash": "NZjOb5ZbJIH-JjFsBrMJUMRqx_jnIp8QSqePV5mXZo0"
-                },
-                {
-                    "path": "assets/lib/z.png",
-                    "hash": "WU5RmuSZMSspQzt92Kl_8Gje_LqXVbbV0A6ExSTWewY"
-                }
-            ],
-            "id": "f8f27d28fa97622f8112b05628a1a991"
-        },
-        {
-            "name": "asset-order",
-            "runtimeVersion": "5e9a21c0075632d98638",
-            "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-            "assets": [
-                {
-                    "path": "assets/lib/z.png",
-                    "hash": "WU5RmuSZMSspQzt92Kl_8Gje_LqXVbbV0A6ExSTWewY"
-                },
-                {
-                    "path": "assets/lib/logo.png",
-                    "hash": "NZjOb5ZbJIH-JjFsBrMJUMRqx_jnIp8QSqePV5mXZo0"
-                }
-            ],
-            "id": "828d11f8cf252ad942b2030c251f12f4"
-        },
-        {
-            "name": "other-runtime",
-            "runtimeVersion": "0351b02325de91f4a17a",
-            "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-            "assets": [],
-            "id": "2c62c224f2c72843417574da29206141"
-        },
-        {
-            "name": "other-launch",
-            "runtimeVersion": "5e9a21c0075632d98638",
-            "launchHash": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
-            "assets": [
-                {
-                    "path": "assets/lib/logo.png",
-                    "hash": "NZjOb5ZbJIH-JjFsBrMJUMRqx_jnIp8QSqePV5mXZo0"
-                },
-                {
-                    "path": "assets/lib/z.png",
-                    "hash": "WU5RmuSZMSspQzt92Kl_8Gje_LqXVbbV0A6ExSTWewY"
-                }
-            ],
-            "id": "554bafb447a432f184d435b9d542a702"
-        },
-        {
-            "name": "other-asset-hash",
-            "runtimeVersion": "5e9a21c0075632d98638",
-            "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-            "assets": [
-                {
-                    "path": "assets/lib/logo.png",
-                    "hash": "NZjOb5ZbJIH-JjFsBrMJUMRqx_jnIp8QSqePV5mXZo0"
-                },
-                {
-                    "path": "assets/lib/z.png",
-                    "hash": "PEF7fqVnwxFd7r7XMZ3lbE0AjmmQsNRe1c-lPUxdN_o"
-                }
-            ],
-            "id": "e6b07d26a5ac1ca2be3c970a12319b06"
-        },
-        {
-            "name": "other-asset-path",
-            "runtimeVersion": "5e9a21c0075632d98638",
-            "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-            "assets": [
-                {
-                    "path": "assets/lib/logo.png",
-                    "hash": "NZjOb5ZbJIH-JjFsBrMJUMRqx_jnIp8QSqePV5mXZo0"
-                },
-                {
-                    "path": "assets/lib/y.png",
-                    "hash": "WU5RmuSZMSspQzt92Kl_8Gje_LqXVbbV0A6ExSTWewY"
-                }
-            ],
-            "id": "22e87fefcb89a0538fa228579980002d"
-        },
-        {
-            "name": "non-ascii-path",
-            "runtimeVersion": "5e9a21c0075632d98638",
-            "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-            "assets": [
-                {
-                    "path": "assets/é.png",
-                    "hash": "P3m7e0NbBTIWUdrv03TNxoHcBvqmXjdOODN7iMoEbeo"
-                }
-            ],
-            "id": "cabe1e95a7f774a8adb0206cc1969966"
-        }
+        {"name": "no-assets", "runtimeVersion": "5e9a21c0075632d98638", "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "assets": [], "id": "eeedd242e89ac6f7db121b6cdb17ae73"},
+        {"name": "two-assets", "runtimeVersion": "5e9a21c0075632d98638", "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "assets": [{"path": "assets/lib/logo.png", "hash": "NZjOb5ZbJIH-JjFsBrMJUMRqx_jnIp8QSqePV5mXZo0"}, {"path": "assets/lib/z.png", "hash": "WU5RmuSZMSspQzt92Kl_8Gje_LqXVbbV0A6ExSTWewY"}], "id": "f8f27d28fa97622f8112b05628a1a991"},
+        {"name": "asset-order", "runtimeVersion": "5e9a21c0075632d98638", "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "assets": [{"path": "assets/lib/z.png", "hash": "WU5RmuSZMSspQzt92Kl_8Gje_LqXVbbV0A6ExSTWewY"}, {"path": "assets/lib/logo.png", "hash": "NZjOb5ZbJIH-JjFsBrMJUMRqx_jnIp8QSqePV5mXZo0"}], "id": "828d11f8cf252ad942b2030c251f12f4"},
+        {"name": "other-runtime", "runtimeVersion": "0351b02325de91f4a17a", "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "assets": [], "id": "2c62c224f2c72843417574da29206141"},
+        {"name": "other-launch", "runtimeVersion": "5e9a21c0075632d98638", "launchHash": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE", "assets": [{"path": "assets/lib/logo.png", "hash": "NZjOb5ZbJIH-JjFsBrMJUMRqx_jnIp8QSqePV5mXZo0"}, {"path": "assets/lib/z.png", "hash": "WU5RmuSZMSspQzt92Kl_8Gje_LqXVbbV0A6ExSTWewY"}], "id": "554bafb447a432f184d435b9d542a702"},
+        {"name": "other-asset-hash", "runtimeVersion": "5e9a21c0075632d98638", "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "assets": [{"path": "assets/lib/logo.png", "hash": "NZjOb5ZbJIH-JjFsBrMJUMRqx_jnIp8QSqePV5mXZo0"}, {"path": "assets/lib/z.png", "hash": "PEF7fqVnwxFd7r7XMZ3lbE0AjmmQsNRe1c-lPUxdN_o"}], "id": "e6b07d26a5ac1ca2be3c970a12319b06"},
+        {"name": "other-asset-path", "runtimeVersion": "5e9a21c0075632d98638", "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "assets": [{"path": "assets/lib/logo.png", "hash": "NZjOb5ZbJIH-JjFsBrMJUMRqx_jnIp8QSqePV5mXZo0"}, {"path": "assets/lib/y.png", "hash": "WU5RmuSZMSspQzt92Kl_8Gje_LqXVbbV0A6ExSTWewY"}], "id": "22e87fefcb89a0538fa228579980002d"},
+        {"name": "non-ascii-path", "runtimeVersion": "5e9a21c0075632d98638", "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "assets": [{"path": "assets/é.png", "hash": "P3m7e0NbBTIWUdrv03TNxoHcBvqmXjdOODN7iMoEbeo"}], "id": "cabe1e95a7f774a8adb0206cc1969966"}
+    ],
+    "manifest": [
+        {"name": "ok", "id": "f8f27d28fa97622f8112b05628a1a991", "runtimeVersion": "5e9a21c0075632d98638", "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "assets": [{"path": "assets/lib/logo.png", "hash": "NZjOb5ZbJIH-JjFsBrMJUMRqx_jnIp8QSqePV5mXZo0"}, {"path": "assets/lib/z.png", "hash": "WU5RmuSZMSspQzt92Kl_8Gje_LqXVbbV0A6ExSTWewY"}], "binaryRuntimeVersion": "5e9a21c0075632d98638", "verdict": "ok", "checkCode": null, "fetchCode": null},
+        {"name": "collision-first", "id": "8de172b4b5d422f7476a556fb352988e", "runtimeVersion": "5e9a21c0075632d98638", "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "assets": [{"path": "a", "hash": "dpLDrTVAu4A8Ags67mbNiIcSMjTqDG5xQ8Ct1z_0Me0"}, {"path": "b", "hash": "P8TM_nRYcOLA2Z9x8w_wZWyN7dQcwdfT03aw2-aF4vM"}], "binaryRuntimeVersion": "5e9a21c0075632d98638", "verdict": "ok", "checkCode": null, "fetchCode": null},
+        {"name": "collision-second", "id": "8de172b4b5d422f7476a556fb352988e", "runtimeVersion": "5e9a21c0075632d98638", "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "assets": [{"path": "a\ndpLDrTVAu4A8Ags67mbNiIcSMjTqDG5xQ8Ct1z_0Me0\nb", "hash": "P8TM_nRYcOLA2Z9x8w_wZWyN7dQcwdfT03aw2-aF4vM"}], "binaryRuntimeVersion": "5e9a21c0075632d98638", "verdict": "invalid-field", "checkCode": "E_UPDATES_CHECK", "fetchCode": "E_UPDATES_FETCH"},
+        {"name": "path-lf", "id": "33e7ee8fd55146f9cd0f5447ff1abd2f", "runtimeVersion": "5e9a21c0075632d98638", "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "assets": [{"path": "assets/a\nb.png", "hash": "dpLDrTVAu4A8Ags67mbNiIcSMjTqDG5xQ8Ct1z_0Me0"}], "binaryRuntimeVersion": "5e9a21c0075632d98638", "verdict": "invalid-field", "checkCode": "E_UPDATES_CHECK", "fetchCode": "E_UPDATES_FETCH"},
+        {"name": "path-cr", "id": "d7fc48e4bae4550baf6916a16c435fa0", "runtimeVersion": "5e9a21c0075632d98638", "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "assets": [{"path": "assets/a\rb.png", "hash": "dpLDrTVAu4A8Ags67mbNiIcSMjTqDG5xQ8Ct1z_0Me0"}], "binaryRuntimeVersion": "5e9a21c0075632d98638", "verdict": "invalid-field", "checkCode": "E_UPDATES_CHECK", "fetchCode": "E_UPDATES_FETCH"},
+        {"name": "path-tab", "id": "5e746a711e6b4bb488d45bee87b1a7af", "runtimeVersion": "5e9a21c0075632d98638", "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "assets": [{"path": "assets/a\tb.png", "hash": "dpLDrTVAu4A8Ags67mbNiIcSMjTqDG5xQ8Ct1z_0Me0"}], "binaryRuntimeVersion": "5e9a21c0075632d98638", "verdict": "invalid-field", "checkCode": "E_UPDATES_CHECK", "fetchCode": "E_UPDATES_FETCH"},
+        {"name": "path-nul", "id": "9324dd2ddf2bd824d44dd9fe7a7c2dcd", "runtimeVersion": "5e9a21c0075632d98638", "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "assets": [{"path": "assets/a\u0000b.png", "hash": "dpLDrTVAu4A8Ags67mbNiIcSMjTqDG5xQ8Ct1z_0Me0"}], "binaryRuntimeVersion": "5e9a21c0075632d98638", "verdict": "invalid-field", "checkCode": "E_UPDATES_CHECK", "fetchCode": "E_UPDATES_FETCH"},
+        {"name": "path-del", "id": "bc3e4d91c17425991919c0472610b4c4", "runtimeVersion": "5e9a21c0075632d98638", "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "assets": [{"path": "assets/a\u007fb.png", "hash": "dpLDrTVAu4A8Ags67mbNiIcSMjTqDG5xQ8Ct1z_0Me0"}], "binaryRuntimeVersion": "5e9a21c0075632d98638", "verdict": "invalid-field", "checkCode": "E_UPDATES_CHECK", "fetchCode": "E_UPDATES_FETCH"},
+        {"name": "path-non-ascii", "id": "2fd6772dd1ec8c30c729471f37e7ec6b", "runtimeVersion": "5e9a21c0075632d98638", "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "assets": [{"path": "assets/é.png", "hash": "dpLDrTVAu4A8Ags67mbNiIcSMjTqDG5xQ8Ct1z_0Me0"}], "binaryRuntimeVersion": "5e9a21c0075632d98638", "verdict": "ok", "checkCode": null, "fetchCode": null},
+        {"name": "hash-42", "id": "518f7c90070de51d26d95763ff1223f2", "runtimeVersion": "5e9a21c0075632d98638", "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "assets": [{"path": "assets/a.png", "hash": "dpLDrTVAu4A8Ags67mbNiIcSMjTqDG5xQ8Ct1z_0Me"}], "binaryRuntimeVersion": "5e9a21c0075632d98638", "verdict": "invalid-field", "checkCode": "E_UPDATES_CHECK", "fetchCode": "E_UPDATES_FETCH"},
+        {"name": "hash-44", "id": "be0b843179ae9e0de45ad54ccb7a07e8", "runtimeVersion": "5e9a21c0075632d98638", "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "assets": [{"path": "assets/a.png", "hash": "dpLDrTVAu4A8Ags67mbNiIcSMjTqDG5xQ8Ct1z_0Me0A"}], "binaryRuntimeVersion": "5e9a21c0075632d98638", "verdict": "invalid-field", "checkCode": "E_UPDATES_CHECK", "fetchCode": "E_UPDATES_FETCH"},
+        {"name": "hash-plus", "id": "55f7180ab10e7c9817b523c7c53b7146", "runtimeVersion": "5e9a21c0075632d98638", "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "assets": [{"path": "assets/a.png", "hash": "+pLDrTVAu4A8Ags67mbNiIcSMjTqDG5xQ8Ct1z_0Me0"}], "binaryRuntimeVersion": "5e9a21c0075632d98638", "verdict": "invalid-field", "checkCode": "E_UPDATES_CHECK", "fetchCode": "E_UPDATES_FETCH"},
+        {"name": "hash-slash", "id": "4e6886db12299f6f6ee53a7e21375d65", "runtimeVersion": "5e9a21c0075632d98638", "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "assets": [{"path": "assets/a.png", "hash": "/pLDrTVAu4A8Ags67mbNiIcSMjTqDG5xQ8Ct1z_0Me0"}], "binaryRuntimeVersion": "5e9a21c0075632d98638", "verdict": "invalid-field", "checkCode": "E_UPDATES_CHECK", "fetchCode": "E_UPDATES_FETCH"},
+        {"name": "hash-equals", "id": "8495db683f21635b1e5e797c0bc9615f", "runtimeVersion": "5e9a21c0075632d98638", "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "assets": [{"path": "assets/a.png", "hash": "dpLDrTVAu4A8Ags67mbNiIcSMjTqDG5xQ8Ct1z_0Me="}], "binaryRuntimeVersion": "5e9a21c0075632d98638", "verdict": "invalid-field", "checkCode": "E_UPDATES_CHECK", "fetchCode": "E_UPDATES_FETCH"},
+        {"name": "launch-hash-44", "id": "7b6c80251ca01b18f2b6d4f8bc90b300", "runtimeVersion": "5e9a21c0075632d98638", "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "assets": [], "binaryRuntimeVersion": "5e9a21c0075632d98638", "verdict": "invalid-field", "checkCode": "E_UPDATES_CHECK", "fetchCode": "E_UPDATES_FETCH"},
+        {"name": "launch-hash-plus", "id": "e5daa55dd79acd696ce9a1ce8f2c492e", "runtimeVersion": "5e9a21c0075632d98638", "launchHash": "+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "assets": [], "binaryRuntimeVersion": "5e9a21c0075632d98638", "verdict": "invalid-field", "checkCode": "E_UPDATES_CHECK", "fetchCode": "E_UPDATES_FETCH"},
+        {"name": "runtime-lf", "id": "9ef1b95c140c71eaed0442b6ed8ad362", "runtimeVersion": "5e9a21c0075632d98638\n", "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "assets": [], "binaryRuntimeVersion": "5e9a21c0075632d98638", "verdict": "invalid-field", "checkCode": "E_UPDATES_CHECK", "fetchCode": "E_UPDATES_FETCH"},
+        {"name": "wrong-id", "id": "00000000000000000000000000000000", "runtimeVersion": "5e9a21c0075632d98638", "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "assets": [{"path": "assets/lib/logo.png", "hash": "NZjOb5ZbJIH-JjFsBrMJUMRqx_jnIp8QSqePV5mXZo0"}], "binaryRuntimeVersion": "5e9a21c0075632d98638", "verdict": "wrong-id", "checkCode": "E_UPDATES_CHECK", "fetchCode": "E_UPDATES_FETCH"},
+        {"name": "other-runtime", "id": "14e9327ed8ae29eb3ac874080fb7c8c1", "runtimeVersion": "5e9a21c0075632d98638", "launchHash": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "assets": [{"path": "assets/lib/logo.png", "hash": "NZjOb5ZbJIH-JjFsBrMJUMRqx_jnIp8QSqePV5mXZo0"}], "binaryRuntimeVersion": "0351b02325de91f4a17a", "verdict": "other-runtime", "checkCode": "E_UPDATES_CHECK", "fetchCode": "E_UPDATES_FETCH"}
     ],
     "refusal": [
-        {
-            "name": "json-426",
-            "status": 426,
-            "bodyBase64": "eyJlcnJvciI6InVwZGF0ZV9hcHAiLCJtZXNzYWdlIjoiVGhpcyB2ZXJzaW9uIG9mIHRoZSBhcHAgZG9lcyBub3QgZml0IHRoaXMgc2VydmVyLiBJbnN0YWxsIHRoZSBjdXJyZW50IHZlcnNpb24gb2YgdGhlIGFwcC4gSWYgdGhlIGFwcCBpcyBjdXJyZW50LCB0aGUgc2VydmVyIG5lZWRzIGFuIHVwZ3JhZGUuIiwiZmluZ2VycHJpbnQiOiI1ZTlhMjFjMDA3NTYzMmQ5ODYzOCIsImJ5dGVjb2RlVmVyc2lvbiI6OTl9",
-            "message": "{\"status\":426,\"body\":\"{\\\"error\\\":\\\"update_app\\\",\\\"message\\\":\\\"This version of the app does not fit this server. Install the current version of the app. If the app is current, the server needs an upgrade.\\\",\\\"fingerprint\\\":\\\"5e9a21c0075632d98638\\\",\\\"bytecodeVersion\\\":99}\"}"
-        },
-        {
-            "name": "empty-body",
-            "status": 404,
-            "bodyBase64": "",
-            "message": "{\"status\":404,\"body\":\"\"}"
-        },
-        {
-            "name": "long-body",
-            "status": 502,
-            "bodyBase64": "YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE=",
-            "message": "{\"status\":502,\"body\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}"
-        },
-        {
-            "name": "bad-utf8",
-            "status": 400,
-            "bodyBase64": "//4i",
-            "message": "{\"status\":400,\"body\":\"��\\\"\"}"
-        },
-        {
-            "name": "quote-and-newline",
-            "status": 500,
-            "bodyBase64": "c2F5ICJubyIgXCB0aGVuCmVuZAl0YWI=",
-            "message": "{\"status\":500,\"body\":\"say \\\"no\\\" \\\\ then\\nend\\ttab\"}"
-        }
+        {"name": "json-426", "status": 426, "body": [{"text": "{\"error\":\"update_app\",\"message\":\"This version of the app does not fit this server. Install the current version of the app. If the app is current, the server needs an upgrade.\",\"fingerprint\":\"5e9a21c0075632d98638\",\"bytecodeVersion\":99}"}], "message": [{"text": "{\"status\":426,\"body\":\"{\\\"error\\\":\\\"update_app\\\",\\\"message\\\":\\\"This version of the app does not fit this server. Install the current version of the app. If the app is current, the server needs an upgrade.\\\",\\\"fingerprint\\\":\\\"5e9a21c0075632d98638\\\",\\\"bytecodeVersion\\\":99}\"}"}]},
+        {"name": "empty-body", "status": 404, "body": [], "message": [{"text": "{\"status\":404,\"body\":\"\"}"}]},
+        {"name": "long-body", "status": 502, "body": [{"text": "a", "repeat": 5000}], "message": [{"text": "{\"status\":502,\"body\":\""}, {"text": "a", "repeat": 4096}, {"text": "\"}"}]},
+        {"name": "bad-utf8", "status": 400, "body": [{"hex": "fffe22"}], "message": null},
+        {"name": "surrogate", "status": 502, "body": [{"hex": "eda08078"}], "message": null},
+        {"name": "quote-and-newline", "status": 500, "body": [{"text": "say \"no\" \\ then\nend\ttab"}], "message": [{"text": "{\"status\":500,\"body\":\"say \\\"no\\\" \\\\ then\\nend\\ttab\"}"}]},
+        {"name": "control-characters", "status": 500, "body": [{"text": "a\u0000b\u0001c\u001fd\u007fe\bf\fg"}], "message": [{"text": "{\"status\":500,\"body\":\"a\\u0000b\\u0001c\\u001fd\u007fe\\bf\\fg\"}"}]},
+        {"name": "split-at-4096", "status": 502, "body": [{"text": "a", "repeat": 4095}, {"text": "é"}], "message": [{"text": "{\"status\":502,\"body\":\""}, {"text": "a", "repeat": 4095}, {"text": "\"}"}]},
+        {"name": "split-4-bytes-at-4096", "status": 502, "body": [{"text": "a", "repeat": 4094}, {"text": "😀"}], "message": [{"text": "{\"status\":502,\"body\":\""}, {"text": "a", "repeat": 4094}, {"text": "\"}"}]},
+        {"name": "whole-char-at-4096", "status": 502, "body": [{"text": "a", "repeat": 4094}, {"text": "éz"}], "message": [{"text": "{\"status\":502,\"body\":\""}, {"text": "a", "repeat": 4094}, {"text": "é\"}"}]},
+        {"name": "incomplete-end", "status": 502, "body": [{"text": "aaaaaaaaaa"}, {"hex": "c3"}], "message": null}
+    ],
+    "badUpdate": [
+        {"name": "plain", "id": "eeedd242e89ac6f7db121b6cdb17ae73", "reason": [{"text": "Error: fixture: throw before the root layout"}], "message": [{"text": "{\"id\":\"eeedd242e89ac6f7db121b6cdb17ae73\",\"reason\":\"Error: fixture: throw before the root layout\"}"}]},
+        {"name": "quote-and-newline", "id": "eeedd242e89ac6f7db121b6cdb17ae73", "reason": [{"text": "TypeError: \"x\"\n  at f (\\bundle)"}], "message": [{"text": "{\"id\":\"eeedd242e89ac6f7db121b6cdb17ae73\",\"reason\":\"TypeError: \\\"x\\\"\\n  at f (\\\\bundle)\"}"}]},
+        {"name": "long", "id": "eeedd242e89ac6f7db121b6cdb17ae73", "reason": [{"text": "b", "repeat": 2000}], "message": [{"text": "{\"id\":\"eeedd242e89ac6f7db121b6cdb17ae73\",\"reason\":\""}, {"text": "b", "repeat": 1024}, {"text": "\"}"}]},
+        {"name": "split-at-1024", "id": "eeedd242e89ac6f7db121b6cdb17ae73", "reason": [{"text": "c", "repeat": 1023}, {"text": "éd"}], "message": [{"text": "{\"id\":\"eeedd242e89ac6f7db121b6cdb17ae73\",\"reason\":\""}, {"text": "c", "repeat": 1023}, {"text": "\"}"}]}
     ],
     "bytecodeVersion": [
-        {
-            "name": "v99",
-            "hex": "c61fbc03c103191f63000000",
-            "version": 99
-        },
-        {
-            "name": "v98",
-            "hex": "c61fbc03c103191f62000000",
-            "version": 98
-        },
-        {
-            "name": "short",
-            "hex": "c61fbc03c103191f630000",
-            "version": null
-        },
-        {
-            "name": "plain-js",
-            "hex": "76617220613d313b2f2f6162",
-            "version": 1650536239
-        }
+        {"name": "v99", "hex": "c61fbc03c103191f63000000", "version": 99},
+        {"name": "v98", "hex": "c61fbc03c103191f62000000", "version": 98},
+        {"name": "short", "hex": "c61fbc03c103191f630000", "version": null},
+        {"name": "plain-js", "hex": "76617220613d313b2f2f6162", "version": 1650536239}
     ],
     "prune": [
-        {
-            "name": "empty",
-            "now": 1800000000.0,
-            "list": [],
-            "kept": []
-        },
-        {
-            "name": "one-old",
-            "now": 1800000000.0,
-            "list": [
-                {
-                    "id": "00000000000000000000000000000001",
-                    "at": 1799913599.0,
-                    "reason": "Error: failed 1"
-                }
-            ],
-            "kept": []
-        },
-        {
-            "name": "one-fresh",
-            "now": 1800000000.0,
-            "list": [
-                {
-                    "id": "00000000000000000000000000000001",
-                    "at": 1799913601.0,
-                    "reason": "Error: failed 1"
-                }
-            ],
-            "kept": [
-                "00000000000000000000000000000001"
-            ]
-        },
-        {
-            "name": "seventeen",
-            "now": 1800000000.0,
-            "list": [
-                {
-                    "id": "00000000000000000000000000000009",
-                    "at": 1799999080.0,
-                    "reason": "Error: failed 9"
-                },
-                {
-                    "id": "0000000000000000000000000000000a",
-                    "at": 1799999090.0,
-                    "reason": "Error: failed 10"
-                },
-                {
-                    "id": "0000000000000000000000000000000b",
-                    "at": 1799999100.0,
-                    "reason": "Error: failed 11"
-                },
-                {
-                    "id": "0000000000000000000000000000000c",
-                    "at": 1799999110.0,
-                    "reason": "Error: failed 12"
-                },
-                {
-                    "id": "0000000000000000000000000000000d",
-                    "at": 1799999120.0,
-                    "reason": "Error: failed 13"
-                },
-                {
-                    "id": "0000000000000000000000000000000e",
-                    "at": 1799999130.0,
-                    "reason": "Error: failed 14"
-                },
-                {
-                    "id": "0000000000000000000000000000000f",
-                    "at": 1799999140.0,
-                    "reason": "Error: failed 15"
-                },
-                {
-                    "id": "00000000000000000000000000000010",
-                    "at": 1799999150.0,
-                    "reason": "Error: failed 16"
-                },
-                {
-                    "id": "00000000000000000000000000000011",
-                    "at": 1799999160.0,
-                    "reason": "Error: failed 17"
-                },
-                {
-                    "id": "00000000000000000000000000000001",
-                    "at": 1799999000.0,
-                    "reason": "Error: failed 1"
-                },
-                {
-                    "id": "00000000000000000000000000000002",
-                    "at": 1799999010.0,
-                    "reason": "Error: failed 2"
-                },
-                {
-                    "id": "00000000000000000000000000000003",
-                    "at": 1799999020.0,
-                    "reason": "Error: failed 3"
-                },
-                {
-                    "id": "00000000000000000000000000000004",
-                    "at": 1799999030.0,
-                    "reason": "Error: failed 4"
-                },
-                {
-                    "id": "00000000000000000000000000000005",
-                    "at": 1799999040.0,
-                    "reason": "Error: failed 5"
-                },
-                {
-                    "id": "00000000000000000000000000000006",
-                    "at": 1799999050.0,
-                    "reason": "Error: failed 6"
-                },
-                {
-                    "id": "00000000000000000000000000000007",
-                    "at": 1799999060.0,
-                    "reason": "Error: failed 7"
-                },
-                {
-                    "id": "00000000000000000000000000000008",
-                    "at": 1799999070.0,
-                    "reason": "Error: failed 8"
-                }
-            ],
-            "kept": [
-                "00000000000000000000000000000011",
-                "00000000000000000000000000000010",
-                "0000000000000000000000000000000f",
-                "0000000000000000000000000000000e",
-                "0000000000000000000000000000000d",
-                "0000000000000000000000000000000c",
-                "0000000000000000000000000000000b",
-                "0000000000000000000000000000000a",
-                "00000000000000000000000000000009",
-                "00000000000000000000000000000008",
-                "00000000000000000000000000000007",
-                "00000000000000000000000000000006",
-                "00000000000000000000000000000005",
-                "00000000000000000000000000000004",
-                "00000000000000000000000000000003",
-                "00000000000000000000000000000002"
-            ]
-        }
+        {"name": "empty", "now": 1800000000.0, "list": [], "kept": []},
+        {"name": "one-old", "now": 1800000000.0, "list": [{"id": "00000000000000000000000000000001", "at": 1799913599.0, "reason": "Error: failed 1"}], "kept": []},
+        {"name": "one-fresh", "now": 1800000000.0, "list": [{"id": "00000000000000000000000000000001", "at": 1799913601.0, "reason": "Error: failed 1"}], "kept": ["00000000000000000000000000000001"]},
+        {"name": "seventeen", "now": 1800000000.0, "list": [{"id": "00000000000000000000000000000009", "at": 1799999080.0, "reason": "Error: failed 9"}, {"id": "0000000000000000000000000000000a", "at": 1799999090.0, "reason": "Error: failed 10"}, {"id": "0000000000000000000000000000000b", "at": 1799999100.0, "reason": "Error: failed 11"}, {"id": "0000000000000000000000000000000c", "at": 1799999110.0, "reason": "Error: failed 12"}, {"id": "0000000000000000000000000000000d", "at": 1799999120.0, "reason": "Error: failed 13"}, {"id": "0000000000000000000000000000000e", "at": 1799999130.0, "reason": "Error: failed 14"}, {"id": "0000000000000000000000000000000f", "at": 1799999140.0, "reason": "Error: failed 15"}, {"id": "00000000000000000000000000000010", "at": 1799999150.0, "reason": "Error: failed 16"}, {"id": "00000000000000000000000000000011", "at": 1799999160.0, "reason": "Error: failed 17"}, {"id": "00000000000000000000000000000001", "at": 1799999000.0, "reason": "Error: failed 1"}, {"id": "00000000000000000000000000000002", "at": 1799999010.0, "reason": "Error: failed 2"}, {"id": "00000000000000000000000000000003", "at": 1799999020.0, "reason": "Error: failed 3"}, {"id": "00000000000000000000000000000004", "at": 1799999030.0, "reason": "Error: failed 4"}, {"id": "00000000000000000000000000000005", "at": 1799999040.0, "reason": "Error: failed 5"}, {"id": "00000000000000000000000000000006", "at": 1799999050.0, "reason": "Error: failed 6"}, {"id": "00000000000000000000000000000007", "at": 1799999060.0, "reason": "Error: failed 7"}, {"id": "00000000000000000000000000000008", "at": 1799999070.0, "reason": "Error: failed 8"}], "kept": ["00000000000000000000000000000011", "00000000000000000000000000000010", "0000000000000000000000000000000f", "0000000000000000000000000000000e", "0000000000000000000000000000000d", "0000000000000000000000000000000c", "0000000000000000000000000000000b", "0000000000000000000000000000000a", "00000000000000000000000000000009", "00000000000000000000000000000008", "00000000000000000000000000000007", "00000000000000000000000000000006", "00000000000000000000000000000005", "00000000000000000000000000000004", "00000000000000000000000000000003", "00000000000000000000000000000002"]},
+        {"name": "future", "now": 1800000000.0, "list": [{"id": "00000000000000000000000000000001", "at": 1800000001.0, "reason": "Error: failed 1"}, {"id": "00000000000000000000000000000002", "at": 1799999990.0, "reason": "Error: failed 2"}], "kept": ["00000000000000000000000000000002"]},
+        {"name": "boundary-in", "now": 1800000000.0, "list": [{"id": "00000000000000000000000000000001", "at": 1799913600.0, "reason": "Error: failed 1"}], "kept": ["00000000000000000000000000000001"]},
+        {"name": "boundary-out", "now": 1800000000.0, "list": [{"id": "00000000000000000000000000000001", "at": 1799913599.5, "reason": "Error: failed 1"}], "kept": []},
+        {"name": "now", "now": 1800000000.0, "list": [{"id": "00000000000000000000000000000001", "at": 1800000000.0, "reason": "Error: failed 1"}], "kept": ["00000000000000000000000000000001"]}
+    ],
+    "utf8": [
+        {"name": "ascii", "hex": "616263", "valid": true},
+        {"name": "two-bytes", "hex": "c3a9", "valid": true},
+        {"name": "four-bytes", "hex": "f09f9880", "valid": true},
+        {"name": "bom", "hex": "efbbbf41", "valid": true},
+        {"name": "replacement-char", "hex": "efbfbd", "valid": true},
+        {"name": "empty", "hex": "", "valid": true},
+        {"name": "surrogate", "hex": "eda08078", "valid": false},
+        {"name": "overlong", "hex": "c0af", "valid": false},
+        {"name": "lone-continuation", "hex": "80", "valid": false},
+        {"name": "truncated", "hex": "e282", "valid": false},
+        {"name": "above-max", "hex": "f4908080", "valid": false},
+        {"name": "ff", "hex": "ff", "valid": false}
+    ],
+    "updatesUrl": [
+        {"name": "absent-build-time", "exists": false, "fileHex": null, "buildTime": "https://ota.example.org/ota/v1/production/hbc-99", "url": "https://ota.example.org/ota/v1/production/hbc-99"},
+        {"name": "absent-no-build-time", "exists": false, "fileHex": null, "buildTime": null, "url": null},
+        {"name": "absent-bad-build-time", "exists": false, "fileHex": null, "buildTime": "ftp://ota.example.org", "url": null},
+        {"name": "file-wins", "exists": true, "fileHex": "687474703a2f2f31302e302e322e323a383038302f6862632d3939", "buildTime": "https://ota.example.org/ota/v1/production/hbc-99", "url": "http://10.0.2.2:8080/hbc-99"},
+        {"name": "empty-file", "exists": true, "fileHex": "", "buildTime": "https://ota.example.org/ota/v1/production/hbc-99", "url": null},
+        {"name": "blank-file", "exists": true, "fileHex": "20090d0a", "buildTime": "https://ota.example.org/ota/v1/production/hbc-99", "url": null},
+        {"name": "unreadable", "exists": true, "fileHex": null, "buildTime": "https://ota.example.org/ota/v1/production/hbc-99", "url": null},
+        {"name": "trimmed", "exists": true, "fileHex": "200968747470733a2f2f6f74612e6578616d706c652e6f72672f6f74612f76312f70726f64756374696f6e2f6862632d39390d0a", "buildTime": null, "url": "https://ota.example.org/ota/v1/production/hbc-99"},
+        {"name": "nbsp-not-trimmed", "exists": true, "fileHex": "c2a068747470733a2f2f6f74612e6578616d706c652e6f72672f6f74612f76312f70726f64756374696f6e2f6862632d3939", "buildTime": null, "url": null},
+        {"name": "not-utf8", "exists": true, "fileHex": "68747470733a2f2f682fff", "buildTime": null, "url": null},
+        {"name": "ipv6", "exists": true, "fileHex": "687474703a2f2f5b3a3a315d3a383038302f78", "buildTime": null, "url": "http://[::1]:8080/x"},
+        {"name": "host-only", "exists": true, "fileHex": "68747470733a2f2f68", "buildTime": null, "url": "https://h"},
+        {"name": "port-0", "exists": true, "fileHex": "68747470733a2f2f683a302f", "buildTime": null, "url": null},
+        {"name": "port-65535", "exists": true, "fileHex": "68747470733a2f2f683a36353533352f", "buildTime": null, "url": "https://h:65535/"},
+        {"name": "port-65536", "exists": true, "fileHex": "68747470733a2f2f683a36353533362f", "buildTime": null, "url": null},
+        {"name": "port-empty", "exists": true, "fileHex": "68747470733a2f2f683a2f", "buildTime": null, "url": null},
+        {"name": "user", "exists": true, "fileHex": "68747470733a2f2f7540682f", "buildTime": null, "url": null},
+        {"name": "query", "exists": true, "fileHex": "68747470733a2f2f682f613f62", "buildTime": null, "url": null},
+        {"name": "fragment", "exists": true, "fileHex": "68747470733a2f2f682f612362", "buildTime": null, "url": null},
+        {"name": "space", "exists": true, "fileHex": "68747470733a2f2f682f612062", "buildTime": null, "url": null},
+        {"name": "inner-newline", "exists": true, "fileHex": "68747470733a2f2f682f610a62", "buildTime": null, "url": null},
+        {"name": "upper-scheme", "exists": true, "fileHex": "48545450533a2f2f68", "buildTime": null, "url": null},
+        {"name": "no-host", "exists": true, "fileHex": "68747470733a2f2f", "buildTime": null, "url": null},
+        {"name": "no-scheme", "exists": true, "fileHex": "682f78", "buildTime": null, "url": null},
+        {"name": "non-ascii-path", "exists": true, "fileHex": "68747470733a2f2f682fc3a9", "buildTime": null, "url": null},
+        {"name": "percent-path", "exists": true, "fileHex": "68747470733a2f2f682f6125323062", "buildTime": null, "url": "https://h/a%20b"},
+        {"name": "empty-ipv6", "exists": true, "fileHex": "687474703a2f2f5b5d2f", "buildTime": null, "url": null}
+    ],
+    "state": [
+        {"name": "full", "json": "{\"updates\": {}, \"launching\": null, \"selected\": \"s\", \"previous\": \"p\", \"refused\": [{\"id\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"at\": 1800000000.0, \"reason\": \"r\"}]}", "valid": true, "selected": "s", "previous": "p", "refused": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]},
+        {"name": "no-selection", "json": "{\"updates\": {}, \"refused\": []}", "valid": true, "selected": null, "previous": null, "refused": []},
+        {"name": "null-selection", "json": "{\"updates\": {}, \"selected\": null, \"previous\": null, \"refused\": []}", "valid": true, "selected": null, "previous": null, "refused": []},
+        {"name": "no-refused", "json": "{\"updates\": {}, \"selected\": \"s\"}", "valid": false, "selected": null, "previous": null, "refused": []},
+        {"name": "null-refused", "json": "{\"updates\": {}, \"refused\": null}", "valid": false, "selected": null, "previous": null, "refused": []},
+        {"name": "refused-not-a-list", "json": "{\"updates\": {}, \"refused\": {\"id\": \"x\"}}", "valid": false, "selected": null, "previous": null, "refused": []},
+        {"name": "selected-not-text", "json": "{\"updates\": {}, \"selected\": 5, \"refused\": []}", "valid": false, "selected": null, "previous": null, "refused": []},
+        {"name": "bad-entries-dropped", "json": "{\"updates\": {}, \"refused\": [{\"id\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"at\": 1800000000.0}, {\"id\": 7, \"at\": 1800000000.0, \"reason\": \"r\"}, {\"id\": \"cccccccccccccccccccccccccccccccc\", \"at\": \"now\", \"reason\": \"r\"}, \"not an entry\", {\"id\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"at\": 1800000000.0, \"reason\": \"r\"}, {\"id\": \"dddddddddddddddddddddddddddddddd\", \"at\": 5, \"reason\": \"integer time\", \"extra\": true}]}", "valid": true, "selected": null, "previous": null, "refused": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "dddddddddddddddddddddddddddddddd"]}
+    ],
+    "selection": [
+        {"name": "rollback-to-a-downloaded-update", "embeddedId": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "running": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "selected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "previous": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "steps": [{"op": "name", "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "onDisk": false, "action": "download", "selected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "previous": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}, {"op": "staged", "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "selected": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "previous": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, {"op": "check", "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "result": "none", "selected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "previous": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, {"op": "launch", "candidates": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"], "launched": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "selected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "previous": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]},
+        {"name": "rollback-to-a-downloaded-update-by-fetch", "embeddedId": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "running": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "selected": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "previous": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "steps": [{"op": "name", "id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "onDisk": true, "action": "none", "selected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "previous": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, {"op": "launch", "candidates": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"], "launched": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "selected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "previous": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]},
+        {"name": "rollback-to-the-embedded-bundle", "embeddedId": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "running": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "selected": null, "previous": null, "steps": [{"op": "name", "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "onDisk": false, "action": "download", "selected": null, "previous": null}, {"op": "staged", "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "selected": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "previous": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}, {"op": "check", "id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "result": "none", "selected": null, "previous": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}, {"op": "launch", "candidates": ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"], "launched": null, "selected": null, "previous": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}]},
+        {"name": "rollback-to-the-embedded-bundle-by-fetch", "embeddedId": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "running": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "selected": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "previous": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "steps": [{"op": "name", "id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "onDisk": false, "action": "none", "selected": null, "previous": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}, {"op": "launch", "candidates": ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"], "launched": null, "selected": null, "previous": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}]},
+        {"name": "server-names-the-embedded-bundle", "embeddedId": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "running": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "selected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "previous": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "steps": [{"op": "check", "id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "result": "available", "selected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "previous": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}, {"op": "name", "id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "onDisk": false, "action": "fetched", "selected": null, "previous": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, {"op": "launch", "candidates": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], "launched": null, "selected": null, "previous": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]},
+        {"name": "on-disk-is-selected", "embeddedId": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "running": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "selected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "previous": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "steps": [{"op": "check", "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "result": "available", "selected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "previous": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}, {"op": "name", "id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "onDisk": true, "action": "fetched", "selected": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "previous": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, {"op": "launch", "candidates": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"], "launched": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "selected": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "previous": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]},
+        {"name": "a-failed-selection-falls-back-to-previous", "embeddedId": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "running": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "selected": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "previous": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "steps": [{"op": "launch", "candidates": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], "launched": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "selected": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "previous": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]},
+        {"name": "no-selection-is-the-embedded-bundle", "embeddedId": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "running": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "selected": null, "previous": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "steps": [{"op": "launch", "candidates": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], "launched": null, "selected": null, "previous": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]}
     ]
 }
