@@ -8,8 +8,8 @@
 //! the build machine and no odd character reaches a URL. An SVG file is copied as it is; an SVG that a
 //! browser opens directly from the app's origin can run script, which is a matter for the app's docs.
 use std::{
-    collections::BTreeSet,
-    path::Path,
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
 };
 
@@ -56,17 +56,39 @@ pub(crate) fn asset_file_name(stem: &str, ext: &str, bytes: &[u8]) -> String {
     format!("{name}-{}.{ext}", content_hash(bytes))
 }
 
-/// The assets that one build wrote to `<out>/assets`. Shared by the plugin (imports from code) and the
-/// CSS step (`url()`); a file is written once whoever asks for it.
+/// Where a sink puts its files.
+#[derive(Debug)]
+enum Target {
+    /// `<out>/assets`.
+    Dir(PathBuf),
+    /// Memory, by `assets/<name>`: the dev build writes no file.
+    Memory(Mutex<BTreeMap<String, Vec<u8>>>),
+}
+
+/// The assets that one build wrote to `<out>/assets`, or kept in memory. Shared by the plugin (imports from code)
+/// and the CSS step (`url()`); a file is written once whoever asks for it.
 #[derive(Debug)]
 pub(crate) struct AssetSink {
-    out: std::path::PathBuf,
+    target: Target,
     written: Mutex<BTreeSet<String>>,
 }
 
 impl AssetSink {
     pub(crate) fn new(out: &Path) -> Self {
-        Self { out: out.to_path_buf(), written: Mutex::new(BTreeSet::new()) }
+        Self { target: Target::Dir(out.to_path_buf()), written: Mutex::new(BTreeSet::new()) }
+    }
+
+    /// A sink that keeps its files in memory.
+    pub(crate) fn memory() -> Self {
+        Self { target: Target::Memory(Mutex::new(BTreeMap::new())), written: Mutex::new(BTreeSet::new()) }
+    }
+
+    /// The files of a memory sink, by `assets/<name>`; none for a sink that writes to a directory.
+    pub(crate) fn files(&self) -> BTreeMap<String, Vec<u8>> {
+        match &self.target {
+            Target::Dir(_) => BTreeMap::new(),
+            Target::Memory(files) => files.lock().unwrap_or_else(PoisonError::into_inner).clone(),
+        }
     }
 
     /// Copies `file` to `assets/` under its hashed name and returns that name.
@@ -91,10 +113,17 @@ impl AssetSink {
         // that two files with one name (the same bytes) never write at the same time.
         let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
         if !written.contains(&name) {
-            let dir = self.out.join("assets");
-            std::fs::create_dir_all(&dir).map_err(io("create", &dir))?;
-            let target = dir.join(&name);
-            std::fs::write(&target, bytes).map_err(io("write", target))?;
+            match &self.target {
+                Target::Dir(out) => {
+                    let dir = out.join("assets");
+                    std::fs::create_dir_all(&dir).map_err(io("create", &dir))?;
+                    let target = dir.join(&name);
+                    std::fs::write(&target, bytes).map_err(io("write", target))?;
+                }
+                Target::Memory(files) => {
+                    files.lock().unwrap_or_else(PoisonError::into_inner).insert(format!("assets/{name}"), bytes.to_vec());
+                }
+            }
             written.insert(name.clone());
         }
         Ok(name)
@@ -135,5 +164,18 @@ mod tests {
         assert_eq!(sink.emit(&src).unwrap(), name);
         assert_eq!(std::fs::read(dir.path().join("assets").join(&name)).unwrap(), b"<svg/>");
         assert_eq!(std::fs::read_dir(dir.path().join("assets")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_memory_sink_keeps_the_bytes_and_writes_no_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("logo.svg");
+        std::fs::write(&src, "<svg/>").unwrap();
+        let sink = AssetSink::memory();
+        let name = sink.emit(&src).unwrap();
+        assert_eq!(sink.emit(&src).unwrap(), name);
+        assert_eq!(sink.files(), BTreeMap::from([(format!("assets/{name}"), b"<svg/>".to_vec())]));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "only the source");
+        assert!(AssetSink::new(dir.path()).files().is_empty());
     }
 }

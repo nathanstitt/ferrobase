@@ -5,6 +5,8 @@ mod assets;
 pub mod compiler_bounds;
 mod css;
 mod depfix;
+#[doc(hidden)]
+pub mod dev;
 mod diagnostic;
 mod env;
 mod error;

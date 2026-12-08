@@ -7,8 +7,8 @@ use std::{
 };
 
 use rolldown::{
-    Bundler, BundlerOptions, BundlerTransformOptions, ChunkFilenamesOutputOption, Either, InputItem, JsxOptions, OutputFormat, Platform,
-    RawMinifyOptions, SourceMapPathTransform, SourceMapType,
+    Bundler, BundlerOptions, BundlerTransformOptions, ChunkFilenamesOutputOption, DevModeOptions, Either, ExperimentalOptions, InputItem,
+    JsxOptions, OutputFormat, Platform, RawMinifyOptions, SourceMapPathTransform, SourceMapType,
     plugin::{
         __inner::Pluginable, HookBuildEndArgs, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookNoopReturn, HookResolveIdArgs,
         HookResolveIdOutput, HookResolveIdReturn, HookTransformArgs, HookTransformOutput, HookTransformOutputMap, HookTransformReturn,
@@ -108,21 +108,23 @@ pub(crate) fn app_name(app: &Path) -> String {
     from_package.unwrap_or_else(|| "app".to_string())
 }
 
+/// The web plugin: One's entry, the read rule, the server-code guard, the CSS stubs, the assets, the env checks and
+/// React Compiler.
 #[derive(Debug)]
-struct OneEntryPlugin {
+pub(crate) struct OneEntryPlugin {
     app: PathBuf,
     /// The canonical directories of the app's packages: a file in one of them with the stem `server` is server code.
     package_roots: BTreeSet<PathBuf>,
     /// The app's uniwind setup, when it lists uniwind: its resolver rule and its `config.js` suffix apply.
     uniwind: Option<Uniwind>,
-    /// The source of `virtual:one-entry`: One's route table and `createApp`.
-    entry_code: String,
+    /// The route table: the dev build replaces it when the routes change.
+    routes: Arc<Mutex<RouteState>>,
     /// The assets of this build, imported from code.
     assets: Arc<AssetSink>,
     /// The CSS files that code imports (ids, as Rolldown resolved them), each loaded as an empty module.
     css_files: Arc<Mutex<BTreeSet<String>>>,
-    /// The ids that the import order starts from: the entry, then each route file in route order.
-    roots: Vec<String>,
+    /// The modules that the `transform` hook saw, relative to the app.
+    transformed: Arc<Mutex<BTreeSet<String>>>,
     /// The CSS files in import order, set when the module graph is complete.
     css_order: Arc<Mutex<Vec<String>>>,
     /// The imports that this version refuses (styles, queries, file types), with the key to sort them by.
@@ -459,7 +461,8 @@ impl Plugin for OneEntryPlugin {
         if args.id != ENTRY_RESOLVED {
             return Ok(None);
         }
-        Ok(Some(HookLoadOutput { code: self.entry_code.clone().into(), ..Default::default() }))
+        let code = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry_code.clone();
+        Ok(Some(HookLoadOutput { code: code.into(), ..Default::default() }))
     }
 
     /// One's dependency patches of the web build (`crate::depfix`) first, then the env checks of app code (see
@@ -468,6 +471,7 @@ impl Plugin for OneEntryPlugin {
     /// AsyncLocalStorage) or uniwind's `config.js` suffix. The patches and the last two edits are for files of
     /// `node_modules`, which the compiler never reads. Rolldown removes TypeScript and JSX after this hook.
     async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
+        self.transformed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(relative(&self.app, Path::new(args.id)));
         let patched = match depfix::apply(depfix::Target::Web, args.id, args.code) {
             Ok(patched) => patched,
             Err(error) => {
@@ -514,9 +518,10 @@ impl Plugin for OneEntryPlugin {
     /// (a dynamic import of a module that is no route) follows, sorted by path.
     async fn build_end(&self, ctx: &PluginContext, _args: Option<&HookBuildEndArgs<'_>>) -> HookNoopReturn {
         let css = self.css_files.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let roots = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).roots.clone();
         let mut order: Vec<String> = Vec::new();
         let mut seen: BTreeSet<String> = BTreeSet::new();
-        for root in &self.roots {
+        for root in &roots {
             let mut stack = vec![root.clone()];
             while let Some(id) = stack.pop() {
                 if !seen.insert(id.clone()) {
@@ -597,10 +602,45 @@ fn map_path_transform(app: &Path) -> SourceMapPathTransform {
     }))
 }
 
+/// The runtime part of the dev client in this version: a runtime with a hot context that does nothing.
+const DEV_RUNTIME: &str =
+    r#"globalThis.__rolldown_runtime__ ??= new (class extends DevRuntime { createModuleHotContext(id) { return {} } })("facts");"#;
+
 /// The Rolldown options of the web build: One's entry, web platform extensions, the
 /// `react-native-web` alias and the defines. `shim` turns a missing export into `undefined`
 /// instead of an error; see `build_web` for when it is on.
-fn options(
+///
+/// In dev mode: shims always (the dev build reads the shims of app code as errors, see `crate::dev`), no minify,
+/// served source maps, fixed file names, Rolldown's dev mode with its runtime, and the incremental build. The output
+/// directory is a name only: the dev engine writes nothing.
+pub(crate) fn options(
+    inputs: &BuildInputs<'_>,
+    shim: bool,
+    route_chunks: Arc<BTreeMap<String, String>>,
+    defines: Vec<(String, String)>,
+) -> BundlerOptions {
+    let production = production_options(inputs, shim, route_chunks, defines);
+    match inputs.mode {
+        Mode::Production => production,
+        Mode::Dev { .. } => BundlerOptions {
+            shim_missing_exports: Some(true),
+            minify: Some(RawMinifyOptions::Bool(false)),
+            sourcemap: Some(SourceMapType::File),
+            sourcemap_path_transform: Some(map_path_transform(inputs.app)),
+            entry_filenames: Some("entry.js".to_string().into()),
+            chunk_filenames: Some("chunk-[name].js".to_string().into()),
+            dir: Some(inputs.app.join(".ferrobase-dev").join("assets").display().to_string()),
+            experimental: Some(ExperimentalOptions {
+                incremental_build: Some(true),
+                dev_mode: Some(DevModeOptions { implement: Some(DEV_RUNTIME.to_string()), lazy: Some(false), ..Default::default() }),
+                ..Default::default()
+            }),
+            ..production
+        },
+    }
+}
+
+fn production_options(
     inputs: &BuildInputs<'_>,
     shim: bool,
     route_chunks: Arc<BTreeMap<String, String>>,
@@ -711,21 +751,151 @@ fn route_chunk_names(app: &Path, scan: &RouteScan) -> BTreeMap<String, String> {
     names
 }
 
+/// The kind of a web build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// `ferrobase build` and `serve`: a product in a directory.
+    Production,
+    /// `ferrobase dev`: the output in memory, for the dev engine.
+    Dev {
+        /// Whether the build prepares React Fast Refresh (stage 2 of part 5d; no code reads it yet).
+        fast_refresh: bool,
+    },
+}
+
 /// What one web build reads, the same for both bundle runs (with and without shimmed exports).
-struct BuildInputs<'a> {
-    app: &'a Path,
-    out: &'a Path,
-    minify: bool,
-    source_maps: &'a SourceMaps,
-    scan: &'a RouteScan,
-    tsconfig: Option<&'a Tsconfig>,
-    public: &'a PublicEnv,
-    uniwind: Option<&'a Uniwind>,
-    react_compiler: Setting,
+pub(crate) struct BuildInputs<'a> {
+    pub(crate) app: &'a Path,
+    pub(crate) out: &'a Path,
+    pub(crate) minify: bool,
+    pub(crate) source_maps: &'a SourceMaps,
+    pub(crate) scan: &'a RouteScan,
+    pub(crate) tsconfig: Option<&'a Tsconfig>,
+    pub(crate) public: &'a PublicEnv,
+    pub(crate) uniwind: Option<&'a Uniwind>,
+    pub(crate) react_compiler: Setting,
     /// The React Compiler cache of the build, for both bundle runs.
-    cache: Option<&'a Arc<Cache>>,
+    pub(crate) cache: Option<&'a Arc<Cache>>,
     /// The React Compiler compiles that run now, for both bundle runs.
-    watch: &'a CompileWatch,
+    pub(crate) watch: &'a CompileWatch,
+    pub(crate) mode: Mode,
+}
+
+/// The route table that the plugin gives: the dev build replaces it when it reads the routes again.
+#[derive(Debug, Clone)]
+pub(crate) struct RouteState {
+    /// The source of `virtual:one-entry`: One's route table and `createApp`.
+    pub(crate) entry_code: String,
+    /// The ids that the import order of the CSS starts from: the entry, then each route file in route order.
+    pub(crate) roots: Vec<String>,
+}
+
+impl RouteState {
+    /// The route table of the routes of `scan`, in the app `app`.
+    pub(crate) fn of(app: &Path, scan: &RouteScan) -> Self {
+        Self {
+            entry_code: route_table_module(&scan.routes),
+            roots: std::iter::once(ENTRY_RESOLVED.to_string())
+                .chain(
+                    scan.routes.iter().flat_map(|r| std::iter::once(&r.file).chain(&r.fallback)).map(|f| app.join(f).display().to_string()),
+                )
+                .collect(),
+        }
+    }
+}
+
+/// What the plugin finds while Rolldown runs, shared with the code that made the plugin: a bundle run reads it when
+/// Rolldown has ended, and the dev build after each task of its engine.
+pub(crate) struct PluginState {
+    /// The assets that code imported.
+    pub(crate) assets: Arc<AssetSink>,
+    pub(crate) css_files: Arc<Mutex<BTreeSet<String>>>,
+    pub(crate) css_order: Arc<Mutex<Vec<String>>>,
+    pub(crate) unsupported: Arc<Mutex<Vec<(String, BuildError)>>>,
+    pub(crate) refused: Arc<Mutex<Vec<(String, String)>>>,
+    pub(crate) unresolved: Arc<Mutex<Vec<Diagnostic>>>,
+    pub(crate) env_report: Arc<Mutex<EnvReport>>,
+    pub(crate) routes: Arc<Mutex<RouteState>>,
+    pub(crate) transformed: Arc<Mutex<BTreeSet<String>>>,
+}
+
+impl PluginState {
+    /// An empty state, with the sink `assets` and the route table `routes`.
+    pub(crate) fn new(assets: AssetSink, routes: RouteState) -> Self {
+        Self {
+            assets: Arc::new(assets),
+            css_files: Arc::default(),
+            css_order: Arc::default(),
+            unsupported: Arc::default(),
+            refused: Arc::default(),
+            unresolved: Arc::default(),
+            env_report: Arc::default(),
+            routes: Arc::new(Mutex::new(routes)),
+            transformed: Arc::default(),
+        }
+    }
+
+    /// The first error that the plugin found, in the order of a bundle run: server code, an import that this version
+    /// refuses, a whole-object use of the env, an import of app code that did not resolve. Each list is emptied.
+    pub(crate) fn take_error(&self) -> Option<BuildError> {
+        let mut refused = std::mem::take(&mut *self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        refused.sort();
+        if let Some((importer, import)) = refused.into_iter().next() {
+            return Some(BuildError::ServerCodeImported { importer, import });
+        }
+        let mut unsupported = std::mem::take(&mut *self.unsupported.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        unsupported.sort_by(|a, b| a.0.cmp(&b.0));
+        if let Some((_, error)) = unsupported.into_iter().next() {
+            return Some(error);
+        }
+        if let Some(error) = self.env_report.lock().unwrap_or_else(std::sync::PoisonError::into_inner).error() {
+            return Some(error);
+        }
+        let mut unresolved = std::mem::take(&mut *self.unresolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        if !unresolved.is_empty() {
+            unresolved.sort_by(|a, b| (&a.file, a.line, a.column, &a.message).cmp(&(&b.file, b.line, b.column, &b.message)));
+            unresolved.dedup();
+            return Some(BuildError::Web(unresolved));
+        }
+        None
+    }
+}
+
+/// The React Compiler step of a build, or the state of its report when the setting is off.
+pub(crate) fn react_compiler_step(inputs: &BuildInputs<'_>) -> Result<Result<Arc<Step>, &'static str>, BuildError> {
+    Ok(match inputs.react_compiler {
+        Setting::On => Ok(Arc::new(
+            Step::new(inputs.app, !matches!(inputs.source_maps, SourceMaps::None), Build::Web, inputs.cache.cloned())?
+                .watched(inputs.watch),
+        )),
+        Setting::Off(state) => Err(state),
+    })
+}
+
+/// The web plugin of a build of `inputs`, which records what it finds in `state`. `step` is the React Compiler step.
+///
+/// # Errors
+///
+/// A `BuildError::Io` when `<app>/packages` cannot be read.
+pub(crate) fn plugin(inputs: &BuildInputs<'_>, state: &PluginState, step: Option<Arc<Step>>) -> Result<OneEntryPlugin, BuildError> {
+    let BuildInputs { app, tsconfig, public, uniwind, .. } = *inputs;
+    Ok(OneEntryPlugin {
+        app: app.to_path_buf(),
+        package_roots: crate::server_bundle::package_roots(app)?,
+        uniwind: uniwind.cloned(),
+        routes: state.routes.clone(),
+        assets: state.assets.clone(),
+        css_files: state.css_files.clone(),
+        transformed: state.transformed.clone(),
+        css_order: state.css_order.clone(),
+        unsupported: state.unsupported.clone(),
+        refused: state.refused.clone(),
+        tsconfig: tsconfig.cloned(),
+        unresolved: state.unresolved.clone(),
+        defined: DefinedNames::of(&client_defines(ClientTarget::Web, &app_name(app), public)),
+        env_report: state.env_report.clone(),
+        react_compiler: step,
+    })
 }
 
 /// One bundle run. Each run has its own React Compiler step, so the report is of the run whose output the
@@ -736,42 +906,12 @@ async fn bundle(
     shim: bool,
     collected: &mut Collected,
 ) -> Result<Result<Bundled, Vec<BuildDiagnostic>>, BuildError> {
-    let BuildInputs { app, out, scan, tsconfig, public, uniwind, react_compiler, cache, watch, .. } = *inputs;
+    let BuildInputs { app, out, scan, public, .. } = *inputs;
     clear_output(out)?;
-    // The step, or the state of the report when the setting is off.
-    let step = match react_compiler {
-        Setting::On => {
-            Ok(Arc::new(Step::new(app, !matches!(inputs.source_maps, SourceMaps::None), Build::Web, cache.cloned())?.watched(watch)))
-        }
-        Setting::Off(state) => Err(state),
-    };
-    let assets = Arc::new(AssetSink::new(out));
-    let css_files = Arc::new(Mutex::new(BTreeSet::new()));
-    let css_order = Arc::new(Mutex::new(Vec::new()));
-    let unsupported = Arc::new(Mutex::new(Vec::new()));
-    let refused = Arc::new(Mutex::new(Vec::new()));
-    let unresolved = Arc::new(Mutex::new(Vec::new()));
-    let env_report = Arc::new(Mutex::new(EnvReport::default()));
+    let step = react_compiler_step(inputs)?;
+    let state = PluginState::new(AssetSink::new(out), RouteState::of(app, scan));
     let defines = client_defines(ClientTarget::Web, &app_name(app), public);
-    let plugin = Pluginable::new(OneEntryPlugin {
-        app: app.to_path_buf(),
-        package_roots: crate::server_bundle::package_roots(app)?,
-        uniwind: uniwind.cloned(),
-        entry_code: route_table_module(&scan.routes),
-        assets: assets.clone(),
-        css_files: css_files.clone(),
-        roots: std::iter::once(ENTRY_RESOLVED.to_string())
-            .chain(scan.routes.iter().flat_map(|r| std::iter::once(&r.file).chain(&r.fallback)).map(|f| app.join(f).display().to_string()))
-            .collect(),
-        css_order: css_order.clone(),
-        unsupported: unsupported.clone(),
-        refused: refused.clone(),
-        tsconfig: tsconfig.cloned(),
-        unresolved: unresolved.clone(),
-        defined: DefinedNames::of(&defines),
-        env_report: env_report.clone(),
-        react_compiler: step.as_ref().ok().cloned(),
-    });
+    let plugin = Pluginable::new(plugin(inputs, &state, step.as_ref().ok().cloned())?);
     let route_chunks = Arc::new(route_chunk_names(app, scan));
     let plugins = vec![Arc::new(plugin)];
     #[cfg(feature = "test-support")]
@@ -784,32 +924,15 @@ async fn bundle(
         Err(state) => (off_report(state), Vec::new()),
     };
     collected.bundle_run(report.clone(), react_compiler_warnings);
-    let mut refused = refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-    refused.sort();
-    if let Some((importer, import)) = refused.into_iter().next() {
-        return Err(BuildError::ServerCodeImported { importer, import });
-    }
-    let mut unsupported = std::mem::take(&mut *unsupported.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-    unsupported.sort_by(|a, b| a.0.cmp(&b.0));
-    if let Some((_, error)) = unsupported.into_iter().next() {
+    if let Some(error) = state.take_error() {
         return Err(error);
-    }
-    let env_report = env_report.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(error) = env_report.error() {
-        return Err(error);
-    }
-    let mut unresolved = unresolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-    if !unresolved.is_empty() {
-        unresolved.sort_by(|a, b| (&a.file, a.line, a.column, &a.message).cmp(&(&b.file, b.line, b.column, &b.message)));
-        unresolved.dedup();
-        return Err(BuildError::Web(unresolved));
     }
     Ok(match result {
         Ok(output) => Ok(Bundled {
             output,
-            assets: assets.clone(),
-            css_files: css_order.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone(),
-            env_warnings: env_report.warnings(ClientTarget::Web),
+            assets: state.assets.clone(),
+            css_files: state.css_order.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone(),
+            env_warnings: state.env_report.lock().unwrap_or_else(std::sync::PoisonError::into_inner).warnings(ClientTarget::Web),
             react_compiler: report,
         }),
         Err(errors) => Err(errors.into_vec()),
@@ -963,6 +1086,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
         react_compiler,
         cache: cache.as_ref(),
         watch,
+        mode: Mode::Production,
     };
     let bundled = match bundle(&inputs, false, collected).await? {
         Ok(bundled) => bundled,

@@ -16,7 +16,11 @@ thiserror.workspace = true
 # The Hermes step runs the compiler as a child process that a cancel kills (`process`), and a cancel wakes
 # the step that waits on it (`sync`).
 tokio.workspace = true
-rolldown.workspace = true
+# `experimental`: the incremental build that the dev engine of web dev mode runs, and the in-process incremental
+# build of the tests (`Bundler::incremental_write`).
+rolldown = { workspace = true, features = ["experimental"] }
+rolldown_dev.workspace = true
+rolldown_utils.workspace = true
 rolldown_common.workspace = true
 rolldown_error.workspace = true
 oxc_resolver.workspace = true
@@ -62,8 +66,6 @@ libc = "=0.2.191"
 
 [dev-dependencies]
 ferrobase-build = { path = ".", features = ["test-support"] }
-# The in-process incremental build of the rolldown crate (`Bundler::incremental_write`) is behind this feature.
-rolldown = { workspace = true, features = ["experimental"] }
 oxc = { workspace = true, features = ["semantic", "transformer", "codegen"] }
 # `test_id`: the fixed ULIDs of the test rows.
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
