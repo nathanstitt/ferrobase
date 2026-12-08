@@ -287,6 +287,192 @@ fn the_memory_limit_is_shared_by_the_contexts_of_a_runtime() {
     other.with(|ctx| assert_eq!(ctx.eval::<i32, _>(allocate).unwrap(), 8 << 20, "the memory of the other context is free again"));
 }
 
+/// Risk 9, fact 1: an ES module loads in a second context of one runtime, and each context has its own module
+/// state. The module `m` is declared and evaluated in each context; the counter of one context does not move the
+/// counter of the other.
+#[test]
+fn an_es_module_loads_in_a_second_context_with_its_own_module_state() {
+    on_one_thread(async {
+        let runtime = AsyncRuntime::new().unwrap();
+        let first = AsyncContext::full(&runtime).await.unwrap();
+        let second = AsyncContext::full(&runtime).await.unwrap();
+        for context in [&first, &second] {
+            context
+                .with(|ctx| {
+                    Module::declare(ctx.clone(), "m", "let count = 0; export const next = () => ++count").unwrap();
+                    let entry = Module::declare(ctx.clone(), "entry", "import { next } from 'm'; globalThis.next = next").unwrap();
+                    let (_, promise) = entry.eval().unwrap();
+                    promise.finish::<()>().unwrap();
+                })
+                .await;
+        }
+        let one: i32 = first.with(|ctx| ctx.eval("next()").unwrap()).await;
+        let two: i32 = first.with(|ctx| ctx.eval("next()").unwrap()).await;
+        let other: i32 = second.with(|ctx| ctx.eval("next()").unwrap()).await;
+        assert_eq!((one, two, other), (1, 2, 1));
+    });
+}
+
+/// The resolve function of the promise that the last call of `wait()` made, held by Rust.
+type Held = Rc<RefCell<Option<Persistent<Function<'static>>>>>;
+
+/// Sets the global `wait()`: it makes a promise, gives its resolve function to `held`, and returns the promise.
+fn set_wait<'js>(ctx: &Ctx<'js>, held: &Held) {
+    let held = held.clone();
+    let wait = Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<Promise<'js>> {
+        let (promise, resolve, _reject) = ctx.promise()?;
+        *held.borrow_mut() = Some(Persistent::save(&ctx, resolve));
+        Ok(promise)
+    })
+    .unwrap();
+    ctx.globals().set("wait", wait).unwrap();
+}
+
+/// The marks of all contexts of a test, in the order of the calls of `mark(n)`.
+type Marks = Rc<RefCell<Vec<i32>>>;
+
+/// Sets the global `mark(n)`, which pushes `n` to `marks`.
+fn set_mark(ctx: &Ctx<'_>, marks: &Marks) {
+    let marks = marks.clone();
+    let mark = Function::new(ctx.clone(), move |n: i32| marks.borrow_mut().push(n)).unwrap();
+    ctx.globals().set("mark", mark).unwrap();
+}
+
+/// Calls the resolve function that `held` holds, in its context, with `value`.
+async fn resolve(context: &AsyncContext, held: &Held, value: &str) {
+    let resolve = held.borrow_mut().take().unwrap();
+    context.with(|ctx| resolve.restore(&ctx).unwrap().call::<_, ()>((value,)).unwrap()).await;
+}
+
+/// Risk 9, fact 2: Rust holds the resolve function of a promise, and the JS that awaits the promise goes on only
+/// when Rust calls it. Until then, the runtime is idle and the JS after the promise has not run.
+#[test]
+fn rust_resolves_a_promise_that_it_holds_and_the_js_goes_on() {
+    on_one_thread(async {
+        let runtime = AsyncRuntime::new().unwrap();
+        let context = AsyncContext::full(&runtime).await.unwrap();
+        let held = Held::default();
+        context
+            .with(|ctx| {
+                set_wait(&ctx, &held);
+                ctx.eval::<(), _>("globalThis.out = 'before'; wait().then((v) => { globalThis.out = v })").unwrap();
+            })
+            .await;
+        runtime.idle().await.unwrap();
+        let waiting: String = context.with(|ctx| ctx.eval("out").unwrap()).await;
+        assert_eq!(waiting, "before");
+        resolve(&context, &held, "after").await;
+        runtime.idle().await.unwrap();
+        let resumed: String = context.with(|ctx| ctx.eval("out").unwrap()).await;
+        assert_eq!(resumed, "after");
+    });
+}
+
+/// Risk 9, fact 2: the jobs that one resolve makes run to their end before Rust gives the next resolve, so the JS
+/// between two resolves belongs to one context. Each context has a chain of two `then` steps.
+#[test]
+fn the_jobs_of_one_resolve_run_before_the_next_resolve() {
+    on_one_thread(async {
+        let runtime = AsyncRuntime::new().unwrap();
+        let marks = Marks::default();
+        let mut calls = Vec::new();
+        for (first, second) in [(1, 2), (3, 4)] {
+            let context = AsyncContext::full(&runtime).await.unwrap();
+            let held = Held::default();
+            context
+                .with(|ctx| {
+                    set_wait(&ctx, &held);
+                    set_mark(&ctx, &marks);
+                    let source = format!("wait().then(() => {{ mark({first}); return 0 }}).then(() => mark({second}))");
+                    ctx.eval::<(), _>(source).unwrap();
+                })
+                .await;
+            calls.push((context, held));
+        }
+        runtime.idle().await.unwrap();
+        assert!(marks.borrow().is_empty(), "no mark before a resolve: {:?}", marks.borrow());
+        let [(a, a_held), (b, b_held)] = &calls[..] else { unreachable!() };
+        resolve(a, a_held, "a").await;
+        runtime.idle().await.unwrap();
+        assert_eq!(*marks.borrow(), [1, 2]);
+        resolve(b, b_held, "b").await;
+        runtime.idle().await.unwrap();
+        assert_eq!(*marks.borrow(), [1, 2, 3, 4]);
+    });
+}
+
+/// Risk 9, fact 3: a context that awaits a promise that nothing resolves is dropped with the resolve function that
+/// Rust held. Its JS never runs, the engine's own counter shows its memory free, and another context of the runtime
+/// still runs.
+#[test]
+fn a_dropped_context_with_a_promise_that_nothing_resolves_runs_no_js_and_frees_its_memory() {
+    on_one_thread(async {
+        let runtime = AsyncRuntime::new().unwrap();
+        let marks = Marks::default();
+        let other = AsyncContext::full(&runtime).await.unwrap();
+        let dropped = AsyncContext::full(&runtime).await.unwrap();
+        let held = Held::default();
+        dropped
+            .with(|ctx| {
+                set_wait(&ctx, &held);
+                set_mark(&ctx, &marks);
+                ctx.eval::<(), _>("globalThis.held = ['x'.repeat(8 << 20)]; (async () => { await wait(); mark(9) })()").unwrap();
+            })
+            .await;
+        runtime.idle().await.unwrap();
+        assert!(held.borrow().is_some(), "the context awaits the held promise");
+        let held_bytes = runtime.memory_usage().await.malloc_size;
+        drop(held.borrow_mut().take());
+        drop(dropped);
+        runtime.run_gc().await;
+        runtime.idle().await.unwrap();
+        let freed_bytes = runtime.memory_usage().await.malloc_size;
+        println!("malloc_size: {held_bytes} with the context, {freed_bytes} after its drop");
+        assert!(marks.borrow().is_empty(), "the dropped context ran JS: {:?}", marks.borrow());
+        assert!(freed_bytes < held_bytes - (4 << 20), "held {held_bytes} bytes, {freed_bytes} after the drop");
+        let after: i32 = other.with(|ctx| ctx.eval("1 + 1").unwrap()).await;
+        assert_eq!(after, 2);
+    });
+}
+
+/// Risk 9, a fact of the turn limit: an interrupt stops the JS of one context, and when the interrupt handler
+/// returns false again, the other context and the interrupted context of the same runtime both run JS.
+#[test]
+fn an_interrupt_in_one_context_leaves_the_other_context_usable() {
+    on_one_thread(async {
+        let runtime = AsyncRuntime::new().unwrap();
+        let interrupt = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        {
+            let interrupt = interrupt.clone();
+            let calls = calls.clone();
+            runtime
+                .set_interrupt_handler(Some(Box::new(move || {
+                    if calls.fetch_add(1, Ordering::SeqCst) + 1 == 3 {
+                        interrupt.store(true, Ordering::SeqCst);
+                    }
+                    interrupt.load(Ordering::SeqCst)
+                })))
+                .await;
+        }
+        let a = AsyncContext::full(&runtime).await.unwrap();
+        let b = AsyncContext::full(&runtime).await.unwrap();
+        let name = a
+            .with(|ctx| {
+                let error = ctx.eval::<(), _>("for (;;) {}").unwrap_err();
+                assert!(matches!(error, rquickjs::Error::Exception), "{error}");
+                caught(&ctx).0
+            })
+            .await;
+        assert_eq!(name.as_deref(), Some("InternalError"));
+        assert!(calls.load(Ordering::SeqCst) >= 3, "the handler set the flag");
+        interrupt.store(false, Ordering::SeqCst);
+        let in_b: i32 = b.with(|ctx| ctx.eval("1 + 1").unwrap()).await;
+        let in_a: i32 = a.with(|ctx| ctx.eval("2 + 2").unwrap()).await;
+        assert_eq!((in_b, in_a), (2, 4));
+    });
+}
+
 /// The registrations of the module `ferrobase:server` of this test: `collection operation` for each.
 type Registered = Rc<RefCell<Vec<String>>>;
 

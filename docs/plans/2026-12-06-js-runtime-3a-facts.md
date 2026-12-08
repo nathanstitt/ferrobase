@@ -618,3 +618,23 @@ With `FULL`, a commit waits for the disk, and an automatic checkpoint inside a c
 | A published `seq` can roll back at a power loss | A new database id after a stop that was not clean | Plan 1, Task 11W |
 | A WAL that cannot start again grows by gigabytes in seconds at the full write rate | A ceiling for the WAL file, above which the writer stops the reads that run | Plan 1, Task 11W (it proves the facts of SQLite that the ceiling uses, first) |
 | No commit over 100 ms on this machine | The 5 s wait for a write runtime stays; it is wall time, and the spec says so | None |
+
+## 12. The facts of a context for each call (2026-12-07)
+
+**Why.** Spec section 21, risk 9. The call engine of Task 12B (spec 7.1, 7.3, 18.1 Q9 and Q14) depends on these facts. The harness of Task 1 loaded a script, not an ES module, in each context, so it did not prove them.
+
+**The method.** Five tests in `crates/ferrobase-js/tests/quickjs_facts.rs`, with `rquickjs` =0.15.0 (feature `futures`) alone, no pool code. Each test ran on macOS and on Linux (Debian 13, the production system). Each test was made to fail one time by a mutation of the test (the right column), and the mutation was then removed.
+
+| # | Fact | Test | macOS | Linux | The mutation, and how the test failed |
+|---|---|---|---|---|---|
+| 1 | An ES module loads in a second context of one runtime, with its own module state | `an_es_module_loads_in_a_second_context_with_its_own_module_state` | confirmed | confirmed | The module is declared in the first context only, and the second context gets the first context's `next`: the results are `(1, 2, 3)`, not `(1, 2, 1)` |
+| 2 | Rust holds the resolve function of a promise and resolves it later; the JS after the promise runs only then | `rust_resolves_a_promise_that_it_holds_and_the_js_goes_on` | confirmed | confirmed | Rust resolves before the first `idle()`: `out` is `after` where `before` is expected |
+| 2 | The jobs of one resolve run to their end before the next resolve, so the JS between two resolves belongs to one context | `the_jobs_of_one_resolve_run_before_the_next_resolve` | confirmed | confirmed | Rust resolves A and B before the first `idle()`: the list is `[1, 3, 2, 4]`, not `[1, 2]` |
+| 3 | A dropped context with a promise that nothing resolves runs no JS later and frees its memory; another context of the runtime still runs | `a_dropped_context_with_a_promise_that_nothing_resolves_runs_no_js_and_frees_its_memory` | confirmed | confirmed | The test does not drop the context: `malloc_size` stays 8,562,728 bytes, above the bound |
+| – | An interrupt in one context leaves the other context, and the interrupted context, usable when the handler returns false again (for the turn limit) | `an_interrupt_in_one_context_leaves_the_other_context_usable` | confirmed | confirmed | The test does not clear the flag: the evaluation of `1 + 1` in B throws |
+
+**The memory counter of fact 3 (measured).** `malloc_size` of the runtime with the context that holds 8 MiB, and after the drop of the context, of its held resolve function, `run_gc` and `idle`: macOS 8,562,728 and 104,200 bytes; Linux 8,558,824 and 109,544 bytes.
+
+**A rule for Task 12B (found with the mutation of fact 3).** The native `wait()` of the test keeps the resolve function in a Rust cell that its own closure also holds, and that closure is a value of the context. That is a cycle that the QuickJS GC cannot see. A second mutation dropped the context and not the resolve function (measured on macOS): `malloc_size` stayed 8,562,728 bytes, and the drop of the runtime aborted the process at the assertion `list_empty(&rt->gc_obj_list)` of `JS_FreeRuntime`. So the engine must drop each resolve function that it holds for a call before it drops the context of the call, and all of them before it drops the runtime.
+
+**What each fact changes in the plan.** Each fact is confirmed. Task 12B starts with no owner stop, and the fallback of spec 18.1, Q9 is not necessary.
