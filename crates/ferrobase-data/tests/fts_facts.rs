@@ -4,7 +4,7 @@
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{
-    Connection, OpenFlags, StatementStatus,
+    Connection, StatementStatus,
     hooks::{AuthAction, AuthContext, Authorization, PreUpdateCase},
     params,
 };
@@ -575,8 +575,9 @@ fn f21_a_read_only_connection_reads_the_index_and_a_colon_is_valid_in_the_name()
     setup(&writer, TOKENIZE_WORDS, Some("2 3"));
     insert(&writer, "a", Some("red fox"), None);
 
-    let reader = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).expect("open");
-    reader.execute_batch("PRAGMA query_only = ON").expect("query_only");
+    // The reader as `open_reader` opens it: read-write flags, then `query_only`.
+    let reader = Connection::open(&path).expect("open");
+    reader.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON;").expect("query_only");
     assert_eq!(int(&reader, "PRAGMA query_only"), 1);
     assert_eq!(found(&reader, r#"("fox")"#), ["a"]);
     insert(&writer, "b", Some("grey fox"), None);
@@ -589,70 +590,139 @@ fn f21_a_read_only_connection_reads_the_index_and_a_colon_is_valid_in_the_name()
 
 // ---- F23 (plan) ----
 
-fn auth_table<'a>(action: &AuthAction<'a>) -> Option<&'a str> {
-    match *action {
-        AuthAction::Insert { table_name } | AuthAction::Delete { table_name } => Some(table_name),
-        AuthAction::Update { table_name, .. } | AuthAction::Read { table_name, .. } => Some(table_name),
-        _ => None,
+/// One action as the authorizer sees it: the kind, the object (`table(column)` for a read or an update), and
+/// ` by <trigger>` when a trigger runs it. Each kind of action is named, so the record is complete.
+fn auth_text(context: &AuthContext<'_>) -> String {
+    let action = match context.action {
+        AuthAction::Insert { table_name } => format!("Insert {table_name}"),
+        AuthAction::Delete { table_name } => format!("Delete {table_name}"),
+        AuthAction::Update { table_name, column_name } => format!("Update {table_name}({column_name})"),
+        AuthAction::Read { table_name, column_name } => format!("Read {table_name}({column_name})"),
+        AuthAction::Select => "Select".to_string(),
+        AuthAction::Function { function_name } => format!("Function {function_name}"),
+        AuthAction::Recursive => "Recursive".to_string(),
+        ref other => format!("{other:?}"),
+    };
+    match context.accessor {
+        Some(trigger) => format!("{action} by {trigger}"),
+        None => action,
     }
 }
 
-/// Installs an authorizer that permits everything and records `(action, table, accessor)`.
-fn record_auth(conn: &Connection) -> Arc<Mutex<Vec<(String, String, String)>>> {
+/// Installs an authorizer that permits everything and records each action (`auth_text`).
+fn record_auth(conn: &Connection) -> Arc<Mutex<Vec<String>>> {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let sink = seen.clone();
     conn.authorizer(Some(move |context: AuthContext<'_>| {
-        if let Some(table) = auth_table(&context.action) {
-            let kind = match context.action {
-                AuthAction::Insert { .. } => "Insert".to_string(),
-                AuthAction::Delete { .. } => "Delete".to_string(),
-                AuthAction::Update { column_name, .. } => format!("Update({column_name})"),
-                AuthAction::Read { column_name, .. } => format!("Read({column_name})"),
-                _ => String::new(),
-            };
-            sink.lock().expect("lock").push((kind, table.to_string(), context.accessor.unwrap_or("").to_string()));
-        }
+        sink.lock().expect("lock").push(auth_text(&context));
         Authorization::Allow
     }));
     seen
 }
 
+/// Runs `sql` and gives the actions that the authorizer saw for it.
+fn authorized(conn: &Connection, seen: &Arc<Mutex<Vec<String>>>, sql: &str) -> Vec<String> {
+    seen.lock().expect("lock").clear();
+    conn.execute_batch(sql).expect("statement");
+    std::mem::take(&mut *seen.lock().expect("lock"))
+}
+
+/// The actions of FTS5's own statements: top-level (no trigger) actions on a shadow table.
+fn own(actions: &[String]) -> Vec<String> {
+    let mut own: Vec<String> = actions.iter().filter(|a| a.contains(" _t:fts_") && !a.contains(" by ")).cloned().collect();
+    own.sort();
+    own.dedup();
+    own
+}
+
+const SEARCH_WITH_SNIPPET: &str = r#"SELECT snippet("_t:fts", 0, char(1), char(2), '…', 8) FROM "_t:fts" WHERE "_t:fts" MATCH 'fox'"#;
+
+/// What FTS5's own statements show at top level when it prepares them.
+const OWN_INSERT: [&str; 3] = ["Insert _t:fts_data", "Insert _t:fts_docsize", "Insert _t:fts_idx"];
+const OWN_FIRST_INSERT: [&str; 5] =
+    ["Insert _t:fts_data", "Insert _t:fts_docsize", "Insert _t:fts_idx", "Read _t:fts_config(k)", "Read _t:fts_config(v)"];
+const OWN_UPDATE: [&str; 2] = ["Delete _t:fts_docsize", "Read _t:fts_docsize(id)"];
+const OWN_SEARCH: [&str; 5] =
+    ["Read _t:fts_docsize(id)", "Read _t:fts_docsize(sz)", "Read _t:fts_idx(pgno)", "Read _t:fts_idx(segid)", "Read _t:fts_idx(term)"];
+
+/// FTS5 prepares its own statements on the shadow tables, and on the content table for `snippet()`, on the
+/// same connection. The authorizer sees them as top-level SQL (no accessor) each time FTS5 prepares them: the
+/// first use on a connection, the first use after any DDL on the connection, and the first use after the
+/// authorizer is installed again (`sqlite3_set_authorizer` expires every prepared statement). Between these,
+/// FTS5 reuses them and the authorizer sees none.
 #[test]
 fn f23_what_the_authorizer_sees_for_a_write_to_a_table_with_an_index() {
     let conn = fts_db(TOKENIZE_WORDS, Some("2 3"));
     let seen = record_auth(&conn);
-    let mut shadow = Vec::new();
-    for (statement, triggers) in [
-        (r#"INSERT INTO "t"("id", "title") VALUES ('a', 'red fox')"#, &["_t:fts_ai"][..]),
-        (r#"UPDATE "t" SET "title" = 'red cat' WHERE "id" = 'a'"#, &["_t:fts_au"][..]),
-        (r#"DELETE FROM "t" WHERE "id" = 'a'"#, &["_t:fts_ad"][..]),
-        (r#"INSERT INTO "t"("id", "title") VALUES ('b', 'blue fox')"#, &["_t:fts_ai"][..]),
-        (r#"INSERT OR REPLACE INTO "t"("id", "title") VALUES ('b', 'blue owl')"#, &["_t:fts_ai", "_t:fts_ad"][..]),
-    ] {
-        conn.execute(statement, []).expect("write");
-        let pairs = std::mem::take(&mut *seen.lock().expect("lock"));
+    let cases: [(&str, &str, &[&str], &[&str]); 8] = [
+        ("first insert", r#"INSERT INTO "t"("id", "title") VALUES ('a', 'red fox')"#, &["_t:fts_ai"], &OWN_FIRST_INSERT),
+        ("second insert", r#"INSERT INTO "t"("id", "title") VALUES ('b', 'blue fox')"#, &["_t:fts_ai"], &[]),
+        ("first update", r#"UPDATE "t" SET "title" = 'red cat' WHERE "id" = 'a'"#, &["_t:fts_au"], &OWN_UPDATE),
+        ("second update", r#"UPDATE "t" SET "title" = 'red owl' WHERE "id" = 'a'"#, &["_t:fts_au"], &[]),
+        ("first delete", r#"DELETE FROM "t" WHERE "id" = 'b'"#, &["_t:fts_ad"], &[]),
+        ("replace", r#"INSERT OR REPLACE INTO "t"("id", "title") VALUES ('a', 'blue owl')"#, &["_t:fts_ad", "_t:fts_ai"], &[]),
+        (
+            "insert after DDL",
+            r#"CREATE TABLE "zz"("x"); INSERT INTO "t"("id", "title") VALUES ('b', 'blue fox')"#,
+            &["_t:fts_ai"],
+            &OWN_INSERT,
+        ),
+        ("insert after more writes", r#"INSERT INTO "t"("id", "title") VALUES ('c', 'green fox')"#, &["_t:fts_ai"], &[]),
+    ];
+    for (case, sql, triggers, expected) in cases {
+        let actions = authorized(&conn, &seen, sql);
+        println!("F23: {case}: {actions:?}");
         for trigger in triggers {
-            assert!(
-                pairs.iter().any(|(kind, table, accessor)| kind == "Insert" && table == "_t:fts" && accessor == trigger),
-                "{statement}: an Insert on _t:fts by {trigger}: {pairs:?}"
-            );
+            assert!(actions.contains(&format!("Insert _t:fts by {trigger}")), "{case}: an Insert on _t:fts by {trigger}: {actions:?}");
         }
-        let top: Vec<_> = pairs.iter().filter(|(_, table, accessor)| table == "t" && accessor.is_empty()).collect();
-        assert!(!top.is_empty(), "{statement}: the statement itself is seen: {pairs:?}");
-        for pair in pairs.iter().filter(|(_, table, _)| table.starts_with("_t:fts_")) {
-            shadow.push((statement, pair.clone()));
-        }
+        assert_eq!(own(&actions), expected, "{case}: {actions:?}");
     }
-    println!("F23: {} pairs on shadow tables", shadow.len());
-    for (statement, pair) in &shadow {
-        println!("F23: {statement} => {pair:?}");
+
+    let actions = authorized(&conn, &seen, SEARCH_WITH_SNIPPET);
+    println!("F23: search with snippet: {actions:?}");
+    assert_eq!(own(&actions), OWN_SEARCH);
+    for action in ["Select", "Function match", "Function snippet", "Function char", "Read t(_doc)", "Read t(title)", "Read t(body)"] {
+        assert!(actions.iter().any(|a| a == action), "search: {action}: {actions:?}");
     }
-    // FTS5 prepares its own statements on the shadow tables on the same connection, and the authorizer sees
-    // them as top-level SQL (no accessor). FTS5 keeps them prepared, so a later write shows none of them.
-    assert!(!shadow.is_empty(), "the authorizer sees the statements of FTS5");
-    assert!(shadow.iter().all(|(_, (_, _, accessor))| accessor.is_empty()), "{shadow:?}");
-    assert!(shadow.iter().all(|(statement, _)| !statement.starts_with("DELETE")), "the delete reuses prepared statements: {shadow:?}");
+    let actions = authorized(&conn, &seen, SEARCH_WITH_SNIPPET);
+    assert!(own(&actions).is_empty(), "second search: {actions:?}");
+    assert!(!actions.iter().any(|a| a.starts_with("Read t(")), "second search: the content statement is reused: {actions:?}");
+
+    // A connection that wrote before the authorizer came: the next write shows the statements again, but not
+    // the reads of `_t:fts_config`, which FTS5 read at its first use.
+    let seen = record_auth(&conn);
+    let actions = authorized(&conn, &seen, r#"INSERT INTO "t"("id", "title") VALUES ('d', 'grey fox')"#);
+    println!("F23: insert after the authorizer is installed again: {actions:?}");
+    assert_eq!(own(&actions), OWN_INSERT);
     assert!(intact(&conn));
+}
+
+/// An authorizer that refuses top-level access to every table whose name starts with `_` refuses FTS5's own
+/// statements: the first insert into `t` fails with `SQLITE_AUTH`.
+#[test]
+fn f23_an_authorizer_that_refuses_top_level_access_to_underscore_tables_refuses_the_first_insert() {
+    let conn = fts_db(TOKENIZE_WORDS, Some("2 3"));
+    conn.authorizer(Some(|context: AuthContext<'_>| {
+        let table = match context.action {
+            AuthAction::Insert { table_name } | AuthAction::Delete { table_name } => Some(table_name),
+            AuthAction::Update { table_name, .. } | AuthAction::Read { table_name, .. } => Some(table_name),
+            _ => None,
+        };
+        if context.accessor.is_none() && table.is_some_and(|name| name.starts_with('_')) {
+            Authorization::Deny
+        } else {
+            Authorization::Allow
+        }
+    }));
+    let error = conn.execute(r#"INSERT INTO "t"("id", "title") VALUES ('a', 'red fox')"#, []).expect_err("the insert is refused");
+    println!("F23: refused: {error}");
+    match error {
+        rusqlite::Error::SqliteFailure(failure, _) => {
+            assert_eq!(failure.code, rusqlite::ErrorCode::AuthorizationForStatementDenied, "{failure:?}")
+        }
+        other => panic!("another error: {other:?}"),
+    }
+    assert_eq!(int(&conn, r#"SELECT count(*) FROM "t""#), 0);
 }
 
 // ---- F24 (plan) ----
@@ -686,11 +756,13 @@ fn f24_replace_reports_a_delete_and_an_insert_to_the_preupdate_hook() {
 fn f25_a_trigram_term_of_fewer_than_three_characters() {
     let conn = fts_db(TOKENIZE_TRIGRAM, None);
     insert(&conn, "a", Some("the fox jumps"), None);
-    let alone = found(&conn, r#"("ox")"#);
-    let beside = found(&conn, r#"("fox" "ox")"#);
-    let excluded = found(&conn, r#"(("fox") NOT ("ox"))"#);
-    println!("F25: (\"ox\") {alone:?}; (\"fox\" \"ox\") {beside:?}; ((\"fox\") NOT (\"ox\")) {excluded:?}");
-    assert!(alone.is_empty());
-    assert_eq!(beside, ["a"]);
-    assert_eq!(excluded, ["a"]);
+    // Alone, a short term matches nothing, also when the row holds it.
+    assert!(found(&conn, r#"("ox")"#).is_empty());
+    // Beside other terms it is ignored: `zz` is not in the row, `zzz` (3 characters) is a real term.
+    assert_eq!(found(&conn, r#"("fox" "zz")"#), ["a"]);
+    assert!(found(&conn, r#"("fox" "zzz")"#).is_empty());
+    assert_eq!(found(&conn, r#"("fox" OR "zz")"#), ["a"]);
+    // After NOT it excludes nothing: the row holds `ox`, and it stays.
+    assert_eq!(found(&conn, r#"(("fox") NOT ("ox"))"#), ["a"]);
+    assert!(found(&conn, r#"(("fox") NOT ("fox"))"#).is_empty(), "a term of 3 characters after NOT excludes");
 }

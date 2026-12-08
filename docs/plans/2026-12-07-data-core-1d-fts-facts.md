@@ -15,11 +15,11 @@ The status is "Proved" when SQLite does what the spec states, "Refuted" when it 
 | F5 | An update with equal values writes nothing to the index | Proved | `f5_an_update_with_equal_values_writes_nothing_to_the_index` | The hook sees only `t:update` |
 | F6 | A 'delete' with values that are not the indexed values is unpredictable | Documentation | none | fts5.html, section 6.3; no test |
 | F7 | A rebuild without the rowid gives new rowids | Proved | `f7_a_rebuild_without_the_rowid_gives_new_rowids` | Named columns: `a=1, d=2, e=3`; with `rowid`: `a=1, d=4, e=5`. `VACUUM` kept `a=1, d=4, e=5` (printed, not asserted) |
-| F8 | The `_doc` layout behaves as the `id` primary key | Changed | `f8_the_doc_layout_behaves_as_the_id_primary_key` | Same plan text (`SEARCH t USING INDEX sqlite_autoindex_t_1 (id=?)`) and same message (`UNIQUE constraint failed: t.id`). The extended code differs: `SQLITE_CONSTRAINT_UNIQUE` (2067) for the `_doc` layout, `SQLITE_CONSTRAINT_PRIMARYKEY` (1555) for today's layout. `database.rs:977` maps both codes the same way |
+| F8 | The `_doc` layout behaves as the `id` primary key | Proved | `f8_the_doc_layout_behaves_as_the_id_primary_key` | Same plan text (`SEARCH t USING INDEX sqlite_autoindex_t_1 (id=?)`) and same message (`UNIQUE constraint failed: t.id`). Note (the spec claims no code): the extended code is `SQLITE_CONSTRAINT_UNIQUE` (2067) for the `_doc` layout and `SQLITE_CONSTRAINT_PRIMARYKEY` (1555) for today's layout; `database.rs:977` maps both codes the same way |
 | F9 | Drop of the content table drops the triggers and keeps the index | Proved | `f9_drop_of_the_content_table_drops_the_triggers_and_keeps_the_index` | A rebuild that copies `_doc` passes `integrity-check`; one that does not copy `_doc` fails it. After `DROP TABLE "_t:fts"`, an insert fails: `no such table: main._t:fts` |
 | F10 | The objects are made, filled and dropped in one transaction | Proved | `f10_the_objects_are_made_filled_and_dropped_in_one_transaction` | `COMMIT` passes |
 | F11 | Cost of a fill | Measured | `n2_a_snapshot_of_a_search_on_one_million_rows` (`fts_measure.rs`) | 1 000 000 rows of 105 words: fill 288 s, `integrity-check` 35 s, inserts 27 s; 179 512 pages before the fill, 499 118 after (page size 4096). See "N2" below |
-| F12 | `EXISTS` is cheap for ids; `IN` is cheap for all rows | Proved | `f12_exists_is_cheap_for_ids_and_in_is_cheap_for_all_rows` | 3 ids, `common`: `EXISTS` 89 steps, `IN` 519 544 steps (the spec has 519 543). All rows, `rare`: `IN` 220 steps, `EXISTS` 316 053 steps |
+| F12 | `EXISTS` is cheap for ids; `IN` is cheap for all rows | Proved | `f12_exists_is_cheap_for_ids_and_in_is_cheap_for_all_rows` | 3 ids, `common`: `EXISTS` 89 steps, `IN` 519 544 steps (the spec said 519 543; the spec is corrected). All rows, `rare`: `IN` 220 steps, `EXISTS` 316 053 steps |
 | F13 | Both forms are 0 or 1 and work over a derived table | Proved | `f13_both_forms_are_0_or_1_and_work_over_a_derived_table` | `integer:1`, `integer:0`, `integer:0` for each form and each source |
 | F14 | A quoted string is one phrase | Proved | `f14_a_quoted_string_is_one_phrase` | A NUL: `unterminated string`; an empty text: `fts5: syntax error near ""` |
 | F15 | A string with no token | Proved | `f15_a_string_with_no_token` | Ignored beside a space, `OR` and `NOT`; alone, no row and no error; with `AND`, no row |
@@ -28,9 +28,9 @@ The status is "Proved" when SQLite does what the spec states, "Refuted" when it 
 | F18 | `bm25()` reads table-wide counts | Source reading | none | `sqlite3.c:238632-238657`; fts5.html 5.1.1 |
 | F19 | `unicode61` folds case and diacritics | Proved | `f19_unicode61_folds_case_and_diacritics` | `unicode` finds `Ünïcödé`; `strasse` and `ss` do not find `Straße`; `東京` does not find `東京都に住んでいます`; `fox` finds `foxes` with `porter` only |
 | F20 | `trigram` finds a substring of three characters | Proved | `f20_trigram_finds_a_substring_of_three_characters` | `東京都`, `ox j`, `Ünï` find their rows; `東京` finds no row |
-| F21 | A read-only connection reads the index; a colon is valid in the name | Proved | `f21_a_read_only_connection_reads_the_index_and_a_colon_is_valid_in_the_name` | Shadow tables: `_t:fts_config`, `_t:fts_data`, `_t:fts_docsize`, `_t:fts_idx` |
+| F21 | A read-only connection reads the index; a colon is valid in the name | Proved | `f21_a_read_only_connection_reads_the_index_and_a_colon_is_valid_in_the_name` | The reader is opened as `open_reader` opens it (read-write flags, `query_only = ON`). Shadow tables: `_t:fts_config`, `_t:fts_data`, `_t:fts_docsize`, `_t:fts_idx`. `capture.rs` has the test `the_capture_ignores_the_shadow_tables_of_a_search_index` |
 | F22 | The shape model holds a primary key on any column | Code | none | `shape.rs:115-116`, `read.rs:156-180` |
-| F23 | What the authorizer sees for a write to a table with an index | Proved | `f23_what_the_authorizer_sees_for_a_write_to_a_table_with_an_index` | See below |
+| F23 | What the authorizer sees for a write to a table with an index | Proved | `f23_what_the_authorizer_sees_for_a_write_to_a_table_with_an_index`, `f23_an_authorizer_that_refuses_top_level_access_to_underscore_tables_refuses_the_first_insert` | See below |
 | F24 | `REPLACE` reports a delete and an insert to the preupdate hook | Proved | `f24_replace_reports_a_delete_and_an_insert_to_the_preupdate_hook` | `t:delete`, `t:insert`; the new row has another `_doc`; `integrity-check` passes. With `recursive_triggers` off, the hook also sees `t:delete`, `t:insert` (printed) |
 | F25 | A `trigram` term of fewer than three characters | Proved | `f25_a_trigram_term_of_fewer_than_three_characters` | See below |
 | N1 | `recursive_triggers = ON` changes nothing else | open | Task 3 | |
@@ -42,19 +42,44 @@ The status is "Proved" when SQLite does what the spec states, "Refuted" when it 
 
 For each write to `t`, the authorizer sees an `Insert` on `_t:fts` with the accessor of the trigger: `_t:fts_ai` for an insert, `_t:fts_au` for an update, `_t:fts_ad` for a delete, and both `_t:fts_ad` and `_t:fts_ai` for `INSERT OR REPLACE`.
 
-The authorizer also sees the statements of FTS5 itself. FTS5 prepares them on the same connection, and the authorizer sees them as top-level SQL, with no accessor. FTS5 keeps them prepared, so only the first write that needs a statement shows it. The pairs that the run printed:
+The authorizer also sees the statements of FTS5 itself. FTS5 prepares them on the same connection, and the authorizer sees them as top-level SQL, with no accessor. It sees them each time FTS5 prepares them again:
 
-| Statement | Pairs on shadow tables |
+- at the first use on the connection;
+- at the first use after any DDL on the connection (`CREATE TABLE "zz"` before an insert shows the three inserts again);
+- at the first use after the authorizer is installed again (`sqlite3_set_authorizer` expires every prepared statement, FTS5's too).
+
+Between these, FTS5 reuses its statements and the authorizer sees none of them. So the time when an authorizer sees them cannot be known in advance. An authorizer must allow them at any time.
+
+The actions that the test `f23_what_the_authorizer_sees_for_a_write_to_a_table_with_an_index` records (top level, on `_t:fts_*`):
+
+| Statement | FTS5's own actions |
 |---|---|
-| The first insert | `Insert _t:fts_docsize`, `Insert _t:fts_data`, `Read(k) _t:fts_config`, `Read(v) _t:fts_config`, `Insert _t:fts_idx` |
-| The first update | `Delete _t:fts_docsize`, `Read(id) _t:fts_docsize` |
-| Delete, insert, replace after these | none |
+| The first insert | `Insert _t:fts_data`, `Insert _t:fts_docsize`, `Insert _t:fts_idx`, `Read _t:fts_config(k)`, `Read _t:fts_config(v)`; also `Select` and `Pragma data_version` |
+| The first update | `Delete _t:fts_docsize`, `Read _t:fts_docsize(id)` |
+| A second insert or update; a delete; a replace | none |
+| An insert after `CREATE TABLE "zz"` | `Insert _t:fts_data`, `Insert _t:fts_docsize`, `Insert _t:fts_idx` |
+| An insert after the authorizer is installed again | the same three inserts (and `Pragma data_version`); no read of `_t:fts_config`, which FTS5 read at its first use |
+| The first search with `snippet()` | `Read _t:fts_idx(pgno, segid, term)`, `Read _t:fts_docsize(sz, id)`, a top-level `Read t(_doc, title, body)` (the content table, for the snippet), `Select`, `Function match`, `Function snippet`, `Function char` |
+| A second search | only the statement's own `Select`, `Function` and `Read _t:fts(_t:fts)` |
 
-An authorizer that refuses top-level access to a table whose name starts with `_` would refuse the statements of FTS5 too, and only on the first write of each connection.
+An authorizer that refuses top-level access to a table whose name starts with `_` refuses the first insert into `t` with `SQLITE_AUTH` ("authorization denied"); the test `f23_an_authorizer_that_refuses_top_level_access_to_underscore_tables_refuses_the_first_insert` shows it.
+
+**The allow-list that an allow-list authorizer needs, at any time,** for a table `<t>` with a search index, for actions with no accessor:
+
+- `Insert` and `Delete` on `_<t>:fts_data`, `_<t>:fts_idx`, `_<t>:fts_docsize`;
+- `Read` on `_<t>:fts_config`, `_<t>:fts_docsize`, `_<t>:fts_idx` (the test saw no `Read` on `_<t>:fts_data`; allowing it too keeps a later SQLite that shows one from failing);
+- `Read` of the columns of the content table `<t>` that the index holds, and `_doc`;
+- `Select`, `Pragma data_version` (read, no value), and `Function` for `match`, `snippet` and `char` when the statement uses them;
+- with an accessor of `_<t>:fts_ai`, `_<t>:fts_au` or `_<t>:fts_ad`: `Insert` on `_<t>:fts` and `Read` of the content table.
 
 ## F25: a short trigram term
 
-With `trigram`, a term of fewer than three characters matches no row when it is alone, and it is ignored beside other terms and after `NOT`: for the row `the fox jumps`, `("ox")` gives no row, `("fox" "ox")` gives the row, and `(("fox") NOT ("ox"))` gives the row.
+With `trigram`, a term of fewer than three characters matches no row when it is alone, and it is ignored beside other terms and after `NOT`. For the row `the fox jumps`:
+
+- `("ox")` gives no row, although the row holds `ox`;
+- `("fox" "zz")` gives the row (`zz` is not in the row and is ignored), while `("fox" "zzz")` gives no row;
+- `("fox" OR "zz")` gives the row;
+- `(("fox") NOT ("ox"))` gives the row: the short term excludes nothing. `(("fox") NOT ("fox"))` gives no row.
 
 ## N2: the time of a snapshot of a search
 
