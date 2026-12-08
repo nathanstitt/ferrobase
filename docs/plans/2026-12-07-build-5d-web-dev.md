@@ -179,6 +179,15 @@ In this task `DevWeb` is `#[doc(hidden)]`, `fast_refresh` is not read, and the `
   - Another part (the CSS stub, the asset, the env report): record "Changed" with the change of the plugin that made it pass. No stop.
 - [ ] **Step 6: All checks, then commit.** `git add Cargo.toml Cargo.lock crates/ferrobase-build docs/plans/2026-12-07-build-5d-web-dev-facts.md docs/specs/2026-12-07-build-5d-web-dev-design.md && git commit -m "Dev: fact U4, the web plugin runs under the dev engine"`.
 
+**Corrections after Task 1 (as built; later tasks use these):**
+- `rolldown_fs_watcher` is not in `[workspace.dependencies]` after Task 1: Cargo warns about a workspace dependency that no crate uses. Task 9 adds it, with its first user.
+- `web::plugin(..)` returns `Result<OneEntryPlugin, BuildError>`: reading `<app>/packages` can fail. `OneEntryPlugin` has the field `mode` and a record of the resolutions (`PluginState::resolved`, filled in dev mode only).
+- The entry chunk of dev mode holds only the virtual entry, which has no source, so it has no source map. The test checks the map of a route chunk (`assets/chunk-app.js.map`). Chunk names are `chunk-<module name>.js` (`chunk-app.js`, `chunk-_id_2.js`).
+- The example's `node_modules` give no missing export with `tests/fixture-routes`. The tests add a package `thirdparty` that has one.
+- The memory sink came forward from Task 11: `AssetSink::memory()` and `AssetSink::files()` (all files of the sink), and `take_task` puts the files into `DevOutput::files`.
+- A missing export (Ruling D35 of the spec): with shims, Rolldown names only the exporter (`SHIMMED_EXPORT`). `dev/exports.rs` finds the importers in the engine's graph, parses each with Oxc (a cache by module text), and makes Rolldown's own `MISSING_EXPORT` and `IMPORT_IS_UNDEFINED` diagnostics, so dev mode gives the errors and warnings of `ferrobase build` with the same code, message, file, line and column. A shim of app code whose importer is not found is an error that names the exporter.
+- The CSS order of `build_end` leaves out a CSS file that no static or dynamic import reaches (a removed import in an incremental build). The production output does not change.
+
 ### Task 2: Fact U3, lazy routes
 
 **Files:**
@@ -300,6 +309,7 @@ The fixture (`e2e/fixture-dev`): `app/_layout.tsx` is the layout of `tests/fixtu
 - Modify: the facts file, spec 22
 
 - [ ] **Step 1: The measurement test.** `#[tokio::test] #[ignore = "a measurement: run with --ignored --nocapture"] async fn u8_two_hundred_changes`: `DevWeb::start` on a copy of the example app (`common::example_copy()`); register `c1`; 200 times: write `app/index.tsx` with a counter in a comment and in a string of the component, `change`, assert `build` is `Ok` and the update is a `Patch` whose code holds the counter; print `ferrobase::memory::peak_resident_bytes()` after the tasks 1, 10, 50, 100 and 200 as `after=<n> peak_resident_bytes=<bytes>`.
+  The memory sink of `DevWeb` (Task 1) keeps each asset of the session, also one that no module imports any more. To measure it, each change also writes `app/u8-<n>.png` (64 bytes, the counter in them) and makes `app/index.tsx` import that file in place of the one before; add to `DevWeb` the hidden `fn sink_size(&self) -> (usize, usize)` (the count of files and of bytes) and print `sink_files=<n> sink_bytes=<bytes>` on the same five lines. If `sink_files` grows with the count of tasks: record it in the facts file, and Task 12 gives `take_task` the rule "the sink keeps only the assets of the modules of the current graph" (a test: an asset whose import was removed is not in `DevOutput::files` after the next task).
 - [ ] **Step 2: Run.** `$BURI cargo test --release -p ferrobase --test dev_numbers -- --ignored --nocapture u8_`.
 - [ ] **Step 3: Facts file.** Record the five numbers and the growth for each task between 100 and 200. No stop. If the growth between task 100 and task 200 is more than the growth between task 10 and task 100 for each task (it does not level off): record "Refuted", and Task 23 adds the rule "a new engine after 500 tasks" to the loop (the constant `ENGINE_TASK_LIMIT: usize = 500` in `session.rs`, with the test `the_engine_is_made_again_after_its_task_limit` that sets the limit to 3 through `SessionOptions`).
 - [ ] **Step 4: Commit.** `git commit -m "Dev: fact U8, the resident size after 200 changes"`.
@@ -310,7 +320,7 @@ The fixture (`e2e/fixture-dev`): `app/_layout.tsx` is the layout of `tests/fixtu
 
 **Files:**
 - Create: `crates/ferrobase/src/dev/mod.rs`, `crates/ferrobase/src/dev/change.rs`, `crates/ferrobase/src/dev/watcher.rs`, `crates/ferrobase/tests/dev_watcher.rs`
-- Modify: `crates/ferrobase/Cargo.toml` (`rolldown_fs_watcher.workspace = true`, `rolldown_common.workspace = true`, `rolldown_utils.workspace = true`), `crates/ferrobase/src/lib.rs` (`pub mod dev;`), `.github/workflows/ci.yml`, the facts file, spec 22
+- Modify: `Cargo.toml` (`rolldown_fs_watcher = "=1.3.2"` in `[workspace.dependencies]`: Task 1 left it out, because Cargo warns about a workspace dependency that no crate uses), `crates/ferrobase/Cargo.toml` (`rolldown_fs_watcher.workspace = true`, `rolldown_common.workspace = true`, `rolldown_utils.workspace = true`), `crates/ferrobase/src/lib.rs` (`pub mod dev;`), `.github/workflows/ci.yml`, the facts file, spec 22
 
 **Interfaces:**
 - Consumes: `rolldown_fs_watcher-1.3.2`: `FsWatcher::new<F: FsEventHandler>(event_handler: F, config: &FsWatcherConfig) -> BuildResult<Self>` (`watcher.rs:23`), `watch_paths<P: AsRef<Path>>(&mut self, paths: impl IntoIterator<Item = P>, is_wanted: impl FnMut(&Path) -> bool) -> BuildResult<()>` (:36), `trait FsEventHandler: Send + 'static { fn handle_events(&mut self, events: Vec<FsEvent>); }` (`event.rs:17`), `FsEvent { path: PathBuf, kind: WatcherChangeKind }`, `FsWatcherConfig { enabled, debounce_delay, poll_interval, compare_contents_for_polling, debounce_tick_rate, use_polling, use_debounce, ignored: Option<Vec<StringOrRegex>>, cwd }` (`config.rs:10`); `rolldown_utils::pattern_filter::StringOrRegex`; `ferrobase_build::dev::{ChangeKind, FileChange}`.
@@ -405,14 +415,16 @@ impl Database {
 
 In stage 1 the session never sends an `update` with a `js` part: `SessionOptions::fast_refresh` is `false` until Task 30, so rule 5 of spec 10 turns each patch into `reload`.
 
-### Task 11: The dev mode of the build: env files, defines, the memory sink, `Build::WebDev`
+### Task 11: The dev mode of the build: env files, defines, `Build::WebDev`
+
+The memory sink is not part of this task: Task 1 made it (`AssetSink::memory()`, `AssetSink::files()`, the unit test `a_memory_sink_keeps_the_bytes_and_writes_no_file`), and `DevWeb` uses it. Do not create it again.
 
 **Files:**
-- Modify: `crates/ferrobase-build/src/env.rs`, `assets.rs`, `react_compiler.rs`, `react_compiler/cache.rs`, `web.rs`, `native/mod.rs` (the callers of `PublicEnv::load` and `client_defines`), `dev.rs`
-- Test: unit tests in `env.rs`, `assets.rs`, `react_compiler.rs`
+- Modify: `crates/ferrobase-build/src/env.rs`, `react_compiler.rs`, `react_compiler/cache.rs`, `web.rs`, `native/mod.rs` (the callers of `PublicEnv::load` and `client_defines`), `dev.rs`
+- Test: unit tests in `env.rs`, `react_compiler.rs`
 
 **Interfaces:**
-- Consumes: `PublicEnv::load(app: &Path, process: &BuildEnv) -> Result<Self, BuildError>` (`env.rs:209`), `client_defines(target: ClientTarget, app_name: &str, public: &PublicEnv) -> Vec<(String, String)>` (:315), `AssetSink::{new, emit, emit_bytes, emit_named}` (`assets.rs:64-98`), `react_compiler::Build::{Web, Native}` (:743), `cache::STEP_VERSION`.
+- Consumes: `PublicEnv::load(app: &Path, process: &BuildEnv) -> Result<Self, BuildError>` (`env.rs:209`), `client_defines(target: ClientTarget, app_name: &str, public: &PublicEnv) -> Vec<(String, String)>` (:315), `react_compiler::Build::{Web, Native}` (:743), `cache::STEP_VERSION`.
 - Produces:
 
 ```rust
@@ -421,13 +433,6 @@ In stage 1 the session never sends an `update` with a `js` part: `SessionOptions
 pub(crate) enum EnvMode { Production, Development }
 impl PublicEnv { pub(crate) fn load(app: &Path, process: &BuildEnv, mode: EnvMode) -> Result<Self, BuildError>; }
 pub(crate) fn client_defines(target: ClientTarget, app_name: &str, public: &PublicEnv, mode: EnvMode) -> Vec<(String, String)>;
-// assets.rs
-impl AssetSink {
-    /// A sink that keeps each file in memory and writes nothing.
-    pub(crate) fn memory() -> Self;
-    /// The files of a memory sink that were added since the last call, by `assets/<name>`.
-    pub(crate) fn take(&self) -> BTreeMap<String, Vec<u8>>;
-}
 // react_compiler.rs
 pub(crate) enum Build { Web, Native, /** The web build of dev mode: the options of `Web`. */ WebDev }
 ```
@@ -436,12 +441,11 @@ pub(crate) enum Build { Web, Native, /** The web build of dev mode: the options 
   - `env.rs`, `the_development_files_are_read_and_a_later_file_wins`: files `.env` (`FERROBASE_PUBLIC_A=1`, `FERROBASE_PUBLIC_B=1`), `.env.development` (`B=2`, `C=2` with the prefix), `.env.local` (`C=3`), `.env.development.local` (`A=4`), `.env.production` (`FERROBASE_PUBLIC_D=9`): `Development` gives `A=4, B=2, C=3` and no `D`; the process environment `FERROBASE_PUBLIC_B=7` wins over each file; `Production` gives `A=1, B=1, D=9` (as today).
   - `a_secret_of_env_local_is_not_defined`: `.env.local` with `SECRET=abc123xyz` and `FERROBASE_PUBLIC_X=1`; no value of `client_defines(Web, "app", &public, Development)` holds `abc123xyz`.
   - `the_development_defines_have_the_mode`: `process.env.NODE_ENV` and `import.meta.env.MODE` are `"development"`, `__DEV__` and `import.meta.env.DEV` are `true`, `import.meta.env.PROD` is `false`; with `Production` the five values are those of today (the existing test `the_defines_are_sorted_and_hold_only_the_allow_list_and_the_public_values` still passes with `EnvMode::Production`).
-  - `assets.rs`, `a_memory_sink_writes_no_file_and_gives_each_file_once`: `emit` of a file gives the hashed name; `take()` has `assets/<name>` with the bytes; a second `take()` is empty; a second `emit` of the same file adds nothing; no directory `assets` exists anywhere below the temporary directory.
   - `react_compiler.rs`, `the_dev_build_has_the_options_and_the_key_of_the_web_build`: `Build::WebDev.options() == Build::Web.options()`, `key_text` equal, `worklet_directives()` false.
-- [ ] **Step 2: Run; expect the compile errors.** `$BURI cargo test -p ferrobase-build --lib env:: assets:: react_compiler::`.
-- [ ] **Step 3: Implement.** `ENV_FILES` becomes a function of the mode: production `[".env.production", ".env"]` (first wins, as now); development reads `.env`, `.env.development`, `.env.local`, `.env.development.local` in this order and a later file replaces the value of an earlier one; the process environment wins in both. `client_defines`: the five fixed values and `NODE_ENV` of `one_client_env` follow the mode. `AssetSink` gets `enum Target { Dir(PathBuf), Memory(Mutex<BTreeMap<String, Vec<u8>>>) }`. `web.rs`: `Mode::Dev` uses `EnvMode::Development`, `AssetSink::memory()` and `Build::WebDev`; `dev.rs` adds `sink.take()` to `DevOutput::files` in `take_task`. The test that records the hash of the step's files fails and names the new hash: add 1 to `STEP_VERSION` in `react_compiler/cache.rs` and record the hash as its failure text says.
+- [ ] **Step 2: Run; expect the compile errors.** `$BURI cargo test -p ferrobase-build --lib env:: react_compiler::`.
+- [ ] **Step 3: Implement.** `ENV_FILES` becomes a function of the mode: production `[".env.production", ".env"]` (first wins, as now); development reads `.env`, `.env.development`, `.env.local`, `.env.development.local` in this order and a later file replaces the value of an earlier one; the process environment wins in both. `client_defines`: the five fixed values and `NODE_ENV` of `one_client_env` follow the mode. `web.rs`: `Mode::Dev` uses `EnvMode::Development` and `Build::WebDev` (it uses `AssetSink::memory()` since Task 1). The test that records the hash of the step's files fails and names the new hash: add 1 to `STEP_VERSION` in `react_compiler/cache.rs` and record the hash as its failure text says.
 - [ ] **Step 4: Run.** `$BURI cargo test -p ferrobase-build`. Expected: all pass; `dev_facts` `u4_the_first_build_has_the_entry_the_css_stub_and_an_asset` still finds its `assets/logo-` key.
-- [ ] **Step 5: All checks, then commit.** `git commit -m "Build: the env files, the defines and the asset sink of dev mode"`.
+- [ ] **Step 5: All checks, then commit.** `git commit -m "Build: the env files and the defines of dev mode"`.
 
 ### Task 12: `DevWeb`, the engine of the product
 
@@ -1383,7 +1387,7 @@ Read before Task 1. Each row was checked in the text of this plan. "Ruling" is t
 | 5, 8, 26 | `dev_numbers.rs` in two crates | Task 5: `ferrobase-build`; Task 8: `ferrobase`; Task 26 runs both in CI | None: two files, two commands. |
 | 10, 19 | `origin_allowed` | Task 10 makes it public; `guard.rs` calls it for the Origin and, with `http://` before it, for the Host | None. |
 | 10, 20, 24 | `Hub::close_all`, `Database::shutdown`, `upgrade_on` | `Backend::stop` calls the first two; the session's `/ws` route calls the third | Conflict: the hub and a late query can still hold an `Arc<Database>` after the stop. Ruling: `shutdown` does not need the last `Arc`; a late read on the old handle is correct. |
-| 11, 13 | `AssetSink::memory` | `DevStyles::run` gives `bundle_css` a memory sink and takes its files | None. |
+| 1, 13 | `AssetSink::memory` | `DevStyles::run` gives `bundle_css` a memory sink and takes its files | None. |
 | 12, 18 | `Task::react_compiler` and the event | The task has a `ReactCompilerReport`; the event has `CompilerCounts` | Conflict: the whole report in each event line would print each skipped function for each save. Ruling: `CompilerCounts: From<&ReactCompilerReport>` with seven fields. |
 | 12, 23 | `PageChange` | The session uses it for the action when no page is connected | Conflict (names): the first draft named the type `Change` and the field `change`, beside `DevWeb::change` and `FileChange`. Ruling: `PageChange` and `Task::page_change`. |
 | 13, 16, 23 | `DevStylesheet::read`, `scan_dirs` → `Layout::style_read`, `scan_dirs` | The session copies them after each good styles step | None. |
