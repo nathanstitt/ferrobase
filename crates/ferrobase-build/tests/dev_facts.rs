@@ -4,13 +4,16 @@
 //! U4: the web plugin of the product runs under the dev engine of `rolldown_dev`: the virtual entry, the CSS stub
 //! modules, the assets, the env report of each task, and one run with shims in which a missing export of app code is
 //! still an error.
+//!
+//! U3: `dev_mode.lazy` works with the web plugin and One's route table: the entry holds no route code, and each
+//! route is a lazy compile for one client, judged by the same rules as the rest of the build.
 #[path = "support/generate_app.rs"]
 mod generate_app;
 
 use std::path::{Path, PathBuf};
 
 use ferrobase_build::Diagnostic;
-use ferrobase_build::dev::{ChangeKind, ClientUpdate, DevOptions, DevOutput, DevWeb, FileChange, Task};
+use ferrobase_build::dev::{ChangeKind, ClientUpdate, DevOptions, DevOutput, DevWeb, FileChange, LazyChunk, LazyError, Task};
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
@@ -123,6 +126,13 @@ fn home_page(app: &App, marker: &str) -> String {
     app.read("app/index.tsx").replace("MARKER_HOME_PAGE", marker)
 }
 
+/// What a page does when it opens the route `file`: it asks for the lazy chunk and runs it. The chunk must build.
+async fn visit(dev: &DevWeb, app: &App, file: &str, client: &str) -> LazyChunk {
+    let lazy = chunk(dev.lazy(&id_of(app, file), client).await);
+    dev.delivered(&lazy.file).await;
+    lazy
+}
+
 #[tokio::test]
 async fn u4_the_first_build_has_the_entry_the_css_stub_and_an_asset() {
     let app = App::new();
@@ -130,15 +140,14 @@ async fn u4_the_first_build_has_the_entry_the_css_stub_and_an_asset() {
     let (dev, first) = start(&app).await;
     let built = output(&first);
     assert_eq!(built.entry, "assets/entry.js");
-    // Each chunk has its served map. The entry chunk holds only the virtual entry, which has no source, so Rolldown
-    // gives it no map.
-    assert!(built.files.contains_key("assets/chunk-app.js.map"), "{:?}", built.files.keys().collect::<Vec<_>>());
-    assert!(text(built, "assets/chunk-app.js").contains("MARKER_HOME_PAGE"));
     let entry = text(built, "assets/entry.js");
     // The virtual entry: One's route table, in a dev chunk where each module registers itself.
     assert!(entry.contains("\"/app/notes/[id].tsx\""), "the entry must hold the route table");
     assert!(entry.contains("registerModule("), "the entry must be a dev chunk");
     assert!(built.css_files.is_empty(), "{:?}", built.css_files);
+    // The routes are lazy (U3): a page asks for the two routes that it shows.
+    visit(&dev, &app, "app/_layout.tsx", "c1").await;
+    visit(&dev, &app, "app/index.tsx", "c1").await;
 
     let css = app.write("app/global.css", ".u4 { color: red }\n");
     let layout = app.write("app/_layout.tsx", format!("import './global.css'\n{}", app.read("app/_layout.tsx")));
@@ -162,6 +171,7 @@ async fn u4_r3_a_changed_file_gives_a_patch_and_the_output() {
     let app = App::new();
     let (dev, _) = start(&app).await;
     dev.register_client("c1").await;
+    visit(&dev, &app, "app/index.tsx", "c1").await;
     let index = app.write("app/index.tsx", home_page(&app, "U4_CHANGED"));
     let task = dev.change(&[update(index)]).await;
     output(&task);
@@ -178,10 +188,13 @@ async fn u4_r4_the_same_bytes_give_noop() {
     let app = App::new();
     let (dev, _) = start(&app).await;
     dev.register_client("c1").await;
+    visit(&dev, &app, "app/index.tsx", "c1").await;
     let changed = home_page(&app, "U4_CHANGED");
     let index = app.write("app/index.tsx", &changed);
     let task = dev.change(&[update(index.clone())]).await;
-    assert!(matches!(task.updates.as_slice(), [ClientUpdate::Patch { .. }]), "{:#?}", task.updates);
+    let [ClientUpdate::Patch { patch, .. }] = task.updates.as_slice() else { panic!("one patch: {:#?}", task.updates) };
+    // The page ran the patch. (A patch that the page did not report is carried again by the next task.)
+    dev.delivered(&patch.file).await;
     app.write("app/index.tsx", &changed);
     let task = dev.change(&[update(index)]).await;
     output(&task);
@@ -194,6 +207,7 @@ async fn u4_r5_a_syntax_error_then_the_fix() {
     let app = App::new();
     let (dev, _) = start(&app).await;
     dev.register_client("c1").await;
+    visit(&dev, &app, "app/index.tsx", "c1").await;
     let index = app.write("app/index.tsx", home_page(&app, "U4_CHANGED"));
     let task = dev.change(&[update(index.clone())]).await;
     assert!(matches!(task.updates.as_slice(), [ClientUpdate::Patch { patch, .. }] if patch.seq == 1), "{:#?}", task.updates);
@@ -243,7 +257,8 @@ async fn u4_a_missing_export_of_a_dependency_is_shimmed_and_one_of_app_code_is_a
     app.write("app/index.tsx", format!("import {{ value }} from 'thirdparty'\n{}export const third = value\n", app.read("app/index.tsx")));
     let (dev, first) = start(&app).await;
     output(&first);
-    assert!(first.warnings.iter().any(|w| w.code == "missing_export" && w.message.contains("notThere")), "{:#?}", first.warnings);
+    let home = visit(&dev, &app, "app/index.tsx", "c1").await;
+    assert!(home.warnings.iter().any(|w| w.code == "missing_export" && w.message.contains("notThere")), "{:#?}", home.warnings);
 
     let y = app.write("lib/y.ts", "export const yes = 1\n");
     let x = app.write("lib/x.ts", "import { nope } from './y'\nexport const x = nope\n");
@@ -277,12 +292,18 @@ async fn production(app: &App) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
     }
 }
 
-/// The diagnostics of the first task of the dev build of `app`, as `production` gives them.
+/// The diagnostics of the dev build of `app` when a page opens the home page (the routes are lazy, U3), as
+/// `production` gives them. The first task must build: it reads no route.
 async fn development(app: &App) -> (Vec<Diagnostic>, Vec<Diagnostic>) {
     let (dev, task) = start(app).await;
+    output(&task);
+    let lazy = dev.lazy(&id_of(app, "app/index.tsx"), "c1").await;
     dev.close().await.unwrap();
-    let errors = task.build.as_ref().err().map_or_else(Vec::new, |errors| of_exports(errors));
-    (errors, of_exports(&task.warnings))
+    match lazy {
+        Ok(chunk) => (Vec::new(), of_exports(&chunk.warnings)),
+        Err(LazyError::Failed(errors)) => (of_exports(&errors), Vec::new()),
+        Err(LazyError::Unknown) => panic!("the home page is a lazy route"),
+    }
 }
 
 fn of_exports(found: &[Diagnostic]) -> Vec<Diagnostic> {
@@ -411,7 +432,8 @@ async fn u4_a_name_missing_behind_export_star_is_an_error_at_the_importer() {
 }
 
 /// Starts the dev build of an app whose home page uses `nope` of `lib/x.ts`, which `lib/y.ts` does not export, and
-/// registers the client `c1`. The first task fails with the error in `lib/x.ts`.
+/// registers the client `c1`, which opens the home page. The lazy compile fails with the error in `lib/x.ts`, and the
+/// next task too: the route is in the graph now.
 async fn with_a_missing_export(app: &App) -> DevWeb {
     with_modules(
         app,
@@ -420,40 +442,40 @@ async fn with_a_missing_export(app: &App) -> DevWeb {
         "x",
     );
     let (dev, first) = start(app).await;
-    assert_eq!(errors(&first).iter().map(|e| e.file.as_deref()).collect::<Vec<_>>(), [Some("lib/x.ts")]);
+    output(&first);
     dev.register_client("c1").await;
+    let errors = failed(dev.lazy(&id_of(app, "app/index.tsx"), "c1").await);
+    assert_eq!(errors.iter().map(|e| e.file.as_deref()).collect::<Vec<_>>(), [Some("lib/x.ts")]);
+    let task = dev.change(&[update(app.root.join("app/_layout.tsx"))]).await;
+    assert_eq!(self::errors(&task).iter().map(|e| e.file.as_deref()).collect::<Vec<_>>(), [Some("lib/x.ts")]);
     dev
 }
 
+/// After a fix, the task builds with no missing export, and the page that got the error asks for the route again
+/// and gets the fixed code.
 #[tokio::test]
-async fn u4_the_importer_fixed_gives_no_error_and_an_update() {
+async fn u4_the_importer_fixed_gives_no_error_and_the_fixed_route() {
     let app = App::new();
     let dev = with_a_missing_export(&app).await;
     let x = app.write("lib/x.ts", "import { yes } from './y'\nexport const x = yes + 'U4_IMPORTER_FIXED'\n");
     let task = dev.change(&[update(x)]).await;
     output(&task);
     assert!(task.warnings.iter().all(|w| w.code != "missing_export"), "{:#?}", task.warnings);
-    assert!(
-        matches!(task.updates.as_slice(), [ClientUpdate::Patch { patch, .. }] if patch.code.contains("U4_IMPORTER_FIXED")),
-        "{:#?}",
-        task.updates
-    );
+    let home = visit(&dev, &app, "app/index.tsx", "c1").await;
+    assert!(home.code.contains("U4_IMPORTER_FIXED"), "{}", home.code);
     dev.close().await.unwrap();
 }
 
 #[tokio::test]
-async fn u4_the_exporter_fixed_gives_no_error_and_an_update() {
+async fn u4_the_exporter_fixed_gives_no_error_and_the_fixed_route() {
     let app = App::new();
     let dev = with_a_missing_export(&app).await;
     let y = app.write("lib/y.ts", "export const yes = 1\nexport const nope = 'U4_EXPORTER_FIXED'\n");
     let task = dev.change(&[update(y)]).await;
     output(&task);
     assert!(task.warnings.iter().all(|w| w.code != "missing_export"), "{:#?}", task.warnings);
-    assert!(
-        matches!(task.updates.as_slice(), [ClientUpdate::Patch { patch, .. }] if patch.code.contains("U4_EXPORTER_FIXED")),
-        "{:#?}",
-        task.updates
-    );
+    let home = visit(&dev, &app, "app/index.tsx", "c1").await;
+    assert!(home.code.contains("U4_EXPORTER_FIXED"), "{}", home.code);
     dev.close().await.unwrap();
 }
 
@@ -471,6 +493,10 @@ async fn u4_the_parses_of_a_missing_export_in_the_app_of_300_routes() {
     let module = text.lines().find_map(|line| line.strip_prefix("import { m").and_then(|rest| rest.get(..2))).unwrap().to_string();
     let (dev, first) = DevWeb::start(&root, DevOptions::default()).await.unwrap();
     output(&first);
+    // The routes are lazy (U3): a page that opened each route gives the graph of the whole app, the case of most cost.
+    for id in dev.lazy_ids() {
+        chunk(dev.lazy(&id, "c1").await);
+    }
     let before = dev.importer_parses();
     std::fs::write(&page, format!("import {{ u4Missing }} from '../../../lib/m{module}'\n{text}export const u4 = u4Missing\n")).unwrap();
     let task = dev.change(&[update(page.clone())]).await;
@@ -524,5 +550,207 @@ async fn u4_a_full_build_in_the_same_engine_reads_a_new_route() {
     );
     let task = dev.full_build().await.unwrap();
     assert!(text(output(&task), "assets/entry.js").contains("\"/app/extra.tsx\""), "the full build must read the new route");
+    dev.close().await.unwrap();
+}
+
+/// The marker text of each route file of `tests/fixture-routes` (a copy of the constant of `tests/facts.rs`).
+const ROUTE_MARKERS: [&str; 5] =
+    ["MARKER_ROOT_LAYOUT", "MARKER_HOME_PAGE", "MARKER_NOTES_LAYOUT", "MARKER_NOTES_INDEX", "MARKER_NOTE_PAGE"];
+
+/// The proxy id of the lazy route `file` (relative to the app).
+fn id_of(app: &App, file: &str) -> String {
+    format!("{}/{file}?rolldown-lazy=1", app.root.display())
+}
+
+fn chunk(result: Result<LazyChunk, LazyError>) -> LazyChunk {
+    match result {
+        Ok(chunk) => chunk,
+        Err(error) => panic!("the lazy compile failed: {error:#?}"),
+    }
+}
+
+fn failed(result: Result<LazyChunk, LazyError>) -> Vec<Diagnostic> {
+    match result {
+        Ok(chunk) => panic!("the lazy compile built; it must fail. Its warnings: {:#?}", chunk.warnings),
+        Err(LazyError::Failed(errors)) => errors,
+        Err(LazyError::Unknown) => panic!("the id is unknown; the compile must fail"),
+    }
+}
+
+#[tokio::test]
+async fn u3_the_entry_has_no_route_code_and_asks_for_it() {
+    let app = App::new();
+    let (dev, first) = start(&app).await;
+    let built = output(&first);
+    for (name, bytes) in &built.files {
+        let code = String::from_utf8_lossy(bytes);
+        for marker in ROUTE_MARKERS {
+            assert!(!code.contains(marker), "{name} has the code of {marker}: the routes must be lazy");
+        }
+    }
+    assert!(text(built, "assets/entry.js").contains("requestLazy("), "the entry must ask for each route");
+    // A proxy module is Rolldown's own template, not a module of the app: the plugin's `transform` hook skips it.
+    assert!(first.transformed.iter().all(|m| !m.contains("rolldown-lazy")), "{:#?}", first.transformed);
+    dev.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn u3_a_lazy_route_is_factories_for_one_client() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    let lazy = chunk(dev.lazy(&id_of(&app, "app/notes/[id].tsx"), "c1").await);
+    assert!(lazy.code.contains("MARKER_NOTE_PAGE"), "{}", lazy.code);
+    assert!(lazy.code.contains("registerFactory("), "{}", lazy.code);
+    assert!(lazy.file.starts_with("lazy_compile_"), "{}", lazy.file);
+    assert!(lazy.map.as_deref().is_some_and(|map| map.contains("app/notes/[id].tsx")), "{:?}", lazy.map);
+    let ids = dev.lazy_ids();
+    let scan = ferrobase_build::scan_routes(&app.root).unwrap();
+    let mut files: Vec<String> =
+        scan.routes.iter().flat_map(|r| std::iter::once(&r.file).chain(&r.fallback)).map(|f| id_of(&app, &f.to_string_lossy())).collect();
+    files.sort();
+    files.dedup();
+    assert_eq!(ids, files);
+    assert!(ids.iter().all(|id| id.ends_with("?rolldown-lazy=1")));
+    dev.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn u3_an_unknown_id_is_refused_and_no_file_is_read() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    assert!(matches!(dev.lazy("/etc/passwd?rolldown-lazy=1", "c1").await, Err(LazyError::Unknown)));
+    assert!(matches!(dev.lazy(&id_of(&app, "package.json"), "c1").await, Err(LazyError::Unknown)));
+    // A module of the app that is no route, and a route with no query, are no lazy routes either.
+    assert!(matches!(dev.lazy(&id_of(&app, "lib/shared.tsx"), "c1").await, Err(LazyError::Unknown)));
+    assert!(matches!(dev.lazy(&format!("{}/app/index.tsx", app.root.display()), "c1").await, Err(LazyError::Unknown)));
+    let index = app.write("app/index.tsx", home_page(&app, "U3_CHANGED"));
+    let task = dev.change(&[update(index)]).await;
+    output(&task);
+    assert!(task.transformed.iter().all(|m| m != "package.json" && m != "lib/shared.tsx"), "{:#?}", task.transformed);
+    dev.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn u3_a_json_and_a_text_import_work_in_a_lazy_chunk() {
+    let app = App::new();
+    app.write("lib/data.json", "{\"u3\":\"U3_JSON\",\"not-a-name\":2}\n");
+    app.write("lib/note.txt", "U3_TEXT\n");
+    app.write(
+        "app/data.tsx",
+        "import data, { u3 } from '../lib/data.json'\nimport note from '../lib/note.txt'\n\nexport default function Data() {\n    return [data, u3, note]\n}\n",
+    );
+    let (dev, first) = start(&app).await;
+    output(&first);
+    let lazy = chunk(dev.lazy(&id_of(&app, "app/data.tsx"), "c1").await);
+    assert!(lazy.code.contains("U3_JSON"), "{}", lazy.code);
+    assert!(lazy.code.contains("U3_TEXT"), "{}", lazy.code);
+    // A named import of a key is no missing export, as in the production build.
+    assert!(lazy.warnings.iter().all(|w| w.code != "missing_export"), "{:#?}", lazy.warnings);
+    dev.close().await.unwrap();
+}
+
+/// The CSS of a route is read when a page asks for the route: the first build has no stylesheet, the output of the
+/// lazy compile has it.
+#[tokio::test]
+async fn u3_the_css_of_a_lazy_route_is_in_the_output_of_its_compile() {
+    let app = App::new();
+    let css = app.write("app/global.css", ".u3 { color: red }\n");
+    app.write("app/_layout.tsx", format!("import './global.css'\n{}", app.read("app/_layout.tsx")));
+    let (dev, first) = start(&app).await;
+    assert_eq!(output(&first).css_files, Vec::<PathBuf>::new());
+    let layout = chunk(dev.lazy(&id_of(&app, "app/_layout.tsx"), "c1").await);
+    assert_eq!(layout.output.css_files, vec![css]);
+    dev.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn u3_a_changed_route_file_that_no_client_ran_is_in_the_next_lazy_chunk() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    let notes = app.write("app/notes/index.tsx", app.read("app/notes/index.tsx").replace("MARKER_NOTES_INDEX", "U3_CHANGED"));
+    let task = dev.change(&[update(notes)]).await;
+    output(&task);
+    let lazy = chunk(dev.lazy(&id_of(&app, "app/notes/index.tsx"), "c1").await);
+    assert!(lazy.code.contains("U3_CHANGED"), "{}", lazy.code);
+    assert!(!lazy.code.contains("MARKER_NOTES_INDEX"), "{}", lazy.code);
+    dev.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn u3_the_read_rule_judges_a_lazy_compile() {
+    let app = App::new();
+    app.write(".env", "U3_SECRET=1\n");
+    app.write("app/secret.tsx", "import secret from '../.env'\n\nexport default function Secret() {\n    return secret\n}\n");
+    let (dev, first) = start(&app).await;
+    output(&first);
+    let errors = failed(dev.lazy(&id_of(&app, "app/secret.tsx"), "c1").await);
+    assert!(errors.iter().any(|e| e.code == "file_refused"), "{errors:#?}");
+    assert!(errors.iter().all(|e| !e.message.contains(&app.root.display().to_string())), "no absolute path: {errors:#?}");
+    dev.close().await.unwrap();
+}
+
+/// Rule D35 for a lazy compile: the compile itself links nothing, so the missing export is found in the rebuild that
+/// follows it, and `lazy` gives the error of `ferrobase build` at the importer.
+#[tokio::test]
+async fn u3_a_missing_export_in_a_lazy_route_is_the_error_of_production() {
+    let app = App::new();
+    app.write("lib/y.ts", "export const yes = 1\n");
+    app.write("lib/x.ts", "import { nope } from './y'\nexport const x = nope\n");
+    app.write(
+        "app/notes/index.tsx",
+        format!("import {{ x }} from '../../lib/x'\n{}export const value = x\n", app.read("app/notes/index.tsx")),
+    );
+    let (production_errors, _) = production(&app).await;
+    assert_eq!(production_errors.len(), 1, "{production_errors:#?}");
+    let (dev, first) = start(&app).await;
+    // No page asked for the route: the first build does not read it.
+    output(&first);
+    let errors = failed(dev.lazy(&id_of(&app, "app/notes/index.tsx"), "c1").await);
+    assert_eq!(of_exports(&errors), production_errors);
+    dev.close().await.unwrap();
+}
+
+/// The time of `lazy` in the app of 300 routes: the compile, and the rebuild that it waits for (rule D35). The first
+/// route, then the 300th after the other 299. Printed, not asserted.
+#[tokio::test]
+#[ignore = "a measurement: run with --ignored --nocapture"]
+async fn u3_the_time_of_a_lazy_route_in_the_app_of_300_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    generate_app::generate_app(&root, &generate_app::Spec { routes: 300, seed: 1 }).unwrap();
+    generate_app::link_node_modules(&root, &repo()).unwrap();
+    let started = std::time::Instant::now();
+    let (dev, first) = DevWeb::start(&root, DevOptions::default()).await.unwrap();
+    output(&first);
+    let start_ms = started.elapsed().as_millis();
+    let ids = dev.lazy_ids();
+    let mut times = Vec::new();
+    for id in &ids {
+        let started = std::time::Instant::now();
+        chunk(dev.lazy(id, "c1").await);
+        times.push(started.elapsed().as_millis());
+    }
+    let total: u128 = times.iter().sum();
+    println!(
+        "u3_lazy: routes={} start_ms={start_ms} first_ms={} last_ms={} total_ms={total}",
+        ids.len(),
+        times.first().copied().unwrap_or_default(),
+        times.last().copied().unwrap_or_default()
+    );
+    dev.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn u3_a_missing_export_of_a_dependency_in_a_lazy_route_is_the_warning_of_production() {
+    let app = App::new().with_thirdparty();
+    app.write(
+        "app/notes/index.tsx",
+        format!("import {{ value }} from 'thirdparty'\n{}export const third = value\n", app.read("app/notes/index.tsx")),
+    );
+    let (_, production_warnings) = production(&app).await;
+    assert_eq!(production_warnings.len(), 1, "{production_warnings:#?}");
+    let (dev, _) = start(&app).await;
+    let lazy = chunk(dev.lazy(&id_of(&app, "app/notes/index.tsx"), "c1").await);
+    assert_eq!(of_exports(&lazy.warnings), production_warnings);
     dev.close().await.unwrap();
 }

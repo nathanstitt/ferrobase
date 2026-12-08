@@ -98,6 +98,21 @@ fn json_string(text: &str) -> String {
     serde_json::to_string(text).expect("a string always serializes")
 }
 
+/// The JSON text `text` as a JavaScript module, as Rolldown makes it in a production build: the value as the default
+/// export, and each non-empty key of an object as a named export (a string name when the key is no identifier).
+/// `JSON.parse` keeps a key such as `__proto__` an own property.
+fn json_module(text: &str) -> Result<String, serde_json::Error> {
+    let value: serde_json::Value = serde_json::from_str(text)?;
+    let mut code = format!("const json = JSON.parse({});\nexport default json;\n", json_string(&value.to_string()));
+    if let serde_json::Value::Object(map) = &value {
+        for (index, key) in map.keys().enumerate().filter(|(_, key)| !key.is_empty() && *key != "default") {
+            let key = json_string(key);
+            code.push_str(&format!("const key{index} = json[{key}];\nexport {{ key{index} as {key} }};\n"));
+        }
+    }
+    Ok(code)
+}
+
 /// `ONE_APP_NAME` is the `name` of `<app>/package.json`; without it, the fixed name `app`. The name of the app
 /// directory is not used: it differs from machine to machine, and the output must not.
 pub(crate) fn app_name(app: &Path) -> String {
@@ -482,6 +497,23 @@ impl Plugin for OneEntryPlugin {
                 ..Default::default()
             }));
         }
+        // Rolldown's own JSON and text modules are empty inside a lazy chunk (spec 9, fact R13), so dev mode loads
+        // them as JavaScript.
+        if matches!(self.mode, Mode::Dev { .. }) && !args.id.starts_with('\0') && query.is_empty() && matches!(ext.as_str(), "json" | "txt")
+        {
+            let name = display(&self.app, Path::new(file));
+            let text = std::fs::read_to_string(file).map_err(|error| anyhow::anyhow!("{name}: cannot read the file: {error}"))?;
+            let code = if ext == "json" {
+                json_module(&text).map_err(|error| anyhow::anyhow!("{name}: the file is not JSON: {error}"))?
+            } else {
+                format!("export default {}\n", json_string(&text))
+            };
+            return Ok(Some(HookLoadOutput {
+                code: code.into(),
+                module_type: Some(rolldown_common::ModuleType::Js),
+                ..Default::default()
+            }));
+        }
         if args.id != ENTRY_RESOLVED {
             return Ok(None);
         }
@@ -495,6 +527,10 @@ impl Plugin for OneEntryPlugin {
     /// AsyncLocalStorage) or uniwind's `config.js` suffix. The patches and the last two edits are for files of
     /// `node_modules`, which the compiler never reads. Rolldown removes TypeScript and JSX after this hook.
     async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
+        // The proxy of a lazy route is Rolldown's own template, no module of the app.
+        if rolldown_common::is_lazy_proxy(args.id) {
+            return Ok(None);
+        }
         self.transformed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(relative(&self.app, Path::new(args.id)));
         // The module is read again, so its imports are resolved again after this hook: the old ones may be gone.
         if matches!(self.mode, Mode::Dev { .. }) {
@@ -650,7 +686,7 @@ const DEV_RUNTIME: &str =
 /// instead of an error; see `build_web` for when it is on.
 ///
 /// In dev mode: shims always (the dev build reads the shims of app code as errors, see `crate::dev`), no minify,
-/// served source maps, fixed file names, Rolldown's dev mode with its runtime, and the incremental build. The output
+/// served source maps, fixed file names, Rolldown's dev mode with its runtime and lazy routes, and the incremental build. The output
 /// directory is a name only: the dev engine writes nothing.
 pub(crate) fn options(
     inputs: &BuildInputs<'_>,
@@ -671,7 +707,8 @@ pub(crate) fn options(
             dir: Some(inputs.app.join(".ferrobase-dev").join("assets").display().to_string()),
             experimental: Some(ExperimentalOptions {
                 incremental_build: Some(true),
-                dev_mode: Some(DevModeOptions { implement: Some(DEV_RUNTIME.to_string()), lazy: Some(false), ..Default::default() }),
+                // Each route file is a lazy compile for one page (spec 9, "Routes").
+                dev_mode: Some(DevModeOptions { implement: Some(DEV_RUNTIME.to_string()), lazy: Some(true), ..Default::default() }),
                 ..Default::default()
             }),
             ..production
@@ -827,12 +864,15 @@ pub(crate) struct RouteState {
     pub(crate) entry_code: String,
     /// The ids that the import order of the CSS starts from: the entry, then each route file in route order.
     pub(crate) roots: Vec<String>,
+    /// The files of the route table, relative to the app, sorted: the lazy routes of dev mode.
+    pub(crate) files: Vec<String>,
 }
 
 impl RouteState {
     /// The route table of the routes of `scan`, in the app `app`.
     pub(crate) fn of(app: &Path, scan: &RouteScan) -> Self {
         Self {
+            files: route_table_files(&scan.routes),
             entry_code: route_table_module(&scan.routes),
             roots: std::iter::once(ENTRY_RESOLVED.to_string())
                 .chain(

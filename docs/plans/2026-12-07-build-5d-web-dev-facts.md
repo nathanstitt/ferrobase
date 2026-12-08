@@ -23,8 +23,33 @@ Evidence:
   - `u4_a_missing_export_of_a_dependency_is_the_warning_of_production`: a warning at `node_modules/thirdparty/index.js`, equal to that of `ferrobase build`.
   - `u4_a_namespace_member_that_is_not_exported_is_the_warning_of_production`: `ns.absent` is the warning `import_is_undefined`, as `ferrobase build` gives it; no error.
   - `u4_a_type_only_import_of_a_missing_name_is_no_error`: `import type { T }` and `import { type U }`: nothing in both builds.
-  - `u4_two_importers_of_one_missing_name_are_two_errors`, `u4_a_name_missing_behind_export_star_is_an_error_at_the_importer`, `u4_the_importer_fixed_gives_no_error_and_an_update`, `u4_the_exporter_fixed_gives_no_error_and_an_update`.
+  - `u4_two_importers_of_one_missing_name_are_two_errors`, `u4_a_name_missing_behind_export_star_is_an_error_at_the_importer`, `u4_the_importer_fixed_gives_no_error_and_the_fixed_route`, `u4_the_exporter_fixed_gives_no_error_and_the_fixed_route`.
   - Unit tests of `dev::exports`: a shim of app code with no importer found is an error that names the exporter; a shim of library code with no importer found stays a warning.
 - Cost (`u4_the_parses_of_a_missing_export_in_the_app_of_300_routes`, a measurement): one missing name of `lib/m02.ts` in the app of 300 routes gives 34 parses in its first task (the 34 importers of the module), and 1 in a later task that changes the importer again (the cache holds the text of each module that it parsed).
+- Since Task 2 the routes are lazy (U3). The U4 tests open the routes that they read as a page does (`DevWeb::lazy`, then `DevWeb::delivered`), and the diagnostics of a route come from its lazy compile. The cost measurement opens each route first, so the graph is the whole app.
 
 Consequence: none for the later tasks. The plan records the corrections of Task 1 after its Step 6.
+
+## U3: lazy routes with the web plugin
+
+State: Proved.
+
+Evidence (`crates/ferrobase-build/tests/dev_facts.rs`, with `dev_mode.lazy: Some(true)`):
+
+- `u3_the_entry_has_no_route_code_and_asks_for_it`: no file of the first build holds the code of a route; the entry holds `requestLazy(`. The plugin's `transform` hook skips the proxy modules (Rolldown's template), so `transformed` holds no proxy id.
+- `u3_a_lazy_route_is_factories_for_one_client`: `lazy` for `app/notes/[id].tsx` gives `registerFactory(` with the route's code, the name `lazy_compile_<n>.js` and a map that names the route. `lazy_ids()` is one id for each route file, each with `?rolldown-lazy=1`.
+- `u3_an_unknown_id_is_refused_and_no_file_is_read`: `/etc/passwd?rolldown-lazy=1`, `<app>/package.json?rolldown-lazy=1`, a module that is no route, and a route id with no query give `LazyError::Unknown`; no later task transforms them.
+- `u3_a_json_and_a_text_import_work_in_a_lazy_chunk`: the plugin's `load` turns `.json` and `.txt` into JavaScript in dev mode; the chunk holds both texts, and a named import of a JSON key is no missing export (each key is a named export, as Rolldown makes it in production).
+- `u3_the_css_of_a_lazy_route_is_in_the_output_of_its_compile`: the first build has no CSS file; the output of the lazy compile of the layout has its CSS file.
+- `u3_a_changed_route_file_that_no_client_ran_is_in_the_next_lazy_chunk`: the change task builds, and the next lazy chunk has the new text.
+- `u3_the_read_rule_judges_a_lazy_compile`: a route that imports `../.env` gives `LazyError::Failed` with `file_refused`, and no absolute path.
+- `u3_a_missing_export_in_a_lazy_route_is_the_error_of_production` (rule D35): the first build is `Ok` (it reads no route); `lazy` gives the error of `ferrobase build` at the importer. The lazy compile links nothing (`rolldown-1.3.2/src/hmr/hmr_stage.rs:633`, `compile_lazy_entry`), so it gives no `SHIMMED_EXPORT`. After the compile, the engine queues a rebuild (`rolldown_dev-1.3.2/src/dev_engine.rs:447`, `notify_module_changed`; `bundle_coordinator.rs:148`). `DevWeb::lazy` waits for that rebuild (`ensure_latest_bundle_output`) and judges it as a task: its errors are the errors of the lazy compile, and its output and warnings are in `LazyChunk`.
+- `u3_a_missing_export_of_a_dependency_in_a_lazy_route_is_the_warning_of_production`: the warning of `ferrobase build`, in `LazyChunk::warnings`.
+- Engine behaviour that the tests show: a route file that changes enters the engine's graph in that task, also when no page asked for it (the incremental build loads each changed file). A patch that a page did not report as run (`delivered`) is carried again by the next task.
+- Cost (`u3_the_time_of_a_lazy_route_in_the_app_of_300_routes`, a measurement, release build on the Linux machine): start 806 ms; one `lazy` call (the compile and the rebuild that it waits for) 426 ms for the first route and 391 ms for the 334th; 121 s for all 334 route files. A debug build takes about 3 s for each call.
+
+Consequence (the corrections after Task 2 in the plan):
+
+- A route is not in the build until a page asks for it or its file changes: its errors, its CSS files and its assets come from `DevWeb::lazy`. Tasks 12, 13, 21 and 23 use `LazyChunk::output` and `LazyChunk::warnings`.
+- The observer client of Task 12 holds no route, so its update does not say what a page with a route gets.
+- Each first visit of a route waits for one rebuild of the app (about 0.4 s in the app of 300 routes).

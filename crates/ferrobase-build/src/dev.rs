@@ -11,6 +11,10 @@
 //! inside one engine). Rolldown then reports a missing export only as `SHIMMED_EXPORT`, with no importer; `exports`
 //! finds the importers and gives the diagnostics of `ferrobase build`, so a missing export of app code is the same
 //! error at the same place in both.
+//!
+//! The routes are lazy (`dev_mode.lazy`, fact U3): the first build reads no route file, and a page gets each route by
+//! [`DevWeb::lazy`], compiled for it. A route enters the engine's graph when a page first asks for it (or when its
+//! file changes), so its errors, its CSS files and its assets are known from then on.
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -18,7 +22,7 @@ use std::{
 };
 
 use rolldown::{BundlerConfig, plugin::__inner::Pluginable};
-use rolldown_common::{ClientHmrUpdate, HmrUpdate, Output, WatcherChangeKind};
+use rolldown_common::{ClientHmrUpdate, HmrUpdate, LAZY_PROXY_QUERY, Output, WatcherChangeKind};
 use rolldown_dev::{BundleOutput, DevEngine, DevWatchOptions, RebuildStrategy};
 use rolldown_error::{BatchedBuildDiagnostic, BuildDiagnostic, BuildResult};
 use rolldown_utils::indexmap::FxIndexMap;
@@ -140,6 +144,33 @@ pub struct Patch {
     pub changed_ids: Vec<String>,
 }
 
+/// A lazy route, compiled for one client: the modules that the client does not hold, as factories.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LazyChunk {
+    /// The file name of the chunk (`lazy_compile_<n>.js`).
+    pub file: String,
+    /// The code: `registerGraph` and `registerFactory` calls.
+    pub code: String,
+    /// The source map of the chunk.
+    pub map: Option<String>,
+    /// The file name of the source map.
+    pub map_file: Option<String>,
+    /// The output of the build that the compile changed: it holds the route's CSS files and assets, which no build
+    /// read before a page asked for the route.
+    pub output: DevOutput,
+    /// The warnings of that build (a missing export of a dependency, an env name).
+    pub warnings: Vec<Diagnostic>,
+}
+
+/// Why [`DevWeb::lazy`] gave no chunk.
+#[derive(Debug)]
+pub enum LazyError {
+    /// No lazy route of the build has this id.
+    Unknown,
+    /// The compile, or the build that it changed, failed with these errors.
+    Failed(Vec<Diagnostic>),
+}
+
 /// What the callbacks of the engine gave during one task.
 #[derive(Default)]
 struct Pending {
@@ -162,6 +193,9 @@ pub struct DevWeb {
     pending: Arc<Mutex<Pending>>,
     /// The importer search of the missing exports, and what it parsed.
     exports: Mutex<exports::Cache>,
+    /// Held by each call that runs a task and reads its results (`change`, `full_build`, `lazy`): the callbacks of
+    /// the engine write into one `pending`, so one call must not take the results of the task of another.
+    turn: tokio::sync::Mutex<()>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -241,7 +275,7 @@ impl DevWeb {
             },
         )
         .map_err(BuildError::Bundler)?;
-        let dev = DevWeb { engine, app, state, step, pending, exports: Mutex::default() };
+        let dev = DevWeb { engine, app, state, step, pending, exports: Mutex::default(), turn: tokio::sync::Mutex::default() };
         dev.engine.run().await.map_err(BuildError::Bundler)?;
         let mut task = dev.take_task();
         task.warnings.splice(0..0, scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
@@ -261,6 +295,7 @@ impl DevWeb {
                 (change.path.clone(), kind)
             })
             .collect();
+        let _turn = self.turn.lock().await;
         self.engine.ensure_task_with_changed_files(changed).await;
         self.take_task()
     }
@@ -272,12 +307,70 @@ impl DevWeb {
     /// A route error of `scan_routes`, and `BuildError::Bundler` when the engine is closed.
     pub async fn full_build(&self) -> Result<Task, BuildError> {
         let scan = scan_routes(&self.app)?;
+        let _turn = self.turn.lock().await;
         *lock(&self.state.routes) = RouteState::of(&self.app, &scan);
         self.engine.trigger_full_build().map_err(BuildError::Bundler)?;
         self.engine.wait_for_ongoing_bundle().await.map_err(BuildError::Bundler)?;
         let mut task = self.take_task();
         task.warnings.splice(0..0, scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
         Ok(task)
+    }
+
+    /// The lazy chunk of the proxy module `id` for the client `client`. Reads no file for an id that is no lazy route
+    /// of the build.
+    ///
+    /// The compile adds the route to the engine's graph and links nothing; the engine then rebuilds the app with the
+    /// route in it. This call waits for that build and judges it as a task: a missing export of the route is found
+    /// there (rule D35), and an error of that build is an error of the compile.
+    ///
+    /// # Errors
+    ///
+    /// `LazyError::Unknown` for an id that `lazy_ids` does not hold; `LazyError::Failed` with the errors of the
+    /// compile (the plugin's first, as in a task) or of the build that follows it.
+    pub async fn lazy(&self, id: &str, client: &str) -> Result<LazyChunk, LazyError> {
+        if !self.lazy_ids().iter().any(|known| known == id) {
+            return Err(LazyError::Unknown);
+        }
+        let _turn = self.turn.lock().await;
+        let compiled = match self.engine.compile_lazy_entry(id.to_string(), client.to_string()).await {
+            Ok(compiled) => compiled,
+            Err(error) => {
+                let errors = match self.state.take_error() {
+                    Some(error) => error.diagnostics(),
+                    None => dedup(error.into_vec().iter().map(|d| Diagnostic::from_rolldown(d, &self.app)).collect()),
+                };
+                // The compile ran no task: what the plugin found while it ran belongs to no later task.
+                let _ = self.take_task();
+                return Err(LazyError::Failed(errors));
+            }
+        };
+        if let Err(error) = self.engine.ensure_latest_bundle_output().await {
+            return Err(LazyError::Failed(error.into_vec().iter().map(|d| Diagnostic::from_rolldown(d, &self.app)).collect()));
+        }
+        let task = self.take_task();
+        match task.build {
+            Ok(output) => Ok(LazyChunk {
+                file: compiled.filename,
+                code: compiled.code,
+                map: compiled.sourcemap,
+                map_file: compiled.sourcemap_filename,
+                output,
+                warnings: task.warnings,
+            }),
+            Err(errors) => Err(LazyError::Failed(errors)),
+        }
+    }
+
+    /// The proxy ids that `lazy` accepts: one for each route file, sorted.
+    #[must_use]
+    pub fn lazy_ids(&self) -> Vec<String> {
+        lock(&self.state.routes).files.iter().map(|file| format!("{}{LAZY_PROXY_QUERY}", self.app.join(file).display())).collect()
+    }
+
+    /// Tells the engine that a page ran the patch or the lazy chunk `file`: its modules are then the page's, and a
+    /// later patch for the page carries them when they change.
+    pub async fn delivered(&self, file: &str) {
+        self.engine.notify_payload_delivered(file).await;
     }
 
     /// Registers the client `client`: the HMR stage of each later task gives it one update.
