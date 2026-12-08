@@ -22,3 +22,30 @@ Test file: `client/tests/queue-facts.test.ts`. The restore: `client/tests/restor
 | S1.11 | A mutation handler gets `original` (the row before, with `_version`), `modified` (the row after) and `changes` (only the changed field) for an update; for an insert `original` is `{}`. | Proved | `S1.11 a mutation handler gets original, modified and changes` | none |
 | S1.12 | A config key `utils: { ferrobase: ... }` is readable in a handler as `mutation.collection.utils.ferrobase`. | Proved | `S1.12 a config key utils.ferrobase is readable as mutation.collection.utils.ferrobase` | none (the `WeakMap` fallback is not needed) |
 | S1.13 | `createTransaction` with a mutation function over two collections calls it one time, with the mutations of both in the order of the calls. | Proved | `S1.13 createTransaction with a mutation function over two collections calls it one time with the mutations of both, in the order of the calls` | none |
+
+## Spike S2: IndexedDB in three browsers, and SQLite in Node (Task 2)
+
+Test files: `e2e/storage/facts.spec.ts` (config `e2e/playwright.storage.config.ts`; the page code is `client/tests/browser/storage-facts-entry.ts`, bundled and served by `e2e/storage/serve.ts`) and `client/tests/node-sqlite-facts.test.ts`. Run on Linux on 2026-12-07 with Playwright 1.65.1: 21 tests, 19 pass, 2 skipped (S2.4 runs in Chromium only).
+
+The engines are Playwright's builds on Linux: Chromium 159.0.8154.6 (headless shell), Firefox 159.0, WebKit 27.2. **Playwright's WebKit is not Safari**: the WebKit rows are a strong sign for Safari (the same IndexedDB code), not a proof. No row is proved for Safari on macOS or iOS, for Chrome on Android, or for a real browser profile with storage pressure. Each test has a new browser context (an empty origin); the test "the browser starts again" uses a profile on disk.
+
+| Id | Fact | Chromium | Firefox | WebKit | Evidence | Consequence |
+|---|---|---|---|---|---|---|
+| S2.1 (fact 17) | `autoIncrement` keys grow over two pages (two open connections) of one origin: calls A, B, A, B, B, A give keys that rise strictly in the order of the calls. | Proved | Proved | Proved | `auto-increment keys grow over two pages of one origin` | The order number is the key of `entries` (no counter record). |
+| S2.2 (fact 17) | A key is never given again: add 3, remove key 3, close both pages, a new page adds: its key is 4. Also after the browser stops and starts again with the same profile on disk. | Proved | Proved | Proved | `a key is never given again after its record is removed and the database is opened again`; `... and the browser starts again` | As S2.1. |
+| S2.3 (facts 13, 14) | A transaction opened with `durability: 'strict'` completes, its record is read in a new page, and the transaction reports `durability` `'strict'` (each engine knows the option). | Proved | Proved | Proved | `a strict transaction completes` | Whether the engine writes to the medium before `complete` cannot be seen by a test (fact 14 stays "documentation" for the flush). |
+| S2.4 (fact 13) | With a quota of 5 MiB (CDP `Storage.overrideQuotaForOrigin`), records of 1 MiB, each in its own transaction, are added until one transaction aborts with the error `QuotaExceededError` (an `abort` event of the transaction); the records before it stay (5 records). | Proved | Not tested (no quota control) | Not tested (no quota control) | `a full quota is an error event of the transaction, not a silent loss` | The adapter treats an `abort` of a write transaction as a failed `put`. |
+| S2.5 (fact 23) | `indexedDB.databases()` lists each database of the origin by name (exactly the two that the test made). | Proved | Proved | Proved | `indexedDB.databases lists each database of the origin by name` | No index database (`ferrobase-queue-index`) is needed. |
+| S2.6 (fact 15) | A page of `http://127.0.0.1:<port>` is a secure context with `navigator.locks`; `navigator.storage.persisted()` gives a boolean (`false` in each engine). | Proved | Proved | Proved | `a page of http://127.0.0.1 is a secure context with navigator.locks and navigator.storage.persisted` | Task 9 can serve its pages from `http://127.0.0.1`. |
+
+### Fact 22: the built-in SQLite of Node
+
+Test: `the built-in SQLite of Node opens a file, keeps AUTOINCREMENT numbers that never repeat, and takes WAL and synchronous FULL` (`client/tests/node-sqlite-facts.test.ts`). `journal_mode = WAL` gives `wal`, `synchronous` reads 2 (FULL), insert 3, delete `n = 3`, close, open, insert: `lastInsertRowid` is 4.
+
+| Node | Where | `node:sqlite` with no flag | Warning | Test | SQLite |
+|---|---|---|---|---|---|
+| 25.9.0 | Linux (the heavy machine) | Loads | None | Pass | 3.51.3 |
+| 22.23.5 | Linux, `npx -p node@22` (CI uses `node-version: 22`, the newest 22) | Loads | `ExperimentalWarning: SQLite is an experimental feature` at the first load | Pass | 3.54.1 |
+| 24.11.1 | Mac (module loaded only; the client suite needs the release binary, which the Mac does not have) | Loads | The same `ExperimentalWarning` | Not run | 3.50.4 |
+
+Fact 22 is true for Node 22 and Node 25: Task 8 uses `node:sqlite`, not `better-sqlite3`. Node 22 and 24 print the experimental warning one time for each process that loads the module; see the Task 2 report.
