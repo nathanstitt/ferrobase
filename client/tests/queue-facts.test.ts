@@ -1,13 +1,17 @@
-// The facts of spike S1 (2c spec section 5, fact 11; plan Task 1): a stored change shows again as a TanStack DB
-// transaction in the state `persisting`, made with the calls that `@tanstack/offline-transactions` uses, on the real
-// Ferrobase adapter against the real server. `restoreProbe` (tests/restore-probe.ts) is the restore; the tests prove
-// that its change shows before any frame of the server, stays over a snapshot, goes at a reject, goes at a resolve
-// when the stream reached the commit, keeps a row of a key set, and stays when a later transaction on the row fails.
-// S1.10 to S1.13 pin what the queue reads from a mutation handler and from a transaction.
+// The facts of spike S1 (2c spec section 5, fact 11; plan Task 1): a stored change shows again as an overlay, a
+// TanStack DB transaction that is never committed (state `pending`), made with the calls that
+// `@tanstack/offline-transactions` uses, on the real Ferrobase adapter against the real server. `restoreProbe`
+// (tests/restore-probe.ts) is the restore; the tests prove that its change shows before any frame of the server, stays
+// over a snapshot that is NOT held back, goes at a reject, goes at a resolve when the stream reached the commit, keeps
+// a row of a key set, and stays when a later transaction on the row fails. S1.10 to S1.13 pin what the queue reads
+// from a mutation handler and from a transaction.
 //
 // One server for the file. Each test uses its own row ids, so no test depends on the rows of another. Alice reads
 // through a frame gate; bob (no gate) changes rows on the server. No test waits on time: each waits for a change of a
-// collection or a query, or for a promise of a write.
+// collection or a query, or for a promise of a write. S1.9 uses fake timers (the garbage collection of TanStack DB).
+//
+// The tests read the synced rows through `collection.base` (public) and the optimistic state through the row's
+// `$hasPendingWrites`: the names of `collection._state` for them are mangled in a newer build of TanStack DB.
 
 import { type Collection, createCollection, createLiveQueryCollection, createTransaction, eq, inArray, type Transaction } from '@tanstack/db'
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
@@ -106,11 +110,16 @@ describe('spike S1: a restored change with the Ferrobase adapter and the real se
         return { gate, connection, notes, authors, openGate, deliverSnapshot }
     }
 
-    /** The row `id` came from the server in a committed sync transaction that the collection holds back: it is not in the synced rows. */
-    function heldBack(notes: Notes, id: string): boolean {
-        const state = notes._state
-        const pending = state.pendingSyncedTransactions.some((transaction) => transaction.committed && transaction.operations.some((operation) => operation.key === id))
-        return pending && !state.syncedData.has(id)
+    /** The collection holds a committed sync transaction back (a `persisting` transaction does this; an overlay must not). */
+    function holdsSync(notes: Notes): boolean {
+        return notes._state.pendingSyncedTransactions.some((transaction) => transaction.committed)
+    }
+
+    /** No optimistic state is left on the row `id`: it shows as the synced row, or both are absent. */
+    function settledRow(collection: { get(id: string): object | undefined; has(id: string): boolean; base: { has(id: string): boolean } }, id: string): boolean {
+        const shown = collection.get(id)
+        const pending = shown !== undefined && '$hasPendingWrites' in shown && shown.$hasPendingWrites === true
+        return !pending && collection.has(id) === collection.base.has(id)
     }
 
     /** A connection of `user` with no gate, that changes rows on the server. */
@@ -138,13 +147,11 @@ describe('spike S1: a restored change with the Ferrobase adapter and the real se
     const deleteOf = (row: NoteRow): ProbeMutation => ({ type: 'delete', key: row.id, modified: row, original: row, changes: row })
     const never = () => new Promise<void>(() => {})
 
-    // A persisting transaction holds back every sync transaction of its collection until it settles (DB
-    // `collection/state.ts`, `commitNextPendingTransactionBatch`: "A persisting transaction holds sync transactions until
-    // it settles"; only a truncate goes through). So the snapshot of a query on a collection with a restored transaction
-    // does not show, also for rows that the transaction does not touch, until that transaction settles. Tests S1.1 to S1.4
-    // assert this as it is; the brief expected the snapshot to show while the restored transaction persists.
+    // An overlay is `pending`, so it holds no sync transaction back (facts file, S1.0: a transaction in the state
+    // `persisting` holds every sync transaction of its collections). Tests S1.1 to S1.4 have the form of the brief: the
+    // snapshot shows, also for other rows, while the restored change waits for its answer.
 
-    it('S1.1 a restored insert shows before the first frame; the snapshot, also of other rows, is held back until the restored transaction settles', async () => {
+    it('S1.1 a restored insert shows before the first frame and stays after the snapshot', async () => {
         const x = noteRow('s1ins', ALICE)
         const marker = noteRow('s1mark', BOB)
         await writer().write([insertOp(NOTES, marker)])
@@ -155,18 +162,20 @@ describe('spike S1: a restored change with the Ferrobase adapter and the real se
         await untilChanged([all], () => has(all, x.id))
         expect(alice.gate.delivered).toHaveLength(0)
         await alice.deliverSnapshot()
-        expect(heldBack(alice.notes, marker.id)).toBe(true)
-        expect(has(all, marker.id)).toBe(false)
+        // The snapshot is not held back: the row of bob is the event.
+        await untilChanged([all], () => has(all, marker.id))
+        expect(holdsSync(alice.notes)).toBe(false)
+        expect(restored.state).toBe('pending')
         expect(titleOf(all, x.id)).toBe(x.title)
         alice.openGate()
-        // The server applies the insert; the restored transaction settles when the stream reached its commit.
+        // The server applies the insert; the overlay goes when the stream reached its commit.
         alice.connection.write([insertOp(NOTES, x)]).then(settle.resolve, settle.reject)
-        await untilChanged([all], () => has(all, marker.id) && rowOf(all, x.id)?._version === 1)
+        await untilChanged([all], () => rowOf(all, x.id)?._version === 1)
         expect(restored.state).toBe('completed')
         expect(titleOf(all, x.id)).toBe(x.title)
     })
 
-    it("S1.2 a restored update of a row that the store does not hold shows the new value; the server's row is held back until the restored transaction settles", async () => {
+    it('S1.2 a restored update of a row that the store does not hold shows the new value', async () => {
         const x = noteRow('s2upd', ALICE)
         const marker = noteRow('s2mark', BOB)
         await writer(ALICE).write([insertOp(NOTES, x)])
@@ -178,15 +187,17 @@ describe('spike S1: a restored change with the Ferrobase adapter and the real se
         await untilChanged([query], () => titleOf(query, x.id) === 'restored')
         expect(alice.gate.delivered).toHaveLength(0)
         await alice.deliverSnapshot()
-        expect(heldBack(alice.notes, x.id)).toBe(true)
+        await untilChanged([query], () => has(query, marker.id))
+        // After the snapshot the server's row is in the synced rows, and the row shows the new title, not the server's.
+        expect(alice.notes.base.get(x.id)?.title).toBe(x.title)
         expect(titleOf(query, x.id)).toBe('restored')
         alice.openGate()
         alice.connection.write([{ op: 'update', collection: NOTES, id: x.id, set: { title: 'restored' } }]).then(settle.resolve, settle.reject)
-        await untilChanged([query], () => has(query, marker.id) && rowOf(query, x.id)?._version === 2)
+        await untilChanged([query], () => rowOf(query, x.id)?._version === 2)
         expect(titleOf(query, x.id)).toBe('restored')
     })
 
-    it("S1.3 a restored delete of a row that the store does not hold hides the row; the server's row is held back until the restored transaction settles", async () => {
+    it('S1.3 a restored delete of a row that the store does not hold hides the row after the snapshot', async () => {
         const x = noteRow('s3del', ALICE)
         const marker = noteRow('s3mark', BOB)
         await writer(ALICE).write([insertOp(NOTES, x)])
@@ -194,17 +205,18 @@ describe('spike S1: a restored change with the Ferrobase adapter and the real se
         const alice = open({ held: true })
         const query = notesWithIds(alice.notes, [x.id, marker.id])
         const settle = deferred()
-        restoreProbe(general(alice.notes), [deleteOf(x)], settle.promise)
-        expect(alice.notes._state.optimisticDeletes.has(x.id)).toBe(true)
+        const restored = restoreProbe(general(alice.notes), [deleteOf(x)], settle.promise)
         await alice.deliverSnapshot()
-        expect(heldBack(alice.notes, x.id)).toBe(true)
+        await untilChanged([query], () => has(query, marker.id))
+        // The server's row came with the snapshot, and the overlay hides it.
+        expect(alice.notes.base.has(x.id)).toBe(true)
         expect(has(query, x.id)).toBe(false)
         alice.openGate()
         alice.connection.write([{ op: 'delete', collection: NOTES, id: x.id }]).then(settle.resolve, settle.reject)
-        await untilChanged([query], () => has(query, marker.id))
+        await restored.when('settled')
         expect(has(query, x.id)).toBe(false)
-        expect(alice.notes._state.syncedData.has(x.id)).toBe(false)
-        expect(alice.notes._state.optimisticDeletes.size).toBe(0)
+        expect(alice.notes.base.has(x.id)).toBe(false)
+        expect(settledRow(alice.notes, x.id)).toBe(true)
     })
 
     it('S1.4 a reject removes the restored changes', async () => {
@@ -222,7 +234,7 @@ describe('spike S1: a restored change with the Ferrobase adapter and the real se
             restoreProbe(general(alice.notes), [deleteOf(deleted)], settles[2].promise),
         ]
         await alice.deliverSnapshot()
-        expect(heldBack(alice.notes, marker.id)).toBe(true)
+        await untilChanged([query], () => has(query, marker.id))
         expect(has(query, inserted.id)).toBe(true)
         expect(titleOf(query, updated.id)).toBe('restored')
         expect(has(query, deleted.id)).toBe(false)
@@ -230,7 +242,7 @@ describe('spike S1: a restored change with the Ferrobase adapter and the real se
         for (const settle of settles) {
             settle.reject(new Error('refused'))
         }
-        await untilChanged([query], () => has(query, marker.id) && !has(query, inserted.id) && titleOf(query, updated.id) === updated.title && has(query, deleted.id))
+        await untilChanged([query], () => !has(query, inserted.id) && titleOf(query, updated.id) === updated.title && has(query, deleted.id))
         expect(transactions.map((transaction) => transaction.state)).toEqual(['failed', 'failed', 'failed'])
     })
 
@@ -245,8 +257,8 @@ describe('spike S1: a restored change with the Ferrobase adapter and the real se
         await untilChanged([query], () => rowOf(query, x.id)?._version === 1)
         expect(transaction.state).toBe('completed')
         expect(titleOf(query, x.id)).toBe(x.title)
-        expect(alice.notes._state.optimisticUpserts.size).toBe(0)
-        expect(alice.notes._state.optimisticDeletes.size).toBe(0)
+        expect(alice.notes.base.has(x.id)).toBe(true)
+        expect(settledRow(alice.notes, x.id)).toBe(true)
     })
 
     it('S1.6 a row that a key set holds is kept after a restored update of it settles, by resolve and by reject', async () => {
@@ -273,7 +285,7 @@ describe('spike S1: a restored change with the Ferrobase adapter and the real se
         const one = open({ held: false })
         const query = joined(one)
         await untilChanged([query], () => nameIn(query, first.id) === 'Alice')
-        const stored = one.authors._state.syncedData.get(ALICE)
+        const stored = one.authors.base.get(ALICE)
         expect(stored?.name).toBe('Alice')
         const resolved = restoreProbe(
             general(one.authors),
@@ -287,15 +299,15 @@ describe('spike S1: a restored change with the Ferrobase adapter and the real se
         await bob.write([insertOp(NOTES, after)])
         await untilChanged([query], () => has(query, after.id))
         expect(nameIn(query, first.id)).toBe('Alice R')
-        expect(one.authors._state.syncedData.get(ALICE)?.name).toBe('Alice R')
-        expect(one.authors._state.optimisticUpserts.size).toBe(0)
+        expect(one.authors.base.get(ALICE)?.name).toBe('Alice R')
+        expect(settledRow(one.authors, ALICE)).toBe(true)
 
         // By reject: a second run, on a connection of its own.
         const two = open({ held: false })
         const again = joined(two)
         await untilChanged([again], () => nameIn(again, second.id) === 'Alice R')
         const settle = deferred()
-        const rejected = restoreProbe(general(two.authors), [updateOf({ ...two.authors._state.syncedData.get(ALICE), id: ALICE }, { name: 'Alice X' })], settle.promise)
+        const rejected = restoreProbe(general(two.authors), [updateOf({ ...two.authors.base.get(ALICE), id: ALICE }, { name: 'Alice X' })], settle.promise)
         await untilChanged([again], () => nameIn(again, second.id) === 'Alice X')
         settle.reject(new Error('refused'))
         await untilChanged([again], () => nameIn(again, second.id) === 'Alice R')
@@ -304,12 +316,13 @@ describe('spike S1: a restored change with the Ferrobase adapter and the real se
         await bob.write([insertOp(NOTES, later)])
         await untilChanged([again], () => has(again, later.id))
         expect(nameIn(again, second.id)).toBe('Alice R')
-        expect(two.authors._state.syncedData.get(ALICE)?.name).toBe('Alice R')
+        expect(two.authors.base.get(ALICE)?.name).toBe('Alice R')
     })
 
     it('S1.7 a restored transaction stays when a later transaction on the same row fails', async () => {
         // The later update is of a note of bob: the server refuses it (`rule_denied`). The example's hook refuses a
-        // title of only spaces at create only, so an update with such a title would be applied.
+        // title of only spaces at create only, so an update with such a title would be applied. The overlay is
+        // `pending`: it stays because it is in a scope of its own (tests/overlay-facts.test.ts, O5, proves both scopes).
         const x = noteRow('s7upd', BOB)
         await writer().write([insertOp(NOTES, x)])
         const alice = open({ held: false })
@@ -324,7 +337,7 @@ describe('spike S1: a restored change with the Ferrobase adapter and the real se
         await expect(later.when('settled')).rejects.toMatchObject({ code: 'rule_denied' })
         await untilChanged([query], () => titleOf(query, x.id) !== 'later')
         expect(titleOf(query, x.id)).toBe('restored')
-        expect(restored.state).toBe('persisting')
+        expect(restored.state).toBe('pending')
     })
 
     it('S1.8 the app can change a row that only a restored insert holds', async () => {
@@ -346,36 +359,63 @@ describe('spike S1: a restored change with the Ferrobase adapter and the real se
         expect(titleOf(query, x.id)).toBe('edited')
     })
 
-    it('S1.9 a restored transaction on a collection with no subscriber stays until a query mounts', async () => {
-        const x = noteRow('s9ins', ALICE)
-        const marker = noteRow('s9mark', BOB)
+    // A collection with no `gcTime` in its config is cleaned up 5 minutes after its last subscriber left (DB
+    // `collection/lifecycle.ts`, `DEFAULT_GC_TIME_MS`). The guard of the garbage collection counts only `persisting`
+    // transactions, so an overlay does not keep its collection. The two tests are one fact: without a subscription the
+    // collection and the overlay go; with a subscription that the queue holds, both stay.
+    const PAST_GC_MS = 6 * 60_000
+
+    /** Alice's notes after a query ran on them and lost its subscriber, with fake timers on: the garbage collection is due. */
+    async function unsubscribedNotes(markerName: string) {
+        const marker = noteRow(markerName, BOB)
         await writer().write([insertOp(NOTES, marker)])
         const alice = open({ held: false })
-        // The collection runs its sync and then loses its last subscriber, so that its garbage collection is due.
         const first = createLiveQueryCollection((q) => q.from({ note: alice.notes }).where(({ note }) => eq(note.id, marker.id)))
         const subscription = first.subscribeChanges(() => {})
         await first.toArrayWhenReady()
         expect(has(first, marker.id)).toBe(true)
         // TanStack DB's cleanup queue reads `performance.now()`.
         vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date', 'performance'] })
-        subscription.unsubscribe()
+        return { alice, leave: () => subscription.unsubscribe() }
+    }
+
+    it('S1.9a a collection with an overlay and no subscriber is cleaned up, and the overlay is lost', async () => {
+        const x = noteRow('s9ains', ALICE)
+        const { alice, leave } = await unsubscribedNotes('s9amark')
+        const restored = restoreProbe(general(alice.notes), [insertOf(x)], never())
+        expect(alice.notes.has(x.id)).toBe(true)
+        leave()
+        // The async form: the cleanup queue sets its timer in a microtask.
+        await vi.advanceTimersByTimeAsync(PAST_GC_MS)
+        expect(alice.notes.status).toBe('cleaned-up')
+        vi.useRealTimers()
+        // A new query starts the collection again. The overlay is not shown again: the row of the snapshot shows, the
+        // restored row does not.
+        const other = noteRow('s9aother', BOB)
+        await writer().write([insertOp(NOTES, other)])
+        const query = notesWithIds(alice.notes, [x.id, other.id])
+        await untilChanged([query], () => has(query, other.id))
+        expect(has(query, x.id)).toBe(false)
+        expect(restored.state).toBe('pending')
+    })
+
+    it('S1.9b a subscription that the queue holds keeps the collection and the overlay until a query mounts', async () => {
+        const x = noteRow('s9bins', ALICE)
+        const { alice, leave } = await unsubscribedNotes('s9bmark')
         const settle = deferred()
         const restored = restoreProbe(general(alice.notes), [insertOf(x)], settle.promise)
-        // The async form: the cleanup queue sets its timer in a microtask, and the timer of a collection after the
-        // cleanup of the query that read it.
-        await vi.advanceTimersByTimeAsync(60_000)
-        // The garbage collection ran: the query that had no subscriber is gone. The collection stays. (A run with no
-        // restored transaction showed the collection `ready` too after 120 s: see the facts file, S1.9.)
-        expect(first.status).toBe('cleaned-up')
-        expect(alice.notes.subscriberCount).toBe(0)
-        expect(alice.notes.status).not.toBe('cleaned-up')
+        const hold = alice.notes.subscribeChanges(() => {}, { includeInitialState: false })
+        leave()
+        await vi.advanceTimersByTimeAsync(PAST_GC_MS)
+        expect(alice.notes.status).toBe('ready')
+        vi.useRealTimers()
         const query = notesWithIds(alice.notes, [x.id])
         await untilChanged([query], () => has(query, x.id))
         expect(titleOf(query, x.id)).toBe(x.title)
-        vi.useRealTimers()
         alice.connection.write([insertOp(NOTES, x)]).then(settle.resolve, settle.reject)
         await untilChanged([query], () => rowOf(query, x.id)?._version === 1)
         expect(restored.state).toBe('completed')
+        hold.unsubscribe()
     })
 
     describe('what a mutation handler and a transaction give', () => {
