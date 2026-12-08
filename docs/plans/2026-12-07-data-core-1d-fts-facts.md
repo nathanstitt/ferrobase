@@ -83,7 +83,7 @@ With `trigram`, a term of fewer than three characters matches no row when it is 
 
 ## N2: the time of a snapshot of a search
 
-**N2: false.** With the limit of ruling A (1000 ms), the three cases of a word in 50 % of the rows fail. The cases of a word in 10 % of the rows pass.
+**N2: false.** With the limit of the plan's first ruling A (1000 ms), the three cases of a word in 50 % of the rows fail. The cases of a word in 10 % of the rows pass. Ruling A is now replaced by a budget in operations (see "The ruling" below).
 
 ### Method
 
@@ -243,3 +243,41 @@ The range form: with the product's window range (the kind guard of `window_range
 - The rule's share was a plain column test here. A rule with `exists` makes each visited row cost more, and the budget then stops a walk sooner (which is safe: it falls back to `IN`).
 - No `ANALYZE` statistics exist (the product does not run `ANALYZE`); the planner's choices above are those without statistics.
 - The data adds `rare` and `team` to the rows of the first measurement. The first measurement ran on the data without them (100 extra words in 105 000 000; no effect on its numbers).
+
+### The answer
+
+No one form is safe for every case. The 8.4 form (`IN`) is correct and bounded by the rows that hold the word; an index walk is much cheaper for a common word with an indexed order, and much more costly when few readable rows match. A server that uses the walk must choose for each search, by a bounded probe and a walk budget.
+
+### The ruling (2026-12-07)
+
+The controller's ruling, under the owner's standing rule (the owner can veto): **part 1d ships the `IN` form only**, with a budget of **5 000 000 progress-handler operations** for each answer of a search (the two statements of a snapshot together, and each query of a live search) and `too_many_rows` with `"limit": "search"` above it, and a **default `limit` of 50**. The chooser of the recommendation (the bounded probe, the walk with `INDEXED BY` under its own budget, the fall back to `IN`) is not built in part 1d: it needs a choice between forms on the server and a bare window range, which changes the window code that part 2a shares. It is a later improvement, with the numbers above. The spec has it in section 8.7, section 2 and decisions 31 and 32; the plan has it as rulings D and E.
+
+## Finding for the owner: the window range of part 2a stops an index from bounding a window
+
+This is a possible performance defect of the product as it is built, outside part 1d. Part 1d does not change it.
+
+**What.** The rows statement of an ordered window (`Database::query_ordered`, part 2a) has the condition `window_range(first term, end value)`, written by `Expr::condition_sql` (`expr.rs`) with a kind guard on each side. The guard holds the column on both sides of the comparison, so SQLite cannot use it as a range of the index on the first term. SQLite then walks the index from the start of the order and tests each row. The rows after the end value fail the range, but the walk does not stop there: it goes to the end of the index. `MAX_SNAPSHOT_ROWS` does not stop it, because the rows that fail the range are not counted. So the rows statement of a window costs a walk of the whole index (and a read of each table row), whatever the limit.
+
+**The smallest statement that shows it.** A table of 1 000 000 rows, `"rank" INTEGER NOT NULL` with the index `"ix_t:rank"`, a read rule `r."owner" = 'u1'` (33 %), the window of limit 50 ordered by `rank` ascending (its end value is 150 here). The rows statement with the range as `window_range(..).to_sql(..)` writes it (`?` bound to 150.0 and 150):
+
+```sql
+SELECT r."id" FROM "t" AS r WHERE (r."owner" = 'u1') AND (
+  ((CASE typeof("rank") WHEN 'integer' THEN 'n' WHEN 'real' THEN 'n' WHEN 'null' THEN NULL ELSE typeof("rank") END)
+   = (CASE typeof((CASE WHEN typeof("rank") = 'real' THEN ? ELSE ? END)) WHEN 'integer' THEN 'n' WHEN 'real' THEN 'n' WHEN 'null' THEN NULL
+      ELSE typeof((CASE WHEN typeof("rank") = 'real' THEN ? ELSE ? END)) END)
+   AND "rank" COLLATE BINARY <= (CASE WHEN typeof("rank") = 'real' THEN ? ELSE ? END) COLLATE BINARY))
+ORDER BY r."rank" ASC NULLS LAST, r."id" COLLATE BINARY ASC LIMIT 10001;
+```
+
+**The numbers.**
+
+| Range | Plan | VM steps | Full-scan steps | Rows |
+|---|---|---|---|---|
+| The product's form (above) | `SCAN r USING INDEX ix_t:rank` | 23 001 378 | 999 999 | 51 |
+| A bare comparison, `r."rank" <= 150` | `SEARCH r USING INDEX ix_t:rank (rank<?)` | 1 777 | 0 | 51 |
+
+These numbers come from the sqlite3 shell 3.54.0 on the Mac (`.stats on`), on a scratch database with that table (no search index). On the bundled SQLite 3.50.2, the same effect was measured inside a search statement (the follow-up above, "the range form"): with the product's range the rows statement took 18 to 28 million operations; with a bare range, 1 to 5 million (the rest is the search list). The plain window of part 2a was not measured on the bundled SQLite.
+
+**What it means.** Each snapshot of an ordered window, and each full query of a live window, on a large table with an index on the first order term reads the whole index. On a table of 1 000 000 rows that is about 23 million VM steps (about 2 to 3 s on the build machine) for a window of 50 rows.
+
+**A direction, not a change.** For a column whose storage class the `STRICT` table fixes (an `INTEGER` or `TEXT` column with no mixed kinds), the kind guard of the range can be left out, and the bare comparison has the same meaning; a `REAL` column or a masked field (a field with a read rule) needs care. The in-memory evaluation (`Expr::eval`) must give the same result. This is a decision for the owner and a task of the window code, with its own differential tests.
