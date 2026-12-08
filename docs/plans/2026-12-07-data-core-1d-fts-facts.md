@@ -36,7 +36,7 @@ The status is "Proved" when SQLite does what the spec states, "Refuted" when it 
 | N1 | `recursive_triggers = ON` changes nothing else | True | Task 3: the whole workspace suite; `search_write.rs` | Same results before and after, plus the 4 new tests. See "N1" below |
 | N2 | The time of a snapshot of a search | False | `n2_a_snapshot_of_a_search_on_one_million_rows` (`fts_measure.rs`) | A word in 50 % of the rows: 1462 to 1506 ms (median) for each order; a word in 10 %: 459 to 483 ms. See "N2" below |
 | N3 | The generator holds the `_doc` layout | False as stated; true with the four copy rules | Task 4: `generate.rs` (the `doc` tests), `generate_property.rs` | `search removed` asked for `--allow-drop notes._doc`. See "N3" below |
-| N4 | A TanStack DB collection with `utils` | open | Task 5 | |
+| N4 | A TanStack DB collection with `utils` | True | Task 5: `client/tests/search-facts.test.ts` | The four parts hold. See "N4" below |
 
 ## F23: the authorizer
 
@@ -132,6 +132,23 @@ The counters of the two fixed-seed tests (`the_strategy_reaches_every_arm_...`),
 | cases with search added | 13 | 4 |
 | cases with search removed | 11 | 4 |
 | cases with a rebuild that keeps _doc | 31 | 14 |
+
+## N4: a TanStack DB collection with `utils` that replaces its rows
+
+**N4: true.** The test `client/tests/search-facts.test.ts` runs `@tanstack/db` 1.0.0-rc.1.6 against a model server in the test: `utils.search(text)` sends a request, the test answers the requests in the order it chooses, and the answer for the last text asked replaces the rows. The lines are of `client/node_modules/@tanstack/db/src`.
+
+| Part | Answer | Test | Source |
+|---|---|---|---|
+| The options carry `utils` with their type | True. `collection.utils.search` has the type `(text: string) => Promise<void>`, and `collection.utils` is the object of the options (the same object) | `the_options_can_carry_utils_with_their_type` | `collection/index.ts:309-321` (the overload with `utils: TUtils` required), `collection/index.ts:465-480` (`this.utils = collectionUtils`, "Preserve the adapter's object identity") |
+| A sync replaces all rows in one transaction after ready | True. After `markReady()`, `begin()`, a `delete` for each held key, an `insert` for each new row and `commit()` give a listener exactly one batch; `size` in the listener is 2, never 0. A key deleted and inserted again with an equal value is not in the batch; with `red` (r1, r2) replaced by `fox` (r1, r3) the batch is `delete r2`, `insert r3` | `a_sync_can_replace_all_rows_in_one_transaction_after_ready` | `types.ts:446-471` (`begin`, `write`, `commit`), `collection/state.ts:1106` (`commitPendingTransactions`), `collection/state.ts:1229` ("All queued transactions publish as one batch") |
+| `utils` reaches the running sync | True. `utils` and the sync function share the adapter's closure. Two calls before the first answer: the answer of the first text is dropped, the first promise resolves with the rows of the second text, and no row of the first text ever shows | `utils_can_reach_the_running_sync` | the adapter's own code (the test); TanStack DB keeps the `utils` object (`collection/index.ts:480`) |
+| `cleanup()` and `preload()` start the sync again | True. `cleanup()` runs the cleanup that the sync returned, the status is `cleaned-up` and the rows are gone; `preload()` runs the sync function again, and `utils.search` reaches the new run | `cleanup_and_preload_start_the_sync_again` | `collection/index.ts:1344` (`cleanup`), `collection/sync.ts:202-210` (`startSync` from `cleaned-up`), `collection/sync.ts:480` (the sync's cleanup is kept), `collection/index.ts:692` (`preload`) |
+
+Notes for Task 20:
+
+- A listener with `includeInitialState: true` on an empty collection gets one empty batch first.
+- In one run, a listener with no initial state that was added after the rows came got `insert r3` and no `delete r2`; with a second listener added before it, it got both. The test does not assert this, as the cause was not found. `ferrobaseSearch` must not depend on what a listener with no initial state gets for rows it was never sent.
+- `begin({ snapshot: true })` (`types.ts:453-459`) is another way to replace every row in one commit; the test uses the deletes and inserts of the plan.
 
 ## N2: the time of a snapshot of a search
 
