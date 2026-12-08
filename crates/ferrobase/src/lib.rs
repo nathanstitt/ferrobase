@@ -112,6 +112,9 @@ pub struct Settings {
     pub sync: SyncSettings,
     /// The writer and the disk.
     pub storage: StorageSettings,
+    /// A test setting (`--test-hold-start`): after the database opened, the start waits for a line on stdin (or its
+    /// end), so that a test can send a signal while the start waits.
+    pub hold_start: bool,
 }
 
 /// Web build warnings go to stderr, one line each, and do not stop anything.
@@ -287,7 +290,8 @@ fn read_ledger(conn: &mut rusqlite::Connection) -> rusqlite::Result<Vec<(String,
 
 /// Builds the app of `app_dir`, opens and migrates its database in `data`, and serves it on
 /// 127.0.0.1:`port` (0 for a free port) until the process ends. When it is ready it prints one JSON
-/// line to stdout: `{"event":"ready","url":...,"seq":...,"buildId":...}`.
+/// line to stdout: `{"event":"ready","url":...,"seq":...,"buildId":...}`. SIGTERM and SIGINT, from the first step of
+/// the start on, stop it in order: the database closes (its mark of an open database goes), and the result is `Ok`.
 ///
 /// With `prebuilt` (a directory made by `ferrobase build`), nothing is built into it: the directory is
 /// verified against its `build.json` (see `ferrobase_build::read_manifest`), its web files are served as they
@@ -326,9 +330,64 @@ pub async fn serve(
     prebuilt: Option<&Path>,
     settings: Settings,
 ) -> anyhow::Result<()> {
-    let Settings { retention, sync, storage } = settings;
+    // Before the start opens the database: a signal during the start is an orderly stop too (spec section 8.10).
+    let stop = stop_signal().context("cannot catch SIGTERM and SIGINT")?;
+    tokio::pin!(stop);
+    let start = start(app_dir, data, port, dev_users, source_maps, prebuilt, settings);
+    let Started { lock: _lock, database, hub, site, listener, seq, build_id } = tokio::select! {
+        started = start => started?,
+        signal = &mut stop => {
+            // The start future is dropped here, and with it the database: its drop is the orderly stop of the
+            // writer. A blocking step of the start (a migration) ends first: the signal is seen at the next wait.
+            tracing::info!(event = "stopping", signal, "a signal stops the server during its start");
+            return Ok(());
+        }
+    };
+    let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
+    tracing::info!(%url, "listening");
+    let ready = serde_json::json!({"event": "ready", "url": url, "seq": seq, "buildId": build_id});
+    println!("{ready}");
+    std::io::stdout().flush()?;
+    tokio::select! {
+        served = axum::serve(ferrobase_sync::server::listener(listener), http::app_router(hub, site)).into_future() => served?,
+        signal = stop => {
+            // The listener stops with the dropped server. No connection and no call of server code is waited for
+            // (spec section 8.10): the writer ends the command that runs and removes the mark of an open database.
+            tracing::info!(event = "stopping", signal, "a signal stops the server");
+            tokio::task::spawn_blocking(move || database.close())
+                .await
+                .context("the stop of the database did not end")?
+                .context("the database did not close in order")?;
+        }
+    }
+    Ok(())
+}
+
+/// What the start of `serve` made: the lock of the data directory (held until the process ends), the open database,
+/// the hub, the web files and the bound listener.
+struct Started {
+    lock: std::fs::File,
+    database: Arc<Database>,
+    hub: Arc<Hub>,
+    site: Arc<StaticSite>,
+    listener: tokio::net::TcpListener,
+    seq: u64,
+    build_id: String,
+}
+
+/// The start of `serve`, up to the bound listener: the build, the database, the migrations, the dev users.
+async fn start(
+    app_dir: &Path,
+    data: &Path,
+    port: u16,
+    dev_users: &[DevUser],
+    source_maps: bool,
+    prebuilt: Option<&Path>,
+    settings: Settings,
+) -> anyhow::Result<Started> {
+    let Settings { retention, sync, storage, hold_start } = settings;
     // First, before anything reads or writes the data directory; held until the process ends.
-    let _lock = lock_data_dir(data)?;
+    let lock = lock_data_dir(data)?;
     tracing::info!(data = %data.display(), "data directory locked");
     // A directory that does not verify stops the start before anything is built: no fallback to a build.
     let prebuilt_build = match prebuilt {
@@ -402,6 +461,12 @@ pub async fn serve(
         bail!("the server code of {} failed to load: {message}", app.dir.display());
     }
     tracing::info!(db = %db_dir.display(), "database open");
+    if hold_start {
+        tracing::info!("the start waits for a line on stdin (--test-hold-start)");
+        let mut line = String::new();
+        // A failed read or the end of stdin also ends the wait.
+        let _ = tokio::io::AsyncBufReadExt::read_line(&mut tokio::io::BufReader::new(tokio::io::stdin()), &mut line).await;
+    }
 
     // No client is connected yet: `with_writer` runs these with change capture off.
     database
@@ -438,26 +503,7 @@ pub async fn serve(
 
     let listener =
         tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
-    let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
-    // Before the ready line: a signal after it must reach the orderly stop.
-    let stop = stop_signal().context("cannot catch SIGTERM and SIGINT")?;
-    tracing::info!(%url, "listening");
-    let ready = serde_json::json!({"event": "ready", "url": url, "seq": seq, "buildId": build_id});
-    println!("{ready}");
-    std::io::stdout().flush()?;
-    tokio::select! {
-        served = axum::serve(ferrobase_sync::server::listener(listener), http::app_router(hub, site)).into_future() => served?,
-        signal = stop => {
-            // The listener stops with the dropped server. No connection and no call of server code is waited for
-            // (spec section 8.10): the writer ends the command that runs and removes the mark of an open database.
-            tracing::info!(event = "stopping", signal, "a signal stops the server");
-            tokio::task::spawn_blocking(move || database.close())
-                .await
-                .context("the stop of the database did not end")?
-                .context("the database did not close in order")?;
-        }
-    }
-    Ok(())
+    Ok(Started { lock, database, hub, site, listener, seq, build_id })
 }
 
 /// The first SIGTERM or SIGINT from the call on, by its name. On a system with no Unix signals: Ctrl-C.

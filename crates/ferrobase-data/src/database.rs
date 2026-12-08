@@ -456,9 +456,31 @@ impl QueryError {
     }
 }
 
-fn storage(error: impl std::fmt::Display) -> QueryError {
-    QueryError::Storage(error.to_string())
+/// A storage error with its cause as text; a statement that SQLite's interrupt stopped is [`QueryError::Stopped`]. Only
+/// a stop round of the writer interrupts a statement, and only on a reader (spec section 8.10): the writer
+/// connection is never interrupted, and the progress handler of raw SQL has its own path (`raw_sql`).
+pub(crate) fn storage(error: impl StorageCause) -> QueryError {
+    if error.interrupted() { QueryError::Stopped } else { QueryError::Storage(error.to_string()) }
 }
+
+/// A cause of a storage error: whether it is the interrupt of a statement.
+pub(crate) trait StorageCause: std::fmt::Display {
+    /// Whether SQLite's interrupt stopped the statement.
+    fn interrupted(&self) -> bool {
+        false
+    }
+}
+
+impl StorageCause for rusqlite::Error {
+    fn interrupted(&self) -> bool {
+        self.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted)
+    }
+}
+
+impl StorageCause for String {}
+impl StorageCause for &str {}
+impl StorageCause for std::num::TryFromIntError {}
+impl<T> StorageCause for std::sync::PoisonError<T> {}
 
 /// One change a client asks for.
 #[derive(Debug, Clone, PartialEq)]
@@ -3398,14 +3420,16 @@ impl Database {
         }
     }
 
-    /// Runs `work` as a read on a reader connection, as each read of the database runs.
+    /// Runs `work` as a read on a reader connection, as each read of the database runs; the error of `work` becomes a
+    /// [`QueryError`] as the errors of the database's own reads do.
     ///
     /// # Errors
     ///
-    /// The error of `work`; [`QueryError::Stopped`] when a stop round stopped the read.
+    /// [`QueryError::Stopped`] when a stop round interrupted a statement of `work`; any other error of `work` as
+    /// [`QueryError::Storage`].
     #[cfg(any(test, feature = "test-support"))]
-    pub fn read_for_tests<T>(&self, work: impl FnOnce(&rusqlite::Connection) -> Result<T, QueryError>) -> Result<T, QueryError> {
-        self.with_reader(work)
+    pub fn read_for_tests<T>(&self, work: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>) -> Result<T, QueryError> {
+        self.with_reader(|conn| work(conn).map_err(storage))
     }
 
     /// One raw statement of server code, outside a transaction (spec section 6.5), with full authority and under
@@ -3470,7 +3494,8 @@ impl Database {
     /// reader, unless it holds `MAX_IDLE_READERS` already: then the reader closes.
     ///
     /// The read is in the registry of the reads that run while it holds its view: a stop round of the writer (spec
-    /// section 8.10) interrupts it, and an error of the read then is [`QueryError::Stopped`].
+    /// section 8.10) interrupts the statement that runs, which then fails as [`QueryError::Stopped`] (`storage`).
+    /// A read between two statements at a round is not stopped: its later statements run, and their own errors stay.
     pub(crate) fn with_reader<T>(&self, work: impl FnOnce(&Connection) -> Result<T, QueryError>) -> Result<T, QueryError> {
         self.with_watched_reader(|conn, _| work(conn))
     }
@@ -3507,10 +3532,6 @@ impl Database {
         match self.reads.lock() {
             Ok(mut reads) => reads.running.remove(&entry),
             Err(poisoned) => poisoned.into_inner().running.remove(&entry),
-        };
-        let result = match result {
-            Err(_) if stopped.load(Ordering::SeqCst) => Err(QueryError::Stopped),
-            other => other,
         };
         // A connection that failed to end its transaction is not safe to reuse.
         if !conn.is_autocommit() {

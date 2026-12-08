@@ -184,6 +184,9 @@ enum Command {
         /// file back to it.
         #[arg(long, value_name = "MB", default_value_t = 256, value_parser = clap::value_parser!(u64).range(1..))]
         wal_ceiling_mb: u64,
+        /// A test setting: after the database opened, the start waits for a line on stdin.
+        #[arg(long, hide = true)]
+        test_hold_start: bool,
     },
     /// Write, check, list and reverse migrations.
     Migrate {
@@ -500,6 +503,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             idle_timeout_ms,
             aggregate_interval_ms,
             wal_ceiling_mb,
+            test_hold_start,
         } => {
             if !insecure_dev_auth {
                 bail!(
@@ -520,7 +524,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
                 idle_timeout,
                 aggregate_interval: aggregate_interval_ms.map_or(defaults.aggregate_interval, std::time::Duration::from_millis),
             };
-            let settings = ferrobase::Settings { retention, sync, storage: storage_settings(wal_ceiling_mb) };
+            let settings = ferrobase::Settings { retention, sync, storage: storage_settings(wal_ceiling_mb), hold_start: test_hold_start };
             ferrobase::serve(&app, &data, port, &dev_user, source_maps, prebuilt.as_deref(), settings).await.map(done)
         }
         Command::Migrate { command } => match command {

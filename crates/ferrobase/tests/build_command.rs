@@ -555,7 +555,7 @@ fn log_offset(log: &str, needle: &str) -> Option<f64> {
 /// The time from the first line of `log` to its last line with a time, in seconds.
 fn log_span(log: &str) -> Option<f64> {
     let start = log.lines().find_map(log_seconds)?;
-    let end = log.lines().filter_map(log_seconds).last()?;
+    let end = log.lines().filter_map(log_seconds).next_back()?;
     Some((end - start).rem_euclid(86_400.0))
 }
 

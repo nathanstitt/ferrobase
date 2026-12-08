@@ -148,7 +148,12 @@ impl HookRuntime {
         self.interrupted.store(false, Ordering::SeqCst);
         let outcome = self.context.with(|ctx| -> Result<String, String> {
             let call: Function = ctx.globals().get("__ferrobaseCall").map_err(|e| e.to_string())?;
-            call.call::<_, String>((collection, hook, row_json, old_json)).map_err(|e| describe(&ctx, e))
+            // The one reading of a thrown value: QuickJS at the memory limit throws `null` or `InternalError: out of
+            // memory` (which of the two depends on the allocator of the system); each is out of memory.
+            call.call::<_, String>((collection, hook, row_json, old_json)).map_err(|e| match Thrown::of(&ctx, e) {
+                Thrown::OutOfMemory => "out of memory".to_string(),
+                Thrown::Message(message) => message,
+            })
         });
         *self.deadline.lock().map_err(poisoned)? = None;
         match outcome {

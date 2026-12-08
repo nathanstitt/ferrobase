@@ -434,9 +434,12 @@ pub(crate) struct Prepared<'c> {
 }
 
 /// A read on a reader that a stop round of the writer interrupted (spec section 8.10): `server_busy`, not the time-out
-/// of the statement. `None` when the read was not stopped, and for a statement on the writer (`stopped` is `None`).
-fn stopped_read(stopped: Option<&Arc<AtomicBool>>) -> Option<RawFailure> {
-    stopped.filter(|flag| flag.load(Ordering::SeqCst)).map(|_| RawFailure::Refused(DbError::from(&QueryError::Stopped)))
+/// of the statement. Only a failure that is the interrupt counts: a round that came while no statement ran stops no
+/// statement, and a later failure keeps its own cause. `None` when the read was not stopped, and for a statement on
+/// the writer (`stopped` is `None`).
+fn stopped_read(stopped: Option<&Arc<AtomicBool>>, error: &rusqlite::Error) -> Option<RawFailure> {
+    let interrupted = error.sqlite_error_code() == Some(ErrorCode::OperationInterrupted);
+    stopped.filter(|flag| interrupted && flag.load(Ordering::SeqCst)).map(|_| RawFailure::Refused(DbError::from(&QueryError::Stopped)))
 }
 
 /// The error of a failed prepare. The progress handler runs during a prepare too: a prepare that it stopped is the
@@ -496,7 +499,7 @@ pub(crate) fn prepare_raw<'c>(
     let mut statement = match first {
         Ok(Some(statement)) => statement,
         Ok(None) => return Err(forbidden("one statement for each call: the text has no statement")),
-        Err(error) => return Err(stopped_read(stopped).unwrap_or_else(|| prepare_error(&error, end.limit))),
+        Err(error) => return Err(stopped_read(stopped, &error).unwrap_or_else(|| prepare_error(&error, end.limit))),
     };
     if !matches!(batch.next(), Ok(None)) {
         return Err(forbidden("one statement for each call: the text has more after its first statement"));
@@ -605,7 +608,7 @@ impl Prepared<'_> {
             let row = match rows.next() {
                 Ok(Some(row)) => row,
                 Ok(None) => break,
-                Err(error) => return Err(stopped_read(self.stopped.as_ref()).unwrap_or_else(|| step_error(error, limit))),
+                Err(error) => return Err(stopped_read(self.stopped.as_ref(), &error).unwrap_or_else(|| step_error(error, limit))),
             };
             if out.len() == MAX_FIND_ROWS {
                 return Err(refused("too_many_rows", format!("the result has more than {MAX_FIND_ROWS} rows"), None));
@@ -747,6 +750,19 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("CREATE TABLE app_notes (id TEXT PRIMARY KEY, title TEXT)").unwrap();
         conn
+    }
+
+    /// A raw read whose stop flag a round set while no statement ran (spec section 8.10: such a read is not
+    /// stopped) keeps the error of its own cause: a syntax error at the prepare and a failed step are not
+    /// `server_busy`.
+    #[test]
+    fn a_raw_read_with_its_stop_flag_set_keeps_its_own_error() {
+        let conn = connection();
+        let stopped = Arc::new(AtomicBool::new(true));
+        let syntax = prepare_raw(&conn, "SELEC 1", &[], far(), &timer(), Some(&stopped)).map(|_| ()).unwrap_err();
+        assert!(matches!(&syntax, RawFailure::Refused(DbError { code: "storage", .. })), "{syntax:?}");
+        let step = prepare_raw(&conn, "SELECT json('{') AS j", &[], far(), &timer(), Some(&stopped)).unwrap().run(None).unwrap_err();
+        assert!(matches!(&step, RawFailure::Fatal(WriteError::Storage(_))), "{step:?}");
     }
 
     /// The fence is removed after a refusal, after a success and after a panic: the next statement of the server

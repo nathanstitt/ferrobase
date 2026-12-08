@@ -169,6 +169,14 @@ globalThis.__ferrobaseHooks = {
     },
     'notes/throws': { beforeCreate(row) { throw 'plain string' } },
     'notes/ok': { beforeCreate(row) { return row } },
+    'notes/oomnull': { beforeCreate(row) { throw null } },
+    'notes/oomerror': {
+        beforeCreate(row) {
+            const error = new Error('out of memory')
+            error.name = 'InternalError'
+            throw error
+        },
+    },
 }
 "#;
 
@@ -204,6 +212,17 @@ fn after_a_hook_throws_the_next_call_succeeds() {
     let mut runtime = extra();
     assert!(runtime.before_create(&name("throws"), row("x")).is_err());
     assert_eq!(runtime.before_create(&name("ok"), row("x")).unwrap(), row("x"));
+}
+
+/// QuickJS at the memory limit throws `null` (when it has no memory left for the error object; macOS) or
+/// `InternalError: out of memory` (Linux, glibc). The test throws each form itself, so that it does not depend on the
+/// allocator of the host: each one is the same refusal, out of memory, on each system.
+#[test]
+fn each_thrown_form_of_out_of_memory_is_the_same_refusal() {
+    for collection in ["oomnull", "oomerror"] {
+        let error = extra().before_create(&name(collection), row("x")).unwrap_err();
+        assert!(matches!(&error, HookError::Rejected(m) if m == "out of memory"), "{collection}: {error:?}");
+    }
 }
 
 #[test]

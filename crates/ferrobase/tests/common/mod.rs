@@ -3,11 +3,11 @@
 use std::{
     io::{BufRead, BufReader},
     path::Path,
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::OnceLock,
 };
 
-use ferrobase_sync::test_support::test_id;
+use ferrobase_sync::test_support::{HANG_GUARD, test_id};
 
 pub const EXAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../example");
 
@@ -41,8 +41,43 @@ impl Drop for Server {
         }
         #[cfg(not(unix))]
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Err(message) = wait_guarded(&mut self.child)
+            && !std::thread::panicking()
+        {
+            panic!("{message}");
+        }
     }
+}
+
+/// Waits for the end of `child`. A child that has not ended after `HANG_GUARD` (the guard of the tests of this
+/// workspace) is killed, and the result is an error that says so: a change that stops SIGTERM from ending `serve`
+/// fails the test run with its cause, and does not hang it. The guard is no bound on the time of a stop: a child that
+/// ends, ends the wait at once, and no test asserts how long a stop took.
+///
+/// # Errors
+///
+/// The child did not end within the guard, or the wait failed.
+pub fn wait_guarded(child: &mut Child) -> Result<ExitStatus, String> {
+    let pid = child.id();
+    let (sent, ended) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _ = sent.send(child.wait());
+        });
+        match ended.recv_timeout(HANG_GUARD) {
+            Ok(Ok(status)) => Ok(status),
+            Ok(Err(error)) => Err(format!("the wait for the server failed: {error}")),
+            Err(_) => {
+                // The waiting thread has not reaped the child, so the pid is still the child's. The kill ends the wait
+                // of that thread, and the scope joins it.
+                #[cfg(unix)]
+                if let Ok(pid) = i32::try_from(pid) {
+                    let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::SIGKILL);
+                }
+                Err(format!("the server (pid {pid}) did not end within {HANG_GUARD:?} after its stop; it was killed"))
+            }
+        }
+    })
 }
 
 /// The no-Node proof runs the binary with a `PATH` that names one empty directory. The server needs no

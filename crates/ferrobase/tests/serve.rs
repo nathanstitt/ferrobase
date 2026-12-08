@@ -8,7 +8,7 @@ use std::{
 };
 
 use common::dev_users;
-use common::{EXAMPLE, Server, copy_dir, example_copy, ferrobase, serve_command, start_app, start_app_with};
+use common::{EXAMPLE, Server, copy_dir, example_copy, ferrobase, serve_command, start_app, start_app_with, wait_guarded};
 use ferrobase_sync::test_support::{Client, test_id};
 use serde_json::json;
 
@@ -490,13 +490,65 @@ fn a_retention_of_0_days_is_a_usage_error_and_1_day_starts() {
     start_and_stop(data.path(), &["--tombstone-retention-days", "1", "--write-key-retention-days", "30"]);
 }
 
-/// Sends SIGTERM to the server and waits for its end: an orderly stop ends the process with success.
+/// Sends SIGTERM to the process.
+#[cfg(unix)]
+fn sigterm(child: &std::process::Child) {
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(child.id()).unwrap());
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
+}
+
+/// Sends SIGTERM to the server and waits for its end (with the hang guard): an orderly stop ends the process with
+/// success.
 #[cfg(unix)]
 fn stop_with_sigterm(mut server: Server) {
-    let pid = nix::unistd::Pid::from_raw(i32::try_from(server.child.id()).unwrap());
-    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).unwrap();
-    let status = server.child.wait().unwrap();
+    sigterm(&server.child);
+    let status = wait_guarded(&mut server.child).unwrap_or_else(|message| panic!("{message}"));
     assert!(status.success(), "SIGTERM ends serve with success: {status:?}");
+}
+
+/// Spec section 8.10: SIGTERM during the start, after the database opened and before the ready line, is an orderly
+/// stop too: the process ends with success, the mark of an open database is gone, and the next start keeps the id.
+/// The seam is the hidden test flag `--test-hold-start`: after the event "database open", the start waits for a line
+/// on stdin, so the signal comes while the start waits (an event of the child, no time).
+#[cfg(unix)]
+#[test]
+fn sigterm_during_the_start_is_an_orderly_stop() {
+    let app = example_copy();
+    let data = tempfile::tempdir().unwrap();
+    stop_with_sigterm(start_app(app.path(), data.path()));
+    let a = database_id(data.path());
+
+    let mut child = serve_command(app.path(), data.path())
+        .arg("--test-hold-start")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut log = String::new();
+    let mut lines = BufReader::new(child.stderr.take().unwrap());
+    loop {
+        let mut line = String::new();
+        assert_ne!(lines.read_line(&mut line).unwrap(), 0, "serve ended before the database opened:\n{log}");
+        log.push_str(&line);
+        if line.contains("the start waits for a line on stdin") {
+            break;
+        }
+    }
+    assert!(log.contains("database open"), "{log}");
+    sigterm(&child);
+    let status = wait_guarded(&mut child).unwrap_or_else(|message| panic!("{message}"));
+    let mut rest = String::new();
+    std::io::Read::read_to_string(&mut lines, &mut rest).unwrap();
+    assert!(status.success(), "SIGTERM during the start ends serve with success: {status:?}\n{log}{rest}");
+    let mut stdout = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut stdout).unwrap();
+    assert!(!stdout.contains("ready"), "the start was stopped before its ready line: {stdout}");
+    assert!(!open_mark(data.path()), "the stop removed the row `open`");
+    assert_eq!(database_id(data.path()), a);
+
+    stop_with_sigterm(start_app(app.path(), data.path()));
+    assert_eq!(database_id(data.path()), a, "the next start keeps the id");
 }
 
 /// Whether `_meta` has the row `open`: the mark of a database that is open, or that did not close in order.

@@ -98,12 +98,8 @@ fn open(wal_ceiling: u64, timer: Option<Arc<dyn HookTimer>>) -> Fx {
     Fx { db: Arc::new(db), dir, rows: std::sync::atomic::AtomicUsize::new(0) }
 }
 
-fn storage(error: rusqlite::Error) -> QueryError {
-    QueryError::Storage(error.to_string())
-}
-
-fn count(conn: &rusqlite::Connection) -> Result<i64, QueryError> {
-    conn.query_row("SELECT count(*) FROM notes_notes", [], |r| r.get(0)).map_err(storage)
+fn count(conn: &rusqlite::Connection) -> rusqlite::Result<i64> {
+    conn.query_row("SELECT count(*) FROM notes_notes", [], |r| r.get(0))
 }
 
 #[test]
@@ -116,7 +112,7 @@ fn a_read_that_holds_the_wal_above_the_ceiling_is_stopped_with_server_busy() {
         let read = db.read_for_tests(|conn| {
             count(conn)?;
             began.send(()).unwrap();
-            conn.query_row(FOR_EVER, [], |r| r.get::<_, i64>(0)).map_err(storage)
+            conn.query_row(FOR_EVER, [], |r| r.get::<_, i64>(0))
         });
         result.send(read).unwrap();
     });
@@ -164,6 +160,41 @@ fn a_read_below_the_ceiling_is_not_stopped() {
     thread.join().unwrap();
     assert_eq!(read, Ok(0), "the read keeps its view from before the commits");
     assert!(fx.rounds().is_empty(), "{:?}", fx.rounds());
+}
+
+/// Spec section 8.10: a read that is between two statements at a stop round is not stopped by it. Its next
+/// statement that fails for its own cause gives that cause, not `server_busy`; and a next statement that works
+/// gives its rows.
+#[test]
+fn a_read_between_two_statements_at_a_stop_round_keeps_its_own_result() {
+    let fx = open(MIB, None);
+    let (began, running) = mpsc::channel();
+    let (gate, opened) = mpsc::channel::<()>();
+    let (result, ended) = mpsc::channel();
+    let db = fx.db.clone();
+    let thread = std::thread::spawn(move || {
+        let read = db.read_for_tests(|conn| {
+            count(conn)?;
+            began.send(()).unwrap();
+            opened.recv().unwrap();
+            // The round came while no statement ran: this statement runs, and the next one fails by its own cause.
+            let rows = count(conn)?;
+            conn.query_row("SELECT * FROM no_such_table", [], |_| Ok(()))?;
+            Ok(rows)
+        });
+        result.send(read).unwrap();
+    });
+    running.recv_timeout(HANG_GUARD).expect("the read began");
+    fx.commit_rows(64);
+    let rounds = fx.rounds();
+    assert!(rounds.iter().any(|e| e.fields.get("reads").is_some_and(|n| n == "1")), "a round found the read: {rounds:?}");
+    gate.send(()).unwrap();
+    let read = ended.recv_timeout(HANG_GUARD).expect("the read ends");
+    thread.join().unwrap();
+    match read {
+        Err(QueryError::Storage(text)) => assert!(text.contains("no such table"), "{text}"),
+        other => panic!("the read's own error, not server_busy: {other:?}"),
+    }
 }
 
 /// Sends one message for each call of `now`.
