@@ -1,6 +1,7 @@
 // The host proof of the pure block of the patched OneUpdatesLauncher.swift. tools/ota-patch-check.sh
 // compiles this file with the lines between the two pure markers, and runs it with ota-vectors.json.
 // It calls each function of FerrobaseOta with the inputs of each vector, and stops at the first difference.
+// Each group of the file must be known and must have at least one vector.
 
 import Foundation
 
@@ -24,9 +25,18 @@ func text(_ value: Any?, _ name: String) -> String {
   return value
 }
 
+func optionalText(_ value: Any?, _ name: String) -> String? {
+  value is NSNull ? nil : text(value, name)
+}
+
 func number(_ value: Any?, _ name: String) -> Double {
   guard let value = value as? NSNumber else { fail("\(name) is not a number") }
   return value.doubleValue
+}
+
+func flag(_ value: Any?, _ name: String) -> Bool {
+  guard let value = value as? Bool else { fail("\(name) is not a boolean") }
+  return value
 }
 
 func bytes(hex: String, _ name: String) -> Data {
@@ -41,64 +51,180 @@ func bytes(hex: String, _ name: String) -> Data {
   return data
 }
 
+// parts: [{"text": t, "repeat": n}] or [{"hex": h}], joined.
+func parts(_ value: Any?, _ name: String) -> Data {
+  var data = Data()
+  for item in list(value, name) {
+    let part = object(item, "\(name)[]")
+    if let hex = part["hex"] {
+      data.append(bytes(hex: text(hex, "\(name).hex"), name))
+    } else {
+      let repeatCount = part["repeat"].map { Int(number($0, "\(name).repeat")) } ?? 1
+      data.append(Data(String(repeating: text(part["text"], "\(name).text"), count: repeatCount).utf8))
+    }
+  }
+  return data
+}
+
+func optionalParts(_ value: Any?, _ name: String) -> String? {
+  value is NSNull ? nil : String(decoding: parts(value, name), as: UTF8.self)
+}
+
+func assets(_ value: Any?, _ name: String) -> [(path: String, hash: String)] {
+  list(value, name).map { item in
+    let asset = object(item, "\(name)[]")
+    return (path: text(asset["path"], "\(name).path"), hash: text(asset["hash"], "\(name).hash"))
+  }
+}
+
+func show(_ value: String?) -> String { value.map { $0.debugDescription } ?? "nil" }
+
 guard CommandLine.arguments.count == 2 else { fail("usage: ota-patch-check <ota-vectors.json>") }
 let path = CommandLine.arguments[1]
 guard let raw = FileManager.default.contents(atPath: path) else { fail("cannot read \(path)") }
 guard let parsed = try? JSONSerialization.jsonObject(with: raw) else { fail("\(path) is not JSON") }
 let root = object(parsed, "the vectors file")
+let groupNames = [
+  "updateId", "manifest", "refusal", "badUpdate", "bytecodeVersion", "prune", "utf8", "updatesUrl",
+  "state", "selection",
+]
+for name in root.keys where !groupNames.contains(name) { fail("unknown group \"\(name)\"") }
 var count = 0
 
-func check(_ group: String, _ name: String, _ got: String, _ expected: String) {
+func check(_ group: String, _ name: String, _ got: String?, _ expected: String?) {
   if got != expected {
-    fail("\(group) vector \"\(name)\": got \(got.debugDescription), expected \(expected.debugDescription)")
+    fail("\(group) vector \"\(name)\": got \(show(got)), expected \(show(expected))")
   }
   count += 1
 }
 
-for entry in list(root["updateId"], "updateId") {
-  let vector = object(entry, "an updateId vector")
-  let name = text(vector["name"], "name")
-  let assets = list(vector["assets"], "\(name).assets").map { item -> (path: String, hash: String) in
-    let asset = object(item, "\(name).assets[]")
-    return (path: text(asset["path"], "\(name).path"), hash: text(asset["hash"], "\(name).hash"))
+func vectors(_ group: String) -> [(name: String, vector: [String: Any])] {
+  let items = list(root[group], group)
+  if items.isEmpty { fail("the group \"\(group)\" has no vector") }
+  return items.map { item in
+    let vector = object(item, "a \(group) vector")
+    return (name: text(vector["name"], "\(group).name"), vector: vector)
   }
+}
+
+for (name, v) in vectors("updateId") {
   let got = FerrobaseOta.updateId(
-    runtimeVersion: text(vector["runtimeVersion"], "\(name).runtimeVersion"),
-    launchHash: text(vector["launchHash"], "\(name).launchHash"), assets: assets)
-  check("updateId", name, got, text(vector["id"], "\(name).id"))
+    runtimeVersion: text(v["runtimeVersion"], name), launchHash: text(v["launchHash"], name),
+    assets: assets(v["assets"], name))
+  check("updateId", name, got, text(v["id"], name))
 }
 
-for entry in list(root["refusal"], "refusal") {
-  let vector = object(entry, "a refusal vector")
-  let name = text(vector["name"], "name")
-  guard let body = Data(base64Encoded: text(vector["bodyBase64"], "\(name).bodyBase64")) else {
-    fail("\(name).bodyBase64 is not base64")
-  }
-  let got = FerrobaseOta.refusalMessage(status: Int(number(vector["status"], "\(name).status")), body: body)
-  check("refusal", name, got, text(vector["message"], "\(name).message"))
+for (name, v) in vectors("manifest") {
+  let verdict = FerrobaseOta.manifestVerdict(
+    id: text(v["id"], name), runtimeVersion: text(v["runtimeVersion"], name),
+    launchHash: text(v["launchHash"], name), assets: assets(v["assets"], name),
+    binaryRuntimeVersion: text(v["binaryRuntimeVersion"], name))
+  check("manifest", name, verdict, text(v["verdict"], name))
+  check(
+    "manifest", "\(name) check", FerrobaseOta.manifestErrorCode(verdict: verdict, call: "check"),
+    optionalText(v["checkCode"], name))
+  check(
+    "manifest", "\(name) fetch", FerrobaseOta.manifestErrorCode(verdict: verdict, call: "fetch"),
+    optionalText(v["fetchCode"], name))
 }
 
-for entry in list(root["bytecodeVersion"], "bytecodeVersion") {
-  let vector = object(entry, "a bytecodeVersion vector")
-  let name = text(vector["name"], "name")
-  let got = FerrobaseOta.bytecodeVersion(of: bytes(hex: text(vector["hex"], "\(name).hex"), name))
-  let expected = vector["version"] is NSNull ? nil : UInt32(number(vector["version"], "\(name).version"))
-  check("bytecodeVersion", name, got.map(String.init) ?? "nil", expected.map(String.init) ?? "nil")
+for (name, v) in vectors("refusal") {
+  let got = FerrobaseOta.refusalMessage(
+    status: Int(number(v["status"], name)), body: parts(v["body"], "\(name).body"))
+  check("refusal", name, got, optionalParts(v["message"], "\(name).message"))
 }
 
-for entry in list(root["prune"], "prune") {
-  let vector = object(entry, "a prune vector")
-  let name = text(vector["name"], "name")
-  let refused = list(vector["list"], "\(name).list").map { item -> FerrobaseRefused in
-    let refusal = object(item, "\(name).list[]")
+for (name, v) in vectors("badUpdate") {
+  let reason = String(decoding: parts(v["reason"], "\(name).reason"), as: UTF8.self)
+  let got = FerrobaseOta.badUpdateMessage(id: text(v["id"], name), reason: reason)
+  check("badUpdate", name, got, optionalParts(v["message"], "\(name).message"))
+}
+
+for (name, v) in vectors("bytecodeVersion") {
+  let got = FerrobaseOta.bytecodeVersion(of: bytes(hex: text(v["hex"], name), name))
+  let expected = v["version"] is NSNull ? nil : UInt32(number(v["version"], name))
+  check("bytecodeVersion", name, got.map(String.init), expected.map(String.init))
+}
+
+for (name, v) in vectors("prune") {
+  let refused = list(v["list"], name).map { item -> FerrobaseRefused in
+    let entry = object(item, "\(name).list[]")
     return FerrobaseRefused(
-      id: text(refusal["id"], "\(name).id"), at: number(refusal["at"], "\(name).at"),
-      reason: text(refusal["reason"], "\(name).reason"))
+      id: text(entry["id"], name), at: number(entry["at"], name), reason: text(entry["reason"], name))
   }
-  let got = FerrobaseOta.pruneRefused(refused, now: number(vector["now"], "\(name).now")).map(\.id)
-  let expected = list(vector["kept"], "\(name).kept").map { text($0, "\(name).kept[]") }
+  let got = FerrobaseOta.pruneRefused(refused, now: number(v["now"], name)).map(\.id)
+  let expected = list(v["kept"], name).map { text($0, name) }
   check("prune", name, got.joined(separator: ","), expected.joined(separator: ","))
 }
 
+// the text of valid bytes must give the same bytes back. (the vectors give no text: the JSON reader
+// of Foundation drops a U+FEFF in a string.)
+for (name, v) in vectors("utf8") {
+  let data = bytes(hex: text(v["hex"], name), name)
+  let got = FerrobaseOta.strictUTF8(data).map { Data($0.utf8) == data ? "valid" : "changed" } ?? "invalid"
+  check("utf8", name, got, flag(v["valid"], name) ? "valid" : "invalid")
+}
+
+for (name, v) in vectors("updatesUrl") {
+  let file = v["fileHex"] is NSNull ? nil : bytes(hex: text(v["fileHex"], name), name)
+  let got = FerrobaseOta.updatesURL(
+    fileExists: flag(v["exists"], name), file: file, buildTime: optionalText(v["buildTime"], name))
+  check("updatesUrl", name, got, optionalText(v["url"], name))
+}
+
+for (name, v) in vectors("state") {
+  let fields = try? JSONDecoder().decode(FerrobaseStateFields.self, from: Data(text(v["json"], name).utf8))
+  check("state", "\(name) valid", String(fields != nil), String(flag(v["valid"], name)))
+  guard let fields else { continue }
+  check("state", "\(name) selected", fields.selected, optionalText(v["selected"], name))
+  check("state", "\(name) previous", fields.previous, optionalText(v["previous"], name))
+  let refused = list(v["refused"], name).map { text($0, name) }
+  check("state", "\(name) refused", fields.refused.map(\.id).joined(separator: ","), refused.joined(separator: ","))
+}
+
+// a sequence of the launcher's decisions: "name" is fetch(), "check" is check(), "staged" is the
+// end of a download, "launch" is the selection at a launch.
+for (name, v) in vectors("selection") {
+  let embeddedId = text(v["embeddedId"], name)
+  var running = text(v["running"], name)
+  var selection = FerrobaseSelection(
+    selected: optionalText(v["selected"], name), previous: optionalText(v["previous"], name))
+  for (index, item) in list(v["steps"], name).enumerated() {
+    let step = object(item, "\(name).steps[]")
+    let label = "\(name) step \(index + 1)"
+    switch text(step["op"], label) {
+    case "name":
+      let (next, action) = FerrobaseOta.afterNamed(
+        selection, id: text(step["id"], label), running: running, embeddedId: embeddedId,
+        onDisk: flag(step["onDisk"], label))
+      selection = next
+      check("selection", "\(label) action", action.rawValue, text(step["action"], label))
+    case "check":
+      let id = text(step["id"], label)
+      let result: String
+      if id == running {
+        selection = FerrobaseOta.afterNamed(
+          selection, id: id, running: running, embeddedId: embeddedId, onDisk: false
+        ).selection
+        result = "none"
+      } else {
+        result = "available"
+      }
+      check("selection", "\(label) result", result, text(step["result"], label))
+    case "staged":
+      selection = FerrobaseOta.select(selection, id: text(step["id"], label), running: running)
+    case "launch":
+      let candidates = Set(list(step["candidates"], label).map { text($0, label) })
+      let launched = FerrobaseOta.winner(selection, candidates: candidates)
+      check("selection", "\(label) launched", launched, optionalText(step["launched"], label))
+      running = launched ?? embeddedId
+    default:
+      fail("\(label): unknown op")
+    }
+    check("selection", "\(label) selected", selection.selected, optionalText(step["selected"], label))
+    check("selection", "\(label) previous", selection.previous, optionalText(step["previous"], label))
+  }
+}
+
 if count == 0 { fail("no vector ran") }
-print("swift: \(count) vectors ok")
+print("swift: \(count) checks of \(root.values.map { ($0 as? [Any])?.count ?? 0 }.reduce(0, +)) vectors ok")
