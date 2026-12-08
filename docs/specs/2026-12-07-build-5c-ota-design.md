@@ -120,6 +120,11 @@ update id = the first 32 hex characters (lower case) of SHA-256 over:
 ```
 
 - The server writes the assets sorted by the bytes of the path. A path with a control character is refused when a bundle enters the store.
+- **The grammar of each field.** The text joins the fields with a line feed and has no length prefix, so a field must not hold a line feed. Else two lists of fields give the same text: the assets `("a", H1), ("b", H2)` and the one asset `("a\nH1\nb", H2)` give one id. The launcher (`contentVerdict`) and the server (Task 9) use these rules, and a manifest that breaks one is refused (section 14):
+  - `runtimeVersion`: no control character (U+0000 to U+001F, U+007F). The server writes the fingerprint, `[0-9a-f]{20}`.
+  - `launchAsset.hash` and each asset `hash`: exactly 43 characters of `[A-Za-z0-9_-]` (base64url of the 32 bytes of a SHA-256, no padding).
+  - Each asset `path`: no control character (U+0000 to U+001F, U+007F); relative, each part not empty and not `.` or `..` (One's rule, F3). Other characters, also non-ASCII ones, are permitted and are hashed as UTF-8.
+  - `id`: the 32 lower-case hex characters of the formula above.
 - The launcher computes the same value from each manifest that it reads, and refuses a manifest whose `id` is another value. So an id that two servers name is the same bytes: a server cannot give its own content the id of another server's update (section 13).
 - The id covers the bytecode. Two servers with the same bundle id and byte-equal bytecode have the same update id (F19, N5).
 - `ferrobase_build::update_id(&NativeManifest)` computes it from `native.json` (the SHA-256 of each file is there). `native.json` does not change.
@@ -262,16 +267,18 @@ Ferrobase carries one pnpm patch of `one` for the pinned One version: `crates/fe
 
 | # | Change | From |
 |---|---|---|
-| 1 | **Run-time URL.** The URL is the text of the file `ferrobase-updates-url` in the app's documents directory; else the value of the binary | spike Q6, built |
+| 1 | **Run-time URL.** The URL is the text of the file `ferrobase-updates-url` in the app's documents directory; else the value of the binary. The rule (`updatesURL`, the same on both platforms): when the file exists, its text decides: a file that cannot be read, bytes that are not valid UTF-8, an empty text after the trim, or a text that is no update URL, is "no URL" (the value of the binary is not used). The trim removes ASCII space, tab, CR and LF at both ends, and nothing else. When the file does not exist, the value of the binary is the URL if it is an update URL. An update URL is `http://` or `https://` (lower case), a host (letters, digits, `.` and `-`, or an IPv6 address in brackets), an optional port 1 to 65535, and an optional path of the characters `A-Za-z0-9-._~!$&'()*+,;=:@%/`; no user, no query, no fragment | spike Q6, built |
 | 2 | **The server's update wins.** The state file gets `selected` and `previous`. `check()` is `available` when the manifest id is not the running id. `fetch()` only selects an update that is on disk and intact. `select()` launches `selected`, else the embedded bundle. `reap()` keeps the running, the selected and the previous update | spike 2 Q4, built |
 | 3 | **`stage()` hashes a file before it reuses it** (F14). Also sent to One as a defect fix | spike 2 Q4, built |
-| 4 | **Refusal.** `check()` and `fetch()` reject a manifest answer whose status is not 2xx (404 too) with `E_UPDATES_REFUSED: {"status": <n>, "body": "<the first 4096 bytes>"}`. A request that fails with no answer stays `E_UPDATES_CHECK` | new (F6, F7, N1) |
-| 5 | **The id is the update id.** `parseManifest` refuses a manifest whose `id` is not the update id of its content (section 6) | new |
-| 6 | **The server names the bundle in the binary.** When the manifest id is the embedded id, `fetch()` clears `selected`, sets `previous` and resolves `fetched`. It downloads nothing | new (N2) |
-| 7 | **Fallback.** When `selected` is not a candidate, `select()` launches `previous` when it is a valid candidate, else the embedded bundle | new (F9, N3) |
-| 8 | **Refused list.** An update that fails before its first proven launch (the fatal handler, the instance exception, a stale `launching` at a cold start) goes into `refused` in the state file, with the time and the first 1024 bytes of the reason. `check()` and `fetch()` reject a manifest whose id is in the list with `E_UPDATES_BAD_UPDATE: {"id", "reason"}`, and download nothing. An entry leaves the list after 24 hours, or when the list has more than 16 entries (the oldest first) | new (F10, N3) |
+| 4 | **Refusal.** `check()` and `fetch()` reject a manifest answer whose status is not 2xx (404 too) with `E_UPDATES_REFUSED: {"status": <n>, "body": "<the first 4096 bytes>"}`. The launcher reads at most 4097 bytes of such a body and then stops the request. A character that byte 4096 cuts is left out. A body that is not valid UTF-8 is not decoded leniently: the rejection is `E_UPDATES_CHECK` ("the server answered <n> with a body that is not UTF-8 text"). A request that fails with no answer stays `E_UPDATES_CHECK` | new (F6, F7, N1) |
+| 5 | **The id is the update id.** `parseManifest` refuses a manifest whose `id` is not the update id of its content, or whose fields break the grammar of section 6. A manifest body that is not valid UTF-8 is refused too | new |
+| 6 | **The server names the bundle in the binary.** When the manifest id is the embedded id and a download runs, `fetch()` clears `selected`, sets `previous` (to the running update when `selected` was set) and resolves `fetched`. It downloads nothing. **The server names the running update** (a download or the embedded bundle): `check()` and `fetch()` set `selected` to it (nil for the embedded bundle) and answer `none`. So a staged update that the server no longer names (a release rollback) is not launched; `previous` does not change, and the files of the staged update are deleted by the next `reap()` after a proven launch. The rules are the pure function `afterNamed` | new (N2) |
+| 7 | **Fallback.** When `selected` is set but is not a candidate, `select()` launches `previous` when it is a valid candidate, else the embedded bundle. When `selected` is nil, the embedded bundle (`winner`) | new (F9, N3) |
+| 8 | **Refused list.** An update that fails before its first proven launch (the fatal handler, the instance exception, a stale `launching` at a cold start) goes into `refused` in the state file, with the time and the reason cut to 1024 bytes at a character boundary. `check()` and `fetch()` reject a manifest whose id is in the list with `E_UPDATES_BAD_UPDATE: {"id", "reason"}`, and download nothing. An entry leaves the list after 24 hours, when its time is later than the present time (a clock that was ahead and was set back), or when the list has more than 16 entries (the oldest first). `refused` is required in the state file: a state file without it is invalid as a whole and is read as no state (the app starts with the embedded bundle). An entry of it that is not an object with a text `id`, a number `at` and a text `reason` is dropped, and the rest of the state stays | new (F10, N3) |
 | 9 | **Bytecode check.** When `metadata.bytecodeVersion` is a number, the u32 at byte 8 of the downloaded launch file and of the embedded launch file must both equal it. Else `fetch()` rejects with `E_UPDATES_FETCH` and stages nothing | new (F16) |
 | 10 | **Enabled with no build-time URL.** `isEnabled` is true in a release build that has a runtime version. With no URL, `check()` and `fetch()` reject with `E_UPDATES_DISABLED`. So the fatal handlers and the selection are active from the first start (F11) | new |
+
+Also in One's code that the patch touches: each fetch stages into its own temporary directory (`.tmp-<id>-<uuid>`), so two fetches of one id never write into the same files. When a fetch ends and an intact copy of that id is already recorded, its own copy is deleted and the recorded copy is selected. `reap()` keeps the running, the selected and the previous update only.
 
 - Size: the spike's two patches are about 45 changed lines for each platform. The whole patch is about 120 lines for each platform (estimate).
 - The patch is a native change: a new patch is a new fingerprint and new store binaries (spike 2 Q5). So a bundle always knows the patch level of its launcher, and the app needs no version value at run time.
@@ -346,13 +353,13 @@ The embedded id is then the update id of the files in the binary. A server that 
 **How the app knows that an update is authentic.**
 
 1. The manifest comes over public HTTPS from the server that the user typed. There is no signature (design: one store binary serves all orgs, so no org key can be in it).
-2. The launcher checks that the manifest `id` is the update id of the manifest's content (change 5).
+2. The launcher checks that the manifest `id` is the update id of the manifest's content, and that each field has the grammar of section 6 (no control character; each hash 43 characters of base64url), so that one id names one content (change 5).
 3. The launcher checks the SHA-256 of each file against the manifest: after the download, again over the whole staged directory, and for the launch file again at each launch (F3, F14, change 3).
 
 **How the app knows that an update fits its binary.**
 
 1. The request carries the binary's fingerprint and the bytecode version of its Hermes runtime. The server answers only with an update of that fingerprint and that bytecode version.
-2. The launcher refuses a manifest of another `runtimeVersion` (F5).
+2. The launcher refuses a manifest of another `runtimeVersion`: `check()` rejects with `E_UPDATES_CHECK`, `fetch()` with `E_UPDATES_FETCH` (One's own code answered `none`, F5; then the app would open its screens for a server that did not name the running update).
 3. The launcher refuses a launch file of another bytecode version before it stages it (change 9).
 4. The limits of the fingerprint are those of F18.
 
@@ -373,13 +380,14 @@ The embedded id is then the update id of the files in the binary. A server that 
 | Failure | What happens |
 |---|---|
 | A file fails its hash, or the download stops | Nothing is staged. The running update stays. The state is `offline` (F14, spike 2 Q3: 10 fault cases on each platform) |
-| The manifest `id` is not the update id | `E_UPDATES_CHECK`. Nothing is downloaded |
+| The manifest `id` is not the update id, a field breaks the grammar of section 6, the body is not valid UTF-8, or the `runtimeVersion` is not the binary's | The manifest is refused: `E_UPDATES_CHECK` from `check()`, `E_UPDATES_FETCH` from `fetch()`. Nothing is downloaded |
+| A refusal (not 2xx) whose body is not valid UTF-8 | `E_UPDATES_CHECK` from `check()` and from `fetch()` (no refusal of section 7 can be read). Nothing is downloaded |
 | The launch file has another bytecode version | `E_UPDATES_FETCH`. Nothing is staged (change 9) |
 | The update throws before the root layout commits | Launch rollback in the same session: the launcher marks the update, puts it into the refused list, and reloads onto `previous`, else the embedded bundle (F8, changes 7 and 8) |
 | The update crashes the app or hangs before the proof | At the next cold start the launcher finds `launching` set, and does the same (F8) |
 | The server still names the refused update | `E_UPDATES_BAD_UPDATE`: no download. The app shows "This update failed on this device" and does not open its screens. After 24 hours the phone tries one time again |
 | An update fails after its first proven launch | It stays a candidate (One's rule: it proved itself). The fix is a new release or a release rollback |
-| The operator finds a bad release | `ferrobase ota rollback`. Each phone gets the earlier update at its next check; a phone that still has it downloads nothing |
+| The operator finds a bad release | `ferrobase ota rollback`. Each phone gets the earlier update at its next check; a phone that still has it downloads nothing. A phone that already staged the bad release and still runs the earlier update (or the embedded bundle): its next `check()` or `fetch()` sees that the server names the running update, sets `selected` to it (nil for the embedded bundle) and answers `none`; the next start does not launch the staged release, and the next `reap()` after a proven launch deletes its files (change 6). A phone that checks no more before a cold start launches the staged release one time |
 
 A bad update cannot make a phone unusable for ever: the embedded bundle is always a candidate, and the refused list stops the loop of F10.
 
@@ -524,3 +532,14 @@ S0, 2026-12-07, Linux x64, the branch of this spec: `pnpm install --frozen-lockf
 | 11, step 4 | An `E_UPDATES_REFUSED` whose body is no refusal of section 7 is `offline`, not `refused` | A 502 of a reverse proxy during a server restart, or the page of a captive portal, closed the screens of an app that runs the right update and can work offline |
 | 11 | At most one reload for one update id | Section 1 promises no loop. Changes 7 and 8 stop a loop of failed launches; nothing stopped a loop of reloads when the launcher does not start the update that the module fetched |
 | 8, "Import" | An update directory is verified with `manifest.json` permitted | `read_native_manifest` refuses a file that `native.json` does not list, and the store puts `manifest.json` into the directory |
+
+2026-12-07, found by the review of the launcher patch (Task 1, fix round 1):
+
+| Section | Correction | Reason |
+|---|---|---|
+| 6, 13 | The grammar of each field of the update id (no control character; a hash is 43 characters of base64url) | The fields are joined by a line feed with no length prefix: two different asset lists gave one id |
+| 10 (change 6), 14 | When the server names the running update, `selected` becomes it (nil for the embedded bundle) | After a release rollback, a phone with the bad release staged launched it at the next start |
+| 13, 14 | A manifest of another `runtimeVersion` is refused (`E_UPDATES_CHECK` from `check()`, `E_UPDATES_FETCH` from `fetch()`, as each other refused manifest) | One answered `none`, and the app opened its screens for a server that did not name the running update |
+| 10 (changes 4, 5) | A body that is not valid UTF-8 is refused, not decoded leniently | The two platforms decoded bad bytes differently |
+| 10 (change 1) | One rule for the URL file: an unreadable file or an empty text is "no URL"; trim of ASCII space, tab, CR, LF only; a small URL grammar | The two platforms read the file differently |
+| 10 (change 8) | An entry of a later time than now leaves the refused list; a bad entry is dropped; a state file without `refused` is invalid | A clock that was set back kept the app closed; one bad entry discarded the whole state |
