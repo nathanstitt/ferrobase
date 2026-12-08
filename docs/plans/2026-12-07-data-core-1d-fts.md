@@ -85,7 +85,7 @@ Part 1d does **not** edit `Options`, `Database::open`, `writer_loop`, `write_bat
 
 That branch has `crates/ferrobase-data/src/raw_sql.rs`: raw SQL of server code under an allow-list authorizer. Its function `writable` refuses a write to a table whose name starts with `_`. The facts F23 and F24 of Task 1 give the data for these rules; the merge adds the tests.
 
-- **Must allow:** `INSERT`, `UPDATE`, `DELETE` and `REPLACE` from raw SQL on a collection table that has a search index. The three triggers then write to `_<table>:fts`. The authorizer sees an `Insert` on `_<table>:fts` whose inner-most trigger (`AuthContext::accessor`) is one of `SearchEngine::names(table).triggers`; this one case is allowed. If F23 shows that the authorizer also sees the statements that FTS5 runs on its shadow tables (`_<table>:fts_data`, `_idx`, `_docsize`, `_config`), these are allowed for a table that has an index, and the writer connection gets `SQLITE_DBCONFIG_DEFENSIVE`, which keeps the shadow tables read-only for ordinary SQL.
+- **Must allow:** `INSERT`, `UPDATE`, `DELETE` and `REPLACE` from raw SQL on a collection table that has a search index. The three triggers then write to `_<table>:fts`. The authorizer sees an `Insert` on `_<table>:fts` whose inner-most trigger (`AuthContext::accessor`) is one of `SearchEngine::names(table).triggers`; this one case is allowed. F23 shows that the authorizer also sees, with no accessor, the statements that FTS5 runs itself: `Insert` and `Delete` on `_<table>:fts_data`, `_idx`, `_docsize`; `Read` on `_config`, `_docsize`, `_idx`; for a search with `snippet()`, a `Read` of the content table; and `Select`, `Pragma data_version` and `Function` (`match`, `snippet`, `char`). It sees them each time FTS5 prepares them again: the first use on a connection, the first use after any DDL on the connection, and the first use after the authorizer is installed again (`sqlite3_set_authorizer` expires every prepared statement). So these actions are allowed at any time for a table that has an index (the full list is in the facts file, F23); an authorizer that refuses them makes a write fail with `SQLITE_AUTH`. The writer connection gets `SQLITE_DBCONFIG_DEFENSIVE`, which keeps the shadow tables read-only for ordinary SQL.
 - **Must refuse** (`forbidden_sql`): a statement of raw SQL that names `_<table>:fts` or a shadow table as the target of a write; `CREATE TRIGGER`, `DROP TRIGGER`, `CREATE VIRTUAL TABLE`, `DROP TABLE`; `PRAGMA recursive_triggers`; the functions `fts5` and `optimize`. A read of `_<table>:fts` (also with `bm25`) stays permitted: server code has no read rule.
 - **`REPLACE` with `recursive_triggers = ON`:** `INSERT OR REPLACE` that removes a row runs the delete trigger, so the old words leave the index (F4). The row gets a new `_doc`. The pre-update hook reports the delete of the old row and the insert of the new row (F24); the capture merges them into one change of the id. The comment of `raw_limits` that says "recursive triggers are off" changes: the triggers of part 1d write only to the virtual table, which has no trigger, so the trigger depth is 1.
 - **A write with no net change** makes no commit there: the update trigger has a `WHEN` and writes nothing for equal values (F5), and a rollback takes the index back with the rows (F3).
@@ -828,8 +828,13 @@ pub struct SearchSpec {
     #[serde(default, deserialize_with = "present")] pub snippets: Option<Vec<SnippetSpec>>,
 }
 /// A search that passed `Collection::checked_search`. Only that function makes one. Its `Debug` prints counts only.
-#[derive(Clone, PartialEq)] pub struct CheckedSearch { /* private: query: SearchQuery, snippets: Vec<(String, u8)> */ }
-impl CheckedSearch { pub fn has_term(&self) -> bool; pub fn terms(&self) -> usize; pub fn snippets(&self) -> usize; }
+#[derive(Clone, PartialEq)] pub struct CheckedSearch { /* private: query: SearchQuery, snippets: Vec<(String, u8)>, ignored: Vec<String> */ }
+impl CheckedSearch {
+    pub fn has_term(&self) -> bool; pub fn terms(&self) -> usize; pub fn snippets(&self) -> usize;
+    /// The terms and excluded terms that the analyzer ignores (spec 8.2, decision 30): with `Analyzer::Trigram`, each of 1 or
+    /// 2 characters (`chars().count()`), in the order of the text; empty for the other analyzers.
+    pub fn ignored(&self) -> &[String];
+}
 impl Collection {
     /// Section 8.1 and 8.2, in this order: `NoIndex`; `TextTooLong`, `Nul`, `TooManyTerms` (`read_text`); `NoFields`, `UnknownField`,
     /// `DuplicateField` for `fields`; `TooManySnippets`, `UnknownField`, `DuplicateField`, `SnippetTokens` for `snippets`.
@@ -877,6 +882,7 @@ fn split_snippet(text: &str) -> Vec<String>;
   - `split_snippet` unit tests in the module: `""` gives `[""]`; text with no mark gives one part; a hit at the start gives `["", "hit", ...]`.
   - One test for each `SearchError` of `checked_search`, which asserts `QueryError::InvalidSearch(..).code() == "invalid_search"` where the server sends it; `limit_1001_is_invalid_order`; `a_collection_with_no_search_is_refused`.
   - `debug_of_a_request_holds_no_text`: `format!("{:?}")` of `SearchSpec` and `CheckedSearch` for the text `zebra-secret` does not hold `zebra`.
+  - `a_short_trigram_term_is_ignored_and_named`: on `notes_schema(Trigram)` with the note `the fox jumps`: `fox zz` gives the note and `ignored() == ["zz"]`; `fox -ox` gives the note and `ignored() == ["ox"]`; `zz` alone gives no row, no error and `ignored() == ["zz"]`; `fox zzz` gives no row and `ignored()` is empty. On `notes_schema(Words)`, `fox zz` has `ignored()` empty.
   - `the_snapshot_and_seq_are_one_read_transaction`: a writer thread commits notes with `fox` in a loop while the test checks that the rows of each `search` (limit 1000) equal the rows of `query` at the same `seq` that hold `fox` (the method of part 1b); the loop ends on a channel message, not on a time.
 - [ ] **Step 2: Run and see them fail.** `BR cargo test -p ferrobase-data --test search_query`. Expected: a compile error, `no method named search found for struct Database`.
 - [ ] **Step 3: Write the code.** If fact N2 is false and the owner chose the step budget, this step adds it (see Task 2). Run again. Expected: all pass.
@@ -976,7 +982,7 @@ ResumeRefusal::Search          // reason "search"
 export const PROTOCOL_VERSION = 6
 export interface SnippetSpec { field: string; tokens: number }
 export interface SearchSpec { text: string; prefix?: boolean; fields?: string[]; snippets?: SnippetSpec[] }
-// ClientMessage 'sub' gains `search?: SearchSpec`; ServerErrorCode gains 'invalid_search'
+// ClientMessage 'sub' gains `search?: SearchSpec`; ServerErrorCode gains 'invalid_search'; the 'snapshot' message gains `ignored?: string[]`
 ```
 
 The rules of `Connection::subscribe` for a `sub` with `search`, after the collection is found and before the filter is read, in this order:
@@ -985,7 +991,7 @@ The rules of `Connection::subscribe` for a `sub` with `search`, after the collec
 3. `definition.checked_search(&collection, &spec)`: an error is `invalid_search` with the id.
 4. `since` is ignored: `resume_from` is `None`, and the span field `no_delta` is `ResumeRefusal::Search.reason()` when the `sub` had `since`.
 
-`answer_sub` with a search calls `database.search(user, collection, filter, &search, &terms, limit)` and gives `Answer::Snapshot` with `window: Some(Window { order: terms, end })`. `finish_sub` uses `Tracking::Queried` when the collection is dependent or the `sub` has a search (`sent` from the rows with `fingerprint`, which covers `_snippets` because it is a key of the row); the limit `queried_rows` applies. In `follow`, a `Query` with a search calls `search_window` for `Requery::Full` and `search_window_ids` for `Requery::Ids`. `requery_for` does not change. The span of a `sub` gets `search = true`, `terms` and `snippets` (numbers), never the text.
+`answer_sub` with a search calls `database.search(user, collection, filter, &search, &terms, limit)` and gives `Answer::Snapshot` with `window: Some(Window { order: terms, end })`. The `snapshot` frame of a search gets the member `ignored` (a list of strings, `#[serde(skip_serializing_if = "Vec::is_empty")]`) from `CheckedSearch::ignored` (spec 8.2, decision 30); a `snapshot` of a `sub` with no search never has it. `finish_sub` uses `Tracking::Queried` when the collection is dependent or the `sub` has a search (`sent` from the rows with `fingerprint`, which covers `_snippets` because it is a key of the row); the limit `queried_rows` applies. In `follow`, a `Query` with a search calls `search_window` for `Requery::Full` and `search_window_ids` for `Requery::Ids`. `requery_for` does not change. The span of a `sub` gets `search = true`, `terms` and `snippets` (numbers), never the text.
 
 - [ ] **Step 1: Write the protocol tests (`tests/search.rs`),** on a schema with `notes` (`title`, `body`: text, with search on both; `archived`, `private`: bool; `rank`: int; `owner`, `project`: relation; the read rule `private = false OR owner = user.id`), `plain` (no search) and a dependent collection `tasks` (search on `title`; the read rule has `exists` on `members`). A helper `Client::sub_search(id, address, where, search, order_by, limit)` in `test_support.rs`. Each test waits on frames.
   - `the_json_of_the_spec_parses_and_the_snapshot_has_snippets`: the `sub` of section 8.1 gets a `snapshot` whose rows have `_snippets.body` as a list, and `until`.
@@ -1000,10 +1006,11 @@ The rules of `Connection::subscribe` for a `sub` with `search`, after the collec
   - `a_row_that_moves_across_the_end_of_the_window_leaves_and_enters`.
   - `a_delete_and_a_cascade_remove_the_row`; `a_delete_frame_names_only_an_id_that_the_server_sent` (a delete of a private note of Bob gives Alice no frame).
   - `a_search_on_a_dependent_collection_follows_a_change_of_its_dependency`: a `members` row is added: the tasks of that project that match enter.
+  - `a_snapshot_names_the_ignored_short_trigram_terms`: on a collection with a `trigram` index, `fox -ox zz` gets a `snapshot` with `"ignored":["ox","zz"]`; `fox` gets a `snapshot` with no key `ignored`; a `words` index with `fox zz` has no key `ignored`.
   - `a_text_with_no_term_gets_an_empty_snapshot_and_stays_empty`: `-fox`: the snapshot has no row; a later insert of a matching note gives the `commit` and no `change`.
   - `a_sub_with_search_and_since_on_a_resumed_connection_gets_a_snapshot`.
   - `too_many_rows_ends_a_live_search`: `Limits::queried_rows` 3 through `HubConfig`: the 4th row that enters gives `error` with `too_many_rows` and the id.
-- [ ] **Step 2: Write the client protocol tests** in `client/tests/protocol.test.ts`: `PROTOCOL_VERSION` is 6; a `snapshot` whose row has `_snippets` parses and keeps it; an `error` with `invalid_search` parses.
+- [ ] **Step 2: Write the client protocol tests** in `client/tests/protocol.test.ts`: `PROTOCOL_VERSION` is 6; a `snapshot` whose row has `_snippets` parses and keeps it; a `snapshot` with `ignored` parses and keeps it; an `error` with `invalid_search` parses.
 - [ ] **Step 3: Run and see them fail.** `BR cargo test -p ferrobase-sync --test search`. Expected: the first test fails with `invalid_message` (the unknown key `search`).
 - [ ] **Step 4: Write the code.** Update `envelope.rs` and `limits.rs` for the version range and the new field of `Limits`. Run again. Expected: all pass.
 - [ ] **Step 5: Checks and commit.** All checks, with the client and e2e commands (every client test and browser test now runs on protocol 6). `feat(sync): protocol 6 with a live search subscription`.
@@ -1074,7 +1081,11 @@ export const MAX_SNIPPET_TOKENS = 64
 export const DEFAULT_SEARCH_LIMIT = 100
 /** True when the text has a term (spec section 8.2): a piece that is not an excluded term. The server reads the text the same way. */
 export function hasTerm(text: string): boolean
-export interface SearchUtils extends UtilsRecord { search: (text: string) => Promise<void> }
+export interface SearchUtils extends UtilsRecord {
+    search: (text: string) => Promise<void>
+    /** The terms that the server ignored in the text of the rows in the store (the snapshot's `ignored`, spec 8.2); empty when none. */
+    ignored: () => readonly string[]
+}
 export type SearchRow<C extends CollectionHandle, S extends string = never> = FerrobaseRow<C> & { readonly _snippets?: { readonly [K in S]?: readonly string[] } }
 /** `id` and each field that is not a json field. The server checks the rest of the order (`invalid_order`). */
 export type SearchOrderField<C extends CollectionHandle> = 'id' | { [K in Extract<keyof FieldsOf<C>, string>]: KindOf<FieldsOf<C>[K]> extends 'json' ? never : K }[Extract<keyof FieldsOf<C>, string>]
@@ -1115,6 +1126,7 @@ Behaviour (the form of `utils` follows the answer of N4):
   - `the_rows_of_the_snapshot_are_the_rows_and_changes_apply`.
   - `utils_search_replaces_the_rows_in_one_transaction_and_then_unsubscribes_the_old_text`: a `subscribeChanges` listener records each batch and `collection.size` in it: between the two texts there is exactly one batch, the size is never 0, and the socket log has the new `sub` before the `unsub` of the old id.
   - `a_second_call_before_the_first_answer_wins`: the rows of the first new text never show; both promises resolve after the snapshot of the second text; the first new subscription is unsubscribed.
+  - `utils_ignored_gives_the_ignored_terms_of_the_shown_rows`: a fake `snapshot` with `"ignored":["zz"]` makes `utils.ignored()` give `['zz']` when its rows are in the store; the next snapshot with no `ignored` makes it `[]`.
   - `a_text_with_no_term_sends_no_sub`: as the first text (the socket log has no `sub`, the status is `ready`, the size is 0) and through `utils.search` (the log gets an `unsub` and no `sub`).
   - `a_refused_new_text_rejects_and_keeps_the_rows`; `a_refused_first_sub_is_the_status_error`; `an_error_after_ready_goes_to_health_and_the_rows_stay`.
   - `the_checks_throw_invalid_search_before_a_frame_is_sent`: one case for each check; the message does not hold the text.

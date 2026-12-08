@@ -52,7 +52,7 @@ Each fact below is proved by code, by the documentation of SQLite, or by a probe
 | F9 | `DROP TABLE` of the content table drops its triggers and keeps the FTS5 table. When the rebuild copies `_doc`, the old index is still right (`integrity-check` passes). `DROP TABLE` of the FTS5 table keeps the triggers, and the next write then fails with "no such table". | probe |
 | F10 | `CREATE VIRTUAL TABLE`, the 'rebuild' command and `DROP TABLE` of an FTS5 table run inside one transaction with other DDL. | probe |
 | F11 | Cost, measured once (200 000 rows, 106 words each from 20 000 random words; a table of 170 MB). 'rebuild' with `prefix='2 3'`: 30.0 s, the index adds 210 MB. Without prefix indexes: 19.7 s, 133 MB. `trigram`: 52.6 s, 538 MB. `integrity-check`: 6.7 s. An insert of 20 000 such rows in one transaction with the index: 11.2 s (without the index, 200 000 rows took 9.0 s). 2 000 transactions of one short row with the index: 1.4 s. Random words are the worst case for the size. | probe |
-| F12 | One row can be tested: `EXISTS (SELECT 1 FROM "<fts>" WHERE "<fts>" MATCH ?1 AND rowid = r."_doc")`. FTS5 uses the rowid. On 20 000 rows where 19 980 match, the test of 3 ids ran 89 virtual-machine steps. The form `r."_doc" IN (SELECT rowid FROM "<fts>" WHERE "<fts>" MATCH ?1)` ran 519 543 steps for the same 3 ids. For all rows and a word in 20 rows, the `IN` form ran 220 steps and the `EXISTS` form 316 053. | probe |
+| F12 | One row can be tested: `EXISTS (SELECT 1 FROM "<fts>" WHERE "<fts>" MATCH ?1 AND rowid = r."_doc")`. FTS5 uses the rowid. On 20 000 rows where 19 980 match, the test of 3 ids ran 89 virtual-machine steps. The form `r."_doc" IN (SELECT rowid FROM "<fts>" WHERE "<fts>" MATCH ?1)` ran 519 544 steps for the same 3 ids. For all rows and a word in 20 rows, the `IN` form ran 220 steps and the `EXISTS` form 316 053. | probe |
 | F13 | Both forms are 0 or 1, never NULL. Both work beside a rule and over the derived table of `Collection::filter_sql`, which selects `m.*` and so has `_doc`. | probe; `schema.rs:426` |
 | F14 | In a MATCH text, a string in double quotes with each `"` doubled is one phrase, whatever it holds: `"AND"`, `"NEAR"`, `"say ""hi"""`. `"fo"*` is a prefix. A NUL character in the text is an error ("unterminated string"). An empty text is an error. | fts5.html 3.1; probe |
 | F15 | A quoted string with no token (`"!!!"`) is ignored between strings joined by a space or by `OR`, and after `NOT`. A text whose strings all have no token matches no row. With the word `AND` between the strings, it matches no row at all, so the server joins by a space. | probe |
@@ -262,6 +262,8 @@ The server reads the text. Every text is valid: no text is a syntax error.
 5. More than `MAX_SEARCH_TERMS` (16) pieces is `invalid_search`.
 
 A row matches when it holds every term and no excluded term, in the searched fields. A term of more than one word (`"brown fox"`, `foo-bar`) matches the words side by side in that order. A term with no letter or digit (`!!!`) is ignored (F15). A text with no term that has a letter or digit matches no row. This includes the empty text and a text of excluded terms only.
+
+With the `trigram` analyzer, a term or an excluded term of 1 or 2 characters is ignored (F25): `fox zz` finds the rows of `fox`, and `fox -ox` excludes nothing. A text of such terms only matches no row. The text stays valid (no error). The snapshot of the search names these terms in the member `ignored`, a list of the term texts in the order of the text, so that an app can show a hint ("type 3 or more characters"). The member is absent when no term is ignored, and with the analyzers `words` and `english`. It holds only the user's own text, so it leaks nothing.
 
 There are no operators. `AND`, `OR`, `NEAR`, `*`, `^`, `:` and parentheses are text.
 
@@ -569,6 +571,7 @@ Each bullet becomes a test. No test asserts an upper bound of a time, polls with
 | 27 | `expand` and `agg` with a search | (a) not in part 1d; (b) both | (a) | Each is a new path through the server with its own tests; neither blocks a search list. | A count of matches waits. | Ruling |
 | 28 | The repair command | (a) `data reindex` with `--check`; (b) none | (a) | An operator can prove and repair an index after work with another tool. | One more command. | Ruling |
 | 29 | Logs | (a) no search text in a log or an error message; (b) log it | (a) | A search text is private. | Harder debugging. | Ruling |
+| 30 | A `trigram` term of 1 or 2 characters | (a) valid, ignored, and named in the snapshot's `ignored`; (b) `invalid_search`; (c) ignored with no sign | (a) | "Every text is valid" (8.2) stays true, and the user is not misled: the app can say why `-ox` excluded nothing (F25). | One member of the snapshot frame. | Ruling |
 
 ## 18. Open decisions for the owner
 
@@ -585,7 +588,7 @@ Each bullet becomes a test. No test asserts an upper bound of a time, polls with
 - A search has no relevance order and no count of matches.
 - A field with a read rule cannot be searched.
 - An optimistic write is not in a search collection before the server confirms it.
-- `words` and `english` do not split Chinese, Japanese or Korean text into words. `trigram` cannot find a text of 1 or 2 characters. `ß` does not match `ss`.
+- `words` and `english` do not split Chinese, Japanese or Korean text into words. `trigram` cannot find a text of 1 or 2 characters: such a term is ignored, also after `-`, and the snapshot names it in `ignored` (8.2). `ß` does not match `ss`.
 - A first `search` on a collection with rows rebuilds its table and fills the index at the next start. The start is longer by the time of 7.3.
 - An index with `prefixIndex` on random text was larger than its table in the probe (F11). Real text gives a smaller index; the plan measures the example.
 - The time of a search depends on all rows that match, also the rows that the user cannot read (9.5).
@@ -604,5 +607,7 @@ The plan `docs/plans/2026-12-07-data-core-1d-fts.md` found these defects. Each i
 | 12 | The trait gives the fill and the drop only with a `SearchIndex` | The method `names(table)` | The down of a migration is written from the old shape, and the shape reader must know the names of the search objects; both have a table name and no `SearchIndex` |
 | 12 | The writer calls `index` in the write transaction | Part 1d has no call | The `Change` values exist only after the commit (`to_changes`), and a call that does nothing has no proof in section 16. The owner can veto (ruling B of the plan) |
 | 12, 16 | The seam test looks for `MATCH`, `fts5`, `tokenize`, `snippet(` | ` MATCH `, `fts5(`, `tokenize=`, `snippet(` | The first three words are in existing files: `lex::tokenize` of `ferrobase-migrate` and the keyword list `SQLITE_KEYWORDS` |
+| 4.1 | F12: the `IN` form ran 519 543 steps | 519 544 | The test of Task 1 measured 519 544 |
+| 8.2, 17, 19 | "A row matches when it holds every term and no excluded term" | With `trigram`, a term of 1 or 2 characters is ignored, and the snapshot names it in `ignored`; decision 30 | F25: FTS5 ignores such a term, also after `NOT`, so the old sentence was false for `trigram` |
 
 The plan also adds three facts to Task 1 that this spec does not have: F23 (what the authorizer sees for a write to a table with an index), F24 (`REPLACE` and the pre-update hook), F25 (a `trigram` term of fewer than 3 characters beside other terms). It gives fact N2 a number: 1000 ms.
