@@ -3,6 +3,8 @@
 //! A collection with a search index has an FTS5 table and three triggers that keep it equal to the rows.
 //! An `INSERT OR REPLACE` that removes a row runs the delete trigger only when `recursive_triggers` is on, so
 //! each connection that writes rows sets [`WRITER_PRAGMAS`].
+use std::fmt;
+
 use rusqlite::Connection;
 
 /// How the index splits a text into terms (spec section 6.3).
@@ -49,6 +51,191 @@ pub struct SearchIndex {
     pub analyzer: Analyzer,
     /// True when the index holds the prefixes of 2 and 3 characters (not for `Trigram`).
     pub prefix_index: bool,
+}
+
+/// The most fields of a search index.
+pub const MAX_SEARCH_FIELDS: usize = 8;
+/// The most bytes of UTF-8 in the text of a search.
+pub const MAX_SEARCH_TEXT_BYTES: usize = 256;
+/// The most pieces (terms and excluded terms together) in the text of a search.
+pub const MAX_SEARCH_TERMS: usize = 16;
+/// The fewest characters of a prefix term.
+pub const MIN_PREFIX_CHARS: usize = 2;
+/// The most snippets of a search.
+pub const MAX_SNIPPETS: usize = 2;
+/// The most tokens of a snippet (the limit of the engine).
+pub const MAX_SNIPPET_TOKENS: u8 = 64;
+
+/// One term of a search: a part of the user's text, and whether it is a prefix.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Term {
+    /// The text of the term, as the user typed it. It is not empty and holds no double quote.
+    pub text: String,
+    /// True when the term also finds the words that start with it.
+    pub prefix: bool,
+}
+
+/// Shows the number of characters only: a `Debug` output holds no search text.
+impl fmt::Debug for Term {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Term").field("chars", &self.text.chars().count()).field("prefix", &self.prefix).finish()
+    }
+}
+
+/// The result of the reading of a search text (spec section 8.2). It has nothing of the search engine in it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SearchQuery {
+    /// The terms that a row must hold, in the order of the text.
+    pub terms: Vec<Term>,
+    /// The terms that a row must not hold, in the order of the text. None is a prefix.
+    pub excluded: Vec<Term>,
+    /// The fields to search, or `None` for each field of the index.
+    pub fields: Option<Vec<String>>,
+}
+
+/// Shows the numbers only: a `Debug` output holds no search text.
+impl fmt::Debug for SearchQuery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SearchQuery")
+            .field("terms", &self.terms.len())
+            .field("excluded", &self.excluded.len())
+            .field("fields", &self.fields.as_ref().map(Vec::len))
+            .finish()
+    }
+}
+
+impl SearchQuery {
+    /// False when the query has no term (only excluded terms, or nothing): it matches no row, and no statement runs for it.
+    #[must_use]
+    pub fn has_term(&self) -> bool {
+        !self.terms.is_empty()
+    }
+}
+
+/// Why a search is refused. No message holds the search text.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SearchError {
+    /// The collection declares no search.
+    #[error("the collection \"{collection}\" has no search index")]
+    NoIndex {
+        /// The name of the collection.
+        collection: String,
+    },
+    /// The text has more than [`MAX_SEARCH_TEXT_BYTES`] bytes.
+    #[error("the search text is longer than {limit} bytes")]
+    TextTooLong {
+        /// [`MAX_SEARCH_TEXT_BYTES`].
+        limit: usize,
+    },
+    /// The text holds U+0000.
+    #[error("the search text holds a NUL character")]
+    Nul,
+    /// The text has more than [`MAX_SEARCH_TERMS`] pieces.
+    #[error("the search text has more than {limit} terms")]
+    TooManyTerms {
+        /// [`MAX_SEARCH_TERMS`].
+        limit: usize,
+    },
+    /// A field of the search is not a field of the index.
+    #[error("\"{field}\" is not a field of the search index")]
+    UnknownField {
+        /// The name that the request gave.
+        field: String,
+    },
+    /// A field of the search is given two or more times.
+    #[error("the field \"{field}\" is given more than once")]
+    DuplicateField {
+        /// The name of the field.
+        field: String,
+    },
+    /// The list of fields is empty.
+    #[error("fields cannot be empty; leave the key out to search every field of the index")]
+    NoFields,
+    /// The search asks for more than [`MAX_SNIPPETS`] snippets.
+    #[error("a search has at most {limit} snippets")]
+    TooManySnippets {
+        /// [`MAX_SNIPPETS`].
+        limit: usize,
+    },
+    /// A snippet asks for 0 tokens or for more than [`MAX_SNIPPET_TOKENS`].
+    #[error("the snippet of \"{field}\" asks for {tokens} tokens; the range is 1 to {max}")]
+    SnippetTokens {
+        /// The field of the snippet.
+        field: String,
+        /// The number of tokens that the request gave.
+        tokens: u32,
+        /// [`MAX_SNIPPET_TOKENS`].
+        max: u8,
+    },
+    /// The request has a shape that a search cannot have; the message tells which.
+    #[error("{0}")]
+    Shape(&'static str),
+    /// The search engine failed; the message holds no search text.
+    #[error("the search engine failed: {0}")]
+    Engine(String),
+}
+
+/// Reads the text that a user typed (spec section 8.2). `fields` of the result is `None`.
+///
+/// Each text of at most [`MAX_SEARCH_TEXT_BYTES`] bytes with no NUL and at most [`MAX_SEARCH_TERMS`] pieces
+/// is valid: there are no operators, and no piece is dropped because of its characters (the engine decides
+/// what a term with no token does).
+///
+/// # Errors
+///
+/// [`SearchError::TextTooLong`], [`SearchError::Nul`] or [`SearchError::TooManyTerms`].
+pub fn read_text(text: &str, prefix: bool) -> Result<SearchQuery, SearchError> {
+    if text.len() > MAX_SEARCH_TEXT_BYTES {
+        return Err(SearchError::TextTooLong { limit: MAX_SEARCH_TEXT_BYTES });
+    }
+    if text.contains('\0') {
+        return Err(SearchError::Nul);
+    }
+    let mut query = SearchQuery { terms: Vec::new(), excluded: Vec::new(), fields: None };
+    let mut pieces = 0;
+    let mut last_is_excluded = false;
+    let mut chars = text.chars().peekable();
+    loop {
+        while chars.next_if(|c| c.is_whitespace()).is_some() {}
+        let Some(first) = chars.next() else { break };
+        // A `-` alone is a term; a `-` before any other character that is not white space excludes the piece after it.
+        let excluded = first == '-' && chars.peek().is_some_and(|c| !c.is_whitespace());
+        let head = if excluded { chars.next() } else { Some(first) };
+        let Some(head) = head else { break };
+        let piece: String = if head == '"' {
+            chars.by_ref().take_while(|&c| c != '"').collect()
+        } else {
+            let mut piece = String::from(head);
+            while let Some(c) = chars.next_if(|&c| !c.is_whitespace() && c != '"') {
+                piece.push(c);
+            }
+            piece
+        };
+        if piece.is_empty() {
+            continue;
+        }
+        pieces += 1;
+        if pieces > MAX_SEARCH_TERMS {
+            return Err(SearchError::TooManyTerms { limit: MAX_SEARCH_TERMS });
+        }
+        last_is_excluded = excluded;
+        let term = Term { text: piece, prefix: false };
+        if excluded {
+            query.excluded.push(term);
+        } else {
+            query.terms.push(term);
+        }
+    }
+    let open_end = text.chars().next_back().is_some_and(|c| !c.is_whitespace() && c != '"');
+    if prefix
+        && open_end
+        && !last_is_excluded
+        && let Some(last) = query.terms.last_mut()
+    {
+        last.prefix = last.text.chars().count() >= MIN_PREFIX_CHARS;
+    }
+    Ok(query)
 }
 
 /// The pragmas of each connection that writes rows: an `INSERT OR REPLACE` that removes a row then runs the delete trigger.

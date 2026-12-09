@@ -1,0 +1,84 @@
+[
+    { "text": "quick fo", "prefix": true, "terms": [{ "text": "quick", "prefix": false }, { "text": "fo", "prefix": true }], "excluded": [], "hasTerm": true },
+    { "text": "\"brown fox\" -trot -\"no way\"", "prefix": false, "terms": [{ "text": "brown fox", "prefix": false }], "excluded": ["trot", "no way"], "hasTerm": true },
+    { "text": "say \"hi", "prefix": false, "terms": [{ "text": "say", "prefix": false }, { "text": "hi", "prefix": false }], "excluded": [], "hasTerm": true },
+    {
+        "text": "fox AND (NEAR *",
+        "prefix": false,
+        "terms": [{ "text": "fox", "prefix": false }, { "text": "AND", "prefix": false }, { "text": "(NEAR", "prefix": false }, { "text": "*", "prefix": false }],
+        "excluded": [],
+        "hasTerm": true
+    },
+    { "text": "-fox", "prefix": false, "terms": [], "excluded": ["fox"], "hasTerm": false },
+    { "text": "", "prefix": false, "terms": [], "excluded": [], "hasTerm": false },
+    { "text": "   ", "prefix": false, "terms": [], "excluded": [], "hasTerm": false },
+    { "text": "-", "prefix": false, "terms": [{ "text": "-", "prefix": false }], "excluded": [], "hasTerm": true },
+    { "text": "--x", "prefix": false, "terms": [], "excluded": ["-x"], "hasTerm": false },
+    { "text": "-\"a b\"", "prefix": false, "terms": [], "excluded": ["a b"], "hasTerm": false },
+    { "text": "\"\"", "prefix": false, "terms": [], "excluded": [], "hasTerm": false },
+    { "text": "a -\"\"", "prefix": false, "terms": [{ "text": "a", "prefix": false }], "excluded": [], "hasTerm": true },
+    {
+        "text": "ab\"cd ef\"gh",
+        "prefix": false,
+        "terms": [{ "text": "ab", "prefix": false }, { "text": "cd ef", "prefix": false }, { "text": "gh", "prefix": false }],
+        "excluded": [],
+        "hasTerm": true
+    },
+    { "text": "foo-bar", "prefix": false, "terms": [{ "text": "foo-bar", "prefix": false }], "excluded": [], "hasTerm": true },
+    {
+        "text": "c++ - fox",
+        "prefix": false,
+        "terms": [{ "text": "c++", "prefix": false }, { "text": "-", "prefix": false }, { "text": "fox", "prefix": false }],
+        "excluded": [],
+        "hasTerm": true
+    },
+    { "text": "!!!", "prefix": false, "terms": [{ "text": "!!!", "prefix": false }], "excluded": [], "hasTerm": true },
+    { "text": "quick f", "prefix": true, "terms": [{ "text": "quick", "prefix": false }, { "text": "f", "prefix": false }], "excluded": [], "hasTerm": true },
+    { "text": "quick fo ", "prefix": true, "terms": [{ "text": "quick", "prefix": false }, { "text": "fo", "prefix": false }], "excluded": [], "hasTerm": true },
+    { "text": "\"quick fo\"", "prefix": true, "terms": [{ "text": "quick fo", "prefix": false }], "excluded": [], "hasTerm": true },
+    { "text": "\"quick fo", "prefix": true, "terms": [{ "text": "quick fo", "prefix": true }], "excluded": [], "hasTerm": true },
+    { "text": "quick -fo", "prefix": true, "terms": [{ "text": "quick", "prefix": false }], "excluded": ["fo"], "hasTerm": true },
+    {
+        "text": "a\tb\nc　d",
+        "prefix": false,
+        "terms": [{ "text": "a", "prefix": false }, { "text": "b", "prefix": false }, { "text": "c", "prefix": false }, { "text": "d", "prefix": false }],
+        "excluded": [],
+        "hasTerm": true
+    },
+    { "text": "東京 é", "prefix": true, "terms": [{ "text": "東京", "prefix": false }, { "text": "é", "prefix": false }], "excluded": [], "hasTerm": true },
+    {
+        "text": "a b c d e f g h i j k l m n o p",
+        "prefix": false,
+        "terms": [
+            { "text": "a", "prefix": false },
+            { "text": "b", "prefix": false },
+            { "text": "c", "prefix": false },
+            { "text": "d", "prefix": false },
+            { "text": "e", "prefix": false },
+            { "text": "f", "prefix": false },
+            { "text": "g", "prefix": false },
+            { "text": "h", "prefix": false },
+            { "text": "i", "prefix": false },
+            { "text": "j", "prefix": false },
+            { "text": "k", "prefix": false },
+            { "text": "l", "prefix": false },
+            { "text": "m", "prefix": false },
+            { "text": "n", "prefix": false },
+            { "text": "o", "prefix": false },
+            { "text": "p", "prefix": false }
+        ],
+        "excluded": [],
+        "hasTerm": true
+    },
+    { "text": "a b c d e f g h i j k l m n o p q", "prefix": false, "error": "too_many_terms" },
+    {
+        "text": "𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳",
+        "prefix": false,
+        "terms": [{ "text": "𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳", "prefix": false }],
+        "excluded": [],
+        "hasTerm": true
+    },
+    { "text": "𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳", "prefix": false, "error": "text_too_long" },
+    { "text": "a𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳𝒳", "prefix": false, "error": "text_too_long" },
+    { "text": "a\u0000b", "prefix": false, "error": "nul" }
+]
