@@ -2986,6 +2986,204 @@
       ]
     },
     {
+      "name": "a binding and a require as statements",
+      "modules": [
+        {
+          "file": "src/x.js",
+          "code": "import { One } from 'one'\nOne\n;(One)\nrequire('one')\nrequire?.('one/native')\n"
+        }
+      ],
+      "all": false,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": []
+    },
+    {
+      "name": "an awaited import as a statement",
+      "modules": [
+        {
+          "file": "src/x.js",
+          "code": "export async function f() { await import('one') }\n"
+        }
+      ],
+      "all": false,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": []
+    },
+    {
+      "name": "a binding in a sequence",
+      "modules": [
+        {
+          "file": "src/x.js",
+          "code": "import { One } from 'one'\n;(0, One)\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "a compound assignment of the binding",
+      "modules": [
+        {
+          "file": "src/x.js",
+          "code": "import { One } from 'one'\nlet a = 1\na += One\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "an assignment of a member to the binding",
+      "modules": [
+        {
+          "file": "src/x.js",
+          "code": "import { One } from 'one'\nconst o = {}\no.x = One\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "an accessor and a private field",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport class A { accessor mapStyle = 1; #widget = 2; static { this.#widget } }\n"
+        }
+      ],
+      "all": false,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": []
+    },
+    {
+      "name": "a getter key and a method key",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "export const a = { get mapStyle() { return 1 }, widget() {} }\n"
+        }
+      ],
+      "all": false,
+      "names": [],
+      "keys": [
+        "mapStyle",
+        "widget"
+      ],
+      "dom": false,
+      "groups": [
+        "maps",
+        "widgets"
+      ]
+    },
+    {
+      "name": "an optional call of a member",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport const a = One.iOS?.Camera?.()\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "Camera",
+        "iOS"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "media"
+      ]
+    },
+    {
       "name": "default import",
       "modules": [
         {
