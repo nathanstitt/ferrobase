@@ -675,9 +675,13 @@ async function cleanUp(scope: QueueScope, format: number): Promise<QueueNotice[]
     return notices
 }
 
-/** The queue storage of a browser: IndexedDB, with Web Locks for the owners. `format` is a test seam. */
-export function indexedDbQueue(options?: { format?: number }): QueueStorage {
-    const format = options?.format ?? QUEUE_FORMAT
+/** The queue storage of a browser: IndexedDB, with Web Locks for the owners. */
+export function indexedDbQueue(): QueueStorage {
+    return indexedDbQueueOfFormat(QUEUE_FORMAT)
+}
+
+/** `indexedDbQueue` with another stored format: for the tests of a change of format only. The package does not export it (src/index.ts). */
+export function indexedDbQueueOfFormat(format: number): QueueStorage {
     return {
         async open(scope: QueueScope, owner: string): Promise<QueueStore> {
             if (typeof indexedDB === 'undefined' || typeof navigator === 'undefined' || !('locks' in navigator)) {

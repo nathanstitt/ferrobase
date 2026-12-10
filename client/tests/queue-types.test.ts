@@ -136,6 +136,13 @@ describe('the types of the offline write queue', () => {
         expectTypeOf<SqlValue>().toEqualTypeOf<string | number | null>()
     })
 
+    it('the public storage factories take no format (the format is a seam of the tests only)', () => {
+        expectTypeOf(indexedDbQueue).parameters.toEqualTypeOf<[]>()
+        expectTypeOf(memoryQueue).parameters.toEqualTypeOf<[]>()
+        expectTypeOf(sqlQueue).parameters.toEqualTypeOf<[driver: SqlDriver]>()
+        expectTypeOf(sqliteQueue).parameters.toEqualTypeOf<[open: OpSqliteOpen, location?: string]>()
+    })
+
     it('an object with only open is a QueueStorage', () => {
         const own = {
             open: (_scope: QueueScope, _owner: string): Promise<QueueStore> => Promise.reject(new Error('not used')),

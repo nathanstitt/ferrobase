@@ -103,8 +103,9 @@ describe('the public entries of the package', () => {
         const manifest: unknown = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'package.json'), 'utf8'))
         expect(manifest).toMatchObject({ exports: { '.': './src/index.ts' } })
         expect(manifest).toMatchObject({ exports: { './sqlite-queue': './src/sqlite-queue.ts' } })
+        // Exactly these: the factory with a format of the tests (`sqlQueueOfFormat`) is in an internal module.
         const names = Object.keys(await import('../src/sqlite-queue.ts'))
-        expect(names).toEqual(expect.arrayContaining(['sqliteQueue', 'sqlQueue']))
+        expect(names.sort()).toEqual(['sqlQueue', 'sqliteQueue'])
     })
 })
 

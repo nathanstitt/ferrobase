@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { NewEntry, QueueStorage } from '../src/queue-storage.ts'
+import { sqlQueueOfFormat } from '../src/sql-storage.ts'
 import { type OpSqliteDb, type OpSqliteOpen, type SqlDatabase, type SqlDriver, type SqlValue, sqliteQueue, sqlQueue } from '../src/sqlite-queue.ts'
 import { nodeSqliteDriver } from './node-sqlite-driver.ts'
 import { CONTRACT, type ContractTools } from './queue-contract.ts'
@@ -142,10 +143,10 @@ describe('the SQL adapter', () => {
     it('a store of an older format is deleted and gives the notice queue_format with the count', async () => {
         const directory = newDirectory()
         const driver = nodeSqliteDriver(directory)
-        const old = await sqlQueue(driver, 1).open(scope, 'a')
+        const old = await sqlQueueOfFormat(driver, 1).open(scope, 'a')
         for (const key of ['k1', 'k2', 'k3']) await old.add(entry(key))
         old.close()
-        const store = await sqlQueue(driver, 2).open(scope, 'b')
+        const store = await sqlQueueOfFormat(driver, 2).open(scope, 'b')
         expect(store.notices).toEqual([{ code: 'queue_format', entries: 3 }])
         expect(await store.load()).toEqual({ entries: [], refused: [], limits: null })
         expect(readdirSync(directory).filter((name) => name.startsWith('ferrobase-queue-v1-'))).toEqual([])

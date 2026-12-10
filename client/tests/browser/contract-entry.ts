@@ -3,7 +3,7 @@
 // with esbuild; the functions are also on the global `ferrobaseQueue`. A test calls
 // `page.evaluate(() => ferrobaseQueue.<name>(...))`; each function returns JSON.
 
-import { indexedDbQueue } from '../../src/idb-queue.ts'
+import { indexedDbQueue, indexedDbQueueOfFormat } from '../../src/idb-queue.ts'
 import type { QueueStore, StoredEntry } from '../../src/queue-storage.ts'
 import { CONTRACT } from '../queue-contract.ts'
 import { documentState, keepOpen, keptState } from './storage-facts-entry.ts'
@@ -46,7 +46,7 @@ export async function openStore(
     owner: string,
     format?: number
 ): Promise<{ mode: string; notices: { code: string; entries: number }[] }> {
-    const opened = await indexedDbQueue(format === undefined ? undefined : { format }).open({ server, user }, owner)
+    const opened = await (format === undefined ? indexedDbQueue() : indexedDbQueueOfFormat(format)).open({ server, user }, owner)
     store = opened
     opened.onAdopted((entries) => {
         const keys = remember(entries)
