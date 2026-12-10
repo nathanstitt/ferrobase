@@ -288,6 +288,42 @@ async fn another_bundle_id_compiles() {
     assert_ne!(output.manifest.bundle_id, compiled.manifest.bundle_id);
 }
 
+/// A known file is bound to its bundle by the source hash in its header (the SHA-1 of the plain JavaScript): bundle
+/// A's file and entry under bundle B's id is not used. Each known file of the id is tried, not only the first.
+#[tokio::test]
+async fn a_known_file_of_another_bundle_is_not_used_and_each_match_is_tried() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(work.path());
+    let a_out = work.path().join("a");
+    let a = build(&app, &a_out, Bytecode::Hermes(hermesc())).await.unwrap();
+    let a_known = known(&a_out, &a, work.path().join("a.hbc"));
+    std::fs::write(app.join("app/changed.tsx"), "export default function Changed() { return 'MARKER_B' }\n").unwrap();
+    let b_out = work.path().join("b");
+    let b = build(&app, &b_out, Bytecode::Hermes(hermesc())).await.unwrap();
+    let b_known = known(&b_out, &b, work.path().join("b.hbc"));
+
+    let wrong = KnownBytecode { bundle_id: b.manifest.bundle_id.clone(), ..a_known };
+    let out = work.path().join("out");
+    let output = build_known(&app, &out, hermesc(), vec![wrong.clone()]).await.unwrap();
+    assert!(!output.bytecode_reused, "bundle A's bytecode was taken for bundle B");
+    assert_eq!(std::fs::read(out.join("bundle.hbc")).unwrap(), std::fs::read(b_out.join("bundle.hbc")).unwrap());
+
+    // A file that is gone, a directory, a cut file, then the good one: the good one is used.
+    let cut = work.path().join("cut.hbc");
+    let bytes = std::fs::read(&b_known.file).unwrap();
+    std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
+    let candidates = vec![
+        KnownBytecode { file: work.path().join("gone.hbc"), ..b_known.clone() },
+        KnownBytecode { file: work.path().to_path_buf(), ..b_known.clone() },
+        KnownBytecode { file: cut, ..b_known.clone() },
+        wrong,
+        b_known,
+    ];
+    let output = build_known(&app, &out, failing_compiler(work.path()), candidates).await.unwrap();
+    assert!(output.bytecode_reused);
+    assert_eq!(std::fs::read(out.join("bundle.hbc")).unwrap(), std::fs::read(b_out.join("bundle.hbc")).unwrap());
+}
+
 #[tokio::test]
 async fn a_changed_known_file_is_not_used() {
     let work = tempfile::tempdir().unwrap();

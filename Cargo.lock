@@ -986,6 +986,7 @@ dependencies = [
  "serde",
  "serde-content",
  "serde_json",
+ "sha1",
  "sha2",
  "swc_common",
  "swc_ecma_ast",

@@ -526,6 +526,21 @@ async fn bundle_id_is_equal_for_the_same_app_in_two_directories() {
     assert_eq!(read_tree(&out_a), read_tree(&out_b));
 }
 
+/// A build with a fingerprint is an update: a fingerprint or a path that breaks the grammar of the update id fails the
+/// build before the output is replaced, so the last good output stays.
+#[tokio::test]
+async fn a_build_that_cannot_be_an_update_keeps_the_last_output() {
+    let work = tempfile::tempdir().unwrap();
+    let app = pixel_app(work.path());
+    let out = work.path().join("out");
+    let fingerprint = |text: &str| NativeOptions { fingerprint: Some(text.to_string()), ..options(Platform::Ios) };
+    build_native(&app, &out, &fingerprint("0123456789abcdef0123")).await.unwrap();
+    let before = read_tree(&out);
+    let error = build_native(&app, &out, &fingerprint("ab\u{1}c")).await.unwrap_err();
+    assert_eq!(error.code(), "ota_bundle_invalid", "{error}");
+    assert_eq!(read_tree(&out), before);
+}
+
 #[tokio::test]
 async fn bundle_id_changes_with_the_platform_the_fingerprint_and_a_source_change() {
     let work = tempfile::tempdir().unwrap();

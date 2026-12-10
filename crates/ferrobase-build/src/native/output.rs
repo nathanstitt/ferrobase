@@ -93,9 +93,10 @@ pub struct KnownBytecode {
 /// directory beside the output (`destination.stage()`, deleted after the step, and removed by the next build's
 /// leftover cleanup if the process dies), and only the bytecode goes to `path`.
 ///
-/// A known file is used only when its copy has the size and the SHA-256 of its entry and bytecode version
-/// [`BYTECODE_VERSION`]: the bundle id fixes the plain JavaScript and the compiler version, so the bytecode is the
-/// same. Else the build logs why and compiles.
+/// A known file is used only when its copy has the size and the SHA-256 of its entry, bytecode version
+/// [`BYTECODE_VERSION`], and in its header the source hash of this build's plain JavaScript (Hermes writes the SHA-1
+/// of its input at bytes 12 to 31): so a file of another bundle, given under this bundle id, is not used. Each known
+/// file of the id is tried in order. Else the build logs why for each and compiles.
 async fn write_launch(
     destination: &Destination,
     options: &NativeOptions,
@@ -106,8 +107,9 @@ async fn write_launch(
     match &options.bytecode {
         Bytecode::PlainJs => std::fs::write(path, code).map_err(io("write", path)).map(|()| false),
         Bytecode::Hermes(compiler) => {
-            if let Some(known) = options.known_bytecode.iter().find(|known| known.bundle_id == bundle_id) {
-                match copy_known(known, path) {
+            let source_hash: [u8; 20] = sha1::Sha1::digest(code.as_bytes()).into();
+            for known in options.known_bytecode.iter().filter(|known| known.bundle_id == bundle_id) {
+                match copy_known(known, &source_hash, path) {
                     Ok(()) => {
                         tracing::info!(bundle_id, "bytecode reused");
                         return Ok(true);
@@ -127,8 +129,9 @@ async fn write_launch(
     }
 }
 
-/// Copies the known bytecode to `path` and checks the copy, or gives the reason why it is not usable.
-fn copy_known(known: &KnownBytecode, path: &Path) -> Result<(), String> {
+/// Copies the known bytecode to `path` and checks the copy (its entry, its bytecode version, and `source_hash`, the
+/// SHA-1 of this build's plain JavaScript, in its header), or gives the reason why it is not usable.
+fn copy_known(known: &KnownBytecode, source_hash: &[u8; 20], path: &Path) -> Result<(), String> {
     std::fs::copy(&known.file, path).map_err(|error| format!("cannot copy it: {error}"))?;
     let copy = digest_file(path).map_err(|error| format!("cannot read the copy: {error}"))?;
     if copy != known.entry {
@@ -138,10 +141,15 @@ fn copy_known(known: &KnownBytecode, path: &Path) -> Result<(), String> {
         ));
     }
     match hermes::bytecode_version(path) {
-        Ok(BYTECODE_VERSION) => Ok(()),
-        Ok(version) => Err(format!("it has bytecode version {version}, not {BYTECODE_VERSION}")),
-        Err(error) => Err(error.to_string()),
+        Ok(BYTECODE_VERSION) => {}
+        Ok(version) => return Err(format!("it has bytecode version {version}, not {BYTECODE_VERSION}")),
+        Err(error) => return Err(error.to_string()),
     }
+    let bytes = std::fs::read(path).map_err(|error| format!("cannot read the copy: {error}"))?;
+    if bytes.get(12..32) != Some(&source_hash[..]) {
+        return Err("its source hash is not the SHA-1 of this build's plain JavaScript: it is the bytecode of another bundle".into());
+    }
+    Ok(())
 }
 
 /// The Hermes step, in a span that records its time.
@@ -286,6 +294,11 @@ async fn build_native_in_span(
         launch: launch.to_string(),
         platform: options.platform.as_str().to_string(),
     };
+    // A build with a fingerprint is an update: one that breaks the grammar of the update id fails here, before the
+    // swap, so the last good output stays.
+    if manifest.fingerprint.is_some() {
+        super::update::update_manifest(&manifest).map_err(BuildError::Update)?;
+    }
     write_json(&dir.join(NATIVE_MANIFEST_NAME), &manifest)?;
     let mut files: Vec<String> = manifest.files.keys().cloned().collect();
     files.push(NATIVE_MANIFEST_NAME.into());

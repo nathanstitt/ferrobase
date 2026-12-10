@@ -391,6 +391,10 @@ pub enum BuildError {
         /// What is wrong.
         reason: String,
     },
+    /// A native build with a fingerprint is an update, and its fingerprint or a path breaks the grammar of the update id
+    /// (spec section 6). The build stops before it replaces the output.
+    #[error("the bundle cannot be an update: {0}")]
+    Update(crate::native::UpdateError),
 }
 
 impl BuildError {
@@ -445,6 +449,7 @@ impl BuildError {
             BuildError::ReactCompilerOtherReact { .. } => "react_compiler_other_react",
             BuildError::IosGroupNotLinked { .. } => "ios_group_not_linked",
             BuildError::IosLinkSetInvalid { .. } => "ios_link_set_invalid",
+            BuildError::Update(_) => "ota_bundle_invalid",
         }
     }
 
@@ -511,6 +516,7 @@ impl BuildError {
             | BuildError::ReactCompilerConfig { .. }
             | BuildError::ReactCompilerReact { .. }
             | BuildError::IosGroupNotLinked { .. }
+            | BuildError::Update(_)
             | BuildError::BuildScript { .. }
             | BuildError::OutputNotABuild { .. }
             | BuildError::OutputDir { .. }
@@ -630,6 +636,7 @@ mod tests {
             BuildError::ReactCompilerOtherReact { file: text(), other: text(), app_react: text() },
             BuildError::IosGroupNotLinked { uses: text(), linked: text() },
             BuildError::IosLinkSetInvalid { file: text(), reason: text() },
+            BuildError::Update(crate::native::UpdateError::NoFingerprint),
         ];
         // Compile-time check that the list is complete: this match names every variant.
         for error in &all {
@@ -677,7 +684,8 @@ mod tests {
                 | BuildError::ReactCompilerReact { .. }
                 | BuildError::ReactCompilerOtherReact { .. }
                 | BuildError::IosGroupNotLinked { .. }
-                | BuildError::IosLinkSetInvalid { .. } => {}
+                | BuildError::IosLinkSetInvalid { .. }
+                | BuildError::Update(_) => {}
             }
         }
         all
