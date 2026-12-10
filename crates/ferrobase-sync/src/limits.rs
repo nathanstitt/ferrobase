@@ -16,6 +16,13 @@ pub const MAX_CONNECTIONS: usize = 10_000;
 /// `error` with the code `too_many_connections`, and the socket closes with 1013.
 pub const MAX_CONNECTIONS_PER_USER: usize = 32;
 
+/// The most sockets that the server closes at once (`--max-closing-sockets`): each sends its close frame
+/// (at most 500 ms) or reads and drops the rest of a frame over the limit (at most 2 s) after it stopped
+/// counting in the connection limits. A socket that the server closes when all are taken gets no wait: the
+/// server tries its close frame once, with no wait, and drops the socket (the client can see a reset and no
+/// close code). So the server holds at most `max_connections + max_closing_sockets` WebSockets.
+pub const MAX_CLOSING_SOCKETS: usize = 1024;
+
 /// The messages per second that one connection may send, in the long run: the refill rate of its token bucket.
 pub const RATE_PER_SECOND: u32 = 50;
 
@@ -65,6 +72,8 @@ pub struct Limits {
     pub max_connections: usize,
     /// The most connections of one user ([`MAX_CONNECTIONS_PER_USER`]).
     pub max_connections_per_user: usize,
+    /// The most sockets that the server closes at once ([`MAX_CLOSING_SOCKETS`]).
+    pub max_closing_sockets: usize,
     /// The refill of the message bucket in messages per second ([`RATE_PER_SECOND`]).
     pub rate_per_second: u32,
     /// The size of the message bucket ([`RATE_BURST`]).
@@ -113,6 +122,7 @@ impl Default for Limits {
             max_frame_bytes: MAX_FRAME_BYTES,
             max_connections: MAX_CONNECTIONS,
             max_connections_per_user: MAX_CONNECTIONS_PER_USER,
+            max_closing_sockets: MAX_CLOSING_SOCKETS,
             rate_per_second: RATE_PER_SECOND,
             rate_burst: RATE_BURST,
             ping_interval: PING_INTERVAL,
@@ -334,7 +344,7 @@ mod tests {
     fn the_defaults_are_the_values_of_the_spec() {
         let limits = Limits::default();
         assert_eq!(limits.max_frame_bytes, 1_048_576);
-        assert_eq!((limits.max_connections, limits.max_connections_per_user), (10_000, 32));
+        assert_eq!((limits.max_connections, limits.max_connections_per_user, limits.max_closing_sockets), (10_000, 32, 1024));
         assert_eq!((limits.rate_per_second, limits.rate_burst), (50, 200));
         assert_eq!((limits.ping_interval, limits.idle_timeout), (Duration::from_secs(30), Duration::from_secs(75)));
         assert_eq!((limits.commit_buffer, limits.feed_queries, limits.sub_queries, limits.aggregate_queries), (1024, 4, 8, 4));
