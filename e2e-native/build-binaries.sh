@@ -185,7 +185,11 @@ GRADLE
         mkdir -p "app/src/main/res/$(basename "$dir")"
         cp "$dir"/* "app/src/main/res/$(basename "$dir")/"
     done
-    { ./gradlew generateCodegenArtifactsFromSchema && ./gradlew --init-script "$INIT" assembleRelease; } \
+    # --no-daemon: each build runs in a new JVM. A Gradle daemon that earlier builds of the fixture left running keeps
+    # their heap (one daemon had 3 GB after a day of clean builds), and the next assembleRelease then failed with
+    # "Java heap space" in :one:bundleReleaseAar, lint and the dex merge. The clean rule above deletes Gradle's state
+    # on the disk; this one leaves none in memory.
+    { ./gradlew --no-daemon generateCodegenArtifactsFromSchema && ./gradlew --no-daemon --init-script "$INIT" assembleRelease; } \
         > "$LOGS/android-gradle.log" 2>&1 \
         || { grep -E "error|FAILURE|What went wrong" -A3 "$LOGS/android-gradle.log" | head -40; exit 1; }
     grep -q "Task :app:createBundleReleaseJsAndAssets SKIPPED" "$LOGS/android-gradle.log" \
