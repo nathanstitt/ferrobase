@@ -943,6 +943,7 @@ dependencies = [
  "anyhow",
  "axum",
  "clap",
+ "ferrobase",
  "ferrobase-build",
  "ferrobase-data",
  "ferrobase-js",
