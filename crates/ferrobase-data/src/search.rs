@@ -3,9 +3,85 @@
 //! A collection with a search index has an FTS5 table and three triggers that keep it equal to the rows.
 //! An `INSERT OR REPLACE` that removes a row runs the delete trigger only when `recursive_triggers` is on, so
 //! each connection that writes rows sets [`WRITER_PRAGMAS`].
+mod fts5;
+
 use std::fmt;
 
 use rusqlite::Connection;
+
+use crate::database::Change;
+use crate::scalar::Scalar;
+
+/// SQL text and the values that it binds, in the order of its `?` marks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchSql {
+    /// The SQL text. It holds no value of a user.
+    pub text: String,
+    /// The bound values.
+    pub params: Vec<Scalar>,
+}
+
+/// The rows that a search condition is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// All rows: the index gives the rows.
+    All,
+    /// Given ids: each row asks the index.
+    Ids,
+}
+
+/// The statements of the index of a table, each with its `;`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexObjects {
+    /// The statements that make the index and the objects that keep it equal to the rows.
+    pub create: Vec<String>,
+    /// The statement that fills the index from the rows.
+    pub fill: String,
+    /// The statements that remove the index and its objects.
+    pub drop: Vec<String>,
+}
+
+/// What depends on the table name only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexNames {
+    /// The name of the index.
+    pub index: String,
+    /// The names of the insert, delete and update triggers.
+    pub triggers: [String; 3],
+    /// The statement that fills the index from the rows.
+    pub fill: String,
+    /// The statement that fails when the index differs from the rows.
+    pub check: String,
+    /// The statements that remove the index and its objects.
+    pub drop: Vec<String>,
+}
+
+/// The interface of a search engine (spec section 12). Only the engine's file knows the words of the engine.
+pub trait SearchEngine: Send + Sync {
+    /// The SQL objects of the index of a table, for the generator: create, fill, drop.
+    fn objects(&self, table: &str, index: &SearchIndex) -> IndexObjects;
+    /// What depends on the table name only: the names of the index and of its triggers, and the statements that
+    /// fill, check and drop the index. For the shape reader, for the down of a migration, and for `data reindex`.
+    fn names(&self, table: &str) -> IndexNames;
+    /// "Index" and "remove", for an engine that does not keep its index with triggers: the changes of the
+    /// collections that have an index, in the write transaction, after the last op. Part 1d has no call of it.
+    ///
+    /// # Errors
+    ///
+    /// [`SearchError::Engine`] when the engine cannot write its index.
+    fn index(&self, conn: &Connection, changes: &[Change]) -> Result<(), SearchError>;
+    /// The condition "the row matches" over the row alias `r`, for all rows or for given ids. The query must
+    /// have a term ([`SearchQuery::has_term`]).
+    fn condition(&self, table: &str, index: &SearchIndex, query: &SearchQuery, scope: Scope) -> SearchSql;
+    /// The expression of a snippet of `field` (a field of the index) of the row `r`, of at most `tokens` tokens.
+    fn snippet(&self, table: &str, index: &SearchIndex, query: &SearchQuery, field: &str, tokens: u8) -> SearchSql;
+}
+
+/// The engine of this server.
+#[must_use]
+pub fn engine() -> &'static dyn SearchEngine {
+    &fts5::Fts5Engine
+}
 
 /// How the index splits a text into terms (spec section 6.3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
