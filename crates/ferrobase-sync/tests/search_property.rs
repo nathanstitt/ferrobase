@@ -139,6 +139,13 @@ enum Write {
     MemberDelete {
         seed: usize,
     },
+    /// A word added to the end of the title (`field` 0) or the body (1) of a note: a row that matched keeps matching, and
+    /// the snippet of that field changes.
+    NoteAppend {
+        seed: usize,
+        field: usize,
+        word: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -159,8 +166,14 @@ struct Case {
     batches: Vec<Batch>,
 }
 
+/// A word of `WORDS`, mostly one of the first two: many rows hold the word of a search, so windows end before the last
+/// matching row and a change of a held row's text keeps it in the window.
+fn word() -> impl Strategy<Value = usize> {
+    prop_oneof![3 => 0..2usize, 1 => 0..WORDS.len()]
+}
+
 fn text() -> impl Strategy<Value = Text> {
-    prop::collection::vec(0..WORDS.len(), 1..=3)
+    prop::collection::vec(word(), 1..=3)
 }
 
 fn note_insert() -> impl Strategy<Value = Write> {
@@ -181,7 +194,7 @@ fn write() -> impl Strategy<Value = Write> {
         2 => (seed, prop::option::of(text())).prop_map(|(seed, body)| Write::NoteBody { seed, body }),
         2 => (seed, any::<bool>()).prop_map(|(seed, archived)| Write::NoteArchived { seed, archived }),
         2 => (seed, any::<bool>()).prop_map(|(seed, private)| Write::NotePrivate { seed, private }),
-        5 => (seed, 0..5i64).prop_map(|(seed, rank)| Write::NoteRank { seed, rank }),
+        8 => (seed, 0..5i64).prop_map(|(seed, rank)| Write::NoteRank { seed, rank }),
         1 => (seed, prop::option::of(0..2usize)).prop_map(|(seed, secret)| Write::NoteSecret { seed, secret }),
         2 => seed.prop_map(|seed| Write::NoteDelete { seed }),
         3 => task_insert(),
@@ -191,6 +204,7 @@ fn write() -> impl Strategy<Value = Write> {
         1 => seed.prop_map(|seed| Write::ProjectInsert { seed }),
         3 => seed.prop_map(|seed| Write::MemberInsert { seed }),
         2 => seed.prop_map(|seed| Write::MemberDelete { seed }),
+        4 => (seed, 0..2usize, 0..WORDS.len()).prop_map(|(seed, field, word)| Write::NoteAppend { seed, field, word }),
     ]
 }
 
@@ -198,7 +212,7 @@ fn search(target: Target) -> impl Strategy<Value = Search> {
     let fields: usize = if target == Target::Notes { 2 } else { 1 };
     // Mostly one word, so that many rows match and windows close; sometimes two pieces, also a prefix.
     let terms = prop_oneof![
-        3 => prop::collection::vec(0..WORDS.len(), 1..=1),
+        3 => prop::collection::vec(word(), 1..=1),
         1 => prop::collection::vec(0..WORDS.len() + PREFIXES.len(), 1..=2),
     ];
     (
@@ -206,29 +220,42 @@ fn search(target: Target) -> impl Strategy<Value = Search> {
         prop::option::weighted(0.25, 0..WORDS.len()),
         any::<bool>(),
         prop::option::of(0..fields),
-        prop::option::weighted(1.0 / 3.0, (0..fields, 1..=8u32)),
+        // Mostly enough tokens for the whole field, so that a word added at its end changes the snippet.
+        prop::option::weighted(0.5, (0..fields, prop_oneof![1 => 1..=8u32, 3 => 16..=64u32])),
     )
         .prop_map(|(terms, excluded, prefix, field, snippet)| Search { terms, excluded, prefix, field, snippet })
 }
 
 fn sub() -> impl Strategy<Value = Sub> {
     (0..USERS.len(), prop_oneof![2 => Just(Target::Notes), 1 => Just(Target::Tasks)]).prop_flat_map(|(user, target)| {
-        (search(target), any::<bool>(), prop_oneof![Just(Order::Id), Just(Order::Rank)], 1..=5usize)
-            .prop_map(move |(search, filtered, order, limit)| Sub { user, target, search, filtered, order, limit })
+        // Mostly `rank` and a small limit: a window that ends before the last matching row, which a change of `rank` crosses.
+        let order = prop_oneof![1 => Just(Order::Id), 2 => Just(Order::Rank)];
+        let limit = prop_oneof![2 => 1..=2usize, 1 => 3..=5usize];
+        let parts = (search(target), any::<bool>(), order, limit);
+        parts.prop_map(move |(search, filtered, order, limit)| Sub { user, target, search, filtered, order, limit })
     })
 }
 
 fn case() -> impl Strategy<Value = Case> {
     // Mostly one write, so that a batch that changes only `rank` (a move across the end of a window) is frequent.
-    let writes = prop_oneof![3 => prop::collection::vec(write(), 1..=1), 1 => prop::collection::vec(write(), 2..=2)];
+    let rank = (any::<usize>(), 0..5i64).prop_map(|(seed, rank)| vec![Write::NoteRank { seed, rank }]);
+    let append = (any::<usize>(), 0..2usize, word()).prop_map(|(seed, field, word)| vec![Write::NoteAppend { seed, field, word }]);
+    // Batches of one change of `rank`, and of one word added to an indexed field, are weighted: they make the two rarest
+    // paths (a move across the end of a window, an update of a snippet).
+    let writes = prop_oneof![
+        3 => prop::collection::vec(write(), 1..=1),
+        2 => rank,
+        2 => append,
+        1 => prop::collection::vec(write(), 2..=2),
+    ];
     let away = prop::option::weighted(1.0 / 8.0, any::<usize>());
     let batch = (0..USERS.len(), writes, away).prop_map(|(user, writes, away)| Batch { user, writes, away });
     (
         prop::collection::vec((0..PROJECTS, 0..USERS.len()), 0..=4),
-        prop::collection::vec(note_insert(), 2..=8),
+        prop::collection::vec(note_insert(), 4..=10),
         prop::collection::vec(task_insert(), 0..=5),
         prop::collection::vec(sub(), 1..=4),
-        prop::collection::vec(batch, 1..=15),
+        prop::collection::vec(batch, 4..=15),
     )
         .prop_map(|(members, notes, tasks, subs, batches)| Case { members, notes, tasks, subs, batches })
 }
@@ -306,9 +333,21 @@ impl Sub {
 /// that no row had before, so a row never comes back with a lower `_version`.
 struct Stored {
     notes: Vec<String>,
+    /// The title and the body of each note, by id.
+    texts: BTreeMap<String, (String, Option<String>)>,
     tasks: Vec<String>,
     projects: Vec<usize>,
     members: Vec<(usize, usize)>,
+}
+
+fn texts(server: &TestServer) -> BTreeMap<String, (String, Option<String>)> {
+    server
+        .database
+        .with_writer(|conn| {
+            let mut statement = conn.prepare("SELECT id, title, body FROM notes_notes").unwrap();
+            statement.query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?)))).unwrap().map(Result::unwrap).collect()
+        })
+        .unwrap()
 }
 
 fn ids(server: &TestServer, table: &'static str) -> Vec<String> {
@@ -328,7 +367,7 @@ fn stored(server: &TestServer) -> Stored {
         .flat_map(|project| (0..USERS.len()).map(move |user| (project, user)))
         .filter(|(project, user)| members.contains(&member_id(*project, *user)))
         .collect();
-    Stored { notes: ids(server, "notes_notes"), tasks: ids(server, "notes_tasks"), projects, members }
+    Stored { notes: ids(server, "notes_notes"), texts: texts(server), tasks: ids(server, "notes_tasks"), projects, members }
 }
 
 /// The source of fresh row ids of a case.
@@ -393,6 +432,13 @@ fn op(write: &Write, now: &Stored, fresh: &mut Fresh) -> Option<Value> {
                 }})
             })
         }
+        Write::NoteAppend { seed, field, word } => {
+            let id = note(seed)?;
+            let (title, body) = &now.texts[&id];
+            let old = if *field == 0 { Some(title.as_str()) } else { body.as_deref() };
+            let new = old.map_or_else(|| WORDS[*word].to_string(), |old| format!("{old} {}", WORDS[*word]));
+            set(NOTES, Some(id), json!({ FIELDS[*field]: new }))
+        }
         Write::MemberDelete { seed } => delete("notes/members", pick(&now.members, *seed).map(|(project, user)| member_id(project, user))),
     }
 }
@@ -415,6 +461,11 @@ struct Coverage {
     full_queries: AtomicUsize,
     /// Rows held after a commit, over all checks: the searches are not all empty.
     held_rows: AtomicUsize,
+    cases: AtomicUsize,
+    /// Cases with at least one count of `window_moves`.
+    cases_with_a_move: AtomicUsize,
+    /// Cases with at least one count of `snippet_updates`.
+    cases_with_a_snippet_update: AtomicUsize,
 }
 
 fn add(counter: &AtomicUsize, count: usize) {
@@ -542,7 +593,7 @@ async fn run(case: Case, coverage: &Coverage) {
             "id": member_id(*project, *user), "project": project_id(*project), "user": user_id(*user)
         }})
     }));
-    let now = Stored { notes: Vec::new(), tasks: Vec::new(), projects: (0..PROJECTS).collect(), members };
+    let now = Stored { notes: Vec::new(), texts: BTreeMap::new(), tasks: Vec::new(), projects: (0..PROJECTS).collect(), members };
     first.extend(case.notes.iter().chain(&case.tasks).filter_map(|write| op(write, &now, &mut fresh)));
     server.write_as(&users[0], Value::Array(first)).unwrap();
     let mut connections: Vec<Connection> = Vec::new();
@@ -604,8 +655,13 @@ fn run_cases(mut runner: TestRunner) -> Coverage {
     let coverage = Coverage::default();
     runner
         .run(&case(), |case| {
+            let load = |counter: &AtomicUsize| counter.load(Ordering::Relaxed);
+            let (moves, snippets) = (load(&coverage.window_moves), load(&coverage.snippet_updates));
             let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
             runtime.block_on(run(case, &coverage));
+            add(&coverage.cases, 1);
+            add(&coverage.cases_with_a_move, usize::from(load(&coverage.window_moves) > moves));
+            add(&coverage.cases_with_a_snippet_update, usize::from(load(&coverage.snippet_updates) > snippets));
             Ok(())
         })
         .unwrap();
@@ -650,4 +706,18 @@ fn the_strategy_reaches_every_path_of_a_live_search_on_a_fixed_seed() {
     for (name, count) in counts {
         assert!(count > 0, "the cases reach no {name}: {counts:?}");
     }
+    // The two rarest paths have a stated minimum share of the cases (the strategy weights them: small limits on `rank`
+    // with 4 to 10 notes, and words added to the indexed fields of held rows).
+    let cases = coverage.cases.load(Ordering::Relaxed);
+    for (name, counter) in [
+        ("a move across the end of a window", &coverage.cases_with_a_move),
+        ("an update of a snippet", &coverage.cases_with_a_snippet_update),
+    ] {
+        let reached = counter.load(Ordering::Relaxed);
+        println!("cases with {name}: {reached} of {cases}");
+        assert!(reached * 100 >= cases * MIN_SHARE_PERCENT, "only {reached} of {cases} cases have {name}");
+    }
 }
+
+/// The least share of the cases, in percent, that has a move across the end of a window, and that has an update of a snippet.
+const MIN_SHARE_PERCENT: usize = 12;
