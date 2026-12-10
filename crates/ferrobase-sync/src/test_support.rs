@@ -13,8 +13,8 @@ use std::{
 /// A fixed ULID for a short name: the id of a row or a user in a test.
 pub use ferrobase_data::test_id;
 use ferrobase_data::{
-    Clock, CollectionName, Database, ExpandLimits, Expr, Extent, Group, HooksFactory, Op, Options, OrderTerm, PackageName, QueryError,
-    Scalar, Schema, SystemClock, User, WriteError, condition_from_str,
+    Clock, CollectionName, Database, ExpandLimits, Expr, Extent, Group, HooksFactory, MAX_SEARCH_OPS, Op, Options, OrderTerm, PackageName,
+    QueryError, Scalar, Schema, SearchSpec, SystemClock, User, Window, WindowEnd, WriteError, condition_from_str,
 };
 use ferrobase_migrate::{create_statements, run_statements};
 use futures_util::{SinkExt, StreamExt};
@@ -176,7 +176,112 @@ impl TestServer {
         let snapshot = self.database.query_ordered(user, &collection, filter.as_ref(), &order, &extent)?;
         Ok(snapshot.rows.iter().map(row_json).collect())
     }
+
+    /// The rows of a new query of a live search window (`Database::search_window`, with the budget `MAX_SEARCH_OPS`) of
+    /// `address` for `user`, as JSON by `id`: the JSON `filter`, the JSON `search` of a `sub`, the `orderBy` JSON `order`,
+    /// and the end value `end` that the client holds (`Held::window_end`; `None` for an open window). What a client must
+    /// hold for that search subscription, `_snippets` included.
+    ///
+    /// # Panics
+    ///
+    /// When the address, the filter, the search, the order or the end value does not parse, or the search does not pass
+    /// `Collection::checked_search`.
+    ///
+    /// # Errors
+    ///
+    /// The query's error, such as `too_many_rows`.
+    pub fn search_window_rows_of(
+        &self,
+        user: &User,
+        address: &str,
+        filter: &Value,
+        search: &Value,
+        order: &Value,
+        end: Option<&Value>,
+    ) -> Result<BTreeMap<String, Value>, QueryError> {
+        let collection = CollectionName::parse(address).unwrap();
+        let filter = filter_of(filter);
+        let spec: SearchSpec = serde_json::from_value(search.clone()).unwrap();
+        let checked = self.database.schema().collections[&collection].checked_search(&collection, &spec).unwrap();
+        let order: Vec<OrderTerm> = serde_json::from_value(order.clone()).unwrap();
+        let end = match end {
+            Some(value) => WindowEnd::Until(serde_json::from_value::<Scalar>(value.clone()).unwrap()),
+            None => WindowEnd::Open,
+        };
+        let window = Window { order, end };
+        let snapshot = self.database.search_window(user, &collection, filter.as_ref(), &checked, &window, MAX_SEARCH_OPS)?;
+        Ok(snapshot.rows.into_iter().map(|row| (id_of(&row_json(&row)), row_json(&row))).collect())
+    }
 }
+
+/// A compiled schema of the package `notes` for the tests of search subscriptions (1d spec, sections 8 and 10). `notes`
+/// has a search index of `words` on `title` and `body` and the read rule `private = false OR owner = user.id`; only the
+/// owner reads `secret`. `plain` has no search. `tasks` is dependent (a user reads the tasks of the projects that a
+/// `members` row of the user names) and has a search index on `title`. `grams` has a search index of `trigram`. Every
+/// user may write every row; a project's delete cascades to its members, notes and tasks.
+pub const SEARCH_SCHEMA: &str = r#"{
+    "formatVersion": 5,
+    "collections": {
+        "projects": {
+            "fields": { "name": { "type": "text", "required": false } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": null, "delete": {} }
+        },
+        "members": {
+            "fields": {
+                "project": { "type": "relation", "target": "projects", "onDelete": "cascade", "required": true },
+                "user": { "type": "text", "required": true }
+            },
+            "indexes": [{ "fields": ["project"], "unique": false }],
+            "rules": { "read": { "user": { "_eq": { "_user": "id" } } }, "create": {}, "update": null, "delete": {} }
+        },
+        "notes": {
+            "fields": {
+                "title": { "type": "text", "required": true },
+                "body": { "type": "text", "required": false },
+                "archived": { "type": "bool", "required": true },
+                "private": { "type": "bool", "required": true },
+                "rank": { "type": "int", "required": true },
+                "owner": { "type": "text", "required": true },
+                "project": { "type": "relation", "target": "projects", "onDelete": "cascade", "required": true },
+                "secret": { "type": "text", "required": false, "read": { "owner": { "_eq": { "_user": "id" } } } }
+            },
+            "indexes": [{ "fields": ["project"], "unique": false }],
+            "rules": {
+                "read": { "_or": [{ "private": { "_eq": false } }, { "owner": { "_eq": { "_user": "id" } } }] },
+                "create": {},
+                "update": {},
+                "delete": {}
+            },
+            "search": { "fields": ["title", "body"], "analyzer": "words", "prefixIndex": true }
+        },
+        "plain": {
+            "fields": { "title": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        },
+        "tasks": {
+            "fields": {
+                "title": { "type": "text", "required": true },
+                "project": { "type": "relation", "target": "projects", "onDelete": "cascade", "required": true }
+            },
+            "indexes": [{ "fields": ["project"], "unique": false }],
+            "rules": {
+                "read": { "_exists": { "_collection": "members", "_on": { "project": { "_field": "project" }, "user": { "_user": "id" } } } },
+                "create": {},
+                "update": {},
+                "delete": {}
+            },
+            "search": { "fields": ["title"], "analyzer": "words", "prefixIndex": false }
+        },
+        "grams": {
+            "fields": { "title": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} },
+            "search": { "fields": ["title"], "analyzer": "trigram", "prefixIndex": false }
+        }
+    }
+}"#;
 
 /// The filter of a test, `null` for none. It is read from its text, as the server reads a frame: the
 /// test built it with `json!`, which keeps only the last entry of a duplicate key, so a duplicate never

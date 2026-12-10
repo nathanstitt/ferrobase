@@ -6,76 +6,12 @@
 use ferrobase_data::{Hooks, HooksFactory, NoHooks, User};
 use ferrobase_sync::{
     limits::{HubConfig, Limits},
-    test_support::{Client, TestServer, start, start_with_config, test_id},
+    test_support::{Client, SEARCH_SCHEMA, TestServer, start, start_with_config, test_id},
 };
 use serde_json::{Value, json};
 
-/// `notes` has a search index of `words` on `title` and `body` and the read rule `private = false OR owner = user.id`; only
-/// the owner reads `secret`. `plain` has no search. `tasks` is dependent (a user reads the tasks of the projects that a
-/// `members` row of the user names) and has a search index on `title`. `grams` has a search index of `trigram`.
-const SCHEMA: &str = r#"{
-    "formatVersion": 5,
-    "collections": {
-        "projects": {
-            "fields": { "name": { "type": "text", "required": false } },
-            "indexes": [],
-            "rules": { "read": {}, "create": {}, "update": null, "delete": {} }
-        },
-        "members": {
-            "fields": {
-                "project": { "type": "relation", "target": "projects", "onDelete": "cascade", "required": true },
-                "user": { "type": "text", "required": true }
-            },
-            "indexes": [{ "fields": ["project"], "unique": false }],
-            "rules": { "read": { "user": { "_eq": { "_user": "id" } } }, "create": {}, "update": null, "delete": {} }
-        },
-        "notes": {
-            "fields": {
-                "title": { "type": "text", "required": true },
-                "body": { "type": "text", "required": false },
-                "archived": { "type": "bool", "required": true },
-                "private": { "type": "bool", "required": true },
-                "rank": { "type": "int", "required": true },
-                "owner": { "type": "text", "required": true },
-                "project": { "type": "relation", "target": "projects", "onDelete": "cascade", "required": true },
-                "secret": { "type": "text", "required": false, "read": { "owner": { "_eq": { "_user": "id" } } } }
-            },
-            "indexes": [{ "fields": ["project"], "unique": false }],
-            "rules": {
-                "read": { "_or": [{ "private": { "_eq": false } }, { "owner": { "_eq": { "_user": "id" } } }] },
-                "create": {},
-                "update": {},
-                "delete": {}
-            },
-            "search": { "fields": ["title", "body"], "analyzer": "words", "prefixIndex": true }
-        },
-        "plain": {
-            "fields": { "title": { "type": "text", "required": true } },
-            "indexes": [],
-            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
-        },
-        "tasks": {
-            "fields": {
-                "title": { "type": "text", "required": true },
-                "project": { "type": "relation", "target": "projects", "onDelete": "cascade", "required": true }
-            },
-            "indexes": [{ "fields": ["project"], "unique": false }],
-            "rules": {
-                "read": { "_exists": { "_collection": "members", "_on": { "project": { "_field": "project" }, "user": { "_user": "id" } } } },
-                "create": {},
-                "update": {},
-                "delete": {}
-            },
-            "search": { "fields": ["title"], "analyzer": "words", "prefixIndex": false }
-        },
-        "grams": {
-            "fields": { "title": { "type": "text", "required": true } },
-            "indexes": [],
-            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} },
-            "search": { "fields": ["title"], "analyzer": "trigram", "prefixIndex": false }
-        }
-    }
-}"#;
+/// The schema of these tests: `SEARCH_SCHEMA` of the test support.
+const SCHEMA: &str = SEARCH_SCHEMA;
 
 const NOTES: &str = "notes/notes";
 const TASKS: &str = "notes/tasks";
