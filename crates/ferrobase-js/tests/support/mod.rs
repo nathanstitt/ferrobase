@@ -10,7 +10,10 @@ use ferrobase_data::{
     CollectionName, HookCall, HookError, HookInput, HookKind, HookReply, HookSession, HookTimer, Op, Operation, Origin, PackageName, Row,
     Schema, TxReply, TxRequest, TxServer, User, Value, test_id,
 };
-use ferrobase_js::{Bundle, CallEnd, CallEvent, CallStart, CallTarget, Pool, PoolSettings, RuntimeKind, RuntimeSettings, RuntimeThread};
+use ferrobase_js::{
+    Bundle, CallEnd, CallError, CallEvent, CallStart, CallTarget, Class, Pool, PoolCounts, PoolSettings, RuntimeKind, RuntimeSettings,
+    RuntimeThread, TopCall,
+};
 use tracing_subscriber::layer::SubscriberExt;
 
 /// The longest wait for one event. It is a failure path only: no passing test waits this long.
@@ -416,12 +419,19 @@ pub struct MemoryTx {
     seen: Option<Sender<String>>,
     nest: Option<Nest>,
     nested: Vec<Result<HookReply, HookError>>,
+    gate: Option<(String, Receiver<()>)>,
 }
 
 impl MemoryTx {
     /// A server that sends the text of each request to `seen`.
     pub fn with_seen(seen: Sender<String>) -> MemoryTx {
         MemoryTx { seen: Some(seen), ..MemoryTx::default() }
+    }
+
+    /// A server whose answer to the request `wait:<name>` waits until the test sends on the result (a gate).
+    pub fn with_gate(name: &str) -> (MemoryTx, Sender<()>) {
+        let (open, gate) = std::sync::mpsc::channel();
+        (MemoryTx { gate: Some((format!("wait:{name}"), gate)), ..MemoryTx::default() }, open)
     }
 
     /// A server that makes `nest` on the request `wait:nest`.
@@ -488,6 +498,12 @@ impl TxServer for MemoryTx {
                 if let Some(nest) = self.nest.take() {
                     let result = session.call(nest.call, self, Instant::now() + nest.within);
                     self.nested.push(result);
+                }
+                TxReply::Done
+            }
+            TxRequest::Sql { text, .. } if self.gate.as_ref().is_some_and(|(name, _)| *name == text) => {
+                if let Some((_, gate)) = self.gate.take() {
+                    assert!(gate.recv_timeout(HANG_GUARD).is_ok(), "the gate of {text} was not opened in {HANG_GUARD:?}");
                 }
                 TxReply::Done
             }
@@ -639,4 +655,80 @@ pub fn within_guard<T>(receiver: &Receiver<T>, what: &str) -> T {
         Ok(value) => value,
         Err(error) => panic!("{what} did not happen in {HANG_GUARD:?}: {error}"),
     }
+}
+
+/// Blocks until `done` is true for the counts of `pool`; a wait past `HANG_GUARD` fails the test with the counts.
+pub fn wait_for(pool: &Arc<Pool>, done: impl Fn(&PoolCounts) -> bool + Send + 'static) {
+    let waiter = pool.clone();
+    let reached = on_thread(move || waiter.wait_for_counts(done));
+    if reached.recv_timeout(HANG_GUARD).is_err() {
+        panic!("the counts of the pool did not come in {HANG_GUARD:?}; now {:?}", pool.counts());
+    }
+}
+
+/// Blocks until a shared call of `pool` made the request `text`; a wait past `HANG_GUARD` fails the test.
+pub fn seen(pool: &Arc<Pool>, text: &str) {
+    let (waiter, wanted) = (pool.clone(), text.to_string());
+    let reached = on_thread(move || waiter.wait_for_request_for_tests(&wanted));
+    if reached.recv_timeout(HANG_GUARD).is_err() {
+        panic!("no shared call made the request {text} in {HANG_GUARD:?}; requests: {:?}", pool.requests_for_tests());
+    }
+}
+
+/// The memory of one call on a shared thread in the tests: 16 MiB.
+pub const CALL_MEMORY: usize = 16 * 1024 * 1024;
+
+/// The settings of the tests of the shared threads: one write runtime, `threads` shared threads of `places` places
+/// each, a turn limit of 1 h, and no cap for `after` runs.
+pub fn shared_settings(threads: usize, places: usize) -> PoolSettings {
+    PoolSettings {
+        write_runtimes: 1,
+        shared_threads: threads,
+        shared_call_memory_bytes: CALL_MEMORY,
+        shared_thread_memory_bytes: places * CALL_MEMORY,
+        turn_limit: Duration::from_secs(3600),
+        after_calls: 1000,
+        ..PoolSettings::default()
+    }
+}
+
+/// The tokio runtime of a test of the shared threads: the calls run on it, and the test thread waits on their results.
+pub fn tokio_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
+}
+
+/// The top-level call of the job `name` of `pool`, with an empty payload and the limit `limit`.
+pub fn job_call(pool: &Pool, name: &str, limit: Duration) -> TopCall {
+    let index = *pool.registrations().jobs.get(name).unwrap_or_else(|| panic!("no job {name}"));
+    TopCall {
+        target: CallTarget::Job { index },
+        input: format!("{{\"payload\":null,\"job\":{{\"id\":\"test\",\"name\":\"{name}\",\"attempt\":1}}}}"),
+        origin: Origin { request_id: format!("job-{name}"), caller: None, depth: 0 },
+        limit,
+    }
+}
+
+/// Runs the job `name` on a place of the class `Job` on `runtime`, with the limit `limit`, and gives a receiver of
+/// the result. `None` in the result: the pool gave no place.
+pub fn spawn_job(
+    runtime: &tokio::runtime::Runtime,
+    pool: &Arc<Pool>,
+    name: &str,
+    limit: Duration,
+) -> Receiver<Option<Result<String, CallError>>> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let (pool, call) = (pool.clone(), job_call(pool, name, limit));
+    runtime.spawn(async move {
+        let result = match pool.place(Class::Job).await {
+            Some(place) => Some(place.run(call).await),
+            None => None,
+        };
+        let _ = sender.send(result);
+    });
+    receiver
+}
+
+/// The result of a job of `spawn_job`; a wait past `HANG_GUARD`, or no place, fails the test.
+pub fn job_result(receiver: &Receiver<Option<Result<String, CallError>>>, what: &str) -> Result<String, CallError> {
+    within_guard(receiver, what).unwrap_or_else(|| panic!("{what}: the pool gave no place"))
 }

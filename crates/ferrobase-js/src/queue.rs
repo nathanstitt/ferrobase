@@ -79,17 +79,77 @@ pub(crate) struct QueueCounts {
 pub(crate) struct Queue {
     state: Mutex<State>,
     changed: Condvar,
+    /// The changes of the pool, for `Pool::wait_for_counts`.
+    changes: Arc<Changes>,
+}
+
+/// A count of the changes of the state of the pool, with a condition variable: `Pool::wait_for_counts` reads the
+/// count, reads the counts of the pool, and waits only while the count did not move, so no change is lost.
+#[derive(Default)]
+pub(crate) struct Changes {
+    generation: Mutex<u64>,
+    changed: Condvar,
+}
+
+impl Changes {
+    /// Counts one change and wakes each wait.
+    pub(crate) fn bump(&self) {
+        *self.generation.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        self.changed.notify_all();
+    }
+
+    /// Blocks until `done` gives true. `done` reads the state of the pool; it runs with no lock of this value.
+    pub(crate) fn wait_until(&self, done: impl Fn() -> bool) {
+        loop {
+            let seen = *self.generation.lock().unwrap_or_else(PoisonError::into_inner);
+            if done() {
+                return;
+            }
+            let mut generation = self.generation.lock().unwrap_or_else(PoisonError::into_inner);
+            while *generation == seen {
+                generation = self.changed.wait(generation).unwrap_or_else(PoisonError::into_inner);
+            }
+        }
+    }
 }
 
 impl Queue {
     /// A queue of the threads `threads`, each free.
-    pub(crate) fn new(threads: Vec<RuntimeThread>) -> Queue {
+    pub(crate) fn new(threads: Vec<RuntimeThread>, changes: Arc<Changes>) -> Queue {
         let free = vec![true; threads.len()];
         let slots = threads.into_iter().map(|thread| Some(Arc::new(Mutex::new(thread)))).collect();
         Queue {
             state: Mutex::new(State { slots, free, waiting: VecDeque::new(), next_ticket: 0, closed: false, retired: 0 }),
             changed: Condvar::new(),
+            changes,
         }
+    }
+
+    /// Wakes the sessions that wait and each wait for the counts.
+    fn wake(&self) {
+        self.changed.notify_all();
+        self.changes.bump();
+    }
+
+    /// The slot and the thread of each slot that has one, for the watchdog.
+    pub(crate) fn threads(&self) -> Vec<(usize, Runtime)> {
+        self.state().slots.iter().enumerate().filter_map(|(slot, thread)| thread.clone().map(|thread| (slot, thread))).collect()
+    }
+
+    /// Takes the thread `thread` out of the slot `slot` (the watchdog found it stuck): the slot is dead, and its next
+    /// lease starts a new thread. The thread is given back for its drop; `None` when it is not in the slot any more.
+    pub(crate) fn take_out(&self, slot: usize, thread: &Runtime) -> Option<Runtime> {
+        let mut state = self.state();
+        let here = state.slots.get(slot).and_then(Option::as_ref).is_some_and(|current| Arc::ptr_eq(current, thread));
+        if !here {
+            return None;
+        }
+        let taken = state.slots.get_mut(slot).and_then(Option::take);
+        if let Some(taken) = &taken {
+            state.retired += taken.lock().unwrap_or_else(PoisonError::into_inner).recreations();
+        }
+        self.wake();
+        taken
     }
 
     /// The state. Each change of the state is complete before a panic can come, so a poisoned lock is still whole.
@@ -116,12 +176,12 @@ impl Queue {
         let ticket = state.next_ticket;
         state.next_ticket += 1;
         state.waiting.push_back(ticket);
-        self.changed.notify_all();
+        self.wake();
         let end = Instant::now().checked_add(wait);
         loop {
             if state.closed {
                 state.leave(ticket);
-                self.changed.notify_all();
+                self.wake();
                 return Err(Busy);
             }
             if state.waiting.front() == Some(&ticket)
@@ -129,7 +189,7 @@ impl Queue {
             {
                 state.waiting.pop_front();
                 // The next session of the queue can be at the head now.
-                self.changed.notify_all();
+                self.wake();
                 return Ok(grant);
             }
             state = match end {
@@ -139,7 +199,7 @@ impl Queue {
                     let rest = end.saturating_duration_since(Instant::now());
                     if rest.is_zero() {
                         state.leave(ticket);
-                        self.changed.notify_all();
+                        self.wake();
                         return Err(Busy);
                     }
                     self.changed.wait_timeout(state, rest).unwrap_or_else(PoisonError::into_inner).0
@@ -160,7 +220,7 @@ impl Queue {
         if let Some(free) = state.free.get_mut(slot) {
             *free = true;
         }
-        self.changed.notify_all();
+        self.wake();
         thread
     }
 
@@ -177,7 +237,7 @@ impl Queue {
             *place = Some(thread);
         }
         state.retired += 1;
-        self.changed.notify_all();
+        self.wake();
         Ok(weak)
     }
 
@@ -192,21 +252,12 @@ impl Queue {
         QueueCounts::of(&self.state())
     }
 
-    /// Blocks until `done` is true for the counts. It waits on the condition variable of the queue, which each change
-    /// of a slot or of the waiting sessions wakes.
-    pub(crate) fn wait_for(&self, done: impl Fn(&QueueCounts) -> bool) {
-        let mut state = self.state();
-        while !done(&QueueCounts::of(&state)) {
-            state = self.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
-        }
-    }
-
     /// Closes the queue: each wait ends with `Busy`, and the threads of the slots are given back for their drop.
     pub(crate) fn close(&self) -> Vec<Runtime> {
         let mut state = self.state();
         state.closed = true;
         let threads = state.slots.iter_mut().filter_map(Option::take).collect();
-        self.changed.notify_all();
+        self.wake();
         threads
     }
 }

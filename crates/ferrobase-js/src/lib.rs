@@ -31,7 +31,9 @@ mod pool;
 mod pure;
 mod queue;
 mod runtime;
+mod shared;
 mod table;
+mod watchdog;
 
 pub use call::{CallEnd, CallEvent, CallStart, CallTarget, RuntimeKind, ThreadGone, TimeoutOf};
 pub use error::LoadError;
@@ -42,6 +44,7 @@ pub use runtime::{
     LOG_BUDGET_BYTES, MAX_KEPT_RUNTIMES, MAX_LOG_TEXT_BYTES, RuntimeSettings, RuntimeThread, THREAD_GRACE, abandoned_threads,
     kept_runtimes, kept_runtimes_full,
 };
+pub use shared::{CallError, Class, Place, TopCall};
 pub use table::{
     Bundle, MAX_ADDRESS_BYTES, MAX_JOB_ATTEMPTS, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES, MAX_POSITION_BYTES, MAX_REGISTRATIONS,
     RawRegistration, Registration, RegistrationKind, Registrations,

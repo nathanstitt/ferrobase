@@ -262,10 +262,29 @@ impl Control {
         self.state().gates.remove(name)
     }
 
-    /// True when the flag `name` is set.
+    /// True when the flag `name` is set on this thread or for the process (`set_process_flag_for_tests`).
     #[cfg(feature = "test-support")]
     fn flag(&self, name: &str) -> bool {
-        self.state().flags.contains(name)
+        self.state().flags.contains(name) || process_flags().lock().unwrap_or_else(PoisonError::into_inner).contains(name)
+    }
+}
+
+/// The flags of `__test.flag(name)` for each thread of the process: a thread that starts later (a restart of a slot of
+/// the pool) sees them at its load. A test uses a name of its own.
+#[cfg(feature = "test-support")]
+fn process_flags() -> &'static Mutex<HashSet<String>> {
+    static FLAGS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    FLAGS.get_or_init(Mutex::default)
+}
+
+/// Sets or clears the flag `name` of `__test.flag(name)` for each runtime thread of the process.
+#[cfg(feature = "test-support")]
+pub(crate) fn set_process_flag_for_tests(name: &str, on: bool) {
+    let mut flags = process_flags().lock().unwrap_or_else(PoisonError::into_inner);
+    if on {
+        flags.insert(name.to_string());
+    } else {
+        flags.remove(name);
     }
 }
 

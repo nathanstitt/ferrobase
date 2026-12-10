@@ -1,8 +1,10 @@
 //! The runtime pool of the server code (docs/specs/2026-12-06-js-runtime-3-design.md, sections 7.1, 7.4, 7.5, 8.3 and
-//! 9.1). In this version the pool has its write runtimes: each runs the sessions of client batches, one at a time, with
-//! the guards and the hooks of one batch or one transaction. The shared threads come later (Task 12C).
+//! 9.1). The write runtimes run the sessions of client batches, one at a time, with the guards and the hooks of one
+//! batch or one transaction. The shared threads run each other top-level call (`after` runs, job steps), each call in a
+//! runtime of its own, on a place of a thread (`shared.rs`). A watchdog abandons a thread that is stuck in a native loop
+//! (`watchdog.rs`).
 use std::num::NonZero;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -12,8 +14,13 @@ use ferrobase_data::{
 };
 
 use crate::lease::Lease;
-use crate::queue::{Grant, Queue};
+use crate::queue::{Changes, Grant, Queue};
+use crate::shared::{self, ThreadStart, Threads};
+#[cfg(feature = "test-support")]
+use crate::shared::{CallError, TopCall};
+use crate::watchdog;
 use crate::{Bundle, LoadError, RawRegistration, Registrations, RuntimeKind, RuntimeSettings, RuntimeThread};
+use crate::{Class, Place};
 
 /// One MiB.
 const MIB: usize = 1024 * 1024;
@@ -163,17 +170,25 @@ pub(crate) struct Shared {
     /// The id of the next call; an id is not used again in the pool.
     next_call: AtomicU64,
     /// The bundle, for the start of a new thread in a dead slot.
-    bundle: Bundle,
+    pub(crate) bundle: Bundle,
     /// The limits of a write runtime.
     runtime: RuntimeSettings,
     /// The raw table of the first load: each new thread must give the same.
-    table: Vec<RawRegistration>,
+    pub(crate) table: Vec<RawRegistration>,
     /// The subscriber of the log of the pool's threads: the one of the thread that started the pool.
-    dispatch: tracing::Dispatch,
+    pub(crate) dispatch: tracing::Dispatch,
     /// The client sessions that can wait.
     queue_limit: usize,
     /// The longest wait of a client session.
     queue_wait: Duration,
+    /// The shared threads.
+    pub(crate) threads: Threads,
+    /// The changes of the state of the pool, for `wait_for_counts`.
+    pub(crate) changes: Arc<Changes>,
+    /// Wakes the watchdog: at each start of a turn of a thread of the pool, at a new thread, and at the drop.
+    pub(crate) watch: Arc<tokio::sync::Notify>,
+    /// True after the drop of the pool: the watchdog ends.
+    pub(crate) stopped: AtomicBool,
 }
 
 impl Shared {
@@ -190,6 +205,7 @@ impl Shared {
         if !same_table(&raw, &self.table) {
             return Err(LoadError::RegistrationDiffers);
         }
+        thread.on_turn(self.watch.clone());
         Ok(thread)
     }
 }
@@ -199,12 +215,14 @@ pub struct Pool {
     shared: Arc<Shared>,
     registrations: Arc<Registrations>,
     guard_limits: HookLimits,
+    call_limit: Duration,
     database: Mutex<Option<Arc<Database>>>,
 }
 
 impl Pool {
-    /// Loads `bundle` into the write runtimes (Task 12C adds the shared threads) and checks the table against
-    /// `schema`. Each load must give the same table. `PoolError::Settings` when `shared_threads` is above 0 and
+    /// Loads `bundle` into the write runtimes and the shared threads (a shared thread loads it one time, under the
+    /// memory limit of a call), checks the table against `schema`, and starts the watchdog. Each load must give the
+    /// same table. `PoolError::Settings` when `shared_threads` is above 0 and
     /// `places_of_a_thread()` is 0, and when `write_runtimes` is 0.
     ///
     /// # Errors
@@ -230,26 +248,41 @@ impl Pool {
             return Err(PoolError::Settings(refusal));
         }
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
+        // The first load of a shared thread runs under the limit of a call.
+        let shared_start = ThreadStart {
+            settings: RuntimeSettings { memory_bytes: settings.shared_call_memory_bytes, load_limit: settings.runtime.load_limit },
+            kind: RuntimeKind::Shared {
+                calls: settings.places_of_a_thread(),
+                call_memory_bytes: settings.shared_call_memory_bytes,
+                turn_limit: settings.turn_limit,
+                idle_runtimes: settings.idle_runtimes,
+            },
+        };
+        let kinds: Vec<(RuntimeSettings, RuntimeKind)> =
+            std::iter::repeat_n((settings.runtime, RuntimeKind::Write), settings.write_runtimes)
+                .chain(std::iter::repeat_n((shared_start.settings, shared_start.kind), settings.shared_threads))
+                .collect();
         let started: Vec<Result<(RuntimeThread, Vec<RawRegistration>), LoadError>> = std::thread::scope(|scope| {
-            let loads: Vec<_> = (0..settings.write_runtimes)
-                .map(|_| {
-                    let (bundle, runtime, timer, dispatch) = (&bundle, &settings.runtime, timer.clone(), &dispatch);
+            let loads: Vec<_> = kinds
+                .iter()
+                .map(|(runtime, kind)| {
+                    let (bundle, timer, dispatch, kind) = (&bundle, timer.clone(), &dispatch, *kind);
                     scope.spawn(move || {
-                        tracing::dispatcher::with_default(dispatch, || {
-                            RuntimeThread::start_kind(bundle, runtime, RuntimeKind::Write, timer)
-                        })
+                        tracing::dispatcher::with_default(dispatch, || RuntimeThread::start_kind(bundle, runtime, kind, timer))
                     })
                 })
                 .collect();
             loads
                 .into_iter()
-                .map(|load| load.join().unwrap_or_else(|_| Err(LoadError::Thread("the start of a write runtime panicked".to_string()))))
+                .map(|load| load.join().unwrap_or_else(|_| Err(LoadError::Thread("the start of a runtime thread panicked".to_string()))))
                 .collect()
         });
+        let watch = Arc::new(tokio::sync::Notify::new());
         let mut threads = Vec::with_capacity(started.len());
         let mut tables = Vec::with_capacity(started.len());
         for result in started {
             let (thread, raw) = result?;
+            thread.on_turn(watch.clone());
             threads.push(thread);
             tables.push(raw);
         }
@@ -260,8 +293,10 @@ impl Pool {
             return Err(LoadError::RegistrationDiffers.into());
         }
         let registrations = Arc::new(Registrations::check(table.clone(), &schema)?);
+        let shared_threads = threads.split_off(settings.write_runtimes);
+        let changes = Arc::new(Changes::default());
         let shared = Arc::new(Shared {
-            queue: Queue::new(threads),
+            queue: Queue::new(threads, changes.clone()),
             timer,
             next_call: AtomicU64::new(1),
             bundle,
@@ -270,8 +305,102 @@ impl Pool {
             dispatch,
             queue_limit: settings.queue_limit,
             queue_wait: settings.queue_wait,
+            threads: Threads::new(shared_threads, settings.places_of_a_thread(), settings.after_calls, shared_start),
+            changes,
+            watch,
+            stopped: AtomicBool::new(false),
         });
-        Ok(Arc::new(Pool { shared, registrations, guard_limits: settings.guard_limits, database: Mutex::new(None) }))
+        watchdog::spawn(&shared).map_err(PoolError::Spawn)?;
+        Ok(Arc::new(Pool {
+            shared,
+            registrations,
+            guard_limits: settings.guard_limits,
+            call_limit: settings.call_limit,
+            database: Mutex::new(None),
+        }))
+    }
+
+    /// Waits for a place of `class` on a shared thread. `None` when the pool ends. With no shared thread (the setting
+    /// 0, or each slot empty) it waits.
+    pub async fn place(self: &Arc<Self>, class: Class) -> Option<Place> {
+        shared::place(&self.shared, class, false).await
+    }
+
+    /// Runs the registered job `job` as a top-level call on a shared thread, with the limit `settings.call_limit`.
+    /// The function gets `{ payload: <input>, job: { id: "test", name: <job>, attempt: 1 }, db }`; `input` is JSON text.
+    /// A name that is not a registered job gives `CallError::Thrown` with the code `unknown_job`.
+    ///
+    /// # Errors
+    ///
+    /// As for `Place::run`; `CallError::Recreated("thread_ended")` when the pool ends before the call gets a place.
+    #[cfg(feature = "test-support")]
+    pub async fn run_for_tests(self: &Arc<Self>, job: &str, input: &str) -> Result<String, CallError> {
+        let Some(index) = self.registrations.jobs.get(job).copied() else {
+            return Err(CallError::Thrown {
+                code: Some("unknown_job".to_string()),
+                message: format!("no job is registered with the name {job}"),
+                stack: String::new(),
+            });
+        };
+        let name = serde_json::to_string(job).unwrap_or_else(|_| "null".to_string());
+        let call = TopCall {
+            target: crate::CallTarget::Job { index },
+            input: format!("{{\"payload\":{input},\"job\":{{\"id\":\"test\",\"name\":{name},\"attempt\":1}}}}"),
+            origin: ferrobase_data::Origin { request_id: "test".to_string(), caller: None, depth: 0 },
+            limit: self.call_limit,
+        };
+        match self.place(Class::Job).await {
+            Some(place) => place.run(call).await,
+            None => Err(CallError::Recreated("thread_ended")),
+        }
+    }
+
+    /// The number of calls on each shared thread.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn calls_of_shared_for_tests(&self) -> Vec<usize> {
+        self.shared.threads.calls()
+    }
+
+    /// Opens the gate `name` of the test server of the shared calls: each request `wait:<name>` gets its answer, now
+    /// and later.
+    #[cfg(feature = "test-support")]
+    pub fn open_for_tests(&self, name: &str) {
+        self.shared.threads.open(name);
+    }
+
+    /// The text of each request of the shared calls so far.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn requests_for_tests(&self) -> Vec<String> {
+        self.shared.threads.seen()
+    }
+
+    /// Blocks until a shared call made the request `text`.
+    #[cfg(feature = "test-support")]
+    pub fn wait_for_request_for_tests(&self, text: &str) {
+        self.shared.changes.wait_until(|| self.shared.threads.seen().iter().any(|seen| seen == text));
+    }
+
+    /// The gate `name` of `__test.block(name)` on the shared thread of the slot `slot`.
+    ///
+    /// # Panics
+    ///
+    /// The slot has no thread.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn shared_gate_for_tests(&self, slot: usize, name: &str) -> std::sync::mpsc::Sender<()> {
+        match self.shared.threads.gate(slot, name) {
+            Some(gate) => gate,
+            None => panic!("the shared slot {slot} has no thread"),
+        }
+    }
+
+    /// Sets or clears the flag `name` of `__test.flag(name)` for each runtime thread of the process, also for a thread
+    /// that starts later.
+    #[cfg(feature = "test-support")]
+    pub fn set_flag_for_tests(&self, name: &str, on: bool) {
+        crate::runtime::set_process_flag_for_tests(name, on);
     }
 
     /// Gives the pool the database that its primitives use outside a transaction, and that `guard` reads.
@@ -337,25 +466,23 @@ impl Pool {
     #[must_use]
     pub fn counts(&self) -> PoolCounts {
         let queue = self.shared.queue.counts();
+        let threads = self.shared.threads.counts();
         PoolCounts {
             free_write: queue.free,
             waiting_sessions: queue.waiting,
+            shared_calls: threads.calls,
+            waiting_calls: threads.waiting,
             write_recreations: queue.recreations,
+            shared_recreations: threads.recreations,
+            abandoned: threads.abandoned,
             ..PoolCounts::default()
         }
     }
 
-    /// Blocks until `done` is true for the counts. It waits on the condition variable of the pool, which each lease,
-    /// each end of a lease and each change of the queue wakes. For tests.
+    /// Blocks until `done` is true for the counts. It waits on the condition variable of the pool, which each change
+    /// of the queue and of the shared threads wakes. For tests.
     pub fn wait_for_counts(&self, done: impl Fn(&PoolCounts) -> bool) {
-        self.shared.queue.wait_for(|queue| {
-            done(&PoolCounts {
-                free_write: queue.free,
-                waiting_sessions: queue.waiting,
-                write_recreations: queue.recreations,
-                ..PoolCounts::default()
-            })
-        });
+        self.shared.changes.wait_until(|| done(&self.counts()));
     }
 
     /// Makes the thread of the write runtime `slot` end by a panic in a native function, and waits for the end of
@@ -389,8 +516,13 @@ impl Drop for Pool {
     /// Drops each thread of the pool: the stop flag of a thread stops a call that runs before the join. A lease that
     /// still exists keeps its place in the queue until its own drop, and its calls fail.
     fn drop(&mut self) {
-        let threads = self.shared.queue.close();
-        drop(threads);
+        self.shared.stopped.store(true, Ordering::SeqCst);
+        self.shared.watch.notify_one();
+        let write = self.shared.queue.close();
+        let shared = self.shared.threads.close();
+        drop(write);
+        drop(shared);
+        self.shared.changes.bump();
     }
 }
 
@@ -522,7 +654,7 @@ impl TxServer for Reader<'_> {
 }
 
 /// True when two raw tables are the same. `attempts` is compared by its bits, so that two NaN values are the same.
-fn same_table(left: &[RawRegistration], right: &[RawRegistration]) -> bool {
+pub(crate) fn same_table(left: &[RawRegistration], right: &[RawRegistration]) -> bool {
     left.len() == right.len()
         && left.iter().zip(right).all(|(left, right)| {
             left.kind == right.kind
