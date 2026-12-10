@@ -121,23 +121,17 @@ function useSearch(showError: (message: string) => void) {
 
     function changeSearch(next: string) {
         setText(next)
-        void askSearch(next).then((message) => {
-            if (message !== '') showError(message)
-        })
+        // `then` turns a throw of `utils.search` (a text that the server would refuse) into a rejection too.
+        Promise.resolve(next)
+            .then((asked) => notesSearchCollection.utils.search(asked))
+            .catch((refusal: unknown) => showError(messageOf(refusal)))
     }
 
     return { text, hits, changeSearch }
 }
 
-// Asks the live search for `text` and gives the message of a refusal, or '' when the rows came. Outside the hook: the
-// React Compiler does not compile a function that reads a catch parameter.
-async function askSearch(text: string): Promise<string> {
-    try {
-        await notesSearchCollection.utils.search(text)
-        return ''
-    } catch (caught) {
-        return caught instanceof Error ? caught.message : String(caught)
-    }
+function messageOf(refusal: unknown): string {
+    return refusal instanceof Error ? refusal.message : String(refusal)
 }
 
 interface SearchResultsProps {
