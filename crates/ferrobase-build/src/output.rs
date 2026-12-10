@@ -941,7 +941,7 @@ pub fn read_manifest(dir: &Path) -> Result<BuildManifest, ManifestError> {
     if !manifest.files.contains_key("index.html") {
         return Err(ManifestError::NotListed { manifest: MANIFEST_NAME, path: "index.html".into(), role: "the index".into() });
     }
-    reader.verify(&manifest.files)?;
+    reader.verify(&manifest.files, &[])?;
     Ok(manifest)
 }
 
@@ -1018,8 +1018,8 @@ impl ManifestReader<'_> {
     }
 
     /// Checks every listed file against the disk, and that the directory holds no other file than
-    /// these and the manifest.
-    pub(crate) fn verify(&self, files: &BTreeMap<String, FileEntry>) -> Result<(), ManifestError> {
+    /// these, the manifest, and the regular files `extra` (names directly in the directory).
+    pub(crate) fn verify(&self, files: &BTreeMap<String, FileEntry>, extra: &[&str]) -> Result<(), ManifestError> {
         let dir = self.dir;
         for (path, entry) in files {
             verify_file(self.name, dir, path, entry)?;
@@ -1039,7 +1039,7 @@ impl ManifestReader<'_> {
             if !found.file_type().is_file() {
                 return Err(ManifestError::NotAFile { file: relative });
             }
-            if !files.contains_key(&relative) {
+            if !files.contains_key(&relative) && !extra.contains(&relative.as_str()) {
                 return Err(ManifestError::Unlisted { manifest: self.name, file: relative });
             }
         }

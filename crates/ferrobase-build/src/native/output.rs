@@ -330,6 +330,17 @@ fn bundle_id(options: &NativeOptions, react_compiler: &str, code: &str, files: &
 ///
 /// See [`ManifestError`].
 pub fn read_native_manifest(dir: &Path) -> Result<NativeManifest, ManifestError> {
+    read_native_manifest_allowing(dir, &[])
+}
+
+/// [`read_native_manifest`], with the regular files `extra` (names directly in `dir`, such as the `manifest.json` of
+/// an update in the store) permitted beside the listed files. A file of such a name below a subdirectory is not
+/// permitted.
+///
+/// # Errors
+///
+/// See [`ManifestError`].
+pub fn read_native_manifest_allowing(dir: &Path, extra: &[&str]) -> Result<NativeManifest, ManifestError> {
     let reader = ManifestReader { dir, name: NATIVE_MANIFEST_NAME };
     let manifest: NativeManifest = reader.parse(NATIVE_FORMAT_VERSION)?;
     let invalid = |reason: String| ManifestError::Invalid { manifest: NATIVE_MANIFEST_NAME, reason };
@@ -341,7 +352,7 @@ pub fn read_native_manifest(dir: &Path) -> Result<NativeManifest, ManifestError>
     }
     reader.check_files(&manifest.files)?;
     reader.listed(&manifest.files, &manifest.launch, "the launch file")?;
-    reader.verify(&manifest.files)?;
+    reader.verify(&manifest.files, extra)?;
     Ok(manifest)
 }
 

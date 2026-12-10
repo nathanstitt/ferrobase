@@ -8,8 +8,8 @@
 //! platform and one `fixtureInput <platform> <input>` line for each input of the fingerprint. CI compares the
 //! `fixtureFingerprint` lines of its three targets (job `fixture-id-agree`); when they differ, the `fixtureInput`
 //! line that differs is the input to remove or to make equal. `the_fixture_prints_its_bytecode_hashes` builds the
-//! fixture with bytecode and that fingerprint, and prints `fixtureBundleId`, `fixtureHbcSha256` and
-//! `fixtureFilesSha256` for each platform. The tests assert correctness only: each value has 20 hex characters, the
+//! fixture with bytecode and that fingerprint, and prints `fixtureBundleId`, `fixtureHbcSha256`,
+//! `fixtureFilesSha256` and `fixtureUpdateId` for each platform. The tests assert correctness only: each value has 20 hex characters, the
 //! installed patch of `one` is an input, each build writes bytecode version 99 and its manifest verifies.
 //!
 //! The tests read `e2e-native/fixture/node_modules`, which `e2e-native/build-binaries.sh` deletes and installs again
@@ -175,5 +175,7 @@ fn the_fixture_prints_its_bytecode_hashes() {
         println!("fixtureBundleId {platform} {}", manifest.bundle_id);
         println!("fixtureHbcSha256 {platform} {}", sha256_hex(&bytecode));
         println!("fixtureFilesSha256 {platform} {}", sha256_hex(files.as_bytes()));
+        // The id of the update that a server with this build gives (it covers the bytecode: equal only when N5 holds).
+        println!("fixtureUpdateId {platform} {}", ferrobase_build::update_id(&manifest).expect("the bundle has a fingerprint"));
     }
 }

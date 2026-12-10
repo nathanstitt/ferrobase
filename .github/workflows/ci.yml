@@ -269,8 +269,8 @@ jobs:
               run: |
                   set -o pipefail
                   cargo test --release -p ferrobase --test fixture_numbers -- --ignored --nocapture | tee fixture-numbers.txt
-                  grep -E '^(fixtureFingerprint|fixtureInput|fixtureBundleId|fixtureHbcSha256|fixtureFilesSha256) ' fixture-numbers.txt > fixture-ids.txt
-                  for key in fixtureFingerprint fixtureBundleId fixtureHbcSha256 fixtureFilesSha256; do
+                  grep -E '^(fixtureFingerprint|fixtureInput|fixtureBundleId|fixtureHbcSha256|fixtureFilesSha256|fixtureUpdateId) ' fixture-numbers.txt > fixture-ids.txt
+                  for key in fixtureFingerprint fixtureBundleId fixtureHbcSha256 fixtureFilesSha256 fixtureUpdateId; do
                       test "$(grep -c "^$key " fixture-ids.txt)" = 2
                   done
             - uses: actions/upload-artifact@v4
@@ -480,4 +480,11 @@ jobs:
                       echo "the fixture bytecode is byte-equal on the three targets"
                   else
                       echo "the fixture bytecode is not byte-equal on the three targets"
+                  fi
+                  # The update id covers the bytecode: when it differs, each phone downloads the bundle one time after an
+                  # install (spec section 5). No failure.
+                  if [ "$(grep -h '^fixtureUpdateId ' ids/*/fixture-ids.txt | sort -u | wc -l)" -eq 2 ]; then
+                      echo "the fixture update ids are equal on the three targets"
+                  else
+                      echo "the fixture update ids are not equal on the three targets"
                   fi

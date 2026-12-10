@@ -53,6 +53,7 @@ pub(crate) mod hermes;
 pub(crate) mod output;
 pub(crate) mod resolve;
 pub(crate) mod swc;
+pub(crate) mod update;
 mod worklet_sites;
 
 use assets::{NativeAsset, is_native_asset_extension};
@@ -60,6 +61,11 @@ use entry::{ENTRY, ENTRY_RESOLVED, entry_module};
 pub use hermes::{BYTECODE_VERSION, HERMES_COMMIT, HERMES_TAG, HermesCompiler, bytecode_version};
 pub use output::{
     Bytecode, NATIVE_FORMAT_VERSION, NativeManifest, NativeOutput, build_native, build_native_with_report, read_native_manifest,
+    read_native_manifest_allowing,
+};
+pub use update::{
+    UPDATE_CREATED_AT, UPDATE_FORMAT, UPDATE_LAUNCH_PATH, UpdateAsset, UpdateError, UpdateManifest, UpdateMetadata, asset_hash,
+    check_update_fields, update_id, update_id_of, update_manifest, update_manifest_json,
 };
 
 /// One's native prelude (vxrn's `native-prelude.ts`, MIT), with `__PLATFORM__` in place of the platform.

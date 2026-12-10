@@ -43,7 +43,9 @@ pub use web::{EntryCss, WebOutput, build_web, build_web_with_report, one_artifac
 
 pub use native::{
     BYTECODE_VERSION, Bytecode, HERMES_COMMIT, HERMES_TAG, HermesCompiler, NATIVE_FORMAT_VERSION, NativeManifest, NativeOptions,
-    NativeOutput, Platform, build_native, build_native_with_report, bytecode_version, read_native_manifest,
+    NativeOutput, Platform, UPDATE_CREATED_AT, UPDATE_FORMAT, UPDATE_LAUNCH_PATH, UpdateAsset, UpdateError, UpdateManifest, UpdateMetadata,
+    asset_hash, build_native, build_native_with_report, bytecode_version, check_update_fields, read_native_manifest,
+    read_native_manifest_allowing, update_id, update_id_of, update_manifest, update_manifest_json,
 };
 
 /// The Tailwind version that uniwind's native path of `app` compiles as (the dependency of uniwind's own
