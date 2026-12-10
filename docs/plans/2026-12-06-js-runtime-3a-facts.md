@@ -746,13 +746,27 @@ Probe `m1`: two runtimes on one thread, each with a limit of 16 MiB; B holds 8 M
 | Subject | Result |
 |---|---|
 | Is the limit exact? | It is never passed. The allocation that fails leaves `malloc_size` 23,736 bytes (macOS) and 41,632 bytes (Linux) below the limit |
-| What the call sees | `InternalError: out of memory`. Section 2 (risk 2) records that macOS can throw `null` when no memory is left for the error object: the engine reads the two forms as out of memory |
-| Can the call catch it? | No: a `try`/`catch` in A around the allocation does not run its `catch` |
+| What the call sees | `InternalError: out of memory` in this probe. When no memory is left for the error object, QuickJS throws `null` (`JS_ThrowOutOfMemory`, `quickjs.c:8805`): see the correction below |
+| Can the call catch it? | Not the `InternalError` form (`js_set_uncatchable_error`, `quickjs.c:8735`): a `try`/`catch` in A around the allocation does not run its `catch`. **Corrected 2026-12-09:** the `null` form can be caught (below) |
 | The call after the error | `1 + 1` runs. After A frees its data, an allocation of 8 MiB works again |
 | The other runtime on the thread | Its `malloc_size` does not change (8,508,696 on macOS, 8,501,896 on Linux), and an allocation of 4 MiB there works |
 | The drop of a runtime at its limit | `obj_count` is 0 after the drop of its context; no abort |
 
 Not measured: a total cap by a shared allocator (`AsyncRuntime::new_with_alloc`). The total of a thread is at most its count of runtimes times the limit.
+
+**Correction (Task 12B, 2026-12-09; the owner's decision (a)).** The limit throws `null` when the allocation of the error object fails too, and `null` is an ordinary value: a `catch` of server code catches it, and so does a promise of the engine (a `then` reaction, `Promise.all`). Which form comes depends on the heap at the failure, on the two systems. Each row is a fill in a `try`/`catch` (`catch` returns a text) in a runtime of 16 MiB:
+
+| Fill | Plain runtime, no module, macOS | Plain runtime, no module, Linux | Call of the engine (`ferrobase:server` loaded), macOS | Call of the engine, Linux | Facts test (module loaded, no engine), macOS | Facts test, Linux |
+|---|---|---|---|---|---|---|
+| strings of 64 KiB | not caught | not caught | caught `null` | not caught | not caught | LINUX_64K |
+| small objects `a.push({ i: a.length })` | not caught | **caught `null`** | caught `null` | **caught `null`** | caught `null` | LINUX_OBJ |
+| small strings | – | – | caught `null` | not caught | caught `null` | LINUX_STR |
+| strings of 1 KiB | – | – | caught `null` | not caught | not caught | LINUX_1K |
+| one growing array | – | – | not caught | not caught | not caught | LINUX_ARR |
+
+"Not caught" is always the `InternalError` form; no fill gave a caught `InternalError` or another value. The smallest program on Linux: `rquickjs::Runtime` with `set_memory_limit(16 MiB)`, `Context::full`, `let r = 'not caught'; try { const a = []; for (;;) a.push({ i: a.length }) } catch (e) { r = 'caught ' + String(e) } r` gives `caught null`.
+
+What a caller sees: a call that does not catch the error ends `OutOfMemory` (the engine reads `InternalError: out of memory` and `null` as out of memory; a call's own `throw null` reads the same). A call that catches the `null` form goes on under the same limit, and can end with its own result. Memory stays bounded by the limit, time by the deadline and the turn limit (a load: the load limit), and the runtime of a shared call is dropped at the end of the call. Two consequences seen in the tests: `Promise.all` over a sparse array of 2^32 − 1 holes can catch the `null` form and go on until its time limit (`tests/native_loops.rs`); a chain `const again = () => Promise.resolve().then(again)` that reaches the limit in the `null` form catches it, and the rejection goes back through the chain while the heap is at the limit, which took more than 240 s with the engine's load on macOS (2 to 4 s in a plain runtime): such a load ends by its load limit (`tests/load.rs`). Test: `the_null_form_of_the_memory_limit_can_be_caught` (`tests/quickjs_facts.rs`).
 
 ### 13.6 The guard at the end of a call
 

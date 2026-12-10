@@ -7,8 +7,10 @@
 //! source and no I/O, and returns its result as JSON text.
 //!
 //! `RuntimeThread` runs the server bundle of part 3a (`server/index.js`, an ES module) on its own thread, with the
-//! module `ferrobase:server`, and gives its registration table (`Registrations`). `HookRuntime` is the thin slice's
-//! runtime; Task 14 removes it.
+//! module `ferrobase:server`, and gives its registration table (`Registrations`). The thread runs calls (`CallStart`),
+//! one at a time: a write thread (`RuntimeKind::Write`) has one runtime for its calls, and a shared thread
+//! (`RuntimeKind::Shared`) gives each call a runtime of its own. `HookRuntime` is the thin slice's runtime; Task 14
+//! removes it.
 //!
 //! A known open class: the engine does not poll the interrupt handler in some of its native loops (`join`, `sort`, a
 //! spread and others on a sparse array or an array-like with a length of 2^32 or more; `tests/native_loops.rs` lists
@@ -17,14 +19,20 @@
 //! later by itself and frees its runtime. A call in an endless native loop holds one core and its memory until the
 //! process ends. Only a patch of the engine or a runtime in a separate process closes the class; the owner decides.
 
+mod call;
+mod engine;
 mod error;
 mod pure;
 mod runtime;
 mod table;
 
+pub use call::{CallEnd, CallEvent, CallStart, CallTarget, RuntimeKind, ThreadGone, TimeoutOf};
 pub use error::LoadError;
 pub use pure::{MAX_RESULT_BYTES, evaluate_pure};
-pub use runtime::{LOG_BUDGET_BYTES, MAX_LOG_TEXT_BYTES, RuntimeSettings, RuntimeThread, THREAD_GRACE, abandoned_threads};
+pub use runtime::{
+    LOG_BUDGET_BYTES, MAX_KEPT_RUNTIMES, MAX_LOG_TEXT_BYTES, RuntimeSettings, RuntimeThread, THREAD_GRACE, abandoned_threads,
+    kept_runtimes, kept_runtimes_full,
+};
 pub use table::{
     Bundle, MAX_ADDRESS_BYTES, MAX_JOB_ATTEMPTS, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES, MAX_POSITION_BYTES, MAX_REGISTRATIONS,
     RawRegistration, Registration, RegistrationKind, Registrations,

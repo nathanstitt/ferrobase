@@ -1,0 +1,519 @@
+//! The call engine of a runtime thread (docs/specs/2026-12-06-js-runtime-3-design.md, sections 7.1 to 7.4; Task 12B):
+//! one thread runs many calls, one at a time; on a shared thread each call has its own runtime.
+//!
+//! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. A test waits on the
+//! events of a call, on a gate, or on the lines of a child process; time is a `TestTimer` that only the test moves, or
+//! code that never ends. `HANG_GUARD` is a failure path only.
+#[allow(dead_code, reason = "each test binary uses a part of the support module")]
+mod support;
+
+#[path = "support/native_rows.rs"]
+#[allow(dead_code, reason = "this binary looks up one row by its name")]
+mod native_rows;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use ferrobase_data::{HookKind, SystemTimer};
+use ferrobase_js::{CallEnd, CallEvent, CallTarget, RuntimeKind, ThreadGone, TimeoutOf, abandoned_threads};
+use support::{Driver, Gate, HANG_GUARD, Seen, TestTimer, collect_events, done, in_child, job, run_child, shared, start};
+
+/// The import of the bundles of these tests.
+const IMPORT: &str = "import { jobs, hooks, log } from 'ferrobase:server'\n";
+
+fn code(body: &str) -> String {
+    format!("{IMPORT}{body}")
+}
+
+/// The shared kind with the turn limit `turn_limit`.
+fn shared_with_turn(turn_limit: Duration) -> RuntimeKind {
+    let RuntimeKind::Shared { calls, call_memory_bytes, idle_runtimes, .. } = shared() else { unreachable!() };
+    RuntimeKind::Shared { calls, call_memory_bytes, turn_limit, idle_runtimes }
+}
+
+fn timeout(of: TimeoutOf) -> CallEnd {
+    CallEnd::Timeout(of)
+}
+
+#[test]
+fn a_write_runtime_keeps_module_state_and_a_shared_thread_gives_each_call_a_new_runtime() {
+    let body = code("let count = 0\njobs.define('count', () => ++count)\njobs.define('loads', () => __test.loads())\n");
+    let timer = TestTimer::new();
+    let write = start(&body, RuntimeKind::Write, timer.clone());
+    let mut driver = Driver::new(timer.clone());
+    driver.begin(&write, 1, job(0));
+    assert_eq!(driver.run(1), done("1"));
+    driver.begin(&write, 2, job(0));
+    assert_eq!(driver.run(2), done("2"));
+    let shared_thread = start(&body, shared(), timer.clone());
+    driver.begin(&shared_thread, 3, job(0));
+    assert_eq!(driver.run(3), done("1"));
+    driver.begin(&shared_thread, 4, job(0));
+    assert_eq!(driver.run(4), done("1"));
+    // The start, and the loads of the three calls.
+    driver.begin(&shared_thread, 5, job(1));
+    assert_eq!(driver.run(5), done("4"));
+}
+
+/// The bundle of a call `a` that waits at `__test.wait('a')`, and a call `b` that returns at once.
+const WAIT_AND_RETURN: &str = "jobs.define('a', async () => { await __test.wait('a'); return 'a' })\njobs.define('b', () => 'b')\n";
+
+#[test]
+fn two_calls_on_a_shared_thread_take_turns_at_a_wait() {
+    let timer = TestTimer::new();
+    let thread = start(&code(WAIT_AND_RETURN), shared(), timer.clone());
+    let mut driver = Driver::new(timer);
+    driver.begin(&thread, 1, job(0));
+    driver.started(1);
+    let (request, text) = driver.request(1);
+    assert_eq!(text, "wait:a");
+    driver.begin(&thread, 2, job(1));
+    assert_eq!(driver.run(2), done("\"b\""));
+    thread.answer(1, request, "null".to_string()).unwrap();
+    assert_eq!(driver.ended(1), done("\"a\""));
+}
+
+#[test]
+fn a_cut_call_runs_no_js_and_makes_no_request_after_the_cut() {
+    let body = code("jobs.define('a', async () => { await __test.wait('a'); __test.mark('late') })\njobs.define('b', () => 'b')\n");
+    let timer = TestTimer::new();
+    let thread = start(&body, shared(), timer.clone());
+    let mut driver = Driver::new(timer);
+    driver.begin(&thread, 1, job(0));
+    driver.started(1);
+    let (request, _) = driver.request(1);
+    thread.cut(1).unwrap();
+    assert_eq!(driver.ended(1), timeout(TimeoutOf::Call));
+    thread.answer(1, request, "null".to_string()).unwrap();
+    driver.begin(&thread, 2, job(1));
+    assert_eq!(driver.run(2), done("\"b\""));
+    driver.gone(1);
+}
+
+#[test]
+fn work_left_behind_ends_the_call_as_floating_and_is_never_served() {
+    let body = code("jobs.define('x', () => { __test.wait('x'); return 'done' })\njobs.define('b', () => 'b')\n");
+    for (kind, recreations) in [(shared(), 0), (RuntimeKind::Write, 1)] {
+        let events = collect_events();
+        let timer = TestTimer::new();
+        let thread = start(&body, kind, timer.clone());
+        let mut driver = Driver::new(timer);
+        driver.begin(&thread, 1, job(0));
+        driver.started(1);
+        let (request, text) = driver.request(1);
+        assert_eq!(text, "wait:x");
+        assert_eq!(driver.ended(1), CallEnd::Floating(Box::new(done("\"done\""))), "{kind:?}");
+        let floating = events.named("floating_promise");
+        assert_eq!(floating.len(), 1, "{kind:?}: {floating:?}");
+        assert_eq!(floating[0].level, tracing::Level::WARN);
+        assert_eq!(thread.recreations(), recreations, "{kind:?}");
+        thread.answer(1, request, "null".to_string()).unwrap();
+        driver.begin(&thread, 2, job(1));
+        assert_eq!(driver.next(2), Some(CallEvent::Started), "{kind:?}");
+        assert_eq!(driver.ended(2), done("\"b\""));
+        driver.gone(1);
+    }
+}
+
+#[test]
+fn a_loop_ends_at_the_turn_limit_and_fails_only_its_call() {
+    let body = code(
+        "jobs.define('a', async () => { await __test.wait('a'); for (let i = 0; i < 1e6; i++) {} return 'a' })\n\
+         jobs.define('b', () => { __test.block('g'); for (;;) {} })\n",
+    );
+    let timer = TestTimer::new();
+    let thread = start(&body, shared_with_turn(Duration::from_secs(1)), timer.clone());
+    let gate = Gate::new(&thread, "g");
+    let mut driver = Driver::new(timer.clone());
+    driver.begin(&thread, 1, job(0));
+    driver.started(1);
+    let (request, _) = driver.request(1);
+    driver.begin(&thread, 2, job(1));
+    driver.started(2);
+    assert_eq!(driver.request(2).1, "block:g");
+    // The turn of B began before this step: its end is now past.
+    timer.advance(Duration::from_secs(2));
+    gate.open();
+    assert_eq!(driver.ended(2), timeout(TimeoutOf::Turn));
+    thread.answer(1, request, "null".to_string()).unwrap();
+    assert_eq!(driver.ended(1), done("\"a\""));
+    assert_eq!(thread.recreations(), 0);
+}
+
+#[test]
+fn a_job_that_a_stopped_call_left_never_runs() {
+    let body = code(
+        "jobs.define('a', () => { Promise.resolve().then(() => __test.mark('late')); (async () => { for (;;) await null })(); \
+         __test.block('g'); for (;;) {} })\n\
+         jobs.define('b', async () => { await null; await null; return 'b' })\n",
+    );
+    let timer = TestTimer::new();
+    let thread = start(&body, shared_with_turn(Duration::from_secs(1)), timer.clone());
+    let gate = Gate::new(&thread, "g");
+    let mut driver = Driver::new(timer.clone());
+    driver.begin(&thread, 1, job(0));
+    driver.started(1);
+    assert_eq!(driver.request(1).1, "block:g");
+    timer.advance(Duration::from_secs(2));
+    gate.open();
+    assert_eq!(driver.ended(1), timeout(TimeoutOf::Turn));
+    // B's turn would run A's async loop and its `late` request, in a runtime that the calls share.
+    driver.begin(&thread, 2, job(1));
+    assert_eq!(driver.run(2), done("\"b\""));
+    driver.gone(1);
+    assert_eq!(thread.kept(), 0);
+}
+
+#[test]
+fn a_deadline_that_passes_while_another_call_runs_does_not_stop_that_call() {
+    let body = code(
+        "jobs.define('a', async () => { await __test.wait('a'); return 'a' })\n\
+         jobs.define('b', () => { __test.block('g'); for (let i = 0; i < 1e6; i++) {} return 'ran' })\n",
+    );
+    let timer = TestTimer::new();
+    let thread = start(&body, shared(), timer.clone());
+    let gate = Gate::new(&thread, "g");
+    let mut driver = Driver::new(timer.clone());
+    let a_deadline = driver.after(Duration::from_secs(1));
+    driver.begin_with(&thread, 1, None, job(0), "{}", a_deadline);
+    driver.started(1);
+    driver.request(1);
+    driver.begin(&thread, 2, job(1));
+    driver.started(2);
+    assert_eq!(driver.request(2).1, "block:g");
+    timer.advance(Duration::from_secs(2));
+    gate.open();
+    assert_eq!(driver.ended(2), done("\"ran\""));
+    thread.cut(1).unwrap();
+    assert_eq!(driver.ended(1), timeout(TimeoutOf::Call));
+}
+
+/// The memory limit of a call runtime ends only its call. A call that does not catch the error ends `OutOfMemory`,
+/// for the two forms of the thrown value. A call that catches it can end with its own result, when QuickJS threw the
+/// catchable `null` form (facts file, section 13.5; the owner, 2026-12-09): the test does not assert that result; it
+/// asserts that the runtime of the call is dropped at its end (not kept, and its place is free again).
+#[test]
+fn the_memory_limit_ends_only_its_call() {
+    let body = code(
+        "jobs.define('a', async () => { globalThis.held = 'a'.repeat(8 << 20); await __test.wait('a'); return held.length + 'b'.repeat(4 << 20).length })\n\
+         jobs.define('b', () => { const a = []; for (;;) a.push({ i: a.length }) })\n\
+         jobs.define('catches', () => { try { const a = []; for (;;) a.push('x'.repeat(1 << 16) + a.length) } catch (e) { return 'caught' } })\n\
+         jobs.define('c', () => { throw null })\n",
+    );
+    let events = collect_events();
+    let RuntimeKind::Shared { call_memory_bytes, turn_limit, idle_runtimes, .. } = shared() else { unreachable!() };
+    // Two places: A holds one, so each later call starts only when the runtime of the call before it was dropped.
+    let kind = RuntimeKind::Shared { calls: 2, call_memory_bytes, turn_limit, idle_runtimes };
+    let timer = TestTimer::new();
+    let thread = start(&body, kind, timer.clone());
+    let mut driver = Driver::new(timer);
+    driver.begin(&thread, 1, job(0));
+    driver.started(1);
+    let (request, _) = driver.request(1);
+    driver.begin(&thread, 2, job(1));
+    assert_eq!(driver.run(2), CallEnd::OutOfMemory);
+    driver.begin(&thread, 3, job(2));
+    let caught = driver.run(3);
+    assert!(matches!(caught, CallEnd::OutOfMemory) || caught == done("\"caught\""), "{caught:?}");
+    println!("the call that catches the limit ended with {caught:?}");
+    assert_eq!(thread.kept(), 0, "the runtime of the call that caught the limit was kept");
+    driver.begin(&thread, 4, job(3));
+    assert_eq!(driver.run(4), CallEnd::OutOfMemory);
+    thread.answer(1, request, "null".to_string()).unwrap();
+    assert_eq!(driver.ended(1), done("12582912"));
+    assert_eq!(thread.recreations(), 0);
+    assert!(events.named("runtime_recreated").is_empty(), "{:?}", events.named("runtime_recreated"));
+    assert_eq!(thread.kept(), 0);
+}
+
+#[test]
+fn a_call_that_can_never_end_fails_at_once_while_another_call_waits() {
+    let body = code(
+        "jobs.define('a', async () => { await __test.wait('a'); return 'a' })\njobs.define('b', async () => { await new Promise(() => {}) })\n",
+    );
+    let timer = TestTimer::new();
+    let thread = start(&body, shared(), timer.clone());
+    let mut driver = Driver::new(timer);
+    driver.begin(&thread, 1, job(0));
+    driver.started(1);
+    let (request, _) = driver.request(1);
+    driver.begin(&thread, 2, job(1));
+    assert_eq!(driver.run(2), CallEnd::NeverEnds);
+    thread.answer(1, request, "null".to_string()).unwrap();
+    assert_eq!(driver.ended(1), done("\"a\""));
+}
+
+#[test]
+fn the_log_budget_is_for_each_call() {
+    // Each field of a log call is cut to 8 KiB: 50 calls of three fields are 1.2 MiB, past the budget of 1 MiB.
+    let body = code(
+        "jobs.define('a', () => { const big = 'x'.repeat(64 << 10); for (let i = 0; i < 50; i++) log.info(big, big, big) })\n\
+         jobs.define('b', () => { log.info('b', 'the line of b') })\n",
+    );
+    let events = collect_events();
+    let timer = TestTimer::new();
+    let thread = start(&body, RuntimeKind::Write, timer.clone());
+    let mut driver = Driver::new(timer);
+    driver.begin(&thread, 1, job(0));
+    assert_eq!(driver.run(1), done("null"));
+    let spent = events.named("log_budget_spent");
+    assert_eq!(spent.len(), 1, "{spent:?}");
+    assert_eq!(spent[0].level, tracing::Level::WARN);
+    driver.begin(&thread, 2, job(1));
+    assert_eq!(driver.run(2), done("null"));
+    let line_of_b = events
+        .all()
+        .into_iter()
+        .filter(|event| event.target == "ferrobase::server_code" && event.field("message") == Some("the line of b"))
+        .count();
+    assert_eq!(line_of_b, 1);
+}
+
+#[test]
+fn a_load_of_a_call_runtime_that_throws_fails_only_its_call() {
+    let body = code("if (__test.loads() === 3) throw new Error('third load')\njobs.define('j', () => 'ok')\n");
+    let events = collect_events();
+    let timer = TestTimer::new();
+    let thread = start(&body, shared(), timer.clone());
+    let mut driver = Driver::new(timer);
+    driver.begin(&thread, 1, job(0));
+    assert_eq!(driver.run(1), done("\"ok\""));
+    driver.begin(&thread, 2, job(0));
+    let failed = driver.run(2);
+    assert!(matches!(&failed, CallEnd::LoadFailed(reason) if reason.contains("third load")), "{failed:?}");
+    let warned = events.named("call_load_failed");
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert_eq!(warned[0].level, tracing::Level::WARN);
+    driver.begin(&thread, 3, job(0));
+    assert_eq!(driver.run(3), done("\"ok\""));
+    assert_eq!(thread.recreations(), 0);
+    assert_eq!(thread.kept(), 0);
+}
+
+#[test]
+fn a_call_runtime_whose_table_differs_fails_its_call() {
+    let body = code("jobs.define('j' + __test.loads(), () => {})\n");
+    let events = collect_events();
+    let timer = TestTimer::new();
+    let thread = start(&body, shared(), timer.clone());
+    let mut driver = Driver::new(timer);
+    driver.begin(&thread, 1, job(0));
+    assert_eq!(driver.run(1), CallEnd::LoadFailed("registration_differs".to_string()));
+    let differs = events.named("registration_differs");
+    assert_eq!(differs.len(), 1, "{differs:?}");
+    assert_eq!(differs[0].level, tracing::Level::ERROR);
+}
+
+#[test]
+fn an_idle_runtime_is_used_again_only_after_a_clean_end() {
+    let body = code(
+        "let count = 0\njobs.define('count', () => [++count, __test.loads()])\njobs.define('wait', async () => { await __test.wait('w') })\n",
+    );
+    let RuntimeKind::Shared { calls, call_memory_bytes, turn_limit, .. } = shared() else { unreachable!() };
+    let kind = RuntimeKind::Shared { calls, call_memory_bytes, turn_limit, idle_runtimes: 1 };
+    let timer = TestTimer::new();
+    let thread = start(&body, kind, timer.clone());
+    let mut driver = Driver::new(timer);
+    driver.begin(&thread, 1, job(0));
+    assert_eq!(driver.run(1), done("[1,2]"));
+    driver.begin(&thread, 2, job(0));
+    assert_eq!(driver.run(2), done("[2,2]"));
+    driver.begin(&thread, 3, job(1));
+    driver.started(3);
+    driver.request(3);
+    thread.cut(3).unwrap();
+    assert_eq!(driver.ended(3), timeout(TimeoutOf::Call));
+    driver.begin(&thread, 4, job(0));
+    assert_eq!(driver.run(4), done("[1,3]"));
+}
+
+#[test]
+fn a_nested_call_on_a_write_runtime_runs_while_its_parent_waits() {
+    let body = code(
+        "hooks.before('notes/notes', 'create', async () => { await __test.wait('w') })\n\
+         hooks.before('notes/notes', 'update', ({ record }) => { record.title = 'b' })\n\
+         hooks.before('notes/notes', 'delete', async () => { await __test.wait('b') })\n",
+    );
+    let hook = |index| CallTarget::Hook { kind: HookKind::Before, index };
+    let input = "{\"record\":{\"id\":\"r\"}}";
+    let timer = TestTimer::new();
+    let thread = start(&body, RuntimeKind::Write, timer.clone());
+    let mut driver = Driver::new(timer);
+    let far = driver.far();
+    driver.begin_with(&thread, 1, None, hook(0), input, far);
+    driver.started(1);
+    let (request, _) = driver.request(1);
+    driver.begin_with(&thread, 2, Some(1), hook(1), input, far);
+    assert_eq!(driver.run(2), CallEnd::Done { result: "null".to_string(), record: Some("{\"id\":\"r\",\"title\":\"b\"}".to_string()) });
+    thread.answer(1, request, "null".to_string()).unwrap();
+    assert_eq!(driver.ended(1), CallEnd::Done { result: "null".to_string(), record: Some("{\"id\":\"r\"}".to_string()) });
+    // A cut of the nested call while its parent waits.
+    driver.begin_with(&thread, 3, None, hook(0), input, far);
+    driver.started(3);
+    let (request, _) = driver.request(3);
+    driver.begin_with(&thread, 4, Some(3), hook(2), input, far);
+    driver.started(4);
+    driver.request(4);
+    thread.cut(4).unwrap();
+    assert_eq!(driver.ended(4), timeout(TimeoutOf::Call));
+    thread.answer(3, request, "null".to_string()).unwrap();
+    assert!(matches!(driver.ended(3), CallEnd::Done { .. }));
+}
+
+#[test]
+fn a_drop_stops_a_running_call_before_the_join() {
+    let before = abandoned_threads();
+    let body = code("jobs.define('spin', () => { __test.mark('spin'); for (;;) {} })\n");
+    let timer = TestTimer::new();
+    let thread = start(&body, RuntimeKind::Write, timer.clone());
+    let mut driver = Driver::new(timer);
+    driver.begin(&thread, 1, job(0));
+    driver.started(1);
+    assert_eq!(driver.request(1).1, "mark:spin");
+    let ended = thread.ended_for_tests().unwrap();
+    drop(thread);
+    assert_eq!(ended.recv_timeout(HANG_GUARD), Err(std::sync::mpsc::RecvTimeoutError::Disconnected));
+    driver.gone(1);
+    assert_eq!(abandoned_threads(), before);
+}
+
+#[test]
+fn a_thread_that_ended_on_a_panic_disconnects_each_call() {
+    let body = code("jobs.define('a', async () => { await __test.wait('a') })\njobs.define('b', () => { __test.panic() })\n");
+    let timer = TestTimer::new();
+    let thread = start(&body, shared(), timer.clone());
+    let mut driver = Driver::new(timer.clone());
+    driver.begin(&thread, 1, job(0));
+    driver.started(1);
+    driver.request(1);
+    driver.begin(&thread, 2, job(1));
+    driver.started(2);
+    assert_eq!(driver.ended(2), CallEnd::Recreated("panic"));
+    assert_eq!(driver.ended(1), CallEnd::Recreated("panic"));
+    driver.gone(1);
+    driver.gone(2);
+    let call = driver.call(3, None, job(0), "{}", driver.far());
+    assert_eq!(thread.begin(call), Err(ThreadGone));
+    // A write runtime: a panic in a host function while a call waits.
+    let thread = start(&body, RuntimeKind::Write, timer.clone());
+    driver.begin(&thread, 4, job(0));
+    driver.started(4);
+    driver.request(4);
+    assert!(thread.panic_in_host_for_tests().is_err());
+    assert_eq!(driver.next(4), Some(CallEvent::Ended(CallEnd::Recreated("panic"))));
+    driver.gone(4);
+}
+
+#[test]
+fn a_call_above_the_places_of_its_thread_waits() {
+    let body = code("jobs.define('w', async () => { await __test.wait('w'); return 'w' })\njobs.define('c', () => 'c')\n");
+    let RuntimeKind::Shared { call_memory_bytes, turn_limit, idle_runtimes, .. } = shared() else { unreachable!() };
+    let kind = RuntimeKind::Shared { calls: 2, call_memory_bytes, turn_limit, idle_runtimes };
+    let timer = TestTimer::new();
+    let thread = start(&body, kind, timer.clone());
+    let mut driver = Driver::new(timer);
+    driver.begin(&thread, 1, job(0));
+    driver.started(1);
+    let (a_request, _) = driver.request(1);
+    driver.begin(&thread, 2, job(0));
+    driver.started(2);
+    let (b_request, _) = driver.request(2);
+    driver.begin(&thread, 3, job(1));
+    // A mark of the order: the cut of a call that waits for a place ends it, after the begin of C was served.
+    driver.begin(&thread, 4, job(1));
+    thread.cut(4).unwrap();
+    assert_eq!(driver.next(4), Some(CallEvent::Ended(timeout(TimeoutOf::Call))));
+    assert_eq!(driver.try_next(3), None, "C started while the two places of the thread were taken");
+    thread.answer(1, a_request, "null".to_string()).unwrap();
+    assert_eq!(driver.ended(1), done("\"w\""));
+    assert_eq!(driver.run(3), done("\"c\""));
+    let a_ended = driver.position(1, &Seen::Event(CallEvent::Ended(done("\"w\"")))).unwrap();
+    let c_started = driver.position(3, &Seen::Event(CallEvent::Started)).unwrap();
+    assert!(a_ended < c_started, "{:?}", driver.seen());
+    // A ended and B waits: one place is free.
+    driver.begin(&thread, 5, job(1));
+    driver.started(5);
+    assert_eq!(driver.ended(5), done("\"c\""));
+    // Two calls wait: a call above the places that is cut ends with no `Started`.
+    driver.begin(&thread, 6, job(0));
+    driver.started(6);
+    driver.request(6);
+    driver.begin(&thread, 7, job(1));
+    thread.cut(7).unwrap();
+    assert_eq!(driver.next(7), Some(CallEvent::Ended(timeout(TimeoutOf::Call))));
+    thread.answer(2, b_request, "null".to_string()).unwrap();
+    assert_eq!(driver.ended(2), done("\"w\""));
+}
+
+#[test]
+fn a_job_that_throws_does_not_end_the_turn() {
+    let body = code(
+        "jobs.define('m', async () => { queueMicrotask(() => { throw new Error('micro') }); await null; __test.mark('second'); await __test.wait('w') })\n\
+         jobs.define('b', () => 'b')\n",
+    );
+    for kind in [RuntimeKind::Write, shared()] {
+        let timer = TestTimer::new();
+        let thread = start(&body, kind, timer.clone());
+        let mut driver = Driver::new(timer);
+        driver.begin(&thread, 1, job(0));
+        driver.started(1);
+        assert_eq!(driver.request(1).1, "mark:second", "{kind:?}");
+        let (request, text) = driver.request(1);
+        assert_eq!(text, "wait:w", "{kind:?}");
+        thread.answer(1, request, "null".to_string()).unwrap();
+        match driver.ended(1) {
+            CallEnd::Thrown { message, .. } => assert!(message.contains("micro"), "{kind:?}: {message}"),
+            other => panic!("{kind:?}: {other:?}"),
+        }
+        driver.begin(&thread, 2, job(1));
+        assert_eq!(driver.run(2), done("\"b\""), "{kind:?}");
+        driver.gone(1);
+    }
+}
+
+#[test]
+fn a_native_loop_on_a_shared_thread_loses_each_runtime_of_the_thread() {
+    const NAME: &str = "a_native_loop_on_a_shared_thread_loses_each_runtime_of_the_thread";
+    let row = native_rows::NOT_QUICK.iter().find(|(_, class)| *class == "abandoned").map(|(row, _)| *row);
+    let Some(row) = row else { panic!("the table of native loops has no abandoned row") };
+    if in_child(NAME) {
+        let Some(loop_code) = native_rows::code_of(row) else { panic!("no code for the row {row}") };
+        let body = code(&format!(
+            "jobs.define('a', async () => {{ await __test.wait('a') }})\njobs.define('b', () => {{ __test.mark('loop')\n{loop_code}}})\n"
+        ));
+        let timer: Arc<SystemTimer> = Arc::new(SystemTimer);
+        let thread = start(&body, shared_with_turn(Duration::from_millis(30)), timer.clone());
+        let mut driver = Driver::new(timer);
+        driver.begin(&thread, 1, job(0));
+        driver.started(1);
+        driver.request(1);
+        let turns = Arc::new(tokio::sync::Notify::new());
+        thread.on_turn(turns.clone());
+        let before = abandoned_threads();
+        driver.begin(&thread, 2, job(1));
+        driver.started(2);
+        assert_eq!(driver.request(2).1, "mark:loop");
+        let waiter = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        while thread.running().map(|(call, _)| call) != Some(2) {
+            let woken = waiter.block_on(async { tokio::time::timeout(HANG_GUARD, turns.notified()).await });
+            assert!(woken.is_ok(), "no turn started");
+        }
+        println!("running B");
+        drop(thread);
+        println!("abandoned {}", abandoned_threads() - before);
+        if driver.next(1).is_none() {
+            println!("A gone");
+        }
+        if driver.next(2).is_none() {
+            println!("B gone");
+        }
+        return;
+    }
+    println!("the row: {row}");
+    let child = run_child(support::CHILD_CASE, NAME);
+    let report = format!("status {:?}\n{}\n{}", child.status, child.stdout, child.stderr);
+    assert!(child.status.success(), "{report}");
+    for line in ["running B", "abandoned 1", "A gone", "B gone"] {
+        assert!(child.printed(line), "no line {line:?}: {report}");
+    }
+}

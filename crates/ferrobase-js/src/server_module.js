@@ -14,6 +14,10 @@
 //   largest number of registrations. `record` has no prototype, so Rust reads only its own data properties.
 // - log(level, context, message, extra): one event with the target `ferrobase::server_code`.
 // - randomBytes(count): an ArrayBuffer of `count` random bytes.
+// - request(text): a promise of the answer of the caller of the call that runs now. Each primitive is one request (the
+//   bridge of a primitive); Rust holds the resolve and reject functions, and resolves the promise in a turn of the call.
+// - setEntry(run): gives Rust the entry function of the calls, `run(kind, index, input)`, one time at the load.
+// - test: the natives of the object `__test`, only in a build with the feature `test-support`.
 
 const native = globalThis.__ferrobaseNative
 delete globalThis.__ferrobaseNative
@@ -27,6 +31,7 @@ const ObjectFreeze = Object.freeze
 const StringConstructor = String
 const StringFromCharCode = String.fromCharCode
 const JSONStringify = JSON.stringify
+const JSONParse = JSON.parse
 const MapConstructor = Map
 const ErrorConstructor = Error
 const TypeErrorConstructor = TypeError
@@ -52,6 +57,7 @@ const StringCharCodeAt = uncurry(String.prototype.charCodeAt)
 const StringPadStart = uncurry(String.prototype.padStart)
 const NumberToString = uncurry(Number.prototype.toString)
 const MapSet = uncurry(Map.prototype.set)
+const MapGet = uncurry(Map.prototype.get)
 const TypedArraySet = uncurry(TypedArrayPrototype.set)
 const TypedArrayTag = getter(TypedArrayPrototype, Symbol.toStringTag)
 const TypedArrayBuffer = getter(TypedArrayPrototype, 'buffer')
@@ -93,7 +99,7 @@ function defineValue(object, key, value) {
     ReflectDefineProperty(object, key, { __proto__: null, value, writable: true, enumerable: true, configurable: true })
 }
 
-// The functions of the table, by index. A call of Rust names its function by its index.
+// The functions of the table, by index: `{ kind, operation, run }`. A call of Rust names its function by its index.
 const table = new MapConstructor()
 
 // The limits of the texts of a registration, in UTF-16 units. Rust checks the same limits in bytes.
@@ -182,7 +188,7 @@ function register(kind, name, collection, operation, job, attempts, run) {
     const index = native.register(record)
     if (index === -1) throw unavailable(name, 'a registration works only while the entry module loads')
     if (index === -2) throw new RangeErrorConstructor(`${name}: the bundle makes too many registrations`)
-    MapSet(table, index, run)
+    MapSet(table, index, { __proto__: null, kind, operation, run })
 }
 
 /** The `attempts` option as Rust reads it: null when it is not given, NaN when it cannot be a number of attempts. */
@@ -270,6 +276,65 @@ export const can = primitive('can')
 export const authorize = primitive('authorize')
 export const reject = primitive('reject')
 export const newId = primitive('newId')
+
+/** A view of `db` in the context of a call. Each function throws `unavailable_here` until the database primitive. */
+function callDb(view) {
+    const why = `the database primitive (${view}) is not in this version yet`
+    const unbuilt = (name) =>
+        function () {
+            throw unavailable(name, why)
+        }
+    return ObjectFreeze({
+        get: unbuilt('db.get'),
+        find: unbuilt('db.find'),
+        create: unbuilt('db.create'),
+        update: unbuilt('db.update'),
+        delete: unbuilt('db.delete'),
+        batch: unbuilt('db.batch'),
+        as: unbuilt('db.as'),
+        sql: unbuilt('db.sql'),
+        transaction: unbuilt('db.transaction'),
+    })
+}
+
+const readerDb = callDb('the reader view of a guard')
+const transactionDb = callDb('the transaction of a hook')
+const globalDb = callDb('the db of an after hook or a job')
+
+/** The `db` of the context of a call of `kind`. */
+function dbFor(kind) {
+    if (kind === 'guard') return readerDb
+    if (kind === 'before' || kind === 'beforeCommit') return transactionDb
+    return globalDb
+}
+
+/**
+ * The entry function of the calls. Rust calls it with the kind and the index of the registration and the context
+ * object as JSON text; its promise gives the JSON text of the result (`null` for `undefined`), and for a create or
+ * update `before` hook the JSON text of the record after the call. The function of the registration runs at once, so
+ * that its synchronous part is in the first turn of the call.
+ */
+async function runCall(kind, index, input) {
+    const entry = MapGet(table, index)
+    if (entry === undefined || entry.kind !== kind) {
+        throw new ErrorConstructor(`the call names the ${kind} function ${index}, which the table does not have`)
+    }
+    if (typeof entry.run !== 'function') {
+        throw new TypeErrorConstructor(`the ${kind} registration ${index} has no function`)
+    }
+    const context = JSONParse(input)
+    defineValue(context, 'db', dbFor(kind))
+    const value = await entry.run(context)
+    const result = JSONStringify(value)
+    let record = null
+    if (kind === 'before' && (entry.operation === 'create' || entry.operation === 'update')) {
+        const text = JSONStringify(context.record)
+        if (text !== undefined) record = text
+    }
+    return { __proto__: null, result: result === undefined ? 'null' : result, record }
+}
+
+native.setEntry(runCall)
 
 export const log = ObjectFreeze({
     debug(context, message, extra) {
@@ -542,6 +607,42 @@ for (let i = 0; i < globals.length; i++) {
 
 // A high-resolution clock is not in the list of section 6.7: `Date` is the clock of server code.
 delete globalThis.performance
+
+// The test-only object `__test` (feature `test-support`). Its functions work at a load too.
+// - wait(name): a request with the text `wait:<name>` that the test answers; a promise of the answer.
+// - mark(name): the event `Request` with the text `mark:<name>`; nothing awaits an answer, and no request stays open.
+// - block(name): the event `Request` with the text `block:<name>`, then the thread waits until the test opens the gate.
+// - loads(): the number of loads of the bundle on the thread.
+// - flag(name): true while the test sets the flag `name`.
+// - panic(): a panic in a native function.
+// - leak(): keeps a JS value of the runtime in Rust, in a cell that the drop of the runtime does not clear.
+if (native.test !== undefined) {
+    const test = native.test
+    const testObject = ObjectFreeze({
+        wait(name) {
+            return native.request('wait:' + StringConstructor(name))
+        },
+        mark(name) {
+            test.mark('mark:' + StringConstructor(name))
+        },
+        block(name) {
+            test.block(StringConstructor(name))
+        },
+        loads() {
+            return test.loads()
+        },
+        flag(name) {
+            return test.flag(StringConstructor(name))
+        },
+        panic() {
+            test.panic()
+        },
+        leak() {
+            test.leak()
+        },
+    })
+    ReflectDefineProperty(globalThis, '__test', { __proto__: null, value: testObject, writable: false, configurable: false, enumerable: false })
+}
 
 
 

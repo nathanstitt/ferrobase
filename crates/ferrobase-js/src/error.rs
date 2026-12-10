@@ -3,6 +3,8 @@ use std::time::Duration;
 
 use rquickjs::Ctx;
 
+use crate::call::CallEnd;
+
 /// The largest text of a thrown value in an error (the message and the stack): 8 KiB. Longer text is cut.
 pub(crate) const MAX_THROWN_BYTES: usize = 8 * 1024;
 
@@ -154,6 +156,49 @@ impl Thrown {
             Thrown::Message(message) => LoadError::Bundle(message),
         }
     }
+}
+
+/// The end of a call whose function threw or rejected with `thrown`: `OutOfMemory` for the two forms of the memory
+/// limit (`null`, and `InternalError: out of memory`; a call's own `throw null` reads as this too), else `Thrown` with
+/// the message and the stack, and `code`, `reason` and `field` of a `FerrobaseError`. Each text is cut at
+/// `MAX_THROWN_BYTES`.
+pub(crate) fn call_end_of(thrown: rquickjs::Value<'_>) -> CallEnd {
+    if matches!(Thrown::read(thrown.clone(), false), Thrown::OutOfMemory) {
+        return CallEnd::OutOfMemory;
+    }
+    let Some(exception) = thrown.as_exception() else {
+        return CallEnd::Thrown {
+            code: None,
+            reason: None,
+            field: None,
+            message: cut(thrown_text(thrown), MAX_THROWN_BYTES),
+            stack: String::new(),
+        };
+    };
+    let name: Option<String> = exception.get("name").ok();
+    let ferrobase = name.as_deref() == Some("FerrobaseError");
+    let text = |key: &str| -> Option<String> {
+        if !ferrobase {
+            return None;
+        }
+        exception.get::<_, Option<String>>(key).ok().flatten().map(|text| cut(text, MAX_THROWN_BYTES))
+    };
+    let message = exception.message().or(name).unwrap_or_else(|| "the script threw an error with no message".to_string());
+    CallEnd::Thrown {
+        code: text("code"),
+        reason: text("reason"),
+        field: text("field"),
+        message: cut(message, MAX_THROWN_BYTES),
+        stack: cut(exception.stack().unwrap_or_default(), MAX_THROWN_BYTES),
+    }
+}
+
+/// The end of a call whose function failed with `error`, read inside the context: the thrown value of an exception.
+pub(crate) fn call_end_of_error(ctx: &Ctx<'_>, error: rquickjs::Error) -> CallEnd {
+    if matches!(error, rquickjs::Error::Exception) {
+        return call_end_of(ctx.catch());
+    }
+    CallEnd::Thrown { code: None, reason: None, field: None, message: cut(error.to_string(), MAX_THROWN_BYTES), stack: String::new() }
 }
 
 fn thrown_text(thrown: rquickjs::Value<'_>) -> String {

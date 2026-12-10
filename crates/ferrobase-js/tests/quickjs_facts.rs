@@ -317,7 +317,8 @@ fn an_es_module_loads_in_a_second_context_with_its_own_module_state() {
 const SERVER_MODULE: &str = include_str!("../src/server_module.js");
 
 /// Sets the global `__ferrobaseNative` that `ferrobase:server` takes at its load: `register` pushes the collection
-/// of each registration to `table` and returns its index; `log` and `randomBytes` do nothing.
+/// of each registration to `table` and returns its index; `log`, `randomBytes` and `setEntry` (the entry function of
+/// the calls, which the module gives at its load) do nothing.
 fn set_server_natives(ctx: &Ctx<'_>, table: &Rc<RefCell<Vec<String>>>) {
     let natives = Object::new(ctx.clone()).unwrap();
     let table = table.clone();
@@ -330,6 +331,7 @@ fn set_server_natives(ctx: &Ctx<'_>, table: &Rc<RefCell<Vec<String>>>) {
     natives.set("register", register).unwrap();
     natives.set("log", Function::new(ctx.clone(), || {}).unwrap()).unwrap();
     natives.set("randomBytes", Function::new(ctx.clone(), |length: usize| vec![0_u8; length]).unwrap()).unwrap();
+    natives.set("setEntry", Function::new(ctx.clone(), |_entry: Function<'_>| {}).unwrap()).unwrap();
     ctx.globals().set("__ferrobaseNative", natives).unwrap();
 }
 
@@ -1226,6 +1228,50 @@ fn the_memory_limit_of_one_runtime_does_not_touch_another_runtime_of_the_thread(
         assert_eq!(b.memory_usage().await.malloc_size, b_before, "the heap of B changed");
         let allocated: i32 = b_context.with(|ctx| ctx.eval("'c'.repeat(4 << 20).length").unwrap()).await;
         assert_eq!(allocated, 4 << 20);
+    });
+}
+
+/// Facts file, section 13.5 (corrected 2026-12-09): the memory limit throws one of two values. QuickJS throws
+/// `InternalError: out of memory`, which JS cannot catch, when it has memory left to make the error object; when it has
+/// none, it throws `null` (`JS_ThrowOutOfMemory`), an ordinary value that a `catch` catches. Which form comes depends on
+/// the heap at the failure. Each fill below runs in a new runtime of 16 MiB with the module `ferrobase:server` loaded,
+/// as a call runtime: no fill gives a caught `InternalError` or another value, and at least one gives a caught `null`.
+#[test]
+fn the_null_form_of_the_memory_limit_can_be_caught() {
+    const FILLS: [(&str, &str); 5] = [
+        ("strings of 64 KiB", "const a = []; for (;;) a.push('x'.repeat(1 << 16) + a.length)"),
+        ("small objects", "const a = []; for (;;) a.push({ i: a.length })"),
+        ("small strings", "const a = []; for (;;) a.push('s' + a.length)"),
+        ("strings of 1 KiB", "const a = []; for (;;) a.push('y'.repeat(1024) + a.length)"),
+        ("one growing array", "const a = []; for (let i = 0; ; i++) a[i] = i + 0.5"),
+    ];
+    on_one_thread(async {
+        let mut caught_null = Vec::new();
+        for (name, fill) in FILLS {
+            let runtime = AsyncRuntime::new().unwrap();
+            runtime.set_memory_limit(16 * 1024 * 1024).await;
+            let context = AsyncContext::full(&runtime).await.unwrap();
+            assert_eq!(load_server_module(&context, &Rc::new(RefCell::new(Vec::new()))).await, Ok(()));
+            let source = format!("(() => {{ try {{ {fill} }} catch (e) {{ return e === null ? 'null' : 'other: ' + String(e) }} }})()");
+            let outcome = context
+                .with(|ctx| match ctx.eval::<String, _>(source.as_str()) {
+                    Ok(caught) => format!("caught {caught}"),
+                    Err(_) => {
+                        let (name, message, _) = caught(&ctx);
+                        format!("not caught: {name:?} {message:?}")
+                    }
+                })
+                .await;
+            println!("{name}: {outcome}");
+            let uncatchable = outcome == "not caught: Some(\"InternalError\") Some(\"out of memory\")";
+            assert!(uncatchable || outcome == "caught null", "{name}: {outcome}");
+            if outcome == "caught null" {
+                caught_null.push(name);
+            }
+            drop(context);
+            drop(runtime);
+        }
+        assert!(!caught_null.is_empty(), "no fill gave the catchable null form");
     });
 }
 

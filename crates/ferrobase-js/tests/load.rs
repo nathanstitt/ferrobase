@@ -518,7 +518,8 @@ fn the_module_exports_exactly_the_names_that_the_declarations_give() {
     assert_eq!(exported, declared.join(","));
 }
 
-/// The names of `globalThis` after the load, sorted. A binding upgrade that adds a global fails here.
+/// The names of `globalThis` after the load, sorted. A binding upgrade that adds a global fails here. The tests build
+/// with the feature `test-support`, so the list has the test-only object `__test`.
 const GLOBALS: &[&str] = &[
     "AggregateError",
     "Array",
@@ -575,6 +576,7 @@ const GLOBALS: &[&str] = &[
     "WeakMap",
     "WeakRef",
     "WeakSet",
+    "__test",
     "atob",
     "btoa",
     "clearInterval",
@@ -1143,11 +1145,20 @@ fn a_native_call_that_ends_past_the_deadline_fails_the_load() {
     }
 }
 
+/// The chain grows in jobs until the memory limit. When QuickJS has memory left for its error object, the error is the
+/// uncatchable `InternalError` and the load fails at the limit. When it has none, it throws `null`, which the promise
+/// of the chain catches (facts file, section 13.5): the rejection then goes back through the chain while the heap is
+/// at the limit, and this can take longer than any limit of a load (more than 240 s on macOS after Task 12B). So the
+/// load fails by the memory limit or by its load limit; it never loads, and `RuntimeThread::start` waits at most the
+/// load limit plus `THREAD_GRACE`.
 #[test]
 fn memory_growth_in_a_floating_promise_chain_fails_the_load() {
-    let settings = RuntimeSettings { memory_bytes: 32 * 1024 * 1024, load_limit: Duration::from_secs(3600) };
+    let limit = Duration::from_secs(10);
+    let settings = RuntimeSettings { memory_bytes: 32 * 1024 * 1024, load_limit: limit };
     let error = load_error_with("const again = () => Promise.resolve().then(again)\nagain()\n", &settings);
-    assert!(matches!(error, LoadError::MemoryLimit { .. }), "{error:?}");
+    let bounded = matches!(error, LoadError::MemoryLimit { .. }) || matches!(error, LoadError::Timeout(at) if at == limit);
+    assert!(bounded, "the load did not end by the memory limit or by the load limit: {error:?}");
+    println!("the load ended with {}", error.code());
 }
 
 #[test]
