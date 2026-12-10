@@ -1,5 +1,7 @@
 import { describe, expectTypeOf, it } from 'vitest'
 import { ferrobaseCollection } from '../src/collection.ts'
+import type { Connection } from '../src/connection.ts'
+import { ferrobaseSearch } from '../src/search.ts'
 import {
     type CollectionDefinition,
     type CollectionHandle,
@@ -24,6 +26,9 @@ const schema = defineSchema({
     plain: collection({ fields }),
 })
 
+// Only the types are checked: no function is called with a real connection.
+declare const connection: Connection
+
 describe('the types of search in the schema builder', () => {
     it('gives the search fields of a definition and of a handle', () => {
         expectTypeOf<SearchFieldsOf<typeof schema.notes>>().toEqualTypeOf<'title' | 'body'>()
@@ -33,6 +38,20 @@ describe('the types of search in the schema builder', () => {
 
     it('gives never for a collection with no search', () => {
         expectTypeOf<SearchFieldsOf<typeof schema.plain>>().toEqualTypeOf<never>()
+    })
+
+    it('gives never for a definition with no search in every form, also one annotated with CollectionDefinition', () => {
+        const annotated: CollectionDefinition<typeof fields> = collection({ fields })
+        expectTypeOf<SearchFieldsOf<typeof annotated>>().toEqualTypeOf<never>()
+        const both = defineSchema({ annotated })
+        expectTypeOf<SearchFieldsOf<typeof both.annotated>>().toEqualTypeOf<never>()
+        expectTypeOf<SearchFieldsOf<CollectionDefinition>>().toEqualTypeOf<never>()
+        expectTypeOf<SearchFieldsOf<CollectionHandle>>().toEqualTypeOf<never>()
+        // So `ferrobaseSearch` refuses the handle.
+        const refused = () =>
+            // @ts-expect-error the collection declares no search.
+            ferrobaseSearch({ connection, collection: both.annotated, text: 'fox' })
+        expectTypeOf(refused).toBeFunction()
     })
 
     it('does not change the row with search', () => {

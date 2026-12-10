@@ -12,7 +12,7 @@ use std::{cell::RefCell, collections::BTreeMap};
 
 use ferrobase_data::{
     Analyzer, CollectionName, Database, Direction, Expr, MAX_SEARCH_OPS, Nulls, Options, OrderTerm, PackageName, QueryError, Row, RowId,
-    Schema, SearchSpec, User, Value, Window, condition_from_str, read_text, test_id,
+    Scalar, Schema, SearchSpec, User, Value, Window, WindowEnd, condition_from_str, read_text, test_id,
 };
 use proptest::{
     prelude::*,
@@ -430,6 +430,50 @@ fn one_case(case: &Case, stats: &Stats) -> Result<(), String> {
                 row_ids(&in_subset)
             ));
         }
+        // 5. The two forms of the live feed against `query` and the model, with no help from `search`: an open window, and
+        // a window that ends at a kept row (id order).
+        let middle = kept.get(kept.len() / 2).and_then(|row| match &row["id"] {
+            Value::Text(id) => Some(WindowEnd::Until(Scalar::Text(id.clone()))),
+            _ => None,
+        });
+        for end in std::iter::once(WindowEnd::Open).chain(middle) {
+            let in_window: Vec<Row> = kept
+                .iter()
+                .filter(|row| match (&end, &row["id"]) {
+                    (WindowEnd::Until(Scalar::Text(last)), Value::Text(id)) => id <= last,
+                    _ => true,
+                })
+                .cloned()
+                .collect();
+            if end != WindowEnd::Open {
+                stats.add("a closed live window");
+            }
+            let window = Window { order: id_asc(), end: end.clone() };
+            let live = db
+                .search_window(&user, &notes(), filter.as_ref(), &search, &window, MAX_SEARCH_OPS)
+                .map_err(|e| format!("user {u}: search_window: {e}"))?;
+            let live_rows: Vec<Row> = live.rows.iter().map(without_snippets).collect();
+            if live_rows != in_window {
+                return Err(format!(
+                    "user {u}, {text:?}, {end:?}: search_window gives {:?}, query and the model keep {:?}",
+                    row_ids(&live_rows),
+                    row_ids(&in_window)
+                ));
+            }
+            let by_ids = db
+                .search_window_ids(&user, &notes(), filter.as_ref(), &search, &window, &subset, MAX_SEARCH_OPS)
+                .map_err(|e| format!("user {u}: search_window_ids: {e}"))?;
+            let id_rows: Vec<Row> = by_ids.rows.iter().map(without_snippets).collect();
+            let wanted: Vec<Row> =
+                in_window.iter().filter(|row| subset.iter().any(|id| row["id"] == Value::Text(id.to_string()))).cloned().collect();
+            if id_rows != wanted {
+                return Err(format!(
+                    "user {u}, {text:?}, {end:?}: search_window_ids gives {:?}, query and the model keep {:?}",
+                    row_ids(&id_rows),
+                    row_ids(&wanted)
+                ));
+            }
+        }
         // 3. No other key; `_snippets` has only keys of index fields.
         for row in answer.rows.iter().chain(&by_ids.rows) {
             if let Some(key) = row.keys().find(|key| !allowed.contains(&key.as_str())) {
@@ -494,6 +538,7 @@ fn the_strategy_reaches_every_kind_of_case_on_a_fixed_seed() {
         "a filter on a field with a read rule",
         "a row with snippets",
         "a filter that both refuse",
+        "a closed live window",
     ] {
         assert!(counts.get(counter).copied().unwrap_or(0) > 0, "no case reaches '{counter}': {counts:?}");
     }

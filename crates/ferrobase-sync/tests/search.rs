@@ -655,3 +655,31 @@ async fn a_live_search_that_passes_its_budget_ends_with_the_error() {
     assert_eq!(until_commit(&mut client, seq).await, [json!({"t": "commit", "seq": seq})]);
     client.expect_nothing_before_pong().await;
 }
+
+/// The id query of a commit runs under the budget too (spec 8.7): one commit of 100 matching tasks in a project of
+/// which alice is a member costs 20 to 83 operations for each id, more than a budget of 5 000 with the match first.
+/// The search ends with `"limit":"search"`, and no `change` of the commit goes out.
+#[tokio::test]
+async fn an_id_query_over_its_budget_ends_the_live_search_with_limit_search() {
+    let server = serve_with(Limits { search_ops: 5_000, ..Limits::default() }).await;
+    commit(&server, &bob(), json!([member("m1", "p1", "alice")]));
+    let mut client = Client::connect(server.port, &test_id("alice")).await;
+    let snapshot = client.sub_search("s1", TASKS, Value::Null, json!({"text": "many"}), id_desc(), 50).await;
+    assert_eq!(snapshot["rows"], json!([]), "{snapshot}");
+    let tasks: Vec<Value> = (0..ID_QUERY_TASKS).map(|i| task(&format!("t{i:04}"), "many", "p1")).collect();
+    let seq = commit(&server, &bob(), json!(tasks));
+    let frames = until_commit(&mut client, seq).await;
+    assert_eq!(changes(&frames, seq), []);
+    let error = frames.iter().find(|frame| frame["t"] == "error").unwrap_or_else(|| panic!("no error: {frames:?}"));
+    assert_eq!(
+        (error["code"].as_str(), error["id"].as_str(), error["limit"].as_str()),
+        (Some("too_many_rows"), Some("s1"), Some("search")),
+        "{error}"
+    );
+    let seq = commit(&server, &bob(), json!([task("u0001", "many", "p1")]));
+    assert_eq!(until_commit(&mut client, seq).await, [json!({"t": "commit", "seq": seq})]);
+    client.expect_nothing_before_pong().await;
+}
+
+/// The ids of the commit of `an_id_query_over_its_budget_ends_the_live_search_with_limit_search`.
+const ID_QUERY_TASKS: usize = 100;

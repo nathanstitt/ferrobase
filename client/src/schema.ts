@@ -539,8 +539,12 @@ export interface CollectionDefinition<F extends FieldMap = FieldMap, H extends P
 
 export type SchemaDefinition = Record<string, CollectionDefinition<FieldMap, PropertyKey, never>>
 
-/** The search fields of a collection definition or handle; `never` with no search. */
-export type SearchFieldsOf<C> = C extends { readonly [searchType]: infer X extends string } ? X : never
+/**
+ * The search fields of a collection definition or handle; `never` with no search. A definition or handle typed with the
+ * default of its search parameter (`string`: "any collection", also an annotation such as `CollectionDefinition<F>`)
+ * names no search field either: `string` is not a list of fields, so it gives `never`.
+ */
+export type SearchFieldsOf<C> = C extends { readonly [searchType]: infer X extends string } ? (string extends X ? never : X) : never
 
 declare const nameType: unique symbol
 declare const schemaType: unique symbol
