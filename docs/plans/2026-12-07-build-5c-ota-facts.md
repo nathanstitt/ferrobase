@@ -39,3 +39,12 @@ Earlier runs of the same day, and what they changed:
 | Host | Task 1 Step 5: the vectors `refusal` (11) of `crates/ferrobase-build/tests/fixture-ota/ota-vectors.json`; `tools/ota-patch-check.sh` → `swift: 342 checks of 148 vectors ok`, `kotlin: 342 checks of 148 vectors ok`. `refusalMessage` of both files gives the message that JavaScript must get |
 | Device | Step `N1` (5 checks): `ios: N1 ok`, `android: N1 ok`. The app line (iOS): `[fixture-ota] error code=E_UPDATES_REFUSED message={"status":426,"body":"{\"error\": \"update-app\", \"bytecodeVersion\": \"99\", …}"}`; `refusal-json: status 426, body.error = "update-app"`; no `fetch` line; the server log has one `GET /hbc-99/ios/d96d929fe17c09bbca08/manifest.json 426` and no request below `/assets/` |
 | Date, who | 2026-12-09, the implementer agent (owner's permission) |
+
+## N2: the server names the bundle in the binary — true (iOS and Android)
+
+| | |
+|---|---|
+| Fact | A server can name the bundle in the binary; the launcher then selects it with no download |
+| Host | `python3 -I tools/ota-update-id.py <copy>` on two copies of one build output (`e2e-native/out/<platform>`): iOS `3ea717d4ce8d0ea8906162a82602dea8` twice, Android `fbc18d6b6120a5e7719a6f23db757bf5` twice (the embedded id is a function of the files) |
+| Device | Step `N2` (5 checks; first window: the app runs A): `ios: N2 ok`, `android: N2 ok`. After E is published and the app starts: the start lines are `label=A`, then `label=undefined`; the last start line is `updateId=<id of E> embedded=true` (iOS `3ea717d4…`, Android `fbc18d6b…`); `fetch fetched id=<id of E>`; the server log of the window has three `manifest.json 200` (check, fetch, and the check of E) and no request below `/assets/`. Android too downloads nothing (the "files once" fallback of section 5 is not needed) |
+| Date, who | 2026-12-09, the implementer agent (owner's permission) |
