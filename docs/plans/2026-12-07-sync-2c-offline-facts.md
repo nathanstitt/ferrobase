@@ -12,11 +12,11 @@ Test files, all in `client/tests/`:
 | `overlay-kit.ts` | A DB collection whose sync the test drives by hand | — |
 | `queue-facts.test.ts` | S1.1 to S1.13 (14 tests: S1.9 is two tests) | Yes |
 | `hold-facts.test.ts` | H1 to H7: what a `persisting` transaction holds | No |
-| `overlay-facts.test.ts` | O1 to O12: the overlay with DB alone | No |
+| `overlay-facts.test.ts` | O1 to O16: the overlay with DB alone | No |
 | `overlay-options-facts.test.ts` | The options that 2c did not take (9 tests) | No |
 | `overlay-adapter-facts.test.ts` | T1a, T1b (the hold without a queue), T2 to T4 (the overlay with the adapter) | Yes |
 
-Run on Linux on 2026-12-07: 47 tests, 47 pass (Node 26, in the whole client suite of 52 files and 992 tests, and in the React Native run; the 46 tests without O12 also on Node 25). The 28 tests that need no server also pass against DB 1.0.0-rc.1.7, the newest published version (one run on 2026-12-07, with that version installed outside the repository). They read no name that its build mangles (see "Internals").
+Run on Linux on 2026-12-07: 47 tests, 47 pass (Node 26, in the whole client suite of 52 files and 992 tests, and in the React Native run; the 46 tests without O12 also on Node 25). The 28 tests that need no server also pass against DB 1.0.0-rc.1.7, the newest published version (one run on 2026-12-07, with that version installed outside the repository). They read no name that its build mangles (see "Internals"). The group review (2026-12-09) added O13 to O16 (51 tests) and made O6 independent of the test order; `overlay-facts.test.ts` ran on the Mac (Node 24.11.1): 16 pass.
 
 ### The hold (S1.0) and the correction of spec fact 11
 
@@ -50,7 +50,7 @@ Run on Linux on 2026-12-07: 47 tests, 47 pass (Node 26, in the whole client suit
 | S1.12 | A config key `utils: { ferrobase: ... }` is readable in a handler as `mutation.collection.utils.ferrobase`. | Proved | `S1.12 a config key utils.ferrobase is readable as mutation.collection.utils.ferrobase` | none (the `WeakMap` fallback is not needed) |
 | S1.13 | `createTransaction` with a mutation function over two collections calls it one time, with the mutations of both in the order of the calls. | Proved | `S1.13 createTransaction with a mutation function over two collections calls it one time with the mutations of both, in the order of the calls` | none |
 
-### The overlay with DB alone (O1 to O12)
+### The overlay with DB alone (O1 to O16)
 
 In these tests the handler makes the overlay in the tick of the app's transaction, and resolves when the test says "stored". Test file: `client/tests/overlay-facts.test.ts`; each test name starts with its id.
 
@@ -61,13 +61,17 @@ In these tests the handler makes the overlay in the tick of the app's transactio
 | O3 | An insert shows and never leaves the screen at its answer. A delete hides the row; a refused delete shows it again. The app can change a row that only an overlay holds. A restored update of a row that the store does not hold shows `modified`, and a later snapshot is applied under it. | Proved |
 | O4 | A change of the same row by another user while the entry waits is applied to the synced rows, and hidden by the overlay's whole-row snapshot until the answer. After the answer the row is the server's merged row. | Proved (a limit) |
 | O5 | A transaction of the app that fails rolls back the `pending` transactions of its own scope that share a row with it. An overlay of the default scope is lost (`failed`, the row shows the server value). An overlay of its own `TransactionScope` stays. | Proved, both cases |
-| O6 | Two entries on one row keep their order when the storage steps settle out of order, and at each answer, because the overlay takes `createdAt` and `sequenceNumber` of its app transaction. The row shows `one`, then `two`, and never `one` again. | Proved |
+| O6 | Two entries on one row keep their order when the storage steps settle out of order, and at each answer, because the overlay takes `createdAt` and `sequenceNumber` of its app transaction. The row shows `one`, then `two`, and never `one` again. The test sets the clock (fake `Date`) before each write: with an equal `createdAt`, DB compares the sequence numbers of two scopes, and the result depended on the tests that ran before (group review). O6 alone does not fail when the overlay does not take the order fields (the overlays are made in the order of the writes); O13 does. | Proved |
 | O7 | A live query with a join, and one with `orderBy` and `limit`, show the overlay rows, and a row of another user in its place, while the entries wait. A new live query's `preload()` resolves while the entries wait. | Proved |
 | O8 | One transaction over two collections is one overlay; both collections are free; a refusal removes both rows. | Proved |
 | O9 | A row of a live query has `$hasPendingWrites` true while its overlay lives, and false after. | Proved |
 | O10 | A collection with an overlay and no subscriber is cleaned up at its `gcTime`, and the overlay is lost (the overlay stays `pending`, and shows nothing after the collection starts again). | Proved |
 | O11 | One more subscription keeps the collection and the overlay; after the overlay ended and the subscription left, the collection is cleaned up. | Proved |
 | O12 | The transaction that a collection handler gets, and that a mutation function of `createTransaction` gets, is the object that the write call returned (`collection.insert(...)`, `createTransaction(...)`). So the queue can keep the answer of the server for that object (`answered(transaction)`). | Proved |
+| O13 | **The overlays sort by the creation of the app's transactions; the queue sends in the order of the commits.** Transaction `first` is made (time 1000), then `second` (2000), both on one row; the app commits `second` (3000), then `first` (4000). The queue stores and sends `second`, then `first`, so the server's last value is `first`. The overlays take the places 1000 and 2000 (`of`), so the row shows `second`, as DB shows two `persisting` transactions. At the answer of `second` the row shows `first`: the screen showed another value than the server's result until the last answer. Overlays placed at the time that they are made (3000, 4000) would show `first`. This test fails when the overlay does not take the order fields (group review, mutation M6). | Proved (a limit). Only an app that commits its transactions in another order than it made them meets it. |
+| O14 | A restored or adopted entry (place `order`: `createdAt` 0) that gets its overlay after a live write on the same row (its collection registered late, or another tab's entry was adopted) sorts below the live write: the row shows the live write. After the restored entry's answer the live write still shows. This test fails when the place `order` does not set `createdAt` to 0 (the overlay is then above). | Proved |
+| O15 | **The server deletes a row that has a queued update** (another user deleted it): the delete is applied to the synced rows (`collection.base` has no row), and the row still shows with the queued value and `$hasPendingWrites` true. Nothing ends it but the answer of the entry (`not_found`); then the row leaves the screen. While the device is offline, or the entry is stalled, there is no limit. | Proved (a limit; spec section 16) |
+| O16 | **A queued insert whose id the server holds** (another device made the row): the server's row is applied to the synced rows and hidden; the row shows the queued insert until the `conflict` refusal, then the server's row. | Proved (a limit; spec section 16) |
 
 ### The hold without a queue, and the overlay with the adapter (T1 to T4)
 
@@ -108,7 +112,7 @@ A facts test fails when a new version of DB changes one of them.
 | `Transaction.completeWithoutCommit`, `Transaction.touchCollection` | Yes | O1, T2, S1.5 |
 | `Transaction.rollback({ isSecondaryRollback: true })` | Yes | O2, T3, S1.4 |
 | `new TransactionScope()`, `scope.createTransaction` | No | O5, S1.7 |
-| The order fields `Transaction.createdAt` and `Transaction.sequenceNumber` (public, written by the overlay) | No | O6 |
+| The order fields `Transaction.createdAt` and `Transaction.sequenceNumber` (public, written by the overlay) | No | O13 (the place `of`), O14 (the place `order`); O6 (independent of the test order since the group review) |
 | `collection._state.pendingSyncedTransactions` (read only by tests: "a committed sync transaction waits") | No | H1, T1a, T2 |
 | The form of `globalKey` | No (OT stores the key) | S1.10 |
 
@@ -143,7 +147,7 @@ Fact 22 is true for Node 22 and Node 25: Task 8 uses `node:sqlite`, not `better-
 
 ## Spike S3: Web Locks and BroadcastChannel between pages (Task 3)
 
-Test file: `e2e/storage/locks.spec.ts` (config `e2e/playwright.storage.config.ts`; the page functions are in `client/tests/browser/storage-facts-entry.ts`). Run on Linux on 2026-12-07 with Playwright 1.65.1: 30 tests in 3 projects, 24 pass, 6 skipped (the 3 tests "with the back/forward cache of Chromium on" run in Chromium only). The pages of a test are tabs of one browser context (one origin, one storage partition). Each wait is a `page.evaluate` of a promise that resolves at a lock grant or a message: no timer, no poll.
+Test file: `e2e/storage/locks.spec.ts` (config `e2e/playwright.storage.config.ts`; the page functions are in `client/tests/browser/storage-facts-entry.ts`). Run on Linux on 2026-12-07 with Playwright 1.65.1: 30 tests in 3 projects, 24 pass, 6 skipped (the 3 tests "with the back/forward cache of Chromium on" run in Chromium only). The group review added 4 more tests of Chromium with its cache on (S3.3d, S3.3e): 42 tests in 3 projects; the Chromium project ran on the Mac on 2026-12-09 (14 pass). The pages of a test are tabs of one browser context (one origin, one storage partition). Each wait is a `page.evaluate` of a promise that resolves at a lock grant or a message: no timer, no poll.
 
 The engines are Playwright's builds on Linux: Chromium 159 (the headless shell; the cache tests use the full Chromium of the same build in its new headless mode), Firefox 159.0, WebKit 27.2 (WPE MiniBrowser). **Playwright's WebKit is not Safari, and its Firefox is a patched build.** A row is a strong sign for the desktop browser of the same engine (the lock manager and the channel are engine code), not a proof. No row is proved for Safari on macOS or iOS, or for Chrome on Android.
 
@@ -175,9 +179,22 @@ In Chromium with its cache on (the default of Chrome), an owner whose tab naviga
 2. A page of the origin starts: its `load` asks for the owner lock with `ifAvailable`. Chromium drops the cached tab, and the new page gets the lock and adopts the entries at once (S3.3c).
 3. The cache drops the tab for another reason (its time limit, memory). Then the lock is released and the queued request is granted. This was not tested: no test waits for the time limit of the cache.
 
-No write is applied twice and no entry is lost. The limit: **in Chromium, the entries of a tab that is in the back/forward cache wait until that tab comes back, until another page of the origin starts, or until the cache drops the tab; a living tab that queued its request before does not adopt them earlier.** The spec's fallback (adoption only when a page starts) gives no more than case 2 for such a tab.
+No write is applied twice and no entry is lost. ~~The limit is only a delay.~~ **Correction of the group review (2026-12-09): it is not only a delay; it loses a newer write.** Tab B is live; tab A goes into the cache with an unsent update X=1; B then writes X=2 and sends it at once; when A comes back (case 1) or is dropped and adopted (cases 2 and 3), its older X=1 is sent after B's X=2. The server keeps X=1, and B's newer edit is lost with no refusal. The order of the entries (`n`, the storage's counter, S2.1) says that X=1 is older, but nothing makes a tab wait for it.
 
-Firefox and Safari were not reached. If an engine keeps the lock of a cached page with no drop on contention, the entries wait until the cache drops the page. If an engine releases the lock when the page enters the cache and restores the page later, the page's code thinks that it holds the lock while another page adopted its entries: the case of Review Focus 2. The write key then prevents a second apply (Task 14: `an entry that two connections hold is sent with one key`).
+**The rule that replaces it (a ruling of the controller; the owner can veto; spec section 10, decision 33):** before a tab sends an entry, every older entry (smaller `n`) of another owner must be sent or adopted. A tab that finds such entries of an owner whose lock it does not hold makes a NEW lock request for that owner. Chromium grants a new request at once when the owner's page is in the cache, and drops that page (S3.3c, and S3.3e with the resources of a queue page open). The tab then adopts the entries and sends them in `n` order before its own. When the owner lives (not in the cache), the request waits until it dies, and the tab's own entries wait until the owner sent its older entries (they leave the store).
+
+### A page of the queue in the cache (S3.3d, S3.3e)
+
+A page of the queue keeps a WebSocket, an IndexedDB connection and a BroadcastChannel open while it lives. Each can change whether a browser caches a page. Test: `with the back/forward cache of Chromium on › a page in the cache with an open <resource> and a lock` (three tests) and `… › a new request for the lock of a page in the cache that keeps all three resources open …`. Run on the Mac on 2026-12-09 with Playwright 1.65.1, the full Chromium 159 (revision 1255; Firefox and WebKit not reached, as for S3.3).
+
+| Id | Fact | Chromium | Evidence | Consequence |
+|---|---|---|---|---|
+| S3.3d | A page that holds a lock and an open **WebSocket** goes into the cache. Chromium closes the WebSocket when the page enters the cache (the page gets its `close` event; `readyState` 3 at the return), and the page keeps its lock: a request that another page queued before does not get it. The same with an open **IndexedDB connection** (not closed) and with a **BroadcastChannel** with a listener (cached, lock kept). | Proved | The three tests; each record is `{ cached: true, reasons: [], bGranted: false, heldHere: [lock] }`, with `kept.closed` `['websocket']` for the WebSocket and `[]` for the other two | The case of the correction above occurs with the pages of the queue: their resources do not keep them out of the cache. A page that comes back must open its socket again (2a's reconnect does it at the `close` event). |
+| S3.3e | A NEW queued request of another page for the lock of a cached page that keeps all three resources open is granted at once, and the cache drops that page (reason `WebLocksContention`); at `goBack()` it is a new document with no lock. | Proved | The test above (`… all three resources open …`) | The rule above works in Chromium. |
+
+Deliberate wrong expectations (each failed, then restored): S3.3d WebSocket `cached: false` (Received `true`) and `closed: []` (Received `['websocket']`); IndexedDB `cached: false` (Received `true`); BroadcastChannel `bGranted: true` (Received `false`); S3.3e `sameDocument: true` (Received `false`).
+
+Firefox and Safari were not reached. If an engine keeps the lock of a cached page with no drop on contention, the new request of the rule waits until the cache drops the page, and the entries of the tab that found the older entries wait with it (no write is lost: a delay). If an engine releases the lock when the page enters the cache and restores the page later, the page's code thinks that it holds the lock while another page adopted its entries: the case of Review Focus 2. The write key then prevents a second apply (Task 14: `an entry that two connections hold is sent with one key`); the order rule makes the restored page wait for its own older entries, which another tab now owns and sends.
 
 Task 9, test `a page that comes back from the back/forward cache`: no engine restores a page whose lock went to another page (Chromium drops such a page; Firefox and WebKit were not reached). By its own condition, that test is not written.
 
