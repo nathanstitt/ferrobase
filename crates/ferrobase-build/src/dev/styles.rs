@@ -33,7 +33,8 @@ pub struct DevStylesheet {
     pub map: Option<(String, Vec<u8>)>,
     /// The `url()` assets, by `assets/<name>`.
     pub assets: BTreeMap<String, Vec<u8>>,
-    /// Each file on disk that the stylesheet read (the CSS files, `@import` targets, `url()` targets), canonical, sorted.
+    /// Each file on disk that the stylesheet read (the CSS files, `@import` targets, `url()` targets), sorted: by its
+    /// canonical path, and also by the path as an `@import` or a `url()` wrote it (a link of the app).
     pub read: Vec<PathBuf>,
     /// The directories whose files the class scan reads, canonical, sorted.
     pub scan_dirs: Vec<PathBuf>,

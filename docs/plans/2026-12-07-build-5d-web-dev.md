@@ -1162,6 +1162,8 @@ impl DevSite {
 
 **Required by the review of Task 12:** a page's client id (the `client` of `hello`, of `/__ferrobase/dev/lazy` and of each frame) must be a UUID (`crypto.randomUUID()` in the shell); the server refuses any other text (the socket closes; the lazy path answers 400). So no page can use the id of the observer (`ferrobase-observer`) or the id of another page by a guess. `/__ferrobase/dev/lazy` serves each proxy that `DevWeb::lazy` accepts (routes and the dynamic imports of app code).
 
+**Required by the review of Task 14:** the lazy proxy id is the absolute path of the file with `?rolldown-lazy=1` (D31), and the runtime puts it into page code and into the URL of `/__ferrobase/dev/lazy`. Before Task 22 serves a page, the ids that a page sees must be relative to the app (the plugin rewrites each lazy id, and `DevWeb::lazy` maps it back), with a test that no page file, chunk or lazy URL holds the app's absolute path. If the engine refuses a rewritten id, stop and report (a new fact, as D31's row of the owner table says).
+
 **Files:**
 - Create: `crates/ferrobase/src/dev/clients.rs`, `crates/ferrobase/src/dev/shell.js`, `crates/ferrobase/tests/dev_socket.rs`
 - Modify: `crates/ferrobase/Cargo.toml` (dev-dependencies `tokio-tungstenite.workspace = true`, `futures-util.workspace = true`), `tools/dev-client/tsconfig.json` (add `"../../crates/ferrobase/src/dev/shell.js"`)
@@ -1395,6 +1397,8 @@ export function nextLoad(page: Page): Promise<void>   // page.waitForEvent('load
 Stage 2 starts only when the facts file has "Proved" (or a recorded fallback) for U1, U2 and U5.
 
 ### Task 27: The refresh transform, the dev footer and the preamble in their final form
+
+**Required by the review of Task 14 (Tasks 27 and 28):** until Task 27, the preamble of Task 3 calls `__rolldown_runtime__.refreshRegister` and sets `refresh`, and the runtime of Task 14 keeps both with no effect. No test runs the real preamble with this runtime. Task 27 (or Task 28, which replaces the two members) adds a QuickJS test in `tests/dev_runtime.rs` with a React fixture: the entry of a dev build with the real preamble and the real `react-refresh` runs with the runtime, `$RefreshReg$` reaches the runtime for a component of app code, and no exception goes out. Task 27 also removes `window.__hookInjected` (the mark of the deleted spike test).
 
 **Files:**
 - Create: `crates/ferrobase-build/src/dev/preamble.rs`

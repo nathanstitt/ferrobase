@@ -191,7 +191,19 @@ impl FsEventHandler for Handler {
     /// `Delete`, a file whose stamp changed an `Update`. One batch, sorted by path. Below a path that the walk could not
     /// read, nothing is known now: the known files there stay as they are, with no `Delete`.
     fn handle_rescan(&mut self, _paths: Vec<PathBuf>) {
+        self.rescan(|| {});
+    }
+
+    fn handle_events(&mut self, events: Vec<FsEvent>) {
+        self.events(events);
+    }
+}
+
+impl Handler {
+    /// The body of `handle_rescan`; `after_walk` runs between the walk and the stamps (a test removes a file there).
+    fn rescan(&mut self, after_walk: impl FnOnce()) {
         let found = walk(&self.roots, &self.ignored);
+        after_walk();
         let mut now = stamped(found.files);
         for (path, known) in &self.files {
             if found.failed.iter().any(|failed| path.starts_with(failed)) {
@@ -224,7 +236,8 @@ impl FsEventHandler for Handler {
         }
     }
 
-    fn handle_events(&mut self, events: Vec<FsEvent>) {
+    /// The body of `handle_events`.
+    fn events(&mut self, events: Vec<FsEvent>) {
         // A tag that comes or goes changes the answer for its directory. The patterns of the watcher hold only the
         // tagged directories of the start; a later tag is found here.
         for event in &events {
@@ -248,8 +261,18 @@ impl FsEventHandler for Handler {
 }
 
 /// Each of `files` with its stamp now.
+///
+/// A file that is gone since the walk (no entry at its path at all) is not in the result, so that a rescan gives its
+/// `Delete`. A file whose stamp cannot be read for another reason (a link to nothing, no access) keeps `None`.
 fn stamped(files: BTreeSet<PathBuf>) -> BTreeMap<PathBuf, Option<Stamp>> {
-    files.into_iter().map(|file| (stamp(&file), file)).map(|(now, file)| (file, now)).collect()
+    files
+        .into_iter()
+        .filter_map(|file| match stamp(&file) {
+            Some(now) => Some((file, Some(now))),
+            None if std::fs::symlink_metadata(&file).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) => None,
+            None => Some((file, None)),
+        })
+        .collect()
 }
 
 impl Handler {
@@ -500,5 +523,29 @@ mod tests {
         std::fs::write(&b, "a longer text").unwrap();
         handler.handle_rescan(vec![root]);
         assert_eq!(batches.try_recv().ok(), Some(vec![FileChange { path: b, kind: ChangeKind::Update }]));
+    }
+
+    /// Review of Task 14: a file that the walk found and that is gone before its stamp is a `Delete`, not an `Update`.
+    #[test]
+    fn a_file_gone_between_the_walk_and_its_stamp_is_a_delete() {
+        let (_dir, root, mut handler, mut batches) = root_with_a(true);
+        let b = root.join("lib/b.ts");
+        let gone = b.clone();
+        handler.rescan(move || std::fs::remove_file(&gone).unwrap());
+        assert_eq!(batches.try_recv().ok(), Some(vec![FileChange { path: b, kind: ChangeKind::Delete }]));
+    }
+
+    /// Review of Task 14: when the walk cannot read a root, every known file stays and no `Delete` goes out.
+    #[cfg(unix)]
+    #[test]
+    fn a_rescan_that_cannot_read_a_root_gives_no_delete() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, root, mut handler, mut batches) = root_with_a(true);
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000)).unwrap();
+        handler.handle_rescan(vec![root.clone()]);
+        let unreadable = batches.try_recv().ok();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(unreadable, None, "no change: the files below the root still exist");
+        assert_eq!(handler.files.keys().cloned().collect::<Vec<_>>(), [root.join("a.ts"), root.join("lib/b.ts")]);
     }
 }

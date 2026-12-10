@@ -121,7 +121,8 @@ pub(crate) struct Stylesheets<'a> {
     /// The files read, in order, and the first refusal or failure.
     read: RefCell<Vec<PathBuf>>,
     failure: RefCell<Option<String>>,
-    /// The bytes of each file read from disk, by its canonical path, as the compile read them (the digest of dev mode).
+    /// The bytes of each file read from disk, by its canonical path and by its resolved path, as the compile read them
+    /// (the digest of dev mode).
     bytes: RefCell<BTreeMap<PathBuf, Vec<u8>>>,
 }
 
@@ -160,7 +161,7 @@ impl<'a> Stylesheets<'a> {
         self.read.borrow().clone()
     }
 
-    /// The bytes of each file read from disk so far, by its canonical path.
+    /// The bytes of each file read from disk so far, by its canonical path and by its resolved path.
     pub(crate) fn inputs(&self) -> BTreeMap<PathBuf, Vec<u8>> {
         self.bytes.borrow().clone()
     }
@@ -186,7 +187,12 @@ impl<'a> Stylesheets<'a> {
                 check_not_hidden(self.app, &canonical).map_err(|refusal| format!("the @import \"{id}\": {refusal}"))?;
                 let text =
                     std::fs::read_to_string(&canonical).map_err(|e| format!("cannot read {}: {e}", display(self.app, &canonical)))?;
-                self.bytes.borrow_mut().entry(canonical.clone()).or_insert_with(|| text.as_bytes().to_vec());
+                // By the resolved path too (a link of the app is not followed there): a link with another target is a
+                // change for the digest of dev mode.
+                let mut bytes = self.bytes.borrow_mut();
+                bytes.entry(canonical.clone()).or_insert_with(|| text.as_bytes().to_vec());
+                bytes.entry(path.clone()).or_insert_with(|| text.as_bytes().to_vec());
+                drop(bytes);
                 crate::css::check_no_marks(&text).map_err(|reason| format!("{}: {reason}", display(self.app, &canonical)))?;
                 // The compiled entry holds this text: for the web's CSS step its relative `url()`s keep the file that
                 // they belong to.
@@ -357,7 +363,8 @@ pub(crate) struct EntryScan {
     pub(crate) candidates: Vec<String>,
     /// The base directories of the scan sources that are not negated, sorted, each once.
     pub(crate) scan_dirs: Vec<PathBuf>,
-    /// The bytes of each file that the compile read from disk (the entry too), by its canonical path, as it read them.
+    /// The bytes of each file that the compile read from disk (the entry too), by its canonical path and by its resolved
+    /// path, as it read them.
     pub(crate) inputs: BTreeMap<PathBuf, Vec<u8>>,
     compiler: tailwind::Compiler,
 }
@@ -406,7 +413,8 @@ pub(crate) fn scan_entry(
     candidates.sort();
     candidates.dedup();
     let mut inputs = stylesheets.inputs();
-    inputs.insert(entry.canonicalize().unwrap_or_else(|_| entry.to_path_buf()), css.into_bytes());
+    inputs.insert(entry.canonicalize().unwrap_or_else(|_| entry.to_path_buf()), css.as_bytes().to_vec());
+    inputs.insert(entry.to_path_buf(), css.into_bytes());
     Ok(EntryScan { candidates, scan_dirs, inputs, compiler })
 }
 

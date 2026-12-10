@@ -16,7 +16,8 @@ pub struct Layout {
     pub linked: Vec<(PathBuf, String)>,
     /// Each file that the last schema bundles and the last server bundle read, canonical.
     pub server_read: BTreeSet<PathBuf>,
-    /// Each file that the last stylesheet read (CSS files, `@import` and `url()` targets), canonical.
+    /// Each file that the last stylesheet read (CSS files, `@import` and `url()` targets), as `DevStylesheet::read`
+    /// gives them (canonical, and as written for a link of the app).
     pub style_read: BTreeSet<PathBuf>,
     /// The directories of the class scan of Tailwind, canonical.
     pub scan_dirs: Vec<PathBuf>,

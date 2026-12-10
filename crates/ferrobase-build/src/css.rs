@@ -17,7 +17,7 @@
 //! A file that the CSS reads (`@import`, `url()`) must be inside the app directory or under a
 //! `node_modules` directory: the build never copies other files of the machine into the output.
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
 };
@@ -83,6 +83,10 @@ struct Provider<'a> {
     packages: Resolver,
     /// The bytes of each file read from disk, by its canonical path, as the bundle first read them.
     read_bytes: Mutex<BTreeMap<PathBuf, Vec<u8>>>,
+    /// For each canonical path that a relative `@import` resolved to, the paths as the imports wrote them (in the
+    /// importer's directory, not canonical): a link of the app can get another target, and the digest of dev mode
+    /// must see that.
+    written: Mutex<BTreeMap<PathBuf, BTreeSet<PathBuf>>>,
 }
 
 impl SourceProvider for Provider<'_> {
@@ -128,7 +132,16 @@ impl SourceProvider for Provider<'_> {
                 return Err(ProviderError(format!("cannot find the @import {specifier}")));
             }
             // A bare name that is a file beside the importer is a relative path, not a package.
-            return checked(&relative, &format!("./{}", specifier.trim_start_matches("./")));
+            let resolved = checked(&relative, &format!("./{}", specifier.trim_start_matches("./")))?;
+            if let ResolveResult::File(canonical) = &resolved {
+                self.written
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .entry(canonical.clone())
+                    .or_default()
+                    .insert(crate::sources::normalize(&relative));
+            }
+            return Ok(resolved);
         }
         match self.packages.resolve(dir, specifier) {
             Ok(resolution) => checked(&resolution.full_path(), specifier),
@@ -331,7 +344,8 @@ pub(crate) struct Stylesheet {
     pub(crate) code: String,
     pub(crate) map: Option<String>,
     /// The bytes of each file that the step read from disk (the CSS files of the bundle that are not compiled, and the
-    /// `url()` targets), by its canonical path, as the step read them (the digest of dev mode).
+    /// `url()` targets), as the step read them (the digest of dev mode): by its canonical path, and also by the path as
+    /// a relative `@import` or a `url()` wrote it, so that a link of the app that gets another target is a change.
     pub(crate) inputs: BTreeMap<PathBuf, Vec<u8>>,
 }
 
@@ -413,6 +427,7 @@ pub(crate) fn bundle_css(
             ..ResolveOptions::default()
         }),
         read_bytes: Mutex::default(),
+        written: Mutex::default(),
     };
     let mut url_targets = BTreeMap::new();
     let mut bundler = Bundler::new(&provider, None, ParserOptions::default());
@@ -460,7 +475,8 @@ pub(crate) fn bundle_css(
                     &url.loc.file_path,
                     (url.loc.start.line as usize, url.loc.start.column as usize),
                 )?;
-                if let Some((file, bytes)) = target {
+                if let Some((written, file, bytes)) = target {
+                    url_targets.entry(written).or_insert_with(|| bytes.clone());
                     url_targets.entry(file).or_insert(bytes);
                 }
                 let replacement = if plain_url(&value) { format!("url({value})") } else { format!("url(\"{}\")", css_escape(&value)) };
@@ -487,6 +503,14 @@ pub(crate) fn bundle_css(
         None => None,
     };
     let mut inputs = std::mem::take(&mut *provider.read_bytes.lock().unwrap_or_else(PoisonError::into_inner));
+    // Each file also by the paths that the imports wrote, with the bytes of its target.
+    let written = std::mem::take(&mut *provider.written.lock().unwrap_or_else(PoisonError::into_inner));
+    let aliases: Vec<(PathBuf, Vec<u8>)> = written
+        .into_iter()
+        .filter_map(|(canonical, paths)| inputs.get(&canonical).map(|bytes| (paths, bytes.clone())))
+        .flat_map(|(paths, bytes)| paths.into_iter().map(move |path| (path, bytes.clone())))
+        .collect();
+    inputs.extend(aliases);
     inputs.extend(url_targets);
     Ok(Some(Stylesheet { code, map, inputs }))
 }
@@ -519,8 +543,9 @@ fn source_map_json(
     serde_json::to_string(&json).map_err(|e| fail(e.to_string()))
 }
 
-/// A file that a `url()` names (canonical), and the bytes that its asset got.
-type UrlTarget = (PathBuf, Vec<u8>);
+/// A file that a `url()` names: the path as the `url()` wrote it (in the directory of its CSS file, not canonical), the
+/// canonical target, and the bytes that its asset got.
+type UrlTarget = (PathBuf, PathBuf, Vec<u8>);
 
 /// The URL that a `url()` of `css_file` gets in the output, and the target when it is a file.
 fn rewrite_url(
@@ -565,7 +590,7 @@ fn rewrite_url(
         )));
     }
     let (name, bytes) = sink.emit_read(&target)?;
-    Ok((format!("/assets/{name}{suffix}"), Some((target, bytes))))
+    Ok((format!("/assets/{name}{suffix}"), Some((crate::sources::normalize(&written), target, bytes))))
 }
 
 #[cfg(test)]
