@@ -65,7 +65,7 @@ function useQueue() {
   const dismiss = t4;
   let t5;
   if ($[5] === Symbol.for("react.memo_cache_sentinel")) {
-    t5 = () => (connection.signOut?.() ?? Promise.resolve()).then(() => {
+    t5 = () => connection.signOut().then(() => {
       setSignedOut(true);
       setProblem("");
     }, cause_1 => setProblem(messageOf(cause_1)));

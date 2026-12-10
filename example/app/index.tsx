@@ -42,8 +42,7 @@ function useQueue() {
             () => loadRefused(),
             (cause: unknown) => setProblem(messageOf(cause))
         )
-    // Signing out deletes the stored queue of the user (the unsent writes too) and closes the connection. If the delete
-    // fails, the problem shows and the user can sign out again.
+    // Signing out deletes the stored queue of the user (the unsent writes too) and closes the connection; on a failure, again.
     const signOut = () =>
         connection.signOut().then(
             () => {

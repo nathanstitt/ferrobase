@@ -106,7 +106,7 @@
                 "rust: function useCountProblem(): string {",
                 "babel: function useCountProblem() {"
             ],
-            "rust_hash": "5aa3799db5fe4883"
+            "rust_hash": "6fc9b32ac5e17d1f"
         }
     },
     "crates/ferrobase-react-compiler/tests/corpus/custom-hook.ts": {
