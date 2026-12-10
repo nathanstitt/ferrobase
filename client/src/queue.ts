@@ -324,10 +324,14 @@ export function createQueue(deps: QueueDeps): QueueCore {
             )
         },
         whenIdle() {
-            return new Promise((resolve) => {
-                idleWaiters.push(resolve)
-                checkIdle()
-            })
+            // Before the load ended the core does not know the stored entries: it checks after `start`.
+            return started.then(
+                () =>
+                    new Promise<void>((resolve) => {
+                        idleWaiters.push(resolve)
+                        checkIdle()
+                    })
+            )
         },
     }
 

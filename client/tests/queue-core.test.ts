@@ -76,10 +76,15 @@ function track<T>(promise: Promise<T>): { promise: Promise<T>; settled: () => bo
     return { promise, settled: () => settled }
 }
 
-/** True when `promise` has not settled after the microtasks that are queued now (a resolved marker wins the race). */
+/**
+ * True when `promise` has not settled after the microtasks that are queued now. (A race with a resolved marker cannot
+ * tell: the marker wins also against a promise that settled already, because the `then` of that promise runs one
+ * microtask later.)
+ */
 async function pending(promise: Promise<unknown>): Promise<boolean> {
-    const marker = Symbol('pending')
-    return (await Promise.race([promise.then(() => 'settled', () => 'settled'), Promise.resolve(marker)])) === marker
+    const watched = track(promise)
+    for (let turn = 0; turn < 5; turn += 1) await Promise.resolve()
+    return !watched.settled()
 }
 
 async function storedEntry(core: QueueCore, key: string): Promise<QueueEntry> {
@@ -402,6 +407,20 @@ describe('the core', () => {
         const { core } = harness(memoryQueue())
         await core.start()
         await core.api.whenIdle()
+    })
+
+    it('whenIdle called after the load of the store and before the core took its entries waits for them', async () => {
+        const inner = memoryQueue()
+        await seed(inner, 'dead', [newEntry('k1')])
+        const { storage, faults } = faulty(inner)
+        const { core } = harness(storage)
+        const starting = core.start()
+        // The storage step ended; the core takes the loaded entries some microtasks later.
+        await faults.untilDone('load', 1)
+        const idle = track(core.api.whenIdle())
+        await starting
+        expect(core.api.status().entries).toBe(1)
+        expect(await pending(idle.promise)).toBe(true)
     })
 
     it("whenIdle waits for the last settle in the store and for the connection's writes", async () => {
