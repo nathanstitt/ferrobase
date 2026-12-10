@@ -6,18 +6,21 @@
 // dies at a storage step and starts again over the same store, a server restart, and a server restart with a new
 // database id. The model of each client applies its stored entries in creation order and decides each.
 //
-// At the end every gate releases and both queues become idle. Then: (1) the server's rows equal the union of the
+// At the end every gate releases and both queues hold no entry. Then: (1) the server's rows equal the union of the
 // models' rows; (2) the refused writes of each client are the entries that its model refuses, each key one time, and the
 // keys with an `ok` are the accepted entries, each one time, with one `seq`; (3) each client's collection equals a new
-// client's read, with no optimistic state; (4) each store holds no entry. Invariant 5 holds at every frame and after
+// client's read, with no optimistic state; (4) each store holds no entry; then both queues become idle (`whenIdle`: no
+// overlay is left; the waits before the checks do not wait for the overlays, so a defect there fails check 3, not a
+// time-out). Invariant 5 holds at every frame and after
 // every step: when no storage step runs, no collection holds a committed sync transaction back (the hold of fact S1.0
 // never lasts longer than a storage step). This covers the rulings of the group review of Tasks 11 to 14 and its
 // follow-up: the order over socket closes and restarts (the overtaken rule, `heldFor`), and marks only at send (an
 // entry that waits is never refused as `unknown_outcome`).
 //
 // A failing seed (also one that hangs) writes its history (each step with what it did) and every frame to
-// client/.vitest/queue-property-<seed>.txt. Each wait is an event: a storage step, `whenIdle()`, a change of a query, a
-// server's start; a hang fails at vitest's time-out with the name of its wait (`at`).
+// client/.vitest/queue-property-<seed>.txt. Each wait is an event: a storage step, a change of the queue's status, a
+// frame, `whenIdle()`, a change of a query, a server's start; a hang fails at vitest's time-out with the name of its wait
+// (`at`). The transient step (see there) has a second stream of random numbers for its `atMark` choice.
 //
 // Replay: `pnpm exec vitest run tests/queue-property.test.ts -t 'seed <seed>$'` runs that seed alone. Each
 // step draws the same count of random numbers in every state, so a seed gives the same choices in every run: which
@@ -25,7 +28,7 @@
 // outcome of a transient step (cut or die, aged or not). What depends on timing, and so can differ between two runs of
 // one seed: whether the client's collection holds a row when a write is chosen (insert or update; "no write" for a row
 // of the other user), which frames came before a step (answers, changes, a `ready` after a reconnect), whether the stop
-// of a client restart fires before the write's add ends (else `kill`), the reconnect delays, and the start of the
+// of a client restart fires before the write's add ends (else `kill` at once), the reconnect delays, and the start of the
 // server after a restart. The log records what each step did, so two runs can be compared.
 
 import { createCollection, createLiveQueryCollection, inArray } from '@tanstack/db'
@@ -219,6 +222,10 @@ interface NotesLike {
     subscribeChanges(callback: () => void, options: { includeInitialState: boolean }): { unsubscribe(): void }
 }
 
+interface Changing {
+    subscribeChanges(callback: () => void, options: { includeInitialState: boolean }): { unsubscribe(): void }
+}
+
 interface Settling {
     when(state: 'settled'): Promise<unknown>
 }
@@ -230,6 +237,8 @@ interface Incarnation {
     connection: Connection
     queue: WriteQueue
     notes: NotesLike
+    // The mounted query of the run over `notes`: the waits on the rows listen to it.
+    view: Changing
     faults: Faults
     watch: ReturnType<typeof watchAbove>
     spy: { stored: number }
@@ -318,6 +327,25 @@ function waitOps(mutations: readonly { type: string; key: unknown; modified: obj
 }
 
 const sorted = (list: readonly string[]) => [...list].sort()
+
+/**
+ * Resolves when the queue of `incarnation` started (its load is counted: `refused()` waits for it) and holds no entry:
+ * every write has its answer and its storage step. Unlike `whenIdle`, it does not wait for the overlays to end, so that
+ * an overlay that never ends fails check 3 (an assertion), not a time-out. The run calls `whenIdle` after the checks.
+ */
+async function untilNoEntries(incarnation: Incarnation): Promise<void> {
+    await incarnation.queue.refused()
+    await new Promise<void>((resolve) => {
+        let stop: () => void = () => undefined
+        const check = () => {
+            if (incarnation.queue.status().entries !== 0) return
+            stop()
+            resolve()
+        }
+        stop = incarnation.queue.subscribe(check)
+        check()
+    })
+}
 
 /** The name of the first storage call of `incarnation` from call `from` on whose name is in `names`. Waits for calls only. */
 async function nextCallOf(incarnation: Incarnation, from: number, names: readonly string[]): Promise<string> {
@@ -413,20 +441,21 @@ describe('the property of the offline queue against the real server', () => {
             const connection = connect({ url: server.wsUrl, userId: testId(client.user), webSocketFactory: gate.factory, pingAfterMs: 1e9, queue: watch.storage })
             connections.push(connection)
             let notes: NotesLike
+            let view: Changing
             if (design === 'queue') {
                 const made = createFerrobaseCollection({ connection, package: 'notes', collection: schema.notes })
-                mounted(createLiveQueryCollection((q) => q.from({ note: made }).where(({ note }) => inArray(note.id, allIds))))
+                view = mounted(createLiveQueryCollection((q) => q.from({ note: made }).where(({ note }) => inArray(note.id, allIds))))
                 notes = made
             } else {
                 const wait = ({ transaction }: { transaction: { mutations: readonly { type: string; key: unknown; modified: object; changes: object }[] } }) =>
                     connection.write(waitOps(transaction.mutations))
                 const made = createCollection({ ...ferrobaseCollection({ connection, package: 'notes', collection: schema.notes }), onInsert: wait, onUpdate: wait, onDelete: wait })
-                mounted(createLiveQueryCollection((q) => q.from({ note: made }).where(({ note }) => inArray(note.id, allIds))))
+                view = mounted(createLiveQueryCollection((q) => q.from({ note: made }).where(({ note }) => inArray(note.id, allIds))))
                 notes = made
             }
             const queue = connection.queue
             if (queue === undefined) throw new Error('a client of the run has a queue')
-            const incarnation: Incarnation = { gate, gateOptions, connection, queue, notes, faults, watch, spy, made: 0, dead: false }
+            const incarnation: Incarnation = { gate, gateOptions, connection, queue, notes, view, faults, watch, spy, made: 0, dead: false }
             gate.transform = (frame) => {
                 if (incarnation.dead) return frame
                 // The state after the frames before this one.
@@ -571,7 +600,7 @@ describe('the property of the offline queue against the real server', () => {
                 steps.push(`${client.user}: no transient step (the gate holds)`)
                 return
             }
-            await at(`whenIdle of ${client.user} before a transient step`, client.current.queue.whenIdle())
+            await at(`no entry of ${client.user} before a transient step`, untilNoEntries(client.current))
             const incarnation = client.current
             incarnation.gateOptions.holdWrites = true
             client.lose = false
@@ -697,7 +726,7 @@ describe('the property of the offline queue against the real server', () => {
                     return
                 }
                 steps.push(`${client.user}: idle`)
-                await at(`whenIdle of ${client.user} in a step`, client.current.queue.whenIdle())
+                await at(`no entry of ${client.user} in a step`, untilNoEntries(client.current))
                 return
             }
             if (roll < 0.58) {
@@ -743,7 +772,7 @@ describe('the property of the offline queue against the real server', () => {
                 client.lose = false
                 client.current.gate.releaseAll()
             }
-            await at('whenIdle of both clients', Promise.all(clients.map((client) => client.current.queue.whenIdle())))
+            await at('no entry in both queues', Promise.all(clients.map((client) => untilNoEntries(client.current))))
             if (violation !== null) throw new Error(violation)
 
             // 1. The server's rows equal the union of the models' rows.
@@ -790,11 +819,13 @@ describe('the property of the offline queue against the real server', () => {
                 // The stream may still bring the last changes of the other user. The wait is for the synced rows (the shown
                 // ones with no optimistic state), so that an overlay that never ends fails the assertions below, not a time-out.
                 const synced = () => allIds.every((id) => (notes.base.get(id)?.title ?? null) === (serverRows.get(id) ?? null))
-                await at(`the synced rows of ${client.user} equal the server's`, untilChanged([notes], synced))
+                // The wait listens to the mounted query of the run, not to the collection: a subscription to the collection
+                // loads every row of it (a `sub` with no `where`), and its end removes the rows that only it held.
+                await at(`the synced rows of ${client.user} equal the server's`, untilChanged([client.current.view], synced))
                 for (const id of allIds) {
                     expect(notes.get(id)?.$hasPendingWrites ?? false, `check 3: ${id} of ${client.user} has no pending write`).toBe(false)
                     expect(notes.has(id), `check 3: ${id} of ${client.user}: shown equals synced`).toBe(notes.base.has(id))
-                    expect(notes.get(id)?.title ?? null, `check 3: the title of ${id} that ${client.user} shows is the server's`).toBe(serverRows.get(id) ?? null)
+                    expect(notes.get(id)?.title ?? null, `check 3: the title of ${id} that ${client.user} shows is the server's (shown ${JSON.stringify(notes.get(id))}, synced ${JSON.stringify(notes.base.get(id))})`).toBe(serverRows.get(id) ?? null)
                 }
                 // 4. The store holds no entry.
                 const probe = await client.inner.open({ server: server.wsUrl, user: testId(client.user) }, `probe-${seed}`)
@@ -802,6 +833,8 @@ describe('the property of the offline queue against the real server', () => {
                 probe.close()
                 expect(left, `check 4: the store of ${client.user} holds no entry`).toBe(0)
             }
+            // Every overlay ended (check 3), so the queues are idle.
+            await at('whenIdle of both clients', Promise.all(clients.map((client) => client.current.queue.whenIdle())))
         } catch (error) {
             writeLog = null
             const message = error instanceof Error ? error.message : String(error)
