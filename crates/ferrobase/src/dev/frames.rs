@@ -180,7 +180,8 @@ pub fn page_errors(app: &Path, errors: &[Diagnostic]) -> Vec<PageError> {
 /// hidden. The file is judged by its path as written and by its real path, so a link cannot lead out of the app or
 /// into a hidden file.
 fn source_lines(app: &Path, diagnostic: &Diagnostic) -> Vec<SourceLine> {
-    let (Some(file), Some(line)) = (diagnostic.file.as_deref(), diagnostic.line) else { return Vec::new() };
+    // Lines count from 1: a line 0 names no line.
+    let (Some(file), Some(line)) = (diagnostic.file.as_deref(), diagnostic.line.filter(|line| *line > 0)) else { return Vec::new() };
     let Some(text) = app_file_text(app, Path::new(file)) else { return Vec::new() };
     let first = line.saturating_sub(2).max(1);
     text.lines()
@@ -351,5 +352,74 @@ mod tests {
 
         let many: Vec<Diagnostic> = (0..23).map(|n| at("lib/a.ts", n % 10 + 1)).collect();
         assert_eq!(page_errors(&app, &many).len(), 20);
+    }
+
+    /// The frames of the review of Task 19: duplicate keys, wrong number types, a wrong case, a byte order mark,
+    /// trailing text, deep nesting and a long text are refused; the order of the keys and the text of `file` are free.
+    #[test]
+    fn the_frames_of_the_review_are_parsed_or_refused() {
+        let deep = format!("{{\"t\":\"applied\",\"build\":1,\"result\":{}1{}}}", "[".repeat(5000), "]".repeat(5000));
+        let long = format!("{{\"t\":\"delivered\",\"file\":\"{}\"}}", "é".repeat(40_000));
+        let refused = [
+            r#"{"t":"hello","t":"run","client":"c","session":"s","build":1}"#,
+            r#"{"t":"hello","client":"c","client":"d","session":"s","build":1}"#,
+            r#"{"t":"hello","client":"c","session":"s","build":1.0}"#,
+            r#"{"t":"hello","client":"c","session":"s","build":18446744073709551616}"#,
+            r#"{"t":"HELLO","client":"c","session":"s","build":1}"#,
+            r#"{"t":"applied","build":1,"result":"REFRESH"}"#,
+            r#"{"t":"delivered","file":"a"} trailing"#,
+            r#"[{"t":"delivered","file":"a"}]"#,
+            r#"{"t":null}"#,
+            r#"{"t":"ready","build":1}"#,
+            "\u{feff}{\"t\":\"delivered\",\"file\":\"a\"}",
+            deep.as_str(),
+            long.as_str(),
+        ];
+        for text in refused {
+            assert!(parse_client_frame(text).is_err(), "{}", text.chars().take(80).collect::<String>());
+        }
+        assert_eq!(
+            parse_client_frame(r#"{"build":1,"t":"applied","result":"css"}"#).unwrap(),
+            ClientFrame::Applied { build: 1, result: Action::Css }
+        );
+        // The file of `delivered` is a name that the server looks up among its own files; any text is only a name.
+        assert_eq!(
+            parse_client_frame(r#"{"t":"delivered","file":"../../etc/passwd"}"#).unwrap(),
+            ClientFrame::Delivered { file: "../../etc/passwd".into() }
+        );
+    }
+
+    /// The source lines of the review of Task 19: a line 0 or a line past the end gives none; a link to a directory
+    /// outside the app gives none; a path with `.` or `//` gives the file's lines; a file under `node_modules` gives
+    /// its lines (it is not hidden); a directory gives none.
+    #[test]
+    fn the_source_lines_of_the_review_are_given_or_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let app = base.join(".hidden-parent/app");
+        std::fs::create_dir_all(app.join("app")).unwrap();
+        std::fs::write(app.join("app/a.tsx"), "1\n2\n3\n4\n5\n6\n").unwrap();
+        std::fs::create_dir_all(base.join("out")).unwrap();
+        std::fs::write(base.join("out/s.ts"), "SECRET1\nSECRET2\n").unwrap();
+        std::os::unix::fs::symlink(base.join("out"), app.join("lib")).unwrap();
+        std::fs::create_dir_all(app.join("node_modules/pkg")).unwrap();
+        std::fs::write(app.join("node_modules/pkg/i.js"), "nm1\nnm2\n").unwrap();
+        let at = |file: &str, line: usize| Diagnostic::new("x", "m").in_file(file).at(line, 1);
+        let rows: [(Diagnostic, &[usize]); 9] = [
+            (at("app/a.tsx", 1), &[1, 2, 3]),
+            (at("app/a.tsx", 0), &[]),
+            (at("app/a.tsx", 6), &[4, 5, 6]),
+            (at("app/a.tsx", 99), &[]),
+            (at("lib/s.ts", 1), &[]),
+            (at("node_modules/pkg/i.js", 1), &[1, 2]),
+            (at("app/./a.tsx", 1), &[1, 2, 3]),
+            (at("app//a.tsx", 1), &[1, 2, 3]),
+            (at("app", 1), &[]),
+        ];
+        let diagnostics: Vec<Diagnostic> = rows.iter().map(|(diagnostic, _)| diagnostic.clone()).collect();
+        for ((diagnostic, expected), error) in rows.iter().zip(page_errors(&app, &diagnostics)) {
+            let lines: Vec<usize> = error.source.iter().map(|line| line.line).collect();
+            assert_eq!(lines, *expected, "{:?}:{:?}", diagnostic.file, diagnostic.line);
+        }
     }
 }

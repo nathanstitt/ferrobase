@@ -414,6 +414,46 @@ async fn a_css_file_that_is_a_link_resolves_its_imports_and_urls_from_its_target
     assert_eq!(built.file(part), [0x89, b'P', 2]);
 }
 
+/// Review of Task 19 (probe p1): an import of a CSS file through a link to it gives the same output as an import of
+/// its target. A link to a directory under `app/` is refused by the route walk (a route cannot be a link).
+#[tokio::test]
+async fn a_css_link_gives_the_output_of_its_target() {
+    let files: &[(&str, &str)] = &[
+        ("app/index.tsx", PAGE),
+        ("app/styles/main.css", "@import './part.css';\n.marker-main { background: url(./bg.png) }\n"),
+        ("app/styles/part.css", ".marker-part { color: #123456; background: url('../top.png') }\n"),
+    ];
+    let binaries: &[(&str, &[u8])] = &[("app/styles/bg.png", PNG), ("app/top.png", &[0x89, b'P', 7])];
+    let with_layout = |import: &'static str| [files, &[("app/_layout.tsx", import)][..]].concat();
+    let direct = bytes_app(&with_layout("import './styles/main.css'\n"), binaries);
+    let linked = bytes_app(&with_layout("import './main.css'\n"), binaries);
+    std::os::unix::fs::symlink(app_path(&linked).join("app/styles/main.css"), app_path(&linked).join("app/main.css")).unwrap();
+    let direct = build(&direct).await;
+    let linked = build(&linked).await;
+    assert_eq!(linked.css(), direct.css());
+    assert_eq!(linked.output.files, direct.output.files);
+    assert!(direct.css().contains(".marker-part") && direct.output.files.iter().any(|file| file.starts_with("assets/top-")));
+
+    let dir_linked = bytes_app(&with_layout("import './d/main.css'\n"), binaries);
+    std::os::unix::fs::symlink(app_path(&dir_linked).join("app/styles"), app_path(&dir_linked).join("app/d")).unwrap();
+    let error = build_error(&dir_linked).await.to_string();
+    assert!(error.contains("a route cannot be a link"), "{error}");
+}
+
+/// Review of Task 19 (probe p2): a CSS file that code imports is a link to a file outside the app: refused by the read
+/// rule, so nothing beside the target (an `@import`, a `url()`) is read.
+#[tokio::test]
+async fn a_css_link_to_a_file_outside_the_app_is_refused() {
+    for (text, beside) in [("@import './secret.css';\n.m { color: red }\n", "secret.css"), (".m { background: url(./x.png) }\n", "x.png")] {
+        let dir = app_with(&[("app/index.tsx", PAGE), ("app/_layout.tsx", "import './main.css'\n")]);
+        write(dir.path(), "outside/main.css", text);
+        write(dir.path(), &format!("outside/{beside}"), ".secret-marker { color: blue }\n");
+        std::os::unix::fs::symlink(dir.path().join("outside/main.css"), app_path(&dir).join("app/main.css")).unwrap();
+        let error = build_error(&dir).await.to_string();
+        assert!(error.contains("app/_layout.tsx imports ./main.css") && error.contains("outside the app directory"), "{error}");
+    }
+}
+
 #[tokio::test]
 async fn a_url_in_a_node_modules_package_resolves_from_its_css_file() {
     let dir = bytes_app(

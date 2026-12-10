@@ -147,7 +147,8 @@ impl Plugin for ServerPlugin {
                 if specifier.starts_with('.') {
                     let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
                     if ctx.resolve(specifier, args.importer, Some(options)).await?.is_err() {
-                        self.reads.missing_import(args.importer, specifier, &EXTENSIONS);
+                        let resolver = ctx.resolver().clone_default_resolver();
+                        self.reads.missing_import(args.importer, specifier, resolver.options());
                     }
                 }
                 return Ok(None);

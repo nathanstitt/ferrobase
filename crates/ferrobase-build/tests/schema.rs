@@ -395,14 +395,55 @@ fn relative_files(app: &Path, files: &[PathBuf]) -> Vec<String> {
         .collect()
 }
 
-/// The paths that a relative import of `specifier` from `packages/notes` would have read: the path, with each
-/// extension, and its `index` file with each extension.
+/// The paths that a relative import of `specifier` (with no extension) from `packages/notes` would have read: the
+/// path, with each extension, its `package.json`, and its `index` file with each extension.
 fn candidates(specifier: &str, extensions: &[&str]) -> Vec<String> {
     let base = format!("packages/notes/{specifier}");
-    let mut paths = vec![base.clone()];
+    let mut paths = vec![base.clone(), format!("{base}/package.json")];
     paths.extend(extensions.iter().map(|ext| format!("{base}{ext}")));
     paths.extend(extensions.iter().map(|ext| format!("{base}/index{ext}")));
     paths
+}
+
+/// Review of Task 19 (probes c1, c3, c4): the paths come from the resolver's own options: the extension aliases of
+/// Rolldown (`./h.js` is also `h.ts` and `h.tsx`), and a directory's `package.json` (its `main` too). A Create of the
+/// file that the resolver then finds builds the bundle.
+#[tokio::test]
+async fn the_paths_of_a_missing_import_follow_the_options_of_the_resolver() {
+    let app = app();
+    let package = app.path().canonicalize().unwrap().join("packages/notes");
+    write(app.path(), "packages/notes/server.ts", "import { x } from './helpers.js'\nexport default { x }\n");
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    assert!(result.is_err());
+    for path in ["helpers.js", "helpers.ts", "helpers.tsx"] {
+        assert!(files.contains(&package.join(path)), "{path}: {files:#?}");
+    }
+    write(app.path(), "packages/notes/helpers.ts", "export const x = 1\n");
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    result.unwrap();
+    assert_eq!(files, [package.join("helpers.ts"), package.join("server.ts")]);
+
+    let app = self::app();
+    let package = app.path().canonicalize().unwrap().join("packages/notes");
+    write(app.path(), "packages/notes/server.ts", "import { x } from './dir'\nexport default { x }\n");
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    assert!(result.is_err());
+    assert!(files.contains(&package.join("dir/package.json")) && files.contains(&package.join("dir/index.ts")), "{files:#?}");
+    write(app.path(), "packages/notes/dir/package.json", r#"{ "main": "main.ts" }"#);
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    assert!(result.is_err(), "the main file is missing");
+    assert!(files.contains(&package.join("dir/main.ts")), "the main of the package.json: {files:#?}");
+    write(app.path(), "packages/notes/dir/main.ts", "export const x = 1\n");
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    result.unwrap();
+    assert!(files.contains(&package.join("dir/main.ts")), "{files:#?}");
+
+    let app = self::app();
+    let package = app.path().canonicalize().unwrap().join("packages/notes");
+    write(app.path(), "packages/notes/schema.ts", "import { x } from './h.js'\nexport default x\n");
+    let (result, files) = ferrobase_build::build_schema_bundle_with_files(app.path(), "notes").await;
+    assert!(result.is_err());
+    assert!(files.contains(&package.join("h.ts")), "{files:#?}");
 }
 
 const SERVER_EXTENSIONS: [&str; 5] = [".ts", ".tsx", ".mjs", ".js", ".json"];

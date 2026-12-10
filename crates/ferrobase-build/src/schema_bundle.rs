@@ -85,10 +85,19 @@ impl Reads {
     }
 
     /// The resolver found no file for the relative import `specifier` of `importer`: each path that would have
-    /// resolved it (the path, the path with each of `extensions`, and its `index` file with each), so that a Create of
-    /// one of them builds the bundle again. Nothing for a specifier that is not relative (a package, an alias of a
-    /// tsconfig): the dev session builds again for each Create under `packages/` while the last load failed.
-    pub(crate) fn missing_import(&self, importer: Option<&str>, specifier: &str, extensions: &[&str]) {
+    /// resolved it, by the resolver's own `options` (the bundle's: [`PluginContext::resolver`]), so that a Create of
+    /// one of them builds the bundle again:
+    /// - the path, and the path with each of `extensions`;
+    /// - for a path whose extension has `extension_alias` entries (Rolldown's defaults: `.js` is also `.ts` and
+    ///   `.tsx`), the path with each alias in place of its extension;
+    /// - as a directory: its `package.json`, each file that a `main_fields` entry of that file names (with each
+    ///   extension), and each `main_files` name with each extension.
+    ///
+    /// Nothing for a specifier that is not relative (a package, an alias of a tsconfig): the dev session builds again
+    /// for each Create under `packages/` while the last load failed.
+    ///
+    /// [`PluginContext::resolver`]: rolldown::plugin::PluginContext::resolver
+    pub(crate) fn missing_import(&self, importer: Option<&str>, specifier: &str, options: &oxc_resolver::ResolveOptions) {
         let specifier = specifier.split(['?', '#']).next().unwrap_or(specifier);
         let relative = specifier.starts_with("./") || specifier.starts_with("../") || specifier == "." || specifier == "..";
         let Some(dir) = importer.map(Path::new).filter(|importer| relative && importer.is_absolute()).and_then(Path::parent) else {
@@ -100,9 +109,31 @@ impl Reads {
             text.push(ext);
             PathBuf::from(text)
         };
-        let mut paths = vec![base.clone()];
-        paths.extend(extensions.iter().map(|ext| with(&base, ext)));
-        paths.extend(extensions.iter().map(|ext| with(&base.join("index"), ext)));
+        let with_each_extension = |path: &Path| -> Vec<PathBuf> {
+            std::iter::once(path.to_path_buf()).chain(options.extensions.iter().map(|ext| with(path, ext))).collect()
+        };
+        let mut paths = with_each_extension(&base);
+        if let Some(name) = base.file_name().map(|name| name.to_string_lossy().into_owned()) {
+            for (extension, aliases) in &options.extension_alias {
+                if let Some(stem) = name.strip_suffix(extension.as_str()) {
+                    paths.extend(aliases.iter().map(|alias| base.with_file_name(format!("{stem}{alias}"))));
+                }
+            }
+        }
+        let manifest = base.join("package.json");
+        if let Ok(text) = std::fs::read_to_string(&manifest)
+            && let Ok(value) = serde_json::from_str::<serde_json::Value>(&text)
+        {
+            for field in &options.main_fields {
+                if let Some(main) = value.get(field).and_then(serde_json::Value::as_str) {
+                    paths.extend(with_each_extension(&crate::sources::normalize(&base.join(main))));
+                }
+            }
+        }
+        paths.push(manifest);
+        for main_file in &options.main_files {
+            paths.extend(with_each_extension(&base.join(main_file)).into_iter().skip(1));
+        }
         self.missing.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(paths);
     }
 }
@@ -254,7 +285,8 @@ impl Plugin for SchemaPlugin {
         };
         // A path that does not resolve is left to Rolldown, which reports it as an unresolved import.
         let Ok(resolved) = ctx.resolve(args.specifier, Some(&importer), Some(options)).await? else {
-            self.reads.missing_import(Some(&importer), args.specifier, &EXTENSIONS);
+            let resolver = ctx.resolver().clone_default_resolver();
+            self.reads.missing_import(Some(&importer), args.specifier, resolver.options());
             return Ok(None);
         };
         if !Path::new(resolved.id.as_str()).starts_with(&root) {
