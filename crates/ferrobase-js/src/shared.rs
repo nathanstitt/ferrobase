@@ -4,8 +4,7 @@
 //! A shared thread has `places` places: one call runtime each. The free places of a thread are its places less its
 //! calls and less the runtimes that the engine kept aside on it. A call takes the thread with the fewest calls that has
 //! a free place; a call that finds none waits on a `Notify` of the pool (an event, not a poll).
-#[cfg(feature = "test-support")]
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 #[cfg(feature = "test-support")]
 use std::sync::mpsc::Sender;
@@ -177,6 +176,13 @@ struct State {
     head: [usize; 2],
     /// The places that `after` runs hold.
     after: usize,
+    /// The id of the next place.
+    next_place: u64,
+    /// The places whose call has not started (no `Started` event seen yet): their slot and class.
+    unstarted: HashMap<u64, (usize, Class)>,
+    /// The places that the end of their thread counted at the head of their class (`thread_ended`): the call takes the
+    /// count over when it waits for a new place, or gives it back when it had started after all or its place drops.
+    reserved: HashSet<u64>,
     /// True after the drop of the pool.
     closed: bool,
     /// The new threads of shared slots.
@@ -216,6 +222,11 @@ struct TestRequests {
     limits_ended: u64,
     /// The names of the gates of hooks on write runtimes (`Pool::gate_hooks_for_tests`).
     hook_gates: HashSet<String>,
+    /// True when the attempt of a call stops before it handles the end of its events (its thread ended), until the
+    /// test clears it (`Pool::hold_ends_for_tests`).
+    hold_ends: bool,
+    /// The attempts that stop there now.
+    held_ends: usize,
 }
 
 /// The test counts of the shared threads (feature `test-support`).
@@ -230,6 +241,8 @@ pub struct SharedTestCounts {
     pub paced_restarts: usize,
     /// The calls put back at the head that the test holds after the drop of their place.
     pub held_requeues: usize,
+    /// The attempts that the test holds before they handle the end of their thread (`Pool::hold_ends_for_tests`).
+    pub held_ends: usize,
 }
 
 /// What a new shared thread needs.
@@ -276,6 +289,9 @@ impl Threads {
                 waiting: 0,
                 head: [0, 0],
                 after: 0,
+                next_place: 0,
+                unstarted: HashMap::new(),
+                reserved: HashSet::new(),
                 closed: false,
                 recreations: 0,
                 abandoned: 0,
@@ -352,6 +368,8 @@ impl Threads {
 /// One place on a shared thread: the right to one call runtime there. Dropping it frees the place.
 pub struct Place {
     shared: Arc<Shared>,
+    /// The id of the place in `State::unstarted` and `State::reserved`.
+    id: u64,
     slot: usize,
     class: Class,
     thread: Arc<SharedThread>,
@@ -367,6 +385,12 @@ impl Drop for Place {
             }
             if self.class == Class::After {
                 state.after = state.after.saturating_sub(1);
+            }
+            state.unstarted.remove(&self.id);
+            // A count at the head that no wait took over (the future of the call was dropped) is given back.
+            if state.reserved.remove(&self.id) {
+                let head = &mut state.head[self.class.index()];
+                *head = head.saturating_sub(1);
             }
         }
         threads.changed.notify_waiters();
@@ -463,10 +487,13 @@ async fn wait_for_place<'a>(shared: &'a Arc<Shared>, class: Class, mut waiting: 
                 if class == Class::After {
                     state.after += 1;
                 }
+                let id = state.next_place;
+                state.next_place += 1;
+                state.unstarted.insert(id, (slot, class));
                 drop(state);
                 drop(waiting);
                 shared.changes.bump();
-                return Some(Place { shared: shared.clone(), slot, class, thread });
+                return Some(Place { shared: shared.clone(), id, slot, class, thread });
             }
             if waiting.is_none() {
                 waiting = Some(Waiting::count(shared, &mut state, class, false));
@@ -488,12 +515,23 @@ async fn wait_for_place<'a>(shared: &'a Arc<Shared>, class: Class, mut waiting: 
 
 /// The thread of `slot` ended (`reason`): the pool takes it out of the slot, drops it on a helper thread, and starts
 /// a new thread in the slot. A thread that is not in the slot any more is left.
+///
+/// Under the same lock, before the slot loses its thread and before the restart, each place of the slot whose call
+/// has not started is counted at the head of its class (spec 7.5): no other call of that class can take a place, on
+/// the new thread or another one, before those calls, whichever attempt sees the end of the thread first.
 pub(crate) fn thread_ended(shared: &Arc<Shared>, slot: usize, thread: &Arc<SharedThread>, reason: &'static str) {
     let calls = {
         let mut state = shared.threads.state();
         let here = state.slots.get(slot).and_then(|entry| entry.thread.as_ref()).is_some_and(|current| Arc::ptr_eq(current, thread));
         if !here || state.closed {
             return;
+        }
+        let unstarted: Vec<(u64, Class)> =
+            state.unstarted.iter().filter(|(_, (of, _))| *of == slot).map(|(id, (_, class))| (*id, *class)).collect();
+        for (id, class) in unstarted {
+            if state.reserved.insert(id) {
+                state.head[class.index()] += 1;
+            }
         }
         let entry = &mut state.slots[slot];
         entry.thread = None;
@@ -745,9 +783,17 @@ impl Place {
                 Attempt::Ended(result) => return result,
                 Attempt::NotStarted => {
                     let class = self.class;
-                    // The call is counted at the head of its class before its place on the ended thread is freed, so
-                    // that no other caller of the class takes a place before it.
-                    let waiting = Waiting::count(&shared, &mut shared.threads.state(), class, true);
+                    // The end of the thread counted the call at the head of its class (`thread_ended`), before the
+                    // slot could restart and before its place is freed: the wait takes that count over. A call that
+                    // the end did not count (none is known) is counted here, still before the drop of its place.
+                    let waiting = {
+                        let mut state = shared.threads.state();
+                        if state.reserved.remove(&self.id) {
+                            Waiting { shared: &shared, class, head: true }
+                        } else {
+                            Waiting::count(&shared, &mut state, class, true)
+                        }
+                    };
                     drop(self);
                     let next = async {
                         #[cfg(feature = "test-support")]
@@ -798,7 +844,10 @@ impl Place {
         loop {
             tokio::select! {
                 event = events.recv() => match event {
-                    Some(CallEvent::Started) => started = true,
+                    Some(CallEvent::Started) => {
+                        started = true;
+                        self.started();
+                    }
                     Some(CallEvent::Request { request, text }) if is_primitive(&text) => {
                         // The limit of the call also ends a request that waits (for a write runtime, the writer or a
                         // read). A record write that the writer has begun is the exception: no write commits after the
@@ -836,6 +885,8 @@ impl Place {
                     }
                     None => {
                         guard.armed = false;
+                        #[cfg(feature = "test-support")]
+                        shared.threads.hold_end(&shared.changes).await;
                         thread_ended(shared, self.slot, &self.thread, "thread_ended");
                         if !started {
                             return Attempt::NotStarted;
@@ -855,6 +906,25 @@ impl Place {
                     return Attempt::Ended(Err(CallError::Timeout(TimeoutOf::Call)));
                 }
             }
+        }
+    }
+
+    /// The call of the place has started: it is no longer a call that a thread end puts back at the head. A count at the
+    /// head that the end of its thread made before this attempt saw `Started` is given back.
+    fn started(&self) {
+        let released = {
+            let mut state = self.shared.threads.state();
+            state.unstarted.remove(&self.id);
+            let released = state.reserved.remove(&self.id);
+            if released {
+                let head = &mut state.head[self.class.index()];
+                *head = head.saturating_sub(1);
+            }
+            released
+        };
+        if released {
+            self.shared.threads.changed.notify_waiters();
+            self.shared.changes.bump();
         }
     }
 
@@ -973,6 +1043,43 @@ impl Threads {
             restart_helpers: state.slots.iter().filter(|slot| slot.restarting).count(),
             paced_restarts: state.tests.parked,
             held_requeues: state.tests.held,
+            held_ends: state.tests.held_ends,
+        }
+    }
+
+    /// Sets or clears the hold of the attempts before they handle the end of their thread.
+    pub(crate) fn set_hold_ends(&self, on: bool) {
+        self.state().tests.hold_ends = on;
+        self.changed.notify_waiters();
+    }
+
+    /// Waits while the test holds the attempts before they handle the end of their thread.
+    async fn hold_end(&self, changes: &crate::queue::Changes) {
+        /// Counts a held attempt until its drop (also the drop of its future).
+        struct Held<'a>(&'a Threads, &'a crate::queue::Changes);
+        impl Drop for Held<'_> {
+            fn drop(&mut self) {
+                self.0.state().tests.held_ends -= 1;
+                self.1.bump();
+            }
+        }
+        {
+            let mut state = self.state();
+            if !state.tests.hold_ends {
+                return;
+            }
+            state.tests.held_ends += 1;
+        }
+        let _held = Held(self, changes);
+        changes.bump();
+        loop {
+            let notified = self.changed.notified();
+            let mut notified = std::pin::pin!(notified);
+            notified.as_mut().enable();
+            if !self.state().tests.hold_ends {
+                return;
+            }
+            notified.await;
         }
     }
 

@@ -416,6 +416,41 @@ fn put_back_at_the_head(
     (a, w)
 }
 
+/// Races, item 2 (spec 7.5): a call whose thread ended before it started its JS is at the head of its class from the
+/// end of its thread on, before the new thread of the slot can start and before its place is freed, also while its own
+/// attempt has not yet seen the end. The test holds A's attempt before it handles the end of its events, while X's end
+/// restarts the slot. Mutation (the old order: A is counted only when its own attempt returns `NotStarted`) → after
+/// the restart A is not counted, W takes the new thread's place, and the counts are not (1, 2).
+#[test]
+fn a_call_that_did_not_start_is_at_the_head_when_its_thread_ends() {
+    let runtime = tokio_runtime();
+    let pool = pool(PANIC_JOB, shared_settings(1, 2));
+    pool.hold_ends_for_tests(true);
+    let gate = pool.shared_gate_for_tests(0, "g");
+    let x = spawn_job(&runtime, &pool, "panic", HOUR);
+    seen(&pool, "block:g");
+    let a = spawn_job(&runtime, &pool, "wait-a", HOUR);
+    wait_for(&pool, |counts| counts.shared_calls == 2);
+    let w = spawn_job(&runtime, &pool, "wait-b", HOUR);
+    wait_for(&pool, |counts| counts.waiting_calls == 1);
+    gate.send(()).unwrap();
+    assert_eq!(job_result(&x, "X"), Err(CallError::Recreated("panic")));
+    wait_for_shared(&pool, |counts| counts.held_ends == 1);
+    wait_for(&pool, |counts| counts.shared_recreations == 1);
+    // The new thread is in the slot; A's attempt has not seen its end. A holds its old place and is at the head; W waits.
+    let counts = pool.counts();
+    assert_eq!((counts.shared_calls, counts.waiting_calls), (1, 2), "{counts:?}");
+    pool.hold_ends_for_tests(false);
+    seen(&pool, "wait:a");
+    pool.open_for_tests("a");
+    pool.open_for_tests("b");
+    assert_eq!(job_result(&a, "A"), Ok("\"a\"".to_string()));
+    assert_eq!(job_result(&w, "W"), Ok("\"b\"".to_string()));
+    let requests = pool.requests_for_tests();
+    let at = |text: &str| requests.iter().position(|seen| seen == text);
+    assert!(at("wait:a") < at("wait:b"), "W started before A: {requests:?}");
+}
+
 #[test]
 fn a_call_put_back_at_the_head_is_counted_before_its_place_is_freed() {
     let runtime = tokio_runtime();
@@ -513,6 +548,9 @@ fn a_call_that_waits_long_for_its_first_place_gets_its_full_limit() {
         .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
     pool.hold_limits_for_tests();
     let a = spawn_job(&runtime, &pool, "wait-a", HOUR);
+    // The event "A's first turn ended": a request reaches the pool only after the turn that made it ended
+    // (`engine.rs::a_request_reaches_its_caller_after_its_turn_ended`), so the clock below never moves inside a turn of
+    // A, and the watchdog cannot find a turn of A past its end (races, item 1).
     seen(&pool, "wait:a");
     let b = spawn_job(&runtime, &pool, "mark-loop", Duration::from_secs(10));
     wait_for(&pool, |counts| counts.waiting_calls == 1);

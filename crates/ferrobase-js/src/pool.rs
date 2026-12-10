@@ -521,6 +521,13 @@ impl Pool {
         self.shared.threads.set_hold_requeue(on);
     }
 
+    /// Sets or clears a hold of the attempts of the shared calls before they handle the end of their thread (the events
+    /// of the call closed): a step of a test that forces the order of a thread end and the restart of its slot.
+    #[cfg(feature = "test-support")]
+    pub fn hold_ends_for_tests(&self, on: bool) {
+        self.shared.threads.set_hold_ends(on);
+    }
+
     /// Makes the limit of each later call end only at `end_limits_for_tests`, or at `wake_limits_for_tests` when the
     /// pool's timer is past its end; not by wall time.
     #[cfg(feature = "test-support")]
