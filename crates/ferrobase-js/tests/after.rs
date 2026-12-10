@@ -120,7 +120,14 @@ fn settings() -> PoolSettings {
 }
 
 fn server(schema_json: &str, code: &str) -> Server {
-    server_with(schema_json, code, settings(), HookLimits::default())
+    server_with(schema_json, code, settings(), hour_limits())
+}
+
+/// Hook limits of one hour: the default limits (100 ms for the hooks of a record) are on the real clock, and a hook that
+/// waits at a gate of a test, or a run under the load of the other tests, must not reach them.
+fn hour_limits() -> HookLimits {
+    let hour = Duration::from_secs(3600);
+    HookLimits { record: hour, commit: hour, transaction: hour, db_transaction: hour, guard: hour, depth: HookLimits::default().depth }
 }
 
 /// A server with the pool `settings` and the hook limits `limits` for the pool and the database.
@@ -261,7 +268,7 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
 })
 ",
         settings,
-        HookLimits::default(),
+        hour_limits(),
     );
     // Each commit is seen in the counts before the next: the run of the first holds the one place, the runs of the
     // next two wait in the backlog.
@@ -306,7 +313,7 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
 })
 ",
         settings,
-        HookLimits::default(),
+        hour_limits(),
     );
     // The limit of a call ends here only when the test ends it.
     server.pool.hold_limits_for_tests();
@@ -382,7 +389,7 @@ hooks.after('notes/comments', 'delete', async ({ record }) => {
 /// commit) → each run writes at depth 0, the chain never ends, and the test fails at the hang guard of `settle`.
 #[tokio::test]
 async fn an_after_hook_that_writes_its_own_collection_stops_at_the_depth_limit() {
-    let limits = HookLimits { depth: 3, ..HookLimits::default() };
+    let limits = HookLimits { depth: 3, ..hour_limits() };
     let server = server_with(
         SCHEMA,
         "import { hooks, db, newId } from 'ferrobase:server'
@@ -463,7 +470,7 @@ hooks.after('notes/notes', 'create', async ({ record }) => { await db.create('no
 hooks.before('notes/authors', 'create', () => {})
 ",
         settings,
-        HookLimits::default(),
+        hour_limits(),
     );
     let held = [server.pool.lease().unwrap(), server.pool.lease().unwrap()];
     let dropped_on = server.pool.drop_thread_for_tests();
@@ -483,7 +490,7 @@ hooks.before('notes/authors', 'create', () => {})
 /// run's origin does not carry the chain (an empty chain) → the chains name `notes/notes` only.
 #[tokio::test]
 async fn the_chain_of_the_depth_event_is_exact_when_a_request_branches() {
-    let limits = HookLimits { depth: 2, ..HookLimits::default() };
+    let limits = HookLimits { depth: 2, ..hour_limits() };
     let owner = test_id("alice");
     let server = server_with(
         SCHEMA,
@@ -538,7 +545,7 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
 })
 ",
         settings,
-        HookLimits::default(),
+        hour_limits(),
     );
     server.write(&alice(), vec![insert_note("n1", "one", "alice")]).unwrap();
     wait_for(&server.pool, |counts| counts.after_running == 1);
@@ -611,7 +618,7 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
 })
 ",
         settings,
-        HookLimits::default(),
+        hour_limits(),
     );
     server.write(&alice(), vec![insert_note("n1", "one", "alice")]).unwrap();
     seen(&server.pool, "wait:hold");

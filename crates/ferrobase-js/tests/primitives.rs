@@ -126,7 +126,15 @@ struct Server {
     pool: Arc<Pool>,
 }
 
-/// The settings of the tests: two write runtimes, one shared thread of 4 places, a call limit of 1 h.
+/// Hook limits of one hour, for a test that is not about a hook limit: the default limits (100 ms for the hooks of a
+/// record and for the guards of an op) are on the real clock, and a test that ran under the load of the other tests of
+/// this binary reached them (races round: 8 of 100 runs of the whole binary on Linux). A test about a limit sets its own.
+fn hour_limits() -> HookLimits {
+    let hour = Duration::from_secs(3600);
+    HookLimits { record: hour, commit: hour, transaction: hour, db_transaction: hour, guard: hour, depth: HookLimits::default().depth }
+}
+
+/// The settings of the tests: two write runtimes, one shared thread of 4 places, a call limit of 1 h, guards of 1 h.
 fn settings() -> PoolSettings {
     PoolSettings {
         write_runtimes: 2,
@@ -136,12 +144,14 @@ fn settings() -> PoolSettings {
         turn_limit: Duration::from_secs(3600),
         call_limit: Duration::from_secs(3600),
         after_calls: 4,
+        guard_limits: hour_limits(),
         ..PoolSettings::default()
     }
 }
 
+/// The options of the tests: hooks of 1 h (`hour_limits`).
 fn options() -> Options {
-    Options { durability: Durability::Off, ..Options::default() }
+    Options { durability: Durability::Off, hook_limits: hour_limits(), ..Options::default() }
 }
 
 fn server(body: &str) -> Server {
@@ -459,7 +469,7 @@ jobs.define('ok', () => 'ok')
 /// its own limit (1 h), the server session stays, and the test fails at the hang guard of `wait_for`.
 #[test]
 fn the_guards_of_a_db_as_user_write_end_at_the_end_of_the_call() {
-    let limits = HookLimits { guard: Duration::from_secs(3600), transaction: Duration::from_secs(3600), ..HookLimits::default() };
+    let limits = hour_limits();
     let settings = PoolSettings { call_limit: Duration::from_millis(200), guard_limits: limits, ..settings() };
     let owner = test_id("alice");
     let server = server_with(
@@ -1154,12 +1164,7 @@ jobs.define('t', () => db.transaction(async () => 1))
 
 #[test]
 fn a_read_that_the_writer_stopped_throws_server_busy_in_the_job() {
-    let options = Options {
-        durability: Durability::Off,
-        wal_ceiling: 1024 * 1024,
-        hook_limits: HookLimits { db_transaction: Duration::from_secs(3600), ..HookLimits::default() },
-        ..Options::default()
-    };
+    let options = Options { durability: Durability::Off, wal_ceiling: 1024 * 1024, hook_limits: hour_limits(), ..Options::default() };
     let server = server_with(
         "jobs.define('read', async () => {
     __test.mark('reading')
@@ -1447,10 +1452,16 @@ fn an_endless_promise_chain_of_a_job_ends_at_a_limit() {
     assert_eq!(server_with(CHAIN, no_turn_limit, options()).run("chain", "null"), Err(CallError::Timeout(TimeoutOf::Call)));
 }
 
-/// Probe of the review: an endless promise chain in a `before` hook ends at the record limit.
+/// Probe of the review: an endless promise chain in a `before` hook ends at the record limit (the default, 100 ms: a
+/// small setting with code that never ends).
 #[test]
 fn an_endless_promise_chain_in_a_hook_ends_at_the_record_limit() {
-    let server = server("hooks.before('notes/notes', 'create', () => { const again = () => Promise.resolve().then(again); again() })\n");
+    let record = Options { hook_limits: HookLimits { record: HookLimits::default().record, ..hour_limits() }, ..options() };
+    let server = server_with(
+        "hooks.before('notes/notes', 'create', () => { const again = () => Promise.resolve().then(again); again() })\n",
+        settings(),
+        record,
+    );
     assert_eq!(
         server.write(&alice(), vec![insert(note("n1", "alice", false, "x"))]).map(|written| written.seq),
         Err(WriteError::HookTimeout { limit: ferrobase_data::Limit::Record })
