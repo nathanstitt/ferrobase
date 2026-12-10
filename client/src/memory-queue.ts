@@ -133,8 +133,14 @@ class MemoryStore implements QueueStore {
     async add(entry: NewEntry): Promise<number> {
         this.guard()
         const n = this.scope.next++
-        this.scope.entries.set(n, { ...entry, n, owner: this.owner })
+        this.scope.entries.set(n, { ...entry, n, owner: this.owner, heldFor: null })
         return n
+    }
+
+    async markHeld(n: number, heldFor: string | null): Promise<void> {
+        this.guard()
+        const entry = this.scope.entries.get(n)
+        if (entry !== undefined) entry.heldFor = heldFor
     }
 
     async markSent(ns: number[], sentUnder: number): Promise<void> {

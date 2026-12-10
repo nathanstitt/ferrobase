@@ -221,6 +221,7 @@ One entry is one `write` frame: one batch, one server transaction, all or nothin
 ### Order
 
 - **One owner.** The entries of one owner reach the server in `n` order, which is creation order. Several can be on the wire. The invariant of 2a holds unchanged: no write is on the wire while an earlier write waits to be sent again.
+- **The overtaken rule (Ruling, correction 26; the owner can veto).** The server can hold back entry w1 (`rate_limited` or a transient code) while a later entry w2 of the same owner is on the wire. w1 is overtaken when the outcome of w2 is applied (`ok`) OR unknown: the socket closes before the answer of w2, or the app or the process stops. An overtaken entry ends as a refusal with the code of its wait, and is never sent again. When w2 is not applied (a refusal, or held back too), w1 goes out again. So that a restart decides the same, the entry stores the code of its wait (`heldFor`, `markHeld`) when the server holds it back with a later entry on the wire; the mark is cleared before w1 goes out again. A loaded or adopted entry with the mark ends as overtaken. The refusal of an overtaken entry is stored before the later entry leaves the store.
 - **Across collections.** The order is over all collections: the queue is one list for each connection. An insert into `authors` and a later insert into `notes` that names the author arrive in that order.
 - **Across owners** (decision 33): the entries of all owners reach the server in `n` order as far as one tab can see them. Before a tab sends an entry, no entry of another owner with a smaller `n` is in the store: each such entry was sent and removed by its owner, or this tab adopted it and sent it first. Each tab has its own socket, as today. At a cold start one owner takes all entries and sends them in `n` order.
 - **A refusal does not stop the queue.** The entries after a refused entry are sent. Each one is decided by the server on its own. An update of a row whose insert was refused gets `not_found`.
@@ -252,7 +253,8 @@ interface QueueStorage {
     open(scope: { server: string; user: string }, owner: string): Promise<QueueStore>
 }
 interface NewEntry { key: string; ops: string; mutations: string; createdAt: number; sentUnder: number | null; bytes: number }
-interface StoredEntry extends NewEntry { n: number; owner: string }
+/** `heldFor`: null, or the code of a wait that the server gave the entry while a later entry was on the wire (section 7, the overtaken rule). */
+interface StoredEntry extends NewEntry { n: number; owner: string; heldFor: string | null }
 interface StoredLimits { maxFrameBytes: number; writeKeyRetentionSeconds: number }
 interface QueueNotice { code: 'queue_unavailable' | 'queue_format' | 'queue_purged'; entries: number }
 interface QueueStore {
@@ -265,6 +267,8 @@ interface QueueStore {
     /** Resolves with `n` when the entry is on the storage medium. */
     add(entry: NewEntry): Promise<number>
     markSent(ns: number[], sentUnder: number): Promise<void>
+    /** Stores `heldFor` of the entry `n` (null clears it). */
+    markHeld(n: number, heldFor: string | null): Promise<void>
     /**
      * The order over owners (section 10, decision 33): resolves when the store holds no entry of a LIVING other owner
      * with a number below `n`. It makes a new lock request for each other owner of such entries; when it gets the lock
@@ -649,3 +653,10 @@ Decisions 24 and 28 to 32 are rulings: the owner can veto each one.
 | # | Where | Correction | Reason |
 |---|---|---|---|
 | 25 | Sections 9 and 13 | A queued write that gets `rate_limited` again and again waits 1 s, doubled for each answer in a row, at most 30 s, and shows `stalled` after 3 such answers in a row; another answer starts the count again | With the rule of 2a (again after 1 s, no count) a server that never takes the write leaves it waiting with no sign for the app, and sends it every second |
+
+### Corrections made after the group review of Tasks 11 to 14 (2026-12-10, rulings: the owner can veto)
+
+| # | Where | Correction | Reason |
+|---|---|---|---|
+| 26 | Sections 7 and 8 | The overtaken rule covers a later entry whose outcome is unknown (a socket close, a stop), not only one that is applied. The entry stores the mark `heldFor` (`QueueStore.markHeld`), so that a restart refuses it too | Held-back w1 and w2 on the wire, the socket closes: the next socket sent w1 before w2, and the server could have applied w2 on the old socket (probe P1) |
+| 27 | Sections 7 and 11 | `sentUnder` is stored only for an entry that goes on the wire: an entry that waits behind a held-back write gets none at its add, and a pass marks only the entries that it sends | An entry stored behind a held-back write and never sent ended as `unknown_outcome` after the retention (probe P5) |

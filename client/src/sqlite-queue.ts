@@ -52,7 +52,7 @@ const scopeName = (format: number, id: number) => `ferrobase-queue-v${format}-${
 const SCOPE_SETUP = [
     'PRAGMA journal_mode = WAL',
     'PRAGMA synchronous = FULL',
-    'CREATE TABLE IF NOT EXISTS entries (n INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, key TEXT NOT NULL UNIQUE, ops TEXT NOT NULL, mutations TEXT NOT NULL, created_at INTEGER NOT NULL, sent_under INTEGER, bytes INTEGER NOT NULL)',
+    'CREATE TABLE IF NOT EXISTS entries (n INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT NOT NULL, key TEXT NOT NULL UNIQUE, ops TEXT NOT NULL, mutations TEXT NOT NULL, created_at INTEGER NOT NULL, sent_under INTEGER, bytes INTEGER NOT NULL, held_for TEXT)',
     'CREATE TABLE IF NOT EXISTS refused (seq INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE, ops TEXT NOT NULL, code TEXT NOT NULL, message TEXT NOT NULL, created_at INTEGER NOT NULL, refused_at INTEGER NOT NULL)',
     'CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
 ]
@@ -76,7 +76,7 @@ function heldError(location: string, detail?: string): Error {
     return new Error(`another queue storage holds the files of this directory${why}; use one storage object for ${location}, in one process`)
 }
 
-const ENTRY_COLUMNS = 'n, owner, key, ops, mutations, created_at, sent_under, bytes'
+const ENTRY_COLUMNS = 'n, owner, key, ops, mutations, created_at, sent_under, bytes, held_for'
 const REFUSED_COLUMNS = 'seq, key, ops, code, message, created_at, refused_at'
 
 function text(value: SqlValue | undefined, column: string): string {
@@ -99,6 +99,7 @@ function toEntry(row: Record<string, SqlValue>): StoredEntry {
         bytes: number(row.bytes, 'bytes'),
         n: number(row.n, 'n'),
         owner: text(row.owner, 'owner'),
+        heldFor: row.held_for === null ? null : text(row.held_for, 'held_for'),
     }
 }
 
@@ -186,34 +187,45 @@ class SqlStorage implements QueueStorage {
 
     open(scope: QueueScope, owner: string): Promise<QueueStore> {
         return this.serial(async () => {
-            const notices: QueueNotice[] = []
-            const index = this.index ?? (await this.start(notices))
-            const others = await index.run('SELECT id FROM scopes WHERE server = ? AND user <> ?', [scope.server, scope.user])
-            for (const row of others.rows) {
-                const id = number(row.id, 'id')
-                const state = this.scopes.get(id)
-                if (state !== undefined && state.open.size > 0) continue
-                if (state !== undefined) await this.drop(state)
-                const file = scopeName(this.format, id)
-                const db = await this.driver.open(file)
-                const count = await countEntries(db)
-                await db.close()
-                await this.driver.delete(file)
-                await index.run('DELETE FROM scopes WHERE id = ?', [id])
-                if (count > 0) notices.push({ code: 'queue_purged', entries: count })
+            try {
+                return await this.openStore(scope, owner)
+            } catch (error) {
+                // A failed open leaves no store: with no other open store the object lets the directory go (the
+                // exclusive index file and the claim), as a close would.
+                await this.releaseIfIdle().catch(() => undefined)
+                throw error
             }
-            const found = await index.run('SELECT id FROM scopes WHERE server = ? AND user = ?', [scope.server, scope.user])
-            const known = found.rows[0]?.id
-            const id =
-                known === undefined
-                    ? ((await index.run('INSERT INTO scopes (server, user) VALUES (?, ?)', [scope.server, scope.user])).insertId ?? -1)
-                    : number(known, 'id')
-            if (id < 0) throw new Error('the queue index gave no scope number')
-            const state = this.scopes.get(id) ?? (await this.openScope(id))
-            const store = new SqlStore(this, state, owner, notices)
-            state.open.set(owner, store)
-            return store
         })
+    }
+
+    private async openStore(scope: QueueScope, owner: string): Promise<QueueStore> {
+        const notices: QueueNotice[] = []
+        const index = this.index ?? (await this.start(notices))
+        const others = await index.run('SELECT id FROM scopes WHERE server = ? AND user <> ?', [scope.server, scope.user])
+        for (const row of others.rows) {
+            const id = number(row.id, 'id')
+            const state = this.scopes.get(id)
+            if (state !== undefined && state.open.size > 0) continue
+            if (state !== undefined) await this.drop(state)
+            const file = scopeName(this.format, id)
+            const db = await this.driver.open(file)
+            const count = await countEntries(db)
+            await db.close()
+            await this.driver.delete(file)
+            await index.run('DELETE FROM scopes WHERE id = ?', [id])
+            if (count > 0) notices.push({ code: 'queue_purged', entries: count })
+        }
+        const found = await index.run('SELECT id FROM scopes WHERE server = ? AND user = ?', [scope.server, scope.user])
+        const known = found.rows[0]?.id
+        const id =
+            known === undefined
+                ? ((await index.run('INSERT INTO scopes (server, user) VALUES (?, ?)', [scope.server, scope.user])).insertId ?? -1)
+                : number(known, 'id')
+        if (id < 0) throw new Error('the queue index gave no scope number')
+        const state = this.scopes.get(id) ?? (await this.openScope(id))
+        const store = new SqlStore(this, state, owner, notices)
+        state.open.set(owner, store)
+        return store
     }
 
     /**
@@ -233,7 +245,7 @@ class SqlStorage implements QueueStorage {
             opened = await this.driver.open(indexName(this.format))
             for (const statement of INDEX_SETUP) await opened.run(statement)
         } catch (error) {
-            if (claims.get(location) === this) claims.delete(location)
+            // The claim goes with the failed open (`open` lets the directory go).
             await opened?.close().catch(() => undefined)
             const detail = error instanceof Error ? error.message : String(error)
             // A lock of SQLite: another process holds the index file.
@@ -414,6 +426,14 @@ class SqlStore implements QueueStore {
         return this.step(async (db) => {
             await db.transaction(async (tx) => {
                 for (const n of ns) await tx.run('UPDATE entries SET sent_under = ? WHERE n = ? AND sent_under IS NULL', [sentUnder, n])
+            })
+        })
+    }
+
+    markHeld(n: number, heldFor: string | null): Promise<void> {
+        return this.step(async (db) => {
+            await db.transaction(async (tx) => {
+                await tx.run('UPDATE entries SET held_for = ? WHERE n = ?', [heldFor, n])
             })
         })
     }

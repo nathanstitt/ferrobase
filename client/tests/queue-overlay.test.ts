@@ -11,7 +11,7 @@ import { writeMutations } from '../src/collection.ts'
 import { type Connection, connect, createFerrobaseCollection, type Row } from '../src/index.ts'
 import { memoryQueue } from '../src/memory-queue.ts'
 import { MAX_QUEUE_BYTES, transientDelay, type WriteQueue } from '../src/queue.ts'
-import type { QueueStorage } from '../src/queue-storage.ts'
+import type { QueueStorage, QueueStore } from '../src/queue-storage.ts'
 import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
 import { faulty } from './faulty-storage.ts'
 import { mounted, testId, untilChanged } from './helpers.ts'
@@ -197,8 +197,7 @@ function heldAdds(inner: QueueStorage) {
     const storage: QueueStorage = {
         async open(scope, owner) {
             const store = await inner.open(scope, owner)
-            return {
-                ...store,
+            const wrapped: QueueStore = {
                 get mode() {
                     return store.mode
                 },
@@ -208,6 +207,7 @@ function heldAdds(inner: QueueStorage) {
                 durable: () => store.durable(),
                 load: () => store.load(),
                 markSent: (ns, sentUnder) => store.markSent(ns, sentUnder),
+                markHeld: (n, heldFor) => store.markHeld(n, heldFor),
                 clearOlder: (n, adopted) => store.clearOlder(n, adopted),
                 settle: (n, refused) => store.settle(n, refused),
                 dismiss: (key) => store.dismiss(key),
@@ -229,6 +229,7 @@ function heldAdds(inner: QueueStorage) {
                     return n
                 },
             }
+            return wrapped
         },
         close: () => inner.close(),
     }

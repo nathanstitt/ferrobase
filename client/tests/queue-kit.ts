@@ -106,6 +106,7 @@ export function observed(storage: QueueStorage) {
                 marked.push({ ns: [...ns], sentUnder })
                 return store.markSent(ns, sentUnder)
             }),
+            markHeld: op('markHeld', (n: number, heldFor: string | null) => store.markHeld(n, heldFor)),
             clearOlder: op('clearOlder', (n: number, adopted: (entries: StoredEntry[]) => void) => store.clearOlder(n, adopted)),
             settle: op('settle', (n: number, refused: RefusedWrite | null) => store.settle(n, refused)),
             dismiss: op('dismiss', (key: string) => store.dismiss(key)),
@@ -144,6 +145,7 @@ export function counterStorage(): QueueStorage {
         load: async () => ({ entries: [], refused: [], limits: null }),
         add: async () => next++,
         markSent: async () => {},
+        markHeld: async () => {},
         clearOlder: async () => {},
         settle: async () => [],
         dismiss: async () => {},

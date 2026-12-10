@@ -42,6 +42,7 @@ function harness(storage: QueueStorage, owner = 'me'): Harness {
     const core = createQueue({ storage, scope, owner, now: () => clock.now, report: (error) => reports.push(error) })
     const hooks: QueueHooks = {
         onWire: () => state.onWire,
+        withhold: () => () => undefined,
         drop: (key, error) => dropped.push({ key, code: error.code }),
         settled: () => state.settled,
     }
@@ -106,6 +107,7 @@ function stubStorage(notices: QueueNotice[], mode: 'persistent' | 'memory', dura
                 load: () => store.load(),
                 add: (entry) => store.add(entry),
                 markSent: (ns, sentUnder) => store.markSent(ns, sentUnder),
+                markHeld: (n, heldFor) => store.markHeld(n, heldFor),
                 clearOlder: (n, adopted) => store.clearOlder(n, adopted),
                 settle: (n, refused) => store.settle(n, refused),
                 dismiss: (key) => store.dismiss(key),
@@ -295,15 +297,21 @@ describe('the core', () => {
         expect(await core.api.refused()).toEqual([expected])
     })
 
-    it('a failed settle is reported one time as queue_storage and does not reject', async () => {
-        const { storage, faults } = faulty(memoryQueue())
+    it('a failed settle is reported one time as queue_storage, does not reject, and takes the entry out of the status (the store keeps it)', async () => {
+        const inner = memoryQueue()
+        const { storage, faults } = faulty(inner)
         const { core, reports } = harness(storage)
         await core.start()
         const entry = await storedEntry(core, 'k1')
         faults.failing.add('settle')
         await core.settle(entry, null)
         expect(reports.map((each) => each.code)).toEqual(['queue_storage'])
-        expect(core.api.status().entries).toBe(1)
+        expect(core.api.status().entries).toBe(0)
+        await core.api.whenIdle()
+        faults.kill()
+        const probe = await inner.open(scope, 'probe')
+        expect((await probe.load()).entries.map((each) => each.key)).toEqual(['k1'])
+        probe.close()
     })
 
     it('refused() called before the load ended gives the stored refused writes, not an empty list', async () => {

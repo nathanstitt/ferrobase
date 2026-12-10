@@ -40,6 +40,12 @@ export interface NewEntry {
 export interface StoredEntry extends NewEntry {
     n: number
     owner: string
+    /**
+     * Null, or the code of a wait (`rate_limited` or a transient code) that the server gave this entry while a later
+     * entry of the same owner was on the wire with no answer: the later one may be applied, so after a restart this
+     * entry ends as overtaken with that code (spec section 7, the overtaken rule; `markHeld`). `add` stores null.
+     */
+    heldFor: string | null
 }
 
 export interface StoredLimits {
@@ -81,6 +87,8 @@ export interface QueueStore {
     load(): Promise<{ entries: StoredEntry[]; refused: RefusedWrite[]; limits: StoredLimits | null }>
     add(entry: NewEntry): Promise<number>
     markSent(ns: number[], sentUnder: number): Promise<void>
+    /** Stores `heldFor` of the entry `n` (null clears it). A number that is gone is nothing. */
+    markHeld(n: number, heldFor: string | null): Promise<void>
     /**
      * The order over owners (spec decision 33, corrections 21 to 23). Resolves when the scope holds no entry of a LIVING
      * other owner with a number below `n`. For each other owner of such entries that is not living (web: a NEW Web Lock

@@ -40,8 +40,8 @@ function entry(key: string): NewEntry {
 }
 
 describe('the contract, SQLite', () => {
-    it('the suite has 26 cases', () => {
-        expect(CONTRACT).toHaveLength(26)
+    it('the suite has 27 cases', () => {
+        expect(CONTRACT).toHaveLength(27)
     })
 
     for (const contractCase of CONTRACT) {
@@ -213,6 +213,43 @@ describe('the SQL adapter', () => {
         const store = await sqlQueue(nodeSqliteDriver(directory)).open(scope, 'a')
         expect((await store.load()).entries.map((each) => [each.key, each.owner])).toEqual([['held', 'a']])
         store.close()
+    })
+
+    it('an open that fails after the start lets the directory go: the index file is free for another connection', async () => {
+        const directory = newDirectory()
+        const inner = nodeSqliteDriver(directory)
+        let failScope = true
+        // A driver whose first open of a scope file fails (after the index file was opened in exclusive mode).
+        const driver: SqlDriver = {
+            location: inner.location,
+            open: (name) => {
+                if (failScope && name.startsWith('ferrobase-queue-v1-') && !name.includes('index')) {
+                    failScope = false
+                    return Promise.reject(new Error('disk I/O error'))
+                }
+                return inner.open(name)
+            },
+            delete: (name) => inner.delete(name),
+        }
+        const storage = sqlQueue(driver)
+        await expect(storage.open(scope, 'a')).rejects.toThrow('disk I/O error')
+        // Another connection to the index file (another process would use one): it gets the write lock.
+        const other = new DatabaseSync(join(directory, 'ferrobase-queue-v1-index.sqlite'))
+        try {
+            expect(() => other.exec('BEGIN EXCLUSIVE; COMMIT')).not.toThrow()
+        } finally {
+            other.close()
+        }
+        // The positive control: the object opens again, and holds the file then.
+        const store = await storage.open(scope, 'a')
+        const blocked = new DatabaseSync(join(directory, 'ferrobase-queue-v1-index.sqlite'), { timeout: 0 })
+        try {
+            expect(() => blocked.exec('BEGIN EXCLUSIVE; COMMIT')).toThrow(/locked/)
+        } finally {
+            blocked.close()
+        }
+        store.close()
+        await storage.close()
     })
 
     it('a statement that fails rejects the method and leaves the store as it was', async () => {

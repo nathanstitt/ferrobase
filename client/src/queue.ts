@@ -51,6 +51,8 @@ export interface QueueEntry {
     /** Null until the store gave the number. */
     n: number | null
     sentUnder: number | null
+    /** The stored mark of the overtaken rule (`StoredEntry.heldFor`, `QueueCore.markHeld`). */
+    heldFor: string | null
 }
 
 export type AnswerKind = 'refusal' | 'transient' | 'rate'
@@ -83,6 +85,11 @@ export interface QueueDeps {
 export interface QueueHooks {
     /** True when the write of `key` is on the current socket with no answer. */
     onWire(key: string): boolean
+    /**
+     * A discard of `key` starts its storage step: the write must not go out from now (a retry, the send queue, a drain).
+     * The result gives it back (a failed discard).
+     */
+    withhold(key: string): () => void
     /** Ends the write of `key` in the connection: its promise rejects with `error`. */
     drop(key: string, error: FerrobaseError): void
     /** True when no write of the queue waits for its settlement. */
@@ -103,6 +110,8 @@ export interface QueueCore {
     /** Stores the entry. Rejects with `queue_storage` (the entry then leaves the status). */
     store(entry: QueueEntry, sentUnder: number | null): Promise<void>
     markSent(entries: readonly QueueEntry[], sentUnder: number): Promise<void>
+    /** Stores the mark of the overtaken rule of the entry (`StoredEntry.heldFor`; null clears it). Rejects with `queue_storage` (reported one time). */
+    markHeld(entry: QueueEntry, heldFor: string | null): Promise<void>
     /**
      * The order over owners (spec decision 33, corrections 21 and 22): `store.clearOlder(entry.n, ...)`, outside the
      * chain (it can wait long, and the owner's own `settle` calls must go on). Each time the store adopts entries below
@@ -112,7 +121,7 @@ export interface QueueCore {
      * left. Rejects with `queue_storage` when the store fails (reported one time).
      */
     clearOlder(entry: QueueEntry, adopted: (entries: QueueEntry[]) => void): Promise<void>
-    /** Removes the entry from the store; with `refusal`, adds the refused write and calls `onRefused` after the store has it, then `onRefusedDropped` for each write that the store deleted. Never rejects: a failure is reported one time as `queue_storage`. */
+    /** Removes the entry from the store; with `refusal`, adds the refused write and calls `onRefused` after the store has it, then `onRefusedDropped` for each write that the store deleted. Never rejects: a failure is reported one time as `queue_storage`, and the entry leaves the status (the store keeps it for the next start). */
     settle(entry: QueueEntry, refusal: { code: string; message: string } | null): Promise<void>
     /** Stores the limits of a `ready` when they differ from the stored ones. */
     limitsFromReady(limits: StoredLimits): void
@@ -124,10 +133,13 @@ export interface QueueCore {
     track(transaction: object, answered: Promise<void>): void
     /** An overlay of the queue is on the screen until the returned function runs (a second call of it does nothing): `whenIdle` waits for it. */
     shown(): () => void
-    /** Deletes the store, after the storage operations that wait. */
+    /**
+     * Deletes the store, after the load and the storage operations that wait. After `close` (or with no store) it opens
+     * the scope again to delete it. Rejects when the open or the delete fails.
+     */
     signOut(): Promise<void>
-    /** Ends the owner, after the storage operations that wait. */
-    close(): void
+    /** Ends the owner, after the storage operations that wait; resolves then. */
+    close(): Promise<void>
 }
 
 const NOTICE_MESSAGES = {
@@ -241,7 +253,7 @@ export function createQueue(deps: QueueDeps): QueueCore {
             } catch {
                 unreadable += 1
             }
-            const entry: QueueEntry = { key: each.key, ops: each.ops, mutations, createdAt: each.createdAt, bytes: each.bytes, n: each.n, sentUnder: each.sentUnder }
+            const entry: QueueEntry = { key: each.key, ops: each.ops, mutations, createdAt: each.createdAt, bytes: each.bytes, n: each.n, sentUnder: each.sentUnder, heldFor: each.heldFor }
             texts.set(entry, each.mutations)
             return entry
         })
@@ -299,16 +311,23 @@ export function createQueue(deps: QueueDeps): QueueCore {
             const entry = find(key)
             if (entry === undefined) return
             if (hooks?.onWire(key)) throw new FerrobaseError('discard_refused', 'The write is on the wire; wait for the answer of the server')
-            await serial(async () => {
-                const n = entry.n
-                if (store !== null && n !== null) {
-                    try {
-                        await store.settle(n, null)
-                    } catch (error) {
-                        throw storageError('discard a write', error)
+            // From the check on, the write does not go out: else the server could apply it while the app reads `discarded`.
+            const giveBack = hooks?.withhold(key) ?? (() => undefined)
+            try {
+                await serial(async () => {
+                    const n = entry.n
+                    if (store !== null && n !== null) {
+                        try {
+                            await store.settle(n, null)
+                        } catch (error) {
+                            throw storageError('discard a write', error)
+                        }
                     }
-                }
-            })
+                })
+            } catch (error) {
+                giveBack()
+                throw error
+            }
             uncount(entry)
             hooks?.drop(key, new FerrobaseError('discarded', 'The app discarded this write before the server took it'))
         },
@@ -389,7 +408,7 @@ export function createQueue(deps: QueueDeps): QueueCore {
         },
         create(key, ops, mutations) {
             const text = JSON.stringify(mutations)
-            const entry: QueueEntry = { key, ops, mutations, createdAt: now(), bytes: ops.length + text.length, n: null, sentUnder: null }
+            const entry: QueueEntry = { key, ops, mutations, createdAt: now(), bytes: ops.length + text.length, n: null, sentUnder: null, heldFor: null }
             texts.set(entry, text)
             count(entry)
             return entry
@@ -462,6 +481,9 @@ export function createQueue(deps: QueueDeps): QueueCore {
                 })
             } catch (error) {
                 report(storageError('remove a settled write', error))
+                // The connection holds the write no longer: it leaves the status, so that `whenIdle` can resolve. The
+                // store keeps the entry, and the next start loads it again.
+                uncount(entry)
                 return
             }
             uncount(entry)
@@ -503,15 +525,34 @@ export function createQueue(deps: QueueDeps): QueueCore {
                 checkIdle()
             }
         },
+        async markHeld(entry, heldFor) {
+            const target = store
+            try {
+                await serial(async () => {
+                    const n = entry.n
+                    if (target === null || n === null) throw new Error('the store is not open')
+                    await target.markHeld(n, heldFor)
+                    entry.heldFor = heldFor
+                })
+            } catch (error) {
+                const failure = storageError('store the wait of a write', error)
+                report(failure)
+                throw failure
+            }
+        },
         signOut() {
-            return serial(async () => {
-                const target = store
-                store = null
-                if (target !== null) await target.destroy()
-            })
+            // After the load: a destroy before it would make the load fail (a false report).
+            return started.then(() =>
+                serial(async () => {
+                    // A store that `close` ended (or never opened) is opened again, so that the sign-out deletes the scope.
+                    const target = store ?? (await storage.open(scope, owner))
+                    store = null
+                    await target.destroy()
+                })
+            )
         },
         close() {
-            serial(async () => {
+            return serial(async () => {
                 store?.close()
                 store = null
             }).catch(() => undefined)

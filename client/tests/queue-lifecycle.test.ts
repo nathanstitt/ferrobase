@@ -53,6 +53,7 @@ function unavailableStorage(): QueueStorage {
                 load: () => store.load(),
                 add: (entry) => store.add(entry),
                 markSent: (ns, sentUnder) => store.markSent(ns, sentUnder),
+                markHeld: (n, heldFor) => store.markHeld(n, heldFor),
                 clearOlder: (n, adopted) => store.clearOlder(n, adopted),
                 settle: (n, refused) => store.settle(n, refused),
                 dismiss: (key) => store.dismiss(key),
@@ -470,12 +471,13 @@ describe('several connections on one storage', () => {
         await untilEntries(b.queue, 3)
         const socket = online(b.sockets[0])
         const order = [d1.key, b2.key, d3.key]
-        for (const [index, key] of order.entries()) {
-            const frame = await socket.sentFrame(withKey(key))
-            // Each one goes out only after the answer of the one before.
-            expect(keysOn(socket)).toEqual(order.slice(0, index + 1))
-            answer(socket, frame, index + 1)
-        }
+        // The frames go out in `n` order: d3 of the dead connection after the newer b2. (The order checks of the three
+        // start in one pass, so the three can be on the wire together; the old form of this test waited for the answer
+        // of each one, which only the timing of the checks gave.)
+        const frames: Record<string, unknown>[] = []
+        for (const key of order) frames.push(await socket.sentFrame(withKey(key)))
+        expect(keysOn(socket)).toEqual(order)
+        for (const [index, frame] of frames.entries()) answer(socket, frame, index + 1)
     })
 
     it('an entry that two connections hold is sent with one key', async () => {

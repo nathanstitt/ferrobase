@@ -140,6 +140,7 @@ function numberOf(record: Record<string, unknown>, name: string): number {
 function toEntry(value: unknown): StoredEntry {
     const record = asRecord(value)
     const sentUnder = field(record, 'sentUnder')
+    const heldFor = field(record, 'heldFor')
     return {
         key: textOf(record, 'key'),
         ops: textOf(record, 'ops'),
@@ -149,6 +150,7 @@ function toEntry(value: unknown): StoredEntry {
         bytes: numberOf(record, 'bytes'),
         n: numberOf(record, 'n'),
         owner: textOf(record, 'owner'),
+        heldFor: heldFor === null ? null : textOf(record, 'heldFor'),
     }
 }
 
@@ -415,6 +417,7 @@ class IdbStore implements QueueStore {
             createdAt: entry.createdAt,
             sentUnder: entry.sentUnder,
             bytes: entry.bytes,
+            heldFor: null,
         }
         const key = await inTransaction(this.db, ['entries'], 'readwrite', (tx) => request(tx.objectStore('entries').add(record)))
         if (typeof key !== 'number') throw new Error('the queue store gave no number for an entry')
@@ -431,6 +434,15 @@ class IdbStore implements QueueStore {
                 const record = asRecord(found)
                 if (field(record, 'sentUnder') === null) store.put({ ...record, sentUnder })
             }
+        })
+    }
+
+    async markHeld(n: number, heldFor: string | null): Promise<void> {
+        this.guard()
+        await inTransaction(this.db, ['entries'], 'readwrite', async (tx) => {
+            const store = tx.objectStore('entries')
+            const found: unknown = await request(store.get(n))
+            if (found !== undefined) store.put({ ...asRecord(found), heldFor })
         })
     }
 
@@ -463,6 +475,10 @@ class IdbStore implements QueueStore {
                     request(tx.objectStore('entries').getAll(IDBKeyRange.upperBound(waiter.n, true)))
                 )
                 const owners = new Set(older.map((record) => toEntry(record).owner).filter((owner) => owner !== this.owner))
+                // An owner that holds no older entry now is no longer asked for: its renewals end (`renew` checks `asked`).
+                for (const owner of [...waiter.asked]) {
+                    if (!owners.has(owner)) waiter.asked.delete(owner)
+                }
                 if (owners.size === 0) {
                     this.waiters.delete(waiter)
                     waiter.resolve()
@@ -585,6 +601,9 @@ class Unavailable implements QueueStore {
     }
     markSent(ns: number[], sentUnder: number) {
         return this.inner.markSent(ns, sentUnder)
+    }
+    markHeld(n: number, heldFor: string | null) {
+        return this.inner.markHeld(n, heldFor)
     }
     clearOlder(n: number, adopted: (entries: StoredEntry[]) => void) {
         return this.inner.clearOlder(n, adopted)

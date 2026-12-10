@@ -330,6 +330,104 @@ test('a request of clearOlder takes the place of the request for that owner, and
     expect(await taken).toEqual(['k3'])
 })
 
+// The renewal of a lock request for an owner whose page went into the back/forward cache (`hidden` with `persisted`):
+// the tests post that message themselves (as the owner's page does at `pagehide`), so they run in every engine, and
+// the time of the renewals is Playwright's fake clock. Each stop path ends the renewals: the page came back (`shown`),
+// no call waits for that owner, the store closed, and the owner no longer holds an entry older than the call.
+test.describe('the renewal of a request for the lock of an owner in the back/forward cache', () => {
+    const requestCount = (page: Page, name: string) => page.evaluate((lock) => ferrobaseQueue.requestCount(lock), name)
+    const untilRequests = (page: Page, name: string, count: number) => page.evaluate(([lock, n]) => ferrobaseQueue.untilRequests(lock, n), [name, count] as const)
+    const tell = (page: Page, server: string, type: 'hidden' | 'shown', owner: string) =>
+        page.evaluate(([s, t, o]) => ferrobaseQueue.tellOwner(s, 'alice', t, o), [server, type, owner] as const)
+    const pendingCount = (page: Page, name: string) => page.evaluate((lock) => ferrobaseQueue.pendingCount(lock), name)
+
+    /** Page B waits in `clearOlder` for the older entry of living page A, and A's page went into the cache (B renews). */
+    async function renewing(context: BrowserContext) {
+        await context.clock.install()
+        const s = serverOf()
+        const a = await openPage(context)
+        const b = await openPage(context, '/other')
+        await openStore(a, s, 'a')
+        await openStore(b, s, 'b')
+        const n1 = await addEntry(a, 'k1')
+        const n2 = await addEntry(b, 'k2')
+        const lock = ownerLock(s, USER, 'a')
+        const waiting = track(clearOlderOf(b, n2))
+        // B's watch of A at its open, and the NEW request of the call.
+        await untilRequests(b, lock, 2)
+        await tell(b, s, 'hidden', 'a')
+        const first = await requestCount(b, lock)
+        expect(first, 'the renewal at the hidden message').toBe(3)
+        return { s, a, b, n1, lock, waiting }
+    }
+
+    test('many renewals leave one open request for the lock of the owner', async ({ context }) => {
+        const { b, lock, waiting } = await renewing(context)
+        await context.clock.runFor(60_000)
+        expect(await requestCount(b, lock), 'renewals after 100, 500, 2000 ms, then every 5 s').toBeGreaterThanOrEqual(13)
+        expect(await pendingCount(b, lock)).toBe(1)
+        expect(waiting.settled()).toBe(false)
+    })
+
+    test('the renewals end when the page of the owner came back', async ({ context }) => {
+        const { s, b, lock, waiting } = await renewing(context)
+        await context.clock.runFor(1_000)
+        await tell(b, s, 'shown', 'a')
+        const stopped = await requestCount(b, lock)
+        await context.clock.runFor(60_000)
+        expect(await requestCount(b, lock)).toBe(stopped)
+        expect(waiting.settled()).toBe(false)
+    })
+
+    test('the renewals end when no call waits for the owner', async ({ context }) => {
+        const { a, b, n1, lock, waiting } = await renewing(context)
+        await settleEntry(a, n1)
+        expect(await waiting.promise).toEqual([])
+        const stopped = await requestCount(b, lock)
+        await context.clock.runFor(60_000)
+        expect(await requestCount(b, lock)).toBe(stopped)
+    })
+
+    test('the renewals end when the store closes', async ({ context }) => {
+        const { b, lock, waiting } = await renewing(context)
+        await closeStore(b)
+        await waiting.promise.catch(() => undefined)
+        const stopped = await requestCount(b, lock)
+        await context.clock.runFor(60_000)
+        expect(await requestCount(b, lock)).toBe(stopped)
+    })
+
+    test('the renewals for an owner end when it holds no entry older than the call any more, while the call waits for another owner', async ({ context }) => {
+        await context.clock.install()
+        const s = serverOf()
+        const a = await openPage(context)
+        const c = await openPage(context)
+        const b = await openPage(context, '/other')
+        await openStore(a, s, 'a')
+        await openStore(c, s, 'c')
+        await openStore(b, s, 'b')
+        const n1 = await addEntry(a, 'k1')
+        await addEntry(c, 'k2')
+        const n3 = await addEntry(b, 'k3')
+        const lock = ownerLock(s, USER, 'a')
+        const waiting = track(clearOlderOf(b, n3))
+        await untilRequests(b, lock, 2)
+        await tell(b, s, 'hidden', 'a')
+        expect(await requestCount(b, lock)).toBe(3)
+        // A settles its entry; B checks again (at the `settled` message) and waits only for C.
+        await b.evaluate(([server, owner]) => ferrobaseQueue.listenOwnerMessage(server, 'alice', 'settled', owner), [s, 'a'] as const)
+        await settleEntry(a, n1)
+        await b.evaluate(() => ferrobaseQueue.heardOwnerMessage())
+        // A write transaction of B starts after the read of that check (an overlapping write waits for it).
+        await addEntry(b, 'k4')
+        const stopped = await requestCount(b, lock)
+        await tell(b, s, 'hidden', 'a')
+        await context.clock.runFor(60_000)
+        expect(await requestCount(b, lock)).toBe(stopped)
+        expect(waiting.settled(), 'B still waits for the older entry of C').toBe(false)
+    })
+})
+
 test.describe('with the back/forward cache of Chromium on', () => {
     // As in locks.spec.ts: the full Chromium without --disable-back-forward-cache; it is ended with kill() (its graceful
     // close on macOS can take longer than the test).

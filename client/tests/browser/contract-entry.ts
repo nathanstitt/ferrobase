@@ -162,6 +162,86 @@ export async function pendingCount(name: string): Promise<number> {
     return (snapshot.pending ?? []).filter((each) => each.name === name).length
 }
 
+// Each lock request of the page by lock name, counted by a wrapper of `navigator.locks.request` (the renewals of the
+// IndexedDB adapter make NEW requests: the tests count them).
+const requested = new Map<string, number>()
+const requestWaiters: { name: string; count: number; resolve: (count: number) => void }[] = []
+if (typeof navigator !== 'undefined' && navigator.locks !== undefined) {
+    const locks = navigator.locks
+    const original = locks.request
+    Object.defineProperty(locks, 'request', {
+        configurable: true,
+        value(this: LockManager, ...args: unknown[]): unknown {
+            const name = args[0]
+            if (typeof name === 'string') {
+                const count = (requested.get(name) ?? 0) + 1
+                requested.set(name, count)
+                for (const waiter of [...requestWaiters]) {
+                    if (waiter.name === name && count >= waiter.count) {
+                        requestWaiters.splice(requestWaiters.indexOf(waiter), 1)
+                        waiter.resolve(count)
+                    }
+                }
+            }
+            return Reflect.apply(original, this, args)
+        },
+    })
+}
+
+/** The count of the lock requests of this page for the lock `name` so far. */
+export function requestCount(name: string): number {
+    return requested.get(name) ?? 0
+}
+
+/** Resolves when this page has made `count` lock requests for the lock `name`, with the count. */
+export function untilRequests(name: string, count: number): Promise<number> {
+    const now = requested.get(name) ?? 0
+    if (now >= count) return Promise.resolve(now)
+    return new Promise((resolve) => requestWaiters.push({ name, count, resolve }))
+}
+
+/**
+ * Posts the message of another owner's page on the channel of the scope (`hidden` with `persisted`: that page goes into
+ * the back/forward cache; `shown`: it came back), as that page would, and resolves when a channel object of this page
+ * made AFTER the store's own got it: the store's object got it before (the channel objects of one page get a message in
+ * the order in which they were made).
+ */
+export function tellOwner(server: string, user: string, type: 'hidden' | 'shown', owner: string): Promise<void> {
+    const name = `ferrobase-queue:${server}:${user}`
+    const listener = new BroadcastChannel(name)
+    const heard = new Promise<void>((resolve) => {
+        listener.onmessage = () => {
+            listener.close()
+            resolve()
+        }
+    })
+    const sender = new BroadcastChannel(name)
+    sender.postMessage(type === 'hidden' ? { type, owner, persisted: true } : { type, owner })
+    sender.close()
+    return heard
+}
+
+let ownerMessage: Promise<void> = Promise.resolve()
+
+/** Starts to listen for the message `type` of `owner` on the channel of the scope (`heardOwnerMessage` waits for it). */
+export function listenOwnerMessage(server: string, user: string, type: string, owner: string): void {
+    const listener = new BroadcastChannel(`ferrobase-queue:${server}:${user}`)
+    ownerMessage = new Promise((resolve) => {
+        listener.onmessage = (event: MessageEvent) => {
+            const data: unknown = event.data
+            if (typeof data === 'object' && data !== null && 'type' in data && 'owner' in data && data.type === type && data.owner === owner) {
+                listener.close()
+                resolve()
+            }
+        }
+    })
+}
+
+/** Resolves when the message of `listenOwnerMessage` came. */
+export function heardOwnerMessage(): Promise<void> {
+    return ownerMessage
+}
+
 export { documentState, keepOpen, keptState }
 
 export const api = {
@@ -183,6 +263,11 @@ export const api = {
     databaseNames,
     waitFree,
     pendingCount,
+    requestCount,
+    untilRequests,
+    tellOwner,
+    listenOwnerMessage,
+    heardOwnerMessage,
     documentState,
     keepOpen,
     keptState,

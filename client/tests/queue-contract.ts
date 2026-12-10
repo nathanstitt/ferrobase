@@ -162,7 +162,7 @@ export const CONTRACT: readonly ContractCase[] = [
             const n = await a.add(written)
             a.close()
             const b = await t.storage().open(scope, 'b')
-            same((await b.load()).entries, [{ ...written, n, owner: 'b' }], 'the entry after a new open')
+            same((await b.load()).entries, [{ ...written, n, owner: 'b', heldFor: null }], 'the entry after a new open')
             b.close()
         },
     },
@@ -624,6 +624,33 @@ export const CONTRACT: readonly ContractCase[] = [
             same(keysOf((await b.load()).entries), ['a1'], 'a new open after the close loads the entry of A')
             b.close()
             await storage.close()
+        },
+    },
+    {
+        name: 'markHeld stores the code of a wait with the entry, a new open loads it, null clears it, and a number that is gone is nothing',
+        async run(t) {
+            const scope = { server: t.server(), user: ALICE }
+            const a = await t.storage().open(scope, 'a')
+            const n1 = await a.add(entry('k1'))
+            const n2 = await a.add(entry('k2'))
+            const gone = await a.add(entry('k3'))
+            await a.settle(gone, null)
+            same((await a.load()).entries.map((each) => each.heldFor), [null, null], 'heldFor after add')
+            await a.markHeld(n1, 'storage')
+            await a.markHeld(n2, 'rate_limited')
+            await a.markHeld(gone, 'storage')
+            await a.markHeld(n2, null)
+            a.close()
+            const b = await t.storage().open(scope, 'b')
+            same(
+                (await b.load()).entries.map((each) => [each.key, each.heldFor]),
+                [
+                    ['k1', 'storage'],
+                    ['k2', null],
+                ],
+                'heldFor after a new open'
+            )
+            b.close()
         },
     },
 ]

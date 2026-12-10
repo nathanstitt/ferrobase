@@ -126,9 +126,13 @@ describe('a write with a queue', () => {
         const frames = writeFrames(socket)
         expect(frames.map((frame) => frame.key)).toEqual(made.map((each) => each.write.key))
         expect(frames.map((frame) => JSON.stringify(frame.ops))).toEqual(made.map((each) => JSON.stringify(each.ops)))
-        expect(watch.marked).toHaveLength(1)
-        expect(watch.marked[0]?.ns).toHaveLength(50)
-        expect(watch.marked[0]?.sentUnder).toBe(READY_TIME)
+        // Each pass marks the writes that it sends in one storage step (the group review of Tasks 11 to 14): each number
+        // one time, under this ready, and in fewer steps than writes.
+        const marked = watch.marked.flatMap((each) => each.ns)
+        expect(marked).toHaveLength(50)
+        expect(new Set(marked).size).toBe(50)
+        expect(watch.marked.every((each) => each.sentUnder === READY_TIME)).toBe(true)
+        expect(watch.marked.length).toBeLessThan(50)
     })
 
     it('the loaded entries go out before a write that the app made before the load ended', async () => {
@@ -455,8 +459,9 @@ describe('a write with a queue', () => {
 
 // One write; the storage operations of its life on a ready socket: add, clearOlder, settle (the first `ready` stores
 // its limits with `setLimits` before, and the test waits for it before `stopAt`). With no socket at the write: add, then
-// at the ready setLimits, markSent, clearOlder, settle. (The brief's table named add, settle; clearOlder, the order check
-// of spec decision 33, is a storage step too, so it has rows of its own.)
+// at the ready clearOlder (it starts at once; it is outside the chain of the store), setLimits, markSent (a pass marks
+// only the writes that it sends: after their order check, a change of the group review of Tasks 11 to 14), settle. (The brief's table named add, settle; clearOlder, the order
+// check of spec decision 33, is a storage step too, so it has rows of its own.)
 const POINTS = [
     { name: 'before the add', online: true, stop: [1, 'before'], op: 'add', reached: true, answer: false, firstSends: false, secondSends: false },
     { name: 'after the add, before the frame', online: true, stop: [1, 'after'], op: 'add', reached: true, answer: false, firstSends: false, secondSends: true },
@@ -466,9 +471,9 @@ const POINTS = [
     { name: 'after the answer, before the removal', online: true, stop: [3, 'before'], op: 'settle', reached: true, answer: true, firstSends: true, secondSends: true },
     { name: 'after the removal', online: true, stop: [3, 'after'], op: 'settle', reached: true, answer: true, firstSends: true, secondSends: false },
     { name: 'offline: after the add', online: false, stop: [1, 'after'], op: 'add', reached: true, answer: false, firstSends: false, secondSends: true },
-    { name: 'offline, then ready: before markSent', online: false, stop: [3, 'before'], op: 'markSent', reached: true, answer: false, firstSends: false, secondSends: true },
-    { name: 'offline, then ready: after markSent, before the frame', online: false, stop: [3, 'after'], op: 'markSent', reached: true, answer: false, firstSends: false, secondSends: true },
-    { name: 'offline, then ready: after the order check, before the frame', online: false, stop: [4, 'after'], op: 'clearOlder', reached: true, answer: false, firstSends: false, secondSends: true },
+    { name: 'offline, then ready: after the order check, before markSent', online: false, stop: [2, 'after'], op: 'clearOlder', reached: true, answer: false, firstSends: false, secondSends: true },
+    { name: 'offline, then ready: before markSent', online: false, stop: [4, 'before'], op: 'markSent', reached: true, answer: false, firstSends: false, secondSends: true },
+    { name: 'offline, then ready: after markSent, before the frame', online: false, stop: [4, 'after'], op: 'markSent', reached: true, answer: false, firstSends: false, secondSends: true },
 ] as const
 
 describe('crash points', () => {

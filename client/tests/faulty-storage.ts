@@ -4,7 +4,7 @@
 
 import type { NewEntry, QueueScope, QueueStorage, QueueStore, RefusedWrite, StoredEntry, StoredLimits } from '../src/queue-storage.ts'
 
-export type StorageOp = 'open' | 'load' | 'add' | 'markSent' | 'clearOlder' | 'settle' | 'dismiss' | 'setLimits' | 'destroy'
+export type StorageOp = 'open' | 'load' | 'add' | 'markSent' | 'markHeld' | 'clearOlder' | 'settle' | 'dismiss' | 'setLimits' | 'destroy'
 
 export interface Faults {
     /** The operations that started, in order. */
@@ -152,6 +152,10 @@ export function faulty(inner: QueueStorage): { storage: QueueStorage; faults: Fa
 
         markSent(ns: number[], sentUnder: number) {
             return run('markSent', () => this.inner.markSent(ns, sentUnder))
+        }
+
+        markHeld(n: number, heldFor: string | null) {
+            return run('markHeld', () => this.inner.markHeld(n, heldFor))
         }
 
         clearOlder(n: number, adopted: (entries: StoredEntry[]) => void) {
