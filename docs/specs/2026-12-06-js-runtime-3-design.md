@@ -234,7 +234,7 @@ const totals = await db.sql<{ account: string; total: number }>`
     WHERE entry IN (SELECT value FROM json_each(${entryIds})) GROUP BY account`
 ```
 
-- `sql` is a tagged template. The text parts are the SQL text; each `${value}` is a bound parameter. The function accepts only a template call (a frozen strings array with `raw`); `db.sql('…' + x)` throws. So SQL text is never built from a variable value.
+- `sql` is a tagged template. The text parts are the SQL text; each `${value}` is a bound parameter. The function accepts only a template call (a frozen strings array with `raw`); `db.sql('…' + x)` throws. This check stops a mistake, not server code that wants to get round it: server code can make a frozen array with `raw` from any text (server code is trusted, section 15.1). The guarantee is the authorizer below: whatever the text, a statement can do only what the authorizer permits. (A ruling after the review of Task 13.)
 - A value is `null`, a boolean, a number, a string, or an array or a plain object. An array or object binds as its JSON text, for `json_each`. There is no way to put a table or column name in from a value.
 - One statement for each call. The result is an array of row objects, keyed by column name; a statement that returns no rows gives `[]`.
 - Outside a transaction, a read-only statement (`sqlite3_stmt_readonly`) runs on a reader connection; another statement runs as its own write transaction. On `tx` it runs in the transaction.

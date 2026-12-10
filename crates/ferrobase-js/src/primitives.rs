@@ -21,8 +21,12 @@ use crate::{Pool, SessionFor};
 
 /// Where a call is, for the route of its requests and for the writer scope (spec 8.6). It is a state of one call.
 pub(crate) enum CallScope {
-    /// A guard: `ctx.db` reads as the caller, through the lease loop.
-    Guard,
+    /// A guard: `ctx.db` reads as the user of the write, through the lease loop. The JS half sends no user (its view
+    /// is `ctx`); each `get` and `find` of the guard takes this one, outside a transaction and inside one.
+    Guard {
+        /// The user of the write.
+        user: User,
+    },
     /// A `before` or `beforeCommit` hook: `ctx.db` goes to the lease loop, which serves it on the write's transaction.
     Hook,
     /// A call on a shared thread, outside a transaction.
@@ -285,15 +289,22 @@ pub(crate) fn hook_request(scope: &CallScope, request: &str) -> Result<TxRequest
     let refuse = |refusal: DbError| Err(error_text(&refusal));
     let name = parsed.name.as_str();
     match (scope, parsed.view, parsed.request) {
-        (CallScope::Guard | CallScope::Hook, View::Global, _) => {
+        (CallScope::Guard { .. } | CallScope::Hook, View::Global, _) => {
             refuse(unavailable(name, "db is not available in a guard or a hook: use ctx.db; the call holds the single writer"))
         }
-        (CallScope::Guard | CallScope::Hook, View::Transaction, _) => refuse(unavailable(name, "a guard or a hook has no db.transaction")),
-        (CallScope::Guard | CallScope::Hook, _, Request::Begin | Request::Commit | Request::Rollback) => {
+        (CallScope::Guard { .. } | CallScope::Hook, View::Transaction, _) => {
+            refuse(unavailable(name, "a guard or a hook has no db.transaction"))
+        }
+        (CallScope::Guard { .. } | CallScope::Hook, _, Request::Begin | Request::Commit | Request::Rollback) => {
             refuse(unavailable(name, "a guard or a hook cannot open or end a transaction"))
         }
-        (CallScope::Guard, _, Request::Data(request @ (TxRequest::Get { .. } | TxRequest::Find { .. }))) => Ok(request),
-        (CallScope::Guard, _, Request::Data(_)) => {
+        (CallScope::Guard { user }, _, Request::Data(TxRequest::Get { collection, id, .. })) => {
+            Ok(TxRequest::Get { authority: Authority::User(user.clone()), collection, id })
+        }
+        (CallScope::Guard { user }, _, Request::Data(TxRequest::Find { collection, filter, order, limit, .. })) => {
+            Ok(TxRequest::Find { authority: Authority::User(user.clone()), collection, filter, order, limit })
+        }
+        (CallScope::Guard { .. }, _, Request::Data(_)) => {
             refuse(unavailable(name, "a guard reads as the user of the write; it can only get and find"))
         }
         (CallScope::Hook, _, Request::Data(request)) => Ok(request),
@@ -324,7 +335,7 @@ async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) 
     let in_transaction = match scope {
         CallScope::InTransaction { tx } => Some(tx.clone()),
         CallScope::Outside => None,
-        CallScope::Guard | CallScope::Hook => {
+        CallScope::Guard { .. } | CallScope::Hook => {
             return TxReply::Failed(unavailable(&name, "a guard or a hook is served by its lease"));
         }
     };
@@ -363,6 +374,22 @@ fn busy(what: &str) -> DbError {
     error("server_busy", format!("no write runtime was free in time for the hooks of this {what}"))
 }
 
+/// A flag that its drop sets: the future that holds it (the request of a call) was dropped, so the call went away. The
+/// blocking task of the request reads a clone of the flag.
+struct Gone(Arc<AtomicBool>);
+
+impl Gone {
+    fn new() -> Gone {
+        Gone(Arc::new(AtomicBool::new(false)))
+    }
+}
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 /// `db.transaction` (spec 8.5, the lock order of spec 8.2): the server session first, on the blocking pool; then the
 /// command to the writer, whose "begun" the caller awaits. When the call ends first (its future is dropped), the
 /// blocking task drops the handle as soon as the writer gives it, and the writer rolls the transaction back.
@@ -377,14 +404,7 @@ async fn begin(outside: &Outside) -> Result<TxHandle, DbError> {
         Ok(session)
     })
     .await?;
-    /// Sets the flag at its drop: the caller of `begin` went away.
-    struct Gone(Arc<AtomicBool>);
-    impl Drop for Gone {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::SeqCst);
-        }
-    }
-    let gone = Gone(Arc::new(AtomicBool::new(false)));
+    let gone = Gone::new();
     let (flag, database, origin) = (gone.0.clone(), outside.database.clone(), outside.origin.clone());
     let begun = blocking(move || {
         let handle = database.transaction(origin, session).map_err(|cause| DbError::from(&cause))?;
@@ -431,7 +451,13 @@ async fn outside_request(outside: &Outside, request: TxRequest) -> TxReply {
         }
         TxRequest::Write { authority, ops } => {
             let (pool, origin, ends) = (outside.pool.clone(), outside.origin.clone(), outside.ends);
-            blocking(move || write(&pool, &database, &authority, origin, ops, ends)).await
+            // When the call ends first (its limit), this future is dropped and the flag is set: the blocking task then
+            // writes nothing, and a write that waits for the writer does not run (`Database::write_unless_gone`).
+            let gone = Gone::new();
+            let flag = gone.0.clone();
+            let written = blocking(move || write(&pool, &database, &authority, origin, ops, ends, &flag)).await;
+            drop(gone);
+            written
         }
         TxRequest::Commit | TxRequest::Rollback => Err(error("transaction_closed", "the transaction has ended")),
     };
@@ -439,7 +465,8 @@ async fn outside_request(outside: &Outside, request: TxRequest) -> TxReply {
 }
 
 /// A record write of a call outside a transaction (spec 8.4): a server session when a hook can run; with it and a
-/// user, the guards; then the write.
+/// user, the guards; then the write. When `gone` is set (the call ended), nothing is written: before the session, before
+/// the write, and in the writer's queue.
 fn write(
     pool: &Arc<Pool>,
     database: &Database,
@@ -447,7 +474,12 @@ fn write(
     origin: Origin,
     ops: Vec<Op>,
     ends: Instant,
+    gone: &Arc<AtomicBool>,
 ) -> Result<TxReply, DbError> {
+    let ended = || error("hook_timeout", "the call ended before its write ran");
+    if gone.load(Ordering::SeqCst) {
+        return Err(ended());
+    }
     let mut session = pool.server_session(SessionFor::Write(&ops), ends).map_err(|_| busy("write"))?;
     if let (Some(lease), Authority::User(user)) = (session.as_mut(), authority) {
         let ids: Vec<(CollectionName, RowId)> = ops
@@ -468,9 +500,13 @@ fn write(
             ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
         pool.guard(lease, user, &ops, &old).map_err(|cause| DbError::from(&cause))?;
     }
+    if gone.load(Ordering::SeqCst) {
+        // The session ends here, with this function.
+        return Err(ended());
+    }
     let session = session.map(|lease| -> Box<dyn HookSession> { Box::new(lease) });
     database
-        .write_keyed_with(authority, origin, None, ops, session)
+        .write_unless_gone(authority, origin, ops, session, gone.clone())
         .map(|written| TxReply::Written(written.records))
         .map_err(|cause| DbError::from(&cause))
 }

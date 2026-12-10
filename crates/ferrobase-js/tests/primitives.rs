@@ -928,9 +928,12 @@ fn a_read_that_the_writer_stopped_throws_server_busy_in_the_job() {
     let job = server.job(&runtime, "read", "null");
     seen(&server.pool, "mark:reading");
     // Each commit of 64 KiB starts a stop round once the WAL is above its ceiling; the rounds go on until the read is
-    // stopped and the job answers. The count bounds the loop: a read that is never stopped fails the test.
+    // stopped and the job answers. The count bounds the loop: a read that is never stopped fails the test. 256 commits
+    // are 16 MiB: 16 of them take the WAL above the ceiling of 1 MiB, and each 4 after that (a quarter of the ceiling)
+    // make one more round, so the read gets 60 rounds. One round while its statement runs stops it; the many rounds
+    // are for a statement that starts after the first rounds (`mark:reading` comes before the call).
     let mut answer = None;
-    for number in 0..10_000 {
+    for number in 0..256 {
         let body = "x".repeat(64 * 1024);
         server.seed(vec![Op::Insert {
             collection: authors(),
@@ -943,4 +946,133 @@ fn a_read_that_the_writer_stopped_throws_server_busy_in_the_job() {
     }
     let answer = answer.unwrap_or_else(|| within_guard(&job, "the result of the read"));
     assert_eq!(answer, Ok("\"server_busy\"".to_string()));
+}
+
+// The fixes after the review of Task 13 (F1, F2, F3), and the review's probes as tests.
+
+/// F1: a guard reads as the user of the write, outside a transaction (a write of `db.as(user)` of a job) and inside
+/// one (`tx.as(user)`): bob's private note is not in alice's read, alice's public note is.
+#[test]
+fn a_guard_reads_as_its_user_outside_and_inside_a_transaction() {
+    let server = server(
+        "hooks.guard('notes/notes', 'create', async ({ db }) => {
+    let seen
+    try { seen = String((await db.find('notes/notes')).length) } catch (e) { seen = e.code + ':' + e.message }
+    throw reject('seen', seen)
+})
+jobs.define('tx', async ({ payload }) => {
+    try { await db.transaction((tx) => tx.as(payload.user).create('notes/notes', { owner: payload.user.id, private: false, title: 't' })); return 'ran' } catch (e) { return e.code + ' ' + e.message }
+})
+jobs.define('out', async ({ payload }) => {
+    try { await db.as(payload.user).create('notes/notes', { owner: payload.user.id, private: false, title: 't' }); return 'ran' } catch (e) { return e.code + ' ' + e.message }
+})
+",
+    );
+    server.seed(vec![insert(note("n1", "alice", false, "public")), insert(note("n2", "bob", true, "private"))]);
+    let payload = format!("{{\"user\":{}}}", user_json(&alice()));
+    assert_eq!(server.run("out", &payload), Ok("\"rejected 1\"".to_string()));
+    assert_eq!(server.run("tx", &payload), Ok("\"rejected 1\"".to_string()));
+}
+
+/// F2: a record write of a job whose call ended (its limit) while the write waited for the writer is not stored, and
+/// its server session is given back. Spec 8.9: the job runs again, so a late commit would store the write twice.
+#[test]
+fn the_write_of_a_call_that_ended_while_it_waited_is_not_stored() {
+    let (n9, owner) = (test_id("n9"), test_id("alice"));
+    let settings = PoolSettings { call_limit: Duration::from_millis(30), ..settings() };
+    let server = server_with(
+        &format!(
+            "hooks.before('notes/notes', 'create', async ({{ record }}) => {{ if (record.title === 'held') await __test.wait('w') }})
+jobs.define('j', async () => {{ await db.create('notes/notes', {{ id: '{n9}', owner: '{owner}', private: false, title: 'late' }}); return 'ok' }})
+"
+        ),
+        settings,
+        options(),
+    );
+    server.pool.gate_hooks_for_tests("w");
+    let first = server.write_on_thread(&alice(), vec![insert(note("c1", "alice", false, "held"))]);
+    seen(&server.pool, "wait:w");
+    let runtime = tokio_runtime();
+    assert_eq!(within_guard(&server.job(&runtime, "j", "null"), "the end of the job"), Err(CallError::Timeout(TimeoutOf::Call)));
+    server.pool.open_for_tests("w");
+    let first = within_guard(&first, "the first client write").unwrap();
+    wait_for(&server.pool, |counts| counts.server_sessions == 0);
+    let second = server.write(&alice(), vec![insert(note("c2", "alice", false, "c2"))]).unwrap();
+    assert_eq!(second.seq, first.seq + 1, "the write of the job that ended made no commit");
+    assert_eq!(server.title("n9"), None);
+}
+
+/// F3: the check of the template of `db.sql` is not the guarantee: a forged array passes it, and the authorizer still
+/// refuses a statement that server code may not run.
+#[test]
+fn a_forged_template_of_db_sql_still_meets_the_authorizer() {
+    let server = server(
+        "jobs.define('forged', async () => {
+    const run = (text) => db.sql(Object.freeze(Object.assign([text], { raw: [text] }))).then((rows) => rows.length, (e) => e.code)
+    return [await run(\"SELECT 'forged' AS v\"), await run('DELETE FROM _writes'), await run('CREATE TABLE t (x)')]
+})
+",
+    );
+    assert_eq!(server.run("forged", "null"), Ok("[1,\"forbidden_sql\",\"forbidden_sql\"]".to_string()));
+}
+
+/// Probe of the review: an endless promise chain of a job ends at the turn limit, or at the memory limit of its call,
+/// and with no turn limit, at the limit of the call.
+#[test]
+fn an_endless_promise_chain_of_a_job_ends_at_a_limit() {
+    const CHAIN: &str = "jobs.define('chain', () => { const again = () => Promise.resolve().then(again); again(); return 1 })\n";
+    let small = PoolSettings { turn_limit: Duration::from_millis(300), call_limit: Duration::from_millis(600), ..settings() };
+    let ended = server_with(CHAIN, small, options()).run("chain", "null");
+    assert!(matches!(ended, Err(CallError::OutOfMemory | CallError::Timeout(TimeoutOf::Turn))), "{ended:?}");
+    let big = PoolSettings {
+        turn_limit: Duration::from_millis(300),
+        call_limit: Duration::from_millis(600),
+        shared_call_memory_bytes: 256 * 1024 * 1024,
+        shared_thread_memory_bytes: 1024 * 1024 * 1024,
+        ..settings()
+    };
+    assert_eq!(server_with(CHAIN, big.clone(), options()).run("chain", "null"), Err(CallError::Timeout(TimeoutOf::Turn)));
+    let no_turn_limit = PoolSettings { turn_limit: Duration::from_secs(3600), ..big };
+    assert_eq!(server_with(CHAIN, no_turn_limit, options()).run("chain", "null"), Err(CallError::Timeout(TimeoutOf::Call)));
+}
+
+/// Probe of the review: an endless promise chain in a `before` hook ends at the record limit.
+#[test]
+fn an_endless_promise_chain_in_a_hook_ends_at_the_record_limit() {
+    let server = server("hooks.before('notes/notes', 'create', () => { const again = () => Promise.resolve().then(again); again() })\n");
+    assert_eq!(
+        server.write(&alice(), vec![insert(note("n1", "alice", false, "x"))]).map(|written| written.seq),
+        Err(WriteError::HookTimeout { limit: ferrobase_data::Limit::Record })
+    );
+}
+
+/// Probe of the review: the codes and the messages of database calls that fail.
+#[test]
+fn the_codes_and_messages_of_failed_database_calls() {
+    let server = server(
+        "jobs.define('m', async () => {
+    const out = []
+    const t = (f) => f().then(() => 'ran', (e) => e.code + ' | ' + e.message)
+    out.push(await t(() => db.sql`SELEC nonsense ${1}`))
+    out.push(await t(() => db.sql`SELECT * FROM no_table`))
+    out.push(await t(() => db.sql`DELETE FROM _writes`))
+    out.push(await t(() => db.find('notes/notes', { where: { nofield: { _eq: 1 } } })))
+    out.push(await t(() => db.create('notes/notes', { title: 'x' })))
+    out.push(await t(() => db.create('notes/notes', { owner: 'o', private: false, count: 2 ** 53 + 1 })))
+    const fake = {}; fake[Symbol.for('ferrobase.filter')] = () => ({ json: { owner: { _eq: { _user: 'id' } } } })
+    out.push(await t(() => db.find('notes/notes', { where: fake })))
+    return out
+})
+",
+    );
+    let out = json(&server.run("m", "null").unwrap());
+    let codes: Vec<&str> = out.as_array().unwrap().iter().map(|line| line.as_str().unwrap().split(" | ").next().unwrap()).collect();
+    assert_eq!(
+        codes,
+        ["storage", "storage", "forbidden_sql", "invalid_expression", "invalid_row", "invalid_row", "invalid_expression"],
+        "{out}"
+    );
+    assert!(out[2].as_str().unwrap().contains("_writes"), "{out}");
+    assert!(out[4].as_str().unwrap().contains("\"owner\""), "{out}");
+    assert!(out[5].as_str().unwrap().contains("\"count\""), "{out}");
 }

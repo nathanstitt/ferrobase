@@ -374,6 +374,7 @@ const ENTRIES: &[(&str, Bound)] = &[
         Bound::Unruled("writes `_writes` only (a refusal under the user's own write key), a table of the server"),
     ),
     ("database::Database::write_as", Bound::Authority),
+    ("database::Database::write_unless_gone", Bound::Authority),
     ("database::Database::write_keyed_with", Bound::Authority),
     (
         "database::Database::sql",

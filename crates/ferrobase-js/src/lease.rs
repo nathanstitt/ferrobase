@@ -160,7 +160,11 @@ impl HookSession for Lease {
         // A panic of the transaction server (the writer catches it: it fails only its batch) must not leave the call
         // waiting in the engine with its runtime: the engine reads no deadline of a call that waits. So an unwind
         // cuts the call, and the lease forgets it, before the panic goes on.
-        let scope = if call.kind == HookKind::Guard { CallScope::Guard } else { CallScope::Hook };
+        // A guard reads as the user of its write: the scope carries that user, and each read of the guard takes it.
+        let scope = match &call.input {
+            HookInput::Guard { user, .. } => CallScope::Guard { user: user.clone() },
+            _ => CallScope::Hook,
+        };
         let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run(id, &events, tx, deadline, &scope)));
         self.active.pop();
         let waited = match waited {

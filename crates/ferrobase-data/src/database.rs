@@ -2107,6 +2107,8 @@ pub(crate) struct WriteCommand {
     /// The session of the batch; it ends (and its runtime is free) when the batch ends.
     session: Option<Box<dyn HookSession>>,
     records: bool,
+    /// Set when the caller has gone (`Database::write_unless_gone`): the writer does not run the write.
+    gone: Option<Arc<AtomicBool>>,
     span: tracing::Span,
     reply: Sender<Result<Written, WriteError>>,
 }
@@ -2466,8 +2468,15 @@ fn writer_loop(
                 let _ = write.reply.send(read_seq(&conn).map(|seq| Written { seq, records: Vec::new() }).map_err(write_storage));
             }
             WriterCommand::Write(write) => {
-                let WriteCommand { authority, origin, ops, key, mut session, records, span, reply } = *write;
+                let WriteCommand { authority, origin, ops, key, mut session, records, gone, span, reply } = *write;
                 let _entered = span.enter();
+                if gone.as_ref().is_some_and(|gone| gone.load(Ordering::SeqCst)) {
+                    // The caller ended while the write waited: it does not run, and its session ends here.
+                    drop(session);
+                    tracing::debug!(request_id = %origin.request_id, "the caller of a write ended before the writer reached it; the write does not run");
+                    let _ = reply.send(Err(WriteError::ServerError("the caller ended before the writer reached its write".into())));
+                    continue;
+                }
                 let now = clock.now_ms();
                 trim_when_due(&mut conn, &mut last_trim, now, tombstone_retention, write_key_retention);
                 // A change from before this batch must never reach this batch's commit.
@@ -4283,6 +4292,38 @@ impl Database {
         answer.recv().map_err(|_| WriteError::Storage("the writer thread stopped during the write".into()))?
     }
 
+    /// A record write of server code outside a transaction (spec section 8.4), as [`Database::write_keyed_with`] with
+    /// no key, for a caller that can end while its write waits in the writer's queue: when `gone` is set before the
+    /// writer reaches the command, the write does not run (no hook, no row, no commit) and the session ends there. A
+    /// job whose call ended at its limit runs again later (spec section 8.9), so a write that ran after the end would
+    /// be stored two times. The answer is then `server_error`; the caller has gone and does not read it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::write_keyed_with`], and `server_error` for a caller that had gone.
+    pub fn write_unless_gone(
+        &self,
+        authority: &Authority,
+        origin: Origin,
+        ops: Vec<Op>,
+        session: Option<Box<dyn HookSession>>,
+        gone: Arc<AtomicBool>,
+    ) -> Result<Written, WriteError> {
+        let authority = authority.clone();
+        let answer = self.enqueue(|reply| WriteCommand {
+            authority,
+            origin,
+            ops,
+            key: None,
+            session,
+            records: true,
+            gone: Some(gone),
+            span: tracing::Span::current(),
+            reply,
+        })?;
+        answer.recv().map_err(|_| WriteError::Storage("the writer thread stopped during the write".into()))?
+    }
+
     /// Puts the write in the writer's queue and returns the channel of its answer: when it returns, the command
     /// is in the queue, after each command that was sent before it.
     pub(crate) fn enqueue_write(
@@ -4294,18 +4335,27 @@ impl Database {
         session: Option<Box<dyn HookSession>>,
         records: bool,
     ) -> Result<mpsc::Receiver<Result<Written, WriteError>>, WriteError> {
+        self.enqueue(|reply| WriteCommand {
+            authority,
+            origin,
+            ops,
+            key,
+            session,
+            records,
+            gone: None,
+            span: tracing::Span::current(),
+            reply,
+        })
+    }
+
+    /// Puts the command that `make` makes with the sender of its answer in the writer's queue.
+    fn enqueue(
+        &self,
+        make: impl FnOnce(Sender<Result<Written, WriteError>>) -> WriteCommand,
+    ) -> Result<mpsc::Receiver<Result<Written, WriteError>>, WriteError> {
         let (reply, answer) = mpsc::channel();
         self.writer
-            .send(WriterCommand::Write(Box::new(WriteCommand {
-                authority,
-                origin,
-                ops,
-                key,
-                session,
-                records,
-                span: tracing::Span::current(),
-                reply,
-            })))
+            .send(WriterCommand::Write(Box::new(make(reply))))
             .map_err(|_| WriteError::Storage("the writer thread has stopped".into()))?;
         Ok(answer)
     }
