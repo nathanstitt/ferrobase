@@ -58,5 +58,31 @@ Earlier runs of the same day, and what they changed:
 | A throw before the root layout (`N3 throws`, then `N3 again`) | Runs 3 and 4: `ios: N3 throws ok`, `android: N3 throws ok`: the start lines `label=A`, `label=T`, `label=A` in one process (3 start lines); `error code=E_UPDATES_BAD_UPDATE` with `{"id":"<id of T>"`; one `200` for T's launch file; the process runs at the end. `N3 again ok` on both: no start of T, `E_UPDATES_BAD_UPDATE` again, no request below `/assets/` |
 | **Open defect (iOS, run 2 of 3)** | The launcher logged `[OneUpdates] update 5c7c4a4c… failed before first render, rolling back: Unhandled JS Exception: Error: fixture: throw before the root layout`, and 10 ms later `launchd_sim: [UIKitApplication:org.ferrobase.e2e.fixture …] exited due to SIGSEGV \| sent by exc handler[12357], ran for 780ms`. No crash report was written. The state was saved before the crash: in `N3 again` of the same run the next cold start ran A, refused T (`E_UPDATES_BAD_UPDATE`) and downloaded nothing. So the fallback and the refused list held, but the in-session reload of One's `rollBack` (`RCTTriggerReloadCommandListeners` from the fatal handler) crashed the process one time in three. Not root-caused: the crash is in React Native's reload after a fatal JS error (bridgeless), not in a line of the patch. It needs a backtrace (a run under lldb) before Task 17 trusts the in-session rollback on iOS |
 | A kill before the proof (`N3 killed`) | `ios: N3 killed ok`, `android: N3 killed ok` (runs 3 and 4): one `[fixture] hang` line (the runner ended the app on that line of a live reader of the device log); after the next start the last start line is `label=A` and the app has `E_UPDATES_BAD_UPDATE` `{"id":"<id of H>","reason":"the app stopped before the …`; one `200` for H's launch file; the process runs |
-| A native crash | Not run; same code path as the kill (plan Decision 9: `launching` set, the process gone). Run 2 above is in fact such a crash (SIGSEGV before the proof), and the next start fell back and refused the update |
+| A native crash | Not run as a step; same code path as the kill (plan Decision 9: `launching` set, the process gone). Run 2 above is in fact such a crash (SIGSEGV before the proof), and the next start fell back and refused the update |
 | Date, who | 2026-12-09, the implementer agent (owner's permission) |
+
+## N6: the launch proof on a device — true (iOS and Android)
+
+| | |
+|---|---|
+| Fact | The bundle of `build-native` calls One's launch proof when updates are on |
+| Host | Section 21 (S0) again on the branch with the patched One: `target/debug/ferrobase build-native --app e2e-native/fixture --platform ios --out <dir> --plain-js --no-minify`, then `grep -c markLaunchSuccessful <dir>/bundle.js` → `4` on the Mac; the same command on Linux (`buri-run`, 2026-12-10) → `4` |
+| Device | Step `N6` (4 checks): `ios: N6 ok`, `android: N6 ok`. The step installs the copy clean, so A has no proven launch before it; the first window (a precondition) has `fetch fetched id=<id of A>`, `reload`, the start line of A and the mark line `[fixture] mark 1` (the root layout committed), and one `200` for A's launch file. After the runner ends the app and starts it: one start line, `updateId=<id of A> embedded=false … label=A`; `check none`; no `E_UPDATES_BAD_UPDATE`. The negative control is `N3 killed`: an update with no proof is refused at the next start |
+| Date, who | 2026-12-09, the implementer agent (owner's permission) |
+
+## Extra device proofs of the launcher patch (Task 1, fix rounds 1 and 2) — true (iOS and Android)
+
+Run 4, both platforms `ok`. Each is a step of `e2e-native/ota-spike.sh` with its own proof line.
+
+| Proof | Step and evidence |
+|---|---|
+| iOS `URLSession.bytes` with a real 2xx answer | Each manifest of N2, N3, N6, rollback and two fetches is read by this code (for example N2: three `manifest.json 200` in the window, and the app used the manifest's id) |
+| A long refusal body (iOS `URLSession.bytes`, Android `errorStream`) | `long refusal`: the second server (`e2e-native/lib/ota-spike-aux.py`) answers 426 with a body that never ends (`xy`, then `€` again and again). `refusal-body: status 426, the body is 4094 bytes (want the 4094 bytes of expected-refusal-body.txt)` on both: the first 4096 bytes, less the `€` that byte 4096 cuts. The server log has `426 begin`, then `426 closed sent=<n>`: the app closed the connection (iOS `sent=4128704`, Android `sent=1834979`: the bytes that the socket buffers took before the close) and the update flow ended. A launcher that waited for the whole body would never end |
+| Rollback of a staged update | `rollback` (5 checks): the app runs A; a fetch stages B (`fetch fetched id=<B>`, `reload skipped`, one `200` for B's launch file); the server names A again; a check in the same JS context gives `check none`; the next cold start has one start line, `updateId=<A> embedded=false … label=A`; no error; no request below `/assets/` |
+| Two concurrent fetches of one id | `two fetches` (5 checks): the second server holds each request for C's launch file until two have come (`barrier … released after 2 requests`); two `200` for C's launch file; two `fetch fetched id=<C>`; then `reload`, the start line of C, `check none`; no error |
+
+## Concerns
+
+- iOS: the in-session rollback after a fatal JS error crashed the process one time in three runs (N3). Not root-caused.
+- iOS `log stream`: the reader of the live device log is attached when its marker comes back; the runner writes the marker after the line `Filtering the log data`. If `log stream` lost that one event, the wait would not end.
+- `N3 killed`: the wait for `[fixture] hang` ends on the line, on the end of the reader, or on a stop line (`[fixture-ota] end`, `FATAL`). It does not end when the app's process ends with no line (for example a SIGSEGV of H on iOS).
