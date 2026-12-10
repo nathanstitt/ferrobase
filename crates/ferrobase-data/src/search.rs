@@ -9,10 +9,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use rusqlite::Connection;
+use serde::{Deserialize, Deserializer};
 
 use crate::database::Change;
+use crate::names::CollectionName;
 use crate::scalar::Scalar;
-use crate::schema::{Field, FieldType};
+use crate::schema::{Collection, Field, FieldType};
 
 /// SQL text and the values that it binds, in the order of its `?` marks.
 #[derive(Debug, Clone, PartialEq)]
@@ -300,6 +302,11 @@ pub enum SearchError {
 ///
 /// [`SearchError::TextTooLong`], [`SearchError::Nul`] or [`SearchError::TooManyTerms`].
 pub fn read_text(text: &str, prefix: bool) -> Result<SearchQuery, SearchError> {
+    read_pieces(text, prefix).map(|(query, _)| query)
+}
+
+/// [`read_text`], and each piece in the order of the text, with `true` for an excluded piece.
+fn read_pieces(text: &str, prefix: bool) -> Result<(SearchQuery, Vec<(bool, String)>), SearchError> {
     if text.len() > MAX_SEARCH_TEXT_BYTES {
         return Err(SearchError::TextTooLong { limit: MAX_SEARCH_TEXT_BYTES });
     }
@@ -307,6 +314,7 @@ pub fn read_text(text: &str, prefix: bool) -> Result<SearchQuery, SearchError> {
         return Err(SearchError::Nul);
     }
     let mut query = SearchQuery { terms: Vec::new(), excluded: Vec::new(), fields: None };
+    let mut order = Vec::new();
     let mut pieces = 0;
     let mut last_is_excluded = false;
     let mut chars = text.chars().peekable();
@@ -334,6 +342,7 @@ pub fn read_text(text: &str, prefix: bool) -> Result<SearchQuery, SearchError> {
             return Err(SearchError::TooManyTerms { limit: MAX_SEARCH_TERMS });
         }
         last_is_excluded = excluded;
+        order.push((excluded, piece.clone()));
         let term = Term { text: piece, prefix: false };
         if excluded {
             query.excluded.push(term);
@@ -349,7 +358,7 @@ pub fn read_text(text: &str, prefix: bool) -> Result<SearchQuery, SearchError> {
     {
         last.prefix = last_token_chars(&last.text) >= MIN_PREFIX_CHARS;
     }
-    Ok(query)
+    Ok((query, order))
 }
 
 /// The number of letters and digits in the last token of a piece: the engine puts the `*` of a prefix on the
@@ -357,6 +366,176 @@ pub fn read_text(text: &str, prefix: bool) -> Result<SearchQuery, SearchError> {
 /// characters after the last token are skipped.
 fn last_token_chars(piece: &str) -> usize {
     piece.chars().rev().skip_while(|c| !c.is_alphanumeric()).take_while(|c| c.is_alphanumeric()).count()
+}
+
+/// The budget of one answer of a search (spec section 8.7), in operations of SQLite's progress handler.
+pub const MAX_SEARCH_OPS: u64 = 5_000_000;
+/// The progress handler runs after each this many operations. An answer reads at most its budget plus this for each
+/// statement that runs in it (spec 8.7: SQLite keeps the step count of a statement across runs).
+pub const SEARCH_OPS_INTERVAL: u64 = 1_000;
+
+/// The fewest characters of a term that the `trigram` analyzer reads: a shorter term is ignored (F25).
+const TRIGRAM_MIN_CHARS: usize = 3;
+
+/// One snippet of a `sub`: the wire form.
+#[derive(Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnippetSpec {
+    /// A field of the search index.
+    pub field: String,
+    /// The most tokens of the snippet: 1 to [`MAX_SNIPPET_TOKENS`].
+    pub tokens: u32,
+}
+
+/// Shows the field and the number of tokens: neither is a search text.
+impl fmt::Debug for SnippetSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SnippetSpec").field("field", &self.field).field("tokens", &self.tokens).finish()
+    }
+}
+
+/// The `search` member of a `sub`: the wire form (spec section 8.1). Its `Debug` prints no text.
+#[derive(Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchSpec {
+    /// The text that the user typed.
+    pub text: String,
+    /// True when the last term is a prefix (spec 8.2).
+    #[serde(default)]
+    pub prefix: bool,
+    /// The fields to search, or `None` for each field of the index. An explicit `null` is refused.
+    #[serde(default, deserialize_with = "present")]
+    pub fields: Option<Vec<String>>,
+    /// The snippets to give with each row. An explicit `null` is refused.
+    #[serde(default, deserialize_with = "present")]
+    pub snippets: Option<Vec<SnippetSpec>>,
+}
+
+/// A key that is present is `Some`: `null` is not a list, so it is refused.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
+/// Shows the length of the text and the counts: a `Debug` output holds no search text.
+impl fmt::Debug for SearchSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SearchSpec")
+            .field("bytes", &self.text.len())
+            .field("prefix", &self.prefix)
+            .field("fields", &self.fields)
+            .field("snippets", &self.snippets)
+            .finish()
+    }
+}
+
+/// A search that passed [`Collection::checked_search`]. Only that function makes one. Its `Debug` prints counts only.
+#[derive(Clone, PartialEq)]
+pub struct CheckedSearch {
+    query: SearchQuery,
+    snippets: Vec<(String, u8)>,
+    ignored: Vec<String>,
+    /// The terms that the analyzer reads: the terms less the ignored ones.
+    read_terms: usize,
+}
+
+impl fmt::Debug for CheckedSearch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CheckedSearch")
+            .field("query", &self.query)
+            .field("snippets", &self.snippets.len())
+            .field("ignored", &self.ignored.len())
+            .finish()
+    }
+}
+
+impl CheckedSearch {
+    /// False when the search has no term that the analyzer reads: it matches no row, and no statement runs for it.
+    #[must_use]
+    pub fn has_term(&self) -> bool {
+        self.read_terms > 0
+    }
+
+    /// The number of terms (not excluded terms) of the text.
+    #[must_use]
+    pub fn terms(&self) -> usize {
+        self.query.terms.len()
+    }
+
+    /// The number of snippets.
+    #[must_use]
+    pub fn snippets(&self) -> usize {
+        self.snippets.len()
+    }
+
+    /// The terms and excluded terms that the analyzer ignores (spec 8.2, decision 30): with `Analyzer::Trigram`,
+    /// each of 1 or 2 characters (`chars().count()`), in the order of the text; empty for the other analyzers.
+    #[must_use]
+    pub fn ignored(&self) -> &[String] {
+        &self.ignored
+    }
+
+    /// The query, with the fields of the request.
+    pub(crate) fn query(&self) -> &SearchQuery {
+        &self.query
+    }
+
+    /// The snippets: each field and its tokens.
+    pub(crate) fn snippet_fields(&self) -> &[(String, u8)] {
+        &self.snippets
+    }
+}
+
+impl Collection {
+    /// Section 8.1 and 8.2, in this order: `NoIndex`; `TextTooLong`, `Nul`, `TooManyTerms` (`read_text`); `NoFields`, `UnknownField`,
+    /// `DuplicateField` for `fields`; `TooManySnippets`, `UnknownField`, `DuplicateField`, `SnippetTokens` for `snippets`.
+    ///
+    /// # Errors
+    ///
+    /// The first [`SearchError`] of the list.
+    pub fn checked_search(&self, name: &CollectionName, spec: &SearchSpec) -> Result<CheckedSearch, SearchError> {
+        let index = self.search.as_ref().ok_or_else(|| SearchError::NoIndex { collection: name.to_string() })?;
+        let (mut query, pieces) = read_pieces(&spec.text, spec.prefix)?;
+        let in_index = |field: &str| index.fields.iter().any(|f| f == field);
+        if let Some(fields) = &spec.fields {
+            if fields.is_empty() {
+                return Err(SearchError::NoFields);
+            }
+            check_names(fields.iter().map(String::as_str), in_index)?;
+            query.fields = Some(fields.clone());
+        }
+        let mut snippets = Vec::new();
+        if let Some(asked) = &spec.snippets {
+            if asked.len() > MAX_SNIPPETS {
+                return Err(SearchError::TooManySnippets { limit: MAX_SNIPPETS });
+            }
+            check_names(asked.iter().map(|s| s.field.as_str()), in_index)?;
+            for SnippetSpec { field, tokens } in asked {
+                let fits = u8::try_from(*tokens).ok().filter(|t| (1..=MAX_SNIPPET_TOKENS).contains(t));
+                let Some(tokens) = fits else {
+                    return Err(SearchError::SnippetTokens { field: field.clone(), tokens: *tokens, max: MAX_SNIPPET_TOKENS });
+                };
+                snippets.push((field.clone(), tokens));
+            }
+        }
+        let short = |text: &str| index.analyzer == Analyzer::Trigram && text.chars().count() < TRIGRAM_MIN_CHARS;
+        let ignored: Vec<String> = pieces.into_iter().filter(|(_, piece)| short(piece)).map(|(_, piece)| piece).collect();
+        let read_terms = query.terms.iter().filter(|term| !short(&term.text)).count();
+        Ok(CheckedSearch { query, snippets, ignored, read_terms })
+    }
+}
+
+/// Each name is a field of the index (`UnknownField`) and is there one time (`DuplicateField`).
+fn check_names<'a>(names: impl Iterator<Item = &'a str>, in_index: impl Fn(&str) -> bool) -> Result<(), SearchError> {
+    let mut seen = BTreeSet::new();
+    for name in names {
+        if !in_index(name) {
+            return Err(SearchError::UnknownField { field: name.to_owned() });
+        }
+        if !seen.insert(name) {
+            return Err(SearchError::DuplicateField { field: name.to_owned() });
+        }
+    }
+    Ok(())
 }
 
 /// The pragmas of each connection that writes rows: an `INSERT OR REPLACE` that removes a row then runs the delete trigger.

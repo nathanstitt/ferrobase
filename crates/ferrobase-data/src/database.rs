@@ -1,4 +1,6 @@
 //! The SQLite database: one writer thread and a few reader connections.
+mod search_read;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     panic::AssertUnwindSafe,
@@ -356,6 +358,17 @@ pub enum QueryError {
     /// is `invalid_keys`.
     #[error("invalid key: {0}")]
     InvalidKey(KeyError),
+    /// The search request does not pass `Collection::checked_search`, or the collection has no search index.
+    #[error("invalid search: {0}")]
+    InvalidSearch(crate::search::SearchError),
+    /// A search passed its budget (spec 8.7). `ops` is the count when the handler stopped it.
+    #[error("the search reads too many rows; narrow the search")]
+    SearchBudget {
+        /// The budget of the answer, in progress-handler operations.
+        budget: u64,
+        /// The operations counted when the handler stopped the statement.
+        ops: u64,
+    },
     /// SQLite failed; the text holds the cause.
     #[error("storage error: {0}")]
     Storage(String),
@@ -380,6 +393,8 @@ impl QueryError {
             QueryError::AggregateOverflow { .. } => "aggregate_overflow",
             QueryError::InvalidExpand(_) => "invalid_expand",
             QueryError::InvalidKey(_) => "invalid_keys",
+            QueryError::InvalidSearch(_) => "invalid_search",
+            QueryError::SearchBudget { .. } => "too_many_rows",
             QueryError::Storage(_) | QueryError::Internal(_) => "storage",
         }
     }

@@ -48,8 +48,9 @@ pub use rule::{Exists, Operand, ROW_ALIAS, RowRule, RuleTree, UserValue};
 pub use scalar::{MAX_DATE, MAX_INT, MAX_JSON_DEPTH, NotAScalar, Row, Scalar, StoredValueError, User, Value};
 pub use schema::{Collection, Field, FieldType, FilterSql, Index, OnDelete, Rules, Schema, SchemaError};
 pub use search::{
-    Analyzer, IndexNames, IndexObjects, MAX_SEARCH_FIELDS, MAX_SEARCH_TERMS, MAX_SEARCH_TEXT_BYTES, MAX_SNIPPET_TOKENS, MAX_SNIPPETS,
-    MIN_PREFIX_CHARS, Scope, SearchEngine, SearchError, SearchIndex, SearchQuery, SearchSql, Term, engine, read_text,
+    Analyzer, CheckedSearch, IndexNames, IndexObjects, MAX_SEARCH_FIELDS, MAX_SEARCH_OPS, MAX_SEARCH_TERMS, MAX_SEARCH_TEXT_BYTES,
+    MAX_SNIPPET_TOKENS, MAX_SNIPPETS, MIN_PREFIX_CHARS, SEARCH_OPS_INTERVAL, Scope, SearchEngine, SearchError, SearchIndex, SearchQuery,
+    SearchSpec, SearchSql, SnippetSpec, Term, engine, read_text,
 };
 pub use wire::{Json, condition_from_str, read_condition, write_condition};
 pub use write_key::{WriteKey, WriteKeyError};
