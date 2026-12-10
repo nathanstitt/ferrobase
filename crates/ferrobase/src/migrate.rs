@@ -21,7 +21,7 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use ferrobase_data::{PackageName, Schema};
+use ferrobase_data::{PackageName, Schema, connection};
 use ferrobase_migrate::{
     Decisions, Down, GenerateError, Migration, MigrationFile, Needed, PackageMigrations, Shape, compare, generate_part, read_shape, render,
     up, wanted_shape,
@@ -141,7 +141,7 @@ impl Current {
     /// Runs core's migrations, reads the shape, then runs the package's files. The runner checks the
     /// files first: names, numbers with no gap or duplicate, and that each parses.
     fn build(package: &PackageMigrations) -> anyhow::Result<Current> {
-        let mut conn = Connection::open_in_memory().context("cannot open an in-memory database")?;
+        let mut conn = connection::open_in_memory().context("cannot open an in-memory database")?;
         let core = core_package::migrations();
         up(&mut conn, std::slice::from_ref(&core))?;
         let core_shape = read_shape(&conn).context("cannot read the tables of the core migrations")?;
@@ -452,7 +452,7 @@ pub fn status(app: &Path, data: &Path, json: bool) -> anyhow::Result<Outcome> {
     for package in packages(app)? {
         all.push(migrations_of(&package)?);
     }
-    let conn = Connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+    let conn = connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .with_context(|| format!("cannot open {} to read", file.display()))?;
     let statuses = ferrobase_migrate::status(&conn, &all)?;
     let mut packages_json = Vec::new();
@@ -501,7 +501,7 @@ pub fn down(app: &Path, data: &Path, package: &str, to: &str, json: bool) -> any
     let file = database_file(data)?;
     let _lock = crate::lock_data_dir(data)?;
     let migrations = migrations_of(&package)?;
-    let mut conn = Connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+    let mut conn = connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .with_context(|| format!("cannot open {}", file.display()))?;
     // No pragma here: `ferrobase_migrate::down` writes only in the runner's transaction procedure, which turns
     // recursive triggers on (test: `the_connection_of_down_has_recursive_triggers_on`).

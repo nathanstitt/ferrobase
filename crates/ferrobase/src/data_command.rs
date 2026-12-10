@@ -2,7 +2,8 @@
 use std::path::Path;
 
 use anyhow::Context;
-use rusqlite::{Connection, OpenFlags};
+use ferrobase_data::connection;
+use rusqlite::OpenFlags;
 use serde_json::json;
 
 use crate::migrate::{Outcome, database_file};
@@ -26,7 +27,7 @@ fn hex(id: u64) -> String {
 pub fn new_id(data: &Path, json: bool) -> anyhow::Result<Outcome> {
     let file = database_file(data)?;
     let _lock = crate::lock_data_dir(data)?;
-    let mut conn = Connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+    let mut conn = connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .with_context(|| format!("cannot open {}", file.display()))?;
     conn.execute_batch(ferrobase_data::search::WRITER_PRAGMAS).with_context(|| format!("cannot set the pragmas of {}", file.display()))?;
     let (old, new) =

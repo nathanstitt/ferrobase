@@ -449,6 +449,40 @@ fn check_and_generate_refuse_a_package_migration_that_changes_a_core_table() {
     assert_eq!(migration_files(app.path()), [&RELEASED[..], &["0005_x.sql"]].concat());
 }
 
+/// A migration that copies a column that the table lacks fails `check` with the file and the column (the ruling
+/// in the data core spec on double-quoted text): SQLite's default copies the column's name as text.
+#[test]
+fn check_refuses_a_migration_that_copies_a_missing_column() {
+    let app = example_copy();
+    let first = app.path().join(MIGRATIONS).join("0001_init.sql");
+    let sql = std::fs::read_to_string(&first).unwrap();
+    let without_version = sql.replace(",\n    \"_version\" INTEGER NOT NULL DEFAULT 1\n", "\n");
+    assert_ne!(without_version, sql, "the first example migration declares _version");
+    std::fs::write(&first, without_version).unwrap();
+    let refused = migrate("check", app.path(), &[]);
+    refused.assert_code(1);
+    let error = refused.stderr.lines().find(|l| l.starts_with("error: ")).unwrap_or_else(|| panic!("no error line: {}", refused.stderr));
+    // 0004_search.sql is the first up step that rebuilds the table, so it is the first to copy `_version`.
+    assert!(error.contains("0004_search.sql") && error.contains(r#"no such column: "_version""#), "{}", refused.stderr);
+}
+
+/// The down step of a migration that copies a column that the table lacks fails `down` with the column, and
+/// changes nothing.
+#[test]
+fn down_refuses_a_down_step_that_copies_a_missing_column() {
+    let app = example_copy();
+    let data = tempfile::tempdir().unwrap();
+    drop(start_app(app.path(), data.path()));
+    let file = data.path().join("db/data.sqlite");
+    // The down step of 0004_search.sql copies `_version`: the table loses it after the migration ran.
+    rusqlite::Connection::open(&file).unwrap().execute_batch(r#"ALTER TABLE "notes_notes" DROP COLUMN "_version""#).unwrap();
+    let refused = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", "0003_authors"]);
+    refused.assert_code(1);
+    assert!(refused.stderr.contains(r#"no such column: "_version""#), "{}", refused.stderr);
+    let status = migrate("status", app.path(), &["--data", text(data.path()), "--json"]).json();
+    assert_eq!(status["packages"][1]["applied"].as_array().map(Vec::len), Some(4), "{status}");
+}
+
 #[test]
 fn check_refuses_a_migration_file_that_does_not_parse() {
     let app = example_copy();

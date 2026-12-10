@@ -60,7 +60,6 @@
 use std::collections::BTreeSet;
 
 use ferrobase_data::{Collection, Field, FieldType, Index, MAX_DATE, MAX_INT, OnDelete, Schema};
-use rusqlite::Connection;
 
 use crate::{
     lex::{self, TokenKind},
@@ -298,7 +297,7 @@ pub fn create_statements(schema: &Schema, table: &str) -> Result<Vec<String>, Dd
 ///
 /// The DDL cannot be made or does not run, or the result cannot be read.
 pub fn wanted_shape(schema: &Schema) -> Result<Shape, ShapeError> {
-    let conn = Connection::open_in_memory()?;
+    let conn = ferrobase_data::connection::open_in_memory()?;
     for name in schema.collections.keys() {
         let table = name.table();
         for statement in create_statements(schema, &table).map_err(ShapeError::Ddl)? {

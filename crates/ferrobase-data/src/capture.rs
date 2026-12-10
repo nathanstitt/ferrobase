@@ -391,7 +391,7 @@ mod tests {
     /// file, so this test writes to tables with the names of the shadow tables from a trigger, as FTS5 does.
     #[test]
     fn the_capture_ignores_the_shadow_tables_of_a_search_index() {
-        let conn = Connection::open_in_memory().unwrap();
+        let conn = crate::connection::open_in_memory().unwrap();
         conn.execute_batch(
             r#"CREATE TABLE "app_items" ("id" TEXT NOT NULL UNIQUE, "name" TEXT, "_doc" INTEGER PRIMARY KEY);
                CREATE TABLE "_app_items:fts_data" ("id" INTEGER PRIMARY KEY, "block" BLOB);

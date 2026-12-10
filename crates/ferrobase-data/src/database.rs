@@ -1436,7 +1436,7 @@ fn db_path(dir: &Path) -> PathBuf {
 fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
     std::fs::create_dir_all(dir).map_err(|source| OpenError::CreateDir { path: dir.to_path_buf(), source })?;
     let path = db_path(dir);
-    let mut conn = Connection::open(&path).map_err(|source| OpenError::Open { path: path.clone(), source })?;
+    let mut conn = crate::connection::open(&path).map_err(|source| OpenError::Open { path: path.clone(), source })?;
     // `CREATE TABLE IF NOT EXISTS` keeps a table of an older binary as it is. A table of the server whose shape
     // changed is checked first, before any write, so that an old data directory fails at open (and is left as
     // it was) and not at its first delete. A new file has no such table.
@@ -1501,7 +1501,7 @@ fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
 
 fn open_reader(dir: &Path) -> Result<Connection, OpenError> {
     let path = db_path(dir);
-    let conn = Connection::open(&path).map_err(|source| OpenError::Reader { path: path.clone(), source })?;
+    let conn = crate::connection::open(&path).map_err(|source| OpenError::Reader { path: path.clone(), source })?;
     conn.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON;").map_err(|source| OpenError::Reader { path, source })?;
     Ok(conn)
 }
@@ -3186,6 +3186,21 @@ mod tests {
         assert_eq!(pragma(&open_reader(dir.path()).unwrap()), 1);
     }
 
+    /// Double-quoted text is off on each connection (the ruling in the data core spec): `"x"` is a name only.
+    #[test]
+    fn the_writer_and_each_reader_have_double_quoted_text_off() {
+        use rusqlite::config::DbConfig;
+        let dir = tempfile::tempdir().unwrap();
+        let quotes = |conn: &Connection| {
+            (conn.db_config(DbConfig::SQLITE_DBCONFIG_DQS_DML).unwrap(), conn.db_config(DbConfig::SQLITE_DBCONFIG_DQS_DDL).unwrap())
+        };
+        assert_eq!(quotes(&open_writer_connection(dir.path()).unwrap()), (false, false));
+        assert_eq!(quotes(&open_reader(dir.path()).unwrap()), (false, false));
+        let db = Database::open(dir.path(), Schema::default(), Options::default()).unwrap();
+        let missing = db.with_reader(|conn| conn.query_row(r#"SELECT "missing""#, [], |r| r.get::<_, String>(0)).map_err(storage));
+        assert!(matches!(&missing, Err(QueryError::Storage(m)) if m.starts_with(r#"no such column: "missing""#)), "{missing:?}");
+    }
+
     #[test]
     fn after_open_the_writer_and_a_pooled_reader_enforce_foreign_keys() {
         let dir = tempfile::tempdir().unwrap();
@@ -3226,7 +3241,7 @@ mod tests {
     /// failures must keep the client's codes.
     #[test]
     fn a_constraint_failure_maps_to_invalid_row_or_conflict_never_to_storage() {
-        let conn = Connection::open_in_memory().unwrap();
+        let conn = crate::connection::open_in_memory().unwrap();
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;
              CREATE TABLE p (id TEXT PRIMARY KEY) STRICT;

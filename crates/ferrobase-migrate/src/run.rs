@@ -488,7 +488,7 @@ fn core_tables(packages: &[PackageMigrations]) -> Result<BTreeSet<String>, RunEr
     let Some(core) = packages.iter().find(|migrations| migrations.package.is_core()) else {
         return Ok(BTreeSet::new());
     };
-    let scratch = Connection::open_in_memory().map_err(step("open a scratch database for the core tables"))?;
+    let scratch = ferrobase_data::connection::open_in_memory().map_err(step("open a scratch database for the core tables"))?;
     for file in &core.files {
         for statement in parsed(&core.package, file)?.up {
             scratch.execute_batch(&statement).map_err(|source| RunError::Sql {
@@ -902,7 +902,7 @@ mod tests {
 
     #[test]
     fn a_panic_in_the_work_ends_the_transaction_and_turns_foreign_keys_on() {
-        let conn = Connection::open_in_memory().unwrap();
+        let conn = ferrobase_data::connection::open_in_memory().unwrap();
         conn.execute_batch("PRAGMA foreign_keys = ON; CREATE TABLE t (x);").unwrap();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _: Result<(), RunError> = in_migration_transaction(&conn, &[], |conn| {

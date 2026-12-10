@@ -203,6 +203,20 @@ fn serve_prints_each_difference_and_the_generate_command_when_the_tables_do_not_
     assert_eq!(lines[first + 2], "run: ferrobase migrate generate --package notes --name <name>", "{stderr}");
 }
 
+/// A migration that copies a column that the table lacks is an SQL error that names the file and the column,
+/// and not a copy of the column's name as text (the ruling in the data core spec on double-quoted text).
+#[test]
+fn serve_refuses_a_migration_that_copies_a_missing_column() {
+    let app = example_copy();
+    let first = app.path().join("packages/notes/migrations/0001_init.sql");
+    let sql = std::fs::read_to_string(&first).unwrap();
+    let without_version = sql.replace(",\n    \"_version\" INTEGER NOT NULL DEFAULT 1\n", "\n");
+    assert_ne!(without_version, sql, "the first example migration declares _version");
+    std::fs::write(&first, without_version).unwrap();
+    // 0004_search.sql is the first up step that rebuilds the table, so it is the first to copy `_version`.
+    serve_fails(app.path(), 0, &["notes", "0004_search.sql", r#"no such column: "_version""#]);
+}
+
 #[test]
 fn serve_names_the_table_and_column_that_the_tables_lack() {
     let app = example_copy();

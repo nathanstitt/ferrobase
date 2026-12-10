@@ -7,6 +7,7 @@
 //! batch that commits goes to [`Options::on_commit`] as a [`Commit`].
 pub mod aggregate;
 mod capture;
+pub mod connection;
 pub mod database;
 pub mod expand;
 pub mod expr;
