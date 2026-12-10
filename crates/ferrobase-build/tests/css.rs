@@ -384,6 +384,36 @@ async fn a_symlink_in_the_app_to_a_file_outside_it_is_not_copied() {
     assert!(error.to_string().contains("outside the app"), "{error}");
 }
 
+/// A CSS file that code imports is a link, and its `@import` names a link too. The imports and `url()`s of each file
+/// resolve from the directory of its target, as for any CSS file and as in Tailwind's step (review of Task 18, item 5).
+#[tokio::test]
+async fn a_css_file_that_is_a_link_resolves_its_imports_and_urls_from_its_target() {
+    let dir = bytes_app(
+        &[
+            ("app/_layout.tsx", "import './main.css'\nexport default function Layout() { return null }\n"),
+            ("app/index.tsx", PAGE),
+            ("app/theme/main.css", "@import './part.css';\n.marker-main { background: url(./bg.png) }\n"),
+            ("app/theme/real/part.css", "@import './inner.css';\n.marker-part { background: url(./part.png) }\n"),
+            ("app/theme/real/inner.css", ".marker-inner { color: #0a0b0c }\n"),
+        ],
+        &[("app/theme/bg.png", PNG), ("app/theme/real/part.png", &[0x89, b'P', 2])],
+    );
+    let app = app_path(&dir);
+    std::os::unix::fs::symlink(app.join("app/theme/main.css"), app.join("app/main.css")).unwrap();
+    std::os::unix::fs::symlink(app.join("app/theme/real/part.css"), app.join("app/theme/part.css")).unwrap();
+    let built = build(&dir).await;
+    let css = built.css();
+    let main = at(&css, ".marker-main");
+    assert!(at(&css, ".marker-inner") < at(&css, ".marker-part") && at(&css, ".marker-part") < main, "{css}");
+    let assets: Vec<&String> = built.output.files.iter().filter(|file| file.ends_with(".png")).collect();
+    assert_eq!(assets.len(), 2, "{assets:?}");
+    for asset in assets {
+        assert!(css.contains(&format!("/{asset}")), "{asset} in {css}");
+    }
+    let part = built.output.files.iter().find(|file| file.starts_with("assets/part-")).expect("the asset of part.png");
+    assert_eq!(built.file(part), [0x89, b'P', 2]);
+}
+
 #[tokio::test]
 async fn a_url_in_a_node_modules_package_resolves_from_its_css_file() {
     let dir = bytes_app(
