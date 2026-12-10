@@ -725,7 +725,8 @@ async fn u3_the_entry_has_no_route_code_and_asks_for_it() {
         }
     }
     assert!(text(built, "assets/entry.js").contains("requestLazy("), "the entry must ask for each route");
-    // A proxy module is Rolldown's own template, not a module of the app: the plugin's `transform` hook skips it.
+    // A proxy module is Rolldown's own template, not a module of the app, and Rolldown gives it to no plugin's
+    // `transform` hook (a fact: the plugin has no case for it, so a proxy would be in `transformed` if it did).
     assert!(first.transformed.iter().all(|m| !m.contains("rolldown-lazy")), "{:#?}", first.transformed);
     dev.close().await.unwrap();
 }
@@ -888,5 +889,167 @@ async fn u3_a_missing_export_of_a_dependency_in_a_lazy_route_is_the_warning_of_p
     let (dev, _) = start(&app).await;
     let lazy = chunk(dev.lazy(&id_of(&app, "app/notes/index.tsx"), "c1").await);
     assert_eq!(of_exports(&lazy.warnings), production_warnings);
+    dev.close().await.unwrap();
+}
+
+// Task 2, fix round 1. These tests run in the debug profile too, where Rolldown checks with `debug_assert!` that no
+// module completes its load two times.
+
+/// The text of `file` in a fresh copy of the fixture.
+fn original(file: &str) -> String {
+    App::new().read(file)
+}
+
+#[tokio::test]
+async fn u3_a_syntax_error_in_a_lazy_route_then_its_fix_builds() {
+    let app = App::new();
+    let notes = app.write("app/notes/index.tsx", "export default function (");
+    let (dev, first) = start(&app).await;
+    output(&first);
+    let errors = failed(dev.lazy(&id_of(&app, "app/notes/index.tsx"), "c1").await);
+    assert!(errors.iter().any(|e| e.code == "syntax_error"), "{errors:#?}");
+    app.write("app/notes/index.tsx", original("app/notes/index.tsx"));
+    output(&dev.change(&[update(notes)]).await);
+    let fixed = chunk(dev.lazy(&id_of(&app, "app/notes/index.tsx"), "c1").await);
+    assert!(fixed.code.contains("MARKER_NOTES_INDEX"), "{}", fixed.code);
+    dev.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn u3_a_refused_file_behind_a_lib_module_then_its_fix_builds() {
+    let app = App::new();
+    app.write(".env", "U3_SECRET=1\n");
+    let sec = app.write("lib/sec.ts", "import secret from '../.env'\nexport const s = secret\n");
+    app.write("app/secret.tsx", "import { s } from '../lib/sec'\nexport default function Secret() { return 'U3_SECRET_PAGE' + s }\n");
+    let (dev, first) = start(&app).await;
+    output(&first);
+    let errors = failed(dev.lazy(&id_of(&app, "app/secret.tsx"), "c1").await);
+    assert!(errors.iter().any(|e| e.code == "file_refused"), "{errors:#?}");
+    app.write("lib/sec.ts", "export const s = 'public'\n");
+    output(&dev.change(&[update(sec)]).await);
+    let fixed = chunk(dev.lazy(&id_of(&app, "app/secret.tsx"), "c1").await);
+    assert!(fixed.code.contains("U3_SECRET_PAGE"), "{}", fixed.code);
+    dev.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn u3_a_failed_route_blocks_no_other_route_and_opens_after_its_fix() {
+    let app = App::new();
+    app.write("packages/notes/server.ts", "export default { notes: {} }\n");
+    let route =
+        app.write("app/srv.tsx", "import hooks from '../packages/notes/server'\nexport default function Page() { return String(hooks) }\n");
+    let (dev, first) = start(&app).await;
+    output(&first);
+    // Route A fails.
+    let errors = failed(dev.lazy(&id_of(&app, "app/srv.tsx"), "c1").await);
+    assert!(errors.iter().any(|e| e.code == "server_code_imported"), "{errors:#?}");
+    // Route B opens and works.
+    let other = chunk(dev.lazy(&id_of(&app, "app/notes/[id].tsx"), "c1").await);
+    assert!(other.code.contains("MARKER_NOTE_PAGE"), "{}", other.code);
+    dev.delivered(&other.file).await;
+    // A task of a change of B builds too.
+    let note = app.write("app/notes/[id].tsx", app.read("app/notes/[id].tsx").replace("MARKER_NOTE_PAGE", "U3_NOTE_CHANGED"));
+    output(&dev.change(&[update(note)]).await);
+    // Route A, fixed, opens.
+    app.write("app/srv.tsx", "export default function Page() { return 'U3_SRV_FIXED' }\n");
+    output(&dev.change(&[update(route)]).await);
+    let fixed = chunk(dev.lazy(&id_of(&app, "app/srv.tsx"), "c1").await);
+    assert!(fixed.code.contains("U3_SRV_FIXED"), "{}", fixed.code);
+    dev.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn u3_a_route_after_a_syntax_error_in_a_held_route_fails_with_it_and_opens_after_the_fix() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    visit(&dev, &app, "app/index.tsx", "c1").await;
+    let index = app.root.join("app/index.tsx");
+    let good = app.read("app/index.tsx");
+    app.write("app/index.tsx", "export default function (");
+    errors(&dev.change(&[update(index.clone())]).await);
+    // The home page is held by a page, so each build retries it until its fix (Rolldown's rule for a broken file
+    // that the graph needs): a compile of another route fails with its error, and not with a broken engine.
+    let errors = failed(dev.lazy(&id_of(&app, "app/notes/[id].tsx"), "c1").await);
+    assert_eq!(errors.iter().map(|e| (e.code.as_str(), e.file.as_deref())).collect::<Vec<_>>(), [("syntax_error", Some("app/index.tsx"))]);
+    app.write("app/index.tsx", &good);
+    output(&dev.change(&[update(index)]).await);
+    let note = chunk(dev.lazy(&id_of(&app, "app/notes/[id].tsx"), "c1").await);
+    assert!(note.code.contains("MARKER_NOTE_PAGE"), "{}", note.code);
+    dev.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn u3_two_lazy_compiles_and_a_change_at_the_same_time_each_get_their_own_result() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    dev.register_client("c3").await;
+    visit(&dev, &app, "app/index.tsx", "c3").await;
+    let changes = [update(app.write("app/index.tsx", home_page(&app, "U3_JOINED")))];
+    let (note, notes) = (id_of(&app, "app/notes/[id].tsx"), id_of(&app, "app/notes/index.tsx"));
+    let (a, b, task) = tokio::join!(dev.lazy(&note, "c1"), dev.lazy(&notes, "c2"), dev.change(&changes));
+    assert!(chunk(a).code.contains("MARKER_NOTE_PAGE"));
+    assert!(chunk(b).code.contains("MARKER_NOTES_INDEX"));
+    output(&task);
+    // The change's update is the change's: the page that holds the home page gets its patch.
+    assert!(
+        task.updates
+            .iter()
+            .any(|u| matches!(u, ClientUpdate::Patch { client, patch } if client == "c3" && patch.code.contains("U3_JOINED"))),
+        "{:#?}",
+        task.updates
+    );
+    dev.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn u3_a_dropped_lazy_compile_leaves_nothing_for_the_next_call() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    {
+        // The page goes away after its compile ended, while the call waits for the build that follows the compile: the
+        // future is polled until the compile is counted, and then dropped.
+        let note = id_of(&app, "app/notes/[id].tsx");
+        let lazy = dev.lazy(&note, "c1");
+        tokio::pin!(lazy);
+        while dev.lazy_compiles() == 0 {
+            tokio::select! {
+                biased;
+                _ = &mut lazy => panic!("the call ended before it was dropped"),
+                () = tokio::task::yield_now() => {}
+            }
+        }
+    }
+    let index = app.write("app/index.tsx", home_page(&app, "U3_AFTER_DROP"));
+    let task = dev.change(&[update(index)]).await;
+    output(&task);
+    // The task is the change's alone: no module of the dropped compile was transformed in it.
+    assert!(task.transformed.iter().all(|m| !m.starts_with("app/notes/")), "{:#?}", task.transformed);
+    let note = chunk(dev.lazy(&id_of(&app, "app/notes/[id].tsx"), "c1").await);
+    assert!(note.code.contains("MARKER_NOTE_PAGE"), "{}", note.code);
+    dev.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn u3_a_held_route_with_an_error_then_its_fix_gives_a_patch() {
+    let app = App::new();
+    app.write("lib/y.ts", "export const yes = 1\n");
+    app.write("lib/x.ts", "import { yes } from './y'\nexport const x = yes\n");
+    app.write("app/index.tsx", format!("import {{ x }} from '../lib/x'\n{}export const imported = [x]\n", app.read("app/index.tsx")));
+    let (dev, _) = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/index.tsx", "c1").await;
+    let x = app.write("lib/x.ts", "import { nope } from './y'\nexport const x = nope\n");
+    let task = dev.change(&[update(x.clone())]).await;
+    assert_eq!(errors(&task).iter().map(|e| e.file.as_deref()).collect::<Vec<_>>(), [Some("lib/x.ts")]);
+    app.write("lib/x.ts", "import { yes } from './y'\nexport const x = yes + 'U3_FIXED'\n");
+    let task = dev.change(&[update(x)]).await;
+    output(&task);
+    assert!(
+        task.updates
+            .iter()
+            .any(|u| matches!(u, ClientUpdate::Patch { client, patch } if client == "c1" && patch.code.contains("U3_FIXED"))),
+        "{:#?}",
+        task.updates
+    );
     dev.close().await.unwrap();
 }

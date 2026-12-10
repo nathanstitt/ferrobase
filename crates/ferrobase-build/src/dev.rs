@@ -196,6 +196,8 @@ pub struct DevWeb {
     /// Held by each call that runs a task and reads its results (`change`, `full_build`, `lazy`): the callbacks of
     /// the engine write into one `pending`, so one call must not take the results of the task of another.
     turn: tokio::sync::Mutex<()>,
+    /// The count of the lazy compiles that ended (for a test of a dropped call).
+    compiles: std::sync::atomic::AtomicUsize,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -275,8 +277,18 @@ impl DevWeb {
             },
         )
         .map_err(BuildError::Bundler)?;
-        let dev = DevWeb { engine, app, state, step, pending, exports: Mutex::default(), turn: tokio::sync::Mutex::default() };
+        let dev = DevWeb {
+            engine,
+            app,
+            state,
+            step,
+            pending,
+            exports: Mutex::default(),
+            turn: tokio::sync::Mutex::default(),
+            compiles: std::sync::atomic::AtomicUsize::new(0),
+        };
         dev.engine.run().await.map_err(BuildError::Bundler)?;
+        dev.settle(None).await;
         let mut task = dev.take_task();
         task.warnings.splice(0..0, scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
         Ok((dev, task))
@@ -296,8 +308,47 @@ impl DevWeb {
             })
             .collect();
         let _turn = self.turn.lock().await;
+        self.begin().await;
         self.engine.ensure_task_with_changed_files(changed).await;
+        self.settle(None).await;
         self.take_task()
+    }
+
+    /// The start of a turn: what an earlier call left behind is dropped. A call whose future was dropped (a page that
+    /// went away) can leave a running build, its results in `pending` and the plugin's findings; they belong to no
+    /// caller.
+    async fn begin(&self) {
+        // A closed engine has nothing running; the call that follows gives the error.
+        let _ = self.engine.wait_for_ongoing_bundle().await;
+        let _ = self.take_task();
+        self.settle(None).await;
+    }
+
+    /// The end of each run of the engine (a task, a lazy compile, the build that follows it).
+    ///
+    /// Rolldown marks the load of each module complete one time, and checks it with a `debug_assert!`
+    /// (`rolldown_plugin-1.3.2/src/plugin_driver/mod.rs:190`). It clears the mark only for the files that a scan names
+    /// as changed. A module whose load failed, or that a failed scan loaded and then dropped, keeps its mark, and a
+    /// later scan that loads it as a new module marks it again. So after each run the marks of the modules that the
+    /// run loaded are cleared: nothing waits on them then (no plugin of the build calls `this.load`), and the next load
+    /// of each starts from no mark.
+    ///
+    /// After a failed lazy compile, `failed_proxy` is its proxy: it is marked as not asked for again. Else each later
+    /// scan retries the proxy (Rolldown keeps it in its list of files to scan again), loads the broken route through it,
+    /// and fails with the route's error, so no other route could open until the fix.
+    async fn settle(&self, failed_proxy: Option<&str>) {
+        let loaded = std::mem::take(&mut *lock(&self.state.loaded));
+        let bundler = self.engine.bundler();
+        let bundler = bundler.lock().await;
+        if let Some(handle) = &bundler.last_bundle_handle {
+            let driver = handle.plugin_driver();
+            for id in loaded {
+                driver.invalidate_context_load_module(&id.as_str().into());
+            }
+        }
+        if let (Some(proxy), Some(context)) = (failed_proxy, &bundler.lazy_compilation_context) {
+            context.fetched_entries.remove(proxy);
+        }
     }
 
     /// Reads the routes again and builds everything in the same engine.
@@ -308,9 +359,11 @@ impl DevWeb {
     pub async fn full_build(&self) -> Result<Task, BuildError> {
         let scan = scan_routes(&self.app)?;
         let _turn = self.turn.lock().await;
+        self.begin().await;
         *lock(&self.state.routes) = RouteState::of(&self.app, &scan);
         self.engine.trigger_full_build().map_err(BuildError::Bundler)?;
         self.engine.wait_for_ongoing_bundle().await.map_err(BuildError::Bundler)?;
+        self.settle(None).await;
         let mut task = self.take_task();
         task.warnings.splice(0..0, scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
         Ok(task)
@@ -332,6 +385,7 @@ impl DevWeb {
             return Err(LazyError::Unknown);
         }
         let _turn = self.turn.lock().await;
+        self.begin().await;
         let compiled = match self.engine.compile_lazy_entry(id.to_string(), client.to_string()).await {
             Ok(compiled) => compiled,
             Err(error) => {
@@ -339,14 +393,18 @@ impl DevWeb {
                     Some(error) => error.diagnostics(),
                     None => dedup(error.into_vec().iter().map(|d| Diagnostic::from_rolldown(d, &self.app)).collect()),
                 };
+                self.settle(Some(id)).await;
                 // The compile ran no task: what the plugin found while it ran belongs to no later task.
                 let _ = self.take_task();
                 return Err(LazyError::Failed(errors));
             }
         };
+        self.compiles.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if let Err(error) = self.engine.ensure_latest_bundle_output().await {
+            self.settle(None).await;
             return Err(LazyError::Failed(error.into_vec().iter().map(|d| Diagnostic::from_rolldown(d, &self.app)).collect()));
         }
+        self.settle(None).await;
         let task = self.take_task();
         match task.build {
             Ok(output) => Ok(LazyChunk {
@@ -376,6 +434,13 @@ impl DevWeb {
     /// Registers the client `client`: the HMR stage of each later task gives it one update.
     pub async fn register_client(&self, client: &str) {
         self.engine.register_client(client.to_string()).await;
+    }
+
+    /// The count of the lazy compiles that ended, also of calls whose future was dropped later (for a test).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn lazy_compiles(&self) -> usize {
+        self.compiles.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The count of the parses of the importer search since the start (for the measurement test).

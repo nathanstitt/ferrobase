@@ -160,6 +160,8 @@ pub(crate) struct OneEntryPlugin {
     mode: Mode,
     /// In dev mode, what each import resolved to (see [`Resolutions`]).
     resolved: Arc<Mutex<Resolutions>>,
+    /// In dev mode, the ids of the modules that the `load` hook saw since the dev build last took the set.
+    loaded: Arc<Mutex<BTreeSet<String>>>,
 }
 
 /// What each import of each module resolved to: importer id, then the specifier as written, then the module id.
@@ -462,6 +464,9 @@ impl Plugin for OneEntryPlugin {
     }
 
     async fn load(&self, _ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
+        if matches!(self.mode, Mode::Dev { .. }) {
+            self.loaded.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(args.id.to_string());
+        }
         // The second line of the guard: a server file is never loaded, whatever path led to it.
         if self.is_server_file(args.id) {
             return Err(self.refuse("(no importer)", args.id));
@@ -527,10 +532,6 @@ impl Plugin for OneEntryPlugin {
     /// AsyncLocalStorage) or uniwind's `config.js` suffix. The patches and the last two edits are for files of
     /// `node_modules`, which the compiler never reads. Rolldown removes TypeScript and JSX after this hook.
     async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
-        // The proxy of a lazy route is Rolldown's own template, no module of the app.
-        if rolldown_common::is_lazy_proxy(args.id) {
-            return Ok(None);
-        }
         self.transformed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(relative(&self.app, Path::new(args.id)));
         // The module is read again, so its imports are resolved again after this hook: the old ones may be gone.
         if matches!(self.mode, Mode::Dev { .. }) {
@@ -897,6 +898,7 @@ pub(crate) struct PluginState {
     pub(crate) routes: Arc<Mutex<RouteState>>,
     pub(crate) transformed: Arc<Mutex<BTreeSet<String>>>,
     pub(crate) resolved: Arc<Mutex<Resolutions>>,
+    pub(crate) loaded: Arc<Mutex<BTreeSet<String>>>,
 }
 
 impl PluginState {
@@ -913,6 +915,7 @@ impl PluginState {
             routes: Arc::new(Mutex::new(routes)),
             transformed: Arc::default(),
             resolved: Arc::default(),
+            loaded: Arc::default(),
         }
     }
 
@@ -978,6 +981,7 @@ pub(crate) fn plugin(inputs: &BuildInputs<'_>, state: &PluginState, step: Option
         react_compiler: step,
         mode: inputs.mode,
         resolved: state.resolved.clone(),
+        loaded: state.loaded.clone(),
     })
 }
 
