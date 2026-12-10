@@ -51,6 +51,8 @@ clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 sha2 = "0.10"
+# NFC of update paths (already in the lock through `url`).
+icu_normalizer = "2.4"
 # The SWC passes of the native build (the view-config codegen, the Flow strip, the worklets transform,
 # block scoping): the versions that `swc_react_native_worklets` 0.4.1 uses, as the spike's Cargo.lock
 # has them.

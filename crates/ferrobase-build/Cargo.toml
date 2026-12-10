@@ -25,6 +25,7 @@ serde_json.workspace = true
 tempfile.workspace = true
 walkdir.workspace = true
 sha2.workspace = true
+icu_normalizer.workspace = true
 # Bundles and minifies the plain CSS of the web build; `bundler` resolves `@import`.
 lightningcss = { workspace = true, features = ["bundler"] }
 parcel_sourcemap.workspace = true

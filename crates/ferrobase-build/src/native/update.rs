@@ -89,6 +89,13 @@ pub enum UpdateError {
         /// The path.
         path: String,
     },
+    /// Two assets have one path, also when the two differ only by their Unicode normal form (NFC and NFD), or an asset
+    /// has the path of the launch file: the phone stages each file by its path.
+    #[error("the path {path:?} names a file of the update that another path or the launch file names too")]
+    DuplicatePath {
+        /// The path.
+        path: String,
+    },
 }
 
 impl UpdateError {
@@ -97,7 +104,9 @@ impl UpdateError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::NoFingerprint => "ota_no_fingerprint",
-            Self::ControlCharacter { .. } | Self::BadHash { .. } | Self::BadPath { .. } => "ota_bundle_invalid",
+            Self::ControlCharacter { .. } | Self::BadHash { .. } | Self::BadPath { .. } | Self::DuplicatePath { .. } => {
+                "ota_bundle_invalid"
+            }
         }
     }
 }
@@ -147,8 +156,9 @@ fn has_control(text: &str) -> bool {
 ///
 /// # Errors
 ///
-/// The first field that breaks a rule: [`UpdateError::ControlCharacter`], [`UpdateError::BadPath`] or
-/// [`UpdateError::BadHash`].
+/// The first field that breaks a rule: [`UpdateError::ControlCharacter`], [`UpdateError::BadPath`],
+/// [`UpdateError::BadHash`], or [`UpdateError::DuplicatePath`] (a path that an asset before it or the launch file has,
+/// compared in NFC).
 pub fn check_update_fields(runtime_version: &str, launch_hash: &str, assets: &[(&str, &str)]) -> Result<(), UpdateError> {
     if has_control(runtime_version) {
         return Err(UpdateError::ControlCharacter { path: runtime_version.to_string() });
@@ -156,6 +166,8 @@ pub fn check_update_fields(runtime_version: &str, launch_hash: &str, assets: &[(
     if !is_hash(launch_hash) {
         return Err(UpdateError::BadHash { path: UPDATE_LAUNCH_PATH.to_string() });
     }
+    let nfc = icu_normalizer::ComposingNormalizerBorrowed::new_nfc();
+    let mut seen = std::collections::HashSet::from([UPDATE_LAUNCH_PATH.to_string()]);
     for (path, hash) in assets {
         if has_control(path) {
             return Err(UpdateError::ControlCharacter { path: (*path).to_string() });
@@ -165,6 +177,9 @@ pub fn check_update_fields(runtime_version: &str, launch_hash: &str, assets: &[(
         }
         if !is_hash(hash) {
             return Err(UpdateError::BadHash { path: (*path).to_string() });
+        }
+        if !seen.insert(nfc.normalize(path).into_owned()) {
+            return Err(UpdateError::DuplicatePath { path: (*path).to_string() });
         }
     }
     Ok(())

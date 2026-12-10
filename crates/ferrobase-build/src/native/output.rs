@@ -408,9 +408,13 @@ pub fn read_native_manifest(dir: &Path) -> Result<NativeManifest, ManifestError>
 ///
 /// See [`ManifestError`].
 pub fn read_native_manifest_allowing(dir: &Path, extra: &[&str]) -> Result<NativeManifest, ManifestError> {
+    let invalid = |reason: String| ManifestError::Invalid { manifest: NATIVE_MANIFEST_NAME, reason };
+    // An extra file is a plain name directly in the directory.
+    if let Some(name) = extra.iter().find(|name| matches!(**name, "" | "." | "..") || name.contains(['/', '\\'])) {
+        return Err(invalid(format!("the extra file {name:?} is not a plain file name")));
+    }
     let reader = ManifestReader { dir, name: NATIVE_MANIFEST_NAME };
     let manifest: NativeManifest = reader.parse(NATIVE_FORMAT_VERSION)?;
-    let invalid = |reason: String| ManifestError::Invalid { manifest: NATIVE_MANIFEST_NAME, reason };
     if manifest.platform.parse::<Platform>().is_err() {
         return Err(invalid(format!("the platform {:?} is not ios or android", manifest.platform)));
     }

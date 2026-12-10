@@ -1032,8 +1032,14 @@ impl ManifestReader<'_> {
                     source: e.into_io_error().unwrap_or_else(|| std::io::Error::other("cannot walk the directory")),
                 }
             })?;
-            let relative = found.path().strip_prefix(dir).unwrap_or(found.path()).to_string_lossy().replace('\\', "/");
-            if found.file_type().is_dir() || relative == self.name {
+            let raw = found.path().strip_prefix(dir).unwrap_or(found.path()).to_string_lossy();
+            // A name with a backslash would read as a path of two parts below.
+            if found.file_name().to_string_lossy().contains('\\') {
+                return Err(ManifestError::Unlisted { manifest: self.name, file: raw.into_owned() });
+            }
+            let relative = raw.replace('\\', "/");
+            // A directory of an extra name is no file: it is refused below.
+            if (found.file_type().is_dir() && !extra.contains(&relative.as_str())) || relative == self.name {
                 continue;
             }
             if !found.file_type().is_file() {

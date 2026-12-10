@@ -220,6 +220,43 @@ fn a_path_with_a_control_character_is_refused() {
     assert_eq!(error.code(), "ota_bundle_invalid");
 }
 
+/// Two assets with one path, one path in two Unicode normal forms (NFC and NFD), and an asset at the launch path are
+/// refused: the phone stages each file by its path, so two of them would be one file.
+#[test]
+fn two_assets_with_one_path_are_refused() {
+    let hash = "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU";
+    let pairs = |paths: &[&'static str]| -> Vec<(&'static str, &'static str)> { paths.iter().map(|path| (*path, hash)).collect() };
+    check_update_fields(FINGERPRINT, hash, &pairs(&["assets/a.png", "assets/b.png"])).unwrap();
+    for paths in [&["assets/a.png", "assets/a.png"][..], &["assets/caf\u{e9}.png", "assets/cafe\u{301}.png"][..], &["main.jsbundle"][..]] {
+        let error = check_update_fields(FINGERPRINT, hash, &pairs(paths)).unwrap_err();
+        assert_eq!(error.code(), "ota_bundle_invalid", "{paths:?}: {error}");
+        assert!(matches!(error, UpdateError::DuplicatePath { .. }), "{paths:?}: {error:?}");
+    }
+    // Through native.json: the two forms of one name are two keys there.
+    let manifest = native(&[("bundle.hbc", LAUNCH_SHA), ("assets/caf\u{e9}.png", LOGO_SHA), ("assets/cafe\u{301}.png", Z_SHA)]);
+    assert!(matches!(update_manifest(&manifest), Err(UpdateError::DuplicatePath { .. })));
+}
+
+/// The extra names are plain names of the directory: a name with a slash or a backslash is refused, and so is a
+/// directory of an extra name, or a file whose name has a backslash.
+#[test]
+fn an_extra_name_is_a_plain_file_name() {
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path();
+    write_plain_js_output(dir);
+    for extra in ["assets/manifest.json", "a\\manifest.json", "", ".", ".."] {
+        let refused = read_native_manifest_allowing(dir, &[extra]);
+        assert!(matches!(refused, Err(ManifestError::Invalid { .. })), "{extra:?}: {refused:?}");
+    }
+    std::fs::create_dir(dir.join("manifest.json")).unwrap();
+    let refused = read_native_manifest_allowing(dir, &["manifest.json"]);
+    assert!(matches!(refused, Err(ManifestError::NotAFile { .. })), "{refused:?}");
+    std::fs::remove_dir(dir.join("manifest.json")).unwrap();
+    std::fs::write(dir.join("assets\\x.png"), "x").unwrap();
+    let refused = read_native_manifest_allowing(dir, &["manifest.json"]);
+    assert!(matches!(refused, Err(ManifestError::Unlisted { .. })), "{refused:?}");
+}
+
 #[test]
 fn an_extra_file_is_permitted_only_by_name() {
     let work = tempfile::tempdir().unwrap();
