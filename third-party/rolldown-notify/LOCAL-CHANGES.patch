@@ -1,10 +1,10 @@
 diff -ruN a/Cargo.toml b/Cargo.toml
---- a/Cargo.toml	2026-12-10 09:36:37
-+++ b/Cargo.toml	2026-12-10 09:36:37
+--- a/Cargo.toml	2026-12-10 10:15:06
++++ b/Cargo.toml	2026-12-10 10:15:06
 @@ -159,6 +159,11 @@
      "Win32_System_IO",
  ]
-
+ 
 +# ferrobase: Cargo caps the lints of a crates.io dependency, not of a path dependency, and the workspace denies
 +# warnings. This table does for the copy what Cargo does for the package (third-party/rolldown-notify/PATCHED.md).
 +[lints.rust]
@@ -14,12 +14,12 @@ diff -ruN a/Cargo.toml b/Cargo.toml
  allow_attributes = "deny"
  case_sensitive_file_extension_comparisons = "allow"
 diff -ruN a/src/inotify.rs b/src/inotify.rs
---- a/src/inotify.rs	2026-12-10 09:36:37
-+++ b/src/inotify.rs	2026-12-10 09:36:37
+--- a/src/inotify.rs	2026-12-10 10:15:06
++++ b/src/inotify.rs	2026-12-10 10:15:06
 @@ -277,10 +277,13 @@
          let mut remove_watches = Vec::new();
          let mut remove_watches_no_syscall = Vec::new();
-
+ 
 -        if let Some(ref mut inotify) = self.inotify {
 +        // ferrobase patch (race of a new directory): `self.inotify` is borrowed for each read only, so that the loop
 +        // can add the watch of a new directory (`&mut self`) before its event goes to the handler.
@@ -34,7 +34,7 @@ diff -ruN a/src/inotify.rs b/src/inotify.rs
 @@ -372,16 +375,24 @@
                                      }
                                  }
-
+ 
 -                                let is_file_without_hardlinks = !event
 -                                    .mask
 -                                    .contains(EventMask::ISDIR)
@@ -100,7 +100,7 @@ diff -ruN a/src/inotify.rs b/src/inotify.rs
 @@ -553,26 +577,13 @@
              "processing inotify watch changes"
          );
-
+ 
 +        // ferrobase patch (a directory made again): the removal is one function, which `watch_new_directory` runs too.
          for path in remove_watches_no_syscall {
 -            if self
@@ -113,7 +113,7 @@ diff -ruN a/src/inotify.rs b/src/inotify.rs
 -            self.remove_maybe_recursive_watch(&path, true, true).ok();
 +            self.remove_deferred_watch(&path, true);
          }
-
+ 
          for path in remove_watches {
 -            if self
 -                .watches
@@ -125,7 +125,7 @@ diff -ruN a/src/inotify.rs b/src/inotify.rs
 -            self.remove_maybe_recursive_watch(&path, true, false).ok();
 +            self.remove_deferred_watch(&path, false);
          }
-
+ 
          for (path, is_recursive, is_file_without_hardlinks) in add_watches {
 @@ -590,6 +601,60 @@
                      // will return us only the same error.

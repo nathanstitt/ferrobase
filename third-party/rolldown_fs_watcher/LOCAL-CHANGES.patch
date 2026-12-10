@@ -1,6 +1,6 @@
 diff -ruN a/src/event.rs b/src/event.rs
---- a/src/event.rs	2026-12-10 09:38:38
-+++ b/src/event.rs	2026-12-10 09:38:38
+--- a/src/event.rs	2026-12-10 10:15:06
++++ b/src/event.rs	2026-12-10 10:15:06
 @@ -17,4 +17,12 @@
  pub trait FsEventHandler: Send + 'static {
    /// Never called with an empty batch.
@@ -15,8 +15,8 @@ diff -ruN a/src/event.rs b/src/event.rs
 +  }
  }
 diff -ruN a/src/notify/mod.rs b/src/notify/mod.rs
---- a/src/notify/mod.rs	2026-12-10 09:38:38
-+++ b/src/notify/mod.rs	2026-12-10 09:38:38
+--- a/src/notify/mod.rs	2026-12-10 10:15:06
++++ b/src/notify/mod.rs	2026-12-10 10:15:06
 @@ -102,11 +102,81 @@
  impl<T: FsEventHandler> NotifyEventHandlerAdapter<T> {
    fn deliver(&mut self, notify_events: impl IntoIterator<Item = Event>) {

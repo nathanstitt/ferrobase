@@ -60,8 +60,8 @@ Proof: `w1_a_directory_removed_and_made_again_is_watched` and `w2_a_directory_re
 (`crates/ferrobase/tests/dev_watcher.rs`; 300 directories each, a first file, then a second file in each). On Linux
 before this fix, each missed all 300 second files; after it, none.
 
-The empty context lines of `LOCAL-CHANGES.patch` have no leading space (the editor of the change keeps no trailing
-space). GNU and BSD `patch` read such a line as an empty context line, so `patch -R -p1` still gives the package.
+`LOCAL-CHANGES.patch` is the output of `diff -ruN a b`, with `a` the files of the crates.io package and `b` the files
+of this copy that the change touches (the patch file is written by the command, not by an editor).
 
 ## When to remove it
 
