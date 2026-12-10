@@ -41,7 +41,8 @@
 //! patch of it, changes the value. One's iOS link set (the feature groups that a release binary links, which
 //! `one prebuild` writes to `ios/one-link-set.json` from the APIs of the production bundle) is not an input yet:
 //! a JavaScript-only update that starts to use another group gets the value of a binary that does not link it
-//! (an open finding of the review of part 5c). Android has no such link set.
+//! (an open finding of the review of part 5c). Until it is, `build-native` refuses an iOS bundle that uses a group
+//! that the app's `ios/one-link-set.json` does not link (`native::link_set`). Android has no such link set.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 

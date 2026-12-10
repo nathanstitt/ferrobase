@@ -371,6 +371,26 @@ pub enum BuildError {
         /// The app's `react` package, in the same form.
         app_react: String,
     },
+    /// An iOS bundle uses a One feature group that the binary does not link: the group is not in the app's
+    /// `ios/one-link-set.json` (`native::link_set`).
+    #[error(
+        "the iOS bundle uses the One feature group {uses}, which the binary does not link (ios/one-link-set.json links {linked}). An update with this bundle would call native code that is not in the binary. Run `one prebuild --platform ios` and build the binary again. The check reads names of One's API as text: when the word has another meaning there, change the text"
+    )]
+    IosGroupNotLinked {
+        /// Each group that is not linked, with the word and the file of its first use: `media (Camera in app/a.tsx)`.
+        uses: String,
+        /// The groups that the binary links, or `no group`.
+        linked: String,
+    },
+    /// The app's `ios/one-link-set.json` or One's catalog of groups (`ios-link-set.json`) cannot be read or has
+    /// another form.
+    #[error("{file} {reason}")]
+    IosLinkSetInvalid {
+        /// The file, as the app shows it.
+        file: String,
+        /// What is wrong.
+        reason: String,
+    },
 }
 
 impl BuildError {
@@ -423,6 +443,8 @@ impl BuildError {
             BuildError::ReactCompilerConfig { .. } => "react_compiler_config",
             BuildError::ReactCompilerReact { .. } => "react_compiler_react_version",
             BuildError::ReactCompilerOtherReact { .. } => "react_compiler_other_react",
+            BuildError::IosGroupNotLinked { .. } => "ios_group_not_linked",
+            BuildError::IosLinkSetInvalid { .. } => "ios_link_set_invalid",
         }
     }
 
@@ -469,7 +491,8 @@ impl BuildError {
             | BuildError::StalePatch { file, .. }
             | BuildError::PatchPackage { file, .. }
             | BuildError::NativeAsset { file, .. }
-            | BuildError::ReactCompilerOtherReact { file, .. } => vec![whole(Some(file))],
+            | BuildError::ReactCompilerOtherReact { file, .. }
+            | BuildError::IosLinkSetInvalid { file, .. } => vec![whole(Some(file))],
             BuildError::ServerCodeImported { importer, .. }
             | BuildError::UnsupportedImport { importer, .. }
             | BuildError::FileRefused { importer, .. } => vec![whole(Some(importer))],
@@ -487,6 +510,7 @@ impl BuildError {
             | BuildError::NativeAppName { .. }
             | BuildError::ReactCompilerConfig { .. }
             | BuildError::ReactCompilerReact { .. }
+            | BuildError::IosGroupNotLinked { .. }
             | BuildError::BuildScript { .. }
             | BuildError::OutputNotABuild { .. }
             | BuildError::OutputDir { .. }
@@ -604,6 +628,8 @@ mod tests {
             BuildError::ReactCompilerConfig { reason: text() },
             BuildError::ReactCompilerReact { version: text(), problem: text() },
             BuildError::ReactCompilerOtherReact { file: text(), other: text(), app_react: text() },
+            BuildError::IosGroupNotLinked { uses: text(), linked: text() },
+            BuildError::IosLinkSetInvalid { file: text(), reason: text() },
         ];
         // Compile-time check that the list is complete: this match names every variant.
         for error in &all {
@@ -649,7 +675,9 @@ mod tests {
                 | BuildError::NativeAppName { .. }
                 | BuildError::ReactCompilerConfig { .. }
                 | BuildError::ReactCompilerReact { .. }
-                | BuildError::ReactCompilerOtherReact { .. } => {}
+                | BuildError::ReactCompilerOtherReact { .. }
+                | BuildError::IosGroupNotLinked { .. }
+                | BuildError::IosLinkSetInvalid { .. } => {}
             }
         }
         all

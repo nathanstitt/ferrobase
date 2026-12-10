@@ -50,6 +50,7 @@ use crate::web::{
 pub(crate) mod assets;
 pub(crate) mod entry;
 pub(crate) mod hermes;
+pub(crate) mod link_set;
 pub(crate) mod output;
 pub(crate) mod resolve;
 pub(crate) mod swc;
@@ -191,6 +192,8 @@ struct NativePlugin {
     resolutions: Arc<Mutex<ResolutionLog>>,
     /// The React Compiler step, when the setting is on.
     react_compiler: Option<Arc<Step>>,
+    /// The scan of One's iOS feature groups (`link_set`): iOS only, when the app's One has a catalog.
+    link_scan: Option<Arc<link_set::LinkScan>>,
 }
 
 impl NativePlugin {
@@ -439,10 +442,14 @@ impl Plugin for NativePlugin {
         Ok(None)
     }
 
-    /// One's dependency patches (`crate::depfix`), then the env checks of app code (as on the web), then
+    /// The scan of One's iOS feature groups on the source as it is (`link_set`), then One's dependency patches
+    /// (`crate::depfix`), then the env checks of app code (as on the web), then
     /// [`source_transforms`]: React Compiler on app and package source, the view-config codegen of a spec, then
     /// the Flow strip or else the worklets transform.
     async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
+        if let Some(scan) = &self.link_scan {
+            scan.module(args.id, args.code);
+        }
         let patched = match depfix::apply(depfix::Target::Native, args.id, args.code) {
             Ok(patched) => patched,
             Err(error) => return Err(self.fail(display(&self.app, Path::new(args.id)), error)),
@@ -525,6 +532,9 @@ struct NativeInputs<'a> {
     react_compiler: Setting,
     /// The React Compiler cache of the build, for both bundle runs.
     cache: Option<&'a Arc<Cache>>,
+    /// One's catalog of iOS feature groups and the directories of One's package, for an iOS build whose One has
+    /// a catalog: each bundle run scans its modules.
+    link_catalog: Option<&'a (link_set::LinkCatalog, Vec<PathBuf>)>,
 }
 
 /// The transforms of the native build on the source of the module `id` (after One's patches and the env scan),
@@ -761,6 +771,8 @@ struct Bundled {
     assets: Vec<NativeAsset>,
     /// What React Compiler did in this run (its warnings are in `Collected::pending`).
     react_compiler: ReactCompilerReport,
+    /// The iOS feature groups that the modules of this run use, each with its first use (empty with no scan).
+    link_uses: BTreeMap<String, (String, String)>,
 }
 
 /// One bundle run. Each run has its own React Compiler step, so the report is of the run whose output the
@@ -784,6 +796,7 @@ async fn run(
     let unresolved = Arc::new(Mutex::new(Vec::new()));
     let env_report = Arc::new(Mutex::new(EnvReport::default()));
     let assets = Arc::new(Mutex::new(Vec::new()));
+    let link_scan = inputs.link_catalog.map(|(catalog, own)| Arc::new(link_set::LinkScan::new(app, catalog.clone(), own.clone())));
     let plugin = Pluginable::new(NativePlugin {
         app: app.to_path_buf(),
         platform: inputs.options.platform,
@@ -803,6 +816,7 @@ async fn run(
         styles: inputs.styles.clone(),
         resolutions: inputs.resolutions.clone(),
         react_compiler: step.as_ref().ok().cloned(),
+        link_scan: link_scan.clone(),
     });
     let plugins = vec![Arc::new(plugin)];
     #[cfg(feature = "test-support")]
@@ -844,6 +858,7 @@ async fn run(
             env_warnings: env_report.warnings(ClientTarget::Native(inputs.options.platform)),
             assets,
             react_compiler: report,
+            link_uses: link_scan.map(|scan| scan.finish()).unwrap_or_default(),
         }),
         Err(errors) => Err(errors.into_vec()),
     })
@@ -865,7 +880,8 @@ fn failure(diagnostics: &[BuildDiagnostic], app: &Path) -> BuildError {
 ///
 /// A missing app directory, a route error, app code that imports server code, a file that the read
 /// rule refuses, an SWC error (`BuildError::NativeTransform`), Rolldown errors (`BuildError::Native`),
-/// or a cancelled build (`BuildError::Cancelled`).
+/// an iOS bundle that uses a One feature group that the app's `ios/one-link-set.json` does not link
+/// (`BuildError::IosGroupNotLinked`; [`link_set`]), or a cancelled build (`BuildError::Cancelled`).
 ///
 /// The React Compiler cache is `options.cache`, checked against `outputs`, the directories that the caller replaces
 /// ([`Cache::open`]: with React Compiler off it is not touched); a refused cache is an error before any other work.
@@ -893,6 +909,12 @@ pub(crate) async fn bundle_native(
     let entry_code = entry_module(&scan.routes);
     let worklets_version = worklets_version(app)?;
     let uniwind = Uniwind::detect(app)?;
+    // The interim guard of One's iOS link set: the file is read before the bundle, so a bad file fails first.
+    let link_catalog = match options.platform {
+        Platform::Ios => link_set::LinkCatalog::of_app(app)?,
+        Platform::Android => None,
+    };
+    let linked = link_catalog.as_ref().map(|(catalog, _)| link_set::linked(app, catalog)).transpose()?;
     let css_entries = Arc::default();
     let styles = Arc::default();
     let resolutions = Arc::default();
@@ -911,6 +933,7 @@ pub(crate) async fn bundle_native(
         resolutions: &resolutions,
         react_compiler,
         cache: cache.as_ref(),
+        link_catalog: link_catalog.as_ref(),
     };
     let bundled = match run(&inputs, false, collected).await? {
         Ok(bundled) => bundled,
@@ -931,6 +954,9 @@ pub(crate) async fn bundle_native(
     }
     if !fatal.is_empty() {
         return Err(failure(&fatal, app));
+    }
+    if let Some(linked) = &linked {
+        link_set::check(linked, &bundled.link_uses)?;
     }
     collected.warnings.extend(bundled.env_warnings);
     collected.keep_pending();
