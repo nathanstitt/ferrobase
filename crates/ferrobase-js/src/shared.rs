@@ -48,8 +48,8 @@ pub struct TopCall {
     pub input: String,
     /// Where the call comes from.
     pub origin: Origin,
-    /// The limit of the call, from the request of its place (`Pool::place`). It covers each attempt of the call and
-    /// each wait for a new place when a thread ended before it started the call.
+    /// The limit of the call, from its first attempt (when it first has a place). It covers each later attempt of the
+    /// call and each wait for a new place when a thread ended before it started the call.
     pub limit: Duration,
 }
 
@@ -352,8 +352,6 @@ pub struct Place {
     slot: usize,
     class: Class,
     thread: Arc<SharedThread>,
-    /// When the caller asked for its first place, on the clock of the pool's timer: the start of the limit of the call.
-    requested: Instant,
 }
 
 impl Drop for Place {
@@ -435,16 +433,14 @@ enum Attempt {
 
 /// Waits for a place of `class`. `None` when the pool ends.
 pub(crate) async fn place(shared: &Arc<Shared>, class: Class) -> Option<Place> {
-    let requested = shared.timer.now();
-    wait_for_place(shared, class, None, requested).await
+    wait_for_place(shared, class, None).await
 }
 
-/// Waits for a place of `class` for the caller `waiting`, when it is counted already; `requested` is when the caller
-/// asked for its first place. A caller at the head of its class (a call whose thread ended before it started) goes
-/// before each other caller of that class; a caller of the other class does not wait for it. The caller starts a new
-/// thread in each slot whose thread ended and whose restart helper does not run; while callers wait, that helper itself
-/// tries again (`restart`).
-async fn wait_for_place<'a>(shared: &'a Arc<Shared>, class: Class, mut waiting: Option<Waiting<'a>>, requested: Instant) -> Option<Place> {
+/// Waits for a place of `class` for the caller `waiting`, when it is counted already. A caller at the head of its
+/// class (a call whose thread ended before it started) goes before each other caller of that class; a caller of the
+/// other class does not wait for it. The caller starts a new thread in each slot whose thread ended and whose restart
+/// helper does not run; while callers wait, that helper itself tries again (`restart`).
+async fn wait_for_place<'a>(shared: &'a Arc<Shared>, class: Class, mut waiting: Option<Waiting<'a>>) -> Option<Place> {
     let threads = &shared.threads;
     let head = waiting.as_ref().is_some_and(|waiting| waiting.head);
     loop {
@@ -467,7 +463,7 @@ async fn wait_for_place<'a>(shared: &'a Arc<Shared>, class: Class, mut waiting: 
                 drop(state);
                 drop(waiting);
                 shared.changes.bump();
-                return Some(Place { shared: shared.clone(), slot, class, thread, requested });
+                return Some(Place { shared: shared.clone(), slot, class, thread });
             }
             if waiting.is_none() {
                 waiting = Some(Waiting::count(shared, &mut state, class, false));
@@ -712,8 +708,9 @@ async fn call_limit(shared: Arc<Shared>, limit: Duration) {
 impl Place {
     /// Runs one call and gives its result as JSON text. A call that left work behind gives its own result. At the limit
     /// of the call, or when this future is dropped before the end, the call is cut (also while it waits and runs no JS).
-    /// The limit runs from the request of the place (`Pool::place`): it covers each attempt of the call and each wait
-    /// for a new place after a thread that ended before it started the call.
+    /// The limit runs from the first attempt (the start of `run`, on the clock of the pool's timer): it covers each
+    /// later attempt of the call and each wait for a new place after a thread that ended before it started the call.
+    /// The wait for the first place is not in the limit.
     ///
     /// # Errors
     ///
@@ -721,12 +718,10 @@ impl Place {
     /// (`CallError::Recreated`) or was abandoned while it ran (`CallError::Abandoned`).
     pub async fn run(mut self, call: TopCall) -> Result<String, CallError> {
         let shared = self.shared.clone();
-        let requested = self.requested;
+        let first = shared.timer.now();
         // A limit too long for an `Instant` is a limit that never comes.
-        let end = requested.checked_add(call.limit);
-        let deadline = end.unwrap_or_else(|| requested.checked_add(NEVER).unwrap_or(requested));
-        let rest = end.map_or(call.limit, |end| end.saturating_duration_since(shared.timer.now()));
-        let limit = call_limit(shared.clone(), rest);
+        let deadline = first.checked_add(call.limit).unwrap_or_else(|| first.checked_add(NEVER).unwrap_or(first));
+        let limit = call_limit(shared.clone(), call.limit);
         let mut limit = std::pin::pin!(limit);
         loop {
             match self.attempt(&call, deadline, limit.as_mut()).await {
@@ -740,7 +735,7 @@ impl Place {
                     let next = async {
                         #[cfg(feature = "test-support")]
                         shared.threads.hold_requeue(&shared.changes).await;
-                        wait_for_place(&shared, class, Some(waiting), requested).await
+                        wait_for_place(&shared, class, Some(waiting)).await
                     };
                     tokio::select! {
                         next = next => match next {

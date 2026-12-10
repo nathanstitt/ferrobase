@@ -476,7 +476,32 @@ fn a_call_put_back_at_the_head_ends_at_its_limit_while_it_waits_for_a_place() {
 }
 
 #[test]
-fn the_limit_of_a_call_runs_from_its_place_request_across_two_thread_ends() {
+fn a_call_that_waits_long_for_its_first_place_gets_its_full_limit() {
+    let runtime = tokio_runtime();
+    let timer = TestTimer::new();
+    let body = format!("{POOL_PRELUDE}{WAITERS}jobs.define('mark-loop', () => {{ __test.mark('looping'); for (;;) {{}} }})\n");
+    let clock: Arc<dyn HookTimer> = timer.clone();
+    // A turn limit of 5 s on the test clock: B's turn ends by it only while B's own limit (10 s) has not passed.
+    let settings = PoolSettings { turn_limit: Duration::from_secs(5), ..shared_settings(1, 1) };
+    let pool = Pool::start_with_timer(support::bundle(&body), Arc::new(pool_schema()), settings, clock)
+        .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
+    pool.hold_limits_for_tests();
+    let a = spawn_job(&runtime, &pool, "wait-a", HOUR);
+    seen(&pool, "wait:a");
+    let b = spawn_job(&runtime, &pool, "mark-loop", Duration::from_secs(10));
+    wait_for(&pool, |counts| counts.waiting_calls == 1);
+    // B waits 11 s for its first place: longer than its limit.
+    timer.advance(Duration::from_secs(11));
+    pool.open_for_tests("a");
+    assert_eq!(job_result(&a, "A"), Ok("\"a\"".to_string()));
+    seen(&pool, "mark:looping");
+    // 6 s into B's first attempt: its turn (5 s) has ended, its limit (10 s from the attempt) has not.
+    timer.advance(Duration::from_secs(6));
+    assert_eq!(job_result(&b, "B"), Err(CallError::Timeout(TimeoutOf::Turn)));
+}
+
+#[test]
+fn the_limit_of_a_call_runs_from_its_first_attempt_across_two_thread_ends() {
     let runtime = tokio_runtime();
     let timer = TestTimer::new();
     let body = format!("{POOL_PRELUDE}{WAITERS}{PANIC_JOB}jobs.define('loop', () => {{ for (;;) {{}} }})\n");

@@ -338,8 +338,8 @@ impl Pool {
     }
 
     /// Waits for a place of `class` on a shared thread. `None` when the pool ends. With no shared thread (the setting
-    /// 0, or each slot empty) it waits. The limit of the call that `Place::run` runs on the place starts at this
-    /// request, on the clock of the pool's timer.
+    /// 0, or each slot empty) it waits. The limit of the call that `Place::run` runs on the place starts at the
+    /// start of `run`, not at this request.
     pub async fn place(self: &Arc<Self>, class: Class) -> Option<Place> {
         shared::place(&self.shared, class).await
     }
