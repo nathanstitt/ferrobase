@@ -177,8 +177,10 @@ impl<'a> Stylesheets<'a> {
 
     fn load(&self, id: &str, base: &str) -> Result<tailwind::Stylesheet, String> {
         let path = self.resolve(id, Path::new(base))?;
-        let content = match self.overlay.get(&path) {
-            Some(text) => text.clone(),
+        // The file that was read: its directory is the base of its own imports (for a link, its target's, as in the
+        // CSS step, `crate::css`).
+        let (content, real) = match self.overlay.get(&path) {
+            Some(text) => (text.clone(), path.clone()),
             None => {
                 // The read rule of `crate::sources`, with the stylesheet in `base` as the importer: an app
                 // file reads app files and packages by name, a package file its own package.
@@ -196,14 +198,15 @@ impl<'a> Stylesheets<'a> {
                 crate::css::check_no_marks(&text).map_err(|reason| format!("{}: {reason}", display(self.app, &canonical)))?;
                 // The compiled entry holds this text: for the web's CSS step its relative `url()`s keep the file that
                 // they belong to.
-                match self.marks {
+                let content = match self.marks {
                     Some(marks) => crate::css::rebase_urls(&text, marks, &canonical),
                     None => text,
-                }
+                };
+                (content, canonical)
             }
         };
         self.read.borrow_mut().push(path.clone());
-        let dir = path.parent().unwrap_or(self.app).display().to_string();
+        let dir = real.parent().unwrap_or(self.app).display().to_string();
         Ok(tailwind::Stylesheet { path: path.display().to_string(), base: dir, content })
     }
 
@@ -394,7 +397,8 @@ pub(crate) fn scan_entry(
     let (css, canonical) = crate::sources::read_with_target(entry).map_err(io("read", entry))?;
     crate::css::check_no_marks(&css).map_err(fail)?;
     let stylesheets = Stylesheets::new(app, overlay, marks, settings.version);
-    let compiler = stylesheets.compile(&css, entry.parent().unwrap_or(app)).map_err(fail)?;
+    // The imports of the entry resolve from the directory of the file that was read (for a link, its target's).
+    let compiler = stylesheets.compile(&css, canonical.parent().unwrap_or(app)).map_err(fail)?;
     if compiler.features & tailwind::FEATURES_JS_PLUGIN_COMPAT != 0 {
         return Err(fail("@plugin and @config are not supported in this version: they run JavaScript of a package".into()));
     }

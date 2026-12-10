@@ -27,6 +27,9 @@ oxc_resolver.workspace = true
 # `semantic`: the scope analysis of the importer search of dev mode (`dev/exports.rs`).
 oxc = { workspace = true, features = ["ast_visit", "semantic"] }
 serde_json.workspace = true
+# The comments and trailing commas of a tsconfig, for its `extends` chain (`schema_bundle::read_files`). The version
+# of `oxc_resolver`'s, which reads the same files.
+json-strip-comments = "=3.1.3"
 tempfile.workspace = true
 walkdir.workspace = true
 sha2.workspace = true

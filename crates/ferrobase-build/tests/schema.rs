@@ -385,3 +385,167 @@ async fn a_raw_import_in_server_code_fails_and_names_the_importer() {
     let package = app.path().canonicalize().unwrap().join("packages/notes");
     assert_eq!(files, [package.join("a.txt"), package.join("server.ts")]);
 }
+
+/// The files of a bundle relative to the app (`OUT:` before a path outside it).
+fn relative_files(app: &Path, files: &[PathBuf]) -> Vec<String> {
+    let root = app.canonicalize().unwrap();
+    files
+        .iter()
+        .map(|file| file.strip_prefix(&root).map_or_else(|_| format!("OUT:{}", file.display()), |path| path.display().to_string()))
+        .collect()
+}
+
+/// The paths that a relative import of `specifier` from `packages/notes` would have read: the path, with each
+/// extension, and its `index` file with each extension.
+fn candidates(specifier: &str, extensions: &[&str]) -> Vec<String> {
+    let base = format!("packages/notes/{specifier}");
+    let mut paths = vec![base.clone()];
+    paths.extend(extensions.iter().map(|ext| format!("{base}{ext}")));
+    paths.extend(extensions.iter().map(|ext| format!("{base}/index{ext}")));
+    paths
+}
+
+const SERVER_EXTENSIONS: [&str; 5] = [".ts", ".tsx", ".mjs", ".js", ".json"];
+const SCHEMA_EXTENSIONS: [&str; 4] = [".ts", ".mjs", ".js", ".json"];
+
+/// One case of a failed bundle: its name, the files that it writes (path, text), a part of the error, and the
+/// expected list (relative to the app).
+type FailedCase = (&'static str, &'static [(&'static str, &'static str)], &'static str, Vec<String>);
+
+/// Review of Task 18 (probes s1 to s4, s6): a failed server bundle names each file that it read, and, for a relative
+/// import that found no file, each path that would have resolved it: a Create of one of them builds it again.
+#[tokio::test]
+async fn a_failed_server_bundle_names_the_paths_of_a_missing_import() {
+    let cases: [FailedCase; 6] = [
+        ("s1", &[("packages/notes/server.ts", "export default {\n")], "server.ts:2:1", vec!["packages/notes/server.ts".into()]),
+        (
+            "s2",
+            &[("packages/notes/server.ts", "import { x } from './missing'\nexport default { x }\n")],
+            "Could not resolve './missing'",
+            [candidates("missing", &SERVER_EXTENSIONS), vec!["packages/notes/server.ts".into()]].concat(),
+        ),
+        (
+            "s3",
+            &[
+                ("packages/notes/server.ts", "import { x } from './a'\nexport default { x }\n"),
+                ("packages/notes/a.ts", "import { y } from './nope'\nexport const x = y\n"),
+            ],
+            "Could not resolve './nope'",
+            [vec!["packages/notes/a.ts".to_string()], candidates("nope", &SERVER_EXTENSIONS), vec!["packages/notes/server.ts".into()]]
+                .concat(),
+        ),
+        (
+            // A bare specifier gives no paths: the session builds again for each Create under `packages/` while the
+            // last load failed (`Layout::backend_failed`).
+            "s4",
+            &[
+                ("packages/notes/tsconfig.json", r#"{ "compilerOptions": { "baseUrl": ".", "paths": { "@h/*": ["./wrong/*"] } } }"#),
+                ("packages/notes/helpers/a.ts", "export const a = 1\n"),
+                ("packages/notes/server.ts", "import { a } from '@h/a'\nexport default { a }\n"),
+            ],
+            "Could not resolve '@h/a'",
+            vec!["packages/notes/server.ts".into(), "packages/notes/tsconfig.json".into()],
+        ),
+        (
+            "s6",
+            &[
+                ("packages/notes/server.ts", "import t from './data.json'\nexport default { t }\n"),
+                ("packages/notes/data.json", "{ bad json"),
+            ],
+            "data.json:1:3",
+            vec!["packages/notes/data.json".into(), "packages/notes/server.ts".into()],
+        ),
+        (
+            "s2 through a parent directory",
+            &[("packages/notes/server.ts", "import { x } from '../notes/lib'\nexport default { x }\n")],
+            "Could not resolve '../notes/lib'",
+            [candidates("lib", &SERVER_EXTENSIONS), vec!["packages/notes/server.ts".into()]].concat(),
+        ),
+    ];
+    for (name, writes, error, expected) in cases {
+        let app = app();
+        for (file, text) in writes {
+            write(app.path(), file, text);
+        }
+        let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains(error), "{name}: {message}");
+        let mut expected = expected;
+        expected.sort_by(|a, b| Path::new(a).cmp(Path::new(b)));
+        assert_eq!(relative_files(app.path(), &files), expected, "{name}");
+    }
+}
+
+/// Review of Task 18 (probe s5): a tsconfig that the bundle read names the files of its `extends` chain (a JSON file
+/// with comments and trailing commas, an `extends` with no `.json`, an `extends` list).
+#[tokio::test]
+async fn the_server_bundle_names_the_tsconfig_files_that_a_tsconfig_extends() {
+    let app = app();
+    write(
+        app.path(),
+        "tsconfig.base.json",
+        "{\n  // The paths of the notes package.\n  \"extends\": \"./tsconfig.paths\",\n  \"compilerOptions\": { \"baseUrl\": \"packages/notes\", },\n}\n",
+    );
+    write(app.path(), "tsconfig.paths.json", r#"{ "compilerOptions": { "paths": { "@h/*": ["./helpers/*"] } } }"#);
+    write(app.path(), "packages/notes/tsconfig.json", r#"{ "extends": ["../../tsconfig.base.json"] }"#);
+    write(app.path(), "packages/notes/helpers/a.ts", "export const a = 1\n");
+    write(app.path(), "packages/notes/server.ts", "import { a } from '@h/a'\nexport default { a }\n");
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    result.unwrap();
+    assert_files(&files);
+    assert_eq!(
+        relative_files(app.path(), &files),
+        [
+            "packages/notes/helpers/a.ts",
+            "packages/notes/server.ts",
+            "packages/notes/tsconfig.json",
+            "tsconfig.base.json",
+            "tsconfig.paths.json"
+        ]
+    );
+}
+
+/// Review of Task 18 (probes s7 to s10): the same for a schema bundle; a refused import gives no paths.
+#[tokio::test]
+async fn a_failed_schema_bundle_names_the_paths_of_a_missing_import() {
+    let cases: [FailedCase; 4] = [
+        ("s7", &[("packages/notes/schema.ts", "export default {\n")], "schema.ts:2:1", vec!["packages/notes/schema.ts".into()]),
+        (
+            "s8",
+            &[
+                ("packages/notes/schema.ts", "import { x } from './h'\nexport default x\n"),
+                ("packages/notes/h.ts", "import _ from 'lodash'\nexport const x = _\n"),
+            ],
+            "imports \"lodash\"",
+            vec!["packages/notes/h.ts".into(), "packages/notes/schema.ts".into()],
+        ),
+        (
+            "s9",
+            &[("packages/notes/schema.ts", "import { x } from './nope'\nexport default x\n")],
+            "Could not resolve './nope'",
+            [candidates("nope", &SCHEMA_EXTENSIONS), vec!["packages/notes/schema.ts".into()]].concat(),
+        ),
+        (
+            "s10",
+            &[
+                ("packages/notes/schema.ts", "import { x } from '../other/h'\nexport default x\n"),
+                ("packages/other/h.ts", "export const x = 1\n"),
+            ],
+            "imports \"../other/h\"",
+            vec!["packages/notes/schema.ts".into()],
+        ),
+    ];
+    for (name, writes, error, expected) in cases {
+        let app = app();
+        for (file, text) in writes {
+            write(app.path(), file, text);
+        }
+        let (result, files) = ferrobase_build::build_schema_bundle_with_files(app.path(), "notes").await;
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(message.contains(error), "{name}: {message}");
+        let own: Vec<String> = relative_files(app.path(), &files).into_iter().filter(|file| !file.starts_with("OUT:")).collect();
+        let mut expected = expected;
+        expected.sort_by(|a, b| Path::new(a).cmp(Path::new(b)));
+        assert_eq!(own, expected, "{name}");
+    }
+}

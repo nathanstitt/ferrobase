@@ -1,16 +1,15 @@
 //! The bundle of the server code: every package's `server.ts` in one script for the hook runtime.
 use std::{
     borrow::Cow,
-    collections::BTreeSet,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use rolldown::{
     Bundler, BundlerOptions, BundlerTransformOptions, InputItem, OutputFormat, Platform, ResolveOptions,
     plugin::{
         __inner::Pluginable, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn,
-        HookUsage, Plugin, PluginContext, SharedLoadPluginContext,
+        HookUsage, Plugin, PluginContext, PluginContextResolveOptions, SharedLoadPluginContext,
     },
 };
 
@@ -19,6 +18,7 @@ use tracing::Instrument;
 use crate::{
     diagnostic::Diagnostic,
     error::{BuildError, io},
+    schema_bundle::Reads,
 };
 
 const ENTRY: &str = "virtual:ferrobase-hooks";
@@ -122,11 +122,14 @@ for (const [pkg, hooks] of sources) {
 globalThis.__ferrobaseHooks = table
 ";
 
+/// The extensions of the resolve options of the server bundle.
+const EXTENSIONS: [&str; 5] = [".ts", ".tsx", ".mjs", ".js", ".json"];
+
 #[derive(Debug)]
 struct ServerPlugin {
     entry_code: String,
-    /// The id of each module that the bundle loaded (`schema_bundle::read_files`).
-    loaded: Arc<Mutex<BTreeSet<String>>>,
+    /// What the bundle read (`schema_bundle::read_files`).
+    reads: Arc<Reads>,
 }
 
 impl Plugin for ServerPlugin {
@@ -134,11 +137,21 @@ impl Plugin for ServerPlugin {
         "ferrobase:server-bundle".into()
     }
 
-    async fn resolve_id(&self, _ctx: &PluginContext, args: &HookResolveIdArgs<'_>) -> HookResolveIdReturn {
+    async fn resolve_id(&self, ctx: &PluginContext, args: &HookResolveIdArgs<'_>) -> HookResolveIdReturn {
         let resolved = match args.specifier {
             ENTRY => ENTRY_RESOLVED,
             SERVER_MODULE => SERVER_MODULE_RESOLVED,
-            _ => return Ok(None),
+            specifier => {
+                // A relative import that the resolver cannot resolve: the paths that would resolve it are watched.
+                // Rolldown then resolves the import itself and reports it.
+                if specifier.starts_with('.') {
+                    let options = PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
+                    if ctx.resolve(specifier, args.importer, Some(options)).await?.is_err() {
+                        self.reads.missing_import(args.importer, specifier, &EXTENSIONS);
+                    }
+                }
+                return Ok(None);
+            }
         };
         Ok(Some(HookResolveIdOutput::from_id(resolved)))
     }
@@ -148,7 +161,7 @@ impl Plugin for ServerPlugin {
             ENTRY_RESOLVED => self.entry_code.clone(),
             SERVER_MODULE_RESOLVED => SERVER_MODULE_CODE.to_string(),
             _ => {
-                self.loaded.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(args.id.to_string());
+                self.reads.load(args.id);
                 return Ok(None);
             }
         };
@@ -200,19 +213,19 @@ pub async fn build_server_bundle_with_files(app: &Path) -> (Result<String, Build
         Ok(app) => app,
         Err(source) => return (Err(BuildError::AppDir { path: app.to_path_buf(), source }), Vec::new()),
     };
-    let loaded = Arc::new(Mutex::new(BTreeSet::new()));
+    let reads = Arc::new(Reads::default());
     let mut watched = Vec::new();
-    let result = build_server_bundle_in_span(&app, &span, &loaded, &mut watched).instrument(span.clone()).await;
+    let result = build_server_bundle_in_span(&app, &span, &reads, &mut watched).instrument(span.clone()).await;
     span.record("duration_ms", u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
-    (result, crate::schema_bundle::read_files(&app, &loaded, &watched))
+    (result, crate::schema_bundle::read_files(&app, &reads, &watched))
 }
 
-/// The bundle of `build_server_bundle_with_files` for the canonical `app`. The `load` hook puts each module id into
-/// `loaded`, and `watched` gets the files that Rolldown watches for the bundle, also when it fails.
+/// The bundle of `build_server_bundle_with_files` for the canonical `app`. The plugin records what it read in
+/// `reads`, and `watched` gets the files that Rolldown watches for the bundle, also when it fails.
 async fn build_server_bundle_in_span(
     app: &Path,
     span: &tracing::Span,
-    loaded: &Arc<Mutex<BTreeSet<String>>>,
+    reads: &Arc<Reads>,
     watched: &mut Vec<String>,
 ) -> Result<String, BuildError> {
     let files = server_files(app)?;
@@ -225,7 +238,7 @@ async fn build_server_bundle_in_span(
         format: Some(OutputFormat::Iife),
         code_splitting: Some(rolldown::CodeSplittingMode::Bool(false)),
         resolve: Some(ResolveOptions {
-            extensions: Some([".ts", ".tsx", ".mjs", ".js", ".json"].map(String::from).to_vec()),
+            extensions: Some(EXTENSIONS.map(String::from).to_vec()),
             condition_names: Some(["import", "default"].map(String::from).to_vec()),
             main_fields: Some(["module", "main"].map(String::from).to_vec()),
             ..Default::default()
@@ -238,7 +251,7 @@ async fn build_server_bundle_in_span(
         }),
         ..Default::default()
     };
-    let plugin = Pluginable::new(ServerPlugin { entry_code: entry_code(&files), loaded: loaded.clone() });
+    let plugin = Pluginable::new(ServerPlugin { entry_code: entry_code(&files), reads: reads.clone() });
     let mut bundler = Bundler::with_plugins(options, vec![std::sync::Arc::new(plugin)]).map_err(BuildError::Bundler)?;
     let written = bundler.write().await;
     watched.extend(bundler.watch_files().iter().map(|id| id.to_string()));

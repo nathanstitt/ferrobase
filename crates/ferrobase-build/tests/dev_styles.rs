@@ -393,3 +393,121 @@ async fn a_run_can_run_in_a_task() {
     let sheet = tokio::spawn(async move { DevStyles::default().run(&root, &files).await }).await.unwrap();
     changed(sheet);
 }
+
+fn relink(app: &App, link: &str, target: &str) {
+    std::fs::remove_file(app.root.join(link)).unwrap();
+    std::os::unix::fs::symlink(app.root.join(target), app.root.join(link)).unwrap();
+}
+
+/// Three links: `app/part.css` -> `l1/part.css` -> `l2/part.css` -> `one/part.css`, which imports `./inner.css`.
+fn chain_of_three_links(app: &App) {
+    app.write("one/part.css", "@import './inner.css';\n");
+    app.write("one/inner.css", ".i { color: #111111; }\n");
+    app.write("two/part.css", "@import './inner.css';\n");
+    app.write("two/inner.css", ".i { color: #222222; }\n");
+    std::fs::create_dir_all(app.root.join("l1")).unwrap();
+    std::fs::create_dir_all(app.root.join("l2")).unwrap();
+    std::os::unix::fs::symlink(app.root.join("one/part.css"), app.root.join("l2/part.css")).unwrap();
+    std::os::unix::fs::symlink(app.root.join("l2/part.css"), app.root.join("l1/part.css")).unwrap();
+    std::os::unix::fs::symlink(app.root.join("l1/part.css"), app.root.join("app/part.css")).unwrap();
+}
+
+/// Review of Task 18 (probe r6): a link to a directory holds a file link; the file link gets a new target with the
+/// same bytes, whose `url()` names a file with other bytes.
+#[tokio::test]
+async fn a_file_link_in_a_linked_directory_follows_the_new_target() {
+    let app = App::plain();
+    app.write("one/part.css", "@import './inner.css';\n");
+    app.write("x1/inner.css", ".p { background: url(./bg.png); }\n");
+    std::fs::write(app.root.join("x1/bg.png"), PNG).unwrap();
+    app.write("x2/inner.css", ".p { background: url(./bg.png); }\n");
+    std::fs::write(app.root.join("x2/bg.png"), [&PNG[..], &[7, 7]].concat()).unwrap();
+    std::os::unix::fs::symlink(app.root.join("x1/inner.css"), app.root.join("one/inner.css")).unwrap();
+    std::os::unix::fs::symlink(app.root.join("one"), app.root.join("app/d")).unwrap();
+    app.write("app/a.css", "@import './d/part.css';\n.a { color: red; }\n");
+    let mut styles = DevStyles::default();
+    let first = changed(styles.run(&app.root, &app.css_files()).await);
+    unchanged(styles.run(&app.root, &app.css_files()).await);
+    relink(&app, "one/inner.css", "x2/inner.css");
+    let fresh = changed(DevStyles::default().run(&app.root, &app.css_files()).await);
+    assert_ne!(fresh.assets, first.assets, "a fresh run gives the new asset");
+    let after = changed(styles.run(&app.root, &app.css_files()).await);
+    assert_eq!(after.assets, fresh.assets);
+    unchanged(styles.run(&app.root, &app.css_files()).await);
+}
+
+/// Review of Task 18 (probe r7): the last link of a chain of three gets a new target with the same bytes.
+#[tokio::test]
+async fn the_last_link_of_a_chain_of_three_follows_the_new_target() {
+    let app = App::plain();
+    chain_of_three_links(&app);
+    app.write("app/a.css", "@import './part.css';\n.a { color: red; }\n");
+    let mut styles = DevStyles::default();
+    let first = changed(styles.run(&app.root, &app.css_files()).await);
+    assert!(code(&first).contains("#111"), "{}", code(&first));
+    unchanged(styles.run(&app.root, &app.css_files()).await);
+    relink(&app, "l2/part.css", "two/part.css");
+    let after = changed(styles.run(&app.root, &app.css_files()).await);
+    assert!(code(&after).contains("#222"), "{}", code(&after));
+    unchanged(styles.run(&app.root, &app.css_files()).await);
+}
+
+/// Review of Task 18 (probe r8): the CSS file that code imports is a link. Its imports resolve from the directory of
+/// its target, as for any other link; a new target with the same bytes is a change.
+#[tokio::test]
+async fn an_imported_css_file_that_is_a_link_resolves_from_its_target() {
+    let app = App::plain();
+    app.write("one/a.css", "@import './inner.css';\n");
+    app.write("one/inner.css", ".i { color: #111111; }\n");
+    app.write("two/a.css", "@import './inner.css';\n");
+    app.write("two/inner.css", ".i { color: #222222; }\n");
+    std::fs::remove_file(app.root.join("app/a.css")).unwrap();
+    std::os::unix::fs::symlink(app.root.join("one/a.css"), app.root.join("app/a.css")).unwrap();
+    let mut styles = DevStyles::default();
+    let first = changed(styles.run(&app.root, &app.css_files()).await);
+    assert!(code(&first).contains("#111"), "{}", code(&first));
+    unchanged(styles.run(&app.root, &app.css_files()).await);
+    relink(&app, "app/a.css", "two/a.css");
+    let fresh = changed(DevStyles::default().run(&app.root, &app.css_files()).await);
+    assert!(code(&fresh).contains("#222"), "fresh: {}", code(&fresh));
+    let after = changed(styles.run(&app.root, &app.css_files()).await);
+    assert!(code(&after).contains("#222"), "{}", code(&after));
+    unchanged(styles.run(&app.root, &app.css_files()).await);
+}
+
+/// Review of Task 18 (probe r9): a CSS file in a linked directory imports `../x.css`. The path as the step read it is
+/// the key, so a run with no change is `Unchanged`, and a write of the file that was read is a change.
+#[tokio::test]
+async fn a_parent_import_from_a_linked_directory_is_unchanged_until_its_file_changes() {
+    let app = App::plain();
+    app.write("shared/s/b.css", "@import '../x.css';\n");
+    app.write("shared/x.css", ".x { color: #333333; }\n");
+    app.write("app/x.css", ".x { color: #444444; }\n");
+    std::os::unix::fs::symlink(app.root.join("shared/s"), app.root.join("app/s")).unwrap();
+    let files = vec![app.root.join("global.css"), app.root.join("app/s/b.css")];
+    let mut styles = DevStyles::default();
+    let first = changed(styles.run(&app.root, &files).await);
+    assert!(code(&first).contains("#333") && !code(&first).contains("#444"), "{}", code(&first));
+    unchanged(styles.run(&app.root, &files).await);
+    unchanged(styles.run(&app.root, &files).await);
+    std::fs::write(app.root.join("shared/x.css"), ".x { color: #555555; }\n").unwrap();
+    let after = changed(styles.run(&app.root, &files).await);
+    assert!(code(&after).contains("#555"), "{}", code(&after));
+}
+
+/// Review of Task 18 (probe r10): the Tailwind entry imports through a chain of three links; the file at the end
+/// imports `./inner.css`, which resolves from its directory, as in the CSS step.
+#[tokio::test]
+async fn a_tailwind_import_through_a_chain_of_links_resolves_from_its_target() {
+    let app = App::plain();
+    chain_of_three_links(&app);
+    app.write("global.css", "@import 'tailwindcss';\n@import './app/part.css';\n");
+    let mut styles = DevStyles::default();
+    let first = changed(styles.run(&app.root, &app.css_files()).await);
+    assert!(code(&first).contains("#111"), "{}", code(&first));
+    unchanged(styles.run(&app.root, &app.css_files()).await);
+    relink(&app, "l2/part.css", "two/part.css");
+    let after = changed(styles.run(&app.root, &app.css_files()).await);
+    assert!(code(&after).contains("#222"), "{}", code(&after));
+    unchanged(styles.run(&app.root, &app.css_files()).await);
+}

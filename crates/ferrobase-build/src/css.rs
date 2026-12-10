@@ -104,6 +104,10 @@ impl SourceProvider for Provider<'_> {
         let canonical = file.canonicalize().map_err(|e| ProviderError(format!("cannot read {}: {e}", name_of(self.app, file))))?;
         let text = self.disk.read(&canonical).map_err(|e| ProviderError(format!("cannot read {}: {e}", name_of(self.app, &canonical))))?;
         check_no_marks(text).map_err(|reason| ProviderError(format!("{}: {reason}", name_of(self.app, &canonical))))?;
+        // A CSS file that code imports is also an input by its own path: it can be a link that gets another target.
+        if self.files.iter().any(|entry| entry == file) {
+            self.written.lock().unwrap_or_else(PoisonError::into_inner).entry(canonical.clone()).or_default().insert(file.to_path_buf());
+        }
         self.read_bytes.lock().unwrap_or_else(PoisonError::into_inner).entry(canonical).or_insert_with(|| text.as_bytes().to_vec());
         Ok(text)
     }
@@ -121,7 +125,15 @@ impl SourceProvider for Provider<'_> {
         if specifier.starts_with('/') {
             return Err(ProviderError(format!("the @import {specifier} is root-absolute; use a relative path or a package name")));
         }
-        let dir = from.parent().unwrap_or(Path::new("."));
+        // The imports of a file resolve from the directory of the file that was read: for a CSS file that code imports
+        // and that is a link, its target's, as for every other file here (`from` is canonical) and as in Tailwind's
+        // step (`tailwind::Stylesheets::load`).
+        let real = if self.files.iter().any(|entry| entry == from) {
+            from.canonicalize().map_err(|e| ProviderError(format!("cannot read {}: {e}", name_of(self.app, from))))?
+        } else {
+            from.to_path_buf()
+        };
+        let dir = real.parent().unwrap_or(Path::new("."));
         let relative = dir.join(specifier);
         let explicit = specifier.starts_with("./") || specifier.starts_with("../");
         let checked = |target: &Path, as_written: &str| {
@@ -139,7 +151,7 @@ impl SourceProvider for Provider<'_> {
                     .unwrap_or_else(PoisonError::into_inner)
                     .entry(canonical.clone())
                     .or_default()
-                    .insert(crate::sources::normalize(&relative));
+                    .insert(as_read(&relative));
             }
             return Ok(resolved);
         }
@@ -575,7 +587,9 @@ fn rewrite_url(
         return Ok((url.to_string(), None));
     }
     let fail = |message: String| error_at(app, css_file, line, column, message);
-    let from = Path::new(css_file).parent().unwrap_or(Path::new("."));
+    // From the directory of the file that was read: for a CSS file that is a link, its target's (as an `@import`).
+    let real = Path::new(css_file).canonicalize().unwrap_or_else(|_| PathBuf::from(css_file));
+    let from = real.parent().unwrap_or(Path::new("."));
     let written = from.join(path_part);
     if !written.exists() {
         return Err(fail(format!("url({url}) names a file that does not exist")));
@@ -597,7 +611,13 @@ fn rewrite_url(
         )));
     }
     let (name, bytes) = sink.emit_read(&target)?;
-    Ok((format!("/assets/{name}{suffix}"), Some((crate::sources::normalize(&written), target, bytes))))
+    Ok((format!("/assets/{name}{suffix}"), Some((as_read(&written), target, bytes))))
+}
+
+/// `path` with no `.` part, and its `..` parts kept: the path as the file system reads it. Removing `dir/..` would
+/// give another file when `dir` is a link (the file system goes to the parent of the link's target).
+fn as_read(path: &Path) -> PathBuf {
+    path.components().filter(|part| !matches!(part, std::path::Component::CurDir)).collect()
 }
 
 #[cfg(test)]

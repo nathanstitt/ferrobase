@@ -978,6 +978,7 @@ dependencies = [
  "ferrobase-js",
  "ferrobase-react-compiler",
  "getrandom 0.3.4",
+ "json-strip-comments",
  "libc",
  "lightningcss",
  "nix",

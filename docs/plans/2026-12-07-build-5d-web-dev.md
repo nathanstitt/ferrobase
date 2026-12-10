@@ -964,6 +964,13 @@ impl WatchRoots { /** The roots of `app` (canonical): the linked packages, and `
 - `WatchRoots` has `inside: Vec<(PathBuf, String)>`: each package that is a link to a place inside the app, with its name. `Layout` has the same field (`inside`); a file below such a directory has the classes of its app path and of its package path. A package that is a link to the app or to a directory that holds it is an error of `WatchRoots::of`.
 - `classify`: the hidden rule is that of production (dot directories are read; a hidden name with no extension, an editor's temporary name, `node_modules` and `.git` are not); a file in `server_read` or `style_read` has its class whatever its name; a public file is also `web`; a `package.json` or `tsconfig*.json` of the root is `config` and `server`, of a package `server`; a `Delete` under `app/` of a name with no extension is `routes`; `packages/<name>` is a package only when `<name>` is a valid package name; on macOS the names compare with no case.
 
+**Corrections after the review of Task 18 (the fix round "Review 18 fixes"; later tasks use these):**
+- The list of a server or schema bundle also has each path that a relative import that found no file would have read (the path, with each extension of the bundle, and its `index` file with each), and the `extends` chain of each tsconfig in it. These paths are no files.
+- `Layout::backend_failed`: Task 24 sets it when the last load of the backend failed and clears it after a good load. While it is set, a Create under `packages/` or beside a file of `server_read` is `server`.
+- Each Delete under `app/` is `routes`. Editor temporaries (Vim, Emacs, JetBrains, `.~x`) are in no class. A directory of `packages/` whose name is no package name is a package for the classes (its load fails).
+- The CSS step and Tailwind's step resolve the imports and `url()`s of a CSS file that is a link from its target's directory. The CSS step keys an imported path as the file system reads it (`..` kept), and a CSS file that code imports is also a key by its own path (its link target is in the digest).
+- The target of a Tailwind entry comes from the open file (`sources::read_with_target`: `/proc/self/fd` on Linux, `F_GETPATH` on macOS, else `canonicalize`).
+
 ### Task 18: The table of spec 10 and the events
 
 **Files:**

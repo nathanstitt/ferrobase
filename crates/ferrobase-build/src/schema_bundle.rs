@@ -62,26 +62,114 @@ struct SchemaPlugin {
     builder_dir: Mutex<Option<PathBuf>>,
     /// The imports that were refused, one line each: reported instead of Rolldown's plugin errors.
     refused: Arc<Mutex<Vec<String>>>,
-    /// The id of each module that the bundle loaded (`read_files`).
-    loaded: Arc<Mutex<BTreeSet<String>>>,
+    /// What the bundle read (`read_files`).
+    reads: Arc<Reads>,
+}
+
+/// The extensions of the resolve options of a schema bundle.
+const EXTENSIONS: [&str; 4] = [".ts", ".mjs", ".js", ".json"];
+
+/// What the plugin of a bundle records for [`read_files`].
+#[derive(Debug, Default)]
+pub(crate) struct Reads {
+    /// The id of each module that the `load` hook saw.
+    loaded: Mutex<BTreeSet<String>>,
+    /// The paths that a relative import for which the resolver found no file would have read.
+    missing: Mutex<BTreeSet<PathBuf>>,
+}
+
+impl Reads {
+    /// The `load` hook saw the module `id`.
+    pub(crate) fn load(&self, id: &str) {
+        self.loaded.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id.to_string());
+    }
+
+    /// The resolver found no file for the relative import `specifier` of `importer`: each path that would have
+    /// resolved it (the path, the path with each of `extensions`, and its `index` file with each), so that a Create of
+    /// one of them builds the bundle again. Nothing for a specifier that is not relative (a package, an alias of a
+    /// tsconfig): the dev session builds again for each Create under `packages/` while the last load failed.
+    pub(crate) fn missing_import(&self, importer: Option<&str>, specifier: &str, extensions: &[&str]) {
+        let specifier = specifier.split(['?', '#']).next().unwrap_or(specifier);
+        let relative = specifier.starts_with("./") || specifier.starts_with("../") || specifier == "." || specifier == "..";
+        let Some(dir) = importer.map(Path::new).filter(|importer| relative && importer.is_absolute()).and_then(Path::parent) else {
+            return;
+        };
+        let base = crate::sources::normalize(&dir.join(specifier));
+        let with = |path: &Path, ext: &str| {
+            let mut text = path.as_os_str().to_owned();
+            text.push(ext);
+            PathBuf::from(text)
+        };
+        let mut paths = vec![base.clone()];
+        paths.extend(extensions.iter().map(|ext| with(&base, ext)));
+        paths.extend(extensions.iter().map(|ext| with(&base.join("index"), ext)));
+        self.missing.lock().unwrap_or_else(std::sync::PoisonError::into_inner).extend(paths);
+    }
 }
 
 /// The files that a bundle read, canonical, sorted, each once; also when the bundle failed (a fix of a file that a
 /// failed bundle read must build it again):
-/// - the module ids that the `load` hook saw (`loaded`). Every module that a bundle loads is in it, also one that the
-///   bundle then leaves out because nothing of it is used: a change of it can give it a side effect;
+/// - the module ids that the `load` hook saw (`Reads::load`). Every module that a bundle loads is in it, also one that
+///   the bundle then leaves out because nothing of it is used: a change of it can give it a side effect;
 /// - the files that Rolldown watches for the bundle (`watched`, `Bundler::watch_files`): each module read from disk,
-///   and the tsconfig that governs it (its `paths` resolve imports);
+///   and the tsconfig that governs it (its `paths` resolve imports), with the files of its `extends` chain;
 /// - for each of those files, the nearest `package.json` of its directories, up to the app root (its `imports` map
-///   resolves `#name` imports).
+///   resolves `#name` imports);
+/// - the paths of `Reads::missing_import`, which are no files (yet).
 ///
 /// A virtual module (`\0…`) is no file; an id with a query (`a.txt?raw`) names the file before the query.
-pub(crate) fn read_files(app: &Path, loaded: &Mutex<BTreeSet<String>>, watched: &[String]) -> Vec<PathBuf> {
-    let loaded = loaded.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+pub(crate) fn read_files(app: &Path, reads: &Reads, watched: &[String]) -> Vec<PathBuf> {
+    let loaded = reads.loaded.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut files: BTreeSet<PathBuf> = loaded.iter().chain(watched).filter_map(|id| file_of_id(id)).collect();
+    drop(loaded);
     let scopes: Vec<PathBuf> = files.iter().filter_map(|file| nearest_package_json(app, file)).collect();
     files.extend(scopes);
+    let tsconfigs: Vec<PathBuf> = files.iter().filter(|file| is_tsconfig(file)).cloned().collect();
+    for tsconfig in tsconfigs {
+        extends_chain(&tsconfig, &mut files);
+    }
+    files.extend(reads.missing.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().cloned());
     files.into_iter().collect()
+}
+
+/// Whether `file` is a tsconfig (`tsconfig*.json`).
+fn is_tsconfig(file: &Path) -> bool {
+    file.file_name().is_some_and(|name| {
+        let name = name.to_string_lossy();
+        name.starts_with("tsconfig") && name.ends_with(".json")
+    })
+}
+
+/// Adds to `files` each file of the `extends` chain of `tsconfig` (a path, or a list of paths, relative to the file
+/// that names it, with or without `.json`). A base by a package name is under `node_modules`, which the dev session
+/// does not watch; a file that cannot be read or parsed ends its part of the chain (the bundle reports it).
+fn extends_chain(tsconfig: &Path, files: &mut BTreeSet<PathBuf>) {
+    let mut next = vec![tsconfig.to_path_buf()];
+    while let Some(file) = next.pop() {
+        let Ok(mut text) = std::fs::read_to_string(&file) else { continue };
+        if json_strip_comments::strip(&mut text).is_err() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+        let bases: Vec<&str> = match value.get("extends") {
+            Some(serde_json::Value::String(base)) => vec![base.as_str()],
+            Some(serde_json::Value::Array(bases)) => bases.iter().filter_map(serde_json::Value::as_str).collect(),
+            _ => Vec::new(),
+        };
+        let Some(dir) = file.parent() else { continue };
+        for base in bases.into_iter().filter(|base| base.starts_with('.') || Path::new(base).is_absolute()) {
+            let path = dir.join(base);
+            let mut with_json = path.as_os_str().to_owned();
+            with_json.push(".json");
+            let found =
+                [path, PathBuf::from(with_json)].into_iter().find_map(|path| path.canonicalize().ok().filter(|path| path.is_file()));
+            if let Some(found) = found
+                && files.insert(found.clone())
+            {
+                next.push(found);
+            }
+        }
+    }
 }
 
 /// The file of a module id, canonical, when it is one.
@@ -166,6 +254,7 @@ impl Plugin for SchemaPlugin {
         };
         // A path that does not resolve is left to Rolldown, which reports it as an unresolved import.
         let Ok(resolved) = ctx.resolve(args.specifier, Some(&importer), Some(options)).await? else {
+            self.reads.missing_import(Some(&importer), args.specifier, &EXTENSIONS);
             return Ok(None);
         };
         if !Path::new(resolved.id.as_str()).starts_with(&root) {
@@ -176,7 +265,7 @@ impl Plugin for SchemaPlugin {
 
     async fn load(&self, _ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
         if args.id != ENTRY_RESOLVED {
-            self.loaded.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(args.id.to_string());
+            self.reads.load(args.id);
             return Ok(None);
         }
         Ok(Some(HookLoadOutput { code: self.entry_code.clone().into(), ..Default::default() }))
@@ -258,20 +347,20 @@ pub async fn build_schema_bundle_at(file: &Path, resolve_root: &Path) -> Result<
 /// The bundle of `file`, which may import files of `package_dir`, and the files that it read (also when it failed);
 /// the builder is resolved from `resolve_from`.
 async fn build_file(app: &Path, package_dir: &Path, file: &Path, resolve_from: &Path) -> (Result<String, BuildError>, Vec<PathBuf>) {
-    let loaded = Arc::new(Mutex::new(BTreeSet::new()));
+    let reads = Arc::new(Reads::default());
     let mut watched = Vec::new();
-    let result = bundle_file(app, package_dir, file, resolve_from, &loaded, &mut watched).await;
-    (result, read_files(app, &loaded, &watched))
+    let result = bundle_file(app, package_dir, file, resolve_from, &reads, &mut watched).await;
+    (result, read_files(app, &reads, &watched))
 }
 
-/// The bundle of `build_file`. The `load` hook puts each module id into `loaded`, and `watched` gets the files that
-/// Rolldown watches for the bundle, also when it fails.
+/// The bundle of `build_file`. The plugin records what it read in `reads`, and `watched` gets the files that Rolldown
+/// watches for the bundle, also when it fails.
 async fn bundle_file(
     app: &Path,
     package_dir: &Path,
     file: &Path,
     resolve_from: &Path,
-    loaded: &Arc<Mutex<BTreeSet<String>>>,
+    reads: &Arc<Reads>,
     watched: &mut Vec<String>,
 ) -> Result<String, BuildError> {
     let app = app.to_path_buf();
@@ -291,7 +380,7 @@ async fn bundle_file(
         format: Some(OutputFormat::Iife),
         code_splitting: Some(rolldown::CodeSplittingMode::Bool(false)),
         resolve: Some(ResolveOptions {
-            extensions: Some([".ts", ".mjs", ".js", ".json"].map(String::from).to_vec()),
+            extensions: Some(EXTENSIONS.map(String::from).to_vec()),
             condition_names: Some(["import", "default"].map(String::from).to_vec()),
             main_fields: Some(["module", "main"].map(String::from).to_vec()),
             ..Default::default()
@@ -312,7 +401,7 @@ async fn bundle_file(
         resolve_from: resolve_from.to_path_buf(),
         builder_dir: Mutex::new(None),
         refused: refused.clone(),
-        loaded: loaded.clone(),
+        reads: reads.clone(),
     };
     let mut bundler = Bundler::with_plugins(options, vec![Arc::new(Pluginable::new(plugin))]).map_err(BuildError::Bundler)?;
     let written = bundler.write().await;
