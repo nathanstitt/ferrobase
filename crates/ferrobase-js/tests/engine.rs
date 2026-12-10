@@ -90,6 +90,30 @@ fn a_cut_call_runs_no_js_and_makes_no_request_after_the_cut() {
     driver.gone(1);
 }
 
+/// The event "the turn ended" (races, item 1): a request of a call reaches its caller only after the turn that made it
+/// ended, so when the caller has the request, `running()` names no call. A test that moves its clock after it saw a
+/// request (`seen`) moves it outside any turn of that call. Mutation: the native `request` sends at once → the request
+/// comes before `block:g`, while the turn still runs.
+#[test]
+fn a_request_reaches_its_caller_after_its_turn_ended() {
+    let body = code("jobs.define('w', async () => { const asked = __test.wait('x'); __test.block('g'); await asked; return 'w' })\n");
+    for kind in [shared(), RuntimeKind::Write] {
+        let timer = TestTimer::new();
+        let thread = start(&body, kind, timer.clone());
+        let gate = Gate::new(&thread, "g");
+        let mut driver = Driver::new(timer);
+        driver.begin(&thread, 1, job(0));
+        driver.started(1);
+        assert_eq!(driver.request(1).1, "block:g", "{kind:?}: the request of the turn came before the turn ended");
+        gate.open();
+        let (request, text) = driver.request(1);
+        assert_eq!(text, "wait:x", "{kind:?}");
+        assert_eq!(thread.running(), None, "{kind:?}: the turn of the request still runs");
+        thread.answer(1, request, "null".to_string()).unwrap();
+        assert_eq!(driver.ended(1), done("\"w\""), "{kind:?}");
+    }
+}
+
 #[test]
 fn work_left_behind_ends_the_call_as_floating_and_is_never_served() {
     let body = code("jobs.define('x', () => { __test.wait('x'); return 'done' })\njobs.define('b', () => 'b')\n");

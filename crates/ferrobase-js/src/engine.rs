@@ -833,6 +833,8 @@ impl Engine {
     /// is never served, and nothing of it is written (spec 7.3).
     async fn turn(&mut self, id: u64, action: Action) -> Flow {
         let flow = self.run_turn(id, action).await;
+        // The turn has ended on each path of `run_turn`: `running()` names no call when a request reaches its caller.
+        self.control.set_running(None);
         for (call, request, text) in self.control.take_outbox() {
             let open = self.calls.contains_key(&call) && self.unit_of(call).is_some_and(|unit| unit.state.has_request(call, request));
             if open {
