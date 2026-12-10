@@ -1059,6 +1059,136 @@ jobs.define('j', async () => {{ await db.create('notes/notes', {{ id: '{n9}', ow
     wait_for(&server.pool, |counts| counts.server_sessions == 0);
 }
 
+// ---- Write claim: the ruling "no write commits after its call's end" on each write path of a call ----
+
+/// Hook limits of one hour: a hook that waits at a gate holds the writer until the test opens it.
+fn long_hooks() -> Options {
+    let hour = Duration::from_secs(3600);
+    let limits = ferrobase_data::HookLimits { record: hour, commit: hour, transaction: hour, db_transaction: hour, ..Default::default() };
+    Options { hook_limits: limits, ..options() }
+}
+
+/// A job whose `db.transaction` creates n7; the `beforeCommit` hook waits at the gate `w` while the writer commits.
+fn commit_server() -> Server {
+    let (n7, owner) = (test_id("n7"), test_id("alice"));
+    server_with(
+        &format!(
+            "hooks.beforeCommit('notes/notes', async () => {{ await __test.wait('w') }})
+jobs.define('j', async () => {{
+    await db.transaction((tx) => tx.create('notes/notes', {{ id: '{n7}', owner: '{owner}', private: false, title: 'tx' }}))
+    return 'ok'
+}})
+"
+        ),
+        PoolSettings { call_limit: Duration::from_millis(500), ..settings() },
+        long_hooks(),
+    )
+}
+
+/// The commit of `db.transaction` that the writer has begun (its `beforeCommit` hook waits): the end of the call at its
+/// limit waits for the commit, and the row is stored before the call's end.
+#[test]
+fn the_end_of_a_call_waits_for_the_commit_of_its_transaction() {
+    let server = commit_server();
+    server.pool.gate_hooks_for_tests("w");
+    server.pool.hold_limits_for_tests();
+    let runtime = tokio_runtime();
+    let job = server.job(&runtime, "j", "null");
+    seen(&server.pool, "wait:w");
+    server.pool.end_limits_for_tests();
+    seen(&server.pool, "call_end:waits_for_write");
+    assert!(job.try_recv().is_err(), "the call ended while the writer ran its commit");
+    server.pool.open_for_tests("w");
+    assert_eq!(within_guard(&job, "the end of the job"), Err(CallError::Timeout(TimeoutOf::Call)));
+    assert_eq!(server.title("n7"), Some(text("tx")), "the commit that the writer began is stored before the call's end");
+}
+
+/// A raw write of `db.sql` outside a transaction that waits behind a held writer when its call ends: it does not run.
+/// The twin: with no end of the call, the same raw write runs.
+#[test]
+fn a_raw_write_that_the_writer_did_not_begin_does_not_run_after_its_call_ended() {
+    let n1 = test_id("n1");
+    let body = format!(
+        "hooks.before('notes/notes', 'create', async ({{ record }}) => {{ if (record.title === 'held') await __test.wait('w') }})
+jobs.define('raw', async () => {{
+    await db.sql`UPDATE notes_notes SET title = 'raw' WHERE id = ${{'{n1}'}}`
+    return 'ok'
+}})
+"
+    );
+    let server = server_with(&body, PoolSettings { call_limit: Duration::from_millis(500), ..settings() }, long_hooks());
+    server.seed(vec![insert(note("n1", "alice", false, "before"))]);
+    // The twin: the raw write runs.
+    assert_eq!(server.run("raw", "null"), Ok("\"ok\"".to_string()));
+    assert_eq!(server.title("n1"), Some(text("raw")));
+    server.seed(vec![Op::Update { collection: notes(), id: RowId::from(n1.clone()), set: [("title".to_string(), text("before"))].into() }]);
+    server.pool.gate_hooks_for_tests("w");
+    server.pool.hold_limits_for_tests();
+    let held = server.write_on_thread(&alice(), vec![insert(note("c1", "alice", false, "held"))]);
+    seen(&server.pool, "wait:w");
+    let runtime = tokio_runtime();
+    let job = server.job(&runtime, "raw", "null");
+    // The blocking task of the raw write runs (the twin made the first one): from here, only the claim stops it.
+    server.pool.wait_for_requests_for_tests("outside:sql", 2);
+    server.pool.end_limits_for_tests();
+    assert_eq!(within_guard(&job, "the end of the job"), Err(CallError::Timeout(TimeoutOf::Call)));
+    server.pool.open_for_tests("w");
+    within_guard(&held, "the held client write").unwrap();
+    // A write after the raw command in the writer's queue: when it is done, the raw command was reached.
+    server.seed(vec![insert(note("c2", "alice", false, "after"))]);
+    assert_eq!(server.title("n1"), Some(text("before")), "a raw write ran after the end of its call");
+}
+
+/// Runs the job `name` as a task that the test aborts: the drop of `Place::run` by its caller.
+fn abortable(server: &Server, runtime: &tokio::runtime::Runtime, name: &str) -> tokio::task::JoinHandle<Result<String, CallError>> {
+    let (pool, name) = (server.pool.clone(), name.to_string());
+    runtime.spawn(async move { pool.run_for_tests(&name, "null").await })
+}
+
+/// The caller drops the call while the writer runs its record write (the `before` hook waits): the end cannot wait,
+/// so the writer does not commit the write. The row is not stored and the sequence number does not move.
+#[test]
+fn a_record_write_of_a_dropped_call_does_not_commit() {
+    let (n9, owner) = (test_id("n9"), test_id("alice"));
+    let server = server_with(
+        &format!(
+            "hooks.before('notes/notes', 'create', async ({{ record }}) => {{ if (record.title === 'late') await __test.wait('w') }})
+jobs.define('j', async () => {{ await db.create('notes/notes', {{ id: '{n9}', owner: '{owner}', private: false, title: 'late' }}); return 'ok' }})
+"
+        ),
+        settings(),
+        long_hooks(),
+    );
+    server.pool.gate_hooks_for_tests("w");
+    let runtime = tokio_runtime();
+    let job = abortable(&server, &runtime, "j");
+    seen(&server.pool, "wait:w");
+    job.abort();
+    assert!(runtime.block_on(job).is_err_and(|error| error.is_cancelled()));
+    server.pool.open_for_tests("w");
+    wait_for(&server.pool, |counts| counts.server_sessions == 0);
+    let before = server.write(&alice(), vec![insert(note("c1", "alice", false, "c1"))]).unwrap();
+    assert_eq!(server.title("n9"), None, "the write of a dropped call committed");
+    assert_eq!(before.seq, 1, "the write of the dropped call took a sequence number");
+}
+
+/// The caller drops the call while the writer runs the commit of its transaction: the commit does not happen.
+#[test]
+fn the_commit_of_a_dropped_call_does_not_happen() {
+    let server = commit_server();
+    server.pool.gate_hooks_for_tests("w");
+    let runtime = tokio_runtime();
+    let job = abortable(&server, &runtime, "j");
+    seen(&server.pool, "wait:w");
+    job.abort();
+    assert!(runtime.block_on(job).is_err_and(|error| error.is_cancelled()));
+    server.pool.open_for_tests("w");
+    wait_for(&server.pool, |counts| counts.server_sessions == 0);
+    let next = server.write(&alice(), vec![insert(note("c1", "alice", false, "c1"))]).unwrap();
+    assert_eq!(server.title("n7"), None, "the commit of a dropped call happened");
+    assert_eq!(next.seq, 1, "the commit of the dropped call took a sequence number");
+}
+
 /// F3: the check of the template of `db.sql` is not the guarantee: a forged array passes it, and the authorizer still
 /// refuses a statement that server code may not run.
 #[test]

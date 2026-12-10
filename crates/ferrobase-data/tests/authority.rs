@@ -380,6 +380,10 @@ const ENTRIES: &[(&str, Bound)] = &[
         "database::Database::sql",
         Bound::Unruled("raw SQL of server code: full authority only (spec 6.5), under the authorizer; `db.as(user).sql` does not exist"),
     ),
+    (
+        "database::Database::sql_unless_gone",
+        Bound::Unruled("`sql` with the claim of a call (spec 8.9): full authority only, under the authorizer"),
+    ),
     ("tx::Database::transaction", Bound::Requests),
     ("authority::Database::check", Bound::User),
     ("server_read::Database::get_record", Bound::Authority),

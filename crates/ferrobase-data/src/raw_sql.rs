@@ -42,7 +42,8 @@ use rusqlite::{
 use crate::{
     capture::{Capture, RawMark, check_new_rows, has_net_change},
     database::{
-        Begun, Deadline, Feed, HookTimer, QueryError, Tools, WriteError, begin_batch, finish_batch, transaction_gone, write_storage,
+        Begun, Deadline, Feed, HookTimer, QueryError, Tools, WriteClaim, WriteError, begin_batch, finish_batch, transaction_gone,
+        write_storage,
     },
     scalar::MAX_INT,
     schema::Schema,
@@ -696,6 +697,8 @@ pub(crate) struct SqlCommand {
     pub(crate) origin: Origin,
     pub(crate) text: String,
     pub(crate) params: Vec<SqlValue>,
+    /// The claim of a raw write of a call (`WriteClaim`): taken at the start and at the commit step.
+    pub(crate) claim: Option<Arc<WriteClaim>>,
     pub(crate) span: tracing::Span,
     pub(crate) reply: Sender<Result<Vec<SqlRow>, DbError>>,
 }
@@ -727,7 +730,8 @@ pub(crate) fn run_sql_command(
         // is dropped.
         return Ok((None, rows));
     }
-    let seq = finish_batch(tx, feed, seq, at, None, Some((end, tools.timer.as_ref()))).map_err(|error| DbError::from(&error))?;
+    let seq = finish_batch(tx, feed, seq, at, None, Some((end, tools.timer.as_ref())), command.claim.as_deref())
+        .map_err(|error| DbError::from(&error))?;
     Ok((Some(seq), rows))
 }
 

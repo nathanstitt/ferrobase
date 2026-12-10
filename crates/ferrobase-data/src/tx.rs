@@ -17,8 +17,8 @@ use crate::{
     authority::{Authority, check_on},
     capture::has_net_change,
     database::{
-        Batch, Begun, Database, Deadline, Feed, Op, Place, QueryError, Tools, WriteError, WriterCommand, Writing, apply, begin_batch,
-        finish_batch, log_slow, run_before_commit, transaction_gone, write_storage,
+        Batch, Begun, Database, Deadline, Feed, Op, Place, QueryError, Tools, WriteClaim, WriteError, WriterCommand, Writing, apply,
+        begin_batch, finish_batch, log_slow, run_before_commit, transaction_gone, write_storage,
     },
     names::CollectionName,
     raw_sql::{RawFailure, SqlValue, raw_on_writer},
@@ -30,8 +30,8 @@ use crate::{
 /// The name of the savepoint of a record write of server code. SQLite nests savepoints of one name.
 const NESTED: &str = "nested_write";
 
-/// One request and the channel of its answer.
-type Envelope = (TxRequest, Sender<TxReply>);
+/// One request, the channel of its answer, and the claim of a request of a call (`TxHandle::request_claimed`).
+type Envelope = (TxRequest, Sender<TxReply>, Option<Arc<WriteClaim>>);
 
 /// What the writer does for a request of server code on the open transaction: a hook's request while its call
 /// runs (`apply` makes one for each hook call), or a request of an explicit transaction. A record write runs
@@ -297,7 +297,7 @@ pub(crate) enum Ended {
 
 /// Why the loop of an explicit transaction stopped.
 enum Stop {
-    Commit(Sender<TxReply>),
+    Commit(Sender<TxReply>, Option<Arc<WriteClaim>>),
     Rollback(Option<Sender<TxReply>>),
 }
 
@@ -360,7 +360,7 @@ pub(crate) fn serve_transaction(
             Some(rest) if !rest.is_zero() => requests.recv_timeout(rest),
             _ => Err(RecvTimeoutError::Timeout),
         };
-        let (request, reply) = match message {
+        let (request, reply, claim) = match message {
             Ok(envelope) => envelope,
             Err(RecvTimeoutError::Timeout) => {
                 let _ = ended.set(Limit::DbTransaction.as_str());
@@ -372,6 +372,12 @@ pub(crate) fn serve_transaction(
                 break Stop::Rollback(None);
             }
         };
+        // A request whose call ended before the writer reached it does not run, and the call's transaction ends with
+        // it: the call can make no later request.
+        if claim.as_ref().is_some_and(|claim| !claim.begin()) {
+            tracing::debug!(request_id = %origin.request_id, "the call of a transaction ended before the writer reached its request; it is rolled back");
+            break Stop::Rollback(None);
+        }
         match request {
             // The limit of `db.transaction` counts to the commit (spec section 8.7): a commit that comes after the end
             // is refused as any request after it is (fatal `hook_timeout`, reason `db_transaction`), and the next turn
@@ -381,7 +387,7 @@ pub(crate) fn serve_transaction(
                     let answer = TxReply::Failed(DbError::from(&*w.batch.fatal.get_or_insert(late)));
                     let _ = reply.send(answer);
                 }
-                None => break Stop::Commit(reply),
+                None => break Stop::Commit(reply, claim),
             },
             // A rollback after the end gets what it asks for: the transaction rolls back, and the answer is `Done`.
             TxRequest::Rollback => break Stop::Rollback(Some(reply)),
@@ -394,15 +400,15 @@ pub(crate) fn serve_transaction(
     // The `beforeCommit` hooks run at the commit, when there is a net change (`has_net_change`: changes that cancel
     // out are none); their time counts in `hooks_slow`.
     let refused = match &stop {
-        Stop::Commit(_) if has_net_change(feed) => {
+        Stop::Commit(..) if has_net_change(feed) => {
             run_before_commit(&mut w, Some(&mut *session), origin).err().or_else(|| w.batch.fatal.clone())
         }
-        Stop::Commit(_) | Stop::Rollback(_) => None,
+        Stop::Commit(..) | Stop::Rollback(_) => None,
     };
     let Writing { batch, .. } = w;
     log_slow(&batch.clock, &limits, origin);
     match (stop, refused) {
-        (Stop::Commit(reply), Some(error)) => {
+        (Stop::Commit(reply, _), Some(error)) => {
             let _ = ended.set(error.code());
             tracing::warn!(request_id = %origin.request_id, code = error.code(), "a beforeCommit hook failed the commit of a transaction; it is rolled back");
             roll_back(tx, origin);
@@ -410,7 +416,7 @@ pub(crate) fn serve_transaction(
             Ended::RolledBack
         }
         // No net change (also after the `beforeCommit` hooks), as an empty batch: no stamp, no new number, no publish.
-        (Stop::Commit(reply), None) if !has_net_change(feed) => {
+        (Stop::Commit(reply, _), None) if !has_net_change(feed) => {
             roll_back(tx, origin);
             match u64::try_from(batch.seq - 1) {
                 Ok(seq) => Ended::Unchanged { seq, reply },
@@ -422,16 +428,18 @@ pub(crate) fn serve_transaction(
             }
         }
         // The stamp of the commit stops at the end of `db.transaction`, as each statement of the transaction does.
-        (Stop::Commit(reply), None) => match finish_batch(tx, feed, batch.seq, at, None, Some((end, tools.timer.as_ref()))) {
-            Ok(seq) => Ended::Committed { seq, reply },
-            Err(error) => {
-                // `finish_batch` dropped the transaction, which rolled it back.
-                let _ = ended.set(error.code());
-                tracing::error!(request_id = %origin.request_id, error = %error, "the commit of a transaction failed; it is rolled back");
-                let _ = reply.send(TxReply::Failed(DbError::from(&error)));
-                Ended::RolledBack
+        (Stop::Commit(reply, claim), None) => {
+            match finish_batch(tx, feed, batch.seq, at, None, Some((end, tools.timer.as_ref())), claim.as_deref()) {
+                Ok(seq) => Ended::Committed { seq, reply },
+                Err(error) => {
+                    // `finish_batch` dropped the transaction, which rolled it back.
+                    let _ = ended.set(error.code());
+                    tracing::error!(request_id = %origin.request_id, error = %error, "the commit of a transaction failed; it is rolled back");
+                    let _ = reply.send(TxReply::Failed(DbError::from(&error)));
+                    Ended::RolledBack
+                }
             }
-        },
+        }
         (Stop::Rollback(reply), _) => {
             roll_back(tx, origin);
             if let Some(reply) = reply {
@@ -458,8 +466,19 @@ impl TxHandle {
     /// `DbError { code: "transaction_closed", .. }` and does nothing; when the transaction ended by itself, the
     /// `reason` names why (`db_transaction`, or the code of the error).
     pub fn request(&self, request: TxRequest) -> TxReply {
+        self.send(request, None)
+    }
+
+    /// [`TxHandle::request`] for a call that can end while its request waits or runs (spec 8.9, `WriteClaim`): a
+    /// request that the writer has not begun when the caller gives `claim` up does not run, and the transaction rolls
+    /// back; a `Commit` that the caller abandons before its commit step rolls back.
+    pub fn request_claimed(&self, request: TxRequest, claim: Arc<WriteClaim>) -> TxReply {
+        self.send(request, Some(claim))
+    }
+
+    fn send(&self, request: TxRequest, claim: Option<Arc<WriteClaim>>) -> TxReply {
         let (reply, answer) = mpsc::channel();
-        if self.requests.send((request, reply)).is_ok()
+        if self.requests.send((request, reply, claim)).is_ok()
             && let Ok(answer) = answer.recv()
         {
             return answer;
@@ -611,7 +630,7 @@ mod tests {
         assert!(matches!(tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![note("own")] }), TxReply::Written(_)));
         let (reply, answer) = mpsc::channel();
         drop(answer);
-        tx.requests.send((TxRequest::Commit, reply)).unwrap();
+        tx.requests.send((TxRequest::Commit, reply, None)).unwrap();
         let next = queued(&db, "next").recv_timeout(HANG_GUARD).expect("the writer serves the next write").unwrap();
         assert_eq!(next.seq, 2);
         assert_eq!(commits.lock().unwrap().len(), 2);

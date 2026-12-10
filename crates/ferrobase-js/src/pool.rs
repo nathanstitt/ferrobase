@@ -403,6 +403,12 @@ impl Pool {
         self.shared.threads.gate_hooks(name);
     }
 
+    /// Records `text` with the requests of the calls: a step of the pool that a test waits for.
+    #[cfg(feature = "test-support")]
+    pub(crate) fn note_for_tests(&self, text: &str) {
+        self.shared.threads.note_for_tests(text, &self.shared.changes);
+    }
+
     /// The text of each request of the shared calls so far.
     #[cfg(feature = "test-support")]
     #[must_use]

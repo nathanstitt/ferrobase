@@ -1795,6 +1795,8 @@ struct Run<'a> {
     key: Option<&'a Keyed>,
     /// Read the stored record of each insert and update for the caller.
     records: bool,
+    /// The claim of a write of a call (`WriteClaim`): checked at the commit step.
+    claim: Option<&'a WriteClaim>,
 }
 
 /// The key of a keyed write: a key is scoped to a user, and the hash of the payload is stored with it.
@@ -1890,7 +1892,7 @@ fn write_batch(
     run: Run<'_>,
     mut session: Option<&mut (dyn HookSession + 'static)>,
 ) -> Result<(Applied, Vec<Row>), WriteError> {
-    let Run { authority, origin, ops, at, key, records: wanted } = run;
+    let Run { authority, origin, ops, at, key, records: wanted, claim } = run;
     let limits = tools.limits;
     let (tx, seq) = match begin_batch(conn, key)? {
         Begun::Open(tx, seq) => (tx, seq),
@@ -1941,7 +1943,7 @@ fn write_batch(
         return Ok((Applied::Unchanged(current), records_after_rollback(conn, schema, &records)?));
     }
     // A batch has no limit for its own statements (spec section 8.7): its stamp has no end.
-    let seq = finish_batch(tx, feed, batch.seq, at, key, None)?;
+    let seq = finish_batch(tx, feed, batch.seq, at, key, None, claim)?;
     Ok((Applied::Committed(seq), records.into_iter().map(|(_, record)| record).collect()))
 }
 
@@ -1961,6 +1963,8 @@ fn records_after_rollback(conn: &Connection, schema: &Schema, records: &[(Collec
 /// Ends a batch whose ops and `beforeCommit` hooks (`run_before_commit`) all passed: `stamp`, the stored sequence
 /// number, the write key (in the same transaction, so that the commit and its key exist together or not at all), and
 /// the commit. `end` is the end of the time of an explicit transaction or of a raw statement: the stamp stops there.
+/// `claim` is the claim of a write of a call: the commit step takes it, and a write that its caller abandoned rolls back
+/// (the drop of `tx`).
 pub(crate) fn finish_batch(
     tx: rusqlite::Transaction<'_>,
     feed: &Feed<'_>,
@@ -1968,6 +1972,7 @@ pub(crate) fn finish_batch(
     at: i64,
     key: Option<&Keyed>,
     end: StampEnd<'_>,
+    claim: Option<&WriteClaim>,
 ) -> Result<u64, WriteError> {
     // No statement of the commit may run in autocommit mode: each would commit at once.
     if let Some(gone) = transaction_gone(&tx) {
@@ -1986,6 +1991,8 @@ pub(crate) fn finish_batch(
         )
         .map_err(write_storage)?;
     }
+    // The last step before the commit: from here the write is decided.
+    claim_commit(claim)?;
     tx.commit().map_err(write_storage)?;
     tracing::debug!(seq, stamped, tombstones, "commit");
     u64::try_from(seq).map_err(|e| write_storage(format!("the sequence number {seq} is out of range: {e}")))
@@ -2114,11 +2121,18 @@ pub(crate) struct WriteCommand {
     reply: Sender<Result<Written, WriteError>>,
 }
 
-/// Who comes first for a write of server code (`Database::write_unless_gone`): the writer, which begins the write, or
-/// the end of the call that waits for it (spec 8.9). Each side takes the claim one time; the first one wins.
-/// - The end comes first (`give_up` is true): the write does not run, and its session ends in the writer.
-/// - The writer comes first: the write runs to its answer, and the end of the call waits for that answer. The hook
-///   limits bound the wait. So no write commits after the end of its call.
+/// Who comes first for a write of a call of server code (spec 8.9): the writer, or the end of the call. Each write path
+/// of a call uses one: a record write (`Database::write_unless_gone`), a raw write (`Database::sql_unless_gone`) and each
+/// request of `db.transaction`, its commit too (`TxHandle::request_claimed`).
+/// - The writer takes the claim when it begins the write (`begin`), and again at the commit step (`commit`), the last
+///   step before SQLite's `COMMIT`.
+/// - The end of a call at its limit gives the claim up (`give_up`). When the writer has not begun the write, the write
+///   does not run. When it has, the end waits for the write's answer; the hook limits bound the wait.
+/// - The end of a call that cannot wait (its future is dropped) abandons the claim (`abandon`). When the writer has not
+///   begun the write, the write does not run. When it has, the writer rolls the write back at its commit step.
+///
+/// So no write commits after the end of its call. The one exception: an end that cannot wait and that comes after the
+/// writer passed its commit step. Then only SQLite's `COMMIT` of a write that was decided before the end is left.
 #[derive(Debug, Default)]
 pub struct WriteClaim(AtomicU8);
 
@@ -2126,6 +2140,8 @@ pub struct WriteClaim(AtomicU8);
 const CLAIM_WAITING: u8 = 0;
 const CLAIM_BEGUN: u8 = 1;
 const CLAIM_GONE: u8 = 2;
+const CLAIM_COMMITTING: u8 = 3;
+const CLAIM_ABANDONED: u8 = 4;
 
 impl WriteClaim {
     /// A claim that neither side took.
@@ -2134,24 +2150,48 @@ impl WriteClaim {
         Arc::new(WriteClaim(AtomicU8::new(CLAIM_WAITING)))
     }
 
-    /// The end of the call: true when the write will not run (the writer had not begun it); false when the writer began
-    /// it, so that the end must wait for its answer.
+    /// The end of a call that can wait: true when the write will not run (the writer had not begun it, or it was
+    /// abandoned); false when the writer began it, so that the end must wait for its answer.
     pub fn give_up(&self) -> bool {
         match self.0.compare_exchange(CLAIM_WAITING, CLAIM_GONE, Ordering::SeqCst, Ordering::SeqCst) {
             Ok(_) => true,
-            Err(state) => state == CLAIM_GONE,
+            Err(state) => state == CLAIM_GONE || state == CLAIM_ABANDONED,
         }
     }
 
-    /// True when the caller gave the claim up: the write must not run.
+    /// The end of a call that cannot wait: a write that the writer has not begun does not run, and a begun write that
+    /// has not reached its commit step rolls back there.
+    pub fn abandon(&self) {
+        if self.0.compare_exchange(CLAIM_WAITING, CLAIM_GONE, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+            let _ = self.0.compare_exchange(CLAIM_BEGUN, CLAIM_ABANDONED, Ordering::SeqCst, Ordering::SeqCst);
+        }
+    }
+
+    /// True when the caller gave the claim up before the writer began: the write must not run.
     #[must_use]
     pub fn is_gone(&self) -> bool {
         self.0.load(Ordering::SeqCst) == CLAIM_GONE
     }
 
     /// The writer: true when it may run the write (the caller had not given it up).
-    fn begin(&self) -> bool {
+    pub(crate) fn begin(&self) -> bool {
         self.0.compare_exchange(CLAIM_WAITING, CLAIM_BEGUN, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    }
+
+    /// The writer, at the commit step: true when it may commit (the caller did not abandon the write).
+    pub(crate) fn commit(&self) -> bool {
+        self.0.compare_exchange(CLAIM_BEGUN, CLAIM_COMMITTING, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    }
+}
+
+/// The commit step of a claimed write: `server_error` when its caller abandoned it, so that the writer rolls it back.
+fn claim_commit(claim: Option<&WriteClaim>) -> Result<(), WriteError> {
+    match claim {
+        Some(claim) if !claim.commit() => {
+            tracing::debug!("the caller of a write ended before its commit; the write rolls back");
+            Err(WriteError::ServerError("the caller ended before the commit of its write".into()))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -2528,7 +2568,7 @@ fn writer_loop(
                 // A change from before this batch must never reach this batch's commit.
                 capture.clear();
                 let feed = Feed { capture: &capture, tables: &tables, columns: &columns };
-                let run = Run { authority: &authority, origin: &origin, ops, at: now, key: key.as_ref(), records };
+                let run = Run { authority: &authority, origin: &origin, ops, at: now, key: key.as_ref(), records, claim: claim.as_deref() };
                 let result = write_batch(&mut conn, &schema, &feed, tools, run, session.as_deref_mut());
                 // The session ends with its batch, before the answer goes out.
                 drop(session);
@@ -2610,6 +2650,12 @@ fn writer_loop(
             }
             WriterCommand::Sql(command) => {
                 let _entered = command.span.enter();
+                if command.claim.as_ref().is_some_and(|claim| !claim.begin()) {
+                    tracing::debug!(request_id = %command.origin.request_id, "the caller of a raw write ended before the writer reached it; the statement does not run");
+                    let ended = WriteError::ServerError("the caller ended before the writer reached its statement".into());
+                    let _ = command.reply.send(Err(DbError::from(&ended)));
+                    continue;
+                }
                 let now = clock.now_ms();
                 trim_when_due(&mut conn, &mut last_trim, now, tombstone_retention, write_key_retention);
                 capture.clear();
@@ -3443,6 +3489,21 @@ impl Database {
     /// message is for server code, which is trusted: it can hold SQLite's message. It never goes to a client as it is
     /// (spec section 14.2).
     pub fn sql(&self, origin: Origin, text: &str, params: &[SqlValue]) -> Result<Vec<SqlRow>, DbError> {
+        self.raw(origin, text, params, None)
+    }
+
+    /// [`Database::sql`] for a call that can end while its statement waits or runs (spec 8.9, `WriteClaim`): a write
+    /// that the writer has not begun when the caller gives `claim` up does not run, and one that the caller abandons
+    /// before its commit step rolls back. A read-only statement runs on a reader, as in `sql`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Database::sql`], and `server_error` for a caller that had ended.
+    pub fn sql_unless_gone(&self, origin: Origin, text: &str, params: &[SqlValue], claim: Arc<WriteClaim>) -> Result<Vec<SqlRow>, DbError> {
+        self.raw(origin, text, params, Some(claim))
+    }
+
+    fn raw(&self, origin: Origin, text: &str, params: &[SqlValue], claim: Option<Arc<WriteClaim>>) -> Result<Vec<SqlRow>, DbError> {
         let end = Deadline::after(self.timer.as_ref(), self.limits.db_transaction, Limit::DbTransaction);
         let read = self
             .with_watched_reader(|conn, stopped| {
@@ -3454,7 +3515,7 @@ impl Database {
             return Ok(rows);
         }
         let (reply, answer) = mpsc::channel();
-        let command = SqlCommand { origin, text: text.into(), params: params.to_vec(), span: tracing::Span::current(), reply };
+        let command = SqlCommand { origin, text: text.into(), params: params.to_vec(), claim, span: tracing::Span::current(), reply };
         let stopped = || DbError::from(&WriteError::Storage("the writer thread has stopped".into()));
         self.writer.send(WriterCommand::Sql(Box::new(command))).map_err(|_| stopped())?;
         answer.recv().map_err(|_| stopped())?

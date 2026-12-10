@@ -343,14 +343,14 @@ async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) 
         }
     };
     match (in_transaction, view, request) {
-        (Some(tx), View::Transaction, Request::Data(request)) => on_handle(tx, request).await,
+        (Some(tx), View::Transaction, Request::Data(request)) => on_handle(tx, request, outside).await,
         (Some(tx), View::Transaction, Request::Commit) => {
             *scope = CallScope::Outside;
-            on_handle(tx, TxRequest::Commit).await
+            on_handle(tx, TxRequest::Commit, outside).await
         }
         (Some(tx), View::Transaction, Request::Rollback) => {
             *scope = CallScope::Outside;
-            on_handle(tx, TxRequest::Rollback).await
+            on_handle(tx, TxRequest::Rollback, outside).await
         }
         (Some(_), _, _) => TxReply::Failed(unavailable(&name, HOLDS_THE_WRITER)),
         (None, View::Transaction, _) | (None, _, Request::Commit | Request::Rollback) => {
@@ -367,9 +367,15 @@ async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) 
     }
 }
 
-/// A request on the handle of the open transaction, on the blocking pool.
-async fn on_handle(tx: Arc<TxHandle>, request: TxRequest) -> TxReply {
-    blocking(move || Ok(tx.request(request))).await.unwrap_or_else(TxReply::Failed)
+/// A request on the handle of the open transaction, on the blocking pool, with the claim of the request: at the end of
+/// the call, a request that the writer has not begun does not run, and a `Commit` that the call abandons before the
+/// commit step rolls back (`TxHandle::request_claimed`).
+async fn on_handle(tx: Arc<TxHandle>, request: TxRequest, outside: &Outside) -> TxReply {
+    let claim = AbandonOnDrop(outside.claim.clone());
+    let held = claim.0.clone();
+    let answer = blocking(move || Ok(tx.request_claimed(request, held))).await.unwrap_or_else(TxReply::Failed);
+    drop(claim);
+    answer
 }
 
 /// The refusal of a session that did not come in time.
@@ -393,13 +399,15 @@ impl Drop for Gone {
     }
 }
 
-/// The claim of a record write, which its drop gives up: the future that holds it (the request of a call) ended or was
-/// dropped. A claim that the writer took stays taken.
-struct GiveUpOnDrop(Arc<WriteClaim>);
+/// The claim of a write of a request, which its drop abandons: the future that holds it (the request of a call) ended
+/// or was dropped. After the answer this changes nothing. A drop before the answer is an end of the call that cannot
+/// wait (`WriteClaim::abandon`): a write that the writer has not begun does not run, and a begun one rolls back at its
+/// commit step. (At the limit of the call, `Place::attempt` gives the claim up first and waits for a begun write.)
+struct AbandonOnDrop(Arc<WriteClaim>);
 
-impl Drop for GiveUpOnDrop {
+impl Drop for AbandonOnDrop {
     fn drop(&mut self) {
-        let _ = self.0.give_up();
+        self.0.abandon();
     }
 }
 
@@ -459,16 +467,28 @@ async fn outside_request(outside: &Outside, request: TxRequest) -> TxReply {
             .await
         }
         TxRequest::Sql { text, params } => {
+            // A raw write has the claim of the request, as a record write has (a read-only statement runs on a reader).
             let origin = outside.origin.clone();
-            blocking(move || database.sql(origin, &text, &params).map(TxReply::SqlRows)).await
+            let claim = AbandonOnDrop(outside.claim.clone());
+            let held = claim.0.clone();
+            #[cfg(feature = "test-support")]
+            let pool = outside.pool.clone();
+            let rows = blocking(move || {
+                #[cfg(feature = "test-support")]
+                pool.note_for_tests("outside:sql");
+                database.sql_unless_gone(origin, &text, &params, held).map(TxReply::SqlRows)
+            })
+            .await;
+            drop(claim);
+            rows
         }
         TxRequest::Write { authority, ops } => {
             let (pool, origin, ends) = (outside.pool.clone(), outside.origin.clone(), outside.ends);
             // At the limit of the call, the call gives the claim up: before the writer begins the write, the blocking
             // task then writes nothing, and a write that waits for the writer does not run; after it, the end of the
-            // call waits for this future (`Place::attempt`). When this future is dropped another way, the drop gives the
-            // claim up.
-            let claim = GiveUpOnDrop(outside.claim.clone());
+            // call waits for this future (`Place::attempt`). When this future is dropped another way, the drop abandons
+            // the claim.
+            let claim = AbandonOnDrop(outside.claim.clone());
             let held = claim.0.clone();
             let written = blocking(move || write(&pool, &database, &authority, origin, ops, ends, &held)).await;
             drop(claim);
