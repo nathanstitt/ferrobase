@@ -11,7 +11,8 @@
 //! - `react-native <version>` and `hermes-engine <HERMES_VERSION_NAME>` (from React Native's
 //!   `sdks/hermes-engine/version.properties`);
 //! - `app-config <vite.config.*> <sha256>` for each Vite config file of the app: One writes Info.plist and
-//!   the Android manifest from it;
+//!   the Android manifest from it; and `app-config <react-native.config.*> <sha256>` for the app's own React
+//!   Native config, which autolinking reads;
 //! - `app-native-file <path in the app> <sha256>` for each file that the app's `package.json` lists in
 //!   `ferrobase.nativeFiles.<platform>` (a listed directory: each file below it);
 //! - `app-package-config op-sqlite <sha256>` of the app's `package.json` key `op-sqlite` as canonical JSON
@@ -24,7 +25,9 @@
 //!   the platform: from `pnpm.patchedDependencies` of the app's `package.json` and `patchedDependencies` of
 //!   its `pnpm-workspace.yaml`, and from the same two files of the workspace root above the app (see
 //!   [`workspace_root`]); a patch path resolves against the directory of the file that lists it;
-//! - `native <name> <version> <hash>` for each package that React Native autolinks for the platform;
+//! - `native <name> <version> <hash>` for each package that React Native autolinks for the platform: the hash
+//!   covers each native source and build file of the package, wherever it is, its configs beside them, its codegen
+//!   specs and its `codegenConfig` (see [`fingerprint`]);
 //! - `native-app-name <name as JSON>`: the name under which the bundle registers the app, from the function
 //!   that `build-native` uses. The binary starts the component of that name, so a new name needs a new binary.
 //!
@@ -32,10 +35,13 @@
 //!
 //! Known gaps: a package's own `react-native.config.js` is not read (it is JavaScript, and the build runs
 //! none). Such a file can turn the linking of a platform off, or point it at other source directories;
-//! the fingerprint then still follows the rules above. A file that a build script reads from outside the
-//! native directories, the codegen specs and the build files is not an input either:
-//! `src/featureFlags/staticFlags.json` of react-native-worklets and react-native-reanimated (Gradle and
-//! `worklets_utils.rb` read it). A new version of the package, or a pnpm patch of it, changes the value.
+//! the fingerprint then still follows the rules above. A JSON file that a build script reads from a directory
+//! with no native file is not an input either: `src/featureFlags/staticFlags.json` of react-native-worklets and
+//! react-native-reanimated (Gradle and `worklets_utils.rb` read it). A new version of the package, or a pnpm
+//! patch of it, changes the value. One's iOS link set (the feature groups that a release binary links, which
+//! `one prebuild` writes to `ios/one-link-set.json` from the APIs of the production bundle) is not an input yet:
+//! a JavaScript-only update that starts to use another group gets the value of a binary that does not link it
+//! (an open finding of the review of part 5c). Android has no such link set.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
@@ -67,75 +73,85 @@ pub struct NativePackage {
     pub native_files: usize,
 }
 
-/// The output directories of Gradle, CMake, CocoaPods and SwiftPM: no inputs of a package where those tools write
-/// them, directly in the package root or directly in one of its native directories (`build/`, `android/build/`,
-/// `ios/build/`, `ReactAndroid/build/`). Deeper down such a name is a source directory (React Native's
-/// `ReactAndroid/src/main/java/com/facebook/react/common/build/`) and its files are inputs. (The app's own trees
-/// keep them: op-sqlite compiles every `*.cpp` and `*.h` below `c_sources/`.)
-const BUILD_OUTPUT: [&str; 5] = ["build", ".cxx", ".gradle", ".build", "Pods"];
+/// The output directories of Gradle and CocoaPods that have no dot: no inputs of a package where those tools write
+/// them, at the package root or one level below it (`build/`, `android/build/`, `ios/build/`, `ReactAndroid/build/`).
+/// Deeper down such a name is a source directory (React Native's
+/// `ReactAndroid/src/main/java/com/facebook/react/common/build/`) and its files are inputs. (`.cxx/`, `.gradle/` and
+/// `.build/` are hidden names, skipped anywhere. The app's own trees keep build names: op-sqlite compiles every
+/// `*.cpp` and `*.h` below `c_sources/`.)
+const BUILD_OUTPUT: [&str; 2] = ["build", "Pods"];
 
-/// The state of editors and of the machine: never inputs, anywhere.
-const MACHINE: [&str; 4] = [".DS_Store", "xcuserdata", ".idea", "local.properties"];
+/// The state of editors, IDEs and the machine that has no dot: never inputs, anywhere (a hidden name is skipped too).
+const MACHINE: [&str; 2] = ["xcuserdata", "local.properties"];
 
 /// The Vite config files that One reads.
 const VITE_CONFIGS: [&str; 6] =
     ["vite.config.ts", "vite.config.mts", "vite.config.cts", "vite.config.js", "vite.config.mjs", "vite.config.cjs"];
 
-/// The native source directories at the root of a package, and the platform that compiles each (`None`: both).
-/// Each file below one is an input of that platform. The names come from the podspecs (`source_files`) and the
-/// Gradle and CMake files of the packages of the fixture and of the example: `ios/`, `cpp/`, `android/` (most),
-/// `apple/` (react-native-worklets, react-native-reanimated, react-native-gesture-handler), `Common/` (worklets,
-/// reanimated), `common/` (react-native-screens), `shared/` (gesture-handler), `nitrogen/` (Nitro modules), and
-/// React Native's own `React/`, `ReactApple/`, `Libraries/` (iOS), `ReactAndroid/` and `ReactCommon/`. A name
-/// matches in any case, read from the disk, on each host.
-const NATIVE_DIRS: [(&str, Option<Platform>); 12] = [
-    ("ios", Some(Platform::Ios)),
-    ("apple", Some(Platform::Ios)),
-    ("React", Some(Platform::Ios)),
-    ("ReactApple", Some(Platform::Ios)),
-    ("Libraries", Some(Platform::Ios)),
-    ("android", Some(Platform::Android)),
-    ("ReactAndroid", Some(Platform::Android)),
-    ("cpp", None),
-    ("common", None),
-    ("shared", None),
-    ("nitrogen", None),
-    ("ReactCommon", None),
+/// The app's own React Native config files, which React Native's autolinking reads.
+const REACT_NATIVE_CONFIGS: [&str; 4] =
+    ["react-native.config.js", "react-native.config.cjs", "react-native.config.mjs", "react-native.config.ts"];
+
+/// Extensions of native sources and build files that only the iOS build reads.
+const IOS_EXTENSIONS: [&str; 5] = ["swift", "m", "mm", "podspec", "rb"];
+/// Extensions of native sources and build files that only the Android build reads.
+const ANDROID_EXTENSIONS: [&str; 4] = ["kt", "java", "gradle", "kts"];
+/// Extensions of native sources and build files that both builds read.
+const BOTH_EXTENSIONS: [&str; 6] = ["h", "hpp", "c", "cc", "cpp", "cmake"];
+
+/// The top directories of a package whose files only one platform builds, whatever their extension (a `.cpp` file
+/// below `android/` is an Android source). A name matches in any case, read from the disk.
+const PLATFORM_DIRS: [(&str, Platform); 7] = [
+    ("ios", Platform::Ios),
+    ("apple", Platform::Ios),
+    ("React", Platform::Ios),
+    ("ReactApple", Platform::Ios),
+    ("Libraries", Platform::Ios),
+    ("android", Platform::Android),
+    ("ReactAndroid", Platform::Android),
 ];
 
-/// The entry of [`NATIVE_DIRS`] for a directory name at the root of a package, in any case.
-fn native_dir(name: &str) -> Option<Option<Platform>> {
-    NATIVE_DIRS.iter().find(|(dir, _)| name.eq_ignore_ascii_case(dir)).map(|(_, platform)| *platform)
+/// The kind of a file of a package: a native source or build file of one platform, or of both; `None` when it is
+/// no native file (JavaScript, documents, data).
+fn native_kind(name: &str) -> Option<Option<Platform>> {
+    if name == "Podfile" {
+        return Some(Some(Platform::Ios));
+    }
+    if name == "CMakeLists.txt" {
+        return Some(None);
+    }
+    let extension = Path::new(name).extension()?.to_str()?;
+    if IOS_EXTENSIONS.contains(&extension) {
+        Some(Some(Platform::Ios))
+    } else if ANDROID_EXTENSIONS.contains(&extension) {
+        Some(Some(Platform::Android))
+    } else if BOTH_EXTENSIONS.contains(&extension) {
+        Some(None)
+    } else {
+        None
+    }
 }
 
-/// Whether a file with this name, at any depth of a package outside its native directories, is a build file of
-/// `platform`: CocoaPods files (`*.podspec`, `*.rb`: podspecs `require_relative` a `scripts/*.rb`), Gradle files,
-/// and CMake files (both platforms compile with CMake files from other directories).
-fn build_file_for(name: &str, platform: Platform) -> bool {
-    let both = name == "CMakeLists.txt" || Path::new(name).extension().is_some_and(|x| x == "cmake");
-    let own = match platform {
-        Platform::Ios => [".podspec", ".rb"].iter().any(|x| name.ends_with(x)),
-        Platform::Android => [".gradle", ".kts"].iter().any(|x| name.ends_with(x)),
-    };
-    both || own
+/// Whether a name is skipped wherever it is: a hidden name (`.gradle`, `.cxx`, `.idea`, `.project`, `.settings`,
+/// `.externalNativeBuild`, `.DS_Store`, a `.*.swp` file), a [`MACHINE`] name, `node_modules`, an IDE module file
+/// (`*.iml`), an editor backup (`*~`) and a `.vxrn.original` copy.
+fn skipped_name(name: &str) -> bool {
+    name.starts_with('.')
+        || MACHINE.contains(&name)
+        || name == "node_modules"
+        || name.ends_with(".iml")
+        || name.ends_with('~')
+        || name.ends_with(".vxrn.original")
 }
 
-/// Whether the entry `path` of the package in `root` is skipped: a [`MACHINE`] name, a `.vxrn.original` copy and an
-/// installed `node_modules` anywhere, and a [`BUILD_OUTPUT`] directory where the build tools write it.
+/// Whether the entry `path` of the package in `root` is skipped: [`skipped_name`], or a [`BUILD_OUTPUT`] directory
+/// at the root or one level below it.
 fn skipped(root: &Path, path: &Path) -> bool {
     let name = path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default();
-    if MACHINE.contains(&name.as_ref()) || name.ends_with(".vxrn.original") || name == "node_modules" {
+    if skipped_name(&name) {
         return true;
     }
-    if !BUILD_OUTPUT.contains(&name.as_ref()) {
-        return false;
-    }
-    let parts: Vec<_> = path.strip_prefix(root).map(|rel| rel.components().collect()).unwrap_or_default();
-    match parts.as_slice() {
-        [_] => true,
-        [top, _] => native_dir(&top.as_os_str().to_string_lossy()).is_some(),
-        _ => false,
-    }
+    BUILD_OUTPUT.contains(&name.as_ref()) && path.strip_prefix(root).is_ok_and(|rel| rel.components().count() <= 2)
 }
 
 /// Computes the fingerprint of the app in `app` for `platform`, with the Hermes bytecode version that the
@@ -147,13 +163,19 @@ fn skipped(root: &Path, path: &Path) -> bool {
 /// code for iOS when it has a root `*.podspec`, for Android when it has `android/build.gradle` or
 /// `android/build.gradle.kts`. A dependency that is not installed is not linked, so it is no input.
 ///
-/// A package's hash covers each file below its native directories of the platform ([`NATIVE_DIRS`]: for example
-/// `ios/` and `apple/` for iOS, `android/` for Android, `cpp/` and `Common/` for both; a directory name matches in
-/// any case, on each host), its build files at any depth ([`build_file_for`]: for iOS `*.podspec` and `*.rb`, for
-/// Android `*.gradle` and `*.kts`, for both `*.cmake` and `CMakeLists.txt`), its root `*.json` files (not
-/// `package.json` or `tsconfig*.json`), and for both platforms each file below `codegenConfig.jsSrcsDir` of its
-/// `package.json` (React Native's codegen writes native code from these specs). Build output ([`BUILD_OUTPUT`]) is
-/// skipped only directly in the package root or in a native directory.
+/// A package's hash covers, anywhere in the package (links followed; a link out of the workspace is an error):
+/// - each native source and build file ([`native_kind`]): for iOS `*.swift`, `*.m`, `*.mm`, `*.podspec`, `*.rb`
+///   and `Podfile`; for Android `*.kt`, `*.java`, `*.gradle`, `*.kts`; for both `*.h`, `*.hpp`, `*.c`, `*.cc`,
+///   `*.cpp`, `*.cmake` and `CMakeLists.txt`. Below a platform's own top directory ([`PLATFORM_DIRS`]: `ios/`,
+///   `apple/`, `android/`, React Native's `React/`, `ReactApple/`, `Libraries/`, `ReactAndroid/`, in any case) a
+///   file belongs to that platform only;
+/// - each `*.json` and `*.properties` file in a directory that holds a native file (not the root `package.json`,
+///   not `tsconfig*.json`);
+/// - for both platforms, its `codegenConfig` object and each file below `codegenConfig.jsSrcsDir` (React Native's
+///   codegen writes native code from these specs).
+///
+/// JavaScript is no input. Skipped: hidden names, editor and IDE files, `node_modules` ([`skipped_name`]), and
+/// build output ([`BUILD_OUTPUT`]) at the root or one level below it.
 ///
 /// Each fixed name (`package.json`, `node_modules/<name>`, `android/build.gradle`, `vite.config.*`, a listed path,
 /// …) is looked up with the case of the name on the disk ([`exact`]), so a file system that ignores case gives
@@ -185,7 +207,7 @@ pub fn fingerprint(app: &Path, platform: Platform, bytecode_version: u32) -> Res
     inputs.insert(format!("react-native {}", version(app, &react_native)?));
     inputs.insert(format!("hermes-engine {}", hermes_version(app, &react_native)?));
 
-    for name in VITE_CONFIGS {
+    for name in VITE_CONFIGS.iter().chain(&REACT_NATIVE_CONFIGS).copied() {
         let config = app.join(name);
         if entry_exists(app, &config)? && exact(app, app, Path::new(name))? {
             let (_, bytes) = read_app_file(app, name, &config)?;
@@ -222,12 +244,14 @@ pub fn fingerprint(app: &Path, platform: Platform, bytecode_version: u32) -> Res
     }
 
     let mut packages = vec![];
+    // A symlink in a package may point anywhere inside the workspace (pnpm's store is there), not outside it.
+    let workspace = workspace_root(app)?.unwrap_or_else(|| app.to_path_buf());
     for (name, root) in candidates(app, &package)? {
         if !has_native_code(app, &root, platform)? {
             continue;
         }
         let version = version(app, &root)?;
-        let (hash, native_files) = native_hash(app, &name, &root, platform)?;
+        let (hash, native_files) = native_hash(app, &workspace, &name, &root, platform)?;
         inputs.insert(format!("native {name} {version} {hash}"));
         packages.push(NativePackage { name, version, native_files });
     }
@@ -731,21 +755,13 @@ fn bundled_native_packages(app: &Path, one: &Path) -> Result<Vec<String>, BuildE
     Ok(names)
 }
 
-/// Whether a file of a package outside its native directories is a native input for `platform`: a build file at
-/// any depth ([`build_file_for`]), or a `*.json` file at the root (not `package.json` or `tsconfig*.json`).
-fn package_file_for(name: &str, depth: usize, platform: Platform) -> bool {
-    let root_json =
-        depth == 1 && Path::new(name).extension().is_some_and(|x| x == "json") && name != "package.json" && !name.starts_with("tsconfig");
-    root_json || build_file_for(name, platform)
-}
-
-/// The regular files directly in a package root, by name.
+/// The regular files directly in a package root (links followed), by name.
 fn root_files(app: &Path, root: &Path) -> Result<Vec<(String, PathBuf)>, BuildError> {
     let unreadable = |error: std::io::Error| fail(format!("cannot read {}: {error}", sources::display(app, root)));
     let mut files = vec![];
     for entry in std::fs::read_dir(root).map_err(unreadable)? {
         let entry = entry.map_err(unreadable)?;
-        if entry.file_type().map_err(unreadable)?.is_file() {
+        if metadata(app, &entry.path())?.is_some_and(|m| m.is_file()) {
             files.push((entry.file_name().to_string_lossy().into_owned(), entry.path()));
         }
     }
@@ -766,22 +782,10 @@ fn has_native_code(app: &Path, root: &Path, platform: Platform) -> Result<bool, 
     }
 }
 
-/// The native directories of `platform` directly in a package root (links followed), by [`NATIVE_DIRS`], with the
-/// name on the disk. A lookup of `root.join("common")` finds `Common/` on a file system that ignores case (macOS)
-/// and not on Linux, and it names the files `common/…` on macOS: the value then depends on the host. A read of the
-/// directory gives the same entries, with the same names, on each host.
-fn native_dirs(app: &Path, root: &Path, platform: Platform) -> Result<Vec<PathBuf>, BuildError> {
-    let unreadable = |error: std::io::Error| fail(format!("cannot read {}: {error}", sources::display(app, root)));
-    let mut dirs = vec![];
-    for entry in std::fs::read_dir(root).map_err(unreadable)? {
-        let entry = entry.map_err(unreadable)?;
-        let wanted = native_dir(&entry.file_name().to_string_lossy()).is_some_and(|only| only.is_none_or(|p| p == platform));
-        if wanted && metadata(app, &entry.path())?.is_some_and(|m| m.is_dir()) {
-            dirs.push(entry.path());
-        }
-    }
-    dirs.sort();
-    Ok(dirs)
+/// The platform that alone builds the files below the top directory `name` of a package ([`PLATFORM_DIRS`], in any
+/// case); `None` for another directory.
+fn platform_dir(name: &str) -> Option<Platform> {
+    PLATFORM_DIRS.iter().find(|(dir, _)| name.eq_ignore_ascii_case(dir)).map(|(_, platform)| *platform)
 }
 
 /// The path of a file in a package as an input line names it: relative to the root, with `/`.
@@ -789,18 +793,23 @@ fn package_path(root: &Path, path: &Path) -> String {
     path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/")
 }
 
-/// The directory of the codegen specs of the package in `root`: `codegenConfig.jsSrcsDir` of its `package.json`,
-/// without a leading `./` and a trailing `/`; `None` when the package has no `codegenConfig` or no `jsSrcsDir`.
+/// The `codegenConfig` of the package in `root` (React Native's codegen reads it): the object as canonical JSON, and
+/// the directory of its specs, `jsSrcsDir` without a leading `./` and a trailing `/`. `None` when the package has no
+/// `codegenConfig`.
 ///
 /// # Errors
 ///
-/// A `BuildError::Fingerprint` when the value is no text, is no relative path below the package (empty, absolute,
+/// A `BuildError::Fingerprint` when `jsSrcsDir` is no text, is no relative path below the package (empty, absolute,
 /// `..`, a control character), or names no directory with each name in the case of the disk ([`exact`]).
-fn codegen_dir(app: &Path, root: &Path) -> Result<Option<String>, BuildError> {
+fn codegen_config(app: &Path, root: &Path) -> Result<Option<(String, Option<String>)>, BuildError> {
     let file = root.join("package.json");
     let shown = sources::display(app, &file);
-    let Some(value) = read_json(app, &file)?.get("codegenConfig").and_then(|config| config.get("jsSrcsDir")).cloned() else {
+    let Some(config) = read_json(app, &file)?.get("codegenConfig").cloned() else {
         return Ok(None);
+    };
+    let text = canonical_json(&config);
+    let Some(value) = config.get("jsSrcsDir") else {
+        return Ok(Some((text, None)));
     };
     let listed = value.as_str().ok_or_else(|| fail(format!("{shown}: codegenConfig.jsSrcsDir is not a text")))?;
     let dir = listed.trim_start_matches("./").trim_end_matches('/');
@@ -813,58 +822,101 @@ fn codegen_dir(app: &Path, root: &Path) -> Result<Option<String>, BuildError> {
     if !exact_metadata(app, root, dir)?.is_some_and(|m| m.is_dir()) {
         return Err(fail(format!("{shown}: codegenConfig.jsSrcsDir lists {dir}, which does not exist")));
     }
-    Ok(Some(dir.to_string()))
+    Ok(Some((text, Some(dir.to_string()))))
+}
+
+/// Refuses a symlink of a package whose target is outside the workspace (`workspace`: the pnpm workspace root, or
+/// the app): the fingerprint reads no file outside it.
+fn check_link(app: &Path, workspace: &Path, link: &Path) -> Result<(), BuildError> {
+    let target = link.canonicalize().map_err(|error| fail(format!("cannot read {}: {error}", sources::display(app, link))))?;
+    if target.starts_with(workspace) {
+        return Ok(());
+    }
+    Err(fail(format!(
+        "{} is a symlink to {}, which is outside the workspace {}; the fingerprint reads no file there",
+        sources::display(app, link),
+        target.display(),
+        workspace.display()
+    )))
 }
 
 /// The SHA-256 over the native files of a package for the platform, in the order of their paths in the
 /// package (each: the path, a zero byte, the SHA-256 of the contents), and the number of files.
-fn native_hash(app: &Path, package: &str, root: &Path, platform: Platform) -> Result<(String, usize), BuildError> {
+fn native_hash(app: &Path, workspace: &Path, package: &str, root: &Path, platform: Platform) -> Result<(String, usize), BuildError> {
     // op-sqlite's Gradle build copies the app's `c_sources/` here when tokenizers are on
     // (`android/build.gradle` 199-205: `destDir = file("$buildscript.sourceFile.parentFile/c_sources")`). The
     // files are inputs already as the app's `c_sources` lines; the copy exists only after a Gradle build.
     let gradle_copy = (package == "@op-engineering/op-sqlite").then(|| root.join("android/c_sources"));
-    let mut named: Vec<(String, PathBuf)> = vec![];
-    for top in native_dirs(app, root, platform)? {
-        let walker = walkdir::WalkDir::new(&top)
-            .into_iter()
-            .filter_entry(|entry| !skipped(root, entry.path()) && gradle_copy.as_deref() != Some(entry.path()));
-        for entry in walker {
-            let entry = entry.map_err(|error| walk_error(app, &error))?;
-            if entry.file_type().is_file() {
-                named.push((package_path(root, entry.path()), entry.into_path()));
-            }
-        }
-    }
-    // The rest of the package, without its native directories (of each platform: a file in android/ is no iOS
-    // input): build files at any depth, JSON files at the root.
-    let walker = walkdir::WalkDir::new(root).min_depth(1).into_iter().filter_entry(|entry| {
-        !skipped(root, entry.path()) && !(entry.depth() == 1 && native_dir(&entry.file_name().to_string_lossy()).is_some())
-    });
+    let codegen = codegen_config(app, root)?;
+    let codegen_dir = codegen.as_ref().and_then(|(_, dir)| dir.as_deref()).map(|dir| format!("{dir}/"));
+
+    // Each file of the package, links followed (walkdir stops a link loop with an error), by its path in the package.
+    let mut files: Vec<(String, PathBuf)> = vec![];
+    let walker = walkdir::WalkDir::new(root)
+        .min_depth(1)
+        .follow_links(true)
+        .into_iter()
+        .filter_entry(|entry| !skipped(root, entry.path()) && gradle_copy.as_deref() != Some(entry.path()));
     for entry in walker {
         let entry = entry.map_err(|error| walk_error(app, &error))?;
-        if entry.file_type().is_file() && package_file_for(&entry.file_name().to_string_lossy(), entry.depth(), platform) {
-            named.push((package_path(root, entry.path()), entry.into_path()));
+        if entry.path_is_symlink() {
+            check_link(app, workspace, entry.path())?;
+        }
+        if entry.file_type().is_file() {
+            files.push((package_path(root, entry.path()), entry.into_path()));
         }
     }
-    // React Native's codegen writes native code for both platforms from the specs below `codegenConfig.jsSrcsDir`.
-    if let Some(dir) = codegen_dir(app, root)? {
-        let walker = walkdir::WalkDir::new(root.join(&dir)).into_iter().filter_entry(|entry| !skipped(root, entry.path()));
-        for entry in walker {
-            let entry = entry.map_err(|error| walk_error(app, &error))?;
-            if entry.file_type().is_file() {
-                named.push((package_path(root, entry.path()), entry.into_path()));
+    // A JSON or properties file is a native input only beside native files (a config that the native build reads).
+    let native_parents: BTreeSet<&str> = files
+        .iter()
+        .filter(|(name, _)| native_kind(file_name(name)).is_some())
+        .map(|(name, _)| name.rsplit_once('/').map_or("", |(parent, _)| parent))
+        .collect();
+    let mut named: Vec<&(String, PathBuf)> = vec![];
+    for file in &files {
+        let name = file.0.as_str();
+        let (parent, base) = name.rsplit_once('/').unwrap_or(("", name));
+        let only = if codegen_dir.as_deref().is_some_and(|dir| name.starts_with(dir)) {
+            // React Native's codegen writes native code for both platforms from these specs.
+            None
+        } else if let Some(kind) = native_kind(base) {
+            kind
+        } else {
+            let config = Path::new(base).extension().is_some_and(|x| x == "json" || x == "properties")
+                && native_parents.contains(parent)
+                && !(parent.is_empty() && base == "package.json")
+                && !base.starts_with("tsconfig");
+            if !config {
+                continue;
             }
+            None
+        };
+        // A file below a platform's own directory belongs to that platform, whatever its kind.
+        let top = name.split_once('/').map(|(top, _)| top);
+        let only = top.and_then(platform_dir).or(only);
+        if only.is_none_or(|p| p == platform) {
+            named.push(file);
         }
     }
-    named.sort();
-    // A file can be both a build file and below the codegen directory: one input.
-    named.dedup_by(|a, b| a.0 == b.0);
+    // The order of a directory read depends on the file system (APFS sorts, ext4 does not): sort by the path.
+    named.sort_by(|a, b| a.0.cmp(&b.0));
     let mut hasher = Sha256::new();
     for (name, path) in &named {
         hasher.update(name.as_bytes());
         hasher.update([0]);
         hasher.update(Sha256::digest(read(app, path)?));
     }
+    // The `codegenConfig` object of `package.json` (codegen reads its name, type and options): not a file of its own.
+    if let Some((config, _)) = &codegen {
+        hasher.update("package.json#codegenConfig");
+        hasher.update([0]);
+        hasher.update(Sha256::digest(config.as_bytes()));
+    }
     let hash: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
     Ok((hash, named.len()))
+}
+
+/// The last part of a path in a package.
+fn file_name(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, name)| name)
 }

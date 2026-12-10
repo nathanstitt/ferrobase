@@ -481,6 +481,12 @@ jobs:
                   else
                       echo "the fixture bytecode is not byte-equal on the three targets"
                   fi
+                  # Each file of the build (bytecode and assets): when only these differ, an asset differs. No failure.
+                  if [ "$(grep -h '^fixtureFilesSha256 ' ids/*/fixture-ids.txt | sort -u | wc -l)" -eq 2 ]; then
+                      echo "the files of the fixture build are byte-equal on the three targets"
+                  else
+                      echo "the files of the fixture build are not byte-equal on the three targets"
+                  fi
                   # The update id covers the bytecode: when it differs, each phone downloads the bundle one time after an
                   # install (spec section 5). No failure.
                   if [ "$(grep -h '^fixtureUpdateId ' ids/*/fixture-ids.txt | sort -u | wc -l)" -eq 2 ]; then
