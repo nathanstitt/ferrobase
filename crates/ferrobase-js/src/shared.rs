@@ -6,6 +6,7 @@
 //! a free place; a call that finds none waits on a `Notify` of the pool (an event, not a poll).
 #[cfg(feature = "test-support")]
 use std::collections::HashSet;
+use std::pin::Pin;
 #[cfg(feature = "test-support")]
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -47,7 +48,8 @@ pub struct TopCall {
     pub input: String,
     /// Where the call comes from.
     pub origin: Origin,
-    /// The limit of the call, from its start.
+    /// The limit of the call, from the request of its place (`Pool::place`). It covers each attempt of the call and
+    /// each wait for a new place when a thread ended before it started the call.
     pub limit: Duration,
 }
 
@@ -350,6 +352,8 @@ pub struct Place {
     slot: usize,
     class: Class,
     thread: Arc<SharedThread>,
+    /// When the caller asked for its first place, on the clock of the pool's timer: the start of the limit of the call.
+    requested: Instant,
 }
 
 impl Drop for Place {
@@ -431,14 +435,16 @@ enum Attempt {
 
 /// Waits for a place of `class`. `None` when the pool ends.
 pub(crate) async fn place(shared: &Arc<Shared>, class: Class) -> Option<Place> {
-    wait_for_place(shared, class, None).await
+    let requested = shared.timer.now();
+    wait_for_place(shared, class, None, requested).await
 }
 
-/// Waits for a place of `class` for the caller `waiting`, when it is counted already. A caller at the head of its
-/// class (a call whose thread ended before it started) goes before each other caller of that class; a caller of the
-/// other class does not wait for it. The caller starts a new thread in each slot whose thread ended and whose restart
-/// helper does not run; while callers wait, that helper itself tries again (`restart`).
-async fn wait_for_place<'a>(shared: &'a Arc<Shared>, class: Class, mut waiting: Option<Waiting<'a>>) -> Option<Place> {
+/// Waits for a place of `class` for the caller `waiting`, when it is counted already; `requested` is when the caller
+/// asked for its first place. A caller at the head of its class (a call whose thread ended before it started) goes
+/// before each other caller of that class; a caller of the other class does not wait for it. The caller starts a new
+/// thread in each slot whose thread ended and whose restart helper does not run; while callers wait, that helper itself
+/// tries again (`restart`).
+async fn wait_for_place<'a>(shared: &'a Arc<Shared>, class: Class, mut waiting: Option<Waiting<'a>>, requested: Instant) -> Option<Place> {
     let threads = &shared.threads;
     let head = waiting.as_ref().is_some_and(|waiting| waiting.head);
     loop {
@@ -461,7 +467,7 @@ async fn wait_for_place<'a>(shared: &'a Arc<Shared>, class: Class, mut waiting: 
                 drop(state);
                 drop(waiting);
                 shared.changes.bump();
-                return Some(Place { shared: shared.clone(), slot, class, thread });
+                return Some(Place { shared: shared.clone(), slot, class, thread, requested });
             }
             if waiting.is_none() {
                 waiting = Some(Waiting::count(shared, &mut state, class, false));
@@ -673,37 +679,84 @@ pub(crate) fn start_shared(shared: &Shared) -> Result<RuntimeThread, LoadError> 
     Ok(thread)
 }
 
+/// The engine deadline of a call whose limit is too long for an `Instant`: about a hundred years.
+const NEVER: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
+
+/// Ends when the rest `limit` of the limit of a call has passed. In a test that holds the limits, it ends at the next
+/// `end_limits` of the test instead.
+async fn call_limit(shared: Arc<Shared>, limit: Duration) {
+    #[cfg(feature = "test-support")]
+    {
+        let threads = &shared.threads;
+        let start = {
+            let state = threads.state();
+            state.tests.hold_limits.then_some(state.tests.limits_ended)
+        };
+        if let Some(start) = start {
+            loop {
+                let notified = threads.limits.notified();
+                let mut notified = std::pin::pin!(notified);
+                notified.as_mut().enable();
+                if threads.state().tests.limits_ended > start {
+                    return;
+                }
+                notified.await;
+            }
+        }
+    }
+    #[cfg(not(feature = "test-support"))]
+    drop(shared);
+    tokio::time::sleep(limit).await;
+}
+
 impl Place {
     /// Runs one call and gives its result as JSON text. A call that left work behind gives its own result. At the limit
     /// of the call, or when this future is dropped before the end, the call is cut (also while it waits and runs no JS).
+    /// The limit runs from the request of the place (`Pool::place`): it covers each attempt of the call and each wait
+    /// for a new place after a thread that ended before it started the call.
     ///
     /// # Errors
     ///
     /// The call threw, ran out of time or memory, could never end, its load failed, or its thread ended
     /// (`CallError::Recreated`) or was abandoned while it ran (`CallError::Abandoned`).
     pub async fn run(mut self, call: TopCall) -> Result<String, CallError> {
+        let shared = self.shared.clone();
+        let requested = self.requested;
+        // A limit too long for an `Instant` is a limit that never comes.
+        let end = requested.checked_add(call.limit);
+        let deadline = end.unwrap_or_else(|| requested.checked_add(NEVER).unwrap_or(requested));
+        let rest = end.map_or(call.limit, |end| end.saturating_duration_since(shared.timer.now()));
+        let limit = call_limit(shared.clone(), rest);
+        let mut limit = std::pin::pin!(limit);
         loop {
-            match self.attempt(&call).await {
+            match self.attempt(&call, deadline, limit.as_mut()).await {
                 Attempt::Ended(result) => return result,
                 Attempt::NotStarted => {
-                    let shared = self.shared.clone();
                     let class = self.class;
                     // The call is counted at the head of its class before its place on the ended thread is freed, so
                     // that no other caller of the class takes a place before it.
                     let waiting = Waiting::count(&shared, &mut shared.threads.state(), class, true);
                     drop(self);
-                    #[cfg(feature = "test-support")]
-                    shared.threads.hold_requeue(&shared.changes).await;
-                    match wait_for_place(&shared, class, Some(waiting)).await {
-                        Some(next) => self = next,
-                        None => return Err(CallError::Recreated("thread_ended")),
+                    let next = async {
+                        #[cfg(feature = "test-support")]
+                        shared.threads.hold_requeue(&shared.changes).await;
+                        wait_for_place(&shared, class, Some(waiting), requested).await
+                    };
+                    tokio::select! {
+                        next = next => match next {
+                            Some(next) => self = next,
+                            None => return Err(CallError::Recreated("thread_ended")),
+                        },
+                        () = limit.as_mut() => return Err(CallError::Timeout(TimeoutOf::Call)),
                     }
                 }
             }
         }
     }
 
-    async fn attempt(&self, call: &TopCall) -> Attempt {
+    /// One attempt of `call` on the thread of the place, with the engine deadline `deadline` (on the clock of the pool's
+    /// timer) and the limit of the pool `limit`, which the attempts of the call share.
+    async fn attempt(&self, call: &TopCall, deadline: Instant, mut limit: Pin<&mut impl Future<Output = ()>>) -> Attempt {
         let shared = &self.shared;
         let id = shared.call_id();
         // The engine sends the events of the call to this future's tokio channel: no thread waits for them.
@@ -714,7 +767,7 @@ impl Place {
             target: call.target,
             input: call.input.clone(),
             origin: call.origin.clone(),
-            deadline: shared.timer.now() + call.limit,
+            deadline,
             events: EventSink::Tokio(sender),
         };
         let begun = match self.thread.runtime().as_ref() {
@@ -726,8 +779,6 @@ impl Place {
             return Attempt::NotStarted;
         }
         let mut guard = CutOnDrop { thread: self.thread.clone(), call: id, armed: true };
-        let limit = self.limit(call.limit);
-        let mut limit = std::pin::pin!(limit);
         let mut started = false;
         loop {
             tokio::select! {
@@ -754,7 +805,7 @@ impl Place {
                         }));
                     }
                 },
-                () = &mut limit => {
+                () = limit.as_mut() => {
                     guard.armed = false;
                     if let Some(runtime) = self.thread.runtime().as_ref() {
                         let _ = runtime.cut(id);
@@ -763,31 +814,6 @@ impl Place {
                 }
             }
         }
-    }
-
-    /// Ends when the limit `limit` of a call has passed. In a test that holds the limits, it ends at the next
-    /// `end_limits` of the test instead.
-    async fn limit(&self, limit: Duration) {
-        #[cfg(feature = "test-support")]
-        {
-            let threads = &self.shared.threads;
-            let start = {
-                let state = threads.state();
-                state.tests.hold_limits.then_some(state.tests.limits_ended)
-            };
-            if let Some(start) = start {
-                loop {
-                    let notified = threads.limits.notified();
-                    let mut notified = std::pin::pin!(notified);
-                    notified.as_mut().enable();
-                    if threads.state().tests.limits_ended > start {
-                        return;
-                    }
-                    notified.await;
-                }
-            }
-        }
-        tokio::time::sleep(limit).await;
     }
 
     /// Serves one request of the call `call`. The database primitive comes later (Task 13): in a build with the feature

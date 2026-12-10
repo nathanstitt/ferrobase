@@ -10,11 +10,11 @@ mod support;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ferrobase_data::{HookReply, HookSession};
+use ferrobase_data::{HookReply, HookSession, HookTimer};
 use ferrobase_js::{CallError, Class, Pool, PoolError, PoolSettings, TimeoutOf};
 use support::{
-    CALL_MEMORY, MemoryTx, collect_events, far, guard_at, job_call, job_result, note, pool_schema, pool_with, seen, shared_settings,
-    spawn_call, spawn_job, tokio_runtime, wait_for, wait_for_shared, within_guard,
+    CALL_MEMORY, MemoryTx, POOL_PRELUDE, TestTimer, collect_events, far, guard_at, job_call, job_result, note, pool_schema, pool_with,
+    seen, shared_settings, spawn_call, spawn_job, tokio_runtime, wait_for, wait_for_shared, within_guard,
 };
 
 /// One hour: the limit of a call that must not end by time.
@@ -455,6 +455,60 @@ fn a_call_at_the_head_goes_first_only_in_its_class() {
     assert_eq!(job_result(&job, "the job"), Ok("\"c\"".to_string()));
     pool.open_for_tests("b");
     assert_eq!(job_result(&w, "W"), Ok("\"b\"".to_string()));
+}
+
+#[test]
+fn a_call_put_back_at_the_head_ends_at_its_limit_while_it_waits_for_a_place() {
+    let runtime = tokio_runtime();
+    let pool = pool(PANIC_JOB, shared_settings(1, 2));
+    // The limits end only when the test says so: A is held after the drop of its place when its limit ends.
+    pool.hold_limits_for_tests();
+    let (a, w) = put_back_at_the_head(&runtime, &pool, Class::Job, || spawn_job(&runtime, &pool, "wait-b", HOUR));
+    wait_for(&pool, |counts| counts.waiting_calls == 2);
+    pool.end_limits_for_tests();
+    assert_eq!(job_result(&a, "A"), Err(CallError::Timeout(TimeoutOf::Call)));
+    // A left the head of its class: W takes a place.
+    seen(&pool, "wait:b");
+    wait_for(&pool, |counts| counts.shared_calls == 1 && counts.waiting_calls == 0);
+    assert!(!pool.requests_for_tests().iter().any(|request| request == "wait:a"), "A ran after its limit");
+    pool.open_for_tests("b");
+    assert_eq!(job_result(&w, "W"), Ok("\"b\"".to_string()));
+}
+
+#[test]
+fn the_limit_of_a_call_runs_from_its_place_request_across_two_thread_ends() {
+    let runtime = tokio_runtime();
+    let timer = TestTimer::new();
+    let body = format!("{POOL_PRELUDE}{WAITERS}{PANIC_JOB}jobs.define('loop', () => {{ for (;;) {{}} }})\n");
+    let clock: Arc<dyn HookTimer> = timer.clone();
+    let pool = Pool::start_with_timer(support::bundle(&body), Arc::new(pool_schema()), shared_settings(1, 2), clock)
+        .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
+    // The limit of the pool (wall time) ends only when the test says so, and it never does: only the deadline of the
+    // engine, on the test clock, can end A.
+    pool.hold_limits_for_tests();
+    pool.hold_requeue_for_tests(true);
+    let gate = pool.shared_gate_for_tests(0, "g");
+    let x = spawn_job(&runtime, &pool, "panic", HOUR);
+    seen(&pool, "block:g");
+    let a = spawn_job(&runtime, &pool, "loop", Duration::from_secs(10));
+    wait_for(&pool, |counts| counts.shared_calls == 2);
+    gate.send(()).unwrap();
+    assert_eq!(job_result(&x, "X"), Err(CallError::Recreated("panic")));
+    wait_for_shared(&pool, |counts| counts.held_requeues == 1);
+    wait_for(&pool, |counts| counts.shared_recreations == 1);
+    // The second thread: an `after` run blocks it (a job at the head holds the other jobs back), then A gets a place
+    // behind it, and the thread ends again before it starts A.
+    let gate = pool.shared_gate_for_tests(0, "g");
+    let y = spawn_call(&runtime, &pool, "panic", HOUR, Class::After);
+    pool.wait_for_requests_for_tests("block:g", 2);
+    pool.hold_requeue_for_tests(false);
+    wait_for(&pool, |counts| counts.shared_calls == 2 && counts.waiting_calls == 0);
+    timer.advance(Duration::from_secs(11));
+    gate.send(()).unwrap();
+    assert_eq!(job_result(&y, "Y"), Err(CallError::Recreated("panic")));
+    // On the third thread A starts 11 s after its place request: its limit of 10 s has passed.
+    assert_eq!(job_result(&a, "A"), Err(CallError::Timeout(TimeoutOf::Call)));
+    wait_for(&pool, |counts| counts.shared_recreations == 2 && counts.shared_calls == 0);
 }
 
 /// Jobs of the test of the ends of a call: `never-wait` awaits a gate that the test never opens; `throw` throws;
