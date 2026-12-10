@@ -16,7 +16,7 @@ private fun fail(text: String): Nothing {
 private val groupNames =
     listOf(
         "updateId", "manifest", "refusal", "badUpdate", "bytecodeVersion", "prune", "utf8", "updatesUrl",
-        "state", "selection"
+        "state", "selection", "answer"
     )
 
 private var count = 0
@@ -190,6 +190,13 @@ fun main(args: Array<String>) {
             check("selection", "$label selected", selection.selected, step.optionalText("selected"))
             check("selection", "$label previous", selection.previous, step.optionalText("previous"))
         }
+    }
+
+    // the bytes that the launcher reads of a manifest answer at most, and the verdict of a body.
+    for ((name, v) in vectors("answer")) {
+        val status = v.number("status").toInt()
+        check("answer", "$name limit", FerrobaseOta.answerLimit(status).toString(), v.number("limit").toInt().toString())
+        check("answer", "$name verdict", FerrobaseOta.bodyVerdict(status, v.number("count").toInt()), v.text("verdict"))
     }
 
     if (count == 0) fail("no vector ran")

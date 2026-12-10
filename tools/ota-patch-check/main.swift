@@ -105,7 +105,7 @@ guard let parsed = try? JSONSerialization.jsonObject(with: raw) else { fail("\(p
 let root = object(parsed, "the vectors file")
 let groupNames = [
   "updateId", "manifest", "refusal", "badUpdate", "bytecodeVersion", "prune", "utf8", "updatesUrl",
-  "state", "selection",
+  "state", "selection", "answer",
 ]
 for name in root.keys where !groupNames.contains(name) { fail("unknown group \"\(name)\"") }
 var count = 0
@@ -241,6 +241,14 @@ for (name, v) in vectors("selection") {
     check("selection", "\(label) selected", selection.selected, optionalText(step["selected"], label))
     check("selection", "\(label) previous", selection.previous, optionalText(step["previous"], label))
   }
+}
+
+// the bytes that the launcher reads of a manifest answer at most, and the verdict of a body.
+for (name, v) in vectors("answer") {
+  let status = Int(number(v["status"], name))
+  check("answer", "\(name) limit", String(FerrobaseOta.answerLimit(status: status)), String(Int(number(v["limit"], name))))
+  let verdict = FerrobaseOta.bodyVerdict(status: status, count: Int(number(v["count"], name)))
+  check("answer", "\(name) verdict", verdict, text(v["verdict"], name))
 }
 
 if count == 0 { fail("no vector ran") }
