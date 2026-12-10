@@ -261,6 +261,14 @@ The fixture (`e2e/fixture-dev`): `app/_layout.tsx` is the layout of `tests/fixtu
 - [ ] **Step 6: Facts file and spec 22.** If the component does not keep its state after the root cause was looked for in the runtime and in the footer rule: record "Refuted" with what the page did, and **STOP.** Stage 2 (Tasks 27 to 31) does not start; stage 1 is the result, and the owner decides (spec 22, U1).
 - [ ] **Step 7: All checks, then commit.** `git commit -m "Dev: fact U1, a hot update in a browser keeps the state of a component"`.
 
+**Corrections after Task 3 (as built; later tasks use these):**
+- `rolldown_fs_watcher` is in `[workspace.dependencies]` since Task 3 (the scratch server uses it, as a dev-dependency of `ferrobase` with `rolldown_common` and `rolldown_utils`). Task 9 adds it to the `[dependencies]` of `ferrobase` only.
+- The dev build has React's development defines since Task 3 (`dev::development_defines`: `process.env.NODE_ENV`, `__DEV__`, `import.meta.env.DEV`, `PROD`, `MODE`), because React's production builds have no Fast Refresh. Task 11 moves them into `env.rs` with `EnvMode` and removes the function.
+- The JSX of dev mode is `development: true` in each dev build, and `refresh` when `fast_refresh` is on.
+- `runtime.js` sets `$RefreshReg$` and `$RefreshSig$` to no-ops at the start of Rolldown's runtime module: the refresh transform runs on every module, also on a library module that can run before the preamble. Task 14's runtime keeps that.
+- The scratch server registers a client at its first lazy request too (before its socket's `hello`), because the engine keeps a lazy payload only for a known client.
+- Browser test 1 ran on the Mac only; the Linux machine did not answer. Task 4 runs both tests on Linux first.
+
 ### Task 4: Fact U2, the preamble runs before react-dom
 
 **Files:**

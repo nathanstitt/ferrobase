@@ -427,6 +427,8 @@ const STEP_RECORDED: &[(u32, &str)] = &[
     (9, "6d9edf9bb2d31760c172abbfa9e7337d926b9e5f79a09a31306f9433d9708c35"),
     // 10: the step takes its extensions and `jsx_in_js` from `crate::syntax`; a long doc line wrapped.
     (10, "2a6227d03ab58a29b18424b4b50d975c5a1d1781b1472655da4893b9346cfe3a"),
+    // 11: `is_source` and `source_packages` are free functions, so that the dev footer uses the step's source test.
+    (11, "c9d5a15b3fec1364313b44093e874dffc746d0ddee9e3fcfd7aecad2345f85d0"),
 ];
 
 /// SHA-256 over, for each file of [`STEP_FILES`] below `root`, its path and a line end, then the SHA-256 of its bytes

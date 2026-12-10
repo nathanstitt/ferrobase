@@ -199,6 +199,38 @@ pub(crate) fn off_report(state: &str) -> ReactCompilerReport {
     ReactCompilerReport { state: state.to_string(), ..ReactCompilerReport::default() }
 }
 
+/// The package roots of the app (`<app>/packages/<name>`, canonical), each with its name `packages/<name>`: the source
+/// that the compiler reads beside the app's own.
+///
+/// # Errors
+///
+/// A [`BuildError::Io`] when `<app>/packages` cannot be read.
+pub(crate) fn source_packages(app: &Path) -> Result<BTreeMap<PathBuf, String>, BuildError> {
+    let mut packages = BTreeMap::new();
+    for (name, dir) in crate::server_bundle::package_dirs(app)? {
+        if let Ok(root) = dir.canonicalize() {
+            packages.entry(root).or_insert_with(|| format!("packages/{name}"));
+        }
+    }
+    Ok(packages)
+}
+
+/// Whether the module `id` is a script of app or package source of the app `app` with the packages `packages` (see
+/// [`source_packages`]): the modules that the compiler reads, and that dev mode gives its footer (spec 9).
+pub(crate) fn is_source(app: &Path, packages: &BTreeMap<PathBuf, String>, id: &str) -> bool {
+    if id.contains('\0') {
+        return false;
+    }
+    let path = split_query(id).0;
+    let script = Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|ext| syntax::COMPILED_EXTENSIONS.contains(&ext));
+    let in_package = || {
+        packages
+            .keys()
+            .any(|root| Path::new(path).strip_prefix(root).is_ok_and(|rest| !rest.components().any(|c| c.as_os_str() == "node_modules")))
+    };
+    script && (is_app_code(app, path) || in_package())
+}
+
 /// The setting of one build, read one time before the bundle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Setting {
@@ -778,12 +810,7 @@ impl Step {
     ///
     /// A [`BuildError::Io`] when `<app>/packages` or the app's `node_modules` cannot be read.
     pub(crate) fn new(app: &Path, map: bool, build: Build, cache: Option<Arc<Cache>>) -> Result<Self, BuildError> {
-        let mut packages = BTreeMap::new();
-        for (name, dir) in crate::server_bundle::package_dirs(app)? {
-            if let Ok(root) = dir.canonicalize() {
-                packages.entry(root).or_insert_with(|| format!("packages/{name}"));
-            }
-        }
+        let packages = source_packages(app)?;
         let react = node_package_root(app, "react").map_err(|(path, source)| BuildError::Io { action: "read", path, source })?;
         // A test of a whole build sets the bounds of its thread to zero (`compiler_bounds`, feature `test-support`).
         #[cfg(feature = "test-support")]
@@ -824,12 +851,7 @@ impl Step {
 
     /// Whether the module `id` is a script of app or package source (see the module documentation).
     fn is_source(&self, id: &str) -> bool {
-        if id.contains('\0') {
-            return false;
-        }
-        let path = split_query(id).0;
-        let script = Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|ext| syntax::COMPILED_EXTENSIONS.contains(&ext));
-        script && (is_app_code(&self.app, path) || self.package_of(Path::new(path)).is_some())
+        is_source(&self.app, &self.packages, id)
     }
 
     /// The build that the step is for.

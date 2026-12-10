@@ -28,7 +28,9 @@ use crate::env::{ClientTarget, DefinedNames, EnvReport, PublicEnv, client_define
 use crate::error::{BuildError, Collected, FailedBuild, io};
 use crate::output::{BuildManifest, BuildOptions, Destination, ManifestParts, SourceMaps, write_manifest};
 use crate::public::copy_public;
-use crate::react_compiler::{Build, CompileWatch, ReactCompilerReport, Setting, Step, cache::Cache, off_report};
+use crate::react_compiler::{
+    Build, CompileWatch, ReactCompilerReport, Setting, Step, cache::Cache, is_source, off_report, source_packages,
+};
 use crate::resolve::{Tsconfig, explain_unresolved, web_resolve_options};
 use crate::routes::{RouteScan, chunk_name, route_table_files, route_table_module, scan_routes};
 use crate::sources::{Refusal, check_read, check_script, display, is_hidden_without_extension, path_from};
@@ -162,6 +164,32 @@ pub(crate) struct OneEntryPlugin {
     resolved: Arc<Mutex<Resolutions>>,
     /// In dev mode, the ids of the modules that the `load` hook saw since the dev build last took the set.
     loaded: Arc<Mutex<BTreeSet<String>>>,
+    /// The package roots of the app, for the source test of React Compiler (`react_compiler::is_source`), which also
+    /// picks the modules that get the dev footer.
+    sources: BTreeMap<PathBuf, String>,
+}
+
+impl OneEntryPlugin {
+    /// Whether Fast Refresh is on: the footer, the preamble and the refresh transform.
+    fn fast_refresh(&self) -> bool {
+        matches!(self.mode, Mode::Dev { fast_refresh: true })
+    }
+
+    /// `react-refresh/runtime` for the preamble: from the app, else from the directory of `react-native`, which
+    /// depends on it (fact F4).
+    async fn refresh_runtime(&self, ctx: &PluginContext, args: &HookResolveIdArgs<'_>) -> HookResolveIdReturn {
+        let options = || PluginContextResolveOptions { import_kind: args.kind, skip_self: true, ..Default::default() };
+        let from_app = self.app.join("package.json").display().to_string();
+        if let Ok(resolved) = ctx.resolve(args.specifier, Some(&from_app), Some(options())).await? {
+            return Ok(Some(with_facts(&resolved, resolved.id.to_string())));
+        }
+        if let Ok(native) = ctx.resolve("react-native/package.json", Some(&from_app), Some(options())).await?
+            && let Ok(resolved) = ctx.resolve(args.specifier, Some(native.id.as_str()), Some(options())).await?
+        {
+            return Ok(Some(with_facts(&resolved, resolved.id.to_string())));
+        }
+        anyhow::bail!("Fast Refresh needs the package react-refresh; the app has none, and react-native has none")
+    }
 }
 
 /// What each import of each module resolved to: importer id, then the specifier as written, then the module id.
@@ -370,7 +398,13 @@ impl Plugin for OneEntryPlugin {
         if args.specifier == ENTRY {
             return Ok(Some(HookResolveIdOutput::from_id(ENTRY_RESOLVED)));
         }
+        if args.specifier == PREAMBLE && self.fast_refresh() {
+            return Ok(Some(HookResolveIdOutput::from_id(PREAMBLE_RESOLVED)));
+        }
         let Some(importer) = args.importer else { return Ok(None) };
+        if importer == PREAMBLE_RESOLVED {
+            return self.refresh_runtime(ctx, args).await;
+        }
         if importer == ENTRY_RESOLVED {
             if let Some(file) = args.specifier.strip_prefix("./") {
                 // Defence in depth: the scan refuses links in `app/`, and the route table is still checked here: a
@@ -519,10 +553,15 @@ impl Plugin for OneEntryPlugin {
                 ..Default::default()
             }));
         }
+        if args.id == PREAMBLE_RESOLVED {
+            return Ok(Some(HookLoadOutput { code: PREAMBLE_CODE.into(), ..Default::default() }));
+        }
         if args.id != ENTRY_RESOLVED {
             return Ok(None);
         }
         let code = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry_code.clone();
+        // The preamble is the first import of the entry: it must run before `react-dom` starts (fact U2).
+        let code = if self.fast_refresh() { format!("import \"{PREAMBLE}\";\n{code}") } else { code };
         Ok(Some(HookLoadOutput { code: code.into(), ..Default::default() }))
     }
 
@@ -563,9 +602,15 @@ impl Plugin for OneEntryPlugin {
                 return Err(anyhow::anyhow!(message));
             }
         };
+        // The dev footer goes after the compiler step, so the compiler's cache key does not change, and after the last
+        // line of the source, so no position moves (spec 9).
+        let footer = if self.fast_refresh() && is_source(&self.app, &self.sources, args.id) { DEV_FOOTER } else { "" };
         if let Some(module) = compiled {
             let map = module.map.map_or(HookTransformOutputMap::Null, Into::into);
-            return Ok(Some(HookTransformOutput { code: Some(module.code), map, ..Default::default() }));
+            return Ok(Some(HookTransformOutput { code: Some(format!("{}{footer}", module.code)), map, ..Default::default() }));
+        }
+        if !footer.is_empty() {
+            return Ok(Some(HookTransformOutput { code: Some(format!("{code}{footer}")), ..Default::default() }));
         }
         if let Some(suffix) = self.uniwind.as_ref().and_then(|u| u.config_suffix(args.id)) {
             return Ok(Some(HookTransformOutput { code: Some(format!("{code}{suffix}")), ..Default::default() }));
@@ -678,9 +723,26 @@ fn map_path_transform(app: &Path) -> SourceMapPathTransform {
     }))
 }
 
-/// The runtime part of the dev client in this version: a runtime with a hot context that does nothing.
-const DEV_RUNTIME: &str =
-    r#"globalThis.__rolldown_runtime__ ??= new (class extends DevRuntime { createModuleHotContext(id) { return {} } })("facts");"#;
+/// The runtime part of the dev client: Rolldown adds it to its runtime module, after the class `DevRuntime` (fact R7).
+const DEV_RUNTIME: &str = include_str!("dev/runtime.js");
+
+/// The virtual module that dev mode imports first in the entry when Fast Refresh is on (spec 9, "The dev footer and
+/// the preamble").
+const PREAMBLE: &str = "virtual:ferrobase-preamble";
+const PREAMBLE_RESOLVED: &str = "\0virtual:ferrobase-preamble";
+
+/// The text of the preamble: React's refresh runtime goes into React's global hook before `react-dom` starts, the two
+/// globals of the refresh transform are set, and the dev runtime gets the refresh runtime.
+const PREAMBLE_CODE: &str = r#"import RefreshRuntime from "react-refresh/runtime";
+RefreshRuntime.injectIntoGlobalHook(window);
+window.$RefreshSig$ = RefreshRuntime.createSignatureFunctionForTransform;
+window.$RefreshReg$ = (type, name) => globalThis.__rolldown_runtime__.refreshRegister(type, name);
+globalThis.__rolldown_runtime__.refresh = RefreshRuntime;
+"#;
+
+/// The statement that dev mode adds after the last line of each source module when Fast Refresh is on: it tells the
+/// dev runtime that the `$RefreshReg$` calls that follow belong to this module (spec 11).
+const DEV_FOOTER: &str = "\n;import.meta.hot.ferrobaseEnd();";
 
 /// The Rolldown options of the web build: One's entry, web platform extensions, the
 /// `react-native-web` alias and the defines. `shim` turns a missing export into `undefined`
@@ -698,7 +760,17 @@ pub(crate) fn options(
     let production = production_options(inputs, shim, route_chunks, defines);
     match inputs.mode {
         Mode::Production => production,
-        Mode::Dev { .. } => BundlerOptions {
+        Mode::Dev { fast_refresh } => BundlerOptions {
+            // React's development JSX, and the refresh registrations of each component (fact F2).
+            transform: Some(BundlerTransformOptions {
+                jsx: Some(Either::Right(JsxOptions {
+                    runtime: Some("automatic".into()),
+                    development: Some(true),
+                    refresh: fast_refresh.then_some(Either::Left(true)),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            }),
             shim_missing_exports: Some(true),
             minify: Some(RawMinifyOptions::Bool(false)),
             sourcemap: Some(SourceMapType::File),
@@ -835,7 +907,7 @@ pub(crate) enum Mode {
     Production,
     /// `ferrobase dev`: the output in memory, for the dev engine.
     Dev {
-        /// Whether the build prepares React Fast Refresh (stage 2 of part 5d; no code reads it yet).
+        /// Whether the build prepares React Fast Refresh: the refresh transform, the dev footer and the preamble.
         fast_refresh: bool,
     },
 }
@@ -982,6 +1054,7 @@ pub(crate) fn plugin(inputs: &BuildInputs<'_>, state: &PluginState, step: Option
         mode: inputs.mode,
         resolved: state.resolved.clone(),
         loaded: state.loaded.clone(),
+        sources: source_packages(app)?,
     })
 }
 

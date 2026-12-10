@@ -54,3 +54,22 @@ Consequence (the corrections after Task 2 in the plan):
 - A route is not in the build until a page asks for it or its file changes: its errors, its CSS files and its assets come from `DevWeb::lazy`. Tasks 12, 13, 21 and 23 use `LazyChunk::output` and `LazyChunk::warnings`.
 - The observer client of Task 12 holds no route, so its update does not say what a page with a route gets.
 - Each first visit of a route waits for one rebuild of the app (about 0.4 s in the app of 300 routes).
+
+## U1: a hot update in a browser keeps the state of a component
+
+State: Proved (macOS, Chromium of Playwright). Linux: not run; the Linux machine did not answer.
+
+Evidence: `e2e/spike/dev-spike.spec.ts`, `u1 a changed component keeps its state`, with the scratch server `crates/ferrobase/examples/dev_spike.rs` (release build) on a copy of `e2e/fixture-dev` and the example's `node_modules` (One 2.24.0, React 19.3.0, `react-refresh` 0.14.2):
+- the page clicks `inc` three times (`count:3`) and sets `window.__stay`;
+- `app/Counter.tsx` changes `count:` to `clicks:`;
+- the page reports `{ build: 2, result: 'refresh' }` in the event `ferrobase:dev`, shows `clicks:3`, and `window.__stay` is still 1 (no reload).
+
+How it works:
+- The dev build of the spike has Fast Refresh: the refresh transform (`jsx.refresh`, with `development`) and React's development builds (`process.env.NODE_ENV` and `__DEV__` of development).
+- The dev footer `;import.meta.hot.ferrobaseEnd();` is after the last line of each source module (`react_compiler::is_source`), after the compiler step.
+- The preamble `virtual:ferrobase-preamble` is the first import of the entry: it puts `react-refresh/runtime` (from the app, else from the directory of `react-native`) into React's global hook and sets `$RefreshReg$` and `$RefreshSig$`.
+- The first runtime (`crates/ferrobase-build/src/dev/runtime.js`) registers each component with `<module id> <name>` and notes its module as a component module. For an update it imports the patch and runs each changed component module again. Any other changed module that the page ran reloads the page. Then it calls `performReactRefresh()`.
+- The page in the test held the route through a lazy chunk (U3), and the server put the delivery report at the end of each lazy chunk and patch.
+- In this first runtime, `$RefreshReg$` and `$RefreshSig$` are no-ops from the start of Rolldown's runtime module until the preamble runs. A library module that runs before the preamble registers nothing, as spec 11 says for `node_modules`.
+
+Consequence: none. Stage 2 (Tasks 27 to 31) may start after U2 and U5.
