@@ -25,7 +25,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_conf
 use crate::{
     limits::{HubConfig, Limits},
     protocol::PROTOCOL_VERSION,
-    server::{Hub, router},
+    server::{CLOSE_SERVICE_RESTART, Hub, upgrade_on},
 };
 
 /// The longest time that a test waits for an event of the server (a frame, a close, the end of the
@@ -56,6 +56,8 @@ pub struct TestServer {
     pub database: Arc<Database>,
     /// The task that accepts connections.
     serve: tokio::task::JoinHandle<std::io::Result<()>>,
+    /// The hub that the listener gives each upgrade.
+    current: CurrentHub,
     /// What `restart` needs to open the database again; none for `serve_again`.
     reopen: Option<Reopen>,
     _dir: tempfile::TempDir,
@@ -782,11 +784,27 @@ fn test_schema(schema_json: &str) -> Schema {
     schema
 }
 
-/// Accepts connections for `hub` on a free port.
-async fn listen(hub: &Arc<Hub>) -> (u16, tokio::task::JoinHandle<std::io::Result<()>>) {
+/// The hub that the listener of a test server gives each upgrade: `TestServer::restart_in_process` puts a new
+/// one in, and the port stays.
+type CurrentHub = Arc<Mutex<Arc<Hub>>>;
+
+/// Accepts connections for `hub` on a free port, through the upgrade of the endpoint of `router`
+/// (`upgrade_on`) with the hub of the returned cell.
+async fn listen(hub: &Arc<Hub>) -> (u16, tokio::task::JoinHandle<std::io::Result<()>>, CurrentHub) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    (port, tokio::spawn(axum::serve(crate::server::listener(listener), router(hub.clone())).into_future()))
+    let current: CurrentHub = Arc::new(Mutex::new(hub.clone()));
+    let router = axum::Router::new().route(
+        "/ws",
+        axum::routing::get({
+            let current = current.clone();
+            move |request: axum::extract::Request| {
+                let hub = current.lock().unwrap().clone();
+                upgrade_on(hub, request)
+            }
+        }),
+    );
+    (port, tokio::spawn(axum::serve(crate::server::listener(listener), router).into_future()), current)
 }
 
 async fn start_with_options(
@@ -820,9 +838,9 @@ async fn start_with_options(
         .unwrap();
     let database = Arc::new(database);
     hub.attach(database.clone(), schema_version.to_string());
-    let (port, serve) = listen(&hub).await;
+    let (port, serve, current) = listen(&hub).await;
     let reopen = Some(Reopen { schema_json: schema_json.to_string(), limits: hub.limits.clone(), clock, tombstone_retention });
-    TestServer { port, hub, database, serve, reopen, _dir: dir }
+    TestServer { port, hub, database, serve, current, reopen, _dir: dir }
 }
 
 impl TestServer {
@@ -832,8 +850,36 @@ impl TestServer {
     pub async fn serve_again(&self, schema_version: &str) -> TestServer {
         let hub = Hub::new();
         hub.attach(self.database.clone(), schema_version.to_string());
-        let (port, serve) = listen(&hub).await;
-        TestServer { port, hub, database: self.database.clone(), serve, reopen: None, _dir: tempfile::tempdir().unwrap() }
+        let (port, serve, current) = listen(&hub).await;
+        TestServer { port, hub, database: self.database.clone(), serve, current, reopen: None, _dir: tempfile::tempdir().unwrap() }
+    }
+
+    /// Starts the backend again in the process, as `ferrobase dev` does: the hub closes each socket with
+    /// [`CLOSE_SERVICE_RESTART`] and waits for each connection task, the database stops its writer thread,
+    /// and the same data directory opens under a new hub with the same schema version and limits, which the
+    /// same listener (the same port) serves from then on. A client connects again and resumes.
+    ///
+    /// # Panics
+    ///
+    /// For a server of `serve_again`, or when the database does not open again.
+    pub async fn restart_in_process(&mut self) {
+        let reopen = self.reopen.as_ref().expect("restart a server of start, not of serve_again");
+        self.hub.close_all(CLOSE_SERVICE_RESTART, "backend_restart").await;
+        self.database.shutdown();
+        let schema_version = self.hub.schema_version.get().cloned().expect("the hub of a test server has a schema version");
+        let hub = Hub::with_config(HubConfig { limits: reopen.limits.clone(), ..HubConfig::default() });
+        let options = Options {
+            on_commit: hub.on_commit(),
+            tombstone_retention: reopen.tombstone_retention,
+            clock: reopen.clock.clone(),
+            wait_for_disk: false,
+            ..Options::default()
+        };
+        let database = Arc::new(Database::open(&self._dir.path().join("data"), test_schema(&reopen.schema_json), options).unwrap());
+        hub.attach(database.clone(), schema_version);
+        *self.current.lock().unwrap() = hub.clone();
+        self.hub = hub;
+        self.database = database;
     }
 
     /// Copies the database to a new file in the server's temporary directory, as a backup that a restore
@@ -870,11 +916,12 @@ impl TestServer {
     /// For a server of `serve_again`, when a connection does not end within `HANG_GUARD`, or when the
     /// database does not open again.
     pub async fn restart(self, schema_version: &str, restore: Option<PathBuf>) -> TestServer {
-        let TestServer { hub, database, serve, reopen, _dir: dir, .. } = self;
+        let TestServer { hub, database, serve, current, reopen, _dir: dir, .. } = self;
         let reopen = reopen.expect("restart a server of start, not of serve_again");
         serve.abort();
         // A cancelled task gives a JoinError; nothing else is left to read from it.
         let _ = serve.await;
+        drop(current);
         drop(hub);
         // The tasks of the connections end when their clients have gone; the last one drops the database.
         // Nothing signals the last drop, so the loop gives the runtime its turn until it comes.
@@ -910,8 +957,8 @@ impl TestServer {
         };
         let database = Arc::new(Database::open(&data, test_schema(&reopen.schema_json), options).unwrap());
         hub.attach(database.clone(), schema_version.to_string());
-        let (port, serve) = listen(&hub).await;
-        TestServer { port, hub, database, serve, reopen: Some(reopen), _dir: dir }
+        let (port, serve, current) = listen(&hub).await;
+        TestServer { port, hub, database, serve, current, reopen: Some(reopen), _dir: dir }
     }
 }
 

@@ -59,8 +59,9 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{
     Notify, OwnedSemaphorePermit, Semaphore,
     mpsc::{self, error::TrySendError},
-    oneshot,
+    oneshot, watch,
 };
+use tokio::task::JoinSet;
 use tokio_tungstenite::{
     WebSocketStream,
     tungstenite::{
@@ -323,16 +324,20 @@ impl Places {
 /// What the hub keeps for one connection.
 struct Feed {
     commits: mpsc::Sender<Arc<Commit>>,
-    /// Dropped with the feed. The connection task then closes its socket: a hub that drops a
-    /// connection must not leave a client that waits for commits that never come.
-    _closer: oneshot::Sender<()>,
+    /// Sent by `Hub::close_all` with the close code and reason; else dropped with the feed. The connection task
+    /// then closes its socket: a hub that drops a connection must not leave a client that waits for commits that
+    /// never come.
+    closer: oneshot::Sender<(u16, &'static str)>,
 }
 
 /// The receiving ends of a connection's `Feed`.
 struct FeedReceiver {
     commits: mpsc::Receiver<Arc<Commit>>,
-    closed: oneshot::Receiver<()>,
+    closed: oneshot::Receiver<(u16, &'static str)>,
 }
+
+/// The close code of a server that starts its backend again: the client connects again and resumes.
+pub const CLOSE_SERVICE_RESTART: u16 = 1012;
 
 type Connections = Arc<Mutex<HashMap<u64, Feed>>>;
 
@@ -351,7 +356,7 @@ pub struct Hub {
     next_id: AtomicU64,
     pub(crate) database: OnceLock<Arc<Database>>,
     /// The schema version of the attached database; set with `database`.
-    schema_version: OnceLock<String>,
+    pub(crate) schema_version: OnceLock<String>,
     pub(crate) counters: Arc<Counters>,
     slots: Arc<Slots>,
     /// The permits of the change-feed queries: `FEED_QUERY_PERMITS`, or the count given to `with_limits`.
@@ -363,6 +368,13 @@ pub struct Hub {
     /// The closing budget: one permit for each socket that sends its close frame or drains
     /// (`Limits::max_closing_sockets`). A socket that finds none is dropped at once.
     close_places: Arc<Semaphore>,
+    /// The close code and reason of `close_all`, once it was called. Each connection task watches it, also one
+    /// with no `hello` yet. It is set under the lock of `tasks` (no upgrade starts a task after it) and of
+    /// `connections` (no `hello` registers after it).
+    stop: watch::Sender<Option<(u16, &'static str)>>,
+    /// The task of each connection, so that `close_all` can wait for their end. A task that ended is taken out
+    /// at the next upgrade.
+    tasks: Mutex<JoinSet<()>>,
 }
 
 /// How many queries of `sub` wait for a permit, run now, and ran at once at most, for tests and diagnostics.
@@ -553,7 +565,32 @@ impl Hub {
             schema_version: OnceLock::new(),
             counters: Arc::default(),
             slots: Arc::default(),
+            stop: watch::Sender::new(None),
+            tasks: Mutex::new(JoinSet::new()),
         })
+    }
+
+    /// Closes each socket with `code` and `reason`, takes no new upgrade (503) and no new `hello`, and returns
+    /// when each connection task has ended. For a restart of the backend in the process: after it no task holds
+    /// the database, and a client connects again (to a new hub) and resumes.
+    pub async fn close_all(&self, code: u16, reason: &'static str) {
+        let mut tasks = {
+            let mut tasks = lock_tasks(&self.tasks);
+            let mut connections = locked(&self.connections);
+            self.stop.send_replace(Some((code, reason)));
+            for (_, feed) in connections.drain() {
+                // A task that has ended dropped its receiver: nothing is left to close.
+                let _ = feed.closer.send((code, reason));
+            }
+            std::mem::take(&mut *tasks)
+        };
+        // A task that panicked has ended too, which is all that the call waits for.
+        while tasks.join_next().await.is_some() {}
+    }
+
+    /// The close code and reason of `close_all`, once it was called.
+    fn stopped(&self) -> Option<(u16, &'static str)> {
+        *self.stop.borrow()
     }
 
     /// Takes a place of the total limit, or `None` when the hub holds `max_connections` sockets.
@@ -781,12 +818,24 @@ impl Hub {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn register(self: &Arc<Self>, id: u64) -> (Registration, FeedReceiver) {
+    /// Registers the connection for the commits, or gives the close code and reason of `close_all` when it was
+    /// called: the check and the insert are under the lock that `close_all` takes to drain the connections.
+    fn register(self: &Arc<Self>, id: u64) -> Result<(Registration, FeedReceiver), (u16, &'static str)> {
         let (commits, commits_receiver) = mpsc::channel(self.limits.commit_buffer);
         let (closer, closed) = oneshot::channel();
-        locked(&self.connections).insert(id, Feed { commits, _closer: closer });
-        (Registration { connections: self.connections.clone(), id }, FeedReceiver { commits: commits_receiver, closed })
+        let mut connections = locked(&self.connections);
+        if let Some(stopped) = self.stopped() {
+            return Err(stopped);
+        }
+        connections.insert(id, Feed { commits, closer });
+        drop(connections);
+        Ok((Registration { connections: self.connections.clone(), id }, FeedReceiver { commits: commits_receiver, closed }))
     }
+}
+
+fn lock_tasks(tasks: &Mutex<JoinSet<()>>) -> MutexGuard<'_, JoinSet<()>> {
+    // The set has no invariant that a panic can break half way.
+    tasks.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Removes the connection from the hub on every way out of its task.
@@ -832,7 +881,14 @@ pub fn listener(tcp: tokio::net::TcpListener) -> impl axum::serve::Listener<Io =
 /// socket under it, so that after a frame over the limit it can send the close frame and then read and
 /// drop the rest of that frame (`drain`): a socket closed with unread bytes is reset, and a reset can lose
 /// the close frame on the client.
-async fn upgrade(State(hub): State<Arc<Hub>>, mut request: Request) -> Response {
+async fn upgrade(State(hub): State<Arc<Hub>>, request: Request) -> Response {
+    upgrade_on(hub, request).await
+}
+
+/// The upgrade of the sync socket for `hub`, for a router that chooses the hub for each request (a server that
+/// starts its backend again in the process serves a new hub on the same listener). The checks are those of the
+/// endpoint of [`router`]; a hub after [`Hub::close_all`] answers 503.
+pub async fn upgrade_on(hub: Arc<Hub>, mut request: Request) -> Response {
     if request.method() != Method::GET {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
@@ -864,7 +920,8 @@ async fn upgrade(State(hub): State<Arc<Hub>>, mut request: Request) -> Response 
     let span = tracing::debug_span!("connection", id, user.id = Empty, protocol = Empty, bundle.id = Empty, client.schema_version = Empty);
     let max = hub.limits.max_frame_bytes;
     let config = WebSocketConfig::default().max_message_size(Some(max)).max_frame_size(Some(max));
-    tokio::spawn(
+    let task = {
+        let hub = hub.clone();
         async move {
             match on_upgrade.await {
                 Ok(upgraded) => {
@@ -874,8 +931,20 @@ async fn upgrade(State(hub): State<Arc<Hub>>, mut request: Request) -> Response 
                 Err(failure) => tracing::debug!(error = %failure, "the upgrade failed"),
             }
         }
-        .instrument(span),
-    );
+        .instrument(span)
+    };
+    {
+        // The check and the spawn are under the lock that `close_all` takes: a task starts before it, and is
+        // waited for, or not at all.
+        let mut tasks = lock_tasks(&hub.tasks);
+        if hub.stopped().is_some() {
+            tracing::debug!(code = "closing", "an upgrade is refused: the hub closes all its sockets");
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        // The results of the tasks that ended are taken out, so the set holds about the live tasks only.
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(task);
+    }
     let accept = derive_accept_key(key.as_bytes());
     Response::builder()
         .status(StatusCode::SWITCHING_PROTOCOLS)
@@ -911,7 +980,8 @@ fn is_websocket_request(headers: &HeaderMap) -> bool {
 }
 
 /// True for an `http(s)` origin whose host is exactly `localhost`, `127.0.0.1` or `[::1]`, with an optional port.
-fn origin_allowed(origin: &str) -> bool {
+#[must_use]
+pub fn origin_allowed(origin: &str) -> bool {
     let Some(authority) = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://")) else {
         return false;
     };
@@ -1817,7 +1887,15 @@ impl Connection {
             self.close_with = Some((CLOSE_TRY_AGAIN, "too_many_connections"));
             return vec![error("too_many_connections", format!("a user holds at most {max} connections"), None)];
         };
-        let (registration, commits) = self.hub.register(self.id);
+        let (registration, commits) = match self.hub.register(self.id) {
+            Ok(registered) => registered,
+            // The hub closes all its sockets (`Hub::close_all`): this one gets no `ready`, and the same close.
+            Err(stopped) => {
+                drop(user_slot);
+                self.close_with = Some(stopped);
+                return Vec::new();
+            }
+        };
         let read = blocking(move || Ok::<_, QueryError>((database.seq()?, database.database_id()?))).await;
         let (seq, database_id) = match read {
             Ok(Ok(read)) => read,
@@ -3011,18 +3089,33 @@ async fn next_commit(commits: &mut Option<mpsc::Receiver<Arc<Commit>>>) -> Optio
     }
 }
 
-/// Ends when the hub has dropped the connection.
-async fn dropped_by_hub(closed: &mut Option<oneshot::Receiver<()>>) {
+/// Ends when the hub has dropped the connection, with the close code and reason: those of `Hub::close_all`, or
+/// `(CLOSE_TRY_AGAIN, "fell_behind")` for a connection whose commit buffer was full (the hub dropped its feed).
+async fn dropped_by_hub(closed: &mut Option<oneshot::Receiver<(u16, &'static str)>>, commit_buffer: usize) -> (u16, &'static str) {
     match closed {
-        Some(receiver) => {
-            let _ = receiver.await;
-        }
+        Some(receiver) => match receiver.await {
+            Ok(sent) => sent,
+            Err(_) => {
+                log_dropped(commit_buffer);
+                (CLOSE_TRY_AGAIN, "fell_behind")
+            }
+        },
         None => std::future::pending().await,
     }
 }
 
 fn log_dropped(commit_buffer: usize) {
     tracing::warn!(commit_buffer, "closing a connection that fell behind by a full commit buffer; the client reconnects");
+}
+
+/// Ends when the hub closes all its sockets (`Hub::close_all`), with the close code and reason. It sees a call
+/// that came before the wait began too.
+async fn hub_stopped(stop: &mut watch::Receiver<Option<(u16, &'static str)>>) -> (u16, &'static str) {
+    match stop.wait_for(Option::is_some).await.map(|stopped| *stopped) {
+        Ok(Some(stopped)) => stopped,
+        // The hub lives as long as this task (the task holds it), so its sender is never dropped first.
+        Ok(None) | Err(_) => std::future::pending().await,
+    }
 }
 
 /// How long the server waits to send a close frame to a client that does not read. A client that does
@@ -3132,6 +3225,8 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot) {
         began,
     };
     let mut closed = None;
+    // `Hub::close_all`, also for a socket with no `hello` yet (no feed of commits, so no `closed`).
+    let mut stop = connection.hub.stop.subscribe();
     let commit_buffer = limits.commit_buffer;
     // The client frames that wait while the connection is busy; past it the task stops reading the socket.
     let frame_queue_bound = usize::try_from(limits.rate_burst).unwrap_or(usize::MAX).max(1);
@@ -3183,9 +3278,12 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot) {
         } else {
             tokio::select! {
             biased;
-            () = dropped_by_hub(&mut closed) => {
-                log_dropped(commit_buffer);
-                close(&mut socket, &mut connection, CLOSE_TRY_AGAIN, "fell_behind").await;
+            (code, reason) = hub_stopped(&mut stop) => {
+                close(&mut socket, &mut connection, code, reason).await;
+                break;
+            }
+            (code, reason) = dropped_by_hub(&mut closed, commit_buffer) => {
+                close(&mut socket, &mut connection, code, reason).await;
                 break;
             }
             result = pending_result(&mut connection.pending), if connection.pending.is_some() => {
@@ -3281,9 +3379,12 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot) {
         connection.hub.counters.peak_frames_per_send.fetch_max(outgoing.len(), Ordering::Relaxed);
         // The send waits while the client does not read; the hub can drop the connection meanwhile.
         let sent = tokio::select! {
-            () = dropped_by_hub(&mut closed) => {
-                log_dropped(commit_buffer);
-                close(&mut socket, &mut connection, CLOSE_TRY_AGAIN, "fell_behind").await;
+            (code, reason) = hub_stopped(&mut stop) => {
+                close(&mut socket, &mut connection, code, reason).await;
+                break;
+            }
+            (code, reason) = dropped_by_hub(&mut closed, commit_buffer) => {
+                close(&mut socket, &mut connection, code, reason).await;
                 break;
             }
             sent = send_all(&mut socket, outgoing, limits.idle_timeout) => sent,

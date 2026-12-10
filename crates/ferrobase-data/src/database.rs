@@ -1402,12 +1402,13 @@ enum WriterCommand {
 /// A SQLite database: one writer thread for all writes, a small pool of reader connections for queries
 /// (it opens more readers under load, and keeps at most `MAX_IDLE_READERS` idle).
 ///
-/// Dropping it stops the writer thread after the commands that are queued.
+/// [`Database::shutdown`], and the drop, stop the writer thread after the commands that are queued.
 pub struct Database {
     dir: PathBuf,
     schema: Arc<Schema>,
     writer: Sender<WriterCommand>,
-    writer_thread: Option<JoinHandle<()>>,
+    /// Taken by the first `shutdown`.
+    writer_thread: Mutex<Option<JoinHandle<()>>>,
     readers: Mutex<Vec<Connection>>,
 }
 
@@ -2219,7 +2220,13 @@ impl Database {
             .map_err(OpenError::Spawn)?;
         ready_rx.recv().map_err(|_| OpenError::WriterStopped)??;
         let readers = (0..READERS).map(|_| open_reader(dir)).collect::<Result<Vec<_>, _>>()?;
-        Ok(Database { dir: dir.to_path_buf(), schema, writer, writer_thread: Some(writer_thread), readers: Mutex::new(readers) })
+        Ok(Database {
+            dir: dir.to_path_buf(),
+            schema,
+            writer,
+            writer_thread: Mutex::new(Some(writer_thread)),
+            readers: Mutex::new(readers),
+        })
     }
 
     /// Runs `work` on the writer thread with its connection, between two write batches, and returns
@@ -3129,14 +3136,27 @@ impl Database {
         self.writer.send(WriterCommand::Trim { span: tracing::Span::current(), reply }).map_err(|_| WriterError::Stopped)?;
         answer.recv().map_err(|_| WriterError::Stopped)?
     }
+
+    /// Stops the writer thread after the commands that are queued, and waits for its end. After it each write
+    /// gives its "stopped" error ([`WriteError::Storage`], [`WriterError::Stopped`]); a read still works. The drop
+    /// does the same. A second call does nothing.
+    ///
+    /// A process that opens the same data directory again (a restart of the backend in the process) calls it
+    /// first, so that no commit of the old writer comes after the new one has started.
+    pub fn shutdown(&self) {
+        // The handle has no invariant that a panic can break half way.
+        let handle = self.writer_thread.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        let Some(handle) = handle else { return };
+        // A writer that stopped by itself has dropped its receiver: nothing is left to stop.
+        let _ = self.writer.send(WriterCommand::Shutdown);
+        // A writer thread that panicked has ended too, which is all that the call waits for.
+        let _ = handle.join();
+    }
 }
 
 impl Drop for Database {
     fn drop(&mut self) {
-        let _ = self.writer.send(WriterCommand::Shutdown);
-        if let Some(handle) = self.writer_thread.take() {
-            let _ = handle.join();
-        }
+        self.shutdown();
     }
 }
 

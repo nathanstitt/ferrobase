@@ -255,3 +255,42 @@ CI: the job `rust` of `.github/workflows/ci.yml` runs `dev_watcher` in its part 
 The rename of an imported module (review of Task 1, inputs i3, i8 and i9): the watcher gives an editor rename or a git checkout of `lib/y.ts` to `lib/y.tsx` as one batch `[Delete lib/y.ts, Create lib/y.tsx]`. The change source gives the batch as the file system gave it; the merge of spec 7 joins kinds of the same path only, so no change source can make this batch other than a delete and a create. `DevWeb::change` gives `unresolved_entry` ("Cannot resolve entry module lib/y.ts.") for it, where `ferrobase build` gives `missing_export` at `lib/x.ts:1:10` (i3, i9) or builds (i8); the next task gives production's result in each case. The fix is in `DevWeb` (Task 12). The test is `crates/ferrobase-build/tests/dev_rename.rs`, `a_rename_of_an_imported_module_is_as_production`: it fails now, at step 1 of each case.
 
 Consequence: none for the fallback (D5): the product uses `rolldown_fs_watcher`. Task 12 owns the red test `dev_rename` (plan, Task 9 and Task 12).
+
+## U7: the backend starts again in the process
+
+State: Proved on Linux and macOS. A restart of the backend in the process works while sync clients are connected:
+- the hub closes each socket and waits for each connection task;
+- the writer thread ends;
+- the same data directory opens under a new hub on the same listener;
+- a client resumes its session and gets a delta.
+
+Evidence: `crates/ferrobase-sync/tests/restart_in_process.rs`, 4 tests, `4 passed` on both machines.
+- `close_all_closes_each_socket_with_1012_and_ends_each_task` (line 48): two clients after `hello` and one with no `hello`. Each reads the close frame `(1012, "backend_restart")`. Directly after `Hub::close_all` returns, `open_sockets() == 0` and `connection_count() == 0`, with no wait.
+- `after_shutdown_the_same_directory_opens_and_a_client_resumes_with_deltas` (line 65): the sequence of the test, in order:
+  - the client holds a snapshot, then a write commits;
+  - `TestServer::restart_in_process` runs `close_all`, `Database::shutdown`, `Database::open` of the same directory, and a new hub with the same schema version and limits, which the same port serves from then on;
+  - the client reads 1012 and connects again with the `session` of its first `ready`;
+  - its `ready` has `resumed: true` and the `seq` of the last commit;
+  - its `sub` with `since` gets a `delta` with the row of the commit;
+  - a later write reaches it as a `change`: the new hub gets the commits of the database that it opened.
+- `a_write_after_shutdown_is_stopped_and_a_read_works` (line 96): after `shutdown`, a write gives `WriteError::Storage("the writer thread has stopped")`, and `seq()` reads the last commit. A second `shutdown` does nothing.
+- `a_socket_that_upgrades_during_close_all_is_closed_too` (line 110): `close_all` runs while the end of each connection task is held (`Hub::hold_task_ends`). Meanwhile an upgrade gets 503 and never a socket, and the call is still not finished. After the hold, the first client reads 1012.
+- Mutation checks (Mac). Each mutation made a test fail:
+  - with no 503 during `close_all`, the last test failed;
+  - with no wait for the tasks, `open_sockets` was 3 after the call, and the last test found the call finished;
+  - with no watch of the hub's stop in a socket with no `hello`, that socket was closed later with `(4000, "no_hello")`.
+
+How it works (`crates/ferrobase-sync/src/server.rs`, `crates/ferrobase-data/src/database.rs`):
+- The hub has a watch channel `stop`, set by `close_all`, and a `JoinSet` of the connection tasks.
+  - `upgrade_on` checks `stop` and spawns its task under the lock of the set. So a task starts either before `close_all`, and is waited for, or not at all (503).
+  - `register` (at `hello`) checks `stop` under the lock of the connections, which `close_all` takes to drain them. So a `hello` after the call gets no `ready`; its socket closes with the same code.
+  - Each connection task selects on `stop` first, also before `hello`.
+  - A connection's `closer` carries the code and reason. A dropped closer (a full commit buffer) is still `(1013, "fell_behind")`.
+  - Before each upgrade, the set gives up the results of the tasks that ended.
+- The brief has a `closing: AtomicBool` beside the watch channel. The value of the watch channel is that state, so there is no second flag.
+- `Database::shutdown` sends the stop command after the queued commands, and joins the writer thread. The handle is in a `Mutex<Option<_>>`, so a second call (and the drop) does nothing.
+- `upgrade_on(hub, request)` is the endpoint of `router` with the hub as a parameter. `origin_allowed` is public. The test server serves each upgrade through `upgrade_on` with a cell that holds the current hub, so `restart_in_process` keeps the port.
+
+The merge before this task: `origin/main` (PR 19, the connection places come back before the close frame, `--max-closing-sockets`) was merged into `web-dev-5d` first (commit 8e094bb, no conflict). `close_all` closes each socket through the same `close` of that change: the places are given back before the close frame, and the closing budget holds.
+
+Consequence: none. The process model of `ferrobase dev` (Tasks 20, 23, 24, 25) stays one process.

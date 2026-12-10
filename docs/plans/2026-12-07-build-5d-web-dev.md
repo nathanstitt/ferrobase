@@ -491,6 +491,14 @@ impl Database {
 - [ ] **Step 5: Facts file and spec 22.** If a client cannot resume after the restart, or the writer thread does not end while a connection task lives: record "Refuted" and **STOP.** The fallback (a child process for the backend, with the listener in the parent) changes the process model of `ferrobase dev`, Tasks 20, 23, 24 and 25.
 - [ ] **Step 6: All checks, then commit.** `git commit -m "Sync: fact U7, close each socket and stop the database for a restart in the process"`.
 
+**Corrections after Task 10 (as built; later tasks use these):**
+- U7 is Proved on Linux and macOS. The fallback (a child process for the backend) is not necessary.
+- `main` (PR 19: the places come back before the close frame, `--max-closing-sockets`) was merged into the branch before the task. `close_all` closes each socket through that `close`.
+- The hub has no `closing: AtomicBool`. The value of the watch channel `stop` is that state. `upgrade_on` checks it and spawns the task under the lock of the `JoinSet`. `register` (at `hello`) checks it under the lock of the connections, and a refused `hello` closes with the code of `close_all` and gets no `ready`. Each connection task selects on `stop`, also after `hello`.
+- The test server serves each upgrade through `upgrade_on` with a cell of the current hub. `TestServer::restart_in_process` keeps the port. Its database opens with `Options::default()` hooks, as `TestServer::restart` does.
+- `Hub::schema_version` is `pub(crate)` (the test server reads it for the new hub).
+- For Task 20: a hub after `close_all` refuses every upgrade (503). The router of `dev` must give each upgrade to the new hub as soon as it is attached.
+
 **PR group 4: Tasks 9 and 10.** `Hub::close_all`, `upgrade_on` and `Database::shutdown` have no caller in the product yet; `serve` does not change.
 
 ---
