@@ -170,6 +170,32 @@ fn ios_fingerprint_is_checked() {
     assert_eq!(json(&output)["error"]["code"], "fingerprint_mismatch");
 }
 
+/// `--configuration debug`: a debug binary links every group, so it has its own iOS value and needs no
+/// `ios/one-link-set.json` (review of Task 20a, finding 3).
+#[test]
+fn a_debug_configuration_has_its_own_ios_fingerprint() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(work.path());
+    let app_text = app.to_str().unwrap();
+    let value = |output: &Output| String::from_utf8(output.stdout.clone()).unwrap().trim().to_string();
+    let output = fingerprint(&["--app", app_text, "--platform", "ios", "--configuration", "debug"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let debug = value(&output);
+    let expected = ferrobase_build::debug_fingerprint(&app, ferrobase_build::Platform::Ios, ferrobase_build::BYTECODE_VERSION).unwrap();
+    assert_eq!(debug, expected.value);
+    // A release value needs the file; then it differs from the debug value.
+    let output = fingerprint(&["--app", app_text, "--platform", "ios", "--configuration", "release", "--json"]);
+    assert_eq!(json(&output)["error"]["code"], "ios_link_set_missing");
+    std::fs::create_dir_all(app.join("ios")).unwrap();
+    std::fs::write(app.join("ios/one-link-set.json"), r#"{"groups":[],"frameworks":[]}"#).unwrap();
+    let release = value(&fingerprint(&["--app", app_text, "--platform", "ios"]));
+    assert_eq!(release.len(), 20, "{release:?}");
+    assert_ne!(release, debug);
+    assert_eq!(value(&fingerprint(&["--app", app_text, "--platform", "ios", "--configuration", "release"])), release);
+    let output = fingerprint(&["--app", app_text, "--platform", "ios", "--configuration", "profile"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+}
+
 #[test]
 fn unknown_platform_is_an_error_that_lists_the_platforms() {
     let work = tempfile::tempdir().unwrap();

@@ -136,6 +136,10 @@ enum Command {
         /// The platform: ios or android.
         #[arg(long, value_parser = parse_platform)]
         platform: ferrobase_build::Platform,
+        /// The build configuration of the binary. A debug iOS binary links every One feature group, so it has
+        /// another value than a release binary and reads no ios/one-link-set.json.
+        #[arg(long, value_enum, default_value_t = ferrobase::fingerprint_command::Configuration::Release)]
+        configuration: ferrobase::fingerprint_command::Configuration,
         /// Print the result, or the error, as one JSON object on stdout.
         #[arg(long)]
         json: bool,
@@ -491,8 +495,8 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             };
             Ok(ferrobase::build_native_command::run(&args).await)
         }
-        Command::Fingerprint { app, platform, json } => {
-            Ok(ferrobase::fingerprint_command::run(&ferrobase::fingerprint_command::FingerprintArgs { app, platform, json }))
+        Command::Fingerprint { app, platform, configuration, json } => {
+            Ok(ferrobase::fingerprint_command::run(&ferrobase::fingerprint_command::FingerprintArgs { app, platform, configuration, json }))
         }
         Command::Serve {
             app,

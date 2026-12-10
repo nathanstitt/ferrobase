@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use ferrobase_build::{
     BYTECODE_VERSION, BuildError, Bytecode, Cancel, FINGERPRINT_MAX_DEPTH, Fingerprint, IosLinkSet, NativeOptions, Platform, build_native,
-    fingerprint, update_fingerprint,
+    debug_fingerprint, fingerprint, update_fingerprint,
 };
 
 const EXAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../example");
@@ -1697,6 +1697,39 @@ fn more_name_lookups_are_exact_on_each_file_system() {
     );
     let error = fingerprint(&app_dir, Platform::Ios, BYTECODE_VERSION).unwrap_err();
     assert!(error.to_string().contains("react-native-config.cjs"), "{error}");
+}
+
+/// Debug and release binaries of the fixture (review of Task 20a, finding 3): they link other groups, so they have
+/// other iOS values and each gets its own record.
+#[test]
+fn a_debug_binary_has_its_own_ios_value_and_the_android_value_of_release() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../e2e-native/fixture");
+    assert!(
+        fixture.join("node_modules/one/package.json").is_file(),
+        "the native fixture has no node_modules; run `pnpm install --frozen-lockfile` in e2e-native/fixture/"
+    );
+    let release = fingerprint(&fixture, Platform::Ios, BYTECODE_VERSION).unwrap();
+    let debug = debug_fingerprint(&fixture, Platform::Ios, BYTECODE_VERSION).unwrap();
+    // A debug pod compiles every group (One's `compiledGroups`): its line says so, and only that line differs.
+    assert!(debug.inputs.iter().any(|line| line == "ios-link-set all"), "{:?}", debug.inputs);
+    assert_ne!(debug.value, release.value);
+    let without_link_set =
+        |found: &Fingerprint| found.inputs.iter().filter(|i| !i.starts_with("ios-link-set ")).cloned().collect::<Vec<_>>();
+    assert_eq!(without_link_set(&debug), without_link_set(&release));
+    // No update has the debug value: an update's line always lists its groups, also when it uses many of them.
+    let many = IosLinkSet::new(["maps".to_string(), "media".to_string(), "web".to_string()], Vec::new());
+    for set in [IosLinkSet::default(), many] {
+        assert_ne!(update_fingerprint(&fixture, Platform::Ios, BYTECODE_VERSION, &set).unwrap().value, debug.value);
+    }
+    // A debug value reads no ios/one-link-set.json (the example app has none).
+    let example = Path::new(EXAMPLE);
+    assert_eq!(fingerprint(example, Platform::Ios, BYTECODE_VERSION).unwrap_err().code(), "ios_link_set_missing");
+    assert!(debug_fingerprint(example, Platform::Ios, BYTECODE_VERSION).unwrap().inputs.iter().any(|line| line == "ios-link-set all"));
+    // Android has no link set: debug and release binaries have one value.
+    assert_eq!(
+        debug_fingerprint(&fixture, Platform::Android, BYTECODE_VERSION).unwrap(),
+        fingerprint(&fixture, Platform::Android, BYTECODE_VERSION).unwrap()
+    );
 }
 
 /// The native e2e fixture with its committed `ios/one-link-set.json` (what `one prebuild` wrote from One's analysis of

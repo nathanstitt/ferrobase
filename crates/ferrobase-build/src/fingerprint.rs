@@ -33,7 +33,8 @@
 //! - iOS, when the app's One has a catalog of feature groups: `ios-link-set groups=[…] frameworks=[…]` (each list
 //!   as JSON), One's iOS link set (`native::link_set`). In a release binary One's pod links only these groups. For
 //!   the binary ([`fingerprint`]) the set is the app's `ios/one-link-set.json`, which `one prebuild` writes and the
-//!   pod reads; with no file the value is not known ([`BuildError::IosLinkSetMissing`]). For an update
+//!   pod reads; with no file the value is not known ([`BuildError::IosLinkSetMissing`]). A debug binary
+//!   ([`debug_fingerprint`]) links every group: its line is `ios-link-set all`. For an update
 //!   ([`update_fingerprint`]) it is the set of its own bundle. So an update that uses another set of groups than the
 //!   binary links has another value. Android has no link set.
 //!
@@ -280,7 +281,32 @@ impl PackageRules<'_> {
 ///   `ios/one-link-set.json`, and `BuildError::IosLinkSetInvalid` when that file, the catalog or One's SDK manifest
 ///   cannot be read or has another form.
 pub fn fingerprint(app: &Path, platform: Platform, bytecode_version: u32) -> Result<Fingerprint, BuildError> {
-    fingerprint_of(app, platform, bytecode_version, None)
+    fingerprint_of(app, platform, bytecode_version, LinkSource::ReleaseBinary)
+}
+
+/// The fingerprint of a debug binary of the app. A debug pod of One compiles every feature group (One's
+/// `compiledGroups`), so the iOS line is `ios-link-set all` and no `ios/one-link-set.json` is read. No update has this
+/// value (an update's line lists its groups), so a debug binary gets no update; its record is `"all"`. For Android it is
+/// [`fingerprint`].
+///
+/// # Errors
+///
+/// As [`fingerprint`], except that no `ios/one-link-set.json` is read.
+pub fn debug_fingerprint(app: &Path, platform: Platform, bytecode_version: u32) -> Result<Fingerprint, BuildError> {
+    fingerprint_of(app, platform, bytecode_version, LinkSource::DebugBinary)
+}
+
+/// The iOS link-set line of a debug binary.
+const DEBUG_LINK_SET_LINE: &str = "ios-link-set all";
+
+/// Where the iOS link-set line comes from.
+enum LinkSource<'s> {
+    /// The app's `ios/one-link-set.json`, which the release pod reads.
+    ReleaseBinary,
+    /// Every group: a debug pod.
+    DebugBinary,
+    /// The set of an update's bundle.
+    Update(&'s IosLinkSet),
 }
 
 /// The fingerprint of the app's native tree with the iOS link set of an update's bundle (`link_set`, from the
@@ -292,10 +318,10 @@ pub fn fingerprint(app: &Path, platform: Platform, bytecode_version: u32) -> Res
 ///
 /// As [`fingerprint`], except that no `ios/one-link-set.json` is read.
 pub fn update_fingerprint(app: &Path, platform: Platform, bytecode_version: u32, link_set: &IosLinkSet) -> Result<Fingerprint, BuildError> {
-    fingerprint_of(app, platform, bytecode_version, Some(link_set))
+    fingerprint_of(app, platform, bytecode_version, LinkSource::Update(link_set))
 }
 
-fn fingerprint_of(app: &Path, platform: Platform, bytecode_version: u32, update: Option<&IosLinkSet>) -> Result<Fingerprint, BuildError> {
+fn fingerprint_of(app: &Path, platform: Platform, bytecode_version: u32, source: LinkSource<'_>) -> Result<Fingerprint, BuildError> {
     let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
     let app = app.as_path();
     let package = parse_json(app, &app.join("package.json"), read_exact(app, app, "package.json")?)?;
@@ -306,11 +332,12 @@ fn fingerprint_of(app: &Path, platform: Platform, bytecode_version: u32, update:
     if platform == Platform::Ios
         && let Some(files) = OneLinkFiles::of_app(app)?
     {
-        let set = match update {
-            Some(set) => set.clone(),
-            None => binary_link_set(app, &files.catalog)?,
+        let line = match source {
+            LinkSource::Update(set) => set.fingerprint_line(),
+            LinkSource::ReleaseBinary => binary_link_set(app, &files.catalog)?.fingerprint_line(),
+            LinkSource::DebugBinary => DEBUG_LINK_SET_LINE.to_string(),
         };
-        inputs.insert(set.fingerprint_line());
+        inputs.insert(line);
     }
     let (native_name, _) = native::native_app_name(app)?;
     inputs.insert(format!("native-app-name {}", serde_json::Value::from(native_name)));

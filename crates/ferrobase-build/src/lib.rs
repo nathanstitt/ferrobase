@@ -29,7 +29,9 @@ mod web;
 pub use diagnostic::{Diagnostic, hides_text, printable};
 pub use env::{BuildEnv, PUBLIC_PREFIX, process_environment};
 pub use error::{BuildError, FailedBuild};
-pub use fingerprint::{FINGERPRINT_MAX_DEPTH, FINGERPRINT_MAX_FILES, Fingerprint, NativePackage, fingerprint, update_fingerprint};
+pub use fingerprint::{
+    FINGERPRINT_MAX_DEPTH, FINGERPRINT_MAX_FILES, Fingerprint, NativePackage, debug_fingerprint, fingerprint, update_fingerprint,
+};
 pub use output::{
     BuildManifest, BuildOptions, Cancel, FORMAT_VERSION, FileEntry, ManifestError, PIPELINE_VERSION, ReactCompiler, SourceMaps,
     no_duplicate_keys, read_manifest,
