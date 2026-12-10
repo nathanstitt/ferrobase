@@ -439,6 +439,10 @@ The server applies pending migrations at the next start. It refuses to start whe
 
 `--name` is one or more of `a-z`, `0-9` and `_`. `--dry-run` prints the file and writes nothing.
 
+A `search` of a collection (see "Search") is part of the schema. The generator writes its objects: the system column `_doc`, the index and three triggers. A first `search`, a removed one, or a change of its fields, analyzer or prefix index rebuilds the table and the index, and keeps each `_doc`. The index is filled from the rows in the migration, and a fill reads every row of the table, so the generator prints one line for each fill, for example `note: the up step of packages/notes/migrations/0005_search.sql fills the search index of notes_notes: it reads every row of the table`. With `--json`, `fills` names the tables that the up step fills and `downFills` the tables that the down step fills.
+
+SQL in a migration (and any SQL of an app) writes a text value in single quotes: `'draft'`. Ferrobase turns SQLite's double-quoted text off on each connection, so `"draft"` is always a name. A name that does not exist is then an error (`no such column: "draft"`), not a text value. In SQLite's default, a migration that rebuilds a table and copies a column that the table lacks copies the column's name as text into each row, with no error. A migration that wrote a text value in double quotes must use single quotes.
+
 ### Decisions
 
 The generator does not guess. When a change can lose data or has two meanings, it writes nothing, exits with code 3, and prints the flags of each alternative. Run the command again with the flags of one alternative for each path. Each flag can be given more than once.
@@ -467,6 +471,7 @@ In these commands, `ferrobase` is `./target/release/ferrobase` or the binary on 
 - `ferrobase migrate down --app example --data <dir> --package <package> --to <name>` reverses the migrations after `<name>`. `--to none` reverses all migrations of the package. It locks the data directory, so it cannot run beside a server. The next start applies the reversed migrations again. To keep them out, delete their files and undo the change of `schema.ts`.
 - `ferrobase schema print --app example --package <package>` prints the compiled schema of a package as JSON. `--pretty` indents it. `ferrobase schema print --core` prints the core schema that the binary contains.
 - `ferrobase data new-id --data <dir>` writes a new database id (see "Restore a data directory").
+- `ferrobase data reindex --app example --data <dir>` checks or makes again the search indexes (see "Check and repair a search index").
 
 ## Use a collection in the app
 
@@ -863,6 +868,137 @@ const byOwner = createCollection(
 
 Each run reads every row that the user may read in the collection and that the filter keeps. The limit of 1000 groups bounds the answer, not the rows read. An aggregate over a very large collection is expensive, for each aggregate that is live and for each re-run (up to 4 a second). Use a `where` that keeps few rows, and keep few aggregates live.
 
+## Search
+
+A collection can declare the text fields that a user can search. A client subscribes to the rows that match a text. The subscription is live: a row comes in when its text starts to match, and goes out when it stops. A search never gives a row, a field or a number that the user cannot read. The index is SQLite FTS5, in the same database and in the same transaction as the rows. The design is in [data core part 1d](docs/specs/2026-12-07-data-core-1d-fts-design.md).
+
+### Declare a search index
+
+```ts
+const notes = collection({
+    fields: { title: text({ required: true }), body: text(), owner: relation('users', { required: true }) },
+    search: { fields: ['title', 'body'], analyzer: 'words' },
+    rules: { ... },
+})
+```
+
+- `fields`: 1 to 8 `text` fields of the collection, each one time. A collection has at most one search index.
+- `analyzer`: `words` (the default), `english` or `trigram`.
+- `prefixIndex`: `true` by default. It makes a prefix of 2 or 3 characters fast. It has no effect with `trigram`.
+
+| Analyzer | What a term finds | For |
+|---|---|---|
+| `words` | Words of Unicode letters and digits. Case and diacritics do not count: `unicode` finds `Ünïcödé`. `ß` does not find `ss`. | Text with spaces between words |
+| `english` | As `words`, with the Porter stemmer: `foxes` finds `fox`. | English text |
+| `trigram` | Each run of 3 characters: a term finds every text that holds it. A term of 1 or 2 characters is ignored, alone and beside a longer term: `fox zz` finds the rows of `fox`, and `fox -ox` excludes nothing. | Substring search; Chinese, Japanese and Korean text (`words` reads a run of these characters as one word: `東京` does not find `東京都に住んでいます`) |
+
+The schema check (`defineSchema`, and the server at start) refuses, with the collection and the field in the message: a name that is not a `text` field of the collection; a field two times; no field; more than 8 fields; a field that has a read rule (the index is one for all users, so a hidden value could show in a match); an unknown analyzer; an unknown key of `search`.
+
+`migrate generate` writes the index objects. A collection with search has the system column `_doc`, so the first search on a collection rebuilds its table (see "Change the schema").
+
+### Search in the app
+
+```ts
+import { createCollection, useLiveQuery } from '@tanstack/react-db'
+import { ferrobaseSearch } from '@ferrobase/client'
+import { eq } from '@ferrobase/client/schema'
+
+const hits = createCollection(
+    ferrobaseSearch({
+        connection,
+        package: 'notes',
+        collection: schema.notes,
+        text: '',
+        prefix: true,
+        fields: ['title'],
+        where: (note) => eq(note.archived, false),
+        orderBy: [{ field: 'id', direction: 'desc' }],
+        limit: 50,
+        snippets: [{ field: 'body', tokens: 16 }],
+    })
+)
+await hits.utils.search('quick fo')
+const { data } = useLiveQuery((query) => query.from({ hit: hits }))
+```
+
+- The collection is read-only. Its rows are the rows that match, projected for the user, with the key `id`. Write through the collection of `ferrobaseCollection`: a change shows in the search when the server confirms it.
+- `utils.search(text)` changes the text. The rows of the new text replace the old rows in one step, so the list is never empty between two texts. The promise resolves when the rows of that text are in. When you call it again before the answer, the last call wins, and the earlier promises resolve with it. A text that the server refuses rejects the promise, and the old rows stay.
+- `utils.ignored()` gives the terms that the server ignored (a `trigram` term of 1 or 2 characters), so that the app can show a hint such as "type 3 or more characters".
+- `orderBy` and `limit` are optional. The defaults are `id` descending (newest first, as an id is a ULID) and 50 (`DEFAULT_SEARCH_LIMIT`). There is no order by relevance.
+- `fields` searches only these fields of the index. Without it, all fields of the index.
+- `snippets`: at most 2, each a field of the index and 1 to 64 tokens. A row then has `_snippets`: for each asked field, a list of strings. The strings at the places 0, 2, 4 and so on are plain text, the strings at 1, 3, 5 are hits. A cut is the ellipsis `…` in the plain text. The strings are text, not markup. A value that holds the characters U+0001 or U+0002 can split wrong.
+- The example app has a search box (`example/app/index.tsx`, `notesSearchCollection` in `example/lib/db.ts`).
+
+### The text that a user types
+
+Every text is valid: no text is a syntax error.
+
+- The text is cut at white space into pieces. A double quote starts a quoted piece, which ends at the next double quote or at the end of the text.
+- A piece is a term. A row matches when it holds every term in the searched fields. A term of more than one word (`"brown fox"`, `foo-bar`) matches the words side by side, in that order.
+- A piece that starts with `-` (and has more characters) is an excluded term: a row that holds it does not match.
+- With `prefix: true`, the last piece is a prefix when it is not excluded, the text does not end with white space or a double quote, and its last run of letters and digits has 2 or more characters.
+- `AND`, `OR`, `NEAR`, `*`, `^`, `:` and parentheses are text. There are no operators.
+- A term with no letter or digit (`!!!`) is ignored. A text with no term that has a letter or digit (the empty text, or excluded terms only) matches no row, and the client sends nothing. With `words` and `english`, an emoji is a token, as a letter is: `🦊` finds the rows that hold `🦊`.
+
+| The user types | `prefix` | The search |
+|---|---|---|
+| `quick fo` | true | rows that hold `quick` and a word that starts with `fo` |
+| `"brown fox" -trot -"no way"` | false | rows that hold `brown fox`, and neither `trot` nor `no way` |
+| `say "hi` | false | rows that hold `say` and `hi` |
+| `fox AND (NEAR *` | false | the terms `fox`, `AND`, `(NEAR` and `*` |
+| `fo`, with `fields: ['title']` | true | rows whose title has a word that starts with `fo` |
+| `-fox`, or nothing | any | no row; nothing is sent |
+
+### What a search never gives, and what stays visible
+
+A search gives the rows that the user may read and that match, projected for the user, and snippets of index fields. It gives no count of matches, no rank, and no number that comes from the index. A `delete` names only an id that the server sent to the subscription. An error message and a log line hold no search text.
+
+The time of a search grows with the rows that match, also the rows that the user cannot read. So a user who measures the time can estimate how common a word is in the collection. The budget below tells the same as one bit.
+
+### Limits and the budget
+
+| Limit | Value | When it is passed |
+|---|---|---|
+| Text | 256 bytes of UTF-8, no NUL, no lone surrogate | `invalid_search` |
+| Pieces of the text | 16 | `invalid_search` |
+| Index fields | 8 | a schema error |
+| Snippets | 2, each 1 to 64 tokens | `invalid_search` |
+| `limit` | 1 to 1000 (default 50) | `invalid_search` in the client; `invalid_order` on the server |
+| Live searches of one connection | 8 (each also counts as a subscription) | `too_many_subscriptions` |
+| The budget of one answer | 5 000 000 operations | `too_many_rows` with `"limit": "search"` |
+
+`invalid_search` also comes for a collection with no search index, for `search` with `keys`, `expand` or `until`, or without `orderBy` or `limit`, for a name of `fields` or `snippets` that is not a field of the index or is there two times, and for an empty `fields`. The client checks what it can before it sends, and throws a `FerrobaseError` with the code `invalid_search`. No message holds the text.
+
+**The budget.** Each answer of a search (the snapshot, and each query of a live search) runs under a budget of 5 000 000 operations that SQLite's progress handler counts. The count does not depend on the speed of the machine. It limits the rows that SQLite reads, sorts and tests. It does not limit the work that FTS5 does in C before SQLite sees a row, and it is not a time. A search that passes it ends with `too_many_rows`, `"limit": "search"` and the message "the search reads too many rows; narrow the search". A search costs about 24 operations for each row that holds the word, also a row that the user cannot read. So a word in more than about 200 000 rows of the collection gives `too_many_rows`, whatever the order and the limit. A longer text with a rarer term passes. A first search that gets it puts the collection in the status `error`; a refused `utils.search` rejects its promise, and the old rows stay; a live search that passes it later ends, and the error is in `health.failureReason`. The client does not send that search again: only another text cures it. The sync server's setting is `Limits::search_ops`.
+
+### Cost of a first search on a table with rows
+
+The migration that adds `search` fills the index inside the migration transaction of the start: when the start ends, the index is complete. The fill reads every row, and `migrate generate` prints a note for each fill. Measured on the Linux build machine, under load, with 200 000 rows of about 105 words each:
+
+| Text | Analyzer | Fill | The index adds |
+|---|---|---|---|
+| Random words (20 000 made-up words, each equally common), table 170 MB | `words`, prefix index | 30.0 s | 210 MB |
+| | `words`, no prefix index | 19.7 s | 133 MB |
+| | `trigram` | 52.6 s | 538 MB |
+| Words with a Zipf distribution (the word of rank k has the weight 1/k, as in real text), from 20 000 short made-up words, table 104 MB | `words`, prefix index | 21.6 s | 201 MB |
+| | `words`, no prefix index | 11.1 s | 95 MB |
+| | `trigram` | 31.2 s | 297 MB |
+
+The second set (`fts_measure.rs`, `the_size_of_an_index_on_text_with_common_words`) stands for a real app: the example has too few notes to measure. The made-up words are short (2 to 4 characters), so the table is small beside its index; with longer words the index is a smaller part of the table. A large table makes the start, and the pause of the writes during a restart, longer by this time. Turn the prefix index off for a large table that does not need search while the user types.
+
+### Known limits
+
+- No order by relevance and no count of matches.
+- A field with a read rule cannot be searched.
+- An optimistic write is not in a search before the server confirms it.
+- `words` and `english` do not split Chinese, Japanese or Korean text into words; use `trigram`. `trigram` cannot find a text of 1 or 2 characters. `ß` does not match `ss`.
+- The first `search` on a collection with rows rebuilds its table and fills the index at the next start.
+- The time of a search depends on all rows that match, also rows that the user cannot read.
+- A word in more than about 200 000 rows of a collection gives `too_many_rows`.
+- A window of a search grows with inserts into its range, as every window.
+- Each live search costs one query for each commit that changes its collection.
+- An operator who writes to the database with another tool, with the triggers dropped, makes the index wrong. `ferrobase data reindex --check` finds it (see "Check and repair a search index").
+
 ## Related rows
 
 A list of notes often shows a value from another row: the name of each note's author, or the comments of each note. The client keeps such related rows live itself. It reads the link value of each row that it holds (a note's `author`, or a note's `id` for its comments), and keeps the rows with those values live through **key subscriptions**: one subscription for each related collection and link field, "the rows whose `<field>` is one of these values". The client adds and removes values as its rows change. The server keeps no record of which rows are related. Each related row passes the read rule of its own collection for the user.
@@ -1042,8 +1178,8 @@ The compiled schema has `formatVersion` 5. Format 5 adds the `search` of a colle
 
 | Client to server | What it does |
 |---|---|
-| `hello` | Starts the connection: `protocol` (4), `userId`, and `resume` (the session of an earlier `ready`) |
-| `sub` | Subscribes: `id`, `collection`, `where` (a condition, or `null`) or `keys` (`field` and `values`: the rows whose field is one of the values); for a window `orderBy` and `limit` or `until`; `since` (after a reconnect, or for values that a prefetch brought); `expand`, the paths of the related rows to prefetch |
+| `hello` | Starts the connection: `protocol` (6), `userId`, and `resume` (the session of an earlier `ready`) |
+| `sub` | Subscribes: `id`, `collection`, `where` (a condition, or `null`) or `keys` (`field` and `values`: the rows whose field is one of the values); for a window `orderBy` and `limit` or `until`; `since` (after a reconnect, or for values that a prefetch brought); `expand`, the paths of the related rows to prefetch; `search` (`text`, and optional `prefix`, `fields`, `snippets`), with `where`, `orderBy` and `limit` and with no `keys`, `expand` or `until` |
 | `keys` | Changes the set of a key subscription: `sub`, `n` (larger for each `keys`), `add` and `remove` (values), `since` (for `add`) |
 | `unsub` | Ends a subscription or an aggregate |
 | `agg` | Asks for a live aggregate: `id`, `collection`, `where` (a condition, or `null`), `groupBy`, `measures` |
@@ -1053,7 +1189,7 @@ The compiled schema has `formatVersion` 5. Format 5 adds the `search` of a colle
 | Server to client | What it says |
 |---|---|
 | `ready` | `protocol`, `seq`, `schemaVersion`, `session`, `resumed`, `limits` |
-| `snapshot` | The rows of a subscription at `seq`; `until` for a window with an end; for a `sub` with `expand`, `expanded` (the prefetch): for each path, its collection, its rows and (for a back-relation) the parents whose children it does not hold all (`capped`) |
+| `snapshot` | The rows of a subscription at `seq`; `until` for a window with an end; for a `sub` with `expand`, `expanded` (the prefetch): for each path, its collection, its rows and (for a back-relation) the parents whose children it does not hold all (`capped`); for a `sub` with `search`, `ignored` (the ignored terms, when there are some), and `_snippets` in each row when the `sub` asked for snippets. A search always answers with a snapshot, also after a reconnect |
 | `delta` | What changed after `since`: `rows` and `deletes`; `expanded` for a `sub` with `expand` |
 | `keyed` | The answer to a `keys` with `add`: `sub`, `n`, `seq`, the new `values`, their `rows`, `full`, `deletes` when it is a delta, and `expanded` |
 | `change`, `commit` | A live change of a subscription (with `expanded` on an insert, or an update that changed a link, when the server computed one), and the end of each commit |
@@ -1075,6 +1211,8 @@ The compiled schema has `formatVersion` 5. Format 5 adds the `search` of a colle
 | Sockets that the server closes at once | 1024 (`--max-closing-sockets`) | The server tries the close frame once with no wait and drops the socket at once: no drain, and the client can see a reset with no close code |
 | Message rate of one connection | 50 a second, bursts of 200; `hello` counts | `rate_limited`; `unsub` and `ping` after `hello` are never refused |
 | Subscriptions of one connection | 100 (aggregates count) | `too_many_subscriptions` |
+| Live searches of one connection | 8 (they count as subscriptions too) | `too_many_subscriptions` |
+| The work of one answer of a search | 5 000 000 operations (`MAX_SEARCH_OPS`) | `too_many_rows` with `"limit": "search"` (see "Search") |
 | Rows of one snapshot | 10 000 | `too_many_rows` |
 | Rows of all subscriptions of one connection | 100 000 | `too_many_rows` |
 | `limit` of a window | 1000 | `invalid_order` |
@@ -1115,6 +1253,32 @@ Without it, the commit numbers of the restored database go back, and a client th
 
 A restored data directory also holds `<data>/cache`, the React Compiler cache. It is trusted input: who wrote it can put any code into the next build. If you restore from a copy that you do not trust, delete `<data>/cache` before the server starts. The next start compiles each file again.
 
+## Check and repair a search index: `ferrobase data reindex`
+
+```bash
+ferrobase data reindex --app <app> --data <dir> --check
+ferrobase data reindex --app <app> --data <dir>
+```
+
+Use it after you change the database with another tool. The triggers of a search index keep the index equal to the rows for every write, also a write of raw SQL. A tool that drops a trigger or a table of the index, or writes into the index, makes the index wrong.
+
+The command reads the compiled schema of the app (`--app`), and takes the indexes that the schema declares and those that the database has. It refuses a data directory that a server holds, and it never makes a database.
+
+- **`--check`** writes nothing, also beside a WAL that a crash left. For each index it compares the index table and its three triggers with the schema, checks that each table in which FTS5 keeps the index exists, and then compares the index with the rows.
+- **Without `--check`** it makes each index again: it removes every object of the index (also a damaged or a partial one), makes the index table and the triggers from the schema, and fills the index from the rows. All indexes are in one transaction, each in a savepoint of its own, so an index that fails does not stop the others.
+- **`--collection <address>`** (for example `notes/notes`) takes only that index. A collection with no search index is an error.
+
+Each index gets one line on stdout:
+
+| Line | Meaning |
+|---|---|
+| `ok <table>` | The index agrees with the schema and with the rows (`--check`) |
+| `differs <table>: <reasons>` | What differs, for example `the trigger _notes_notes:fts_au is missing`, `the shadow table _notes_notes:fts_data is missing` or `the index differs from the rows` (`--check`) |
+| `reindexed <table>` | The index was made again |
+| `error <table>: <message>` | The index could not be checked or made again, for example `the table notes_notes does not exist`, or `the schema declares no search index on notes_authors` (a migration decides about such an index, not this command) |
+
+The exit code is 0 when each index is `ok` or `reindexed`, and 1 when one `differs` or has an `error`. `--json` prints one document with the worst status and one entry for each index: `{"status": "differs", "indexes": [{"table": "notes_notes", "status": "differs", "reasons": ["the trigger _notes_notes:fts_au is missing"]}]}`; an `error` entry has `message`. A database with no search index prints no line and exits 0.
+
 ## Sync errors
 
 A sync problem after the first load (for example `too_many_rows` when other users' writes take a live subscription past its limit) does not change the collection's status: it stays `ready`, and the rows stay, but nothing updates them. Read the problem from `collection.health.failureReason`; its `cause` is the `FerrobaseError`. The health of a live query shows the problems of its sources. The connection's `onProtocolError` also gets the error. The problem clears when the live query that read that subscription ends.
@@ -1125,6 +1289,8 @@ notes.on('health:change', () => {/* read health again */})
 ```
 
 Do not read `collection.status` for a sync problem: it stays `ready` after the first load. The example app shows the problem in the element `sync-problem` (`example/app/index.tsx`).
+
+A search collection (see "Search") follows the same rules. A live search that passes its budget ends with `too_many_rows` and `"limit": "search"` in `health.failureReason`, and its rows stay. A search that the server refuses at once has the code `invalid_search` (the message names the reason, never the text).
 
 ## Checks
 
@@ -1143,6 +1309,12 @@ The Rust tests of the native build also need the Hermes compiler: run `tools/bui
 
 CI runs all checks on Linux x64, Linux arm64 and macOS. On macOS it also fails when the linker warns "`__eh_frame` section too large" (see `.cargo/config.toml`).
 
+### Rules for contributors
+
+- **Open a SQLite connection only with `ferrobase_data::connection`** (`open`, `open_with_flags`, `open_in_memory`), also in a test. These functions turn SQLite's double-quoted text off (`SQLITE_DBCONFIG_DQS_DML` and `SQLITE_DBCONFIG_DQS_DDL`), so `"x"` is always a name and a missing column is an error (decision 33 of the [1d spec](docs/specs/2026-12-07-data-core-1d-fts-design.md)). `clippy.toml` disallows rusqlite's own open functions (`Connection::open` and its relatives), and clippy with warnings denied fails on a call, also through an alias. Only `crates/ferrobase-data/src/connection.rs` may call them. A test that needs SQLite's default settings states why in an `#[expect(clippy::disallowed_methods, reason = "...")]`. Write a text value in SQL in single quotes.
+- **A change of the example app needs its React Compiler records again.** The files of `example/app` and `example/lib` are in the corpus of the test `babel_reference` (`crates/ferrobase-react-compiler`), which compares the build's output with the Babel plugin's. After a change of such a file, run `pnpm install --frozen-lockfile` in `tools/react-compiler-reference` once, then `node tools/regenerate-react-compiler-expected.mjs` (Node 25 or later), then `cargo test -p ferrobase-react-compiler --test babel_reference`. When the test reports a known difference with new numbers (`differences.json`), read the difference and write the new numbers and hash into that file by hand; the tool does not write it. A new file needs `--scan` first.
+- **A `try`/`catch` whose parameter is used keeps React Compiler from compiling the component or hook** that holds it, at any depth (see "Known limits" of "React Compiler"). It also changes the list of catch clauses that the test `no_stale_catch_value` records. In the example, send an error through a promise rejection handler (`.catch((error) => ...)`), or put the `try`/`catch` into a function at module level. Check the line `react compiler ... skipped_functions=` of `serve`: for the example it is 1 (the rule violation that `app/memo.tsx` shows on purpose).
+
 ## Layout
 
 ```
@@ -1157,7 +1329,7 @@ crates/
     ferrobase/                # the binary: CLI, HTTP server, start-up
 client/                       # @ferrobase/client (TypeScript)
 example/                      # the example One app
-    lib/db.ts                 # the notes collection and the own users row, typed from the schemas
+    lib/db.ts                 # the notes collection, the notes search and the own users row, typed from the schemas
     packages/notes/           # schema.ts, migrations/, server.ts
 e2e/                          # Playwright tests against the binary
 e2e-native/                   # native e2e: fixture app, binary build script, runner, Maestro flows
@@ -1174,4 +1346,5 @@ spike/                        # the earlier spike and its answers
 - [Sync part 2a: protocol version, ordered queries, reconnect, idempotent writes and limits](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md)
 - [Sync part 2b: aggregates and expand](docs/specs/2026-12-03-sync-2b-expand-aggregates-design.md)
 - [Sync part 2b revised: ids, filter spelling, key subscriptions and expand as a prefetch](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md)
+- [Data core part 1d: full-text search](docs/specs/2026-12-07-data-core-1d-fts-design.md)
 - [Spike summary](spike/answers/SUMMARY.md)

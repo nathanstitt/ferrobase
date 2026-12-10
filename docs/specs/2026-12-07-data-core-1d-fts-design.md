@@ -1,7 +1,7 @@
 # Data core, part 1d: full-text search behind an engine interface: design
 
 Date: 2026-12-07
-Status: draft for review
+Status: built (branch `fts-1d`, 2026-12-10). Section 21 lists the changes made during the build.
 Parent: `docs/specs/2026-11-30-ferrobase-design.md`, section 4 ("FTS") and section 12. Builds on part 1a (`docs/specs/2026-11-30-data-core-1a-schema-migrations-design.md`: the schema file, the generator, the runner), part 1b (`docs/specs/2026-12-01-data-core-1b-rules-design.md`: rules, field rules, the feed of dependent collections) and part 2a (`docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md`: windows, reconnect, limits).
 
 ## 1. Goal
@@ -619,7 +619,7 @@ Each bullet becomes a test. No test asserts an upper bound of a time, polls with
 - An optimistic write is not in a search collection before the server confirms it.
 - `words` and `english` do not split Chinese, Japanese or Korean text into words. `trigram` cannot find a text of 1 or 2 characters: such a term is ignored, also after `-`, and the snapshot names it in `ignored` (8.2). `ß` does not match `ss`.
 - A first `search` on a collection with rows rebuilds its table and fills the index at the next start. The start is longer by the time of 7.3.
-- An index with `prefixIndex` on random text was larger than its table in the probe (F11). Real text gives a smaller index; the plan measures the example.
+- An index with `prefixIndex` on random text was larger than its table in the probe (F11). Text with a Zipf distribution of words (section 21.1) gives a smaller index than random text, but with short words it is still larger than its table: 201 MB for a table of 104 MB with the prefix index, 95 MB without it, 297 MB with `trigram`.
 - The time of a search depends on all rows that match, also the rows that the user cannot read (9.5).
 - A word in more than about 200 000 rows of a collection (more than about 20 % of 1 000 000 rows) gives `too_many_rows`, whatever the order and the limit (8.7). A longer text with a rarer term passes. The index walk of section 2 is the later improvement.
 - The budget counts SQLite's operations, not FTS5's own work in C and not time (8.7).
@@ -643,3 +643,54 @@ The plan `docs/plans/2026-12-07-data-core-1d-fts.md` found these defects. Each i
 | 4.2, 8.7, 2, 10.4, 11.1, 14, 15, 17, 19 | N2 open; "the time is acceptable"; the client's default limit 100 | N2 false; a budget of 5 000 000 progress-handler operations for each answer of a search, then `too_many_rows` with `"limit": "search"` (decision 31); the 8.4 form only, the index walk later (decision 32); default limit 50 | The measurement of Task 2 and its follow-up (the facts file) |
 
 The plan also adds three facts to Task 1 that this spec does not have: F23 (what the authorizer sees for a write to a table with an index), F24 (`REPLACE` and the pre-update hook), F25 (a `trigram` term of fewer than 3 characters beside other terms). For N2 it first used a limit of 1000 ms for the two statements; the measurement replaced it with the budget of 8.7, in operations.
+
+## 21. Changes made during the build
+
+The plan `docs/plans/2026-12-07-data-core-1d-fts.md` built part 1d in 23 tasks. The facts file `docs/plans/2026-12-07-data-core-1d-fts-facts.md` has the tests and the numbers of each fact below.
+
+### 21.1 The answers of the spikes and of the new facts
+
+| Fact | Answer |
+|---|---|
+| N1 | **True.** `PRAGMA recursive_triggers = ON` (`search::WRITER_PRAGMAS`) runs on the writer connection, after each `with_writer` closure that turned it off, before each migration transaction, and on the connection of `data new-id` and `data reindex`. Every test of the workspace that passed before passed after (2058 before, 2062 after with the new tests). |
+| N2 | **False.** A word in 50 % of 1 000 000 rows took 1.5 s (15 million virtual-machine steps) for one snapshot, whatever the order and the limit. The budget of 8.7 replaces the bound in time (decisions 31 and 32). |
+| N3 | **False as stated; true with four copy rules.** The copy was right, but the generator asked for a decision for `_doc` and offered it as a rename target. The rules: `_doc` is never a gone column, never a rename target, is copied when both tables have it, and is never addable in place. The property test of the generator covers search added, removed and kept. |
+| N4 | **True.** A TanStack DB 1.0.0-rc.1.6 collection keeps the `utils` object of its options, with its type, and a sync can replace all rows in one transaction after ready. `ferrobaseSearch` is one collection with `utils.search`. |
+| F23 | The authorizer sees the `Insert` of a trigger on `_<t>:fts` with the trigger as its accessor, and the statements of FTS5 itself (on `_<t>:fts_data`, `_idx`, `_docsize`, `_config`, the content table) with no accessor, each time FTS5 prepares them again: at the first use, after any DDL, and after the authorizer is installed again. An allow-list authorizer must allow them at any time (section 21.3). |
+| F24 | `INSERT OR REPLACE` reports a delete and an insert to the pre-update hook. The new row has another `_doc`, and the index stays right. |
+| F25 | With `trigram`, a term of fewer than 3 characters matches no row alone, and is ignored beside other terms and after `NOT`. Decision 30 and the `ignored` of the snapshot follow from it. |
+| F11, again | Text with a Zipf distribution of words (the word of rank k has the weight 1/k), 200 000 rows of 105 short made-up words, a table of 104 MB: the fill took 21.6 s and added 201 MB with the prefix index, 11.1 s and 95 MB without it, 31.2 s and 297 MB with `trigram` (`fts_measure.rs`, `the_size_of_an_index_on_text_with_common_words`; the build machine was under load). The example has too few notes to measure, so this text stands for it. |
+
+### 21.2 Rulings of the build that changed the design
+
+- **The budget (decisions 31 and 32).** A budget of 5 000 000 progress-handler operations for each answer, then `too_many_rows` with `"limit": "search"`; the 8.4 form only; the client's default limit 50. The owner accepted it on 2026-12-07.
+- **The count of the budget has no reset (8.7).** FTS5 keeps its own prepared statements, and their step counts carry over from earlier runs, so the count at a stop is exact and the count of a short read is not. A test never asserts an exact count of a short read.
+- **`ignored` (decision 30).** A `trigram` term of 1 or 2 characters stays valid text and is named in `ignored`; the client gives it as `utils.ignored()` and as the 5th argument of the connection's `onSnapshot`.
+- **An emoji is a token** in `words` and `english` (8.2), so `hasTerm` of the client takes a text of emoji only as a text with a term.
+- **A text whose terms are all ignored** gives no statement and no row (`has_term` is false), as a text with no term.
+- **The shape reader reads every `_` virtual table**, as a search object of its table or as a schema object, not only the names that look like an index. The migrate crate does not depend on the engine's naming.
+- **The type of the search fields** (5.3): the default of the type parameter is `string`, not `never`; `core.users` says `never`; a handle typed as "any collection", or with the wide type `string`, gives `never`, so `ferrobaseSearch` refuses it. `search: undefined` in a schema is accepted.
+- **A lone surrogate is `invalid_search`** in the client (8.1): it has no UTF-8 form, and the server would refuse the whole frame with `invalid_message`.
+- **A sync after a cleanup** starts with the text of the shown rows, not with `options.text`.
+- **Double-quoted text is off (decision 33).** Each connection that the data core opens has `SQLITE_DBCONFIG_DQS_DML` and `SQLITE_DBCONFIG_DQS_DDL` off. A migration that copied a missing column applied with no error before; now it fails with `no such column`. One module (`ferrobase_data::connection`) opens every connection, and `clippy.toml` (`disallowed-methods`) refuses every other call of rusqlite's open functions, also in tests.
+- **`data reindex` makes the objects again from the schema** (7.4, ruling of 2026-12-10). It takes `--app`. The check compares the virtual table, the triggers and the shadow tables with the schema, then the content; it writes nothing, also beside a WAL that a crash left (no checkpoint on close, exclusive locking mode). The repair removes every object of the index (`IndexNames::reset`, which first makes an empty `_config` with the version, as FTS5 cannot drop its table without it), makes them again and fills the index, each index in its own savepoint. Each index gets `ok`, `differs` with the reasons, `reindexed` or `error` with the message, and the worst result gives the exit code. `IndexNames` gained `shadow_tables` and `reset`. `index_is_intact` takes `SQLITE_CORRUPT` and `SQLITE_CORRUPT_VTAB` as "differs".
+- **The protocol.** `origin/main` was at protocol 5 when Task 17 started, so this branch set 6. If another branch (offline 2c) merges first with 6, the merge keeps one version 6 with both lists of additions.
+
+### 21.3 What the merge with `js-runtime-3a` must do
+
+That branch has `crates/ferrobase-data/src/raw_sql.rs`: raw SQL of server code under an allow-list authorizer. Its function `writable` refuses a write to a table whose name starts with `_`. The facts F23 and F24 give the data for these rules; the merge adds the tests.
+
+- **Must allow:** `INSERT`, `UPDATE`, `DELETE` and `REPLACE` from raw SQL on a collection table that has a search index. The three triggers then write to `_<table>:fts`. The authorizer sees an `Insert` on `_<table>:fts` whose inner-most trigger (`AuthContext::accessor`) is one of `SearchEngine::names(table).triggers`; this one case is allowed. The authorizer also sees, with no accessor, the statements that FTS5 runs itself: `Insert` and `Delete` on `_<table>:fts_data`, `_idx`, `_docsize`; `Read` on `_config`, `_docsize`, `_idx`; for a search with `snippet()`, a `Read` of the content table; and `Select`, `Pragma data_version` and `Function` (`match`, `snippet`, `char`). It sees them each time FTS5 prepares them again, so these actions are allowed at any time for a table that has an index. An authorizer that refuses them makes a write fail with `SQLITE_AUTH`. The writer connection gets `SQLITE_DBCONFIG_DEFENSIVE`, which keeps the shadow tables read-only for ordinary SQL.
+- **Must refuse** (`forbidden_sql`): a statement of raw SQL that names `_<table>:fts` or a shadow table as the target of a write; `CREATE TRIGGER`, `DROP TRIGGER`, `CREATE VIRTUAL TABLE`, `DROP TABLE`; `PRAGMA recursive_triggers`; the functions `fts5` and `optimize`. A read of `_<table>:fts` (also with `bm25`) stays permitted: server code has no read rule.
+- **`REPLACE` with `recursive_triggers = ON`:** `INSERT OR REPLACE` that removes a row runs the delete trigger, so the old words leave the index (F4). The row gets a new `_doc`. The pre-update hook reports the delete of the old row and the insert of the new row (F24); the capture merges them into one change of the id. The comment of `raw_limits` that says "recursive triggers are off" changes: the triggers of part 1d write only to the virtual table, which has no trigger, so the trigger depth is 1.
+- **A write with no net change** makes no commit: the update trigger has a `WHEN` and writes nothing for equal values (F5), and a rollback takes the index back with the rows (F3).
+- **`synchronous = NORMAL` and the WAL ceiling** change nothing for the index: the index pages and the row pages are in one commit.
+- **The pre-update hook** of that branch must keep the test `table.starts_with('_')` before any count: the shadow tables send about 7 calls for each indexed row (F2).
+- **The engine seam test** (`crates/ferrobase/tests/engine_seam.rs`) gets `raw_sql.rs` in its list of permitted files: it holds function names such as `fts5` and `snippet` in its allow-list.
+- **Connections.** A connection that `raw_sql.rs` opens goes through `ferrobase_data::connection` (decision 33); clippy refuses another open.
+
+### 21.4 What part 1d does not build
+
+- **Uninstall** (sub-project 4) drops `_<table>:fts` before its table, with the statements of `SearchEngine::names(table).drop` (the three triggers, then the virtual table). Part 1d has no code for it.
+- **A backup** (part 1e) copies the shadow tables as any table. Part 1d has no code for it.
+- The rest of section 2: no rank, no count, no search over more than one collection, no `expand` on a search, no second engine, and no index walk.

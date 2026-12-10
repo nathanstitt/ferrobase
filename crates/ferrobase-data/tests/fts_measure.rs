@@ -738,3 +738,83 @@ fn n2_query_forms_that_can_stop_early() {
         println!("P| {label} | rows: {}", named_plan(&reader, &rows_text, &all));
     }
 }
+
+const ZIPF_ROWS: u64 = 200_000;
+
+/// The ranks 1 to `VOCABULARY` with the weight 1/k: the running sums, so that a uniform draw in 0..total finds the
+/// word of rank k with a binary search.
+fn zipf_sums() -> Vec<f64> {
+    let mut total = 0.0;
+    (1..=VOCABULARY)
+        .map(|rank| {
+            total += 1.0 / f64::from(u32::try_from(rank).expect("a rank"));
+            total
+        })
+        .collect()
+}
+
+fn zipf_word<'w>(random: &mut Lcg, sums: &[f64], words: &'w [String]) -> &'w str {
+    let total = sums.last().copied().unwrap_or(1.0);
+    // 2^31 steps of the generator in 0..total.
+    let draw = f64::from(u32::try_from(random.next(1 << 31)).expect("31 bits")) / f64::from(1u32 << 31) * total;
+    let index = sums.partition_point(|sum| *sum <= draw).min(words.len() - 1);
+    &words[index]
+}
+
+/// The bytes of the database file after a checkpoint: `page_count * page_size`.
+fn bytes(conn: &Connection) -> i64 {
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).expect("checkpoint");
+    int(conn, "PRAGMA page_count") * int(conn, "PRAGMA page_size")
+}
+
+/// The size of an index on text whose words have a Zipf distribution (the word of rank k has the weight 1/k), as
+/// real text has, for the README and spec section 7.3: 200 000 rows of a title of 5 words and a body of 100 words,
+/// from 20 000 made-up words, the same rows for each analyzer. It prints the file size before the index objects exist
+/// and after the fill, and the time of the fill, for `words` with and without the prefix index and for `trigram`.
+#[test]
+#[ignore = "a measurement: run it by name in a release build"]
+fn the_size_of_an_index_on_text_with_common_words() {
+    let words: Vec<String> = (0..VOCABULARY).map(word).collect();
+    let sums = zipf_sums();
+    println!("SQLite {}; load {}", rusqlite::version(), load());
+    let cases = [
+        ("words, prefix index", TOKENIZE_WORDS, Some("2 3")),
+        ("words, no prefix index", TOKENIZE_WORDS, None),
+        ("trigram", "trigram remove_diacritics 1", None),
+    ];
+    for (name, tokenize, prefix) in cases {
+        let dir = tempfile::TempDir::new().expect("a temporary directory");
+        let conn = ferrobase_data::connection::open(dir.path().join("zipf.db")).expect("open");
+        conn.execute_batch(
+            r#"PRAGMA journal_mode = WAL; PRAGMA recursive_triggers = ON;
+            CREATE TABLE "t" ("id" TEXT NOT NULL UNIQUE, "title" TEXT, "body" TEXT, "_doc" INTEGER PRIMARY KEY) STRICT;"#,
+        )
+        .expect("table");
+        let mut random = Lcg(20_261_210);
+        let mut statement = conn.prepare(r#"INSERT INTO "t"("id", "title", "body") VALUES (?1, ?2, ?3)"#).expect("prepare");
+        for first in (0..ZIPF_ROWS).step_by(usize::try_from(BATCH).expect("a batch size")) {
+            conn.execute_batch("BEGIN").expect("begin");
+            for row in first..first + BATCH {
+                let title: Vec<&str> = (0..TITLE_WORDS).map(|_| zipf_word(&mut random, &sums, &words)).collect();
+                let body: Vec<&str> = (0..BODY_WORDS).map(|_| zipf_word(&mut random, &sums, &words)).collect();
+                statement.execute(params![format!("{row:026}"), title.join(" "), body.join(" ")]).expect("insert");
+            }
+            conn.execute_batch("COMMIT").expect("commit");
+        }
+        drop(statement);
+        let before = bytes(&conn);
+        let started = Instant::now();
+        conn.execute_batch("BEGIN").expect("begin");
+        conn.execute_batch(&index_sql(tokenize, prefix)).expect("index");
+        conn.execute(r#"INSERT INTO "_t:fts"("_t:fts") VALUES ('rebuild')"#, []).expect("fill");
+        conn.execute_batch("COMMIT").expect("commit");
+        let fill = started.elapsed();
+        let after = bytes(&conn);
+        println!(
+            "Z| {name} | {ZIPF_ROWS} rows | before {before} bytes | after {after} bytes | index {} bytes ({:.0} % of the table) | fill {:.0} ms",
+            after - before,
+            100.0 * f64::from(u32::try_from(after - before).expect("a size")) / f64::from(u32::try_from(before).expect("a size")),
+            ms(fill)
+        );
+    }
+}
