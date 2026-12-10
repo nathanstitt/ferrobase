@@ -190,6 +190,16 @@ impl Server {
         self.get(&notes(), id).and_then(|row| row.get("title").cloned())
     }
 
+    /// The rows of `_jobs`: id, name, payload, key and `run_at`, in the order of their creation.
+    fn job_rows(&self) -> Vec<(String, String, String, Option<String>, i64)> {
+        self.db
+            .read_for_tests(|conn| {
+                let mut statement = conn.prepare("SELECT id, name, payload, key, run_at FROM _jobs ORDER BY created_at, id")?;
+                statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect()
+            })
+            .unwrap()
+    }
+
     /// The `_seq` of the note `id`.
     fn seq(&self, id: &str) -> i64 {
         let id = test_id(id);
@@ -646,11 +656,10 @@ jobs.define('commit', () => db.transaction(async (tx) => {{
     drop(held);
 }
 
-// The base of plan 2 (decision D1), as plan 2's Task 1 left it: a bundle with an `after` hook and a job loads, the
-// `after` hook runs after the commit of a client write (Task 1), and `jobs.enqueue` in a call throws
-// `unavailable_here` (until Task 2).
+// The base of plan 2 (decision D1), as plan 2's Task 2 left it: a bundle with an `after` hook and a job loads, the
+// `after` hook runs after the commit of a client write (Task 1), and `jobs.enqueue` in a job adds a job (Task 2).
 #[test]
-fn the_base_of_plan_2_an_after_hook_runs_and_enqueue_is_unavailable() {
+fn the_base_of_plan_2_an_after_hook_runs_and_enqueue_adds_a_job() {
     let (a1, a2, a3, owner) = (test_id("a1"), test_id("a2"), test_id("a3"), test_id("alice"));
     let server = server(&format!(
         "hooks.after('notes/notes', 'create', async ({{ record, db }}) => {{
@@ -659,11 +668,14 @@ fn the_base_of_plan_2_an_after_hook_runs_and_enqueue_is_unavailable() {
 }})
 jobs.define('enqueue', async () => {{
     await db.create('notes/notes', {{ id: '{a2}', owner: '{owner}', private: false, title: 'job' }})
-    try {{ await jobs.enqueue('enqueue', {{}}); return 'no error' }} catch (error) {{ return error.code }}
+    try {{ return await jobs.enqueue('enqueue', {{}}) }} catch (error) {{ return error.code }}
 }})
 "
     ));
-    assert_eq!(server.run("enqueue", "null"), Ok("\"unavailable_here\"".to_string()));
+    let id = server.run("enqueue", "null").map(|text| json(&text));
+    let rows = server.job_rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(id, Ok(serde_json::json!(rows[0].0)));
     // The write of the job fires the `after` hook: its run writes a1.
     settle(&server.pool);
     assert_eq!((server.title("a2"), server.title("a1")), (Some(text("job")), Some(text("after:job"))));
@@ -1474,4 +1486,209 @@ fn the_codes_and_messages_of_failed_database_calls() {
     assert!(out[2].as_str().unwrap().contains("_writes"), "{out}");
     assert!(out[4].as_str().unwrap().contains("\"owner\""), "{out}");
     assert!(out[5].as_str().unwrap().contains("\"count\""), "{out}");
+}
+
+// ---- Plan 2, Task 2: jobs.enqueue (spec 6.8, 10.4, 11.2) ----
+
+/// E1: an enqueue in a `before` hook is part of the write: a write that the hook then rejects leaves no job; the twin
+/// without the rejection leaves one.
+#[test]
+fn enqueue_in_a_before_hook_is_part_of_the_write() {
+    let server = server(
+        "jobs.define('j', () => {})
+hooks.before('notes/notes', 'create', async ({ record }) => {
+    await jobs.enqueue('j', { title: record.title })
+    if (record.title === 'no') throw reject('refused', 'no')
+})
+",
+    );
+    let refused = server.write(&alice(), vec![insert(note("n1", "alice", false, "no"))]);
+    assert!(matches!(refused, Err(WriteError::Rejected { .. })), "{refused:?}");
+    assert!(server.job_rows().is_empty());
+    server.write(&alice(), vec![insert(note("n2", "alice", false, "yes"))]).unwrap();
+    let rows = server.job_rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!((rows[0].1.as_str(), json(&rows[0].2)), ("j", serde_json::json!({ "title": "yes" })));
+}
+
+/// E2: an enqueue of a job outside a transaction returns the id of the row.
+#[test]
+fn enqueue_outside_a_transaction_returns_the_id() {
+    let server = server("jobs.define('j', () => {})\njobs.define('add', () => jobs.enqueue('j', { n: 1 }, { key: 'k1', delay: 1000 }))\n");
+    let id = server.run("add", "null").map(|text| json(&text));
+    let rows = server.job_rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(id, Ok(serde_json::json!(rows[0].0)));
+    assert!(is_ulid(&rows[0].0));
+    assert_eq!(rows[0].3.as_deref(), Some("k1"));
+}
+
+/// E8: a job step whose `db.transaction` callback only enqueues keeps its job (E10: an enqueue is a change).
+#[test]
+fn a_job_step_that_only_enqueues_in_db_transaction_keeps_its_job() {
+    let server = server("jobs.define('j', () => {})\njobs.define('add', () => db.transaction(() => jobs.enqueue('j', {})))\n");
+    let id = server.run("add", "null").map(|text| json(&text));
+    let rows = server.job_rows();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(id, Ok(serde_json::json!(rows[0].0)));
+}
+
+/// E3: a name that no job has throws `unknown_job`, and adds no row; the twin with a defined name adds one.
+#[test]
+fn an_unknown_job_name_throws_unknown_job() {
+    let server = server(
+        "jobs.define('j', () => {})
+jobs.define('add', async ({ payload }) => { try { await jobs.enqueue(payload.name, {}); return 'added' } catch (error) { return error.code } })
+",
+    );
+    assert_eq!(server.run("add", "{\"name\":\"nope\"}"), Ok("\"unknown_job\"".to_string()));
+    assert!(server.job_rows().is_empty());
+    assert_eq!(server.run("add", "{\"name\":\"j\"}"), Ok("\"added\"".to_string()));
+    assert_eq!(server.job_rows().len(), 1);
+}
+
+/// E4: `jobs.enqueue` at the load and in a guard throws `unavailable_here`; no row is added.
+#[test]
+fn enqueue_at_load_and_in_a_guard_throws_unavailable_here() {
+    let server = server(
+        "jobs.define('j', () => {})
+let atLoad = 'none'
+try { jobs.enqueue('j', {}) } catch (error) { atLoad = error.code }
+jobs.define('load', () => atLoad)
+hooks.guard('notes/notes', 'create', async () => {
+    let code = 'none'
+    try { await jobs.enqueue('j', {}) } catch (error) { code = error.code }
+    throw reject('seen', code)
+})
+",
+    );
+    assert_eq!(server.run("load", "null"), Ok("\"unavailable_here\"".to_string()));
+    match server.write(&alice(), vec![insert(note("n1", "alice", false, "x"))]) {
+        Err(WriteError::Rejected { message, .. }) => assert_eq!(message, "unavailable_here"),
+        other => panic!("expected the rejection of the guard, got {other:?}"),
+    }
+    assert!(server.job_rows().is_empty());
+}
+
+/// E5: `jobs.enqueue` works in the writer scope of a call: inside `db.transaction`, where the global `db` is refused, it
+/// goes to the transaction, which commits the note and the job together.
+#[test]
+fn enqueue_works_in_the_writer_scope() {
+    let (n1, owner) = (test_id("n1"), test_id("alice"));
+    let server = server(&format!(
+        "jobs.define('j', () => {{}})
+jobs.define('add', () => db.transaction(async (tx) => {{
+    await tx.create('notes/notes', {{ id: '{n1}', owner: '{owner}', private: false, title: 'n1' }})
+    let global = 'none'
+    try {{ await db.get('notes/notes', '{n1}') }} catch (error) {{ global = error.code }}
+    await jobs.enqueue('j', {{}})
+    return global
+}}))
+"
+    ));
+    assert_eq!(server.run("add", "null"), Ok("\"unavailable_here\"".to_string()));
+    assert_eq!(server.title("n1"), Some(text("n1")));
+    assert_eq!(server.job_rows().len(), 1);
+}
+
+/// E6 (Review Focus 2): a payload that is not JSON (a function, a `bigint`, a cycle, 300 KiB of text, a `Date`) throws
+/// `invalid_row` before a row is written; the hook catches it, and the write goes on.
+#[test]
+fn a_payload_that_is_not_json_throws_before_a_row_is_written() {
+    let server = server(
+        "jobs.define('j', () => {})
+const cyclic = {}; cyclic.self = cyclic
+const bad = [() => {}, 10n, cyclic, 'x'.repeat(300 * 1024), new Date(0)]
+hooks.before('notes/notes', 'create', async ({ record }) => {
+    const codes = []
+    for (const payload of bad) {
+        try { await jobs.enqueue('j', payload); codes.push('ok') } catch (error) { codes.push(error.code ?? error.name) }
+    }
+    record.title = codes.join(',')
+})
+",
+    );
+    let written = server.write(&alice(), vec![insert(note("n1", "alice", false, "x"))]).unwrap();
+    assert_eq!(written.records[0]["title"], text("invalid_row,invalid_row,invalid_row,invalid_row,invalid_row"));
+    assert!(server.job_rows().is_empty());
+}
+
+/// E7 (Review Focus 5): a `delay` that is negative, `NaN`, not finite, above 30 days or not a number is a `TypeError` that
+/// names `delay`; 0 and 30 days pass. A `key` of 0 or 256 bytes is a `TypeError` that names `key`.
+#[test]
+fn a_delay_that_is_negative_nan_or_too_large_is_a_type_error() {
+    let server = server(
+        "jobs.define('j', () => {})
+jobs.define('add', async () => {
+    const out = []
+    const day = 86_400_000
+    for (const delay of [-1, NaN, Infinity, 31 * day, '5', 0, 30 * day]) {
+        try { await jobs.enqueue('j', {}, { delay }); out.push('ok') } catch (error) {
+            out.push(error instanceof TypeError && error.message.includes('delay') ? 'delay' : String(error))
+        }
+    }
+    for (const key of ['', 'k'.repeat(256)]) {
+        try { await jobs.enqueue('j', {}, { key }); out.push('ok') } catch (error) {
+            out.push(error instanceof TypeError && error.message.includes('key') ? 'key' : String(error))
+        }
+    }
+    return out
+})
+",
+    );
+    let out = server.run("add", "null").map(|text| json(&text));
+    assert_eq!(out, Ok(serde_json::json!(["delay", "delay", "delay", "delay", "delay", "ok", "ok", "key", "key"])));
+    assert_eq!(server.job_rows().len(), 2);
+}
+
+/// The bundle of E9 and E10: a client write of the title `held` holds the writer in its `before` hook (gate `w`); the
+/// job `add` enqueues one job outside a transaction.
+const HELD_ENQUEUE: &str =
+    "hooks.before('notes/notes', 'create', async ({ record }) => { if (record.title === 'held') await __test.wait('w') })
+jobs.define('j', () => {})
+jobs.define('add', async () => { await jobs.enqueue('j', {}); return 'ok' })
+";
+
+/// E9: an enqueue outside a transaction has the claim of its request (spec 8.9): when its call ends before the writer
+/// reaches it, it adds no row. The twin: with no end of the call, the same enqueue adds the row. Mutation: the enqueue
+/// takes no claim → the row is added after the end of the call.
+#[test]
+fn an_enqueue_of_a_call_that_ended_before_the_writer_reached_it_adds_no_row() {
+    let server = server_with(HELD_ENQUEUE, PoolSettings { call_limit: Duration::from_millis(500), ..settings() }, long_hooks());
+    // The twin: the enqueue adds its row.
+    assert_eq!(server.run("add", "null"), Ok("\"ok\"".to_string()));
+    assert_eq!(server.job_rows().len(), 1);
+    server.pool.gate_hooks_for_tests("w");
+    server.pool.hold_limits_for_tests();
+    let held = server.write_on_thread(&alice(), vec![insert(note("c1", "alice", false, "held"))]);
+    seen(&server.pool, "wait:w");
+    let runtime = tokio_runtime();
+    let job = server.job(&runtime, "add", "null");
+    // The blocking task of the enqueue runs (the twin made the first one): from here, only the claim stops it.
+    server.pool.wait_for_requests_for_tests("outside:enqueue", 2);
+    server.pool.end_limits_for_tests();
+    assert_eq!(within_guard(&job, "the end of the job"), Err(CallError::Timeout(TimeoutOf::Call)));
+    server.pool.open_for_tests("w");
+    within_guard(&held, "the held client write").unwrap();
+    // A write after the enqueue in the writer's queue: when it is done, the enqueue was reached.
+    server.seed(vec![insert(note("c2", "alice", false, "after"))]);
+    assert_eq!(server.job_rows().len(), 1, "an enqueue ran after the end of its call");
+}
+
+/// E10: an enqueue outside a transaction of a call that its caller drops (the drop of `Place::run`) adds no row.
+#[test]
+fn an_enqueue_of_a_dropped_call_adds_no_row() {
+    let server = server_with(HELD_ENQUEUE, settings(), long_hooks());
+    server.pool.gate_hooks_for_tests("w");
+    let held = server.write_on_thread(&alice(), vec![insert(note("c1", "alice", false, "held"))]);
+    seen(&server.pool, "wait:w");
+    let runtime = tokio_runtime();
+    let job = abortable(&server, &runtime, "add");
+    server.pool.wait_for_requests_for_tests("outside:enqueue", 1);
+    job.abort();
+    assert!(runtime.block_on(job).is_err_and(|error| error.is_cancelled()));
+    server.pool.open_for_tests("w");
+    within_guard(&held, "the held client write").unwrap();
+    server.seed(vec![insert(note("c2", "alice", false, "after"))]);
+    assert!(server.job_rows().is_empty(), "an enqueue of a dropped call added its row");
 }

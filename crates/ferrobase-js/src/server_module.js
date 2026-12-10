@@ -105,6 +105,9 @@ function defineValue(object, key, value) {
 // The functions of the table, by index: `{ kind, operation, run }`. A call of Rust names its function by its index.
 const table = new MapConstructor()
 
+// The names of the defined jobs, for `jobs.enqueue` (`unknown_job`). The load fills it.
+const jobNames = new MapConstructor()
+
 // The limits of the texts of a registration, in UTF-16 units. Rust checks the same limits in bytes.
 const MAX_ADDRESS_UNITS = 256
 const MAX_OPERATION_UNITS = 16
@@ -192,6 +195,7 @@ function register(kind, name, collection, operation, job, attempts, run) {
     if (index === -1) throw unavailable(name, 'a registration works only while the entry module loads')
     if (index === -2) throw new RangeErrorConstructor(`${name}: the bundle makes too many registrations`)
     MapSet(table, index, { __proto__: null, kind, operation, run })
+    if (kind === 'job' && typeof job === 'string') MapSet(jobNames, job, true)
 }
 
 /** The `attempts` option as Rust reads it: null when it is not given, NaN when it cannot be a number of attempts. */
@@ -252,10 +256,72 @@ export const jobs = ObjectFreeze({
     define(name, run, options) {
         register('job', 'jobs.define', null, null, name, attemptsOf(options), run)
     },
-    enqueue() {
-        throw unavailable('jobs.enqueue', AT_LOAD)
-    },
+    enqueue: inCallOnly('jobs.enqueue', enqueue),
 })
+
+// `jobs.enqueue` (spec 6.8 and 11.2; plan 2, E4).
+const MAX_JOB_DELAY = 30 * 86_400_000
+const MAX_JOB_KEY_BYTES = 255
+
+/** The bytes of `text` in UTF-8: a lone surrogate counts as the 3 bytes of its replacement. */
+function utf8Bytes(text) {
+    let bytes = 0
+    for (let i = 0; i < text.length; i++) {
+        const unit = StringCharCodeAt(text, i)
+        if (unit < 0x80) bytes += 1
+        else if (unit < 0x800) bytes += 2
+        else if (unit >= 0xd800 && unit <= 0xdbff && i + 1 < text.length) {
+            const next = StringCharCodeAt(text, i + 1)
+            if (next >= 0xdc00 && next <= 0xdfff) {
+                bytes += 4
+                i++
+            } else bytes += 3
+        } else bytes += 3
+    }
+    return bytes
+}
+
+/**
+ * `jobs.enqueue(name, payload, { delay, key })`: the id of the job (or of the waiting job with the same name and key).
+ * The checks come in this order: the name (a string, else `TypeError`; a defined job, else `unknown_job`), the delay (a
+ * finite number of milliseconds from 0 to 30 days, else `TypeError`), the key (a text of 1 to 255 bytes, else
+ * `TypeError`), the payload (JSON, else `invalid_row`). In a transaction (a hook, `db.transaction`) the job is part of
+ * it; else it is its own small write.
+ */
+async function enqueue(name, payload, options) {
+    if (typeof name !== 'string') throw typeError('jobs.enqueue', 'the name must be a string')
+    if (MapGet(jobNames, name) !== true) throw new FerrobaseError('unknown_job', `jobs.enqueue: no job is defined with the name ${name}`)
+    if (options !== undefined && (options === null || typeof options !== 'object')) {
+        throw typeError('jobs.enqueue', 'the options must be an object')
+    }
+    const delay = options === undefined || options.delay === undefined ? 0 : options.delay
+    if (typeof delay !== 'number' || !NumberIsFinite(delay) || delay < 0 || delay > MAX_JOB_DELAY) {
+        throw typeError('jobs.enqueue', `the delay must be a number of milliseconds from 0 to ${MAX_JOB_DELAY} (30 days)`)
+    }
+    const key = options === undefined || options.key === undefined ? null : options.key
+    if (key !== null && (typeof key !== 'string' || key.length === 0 || utf8Bytes(key) > MAX_JOB_KEY_BYTES)) {
+        throw typeError('jobs.enqueue', `the key must be a text of 1 to ${MAX_JOB_KEY_BYTES} bytes`)
+    }
+    let json
+    try {
+        // `JSON.stringify` first: it refuses a cycle and a `bigint`, on which the strict writer would recurse or pass.
+        JSONStringify(payload)
+        json = JSONStringify(plainValue(payload, 'payload'))
+    } catch {
+        throw new FerrobaseError('invalid_row', 'the payload of a job must be JSON')
+    }
+    const message = {
+        op: 'enqueue',
+        name: 'jobs.enqueue',
+        view: openTransactions > 0 ? 'tx' : 'ctx',
+        as: null,
+        job: name,
+        payload: json,
+        key,
+        delay: delay - (delay % 1),
+    }
+    return (await ask(message)).enqueued
+}
 
 // The database primitive (spec 6.3 to 6.6). Each database call is one request: a JSON text `{ op, name, view, as,
 // … }` that Rust serves for the call that runs (section 8.6). Rust decides what a request may do from the call that it

@@ -11,6 +11,7 @@ mod capture;
 pub mod database;
 pub mod expand;
 pub mod expr;
+mod jobs;
 pub mod keys;
 pub mod names;
 pub mod order;
@@ -42,6 +43,7 @@ pub use expand::{
     MAX_EXPAND_PATH_BYTES, MAX_EXPAND_PATHS, MAX_EXPANDED_BYTES, NodeRows,
 };
 pub use expr::{Expr, ExprError};
+pub use jobs::{MAX_JOB_PAYLOAD, NewJob};
 pub use keys::{KeyError, KeyField};
 #[cfg(any(test, feature = "test-support"))]
 pub use names::test_id;

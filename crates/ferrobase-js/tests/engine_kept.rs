@@ -234,25 +234,25 @@ fn a_call_whose_job_threw_does_not_keep_its_runtime() {
     assert_child(NAME, &["thrown micro", "kept 0", "kept_runtimes 0"]);
 }
 
-/// Task 12B fix round 1, finding 4: a load of a call runtime that makes a request and then fails leaves the resolve and
-/// reject functions of the request in the state of the runtime; no call ended, so only the rule of the drop (step 1)
-/// removes them. A runtime dropped with them aborts the process.
+/// Task 12B fix round 1, finding 4, as plan 2's Task 2 left it: a load of a call runtime runs inside its call, but a
+/// request at a load is refused before it makes a promise (a primitive does not work while the entry module loads, spec
+/// 7.2), so no resolve or reject function of it is left in the state of the runtime. The load fails; the next call works;
+/// nothing is kept. (Before Task 2 the request was made, and only the rule of the drop removed its functions.)
 #[test]
 fn a_load_that_fails_after_a_request_leaves_no_value() {
     const NAME: &str = "a_load_that_fails_after_a_request_leaves_no_value";
     if in_child_of(KEPT_CASE, NAME) {
-        // The mark goes out at once; the request `wait:` is never sent (its call ends at the load, spec 7.3), but its
-        // resolve and reject functions are in the state of the runtime.
+        // The mark goes out at once and names the refusal of the request.
         let body = code(
-            "if (__test.loads() === 2) { __test.mark('before the request'); __test.wait('at the load'); throw new Error('second load') }\njobs.define('j', () => 'j')\n",
+            "if (__test.loads() === 2) { let seen = 'made'; try { __test.wait('at the load') } catch { seen = 'refused' } __test.mark(seen); throw new Error('second load') }\njobs.define('j', () => 'j')\n",
         );
         let timer = TestTimer::new();
         let thread = start(&body, shared(), timer.clone());
         let mut driver = Driver::new(timer);
         driver.begin(&thread, 1, job(0));
         driver.started(1);
-        if driver.request(1).1 == "mark:before the request" {
-            println!("request at the load");
+        if driver.request(1).1 == "mark:refused" {
+            println!("request at the load refused");
         }
         if matches!(driver.ended(1), CallEnd::LoadFailed(_)) {
             println!("load failed");
@@ -264,7 +264,7 @@ fn a_load_that_fails_after_a_request_leaves_no_value() {
         println!("kept {}", thread.kept());
         return;
     }
-    assert_child(NAME, &["request at the load", "load failed", "next call done", "kept 0"]);
+    assert_child(NAME, &["request at the load refused", "load failed", "next call done", "kept 0"]);
 }
 
 /// Task 12B fix round 1, finding 5: the invariant of the rule of the drop. A runtime with a failed job is dropped with

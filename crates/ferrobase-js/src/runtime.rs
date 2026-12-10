@@ -991,6 +991,9 @@ impl State {
     /// the end of the turn, and only while its call lives: a request of a call that ended in the same turn (a promise
     /// that the call did not await) is never served (spec 7.3).
     fn request<'js>(&self, ctx: &Ctx<'js>, text: String) -> rquickjs::Result<Promise<'js>> {
+        if self.open.get() {
+            return Err(native_error("request", "a primitive does not work while the entry module loads"));
+        }
         let (call, request) = self.new_request("request")?;
         let (promise, resolve, reject) = ctx.promise()?;
         self.requests.borrow_mut().insert((call, request), (Persistent::save(ctx, resolve), Persistent::save(ctx, reject)));
@@ -1078,7 +1081,9 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::R
     let ids = state.clone();
     natives.set("newId", Function::new(ctx.clone(), move || ids.new_id())?)?;
     let calls = state.clone();
-    natives.set("inCall", Function::new(ctx.clone(), move || calls.call.get().is_some())?)?;
+    // A load of a call runtime runs inside its call (spec 7.2), but a primitive does not work while the entry module
+    // loads: each runtime must get the same table, and a load must make no request.
+    natives.set("inCall", Function::new(ctx.clone(), move || calls.call.get().is_some() && !calls.open.get())?)?;
     let requests = state.clone();
     natives.set(
         "request",

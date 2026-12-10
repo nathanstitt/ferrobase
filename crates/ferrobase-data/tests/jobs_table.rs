@@ -1,0 +1,269 @@
+//! The jobs table and the enqueue (docs/specs/2026-12-06-js-runtime-3-design.md, sections 10.4, 11.1 and 11.2; plan 2,
+//! Task 2): an enqueue in a transaction exists exactly when the transaction commits, a key makes one waiting job, an
+//! enqueue counts as a change of its transaction (E10), and an enqueue outside a transaction is its own small write
+//! with no sequence number. A scripted `HookSession` runs the hooks; no JS runs. A test of "no row" has its twin that
+//! makes the row. A wait uses the writer queue (`with_writer` runs after the commands before it), never a poll.
+#[path = "support/scripted.rs"]
+#[allow(dead_code, reason = "this binary uses a part of the scripted session")]
+mod scripted;
+mod support;
+
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicI64, Ordering},
+};
+
+use ferrobase_data::{
+    Authority, Clock, CollectionName, Commit, Database, HookCall, HookReply, HookSession, HookTable, MAX_JOB_PAYLOAD, NewJob, Op,
+    Operation, Options, Origin, PackageName, Row, Schema, TxHandle, TxReply, TxRequest, TxServer, Value, test_id,
+};
+use scripted::{Script, Scripted};
+
+const SCHEMA: &str = r#"{
+    "formatVersion": 4,
+    "collections": {
+        "notes": {
+            "fields": { "title": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        }
+    }
+}"#;
+
+/// The start of the test clock: 2026-12-10 in milliseconds.
+const NOW: i64 = 1_796_860_800_000;
+
+fn schema() -> Schema {
+    Schema::from_compiled(&PackageName::parse("app").unwrap(), SCHEMA).unwrap()
+}
+
+fn notes() -> CollectionName {
+    CollectionName::parse("app/notes").unwrap()
+}
+
+/// A clock for the writer that moves only when the test moves it.
+#[derive(Clone)]
+struct TestClock(Arc<AtomicI64>);
+
+impl Clock for TestClock {
+    fn now_ms(&self) -> i64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+struct Fx {
+    db: Arc<Database>,
+    commits: Arc<Mutex<Vec<Arc<Commit>>>>,
+    _dir: tempfile::TempDir,
+}
+
+fn open() -> Fx {
+    let dir = tempfile::tempdir().unwrap();
+    let commits = Arc::new(Mutex::new(Vec::new()));
+    let sink = commits.clone();
+    let options = Options {
+        on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)),
+        clock: Arc::new(TestClock(Arc::new(AtomicI64::new(NOW)))),
+        durability: ferrobase_data::Durability::Off,
+        ..Options::default()
+    };
+    let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
+    let ddl = support::ddl(&schema());
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    Fx { db: Arc::new(db), commits, _dir: dir }
+}
+
+fn origin(request_id: &str) -> Origin {
+    Origin { request_id: request_id.into(), caller: None, depth: 0, chain: Vec::new() }
+}
+
+fn job(name: &str, key: Option<&str>, delay_ms: i64) -> NewJob {
+    NewJob { name: name.into(), payload: "{}".into(), key: key.map(str::to_string), delay_ms }
+}
+
+fn begin(fx: &Fx, request_id: &str) -> TxHandle {
+    fx.db.transaction(origin(request_id), Scripted::boxed(HookTable::default(), Vec::new()).0).unwrap()
+}
+
+fn enqueued(reply: TxReply) -> String {
+    match reply {
+        TxReply::Enqueued(id) => id,
+        other => panic!("expected Enqueued, got {other:?}"),
+    }
+}
+
+/// One row of `_jobs`: id, name, state, attempts, run_at, origin.
+type JobRow = (String, String, String, i64, i64, Option<String>);
+
+/// The rows of `_jobs`, read on the writer thread, after each command before this one.
+fn rows(fx: &Fx) -> Vec<JobRow> {
+    fx.db
+        .with_writer(|conn| {
+            let mut statement =
+                conn.prepare("SELECT id, name, state, attempts, run_at, origin FROM _jobs ORDER BY created_at, id").unwrap();
+            statement
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+                .unwrap()
+                .collect::<Result<Vec<JobRow>, _>>()
+                .unwrap()
+        })
+        .unwrap()
+}
+
+#[test]
+fn an_enqueue_in_a_transaction_exists_exactly_when_it_commits() {
+    let fx = open();
+    let tx = begin(&fx, "r1");
+    enqueued(tx.request(TxRequest::Enqueue(job("j", None, 500))));
+    drop(tx);
+    assert!(rows(&fx).is_empty(), "a transaction that was dropped left a job");
+    // The twin: the same with a commit.
+    let tx = begin(&fx, "r2");
+    let id = enqueued(tx.request(TxRequest::Enqueue(job("j", None, 500))));
+    assert!(matches!(tx.request(TxRequest::Commit), TxReply::Committed(_)));
+    assert_eq!(rows(&fx), vec![(id, "j".to_string(), "waiting".to_string(), 0, NOW + 500, Some("r2".to_string()))]);
+}
+
+#[test]
+fn a_second_enqueue_with_one_key_returns_the_first_id_while_the_first_waits() {
+    let fx = open();
+    let first = fx.db.enqueue_job(&origin("a"), job("j", Some("k"), 0), None).unwrap();
+    let second = fx.db.enqueue_job(&origin("b"), job("j", Some("k"), 0), None).unwrap();
+    assert_eq!(second, first);
+    assert_eq!(rows(&fx).len(), 1);
+    // Another name with the same key is another job.
+    let other = fx.db.enqueue_job(&origin("c"), job("other", Some("k"), 0), None).unwrap();
+    assert_ne!(other, first);
+    assert_eq!(rows(&fx).len(), 2);
+}
+
+#[test]
+fn a_second_enqueue_with_one_key_makes_a_second_row_when_the_first_runs() {
+    let fx = open();
+    let first = fx.db.enqueue_job(&origin("a"), job("j", Some("k"), 0), None).unwrap();
+    let running = first.clone();
+    fx.db.with_writer(move |conn| conn.execute("UPDATE _jobs SET state = 'running' WHERE id = ?1", [running]).unwrap()).unwrap();
+    let second = fx.db.enqueue_job(&origin("b"), job("j", Some("k"), 0), None).unwrap();
+    assert_ne!(second, first);
+    let state = |id: &str| rows(&fx).into_iter().find(|row| row.0 == id).map(|row| row.2);
+    assert_eq!((state(&first), state(&second)), (Some("running".to_string()), Some("waiting".to_string())));
+}
+
+#[test]
+fn two_jobs_with_no_key_are_two_rows() {
+    let fx = open();
+    let first = fx.db.enqueue_job(&origin("a"), job("j", None, 0), None).unwrap();
+    let second = fx.db.enqueue_job(&origin("a"), job("j", None, 0), None).unwrap();
+    assert_ne!(first, second);
+    assert_eq!(rows(&fx).len(), 2);
+}
+
+#[test]
+fn a_payload_of_256_kib_passes_and_one_byte_more_is_refused() {
+    let fx = open();
+    let payload = |bytes: usize| format!("\"{}\"", "x".repeat(bytes - 2));
+    let fits = NewJob { payload: payload(MAX_JOB_PAYLOAD), ..job("j", None, 0) };
+    assert!(fx.db.enqueue_job(&origin("a"), fits, None).is_ok());
+    let over = NewJob { payload: payload(MAX_JOB_PAYLOAD + 1), ..job("j", None, 0) };
+    let refused = fx.db.enqueue_job(&origin("a"), over.clone(), None).unwrap_err();
+    assert_eq!(refused.code, "invalid_row");
+    // The same refusal inside a transaction.
+    let tx = begin(&fx, "t");
+    match tx.request(TxRequest::Enqueue(over)) {
+        TxReply::Failed(error) => assert_eq!(error.code, "invalid_row"),
+        other => panic!("expected the refusal, got {other:?}"),
+    }
+    assert!(matches!(tx.request(TxRequest::Commit), TxReply::Committed(_)));
+    assert_eq!(rows(&fx).len(), 1);
+}
+
+/// Mutation: the commit decision asks only `has_net_change` → the transaction rolls back, and `_jobs` has 0 rows.
+#[test]
+fn a_transaction_that_only_enqueues_commits_its_job() {
+    let fx = open();
+    let before = fx.db.seq().unwrap();
+    let mut wake = fx.db.job_wake();
+    let start = *wake.borrow_and_update();
+    let tx = begin(&fx, "only");
+    enqueued(tx.request(TxRequest::Enqueue(job("j", None, 0))));
+    assert_eq!(tx.request(TxRequest::Commit), TxReply::Committed(before + 1));
+    assert_eq!(rows(&fx).len(), 1);
+    let commits = fx.commits.lock().unwrap().clone();
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].seq, before + 1);
+    assert!(commits[0].changes.is_empty(), "{:?}", commits[0].changes);
+    assert!(wake.has_changed().unwrap(), "the commit of a job wakes the runner");
+    assert_eq!(*wake.borrow_and_update(), start + 1);
+}
+
+/// A batch whose ops cancel out (an insert and its delete) and whose `before` hook only enqueues: the enqueue is the
+/// change, so the batch commits with a new number and the job stays.
+#[test]
+fn a_batch_whose_hook_only_enqueues_and_whose_ops_cancel_out_commits_its_job() {
+    let fx = open();
+    let before = fx.db.seq().unwrap();
+    let table = HookTable { before: [((notes(), Operation::Create), vec![0])].into(), ..HookTable::default() };
+    let enqueue: Script = Arc::new(|call: &HookCall, tx: &mut dyn TxServer, session: &mut dyn HookSession, _| {
+        match tx.serve(TxRequest::Enqueue(job("j", None, 0)), session) {
+            TxReply::Enqueued(_) => Ok(match scripted::record_of(call) {
+                Some(record) => HookReply::Record(record),
+                None => HookReply::Done,
+            }),
+            other => panic!("expected Enqueued, got {other:?}"),
+        }
+    });
+    let (session, seen) = Scripted::boxed(table, vec![enqueue]);
+    let row: Row = [("id".to_string(), Value::Text(test_id("n1"))), ("title".to_string(), Value::Text("t".into()))].into();
+    let ops = vec![Op::Insert { collection: notes(), row }, Op::Delete { collection: notes(), id: test_id("n1").into() }];
+    let written = fx.db.write_keyed_with(&Authority::Full, origin("batch"), None, ops, Some(session)).unwrap();
+    assert_eq!(seen.count(), 1);
+    assert_eq!(written.seq, before + 1);
+    assert_eq!(rows(&fx).len(), 1);
+}
+
+#[test]
+fn an_enqueue_outside_a_transaction_does_not_raise_seq() {
+    let fx = open();
+    let before = fx.db.seq().unwrap();
+    let mut wake = fx.db.job_wake();
+    let start = *wake.borrow_and_update();
+    let id = fx.db.enqueue_job(&origin("outside"), job("j", None, 0), None).unwrap();
+    assert_eq!(rows(&fx).into_iter().map(|row| row.0).collect::<Vec<_>>(), [id]);
+    assert_eq!(fx.db.seq().unwrap(), before);
+    assert!(fx.commits.lock().unwrap().is_empty(), "an enqueue outside a transaction published a commit");
+    assert_eq!(*wake.borrow_and_update(), start + 1, "the enqueue wakes the runner");
+}
+
+#[test]
+fn a_rolled_back_transaction_with_an_enqueue_leaves_no_row() {
+    let fx = open();
+    let before = fx.db.seq().unwrap();
+    let tx = begin(&fx, "back");
+    enqueued(tx.request(TxRequest::Enqueue(job("j", None, 0))));
+    assert_eq!(tx.request(TxRequest::Rollback), TxReply::Done);
+    assert!(rows(&fx).is_empty());
+    assert_eq!(fx.db.seq().unwrap(), before);
+    assert!(fx.commits.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_commit_that_added_a_job_wakes_the_runner_and_a_rollback_does_not() {
+    let fx = open();
+    let mut wake = fx.db.job_wake();
+    let start = *wake.borrow_and_update();
+    let tx = begin(&fx, "one");
+    enqueued(tx.request(TxRequest::Enqueue(job("j", None, 0))));
+    assert!(matches!(tx.request(TxRequest::Commit), TxReply::Committed(_)));
+    assert!(wake.has_changed().unwrap());
+    assert_eq!(*wake.borrow_and_update(), start + 1);
+    let tx = begin(&fx, "two");
+    enqueued(tx.request(TxRequest::Enqueue(job("j", None, 0))));
+    assert_eq!(tx.request(TxRequest::Rollback), TxReply::Done);
+    assert!(!wake.has_changed().unwrap(), "a rollback woke the runner");
+    // The event that ends the wait: a later commit with a job. The value went up by exactly 1.
+    let tx = begin(&fx, "three");
+    enqueued(tx.request(TxRequest::Enqueue(job("j", None, 0))));
+    assert!(matches!(tx.request(TxRequest::Commit), TxReply::Committed(_)));
+    assert!(wake.has_changed().unwrap());
+    assert_eq!(*wake.borrow_and_update(), start + 2);
+}

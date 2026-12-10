@@ -1273,12 +1273,15 @@ pub(crate) struct Batch {
     /// the limit, a failure of the session or of SQLite): a hook can catch the error of its database call, but
     /// the transaction still rolls back.
     pub(crate) fatal: Option<WriteError>,
+    /// The rows that the enqueues of the transaction added to `_jobs`: the transaction commits when it is above 0 (an
+    /// enqueue is a change, plan 2 E10), and after its commit the writer wakes the job runner.
+    pub(crate) jobs_added: usize,
 }
 
 impl Batch {
     /// The state of a new transaction whose commit gets the number `seq`.
     pub(crate) fn new(seq: i64) -> Batch {
-        Batch { seq, deleted: Deleted::default(), clock: HookClock::default(), fatal: None }
+        Batch { seq, deleted: Deleted::default(), clock: HookClock::default(), fatal: None, jobs_added: 0 }
     }
 }
 
@@ -1421,15 +1424,29 @@ pub(crate) struct Writing<'a, 'f> {
     pub(crate) timer: &'a Arc<dyn HookTimer>,
     /// The failure point of tests (`Options::request_fault`); always `None` in the product.
     pub(crate) fault: Option<&'a RequestFault>,
+    /// The writer's clock: the time of an enqueue (`run_at`, `created_at`).
+    pub(crate) clock: &'a Arc<dyn Clock>,
 }
 
-/// What the writer gives each transaction from its options: the hook limits, the hook timer and the failure point
-/// of tests.
+/// What the writer gives each transaction from its options: the hook limits, the hook timer, the failure point of
+/// tests, the clock and the wake of the job runner.
 #[derive(Clone, Copy)]
 pub(crate) struct Tools<'t> {
     pub(crate) limits: HookLimits,
     pub(crate) timer: &'t Arc<dyn HookTimer>,
     pub(crate) fault: Option<&'t RequestFault>,
+    pub(crate) clock: &'t Arc<dyn Clock>,
+    /// Goes up by one after each commit that added a job (`Database::job_wake`).
+    pub(crate) wake: &'t tokio::sync::watch::Sender<u64>,
+}
+
+impl Tools<'_> {
+    /// Wakes the job runner after a commit that added `jobs_added` jobs (none: no wake).
+    pub(crate) fn wake_jobs(&self, jobs_added: usize) {
+        if jobs_added > 0 {
+            self.wake.send_modify(|count| *count += 1);
+        }
+    }
 }
 
 impl<'t> Tools<'t> {
@@ -1445,7 +1462,7 @@ impl<'t> Tools<'t> {
     where
         't: 'a,
     {
-        Writing { conn, schema, feed, limits: self.limits, batch, cap, timer: self.timer, fault: self.fault }
+        Writing { conn, schema, feed, limits: self.limits, batch, cap, timer: self.timer, fault: self.fault, clock: self.clock }
     }
 }
 
@@ -1974,10 +1991,11 @@ fn write_batch(
     let Writing { batch, .. } = w;
     // After the `beforeCommit` hooks, so that their time counts.
     log_slow(&batch.clock, &limits, origin);
-    if let Some(error) = failure.or(batch.fatal).or_else(|| transaction_gone(&tx)) {
+    if let Some(error) = failure.or_else(|| batch.fatal.clone()).or_else(|| transaction_gone(&tx)) {
         return Err(error);
     }
-    if !has_net_change(feed) {
+    // An enqueue is a change too (plan 2, E10): a batch whose ops cancel out and whose hook enqueued commits its job.
+    if !crate::jobs::commits(feed, &batch) {
         // No net change, as an empty batch: no stamp, no new number, no publish. The writer stores the key after this.
         drop(tx);
         let current = batch.seq - 1;
@@ -1986,6 +2004,7 @@ fn write_batch(
     }
     // A batch has no limit for its own statements (spec section 8.7): its stamp has no end.
     let seq = finish_batch(tx, feed, batch.seq, at, key, None, claim)?;
+    tools.wake_jobs(batch.jobs_added);
     Ok((Applied::Committed(seq), records.into_iter().map(|(_, record)| record).collect()))
 }
 
@@ -2272,6 +2291,36 @@ pub(crate) enum WriterCommand {
     /// Panics on the writer thread: the writer dies (`WriterEnd::Died`).
     #[cfg(any(test, feature = "test-support"))]
     PanicForTests,
+    /// An enqueue outside a transaction: its own small write transaction on `_jobs` only, with no sequence number and
+    /// no `Commit` (spec 10.4, 11.2). `claim` is the claim of the request of a call (spec 8.9).
+    Enqueue {
+        origin: Origin,
+        job: crate::jobs::NewJob,
+        claim: Option<Arc<WriteClaim>>,
+        span: tracing::Span,
+        reply: Sender<Result<String, DbError>>,
+    },
+}
+
+/// The small write transaction of an enqueue outside a transaction: `begin` of the claim before the insert, the insert,
+/// `commit` of the claim before the commit. A claim that the writer cannot take writes nothing.
+fn enqueue_alone(
+    conn: &mut Connection,
+    origin: &Origin,
+    job: &crate::jobs::NewJob,
+    now_ms: i64,
+    claim: Option<&WriteClaim>,
+) -> Result<crate::jobs::Enqueued, DbError> {
+    if claim.is_some_and(|claim| !claim.begin()) {
+        tracing::debug!(request_id = %origin.request_id, "the caller of an enqueue ended before the writer reached it; it does not run");
+        return Err(DbError::from(&WriteError::ServerError("the caller ended before the writer reached its enqueue".into())));
+    }
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(|error| DbError::from(&write_storage(error)))?;
+    let enqueued = crate::jobs::enqueue_on(&tx, job, origin, now_ms, &crate::jobs::new_job_id(now_ms))?;
+    // The commit step: a call that ended (and could not wait) leaves no job; the drop of `tx` rolls it back.
+    claim_commit(claim).map_err(|error| DbError::from(&error))?;
+    tx.commit().map_err(|error| DbError::from(&write_storage(error)))?;
+    Ok(enqueued)
 }
 
 /// The reads that run on reader connections, so that a stop round of the writer can interrupt them (spec section
@@ -2361,6 +2410,8 @@ pub struct Database {
     limits: HookLimits,
     /// The end of the writer thread, when it ended.
     life: Arc<WriterLife>,
+    /// The wake of the job runner: the writer raises it (`Tools::wake_jobs`).
+    wake: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 fn db_path(dir: &Path) -> PathBuf {
@@ -2415,6 +2466,7 @@ fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
          INSERT OR IGNORE INTO _meta (key, value) VALUES ('horizon', (SELECT value FROM _meta WHERE key = 'seq'));",
     )
     .map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    conn.execute_batch(crate::jobs::JOBS_DDL).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     // The id is made once, at creation: the OS gives random bytes only when the row is missing. The 8
     // random bytes are stored as the bits of an i64, as `_meta.value` is an INTEGER.
     let stored: Option<i64> = conn
@@ -2567,6 +2619,7 @@ fn writer_loop(
     commands: mpsc::Receiver<WriterCommand>,
     options: Options,
     mut wal: WalCeiling,
+    wake: &tokio::sync::watch::Sender<u64>,
 ) -> WriterEnd {
     #[cfg(any(test, feature = "test-support"))]
     let Options {
@@ -2590,7 +2643,7 @@ fn writer_loop(
     let mut shutdown = None;
     // True when the loop ends because the writer cannot serve on its connection any more.
     let mut died = false;
-    let tools = Tools { limits: hook_limits, timer: &hook_timer, fault: request_fault.as_ref() };
+    let tools = Tools { limits: hook_limits, timer: &hook_timer, fault: request_fault.as_ref(), clock: &clock, wake };
     // The time of the last trim; `None` until the first, so the first write batch trims.
     let mut last_trim: Option<i64> = None;
     let capture = Capture::default();
@@ -2652,6 +2705,20 @@ fn writer_loop(
                     }
                 };
                 let _ = reply.send(answer);
+            }
+            WriterCommand::Enqueue { origin, job, claim, span, reply } => {
+                let _entered = span.enter();
+                let now = clock.now_ms();
+                let answer = enqueue_alone(&mut conn, &origin, &job, now, claim.as_deref());
+                if answer.as_ref().is_ok_and(|enqueued| enqueued.added) {
+                    tools.wake_jobs(1);
+                }
+                if let Err(problem) = close_open_transaction(&conn, &origin.request_id) {
+                    tracing::error!(problem = %problem, "the writer connection keeps a transaction open after an enqueue; the writer stops");
+                    died = true;
+                    break;
+                }
+                let _ = reply.send(answer.map(|enqueued| enqueued.id));
             }
             WriterCommand::StoreRefusal { keyed, error, span, reply } => {
                 let _entered = span.enter();
@@ -3436,6 +3503,8 @@ impl Database {
         let wal = WalCeiling { path: wal_path(dir), ceiling: wal_ceiling, next_round: 0, reads: reads.clone() };
         let life = Arc::new(WriterLife::default());
         let writer_life = life.clone();
+        let wake = Arc::new(tokio::sync::watch::Sender::new(0_u64));
+        let writer_wake = wake.clone();
         let writer_thread = std::thread::Builder::new()
             .name("ferrobase-writer".into())
             .spawn(move || {
@@ -3456,7 +3525,7 @@ impl Database {
                     Ok((conn, columns)) => {
                         let _ = ready_tx.send(Ok(()));
                         let run =
-                            std::panic::catch_unwind(AssertUnwindSafe(|| writer_loop(conn, writer_schema, columns, commands, options, wal)));
+                            std::panic::catch_unwind(AssertUnwindSafe(|| writer_loop(conn, writer_schema, columns, commands, options, wal, &writer_wake)));
                         let end = match run {
                             Ok(end) => end,
                             Err(payload) => {
@@ -3489,7 +3558,31 @@ impl Database {
             timer,
             limits,
             life,
+            wake,
         })
+    }
+
+    /// Enqueues a job in its own small write transaction (spec 11.2): a row of `_jobs` only, with no sequence number
+    /// and no `Commit`. The answer is the id of the job, or of the waiting job with the same name and key. `claim` is the
+    /// claim of the request of a call (spec 8.9): the writer takes it before the insert and at the commit, so a job of a
+    /// call that ended first is not stored. A row that the enqueue added wakes the runner (`job_wake`).
+    ///
+    /// # Errors
+    ///
+    /// `invalid_row` for a payload above [`crate::MAX_JOB_PAYLOAD`] bytes; `server_error` when the caller ended first;
+    /// `server_busy` when the writer has stopped; `storage` for a failure of SQLite.
+    pub fn enqueue_job(&self, origin: &Origin, job: crate::jobs::NewJob, claim: Option<Arc<WriteClaim>>) -> Result<String, DbError> {
+        let (reply, answer) = mpsc::channel();
+        let command = WriterCommand::Enqueue { origin: origin.clone(), job, claim, span: tracing::Span::current(), reply };
+        self.writer.send(command).map_err(|_| DbError::from(&writer_gone()))?;
+        answer.recv().map_err(|_| DbError::from(&writer_gone()))?
+    }
+
+    /// A receiver whose value goes up by one after each commit that added a job, and after each enqueue outside a
+    /// transaction that added one: the wake of the job runner. A rolled-back transaction does not change it.
+    #[must_use]
+    pub fn job_wake(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.wake.subscribe()
     }
 
     /// Blocks until the writer thread ends, and gives how: `Closed` after an orderly stop (`close`, the drop) or

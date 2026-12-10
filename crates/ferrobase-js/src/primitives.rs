@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use ferrobase_data::{
-    Authority, CheckOperation, CollectionName, Database, DbError, HookSession, Op, OrderTerm, Origin, Row, RowId, SqlValue, TxHandle,
-    TxReply, TxRequest, User, Value as RowValue, WriteClaim, condition_from_str,
+    Authority, CheckOperation, CollectionName, Database, DbError, HookSession, NewJob, Op, OrderTerm, Origin, Row, RowId, SqlValue,
+    TxHandle, TxReply, TxRequest, User, Value as RowValue, WriteClaim, condition_from_str,
 };
 use serde_json::{Map, Value, json};
 
@@ -279,6 +279,21 @@ fn parse(text: &str) -> Result<Parsed, DbError> {
             };
             Request::Data(TxRequest::Sql { text: text_of(&message, "text", &name)?.to_string(), params })
         }
+        // `jobs.enqueue`: the JS half checked the name, the payload, the delay and the key (spec 11.2; plan 2, E4).
+        "enqueue" => {
+            let key = match message.get("key") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(key)) => Some(key.clone()),
+                Some(_) => return Err(invalid(&name, "a key is text")),
+            };
+            let delay_ms = message.get("delay").and_then(Value::as_i64).ok_or_else(|| invalid(&name, "a delay is a whole number"))?;
+            Request::Data(TxRequest::Enqueue(NewJob {
+                name: text_of(&message, "job", &name)?.to_string(),
+                payload: text_of(&message, "payload", &name)?.to_string(),
+                key,
+                delay_ms,
+            }))
+        }
         _ => return Err(invalid(&name, "the request names no known operation")),
     };
     Ok(Parsed { name, view, request })
@@ -494,6 +509,23 @@ async fn outside_request(outside: &Outside, request: TxRequest) -> TxReply {
             drop(claim);
             written
         }
+        TxRequest::Enqueue(job) => {
+            // Its own small write transaction, with the claim of the request (spec 8.9; plan 2, Task 2): a job of a call
+            // that ended before the writer reached it is not stored.
+            let origin = outside.origin.clone();
+            let claim = AbandonOnDrop(outside.claim.clone());
+            let held = claim.0.clone();
+            #[cfg(feature = "test-support")]
+            let pool = outside.pool.clone();
+            let enqueued = blocking(move || {
+                #[cfg(feature = "test-support")]
+                pool.note_for_tests("outside:enqueue");
+                database.enqueue_job(&origin, job, Some(held)).map(TxReply::Enqueued)
+            })
+            .await;
+            drop(claim);
+            enqueued
+        }
         TxRequest::Commit | TxRequest::Rollback => Err(error("transaction_closed", "the transaction has ended")),
     };
     answer.unwrap_or_else(TxReply::Failed)
@@ -556,6 +588,7 @@ pub(crate) fn reply_text(reply: &TxReply) -> String {
         TxReply::SqlRows(rows) => Ok(json!({ "rows": rows })),
         TxReply::Done => Ok(json!({ "done": true })),
         TxReply::Committed(seq) => Ok(json!({ "committed": seq })),
+        TxReply::Enqueued(id) => Ok(json!({ "enqueued": id })),
         TxReply::Failed(refusal) => Ok(error_value(refusal)),
     };
     value

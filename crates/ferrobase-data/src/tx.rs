@@ -83,6 +83,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             TxRequest::Write { .. } | TxRequest::Commit | TxRequest::Rollback => {
                 Some(unavailable("a guard cannot write: its database handle is the caller's view"))
             }
+            TxRequest::Enqueue(_) => Some(unavailable("jobs.enqueue does not work in a guard: a guard reads only")),
             // Raw SQL needs full authority (spec section 6.5); a guard's handle is the caller's view.
             TxRequest::Sql { .. } => Some(unavailable("a guard cannot run raw SQL: its database handle is the caller's view")),
             TxRequest::Get { authority, .. } | TxRequest::Find { authority, .. } if !as_caller(authority) => {
@@ -128,6 +129,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             }
             TxRequest::Write { authority, ops } => self.write(&authority, ops, session),
             TxRequest::Sql { text, params } => self.raw(&text, &params),
+            TxRequest::Enqueue(job) => self.enqueue(&job),
             // The explicit transaction handles its own end before it calls `serve`: only a hook comes here.
             TxRequest::Commit | TxRequest::Rollback => unavailable("a hook cannot commit or roll back the transaction of its write"),
         }
@@ -149,6 +151,8 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             return self.fail(error);
         }
         let start = self.w.feed.capture.recorded();
+        // The jobs that the hooks of this write enqueue are undone with the savepoint, so their count is too.
+        let jobs_before = self.w.batch.jobs_added;
         if let Err(error) = self.w.conn.execute_batch(&format!("SAVEPOINT {NESTED}")) {
             return self.fail(write_storage(error));
         }
@@ -186,6 +190,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         }
         // The capture forgets the changes that the savepoint undid, so that the commit does not send them.
         self.w.feed.capture.truncate(start);
+        self.w.batch.jobs_added = jobs_before;
         self.w.batch.deleted.read = self.w.batch.deleted.read.min(start);
         if error.is_decided() { TxReply::Failed(DbError::from(&error)) } else { self.fail(error) }
     }
@@ -204,6 +209,24 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
                 TxReply::Failed(error)
             }
             Err(RawFailure::Fatal(error)) => self.fail(error),
+        }
+    }
+
+    /// `jobs.enqueue` on the transaction (spec 11.2): the row is part of it. A row that it added counts in
+    /// `Batch::jobs_added`, so the transaction commits for it, and the commit wakes the runner. A refusal (the size of the
+    /// payload) leaves the transaction usable; a failure of SQLite is fatal.
+    fn enqueue(&mut self, job: &crate::jobs::NewJob) -> TxReply {
+        let now = self.w.clock.now_ms();
+        let id = crate::jobs::new_job_id(now);
+        match crate::jobs::enqueue_on(self.w.conn, job, &self.origin, now, &id) {
+            Ok(enqueued) => {
+                if enqueued.added {
+                    self.w.batch.jobs_added += 1;
+                }
+                TxReply::Enqueued(enqueued.id)
+            }
+            Err(error) if error.code == "storage" => self.fail(WriteError::Storage(error.message)),
+            Err(error) => TxReply::Failed(error),
         }
     }
 
@@ -415,8 +438,9 @@ pub(crate) fn serve_transaction(
             let _ = reply.send(TxReply::Failed(DbError::from(&error)));
             Ended::RolledBack
         }
-        // No net change (also after the `beforeCommit` hooks), as an empty batch: no stamp, no new number, no publish.
-        (Stop::Commit(reply, _), None) if !has_net_change(feed) => {
+        // No net change (also after the `beforeCommit` hooks), as an empty batch: no stamp, no new number, no publish. An
+        // enqueue is a change (plan 2, E10): a transaction that only enqueued commits.
+        (Stop::Commit(reply, _), None) if !crate::jobs::commits(feed, &batch) => {
             roll_back(tx, origin);
             match u64::try_from(batch.seq - 1) {
                 Ok(seq) => Ended::Unchanged { seq, reply },
@@ -430,7 +454,10 @@ pub(crate) fn serve_transaction(
         // The stamp of the commit stops at the end of `db.transaction`, as each statement of the transaction does.
         (Stop::Commit(reply, claim), None) => {
             match finish_batch(tx, feed, batch.seq, at, None, Some((end, tools.timer.as_ref())), claim.as_deref()) {
-                Ok(seq) => Ended::Committed { seq, reply },
+                Ok(seq) => {
+                    tools.wake_jobs(batch.jobs_added);
+                    Ended::Committed { seq, reply }
+                }
                 Err(error) => {
                     // `finish_batch` dropped the transaction, which rolled it back.
                     let _ = ended.set(error.code());

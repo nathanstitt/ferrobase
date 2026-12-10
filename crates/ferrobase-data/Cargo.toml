@@ -18,6 +18,9 @@ serde_json.workspace = true
 sha2.workspace = true
 # 8 random bytes for the database id (version of Cargo.lock).
 getrandom = { version = "=0.3.4", features = ["std"] }
+# The wake of the job runner (`Database::job_wake`, a `watch` channel; plan 2, E1). Already in the build of each crate
+# that uses the data core.
+tokio.workspace = true
 
 [dev-dependencies]
 ferrobase-data = { path = ".", features = ["test-support"] }

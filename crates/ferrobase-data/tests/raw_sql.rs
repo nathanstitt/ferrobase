@@ -57,10 +57,10 @@ const SCHEMA: &str = r#"{
     }
 }"#;
 
-/// The tables of later plans (`_jobs`, `_migrations`), made here so that the authorizer, and not "no such table",
-/// refuses a write to them; and the trigger of `notes`. The id of an audit row is the note's id with `7` first.
+/// The table `_migrations` (the migrations of `serve` make it), made here so that the authorizer, and not "no such
+/// table", refuses a write to it (the open of the database makes `_jobs`); and the trigger of `notes`. The id of an
+/// audit row is the note's id with `7` first.
 const SET_UP: &str = r#"
-    CREATE TABLE _jobs (id TEXT PRIMARY KEY);
     CREATE TABLE _migrations (name TEXT PRIMARY KEY);
     CREATE TRIGGER app_notes_audit AFTER UPDATE OF title ON app_notes BEGIN
         INSERT OR REPLACE INTO app_audit (id, note, title) VALUES ('7' || substr(NEW.id, 2), NEW.id, NEW.title);

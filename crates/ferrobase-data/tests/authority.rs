@@ -392,6 +392,9 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::schema", Bound::NoRows),
     ("database::Database::close", Bound::NoRows),
     ("database::Database::wait_for_writer_end", Bound::NoRows),
+    // `_jobs` holds no record of a collection: an enqueue is server code's own, with full authority by design.
+    ("database::Database::enqueue_job", Bound::NoRows),
+    ("database::Database::job_wake", Bound::NoRows),
     ("database::Database::kill_writer_for_tests", Bound::NoRows),
     ("database::Database::stop_unclean_for_tests", Bound::NoRows),
     ("database::Database::script_reads_for_tests", Bound::NoRows),

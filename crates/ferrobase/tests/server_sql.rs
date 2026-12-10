@@ -63,16 +63,15 @@ fn dump(server: &TestServer) -> Vec<String> {
 /// A server whose tables hold one item, one member, and one stored write key.
 async fn seeded() -> (TestServer, std::sync::Arc<ferrobase_js::Pool>) {
     let (server, pool) = serve(&schema_json(&RowRules::open())).await;
-    // The tables of the server that the test server does not make: `_migrations` (made by the migrations of `serve`)
-    // and `_jobs` (plan 2). Without them a statement on them fails to prepare (`storage`) before the authorizer runs.
+    // The table of the server that the test server does not make: `_migrations` (made by the migrations of `serve`).
+    // Without it a statement on it fails to prepare (`storage`) before the authorizer runs. `_jobs` is made by the open
+    // of the database (plan 2, Task 2).
     server
         .database
         .with_writer(|conn| {
             conn.execute_batch(
                 "CREATE TABLE _migrations (package TEXT NOT NULL, name TEXT NOT NULL, checksum TEXT NOT NULL);
-                 INSERT INTO _migrations VALUES ('notes', '0001_init.sql', 'x');
-                 CREATE TABLE _jobs (id TEXT PRIMARY KEY);
-                 INSERT INTO _jobs VALUES ('j1');",
+                 INSERT INTO _migrations VALUES ('notes', '0001_init.sql', 'x');",
             )
         })
         .unwrap()
