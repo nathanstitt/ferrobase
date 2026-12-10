@@ -10,6 +10,10 @@
 //! the SHA-256 of the plain JavaScript of the bundle, and the path and SHA-256 of each asset file; the first 20 hex characters.
 //! Bytecode is no input, so the id does not depend on the compiler binary of the host. Equal inputs give
 //! equal ids; the id depends on no absolute path, no time and no machine.
+//!
+//! **Known bytecode.** The build computes the bundle id before it writes the launch file. With Hermes, when
+//! `NativeOptions::known_bytecode` has a file of that id, the build copies it and runs no compiler (see
+//! [`KnownBytecode`]).
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -27,7 +31,7 @@ use super::{
 use crate::diagnostic::Diagnostic;
 use crate::error::{BuildError, Collected, FailedBuild, io};
 use crate::output::{
-    Destination, FileEntry, MANIFEST_LIMIT, ManifestError, ManifestReader, PIPELINE_VERSION, digest_tree, hex, put, write_json,
+    Destination, FileEntry, MANIFEST_LIMIT, ManifestError, ManifestReader, PIPELINE_VERSION, digest_file, digest_tree, hex, put, write_json,
 };
 use crate::react_compiler::{Build, ReactCompilerReport};
 
@@ -73,19 +77,70 @@ impl Bytecode {
     }
 }
 
-/// Writes the launch file to `path`: the plain JavaScript, or its bytecode. The compiler reads the plain
-/// JavaScript from `bundle.js` in a second directory beside the output (`destination.stage()`, deleted
-/// after the step, and removed by the next build's leftover cleanup if the process dies), and only the
-/// bytecode goes to `path`.
-async fn write_launch(destination: &Destination, options: &NativeOptions, code: &str, path: &Path) -> Result<(), BuildError> {
+/// The bytecode of a bundle that was compiled before, by its bundle id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownBytecode {
+    /// The bundle id of the build that compiled the file.
+    pub bundle_id: String,
+    /// The bytecode file.
+    pub file: PathBuf,
+    /// The size and the SHA-256 that the file must have (its entry in the `native.json` of that build).
+    pub entry: FileEntry,
+}
+
+/// Writes the launch file to `path`: the plain JavaScript, or its bytecode, and tells whether the bytecode is a copy
+/// of a [`KnownBytecode`] file of `bundle_id`. The compiler reads the plain JavaScript from `bundle.js` in a second
+/// directory beside the output (`destination.stage()`, deleted after the step, and removed by the next build's
+/// leftover cleanup if the process dies), and only the bytecode goes to `path`.
+///
+/// A known file is used only when its copy has the size and the SHA-256 of its entry and bytecode version
+/// [`BYTECODE_VERSION`]: the bundle id fixes the plain JavaScript and the compiler version, so the bytecode is the
+/// same. Else the build logs why and compiles.
+async fn write_launch(
+    destination: &Destination,
+    options: &NativeOptions,
+    bundle_id: &str,
+    code: &str,
+    path: &Path,
+) -> Result<bool, BuildError> {
     match &options.bytecode {
-        Bytecode::PlainJs => std::fs::write(path, code).map_err(io("write", path)),
+        Bytecode::PlainJs => std::fs::write(path, code).map_err(io("write", path)).map(|()| false),
         Bytecode::Hermes(compiler) => {
+            if let Some(known) = options.known_bytecode.iter().find(|known| known.bundle_id == bundle_id) {
+                match copy_known(known, path) {
+                    Ok(()) => {
+                        tracing::info!(bundle_id, "bytecode reused");
+                        return Ok(true);
+                    }
+                    Err(reason) => {
+                        tracing::warn!(bundle_id, file = %known.file.display(), %reason, "known bytecode is not usable");
+                        // The compiler writes the file again; a part copy must not stay if it does not start.
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+            }
             let work = destination.stage()?;
             let js = work.path().join("bundle.js");
             std::fs::write(&js, code).map_err(io("write", &js))?;
-            compile_timed(compiler, &js, path, options).await
+            compile_timed(compiler, &js, path, options).await.map(|()| false)
         }
+    }
+}
+
+/// Copies the known bytecode to `path` and checks the copy, or gives the reason why it is not usable.
+fn copy_known(known: &KnownBytecode, path: &Path) -> Result<(), String> {
+    std::fs::copy(&known.file, path).map_err(|error| format!("cannot copy it: {error}"))?;
+    let copy = digest_file(path).map_err(|error| format!("cannot read the copy: {error}"))?;
+    if copy != known.entry {
+        return Err(format!(
+            "it has {} bytes and the SHA-256 {}, not {} bytes and {}",
+            copy.bytes, copy.sha256, known.entry.bytes, known.entry.sha256
+        ));
+    }
+    match hermes::bytecode_version(path) {
+        Ok(BYTECODE_VERSION) => Ok(()),
+        Ok(version) => Err(format!("it has bytecode version {version}, not {BYTECODE_VERSION}")),
+        Err(error) => Err(error.to_string()),
     }
 }
 
@@ -130,6 +185,8 @@ pub struct NativeOutput {
     pub manifest: NativeManifest,
     /// What React Compiler did in the build (the same form as `WebOutput::react_compiler`).
     pub react_compiler: ReactCompilerReport,
+    /// True when the launch file is a copy of a `known_bytecode` file.
+    pub bytecode_reused: bool,
 }
 
 /// The manifest of `dir` when it has a `native.json` of the format that this crate reads.
@@ -207,7 +264,6 @@ async fn build_native_in_span(
     // JavaScript, and the compiler is killed. The swap itself is in one synchronous section.
     let stage = destination.stage()?;
     let dir = stage.path();
-    write_launch(&destination, options, &bundle.code, &dir.join(launch)).await?;
     for (path, source) in &copies {
         let target = dir.join(path);
         if let Some(parent) = target.parent() {
@@ -215,9 +271,14 @@ async fn build_native_in_span(
         }
         std::fs::copy(source, &target).map_err(io("write", &target))?;
     }
-    let files = digest_tree(dir)?;
+    // The bundle id comes before the launch file, which is no input of it: a known bundle id gives its bytecode.
+    let mut files = digest_tree(dir)?;
+    let id = bundle_id(options, &bundle.react_compiler.id_text(Build::Native), &bundle.code, &files, launch);
+    let launch_path = dir.join(launch);
+    let bytecode_reused = write_launch(&destination, options, &id, &bundle.code, &launch_path).await?;
+    files.insert(launch.to_string(), digest_file(&launch_path).map_err(io("read", &launch_path))?);
     let manifest = NativeManifest {
-        bundle_id: bundle_id(options, &bundle.react_compiler.id_text(Build::Native), &bundle.code, &files, launch),
+        bundle_id: id,
         bytecode_version: options.bytecode.version(),
         files,
         fingerprint: options.fingerprint.clone(),
@@ -235,7 +296,13 @@ async fn build_native_in_span(
         return Err(BuildError::Cancelled);
     }
     destination.replace(stage)?;
-    Ok(NativeOutput { files, warnings: std::mem::take(&mut collected.warnings), manifest, react_compiler: bundle.react_compiler })
+    Ok(NativeOutput {
+        files,
+        warnings: std::mem::take(&mut collected.warnings),
+        manifest,
+        react_compiler: bundle.react_compiler,
+        bytecode_reused,
+    })
 }
 
 /// The file of each asset scale in the output, with its source.
@@ -372,6 +439,7 @@ mod tests {
             react_compiler: crate::output::ReactCompiler::FromApp,
             cache: None,
             watch: crate::CompileWatch::default(),
+            known_bytecode: Vec::new(),
         }
     }
 

@@ -42,9 +42,9 @@ pub use server_bundle::build_server_bundle;
 pub use web::{EntryCss, WebOutput, build_web, build_web_with_report, one_artifact_stub, tailwind_entry_css};
 
 pub use native::{
-    BYTECODE_VERSION, Bytecode, HERMES_COMMIT, HERMES_TAG, HermesCompiler, NATIVE_FORMAT_VERSION, NativeManifest, NativeOptions,
-    NativeOutput, Platform, UPDATE_CREATED_AT, UPDATE_FORMAT, UPDATE_LAUNCH_PATH, UpdateAsset, UpdateError, UpdateManifest, UpdateMetadata,
-    asset_hash, build_native, build_native_with_report, bytecode_version, check_update_fields, read_native_manifest,
+    BYTECODE_VERSION, Bytecode, HERMES_COMMIT, HERMES_TAG, HermesCompiler, KnownBytecode, NATIVE_FORMAT_VERSION, NativeManifest,
+    NativeOptions, NativeOutput, Platform, UPDATE_CREATED_AT, UPDATE_FORMAT, UPDATE_LAUNCH_PATH, UpdateAsset, UpdateError, UpdateManifest,
+    UpdateMetadata, asset_hash, build_native, build_native_with_report, bytecode_version, check_update_fields, read_native_manifest,
     read_native_manifest_allowing, update_id, update_id_of, update_manifest, update_manifest_json,
 };
 
@@ -79,6 +79,7 @@ pub async fn uniwind_native_module_for_tests(app: &std::path::Path, platform: Pl
         react_compiler: ReactCompiler::FromApp,
         cache: None,
         watch: CompileWatch::default(),
+        known_bytecode: Vec::new(),
     };
     native::bundle_native(app, &options, &[], &mut error::Collected::default())
         .await?
@@ -118,6 +119,7 @@ pub async fn uniwind_resolutions_for_tests(
         react_compiler,
         cache: None,
         watch: CompileWatch::default(),
+        known_bytecode: Vec::new(),
     };
     Ok(native::bundle_native(app, &options, &[], &mut error::Collected::default()).await?.uniwind_resolutions)
 }

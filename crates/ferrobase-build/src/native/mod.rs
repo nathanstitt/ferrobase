@@ -61,8 +61,8 @@ use assets::{NativeAsset, is_native_asset_extension};
 use entry::{ENTRY, ENTRY_RESOLVED, entry_module};
 pub use hermes::{BYTECODE_VERSION, HERMES_COMMIT, HERMES_TAG, HermesCompiler, bytecode_version};
 pub use output::{
-    Bytecode, NATIVE_FORMAT_VERSION, NativeManifest, NativeOutput, build_native, build_native_with_report, read_native_manifest,
-    read_native_manifest_allowing,
+    Bytecode, KnownBytecode, NATIVE_FORMAT_VERSION, NativeManifest, NativeOutput, build_native, build_native_with_report,
+    read_native_manifest, read_native_manifest_allowing,
 };
 pub use update::{
     UPDATE_CREATED_AT, UPDATE_FORMAT, UPDATE_LAUNCH_PATH, UpdateAsset, UpdateError, UpdateManifest, UpdateMetadata, asset_hash,
@@ -134,6 +134,9 @@ pub struct NativeOptions {
     pub cache: Option<PathBuf>,
     /// The React Compiler compiles that run now (see [`crate::BuildOptions::watch`]).
     pub watch: CompileWatch,
+    /// Bytecode files of earlier builds. When the bundle id of this build is one of them, the build copies that file
+    /// and runs no compiler. Empty: the build compiles.
+    pub known_bytecode: Vec<KnownBytecode>,
 }
 
 /// The result of a native bundle.

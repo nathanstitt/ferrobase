@@ -128,6 +128,25 @@ fn plain_js_flag_writes_js() {
 }
 
 #[test]
+fn the_json_has_the_update_id_with_a_fingerprint_and_null_without() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(work.path());
+    let out = work.path().join("native");
+    let output = build_native(&app, &out, &["--platform", "ios", "--plain-js", "--fingerprint", "0123456789abcdef0123", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let id = json(&output)["updateId"].as_str().map_or_else(|| panic!("no updateId: {}", stdout(&output)), String::from);
+    assert_eq!(id, ferrobase_build::update_id(&ferrobase_build::read_native_manifest(&out).unwrap()).unwrap());
+    assert_eq!(id.len(), 32);
+    // The text result is the output path only.
+    let output = build_native(&app, &out, &["--platform", "ios", "--plain-js", "--fingerprint", "0123456789abcdef0123"]);
+    assert_eq!(stdout(&output), format!("{}\n", out.display()));
+    let output = build_native(&app, &out, &["--platform", "ios", "--plain-js", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let value = json(&output);
+    assert!(value.get("updateId").is_some_and(Value::is_null), "{value}");
+}
+
+#[test]
 fn unknown_platform_is_an_error_that_lists_the_platforms() {
     let work = tempfile::tempdir().unwrap();
     let output = build_native(work.path(), &work.path().join("native"), &["--platform", "windows", "--plain-js"]);

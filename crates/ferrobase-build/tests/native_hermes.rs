@@ -7,8 +7,8 @@ mod generate_app;
 use std::path::{Path, PathBuf};
 
 use ferrobase_build::{
-    BYTECODE_VERSION, BuildError, Bytecode, Cancel, HERMES_COMMIT, HERMES_TAG, HermesCompiler, NativeOptions, NativeOutput, Platform,
-    build_native, bytecode_version, read_native_manifest,
+    BYTECODE_VERSION, BuildError, Bytecode, Cancel, HERMES_COMMIT, HERMES_TAG, HermesCompiler, KnownBytecode, NativeOptions, NativeOutput,
+    Platform, build_native, bytecode_version, read_native_manifest,
 };
 use generate_app::{KIND_ROUTES, Spec, generate_app as write_app, link_node_modules};
 
@@ -44,6 +44,7 @@ fn options(bytecode: Bytecode) -> NativeOptions {
         react_compiler: ferrobase_build::ReactCompiler::FromApp,
         cache: None,
         watch: ferrobase_build::CompileWatch::default(),
+        known_bytecode: Vec::new(),
     }
 }
 
@@ -207,6 +208,117 @@ async fn compiler_that_writes_another_version_is_refused() {
     assert!(text.contains("98") && text.contains("99"), "{text}");
     assert_eq!(read_tree(&out), before);
     assert_eq!(names(&parent), ["native"]);
+}
+
+/// The recorded bundle ids of the generated app for iOS (minified), plain JavaScript and bytecode.
+const RECORDED_BUNDLE_IDS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixture-native-bundle-ids.txt");
+
+/// The bundle ids of a fixed app are recorded. They were recorded before the build computed the id ahead of the
+/// launch file (Task 10 of part 5c), so the new order gives the same ids. The values change, as expected, when the
+/// bundle's output changes on purpose or a package in `example/node_modules` changes its version: then review the
+/// change and run the test with `FERROBASE_BLESS=1`.
+#[tokio::test]
+async fn the_order_change_keeps_the_bundle_id() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(work.path());
+    let plain = build(&app, &work.path().join("plain"), Bytecode::PlainJs).await.unwrap();
+    let hermes = build(&app, &work.path().join("hermes"), Bytecode::Hermes(hermesc())).await.unwrap();
+    let now = format!("ios plain-js {}\nios hermes {}\n", plain.manifest.bundle_id, hermes.manifest.bundle_id);
+    if std::env::var_os("FERROBASE_BLESS").is_some() {
+        std::fs::write(RECORDED_BUNDLE_IDS, &now).unwrap();
+        return;
+    }
+    let recorded = std::fs::read_to_string(RECORDED_BUNDLE_IDS).unwrap_or_default();
+    assert_eq!(
+        recorded, now,
+        "the bundle ids of the generated app are not the recorded values in {RECORDED_BUNDLE_IDS}; if the output changed on \
+         purpose, review it and run the test with FERROBASE_BLESS=1"
+    );
+}
+
+/// The bytecode of the Hermes build `output` in `out` as a known file at `file` (a copy, when `file` is elsewhere).
+fn known(out: &Path, output: &NativeOutput, file: PathBuf) -> KnownBytecode {
+    let built = out.join("bundle.hbc");
+    if built != file {
+        std::fs::copy(&built, &file).unwrap();
+    }
+    KnownBytecode { bundle_id: output.manifest.bundle_id.clone(), file, entry: output.manifest.files["bundle.hbc"].clone() }
+}
+
+/// A compiler that fails at once: a build that passes with it ran no compiler.
+fn failing_compiler(dir: &Path) -> HermesCompiler {
+    script(dir, "exit-1-hermesc", "#!/bin/sh\necho 'MARKER_COMPILER_RAN' >&2\nexit 1\n")
+}
+
+async fn build_known(app: &Path, out: &Path, compiler: HermesCompiler, known: Vec<KnownBytecode>) -> Result<NativeOutput, BuildError> {
+    build_native(app, out, &NativeOptions { known_bytecode: known, ..options(Bytecode::Hermes(compiler)) }).await
+}
+
+#[tokio::test]
+async fn a_known_bundle_id_gives_its_bytecode_and_runs_no_compiler() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(work.path());
+    let first = work.path().join("first");
+    let compiled = build(&app, &first, Bytecode::Hermes(hermesc())).await.unwrap();
+    assert!(!compiled.bytecode_reused);
+    let entry = known(&first, &compiled, first.join("bundle.hbc"));
+    let second = work.path().join("second");
+    let reused = build_known(&app, &second, failing_compiler(work.path()), vec![entry]).await.unwrap();
+    assert!(reused.bytecode_reused);
+    assert_eq!(std::fs::read(second.join("bundle.hbc")).unwrap(), std::fs::read(first.join("bundle.hbc")).unwrap());
+    assert_eq!(reused.manifest, compiled.manifest);
+    assert_eq!(read_native_manifest(&second).unwrap(), compiled.manifest);
+    assert_eq!(read_tree(&first), read_tree(&second));
+}
+
+#[tokio::test]
+async fn another_bundle_id_compiles() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(work.path());
+    let first = work.path().join("first");
+    let compiled = build(&app, &first, Bytecode::Hermes(hermesc())).await.unwrap();
+    let entry = known(&first, &compiled, work.path().join("known.hbc"));
+    std::fs::write(app.join("app/changed.tsx"), "export default function Changed() { return 'MARKER_CHANGED' }\n").unwrap();
+    let out = work.path().join("second");
+    let error = build_known(&app, &out, failing_compiler(work.path()), vec![entry.clone()]).await.unwrap_err();
+    assert_eq!(error.code(), "hermes", "{error}");
+    assert!(error.to_string().contains("MARKER_COMPILER_RAN"), "{error}");
+    let output = build_known(&app, &out, hermesc(), vec![entry]).await.unwrap();
+    assert!(!output.bytecode_reused);
+    assert_ne!(output.manifest.bundle_id, compiled.manifest.bundle_id);
+}
+
+#[tokio::test]
+async fn a_changed_known_file_is_not_used() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(work.path());
+    let first = work.path().join("first");
+    let compiled = build(&app, &first, Bytecode::Hermes(hermesc())).await.unwrap();
+    let file = work.path().join("known.hbc");
+    let entry = known(&first, &compiled, file.clone());
+    let mut bytes = std::fs::read(&file).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    std::fs::write(&file, &bytes).unwrap();
+    let out = work.path().join("second");
+    let output = build_known(&app, &out, hermesc(), vec![entry.clone()]).await.unwrap();
+    assert!(!output.bytecode_reused);
+    assert_eq!(read_native_manifest(&out).unwrap(), output.manifest);
+    assert_eq!(std::fs::read(out.join("bundle.hbc")).unwrap(), std::fs::read(first.join("bundle.hbc")).unwrap());
+    // A known file that is gone, and one of another bytecode version with its own size and hash, are not used either.
+    std::fs::remove_file(&file).unwrap();
+    assert!(!build_known(&app, &out, hermesc(), vec![entry.clone()]).await.unwrap().bytecode_reused);
+    let mut other = std::fs::read(first.join("bundle.hbc")).unwrap();
+    other[8..12].copy_from_slice(&98_u32.to_le_bytes());
+    std::fs::write(&file, &other).unwrap();
+    let digest = ferrobase_build::FileEntry { bytes: other.len() as u64, sha256: sha256_hex(&other) };
+    let wrong_version = KnownBytecode { entry: digest, ..entry };
+    assert!(!build_known(&app, &out, hermesc(), vec![wrong_version]).await.unwrap().bytecode_reused);
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[test]

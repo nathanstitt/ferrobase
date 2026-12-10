@@ -80,6 +80,7 @@ fn native_options(platform: Platform, react_compiler: ReactCompiler) -> NativeOp
         react_compiler,
         cache: None,
         watch: ferrobase_build::CompileWatch::default(),
+        known_bytecode: Vec::new(),
     }
 }
 
