@@ -79,10 +79,11 @@ jobs:
               if: matrix.part != 'sync'
               with:
                   version: 12
+            # Node 26 or later, as in the job client: this job installs the client (`engines` in client/package.json).
             - uses: actions/setup-node@v4
               if: matrix.part != 'sync'
               with:
-                  node-version: 22
+                  node-version: 26
             # The build tests (part `build`) and the build tests of the ferrobase crate (part `rest`) read the client
             # with its @tanstack/db, the example app and the uniwind fixture (uniwind and Tailwind). Only the native
             # bundle test of crates/ferrobase-build/tests/native.rs reads the native e2e fixture (CI builds no native
@@ -376,9 +377,11 @@ jobs:
             - uses: pnpm/action-setup@v4
               with:
                   version: 12
+            # Node 26 or later, as in the job client: the e2e tests load the client (the undici of Node 25 throws on macOS
+            # for a socket that the peer reset).
             - uses: actions/setup-node@v4
               with:
-                  node-version: 22
+                  node-version: 26
             - run: pnpm install --frozen-lockfile
               working-directory: example
             - run: pnpm install --frozen-lockfile

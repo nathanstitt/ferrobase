@@ -137,7 +137,7 @@ That is all. `collection.insert`, `update` and `delete`, a transaction of the ap
 
 ### What changes with `queue`
 
-- **The transaction of a collection write settles when the entry is stored on the device** (decision 28). `collection.insert(...)`, `update`, `delete`, and a transaction with `writeMutations`, complete after the storage step, online and offline. `transaction.when('settled')` then resolves. It rejects only when the queue does not take the write: `queue_full`, `queue_storage`, `frame_too_large`, or a problem of the ops that the client finds. So a form that waits for `when('settled')` closes at once, also with no connection.
+- **The transaction of a collection write settles when the entry is stored on the device** (decision 28). `collection.insert(...)`, `update`, `delete`, and a transaction with `writeMutations`, complete after the storage step, online and offline. `transaction.when('settled')` then resolves. It rejects only when the queue does not take the write: `queue_full`, `queue_storage`, `frame_too_large`, a problem of the ops that the client finds, or `offline` for a write after `close()` or `signOut()`. So a form that waits for `when('settled')` closes at once, also with no connection.
 - **What `when('settled')` means with `queue`** (decision 28, Owner, accepted 2026-12-09): in `persistent` mode, "the entry is stored on the device"; in `memory` mode, "the entry is in memory: a reload loses it". It never means "the server has the change".
 - **A refusal of the server never comes through `when('settled')`, `isPersisted` or a `catch` around a collection write.** Such code never runs for a refusal. A refusal comes through `connection.queue.onRefused` and `refused()`, and the change leaves the screen then. Code that must have the answer of the server for one write calls `connection.queue.answered(transaction)`.
 - **The change stays on the screen from the write to the answer**, and the collection takes the data of the server all the time: a snapshot, a change of another user, a new live query (section 9, "How a change stays on the screen"). A row with a change that waits has `$hasPendingWrites === true` (a virtual property of TanStack DB).
@@ -188,7 +188,7 @@ interface RefusedWrite {
 }
 ```
 
-- `connection.signOut(): Promise<void>` closes the connection and deletes the user's store (section 8).
+- `connection.signOut(): Promise<void>` closes the connection and deletes the user's store (section 8). It is a required member of `Connection` (a wrapper of a connection passes it on). A failed delete rejects, and a later call tries the delete again (correction 38).
 - `memoryQueue()` is a storage in memory, for tests: `connect({ url, userId, queue: memoryQueue() })`. Its `mode` is `memory`.
 - `discard` of an entry that is on the wire rejects with `discard_refused`. `discard` and `dismiss` of an unknown key resolve.
 - `writeMutations(connection)` is a mutation function for `createTransaction`. It sends the mutations of all Ferrobase collections of the transaction as one batch, and it gives the queue what it needs to keep them on the screen, also after a restart. With `queue` it resolves when the entry is stored, as a collection handler does. A transaction whose own mutation function calls `connection.write(ops)` and returns that promise is queued too, but the queue does not show its change: the transaction persists until the server answers (with the hold of fact 11a for that time), and after a restart its change is not on the screen until the server answers. The README tells an app to use `writeMutations`.
@@ -221,7 +221,7 @@ One entry is one `write` frame: one batch, one server transaction, all or nothin
 ### Order
 
 - **One owner.** The entries of one owner reach the server in `n` order, which is creation order. Several can be on the wire. The invariant of 2a holds unchanged: no write is on the wire while an earlier write waits to be sent again.
-- **The overtaken rule (Ruling, correction 26; the owner can veto).** The server can hold back entry w1 (`rate_limited` or a transient code) while a later entry w2 of the same owner is on the wire. w1 is overtaken when the outcome of w2 is applied (`ok`) OR unknown: the socket closes before the answer of w2, or the app or the process stops. An overtaken entry ends as a refusal with the code of its wait, and is never sent again. When w2 is not applied (a refusal, or held back too), w1 goes out again. So that a restart decides the same, the entry stores the code of its wait (`heldFor`, `markHeld`) when the server holds it back with a later entry on the wire; the mark is cleared before w1 goes out again. A loaded or adopted entry with the mark ends as overtaken. The refusal of an overtaken entry is stored before the later entry leaves the store. While a mark or the refusal of an overtaken entry is being stored, no write frame goes out (also not a later entry that goes out again on a new socket), so a crash never finds a later entry on the wire with no stored mark of a refusal that the client got.
+- **The overtaken rule (Ruling, correction 26; the owner can veto).** The server can hold back entry w1 (`rate_limited` or a transient code) while a later entry w2 of the same owner is on the wire. w1 is overtaken when the outcome of w2 is applied (`ok`) OR unknown: the socket closes before the answer of w2, or the app or the process stops. An overtaken entry ends as a refusal with the code of its wait, and is never sent again. When w2 is not applied (a refusal, or held back too), w1 goes out again. So that a restart decides the same, the entry stores the code of its wait (`heldFor`, `markHeld`) when the server holds it back with a later entry on the wire; the mark is cleared before w1 goes out again. A loaded or adopted entry with the mark ends as overtaken. The refusal of an overtaken entry is stored before the later entry leaves the store. While a mark or the refusal of an overtaken entry is being stored, no write frame goes out (also not a later entry that goes out again on a new socket), so a crash never finds a later entry on the wire with no stored mark of a refusal that the client got. An entry is on the wire only when its frame left: an entry whose `sentUnder` is being stored is not on the wire yet. When the server holds w1 back during that step, or a step of this rule starts, the frame of w2 does not leave when the step ends: its `sentUnder` is cleared, and w2 goes out after w1 (correction 36). So w1 is not overtaken, and is not marked.
 - **Limit; owner informed (correction 28).** Two entries w1 and w2 of one owner are on the wire, and the process stops before the client stored any answer (no answer came, or the transient answer of w1 came and the process stopped before its mark was stored). The client cannot know whether the server ran w1 or w2. After the restart it sends w1, then w2, with their keys: if the server had held w1 back and applied w2, the server now applies w1 after w2. Only the server can close this, with an **order check by the server**: each `write` frame names the key of the write before it of the same owner (`after`), and the server refuses a write whose `after` key it holds as not applied (`out_of_order`), so that the client ends w1 as overtaken. That is a change of the protocol, outside 2c.
   - **A failed store.** When the mark of w1 cannot be stored (the store gives an error), the client ends w1 as overtaken at once, as it does when it cannot clear a mark: the refusal is a step of the rule, so no write frame goes out until it is stored. If the refusal cannot be stored too and the process then stops, the restart finds w1 with no mark and sends it before w2: this is the limit above, and the error of the store was reported to the app (`queue_storage`).
 - **Across collections.** The order is over all collections: the queue is one list for each connection. An insert into `authors` and a later insert into `notes` that names the author arrive in that order.
@@ -442,7 +442,7 @@ The queue does the same as at any reconnect: it sends every entry, with its key,
 
 | Name | Value | Where |
 |---|---|---|
-| `PROTOCOL_VERSION` | 6: `ready.time`. Part 3a (not merged) also takes 6. The part that merges first changes the number; the second adds its fields to version 6. | `ferrobase-sync` `protocol.rs`, `client/src/protocol.ts` |
+| `PROTOCOL_VERSION` | 6: `ready.time`. Parts 1d (`fts-1d`) and 3a (`js-runtime-3a`), not merged, also take 6. No release speaks 6, so version 6 holds the additions of all three parts, each in its own list in the doc comment of `PROTOCOL_VERSION`, and `MIN_PROTOCOL_VERSION` stays 6. The merge plan is in section 21. | `ferrobase-sync` `protocol.rs`, `client/src/protocol.ts` |
 | `MAX_QUEUE_ENTRIES`, `MAX_QUEUE_BYTES` | 10 000, 64 MiB | `client/src/queue.ts` |
 | `MAX_REFUSED` | 100 | `client/src/queue.ts` |
 | `EXPIRY_MARGIN_MS` | 3 600 000 | `client/src/queue.ts` |
@@ -467,9 +467,9 @@ New codes of the client (no new code of the server):
 | `queue_format` | `onProtocolError`, one time | A store of another format was deleted, with the count of entries |
 | `queue_purged` | `onProtocolError`, one time | The stores of other users were deleted, with the count of entries |
 
-"The write" is: the promise of a direct `connection.write`, and `connection.queue.answered(transaction)`. The transaction of a collection write itself rejects only with `queue_full`, `queue_storage`, `frame_too_large` or a problem of the ops (section 6).
+"The write" is: the promise of a direct `connection.write`, and `connection.queue.answered(transaction)`. The transaction of a collection write itself rejects only with `queue_full`, `queue_storage`, `frame_too_large`, a problem of the ops (section 6), or `offline` after the close.
 
-`unknown_outcome` gets one more cause with `queue`: an entry that was sent, got no answer, and is older than the key retention. `offline` is no longer given to a write with `queue`.
+`unknown_outcome` gets one more cause with `queue`: an entry that was sent, got no answer, and is older than the key retention. With `queue`, a write that the app makes while the connection is open never gets `offline`: it waits in the queue with no limit. A write that the app makes after `close()` or `signOut()` makes no entry and rejects with `offline`, as a call after the close does (correction 39).
 
 ## 14. Proof
 
@@ -563,29 +563,29 @@ A model makes random steps: a write (insert, update, delete on a small set of id
 
 | # | Decision | Options | Choice | Why | Cost if wrong | Mark |
 |---|---|---|---|---|---|---|
-| 1 | Where the queue is | `@tanstack/offline-transactions` with glue; an own module of the client | An own module | Section 4: the library stores only its own transactions, and nothing in a tab that is not the leader | An own module of about the size of the library's executor to keep; the parent design changes one sentence | Owner |
-| 2 | On or off by default | On; an option of `connect` | The option `queue` | It stores the user's rows on the device | Apps forget the option and stay with 60 s | Owner |
+| 1 | Where the queue is | `@tanstack/offline-transactions` with glue; an own module of the client | An own module | Section 4: the library stores only its own transactions, and nothing in a tab that is not the leader | An own module of about the size of the library's executor to keep; the parent design changes one sentence | Owner, accepted 2026-12-10 |
+| 2 | On or off by default | On; an option of `connect` | The option `queue` | It stores the user's rows on the device | Apps forget the option and stay with 60 s | Owner, accepted 2026-12-10 |
 | 3 | Which writes are queued | Only a new write API; every `connection.write` | Every write | No screen changes, no write can be forgotten | None seen | Ruling |
-| 4 | What is stored | The queue; the queue and the synced rows | The queue and the refused writes | The rows need TanStack's persistence layer under the adapter, which is not proved (fact 12) | A cold start with no network shows no list until the later part | Owner |
+| 4 | What is stored | The queue; the queue and the synced rows | The queue and the refused writes | The rows need TanStack's persistence layer under the adapter, which is not proved (fact 12) | A cold start with no network shows no list until the later part | Owner, accepted 2026-12-10 |
 | 5 | Storage on web | IndexedDB; SQLite on OPFS; localStorage | IndexedDB, strict durability | Three small tables, every browser, transactions over tabs | A move to OPFS later is one adapter | Ruling |
 | 6 | Storage on native | SQLite (`op-sqlite`); AsyncStorage; MMKV | SQLite through a small driver | Ordered rows, transactions, and the module that the row cache needs | Spike S4 fails: AsyncStorage adapter | Ruling |
 | 7 | Store, then send | Store first; send and store at the same time | Store first | One invariant: a write on the wire is in the store | One strict storage write before each frame when online | Ruling |
 | 8 | The key and the payload | A new key for the queue; the write key of 2a, stored with the JSON text of the ops | The write key and the text | The same key and the same hash on every send | None seen | Ruling |
 | 9 | The order number | The wall clock; a counter of the storage | The storage's counter | No clock; an order over tabs at a cold start | Spike S2 fails: a counter record | Ruling |
 | 10 | Tabs | One leader sends all; each tab sends its own and the entries of dead tabs | Each tab its own, in the order of decision 33 | No write waits for a newer write of another tab; no channel for results | A newer write waits for an older write of another living tab | Ruling |
-| 11 | The age of an entry | The device's clock with a margin; `ready.time` (protocol 6) | `ready.time` | The server's clock trims the keys; a device clock can jump by days | One field and a protocol version | Owner |
+| 11 | The age of an entry | The device's clock with a margin; `ready.time` (protocol 6) | `ready.time` | The server's clock trims the keys; a device clock can jump by days | One field and a protocol version | Owner, accepted 2026-12-10 |
 | 12 | A sent entry past the retention | Send it (possibly twice); drop it as `unknown_outcome` | Drop it | 2a forbids the resend | A change that possibly was applied leaves the screen until the rows come | Ruling |
 | 13 | An entry never sent | An age limit; no limit | No limit | It cannot be applied twice, and it is the user's work | A very old edit is applied late; one constant adds a limit | Ruling |
-| 14 | A new database id | Drop the queue; hold it and ask the app; replay | Replay | The common cause is a stop that was not clean, with the same data; the server checks each op | Old inserts appear in a database that was replaced on purpose | Owner |
+| 14 | A new database id | Drop the queue; hold it and ask the app; replay | Replay | The common cause is a stop that was not clean, with the same data; the server checks each op | Old inserts appear in a database that was replaced on purpose | Owner, accepted 2026-12-10 |
 | 15 | A decided refusal | Drop it and reject; also keep it in a list | Drop, roll back, keep in `refused` | After a restart no code holds the promise | 100 small records in the store | Ruling |
 | 16 | A transient refusal | Drop after N attempts; keep and retry | Keep, retry, report `stalled`, let the app `discard` | `storage` on the server must not delete the user's work | One bad entry holds the queue until the app discards it | Ruling |
 | 17 | Entries after a refused entry | Cancel those that depend on it; send all | Send all | The server decides each batch; the client cannot know the rules | A later write is accepted after the screen rolled back | Ruling |
-| 18 | A change of user | Keep the other user's store; delete it | Delete it, and `signOut` deletes the own store | The next user must not read the rows of the user before | Unsent work of a user who did not sign out is lost | Owner |
+| 18 | A change of user | Keep the other user's store; delete it | Delete it, and `signOut` deletes the own store | The next user must not read the rows of the user before | Unsent work of a user who did not sign out is lost | Owner, accepted 2026-12-10 |
 | 19 | The limits | None; 10 000 entries and 64 MiB | The limits, `queue_full` | Memory and replay time stay bounded | An app with large offline imports meets the limit | Ruling |
 | 20 | A change of the format | Read old formats; delete | Delete and report | Nothing is live | Must change before the first release | Ruling |
 | 21 | No usable storage | Refuse writes; `memory` mode | `memory` mode, reported one time | The app still works; `status().mode` tells it | A user believes that the changes are stored | Ruling |
 | 22 | `navigator.storage.persist()` | The client calls it; the app calls it | The app | Firefox asks the user; it needs a gesture | Apps do not call it; the store stays best-effort | Ruling |
-| 23 | Plain text in the store | Plain; encrypted | Plain | No key exists before 1c | A person with the device reads unsent rows of a signed-in user | Owner |
+| 23 | Plain text in the store | Plain; encrypted | Plain | No key exists before 1c | A person with the device reads unsent rows of a signed-in user | Owner, accepted 2026-12-10 |
 | 24 | How a change of the queue stays on the screen | A transaction that persists until the answer; the change written as synced data; an overlay collection; a patch of TanStack DB; an overlay transaction that is never committed | The overlay transaction, for live and restored entries | A transaction that persists holds every frame of the server for its collections with no limit (fact 11a). The overlay holds nothing, shows an update of a row that the store does not hold, and is the form that OT uses. The other options fail or change every screen (facts file, "The options"). | It uses `collection._state`, which a new TanStack DB version can change; the facts tests show it | Ruling |
 | 25 | When the entry is removed | At `ok`; when the stream reaches the number | At `ok` | The server has it; a crash before the removal gives the stored answer | None seen | Ruling |
 | 26 | The store's name | A hash of the scope; the server URL and the user id as text | The text | No hash function is necessary on native | The user id is readable in the name | Ruling |
@@ -594,18 +594,18 @@ A model makes random steps: a write (insert, update, delete on a small set of id
 | 29 | The path without `queue` | Give it the overlay too; leave it as 2a | As 2a: the transaction persists until the answer, at most 60 s | 2c changes nothing for an app that does not turn the queue on | Such an app keeps the hold of at most 60 s for each write with no answer (fact 11b) | Ruling |
 | 30 | The server's answer for one write of a collection | Only `onRefused` and `refused()`; also `connection.queue.answered(transaction)`, which resolves or rejects for an unknown object | `answered` is part of 2c; it REJECTS with `not_queued` for an object that the queue does not know (another connection, a transaction that is not committed, a custom mutation function that returns `connection.write`) | A form that must show a refusal of the server needs the answer of its own write; a resolve for an unknown object tells the app "saved" for a write that this queue never had | One more function and one more code to keep; it holds one promise for each transaction that is alive; a handler that made no op must still register its transaction | Owner, accepted 2026-12-09 |
 | 31 | The internals of TanStack DB that the overlay uses | Only the calls that OT uses; also `TransactionScope` and the order fields `createdAt` and `sequenceNumber` | Both sets | Without the scope a failed write of the app removes the change of a waiting entry (fact 11c); without the order fields two entries on one row can show in the wrong order (fact O6). Facts tests pin every internal. | A version of TanStack DB that changes them fails the facts tests; the version pin stays until the queue follows. No request to the TanStack project is made without the owner. | Ruling |
-| 32 | The Node version for the client's tests | Node 22 with its `ExperimentalWarning`; a SQLite package for Node; Node 25 or later; Node 26 or later | Node 26 or later (`engines` of the client; the test set-up stops an older Node with one message), also in CI. It was Node 25 until the build found that Node 25's undici throws an uncaught `setTypeOfService EINVAL` on macOS when a test server restarts; undici 8 (Node 26) guards it | `node:sqlite` prints no warning there; a warning or a crash is removed at its source, not hidden | The client's CI job runs on another Node version than the other jobs; a developer with an older Node runs the suite through `npx -y node@26` | Ruling |
+| 32 | The Node version for the client's tests | Node 22 with its `ExperimentalWarning`; a SQLite package for Node; Node 25 or later; Node 26 or later | Node 26 or later (`engines` of the client; the test set-up stops an older Node with one message), also in CI. It was Node 25 until the build found that Node 25's undici throws an uncaught `setTypeOfService EINVAL` on macOS when a test server restarts; undici 8 (Node 26) guards it | `node:sqlite` prints no warning there; a warning or a crash is removed at its source, not hidden | Every CI job that installs the client (`rust`, `client`, `react-native`, `e2e`) runs on Node 26; `build-numbers`, which does not install it, keeps Node 22, and `release` sets up no Node. A developer with an older Node runs the suite through `npx -y node@26`. The floor holds for an app on Node too (`engines`), because the crash of Node 25's undici is in the path of the client's socket on macOS, not only in the tests (a ruling of the final review) | Ruling |
 | 33 | The order of the entries of two tabs | No order between owners; a tab sends an entry only when no older entry of another owner is in the store (a new lock request adopts the entries of a dead or cached owner) | The order by `n` over owners; the adopted entries below `n` are sent at once, the wait is only for living owners, and the adopted entries above `n` are merged by `n` (corrections 21 and 22) | Without it a tab in the back/forward cache sends an older update after a newer write of another tab, and the server keeps the older value with no refusal (facts S3.3b to S3.3e; the group review) | A newer write of one tab waits for an older write of another living tab (offline, stalled, slowed in the background); a store read before each send that has older entries of others | Ruling |
 | 34 | The refused list over `MAX_REFUSED` | Delete the oldest with no word; delete it and tell the app | Delete it and call `onRefusedDropped` | The app can keep or show what the list no longer holds | One more listener | Ruling |
 ## 18. Questions for the owner
 
-1. The queue as a module of the client, not through `@tanstack/offline-transactions` (decision 1)? Recommendation: yes; section 19 is the other way.
-2. The queue as an option of `connect`, off by default (decision 2)? Recommendation: yes.
-3. 2c stores the queue only, and the synced rows come in a later part (decision 4)? Recommendation: yes.
-4. `ready.time` and protocol version 6 (decision 11)? Recommendation: yes. Without it: the device's clock, and a sent entry ends at half of the retention.
-5. At a new database id the queue replays every entry (decision 14)? Recommendation: yes.
-6. A change of user deletes the store of the user before (decision 18)? Recommendation: yes.
-7. The store is plain text until 1c gives a key (decision 23)? Recommendation: yes.
+1. The queue as a module of the client, not through `@tanstack/offline-transactions` (decision 1)? Recommendation: yes; section 19 is the other way. Owner, accepted 2026-12-10.
+2. The queue as an option of `connect`, off by default (decision 2)? Recommendation: yes. Owner, accepted 2026-12-10.
+3. 2c stores the queue only, and the synced rows come in a later part (decision 4)? Recommendation: yes. Owner, accepted 2026-12-10.
+4. `ready.time` and protocol version 6 (decision 11)? Recommendation: yes. Without it: the device's clock, and a sent entry ends at half of the retention. Owner, accepted 2026-12-10.
+5. At a new database id the queue replays every entry (decision 14)? Recommendation: yes. Owner, accepted 2026-12-10.
+6. A change of user deletes the store of the user before (decision 18)? Recommendation: yes. Owner, accepted 2026-12-10.
+7. The store is plain text until 1c gives a key (decision 23)? Recommendation: yes. Owner, accepted 2026-12-10.
 8. With `queue`, the transaction of a collection write settles when the entry is stored (in `memory` mode: in memory), and a refusal comes only through `onRefused`, `refused()` and `answered` (decision 28)? Recommendation: yes; it is the only proved design with no hold of the server's data. Owner, accepted 2026-12-09.
 9. `answered(transaction)` is part of 2c, and it rejects with `not_queued` for an object that the queue does not know (decision 30)? Recommendation: yes. Owner, accepted 2026-12-09.
 
@@ -692,9 +692,20 @@ Decisions 24 and 28 to 32 are rulings: the owner can veto each one.
 | 34 | Section 16 | The three forms of the order limit after a stop with two entries on the wire (no answer; the transient answer of w1 with no stored mark; a mark and a refusal that could not be stored, probe R5), and the limit of a cleared mark that was not stored | Each one is a case of correction 28 that the build found and pinned with a test |
 | 35 | Section 5, fact 19; sections 8 and 14 | The queue on a device (spike S4, part 2); use the op-sqlite version that One bundles | Task 19; facts file S4.2 |
 
+### Corrections made after the final review (2026-12-10; rulings: the owner can veto)
+
+| # | Where | Correction | Reason |
+|---|---|---|---|
+| 36 | Section 7, the overtaken rule | The frames of a batch whose `sentUnder` was stored leave only when no earlier write is held back and no step of the overtaken rule runs; else their marks are cleared and they go out after the earlier write. An entry is on the wire only when its frame left | w1 on the wire, the step of w2's mark, w1 held back: w2 left while w1 waited; after a close the next socket sent w1 before w2 (lost update), and a crash left w1 with no mark (probes F1 to F3, F6) |
+| 37 | Sections 8 and 9 | A close or a sign-out during the load makes no restored write and announces none; an adoption after the stop is dropped | The restored writes of the load had a `settled` that never settled, so their overlays stayed; after a sign-out the rows of the user who left stayed on the screen (probe F4) |
+| 38 | Sections 6 and 8 | `Connection.signOut` is required. A failed delete rejects, and the next call tries the delete again; a call while the delete runs gets the same promise | A second call after a failed one resolved with the store still there (probe F5); an optional member let a wrapper drop it, and the example then signed out with no delete |
+| 39 | Sections 6 and 13 | A write after `close()` or `signOut()` rejects with `offline` (also the transaction of a collection write); before, the text said that a write with `queue` never gets `offline` | The code gave `offline` there, as for every call after the close |
+| 40 | Section 9, how a change stays on the screen | An adopted entry that goes out after a live write of this connection shows its overlay just above the app's transaction of that write (`RestoredWrite.after`); an adopted entry with no live write before it, and a loaded entry, stay below every transaction of the run | An adopted entry above `n` sorted below the live write that the server applies before it, so the screen showed the older value |
+| 41 | Section 6 | `HandledTransaction`, `MutationLike` and `MutationCollection`, the types of the result of `writeMutations`, are exported | An app could not name the type of the mutation function |
+
 ## 21. Changes made during the build
 
-Each ruling of the plan that the build changed, or that the build added. `Ruling`: the owner can veto. Decisions 28 and 30 are `Owner` decisions, accepted 2026-12-09. The owner has not answered questions 1 to 7 of section 18; their decisions keep the mark `Owner` with the recommended choice built.
+Each ruling of the plan that the build changed, or that the build added. `Ruling`: the owner can veto. Decisions 28 and 30 are `Owner` decisions, accepted 2026-12-09. Questions 1 to 7 of section 18 (decisions 1, 2, 4, 11, 14, 18 and 23) are `Owner` decisions, accepted 2026-12-10, with the recommended choice that the build made.
 
 | Ruling | What the build does |
 |---|---|
@@ -717,3 +728,44 @@ Each ruling of the plan that the build changed, or that the build added. `Ruling
 | The native e2e fixture's Android binary | Permits cleartext only to `10.0.2.2` and `localhost`, for the local test server of the flow `queue`. For the fixture only: a product app uses `wss://` |
 
 The known limit of correction 28 stays open: only a server-side order check closes it.
+
+### The merges with the parts that are not merged
+
+Checked with `git merge-tree --write-tree` on 2026-12-10, against `fts-1d` at `259723e` (part 1d, full-text search) and `js-runtime-3a` at `1de8e57` (part 3a, the JS runtime). `fts-1d` has the same base as this branch (`1989a3f`); `js-runtime-3a` has an older base (`1184216`), and 12 of its 22 conflicts with this branch are also its conflicts with `main` (the build crates, `.gitattributes`, `crates/ferrobase/Cargo.toml`): merge `main` into 3a first.
+
+**Protocol 6 in all three parts.** Each part takes version 6 for its additions, and no release speaks 6. The merged `PROTOCOL_VERSION` doc comment in `crates/ferrobase-sync/src/protocol.rs` keeps three lists in version 6: 1d (the `search` member of `sub`, the key `_snippets` of a row, `snapshot.ignored`, the code `invalid_search`, the limit name `search` of `too_many_rows`); 2c (`ready.time`); 3a (`field` and `reason` of the error of a write; the codes `rejected`, `server_error`, `server_busy`; the hooks' refusal code is gone). `MIN_PROTOCOL_VERSION` stays 6, and its comment names what version 5 lacks in all three parts. `client/src/protocol.ts` takes the same union (`PROTOCOL_VERSION = 6`, `ReadyMessage.time`, the search fields, `ErrorBody.field` and `reason`). The protocol tests (`crates/ferrobase-sync/tests/protocol.rs`, `client/tests/protocol.test.ts`) keep the cases of all three.
+
+**The merge with 1d: 14 files in conflict.**
+
+| File | What the merge keeps |
+|---|---|
+| `crates/ferrobase-sync/src/protocol.rs`, `client/src/protocol.ts` | The union above |
+| `crates/ferrobase-sync/tests/protocol.rs`, `envelope.rs`, `aggregates.rs`; `client/tests/protocol.test.ts` | The tests of both. Every schema text of 1d says `formatVersion: 5` (1d raises `FORMAT_VERSION` to 5); the lines that 2c changed keep 5 |
+| `client/tests/fake-socket.ts` | 2c's `ready` helper (protocol 6 with `time`); 1d changed only the number to 6 |
+| `client/src/index.ts` | The exports of both (search; the queue) |
+| `client/vitest.config.ts` | The type tests of both in `typecheck.include` (`queue-types.test.ts`, `search-schema-types.test.ts`) |
+| `example/app/index.tsx` | The search of 1d and the queue panel of 2c (the sign-out button, the refused list) |
+| `README.md` | Both sections; the protocol paragraph names version 6 once, with the three lists |
+| `crates/ferrobase-react-compiler/tests/fixture-babel-expected/107.expected.txt`, `differences.json`, `events.json` | Not merged by hand: after the merge run `node tools/regenerate-react-compiler-expected.mjs` (`--scan` when the list of files changed), then `cargo test -p ferrobase-react-compiler --test babel_reference` |
+
+Two more changes that the merge does not show as conflicts:
+
+- `crates/ferrobase-sync/tests/new_database_id.rs` (a file of 2c) has `"formatVersion": 4`. It merges with no conflict and fails at run time on 1d's server, which reads only 5. Change it to 5.
+- 1d's `client/src/search.ts` must end its first load quietly on `closed` (correction 32): since 2c, `close()` and `signOut()` end a subscription that waits for its first answer with `closed`. Its `refused()` calls `fail(error)` for that code, so a mounted search query logs `[Live Query Error]`. As `collection.ts` and `aggregate.ts` do: when the first text is refused with `closed` before the collection is ready, the collection becomes ready with no rows and no error. Add a test for it in 1d's search tests.
+
+**The merge with 3a: 22 files in conflict.** After `main` is in 3a, these stay:
+
+| File | What the merge keeps |
+|---|---|
+| `crates/ferrobase-sync/src/protocol.rs`, `client/src/protocol.ts`, the two protocol tests, `client/tests/fake-socket.ts` | The union above |
+| `crates/ferrobase-sync/src/server.rs` | 2c's `ready` (the time is read after the sequence number) with 3a's server code |
+| `crates/ferrobase-data/src/database.rs` | 2c's `clock` field and `Database::now_ms` with 3a's changes |
+| `crates/ferrobase-sync/tests/aggregates.rs`, `envelope.rs`, `protocol.rs` | 3a's `start(schema)` with no hooks; the cases of 2c. `start_with_clock(schema, clock, retention)` loses its hooks parameter, as 3a has it |
+| `client/package.json` | 3a's exports `./filter` and `./server` with 2c's `./sqlite-queue` and `engines.node >=26` |
+| `client/src/connection.ts` | See below |
+| `README.md` | Both sections |
+
+- `crates/ferrobase-sync/tests/new_database_id.rs` (a file of 2c) merges with no conflict and does not compile on 3a: it imports `Hooks`, `HooksFactory` and `NoHooks` and calls `start(SCHEMA, hooks)`, which 3a removed. Use `start(SCHEMA)` and drop the imports.
+- `client/src/connection.ts`: both parts changed the wait of a refused write. 3a replaced `refusedForRate` with `refused` (a code of `RESENT_WRITE_CODES`, `server_busy` and `hook_timeout`, sent again at most `BUSY_RETRY_ATTEMPTS` times) and added `busyRetries` to subscriptions and aggregates. 2c replaced it with `heldBack`, `heldFor`, `transient`, `rateAnswers` and the overtaken rule. The merged code keeps 2c's fields and rules for a write with a queue entry, and 3a's rule for a write with none; a held-back write of either kind holds the later writes (`firstRefusedWrite`).
+- **A decision for the merge.** 2c counts `server_error` as transient for a queued write (section 9: sent again with the back-off, `stalled` from 3 attempts). 3a does not send a write again after `server_error`, because a hook that throws throws again. The merge must choose one rule for a queued write; the 2c rule keeps a write that a broken hook refuses in the queue until the app discards it.
+- With 3a's codes, `rejected` (which replaces `hook_rejected`) is a refusal for the queue, as every code that section 9 does not name.

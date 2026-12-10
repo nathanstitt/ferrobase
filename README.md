@@ -885,7 +885,7 @@ Do not use a mutation function that returns `connection.write(ops)` with a queue
 
 ### Sign-out and a change of user
 
-- `await connection.signOut()` closes the connection and deletes the store of this user: the unsent writes, the refused writes and the stored limits. Each write with no answer rejects with `signed_out`. Read `connection.queue.status().entries` first, and ask the user when it is not 0. `signOut()` after `close()` deletes the store too.
+- `await connection.signOut()` closes the connection and deletes the store of this user: the unsent writes, the refused writes and the stored limits. Each write with no answer rejects with `signed_out`. Read `connection.queue.status().entries` first, and ask the user when it is not 0. `signOut()` after `close()` deletes the store too. If the delete fails, `signOut()` rejects with the error of the storage and the store stays: call `signOut()` again to try the delete again.
 - `connection.close()` keeps the store. The same user gets the writes at the next `connect`. Each write with no answer rejects with `closed`.
 - A store belongs to one server and one user. A `connect` for another user deletes the stores of the other users of that server (`queue_purged`, with the count of writes), except a store that a live connection holds (another account in another tab).
 
@@ -919,7 +919,7 @@ A write that was never sent has no age limit: it cannot be applied twice. The ag
 | `queue_purged` | `onProtocolError` one time | The stores of other users were deleted, with the count of writes |
 | `unknown_outcome` | The write | A write that was sent, got no answer, and is older than the server's write key retention |
 
-"The write" is the promise of a direct `connection.write` and `queue.answered(transaction)`. With a queue, `offline` is not given to a write.
+"The write" is the promise of a direct `connection.write` and `queue.answered(transaction)`. With a queue, a write that the app makes while the connection is open never gets `offline`: it waits in the queue. A write that the app makes after `close()` or `signOut()` is not stored, and it rejects with `offline` (also the transaction of a collection write).
 
 ### Tabs
 
