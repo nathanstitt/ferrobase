@@ -360,14 +360,14 @@ A transaction of TanStack DB that persists holds back every frame of the server 
 | `rule_denied`, `invalid_row`, `hook_rejected`, `not_found`, `conflict`, `unknown_collection` (new or stored) | The server decided: no | Removes the entry and adds a refused write, in one transaction. Never sends it again. | The overlay is rolled back: the change leaves the screen. `onRefused`, `answered` and the promise of a direct `connection.write` give the code and the message. |
 | `key_reused` | The stored payload differs. This is a defect or a damaged store. | As a refusal. Never a new key. | As a refusal |
 | `storage`, `hook_timeout` | The server did not run the batch | Keeps the entry. Sends it again with the same key after 1, 2, 5, 10, 30, then every 60 s. The later entries wait behind it. After 3 attempts `status().stalled` is set. | The change stays. The app can show "not saved yet" and offer `discard`. |
-| `rate_limited` | The server did not run the batch | As 2a: again after 1 s, the later entries wait | The change stays |
+| `rate_limited` | The server did not run the batch | Keeps the entry. Sends it again with the same key after 1 s, doubled for each `rate_limited` answer in a row, at most 30 s (`RATE_RETRY_MAX_MS`). The later entries wait behind it. After 3 such answers in a row `status().stalled` is set (code `rate_limited`). Another answer starts the count again. | The change stays. The app can show "not saved yet" and offer `discard`. |
 | `storage`, `hook_timeout` or `rate_limited`, and then `ok` for a later entry of the same connection that was on the wire | The later entry overtook this one | As 2a's rule for an overtaken write: a refusal with the code of the wait. It is not sent again, because the server would apply it after the later entry. | As a refusal |
 | The socket closes before the answer | Not known | Keeps the entry with its `sentUnder`. Sends it again after the next `ready`. | The change stays |
 | The key is no longer kept | The server cannot say this: it would run the batch again | The queue never sends such an entry (section 11). It removes it and adds a refused write with `unknown_outcome`. | The change leaves the screen. The rows from the server show what is true. |
 | `unsupported_protocol`, `unknown_user` | The connection stops | Keeps every entry. A new app version, or `signOut`, decides. | The changes stay until then |
 | The frame is larger than the limit of this server | The limit went down after the entry was made | As a refusal, with `frame_too_large` | As a refusal |
 
-The rule for a code that the table does not name: `rate_limited` is as 2a; `storage`, `hook_timeout`, `server_busy` and `server_error` are transient (the last two come with part 3a); every other code of a failed write is a refusal (also `rejected`, which replaces `hook_rejected` in part 3a).
+The rule for a code that the table does not name: `rate_limited` is as in the table (a write with no queue keeps the rule of 2a: again after 1 s); `storage`, `hook_timeout`, `server_busy` and `server_error` are transient (the last two come with part 3a); every other code of a failed write is a refusal (also `rejected`, which replaces `hook_rejected` in part 3a).
 
 ### How optimistic state is rolled back
 
@@ -434,7 +434,8 @@ The queue does the same as at any reconnect: it sends every entry, with its key,
 | `MAX_REFUSED` | 100 | `client/src/queue.ts` |
 | `EXPIRY_MARGIN_MS` | 3 600 000 | `client/src/queue.ts` |
 | `TRANSIENT_RETRY_DELAYS_MS` | 1000, 2000, 5000, 10 000, 30 000, 60 000 | `client/src/queue.ts` |
-| `STALLED_AFTER` | 3 attempts | `client/src/queue.ts` |
+| `STALLED_AFTER` | 3 attempts (also 3 `rate_limited` answers in a row) | `client/src/queue.ts` |
+| `RATE_RETRY_MAX_MS` | 30 000 (the longest wait after `rate_limited` answers in a row; the wait starts at 1000 and doubles) | `client/src/queue.ts` |
 | `QUEUE_FORMAT` | 1 | `client/src/queue.ts` |
 | `MAX_WRITE_WAIT_MS` | 60 000, only without `queue` | `client/src/connection.ts` (as before) |
 
@@ -642,3 +643,9 @@ Decisions 24 and 28 to 32 are rulings: the owner can veto each one.
 | 22 | Sections 8 and 10; decision 33 | `clearOlder` gives only the adopted entries below `n`; the others of that owner go to `onAdopted` and are merged by `n` | Dead A with `a1` and `a3`, B with `b2`: B sent 1, 3, 2, and the server kept the older `b2` of a row that `a3` and `b2` change |
 | 23 | Section 10 | A lock request of `clearOlder` that is still queued is aborted when the entries leave the store or the wait ends | The request stayed queued with no end |
 | 24 | Section 16 | The screen differs from the server's result until the FIRST answer (of the transaction made last), not until the last answer | Fact O13: at the answer of that transaction the row shows the value that the server keeps |
+
+### Corrections made with Task 13 (2026-12-10, a ruling: the owner can veto)
+
+| # | Where | Correction | Reason |
+|---|---|---|---|
+| 25 | Sections 9 and 13 | A queued write that gets `rate_limited` again and again waits 1 s, doubled for each answer in a row, at most 30 s, and shows `stalled` after 3 such answers in a row; another answer starts the count again | With the rule of 2a (again after 1 s, no count) a server that never takes the write leaves it waiting with no sign for the app, and sends it every second |

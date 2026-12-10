@@ -227,15 +227,34 @@ describe('a transient refusal of a queued write', () => {
         expect(writeFrames(socket).map((each) => each.key)).toEqual([second.key])
     })
 
-    it('rate_limited: again after 1 s, no count, no stalled', async () => {
+    it('rate_limited backs off 1, 2, 4, 8, 16, 30 and 30 s, and stalled shows from the third in a row', async () => {
         const { queue, socket, write } = await oneOnTheWire()
-        for (let index = 0; index < 5; index += 1) {
-            await refuseAndResend(socket, write.key, 'rate_limited', RATE_RETRY_MS)
+        const delays = [RATE_RETRY_MS, 2000, 4000, 8000, 16_000, 30_000, 30_000]
+        for (const [index, delay] of delays.entries()) {
+            refuse(socket, framesOf(socket, write.key).at(-1) ?? {}, 'rate_limited')
+            const attempts = index + 1
+            expect(stalledOf(queue), `after the answer ${attempts}`).toEqual(attempts >= 3 ? { key: write.key, code: 'rate_limited', attempts } : null)
+            const next = nextFrameOf(socket, write.key)
+            advance(socket, delay - 1)
+            expect(framesOf(socket, write.key), `before the wait ${attempts}`).toHaveLength(attempts)
+            advance(socket, 1)
+            await next
         }
-        expect(framesOf(socket, write.key)).toHaveLength(6)
+    })
+
+    it('another answer resets the count of rate_limited answers', async () => {
+        const { queue, socket, write } = await oneOnTheWire()
+        await refuseAndResend(socket, write.key, 'rate_limited', 1000)
+        await refuseAndResend(socket, write.key, 'rate_limited', 2000)
+        // A transient code is another answer: the rate count starts again (the transient count is 1).
+        await refuseAndResend(socket, write.key, 'storage', 1000)
         expect(stalledOf(queue)).toBeNull()
-        refuse(socket, framesOf(socket, write.key).at(-1) ?? {}, 'storage')
+        // Again from 1 s: one wait of 1000 ms gives the next frame.
+        await refuseAndResend(socket, write.key, 'rate_limited', 1000)
+        await refuseAndResend(socket, write.key, 'rate_limited', 2000)
         expect(stalledOf(queue)).toBeNull()
+        refuse(socket, framesOf(socket, write.key).at(-1) ?? {}, 'rate_limited')
+        expect(stalledOf(queue)).toEqual({ key: write.key, code: 'rate_limited', attempts: 3 })
     })
 
     it.each(['storage', 'rate_limited'])('an entry that waits while a later entry is applied ends as a refusal with its code (%s)', async (code) => {

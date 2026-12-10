@@ -27,7 +27,17 @@ import {
     shareKeyProbe,
 } from './key-subscriptions.ts'
 import { type Condition, toWire } from './wire.ts'
-import { answerKind, createQueue, isExpired, type QueueCore, type QueueEntry, STALLED_AFTER, transientDelay, type WriteQueue } from './queue.ts'
+import {
+    answerKind,
+    createQueue,
+    isExpired,
+    type QueueCore,
+    type QueueEntry,
+    RATE_RETRY_MAX_MS,
+    STALLED_AFTER,
+    transientDelay,
+    type WriteQueue,
+} from './queue.ts'
 import type { QueueStorage, StoredMutation } from './queue-storage.ts'
 
 /**
@@ -335,6 +345,8 @@ interface PendingWrite {
     transient: { code: string; attempts: number } | null
     // The code of the current wait of a held-back write (`rate_limited` or the transient code): an overtaken write ends with it.
     heldFor: string | null
+    // The `rate_limited` answers in a row to a queued write: its wait doubles with each, and it shows `stalled` from 3.
+    rateAnswers: number
     // Its wait after the refusal has passed: it goes out again as soon as no later write is on the wire.
     retryDue: boolean
     // Null for a write with a queue entry: the entry's stored text is the ops of each send.
@@ -788,9 +800,13 @@ export function connect(options: ConnectOptions): Connection {
     // Not an error for the app: the server did not run the write. It goes out again with its key, inside its wait limit;
     // a socket that closes meanwhile sends it after its ready. The later writes wait behind it, so that the server gets
     // the writes in the order of the app.
-    // `rate_limited` waits RATE_RETRY_MS and counts nothing. A transient code of a queued write (the server did not run
-    // the batch) counts an attempt and waits `transientDelay(attempts)`; from STALLED_AFTER attempts the status says
-    // `stalled`, so that the app can show "not saved yet" and offer `discard`.
+    // A write with no entry waits RATE_RETRY_MS (2a). A queued write counts the `rate_limited` answers in a row: it
+    // waits RATE_RETRY_MS, doubled for each answer, at most RATE_RETRY_MAX_MS, and from STALLED_AFTER in a row the
+    // status says `stalled` (a ruling: a server that never takes the write must not leave the app with no sign). A
+    // transient code of a queued write (the server did not run the batch) counts an attempt and waits
+    // `transientDelay(attempts)`; from STALLED_AFTER attempts the status says `stalled`, so that the app can show "not
+    // saved yet" and offer `discard`. A transient answer starts the count of `rate_limited` answers again (the other answers
+    // end the write).
     function holdBack(write: PendingWrite, code: string) {
         write.heldBack = true
         write.heldFor = code
@@ -801,11 +817,22 @@ export function connect(options: ConnectOptions): Connection {
                 resendRefusedWrites()
             }
         }
-        if (code === 'rate_limited' || write.entry === null) {
-            clearStalled(write)
+        if (write.entry === null) {
             afterRateRetry(due)
             return
         }
+        if (code === 'rate_limited') {
+            write.rateAnswers += 1
+            const answers = write.rateAnswers
+            if (answers >= STALLED_AFTER) {
+                core?.setStalled({ key: write.key, code, attempts: answers })
+            } else {
+                clearStalled(write)
+            }
+            afterDelay(due, Math.min(RATE_RETRY_MS * 2 ** (answers - 1), RATE_RETRY_MAX_MS))
+            return
+        }
+        write.rateAnswers = 0
         const attempts = (write.transient?.attempts ?? 0) + 1
         write.transient = { code, attempts }
         if (attempts >= STALLED_AFTER) {
@@ -870,6 +897,7 @@ export function connect(options: ConnectOptions): Connection {
             heldBack: false,
             transient: null,
             heldFor: null,
+            rateAnswers: 0,
             retryDue: false,
             ops,
             entry,

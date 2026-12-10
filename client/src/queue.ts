@@ -12,6 +12,8 @@ export const MAX_QUEUE_BYTES = 67_108_864
 export const EXPIRY_MARGIN_MS = 3_600_000
 export const TRANSIENT_RETRY_DELAYS_MS: readonly number[] = Object.freeze([1000, 2000, 5000, 10_000, 30_000, 60_000])
 export const STALLED_AFTER = 3
+/** The longest wait of a queued write after `rate_limited` answers in a row (the wait doubles from `RATE_RETRY_MS`). */
+export const RATE_RETRY_MAX_MS = 30_000
 export const TRANSIENT_CODES: ReadonlySet<string> = new Set(['storage', 'hook_timeout', 'server_busy', 'server_error'])
 
 /** The frame limit before the first `ready` (the core does not import connection.ts). */
