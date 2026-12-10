@@ -247,7 +247,7 @@ fn a_call_that_can_never_end_fails_at_once_while_another_call_waits() {
 fn the_log_budget_is_for_each_call() {
     // Each field of a log call is cut to 8 KiB: 50 calls of three fields are 1.2 MiB, past the budget of 1 MiB.
     let body = code(
-        "jobs.define('a', () => { const big = 'x'.repeat(64 << 10); for (let i = 0; i < 50; i++) log.info(big, big, big) })\n\
+        "jobs.define('a', () => { const big = 'x'.repeat(64 << 10); for (let i = 0; i < 50; i++) log.info(big, big, big); log.info('a', 'after the budget') })\n\
          jobs.define('b', () => { log.info('b', 'the line of b') })\n",
     );
     let events = collect_events();
@@ -259,6 +259,8 @@ fn the_log_budget_is_for_each_call() {
     let spent = events.named("log_budget_spent");
     assert_eq!(spent.len(), 1, "{spent:?}");
     assert_eq!(spent[0].level, tracing::Level::WARN);
+    let after = events.all().into_iter().filter(|event| event.field("message") == Some("after the budget")).count();
+    assert_eq!(after, 0, "a log call after the budget was spent was not dropped");
     driver.begin(&thread, 2, job(1));
     assert_eq!(driver.run(2), done("null"));
     let line_of_b = events

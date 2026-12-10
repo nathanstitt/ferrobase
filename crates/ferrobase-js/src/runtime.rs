@@ -783,6 +783,10 @@ impl State {
         let extra = field(extra)?;
         let size = context.len() + message.len() + extra.as_ref().map_or(0, String::len);
         let mut budget = self.budget.get();
+        // After the budget is spent, each later log call of the call is dropped, also a short one that would fit.
+        if budget.spent {
+            return Ok(());
+        }
         let logged = budget.logged.saturating_add(size);
         if logged > LOG_BUDGET_BYTES {
             if !budget.spent {
