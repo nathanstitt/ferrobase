@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { indexedDbQueue } from '../src/idb-queue.ts'
 import { memoryQueue } from '../src/memory-queue.ts'
 import type { NewEntry } from '../src/queue-storage.ts'
 import { faulty } from './faulty-storage.ts'
@@ -39,6 +40,16 @@ function track<T>(promise: Promise<T>): { promise: Promise<T>; settled: () => bo
 }
 
 const scope = { server: 'https://faulty.test', user: 'alice' }
+
+describe('the IndexedDB adapter outside a browser', () => {
+    it('the IndexedDB adapter loads with no browser global, and opens in memory mode with the notice queue_unavailable', async () => {
+        expect(typeof globalThis.indexedDB).toBe('undefined')
+        const store = await indexedDbQueue().open(scope, 'a')
+        expect({ mode: store.mode, notices: store.notices }).toEqual({ mode: 'memory', notices: [{ code: 'queue_unavailable', entries: 0 }] })
+        const n = await store.add(entry('k1'))
+        expect((await store.load()).entries.map((each) => [each.n, each.key])).toEqual([[n, 'k1']])
+    })
+})
 
 describe('the memory storage', () => {
     it('mode is memory, durable is null, and there is no notice', async () => {
