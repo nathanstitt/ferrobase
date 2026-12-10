@@ -408,6 +408,41 @@ jobs.define('ok', () => 'ok')
     assert_eq!(server.run("ok", "null"), Ok("\"ok\"".to_string()));
 }
 
+/// Races, item 5 (the M5 ruling): the answers of a call that queue in its thread's mailbox count against the memory
+/// limit of the call (16 MiB). The job sends a `get` and 20 `find`s of about 2 MB each, then holds its thread at a gate
+/// from the turn of the `get` on, so that the answers of the `find`s pile up in Rust. The last request, `wait:last`,
+/// comes after the 20 `find`s: when the pool has it, each `find` was served, or skipped once the call was over its limit
+/// (the caller serves an over call no more). The call ends `OutOfMemory`, and the next
+/// call works. Mutation: no count → the answers queue (about 40 MB), the job takes them after the gate, and ends `done`.
+#[test]
+fn answers_that_queue_for_a_call_count_against_its_memory_limit() {
+    let n0 = test_id("n0");
+    let server = server(&format!(
+        "jobs.define('pile', async () => {{
+    const first = db.get('notes/notes', '{n0}')
+    const many = []
+    for (let i = 0; i < 20; i++) many.push(db.find('notes/notes').then(() => null))
+    __test.wait('last')
+    await first
+    __test.block('g')
+    await Promise.all(many)
+    return 'done'
+}})
+jobs.define('ok', () => 'ok')
+"
+    ));
+    let big = "x".repeat(512 * 1024);
+    server.seed((0..4).map(|n| insert(note(&format!("n{n}"), "alice", false, &big))).collect());
+    let gate = server.pool.shared_gate_for_tests(0, "g");
+    let runtime = tokio_runtime();
+    let pile = server.job(&runtime, "pile", "null");
+    seen(&server.pool, "block:g");
+    seen(&server.pool, "wait:last");
+    gate.send(()).unwrap();
+    assert_eq!(within_guard(&pile, "the end of the job"), Err(CallError::OutOfMemory));
+    assert_eq!(server.run("ok", "null"), Ok("\"ok\"".to_string()));
+}
+
 /// Review M6: the guards of a `db.as(user)` write of a call on a shared thread end at the end of the call, not at their
 /// own limits on the real clock: the write runtime that they hold is free again soon after the call ended. The call
 /// limit is a small setting with a guard that never ends. Mutation: `guard` with no end of the call → the guard runs to

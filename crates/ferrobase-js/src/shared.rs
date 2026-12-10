@@ -848,6 +848,12 @@ impl Place {
                         started = true;
                         self.started();
                     }
+                    Some(CallEvent::Request { text, .. })
+                        if is_primitive(&text) && self.thread.runtime().as_ref().is_some_and(|runtime| runtime.call_over(id)) =>
+                    {
+                        // The answers of the call went over its memory limit (the M5 ruling): it ends `OutOfMemory`, and
+                        // no more of its requests is served.
+                    }
                     Some(CallEvent::Request { request, text }) if is_primitive(&text) => {
                         // The limit of the call also ends a request that waits (for a write runtime, the writer or a
                         // read). A record write that the writer has begun is the exception: no write commits after the

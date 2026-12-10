@@ -56,6 +56,8 @@ pub(crate) enum Fired {
     Load,
     /// The owner cut the call.
     Cut,
+    /// The answers of the call that wait in the mailbox went over its memory limit (the M5 ruling).
+    Memory,
     /// The owner is dropped.
     Stop,
 }
@@ -738,6 +740,7 @@ impl Engine {
         let fired = unit.take_fired();
         let end = match (fired, loaded) {
             (Some(Fired::Stop), _) => None,
+            (Some(Fired::Memory), _) => Some(CallEnd::OutOfMemory),
             (Some(Fired::Call | Fired::Cut), _) => Some(CallEnd::Timeout(TimeoutOf::Call)),
             (Some(Fired::Load | Fired::Turn), _) | (None, Err(LoadError::Timeout(_))) => Some(CallEnd::Timeout(TimeoutOf::Load)),
             (None, Err(LoadError::MemoryLimit { .. })) => Some(CallEnd::OutOfMemory),
@@ -898,6 +901,8 @@ impl Engine {
         if let Some(fired) = fired {
             let of = match fired {
                 Fired::Stop => return Flow::Stop,
+                // The answers of the call went over its memory limit while it ran (the M5 ruling).
+                Fired::Memory => return self.finish(id, CallEnd::OutOfMemory).await,
                 Fired::Turn => TimeoutOf::Turn,
                 Fired::Load => TimeoutOf::Load,
                 Fired::Call | Fired::Cut => TimeoutOf::Call,
@@ -966,6 +971,7 @@ impl Engine {
         let Some(mut call) = self.calls.remove(&id) else {
             return Flow::Go;
         };
+        self.control.forget_answers(id);
         let promise = call.promise.take();
         drop(promise);
         if let Some(unit) = call.unit.as_ref().or(self.write.as_ref()) {
@@ -1025,6 +1031,12 @@ impl Engine {
     /// The answer to a request: its promise is resolved in the runtime of its call, in a turn of the call. An answer
     /// for a call that ended, or for a request that is not open, is dropped.
     async fn answer(&mut self, id: u64, request: u64, text: String) -> Flow {
+        self.control.took_answer(id, text.len());
+        // The answers of the call went over its memory limit while they waited (the M5 ruling): it ends `OutOfMemory`,
+        // and its other answers are dropped.
+        if self.control.is_over(id) && self.calls.contains_key(&id) {
+            return self.finish(id, CallEnd::OutOfMemory).await;
+        }
         let Some(unit) = self.unit_of(id).filter(|_| self.calls.contains_key(&id)) else {
             return Flow::Go;
         };

@@ -63,6 +63,11 @@ impl Lease {
         result
     }
 
+    /// True when the answers of the call `id` went over its memory limit.
+    fn over(&self, id: u64) -> bool {
+        self.thread.upgrade().is_some_and(|thread| thread.lock().unwrap_or_else(PoisonError::into_inner).call_over(id))
+    }
+
     /// Serves one request of a hook: its text as a `TxRequest`, on `tx`; the reply as text. What the request may do
     /// comes from `scope`, the kind of the call that made it, not from the text (spec 8.6).
     fn serve(&mut self, text: &str, tx: &mut dyn TxServer, scope: &CallScope) -> String {
@@ -109,6 +114,10 @@ impl Lease {
             }
             match events.recv_timeout(rest) {
                 Ok(CallEvent::Started) => {}
+                Ok(CallEvent::Request { text, .. }) if is_primitive(&text) && self.over(id) => {
+                    // The answers of the call went over its memory limit (the M5 ruling): it ends `OutOfMemory`, and
+                    // no more of its requests is served.
+                }
                 Ok(CallEvent::Request { request, text }) => {
                     let reply = self.serve(&text, tx, scope);
                     // A thread that ended disconnects the events too: the next wait sees it.

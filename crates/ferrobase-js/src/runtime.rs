@@ -170,6 +170,9 @@ pub(crate) struct Control {
     pub(crate) kept: AtomicUsize,
     /// The loads of the bundle on the thread.
     pub(crate) loads: AtomicU64,
+    /// The memory limit of one call: the bytes of the answers that may wait for a call in the mailbox (the M5 ruling):
+    /// the limit of a call runtime on a shared thread, of the runtime on a write thread.
+    answer_limit: usize,
     state: Mutex<ControlState>,
 }
 
@@ -187,6 +190,10 @@ struct ControlState {
     /// The primitive requests that the JS of the turn that runs made: the call, the request and its text. They go to
     /// their callers at the end of the turn, when the engine knows that their call still lives (spec 7.3).
     outbox: Vec<(u64, u64, String)>,
+    /// The bytes of the answers that wait in the mailbox for each call.
+    queued: HashMap<u64, usize>,
+    /// The calls whose queued answers went over `answer_limit`: each ends `OutOfMemory`, and gets no more answers.
+    over: HashSet<u64>,
     /// The gates of `__test.block`.
     #[cfg(feature = "test-support")]
     gates: HashMap<String, Receiver<()>>,
@@ -196,14 +203,55 @@ struct ControlState {
 }
 
 impl Control {
-    fn new() -> Control {
+    fn new(answer_limit: usize) -> Control {
         Control {
             stop: AtomicBool::new(false),
             recreations: AtomicU64::new(0),
             kept: AtomicUsize::new(0),
             loads: AtomicU64::new(0),
+            answer_limit,
             state: Mutex::new(ControlState::default()),
         }
+    }
+
+    /// Counts an answer of `bytes` for the call `call` that goes to the mailbox. False when the call is over the limit
+    /// (now or before): the answer is not queued, and the call ends `OutOfMemory`.
+    fn queue_answer(&self, call: u64, bytes: usize) -> bool {
+        let mut state = self.state();
+        if state.over.contains(&call) {
+            return false;
+        }
+        let queued = state.queued.entry(call).or_default();
+        *queued = queued.saturating_add(bytes);
+        if *queued > self.answer_limit {
+            state.queued.remove(&call);
+            state.over.insert(call);
+            return false;
+        }
+        true
+    }
+
+    /// The thread took an answer of `bytes` of the call `call` from the mailbox.
+    pub(crate) fn took_answer(&self, call: u64, bytes: usize) {
+        let mut state = self.state();
+        if let Some(queued) = state.queued.get_mut(&call) {
+            *queued = queued.saturating_sub(bytes);
+            if *queued == 0 {
+                state.queued.remove(&call);
+            }
+        }
+    }
+
+    /// True when the answers of the call `call` went over the limit.
+    pub(crate) fn is_over(&self, call: u64) -> bool {
+        self.state().over.contains(&call)
+    }
+
+    /// Forgets the answer counts of a call that ended.
+    pub(crate) fn forget_answers(&self, call: u64) {
+        let mut state = self.state();
+        state.queued.remove(&call);
+        state.over.remove(&call);
     }
 
     /// The state. A panic of a thread that held the lock leaves it whole: each change is one statement.
@@ -261,7 +309,11 @@ impl Control {
             return Some(Fired::Stop);
         }
         let state = self.state();
-        state.running.is_some_and(|(call, _)| state.cut.contains(&call)).then_some(Fired::Cut)
+        let running = state.running.map(|(call, _)| call);
+        if running.is_some_and(|call| state.over.contains(&call)) {
+            return Some(Fired::Memory);
+        }
+        running.is_some_and(|call| state.cut.contains(&call)).then_some(Fired::Cut)
     }
 
     /// True when the stop flag is set.
@@ -410,7 +462,11 @@ impl RuntimeThread {
         #[cfg(feature = "test-support")]
         let (test_sender, test_ended) = std::sync::mpsc::channel::<()>();
         let settings = start.settings;
-        let control = Arc::new(Control::new());
+        let answer_limit = match start.kind {
+            RuntimeKind::Shared { call_memory_bytes, .. } => call_memory_bytes,
+            RuntimeKind::Write => settings.memory_bytes,
+        };
+        let control = Arc::new(Control::new(answer_limit));
         let thread_control = control.clone();
         // The events of server code go to the subscriber of the thread that starts the runtime.
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
@@ -470,11 +526,26 @@ impl RuntimeThread {
 
     /// The answer to a `CallEvent::Request`. An answer for a call that ended or was cut is dropped.
     ///
+    /// The answers that wait in the mailbox count against the memory limit of their call (the M5 ruling). An answer
+    /// that takes the call over the limit, and each later one, is not queued: the thread ends the call `OutOfMemory`
+    /// (at once when its JS runs, else at the next message of the call), and the caller stops serving it
+    /// (`call_over`).
+    ///
     /// # Errors
     ///
     /// The thread ended.
     pub fn answer(&self, call: u64, request: u64, text: String) -> Result<(), ThreadGone> {
-        self.message(Message::Answer { call, request, text })
+        if self.control.queue_answer(call, text.len()) {
+            self.message(Message::Answer { call, request, text })
+        } else {
+            self.message(Message::Answer { call, request, text: String::new() })
+        }
+    }
+
+    /// True when the answers of the call `call` went over its memory limit: the caller serves it no more.
+    #[must_use]
+    pub fn call_over(&self, call: u64) -> bool {
+        self.control.is_over(call)
     }
 
     /// Ends a call. When it waits: no JS of it runs after this. When it runs: the interrupt handler stops its JS.
