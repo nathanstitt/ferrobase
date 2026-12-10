@@ -804,6 +804,26 @@ async fn hello_error(client: &mut Client, user: &str) -> Value {
     client.next().await
 }
 
+/// Review M2 (spec 8.10): a read of `hello` (the user, then the sequence number) that a stop round of the WAL ceiling
+/// stopped gives `server_busy` with a fixed message, not `storage` with the text of the error. Mutation: the old
+/// mapping → the code is `storage` and the message holds "stopped this read".
+#[tokio::test]
+async fn a_hello_whose_read_a_stop_round_stopped_gets_server_busy_with_a_fixed_message() {
+    let server = serve().await;
+    for script in [&[true][..], &[false, true]] {
+        server.database.script_reads_for_tests(script);
+        let mut client = Client::connect_raw(server.port).await;
+        let error = hello_error(&mut client, &test_id("alice")).await;
+        assert_eq!(
+            (error["t"].as_str(), error["code"].as_str(), error["message"].as_str()),
+            (Some("error"), Some("server_busy"), Some("the server is busy; connect again")),
+            "{script:?}: {error}"
+        );
+    }
+    let mut client = Client::connect_raw(server.port).await;
+    assert_eq!(hello_error(&mut client, &test_id("alice")).await["t"], "ready");
+}
+
 #[tokio::test]
 async fn a_hello_from_an_unknown_user_gets_unknown_user_and_the_socket_closes() {
     let server = serve().await;

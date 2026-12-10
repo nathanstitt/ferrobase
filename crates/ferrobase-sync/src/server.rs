@@ -1466,21 +1466,57 @@ fn shown(id: &str) -> String {
 /// get `unknown_user`. The protocol test `a_sub_to_users_gives_the_row_of_the_caller_only_with_the_role`
 /// guards this. A row whose `role` is not text (the schema makes it
 /// `TEXT NOT NULL`) is a storage error.
-async fn find_user(database: &Arc<Database>, user_id: &UserId) -> Result<Option<User>, String> {
-    let users = CollectionName::parse("users").map_err(|failure| failure.to_string())?;
+async fn find_user(database: &Arc<Database>, user_id: &UserId) -> Result<Option<User>, HelloRead> {
+    let users = CollectionName::parse("users").map_err(|failure| HelloRead::Failed(failure.to_string()))?;
     if !database.schema().collections.contains_key(&users) {
         return Ok(None);
     }
     let (database, lookup) = (database.clone(), User { id: user_id.clone(), role: String::new() });
     let snapshot = match blocking(move || database.query(&lookup, &users, None)).await {
         Ok(Ok(snapshot)) => snapshot,
-        Ok(Err(failure)) => return Err(failure.to_string()),
-        Err(failure) => return Err(failure.to_string()),
+        Ok(Err(failure)) => return Err(HelloRead::of(&failure)),
+        Err(failure) => return Err(HelloRead::Failed(failure.to_string())),
     };
     let Some(mut row) = snapshot.rows.into_iter().next() else { return Ok(None) };
     match row.remove("role") {
         Some(Value::Text(role)) => Ok(Some(User { id: user_id.clone(), role })),
-        _ => Err("the users row of this user has no text role".to_string()),
+        _ => Err(HelloRead::Failed("the users row of this user has no text role".to_string())),
+    }
+}
+
+/// A read of `hello` (the user, the sequence number, the database id) that failed.
+enum HelloRead {
+    /// A stop round of the WAL ceiling stopped the read (spec 8.10): the client connects again.
+    Stopped,
+    /// Any other failure; the text is for the log only.
+    Failed(String),
+}
+
+/// The message of `server_busy` for a `hello` whose read a stop round stopped.
+const HELLO_BUSY_MESSAGE: &str = "the server is busy; connect again";
+/// The message of `storage` for a `hello` whose read failed; the detail is in the log.
+const HELLO_STORAGE_MESSAGE: &str = "the server could not read its data";
+
+impl HelloRead {
+    fn of(failure: &QueryError) -> HelloRead {
+        match failure {
+            QueryError::Stopped => HelloRead::Stopped,
+            other => HelloRead::Failed(other.to_string()),
+        }
+    }
+
+    /// The error frame for the client, with a fixed message; the detail goes to the log with `what`.
+    fn frame(self, what: &str) -> ServerMessage {
+        match self {
+            HelloRead::Stopped => {
+                tracing::warn!(read = what, "a stop round stopped a read of hello; the client gets server_busy");
+                error("server_busy", HELLO_BUSY_MESSAGE, None)
+            }
+            HelloRead::Failed(detail) => {
+                tracing::error!(read = what, error = %detail, "a read of hello failed");
+                error("storage", HELLO_STORAGE_MESSAGE, None)
+            }
+        }
     }
 }
 
@@ -1777,10 +1813,7 @@ impl Connection {
                 self.close_with = Some((CLOSE_UNKNOWN_USER, "unknown_user"));
                 return vec![error("unknown_user", format!("unknown user \"{}\"", shown(user_id.as_str())), None)];
             }
-            Err(message) => {
-                tracing::error!(error = %message, "cannot look up the user");
-                return vec![error("storage", message, None)];
-            }
+            Err(failure) => return vec![failure.frame("the user")],
         };
         let Some(user_slot) = self.hub.admit_user(&user.id) else {
             let max = self.hub.limits.max_connections_per_user;
@@ -1792,14 +1825,8 @@ impl Connection {
         let read = blocking(move || Ok::<_, QueryError>((database.seq()?, database.database_id()?))).await;
         let (seq, database_id) = match read {
             Ok(Ok(read)) => read,
-            Ok(Err(failure)) => {
-                tracing::error!(error = %failure, "cannot read the sequence number");
-                return vec![error("storage", failure.to_string(), None)];
-            }
-            Err(failure) => {
-                tracing::error!(error = %failure, "the sequence number task failed");
-                return vec![error("storage", failure.to_string(), None)];
-            }
+            Ok(Err(failure)) => return vec![HelloRead::of(&failure).frame("the sequence number")],
+            Err(failure) => return vec![HelloRead::Failed(failure.to_string()).frame("the sequence number")],
         };
         Span::current().record("user.id", user_id.as_str());
         let session = session_fingerprint(database_id, &schema_version, &user);

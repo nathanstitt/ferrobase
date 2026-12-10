@@ -144,6 +144,21 @@ fn check_reads_the_stored_row_not_the_record_of_the_caller() {
     }
 }
 
+/// Review M1 (spec 8.10): a check whose read a stop round of the WAL ceiling stopped is `server_busy`, not `storage`,
+/// so that the caller can send it again. Mutation: `check` maps each read error to `storage` → the code is `storage`.
+#[test]
+fn a_check_that_a_stop_round_stopped_is_server_busy() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    seed_notes(&db);
+    let record = row(&[("id", text(&test_id("n1")))]);
+    db.script_reads_for_tests(&[true]);
+    let stopped = db.check(&alice(), CheckOperation::Read, &notes(), &record, None).unwrap_err();
+    assert_eq!(stopped.code(), "server_busy", "{stopped}");
+    // The next check reads again.
+    assert!(db.check(&alice(), CheckOperation::Read, &notes(), &record, None).unwrap());
+}
+
 #[test]
 fn a_record_with_no_id_or_a_bad_id_is_invalid_row() {
     let dir = tempfile::tempdir().unwrap();

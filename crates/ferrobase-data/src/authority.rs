@@ -8,8 +8,8 @@ use rusqlite::Connection;
 
 use crate::{
     database::{
-        Database, WriteError, allow, check_field_writes, check_new_id, insert_changes, prepare_insert, prepare_update, read_row,
-        rule_passes, update_changes,
+        Database, QueryError, WriteError, allow, check_field_writes, check_new_id, insert_changes, prepare_insert, prepare_update,
+        read_row, rule_passes, update_changes,
     },
     names::{CollectionName, RowId},
     scalar::{Row, User, Value},
@@ -237,7 +237,8 @@ impl Database {
     /// # Errors
     ///
     /// An unknown collection, a record with no id or a bad id (not for `Create`), `set` with an `id`, or a
-    /// SQLite failure.
+    /// SQLite failure. A read that a stop round of the WAL ceiling stopped is `WriteError::Busy` (`server_busy`,
+    /// spec 8.10): the caller can send it again.
     pub fn check(
         &self,
         user: &User,
@@ -247,7 +248,17 @@ impl Database {
         set: Option<&Row>,
     ) -> Result<bool, WriteError> {
         let schema = self.schema();
-        let answer = self.with_reader(|conn| Ok(check_on(conn, schema, user, operation, collection, record, set)));
-        answer.map_err(|error| WriteError::Storage(error.to_string()))?
+        let answer = self.with_watched_reader(|conn, stopped| {
+            match check_on(conn, schema, user, operation, collection, record, set) {
+                // A statement that the round interrupted: the rules turn the SQLite error into `storage`.
+                Err(WriteError::Storage(_)) if stopped.load(std::sync::atomic::Ordering::SeqCst) => Err(QueryError::Stopped),
+                checked => Ok(checked),
+            }
+        });
+        match answer {
+            Ok(checked) => checked,
+            Err(QueryError::Stopped) => Err(WriteError::Busy),
+            Err(error) => Err(WriteError::Storage(error.to_string())),
+        }
     }
 }
