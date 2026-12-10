@@ -284,6 +284,12 @@ The fixture (`e2e/fixture-dev`): `app/_layout.tsx` is the layout of `tests/fixtu
 - [ ] **Step 3: Facts file and spec 22.** If false: record "Refuted"; no stop. Then Task 27 builds the refresh runtime as a second, small `Bundler` run at engine start (one entry: the preamble; output in memory at `assets/refresh.js`), `dev/html.rs` loads it with a `script type="module"` before the entry, and the entry has no preamble import. Write this into the facts file as the consequence.
 - [ ] **Step 4: Commit.** `git commit -m "Dev: fact U2, the refresh hook is in place before react-dom starts"`.
 
+**Corrections after Task 4 (as built; later tasks use these):**
+- U2 is Proved (macOS and Linux); the fallback is not necessary. U1's browser test passed on Linux in the same run.
+- The preamble of Task 3 did not set `window.__hookInjected`; Task 4 adds `window.__hookInjected = true;` after `injectIntoGlobalHook(window)`. It is a mark for the spike test only: Task 27's preamble does not keep it (Task 14 deletes the spike).
+- The page check of the browser test is `__rolldown_runtime__.refresh._getMountedRootCount() > 0`, not `__REACT_DEVTOOLS_GLOBAL_HOOK__.renderers.size > 0`. The hook that `react-refresh` 0.14.2 makes, when no DevTools are in the page, keeps nothing in `renderers` (its `inject` only returns the next id), so the size is 0 also in the correct order. The refresh runtime records a mounted root only for a renderer that its hook got.
+- The Rust test finds the preamble's call `.injectIntoGlobalHook(window);` as well as the first `injectIntoGlobalHook` (that text is first in `react-refresh`'s own code). The id of `react-dom/client` in the dev output is the path of the file relative to the output directory (it ends with `/node_modules/react-dom/client.js`).
+
 ### Task 5: Fact U5, the size of the first patch of a shared component
 
 **Files:**

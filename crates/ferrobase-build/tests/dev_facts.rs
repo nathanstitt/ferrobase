@@ -7,6 +7,8 @@
 //!
 //! U3: `dev_mode.lazy` works with the web plugin and One's route table: the entry holds no route code, and each
 //! route is a lazy compile for one client, judged by the same rules as the rest of the build.
+//!
+//! U2: with Fast Refresh, the preamble is the first import of the entry, before the code of `react-dom`.
 #[path = "support/generate_app.rs"]
 mod generate_app;
 
@@ -1152,5 +1154,39 @@ async fn u3_a_repeat_visit_of_an_unchanged_route_does_not_wait_for_the_rebuild()
     let third = chunk(dev.lazy(&id, "c3").await);
     assert_eq!(dev.lazy_waits(), 2, "a visit after a change waits");
     assert!(third.code.contains("U3_REVISITED"), "{}", third.code);
+    dev.close().await.unwrap();
+}
+
+/// The end of the module id that the dev output gives to `react-dom/client` (read in the output of the entry: the id is
+/// the path of the file, relative to the output directory).
+const REACT_DOM_CLIENT: &str = "/node_modules/react-dom/client.js\"";
+
+/// The call of the preamble. The text `injectIntoGlobalHook` occurs first in the code of `react-refresh` that the
+/// preamble imports, so the test finds the call itself.
+const PREAMBLE_CALL: &str = ".injectIntoGlobalHook(window);";
+
+/// Fact U2 (spec 22): in a build with Fast Refresh, the preamble puts the refresh runtime into React's global hook
+/// before the code of `react-dom` is registered: the first `injectIntoGlobalHook`, and the preamble's call of it, come
+/// before the registration of `react-dom/client` in the entry.
+#[tokio::test]
+async fn u2_the_preamble_is_the_first_import_of_the_entry() {
+    let app = App::new();
+    let (dev, first) = DevWeb::start(&app.root, DevOptions { fast_refresh: true, ..Default::default() }).await.unwrap();
+    let entry = text(output(&first), "assets/entry.js");
+    let mut offset = 0;
+    let mut react_dom = None;
+    for line in entry.split_inclusive('\n') {
+        if line.contains("registerModule(") && line.contains(REACT_DOM_CLIENT) {
+            react_dom = Some(offset);
+            break;
+        }
+        offset += line.len();
+    }
+    let registrations: Vec<&str> = entry.lines().filter(|line| line.contains("registerModule(")).collect();
+    let dom = react_dom.unwrap_or_else(|| panic!("no registration of {REACT_DOM_CLIENT} in the entry: {registrations:#?}"));
+    let hook = entry.find("injectIntoGlobalHook").expect("the entry has the refresh runtime");
+    let call = entry.find(PREAMBLE_CALL).expect("the entry has the preamble");
+    assert!(hook < dom, "injectIntoGlobalHook at {hook}, the registration of react-dom/client at {dom}");
+    assert!(call < dom, "the preamble's call at {call}, the registration of react-dom/client at {dom}");
     dev.close().await.unwrap();
 }

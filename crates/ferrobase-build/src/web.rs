@@ -732,9 +732,11 @@ const PREAMBLE: &str = "virtual:ferrobase-preamble";
 const PREAMBLE_RESOLVED: &str = "\0virtual:ferrobase-preamble";
 
 /// The text of the preamble: React's refresh runtime goes into React's global hook before `react-dom` starts, the two
-/// globals of the refresh transform are set, and the dev runtime gets the refresh runtime.
+/// globals of the refresh transform are set, and the dev runtime gets the refresh runtime. `window.__hookInjected` is
+/// the mark that the browser test of fact U2 reads.
 const PREAMBLE_CODE: &str = r#"import RefreshRuntime from "react-refresh/runtime";
 RefreshRuntime.injectIntoGlobalHook(window);
+window.__hookInjected = true;
 window.$RefreshSig$ = RefreshRuntime.createSignatureFunctionForTransform;
 window.$RefreshReg$ = (type, name) => globalThis.__rolldown_runtime__.refreshRegister(type, name);
 globalThis.__rolldown_runtime__.refresh = RefreshRuntime;

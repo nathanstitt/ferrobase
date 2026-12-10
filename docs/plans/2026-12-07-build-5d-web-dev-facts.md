@@ -57,7 +57,7 @@ Consequence (the corrections after Task 2 in the plan):
 
 ## U1: a hot update in a browser keeps the state of a component
 
-State: Proved (macOS, Chromium of Playwright). Linux: not run; the Linux machine did not answer.
+State: Proved (macOS and Linux, Chromium of Playwright; the Linux run was made in Task 4).
 
 Evidence: `e2e/spike/dev-spike.spec.ts`, `u1 a changed component keeps its state`, with the scratch server `crates/ferrobase/examples/dev_spike.rs` (release build) on a copy of `e2e/fixture-dev` and the example's `node_modules` (One 2.24.0, React 19.3.0, `react-refresh` 0.14.2):
 - the page clicks `inc` three times (`count:3`) and sets `window.__stay`;
@@ -73,3 +73,18 @@ How it works:
 - In this first runtime, `$RefreshReg$` and `$RefreshSig$` are no-ops from the start of Rolldown's runtime module until the preamble runs. A library module that runs before the preamble registers nothing, as spec 11 says for `node_modules`.
 
 Consequence: none. Stage 2 (Tasks 27 to 31) may start after U2 and U5.
+
+## U2: the preamble runs before react-dom starts
+
+State: Proved (macOS and Linux, Chromium of Playwright). In the same Linux run, the test of U1 passed too.
+
+Evidence:
+- `crates/ferrobase-build/tests/dev_facts.rs:1172`, `u2_the_preamble_is_the_first_import_of_the_entry`: in the entry of a build with `fast_refresh: true` (`tests/fixture-routes`), the first `injectIntoGlobalHook` and the preamble's call `.injectIntoGlobalHook(window);` come before the line `registerModule("…/node_modules/react-dom/client.js", …)`. The id of `react-dom/client` in the output is the path of the file, relative to the output directory. With the preamble import put last in the entry (a mutation, then removed), the test fails: `injectIntoGlobalHook at 3807973, the registration of react-dom/client at 2477247`.
+- `e2e/spike/dev-spike.spec.ts:90`, `u2 the hook exists before react-dom starts`, with the scratch server on `e2e/fixture-dev`: after the page shows `count:0`, `window.__hookInjected` is `true` (the preamble sets it after `injectIntoGlobalHook(window)`), and `__rolldown_runtime__.refresh._getMountedRootCount()` is more than 0. With the preamble import put last (the same mutation), the page still shows `count:0`, but the count is 0.
+
+Why the page check is the mounted-root count, not `__REACT_DEVTOOLS_GLOBAL_HOOK__.renderers.size`:
+- `react-dom` (React 19.3.0, development) calls `injectInternals` once, when its module starts. It gives its renderer to the hook (`hook.inject`) only when the hook exists at that time.
+- When no DevTools are in the page, `injectIntoGlobalHook` of `react-refresh` 0.14.2 makes the hook. Its `inject` only returns the next id and puts nothing into `renderers`, so `renderers.size` is 0 also when the order is correct (the first run of the test showed 0).
+- The refresh runtime wraps `inject` and keeps the helpers of each renderer that it got. It adds a root to its mounted roots at a commit only for a renderer with helpers. So a mounted root proves that `react-dom` found the hook when it started.
+
+Consequence: none. The fallback of spec 22 (a separate refresh script before the entry) is not necessary.

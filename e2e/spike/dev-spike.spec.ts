@@ -8,10 +8,14 @@ import { expect, test } from '@playwright/test'
 // Fact U1 of part 5d (docs/specs/2026-12-07-build-5d-web-dev-design.md, section 22): a hot update in a browser keeps
 // the state of a component, with One 2.24, React 19.3.0 and react-refresh 0.14.2. The scratch server of the spikes
 // serves the dev build of e2e/fixture-dev and sends each patch of the engine to the page.
+//
+// Fact U2: the preamble puts React's refresh runtime into the global hook before react-dom starts.
 
 declare global {
     interface Window {
         __stay?: number
+        __hookInjected?: boolean
+        __rolldown_runtime__: { refresh: { _getMountedRootCount(): number } }
     }
 }
 
@@ -78,6 +82,22 @@ test('u1 a changed component keeps its state', async ({ page }) => {
         expect(await applied).toEqual({ build: 2, result: 'refresh' })
         await expect(count).toHaveText('clicks:3')
         expect(await page.evaluate(() => window.__stay)).toBe(1)
+    } finally {
+        await stop(server)
+    }
+})
+
+test('u2 the hook exists before react-dom starts', async ({ page }) => {
+    test.setTimeout(300_000)
+    const server = await start(base + 10)
+    try {
+        await page.goto(server.url)
+        await expect(page.getByTestId('count')).toHaveText('count:0')
+        expect(await page.evaluate(() => window.__hookInjected)).toBe(true)
+        // react-dom gives its renderer to the hook (`inject`) only when the hook exists at the time that it starts. The
+        // refresh runtime counts a mounted root only for a renderer that its hook got. The hook that react-refresh
+        // 0.14.2 makes keeps no entry in `renderers`, so that map is no proof.
+        expect(await page.evaluate(() => window.__rolldown_runtime__.refresh._getMountedRootCount())).toBeGreaterThan(0)
     } finally {
         await stop(server)
     }
