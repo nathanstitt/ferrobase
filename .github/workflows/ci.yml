@@ -283,9 +283,11 @@ jobs:
             - uses: pnpm/action-setup@v4
               with:
                   version: 12
+            # Node 25 or later: node:sqlite (the tests of the SQL queue adapter) prints no ExperimentalWarning there
+            # (spec decision 32). A warning is removed at its source, not hidden.
             - uses: actions/setup-node@v4
               with:
-                  node-version: 22
+                  node-version: 25
             - run: pnpm install --frozen-lockfile
               working-directory: client
             - run: pnpm install --frozen-lockfile
@@ -329,9 +331,10 @@ jobs:
             - uses: pnpm/action-setup@v4
               with:
                   version: 12
+            # Node 25 or later, as in the job client (spec decision 32).
             - uses: actions/setup-node@v4
               with:
-                  node-version: 22
+                  node-version: 25
             - run: pnpm install --frozen-lockfile
               working-directory: client
             - run: pnpm install --frozen-lockfile
