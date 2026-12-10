@@ -15,9 +15,18 @@
 // follow-up: the order over socket closes and restarts (the overtaken rule, `heldFor`), and marks only at send (an
 // entry that waits is never refused as `unknown_outcome`).
 //
-// A failing seed writes its steps and frames to client/.vitest/queue-property-<seed>.txt. Each wait is an event: a
-// storage step, `whenIdle()`, a change of a query, a server's start; a hang fails at vitest's time-out with the name of
-// its wait (`at`).
+// A failing seed (also one that hangs) writes its history (each step with what it did) and every frame to
+// client/.vitest/queue-property-<seed>.txt. Each wait is an event: a storage step, `whenIdle()`, a change of a query, a
+// server's start; a hang fails at vitest's time-out with the name of its wait (`at`).
+//
+// Replay: `pnpm exec vitest run tests/queue-property.test.ts -t 'seed <seed>$'` runs that seed alone. Each
+// step draws the same count of random numbers in every state, so a seed gives the same choices in every run: which
+// client, which step, the id, the title, insert or update or delete, the stop of a client restart (k, mode), and the
+// outcome of a transient step (cut or die, aged or not). What depends on timing, and so can differ between two runs of
+// one seed: whether the client's collection holds a row when a write is chosen (insert or update; "no write" for a row
+// of the other user), which frames came before a step (answers, changes, a `ready` after a reconnect), whether the stop
+// of a client restart fires before the write's add ends (else `kill`), the reconnect delays, and the start of the
+// server after a restart. The log records what each step did, so two runs can be compared.
 
 import { createCollection, createLiveQueryCollection, inArray } from '@tanstack/db'
 import { mkdirSync, writeFileSync } from 'node:fs'
@@ -468,7 +477,8 @@ describe('the property of the offline queue against the real server', () => {
             const frames = clients.flatMap((client) =>
                 client.incarnations.flatMap((incarnation, number) => incarnation.gate.log.map((each) => `${client.user}#${number} ${each.direction} s${each.held.socket} ${JSON.stringify(each.held.frame)}`))
             )
-            writeFileSync(file, `${message}\n\nsteps:\n  ${steps.join('\n  ')}\n\nframes:\n${frames.join('\n')}\n`)
+            const replay = `seed ${seed}${options.newKeys === true ? ' (planted defect: new keys)' : ''}${design === 'wait' ? ' (first design)' : ''}; replay: pnpm exec vitest run tests/queue-property.test.ts -t 'seed ${seed}$'`
+            writeFileSync(file, `${message}\n\n${replay}\n\nhistory (each step and what it did):\n  ${steps.join('\n  ')}\n\nframes:\n${frames.join('\n')}\n`)
             return file
         }
         writeLog = log
@@ -527,6 +537,9 @@ describe('the property of the offline queue against the real server', () => {
          * aged `ready` (seeded) does not refuse it, while it refuses the later write, which went on the wire.
          */
         async function transientStep(client: Client): Promise<void> {
+            // Drawn first, always: the count of picks of a step must not depend on the state (see `replay` in the header).
+            const aged = pick() < 0.5
+            const dies = pick() >= 0.5
             if (!client.passing) {
                 steps.push(`${client.user}: no transient step (the gate holds)`)
                 return
@@ -564,13 +577,12 @@ describe('the property of the offline queue against the real server', () => {
             if (third !== null) await stored(client, third, ' behind a held-back one')
             const firstText = incarnation.watch.attempts[first.index] ?? ''
             const secondText = incarnation.watch.attempts[second.index] ?? ''
-            const aged = pick() < 0.5
             client.forced.push(firstText)
             if (aged) {
                 client.forced.push(secondText)
                 client.ageNextReady = true
             }
-            if (pick() < 0.5) {
+            if (!dies) {
                 steps.push(`${client.user}: transient answer, a later write on the wire; cut${aged ? '; the next ready is aged' : ''}`)
                 counts.overtakenByClose += 1
                 incarnation.gateOptions.holdWrites = false
