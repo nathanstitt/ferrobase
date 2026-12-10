@@ -124,24 +124,36 @@ log_dump() {
     python3 -I "$HERE/lib/assert-log.py" oslog-decode "$1.raw" "$1"
 }
 
-# log_wait_start <file>: a reader of the live device log (the app's [fixture…] lines and the runner's markers) into
-# <file>; sets LOG_WAIT_PID. `log stream` writes `Filtering the log data using …` when it starts to read (its column
-# header comes only with the first event); after that line the runner writes its marker `wait <nonce>`, and the
-# function returns when the reader has it (the reader is attached), or 1 when the reader ended first.
+# log_wait_start <file>: a reader of the live device log (the app's [fixture…] lines, the runner's markers, and the
+# line of launchd_sim for the end of the app's process) into <file>; sets LOG_WAIT_PID. `log stream` writes
+# `Filtering the log data using …` when it starts to read (its column header comes only with the first event); after
+# that line the runner writes its marker `wait <nonce>`, and the function returns when the reader has it (the reader
+# is attached), 1 when the reader ended first, or 4 when the hang guard ended a wait (`log stream` lost a line).
+# The reason is the last line of <file>.wait-err.
 LOG_WAIT_PID=
+LOG_WAIT_AFTER=0
 log_wait_start() {
     xcrun simctl spawn "$DEVICE" log stream --style compact \
-        --predicate 'eventMessage CONTAINS "[fixture" OR eventMessage BEGINSWITH "e2e-runner "' > "$1" 2> "$1.err" &
+        --predicate "eventMessage CONTAINS \"[fixture\" OR eventMessage BEGINSWITH \"e2e-runner \" OR (process == \"launchd_sim\" AND eventMessage CONTAINS \"UIKitApplication:${APP_ID}[\")" \
+        > "$1" 2> "$1.err" &
     LOG_WAIT_PID=$!
-    python3 -I "$HERE/lib/assert-log.py" wait "$1" 0 '^Filtering the log data ' "$LOG_WAIT_PID" > /dev/null 2> "$1.wait-err" \
-        || return 1
+    python3 -I "$HERE/lib/assert-log.py" wait "$1" 0 '^Filtering the log data ' "$LOG_WAIT_PID" "--guard=$HANG_GUARD" \
+        > /dev/null 2> "$1.wait-err" || return $?
     log_wait_attached "$1"
 }
 
-# log_wait_line <file> <regex> [<stop regex>]: returns when a line of the reader matches (lib/assert-log.py wait);
-# 1 when the reader ended first, 2 when a line matched the stop regex first.
+# log_wait_line <file> <regex> [<stop regex>]: returns when a line of the reader after the marker matches
+# (lib/assert-log.py wait); 1 when the reader ended first, 2 when a line matched the stop regex first, 4 when the
+# hang guard ended the wait.
 log_wait_line() {
-    python3 -I "$HERE/lib/assert-log.py" wait "$1" 0 "$2" "$LOG_WAIT_PID" ${3:+"$3"} > /dev/null 2> "$1.wait-err"
+    python3 -I "$HERE/lib/assert-log.py" wait "$1" "$LOG_WAIT_AFTER" "$2" "$LOG_WAIT_PID" ${3:+"$3"} "--guard=$HANG_GUARD" \
+        > /dev/null 2> "$1.wait-err"
+}
+
+# app_ended_pattern: the reader's line for the end of the process that app_launch started (launchd_sim writes
+# `[…UIKitApplication:<app id>[…] [<pid>]:] exited due to …` for a crash, a kill or an exit).
+app_ended_pattern() {
+    echo "UIKitApplication:${APP_ID//./\\.}\\[.*\\[${APP_LAUNCHED_PID:-unknown}\\]:\\] exited "
 }
 
 log_wait_stop() {
@@ -151,17 +163,24 @@ log_wait_stop() {
     LOG_WAIT_PID=
 }
 
-# log_wait_attached <file>: writes the marker `wait <nonce>` and waits until the reader has it.
+# log_wait_attached <file>: writes the marker `wait <nonce>`, waits until the reader has it, and keeps its line
+# number in LOG_WAIT_AFTER (a later wait reads only the lines after it). A marker that `log stream` loses ends with
+# the hang guard (exit 4; <file>.wait-err names the marker).
 log_wait_attached() {
     local marker
     marker="e2e-runner wait $(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
-    runner_log "${marker#e2e-runner }" > /dev/null || return 1
-    python3 -I "$HERE/lib/assert-log.py" wait "$1" 0 "$marker" "$LOG_WAIT_PID" > /dev/null 2> "$1.wait-err"
+    runner_log "${marker#e2e-runner }" > /dev/null || { echo "cannot write the marker $marker" > "$1.wait-err"; return 1; }
+    LOG_WAIT_AFTER=$(python3 -I "$HERE/lib/assert-log.py" wait "$1" 0 "$marker" "$LOG_WAIT_PID" "--guard=$HANG_GUARD" \
+        2> "$1.wait-err")
 }
 
-# app_launch: starts the app with no link and does not wait (its URL file stays).
+# app_launch: starts the app with no link and does not wait (its URL file stays); keeps the process id that simctl
+# prints (`<app id>: <pid>`) in APP_LAUNCHED_PID.
+APP_LAUNCHED_PID=
 app_launch() {
-    xcrun simctl launch "$DEVICE" "$APP_ID" > /dev/null
+    local out
+    out=$(xcrun simctl launch "$DEVICE" "$APP_ID") || return 1
+    APP_LAUNCHED_PID=${out##*: }
 }
 
 # marker_time <dump file> <marker>: the store's own time of the marker line, to the second.

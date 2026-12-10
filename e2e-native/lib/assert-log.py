@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """assert-log.py — the app log checks of e2e-native/run.sh (port of spike/tools/q6-assert.py).
 
-  assert-log.py wait <file> <after line> <regex> <pid> [<stop regex>]
+  assert-log.py wait <file> <after line> <regex> <pid> [<stop regex>] [--guard=<seconds>]
       Waits until a line after line number <after line> (counted from 1) of a file that a process <pid> writes
       matches <regex>, and prints its line number (exit 0). The wait is on events (kqueue: the file grows, the
-      process ends), with no time limit; exit 1 when the process ends first, exit 2 when a line matches the stop
-      regex first. (The emulator's boot line; the hang line of the OTA spike.)
+      process ends); exit 1 when the process ends first, exit 2 when a line matches the stop regex first. With no
+      guard there is no time limit. --guard is a hang guard for a wait on a reader that can lose a line (the live
+      device log): exit 4, with the regex that no line matched, when no event gave a result in that time. It is
+      not a time limit of a check. (The emulator's boot line; the hang line of the OTA spike.)
   assert-log.py window <dump file> <previous marker> <end marker> <out file>
       Cuts a step's window from a read of the device log: the app messages after the last line that contains the
       previous marker, up to the first line after it that contains the end marker (both as fixed text). Exit 6 when
@@ -48,6 +50,7 @@ import os
 import re
 import select
 import sys
+import time
 
 TAG = re.compile(r'(\[fixture[a-z-]*\] |Q6 )')
 
@@ -62,15 +65,22 @@ def read_lines(path):
         return handle.read().split('\n')[:-1]  # the last part has no line feed yet
 
 
-def wait_for(path, pids, test):
+class HangGuard(Exception):
+    """The hang guard of `wait` ended the wait: no event gave a result in its time."""
+
+
+def wait_for(path, pids, test, guard=None):
     """Calls test(lines) at each change of the file until it gives a result. Returns (result, None), or
-    (None, pid) when one of the processes `pids` ends first (the file is read one more time then)."""
+    (None, pid) when one of the processes `pids` ends first (the file is read one more time then). With `guard`
+    (seconds), raises HangGuard when neither comes in that time: a guard against a hang, not a time limit of a
+    check (the caller's failure names the event that did not come)."""
     queue = select.kqueue()
     fd = os.open(path, os.O_RDONLY)
     try:
         queue.control([select.kevent(fd, select.KQ_FILTER_VNODE, select.KQ_EV_ADD | select.KQ_EV_CLEAR,
                                      select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND)], 0)
         ended = None
+        deadline = None if guard is None else time.monotonic() + guard
         for pid in pids:
             try:
                 queue.control([select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
@@ -83,8 +93,17 @@ def wait_for(path, pids, test):
                 return result, None
             if ended is not None:
                 return None, ended
-            # Blocks until the file grows or a process ends; no time limit.
-            for event in queue.control(None, 4):
+            # Blocks until the file grows or a process ends; with a guard, at most until the guard's end.
+            if guard is None:
+                events = queue.control(None, 4)
+            else:
+                left = deadline - time.monotonic()
+                events = queue.control(None, 4, left) if left > 0 else []
+                if not events:
+                    if test(read_lines(path)) is None:
+                        raise HangGuard()
+                    continue
+            for event in events:
                 if event.filter == select.KQ_FILTER_PROC:
                     ended = event.ident
     finally:
@@ -96,7 +115,11 @@ def wait_for(path, pids, test):
 WAIT_STOPPED = 2
 
 
-def cmd_wait(path, after, pattern, pid, stop=None):
+# The exit of `wait` when its hang guard ended it.
+WAIT_GUARD = 4
+
+
+def cmd_wait(path, after, pattern, pid, stop=None, guard=None):
     after = int(after)
     regex = re.compile(pattern)
     stop_regex = re.compile(stop) if stop else None
@@ -109,7 +132,12 @@ def cmd_wait(path, after, pattern, pid, stop=None):
                 return ('stopped', lines[n - 1])
         return None
 
-    found, _ = wait_for(path, [int(pid)], test)
+    try:
+        found, _ = wait_for(path, [int(pid)], test, guard)
+    except HangGuard:
+        print(f'hang guard: no line matched /{pattern}/ in {guard:g} s, and the process {pid} still runs',
+              file=sys.stderr)
+        sys.exit(WAIT_GUARD)
     if found is None:
         print(f'the process {pid} ended before a line matched /{pattern}/', file=sys.stderr)
         sys.exit(1)
@@ -310,7 +338,8 @@ CHECK_FAILED = 3
 def main():
     command, *args = sys.argv[1:]
     if command == 'wait':
-        cmd_wait(*args)
+        guards = [float(a[len('--guard='):]) for a in args if a.startswith('--guard=')]
+        cmd_wait(*[a for a in args if not a.startswith('--guard=')], guard=guards[-1] if guards else None)
     elif command == 'window':
         cmd_window(*args)
     elif command == 'check':

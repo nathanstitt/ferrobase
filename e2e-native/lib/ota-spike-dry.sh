@@ -90,6 +90,7 @@ log_wait_start() { :; }
 log_wait_stop() { :; }
 # No device log: a wait for a line of the device ends at once as "the reader ended".
 log_wait_line() { echo "dry run: no device log" > "$1.wait-err"; return 1; }
+app_ended_pattern() { echo 'dry run: no app process'; }
 log_dump() { cp "$DRY_LOG" "$1"; }
 
 runner_log() {

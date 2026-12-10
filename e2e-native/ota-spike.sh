@@ -102,6 +102,10 @@ SERVER_PID=
 SERVER_LINES=0
 AUX_PID=
 NONCE=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+# The hang guard (seconds) of a wait on the live device log (lib/<platform>.sh log_wait_*): such a reader can lose a
+# line, and then no event would end the wait. It is not a time limit of a check: each wait ends on its event, and a
+# wait that the guard ends is a failed check that names the line that did not come.
+HANG_GUARD=120
 
 # shellcheck source=lib/ios.sh
 source "$HERE/lib/$PLATFORM.sh"
@@ -539,14 +543,21 @@ n3_killed() {
     publish_step "$H_DIR" H || return 0
     app_stop > /dev/null 2>&1 || true
     local wait_log="$RUN/steps/n3-killed.wait.log" status=0
-    log_wait_start "$wait_log" || { step_record FAIL "the reader of the live device log did not start"; return 0; }
+    if ! log_wait_start "$wait_log"; then
+        step_record FAIL "the reader of the live device log did not start: $(tail -1 "$wait_log.wait-err")"
+        log_wait_stop
+        return 0
+    fi
     app_launch || { step_record FAIL "the app did not start"; log_wait_stop; return 0; }
-    # The flow of A ends (no reload) or the app fails: then H never hangs, and the wait ends with a failure.
-    log_wait_line "$wait_log" '^.*\[fixture\] hang$' '\[fixture-ota\] end$|FATAL' || status=$?
+    # The flow of A ends (no reload), the app fails, or the app's process ends with no line of its own (a crash of
+    # H): then H never hangs, and the wait ends on that line of the device with a failure.
+    log_wait_line "$wait_log" '^.*\[fixture\] hang$' "\\[fixture-ota\\] end\$|FATAL|$(app_ended_pattern)" || status=$?
     case "$status" in
         0) ;;
         1) step_record FAIL "the reader of the device log ended before the line [fixture] hang" ;;
-        *) step_record FAIL "the line [fixture] hang did not come: $(tail -1 "$wait_log.wait-err")" ;;
+        2) step_record FAIL "the line [fixture] hang did not come: the flow or the app's process ended first: $(tail -1 "$wait_log.wait-err")" ;;
+        4) step_record FAIL "the line [fixture] hang did not come, and no end of the app's process either: $(tail -1 "$wait_log.wait-err")" ;;
+        *) step_record FAIL "the wait for the line [fixture] hang failed (exit $status): $(tail -1 "$wait_log.wait-err")" ;;
     esac
     app_stop > /dev/null 2>&1 || true
     log_wait_stop

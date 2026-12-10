@@ -21,6 +21,7 @@ import http.client
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -639,6 +640,102 @@ class AssertLogChecks(unittest.TestCase):
             self.assertEqual((result.returncode, result.stdout), (0, '1\n'))
         finally:
             sleeper.communicate(b'\n')
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The waits on the live device log (lib/ios.sh and lib/android.sh, used by the step N3 killed). Each wait ends on an
+# event: a line of the device, the end of the reader, or else the hang guard, which names what did not come. The
+# reader is a process that runs on (a stand-in for `log stream` or `adb logcat`); the file is what it wrote.
+
+IOS_APP_EXIT = ('2026-12-09 18:47:05.079 Df launchd_sim[54226:262bb67] [user/501/UIKitApplication:org.ferrobase.e2e.'
+                'fixture[3e72][rb-legacy] [{pid}]:] exited due to SIGSEGV | sent by exc handler[{pid}], ran for 780ms')
+ANDROID_APP_EXIT = 'I/ActivityManager(  612): Process org.ferrobase.e2e.fixture (pid {pid}) has died: fg  TOP'
+# The stop pattern of the hang wait of ota-spike.sh (n3_killed), with the platform's end of the app's process.
+HANG = r'^.*\[fixture\] hang$'
+HANG_STOP = r'\[fixture-ota\] end$|FATAL|'
+q = shlex.quote
+
+
+class LiveLogWaits(unittest.TestCase):
+    def setUp(self):
+        self.work = tempfile.mkdtemp(prefix='ota-live-')
+        # The reader of the live log: a process that runs until the test ends it.
+        self.reader = subprocess.Popen(['/bin/sh', '-c', 'read line'], stdin=subprocess.PIPE)
+
+    def tearDown(self):
+        self.reader.communicate(b'\n')
+        shutil.rmtree(self.work)
+
+    def write(self, name, lines):
+        path = os.path.join(self.work, name)
+        with open(path, 'w', encoding='utf-8') as handle:
+            handle.writelines(line + '\n' for line in lines)
+        return path
+
+    def lib(self, platform, script):
+        """Runs <script> in bash after lib/<platform>.sh, with the reader's pid in READER and a guard of 1 s. The
+        script replaces each device function that it calls; xcrun and adb are not called."""
+        prelude = (f'HERE={q(E2E)}; APP_ID=org.ferrobase.e2e.fixture; HANG_GUARD=1; READER={self.reader.pid}\n'
+                   f'source {q(os.path.join(HERE, platform + ".sh"))}\n')
+        result = subprocess.run(['/bin/bash', '-c', prelude + script], capture_output=True, text=True, cwd=self.work)
+        self.assertEqual(result.stderr, '')
+        return result.stdout
+
+    def test_the_guard_ends_a_wait_that_has_no_event(self):
+        path = self.write('live.log', ['Filtering the log data using "composedMessage CONTAINS ..."'])
+        result = subprocess.run([sys.executable, '-I', ASSERT_LOG, 'wait', path, '0', 'e2e-runner wait 0a1b',
+                                 str(self.reader.pid), '--guard=1'], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertIn('hang guard', result.stderr)
+        self.assertIn('/e2e-runner wait 0a1b/', result.stderr)
+        # A line that comes ends the wait before the guard.
+        path = self.write('live2.log', ['x', 'e2e-runner wait 0a1b'])
+        result = subprocess.run([sys.executable, '-I', ASSERT_LOG, 'wait', path, '0', 'e2e-runner wait 0a1b',
+                                 str(self.reader.pid), '--guard=1'], capture_output=True, text=True)
+        self.assertEqual((result.returncode, result.stdout), (0, '2\n'))
+
+    def test_an_ios_reader_that_loses_its_marker_fails_and_names_it(self):
+        # The device takes the marker, but the stream never writes it: the attach fails with the marker's name.
+        out = self.lib('ios', 'f=live.log; echo "Filtering the log data using x" > "$f"; LOG_WAIT_PID=$READER\n'
+                              'runner_log() { :; }\n'
+                              'status=0; log_wait_attached "$f" || status=$?; echo "status=$status"; cat "$f.wait-err"\n')
+        self.assertRegex(out, r'^status=4\nhang guard: no line matched /e2e-runner wait [0-9a-f]{8}/ in 1 s')
+
+    def test_the_end_of_the_app_ends_the_hang_wait_on_ios(self):
+        # H ends with no line of its own (a crash): the line of launchd_sim for the launched pid ends the wait. The
+        # end of another process of the app (an earlier start) and the lines before the marker do not.
+        out = self.lib('ios', f'''
+xcrun() {{ echo "org.ferrobase.e2e.fixture: 12357"; }}
+app_launch
+f=live.log
+printf '%s\\n' {q(IOS_APP_EXIT.format(pid=12000))} 'e2e-runner wait 0a1b0a1b' {q(IOS_APP_EXIT.format(pid=12001))} \\
+    {q(IOS_APP_EXIT.format(pid=12357))} > "$f"
+LOG_WAIT_PID=$READER; LOG_WAIT_AFTER=2
+status=0; log_wait_line "$f" {q(HANG)} {q(HANG_STOP)}"$(app_ended_pattern)" || status=$?
+echo "pid=$APP_LAUNCHED_PID status=$status"; cat "$f.wait-err"
+''')
+        self.assertRegex(out, r'^pid=12357 status=2\na line matched the stop pattern .*\[12357\]:\] exited due to SIGSEGV')
+
+    def test_the_end_of_the_app_ends_the_hang_wait_on_android(self):
+        out = self.lib('android', f'''
+f=live.log
+printf '%s\\n' 'I/ReactNativeJS( 4242): e2e-runner wait 0a1b0a1b' {q(ANDROID_APP_EXIT.format(pid=4242))} > "$f"
+LOG_WAIT_PID=$READER; LOG_WAIT_AFTER=1
+status=0; log_wait_line "$f" {q(HANG)} {q(HANG_STOP)}"$(app_ended_pattern)" || status=$?
+echo "status=$status"; cat "$f.wait-err"
+''')
+        self.assertRegex(out, r'^status=2\na line matched the stop pattern .*\(pid 4242\) has died')
+
+    def test_the_hang_line_ends_the_wait_before_the_end_of_the_app(self):
+        out = self.lib('android', f'''
+f=live.log
+printf '%s\\n' 'I/ReactNativeJS( 4242): e2e-runner wait 0a1b0a1b' 'E/ReactNativeJS( 4242): [fixture] hang' \\
+    {q(ANDROID_APP_EXIT.format(pid=4242))} > "$f"
+LOG_WAIT_PID=$READER; LOG_WAIT_AFTER=1
+status=0; log_wait_line "$f" {q(HANG)} {q(HANG_STOP)}"$(app_ended_pattern)" || status=$?
+echo "status=$status"
+''')
+        self.assertEqual(out, 'status=0\n')
 
 
 # ---------------------------------------------------------------------------------------------------------------

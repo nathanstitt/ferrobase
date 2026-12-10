@@ -169,9 +169,16 @@ log_wait_start() {
 }
 
 # log_wait_line <file> <regex> [<stop regex>]: returns when a line of the reader after the marker matches
-# (lib/assert-log.py wait); 1 when the reader ended first, 2 when a line matched the stop regex first.
+# (lib/assert-log.py wait); 1 when the reader ended first, 2 when a line matched the stop regex first, 4 when the
+# hang guard ended the wait.
 log_wait_line() {
-    python3 -I "$HERE/lib/assert-log.py" wait "$1" "$LOG_WAIT_AFTER" "$2" "$LOG_WAIT_PID" ${3:+"$3"} > /dev/null 2> "$1.wait-err"
+    python3 -I "$HERE/lib/assert-log.py" wait "$1" "$LOG_WAIT_AFTER" "$2" "$LOG_WAIT_PID" ${3:+"$3"} "--guard=$HANG_GUARD" \
+        > /dev/null 2> "$1.wait-err"
+}
+
+# app_ended_pattern: the reader's line for the end of the app's process (ActivityManager), or a Java crash.
+app_ended_pattern() {
+    echo "$APP_END_PATTERN"
 }
 
 log_wait_stop() {
@@ -186,8 +193,9 @@ log_wait_stop() {
 log_wait_attached() {
     local marker
     marker="e2e-runner wait $(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
-    runner_log "${marker#e2e-runner }" > /dev/null || return 1
-    LOG_WAIT_AFTER=$(python3 -I "$HERE/lib/assert-log.py" wait "$1" 0 "$marker" "$LOG_WAIT_PID" 2> "$1.wait-err") || return 1
+    runner_log "${marker#e2e-runner }" > /dev/null || { echo "cannot write the marker $marker" > "$1.wait-err"; return 1; }
+    LOG_WAIT_AFTER=$(python3 -I "$HERE/lib/assert-log.py" wait "$1" 0 "$marker" "$LOG_WAIT_PID" "--guard=$HANG_GUARD" \
+        2> "$1.wait-err")
 }
 
 # app_launch: starts the app with no link and does not wait (its URL file stays).
