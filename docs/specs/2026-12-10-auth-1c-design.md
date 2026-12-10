@@ -1252,7 +1252,7 @@ An HTTP request with the access token of an ended session is refused at once thr
 
 R-f to R-i came after Task 1 found three facts false (the facts file, B5, B7, B17) and a hole in the guard (B20).
 
-One reading of R-c is open (question for the owner): R-c says that a `users` commit that changes `role`, `disabled` or `superuser` "ends the sessions". This spec gives each change the effect of section 29a: `disabled` ends the sessions; `superuser` false ends impersonation; a change of `role` keeps the sessions and closes the sockets with 4004 (D12). If the owner wants a role change by server code to end the sessions too, sections 9.4 and 29a change.
+**The reading of R-c is decided (the owner, 2026-12-10; decision P11 of the plan).** A change of `role` by each path, server code included, keeps the sessions and closes the sockets with 4004 (D12). Only `disabled` true, a delete, and the removal of `superuser` end sessions, each as section 29a says: `disabled` and a delete end the sessions of the user; the removal of `superuser` ends the impersonation sessions that the user started. Re-enabling a user and granting `superuser` have no effect in section 29a, so they write no row to `_auth_changes`: its four kinds are `role`, `disabled`, `superuser_removed` and `deleted`.
 
 ### 30.4 The questions of the first draft
 
