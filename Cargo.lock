@@ -980,6 +980,7 @@ dependencies = [
  "getrandom 0.3.4",
  "libc",
  "lightningcss",
+ "nix",
  "oxc",
  "oxc_resolver",
  "oxc_sourcemap",

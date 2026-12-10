@@ -65,6 +65,10 @@ oxc_sourcemap.workspace = true
 # cache: they differ between systems, and std gives no kind for them (version of Cargo.lock).
 libc = "=0.2.191"
 
+# `F_GETPATH`: the path of an open file (`sources::read_with_target`), as a safe call. The version of `ferrobase`'s.
+[target.'cfg(target_os = "macos")'.dependencies]
+nix = { version = "=0.30.1", default-features = false, features = ["fs"] }
+
 [dev-dependencies]
 ferrobase-build = { path = ".", features = ["test-support"] }
 oxc = { workspace = true, features = ["semantic", "transformer", "codegen"] }

@@ -390,7 +390,8 @@ pub(crate) fn scan_entry(
 ) -> Result<EntryScan, BuildError> {
     let file = display(app, entry);
     let fail = |reason: String| BuildError::Tailwind { file: file.clone(), reason };
-    let css = std::fs::read_to_string(entry).map_err(io("read", entry))?;
+    // The target of the entry comes from the file that was read (a link of the entry can change during the scan).
+    let (css, canonical) = crate::sources::read_with_target(entry).map_err(io("read", entry))?;
     crate::css::check_no_marks(&css).map_err(fail)?;
     let stylesheets = Stylesheets::new(app, overlay, marks, settings.version);
     let compiler = stylesheets.compile(&css, entry.parent().unwrap_or(app)).map_err(fail)?;
@@ -413,7 +414,6 @@ pub(crate) fn scan_entry(
     candidates.sort();
     candidates.dedup();
     let mut inputs = stylesheets.inputs();
-    let canonical = entry.canonicalize().unwrap_or_else(|_| entry.to_path_buf());
     inputs.insert(canonical.clone(), (canonical.clone(), css.as_bytes().to_vec()));
     inputs.insert(entry.to_path_buf(), (canonical, css.into_bytes()));
     Ok(EntryScan { candidates, scan_dirs, inputs, compiler })
