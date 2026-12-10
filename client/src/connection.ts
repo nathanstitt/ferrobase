@@ -12,6 +12,7 @@ import {
     parseServerMessage,
     type Row,
     type Scalar,
+    type SearchSpec,
     type ServerMessage,
     type UntilValue,
     type WriteOp,
@@ -34,12 +35,34 @@ import { type Condition, toWire } from './wire.ts'
  * from it at the first snapshot. `expand` (1 to 16 paths) asks for the related rows of each path (2b spec
  * sections 8 and 10): the answers and the changes carry `expanded`. Leave `expand` out for none. A key
  * subscription is not made with this query: see {@link Connection.subscribeKeys}.
+ *
+ * `search` (protocol 6, 1d spec section 8.1) is a full-text search, joined to `where` with "and". A query with it needs
+ * `orderBy` and `limit` and has no `expand` (`subscribe` throws `invalid_search` otherwise). Every `sub` of it, also after
+ * a reconnect, sends the `limit`, never `until` or `since`: the server answers each with a `snapshot` (1d spec 10.3).
  */
 export interface SubscriptionQuery {
     where: Expr | null
     orderBy?: OrderTerm[]
     limit?: number
     expand?: string[]
+    search?: SearchSpec
+}
+
+/**
+ * Why a query with `search` cannot be sent (the message of `invalid_search`, as the server words it), or null. A query
+ * with no search is never refused here.
+ */
+function searchError(query: SubscriptionQuery): string | null {
+    if (query.search === undefined) {
+        return null
+    }
+    if (query.expand !== undefined && query.expand.length > 0) {
+        return 'invalid search: a sub with search has no expand'
+    }
+    if (query.orderBy === undefined || query.limit === undefined) {
+        return 'invalid search: a sub with search needs orderBy and limit'
+    }
+    return null
 }
 
 export { KEY_ADD_CHUNK, MAX_KEY_SET_BYTES, MAX_KEY_VALUES, STORAGE_RETRY_ATTEMPTS } from './key-subscriptions.ts'
@@ -643,8 +666,13 @@ export function connect(options: ConnectOptions): Connection {
     // On a resumed socket, a subscription with a known number adds `since` (spec section 8). An absent
     // field is left out: the server refuses an explicit null.
     function subMessage(wireId: string, sub: Subscription): ClientMessage {
-        const { orderBy, limit, expand } = sub.query
+        const { orderBy, limit, expand, search } = sub.query
         const message: ClientMessage & { t: 'sub' } = { t: 'sub', id: wireId, collection: sub.collection, where: sub.where }
+        // A search keeps its `limit` and has no `since`: the server refuses `until` beside it, and answers it with a
+        // snapshot only (1d spec 10.3). `subscribe` made sure that it has `orderBy` and `limit`.
+        if (search !== undefined) {
+            return { ...message, search, orderBy, limit }
+        }
         if (orderBy !== undefined) {
             message.orderBy = orderBy
             if (sub.end === null) {
@@ -1562,6 +1590,10 @@ export function connect(options: ConnectOptions): Connection {
             }
         },
         subscribe: entered((collection, query, handlers) => {
+            const searchShape = searchError(query)
+            if (searchShape !== null) {
+                throw new FerrobaseError('invalid_search', searchShape)
+            }
             // Closed for good (by the server's refusal, or by the app): no socket will ever carry it. It fails at
             // once (after the call returns, see `failLater`), as a write does, so that a load does not wait for ever.
             const written = writeWhere(query.where)
