@@ -856,7 +856,10 @@ fn table_of(difference: &Difference) -> &str {
         | Difference::CheckMissing { table, .. }
         | Difference::CheckExtra { table, .. }
         | Difference::IndexMissing { table, .. }
-        | Difference::IndexExtra { table, .. } => table,
+        | Difference::IndexExtra { table, .. }
+        | Difference::SearchMissing { table, .. }
+        | Difference::SearchExtra { table, .. }
+        | Difference::SearchChanged { table, .. } => table,
         Difference::ObjectExtra { object } | Difference::ObjectMissing { object } => &object.table,
     }
 }

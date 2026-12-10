@@ -25,7 +25,7 @@ pub mod sql;
 pub use compare::{ColumnChange, Difference, compare};
 pub use ddl::{
     DOC_COLUMN, DdlError, SEQ_COLUMN, addable_in_place, column_definition, create_from_shape, create_statements, index_name,
-    index_statement, seq_index_name, wanted_shape,
+    index_statement, search_statements, seq_index_name, wanted_shape,
 };
 pub use decisions::{Alternative, Decisions, FlagError, Needed, Path};
 pub use file::{FORMAT, FileError, ParsedMigration, parse, render};
@@ -35,4 +35,4 @@ pub use run::{
     Applied, AppliedStatus, MigrationFile, Mismatch, PackageMigrations, PackageStatus, RunError, ShapeCheckError, ShapeMismatch, Violation,
     check_shape, checksum, down, run_statements, status, up,
 };
-pub use shape::{Check, Clause, Column, ConstraintKind, IndexShape, ObjectKind, Reference, SchemaObject, Shape, Table};
+pub use shape::{Check, Clause, Column, ConstraintKind, IndexShape, ObjectKind, Reference, SchemaObject, SearchObject, Shape, Table};

@@ -264,6 +264,16 @@ pub(crate) fn schema_field<'s>(schema: &'s Schema, table: &str, field: &str) -> 
     collection_of(schema, table)?.fields.get(field)
 }
 
+/// The statements of the search index of a table of the schema: empty for a collection with no `search`.
+///
+/// # Errors
+///
+/// No collection with that table.
+pub fn search_statements(schema: &Schema, table: &str) -> Result<Vec<String>, DdlError> {
+    let collection = collection_of(schema, table).ok_or_else(|| DdlError::NoTable { table: table.to_string() })?;
+    Ok(collection.search.as_ref().map(|index| ferrobase_data::engine().objects(table, index).create).unwrap_or_default())
+}
+
 /// The canonical DDL of one table: `CREATE TABLE ... STRICT;`, then its indexes in schema order, then
 /// the index on [`SEQ_COLUMN`].
 ///

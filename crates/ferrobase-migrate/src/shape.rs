@@ -15,6 +15,9 @@
 //!   The automatic index of the primary key is not recorded: the primary key is a column property.
 //! - Views, triggers and virtual tables are recorded as [`SchemaObject`]s, so that the comparison
 //!   lists them: the generator never makes one, and a trigger can change what a write does.
+//! - The exception: the virtual table and the triggers of the search index of a table (the names of
+//!   `ferrobase_data::engine().names(table)`) are [`SearchObject`]s of that table. They compare by
+//!   their normalized stored SQL, so another tokenizer or a missing trigger is a difference.
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
@@ -76,6 +79,8 @@ pub struct Table {
     pub strict: bool,
     /// True for a `WITHOUT ROWID` table.
     pub without_rowid: bool,
+    /// The virtual table and the triggers of the table's search index, sorted.
+    pub search: Vec<SearchObject>,
 }
 
 impl Table {
@@ -97,6 +102,7 @@ impl PartialEq for Table {
             && self.checks == other.checks
             && self.strict == other.strict
             && self.without_rowid == other.without_rowid
+            && self.search == other.search
     }
 }
 
@@ -289,6 +295,56 @@ pub struct SchemaObject {
     pub name: String,
     /// For a trigger, its table; for a view or a virtual table, its own name.
     pub table: String,
+}
+
+/// The virtual table or a trigger of the search index of a table. Equality and order use the kind, the name and `normal`.
+#[derive(Debug, Clone)]
+pub struct SearchObject {
+    /// [`ObjectKind::VirtualTable`] or [`ObjectKind::Trigger`].
+    pub kind: ObjectKind,
+    /// The name.
+    pub name: String,
+    /// The stored SQL, as written, with no `;`.
+    pub sql: String,
+    /// `lex::normalize(sql)`.
+    pub normal: String,
+}
+
+impl SearchObject {
+    fn identity(&self) -> (ObjectKind, &str, &str) {
+        (self.kind, &self.name, &self.normal)
+    }
+}
+
+impl PartialEq for SearchObject {
+    fn eq(&self, other: &SearchObject) -> bool {
+        self.identity() == other.identity()
+    }
+}
+
+impl Eq for SearchObject {}
+
+impl PartialOrd for SearchObject {
+    fn partial_cmp(&self, other: &SearchObject) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SearchObject {
+    fn cmp(&self, other: &SearchObject) -> Ordering {
+        self.identity().cmp(&other.identity())
+    }
+}
+
+/// The kind and the name, without an article: `trigger _t:fts_ai`, `virtual table _t:fts`.
+impl fmt::Display for SearchObject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.kind {
+            ObjectKind::Trigger => write!(f, "trigger {}", self.name),
+            ObjectKind::VirtualTable => write!(f, "virtual table {}", self.name),
+            ObjectKind::View => write!(f, "view {}", self.name),
+        }
+    }
 }
 
 /// `the view v`, `the trigger t on notes_notes`, `the virtual table search`.

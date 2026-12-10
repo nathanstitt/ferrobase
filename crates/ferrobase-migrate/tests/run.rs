@@ -253,6 +253,22 @@ fn up_refuses_a_package_migration_that_changes_a_core_table() {
     assert!(read_shape(&conn).expect("shape").tables.is_empty());
 }
 
+/// A search index on a core table is a change of that table (spec section 6.2): the shape reads the
+/// virtual table `_users:fts` as a search object of `users`, although its name starts with `_`.
+#[test]
+fn a_package_migration_that_adds_search_objects_to_a_core_table_fails() {
+    let second =
+        file("0002_search.sql", r#"CREATE VIRTUAL TABLE "_users:fts" USING fts5("role", content='users', content_rowid='rowid');"#, None);
+    refused(
+        &[core(vec![users_file()]), notes(vec![notes_file(), second.clone()])],
+        &["the migration packages/notes/migrations/0002_search.sql changes the core table users; a package cannot change core tables"],
+    );
+    let mut conn = open();
+    up(&mut conn, &[core(vec![users_file()]), notes(vec![notes_file()])]).expect("setup");
+    let error = up(&mut conn, &[core(vec![users_file()]), notes(vec![notes_file(), second])]).expect_err("refused");
+    assert!(matches!(&error, RunError::CoreTableChanged { table, .. } if table == "users"), "{error:?}");
+}
+
 #[test]
 fn a_package_table_may_reference_a_core_table() {
     let mut conn = open();

@@ -173,6 +173,7 @@ fn the_wanted_shape_of_every_field_type_is_written_out() {
         checks: BTreeSet::new(),
         strict: true,
         without_rowid: false,
+        search: Vec::new(),
     };
     let users = Table {
         columns: id_and_version(vec![]),
@@ -180,6 +181,7 @@ fn the_wanted_shape_of_every_field_type_is_written_out() {
         checks: BTreeSet::new(),
         strict: true,
         without_rowid: false,
+        search: Vec::new(),
     };
     let wanted = wanted_shape(&every_type()).expect("shape");
     assert_eq!(wanted.tables.keys().collect::<Vec<_>>(), ["notes_notes", "users"]);
