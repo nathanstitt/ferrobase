@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# Test hooks of the binary, which the tests of the binary turn on by environment variables (`test_hooks`).
+test-support = []
+
 [dependencies]
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -47,6 +51,8 @@ ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 # `compiler_bounds`: React Compiler's bounds at zero, for the test of the restart warning of `serve`.
 ferrobase-build = { path = "../ferrobase-build", features = ["test-support"] }
+# The test hooks of the binary that the tests run.
+ferrobase = { path = ".", features = ["test-support"] }
 
 [lints]
 workspace = true
