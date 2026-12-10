@@ -331,6 +331,19 @@ function useSyncProblem(): string {
     )
 }
 
+// The same for the live search: a search that passes its budget later (`too_many_rows` with the limit `search`) ends,
+// its rows stay, and only another text cures it.
+function useSearchProblem(): string {
+    return useSyncExternalStore(
+        (changed) => notesSearchCollection.on('health:change', changed),
+        () => {
+            const cause = notesSearchCollection.health.failureReason?.cause
+            if (cause === undefined) return ''
+            return cause instanceof Error ? cause.message : String(cause)
+        }
+    )
+}
+
 interface SyncProblemProps {
     message: string
 }
@@ -418,6 +431,7 @@ export default function NotesScreen() {
     const syncProblem = useSyncProblem()
     const publicCount = usePublicCount()
     const countProblem = useCountProblem()
+    const searchProblem = useSearchProblem()
     const rows = notes.map((note) => (
         <NoteRow
             key={note.id}
@@ -455,6 +469,7 @@ export default function NotesScreen() {
             <ErrorLine isVisible={hasError} message={error} />
             <SyncProblem message={syncProblem} />
             <SyncProblem message={countProblem} />
+            <SyncProblem message={searchProblem} />
             <FirstFive notes={firstFive} />
             <PublicCount isVisible={publicCount.isReady} total={publicCount.total} />
             <NotesCount isVisible={isReady} count={notes.length} />

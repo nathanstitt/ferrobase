@@ -61,10 +61,12 @@ const DROP: [&str; 4] = [
 const SHADOW_TABLES: [&str; 4] = ["_notes_notes:fts_data", "_notes_notes:fts_idx", "_notes_notes:fts_docsize", "_notes_notes:fts_config"];
 
 /// `data reindex` removes a damaged index with these. FTS5 cannot open (and so cannot drop) its table without a
-/// config table that holds a version, so that table is made again first when it is missing.
-const RESET: [&str; 10] = [
-    r#"CREATE TABLE IF NOT EXISTS "_notes_notes:fts_config"(k PRIMARY KEY, v) WITHOUT ROWID;"#,
-    r#"INSERT OR IGNORE INTO "_notes_notes:fts_config"(k, v) VALUES ('version', 4);"#,
+/// config table that holds a valid version, so that table is made again first, also when it is there with a wrong
+/// version or a wrong shape.
+const RESET: [&str; 11] = [
+    r#"DROP TABLE IF EXISTS "_notes_notes:fts_config";"#,
+    r#"CREATE TABLE "_notes_notes:fts_config"(k PRIMARY KEY, v) WITHOUT ROWID;"#,
+    r#"INSERT INTO "_notes_notes:fts_config"(k, v) VALUES ('version', 4);"#,
     r#"DROP TRIGGER IF EXISTS "_notes_notes:fts_ai";"#,
     r#"DROP TRIGGER IF EXISTS "_notes_notes:fts_ad";"#,
     r#"DROP TRIGGER IF EXISTS "_notes_notes:fts_au";"#,

@@ -1535,7 +1535,16 @@
         {
             "kind": "compiled",
             "function": [
-                338,
+                336,
+                1
+            ],
+            "name": "useSearchProblem",
+            "memoSlots": 0
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                351,
                 1
             ],
             "name": "SyncProblem",
@@ -1544,7 +1553,7 @@
         {
             "kind": "compiled",
             "function": [
-                353,
+                366,
                 1
             ],
             "name": "NotesCount",
@@ -1553,7 +1562,7 @@
         {
             "kind": "compiled",
             "function": [
-                360,
+                373,
                 1
             ],
             "name": "usePublicCount",
@@ -1562,7 +1571,7 @@
         {
             "kind": "compiled",
             "function": [
-                368,
+                381,
                 1
             ],
             "name": "useCountProblem",
@@ -1571,7 +1580,7 @@
         {
             "kind": "compiled",
             "function": [
-                392,
+                405,
                 1
             ],
             "name": "PublicCount",
@@ -1580,11 +1589,11 @@
         {
             "kind": "compiled",
             "function": [
-                397,
+                410,
                 16
             ],
             "name": "NotesScreen",
-            "memoSlots": 69
+            "memoSlots": 72
         }
     ],
     "example/app/memo.tsx": [

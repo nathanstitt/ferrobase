@@ -8,7 +8,7 @@ mod fts5;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Deserializer};
 
 use crate::database::Change;
@@ -578,8 +578,21 @@ pub fn indexed_tables(conn: &Connection) -> rusqlite::Result<Vec<String>> {
 /// A statement fails, for example when `table` does not exist.
 pub fn rebuild_index(conn: &Connection, table: &str, index: &SearchIndex) -> rusqlite::Result<()> {
     let engine = engine();
-    for statement in engine.names(table).reset {
-        conn.execute_batch(&statement)?;
+    let names = engine.names(table);
+    // An object of another type with the name of a shadow table (a view, an index, a trigger) stops the drops of
+    // `reset`: `DROP TABLE` refuses it. The type is read with a bound name; the keyword is a constant.
+    for name in &names.shadow_tables {
+        let kind: Option<String> = conn.query_row("SELECT type FROM sqlite_schema WHERE name = ?1", [name], |row| row.get(0)).optional()?;
+        let keyword = match kind.as_deref() {
+            Some("view") => "VIEW",
+            Some("index") => "INDEX",
+            Some("trigger") => "TRIGGER",
+            _ => continue,
+        };
+        conn.execute_batch(&format!("DROP {keyword} \"{}\";", name.replace('"', "\"\"")))?;
+    }
+    for statement in &names.reset {
+        conn.execute_batch(statement)?;
     }
     let objects = engine.objects(table, index);
     for statement in &objects.create {

@@ -43,6 +43,12 @@ impl Fixture {
         connection::open(file(self.data())).unwrap().execute_batch(statements).unwrap_or_else(|e| panic!("{statements}: {e}"));
     }
 
+    /// Gives the note `name` the title `title`, with bound values, as another tool would.
+    fn retitle(&self, name: &str, title: &str) {
+        let statement = format!(r#"UPDATE "{NOTES}" SET "title" = ?1 WHERE "id" = ?2"#);
+        connection::open(file(self.data())).unwrap().execute(&statement, [title, &test_id(name)]).unwrap();
+    }
+
     fn reindex(&self, more: &[&str]) -> Run {
         reindex(self.app(), self.data(), more)
     }
@@ -137,7 +143,8 @@ fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 /// Drops the update trigger of the notes index and changes a title.
 fn break_the_trigger(fixture: &Fixture) {
     let au = &engine().names(NOTES).triggers[2];
-    fixture.sql(&format!(r#"DROP TRIGGER "{au}"; UPDATE "{NOTES}" SET "title" = 'zebra' WHERE "id" = '{}';"#, test_id("n3")));
+    fixture.sql(&format!(r#"DROP TRIGGER "{au}";"#));
+    fixture.retitle("n3", "zebra");
 }
 
 #[test]
@@ -156,11 +163,8 @@ fn check_writes_nothing_beside_a_wal_that_a_crash_left() {
     std::fs::write(crashed.path().join("lock"), b"").unwrap();
     let open = connection::open(file(fixture.data())).unwrap();
     let au = &engine().names(NOTES).triggers[2];
-    open.execute_batch(&format!(
-        r#"PRAGMA wal_autocheckpoint = 0; DROP TRIGGER "{au}"; UPDATE "{NOTES}" SET "title" = 'zebra' WHERE "id" = '{}';"#,
-        test_id("n3")
-    ))
-    .unwrap();
+    open.execute_batch(&format!(r#"PRAGMA wal_autocheckpoint = 0; DROP TRIGGER "{au}";"#)).unwrap();
+    open.execute(&format!(r#"UPDATE "{NOTES}" SET "title" = 'zebra' WHERE "id" = ?1"#), [test_id("n3")]).unwrap();
     // The image of a crash: the database file and its WAL while the connection is still open.
     for suffix in ["", "-wal"] {
         std::fs::copy(format!("{}{suffix}", file(fixture.data()).display()), format!("{}{suffix}", file(crashed.path()).display()))
@@ -184,7 +188,7 @@ fn a_dropped_trigger_differs_and_the_repair_makes_it_again() {
     fixture.reindex(&["--check"]).assert(0, "ok notes_notes\n");
     assert_eq!(found(fixture.data(), "zebra"), [test_id("n3")]);
     // The trigger is back: a new title is in the index.
-    fixture.sql(&format!(r#"UPDATE "{NOTES}" SET "title" = 'yak' WHERE "id" = '{}';"#, test_id("n4")));
+    fixture.retitle("n4", "yak");
     assert_eq!(found(fixture.data(), "yak"), [test_id("n4")]);
     fixture.reindex(&["--check"]).assert(0, "ok notes_notes\n");
 }
@@ -363,4 +367,122 @@ fn a_directory_with_no_database_is_an_error() {
     assert_eq!(missing.code, Some(1));
     assert!(missing.stderr.contains("db/data.sqlite"), "{}", missing.stderr);
     assert_eq!(std::fs::read_dir(empty.path()).unwrap().count(), 0, "the command makes nothing");
+}
+
+// ---- Damaged objects that the review of Task 22 found ----
+
+/// The objects of the database (type, name, SQL), in name order.
+fn objects(data: &Path) -> Vec<(String, String, Option<String>)> {
+    let conn = connection::open(file(data)).unwrap();
+    conn.prepare("SELECT type, name, sql FROM sqlite_schema ORDER BY type, name")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// The objects whose name holds `part`.
+fn objects_of(data: &Path, part: &str) -> Vec<(String, String, Option<String>)> {
+    objects(data).into_iter().filter(|(_, name, _)| name.contains(part)).collect()
+}
+
+/// After a check that does not pass, the repair makes the index again and the next check passes.
+#[track_caller]
+fn repaired(fixture: &Fixture, ok: &str, reindexed: &str) {
+    let check = fixture.reindex(&["--check"]);
+    assert_eq!(check.code, Some(1), "the damage must fail the check: {}\n{}", check.stdout, check.stderr);
+    fixture.reindex(&[]).assert(0, reindexed);
+    fixture.reindex(&["--check"]).assert(0, ok);
+    assert_eq!(found(fixture.data(), "apple").len(), 20);
+}
+
+/// A config table with a wrong version, or with a wrong shape, does not keep FTS5 from dropping its table: the repair
+/// makes the config table again before it drops the index.
+#[test]
+fn a_damaged_config_table_is_repaired() {
+    let config = format!("{}_config", engine().names(NOTES).index);
+    let version = two_indexes();
+    version.sql(&format!(r#"UPDATE "{config}" SET "v" = 99 WHERE "k" = 'version';"#));
+    repaired(&version, "ok notes_authors\nok notes_notes\n", "reindexed notes_authors\nreindexed notes_notes\n");
+    let shape = fixture();
+    shape.sql(&format!(r#"DROP TABLE "{config}"; CREATE TABLE "{config}"("x");"#));
+    repaired(&shape, "ok notes_notes\n", "reindexed notes_notes\n");
+}
+
+/// An object of another type with the name of a shadow table (here a view) is removed by the repair.
+#[test]
+fn a_view_in_place_of_a_shadow_table_is_repaired() {
+    let shadows = engine().names(NOTES).shadow_tables;
+    for shadow in &shadows {
+        let fixture = fixture();
+        fixture.sql(&format!(r#"DROP TABLE "{shadow}"; CREATE VIEW "{shadow}" AS SELECT 1 AS "id";"#));
+        fixture.reindex(&["--check"]).assert(1, &format!("differs notes_notes: the shadow table {shadow} is missing\n"));
+        fixture.reindex(&[]).assert(0, "reindexed notes_notes\n");
+        fixture.reindex(&["--check"]).assert(0, "ok notes_notes\n");
+        assert!(objects_of(fixture.data(), shadow).iter().all(|(kind, _, _)| kind == "table"), "{shadow}");
+    }
+}
+
+/// Two shadow tables gone at once, the config table among them.
+#[test]
+fn two_dropped_shadow_tables_are_repaired() {
+    let index = engine().names(NOTES).index;
+    let fixture = fixture();
+    fixture.sql(&format!(r#"DROP TABLE "{index}_config"; DROP TABLE "{index}_docsize";"#));
+    fixture.reindex(&["--check"]).assert(
+        1,
+        &format!("differs notes_notes: the shadow table {index}_docsize is missing; the shadow table {index}_config is missing\n"),
+    );
+    repaired(&fixture, "ok notes_notes\n", "reindexed notes_notes\n");
+}
+
+/// A repair that fails in the middle (the trigger of the schema names a column that the table lost) rolls back the
+/// objects of that index only, and the other index is made again.
+#[test]
+fn a_repair_that_fails_rolls_back_its_index_only() {
+    let fixture = two_indexes();
+    fixture.sql(&format!(r#"ALTER TABLE "{NOTES}" RENAME COLUMN "title" TO "heading";"#));
+    let before = objects_of(fixture.data(), NOTES);
+    let repair = fixture.reindex(&[]);
+    assert_eq!(repair.code, Some(1), "{}", repair.stderr);
+    assert!(repair.stdout.starts_with("reindexed notes_authors\nerror notes_notes: "), "{}", repair.stdout);
+    assert_eq!(objects_of(fixture.data(), NOTES), before, "the objects of notes_notes are as they were");
+    fixture.reindex(&["--check", "--collection", "notes/authors"]).assert(0, "ok notes_authors\n");
+}
+
+/// The check writes nothing beside the WAL and the wal-index file of a crash, with an intact index and with garbage
+/// blocks in the WAL only, also with `--json`.
+#[test]
+fn check_writes_nothing_beside_a_crash_image_with_its_wal_index() {
+    let image = |fixture: &Fixture, statement: &str| {
+        let crashed = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(crashed.path().join("db")).unwrap();
+        std::fs::write(crashed.path().join("lock"), b"").unwrap();
+        let open = connection::open(file(fixture.data())).unwrap();
+        open.execute_batch(&format!("PRAGMA wal_autocheckpoint = 0; {statement}")).unwrap();
+        for suffix in ["", "-wal", "-shm"] {
+            let from = format!("{}{suffix}", file(fixture.data()).display());
+            if Path::new(&from).exists() {
+                std::fs::copy(&from, format!("{}{suffix}", file(crashed.path()).display())).unwrap();
+            }
+        }
+        drop(open);
+        crashed
+    };
+    let intact = fixture();
+    let crashed = image(&intact, &format!(r#"UPDATE "{NOTES}" SET "title" = 'walword' WHERE rowid = 3;"#));
+    let before = files(crashed.path());
+    assert!(before.keys().any(|path| path.to_string_lossy().ends_with("-shm")), "the image has its wal-index");
+    reindex(intact.app(), crashed.path(), &["--check"]).assert(0, "ok notes_notes\n");
+    assert!(files(crashed.path()) == before, "the check of an intact index changed the data directory");
+
+    let garbage = fixture();
+    let data = &engine().names(NOTES).shadow_tables[0];
+    let crashed = image(&garbage, &format!(r#"UPDATE "{data}" SET "block" = randomblob(40) WHERE "id" > 10;"#));
+    let before = files(crashed.path());
+    reindex(garbage.app(), crashed.path(), &["--check"]).assert(1, "differs notes_notes: the index differs from the rows\n");
+    assert!(files(crashed.path()) == before, "the check of a damaged index changed the data directory");
+    assert_eq!(reindex(garbage.app(), crashed.path(), &["--check", "--json"]).code, Some(1));
+    assert!(files(crashed.path()) == before, "the check with --json changed the data directory");
 }

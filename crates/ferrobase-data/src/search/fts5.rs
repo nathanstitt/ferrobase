@@ -112,12 +112,14 @@ impl SearchEngine for Fts5Engine {
         drop.push(format!("DROP TABLE {fts};"));
         // An index with external content keeps no copy of the rows: no `_content` table.
         let shadow_tables: Vec<String> = ["data", "idx", "docsize", "config"].map(|end| format!("{index}_{end}")).to_vec();
-        // FTS5 opens its table (also to drop it) from the version in its config table: without that table, the
-        // virtual table cannot be dropped. An empty config table with the version of a new index lets it be dropped.
+        // FTS5 opens its table (also to drop it) from the version in its config table: without that table, or with a
+        // wrong version or shape in it, the virtual table cannot be dropped. A new config table with only the version
+        // of a new index lets it be dropped.
         let config = ident(&format!("{index}_config"));
         let mut reset = vec![
-            format!("CREATE TABLE IF NOT EXISTS {config}(k PRIMARY KEY, v) WITHOUT ROWID;"),
-            format!("INSERT OR IGNORE INTO {config}(k, v) VALUES ('version', 4);"),
+            format!("DROP TABLE IF EXISTS {config};"),
+            format!("CREATE TABLE {config}(k PRIMARY KEY, v) WITHOUT ROWID;"),
+            format!("INSERT INTO {config}(k, v) VALUES ('version', 4);"),
         ];
         reset.extend(triggers.iter().map(|n| format!("DROP TRIGGER IF EXISTS {};", ident(n))));
         reset.push(format!("DROP TABLE IF EXISTS {fts};"));

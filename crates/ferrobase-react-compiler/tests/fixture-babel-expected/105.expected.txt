@@ -815,6 +815,9 @@ function ErrorLine(t0) {
 function useSyncProblem() {
   return useSyncExternalStore(_temp13, _temp14);
 }
+
+// The same for the live search: a search that passes its budget later (`too_many_rows` with the limit `search`) ends,
+// its rows stay, and only another text cures it.
 function _temp14() {
   const cause = notesCollection.health.failureReason?.cause;
   if (cause === undefined) {
@@ -824,6 +827,19 @@ function _temp14() {
 }
 function _temp13(changed) {
   return notesCollection.on("health:change", changed);
+}
+function useSearchProblem() {
+  return useSyncExternalStore(_temp15, _temp16);
+}
+function _temp16() {
+  const cause = notesSearchCollection.health.failureReason?.cause;
+  if (cause === undefined) {
+    return "";
+  }
+  return cause instanceof Error ? cause.message : String(cause);
+}
+function _temp15(changed) {
+  return notesSearchCollection.on("health:change", changed);
 }
 interface SyncProblemProps {
   message: string;
@@ -879,7 +895,7 @@ function usePublicCount() {
   const {
     data,
     isReady
-  } = useLiveQuery(_temp15);
+  } = useLiveQuery(_temp17);
   const t0 = data[0]?.total ?? 0;
   let t1;
   if ($[0] !== isReady || $[1] !== t0) {
@@ -899,15 +915,15 @@ function usePublicCount() {
 // A problem of the count: a refusal of its first answer (status `error`, the error in `health.error`), or an error that
 // ended it after its first answer (`health.failureReason`; the last count stays). Without it a count in error would
 // show nothing for ever.
-function _temp15(query) {
+function _temp17(query) {
   return query.from({
     count: publicCountCollection
   });
 }
 function useCountProblem() {
-  return useSyncExternalStore(_temp16, _temp17);
+  return useSyncExternalStore(_temp18, _temp19);
 }
-function _temp17() {
+function _temp19() {
   const {
     error,
     failureReason
@@ -918,7 +934,7 @@ function _temp17() {
   }
   return cause instanceof Error ? cause.message : String(cause);
 }
-function _temp16(changed) {
+function _temp18(changed) {
   const offStatus = publicCountCollection.on("status:change", changed);
   const offHealth = publicCountCollection.on("health:change", changed);
   return () => {
@@ -950,7 +966,7 @@ function PublicCount(t0) {
   return t1;
 }
 export default function NotesScreen() {
-  const $ = _c(69);
+  const $ = _c(72);
   const {
     notes,
     isReady,
@@ -974,6 +990,7 @@ export default function NotesScreen() {
   const syncProblem = useSyncProblem();
   const publicCount = usePublicCount();
   const countProblem = useCountProblem();
+  const searchProblem = useSearchProblem();
   let t0;
   if ($[0] !== author.hasAuthor || $[1] !== deleteNote || $[2] !== isAdmin || $[3] !== notes || $[4] !== renameNote || $[5] !== togglePrivate || $[6] !== toggleSigned) {
     let t1;
@@ -1115,50 +1132,59 @@ export default function NotesScreen() {
     t13 = $[48];
   }
   let t14;
-  if ($[49] !== firstFive) {
-    t14 = <FirstFive notes={firstFive} />;
-    $[49] = firstFive;
+  if ($[49] !== searchProblem) {
+    t14 = <SyncProblem message={searchProblem} />;
+    $[49] = searchProblem;
     $[50] = t14;
   } else {
     t14 = $[50];
   }
   let t15;
-  if ($[51] !== publicCount.isReady || $[52] !== publicCount.total) {
-    t15 = <PublicCount isVisible={publicCount.isReady} total={publicCount.total} />;
-    $[51] = publicCount.isReady;
-    $[52] = publicCount.total;
-    $[53] = t15;
+  if ($[51] !== firstFive) {
+    t15 = <FirstFive notes={firstFive} />;
+    $[51] = firstFive;
+    $[52] = t15;
   } else {
-    t15 = $[53];
+    t15 = $[52];
   }
   let t16;
-  if ($[54] !== isReady || $[55] !== notes.length) {
-    t16 = <NotesCount isVisible={isReady} count={notes.length} />;
-    $[54] = isReady;
-    $[55] = notes.length;
-    $[56] = t16;
+  if ($[53] !== publicCount.isReady || $[54] !== publicCount.total) {
+    t16 = <PublicCount isVisible={publicCount.isReady} total={publicCount.total} />;
+    $[53] = publicCount.isReady;
+    $[54] = publicCount.total;
+    $[55] = t16;
   } else {
-    t16 = $[56];
+    t16 = $[55];
   }
   let t17;
-  if ($[57] !== rows || $[58] !== t10 || $[59] !== t11 || $[60] !== t12 || $[61] !== t13 || $[62] !== t14 || $[63] !== t15 || $[64] !== t16 || $[65] !== t2 || $[66] !== t8 || $[67] !== t9) {
-    t17 = <View style={styles.screen}>{t1}{t2}{t8}{t9}{t10}{t11}{t12}{t13}{t14}{t15}{t16}{rows}</View>;
-    $[57] = rows;
-    $[58] = t10;
-    $[59] = t11;
-    $[60] = t12;
-    $[61] = t13;
-    $[62] = t14;
-    $[63] = t15;
-    $[64] = t16;
-    $[65] = t2;
-    $[66] = t8;
-    $[67] = t9;
-    $[68] = t17;
+  if ($[56] !== isReady || $[57] !== notes.length) {
+    t17 = <NotesCount isVisible={isReady} count={notes.length} />;
+    $[56] = isReady;
+    $[57] = notes.length;
+    $[58] = t17;
   } else {
-    t17 = $[68];
+    t17 = $[58];
   }
-  return t17;
+  let t18;
+  if ($[59] !== rows || $[60] !== t10 || $[61] !== t11 || $[62] !== t12 || $[63] !== t13 || $[64] !== t14 || $[65] !== t15 || $[66] !== t16 || $[67] !== t17 || $[68] !== t2 || $[69] !== t8 || $[70] !== t9) {
+    t18 = <View style={styles.screen}>{t1}{t2}{t8}{t9}{t10}{t11}{t12}{t13}{t14}{t15}{t16}{t17}{rows}</View>;
+    $[59] = rows;
+    $[60] = t10;
+    $[61] = t11;
+    $[62] = t12;
+    $[63] = t13;
+    $[64] = t14;
+    $[65] = t15;
+    $[66] = t16;
+    $[67] = t17;
+    $[68] = t2;
+    $[69] = t8;
+    $[70] = t9;
+    $[71] = t18;
+  } else {
+    t18 = $[71];
+  }
+  return t18;
 }
 const styles = StyleSheet.create({
   screen: {

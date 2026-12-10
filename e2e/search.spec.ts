@@ -81,3 +81,17 @@ test('a_search_shows_the_readable_matches_and_follows_a_rename', async ({ open }
     await alice.getByTestId('search-box').fill('')
     await expect(hits).toHaveCount(0)
 })
+
+test('a_refused_search_text_shows_on_the_page_and_the_rows_stay', async ({ open }) => {
+    const alice = await open('alice')
+    const word = 'wombatword'
+    await add(alice, `Alice ${word}`)
+    await expect(rowWithTitle(alice, `Alice ${word}`)).toBeVisible()
+    const hits = alice.getByTestId('search-hit')
+    await alice.getByTestId('search-box').fill(word)
+    await expect(hits).toHaveText([`Alice ${word}`])
+    // 257 bytes: the client refuses the text before it sends a frame.
+    await alice.getByTestId('search-box').fill('x'.repeat(257))
+    await expect(alice.getByTestId('note-error')).toHaveText('invalid search: the search text is longer than 256 bytes')
+    await expect(hits).toHaveText([`Alice ${word}`])
+})
