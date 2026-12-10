@@ -96,16 +96,52 @@ pub(crate) struct Backend {
     pub seq: u64,
 }
 
+/// The longest time that [`Backend::stop`] waits for the sync sockets and the database.
+pub(crate) const STOP_LIMIT: Duration = Duration::from_secs(30);
+
+/// Why [`Backend::stop`] did not stop the backend. After it the data directory must not open again in the process: the
+/// old database can still commit.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum StopError {
+    /// A connection task of the hub did not end in the limit.
+    #[error("the sync connections did not end in {} s", STOP_LIMIT.as_secs())]
+    Sockets,
+    /// The writer thread or a read of the database did not end in the limit.
+    #[error("the database did not stop in {} s: a write or a read still runs", STOP_LIMIT.as_secs())]
+    Database,
+    /// The thread that stopped the database panicked.
+    #[error("the database did not stop: its thread panicked")]
+    Panicked,
+}
+
 impl Backend {
     /// Closes each sync socket with 1012 and stops the database (its writer thread and its readers), so that the same
-    /// data directory can open again in the process.
+    /// data directory can open again in the process. It waits at most [`STOP_LIMIT`].
+    ///
+    /// # Errors
+    ///
+    /// [`StopError`]: the backend did not stop, and its data directory must not open again in the process.
     #[cfg_attr(not(test), expect(dead_code, reason = "the backend procedure of the dev session uses it (Task 24)"))]
-    pub(crate) async fn stop(self) {
-        self.hub.close_all(CLOSE_SERVICE_RESTART, "the server restarts").await;
+    pub(crate) async fn stop(self) -> Result<(), StopError> {
+        self.stop_until(tokio::time::sleep(STOP_LIMIT)).await
+    }
+
+    /// As [`Backend::stop`], with the limit `limit` (a test gives one that it fires).
+    async fn stop_until(self, limit: impl Future<Output = ()>) -> Result<(), StopError> {
+        tokio::pin!(limit);
+        tokio::select! {
+            biased;
+            () = self.hub.close_all(CLOSE_SERVICE_RESTART, "the server restarts") => {}
+            () = &mut limit => return Err(StopError::Sockets),
+        }
         let database = self.database;
-        // `shutdown` waits for the writer thread and for each read that runs: not on an async worker thread.
-        if tokio::task::spawn_blocking(move || database.shutdown()).await.is_err() {
-            tracing::error!("the database did not stop: its thread panicked");
+        // `shutdown` waits for the writer thread and for each read that runs: not on an async worker thread. At the
+        // limit the thread goes on, with no one to wait for it.
+        let shutdown = tokio::task::spawn_blocking(move || database.shutdown());
+        tokio::select! {
+            biased;
+            ended = shutdown => ended.map_err(|_| StopError::Panicked),
+            () = &mut limit => Err(StopError::Database),
         }
     }
 }
@@ -321,6 +357,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use ferrobase_data::{CollectionName, Op, User, UserId, Value, test_id};
+    use ferrobase_sync::test_support::{Client, HANG_GUARD};
 
     use super::*;
     use crate::dev_users::DevUser;
@@ -358,6 +395,17 @@ mod tests {
         DevUser::parse(&test_id("u1")).unwrap()
     }
 
+    /// A row of `notes/authors` for the dev user.
+    fn author(id: &str) -> ferrobase_data::Row {
+        [
+            ("id".to_string(), Value::Text(test_id(id))),
+            ("name".to_string(), Value::Text("Ann".into())),
+            ("user".to_string(), Value::Text(test_id("u1"))),
+        ]
+        .into_iter()
+        .collect()
+    }
+
     fn started(inputs: &BackendInputs, data: &Path) -> Backend {
         match start_backend(inputs, data, &[user()], &crate::Settings::default()) {
             Ok(backend) => backend,
@@ -387,29 +435,114 @@ mod tests {
         assert!(!base.same_as(&BackendInputs::load(&app).await.unwrap()), "a new migration file");
     }
 
+    /// Review of Task 20 (item 4, probe b3): a migration file that keeps its name and gets other bytes is a change.
+    #[tokio::test]
+    async fn a_migration_with_the_same_name_and_other_bytes_differs() {
+        let (_dir, app) = example_app();
+        let first = app.join("packages/notes/migrations/0001_init.sql");
+        let base = BackendInputs::load(&app).await.unwrap();
+        let mut bytes = std::fs::read(&first).unwrap();
+        bytes.push(b'\n');
+        std::fs::write(&first, &bytes).unwrap();
+        assert!(!base.same_as(&BackendInputs::load(&app).await.unwrap()), "one byte more in 0001_init.sql");
+    }
+
+    /// Review of Task 20 (item 2): `stop` closes each sync socket with 1012 and stops the database, so a write on the
+    /// old database fails with its "stopped" error. A `stop` that only forgets the backend fails both.
+    #[tokio::test]
+    async fn stop_closes_each_sync_socket_with_1012_and_stops_the_database() {
+        let (_dir, app) = example_app();
+        let data = tempfile::tempdir().unwrap();
+        let backend = started(&BackendInputs::load(&app).await.unwrap(), data.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let router = ferrobase_sync::server::router(backend.hub.clone());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let mut client = Client::connect_raw(port).await;
+        backend.hub.until("one open sync socket", |hub| hub.open_sockets() == 1).await;
+        let database = backend.database.clone();
+
+        backend.stop().await.unwrap();
+
+        let writer = User { id: UserId::from(test_id("u1").as_str()), role: String::new() };
+        let collection = CollectionName::parse("notes/authors").unwrap();
+        let error = database.write(&writer, vec![Op::Insert { collection, row: author("a2") }]).unwrap_err();
+        assert!(error.to_string().contains("stopped"), "{error}");
+        assert_eq!(client.read_close().await, Some((CLOSE_SERVICE_RESTART, "the server restarts".into())));
+    }
+
+    /// Review of Task 20 (item 5): a stop whose database cannot stop (a write that does not end) fails with a named
+    /// error when its limit fires, and does not wait for the write. The test holds the writer and fires the limit.
+    #[tokio::test]
+    async fn a_stop_that_cannot_end_fails_with_a_named_error_at_its_limit() {
+        let (_dir, app) = example_app();
+        let data = tempfile::tempdir().unwrap();
+        let backend = started(&BackendInputs::load(&app).await.unwrap(), data.path());
+        let database = backend.database.clone();
+        let (entered, on_entered) = std::sync::mpsc::channel();
+        let (release, on_release) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            database.with_writer(move |_| {
+                entered.send(()).unwrap();
+                on_release.recv().unwrap();
+            })
+        });
+        on_entered.recv_timeout(HANG_GUARD).expect("the writer did not take the held job");
+        let (fire, limit) = tokio::sync::oneshot::channel::<()>();
+        let stopping = tokio::spawn(backend.stop_until(async move {
+            let _ = limit.await;
+        }));
+        fire.send(()).unwrap();
+        let result = tokio::time::timeout(HANG_GUARD, stopping).await.expect("the stop did not end at its limit").unwrap();
+        match result {
+            Err(error @ StopError::Database) => assert!(error.to_string().contains("did not stop"), "{error}"),
+            other => panic!("not StopError::Database: {other:?}"),
+        }
+        release.send(()).unwrap();
+        holder.join().unwrap().unwrap();
+    }
+
+    /// Review of Task 20 (probes b1 and b2): a start that fails, then a start on the same data in the same process.
+    #[tokio::test]
+    async fn a_start_that_fails_then_a_start_on_the_same_data_works() {
+        let (_dir, app) = example_app();
+        let data = tempfile::tempdir().unwrap();
+        // b2: the database directory is a file.
+        std::fs::write(data.path().join("db"), "x").unwrap();
+        let inputs = BackendInputs::load(&app).await.unwrap();
+        match start_backend(&inputs, data.path(), &[user()], &crate::Settings::default()) {
+            Err(StartFailure::Unchanged(error)) => assert!(format!("{error:#}").contains("db"), "{error:#}"),
+            Err(other) => panic!("not Unchanged: {:#}", other.into_error()),
+            Ok(_) => panic!("a start with a file in place of the database directory"),
+        }
+        std::fs::remove_file(data.path().join("db")).unwrap();
+        started(&inputs, data.path()).stop().await.unwrap();
+        // b1: tables that do not match, then the schema as before.
+        let schema = app.join("packages/notes/schema.ts");
+        let before = std::fs::read_to_string(&schema).unwrap();
+        replace(&schema, "private: bool({ required: true }),", "private: bool({ required: true }),\n            tag: text(),");
+        let changed = BackendInputs::load(&app).await.unwrap();
+        assert!(matches!(start_backend(&changed, data.path(), &[user()], &crate::Settings::default()), Err(StartFailure::Shape(_))));
+        std::fs::write(&schema, before).unwrap();
+        started(&BackendInputs::load(&app).await.unwrap(), data.path()).stop().await.unwrap();
+    }
+
     #[tokio::test]
     async fn a_backend_starts_stops_and_starts_again_on_the_same_data() {
         let (_dir, app) = example_app();
         let data = tempfile::tempdir().unwrap();
         let inputs = BackendInputs::load(&app).await.unwrap();
         let first = started(&inputs, data.path());
-        let author = [
-            ("id".to_string(), Value::Text(test_id("a1"))),
-            ("name".to_string(), Value::Text("Ann".into())),
-            ("user".to_string(), Value::Text(test_id("u1"))),
-        ]
-        .into_iter()
-        .collect();
         let writer = User { id: UserId::from(test_id("u1").as_str()), role: String::new() };
         let collection = CollectionName::parse("notes/authors").unwrap();
-        first.database.write(&writer, vec![Op::Insert { collection, row: author }]).unwrap();
+        first.database.write(&writer, vec![Op::Insert { collection, row: author("a1") }]).unwrap();
         let seq = first.database.seq().unwrap();
         assert!(seq > first.seq, "the write gave a new seq");
         let version = first.schema_version.clone();
-        first.stop().await;
+        first.stop().await.unwrap();
         let second = started(&inputs, data.path());
         assert_eq!((second.seq, second.schema_version.as_str()), (seq, version.as_str()));
-        second.stop().await;
+        second.stop().await.unwrap();
     }
 
     #[tokio::test]
@@ -426,14 +559,14 @@ mod tests {
         }
         std::fs::remove_file(&file).unwrap();
         let backend = started(&BackendInputs::load(&app).await.unwrap(), data.path());
-        backend.stop().await;
+        backend.stop().await.unwrap();
     }
 
     #[tokio::test]
     async fn tables_that_do_not_match_are_shape_with_the_command() {
         let (_dir, app) = example_app();
         let data = tempfile::tempdir().unwrap();
-        started(&BackendInputs::load(&app).await.unwrap(), data.path()).stop().await;
+        started(&BackendInputs::load(&app).await.unwrap(), data.path()).stop().await.unwrap();
         replace(
             &app.join("packages/notes/schema.ts"),
             "private: bool({ required: true }),",

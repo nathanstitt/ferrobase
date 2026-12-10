@@ -91,7 +91,8 @@ impl Reads {
     /// - for a path whose extension has `extension_alias` entries (Rolldown's defaults: `.js` is also `.ts` and
     ///   `.tsx`), the path with each alias in place of its extension;
     /// - as a directory: its `package.json`, each file that a `main_fields` entry of that file names (with each
-    ///   extension), and each `main_files` name with each extension.
+    ///   extension, and as a directory: each `main_files` name in it with each extension), and each `main_files` name
+    ///   with each extension.
     ///
     /// Nothing for a specifier that is not relative (a package, an alias of a tsconfig): the dev session builds again
     /// for each Create under `packages/` while the last load failed.
@@ -126,7 +127,12 @@ impl Reads {
         {
             for field in &options.main_fields {
                 if let Some(main) = value.get(field).and_then(serde_json::Value::as_str) {
-                    paths.extend(with_each_extension(&crate::sources::normalize(&base.join(main))));
+                    let main = crate::sources::normalize(&base.join(main));
+                    paths.extend(with_each_extension(&main));
+                    // A `main` that names a directory: the resolver reads its index file.
+                    for main_file in &options.main_files {
+                        paths.extend(with_each_extension(&main.join(main_file)).into_iter().skip(1));
+                    }
                 }
             }
         }

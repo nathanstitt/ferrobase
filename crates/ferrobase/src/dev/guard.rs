@@ -1,13 +1,15 @@
-//! The checks of a request to the dev server (spec 17, decision D29): a local `Host`, no cross-site request, and no
-//! `Origin` but the dev server's own.
-use axum::http::{HeaderMap, StatusCode, header};
+//! The checks of a request to the dev server (spec 17, decision D29): a local `Host` with the listener's port, no
+//! request of another site or origin, and no `Origin` but the dev server's own; and the headers of each response.
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use ferrobase_sync::server::origin_allowed;
 
-/// 403 for a `Host` that is not `localhost`, `127.0.0.1` or `[::1]` (any port), for `Sec-Fetch-Site: cross-site`, and
-/// for an `Origin` that is not the dev server's own: a local name with the listener's `port`. The same rule for the dev
-/// socket and for each HTTP request (ruling of the review of Task 19): a page of another site, or of another local
-/// server, sends its own `Origin` on a request that it makes, also with no `Sec-Fetch-Site`. A request with no `Origin`
-/// passes: a browser sends none for its own top-level GET, and a tool sends none.
+/// 403 for a `Host` that is not `localhost`, `127.0.0.1` or `[::1]` with the listener's `port` (no port is port 80),
+/// for a `Sec-Fetch-Site` with a token that is not `same-origin` or `none`, and for an `Origin` that is not the dev
+/// server's own: a local name with the listener's `port`. The same rule for the dev socket and for each HTTP request
+/// (rulings of the reviews of Tasks 19 and 20). A page of another site or of another local port sends no `Origin`
+/// when it includes a file with no CORS (a `<script>`), but a browser that sends `Sec-Fetch-Site` names it
+/// `cross-site` or `same-site`. A request with no `Origin` and no `Sec-Fetch-Site` passes (a tool, an old browser);
+/// [`protect`] keeps the bytes of a response from a page of another origin in a browser.
 ///
 /// # Errors
 ///
@@ -19,14 +21,16 @@ pub fn check(headers: &HeaderMap, port: u16) -> Result<(), StatusCode> {
         _ => return Err(StatusCode::FORBIDDEN),
     };
     // `origin_allowed` parses an origin: a host with a path, user or query part would hide its real host there.
-    if host.contains(['/', '@', '?', '#']) || !origin_allowed(&format!("http://{host}")) {
+    let as_origin = format!("http://{host}");
+    if host.contains(['/', '@', '?', '#']) || !origin_allowed(&as_origin) || origin_port(&as_origin) != Some(port) {
         return Err(StatusCode::FORBIDDEN);
     }
-    let cross_site = headers
-        .get_all("sec-fetch-site")
-        .iter()
-        .any(|value| value.to_str().is_ok_and(|value| value.split(',').any(|token| token.trim().eq_ignore_ascii_case("cross-site"))));
-    if cross_site {
+    let other_site = headers.get_all("sec-fetch-site").iter().any(|value| {
+        !value.to_str().is_ok_and(|value| {
+            value.split(',').all(|token| ["same-origin", "none"].iter().any(|allowed| token.trim().eq_ignore_ascii_case(allowed)))
+        })
+    });
+    if other_site {
         return Err(StatusCode::FORBIDDEN);
     }
     let foreign_origin = headers
@@ -37,6 +41,14 @@ pub fn check(headers: &HeaderMap, port: u16) -> Result<(), StatusCode> {
         return Err(StatusCode::FORBIDDEN);
     }
     Ok(())
+}
+
+/// The headers that each response of the dev server has (spec 17, rule 5): `Cross-Origin-Resource-Policy: same-origin`,
+/// so that a browser gives no page of another origin the bytes of a file that it includes with no CORS (a `<script>`
+/// of a chunk), and `X-Content-Type-Options: nosniff`.
+pub fn protect(headers: &mut HeaderMap) {
+    headers.insert(header::HeaderName::from_static("cross-origin-resource-policy"), HeaderValue::from_static("same-origin"));
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
 }
 
 /// The port of an `http` or `https` origin (the scheme's default when it has none), as a browser writes it: digits
@@ -83,10 +95,23 @@ mod tests {
 
     #[test]
     fn the_host_must_be_local() {
-        for host in ["localhost", "localhost:4320", "LOCALHOST:1", "127.0.0.1:8080", "[::1]", "[::1]:8080"] {
+        for host in ["localhost:4320", "LOCALHOST:4320", "127.0.0.1:4320", "[::1]:4320"] {
             assert_eq!(check(&with_host(host), PORT), Ok(()), "{host}");
         }
+        // Review of Task 20 (item 7): the port of the Host is the listener's; no port is the port 80 of `http`.
+        for host in ["localhost", "127.0.0.1", "[::1]", "localhost:80", "[::1]:80"] {
+            assert_eq!(check(&with_host(host), 80), Ok(()), "{host} on port 80");
+        }
         let refused = [
+            "localhost",
+            "[::1]",
+            "LOCALHOST:1",
+            "127.0.0.1:8080",
+            "[::1]:8080",
+            "localhost:99999999999999999999",
+            "[::1]:04320",
+            "localhost:04320",
+            "localhost:+4320",
             "localhost.evil.com",
             "evil.com:8080",
             "127.0.0.1.nip.io",
@@ -104,20 +129,58 @@ mod tests {
             assert_eq!(check(&with_host(host), PORT), Err(StatusCode::FORBIDDEN), "{host:?}");
         }
         assert_eq!(check(&HeaderMap::new(), PORT), Err(StatusCode::FORBIDDEN), "no Host");
-        let two = headers(&[(header::HOST, "localhost"), (header::HOST, "localhost")]);
+        let two = headers(&[(header::HOST, "localhost:4320"), (header::HOST, "localhost:4320")]);
         assert_eq!(check(&two, PORT), Err(StatusCode::FORBIDDEN), "two Host headers");
     }
 
+    /// Review of Task 20 (item 1, security ruling): only a request of the page itself (`same-origin`) or one that the
+    /// developer made (`none`) passes, or a request with no `Sec-Fetch-Site` (a tool, an old browser). A `<script>` of a
+    /// page of another local port is `same-site` with no `Origin` (a port does not make a site).
     #[test]
-    fn a_cross_site_request_is_refused_and_the_other_values_are_not() {
+    fn only_a_same_origin_or_a_direct_request_passes_the_fetch_site_check() {
         let site = header::HeaderName::from_static("sec-fetch-site");
-        for value in ["cross-site", "Cross-Site", " cross-site ", "cross-site, same-origin"] {
-            assert_eq!(check(&headers(&[(header::HOST, "localhost"), (site.clone(), value)]), PORT), Err(StatusCode::FORBIDDEN), "{value}");
+        let refused = [
+            "cross-site",
+            "Cross-Site",
+            " cross-site ",
+            "cross-site, same-origin",
+            "cross-site\t",
+            "same-site",
+            "bogus",
+            "",
+            "none, same-site",
+        ];
+        for value in refused {
+            let map = headers(&[(header::HOST, "localhost:4320"), (site.clone(), value)]);
+            assert_eq!(check(&map, PORT), Err(StatusCode::FORBIDDEN), "{value:?}");
         }
-        for value in ["same-origin", "same-site", "none", "bogus"] {
-            assert_eq!(check(&headers(&[(header::HOST, "localhost"), (site.clone(), value)]), PORT), Ok(()), "{value}");
+        for value in ["same-origin", "none", "Same-Origin", " none ", "same-origin, none"] {
+            assert_eq!(check(&headers(&[(header::HOST, "localhost:4320"), (site.clone(), value)]), PORT), Ok(()), "{value:?}");
         }
-        assert_eq!(check(&with_host("localhost"), PORT), Ok(()));
+        let two = headers(&[(header::HOST, "localhost:4320"), (site.clone(), "same-origin"), (site.clone(), "same-site")]);
+        assert_eq!(check(&two, PORT), Err(StatusCode::FORBIDDEN), "two values");
+        assert_eq!(check(&with_host("localhost:4320"), PORT), Ok(()), "no Sec-Fetch-Site");
+        // The probes of the review: a script include of a page of another local port, and of an old browser.
+        let include = headers(&[
+            (header::HOST, "localhost:4320"),
+            (site.clone(), "same-site"),
+            (header::HeaderName::from_static("sec-fetch-mode"), "no-cors"),
+            (header::HeaderName::from_static("sec-fetch-dest"), "script"),
+        ]);
+        assert_eq!(check(&include, PORT), Err(StatusCode::FORBIDDEN), "a script of another local port");
+        // A browser with no Sec-Fetch-* passes the check; `Cross-Origin-Resource-Policy` keeps the bytes from the page.
+        let old = headers(&[(header::HOST, "localhost:4320"), (header::REFERER, "http://evil.com/")]);
+        assert_eq!(check(&old, PORT), Ok(()), "an old browser");
+    }
+
+    /// Review of Task 20 (item 1): each dev response keeps its bytes from a page of another origin.
+    #[test]
+    fn protect_adds_the_resource_policy_and_nosniff() {
+        let mut map = headers(&[(header::CACHE_CONTROL, "no-store"), (header::X_CONTENT_TYPE_OPTIONS, "x")]);
+        protect(&mut map);
+        assert_eq!(map.get_all("cross-origin-resource-policy").iter().collect::<Vec<_>>(), ["same-origin"]);
+        assert_eq!(map.get_all(header::X_CONTENT_TYPE_OPTIONS).iter().collect::<Vec<_>>(), ["nosniff"]);
+        assert_eq!(map.get(header::CACHE_CONTROL).map(HeaderValue::as_bytes), Some(&b"no-store"[..]));
     }
 
     /// Review of Task 19 (security ruling): an `Origin` is refused on every request (the dev socket and each HTTP

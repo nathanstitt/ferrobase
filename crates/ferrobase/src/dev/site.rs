@@ -2,8 +2,9 @@
 //! `public/`, the last patches and lazy chunks, and the page.
 //!
 //! A request path is looked up by the key of [`lookup_key`] and is never joined to a directory. Each response has
-//! `Cache-Control: no-store` (a dev file name is not a hash of its bytes) and `X-Content-Type-Options: nosniff`, and no
-//! response has an `Access-Control-Allow-Origin` header (spec 17).
+//! `Cache-Control: no-store` (a dev file name is not a hash of its bytes) and the headers of [`protect`]
+//! (`Cross-Origin-Resource-Policy: same-origin`, `X-Content-Type-Options: nosniff`), and no response has an
+//! `Access-Control-Allow-Origin` header (spec 17).
 use std::{
     collections::{HashMap, VecDeque},
     path::Path,
@@ -20,7 +21,7 @@ use ferrobase_build::{
     one_artifact_stub, public_files,
 };
 
-use super::frames::KEPT_PATCHES;
+use super::{frames::KEPT_PATCHES, guard::protect};
 use crate::static_files::{content_type, is_page_request, lookup_key, not_found, stub_response};
 
 /// The path below which the site serves the kept patches and lazy chunks, by their file names.
@@ -139,13 +140,13 @@ impl DevSite {
         }
     }
 
-    /// GET and HEAD. Each response has `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`, and none has an
-    /// `Access-Control-Allow-Origin` header.
+    /// GET and HEAD. Each response has `Cache-Control: no-store`, `Cross-Origin-Resource-Policy: same-origin` and
+    /// `X-Content-Type-Options: nosniff`, and none has an `Access-Control-Allow-Origin` header.
     pub fn respond(&self, method: &Method, path: &str, headers: &HeaderMap) -> Response {
         let mut response = self.answer(method, path, headers);
         let out = response.headers_mut();
         out.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        out.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+        protect(out);
         response
     }
 
@@ -456,6 +457,8 @@ mod tests {
         assert_eq!(headers.get(header::CACHE_CONTROL).map(HeaderValue::as_bytes), Some(&b"no-store"[..]), "{what}");
         assert_eq!(headers.get_all(header::CACHE_CONTROL).iter().count(), 1, "{what}");
         assert_eq!(headers.get(header::X_CONTENT_TYPE_OPTIONS).map(HeaderValue::as_bytes), Some(&b"nosniff"[..]), "{what}");
+        // Review of Task 20 (item 1): no page of another origin can take the bytes.
+        assert_eq!(headers.get("cross-origin-resource-policy").map(HeaderValue::as_bytes), Some(&b"same-origin"[..]), "{what}");
         assert!(headers.get(header::ACCESS_CONTROL_ALLOW_ORIGIN).is_none(), "{what}");
         assert!(headers.get(header::ETAG).is_none(), "{what}");
     }

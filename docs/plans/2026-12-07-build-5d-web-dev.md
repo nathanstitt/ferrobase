@@ -977,6 +977,12 @@ impl WatchRoots { /** The roots of `app` (canonical): the linked packages, and `
 - Task 24 sets and clears `Layout::backend_failed`, and has a test of a failed load and then a Create of the missing file (its step 1 and its test list).
 - `page_errors`: a line 0 gives no source lines.
 
+**Corrections after the review of Task 20 (the fix round "Review 20 fixes"; later tasks use these; they replace the bullets above where they differ):**
+- `guard::check(headers, port)`: a `Sec-Fetch-Site` with a token that is not `same-origin` or `none` is 403 (`same-site` too: a `<script>` of another local port); no such header passes. The `Host` must have the listener's `port` (no port is port 80). Spec 17 rules 2 to 5.
+- `guard::protect(&mut HeaderMap)` adds `Cross-Origin-Resource-Policy: same-origin` and `X-Content-Type-Options: nosniff`. `DevSite::respond` calls it. **Task 23:** the router's layer calls it on every response (the 403 of the guard, `/ws`, the dev socket upgrade, `client.js`, the lazy path, the site), with a test of each path.
+- `Backend::stop(self) -> Result<(), StopError>` waits at most `STOP_LIMIT` (30 s) for the sync connections (`StopError::Sockets`) and the database (`StopError::Database`, `StopError::Panicked`). **Task 24:** a `stop` that fails is the state `Failed` with its message (`backend failed`), and the session does not open the data directory again in the process (the old database can still commit); the next Server batch reports the same failure. Task 24 does not hold the write lock of the current hub (`RwLock<Option<Arc<Hub>>>`) while `stop` waits: it sets `None` under the lock, drops the guard, then calls `stop`.
+- The paths of a missing relative import also have, for a `main` of a directory's `package.json` that names a directory, each `main_files` name in it with each extension.
+
 ### Task 18: The table of spec 10 and the events
 
 **Files:**
@@ -1317,6 +1323,8 @@ The loop, for one merged batch (`merge(waiting, &known)`, see "Corrections after
 **Interfaces:**
 - Consumes: `BackendInputs::{load, same_as}`, `start_backend`, `StartFailure`, `Backend::stop`, `check_shape` (through `Database::with_writer`, as `start_backend` calls it), `Event::Backend`, `ErrorKind::{Backend, Schema}`, `ferrobase_sync::test_support::Client` (`connect`, `connect_resuming`, `read_close`, `write`).
 - Produces: step 9 of the loop; `Layout::server_read` is the `read` of the last `BackendInputs` that loaded.
+
+**Required by the review of Task 20:** `Backend::stop` returns `Result<(), StopError>` and waits at most `STOP_LIMIT`. Call `start_backend` on a blocking thread. Before `stop`, set the current hub to `None` under its write lock and drop the guard (no wait with the lock held). A `stop` that fails gives `Event::Backend { state: Failed, message: <the StopError text> }` and the frame `Error { kind: Backend }`; the session then opens no backend on the data directory again in the process, and each later Server batch gives the same failure. Test: `a_stop_that_fails_is_failed_and_opens_nothing_again` (a held write through a test hook of the session, and a limit that the test fires, as `backend.rs`'s `a_stop_that_cannot_end_fails_with_a_named_error_at_its_limit` does).
 
 The procedure (spec 15), with the names of this plan:
 

@@ -446,6 +446,67 @@ async fn the_paths_of_a_missing_import_follow_the_options_of_the_resolver() {
     assert!(files.contains(&package.join("h.ts")), "{files:#?}");
 }
 
+/// Review of Task 20 (probes c2 and c5 to c8): more forms of a relative import that found no file. Each list has the
+/// path that a Create then gives, so that the Create builds the server bundle again.
+#[tokio::test]
+async fn the_paths_of_a_missing_import_of_the_review_of_task_20() {
+    let has = |files: &[std::path::PathBuf], path: &Path| assert!(files.contains(&path.to_path_buf()), "{}: {files:#?}", path.display());
+
+    // c2: a path outside the packages.
+    let app = self::app();
+    let root = app.path().canonicalize().unwrap();
+    write(app.path(), "packages/notes/server.ts", "import { x } from '../../lib/shared/h'\nexport default { x }\n");
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    assert!(result.is_err());
+    has(&files, &root.join("lib/shared/h.ts"));
+    has(&files, &root.join("lib/shared/h/index.ts"));
+
+    // c5: the `main` of a directory's package.json names a directory: the resolver reads its index file.
+    let app = self::app();
+    let package = app.path().canonicalize().unwrap().join("packages/notes");
+    write(app.path(), "packages/notes/server.ts", "import { x } from './dir'\nexport default { x }\n");
+    write(app.path(), "packages/notes/dir/package.json", r#"{ "main": "lib" }"#);
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    assert!(result.is_err());
+    has(&files, &package.join("dir/lib/index.ts"));
+    write(app.path(), "packages/notes/dir/lib/index.ts", "export const x = 1\n");
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    result.unwrap();
+    has(&files, &package.join("dir/lib/index.ts"));
+
+    // c6: `module` and `main`, both missing.
+    let app = self::app();
+    let package = app.path().canonicalize().unwrap().join("packages/notes");
+    write(app.path(), "packages/notes/server.ts", "import { x } from './dir'\nexport default { x }\n");
+    write(app.path(), "packages/notes/dir/package.json", r#"{ "main": "m.ts", "module": "esm.ts" }"#);
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    assert!(result.is_err());
+    has(&files, &package.join("dir/m.ts"));
+    has(&files, &package.join("dir/esm.ts"));
+
+    // c7: `.mjs` is also `.mts`.
+    let app = self::app();
+    let package = app.path().canonicalize().unwrap().join("packages/notes");
+    write(app.path(), "packages/notes/server.ts", "import { x } from './q.mjs'\nexport default { x }\n");
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    assert!(result.is_err());
+    has(&files, &package.join("q.mts"));
+    write(app.path(), "packages/notes/q.mts", "export const x = 1\n");
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    result.unwrap();
+    assert_eq!(files, [package.join("q.mts"), package.join("server.ts")]);
+
+    // c8: a directory with no index file.
+    let app = self::app();
+    let package = app.path().canonicalize().unwrap().join("packages/notes");
+    write(app.path(), "packages/notes/server.ts", "import { x } from './d2'\nexport default { x }\n");
+    write(app.path(), "packages/notes/d2/other.ts", "export const y = 1\n");
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    assert!(result.is_err());
+    has(&files, &package.join("d2/index.ts"));
+    has(&files, &package.join("d2.ts"));
+}
+
 const SERVER_EXTENSIONS: [&str; 5] = [".ts", ".tsx", ".mjs", ".js", ".json"];
 const SCHEMA_EXTENSIONS: [&str; 4] = [".ts", ".mjs", ".js", ".json"];
 
