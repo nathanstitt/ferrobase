@@ -640,6 +640,29 @@ describe('the overlay of a queued write', () => {
         expect(rowIn(query, a.id)).toMatchObject({ _version: 1, $hasPendingWrites: false })
     })
 
+    it('a hot reload that registers the collection again moves the restored overlays to the new collection', async () => {
+        const inner = memoryQueue()
+        const a = noteRow('a', 'alice')
+        await seed(inner, 'dead', [newEntry('a')])
+        const opened = openedWithNotes(inner)
+        const old = allNotes(opened)
+        await at('the restored row on the first collection', untilChanged([old], () => rowIn(old, a.id) !== undefined))
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const again = createFerrobaseCollection({ connection: opened.connection, package: 'notes', collection: schema.notes })
+        expect(warn).toHaveBeenCalledTimes(1)
+        warn.mockRestore()
+        const query = mounted(createLiveQueryCollection((q) => q.from({ note: again })))
+        await at('the restored row on the new collection', untilChanged([query], () => rowIn(query, a.id) !== undefined))
+        expect(rowIn(query, a.id)).toMatchObject({ $hasPendingWrites: true })
+        await at('the restored row leaves the old collection', untilChanged([old], () => rowIn(old, a.id) === undefined))
+        // The answer ends the overlay on the new collection, and no overlay is left.
+        const socket = socketAt(opened.sockets, 0)
+        await snapshotOf(socket, [])
+        ok(socket, await writeFrame(socket, 0), 2)
+        socket.receive({ t: 'commit', seq: 2 })
+        await idle(opened.queue)
+    })
+
     it('with no queue the handler is the handler of 2a', async () => {
         const fakes = fakeSockets()
         const connection = connect({ url: URL, userId: USER, webSocketFactory: fakes.factory, random: () => 0.5 })

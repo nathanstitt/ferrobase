@@ -9,7 +9,7 @@ import { RECONNECT_DELAYS_MS } from '../src/connection.ts'
 import { memoryQueue } from '../src/memory-queue.ts'
 import { READY_TIME, type FakeSocket } from './fake-socket.ts'
 import { faulty } from './faulty-storage.ts'
-import { closeConnections, insert, online, opened, pending, stored, untilEntries, withKey, writeFrames } from './queue-kit.ts'
+import { closeConnections, insert, newEntry, online, opened, pending, SCOPE, stored, untilEntries, withKey, writeFrames } from './queue-kit.ts'
 
 function refuse(socket: FakeSocket, frame: Record<string, unknown>, code: string): void {
     socket.receive({ t: 'writeResult', id: frame.id, ok: false, error: { code, message: code } })
@@ -188,7 +188,9 @@ describe('the fixes of the group review of Tasks 11 to 14', () => {
         refuse(socket, f1, 'rate_limited')
         const w2 = h.link.write(insert('n2'))
         await w2.stored
-        expect(h.watch.added.map((entry) => entry.sentUnder)).toEqual([READY_TIME, null])
+        // No mark at an add; w1 was marked before its frame, w2 never.
+        expect(h.watch.added.map((entry) => entry.sentUnder)).toEqual([null, null])
+        expect(h.watch.marked.map((each) => [each.ns.length, each.sentUnder])).toEqual([[1, READY_TIME]])
         expect(keysOn(socket)).toEqual([w1.key])
         h.connection.close()
         await w2.answered.catch(() => undefined)
@@ -284,6 +286,69 @@ describe('the fixes of the group review of Tasks 11 to 14', () => {
         const marked = h.watch.marked.flatMap((each) => each.ns)
         expect(marked).toHaveLength(2)
         expect(new Set(marked).size).toBe(2)
+    })
+})
+
+describe('the follow-up of the group review of Tasks 11 to 14', () => {
+    it('a write that waits for the order check of a living owner past the key retention is not refused as unknown_outcome: it was never sent', async () => {
+        const inner = memoryQueue()
+        const living = await inner.open(SCOPE, 'living')
+        const older = await living.add(newEntry('l1'))
+        const first = opened(inner)
+        await first.faults.untilDone('load', 1)
+        const socket = online(first.sockets[0])
+        await first.faults.untilDone('setLimits', 1)
+        const w1 = first.link.write(insert('n1'))
+        await w1.stored
+        await first.watch.untilCalled('clearOlder', 1)
+        expect(keysOn(socket)).toEqual([])
+        // The socket closes; the next one is ready past the key retention of the first ready.
+        socket.fireClose(1006)
+        vi.advanceTimersByTime(RECONNECT_MS)
+        const later = online(first.sockets[1], READY_TIME + 8 * 86_400_000)
+        // The age check runs in the drain of the ready; a refusal would be in the store's chain before this read.
+        expect(await first.queue.refused()).toEqual([])
+        expect(first.queue.status().entries).toBe(1)
+        // The positive control: when the living owner settles its older entry, the write goes out.
+        await living.settle(older, null)
+        await later.sentFrame(withKey(w1.key))
+        living.close()
+    })
+
+    it('a resent later write does not go out on the next socket before the mark of the held-back write is stored', async () => {
+        const { sockets, socket, faults, w1, w2, f1 } = await twoOnTheWire()
+        faults.held.add('markHeld')
+        refuse(socket, f1, 'storage')
+        await faults.untilHeld('markHeld')
+        socket.fireClose(1006)
+        vi.advanceTimersByTime(RECONNECT_MS)
+        const next = online(sockets[1])
+        expect(await pending(next.sentFrame(withKey(w2.key)))).toBe(true)
+        faults.held.delete('markHeld')
+        faults.release()
+        await next.sentFrame(withKey(w2.key))
+        expect(keysOn(next)).toEqual([w2.key])
+        await expect(w1.answered).rejects.toMatchObject({ code: 'storage' })
+    })
+
+    it.each([
+        // The client saw the refusal and died before it stored the mark: it knows no more than with no answer seen (spec
+        // section 7, "Limit; owner informed"): both writes go out again, w1 first.
+        { name: 'before the mark is stored: both go out again (the limit of section 7)', mode: 'before' as const, sent: ['w1', 'w2'], refusedNames: [] },
+        { name: 'after the mark is stored: the held-back write ends as overtaken, the later write goes out', mode: 'after' as const, sent: ['w2'], refusedNames: ['w1'] },
+    ])('crash at the mark of a held-back write, $name', async ({ mode, sent, refusedNames }) => {
+        const inner = memoryQueue()
+        const first = await twoOnTheWire(inner)
+        first.faults.stopAt(1, mode)
+        refuse(first.socket, first.f1, 'storage')
+        await (mode === 'before' ? first.watch.untilCalled('markHeld', 1) : first.faults.untilDone('markHeld', 1))
+        const name = (key: unknown) => (key === first.w1.key ? 'w1' : key === first.w2.key ? 'w2' : String(key))
+        const second = opened(inner)
+        await second.faults.untilDone('load', 1)
+        const socket = online(second.sockets[0])
+        await socket.sentFrame(withKey(first.w2.key))
+        expect(keysOn(socket).map(name)).toEqual(sent)
+        expect((await second.queue.refused()).map((write) => name(write.key))).toEqual(refusedNames)
     })
 })
 

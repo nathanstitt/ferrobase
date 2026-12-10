@@ -60,14 +60,15 @@ describe('a write with a queue', () => {
         await done
     })
 
-    it('the add of a write made on a ready socket carries the time of that ready as sentUnder', async () => {
+    it('the add of a write made on a ready socket stores no sentUnder; one markSent with the time of that ready comes before its frame', async () => {
         const { link, sockets, faults, watch } = opened(memoryQueue())
         await faults.untilDone('load', 1)
         const socket = online(sockets[0])
         const write = link.write(insert('n1'))
         await socket.sentFrame(withKey(write.key))
-        expect(watch.added.map((entry) => [entry.key, entry.sentUnder])).toEqual([[write.key, READY_TIME]])
-        expect(faults.log).not.toContain('markSent')
+        expect(watch.added.map((entry) => [entry.key, entry.sentUnder])).toEqual([[write.key, null]])
+        expect(watch.marked.map((each) => each.sentUnder)).toEqual([READY_TIME])
+        expect(faults.log.filter((name) => name === 'markSent')).toHaveLength(1)
     })
 
     it('a write with no socket is stored, has no wait limit, and goes out after ready', async () => {
@@ -426,7 +427,9 @@ describe('a write with a queue', () => {
         const second = link.write(insert('n2'))
         await socket.sentFrame(withKey(second.key))
         expect(writeFrames(socket).map((frame) => frame.key)).toEqual([first.key, second.key])
-        expect(faults.log.filter((name) => name === 'markSent')).toHaveLength(2)
+        // The failed one, then one for the first write (the second waits for its order check in that pass), then one for
+        // the second: each entry is marked when its frame goes out.
+        expect(faults.log.filter((name) => name === 'markSent')).toHaveLength(3)
     })
 
     it('an entry that clearOlder adopts goes out before the write that waits, while the call waits for a living owner', async () => {
@@ -457,7 +460,8 @@ describe('a write with a queue', () => {
     })
 })
 
-// One write; the storage operations of its life on a ready socket: add, clearOlder, settle (the first `ready` stores
+// One write; the storage operations of its life on a ready socket: add, clearOlder, markSent (an entry is marked only
+// when its frame goes out: the follow-up of the group review of Tasks 11 to 14), settle (the first `ready` stores
 // its limits with `setLimits` before, and the test waits for it before `stopAt`). With no socket at the write: add, then
 // at the ready clearOlder (it starts at once; it is outside the chain of the store), setLimits, markSent (a pass marks
 // only the writes that it sends: after their order check, a change of the group review of Tasks 11 to 14), settle. (The brief's table named add, settle; clearOlder, the order
@@ -466,10 +470,12 @@ const POINTS = [
     { name: 'before the add', online: true, stop: [1, 'before'], op: 'add', reached: true, answer: false, firstSends: false, secondSends: false },
     { name: 'after the add, before the frame', online: true, stop: [1, 'after'], op: 'add', reached: true, answer: false, firstSends: false, secondSends: true },
     { name: 'after the add, before the order check', online: true, stop: [2, 'before'], op: 'clearOlder', reached: true, answer: false, firstSends: false, secondSends: true },
-    { name: 'after the order check, before the frame', online: true, stop: [2, 'after'], op: 'clearOlder', reached: true, answer: false, firstSends: false, secondSends: true },
-    { name: 'after the frame, before the answer', online: true, stop: [3, 'before'], op: 'settle', reached: false, answer: false, firstSends: true, secondSends: true },
-    { name: 'after the answer, before the removal', online: true, stop: [3, 'before'], op: 'settle', reached: true, answer: true, firstSends: true, secondSends: true },
-    { name: 'after the removal', online: true, stop: [3, 'after'], op: 'settle', reached: true, answer: true, firstSends: true, secondSends: false },
+    { name: 'after the order check, before markSent', online: true, stop: [2, 'after'], op: 'clearOlder', reached: true, answer: false, firstSends: false, secondSends: true },
+    { name: 'before markSent', online: true, stop: [3, 'before'], op: 'markSent', reached: true, answer: false, firstSends: false, secondSends: true },
+    { name: 'after markSent, before the frame', online: true, stop: [3, 'after'], op: 'markSent', reached: true, answer: false, firstSends: false, secondSends: true },
+    { name: 'after the frame, before the answer', online: true, stop: [4, 'before'], op: 'settle', reached: false, answer: false, firstSends: true, secondSends: true },
+    { name: 'after the answer, before the removal', online: true, stop: [4, 'before'], op: 'settle', reached: true, answer: true, firstSends: true, secondSends: true },
+    { name: 'after the removal', online: true, stop: [4, 'after'], op: 'settle', reached: true, answer: true, firstSends: true, secondSends: false },
     { name: 'offline: after the add', online: false, stop: [1, 'after'], op: 'add', reached: true, answer: false, firstSends: false, secondSends: true },
     { name: 'offline, then ready: after the order check, before markSent', online: false, stop: [2, 'after'], op: 'clearOlder', reached: true, answer: false, firstSends: false, secondSends: true },
     { name: 'offline, then ready: before markSent', online: false, stop: [4, 'before'], op: 'markSent', reached: true, answer: false, firstSends: false, secondSends: true },

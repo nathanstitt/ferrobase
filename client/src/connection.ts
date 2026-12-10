@@ -613,6 +613,23 @@ export function connect(options: ConnectOptions): Connection {
         drain()
     }
 
+    // The storage steps of the overtaken rule that run now (`orderStep`): write frames wait for them (`flushOutbox`).
+    let orderSteps = 0
+
+    // Counts `step` until it settles; then the write frames that waited go out.
+    function orderStep<T>(step: Promise<T>): Promise<T> {
+        orderSteps += 1
+        const done = () => {
+            orderSteps -= 1
+            if (orderSteps === 0) {
+                flushOutbox()
+                drain()
+            }
+        }
+        step.then(done, done)
+        return step
+    }
+
     // A later write of the connection is on the current socket with no answer.
     function laterOnWire(write: PendingWrite): boolean {
         return [...unanswered.values()].some((pending) => 'write' in pending && pending.write.order > write.order)
@@ -641,7 +658,9 @@ export function connect(options: ConnectOptions): Connection {
         let index = 0
         while (index < outbox.length) {
             const frame = outbox[index] as QueuedFrame
-            if (frame.write !== undefined && frame.write.order > blockedAfter) {
+            // While a storage step of the overtaken rule runs (a mark, the refusal of an overtaken write), no write frame
+            // goes out: a crash must never find a later write on the wire with the earlier one unmarked in the store.
+            if (frame.write !== undefined && (frame.write.order > blockedAfter || orderSteps > 0)) {
                 index += 1
                 continue
             }
@@ -848,7 +867,7 @@ export function connect(options: ConnectOptions): Connection {
         if (write.entry !== null && core !== null && laterOnWire(write)) {
             // The later write can be applied before this one goes out again: the entry keeps the mark for a restart.
             write.behind = true
-            core.markHeld(write.entry, code).catch(() => undefined)
+            orderStep(core.markHeld(write.entry, code)).catch(() => undefined)
         }
         const due = () => {
             if (write.heldBack) {
@@ -893,14 +912,17 @@ export function connect(options: ConnectOptions): Connection {
     // over the limit): the entry leaves the queue with a refused write in the store (`onRefused`), and `answered` rejects.
     // It is never sent again. The later writes go on.
     // `answered` rejects after the refusal is in the store (and in `refused()`, with `onRefused`), so that a caller that
-    // reads the refusal finds it stored.
-    function refuseQueued(wireId: string, write: PendingWrite, code: string, message: string) {
+    // reads the refusal finds it stored. The refusal of an overtaken write is a step of the overtaken rule: write frames wait
+    // for it (`orderStep`).
+    function refuseQueued(wireId: string, write: PendingWrite, code: string, message: string, overtaken = false) {
         writes.delete(wireId)
         unanswered.delete(wireId)
         clearStalled(write)
         const refusal = new FerrobaseError(code, message)
         if (write.entry !== null && core !== null) {
-            void core.settle(write.entry, { code, message }).then(() => write.reject(refusal))
+            const settling = core.settle(write.entry, { code, message })
+            if (overtaken) orderStep(settling)
+            void settling.then(() => write.reject(refusal))
         } else {
             write.reject(refusal)
         }
@@ -928,7 +950,7 @@ export function connect(options: ConnectOptions): Connection {
                 () => {
                     write.unmarking = false
                     if (writes.get(wireId) === write) {
-                        refuseQueued(wireId, write, write.heldFor ?? 'rate_limited', OVERTAKEN_UNKNOWN)
+                        refuseQueued(wireId, write, write.heldFor ?? 'rate_limited', OVERTAKEN_UNKNOWN, true)
                     }
                 }
             )
@@ -941,7 +963,7 @@ export function connect(options: ConnectOptions): Connection {
         if (entry.heldFor === null || core === null) {
             return false
         }
-        void core.settle(entry, { code: entry.heldFor, message: OVERTAKEN_UNKNOWN })
+        void orderStep(core.settle(entry, { code: entry.heldFor, message: OVERTAKEN_UNKNOWN }))
         return true
     }
 
@@ -1232,9 +1254,10 @@ export function connect(options: ConnectOptions): Connection {
             const entry = core.create(key, opsText, mutations)
             const write = pendingWrite(key, null, entry, answeredYes, answeredNo)
             writes.set(wireId, write)
-            // On a ready socket the add stores `sentUnder` (spec section 7), unless the write waits behind a held-back
-            // write: it is not on the wire then, and a drain marks it when it goes out.
-            const storing = core.store(entry, isReady && firstRefusedWrite() === Number.POSITIVE_INFINITY ? readyTime : null)
+            // No `sentUnder` at the add: an entry is marked only when its frame goes out (a drain marks it before the
+            // frame), so an entry that waits (behind a held-back write, for the order check of a living owner) is never
+            // taken for one that was sent.
+            const storing = core.store(entry, null)
             storing.then(
                 () => {
                     write.stored = true
@@ -1336,7 +1359,7 @@ export function connect(options: ConnectOptions): Connection {
         for (const [wireId, write] of [...writes]) {
             if (write.behind && write.entry !== null) {
                 write.behind = false
-                refuseQueued(wireId, write, write.heldFor ?? 'rate_limited', OVERTAKEN_UNKNOWN)
+                refuseQueued(wireId, write, write.heldFor ?? 'rate_limited', OVERTAKEN_UNKNOWN, true)
             }
         }
         for (const write of writes.values()) {
@@ -1446,7 +1469,7 @@ export function connect(options: ConnectOptions): Connection {
             }
             rejected = true
             if (write.entry !== null) {
-                refuseQueued(wireId, write, write.heldFor ?? 'rate_limited', 'The server did not run this write, and a later write was applied first; this write was not stored')
+                refuseQueued(wireId, write, write.heldFor ?? 'rate_limited', 'The server did not run this write, and a later write was applied first; this write was not stored', true)
                 continue
             }
             writes.delete(wireId)
