@@ -441,6 +441,15 @@ impl ChangeSource for WatcherSource { /* recv one, then try_recv the rest */ }
 - [ ] **Step 6: Facts file and spec 22.** If the library watches `node_modules` on one target or misses a file in a new directory: record "Refuted"; no stop (D5 names the fallback): `watcher.rs` then uses the crate `rolldown-notify` (11.0.1, the version of `Cargo.lock`) with its recursive mode and our own map of event kinds to `ChangeKind`; the tests do not change.
 - [ ] **Step 7: All checks, then commit.** `git commit -m "Dev: fact U10, the file watcher as a change source"`.
 
+**Corrections after Task 9 (as built; later tasks use these):**
+- U10 is Proved on Linux and macOS. The fallback (`rolldown-notify` directly) is not necessary.
+- The patterns are `**/node_modules/**`, `**/.git/**`, and `<directory>/**` for each ignored and each tagged directory (a glob literal, with the glob syntax escaped). The library ignores a directory only when the glob matches every path below it: with `**/node_modules`, FSEvents reports the files below it.
+- The handler keeps the set of the watched files that exist (a walk at the start, then each event). A `Create` of a file in the set is an `Update`: FSEvents keeps the flag "created" of a path, so on macOS a later write of a file that was created during the session came as `Create`, and the Routes class of spec 7 would give a full build and a reload for each save of a new route file. A rename over a file is an `Update` too.
+- The handler checks for a `CACHEDIR.TAG` with `Path::is_file`, and an event of a tag file clears the kept answer of its directory (a tag made after the start).
+- `walkdir` is a dependency of `ferrobase` (the walk at the start). `rolldown_fs_watcher`, `rolldown_common` and `rolldown_utils` moved from the dev-dependencies of `ferrobase` to its dependencies (the scratch server uses them from there).
+- `WatcherSource::start` fails when the library did not watch a root (`FsWatcher::watch_paths` skips a path that it cannot watch and tries it again only at a next call).
+- **The red test of Task 12.** `a_rename_of_an_imported_module_is_as_production` is in `crates/ferrobase-build/tests/dev_rename.rs`, not in `dev_facts.rs`: it fails (each case, at its first step, with `unresolved_entry`; the later steps of i8 and i9 give production's result). The fix is not in the change source: the batch is the delete and the create that the file system gave, and the merge of spec 7 joins kinds of one path only. `crates/ferrobase-build/Cargo.toml` declares the target with `test = false`, so `cargo test` (and CI) does not build or run it, and `cargo clippy --all-targets` does not check it. Run it with `cargo test -p ferrobase-build --test dev_rename`; check it with `cargo clippy -p ferrobase-build --test dev_rename`. **Task 12:** fix `DevWeb` so that the test passes, then move the test into `tests/dev_facts.rs`, delete `tests/dev_rename.rs` and its `[[test]]` table. Task 12 does not start its stage until the test passes.
+
 ### Task 10: Fact U7, the backend starts again in the process
 
 **Files:**
@@ -527,6 +536,7 @@ pub(crate) enum Build { Web, Native, /** The web build of dev mode: the options 
 **Files:**
 - Modify: `crates/ferrobase-build/src/dev.rs`, `crates/ferrobase-build/src/lib.rs` (remove `#[doc(hidden)]`; export `dev`)
 - Create: `crates/ferrobase-build/tests/dev_engine.rs`
+- **Red test from Task 9 (first):** `crates/ferrobase-build/tests/dev_rename.rs`, `a_rename_of_an_imported_module_is_as_production`. It is kept out of `cargo test` by `test = false` in `crates/ferrobase-build/Cargo.toml`. Make it pass with `cargo test -p ferrobase-build --test dev_rename`, then move it into `tests/dev_facts.rs` and delete the file and its `[[test]]` table (see "Corrections after Task 9").
 
 **Interfaces:**
 - Consumes: Tasks 1, 2, 11; `DevEngine::remove_client(&self, client_id: &str)` (`dev_engine.rs:328`), `notify_payload_delivered(&self, filename: &str)` (:342).

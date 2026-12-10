@@ -230,3 +230,28 @@ What the numbers show:
 - **The parse cache of the importer search** has one entry for each module that had a missing export, replaced when the text changes. This session had none (0).
 
 Consequence: none for Task 23's engine limit. Task 12 gets the rule for the sink (above). Task 23 gets the number for the engine's module list.
+
+## U10: the file watcher as a change source
+
+State: Proved on Linux (inotify) and macOS (FSEvents), with two corrections in our code: the patterns of the directories that are not watched, and the kind of a change of a file that exists.
+
+Evidence: `crates/ferrobase/tests/dev_watcher.rs`, 9 tests, `9 passed` on the Mac (macOS, FSEvents) and on the Linux machine (inotify). Each test waits for the batch that names a file (`batch_with`, line 44), inside `HANG_GUARD` of `ferrobase_sync::test_support` (a guard against a hang, not a wait).
+- `a_file_write_names_the_file` (line 79) and `the_poll_mode_names_a_file` (line 84): a new file is `Create`, its second write is `Update`.
+- `a_rename_over_a_file_names_the_file` (line 90), `a_delete_names_the_file` (line 101).
+- `a_file_in_a_new_directory_names_the_file` (line 111): `new/deep/x.ts`, made after the start, is `Create` on both systems. The library walks a new directory itself (`push_files_below` of its event map), so a file that the directory held before its watch was added is not lost.
+- `a_write_under_node_modules_gives_no_batch` (line 121): no change under `node_modules`; also a package directory made after the start.
+- `a_write_under_a_tagged_directory_gives_no_batch` (line 133), `a_write_in_an_ignored_directory_gives_no_batch` (line 153), `a_linked_directory_is_watched` (line 167).
+- Mutation checks (Mac): with the pattern `**/node_modules` of the brief, `a_write_under_node_modules_gives_no_batch` fails; with no check for a later `CACHEDIR.TAG` in the handler, `a_write_under_a_tagged_directory_gives_no_batch` fails.
+
+The two corrections (`crates/ferrobase/src/dev/watcher.rs`):
+- **A pattern ignores a directory only when it matches every path below it.** The ignore filter of `rolldown_fs_watcher` (`filter.rs`) and of `rolldown-notify` (`Config::with_ignored`) ignore a directory when the glob matches everything below it. `**/node_modules` matches only the path of the directory; FSEvents then reports the files below it. The patterns are `**/node_modules/**`, `**/.git/**`, and `<directory>/**` for each ignored and each tagged directory (the directory as a glob literal, with the glob syntax escaped). Note: the scratch server of the spikes (`examples/dev_spike.rs`) has `**/node_modules`, so it watches `node_modules` on macOS; Task 14 deletes it.
+- **On macOS a write of a file can come as `Create`.** FSEvents keeps the flags of a path from earlier events, and the library maps an event with the flag "created" of a file that exists to `Create`. So the second write of a file that was created while the watcher ran was `Create` (the first run of `a_file_write_names_the_file` on the Mac failed so). The session's classes (spec 7) give a full build and a reload for a new route file, so each save of a new route would reload the page. The handler keeps the set of the watched files that exist (a walk at the start, then each event): a `Create` of a file in the set is an `Update`. A rename over a file is then an `Update` too, which is the result of spec 7's merge for an editor that saves by rename.
+
+What the library does not do, and the handler does:
+- A directory that gets a `CACHEDIR.TAG` after the start: the patterns are fixed when the watcher starts, so the handler drops a change below a directory that holds a tag (one `is_file` check for each directory, kept in a map; an event of a tag file clears the entry of its directory).
+
+CI: the job `rust` of `.github/workflows/ci.yml` runs `dev_watcher` in its part `rest` (`cargo test --workspace --exclude ferrobase-sync --exclude ferrobase-build`) on the three targets `ubuntu-24.04`, `ubuntu-24.04-arm` and `macos-15`. No change to `ci.yml` was necessary.
+
+The rename of an imported module (review of Task 1, inputs i3, i8 and i9): the watcher gives an editor rename or a git checkout of `lib/y.ts` to `lib/y.tsx` as one batch `[Delete lib/y.ts, Create lib/y.tsx]`. The change source gives the batch as the file system gave it; the merge of spec 7 joins kinds of the same path only, so no change source can make this batch other than a delete and a create. `DevWeb::change` gives `unresolved_entry` ("Cannot resolve entry module lib/y.ts.") for it, where `ferrobase build` gives `missing_export` at `lib/x.ts:1:10` (i3, i9) or builds (i8); the next task gives production's result in each case. The fix is in `DevWeb` (Task 12). The test is `crates/ferrobase-build/tests/dev_rename.rs`, `a_rename_of_an_imported_module_is_as_production`: it fails now, at step 1 of each case.
+
+Consequence: none for the fallback (D5): the product uses `rolldown_fs_watcher`. Task 12 owns the red test `dev_rename` (plan, Task 9 and Task 12).

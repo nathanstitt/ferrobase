@@ -1,0 +1,253 @@
+//! The file watcher of `ferrobase dev` (spec, section 7) as a change source: `rolldown_fs_watcher` (decision D5,
+//! fact U10) on the app directory and on each linked package directory, with its debounce. Each batch of the library
+//! is one batch of the source; the session merges the batches that wait (Task 15).
+use std::{
+    collections::{HashMap, HashSet},
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+};
+
+use anyhow::{Context, anyhow, bail};
+use rolldown_common::WatcherChangeKind;
+use rolldown_fs_watcher::{FsEvent, FsEventHandler, FsWatcher, FsWatcherConfig};
+use rolldown_utils::pattern_filter::{StringOrRegex, normalize_path};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+use super::change::{ChangeKind, ChangeSource, FileChange, Waiting};
+
+/// The directories that the watcher watches, and the directories below them that it does not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchRoots {
+    /// The app directory.
+    pub app: PathBuf,
+    /// The real directory of each package of `<app>/packages` that is a link to a place outside the app.
+    pub linked: Vec<PathBuf>,
+    /// Directories below the roots that are not watched (the data directory when it is inside the app).
+    pub ignored: Vec<PathBuf>,
+}
+
+/// The debounce of the watcher, inside the change source (spec 7).
+pub const DEBOUNCE_MS: u64 = 20;
+
+/// The interval of the poll mode (the default of the library, and of chokidar).
+const POLL_INTERVAL_MS: u64 = 100;
+
+/// The file that marks a cache directory (<https://bford.info/cachedir/>).
+const CACHEDIR_TAG: &str = "CACHEDIR.TAG";
+
+/// The names of the directories that are never watched, wherever they are.
+const NEVER_WATCHED: [&str; 2] = ["node_modules", ".git"];
+
+/// The file watcher as a change source.
+pub struct WatcherSource {
+    /// The watcher stops when it is dropped, so the source keeps it.
+    _watcher: FsWatcher,
+    /// The batches of the watcher, oldest first.
+    batches: UnboundedReceiver<Vec<FileChange>>,
+}
+
+impl WatcherSource {
+    /// Watches `roots.app` and each `roots.linked` directory with everything below. Not watched: `node_modules`, `.git`,
+    /// each directory of `roots.ignored`, and each directory that holds a `CACHEDIR.TAG`.
+    ///
+    /// `poll` uses polling in place of the events of the operating system (for a file system that gives no events).
+    ///
+    /// # Errors
+    ///
+    /// When a root cannot be made canonical, or the watcher cannot start or cannot watch a root.
+    pub fn start(roots: &WatchRoots, poll: bool) -> anyhow::Result<WatcherSource> {
+        let app = roots.app.canonicalize().with_context(|| format!("the app directory {}", roots.app.display()))?;
+        let mut watched = vec![app.clone()];
+        for linked in &roots.linked {
+            watched.push(linked.canonicalize().with_context(|| format!("the linked directory {}", linked.display()))?);
+        }
+        let ignored: Vec<PathBuf> = roots.ignored.iter().map(|dir| canonical_or_given(dir)).collect();
+
+        let found = walk(&watched, &ignored);
+        // A glob ignores a directory only when it matches every path below it, so each pattern ends with `/**`.
+        let mut patterns: Vec<StringOrRegex> = NEVER_WATCHED.iter().map(|name| StringOrRegex::String(format!("**/{name}/**"))).collect();
+        for dir in ignored.iter().chain(&found.tagged) {
+            patterns.push(StringOrRegex::String(format!("{}/**", glob_literal(dir))));
+        }
+
+        let (sender, batches) = unbounded_channel();
+        let handler = Handler { roots: watched.clone(), sender, tagged: HashMap::new(), files: found.files };
+        let config = FsWatcherConfig {
+            enabled: true,
+            use_debounce: true,
+            debounce_delay: DEBOUNCE_MS,
+            use_polling: poll,
+            poll_interval: POLL_INTERVAL_MS,
+            ignored: Some(patterns),
+            cwd: app,
+            ..FsWatcherConfig::default()
+        };
+        let mut watcher = FsWatcher::new(handler, &config).map_err(|error| anyhow!("the file watcher cannot start: {error:?}"))?;
+        watcher.watch_paths(&watched, |_| true).map_err(|error| anyhow!("the file watcher cannot watch the app: {error:?}"))?;
+        // The library skips a path that it cannot watch and tries it again at its next call; there is no next call.
+        if let Some(root) = watched.iter().find(|root| !watcher.is_watched(root)) {
+            bail!("the file watcher cannot watch {}", root.display());
+        }
+        Ok(WatcherSource { _watcher: watcher, batches })
+    }
+}
+
+impl ChangeSource for WatcherSource {
+    fn next(&mut self) -> Pin<Box<dyn Future<Output = Option<Waiting>> + Send + '_>> {
+        Box::pin(async move {
+            let mut waiting = vec![self.batches.recv().await?];
+            while let Ok(batch) = self.batches.try_recv() {
+                waiting.push(batch);
+            }
+            Some(waiting)
+        })
+    }
+}
+
+/// Gives the events of the watcher to the source, with no change below a directory that holds a `CACHEDIR.TAG`.
+struct Handler {
+    /// The watched roots, canonical.
+    roots: Vec<PathBuf>,
+    sender: UnboundedSender<Vec<FileChange>>,
+    /// For each directory that an event was below: whether it holds a `CACHEDIR.TAG`.
+    tagged: HashMap<PathBuf, bool>,
+    /// The watched files that exist, as the walk at the start and the events since give them.
+    files: HashSet<PathBuf>,
+}
+
+impl FsEventHandler for Handler {
+    fn handle_events(&mut self, events: Vec<FsEvent>) {
+        // A tag that comes or goes changes the answer for its directory. The patterns of the watcher hold only the
+        // tagged directories of the start; a later tag is found here.
+        for event in &events {
+            if event.path.file_name().is_some_and(|name| name == CACHEDIR_TAG)
+                && let Some(dir) = event.path.parent()
+            {
+                self.tagged.remove(dir);
+            }
+        }
+        let mut batch: Vec<FileChange> = Vec::with_capacity(events.len());
+        for event in events {
+            if !self.is_below_a_tag(&event.path) {
+                batch.push(FileChange { kind: self.kind(&event), path: event.path });
+            }
+        }
+        if !batch.is_empty() {
+            // The send fails only when the source was dropped: then no one waits for the batch.
+            let _ = self.sender.send(batch);
+        }
+    }
+}
+
+impl Handler {
+    /// Whether a directory between `path` and its root (the root not included) holds a `CACHEDIR.TAG`.
+    fn is_below_a_tag(&mut self, path: &Path) -> bool {
+        let Some(root) = self.roots.iter().filter(|root| path.starts_with(root)).max_by_key(|root| root.as_os_str().len()) else {
+            return false;
+        };
+        for dir in path.ancestors().skip(1).take_while(|dir| *dir != root.as_path() && dir.starts_with(root)) {
+            let tagged = *self.tagged.entry(dir.to_path_buf()).or_insert_with(|| dir.join(CACHEDIR_TAG).is_file());
+            if tagged {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl Handler {
+    /// The kind of the change that `event` is. The library says `Create` for each event of a file that exists and
+    /// whose event has the flag "created": FSEvents keeps the flags of a path from earlier events, so on macOS a write
+    /// of a file that was created while the watcher ran is `Create` again (and so is a rename over a file). A `Create`
+    /// of a file that exists before the event is an `Update`: the classes of the session (spec 7) give a full build for
+    /// a new route file, not for a saved one.
+    fn kind(&mut self, event: &FsEvent) -> ChangeKind {
+        match event.kind {
+            WatcherChangeKind::Create if self.files.contains(&event.path) => ChangeKind::Update,
+            WatcherChangeKind::Create => {
+                self.files.insert(event.path.clone());
+                ChangeKind::Create
+            }
+            WatcherChangeKind::Update => {
+                self.files.insert(event.path.clone());
+                ChangeKind::Update
+            }
+            WatcherChangeKind::Delete => {
+                self.files.remove(&event.path);
+                ChangeKind::Delete
+            }
+        }
+    }
+}
+
+/// What the watched roots hold when the watcher starts.
+struct Found {
+    /// The directories below the roots that hold a `CACHEDIR.TAG`.
+    tagged: Vec<PathBuf>,
+    /// The files that are watched.
+    files: HashSet<PathBuf>,
+}
+
+/// Walks `roots`. The walk does not enter a directory that is never watched or that `ignored` holds.
+fn walk(roots: &[PathBuf], ignored: &[PathBuf]) -> Found {
+    let mut tagged = Vec::new();
+    let mut files = HashSet::new();
+    for root in roots {
+        let walk = walkdir::WalkDir::new(root).into_iter().filter_entry(|entry| {
+            entry.depth() == 0
+                || !(entry.file_type().is_dir()
+                    && (NEVER_WATCHED.iter().any(|name| entry.file_name() == *name) || ignored.iter().any(|dir| dir == entry.path())))
+        });
+        // A directory that cannot be read cannot be watched either; the walk goes on.
+        for entry in walk.filter_map(Result::ok) {
+            if entry.file_type().is_dir() {
+                continue;
+            }
+            if entry.depth() > 1
+                && entry.file_name() == CACHEDIR_TAG
+                && let Some(dir) = entry.path().parent()
+            {
+                tagged.push(dir.to_path_buf());
+            }
+            files.insert(entry.into_path());
+        }
+    }
+    files.retain(|file| !tagged.iter().any(|dir| file.starts_with(dir)));
+    Found { tagged, files }
+}
+
+/// The canonical form of `dir`; for a directory that does not exist yet, its canonical parent joined with its name;
+/// else `dir` as it is.
+fn canonical_or_given(dir: &Path) -> PathBuf {
+    if let Ok(canonical) = dir.canonicalize() {
+        return canonical;
+    }
+    match (dir.parent().map(Path::canonicalize), dir.file_name()) {
+        (Some(Ok(parent)), Some(name)) => parent.join(name),
+        _ => dir.to_path_buf(),
+    }
+}
+
+/// `path` as a glob that matches only itself: the separators as `/`, and each character of the glob syntax escaped.
+fn glob_literal(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let mut glob = String::with_capacity(text.len() + 8);
+    for c in normalize_path(&text).chars() {
+        if matches!(c, '\\' | '*' | '?' | '[' | ']' | '{' | '}' | '!') {
+            glob.push('\\');
+        }
+        glob.push(c);
+    }
+    glob
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_glob_literal_escapes_the_glob_syntax() {
+        assert_eq!(glob_literal(Path::new("/a/[b]/c*{d}!")), "/a/\\[b\\]/c\\*\\{d\\}\\!");
+    }
+}

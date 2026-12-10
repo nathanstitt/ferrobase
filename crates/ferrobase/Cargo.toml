@@ -23,6 +23,12 @@ sha2.workspace = true
 thiserror.workspace = true
 # `build-native` writes the embedded Hermes compiler to a temporary directory for the command.
 tempfile.workspace = true
+# The file watcher of `ferrobase dev`, its event kinds, and the patterns of the directories that it does not watch.
+rolldown_fs_watcher.workspace = true
+rolldown_common.workspace = true
+rolldown_utils.workspace = true
+# The search for the directories that hold a `CACHEDIR.TAG` when the watcher starts.
+walkdir.workspace = true
 
 # The peak resident size of the process for `ferrobase build`: a safe wrapper of `getrusage`, so that the
 # workspace's `unsafe_code = "forbid"` holds. Used on Unix only.
@@ -41,10 +47,6 @@ ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 # `compiler_bounds`: React Compiler's bounds at zero, for the test of the restart warning of `serve`.
 ferrobase-build = { path = "../ferrobase-build", features = ["test-support"] }
-# The scratch server of the spikes U1 and U2 (`examples/dev_spike.rs`; Task 14 deletes it): its file watcher.
-rolldown_fs_watcher.workspace = true
-rolldown_common.workspace = true
-rolldown_utils.workspace = true
 
 # Scratch server of the spikes U1 and U2 of part 5d. Task 14 deletes it.
 [[example]]
