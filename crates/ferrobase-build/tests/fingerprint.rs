@@ -1,7 +1,7 @@
 //! The runtime fingerprint of an app binary, one for each platform: what changes it and what does not.
 use std::path::{Path, PathBuf};
 
-use ferrobase_build::{BYTECODE_VERSION, BuildError, Fingerprint, Platform, fingerprint};
+use ferrobase_build::{BYTECODE_VERSION, BuildError, FINGERPRINT_MAX_DEPTH, Fingerprint, Platform, fingerprint};
 
 const EXAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../example");
 
@@ -1334,10 +1334,9 @@ fn a_symlink_out_of_the_workspace_or_a_loop_is_an_error() {
     assert!(error.to_string().contains("symlink loop"), "{error}");
 }
 
-/// The link probes of the review: a dangling link is an error only where its file would be an input; a link to a
-/// directory of the same package is one input under the link's path (its files are hashed once, under their own
-/// paths), so a loop or a fan of links in a package costs nothing; a link out of the workspace is no error where
-/// no input is read.
+/// The link probes of the reviews: a dangling link is an error only where its file would be an input; the files of a
+/// linked directory are read under the link's path; a loop is an error that names the link, and a fan of links is an
+/// error that names the fan; a link out of the workspace is no error where no input is read.
 #[test]
 fn symlinks_in_a_package_are_read_once_and_a_dangling_input_is_an_error() {
     use std::os::unix::fs::symlink;
@@ -1362,25 +1361,210 @@ fn symlinks_in_a_package_are_read_once_and_a_dangling_input_is_an_error() {
     symlink(work.path().join("out/readme.md"), pkg(&app).join("docs/y.md")).unwrap();
     assert_eq!(files(&app), base, "a link that is no input is not read");
 
-    // A link to a directory of the package: one input more (the link), no file twice.
+    // A link to a directory of the package: its files are read under the link's path too.
     symlink("cpp", pkg(&app).join("cpp2")).unwrap();
     let linked = files(&app);
-    assert_eq!((linked.0, linked.1), (base.0, base.1), "the files of cpp/ are hashed once");
-    assert_ne!((&linked.2, &linked.3), (&base.2, &base.3), "the link is an input");
-    // Links back to the root, between two directories, and a fan that doubles at each level.
+    assert_eq!((linked.0, linked.1), (base.0.map(|n| n + 1), base.1.map(|n| n + 1)), "cpp2/a.cpp is an input");
+    write(&pkg(&app), "cpp/a.cpp", "// changed through cpp2 too\n");
+    let edited = files(&app);
+    assert_ne!((&edited.2, &edited.3), (&linked.2, &linked.3));
+    std::fs::remove_file(pkg(&app).join("cpp2")).unwrap();
+
+    // A link back to a directory that the walk is in: an error that names the link.
     symlink(".", pkg(&app).join("ios/self")).unwrap();
+    let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+    assert!(error.to_string().contains("ios/self") && error.to_string().contains("symlink loop"), "{error}");
+    std::fs::remove_file(pkg(&app).join("ios/self")).unwrap();
     std::fs::create_dir_all(pkg(&app).join("A")).unwrap();
     std::fs::create_dir_all(pkg(&app).join("B")).unwrap();
     symlink("../B", pkg(&app).join("A/b")).unwrap();
     symlink("../A", pkg(&app).join("B/a")).unwrap();
+    let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+    assert!(error.to_string().contains("A/b/a") && error.to_string().contains("symlink loop"), "{error}");
+    std::fs::remove_dir_all(pkg(&app).join("A")).unwrap();
+    std::fs::remove_dir_all(pkg(&app).join("B")).unwrap();
+
+    // A fan of links that doubles at each level: the error says so, not only that the package is large.
     write(&pkg(&app), "d0/x.cpp", "x");
     for i in 1..=24 {
         std::fs::create_dir_all(pkg(&app).join(format!("d{i}"))).unwrap();
         symlink(format!("../d{}", i - 1), pkg(&app).join(format!("d{i}/a"))).unwrap();
         symlink(format!("../d{}", i - 1), pkg(&app).join(format!("d{i}/b"))).unwrap();
     }
-    let fanned = files(&app);
-    assert_eq!(fanned.0.map(|n| n - 1), base.0, "only d0/x.cpp is a new file: {fanned:?}");
+    let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+    assert!(error.to_string().contains("fan of symlinks") && error.to_string().contains("d0"), "{error}");
+}
+
+/// The review probe `probe_admitted_files`: for each file added to pkg-a, whether the iOS and the Android value move.
+#[test]
+fn each_kind_of_file_is_admitted_or_denied_as_the_rules_say() {
+    let mut wrong = vec![];
+    for (file, want) in [
+        ("README", (false, false)),
+        ("CHANGELOG", (false, false)),
+        ("src/data.json", (true, true)),
+        ("tsconfig.json", (true, true)),
+        ("src/__tests__/__snapshots__/a.test.tsx.snap", (true, true)),
+        ("src/__tests__/a.test.ts", (false, false)),
+        ("src/types.d.ts", (false, false)),
+        ("yarn.lock", (true, true)),
+        ("src/logo.png", (true, true)),
+        ("docs/guide.mdx", (false, false)),
+        ("example/App.tsx", (false, false)),
+        ("example/ios/Podfile", (true, false)),
+        ("android/src/test/java/a/ATest.kt", (false, true)),
+        ("ios/Tests/ATests.swift", (true, false)),
+        ("CMakeLists.txt", (true, true)),
+        ("scripts/gen.sh", (true, true)),
+        ("ios/en.lproj/Localizable.strings", (true, false)),
+        ("ios/Assets.xcassets/Contents.json", (true, false)),
+        ("fonts/A.ttf", (true, true)),
+        ("Package.swift", (true, false)),
+        ("gradle.properties", (true, true)),
+        ("src/nested/package.json", (false, false)),
+        ("app.plugin.js", (false, false)),
+        ("react-native.config.js", (false, false)),
+        ("LICENSE-THIRD-PARTY.txt", (false, false)),
+        ("Gemfile", (true, true)),
+        (".npmignore", (false, false)),
+        // `build` below a native source root (`cpp`, `jni`, `vendor`, `java`, `kotlin`) is a source directory.
+        ("android/src/main/cpp/build/gen.cpp", (false, true)),
+        ("android/src/main/cpp/Pods/x.h", (false, true)),
+        ("android/src/main/jni/build/x.cpp", (false, true)),
+        ("ios/vendor/build/lib.a", (true, false)),
+        ("android/src/main/kotlin/a/build/B.kt", (false, true)),
+        ("android/src/main/java/a/build/B.java", (false, true)),
+        ("common/cpp/build/x.cpp", (true, true)),
+        // At the root or one level below it, `build` is build output.
+        ("cpp/build/x.cpp", (false, false)),
+        ("src/build/x.cpp", (false, false)),
+        ("android/build/generated/x.java", (false, false)),
+        ("android/app/build/generated/x.java", (false, false)),
+        ("android/app/build.gradle", (false, true)),
+    ] {
+        let work = tempfile::tempdir().unwrap();
+        let app = app(&work.path().join("app"));
+        let got = added(&app, file);
+        if got != want {
+            wrong.push(format!("{file}: got {got:?}, want {want:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The review probe `probe_false_equal`: an edit behind a link or in a codegen source moves the value.
+#[test]
+fn an_edit_behind_a_link_or_in_a_codegen_source_changes_the_value() {
+    use std::os::unix::fs::symlink;
+    let edit = |setup: &dyn Fn(&Path), file: &str| {
+        let work = tempfile::tempdir().unwrap();
+        let app = app(&work.path().join("app"));
+        let pkg = app.join("node_modules/pkg-a");
+        setup(&pkg);
+        let before = both(&app);
+        write(&pkg, file, "edited\n");
+        let after = both(&app);
+        (after.0.value != before.0.value, after.1.value != before.1.value)
+    };
+    // The files of a linked directory are read under the link's path, whatever the real path of the target is.
+    let hidden = |pkg: &Path| {
+        write(pkg, ".prebuilt/X.xcframework/ios-arm64/X.framework/X", "v1");
+        symlink("../.prebuilt", pkg.join("ios/Frameworks")).unwrap();
+    };
+    assert_eq!(edit(&hidden, ".prebuilt/X.xcframework/ios-arm64/X.framework/X"), (true, false), "a link to a hidden directory");
+    let build = |pkg: &Path| {
+        write(pkg, "build/native/X.m", "v1");
+        symlink("../build/native", pkg.join("ios/Gen")).unwrap();
+    };
+    assert_eq!(edit(&build, "build/native/X.m"), (true, false), "a link to a build directory");
+    let modules = |pkg: &Path| {
+        write(pkg, "node_modules/dep/ios/D.m", "v1");
+        symlink("../node_modules/dep/ios", pkg.join("ios/Dep")).unwrap();
+    };
+    assert_eq!(edit(&modules, "node_modules/dep/ios/D.m"), (true, false), "a link into node_modules");
+    let file_link = |pkg: &Path| {
+        write(pkg, "shared/Real.kt", "v1");
+        symlink("../shared/Real.kt", pkg.join("android/Real.kt")).unwrap();
+    };
+    assert_eq!(edit(&file_link, "shared/Real.kt"), (false, true), "a link to a file");
+    // `jsSrcsDir` that is a link.
+    let linked_specs = |pkg: &Path| {
+        write(pkg, "src/specs/NativeA.ts", "export interface Spec { a(): void }\n");
+        symlink("src/specs", pkg.join("spec")).unwrap();
+        write(
+            pkg,
+            "package.json",
+            r#"{"name":"pkg-a","version":"1.0.0","codegenConfig":{"name":"A","type":"modules","jsSrcsDir":"spec"}}"#,
+        );
+    };
+    assert_eq!(edit(&linked_specs, "src/specs/NativeA.ts"), (true, true), "jsSrcsDir is a link");
+    // `codegenConfig` with no `jsSrcsDir`: codegen reads the specs below the package root (`ReactPlugin.kt`).
+    let root_specs = |pkg: &Path| {
+        write(pkg, "src/NativeA.ts", "export interface Spec { a(): void }\n");
+        write(pkg, "package.json", r#"{"name":"pkg-a","version":"1.0.0","codegenConfig":{"name":"A","type":"modules"}}"#);
+    };
+    assert_eq!(edit(&root_specs, "src/NativeA.ts"), (true, true), "codegen with no jsSrcsDir");
+    // Only scripts become inputs there: documents stay denied.
+    assert_eq!(edit(&root_specs, "README.md"), (false, false), "codegen with no jsSrcsDir, a document");
+    // The form of React Native itself: `codegenConfig.libraries[].jsSrcsDir`. Only those directories are codegen
+    // sources.
+    let libraries = |pkg: &Path| {
+        write(pkg, "src/NativeA.ts", "export interface Spec { a(): void }\n");
+        write(pkg, "lib/other.js", "export const x = 1\n");
+        write(
+            pkg,
+            "package.json",
+            r#"{"name":"pkg-a","version":"1.0.0","codegenConfig":{"libraries":[{"name":"A","type":"all","jsSrcsDir":"src"}]}}"#,
+        );
+    };
+    assert_eq!(edit(&libraries, "src/NativeA.ts"), (true, true), "libraries[].jsSrcsDir");
+    assert_eq!(edit(&libraries, "lib/other.js"), (false, false), "a script outside libraries[].jsSrcsDir");
+}
+
+/// The review probe `probe_caps_and_links`: the limits, a link out of the workspace, a loop and a fan through
+/// directories outside the package.
+#[test]
+fn the_limits_and_links_outside_the_package_give_clear_errors() {
+    use std::os::unix::fs::symlink;
+    let error = |setup: &dyn Fn(&Path, &Path)| {
+        let work = tempfile::tempdir().unwrap();
+        let app = app(&work.path().join("app"));
+        setup(work.path(), &app);
+        fingerprint(&app, Platform::Ios, BYTECODE_VERSION).map(|found| found.value).map_err(|e| e.to_string())
+    };
+    let depth = |dirs: usize| {
+        move |_: &Path, app: &Path| {
+            let deep: String = (0..dirs).map(|i| format!("d{i}/")).collect();
+            write(&app.join("node_modules/pkg-a"), &format!("{deep}x.cpp"), "x");
+        }
+    };
+    assert!(error(&depth(FINGERPRINT_MAX_DEPTH - 1)).is_ok());
+    assert!(error(&depth(FINGERPRINT_MAX_DEPTH)).unwrap_err().contains("deeper than"));
+    let outside = error(&|work, app| {
+        write(work, "ext/a/x.cpp", "x");
+        symlink(work.join("ext/a"), app.join("node_modules/pkg-a/ext")).unwrap();
+    });
+    assert!(outside.unwrap_err().contains("outside the workspace"));
+    let looped = error(&|_, app| {
+        write(app, "pnpm-workspace.yaml", "packages: []\n");
+        write(app, "other/x.cpp", "x");
+        symlink(app.join("other"), app.join("other/loop")).unwrap();
+        symlink(app.join("other"), app.join("node_modules/pkg-a/o")).unwrap();
+    })
+    .unwrap_err();
+    assert!(looped.contains("o/loop") && looped.contains("symlink loop"), "{looped}");
+    let fan = error(&|_, app| {
+        write(app, "pnpm-workspace.yaml", "packages: []\n");
+        write(app, "fan/d0/x.cpp", "x");
+        for i in 1..=20 {
+            std::fs::create_dir_all(app.join(format!("fan/d{i}"))).unwrap();
+            symlink(app.join(format!("fan/d{}", i - 1)), app.join(format!("fan/d{i}/a"))).unwrap();
+            symlink(app.join(format!("fan/d{}", i - 1)), app.join(format!("fan/d{i}/b"))).unwrap();
+        }
+        symlink(app.join("fan/d20"), app.join("node_modules/pkg-a/fan")).unwrap();
+    })
+    .unwrap_err();
+    assert!(fan.contains("fan of symlinks") && fan.contains("d0"), "{fan}");
 }
 
 /// A package outside the workspace (the pnpm store of another directory, a `link:` dependency) may have links into
