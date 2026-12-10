@@ -48,9 +48,5 @@ ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 # `compiler_bounds`: React Compiler's bounds at zero, for the test of the restart warning of `serve`.
 ferrobase-build = { path = "../ferrobase-build", features = ["test-support"] }
 
-# Scratch server of the spikes U1 and U2 of part 5d. Task 14 deletes it.
-[[example]]
-name = "dev_spike"
-
 [lints]
 workspace = true

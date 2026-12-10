@@ -758,6 +758,13 @@ declare class DevRuntime { /* the members of the list above, with the types of t
 - [ ] **Step 5: CI.** In the job that runs `pnpm exec tsc --noEmit` for the client and the example (`ci.yml`, lines 294 to 297), add `- run: pnpm exec tsc --noEmit -p ../tools/dev-client` with `working-directory: e2e` after `pnpm install --frozen-lockfile` in `e2e` (add that install step to the job if it has none).
 - [ ] **Step 6: All checks, then commit.** `git commit -m "Build: the dev page, the runtime part of the dev client, and its type check"`.
 
+**Corrections after Task 14 (as built; later tasks use these):**
+- The dev output has a second chunk that the entry imports: `assets/chunk-rolldown-runtime.js` (Rolldown's runtime module, with `DevRuntime` and `runtime.js`). The site serves it as each file of `DevOutput::files`. The QuickJS harness of `tests/dev_runtime.rs` declares each chunk by its path (the runtime chunk first) and then runs the entry as a module. A dynamic import also gives a chunk (`assets/chunk-lazy.js`) that no page loads: a page gets the module through the lazy proxy.
+- The module ids of the runtime are relative to the app (`main.js`, `a.js`); a lazy proxy id is the absolute path with `?rolldown-lazy=1` (D31). The test of the lazy request also gives the id that the runtime asked for to `DevWeb::lazy`, which accepts it.
+- `start_plain_for_tests` runs the web plugin of dev mode with no routes and the plain file as the input (`./<entry>`), so the dev footer is in each module when `fast_refresh` is on. The harness uses a UUID as the client id (Task 22's rule), not `q`.
+- The runtime keeps `refresh` and a `refreshRegister(type, name)` with no effect: the preamble of Task 3 calls them until Task 27 gives it `setRefresh`. Task 28 replaces both. Each hot context has `accepts` (one entry for each call of `accept`) and `disposers`; `loadLazyChunk` uses `clientId` (the id of the shell at the start). **Task 22:** the shell connects again with a new client id, so a page that connects again must reload, or the runtime must read the shell's current `client` in `loadLazyChunk`.
+- `types.d.ts` also declares the globals (`__ferrobase_dev__`, `__rolldown_runtime__`, `$RefreshReg$`, `$RefreshSig$`) as `declare var`: a member of `interface Window` is not a member of `globalThis`, which the runtime reads.
+
 **PR group 5: Tasks 11 to 14.** `ferrobase_build::dev` is public and complete for stage 1; no command uses it.
 
 ### Task 15: The merge of change batches and the channel source

@@ -1,84 +1,115 @@
 // @ts-check
-// The runtime part of the dev client, first version (fact U1 of part 5d). Rolldown adds this text to its runtime
-// module, after the class `DevRuntime` (fact R7). Task 14 replaces this file; Task 28 adds the walk of spec 11.
+// The runtime part of the dev client (spec 13). Rolldown adds this text to its runtime module, after the class
+// `DevRuntime` (fact R7), so the text has no import and no export. It uses no `window` and no `document`: it reaches
+// the page only through the shell, `globalThis.__ferrobase_dev__` (the contract in `tools/dev-client/types.d.ts`),
+// which the shell makes before the entry runs. Part 5e gives the runtime another shell.
 //
-// The page sets `globalThis.__ferrobase_dev__ = { client, send(frame) }` before the entry runs (the shell). This
-// file uses no `window` and no `document`.
-
-/** @type {any} */
-const ferrobaseDevGlobal = globalThis;
+// Stage 1: each change of JavaScript reloads the page, so the runtime only registers the modules, gives the hot
+// contexts, asks the shell for lazy chunks and reports each payload that ran. Task 28 adds the rules of spec 11.
 
 // A module of a library can run before the preamble (its chunk is imported by the entry): the refresh transform
 // calls these two globals at its top level, so they must exist. The preamble replaces them.
-ferrobaseDevGlobal.$RefreshReg$ ??= () => {};
-ferrobaseDevGlobal.$RefreshSig$ ??= () => (/** @type {unknown} */ type) => type;
+globalThis.$RefreshReg$ ??= () => {};
+globalThis.$RefreshSig$ ??= () => (type) => type;
 
-class FerrobaseDevRuntime extends DevRuntime {
+/** The `import.meta.hot` of one module. The runtime keeps one for each module id, so `data` lives across runs. */
+class FerrobaseHotContext {
     /**
-     * The module whose `$RefreshReg$` calls come now: set by the dev footer, cleared by each `registerModule`.
-     * @type {string | null}
+     * Data that a module keeps for its next run.
+     * @type {Record<string, unknown>}
      */
-    currentModule = null;
-
-    /**
-     * The modules whose last run registered a component.
-     * @type {Set<string>}
-     */
-    componentModules = new Set();
+    data = {};
 
     /**
-     * React's refresh runtime, set by the preamble.
-     * @type {any}
+     * One entry for each call of `accept`: its function, or `undefined` for a call with none.
+     * @type {(((exports: unknown) => void) | undefined)[]}
      */
-    refresh = null;
+    accepts = [];
+
+    /**
+     * The functions that `dispose` got.
+     * @type {((data: Record<string, unknown>) => void)[]}
+     */
+    disposers = [];
 
     /**
      * @param {string} id
-     * @param {{ exports: any }} [exportsHolder]
-     * @param {boolean | 0 | 1} [isCommonJs]
+     * @param {FerrobaseDevRuntime} runtime
      */
-    registerModule(id, exportsHolder, isCommonJs) {
-        this.currentModule = null;
-        this.componentModules.delete(id);
-        super.registerModule(id, exportsHolder, isCommonJs);
+    constructor(id, runtime) {
+        this.id = id;
+        this.runtime = runtime;
+    }
+
+    /** @param {(exports: unknown) => void} [fn] */
+    accept(fn) {
+        this.accepts.push(fn);
+    }
+
+    /** @param {(data: Record<string, unknown>) => void} fn */
+    dispose(fn) {
+        this.disposers.push(fn);
+    }
+
+    /** The module cannot take this update: the page loads again. */
+    invalidate() {
+        this.runtime.shell.reload('invalidate ' + this.id);
+    }
+
+    /**
+     * The dev footer calls this at the end of each module of app and package source (spec 9). Task 28 gives it its
+     * effect (the current module of spec 11).
+     */
+    ferrobaseEnd() {}
+}
+
+class FerrobaseDevRuntime extends DevRuntime {
+    /**
+     * The hot context of each module id.
+     * @type {Map<string, FerrobaseHotContext>}
+     */
+    contexts = new Map();
+
+    /**
+     * React's refresh runtime, which the preamble gives. Task 28 uses it.
+     * @type {unknown}
+     */
+    refresh = null;
+
+    /** The shell of the page, read at each call. */
+    get shell() {
+        return globalThis.__ferrobase_dev__;
     }
 
     /**
      * @param {string} moduleId
+     * @returns {FerrobaseHotContext}
      */
     createModuleHotContext(moduleId) {
-        const runtime = this;
-        return {
-            data: {},
-            accept() {},
-            dispose() {},
-            invalidate() {
-                ferrobaseDevGlobal.location.reload();
-            },
-            ferrobaseEnd() {
-                runtime.currentModule = moduleId;
-            },
-        };
+        let context = this.contexts.get(moduleId);
+        if (context === undefined) {
+            context = new FerrobaseHotContext(moduleId, this);
+            this.contexts.set(moduleId, context);
+        }
+        return context;
     }
 
     /**
-     * `$RefreshReg$` of the preamble: a component of the current module.
+     * `$RefreshReg$` of the preamble. Stage 1 registers no component: each change of JavaScript reloads the page.
+     * Task 28 gives it its effect.
      * @param {unknown} type
      * @param {string} name
      */
-    refreshRegister(type, name) {
-        if (this.currentModule === null || this.refresh === null) return;
-        this.refresh.register(type, this.currentModule + ' ' + name);
-        this.componentModules.add(this.currentModule);
-    }
+    refreshRegister(type, name) {}
 
     /**
+     * The dev server answers the lazy path with the modules of `proxyModuleId` that this page does not hold (spec 9,
+     * "Routes").
      * @param {string} proxyModuleId
+     * @returns {Promise<unknown>}
      */
     loadLazyChunk(proxyModuleId) {
-        return import(
-            '/__ferrobase/dev/lazy?id=' + encodeURIComponent(proxyModuleId) + '&client=' + encodeURIComponent(this.clientId)
-        );
+        return this.shell.load('/__ferrobase/dev/lazy?id=' + encodeURIComponent(proxyModuleId) + '&client=' + encodeURIComponent(this.clientId));
     }
 
     /**
@@ -86,29 +117,8 @@ class FerrobaseDevRuntime extends DevRuntime {
      * @param {string} file
      */
     payloadDelivered(file) {
-        ferrobaseDevGlobal.__ferrobase_dev__.send({ t: 'delivered', file });
-    }
-
-    /**
-     * Applies the JavaScript part of an `update`. This first version runs each changed component module again and
-     * reloads the page for any other changed module that the page ran (no walk yet).
-     * @param {{ url: string, seq: number, changedIds: string[] }} js
-     * @returns {Promise<'refresh' | 'reload'>}
-     */
-    async applyUpdate(js) {
-        await import(js.url);
-        const executed = js.changedIds.filter((id) => this.isExecuted(id));
-        if (executed.some((id) => !this.componentModules.has(id)) || this.refresh === null) {
-            ferrobaseDevGlobal.location.reload();
-            return 'reload';
-        }
-        for (const id of executed) {
-            this.removeModuleCache(id);
-            this.initModule(id);
-        }
-        this.refresh.performReactRefresh();
-        return 'refresh';
+        this.shell.send({ t: 'delivered', file });
     }
 }
 
-ferrobaseDevGlobal.__rolldown_runtime__ ??= new FerrobaseDevRuntime(ferrobaseDevGlobal.__ferrobase_dev__?.client ?? 'no-page');
+globalThis.__rolldown_runtime__ ??= new FerrobaseDevRuntime(globalThis.__ferrobase_dev__.client);

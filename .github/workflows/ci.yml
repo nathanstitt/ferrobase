@@ -290,12 +290,17 @@ jobs:
               working-directory: client
             - run: pnpm install --frozen-lockfile
               working-directory: example
+            # The TypeScript of `e2e` checks the two files of the dev client (`tools/dev-client`).
+            - run: pnpm install --frozen-lockfile
+              working-directory: e2e
             # The migration files of each package of the example must give the tables that its schema.ts wants.
             - run: ./target/release/ferrobase migrate check --app example
             - run: pnpm exec tsc --noEmit
               working-directory: client
             - run: pnpm exec tsc --noEmit
               working-directory: example
+            - run: pnpm exec tsc --noEmit -p ../tools/dev-client
+              working-directory: e2e
             - run: pnpm exec vitest run
               working-directory: client
             # The frame log of each failing seed of the keys property, and the junit results.

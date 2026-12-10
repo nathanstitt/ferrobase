@@ -21,7 +21,7 @@ use std::{
     sync::{Arc, Mutex, PoisonError},
 };
 
-use rolldown::{BundlerConfig, plugin::__inner::Pluginable};
+use rolldown::{BundlerConfig, InputItem, plugin::__inner::Pluginable};
 use rolldown_common::{ClientHmrUpdate, HmrUpdate, LAZY_PROXY_QUERY, Output, WatcherChangeKind};
 use rolldown_dev::{BundleOutput, DevEngine, DevWatchOptions, RebuildStrategy};
 use rolldown_error::{BatchedBuildDiagnostic, BuildDiagnostic, BuildResult};
@@ -34,16 +34,22 @@ use crate::error::BuildError;
 use crate::output::{ReactCompiler, SourceMaps};
 use crate::react_compiler::{CompileWatch, ReactCompilerReport, Step, cache::Cache, off_report, setting};
 use crate::resolve::Tsconfig;
-use crate::routes::scan_routes;
+use crate::routes::{RouteScan, scan_routes};
 use crate::uniwind::Uniwind;
 use crate::web::{
     self, BuildInputs, Mode, PluginState, Resolutions, RouteState, app_name, is_dependency_missing_export, react_compiler_step,
 };
 
 mod exports;
+mod html;
 mod styles;
 
+pub use html::{dev_index_html, dev_shell_html};
 pub use styles::{DevStyles, DevStylesheet, StyleStep};
+
+/// The runtime part of the dev client: the `implement` text. Rolldown adds it to its runtime module, after the class
+/// `DevRuntime` (fact R7).
+pub const DEV_RUNTIME: &str = include_str!("dev/runtime.js");
 
 /// The kind of a file change, as the engine and the session name it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -307,7 +313,19 @@ impl DevWeb {
     /// of the route scan, of the tsconfig, of the env files and of the uniwind setup, as `build_web` gives them; and
     /// `BuildError::Bundler` when the engine cannot start.
     pub async fn start(app: &Path, options: DevOptions) -> Result<(DevWeb, Task), BuildError> {
-        let (core, task) = Core::start(app, options).await?;
+        let (core, task) = Core::start(app, None, options).await?;
+        Ok((DevWeb { core: Arc::new(core) }, task))
+    }
+
+    /// As `start`, with the plain file `entry` (relative to `dir`) as the only entry and no routes, for the tests of the
+    /// runtime.
+    ///
+    /// # Errors
+    ///
+    /// The errors of `start`.
+    #[doc(hidden)]
+    pub async fn start_plain_for_tests(dir: &Path, entry: &str, options: DevOptions) -> Result<(DevWeb, Task), BuildError> {
+        let (core, task) = Core::start(dir, Some(entry), options).await?;
         Ok((DevWeb { core: Arc::new(core) }, task))
     }
 
@@ -475,12 +493,12 @@ impl DevWeb {
 }
 
 impl Core {
-    /// The body of [`DevWeb::start`].
-    async fn start(app: &Path, options: DevOptions) -> Result<(Core, Task), BuildError> {
+    /// The body of [`DevWeb::start`]; with `plain`, of [`DevWeb::start_plain_for_tests`].
+    async fn start(app: &Path, plain: Option<&str>, options: DevOptions) -> Result<(Core, Task), BuildError> {
         let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
         let react_compiler = setting(&app, options.react_compiler)?;
         let cache = Cache::open(react_compiler, options.cache.as_deref(), &[], &app)?;
-        let scan = scan_routes(&app)?;
+        let scan = if plain.is_some() { RouteScan::default() } else { scan_routes(&app)? };
         let tsconfig = Tsconfig::load(&app)?;
         let public = PublicEnv::load(&app, &options.env, EnvMode::Development)?;
         let uniwind = Uniwind::detect(&app)?;
@@ -504,7 +522,10 @@ impl Core {
         let state = PluginState::new(AssetSink::memory(), RouteState::of(&app, &scan));
         let plugin = web::plugin(&inputs, &state, step.as_ref().ok().cloned())?;
         let defines = client_defines(ClientTarget::Web, &app_name(&app), &public, EnvMode::Development);
-        let bundler_options = web::options(&inputs, true, Arc::default(), defines);
+        let mut bundler_options = web::options(&inputs, true, Arc::default(), defines);
+        if let Some(entry) = plain {
+            bundler_options.input = Some(vec![InputItem { name: Some("entry".into()), import: format!("./{entry}") }]);
+        }
         let pending = Arc::new(Mutex::new(Pending::default()));
         #[cfg(feature = "test-support")]
         let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));

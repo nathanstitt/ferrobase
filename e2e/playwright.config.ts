@@ -6,8 +6,6 @@ const port = process.env.FERROBASE_E2E_PORT ?? '4200'
 // One worker: the tests share one server and one database. Each test uses its own note titles.
 export default defineConfig({
     testDir: '.',
-    // The spikes of part 5d start their own server and need a built example; `playwright.spike.config.ts` runs them.
-    testIgnore: 'spike/**',
     workers: 1,
     fullyParallel: false,
     // The line reporter for the terminal, and every result with its full failure message in a file, so that a run whose

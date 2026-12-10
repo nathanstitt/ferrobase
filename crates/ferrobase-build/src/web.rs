@@ -689,7 +689,8 @@ impl Plugin for OneEntryPlugin {
     }
 }
 
-const HTML_HEAD: &str = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+/// The start of One's SPA `index.html`, to the end of the globals that One's client expects (also the dev page's).
+pub(crate) const HTML_HEAD: &str = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <script>globalThis['global'] = globalThis</script>
 <script>globalThis['__vxrnIsSPA'] = true</script>
 <script>globalThis["__one_server_context__"] = {"loaderProps":{"path":location.pathname,"params":{}},"loaderData":{}}</script>
@@ -746,9 +747,6 @@ fn map_path_transform(app: &Path) -> SourceMapPathTransform {
         Box::pin(async move { Ok(sources.iter().map(|source| map_source_name(&app, &map_dir, source)).collect()) })
     }))
 }
-
-/// The runtime part of the dev client: Rolldown adds it to its runtime module, after the class `DevRuntime` (fact R7).
-const DEV_RUNTIME: &str = include_str!("dev/runtime.js");
 
 /// The virtual module that dev mode imports first in the entry when Fast Refresh is on (spec 9, "The dev footer and
 /// the preamble").
@@ -807,7 +805,11 @@ pub(crate) fn options(
             experimental: Some(ExperimentalOptions {
                 incremental_build: Some(true),
                 // Each route file is a lazy compile for one page (spec 9, "Routes").
-                dev_mode: Some(DevModeOptions { implement: Some(DEV_RUNTIME.to_string()), lazy: Some(true), ..Default::default() }),
+                dev_mode: Some(DevModeOptions {
+                    implement: Some(crate::dev::DEV_RUNTIME.to_string()),
+                    lazy: Some(true),
+                    ..Default::default()
+                }),
                 ..Default::default()
             }),
             ..production
