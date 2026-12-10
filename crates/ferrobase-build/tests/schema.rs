@@ -218,7 +218,8 @@ async fn thirty_collections_evaluate_to_the_same_bytes_in_insertion_order() {
 }
 
 /// The example's compiled schema: `owner` is a relation to the core `users` since data core 1a, Task 9; `authors`
-/// and `notes.author` since sync 2b-2, Task 10 (a `unique` field compiles to a unique index).
+/// and `notes.author` since sync 2b-2, Task 10 (a `unique` field compiles to a unique index); the search of `notes` since
+/// data core 1d, Task 20.
 const EXAMPLE_COMPILED: &str = r#"{
     "formatVersion": 5,
     "collections": {
@@ -248,7 +249,8 @@ const EXAMPLE_COMPILED: &str = r#"{
                 "create": { "owner": { "_eq": { "_user": "id" } } },
                 "update": { "owner": { "_eq": { "_user": "id" } } },
                 "delete": { "_or": [{ "owner": { "_eq": { "_user": "id" } } }, { "_user": { "role": { "_eq": "admin" } } }] }
-            }
+            },
+            "search": { "fields": ["title"], "analyzer": "words", "prefixIndex": true }
         }
     }
 }"#;

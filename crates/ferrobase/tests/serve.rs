@@ -126,14 +126,14 @@ fn serve_fails(app: &Path, port: u16, needles: &[&str]) {
 fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_nothing() {
     let app = example_copy();
     let bad = "-- ferrobase migration, format 1\n-- up\nINSERT INTO no_such_table VALUES (1);\n";
-    std::fs::write(app.path().join("packages/notes/migrations/0004_bad.sql"), bad).unwrap();
+    std::fs::write(app.path().join("packages/notes/migrations/0005_bad.sql"), bad).unwrap();
     let data = tempfile::tempdir().unwrap();
     let output = serve_command(app.path(), data.path()).output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(output.stdout.is_empty(), "no ready line");
     let error = stderr.lines().find(|l| l.starts_with("error: ")).unwrap_or_else(|| panic!("no error line: {stderr}"));
-    for needle in ["notes", "0004_bad.sql", "no_such_table"] {
+    for needle in ["notes", "0005_bad.sql", "no_such_table"] {
         assert!(error.contains(needle), "missing {needle:?} in: {stderr}");
     }
     // One transaction: no migration of core or notes is applied; only the bookkeeping tables of the database exist.
@@ -151,8 +151,8 @@ fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_
 #[test]
 fn serve_names_the_file_of_a_migration_that_does_not_parse() {
     let app = example_copy();
-    std::fs::write(app.path().join("packages/notes/migrations/0004_bad.sql"), "THIS IS NOT SQL;").unwrap();
-    serve_fails(app.path(), 0, &["notes", "0004_bad.sql", "ferrobase migration"]);
+    std::fs::write(app.path().join("packages/notes/migrations/0005_bad.sql"), "THIS IS NOT SQL;").unwrap();
+    serve_fails(app.path(), 0, &["notes", "0005_bad.sql", "ferrobase migration"]);
 }
 
 #[test]
@@ -193,11 +193,15 @@ fn serve_prints_each_difference_and_the_generate_command_when_the_tables_do_not_
 #[test]
 fn serve_names_the_table_and_column_that_the_tables_lack() {
     let app = example_copy();
-    let migration = app.path().join("packages/notes/migrations/0001_init.sql");
+    // The last migration that makes `notes_notes` (the search index rebuilds the table): its up step without `_version`.
+    let migration = app.path().join("packages/notes/migrations/0004_search.sql");
     let sql = std::fs::read_to_string(&migration).unwrap();
-    let without_version = sql.replace(",\n    \"_version\" INTEGER NOT NULL DEFAULT 1", "");
-    assert_ne!(without_version, sql, "the example migration declares _version");
-    std::fs::write(&migration, without_version).unwrap();
+    let (up, down) = sql.split_at(sql.find("-- down").expect("a down step"));
+    let without_version = up
+        .replace("    \"_version\" INTEGER NOT NULL DEFAULT 1,\n", "")
+        .replace("\"title\", \"_version\", \"_seq\"", "\"title\", \"_seq\"");
+    assert_ne!(without_version, up, "the example migration declares _version");
+    std::fs::write(&migration, format!("{without_version}{down}")).unwrap();
     let stderr = mismatch_stderr(app.path());
     assert!(stderr.lines().any(|l| l == "  the table notes_notes has no column _version"), "{stderr}");
     assert!(stderr.lines().any(|l| l == "run: ferrobase migrate generate --package notes --name <name>"), "{stderr}");
@@ -451,7 +455,7 @@ async fn a_data_directory_of_part_1b_starts_after_the_seq_migration_with_old_row
         json["packages"][package]["applied"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap().to_string()).collect()
     };
     assert_eq!(applied(0), ["0001_users.sql", "0002_role.sql", "0003_seq.sql"]);
-    assert_eq!(applied(1), ["0001_init.sql", "0002_seq.sql", "0003_authors.sql"]);
+    assert_eq!(applied(1), ["0001_init.sql", "0002_seq.sql", "0003_authors.sql", "0004_search.sql"]);
 }
 
 /// The dev users are written with `with_writer`, which gives no `_seq` and no tombstone: when they add

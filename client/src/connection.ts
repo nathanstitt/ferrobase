@@ -89,9 +89,10 @@ export interface SubscriptionHandlers {
      * The rows of the subscription, in full. `until` is the end of the window of an ordered
      * subscription (spec section 6), when it has one. `expanded` holds the related rows of `rows` for a
      * subscription with `expand`, one entry for each node, in breadth-first order. `seq`: the number that the
-     * related rows include (given with `expanded`).
+     * related rows include (given with `expanded`). `ignored`: for a subscription with `search`, the terms of its text that
+     * the server ignored (1d spec 8.2), given only when the snapshot names some.
      */
-    onSnapshot(rows: Row[], until?: UntilValue, expanded?: ExpandedNode[], seq?: number): void
+    onSnapshot(rows: Row[], until?: UntilValue, expanded?: ExpandedNode[], seq?: number, ignored?: readonly string[]): void
     /**
      * After a reconnect, what changed since the last sequence number that the subscription applied
      * (spec section 8): upsert each row of `rows`, and remove each id of `deletes` that the subscription
@@ -1299,10 +1300,16 @@ export function connect(options: ConnectOptions): Connection {
                     sub.answered = true
                     unanswered.delete(message.sub)
                     // The rows replace the subscription's rows: the number is the snapshot's.
-                    const expanded = message.expanded
-                    sub.appliedSeq = callHandler(() =>
-                        expanded === undefined ? sub.handlers.onSnapshot(message.rows, message.until) : sub.handlers.onSnapshot(message.rows, message.until, expanded, message.seq)
-                    )
+                    const { expanded, ignored } = message
+                    sub.appliedSeq = callHandler(() => {
+                        if (ignored !== undefined) {
+                            sub.handlers.onSnapshot(message.rows, message.until, expanded, message.seq, ignored)
+                        } else if (expanded === undefined) {
+                            sub.handlers.onSnapshot(message.rows, message.until)
+                        } else {
+                            sub.handlers.onSnapshot(message.rows, message.until, expanded, message.seq)
+                        }
+                    })
                         ? message.seq
                         : null
                     snapshotNoLongerAwaited(message.sub)
