@@ -144,6 +144,7 @@ Three seams let a test wait on an event and never on a time:
 ### What it watches
 
 - The app directory with everything below it, and the real directory of each package of `<app>/packages` that is a link to a place outside the app.
+- A package that is a link to a place inside the app is no root of its own: the app root watches it. The session knows its real directory and its name (`WatchRoots::inside`), and a file below it has the classes of its path in the app and of its path in the package (`packages/<p>/…`). A package that is a link to the app or to a directory that holds the app is an error at start.
 - Not watched: `node_modules`, `.git`, each directory that has a `CACHEDIR.TAG`, and the data directory when it is inside the app.
 - The library is `rolldown_fs_watcher` (fact R14): it is already part of the build through `rolldown_dev`, and it maps the events of the operating system to three kinds for files only. A rename is a delete and a create.
 - A directory that goes (a delete or a rename) gives one `delete` of the directory only, on Linux and on macOS, not one for each file below it. The change source forgets the files below it, so that a new file at one of their paths is a `create`; the merge of the batches (Task 15) treats the `delete` of a directory as a `delete` of each file below it.
@@ -165,16 +166,20 @@ The watcher gives batches of `(path, kind)`; the kind is `create`, `update` or `
 
 Then it puts each path into classes, by a second pure function. A path can be in more than one class. A path in no class is dropped, and a batch with no path left gives no event.
 
+The function is conservative: a missed build shows old code, and an extra build only costs time. When a path can change the work of a class, it is in that class.
+
 | Class | Paths | Work |
 |---|---|---|
-| Config | `package.json`, `pnpm-lock.yaml`, `tsconfig.json`, each `.env*` file in the app root | A new web engine (section 8), then `reload` |
-| Routes | A create or a delete of a `.ts` or `.tsx` file under `app/` | A full build in the same engine, then `reload` |
+| Config | `package.json`, `pnpm-lock.yaml`, each `tsconfig*.json`, each `.env*` file in the app root | A new web engine (section 8), then `reload` |
+| Routes | A create or a delete of a `.ts` or `.tsx` file under `app/` (also in a dot directory), a delete under `app/` of a name with no extension (a directory that goes) | A full build in the same engine, then `reload` |
 | Public | A file under `public/` | The site reads `public/` again, then `reload` |
-| Server | `packages/<p>/schema.ts`, `packages/<p>/server.ts`, each file that the last schema bundles or the last server bundle read, each file of `packages/<p>/migrations/`, a create or a delete of a package directory | Section 15 |
-| Web | Each other file under the watched roots that is not hidden | The web engine gets the path; it ignores a path that is no module |
-| Style | A file under the class-scan directories of Tailwind (5a spec, section 5), a CSS file that the last stylesheet read (`@import` and `url()` targets too) | Section 12 |
+| Server | `packages/<p>/schema.ts`, `packages/<p>/server.ts`, each file that the last schema bundles or the last server bundle read (also a bundle that failed; with the governing `tsconfig` and the nearest `package.json` of each file), each file of `packages/<p>/migrations/`, a create or a delete of a package directory, a `package.json` or `tsconfig*.json` of the app root or of a package | Section 15 |
+| Web | Each other file under the watched roots that is not ignored (below), a file under `public/` too | The web engine gets the path; it ignores a path that is no module |
+| Style | A file under the class-scan directories of Tailwind (5a spec, section 5), a file that the last stylesheet read (`@import` and `url()` targets too, also under `public/`) | Section 12 |
 
-A file that a hidden name or a temporary name of an editor gives (`.x.swp`, `x~`, `4913`) is in no class.
+`<p>` is a valid package name (a file directly in `packages/` is no package). On macOS the names compare with no case, as the file system does (`App/new.tsx` is a file of `app/`).
+
+These paths are in no class: a temporary name of an editor (`x~`, `4913`, a swap file `.x.swp`), a hidden name with no extension (`lib/.env`; no import can load it, and `.env*` of the app root is Config), and a path under `node_modules` or `.git`. A dot directory is no reason: production's route walk and the read rule of the web build read the files in it. A file that the last bundles or the last stylesheet read has its classes whatever its name.
 
 ### Debounce
 
@@ -584,3 +589,4 @@ Made on 2026-12-07 with the plan `docs/plans/2026-12-07-build-5d-web-dev.md`. Ea
 - **Section 10, no page connected.** The engine gives no update when no client is registered, so "the action that a page would get" had no source. The observer client is that source. Fact U4 has the test (`u4_with_no_client_the_engine_gives_no_update`).
 - **Section 14, the source lines of the overlay.** The `error` frame had only the diagnostics, and a page cannot read a source file. The server puts the lines into the frame.
 - **Section 15, step 4.** "Drop the database" is not a step that the procedure can do: each connection task holds the hub, and the hub holds the database. The procedure stops the writer thread with a function, and does not depend on the last holder. Fact U7 has the test.
+- **Section 7, the classes (2026-12-10, ruling of the review of Tasks 16 and 17).** The first table missed builds: a hidden route under `app/`, a file in a dot directory that a bundle read, a package that is a link to a place inside the app, the config files that resolve the imports of server code, a public file that the stylesheet or web code reads, and the files of a server or schema bundle that failed. Ruling: the classes are conservative (an extra build only costs time). Changed rows: Config has each `tsconfig*.json`; Server has the files of a failed bundle and the `package.json` and `tsconfig*.json` files; Web and Style have files under `public/`. The hidden rule is production's, and a package linked inside the app has the classes of a package.
