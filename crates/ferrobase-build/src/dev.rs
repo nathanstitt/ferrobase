@@ -196,8 +196,8 @@ pub struct DevWeb {
     /// Held by each call that runs a task and reads its results (`change`, `full_build`, `lazy`): the callbacks of
     /// the engine write into one `pending`, so one call must not take the results of the task of another.
     turn: tokio::sync::Mutex<()>,
-    /// The count of the lazy compiles that ended (for a test of a dropped call).
-    compiles: std::sync::atomic::AtomicUsize,
+    /// The event "a lazy compile ended" (for a test of a dropped call).
+    compiled: tokio::sync::Notify,
     /// The count of the `lazy` calls that waited for the engine's rebuild (for a test of ruling (b) of Task 2).
     waits: std::sync::atomic::AtomicUsize,
     /// The count of the builds of the engine that ended: each call of its output callback (for the same test).
@@ -304,7 +304,7 @@ impl DevWeb {
             pending,
             exports: Mutex::default(),
             turn: tokio::sync::Mutex::default(),
-            compiles: std::sync::atomic::AtomicUsize::new(0),
+            compiled: tokio::sync::Notify::new(),
             waits: std::sync::atomic::AtomicUsize::new(0),
             builds,
             generation: std::sync::atomic::AtomicU64::new(0),
@@ -353,20 +353,34 @@ impl DevWeb {
     /// Rolldown marks the load of each module complete one time, and checks it with a `debug_assert!`
     /// (`rolldown_plugin-1.3.2/src/plugin_driver/mod.rs:190`). It clears the mark only for the files that a scan names
     /// as changed. A module whose load failed, or that a failed scan loaded and then dropped, keeps its mark, and a
-    /// later scan that loads it as a new module marks it again. So after each run the marks of the modules that the
-    /// run loaded are cleared: nothing waits on them then (no plugin of the build calls `this.load`), and the next load
-    /// of each starts from no mark.
+    /// later scan that loads it as a new module marks it again. So the marks of every module that a run can have
+    /// loaded are cleared, when no build runs: nothing waits on them then (no plugin of the build calls `this.load`),
+    /// and the next load of each starts from no mark.
+    ///
+    /// "Every module" is the union of three lists, because a module can be in one only: each module that the graph of
+    /// the engine holds or held (Rolldown records a module there when its load starts, also one that then fails); each
+    /// module that our `load` hook saw; and each proxy of a lazy import (Rolldown's lazy plugin loads a proxy, so our
+    /// hook never sees it). A `data:` module and a helper of Oxc's runtime are in the graph's list.
+    ///
+    /// The call waits for a running build first: a build that runs on (the rebuild after a visit that did not wait,
+    /// ruling (b) of Task 2) could mark a module after its mark was cleared, and the mark would stay.
     ///
     /// After a failed lazy compile, `failed_proxy` is its proxy: it is marked as not asked for again. Else each later
     /// scan retries the proxy (Rolldown keeps it in its list of files to scan again), loads the broken route through it,
     /// and fails with the route's error, so no other route could open until the fix.
     async fn settle(&self, failed_proxy: Option<&str>) {
-        let loaded = std::mem::take(&mut *lock(&self.state.loaded));
+        // A closed engine runs nothing.
+        let _ = self.engine.wait_for_ongoing_bundle().await;
+        let mut ids: BTreeSet<String> = std::mem::take(&mut *lock(&self.state.loaded));
+        ids.extend(self.engine.get_module_ids().iter().map(ToString::to_string));
         let bundler = self.engine.bundler();
         let bundler = bundler.lock().await;
+        if let Some(context) = &bundler.lazy_compilation_context {
+            ids.extend(context.lazy_entries.iter().map(|entry| entry.key().to_string()));
+        }
         if let Some(handle) = &bundler.last_bundle_handle {
             let driver = handle.plugin_driver();
-            for id in loaded {
+            for id in ids {
                 driver.invalidate_context_load_module(&id.as_str().into());
             }
         }
@@ -426,7 +440,7 @@ impl DevWeb {
                 return Err(LazyError::Failed(errors));
             }
         };
-        self.compiles.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.compiled.notify_one();
         let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
         // Ruling (b) of Task 2: a route that a visit judged, with no change since, has the same diagnostics. The call
         // does not wait for the rebuild that the engine queued after the compile; the rebuild still runs, and the next
@@ -499,11 +513,11 @@ impl DevWeb {
         self.builds.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// The count of the lazy compiles that ended, also of calls whose future was dropped later (for a test).
+    /// Waits until a lazy compile ended, also of a call whose future is dropped later (for a test). A compile that
+    /// ended before the wait began counts.
     #[doc(hidden)]
-    #[must_use]
-    pub fn lazy_compiles(&self) -> usize {
-        self.compiles.load(std::sync::atomic::Ordering::SeqCst)
+    pub async fn lazy_compile_ended(&self) {
+        self.compiled.notified().await;
     }
 
     /// The count of the parses of the importer search since the start (for the measurement test).

@@ -1007,16 +1007,14 @@ async fn u3_a_dropped_lazy_compile_leaves_nothing_for_the_next_call() {
     let (dev, _) = start(&app).await;
     {
         // The page goes away after its compile ended, while the call waits for the build that follows the compile: the
-        // future is polled until the compile is counted, and then dropped.
+        // future runs until the event "a compile ended", and then it is dropped.
         let note = id_of(&app, "app/notes/[id].tsx");
         let lazy = dev.lazy(&note, "c1");
         tokio::pin!(lazy);
-        while dev.lazy_compiles() == 0 {
-            tokio::select! {
-                biased;
-                _ = &mut lazy => panic!("the call ended before it was dropped"),
-                () = tokio::task::yield_now() => {}
-            }
+        tokio::select! {
+            biased;
+            () = dev.lazy_compile_ended() => {}
+            _ = &mut lazy => panic!("the call ended before it was dropped"),
         }
     }
     let index = app.write("app/index.tsx", home_page(&app, "U3_AFTER_DROP"));
@@ -1051,6 +1049,80 @@ async fn u3_a_held_route_with_an_error_then_its_fix_gives_a_patch() {
         "{:#?}",
         task.updates
     );
+    dev.close().await.unwrap();
+}
+
+// Fix round 2. A failed task loads a module that our `load` hook never sees (a lazy proxy, a `data:` module, a helper
+// of Oxc's runtime); the fix of the task loads it again as a new module. In the debug profile Rolldown checks that no
+// load is marked complete twice.
+
+/// The home page, which a page holds, imports `lib/x.ts`; one batch adds `import` and breaks `lib/x.ts`, and the next
+/// batch fixes `lib/x.ts`. `addition` is the line that the batch adds to the home page, and `files` are written with it.
+async fn a_failed_batch_then_its_fix(before: &[(&str, &str)], addition: &str, files: &[(&str, &str)]) {
+    let app = App::new();
+    for (file, text) in before {
+        app.write(file, text);
+    }
+    app.write("lib/x.ts", "export const x = 1\n");
+    let good = format!("import {{ x }} from '../lib/x'\n{}export const imported = [x]\n", app.read("app/index.tsx"));
+    app.write("app/index.tsx", &good);
+    let (dev, _) = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/index.tsx", "c1").await;
+    let mut changes: Vec<FileChange> = files.iter().map(|(file, text)| create(app.write(file, text))).collect();
+    changes.push(update(app.write("app/index.tsx", format!("{good}{addition}\n"))));
+    let x = app.write("lib/x.ts", "export const x = (\n");
+    changes.push(update(x.clone()));
+    let task = dev.change(&changes).await;
+    assert_eq!(
+        errors(&task).iter().map(|e| (e.code.as_str(), e.file.as_deref())).collect::<Vec<_>>(),
+        [("syntax_error", Some("lib/x.ts"))]
+    );
+    app.write("lib/x.ts", "export const x = 2\n");
+    output(&dev.change(&[update(x)]).await);
+    let index = app.write("app/index.tsx", format!("{good}{addition}\nexport const after = 3\n"));
+    output(&dev.change(&[update(index)]).await);
+    dev.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn u3_a_new_dynamic_import_in_a_failed_batch_then_its_fix_builds() {
+    a_failed_batch_then_its_fix(&[], "export const later = () => import('../lib/dyn')", &[("lib/dyn.ts", "export const d = 'U3_DYN'\n")])
+        .await;
+}
+
+#[tokio::test]
+async fn u3_a_data_url_module_in_a_failed_batch_then_its_fix_builds() {
+    a_failed_batch_then_its_fix(&[], "import data from 'data:text/javascript,export default 1'\nexport const fromData = data", &[]).await;
+}
+
+#[tokio::test]
+async fn u3_a_runtime_helper_in_a_failed_batch_then_its_fix_builds() {
+    // A legacy decorator needs Oxc's helper `decorate`, a module that the build adds.
+    a_failed_batch_then_its_fix(
+        &[("tsconfig.json", "{\"compilerOptions\": {\"experimentalDecorators\": true}}\n")],
+        "import { Decorated } from '../lib/decorated'\nexport const decorated = Decorated",
+        &[("lib/decorated.ts", "const mark = (target: unknown) => target\n@mark\nexport class Decorated {}\n")],
+    )
+    .await;
+}
+
+/// A repeat visit returns while the engine's rebuild runs (ruling (b)); the marks of what that rebuild loads are cleared
+/// only after it ended, by the next call. Each later task and visit builds in the debug profile.
+#[tokio::test]
+async fn u3_the_rebuild_after_a_visit_that_did_not_wait_leaves_no_mark() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    let id = id_of(&app, "app/notes/[id].tsx");
+    chunk(dev.lazy(&id, "c1").await);
+    let ended = dev.builds_ended();
+    chunk(dev.lazy(&id, "c2").await);
+    assert_eq!(dev.builds_ended(), ended, "the call returned while the rebuild ran");
+    for marker in ["U3_FIRST", "U3_SECOND"] {
+        let note = app.write("app/notes/[id].tsx", original("app/notes/[id].tsx").replace("MARKER_NOTE_PAGE", marker));
+        output(&dev.change(&[update(note)]).await);
+        assert!(chunk(dev.lazy(&id, "c3").await).code.contains(marker));
+    }
     dev.close().await.unwrap();
 }
 
