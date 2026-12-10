@@ -809,7 +809,11 @@ pub enum ManifestError {
 
 /// Parses `text` as JSON only to find an object with a key twice (`serde_json` would keep the last one,
 /// and another reader might keep the first).
-fn no_duplicate_keys(text: &str) -> Result<(), serde_json::Error> {
+///
+/// # Errors
+///
+/// The text is no JSON, or an object has a key twice.
+pub fn no_duplicate_keys(text: &str) -> Result<(), serde_json::Error> {
     use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 
     struct Check;

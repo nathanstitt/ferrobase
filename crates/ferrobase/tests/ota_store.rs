@@ -6,12 +6,47 @@ mod ota_support;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
-use ferrobase::ota::{MAX_FILES, OtaError, PlainJs, Store};
+use ferrobase::ota::{Channel, Index, MAX_CHANNELS, MAX_FILES, MAX_RELEASES, OtaError, PlainJs, Source, Store, rfc3339};
 use ferrobase_build::{FileEntry, Platform, update_id, update_manifest, update_manifest_json};
 use ota_support::{asset_path, hbc_bundle, plain_bundle, write_manifest};
 
 const FINGERPRINT: &str = "5e9a21c0075632d98638";
 const OTHER_FINGERPRINT: &str = "0123456789abcdef0123";
+/// 2026-12-07T09:30:00Z.
+const NOW: u64 = 1_796_635_800;
+
+/// Writes a bytecode bundle with the text `label` into `<work>/<label>`, imports it, and gives its update id.
+fn import(store: &Store, work: &Path, platform: &str, fingerprint: &str, label: &str) -> String {
+    let dir = work.join(label);
+    std::fs::create_dir_all(&dir).unwrap();
+    hbc_bundle(&dir, platform, Some(fingerprint), label, 99);
+    store.import(&dir, PlainJs::Refuse).unwrap().update_id
+}
+
+/// Imports a bundle as [`import`] does and releases it at [`NOW`]: a change sweeps each update with no release, so a
+/// test imports a bundle just before its release.
+fn import_and_release(
+    store: &Store,
+    work: &Path,
+    channel: &Channel,
+    platform: &str,
+    fingerprint: &str,
+    label: &str,
+    source: Source,
+) -> String {
+    let id = import(store, work, platform, fingerprint, label);
+    assert!(store.release(channel, &id, source, NOW).unwrap().changed);
+    id
+}
+
+/// The update ids of the line, in the order of the list.
+fn ids(index: &Index, channel: &str, platform: &str, fingerprint: &str) -> Vec<String> {
+    index.channels[channel][platform][fingerprint].releases.iter().map(|r| r.update_id.clone()).collect()
+}
+
+fn production() -> Channel {
+    Channel::production()
+}
 
 /// The entries of `<store>/updates`, sorted.
 fn updates(store: &Store) -> Vec<String> {
@@ -198,4 +233,307 @@ fn the_same_files_under_two_fingerprints_are_two_updates() {
     let mut both = vec![a.update_id, b.update_id];
     both.sort();
     assert_eq!(updates(&store), both);
+}
+
+#[test]
+fn a_release_adds_to_the_list_and_is_current() {
+    let work = tempfile::tempdir().unwrap();
+    let store = Store::open(&work.path().join("data"));
+    assert_eq!(store.read_index().unwrap(), Index { format_version: 1, channels: Default::default() }, "no file: the empty index");
+    let first = import(&store, work.path(), "ios", FINGERPRINT, "first");
+    let released = store.release(&production(), &first, Source::Serve, NOW).unwrap();
+    assert_eq!(released.channel, "production");
+    assert_eq!(released.platform, Platform::Ios);
+    assert_eq!(released.fingerprint, FINGERPRINT);
+    assert_eq!(released.current, first);
+    assert!(released.changed);
+    let second = import(&store, work.path(), "ios", FINGERPRINT, "second");
+    let released = store.release(&production(), &second, Source::Publish, NOW + 60).unwrap();
+    assert_eq!(released.current, second);
+    assert!(released.changed);
+    let index = store.read_index().unwrap();
+    assert_eq!(ids(&index, "production", "ios", FINGERPRINT), [first.clone(), second.clone()]);
+    let line = &index.channels["production"]["ios"][FINGERPRINT];
+    assert!(line.active);
+    assert_eq!(line.current, second);
+    assert_eq!(line.releases[0].source, Source::Serve);
+    assert_eq!(line.releases[1].source, Source::Publish);
+    assert_eq!(line.releases[1].released_at, rfc3339(NOW + 60));
+    // An id that the store does not hold, or that is no update id.
+    for id in ["0123456789abcdef0123456789abcdef", "../x"] {
+        let error = store.release(&production(), id, Source::Publish, NOW).unwrap_err();
+        assert_eq!(error.code(), "ota_unknown_update", "{error}");
+    }
+}
+
+#[test]
+fn index_json_has_the_form_of_the_spec() {
+    let work = tempfile::tempdir().unwrap();
+    let store = Store::open(&work.path().join("data"));
+    let dir = work.path().join("first");
+    std::fs::create_dir_all(&dir).unwrap();
+    let native = hbc_bundle(&dir, "ios", Some(FINGERPRINT), "first", 99);
+    let id = store.import(&dir, PlainJs::Refuse).unwrap().update_id;
+    store.release(&production(), &id, Source::Serve, NOW).unwrap();
+    let bundle_id = native.bundle_id;
+    let expected = format!(
+        r#"{{
+    "formatVersion": 1,
+    "channels": {{
+        "production": {{
+            "ios": {{
+                "5e9a21c0075632d98638": {{
+                    "active": true,
+                    "current": "{id}",
+                    "releases": [
+                        {{
+                            "updateId": "{id}",
+                            "bundleId": "{bundle_id}",
+                            "releasedAt": "2026-12-07T09:30:00Z",
+                            "source": "serve"
+                        }}
+                    ]
+                }}
+            }}
+        }}
+    }}
+}}
+"#
+    );
+    assert_eq!(std::fs::read_to_string(store.root().join("index.json")).unwrap(), expected);
+}
+
+#[test]
+fn the_11th_release_removes_the_oldest_that_is_not_current_and_its_directory() {
+    let work = tempfile::tempdir().unwrap();
+    let store = Store::open(&work.path().join("data"));
+    let all: Vec<String> = (0..=MAX_RELEASES)
+        .map(|n| import_and_release(&store, work.path(), &production(), "android", FINGERPRINT, &format!("r{n}"), Source::Publish))
+        .collect();
+    let index = store.read_index().unwrap();
+    assert_eq!(ids(&index, "production", "android", FINGERPRINT), all[1..]);
+    assert_eq!(index.channels["production"]["android"][FINGERPRINT].current, all[MAX_RELEASES]);
+    let mut kept = all[1..].to_vec();
+    kept.sort();
+    assert_eq!(updates(&store), kept, "the first update and its directory are gone");
+    for id in &all[1..] {
+        store.verify_update(id).unwrap();
+    }
+}
+
+/// A release always makes its update current, so the rule "the oldest that is not current" protects the current
+/// release of the line before the change only while it stays current: a publish of the oldest release of a full list
+/// keeps the list; the next release makes its own update current and removes the oldest.
+#[test]
+fn the_current_release_is_never_removed() {
+    let work = tempfile::tempdir().unwrap();
+    let store = Store::open(&work.path().join("data"));
+    let full: Vec<String> = (0..MAX_RELEASES)
+        .map(|n| import_and_release(&store, work.path(), &production(), "ios", FINGERPRINT, &format!("r{n}"), Source::Publish))
+        .collect();
+    let released = store.release(&production(), &full[0], Source::Publish, NOW + 100).unwrap();
+    assert!(released.changed);
+    assert_eq!(released.current, full[0]);
+    let index = store.read_index().unwrap();
+    assert_eq!(ids(&index, "production", "ios", FINGERPRINT), full, "the full list stays");
+    assert_eq!(index.channels["production"]["ios"][FINGERPRINT].current, full[0]);
+    store.verify_update(&full[0]).unwrap();
+    for n in 0..MAX_RELEASES {
+        let id = &import(&store, work.path(), "ios", FINGERPRINT, &format!("more{n}"));
+        let released = store.release(&production(), id, Source::Publish, NOW + 200).unwrap();
+        let index = store.read_index().unwrap();
+        let line = &index.channels["production"]["ios"][FINGERPRINT];
+        assert_eq!(line.current, *id);
+        assert_eq!(released.current, *id);
+        assert_eq!(line.releases.len(), MAX_RELEASES);
+        assert_eq!(line.releases.last().unwrap().update_id, *id, "the current release is in the list");
+        store.verify_update(id).unwrap();
+    }
+}
+
+#[test]
+fn a_publish_of_a_listed_update_only_moves_current() {
+    let work = tempfile::tempdir().unwrap();
+    let store = Store::open(&work.path().join("data"));
+    let first = import_and_release(&store, work.path(), &production(), "ios", FINGERPRINT, "first", Source::Serve);
+    let second = import(&store, work.path(), "ios", FINGERPRINT, "second");
+    store.release(&production(), &second, Source::Serve, NOW + 1).unwrap();
+    let before = store.read_index().unwrap();
+    let released = store.release(&production(), &first, Source::Publish, NOW + 2).unwrap();
+    assert!(released.changed);
+    assert_eq!(released.current, first);
+    let after = store.read_index().unwrap();
+    let mut expected = before.clone();
+    expected.channels.get_mut("production").unwrap().get_mut("ios").unwrap().get_mut(FINGERPRINT).unwrap().current = first.clone();
+    assert_eq!(after, expected, "the list, its times and its sources stay; only current moves");
+    // A publish of the current update of an active line changes nothing.
+    let inode = std::fs::metadata(store.root().join("index.json")).unwrap().ino();
+    let released = store.release(&production(), &first, Source::Publish, NOW + 3).unwrap();
+    assert!(!released.changed);
+    assert_eq!(std::fs::metadata(store.root().join("index.json")).unwrap().ino(), inode);
+}
+
+#[test]
+fn a_serve_release_of_a_listed_update_changes_nothing() {
+    let work = tempfile::tempdir().unwrap();
+    let store = Store::open(&work.path().join("data"));
+    let first = import_and_release(&store, work.path(), &production(), "android", FINGERPRINT, "first", Source::Serve);
+    let second = import_and_release(&store, work.path(), &production(), "android", FINGERPRINT, "second", Source::Serve);
+    // The operator rolls back to the first release; then the server starts again and builds the second.
+    store.release(&production(), &first, Source::Publish, NOW + 2).unwrap();
+    let path = store.root().join("index.json");
+    let bytes = std::fs::read(&path).unwrap();
+    let inode = std::fs::metadata(&path).unwrap().ino();
+    let released = store.release(&production(), &second, Source::Serve, NOW + 3).unwrap();
+    assert!(!released.changed);
+    assert_eq!(released.current, first, "a serve release never undoes the operator");
+    assert_eq!(released.platform, Platform::Android);
+    assert_eq!(released.fingerprint, FINGERPRINT);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+}
+
+#[test]
+fn a_new_fingerprint_of_serve_sets_the_others_inactive_and_a_publish_sets_one_active_again() {
+    const THIRD: &str = "fedcba9876543210fedc";
+    let work = tempfile::tempdir().unwrap();
+    let store = Store::open(&work.path().join("data"));
+    let old = import_and_release(&store, work.path(), &production(), "ios", FINGERPRINT, "old", Source::Serve);
+    let other = import_and_release(&store, work.path(), &production(), "ios", OTHER_FINGERPRINT, "other", Source::Publish);
+    import_and_release(&store, work.path(), &production(), "android", FINGERPRINT, "android", Source::Serve);
+    import_and_release(&store, work.path(), &"staging".parse().unwrap(), "ios", FINGERPRINT, "staging", Source::Serve);
+    let active = |index: &Index, channel: &str, platform: &str, fingerprint: &str| index.channels[channel][platform][fingerprint].active;
+    let index = store.read_index().unwrap();
+    assert!(active(&index, "production", "ios", FINGERPRINT) && active(&index, "production", "ios", OTHER_FINGERPRINT));
+
+    // The server's own build for a new fingerprint: the other iOS lines of the channel are inactive, and nothing else.
+    let new = import(&store, work.path(), "ios", THIRD, "new");
+    assert!(store.release(&production(), &new, Source::Serve, NOW + 1).unwrap().changed);
+    let index = store.read_index().unwrap();
+    assert!(active(&index, "production", "ios", THIRD));
+    assert!(!active(&index, "production", "ios", FINGERPRINT));
+    assert!(!active(&index, "production", "ios", OTHER_FINGERPRINT));
+    assert!(active(&index, "production", "android", FINGERPRINT), "another platform");
+    assert!(active(&index, "staging", "ios", FINGERPRINT), "another channel");
+
+    // A publish for an old fingerprint sets its line active and changes no other line.
+    let fix = import(&store, work.path(), "ios", FINGERPRINT, "fix");
+    let released = store.release(&production(), &fix, Source::Publish, NOW + 2).unwrap();
+    assert!(released.changed);
+    let index = store.read_index().unwrap();
+    assert!(active(&index, "production", "ios", FINGERPRINT));
+    assert!(active(&index, "production", "ios", THIRD));
+    assert!(!active(&index, "production", "ios", OTHER_FINGERPRINT));
+    assert_eq!(ids(&index, "production", "ios", FINGERPRINT), [old, fix.clone()]);
+
+    // A publish of the current update of an inactive line sets it active.
+    let released = store.release(&production(), &other, Source::Publish, NOW + 3).unwrap();
+    assert!(released.changed);
+    assert!(active(&store.read_index().unwrap(), "production", "ios", OTHER_FINGERPRINT));
+}
+
+#[test]
+fn channel_17_is_ota_limit() {
+    let work = tempfile::tempdir().unwrap();
+    let store = Store::open(&work.path().join("data"));
+    let id = import(&store, work.path(), "ios", FINGERPRINT, "one");
+    for n in 0..MAX_CHANNELS {
+        let channel: Channel = format!("c{n}").parse().unwrap();
+        store.release(&channel, &id, Source::Publish, NOW).unwrap();
+    }
+    let before = std::fs::read(store.root().join("index.json")).unwrap();
+    let error = store.release(&"c16".parse().unwrap(), &id, Source::Publish, NOW).unwrap_err();
+    assert_eq!(error.code(), "ota_limit", "{error}");
+    assert!(error.to_string().contains("16"), "{error}");
+    assert_eq!(std::fs::read(store.root().join("index.json")).unwrap(), before);
+    // A channel that exists takes more releases.
+    let other = import(&store, work.path(), "ios", FINGERPRINT, "two");
+    store.release(&"c15".parse().unwrap(), &other, Source::Publish, NOW).unwrap();
+}
+
+#[test]
+fn a_channel_name_follows_the_pattern() {
+    for good in ["production", "a", "a-1", &"a".repeat(32)] {
+        let channel: Channel = good.parse().unwrap_or_else(|e| panic!("{good}: {e}"));
+        assert_eq!(channel.as_str(), good);
+    }
+    for bad in ["A", "1a", "-a", &"a".repeat(33), "", "a_b"] {
+        let error = bad.parse::<Channel>().unwrap_err();
+        assert!(error.contains("[a-z][a-z0-9-]{0,31}"), "{bad:?}: {error}");
+    }
+    assert_eq!(Channel::production().as_str(), "production");
+}
+
+#[test]
+fn an_update_with_no_release_is_swept_by_the_next_change() {
+    let work = tempfile::tempdir().unwrap();
+    let store = Store::open(&work.path().join("data"));
+    let x = import(&store, work.path(), "ios", FINGERPRINT, "x");
+    let y = import(&store, work.path(), "ios", FINGERPRINT, "y");
+    // What a stopped change leaves.
+    std::fs::create_dir(store.root().join("tmp-0123456789abcdef")).unwrap();
+    std::fs::write(store.root().join("index.json.tmp-0123456789abcdef"), "{").unwrap();
+    store.release(&production(), &y, Source::Serve, NOW).unwrap();
+    assert_eq!(updates(&store), [y]);
+    let mut root: Vec<String> =
+        std::fs::read_dir(store.root()).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    root.sort();
+    assert_eq!(root, ["index.json", "lock", "updates"]);
+    assert_eq!(store.verify_update(&x).unwrap_err().code(), "ota_unknown_update");
+}
+
+#[test]
+fn an_index_that_does_not_parse_is_ota_store_invalid() {
+    let work = tempfile::tempdir().unwrap();
+    let store = Store::open(&work.path().join("data"));
+    let id = import(&store, work.path(), "ios", FINGERPRINT, "one");
+    store.release(&production(), &id, Source::Serve, NOW).unwrap();
+    let path = store.root().join("index.json");
+    let good = std::fs::read_to_string(&path).unwrap();
+    let line = format!(r#""{FINGERPRINT}": {{"#);
+    let other_line = format!(r#""{OTHER_FINGERPRINT}": {{"active": true, "current": "{id}", "releases": []}}, "{FINGERPRINT}": {{"#);
+    let bad = [
+        ("not JSON", "{".to_string()),
+        ("an unknown key", good.replacen(r#""formatVersion": 1,"#, r#""formatVersion": 1, "extra": 0,"#, 1)),
+        ("a duplicate key", good.replacen(r#""active": true,"#, r#""active": false, "active": true,"#, 1)),
+        ("a duplicate channel", good.replacen(r#""production": {"#, r#""production": {}, "production": {"#, 1)),
+        ("a bad channel", good.replacen(r#""production": {"#, r#""Production": {"#, 1)),
+        ("a bad platform", good.replacen(r#""ios": {"#, r#""web": {"#, 1)),
+        ("a bad fingerprint", good.replacen(&line, r#""5E9A21C0075632D98638": {"#, 1)),
+        ("a bad update id", good.replace(&id, "../x")),
+        ("current not in the list", good.replacen(&format!(r#""current": "{id}""#), r#""current": "0123456789abcdef0123456789abcdef""#, 1)),
+        ("an empty list", good.replacen(&line, &other_line, 1)),
+    ];
+    for (what, text) in bad {
+        assert_ne!(text, good, "{what}: the test changed nothing");
+        std::fs::write(&path, &text).unwrap();
+        let error = store.read_index().unwrap_err();
+        assert_eq!(error.code(), "ota_store_invalid", "{what}: {error}");
+        assert!(error.to_string().contains("index.json"), "{what}: {error}");
+        // A change refuses the store too, and never repairs it.
+        assert_eq!(store.release(&production(), &id, Source::Publish, NOW).unwrap_err().code(), "ota_store_invalid", "{what}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "{what}");
+    }
+}
+
+#[test]
+fn an_index_of_format_2_is_ota_store_invalid() {
+    let work = tempfile::tempdir().unwrap();
+    let store = Store::open(&work.path().join("data"));
+    std::fs::create_dir_all(store.root()).unwrap();
+    std::fs::write(store.root().join("index.json"), r#"{"formatVersion": 2, "channels": {}}"#).unwrap();
+    let error = store.read_index().unwrap_err();
+    assert_eq!(error.code(), "ota_store_invalid", "{error}");
+    assert!(error.to_string().contains("formatVersion"), "{error}");
+    std::fs::write(store.root().join("index.json"), r#"{"formatVersion": 1, "channels": {}}"#).unwrap();
+    assert_eq!(store.read_index().unwrap(), Index { format_version: 1, channels: Default::default() });
+}
+
+#[test]
+fn rfc3339_gives_the_date() {
+    assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
+    assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
+    assert_eq!(rfc3339(1_796_635_800), "2026-12-07T09:30:00Z");
+    assert_eq!(rfc3339(951_782_400 + 86_400 - 1), "2000-02-29T23:59:59Z");
+    assert_eq!(rfc3339(4_107_542_400), "2100-03-01T00:00:00Z");
 }

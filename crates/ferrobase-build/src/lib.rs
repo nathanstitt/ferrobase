@@ -32,7 +32,7 @@ pub use error::{BuildError, FailedBuild};
 pub use fingerprint::{FINGERPRINT_MAX_DEPTH, FINGERPRINT_MAX_FILES, Fingerprint, NativePackage, fingerprint, update_fingerprint};
 pub use output::{
     BuildManifest, BuildOptions, Cancel, FORMAT_VERSION, FileEntry, ManifestError, PIPELINE_VERSION, ReactCompiler, SourceMaps,
-    read_manifest,
+    no_duplicate_keys, read_manifest,
 };
 pub use quickjs::{MEMORY_LIMIT, ScriptError};
 pub use react_compiler::{CompileWatch, FailedFile, FunctionDiagnostic, ReactCompilerReport, SLOW_COMPILE, SkippedFunction};

@@ -3,6 +3,7 @@
 //! ```text
 //! <data>/ota/
 //!     lock                    an exclusive lock, held only during a change
+//!     index.json              the releases ([`Index`]); replaced by a rename
 //!     updates/<update id>/    a copy of a bundle, never changed: native.json, the launch file, the assets,
 //!                             and manifest.json (the One.Updates manifest of section 7)
 //! ```
@@ -12,13 +13,19 @@
 //! directory is complete or absent, also after a power loss. A read never changes or repairs an update; an import of
 //! an id whose directory does not verify (a damaged disk, a hand edit) deletes that directory and copies the bundle
 //! again, under the lock.
+//!
+//! A release writes the new index to `index.json.tmp-<16 hex>`, writes it to the disk, renames it to `index.json`,
+//! writes the store directory to the disk, and then sweeps: it deletes each update that no list names and each `tmp-`
+//! entry that a stopped change left. Each step leaves a store that reads.
+use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 
 use ferrobase_build::{
-    ManifestError, NativeManifest, Platform, UpdateError, read_native_manifest, read_native_manifest_allowing, update_manifest,
-    update_manifest_json,
+    ManifestError, NativeManifest, Platform, UpdateError, no_duplicate_keys, read_native_manifest, read_native_manifest_allowing,
+    update_manifest, update_manifest_json,
 };
+use serde::Serialize;
 
 /// The most releases that one (channel, platform, fingerprint) keeps.
 pub const MAX_RELEASES: usize = 10;
@@ -35,6 +42,230 @@ pub const DEFAULT_CHANNEL: &str = "production";
 
 /// The name of the One.Updates manifest in an update directory.
 const MANIFEST: &str = "manifest.json";
+/// The name of the index in the store directory.
+const INDEX: &str = "index.json";
+
+/// A channel name: `[a-z][a-z0-9-]{0,31}`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Channel(String);
+
+impl std::str::FromStr for Channel {
+    type Err = String;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        let bytes = name.as_bytes();
+        let valid = bytes.first().is_some_and(u8::is_ascii_lowercase)
+            && bytes.len() <= 32
+            && bytes.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-');
+        if valid {
+            Ok(Channel(name.to_string()))
+        } else {
+            Err(format!("the channel name {name:?} does not have the form [a-z][a-z0-9-]{{0,31}}"))
+        }
+    }
+}
+
+impl Channel {
+    /// The name.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The default channel, `production`.
+    #[must_use]
+    pub fn production() -> Channel {
+        Channel(DEFAULT_CHANNEL.to_string())
+    }
+}
+
+/// What made a release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    /// `ferrobase serve` released the bundle that it built at start.
+    Serve,
+    /// An operator released the update (`ferrobase ota publish`).
+    Publish,
+}
+
+/// One release of a line.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Release {
+    /// The update id.
+    pub update_id: String,
+    /// The bundle id of the update's `native.json`.
+    pub bundle_id: String,
+    /// The time of the first release, as [`rfc3339`] writes it.
+    pub released_at: String,
+    /// What made the release.
+    pub source: Source,
+}
+
+/// The releases of one (channel, platform, fingerprint).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Line {
+    /// False: a binary of this fingerprint gets no update (426).
+    pub active: bool,
+    /// The update id that the line serves; always one of `releases`.
+    pub current: String,
+    /// The releases, the oldest first; at most [`MAX_RELEASES`].
+    pub releases: Vec<Release>,
+}
+
+/// `index.json`: channel, then platform (`ios`, `android`), then fingerprint.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Index {
+    /// [`INDEX_FORMAT_VERSION`].
+    pub format_version: u32,
+    /// The lines.
+    pub channels: BTreeMap<String, BTreeMap<String, BTreeMap<String, Line>>>,
+}
+
+impl Index {
+    /// The index of a store with no release.
+    fn empty() -> Index {
+        Index { format_version: INDEX_FORMAT_VERSION, channels: BTreeMap::new() }
+    }
+
+    /// The checks of a read: the format, the limits, the form of each key and id, and `current` in its list.
+    fn check(&self) -> Result<(), String> {
+        if self.format_version != INDEX_FORMAT_VERSION {
+            return Err(format!("formatVersion is {}; this store reads {INDEX_FORMAT_VERSION}", self.format_version));
+        }
+        if self.channels.len() > MAX_CHANNELS {
+            return Err(format!("it has {} channels; a store has at most {MAX_CHANNELS}", self.channels.len()));
+        }
+        for (channel, platforms) in &self.channels {
+            channel.parse::<Channel>()?;
+            if platforms.is_empty() {
+                return Err(format!("the channel {channel} has no release"));
+            }
+            for (platform, lines) in platforms {
+                platform.parse::<Platform>()?;
+                if lines.is_empty() {
+                    return Err(format!("the channel {channel} has no release for {platform}"));
+                }
+                for (fingerprint, line) in lines {
+                    let at = format!("{channel} {platform} {fingerprint}");
+                    if !is_fingerprint(fingerprint) {
+                        return Err(format!("{at}: a fingerprint has the form [0-9a-f]{{20}}"));
+                    }
+                    if line.releases.is_empty() || line.releases.len() > MAX_RELEASES {
+                        return Err(format!("{at} has {} releases; a line has 1 to {MAX_RELEASES}", line.releases.len()));
+                    }
+                    let mut seen = std::collections::BTreeSet::new();
+                    for release in &line.releases {
+                        if !is_update_id(&release.update_id) || !seen.insert(release.update_id.as_str()) {
+                            return Err(format!("{at}: the update id {:?} is not valid or is in the list twice", release.update_id));
+                        }
+                    }
+                    if !seen.contains(line.current.as_str()) {
+                        return Err(format!("{at}: the current update {:?} is not in the list", line.current));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Each update id that a list names.
+    fn named(&self) -> std::collections::BTreeSet<&str> {
+        self.channels
+            .values()
+            .flat_map(BTreeMap::values)
+            .flat_map(BTreeMap::values)
+            .flat_map(|line| line.releases.iter().map(|release| release.update_id.as_str()))
+            .collect()
+    }
+
+    /// The text of `index.json`: indented by four spaces, with a last line end.
+    fn to_json(&self) -> Result<Vec<u8>, serde_json::Error> {
+        let mut text = Vec::new();
+        let mut serializer = serde_json::Serializer::with_formatter(&mut text, serde_json::ser::PrettyFormatter::with_indent(b"    "));
+        self.serialize(&mut serializer)?;
+        text.push(b'\n');
+        Ok(text)
+    }
+}
+
+/// The line of a release after the call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Released {
+    /// The channel.
+    pub channel: String,
+    /// The platform of the update.
+    pub platform: Platform,
+    /// The fingerprint of the update.
+    pub fingerprint: String,
+    /// The current update of the line after the call.
+    pub current: String,
+    /// False when the call changed nothing (a `serve` release of an update that is in the list).
+    pub changed: bool,
+}
+
+/// `2026-12-07T09:30:00Z` for 1 796 635 800: the UTC time of `seconds` since 1970, to the second.
+#[must_use]
+pub fn rfc3339(seconds: u64) -> String {
+    // The civil date of a count of days since 1970-01-01 (H. Hinnant, `civil_from_days`), for days that are not
+    // negative: eras of 400 years (146 097 days) that start on 1 March, so that the leap day is the last day of a year.
+    let days = seconds / 86_400 + 719_468;
+    let era = days / 146_097;
+    let day_of_era = days % 146_097;
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_from_march = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
+    let month = if month_from_march < 10 { month_from_march + 3 } else { month_from_march - 9 };
+    let year = era * 400 + year_of_era + u64::from(month <= 2);
+    let time = seconds % 86_400;
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", time / 3600, time % 3600 / 60, time % 60)
+}
+
+/// The steps of a change after which a test can stop it, as a killed process stops.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// The files of an import are in its `tmp-` directory, on the disk.
+    Copied,
+    /// The `tmp-` directory of an import is `updates/<id>`.
+    UpdateRenamed,
+    /// The new index is in `index.json.tmp-<hex>`, on the disk.
+    IndexTempWritten,
+    /// The new index is `index.json`; the sweep has not run.
+    IndexRenamed,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The step after which the change of this thread stops.
+    static STOP_AFTER: std::cell::Cell<Option<Step>> = const { std::cell::Cell::new(None) };
+    /// The count of changes that stopped.
+    static STOPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// In a test: `Err(OtaError::Io { action: "stop", .. })` when the test stops the change after `step`.
+#[cfg(test)]
+fn stop_after(step: Step, path: &Path) -> Result<(), OtaError> {
+    if STOP_AFTER.get() == Some(step) {
+        STOPPED.set(STOPPED.get() + 1);
+        return Err(OtaError::Io {
+            action: "stop",
+            path: path.to_path_buf(),
+            source: std::io::Error::other(format!("the test stops the change after the step {step:?}")),
+        });
+    }
+    Ok(())
+}
+
+/// Outside the tests a change never stops after a step.
+#[cfg(not(test))]
+#[inline]
+fn stop_after(_step: Step, _path: &Path) -> Result<(), OtaError> {
+    Ok(())
+}
 
 /// Whether the store takes a plain JavaScript bundle (only the test flag allows it: a phone runs bytecode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,7 +387,16 @@ fn io(action: &'static str, path: &Path) -> impl FnOnce(std::io::Error) -> OtaEr
 
 /// Whether `id` has the form of an update id: 32 lower-case hex characters. Only such a text is joined to a path.
 fn is_update_id(id: &str) -> bool {
-    id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    is_lower_hex(id, 32)
+}
+
+/// Whether `fingerprint` has the form of a fingerprint: 20 lower-case hex characters.
+fn is_fingerprint(fingerprint: &str) -> bool {
+    is_lower_hex(fingerprint, 20)
+}
+
+fn is_lower_hex(text: &str, len: usize) -> bool {
+    text.len() == len && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// 16 hex characters from the random keys of the standard hasher (seeded by the operating system for each process).
@@ -178,7 +418,7 @@ impl TmpDir {
 impl Drop for TmpDir {
     fn drop(&mut self) {
         if let Some(dir) = self.0.take() {
-            // A directory that cannot be deleted stays; the next change sweeps it (Task 12).
+            // A directory that cannot be deleted stays; the next release sweeps it.
             let _ = std::fs::remove_dir_all(dir);
         }
     }
@@ -311,9 +551,14 @@ impl Store {
         for dir in dirs.iter().rev() {
             sync(dir)?;
         }
+        if let Err(error) = stop_after(Step::Copied, &tmp_path) {
+            tmp.keep();
+            return Err(error);
+        }
         std::fs::rename(&tmp_path, &target).map_err(io("rename", &tmp_path))?;
         tmp.keep();
         sync(&updates)?;
+        stop_after(Step::UpdateRenamed, &target)?;
         Ok(imported(true))
     }
 
@@ -357,6 +602,149 @@ impl Store {
             Err(error) => Err(io("read", &dir)(error)),
         }
     }
+
+    /// The index; an absent file is the empty index. Takes no lock: a change replaces the file by a rename.
+    ///
+    /// # Errors
+    ///
+    /// [`OtaError::StoreInvalid`] when the file does not parse, has a key twice, has another `formatVersion`, or
+    /// breaks a rule of the index (a channel name, a platform, a fingerprint, an update id, a limit, `current` that is
+    /// not in its list); [`OtaError::Io`] when it cannot be read.
+    pub fn read_index(&self) -> Result<Index, OtaError> {
+        let path = self.root.join(INDEX);
+        let invalid = |reason: String| OtaError::StoreInvalid { dir: path.clone(), reason };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Index::empty()),
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => return Err(invalid(error.to_string())),
+            Err(error) => return Err(io("read", &path)(error)),
+        };
+        no_duplicate_keys(&text).map_err(|error| invalid(error.to_string()))?;
+        let index: Index = serde_json::from_str(&text).map_err(|error| invalid(error.to_string()))?;
+        index.check().map_err(invalid)?;
+        Ok(index)
+    }
+
+    /// Releases an update of the store to `channel` (section 8, "Release"). `now` is the release time in seconds since
+    /// 1970 (the caller reads the clock). The platform and the fingerprint come from the update's `native.json`.
+    ///
+    /// An update that is not in the list of its line is added at its end and becomes `current`; a list beyond
+    /// [`MAX_RELEASES`] then loses its oldest release that is not `current`. A [`Source::Serve`] release that makes a
+    /// new line sets `active: false` on each other line of the channel and platform; a [`Source::Publish`] release
+    /// sets `active: true` on its own line. An update that is in the list: [`Source::Publish`] makes it `current` and
+    /// the line active; [`Source::Serve`] changes nothing, so a restart of the server never undoes a release
+    /// rollback. A change writes the index and then deletes each update that no list names, under the lock.
+    ///
+    /// An import and then a release are two changes: another process's release between them can sweep the update
+    /// (then this call is [`OtaError::UnknownUpdate`]).
+    ///
+    /// # Errors
+    ///
+    /// [`OtaError::UnknownUpdate`] for an id that the store does not hold; [`OtaError::Limit`] for a channel beyond
+    /// [`MAX_CHANNELS`]; [`OtaError::StoreInvalid`] when the index or the update does not verify; [`OtaError::Io`].
+    pub fn release(&self, channel: &Channel, update_id: &str, source: Source, now: u64) -> Result<Released, OtaError> {
+        let _lock = self.lock()?;
+        let mut index = self.read_index()?;
+        let (native, _) = self.verify_update(update_id)?;
+        let dir = self.update_dir(update_id);
+        let platform = native.platform.parse::<Platform>().map_err(|reason| OtaError::StoreInvalid { dir: dir.clone(), reason })?;
+        let Some(fingerprint) = native.fingerprint else {
+            return Err(OtaError::StoreInvalid { dir, reason: "its native.json has no fingerprint".into() });
+        };
+        if !index.channels.contains_key(channel.as_str()) && index.channels.len() >= MAX_CHANNELS {
+            return Err(OtaError::Limit {
+                what: format!("a store has at most {MAX_CHANNELS} channels; a release to {} would make one more", channel.as_str()),
+            });
+        }
+        let lines = index.channels.entry(channel.as_str().to_string()).or_default().entry(platform.as_str().to_string()).or_default();
+        let release = Release { update_id: update_id.to_string(), bundle_id: native.bundle_id, released_at: rfc3339(now), source };
+        let changed = match lines.get_mut(&fingerprint) {
+            Some(line) if line.releases.iter().any(|listed| listed.update_id == update_id) => {
+                let moves = source == Source::Publish && (line.current != update_id || !line.active);
+                if moves {
+                    line.current = update_id.to_string();
+                    line.active = true;
+                }
+                moves
+            }
+            Some(line) => {
+                line.releases.push(release);
+                line.current = update_id.to_string();
+                if source == Source::Publish {
+                    line.active = true;
+                }
+                while line.releases.len() > MAX_RELEASES {
+                    let Some(oldest) = line.releases.iter().position(|listed| listed.update_id != line.current) else { break };
+                    line.releases.remove(oldest);
+                }
+                true
+            }
+            None => {
+                if source == Source::Serve {
+                    for other in lines.values_mut() {
+                        other.active = false;
+                    }
+                }
+                lines.insert(fingerprint.clone(), Line { active: true, current: update_id.to_string(), releases: vec![release] });
+                true
+            }
+        };
+        let current = lines.get(&fingerprint).map_or_else(String::new, |line| line.current.clone());
+        let released = Released { channel: channel.as_str().to_string(), platform, fingerprint, current, changed };
+        if changed {
+            self.write_index(&index)?;
+            self.sweep(&index);
+        }
+        Ok(released)
+    }
+
+    /// Replaces `index.json`: a new file beside it, on the disk, renamed, and the rename on the disk.
+    fn write_index(&self, index: &Index) -> Result<(), OtaError> {
+        let path = self.root.join(INDEX);
+        let tmp = self.root.join(format!("{INDEX}.tmp-{}", random_hex()));
+        let text = index.to_json().map_err(|error| io("write", &tmp)(error.into()))?;
+        std::fs::write(&tmp, text).map_err(io("write", &tmp))?;
+        sync(&tmp)?;
+        stop_after(Step::IndexTempWritten, &tmp)?;
+        std::fs::rename(&tmp, &path).map_err(io("rename", &tmp))?;
+        sync(&self.root)?;
+        stop_after(Step::IndexRenamed, &path)
+    }
+
+    /// Deletes each entry of `updates/` that no list of `index` names, and each `tmp-` directory and `index.json.tmp-`
+    /// file of the store. The caller holds the lock, and an import holds it from its first write to its rename, so no
+    /// entry of a running change is deleted. An entry that cannot be deleted is logged; the next change tries again.
+    fn sweep(&self, index: &Index) {
+        let named = index.named();
+        let index_tmp = format!("{INDEX}.tmp-");
+        let mut errors = Vec::new();
+        let mut doomed = Vec::new();
+        // `updates/` is a directory of the store here, not a symlink: the release verified an update in it.
+        match entries(&self.root.join("updates")) {
+            Ok(found) => doomed.extend(found.into_iter().filter(|(name, _)| !named.contains(name.as_str())).map(|(_, path)| path)),
+            Err(error) => errors.push(error),
+        }
+        match entries(&self.root) {
+            Ok(found) => doomed.extend(
+                found.into_iter().filter(|(name, _)| name.starts_with("tmp-") || name.starts_with(&index_tmp)).map(|(_, path)| path),
+            ),
+            Err(error) => errors.push(error),
+        }
+        errors.extend(doomed.iter().filter_map(|path| remove_entry(path).err()));
+        for error in errors {
+            tracing::warn!(store = %self.root.display(), %error, "the sweep of the update store left an entry; the next change sweeps again");
+        }
+    }
+}
+
+/// The names and paths of the entries of `dir`; none when it is absent.
+fn entries(dir: &Path) -> Result<Vec<(String, PathBuf)>, OtaError> {
+    let read = match std::fs::read_dir(dir) {
+        Ok(read) => read,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(io("read", dir)(error)),
+    };
+    read.map(|entry| entry.map(|entry| (entry.file_name().to_string_lossy().into_owned(), entry.path())).map_err(io("read", dir))).collect()
 }
 
 /// Writes the file or directory `path` to the disk (`fsync`).
@@ -391,4 +779,102 @@ fn verify_dir(dir: &Path, id: &str) -> Result<(NativeManifest, String), OtaError
         return Err(invalid(format!("the update id of its files is {}, not {id}", manifest.id)));
     }
     Ok((native, expected))
+}
+
+/// The bundles of the integration tests (outside an inline module, so that the path is relative to this directory).
+#[cfg(test)]
+#[path = "../../tests/common/ota.rs"]
+#[allow(dead_code, reason = "the helpers of the integration tests; the tests of this module use some of them")]
+mod ota_support;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FINGERPRINT: &str = "5e9a21c0075632d98638";
+
+    /// Writes a bytecode bundle with the text `label` into `<work>/<label>` and gives the directory and its update id.
+    fn bundle(work: &Path, label: &str) -> (PathBuf, String) {
+        let dir = work.join(label);
+        std::fs::create_dir_all(&dir).unwrap();
+        let native = super::ota_support::hbc_bundle(&dir, "ios", Some(FINGERPRINT), label, 99);
+        (dir, ferrobase_build::update_id(&native).unwrap())
+    }
+
+    /// The sorted names in `dir`.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> =
+            std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    }
+
+    /// Each update id that a list of the index names, sorted.
+    fn named(index: &Index) -> Vec<String> {
+        let mut ids: Vec<String> = index
+            .channels
+            .values()
+            .flat_map(BTreeMap::values)
+            .flat_map(BTreeMap::values)
+            .flat_map(|line| line.releases.iter().map(|r| r.update_id.clone()))
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    #[test]
+    fn a_change_that_stops_after_each_step_leaves_a_store_that_reads() {
+        let production = Channel::production();
+        let steps = [Step::Copied, Step::UpdateRenamed, Step::IndexTempWritten, Step::IndexRenamed];
+        for step in steps {
+            let work = tempfile::tempdir().unwrap();
+            let store = Store::open(&work.path().join("data"));
+            let (first_dir, first) = bundle(work.path(), "first");
+            store.import(&first_dir, PlainJs::Refuse).unwrap();
+            store.release(&production, &first, Source::Serve, 1).unwrap();
+            let before = store.read_index().unwrap();
+
+            // The change: the import and the release of a second bundle, stopped as a killed process stops.
+            let (second_dir, second) = bundle(work.path(), "second");
+            STOP_AFTER.set(Some(step));
+            let result = store.import(&second_dir, PlainJs::Refuse).and_then(|_| store.release(&production, &second, Source::Publish, 2));
+            STOP_AFTER.set(None);
+            let error = result.unwrap_err();
+            assert!(matches!(error, OtaError::Io { action: "stop", .. }), "{step:?}: {error:?}");
+
+            let index = store.read_index().unwrap();
+            if step == Step::IndexRenamed {
+                assert_eq!(named(&index), {
+                    let mut both = vec![first.clone(), second.clone()];
+                    both.sort();
+                    both
+                });
+                assert_eq!(index.channels["production"]["ios"][FINGERPRINT].current, second, "{step:?}");
+            } else {
+                assert_eq!(index, before, "{step:?}");
+            }
+            for id in named(&index) {
+                store.verify_update(&id).unwrap_or_else(|e| panic!("{step:?}: {id}: {e}"));
+            }
+
+            // The next complete change sweeps what the stopped change left.
+            let (third_dir, third) = bundle(work.path(), "third");
+            store.import(&third_dir, PlainJs::Refuse).unwrap();
+            store.release(&production, &third, Source::Publish, 3).unwrap();
+            assert_eq!(names(store.root()), ["index.json", "lock", "updates"], "{step:?}");
+            let index = store.read_index().unwrap();
+            let mut expected = vec![first.clone(), third];
+            if step == Step::IndexRenamed {
+                expected.push(second);
+            }
+            expected.sort();
+            assert_eq!(named(&index), expected, "{step:?}");
+            assert_eq!(names(&store.root().join("updates")), expected, "{step:?}");
+            for id in &expected {
+                store.verify_update(id).unwrap();
+            }
+        }
+        assert_eq!(STOPPED.get(), steps.len(), "each step was reached");
+    }
 }
