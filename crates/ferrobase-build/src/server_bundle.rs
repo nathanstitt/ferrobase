@@ -186,26 +186,35 @@ fn server_bundle_error<D: std::borrow::Borrow<rolldown_error::BuildDiagnostic>>(
 /// A missing app directory, a file that cannot be read, or a Rolldown error or warning about an
 /// import (`BuildError::ServerBundle`, with the import named).
 pub async fn build_server_bundle(app: &Path) -> Result<String, BuildError> {
-    Ok(build_server_bundle_with_files(app).await?.0)
+    build_server_bundle_with_files(app).await.0
 }
 
-/// As [`build_server_bundle`], and each file that the bundle read (canonical, sorted; no virtual module).
-///
-/// # Errors
-///
-/// As [`build_server_bundle`].
-pub async fn build_server_bundle_with_files(app: &Path) -> Result<(String, Vec<PathBuf>), BuildError> {
+/// As [`build_server_bundle`], and each file that the bundle read (canonical, sorted; no virtual module; see
+/// `schema_bundle::read_files`). The list is there also when the bundle failed: the dev session watches the files of
+/// a failed bundle, so that their fix builds it again.
+pub async fn build_server_bundle_with_files(app: &Path) -> (Result<String, BuildError>, Vec<PathBuf>) {
     let span =
         tracing::info_span!("server_bundle", app = %app.display(), duration_ms = tracing::field::Empty, warnings = tracing::field::Empty);
     let started = std::time::Instant::now();
-    let result = build_server_bundle_in_span(app, &span).instrument(span.clone()).await;
+    let app = match app.canonicalize() {
+        Ok(app) => app,
+        Err(source) => return (Err(BuildError::AppDir { path: app.to_path_buf(), source }), Vec::new()),
+    };
+    let loaded = Arc::new(Mutex::new(BTreeSet::new()));
+    let mut watched = Vec::new();
+    let result = build_server_bundle_in_span(&app, &span, &loaded, &mut watched).instrument(span.clone()).await;
     span.record("duration_ms", u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
-    result
+    (result, crate::schema_bundle::read_files(&app, &loaded, &watched))
 }
 
-async fn build_server_bundle_in_span(app: &Path, span: &tracing::Span) -> Result<(String, Vec<PathBuf>), BuildError> {
-    let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
-    let app = app.as_path();
+/// The bundle of `build_server_bundle_with_files` for the canonical `app`. The `load` hook puts each module id into
+/// `loaded`, and `watched` gets the files that Rolldown watches for the bundle, also when it fails.
+async fn build_server_bundle_in_span(
+    app: &Path,
+    span: &tracing::Span,
+    loaded: &Arc<Mutex<BTreeSet<String>>>,
+    watched: &mut Vec<String>,
+) -> Result<String, BuildError> {
     let files = server_files(app)?;
     let out = tempfile::tempdir().map_err(io("create", std::env::temp_dir()))?;
     let options = BundlerOptions {
@@ -229,10 +238,11 @@ async fn build_server_bundle_in_span(app: &Path, span: &tracing::Span) -> Result
         }),
         ..Default::default()
     };
-    let loaded = Arc::new(Mutex::new(BTreeSet::new()));
     let plugin = Pluginable::new(ServerPlugin { entry_code: entry_code(&files), loaded: loaded.clone() });
     let mut bundler = Bundler::with_plugins(options, vec![std::sync::Arc::new(plugin)]).map_err(BuildError::Bundler)?;
-    let output = bundler.write().await.map_err(|errors| server_bundle_error(&errors.into_vec(), app))?;
+    let written = bundler.write().await;
+    watched.extend(bundler.watch_files().iter().map(|id| id.to_string()));
+    let output = written.map_err(|errors| server_bundle_error(&errors.into_vec(), app))?;
     span.record("warnings", output.warnings.len());
     let fatal: Vec<_> =
         output.warnings.iter().filter(|w| matches!(w.kind().to_string().as_str(), "UNRESOLVED_IMPORT" | "MISSING_EXPORT")).collect();
@@ -240,6 +250,5 @@ async fn build_server_bundle_in_span(app: &Path, span: &tracing::Span) -> Result
         return Err(server_bundle_error(&fatal, app));
     }
     let file = out.path().join("hooks.js");
-    let bundle = std::fs::read_to_string(&file).map_err(io("read", file))?;
-    Ok((bundle, crate::schema_bundle::read_files(&loaded)))
+    std::fs::read_to_string(&file).map_err(io("read", file))
 }

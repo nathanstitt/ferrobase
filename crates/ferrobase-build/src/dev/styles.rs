@@ -126,17 +126,15 @@ impl DevStyles {
         let scans = Scans { uniwind: uniwind_scan, plain };
         let candidates: Vec<(PathBuf, Vec<String>)> = scans.each().map(|(entry, scan)| (entry.clone(), scan.candidates.clone())).collect();
 
-        // The bytes that the scans of this run read: they are inputs of this run's stylesheet.
-        let mut inputs: BTreeMap<PathBuf, Vec<u8>> =
-            scans.each().flat_map(|(_, scan)| scan.inputs.iter().map(|(path, bytes)| (path.clone(), bytes.clone()))).collect();
+        // The files that the scans of this run read: they are inputs of this run's stylesheet.
+        let mut inputs: crate::css::Inputs =
+            scans.each().flat_map(|(_, scan)| scan.inputs.iter().map(|(path, input)| (path.clone(), input.clone()))).collect();
         // The files of the last good run and of this run's scans: when nothing changed, the same files as the last
-        // good run read. The bytes of a file that a scan read now are those; of any other file, those on disk now.
-        let last: BTreeMap<PathBuf, Option<Vec<u8>>> = self
-            .read
-            .iter()
-            .chain(inputs.keys())
-            .map(|path| (path.clone(), inputs.get(path).cloned().or_else(|| std::fs::read(path).ok())))
-            .collect();
+        // good run read. A file that a scan read now is as the scan read it; any other file is as the disk has it now:
+        // the file that its path leads to, and its bytes.
+        let on_disk = |path: &Path| Some((path.canonicalize().ok()?, std::fs::read(path).ok()?));
+        let last: BTreeMap<PathBuf, Option<(PathBuf, Vec<u8>)>> =
+            self.read.iter().chain(inputs.keys()).map(|path| (path.clone(), inputs.get(path).cloned().or_else(|| on_disk(path)))).collect();
         if self.digest == Some(digest(&app, uniwind.as_ref(), css_files, &last, &candidates)) {
             return Ok(StyleStep::Unchanged);
         }
@@ -180,7 +178,7 @@ impl DevStyles {
         // The digest that the next run compares with is of the bytes that this run read (the scans', the CSS step's
         // and the `url()` targets'), never of the disk after the build: a write after a read is then seen at the next
         // run. The next run makes its own from the same files. A file in memory only (uniwind's artifact) is no input.
-        let built: BTreeMap<PathBuf, Option<Vec<u8>>> = inputs.into_iter().map(|(path, bytes)| (path, Some(bytes))).collect();
+        let built: BTreeMap<PathBuf, Option<(PathBuf, Vec<u8>)>> = inputs.into_iter().map(|(path, input)| (path, Some(input))).collect();
         self.digest = Some(digest(&app, uniwind.as_ref(), css_files, &built, &candidates));
         self.read = built.into_keys().collect();
         Ok(StyleStep::Changed(sheet.map(|sheet| DevStylesheet { read: self.read.clone(), ..sheet })))
@@ -188,13 +186,15 @@ impl DevStyles {
 }
 
 /// The digest of the inputs of a stylesheet: uniwind's options, the path of each CSS file of `css_files` (in order),
-/// each file of `inputs` by its path in the app and its bytes (`None`: no file), and the candidates of each Tailwind
-/// entry. The bytes of each CSS file of `css_files` are in `inputs`: the CSS step or a scan read it.
+/// each file of `inputs` by its path in the app, the file that the path led to and its bytes (`None`: no file), and the
+/// candidates of each Tailwind entry. The bytes of each CSS file of `css_files` are in `inputs`: the CSS step or a scan
+/// read it. The file that a path led to is in the digest because the relative imports and `url()`s of a CSS file are
+/// resolved from the directory of the file: a link that gets another target with the same bytes is a change.
 fn digest(
     app: &Path,
     uniwind: Option<&Uniwind>,
     css_files: &[PathBuf],
-    inputs: &BTreeMap<PathBuf, Option<Vec<u8>>>,
+    inputs: &BTreeMap<PathBuf, Option<(PathBuf, Vec<u8>)>>,
     candidates: &[(PathBuf, Vec<String>)],
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -205,10 +205,11 @@ fn digest(
         put(&mut hasher, &display(app, path));
     }
     put(&mut hasher, &inputs.len().to_string());
-    for (path, bytes) in inputs {
+    for (path, input) in inputs {
         put(&mut hasher, &display(app, path));
-        match bytes {
-            Some(bytes) => {
+        match input {
+            Some((target, bytes)) => {
+                put(&mut hasher, &display(app, target));
                 hasher.update((bytes.len() as u64).to_be_bytes());
                 hasher.update(bytes);
             }

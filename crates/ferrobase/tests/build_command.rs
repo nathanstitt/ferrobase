@@ -501,6 +501,8 @@ fn a_limit_ends_the_process_promptly() {
     );
     // The limit fires now, while the evaluation is held on its blocking thread.
     child.stdin.take().unwrap().write_all(b"limit\n").unwrap();
+    // The waiter thread owns the child; a failed guard kills the process by its id, so no held process stays.
+    let pid = child.id().to_string();
     let (ended, end) = mpsc::channel();
     let waiter = std::thread::spawn(move || {
         let status = child.wait();
@@ -511,9 +513,10 @@ fn a_limit_ends_the_process_promptly() {
         let _ = ended.send((status, stdout));
         child
     });
-    let (status, stdout) = end
-        .recv_timeout(HANG_GUARD)
-        .unwrap_or_else(|_| panic!("the process did not end after the limit: it waits for the held schema evaluation"));
+    let (status, stdout) = end.recv_timeout(HANG_GUARD).unwrap_or_else(|_| {
+        let _ = std::process::Command::new("kill").args(["-KILL", &pid]).status();
+        panic!("the process did not end after the limit: it waits for the held schema evaluation")
+    });
     let _ = waiter.join();
     reader.join().unwrap();
     seen.extend(log.try_iter());

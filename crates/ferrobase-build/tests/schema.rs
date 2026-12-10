@@ -292,8 +292,8 @@ async fn the_schema_bundle_names_each_file_that_it_read() {
     write(app.path(), "packages/notes/schema.ts", &source);
     write(app.path(), "packages/notes/rules.ts", "import { text } from '@ferrobase/client/schema'\nexport const name = () => text()\n");
     write(app.path(), "packages/notes/pure.ts", "export const unused = 1\n");
-    let (bundle, files) = ferrobase_build::build_schema_bundle_with_files(app.path(), "notes").await.unwrap();
-    assert_eq!(bundle, build_schema_bundle(app.path(), "notes").await.unwrap());
+    let (bundle, files) = ferrobase_build::build_schema_bundle_with_files(app.path(), "notes").await;
+    assert_eq!(bundle.unwrap(), build_schema_bundle(app.path(), "notes").await.unwrap());
     assert_files(&files);
     let package = app.path().canonicalize().unwrap().join("packages/notes");
     let own: Vec<&PathBuf> = files.iter().filter(|file| file.starts_with(&package)).collect();
@@ -311,9 +311,77 @@ async fn the_server_bundle_names_each_file_that_it_read() {
     write(app.path(), "packages/notes/server.ts", "import { help } from './helper'\nexport default { help }\n");
     write(app.path(), "packages/notes/helper.ts", "export const help = 1\n");
     write(app.path(), "packages/todo/server.ts", "export default {}\n");
-    let (bundle, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await.unwrap();
-    assert_eq!(bundle, ferrobase_build::build_server_bundle(app.path()).await.unwrap());
+    let (bundle, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    assert_eq!(bundle.unwrap(), ferrobase_build::build_server_bundle(app.path()).await.unwrap());
     assert_files(&files);
     let packages = app.path().canonicalize().unwrap().join("packages");
     assert_eq!(files, [packages.join("notes/helper.ts"), packages.join("notes/server.ts"), packages.join("todo/server.ts")]);
+}
+
+/// A bundle that fails names the files that it read all the same: a new import of a file with a syntax error must be
+/// watched, or the fix of that file never builds the backend again (review of Task 17, probe r5).
+#[tokio::test]
+async fn a_failed_server_bundle_names_the_files_that_it_read() {
+    let app = app();
+    write(app.path(), "packages/notes/server.ts", "import { x } from './h2'\nexport default { x }\n");
+    write(app.path(), "packages/notes/h2.ts", "export const x = ;\n");
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("packages/notes/h2.ts:1:18"), "{error}");
+    assert_files(&files);
+    let package = app.path().canonicalize().unwrap().join("packages/notes");
+    assert_eq!(files, [package.join("h2.ts"), package.join("server.ts")]);
+}
+
+/// The same for a schema bundle.
+#[tokio::test]
+async fn a_failed_schema_bundle_names_the_files_that_it_read() {
+    let app = app();
+    write(app.path(), "packages/notes/schema.ts", &format!("{BUILDER}import {{ x }} from './h2'\n{EMPTY}"));
+    write(app.path(), "packages/notes/h2.ts", "export const x = ;\n");
+    let (result, files) = ferrobase_build::build_schema_bundle_with_files(app.path(), "notes").await;
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(error.contains("h2.ts"), "{error}");
+    assert_files(&files);
+    let package = app.path().canonicalize().unwrap().join("packages/notes");
+    let own: Vec<&PathBuf> = files.iter().filter(|file| file.starts_with(&package)).collect();
+    assert_eq!(own, [package.join("h2.ts"), package.join("schema.ts")].iter().collect::<Vec<_>>());
+}
+
+/// The files that resolve an import are read too, outside the `load` hook: a tsconfig with a path alias and a
+/// `package.json` with an `imports` map. A JSON import is a module (review of Task 17, probe r3).
+#[tokio::test]
+async fn the_server_bundle_names_the_config_files_that_resolve_its_imports() {
+    let app = app();
+    write(app.path(), "packages/notes/tsconfig.json", r#"{ "compilerOptions": { "baseUrl": ".", "paths": { "@h/*": ["./helpers/*"] } } }"#);
+    write(app.path(), "packages/notes/helpers/a.ts", "export const a = 1\n");
+    write(app.path(), "packages/notes/package.json", r##"{ "name": "notes", "imports": { "#b": "./b.ts" } }"##);
+    write(app.path(), "packages/notes/b.ts", "export const b = 2\n");
+    write(app.path(), "packages/notes/data.json", r#"{ "c": 3 }"#);
+    write(
+        app.path(),
+        "packages/notes/server.ts",
+        "import { a } from '@h/a'\nimport { b } from '#b'\nimport data from './data.json'\nexport default { x: a + b + data.c }\n",
+    );
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    result.unwrap();
+    assert_files(&files);
+    let package = app.path().canonicalize().unwrap().join("packages/notes");
+    let expected: Vec<PathBuf> =
+        ["b.ts", "data.json", "helpers/a.ts", "package.json", "server.ts", "tsconfig.json"].iter().map(|file| package.join(file)).collect();
+    assert_eq!(files, expected);
+}
+
+/// A `?raw` import is no file of the server bundle: the bundle fails and names the import. The list has the importer,
+/// and the file of the import without its query (review of Task 17, probe r4).
+#[tokio::test]
+async fn a_raw_import_in_server_code_fails_and_names_the_importer() {
+    let app = app();
+    write(app.path(), "packages/notes/a.txt", "hello\n");
+    write(app.path(), "packages/notes/server.ts", "import t from './a.txt?raw'\nexport default { t }\n");
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("packages/notes/server.ts:1:15") && error.contains("a.txt?raw"), "{error}");
+    let package = app.path().canonicalize().unwrap().join("packages/notes");
+    assert_eq!(files, [package.join("a.txt"), package.join("server.ts")]);
 }

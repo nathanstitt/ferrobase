@@ -337,6 +337,53 @@ async fn an_import_link_with_a_new_target_gives_its_rules() {
     assert!(code(&after).contains("#222"), "{}", code(&after));
 }
 
+/// Review of Task 17 (probe r1): a link to a file gets a new target with the same bytes, but the relative `@import`
+/// of the new target names another file. The digest holds where each path led, so the run builds again.
+#[tokio::test]
+async fn a_nested_import_through_a_file_link_follows_the_new_target() {
+    let app = App::plain();
+    app.write("one/part.css", "@import './inner.css';\n");
+    app.write("one/inner.css", ".i { color: #111111; }\n");
+    app.write("two/part.css", "@import './inner.css';\n");
+    app.write("two/inner.css", ".i { color: #222222; }\n");
+    std::os::unix::fs::symlink(app.root.join("one/part.css"), app.root.join("app/part.css")).unwrap();
+    app.write("app/a.css", "@import './part.css';\n.a { color: red; }\n");
+    let mut styles = DevStyles::default();
+    let first = changed(styles.run(&app.root, &app.css_files()).await);
+    assert!(code(&first).contains("#111"), "{}", code(&first));
+    unchanged(styles.run(&app.root, &app.css_files()).await);
+    std::fs::remove_file(app.root.join("app/part.css")).unwrap();
+    std::os::unix::fs::symlink(app.root.join("two/part.css"), app.root.join("app/part.css")).unwrap();
+    let fresh = changed(DevStyles::default().run(&app.root, &app.css_files()).await);
+    assert!(code(&fresh).contains("#222"), "fresh: {}", code(&fresh));
+    let after = changed(styles.run(&app.root, &app.css_files()).await);
+    assert!(code(&after).contains("#222"), "{}", code(&after));
+    unchanged(styles.run(&app.root, &app.css_files()).await);
+}
+
+/// Review of Task 17 (probe r2): a link to a directory gets a new target; the `url()` of the CSS file in it names a
+/// file beside it, which has other bytes in the new target.
+#[tokio::test]
+async fn a_url_beside_a_css_file_in_a_linked_directory_follows_the_new_target() {
+    let app = App::plain();
+    app.write("one/part.css", ".p { background: url(./bg.png); }\n");
+    std::fs::write(app.root.join("one/bg.png"), PNG).unwrap();
+    app.write("two/part.css", ".p { background: url(./bg.png); }\n");
+    std::fs::write(app.root.join("two/bg.png"), [&PNG[..], &[9, 9]].concat()).unwrap();
+    std::os::unix::fs::symlink(app.root.join("one"), app.root.join("app/d")).unwrap();
+    app.write("app/a.css", "@import './d/part.css';\n.a { color: red; }\n");
+    let mut styles = DevStyles::default();
+    let first = changed(styles.run(&app.root, &app.css_files()).await);
+    unchanged(styles.run(&app.root, &app.css_files()).await);
+    std::fs::remove_file(app.root.join("app/d")).unwrap();
+    std::os::unix::fs::symlink(app.root.join("two"), app.root.join("app/d")).unwrap();
+    let fresh = changed(DevStyles::default().run(&app.root, &app.css_files()).await);
+    assert_ne!(fresh.assets, first.assets, "a fresh run gives the new asset");
+    let after = changed(styles.run(&app.root, &app.css_files()).await);
+    assert_eq!(after.assets, fresh.assets);
+    unchanged(styles.run(&app.root, &app.css_files()).await);
+}
+
 /// The session runs the step in a task of its own (Task 23), so the future of `run` must be `Send`.
 #[tokio::test]
 async fn a_run_can_run_in_a_task() {

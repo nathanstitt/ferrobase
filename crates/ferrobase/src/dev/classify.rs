@@ -1,9 +1,14 @@
 //! The classes of a changed path (spec, section 7, the second table): which work of the session a change asks for.
 //! A pure function: no file system access.
+//!
+//! The function is conservative (ruling of the review of Task 17): a missed build shows old code, and an extra build
+//! only costs time. So when a path can change the work of a class, it is in that class.
 use std::{
     collections::BTreeSet,
     path::{Component, Path, PathBuf},
 };
+
+use ferrobase_data::PackageName;
 
 use super::change::{ChangeKind, FileChange};
 
@@ -14,6 +19,9 @@ pub struct Layout {
     pub app: PathBuf,
     /// The real directory of each package that is a link to a place outside the app, with its name.
     pub linked: Vec<(PathBuf, String)>,
+    /// The real directory of each package that is a link to a place inside the app, with its name
+    /// (`WatchRoots::inside`). A file below it has the classes of its path in the app and of its path in the package.
+    pub inside: Vec<(PathBuf, String)>,
     /// Each file that the last schema bundles and the last server bundle read, canonical.
     pub server_read: BTreeSet<PathBuf>,
     /// Each file that the last stylesheet read (CSS files, `@import` and `url()` targets), as `DevStylesheet::read`
@@ -87,48 +95,96 @@ pub fn app_path(layout: &Layout, path: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
-/// The classes of `change` (spec 7, the second table).
+/// The classes of `change` (spec 7, the second table). A file below a package that is a link to a place inside the
+/// app has the classes of both of its paths.
 #[must_use]
 pub fn classify(layout: &Layout, change: &FileChange) -> Classes {
     let Some(relative) = app_path(layout, &change.path) else { return Classes::default() };
     let parts: Vec<&str> = relative.split('/').filter(|part| !part.is_empty()).collect();
-    if parts.is_empty() || is_ignored(&parts) {
+    let mut classes = classes_of(layout, &parts, change);
+    for (dir, name) in &layout.inside {
+        if let Some(rest) = strip_fs_prefix(&change.path, dir) {
+            let in_package: Vec<&str> = ["packages", name.as_str()].into_iter().chain(rest.iter().map(String::as_str)).collect();
+            classes = classes.union(classes_of(layout, &in_package, change));
+        }
+    }
+    classes
+}
+
+/// The classes of the path `parts` (relative to the app) of `change`.
+fn classes_of(layout: &Layout, parts: &[&str], change: &FileChange) -> Classes {
+    let server_read = layout.server_read.contains(&change.path);
+    let style_read = layout.style_read.contains(&change.path);
+    // A file that a bundle or the stylesheet read has its classes whatever its name.
+    if parts.is_empty() || (!server_read && !style_read && is_ignored(parts)) {
         return Classes::default();
     }
-    let name = parts[parts.len() - 1];
+    // The names as the file system compares them.
+    let folded: Vec<String> = parts.iter().map(|part| fold(part)).collect();
+    let name = folded[folded.len() - 1].as_str();
+    let top = folded[0].as_str();
     let comes_or_goes = matches!(change.kind, ChangeKind::Create | ChangeKind::Delete);
     // The path below the app root, by which the scan directories (paths of the app) name it.
-    let in_app = layout.app.join(&relative);
+    let in_app = layout.app.join(parts.join("/"));
+    // The files that resolve imports: a tsconfig (`paths`, and the files that it extends) and a `package.json`
+    // (`imports`).
+    let resolves = name == "package.json" || (name.starts_with("tsconfig") && name.ends_with(".json"));
 
-    let config = parts.len() == 1 && (matches!(name, "package.json" | "pnpm-lock.yaml" | "tsconfig.json") || name.starts_with(".env"));
-    let public = parts[0] == "public";
-    let package = parts[0] == "packages" && parts.len() >= 2;
+    let config = parts.len() == 1 && (resolves || name == "pnpm-lock.yaml" || name.starts_with(".env"));
+    let public = top == "public";
+    let package = top == "packages" && parts.len() >= 2 && PackageName::parse(parts[1]).is_ok();
     let package_server = package && parts.len() == 3 && name == "server.ts";
-    let migration = package && parts.len() >= 4 && parts[2] == "migrations";
-    let routes = parts[0] == "app" && parts.len() >= 2 && comes_or_goes && (name.ends_with(".ts") || name.ends_with(".tsx"));
+    let migration = package && parts.len() >= 3 && folded[2] == "migrations";
+    // Production's route walk reads each `.ts` and `.tsx` file under `app/`, also in a dot directory. A directory that
+    // goes (a name with no extension) can hold routes that no batch named.
+    let route_name = name.ends_with(".ts") || name.ends_with(".tsx");
+    let gone_directory = change.kind == ChangeKind::Delete && Path::new(name).extension().is_none();
+    let routes = top == "app" && parts.len() >= 2 && comes_or_goes && (route_name || gone_directory);
     let server = (package && parts.len() == 3 && matches!(name, "schema.ts" | "server.ts"))
         || migration
         || (package && parts.len() == 2 && comes_or_goes)
-        || layout.server_read.contains(&change.path);
-    // The web build never reads a config file, a public file, a package's `server.ts` or a migration.
-    let web = !config && !public && !package_server && !migration;
+        || (resolves && (parts.len() == 1 || package))
+        || server_read;
+    // The web build never reads a config file of the root, a package's `server.ts` or a migration. A public file can
+    // be a module that web code imports: the engine ignores a path that is no module of its graph.
+    let web = !config && !package_server && !migration;
     // The class scan of Tailwind reads no CSS file; a CSS file is an input only when a stylesheet read it.
-    let scanned = !name.ends_with(".css") && layout.scan_dirs.iter().any(|dir| in_app.starts_with(dir));
-    let style = web && (scanned || layout.style_read.contains(&change.path));
+    let scanned = !name.ends_with(".css") && layout.scan_dirs.iter().any(|dir| strip_fs_prefix(&in_app, dir).is_some());
+    let style = (web && scanned) || style_read;
     Classes { config, routes, public, server, web, style }
 }
 
-/// A hidden path (a part that starts with `.`, but `.env*` in the app root and `.well-known` directly under
-/// `public`), a temporary name of an editor (`x~`, `4913`), or a path under `node_modules` or `.git`.
+/// A name that is never a file of the app's code: a temporary name of an editor (`x~`, `4913`, a swap file `.x.swp`),
+/// a hidden name with no extension (`.env`, `.npmrc`: no import may load it, and `.env*` of the app root is config), or
+/// a path under `node_modules` or `.git`. A dot directory is no reason: production's route walk and the read rule of
+/// the web build read the files in it.
 fn is_ignored(parts: &[&str]) -> bool {
-    let name = parts[parts.len() - 1];
-    if name.ends_with('~') || name == "4913" {
-        return true;
+    let name = fold(parts[parts.len() - 1]);
+    let swap = name.starts_with('.') && (name.ends_with(".swp") || name.ends_with(".swo") || name.ends_with(".swx"));
+    let hidden = name.starts_with('.') && Path::new(&name).extension().is_none() && !(parts.len() == 1 && name.starts_with(".env"));
+    name.ends_with('~')
+        || name == "4913"
+        || swap
+        || hidden
+        || parts.iter().any(|part| matches!(fold(part).as_str(), "node_modules" | ".git"))
+}
+
+/// `name` as the file system of the app compares it: macOS (APFS, HFS+) ignores the case of a name by default, Linux
+/// does not.
+fn fold(name: &str) -> String {
+    if cfg!(target_os = "macos") { name.to_lowercase() } else { name.to_string() }
+}
+
+/// The parts of `path` below `dir`, when `path` is `dir` or below it, with names compared as [`fold`] does.
+fn strip_fs_prefix(path: &Path, dir: &Path) -> Option<Vec<String>> {
+    let mut parts = path.components();
+    for expected in dir.components() {
+        let part = parts.next()?;
+        if fold(&part.as_os_str().to_string_lossy()) != fold(&expected.as_os_str().to_string_lossy()) {
+            return None;
+        }
     }
-    parts.iter().enumerate().any(|(index, part)| {
-        let allowed_dot = (parts.len() == 1 && part.starts_with(".env")) || (index == 1 && parts[0] == "public" && *part == ".well-known");
-        *part == "node_modules" || (part.starts_with('.') && !allowed_dot)
-    })
+    Some(parts.map(|part| part.as_os_str().to_string_lossy().into_owned()).collect())
 }
 
 #[cfg(test)]
@@ -142,6 +198,7 @@ mod tests {
         Layout {
             app: "/w/app".into(),
             linked: vec![("/w/linked/notes".into(), "notes".into())],
+            inside: vec![],
             server_read: ["/w/app/lib/rules.ts"].map(PathBuf::from).into(),
             style_read: ["/w/app/lib/part.css"].map(PathBuf::from).into(),
             scan_dirs: ["/w/app/app", "/w/app/lib", "/w/app/packages"].map(PathBuf::from).into(),
@@ -174,9 +231,9 @@ mod tests {
     fn each_kind_of_path_has_its_classes() {
         use ChangeKind::{Create, Delete, Update};
         let rows: &[(&str, ChangeKind, &str)] = &[
-            ("package.json", Update, "config"),
+            ("package.json", Update, "config server"),
             ("pnpm-lock.yaml", Update, "config"),
-            ("tsconfig.json", Update, "config"),
+            ("tsconfig.json", Update, "config server"),
             (".env", Update, "config"),
             (".env.development.local", Update, "config"),
             ("lib/.env", Update, ""),
@@ -184,8 +241,8 @@ mod tests {
             ("app/new.tsx", Update, "web style"),
             ("app/old.ts", Delete, "routes web style"),
             ("app/style.css", Create, "web"),
-            ("public/logo.png", Update, "public"),
-            ("public/.well-known/x", Update, "public"),
+            ("public/logo.png", Update, "public web"),
+            ("public/.well-known/x", Update, "public web"),
             ("packages/notes/schema.ts", Update, "server web style"),
             ("packages/notes/server.ts", Update, "server"),
             ("packages/notes/migrations/0002_x.sql", Create, "server"),
@@ -197,7 +254,7 @@ mod tests {
             (".x.swp", Update, ""),
             ("lib/x.ts~", Update, ""),
             ("lib/4913", Update, ""),
-            ("lib/.hidden.ts", Update, ""),
+            ("lib/.hidden.ts", Update, "web style"),
             (".git/HEAD", Update, ""),
             ("node_modules/a/index.js", Update, ""),
             ("/elsewhere/x.ts", Update, ""),
@@ -226,6 +283,71 @@ mod tests {
         ] {
             assert!(classify(&layout, &FileChange { path: path_of(path), kind }).server, "{path} {kind:?}");
         }
+    }
+
+    /// The review of Task 17: `classify` is conservative. A missed build shows old code; an extra build only costs time.
+    /// So a path goes to each class that it can change.
+    #[test]
+    fn a_path_goes_to_each_class_that_it_can_change() {
+        use ChangeKind::{Create, Delete, Update};
+        let layout = Layout {
+            app: "/w/app".into(),
+            linked: vec![],
+            inside: vec![("/w/app/shared/notes".into(), "notes".into())],
+            server_read: ["/w/app/lib/.gen/rules.ts"].map(PathBuf::from).into(),
+            style_read: ["/w/app/public/bg.png", "/w/app/.fonts/a.woff2"].map(PathBuf::from).into(),
+            scan_dirs: ["/w/app/app", "/w/app/lib", "/w/app/packages", "/w/app/shared/notes"].map(PathBuf::from).into(),
+        };
+        let rows: &[(&str, ChangeKind, &str)] = &[
+            // Production's route walk reads dot directories and dot files under `app/` (`routes.rs`).
+            ("app/.drafts/page.tsx", Create, "routes web style"),
+            ("app/.page.tsx", Create, "routes web style"),
+            // A file that a bundle or the stylesheet read has its class whatever its name.
+            ("lib/.gen/rules.ts", Update, "server web style"),
+            (".fonts/a.woff2", Update, "web style"),
+            // A public file can be a `url()` target of the stylesheet, and web code can import it.
+            ("public/bg.png", Update, "public web style"),
+            ("public/logo.png", Update, "public web"),
+            // A package that is a link to a place inside the app has the classes of a package.
+            ("shared/notes/migrations/0002_x.sql", Create, "server web style"),
+            ("shared/notes/schema.ts", Create, "server web style"),
+            ("shared/notes/server.ts", Update, "server web style"),
+            // The files that resolve an import of server code.
+            ("packages/notes/tsconfig.json", Update, "server web style"),
+            ("packages/notes/package.json", Update, "server web style"),
+            ("tsconfig.json", Update, "config server"),
+            ("package.json", Update, "config server"),
+            ("tsconfig.base.json", Update, "config server"),
+            (".env.example", Update, "config"),
+            // A directory under `app/` that goes can hold routes that nothing knew.
+            ("app/sub", Delete, "routes web style"),
+            ("packages/notes/migrations", Create, "server"),
+            // A file directly in `packages/` is no package.
+            ("packages/README.md", Create, "web style"),
+            // A hidden name with an extension can be a module that code imports; with none, it never is.
+            ("lib/.hidden.ts", Update, "web style"),
+            ("lib/.env", Update, ""),
+            ("lib/.x.ts.swp", Update, ""),
+        ];
+        let wrong: Vec<String> = rows
+            .iter()
+            .filter_map(|(path, kind, names)| {
+                let got = classify(&layout, &FileChange { path: path_of(path), kind: *kind });
+                (got != classes(names)).then(|| format!("{path} {kind:?}: {got:?}, expected {names:?}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// On macOS the file system compares names with no case: `App/new.tsx` is a file of `app/`.
+    #[test]
+    fn the_names_of_the_app_compare_as_the_file_system_does() {
+        let got = classify(&layout(), &FileChange { path: path_of("App/new.tsx"), kind: ChangeKind::Create });
+        let expected = if cfg!(target_os = "macos") { classes("routes web style") } else { classes("web") };
+        assert_eq!(got, expected);
+        let got = classify(&layout(), &FileChange { path: path_of("Packages/notes/Schema.ts"), kind: ChangeKind::Update });
+        let expected = if cfg!(target_os = "macos") { classes("server web style") } else { classes("web") };
+        assert_eq!(got, expected);
     }
 
     #[test]

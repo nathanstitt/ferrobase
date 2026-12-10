@@ -1,5 +1,8 @@
 //! An app directory: its packages and the merged schema.
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, bail};
 use ferrobase_data::{PackageName, Schema};
@@ -43,16 +46,45 @@ pub(crate) fn packages(dir: &Path) -> anyhow::Result<Vec<Package>> {
 impl App {
     /// Lists `packages/*` in name order and loads the merged schema of their `schema.ts` files.
     pub async fn load(dir: &Path) -> anyhow::Result<App> {
-        Ok(App::load_with_files(dir).await?.0)
+        App::load_with_files(dir, &mut BTreeSet::new()).await
     }
 
-    /// As `load`, and each file that the schema bundles read (canonical, sorted): the dev session watches them
-    /// (spec 7, the class Server).
-    pub async fn load_with_files(dir: &Path) -> anyhow::Result<(App, Vec<PathBuf>)> {
+    /// As `load`; `read` gets each file that the schema bundles read (canonical), also when the load fails: the dev
+    /// session watches them (spec 7, the class Server), so that the fix of such a file loads the app again.
+    pub async fn load_with_files(dir: &Path, read: &mut BTreeSet<PathBuf>) -> anyhow::Result<App> {
         let packages = packages(dir)?;
-        let (schema, texts, files) = crate::schema::compiled_schemas_with_files(dir, &packages).await?;
+        let (schema, texts) = crate::schema::compiled_schemas_with_files(dir, &packages, read).await?;
         let mut compiled = vec![(PackageName::core().to_string(), crate::core_package::COMPILED_SCHEMA.to_string())];
         compiled.extend(texts.into_iter().map(|(name, json)| (name.to_string(), json)));
-        Ok((App { dir: dir.to_path_buf(), schema, packages, compiled }, files))
+        Ok(App { dir: dir.to_path_buf(), schema, packages, compiled })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeSet, path::Path};
+
+    use super::App;
+
+    /// The review of Task 17: a schema that fails still names the files that its bundle read, so that the fix of a
+    /// file that it imports starts the backend procedure again.
+    #[tokio::test]
+    async fn a_load_that_fails_names_the_files_that_the_schema_bundles_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().canonicalize().unwrap();
+        let client = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../client").canonicalize().unwrap();
+        std::fs::create_dir_all(app.join("node_modules/@ferrobase")).unwrap();
+        std::os::unix::fs::symlink(client, app.join("node_modules/@ferrobase/client")).unwrap();
+        std::fs::create_dir_all(app.join("packages/notes")).unwrap();
+        std::fs::write(
+            app.join("packages/notes/schema.ts"),
+            "import { defineSchema } from '@ferrobase/client/schema'\nimport { x } from './h2'\nexport default defineSchema({})\n",
+        )
+        .unwrap();
+        std::fs::write(app.join("packages/notes/h2.ts"), "export const x = ;\n").unwrap();
+        let mut read = BTreeSet::new();
+        assert!(App::load_with_files(&app, &mut read).await.is_err());
+        assert!(read.contains(&app.join("packages/notes/schema.ts")), "{read:#?}");
+        assert!(read.contains(&app.join("packages/notes/h2.ts")), "{read:#?}");
     }
 }

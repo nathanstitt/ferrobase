@@ -957,6 +957,13 @@ impl WatchRoots { /** The roots of `app` (canonical): the linked packages, and `
 - `App::load_with_files` gives the union of the files of every schema bundle of the app (`schema::compiled_schemas_with_files`).
 - `WatchRoots::of` leaves out a package that is a link to a place inside the app (the app root watches it already).
 
+**Corrections after the review of Tasks 16 and 17 (the fix round "Review 17 fixes"; later tasks use these; they replace the bullets above where they differ):**
+- Ruling: `classify` is conservative. A missed build shows old code; an extra build only costs time. A path goes to each class that it can change.
+- `build_server_bundle_with_files(app) -> (Result<String, BuildError>, Vec<PathBuf>)` and `build_schema_bundle_with_files(app, package) -> (Result<String, BuildError>, Vec<PathBuf>)`: the list is there also when the bundle failed. It has the ids of the `load` hook, Rolldown's `Bundler::watch_files` (each module read from disk and its governing tsconfig), the file of an id with a query (`a.txt?raw` gives `a.txt`), and the nearest `package.json` of each file (up to the app root). `App::load_with_files(dir, &mut BTreeSet<PathBuf>) -> anyhow::Result<App>` and `schema::compiled_schemas_with_files(app, packages, &mut read)` fill the set also on failure. Task 24 keeps the files of the last list for a package that a failed load did not reach (the load stops at the first failed package).
+- The digest of `DevStyles` holds, for each path that a step read, the canonical file that the path led to (`css::Inputs`, `(target, bytes)` by path): a link that gets another target is a change also when the bytes are equal.
+- `WatchRoots` has `inside: Vec<(PathBuf, String)>`: each package that is a link to a place inside the app, with its name. `Layout` has the same field (`inside`); a file below such a directory has the classes of its app path and of its package path. A package that is a link to the app or to a directory that holds it is an error of `WatchRoots::of`.
+- `classify`: the hidden rule is that of production (dot directories are read; a hidden name with no extension, an editor's temporary name, `node_modules` and `.git` are not); a file in `server_read` or `style_read` has its class whatever its name; a public file is also `web`; a `package.json` or `tsconfig*.json` of the root is `config` and `server`, of a package `server`; a `Delete` under `app/` of a name with no extension is `routes`; `packages/<name>` is a package only when `<name>` is a valid package name; on macOS the names compare with no case.
+
 ### Task 18: The table of spec 10 and the events
 
 **Files:**

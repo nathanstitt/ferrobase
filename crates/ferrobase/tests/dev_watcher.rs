@@ -32,7 +32,7 @@ impl Dir {
     }
 
     fn roots(&self) -> WatchRoots {
-        WatchRoots { app: self.root.clone(), linked: Vec::new(), ignored: Vec::new() }
+        WatchRoots { app: self.root.clone(), linked: Vec::new(), inside: Vec::new(), ignored: Vec::new() }
     }
 }
 

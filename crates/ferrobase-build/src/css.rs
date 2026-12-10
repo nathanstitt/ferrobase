@@ -343,11 +343,17 @@ fn error_at(app: &Path, file: &str, line: usize, column: usize, message: impl In
 pub(crate) struct Stylesheet {
     pub(crate) code: String,
     pub(crate) map: Option<String>,
-    /// The bytes of each file that the step read from disk (the CSS files of the bundle that are not compiled, and the
-    /// `url()` targets), as the step read them (the digest of dev mode): by its canonical path, and also by the path as
-    /// a relative `@import` or a `url()` wrote it, so that a link of the app that gets another target is a change.
-    pub(crate) inputs: BTreeMap<PathBuf, Vec<u8>>,
+    /// Each file that the step read from disk (the CSS files of the bundle that are not compiled, and the `url()`
+    /// targets), as the step read it (the digest of dev mode): by its canonical path, and also by the path as a relative
+    /// `@import` or a `url()` wrote it, so that a link of the app that gets another target is a change.
+    pub(crate) inputs: Inputs,
 }
+
+/// The files that a step of the stylesheet read, for the digest of dev mode: each path that the step read (canonical,
+/// or as an import wrote it), with the canonical file that the path led to when the step read it, and its bytes. A
+/// link that gets another target is a change also when the two targets have the same bytes: the relative imports and
+/// `url()`s of the target are resolved from the target's directory.
+pub(crate) type Inputs = BTreeMap<PathBuf, (PathBuf, Vec<u8>)>;
 
 /// Replaces each occurrence of `from` in `code` with `to`, and shifts the columns of the map after it on
 /// its line, so that the map stays right for the new text.
@@ -476,8 +482,8 @@ pub(crate) fn bundle_css(
                     (url.loc.start.line as usize, url.loc.start.column as usize),
                 )?;
                 if let Some((written, file, bytes)) = target {
-                    url_targets.entry(written).or_insert_with(|| bytes.clone());
-                    url_targets.entry(file).or_insert(bytes);
+                    url_targets.entry(written).or_insert_with(|| (file.clone(), bytes.clone()));
+                    url_targets.entry(file.clone()).or_insert((file, bytes));
                 }
                 let replacement = if plain_url(&value) { format!("url({value})") } else { format!("url(\"{}\")", css_escape(&value)) };
                 replace_with_map(&mut code, &format!("url(\"{}\")", url.placeholder), &replacement, map.as_mut());
@@ -502,13 +508,14 @@ pub(crate) fn bundle_css(
         Some(mut map) => Some(source_map_json(app, &provider, &sheet.sources, &mut map)?),
         None => None,
     };
-    let mut inputs = std::mem::take(&mut *provider.read_bytes.lock().unwrap_or_else(PoisonError::into_inner));
-    // Each file also by the paths that the imports wrote, with the bytes of its target.
+    let read = std::mem::take(&mut *provider.read_bytes.lock().unwrap_or_else(PoisonError::into_inner));
+    let mut inputs: Inputs = read.into_iter().map(|(canonical, bytes)| (canonical.clone(), (canonical, bytes))).collect();
+    // Each file also by the paths that the imports wrote, with its target and the bytes of its target.
     let written = std::mem::take(&mut *provider.written.lock().unwrap_or_else(PoisonError::into_inner));
-    let aliases: Vec<(PathBuf, Vec<u8>)> = written
+    let aliases: Vec<(PathBuf, (PathBuf, Vec<u8>))> = written
         .into_iter()
-        .filter_map(|(canonical, paths)| inputs.get(&canonical).map(|bytes| (paths, bytes.clone())))
-        .flat_map(|(paths, bytes)| paths.into_iter().map(move |path| (path, bytes.clone())))
+        .filter_map(|(canonical, paths)| inputs.get(&canonical).cloned().map(|input| (paths, input)))
+        .flat_map(|(paths, input)| paths.into_iter().map(move |path| (path, input.clone())))
         .collect();
     inputs.extend(aliases);
     inputs.extend(url_targets);
