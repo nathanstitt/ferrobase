@@ -739,6 +739,75 @@ echo "status=$status"
 
 
 # ---------------------------------------------------------------------------------------------------------------
+# The lock of e2e-native/fixture/node_modules (lib/fixture-lock.sh): build-binaries.sh changes the tree in place and
+# tools/ota-patch-check.sh reads it, so each refuses to start while the other one runs. The holder here is a live
+# process with the owner line of the other tool. The build tools are stand-ins that fail at once, so a tool that
+# does not refuse ends with another error, not with a build.
+
+PATCH_CHECK = os.path.join(REPO, 'tools', 'ota-patch-check.sh')
+BUILD_BINARIES = os.path.join(E2E, 'build-binaries.sh')
+
+
+class FixtureLock(unittest.TestCase):
+    def setUp(self):
+        self.work = tempfile.mkdtemp(prefix='ota-lock-')
+        self.lock = os.path.join(self.work, 'fixture-node-modules.lock')
+        self.holder = subprocess.Popen(['/bin/sh', '-c', 'read line'], stdin=subprocess.PIPE)
+        self.bin = os.path.join(self.work, 'bin')
+        os.mkdir(self.bin)
+        for tool in ['cargo', 'pnpm', 'xcodebuild', 'pod', 'gradle', 'swiftc', 'java', 'kotlinc']:
+            path = os.path.join(self.bin, tool)
+            with open(path, 'w') as handle:
+                handle.write('#!/bin/sh\necho "stand-in: $0 was called" >&2\nexit 97\n')
+            os.chmod(path, 0o755)
+
+    def tearDown(self):
+        self.holder.communicate(b'\n')
+        shutil.rmtree(self.work)
+
+    def hold(self, what):
+        os.mkdir(self.lock)
+        with open(os.path.join(self.lock, 'owner'), 'w') as handle:
+            handle.write(f'{self.holder.pid} {what}\n')
+
+    def run_tool(self, *command):
+        env = dict(os.environ, FIXTURE_LOCK=self.lock, PATH=self.bin + ':/usr/bin:/bin')
+        return subprocess.run(list(command), capture_output=True, text=True, env=env)
+
+    def test_the_patch_check_refuses_while_a_build_holds_the_lock(self):
+        self.hold('e2e-native/build-binaries.sh ios')
+        result = self.run_tool('/bin/sh', PATCH_CHECK)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(f'error: e2e-native/build-binaries.sh ios (pid {self.holder.pid}) uses '
+                      'e2e-native/fixture/node_modules now', result.stderr)
+        # The lock stays the holder's.
+        with open(os.path.join(self.lock, 'owner')) as handle:
+            self.assertEqual(handle.read(), f'{self.holder.pid} e2e-native/build-binaries.sh ios\n')
+
+    def test_build_binaries_refuses_while_the_check_holds_the_lock(self):
+        self.hold('tools/ota-patch-check.sh')
+        result = self.run_tool('/bin/bash', BUILD_BINARIES, 'ios')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn(f'error: tools/ota-patch-check.sh (pid {self.holder.pid}) uses '
+                      'e2e-native/fixture/node_modules now', result.stderr)
+        self.assertNotIn('stand-in', result.stderr)
+
+    def test_a_stale_lock_is_taken_over_and_released(self):
+        dead = subprocess.Popen(['/usr/bin/true'])
+        dead.wait()
+        os.mkdir(self.lock)
+        with open(os.path.join(self.lock, 'owner'), 'w') as handle:
+            handle.write(f'{dead.pid} e2e-native/build-binaries.sh ios\n')
+        lib = os.path.join(HERE, 'fixture-lock.sh')
+        result = subprocess.run(['/bin/sh', '-c', f'. {q(lib)}; fixture_lock_take test && cat "$FIXTURE_LOCK/owner" '
+                                 '&& fixture_lock_release && [ ! -e "$FIXTURE_LOCK" ] && echo released'],
+                                capture_output=True, text=True, env=dict(os.environ, FIXTURE_LOCK=self.lock))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('is stale', result.stderr)
+        self.assertRegex(result.stdout, r'^[0-9]+ test\nreleased\n$')
+
+
+# ---------------------------------------------------------------------------------------------------------------
 # The dry run of ota-spike.sh.
 
 FACTS = ['N1', 'N2', 'N3 throws', 'N3 again', 'N3 killed', 'N6', 'rollback', 'two fetches', 'long refusal']

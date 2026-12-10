@@ -28,6 +28,14 @@ kotlin_file="$one/$kotlin_path"
 lock="$root/crates/ferrobase/src/ota/one-ota-patch.lock"
 patch_file="$root/crates/ferrobase/src/ota/one-2.24.0.patch"
 vectors="$root/crates/ferrobase-build/tests/fixture-ota/ota-vectors.json"
+# e2e-native/build-binaries.sh deletes, installs and patches the fixture's node_modules in place: the check reads
+# the installed files only while it holds the lock of that tree (e2e-native/lib/fixture-lock.sh), and refuses to
+# start while a build holds it.
+. "$root/e2e-native/lib/fixture-lock.sh"
+FIXTURE_LOCK="${FIXTURE_LOCK:-$root/e2e-native/out/fixture-node-modules.lock}"
+export FIXTURE_LOCK
+fixture_lock_take tools/ota-patch-check.sh || exit 1
+trap fixture_lock_release EXIT
 marker='// ferrobase-ota-patch 1'
 begin='// ferrobase-ota-pure-begin'
 end='// ferrobase-ota-pure-end'
@@ -83,7 +91,7 @@ done
 echo "lock: the installed files are the patched files"
 
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+trap 'rm -rf "$work"; fixture_lock_release' EXIT
 
 # --- 2. Swift -----------------------------------------------------------------------------------------
 

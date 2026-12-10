@@ -45,6 +45,14 @@ FERROBASE="$REPO/target/debug/ferrobase"
 NEED_GB=18
 # shellcheck source=lib/record.sh
 source "$HERE/lib/record.sh"
+# shellcheck source=lib/fixture-lock.sh
+source "$HERE/lib/fixture-lock.sh"
+# The script changes the fixture's node_modules in place (a clean install, One's prebuild, Gradle's directories):
+# it holds the lock of that tree from here to its end, and refuses to start while tools/ota-patch-check.sh or
+# another build uses it.
+export FIXTURE_LOCK="${FIXTURE_LOCK:-$HERE/out/fixture-node-modules.lock}"
+fixture_lock_take "e2e-native/build-binaries.sh $PLATFORM" || exit 1
+trap fixture_lock_release EXIT
 
 # macOS only: the iOS build needs Xcode, and the commands below use the macOS forms (df -g, plutil, codesign).
 # The Android half could run on Linux, but it is not tested there, so the script stops.
@@ -92,6 +100,7 @@ restore_node_modules() {
         (cd "$FIXTURE" && rm -rf node_modules && pnpm install --frozen-lockfile > /dev/null) \
             || echo "error: the clean install failed; run 'rm -rf node_modules && pnpm install --frozen-lockfile' in $FIXTURE" >&2
     fi
+    fixture_lock_release
     exit "$status"
 }
 trap restore_node_modules EXIT
