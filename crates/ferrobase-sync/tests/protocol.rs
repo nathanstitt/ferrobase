@@ -64,7 +64,7 @@ async fn a_message_before_hello_gets_not_ready() {
     client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
     let error = client.next().await;
     assert_eq!((error["t"].as_str(), error["code"].as_str()), (Some("error"), Some("not_ready")), "{error}");
-    client.send(json!({"t": "hello", "protocol": 5, "userId": test_id("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 6, "userId": test_id("alice")})).await;
     assert_eq!(client.next().await["t"], "ready");
 }
 
@@ -179,7 +179,7 @@ async fn bad_messages_get_an_error_and_the_connection_stays_open() {
     assert_eq!((with_user["code"].clone(), with_user["id"].clone()), (json!("invalid_expression"), json!("s2")), "{with_user}");
     client.send(json!({"t": "sub", "id": "s3", "collection": "notes/notes", "where": {"nope": {"_eq": 1}}})).await;
     assert_eq!(client.next().await["code"], "invalid_expression");
-    client.send(json!({"t": "hello", "protocol": 5, "userId": test_id("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 6, "userId": test_id("alice")})).await;
     assert_eq!(client.next().await["code"], "invalid_message");
     assert_eq!(subscribe(&mut client, "s4", Value::Null).await["t"], "snapshot");
 }
@@ -219,10 +219,10 @@ async fn a_write_with_a_bad_row_value_or_a_bad_shape_gets_a_write_result_with_it
 async fn a_frame_with_an_unknown_key_gets_invalid_message_with_its_id() {
     let server = serve().await;
     let mut client = Client::connect_raw(server.port).await;
-    client.send(json!({"t": "hello", "protocol": 5, "userId": test_id("alice"), "token": "x"})).await;
+    client.send(json!({"t": "hello", "protocol": 6, "userId": test_id("alice"), "token": "x"})).await;
     let error = client.next().await;
     assert_eq!((error["t"].as_str(), error["code"].as_str(), error.get("id")), (Some("error"), Some("invalid_message"), None), "{error}");
-    client.send(json!({"t": "hello", "protocol": 5, "userId": test_id("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 6, "userId": test_id("alice")})).await;
     assert_eq!(client.next().await["t"], "ready");
 
     client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null, "offset": 5})).await;
@@ -805,7 +805,7 @@ async fn a_cascaded_row_that_does_not_convert_is_deleted_for_every_subscriber_of
 }
 
 async fn hello_error(client: &mut Client, user: &str) -> Value {
-    client.send(json!({"t": "hello", "protocol": 5, "userId": user})).await;
+    client.send(json!({"t": "hello", "protocol": 6, "userId": user})).await;
     client.next().await
 }
 
@@ -1264,20 +1264,21 @@ async fn a_number_that_is_not_finite_in_a_where_fails_the_whole_frame() {
 }
 
 #[tokio::test]
-async fn a_hello_with_protocol_1_to_4_gets_unsupported_protocol() {
+async fn a_hello_with_protocol_1_to_5_gets_unsupported_protocol() {
     let server = serve().await;
-    // Version 4 read a comparison with null as false. Version 5 reads it as unknown. No server serves both.
-    for protocol in [1, 2, 3, 4] {
+    // Version 4 read a comparison with null as false; version 5 reads it as unknown. Version 6 adds `search` to `sub`. No
+    // server serves two of them.
+    for protocol in [1, 2, 3, 4, 5] {
         let mut client = Client::connect_raw(server.port).await;
         client.send(json!({"t": "hello", "protocol": protocol, "userId": test_id("alice")})).await;
         let error = client.next().await;
         assert_eq!(error["code"], "unsupported_protocol", "{error}");
-        assert_eq!(error["supported"], json!({"min": 5, "max": 5}), "{error}");
+        assert_eq!(error["supported"], json!({"min": 6, "max": 6}), "{error}");
         // The README quotes this text.
-        assert_eq!(error["message"], format!("this server speaks protocol 5 to 5; the client sent protocol {protocol}"), "{error}");
+        assert_eq!(error["message"], format!("this server speaks protocol 6 to 6; the client sent protocol {protocol}"), "{error}");
     }
-    let (_, ready) = Client::connect_with_protocol(server.port, &test_id("alice"), 5).await;
-    assert_eq!((ready["t"].clone(), ready["protocol"].clone()), (json!("ready"), json!(5)), "{ready}");
+    let (_, ready) = Client::connect_with_protocol(server.port, &test_id("alice"), 6).await;
+    assert_eq!((ready["t"].clone(), ready["protocol"].clone()), (json!("ready"), json!(6)), "{ready}");
 }
 
 #[tokio::test]

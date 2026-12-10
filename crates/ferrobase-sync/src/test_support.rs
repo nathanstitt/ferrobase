@@ -1187,6 +1187,36 @@ impl Client {
             earlier.push(message);
         }
     }
+
+    /// Sends a `sub` with `search` (1d spec, section 8.1), the JSON `filter` as its `where`, `order_by` as its `orderBy`
+    /// and `limit`, and returns its answer: the `snapshot` or the `error` with this id. A message that comes before the
+    /// answer is kept, in order, for the next call of `next`.
+    pub async fn sub_search(&mut self, id: &str, address: &str, filter: Value, search: Value, order_by: Value, limit: usize) -> Value {
+        self.send(
+            json!({"t": "sub", "id": id, "collection": address, "where": filter, "search": search, "orderBy": order_by, "limit": limit}),
+        )
+        .await;
+        self.answer_of(id).await
+    }
+
+    /// Reads until the answer to the `sub` with this id (a `snapshot`, a `delta` or an `error` with the id) and returns it. A
+    /// message that comes before the answer is kept, in order, for the next call of `next`.
+    pub async fn answer_of(&mut self, id: &str) -> Value {
+        let mut earlier = Vec::new();
+        loop {
+            let message = self.next().await;
+            let answers = matches!(message["t"].as_str(), Some("snapshot" | "delta")) && message["sub"] == id
+                || message["t"] == "error" && message["id"] == id;
+            if answers {
+                // Before what is still in the backlog: the earlier messages came first.
+                for message in earlier.into_iter().rev() {
+                    self.backlog.push_front(message);
+                }
+                return message;
+            }
+            earlier.push(message);
+        }
+    }
 }
 
 /// The shared harness of the property tests of expand and of key subscriptions (`tests/expand_property.rs`,

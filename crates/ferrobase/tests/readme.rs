@@ -82,7 +82,7 @@ async fn the_quick_start_serve_line_of_the_readme_lets_its_first_dev_user_connec
         args.windows(2).filter(|pair| pair[0] == "--dev-user").map(|pair| pair[1].split(':').next().unwrap().to_string()).collect();
     assert_eq!(users, example_user_ids(), "the quick start creates the fixed users of the example");
     let mut client = Client::connect_raw(port).await;
-    client.send(json!({"t": "hello", "protocol": 5, "userId": users[0]})).await;
+    client.send(json!({"t": "hello", "protocol": 6, "userId": users[0]})).await;
     let answer = client.next().await;
     assert_eq!(answer["t"], "ready", "{answer}");
 }

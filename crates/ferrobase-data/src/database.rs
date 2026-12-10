@@ -275,6 +275,8 @@ pub enum ResumeRefusal {
     Dependent,
     /// The delta has more than [`MAX_DELTA_ENTRIES`] entries.
     TooLarge,
+    /// The subscription has a search: the feed follows it by query and needs the ids that a snapshot sent (1d spec 10.3).
+    Search,
 }
 
 impl ResumeRefusal {
@@ -286,6 +288,7 @@ impl ResumeRefusal {
             ResumeRefusal::AboveSeq => "above_seq",
             ResumeRefusal::Dependent => "dependent",
             ResumeRefusal::TooLarge => "too_large",
+            ResumeRefusal::Search => "search",
         }
     }
 }
