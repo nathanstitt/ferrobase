@@ -1084,6 +1084,8 @@ The compiled schema has `formatVersion` 4. Format 4 reads a rule with three valu
 | Slow client | 1024 commits that it did not read; while one of its `sub` frames waits for the server, 8192 | Close 1013 (`fell_behind`) |
 | Frames while a `sub` waits | 200 frames wait in order; a `ping` gets its `pong` at once | Past 200, the server stops reading the socket until the `sub` is answered |
 
+The two connection limits count a socket from its upgrade (and for its user from its `hello`) until the server ends it or sees that the client ended it. The server gives the places back before it sends a close frame, so a client that has read the close frame and connects again at once finds them free. A socket that still sends its close frame, or reads and drops the rest of a frame over the limit, no longer counts.
+
 Close codes: 1009 frame too large; 1013 try again later (`too_many_connections` or `fell_behind`); 4000 idle or no `hello`; 4001 unsupported protocol; 4002 unknown user, or a user id that is no ULID. The client connects again after every close except 4001 and 4002.
 
 Flags of `serve`:

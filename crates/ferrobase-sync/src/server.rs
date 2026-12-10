@@ -201,6 +201,8 @@ struct Slots {
     sockets: AtomicUsize,
     /// The connections that each user holds (only users with at least one).
     users: Mutex<HashMap<UserId, usize>>,
+    #[cfg(feature = "test-support")]
+    probe: Probe,
 }
 
 impl Slots {
@@ -208,10 +210,53 @@ impl Slots {
         // The map has no invariant that a panic can break half way.
         self.users.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+
+    /// Tells the tests that wait in `Hub::until` that a count changed; nothing in a release build.
+    fn changed(&self) {
+        #[cfg(feature = "test-support")]
+        self.probe.changed.notify_waiters();
+    }
 }
 
-/// One place of the total limit. It is taken at the upgrade and held by the connection's task: it is
-/// given back when the task ends, on every way out (a return, an error, a panic or a dropped future).
+/// A test hook: the connection tasks that run, a gate that each task passes at its very end, and an event
+/// for each change of the counts, so that a test waits for an event and not for a time.
+#[cfg(feature = "test-support")]
+#[derive(Default)]
+struct Probe {
+    /// Each task takes a read guard at its end; `Hub::hold_task_ends` holds the write guard.
+    gate: Arc<tokio::sync::RwLock<()>>,
+    tasks: AtomicUsize,
+    changed: tokio::sync::Notify,
+}
+
+/// One connection task in `Probe::tasks`, from the start of `serve` to its end (also a panic or a dropped future).
+#[cfg(feature = "test-support")]
+struct LiveTask(Arc<Slots>);
+
+#[cfg(feature = "test-support")]
+impl LiveTask {
+    fn start(slots: Arc<Slots>) -> LiveTask {
+        slots.probe.tasks.fetch_add(1, Ordering::SeqCst);
+        slots.changed();
+        LiveTask(slots)
+    }
+
+    /// Waits while a test holds the gate of the task ends, then ends the task.
+    async fn end(self) {
+        let gate = self.0.probe.gate.clone();
+        let _open = gate.read().await;
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl Drop for LiveTask {
+    fn drop(&mut self) {
+        self.0.probe.tasks.fetch_sub(1, Ordering::SeqCst);
+        self.0.changed();
+    }
+}
+
+/// One place of the total limit. It is taken at the upgrade and held in the connection's [`Places`].
 #[must_use = "dropping the slot gives the place back"]
 struct SocketSlot {
     slots: Arc<Slots>,
@@ -220,11 +265,11 @@ struct SocketSlot {
 impl Drop for SocketSlot {
     fn drop(&mut self) {
         self.slots.sockets.fetch_sub(1, Ordering::SeqCst);
+        self.slots.changed();
     }
 }
 
-/// One place of a user's limit. It is taken at a successful `hello`, kept in the connection's session,
-/// and given back on every way out of the connection's task, as a [`SocketSlot`] is.
+/// One place of a user's limit. It is taken at a successful `hello` and held in the connection's [`Places`].
 #[must_use = "dropping the slot gives the place back"]
 struct UserSlot {
     slots: Arc<Slots>,
@@ -240,6 +285,27 @@ impl Drop for UserSlot {
                 users.remove(&self.user);
             }
         }
+        drop(users);
+        self.slots.changed();
+    }
+}
+
+/// The places of one connection in the limits. They count a connection until the server decides to end
+/// it: they are given back before the close frame is sent, and, on a way out with no close frame (the
+/// client closed or went away, a send failed), before the socket is dropped. So a client that has read its
+/// close frame, or seen the end of its socket, and connects again at once finds its places free. A socket
+/// that still sends its close frame or reads the rest of a frame over the limit (`drain`) counts no more.
+/// Each slot is an `Option` taken once, so each place comes back exactly once; a panic or a dropped
+/// future gives back what is still held, by the slots' `Drop`.
+struct Places {
+    socket: Option<SocketSlot>,
+    user: Option<UserSlot>,
+}
+
+impl Places {
+    fn give_back(&mut self) {
+        self.user = None;
+        self.socket = None;
     }
 }
 
@@ -509,14 +575,16 @@ impl Hub {
         }
     }
 
-    /// The sockets that are open now: from the upgrade, before `hello`, to the end of the connection's task.
-    /// A test and diagnostic reading.
+    /// The sockets that count against the total limit now: from the upgrade, before `hello`, until the
+    /// server ends the connection (before its close frame) or sees that the client ended it. A test and
+    /// diagnostic reading.
     #[must_use]
     pub fn open_sockets(&self) -> usize {
         self.slots.sockets.load(Ordering::SeqCst)
     }
 
-    /// The connections that `user` holds now: those with a successful `hello`, until the end of their task.
+    /// The connections that `user` holds now: those with a successful `hello`, until they end, as in
+    /// [`Hub::open_sockets`].
     #[must_use]
     pub fn user_connections(&self, user: &UserId) -> usize {
         self.slots.users().get(user).copied().unwrap_or(0)
@@ -528,6 +596,37 @@ impl Hub {
     pub async fn hold_sub_permits(&self) -> tokio::sync::OwnedSemaphorePermit {
         let all = u32::try_from(self.sub_permits.available_permits()).expect("the permit count fits u32");
         self.sub_permits.clone().acquire_many_owned(all).await.expect("the hub never closes its semaphore")
+    }
+
+    /// Makes every connection task wait at its very end (after its last frame, before its socket is
+    /// dropped) until the guard is dropped. A test hook: a place that a task gives back only at its end
+    /// then never comes in time for a client that reconnects.
+    #[cfg(feature = "test-support")]
+    pub async fn hold_task_ends(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.slots.probe.gate.clone().write_owned().await
+    }
+
+    /// The connection tasks that run now. A test reading.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn live_tasks(&self) -> usize {
+        self.slots.probe.tasks.load(Ordering::SeqCst)
+    }
+
+    /// Waits until `done` is true. It is checked again at each change of the open sockets, of a user's
+    /// connections and of the live tasks: an event, with no time limit.
+    #[cfg(feature = "test-support")]
+    pub async fn until(&self, done: impl Fn(&Hub) -> bool) {
+        loop {
+            let changed = self.slots.probe.changed.notified();
+            tokio::pin!(changed);
+            // Registered before the check: a change between the check and the wait is not lost.
+            changed.as_mut().enable();
+            if done(self) {
+                return;
+            }
+            changed.await;
+        }
     }
 
     /// What the queries of `sub` do now.
@@ -1017,8 +1116,6 @@ pub(crate) struct Session {
     /// the aggregate of its id and number only, never for a later aggregate that took the same id.
     next_generation: u64,
     _registration: Registration,
-    /// The place of this connection in its user's limit.
-    _user_slot: UserSlot,
 }
 
 impl Session {
@@ -1292,6 +1389,8 @@ pub(crate) struct Connection {
     pub(crate) closing: bool,
     /// Set when the task must send a close frame with this code and reason after its frames, and then end.
     close_with: Option<(u16, &'static str)>,
+    /// The places of the connection in the limits: the socket's from the upgrade, the user's from `hello`.
+    places: Places,
     /// The message bucket of this connection.
     bucket: TokenBucket,
     /// The zero of the bucket's clock: the bucket gets the time since the connection began.
@@ -1703,8 +1802,8 @@ impl Connection {
             rows: 0,
             key_values: 0,
             _registration: registration,
-            _user_slot: user_slot,
         });
+        self.places.user = Some(user_slot);
         self.new_commits = Some(commits);
         // `ready` names the version of the `hello`: the connection is answered in it.
         vec![ServerMessage::Ready { protocol, seq, schema_version, session, resumed, limits: self.hub.wire_limits() }]
@@ -2894,8 +2993,11 @@ async fn drain(socket: &mut Socket) {
     }
 }
 
-/// Sends the close frame of `code` and `reason`; a client that has gone, or does not read, gets none.
-async fn close(socket: &mut Socket, code: u16, reason: &'static str) {
+/// Gives the connection's places back, then sends the close frame of `code` and `reason`; a client that
+/// has gone, or does not read, gets none. The places come first: a client that reads the close frame and
+/// connects again at once must find them free.
+async fn close(socket: &mut Socket, places: &mut Places, code: u16, reason: &'static str) {
+    places.give_back();
     let frame = Message::Close(Some(CloseFrame { code: CloseCode::from(code), reason: reason.into() }));
     // A failed send means the client has gone: nothing is left to do.
     let _ = tokio::time::timeout(CLOSE_SEND_TIME, socket.send(frame)).await;
@@ -2920,7 +3022,9 @@ fn frame_too_large(failure: &tokio_tungstenite::tungstenite::Error) -> bool {
     matches!(failure, tokio_tungstenite::tungstenite::Error::Capacity(_))
 }
 
-async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
+async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot) {
+    #[cfg(feature = "test-support")]
+    let task = LiveTask::start(hub.slots.clone());
     tracing::debug!("connection opened");
     let limits = hub.limits.clone();
     let opened = tokio::time::Instant::now();
@@ -2939,6 +3043,7 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
         queued_frames: VecDeque::new(),
         closing: false,
         close_with: None,
+        places: Places { socket: Some(slot), user: None },
         bucket,
         began,
     };
@@ -2961,7 +3066,7 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
         // and no valid `hello` is closed here.
         if connection.session.is_none() && tokio::time::Instant::now() >= deadline {
             tracing::debug!("closing a socket that sent no valid hello in time");
-            close(&mut socket, CLOSE_IDLE, reason).await;
+            close(&mut socket, &mut connection.places, CLOSE_IDLE, reason).await;
             break;
         }
         // Queued work first, one item at a time, so that the frames of one commit go out before the next is
@@ -2996,7 +3101,7 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
             biased;
             () = dropped_by_hub(&mut closed) => {
                 log_dropped(commit_buffer);
-                close(&mut socket, CLOSE_TRY_AGAIN, "fell_behind").await;
+                close(&mut socket, &mut connection.places, CLOSE_TRY_AGAIN, "fell_behind").await;
                 break;
             }
             result = pending_result(&mut connection.pending), if connection.pending.is_some() => {
@@ -3042,7 +3147,7 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
                     Some(Err(failure)) => {
                         if frame_too_large(&failure) {
                             tracing::debug!(max = limits.max_frame_bytes, "closing a connection that sent a frame over the limit");
-                            close(&mut socket, CLOSE_FRAME_TOO_LARGE, "frame_too_large").await;
+                            close(&mut socket, &mut connection.places, CLOSE_FRAME_TOO_LARGE, "frame_too_large").await;
                             drain(&mut socket).await;
                         }
                         break;
@@ -3074,7 +3179,7 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
             }
             () = tokio::time::sleep_until(deadline), if reading => {
                 tracing::debug!(reason, "closing an idle connection");
-                close(&mut socket, CLOSE_IDLE, reason).await;
+                close(&mut socket, &mut connection.places, CLOSE_IDLE, reason).await;
                 break;
             }
             }
@@ -3091,7 +3196,7 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
         let sent = tokio::select! {
             () = dropped_by_hub(&mut closed) => {
                 log_dropped(commit_buffer);
-                close(&mut socket, CLOSE_TRY_AGAIN, "fell_behind").await;
+                close(&mut socket, &mut connection.places, CLOSE_TRY_AGAIN, "fell_behind").await;
                 break;
             }
             sent = send_all(&mut socket, outgoing, limits.idle_timeout) => sent,
@@ -3100,12 +3205,17 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
             break;
         }
         if let Some((code, reason)) = connection.close_with.take() {
-            close(&mut socket, code, reason).await;
+            close(&mut socket, &mut connection.places, code, reason).await;
             break;
         }
     }
     connection.clear_queues();
+    // The ways out with no close frame: before the socket is dropped (at the return), so a client that sees
+    // the end of its socket finds the places free. After a close frame there is nothing left to give back.
+    connection.places.give_back();
     tracing::debug!("connection closed");
+    #[cfg(feature = "test-support")]
+    task.end().await;
 }
 
 #[cfg(test)]

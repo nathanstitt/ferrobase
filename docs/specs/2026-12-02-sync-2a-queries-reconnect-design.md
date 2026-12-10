@@ -306,6 +306,7 @@ This holds while sequence numbers only grow. An operator who restores a data dir
 | Binary frame | refused | `error` `invalid_message` (as before) |
 | Connections, total | `MAX_CONNECTIONS` 10 000 (`--max-connections`) | The upgrade gets HTTP 503 |
 | Connections for one user | `MAX_CONNECTIONS_PER_USER` 32 (`--max-connections-per-user`) | `hello` gets `error` `too_many_connections`; then close 1013 |
+| (what the two limits count) | A socket counts from its upgrade, and for its user from its `hello`, until the server ends it or sees that the client ended it. The server gives the places back before it sends its close frame, and before it drops a socket that ends with no close frame | A client that has read its close frame, or seen the end of its socket, and connects again at once finds its places free. A socket that still sends its close frame or drains a frame over the limit no longer counts |
 | Message rate | `RATE_PER_SECOND` 50, `RATE_BURST` 200 (a token bucket per connection) | The message is refused with `rate_limited` (`writeResult` for a write, `error` with the id for a `sub`, `error` for others); `unsub` and `ping` are never refused after `hello`. `hello` takes a token, so in a burst the first refusal is the 201st message in total (the 200th after `hello`) |
 | Keepalive | the server sends a WebSocket ping every `PING_INTERVAL` 30 s | — |
 | Idle | no frame from the client for `IDLE_TIMEOUT` 75 s | Close 4000 (reason `idle`) |

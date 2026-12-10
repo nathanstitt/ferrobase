@@ -6,7 +6,7 @@ use ferrobase_data::{Hooks, HooksFactory, NoHooks, UserId};
 use ferrobase_sync::{
     limits::{AllowedOrigin, HubConfig, Limits, OriginError, PRE_HELLO_TIMEOUT},
     protocol::MAX_ID_BYTES,
-    server::{CLOSE_FRAME_TOO_LARGE, CLOSE_IDLE, CLOSE_TRY_AGAIN, CLOSE_UNKNOWN_USER},
+    server::{CLOSE_FRAME_TOO_LARGE, CLOSE_IDLE, CLOSE_TRY_AGAIN, CLOSE_UNKNOWN_USER, CLOSE_UNSUPPORTED_PROTOCOL},
     test_support::{Client, TestServer, start_with_config, test_id},
 };
 use serde_json::{Value, json};
@@ -261,6 +261,134 @@ async fn the_total_limit_refuses_the_upgrade_with_503_and_a_closed_socket_frees_
         drop(client);
         until("the place is free", || single.hub.open_sockets() == 0).await;
     }
+}
+
+/// A client that has read its close frame (here after a refusal, and after a frame over the limit) and
+/// connects again at once finds its places free, also at the edge of both limits. The test holds every
+/// connection task at its very end, so a place that is given back only when its task ends never comes in
+/// time: the order is forced, not left to the scheduler.
+#[tokio::test]
+async fn a_client_that_read_its_close_frame_connects_again_at_once_at_the_edge_of_the_limits() {
+    let limits = Limits { max_connections: 2, max_connections_per_user: 1, max_frame_bytes: 4096, ..Limits::default() };
+    let server = serve(limits).await;
+    let _ends = server.hub.hold_task_ends().await;
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    // The refused socket is the second of two places.
+    let mut refused = Client::connect_raw(server.port).await;
+    refused.send(json!({"t": "hello", "protocol": 5, "userId": test_id("alice")})).await;
+    assert_eq!(refused.next().await["code"], "too_many_connections");
+    assert_eq!(refused.read_close().await.map(|(code, _)| code), Some(CLOSE_TRY_AGAIN));
+    let bob = Client::try_connect_raw(server.port, None).await.map(|_| ());
+    assert_eq!(bob, Ok(()), "the refused socket held its place after its close frame");
+    let _bob = Client::connect(server.port, &test_id("bob")).await;
+    // Both limits are full now. The server closes alice's connection; alice connects again at once.
+    alice.send_text("x".repeat(4097)).await;
+    assert_eq!(alice.read_close().await.map(|(code, _)| code), Some(CLOSE_FRAME_TOO_LARGE));
+    let mut again = Client::try_connect_raw(server.port, None).await.expect("the closed socket held its place after its close frame");
+    again.send(json!({"t": "hello", "protocol": 5, "userId": test_id("alice")})).await;
+    assert_eq!(again.next().await["t"], "ready", "the closed connection held alice's place after its close frame");
+}
+
+/// Every way that a connection ends gives each of its places back exactly once. When the server closes, the
+/// counts are down when the client has read the close frame; when the client closes, the test waits for the
+/// counts (an event of the hub, with no time limit). The tasks are held at their end meanwhile, and the counts
+/// stay at 0 after they end. Many rounds, so that a leak or a second give-back adds up.
+#[tokio::test]
+async fn every_way_out_of_a_connection_gives_its_places_back_exactly_once() {
+    const ROUNDS: usize = 10;
+    let alice_id = UserId::from(test_id("alice"));
+    let limits = Limits {
+        max_connections: 4,
+        max_connections_per_user: 1,
+        max_frame_bytes: 4096,
+        commit_buffer: 2,
+        sub_queries: 1,
+        ..Limits::default()
+    };
+    let server = serve(limits).await;
+    let hub = &server.hub;
+    let counts = || (hub.open_sockets(), hub.user_connections(&alice_id));
+    let ends = hub.hold_task_ends().await;
+    let hello = |user: &str, protocol: u32| json!({"t": "hello", "protocol": protocol, "userId": user});
+    for round in 0..ROUNDS {
+        // A refused hello (the user's limit), then a frame over the limit after hello.
+        let mut holder = Client::connect(server.port, &test_id("alice")).await;
+        let mut refused = Client::connect_raw(server.port).await;
+        refused.send(hello(&test_id("alice"), 5)).await;
+        assert_eq!(refused.next().await["code"], "too_many_connections");
+        assert_eq!(refused.read_close().await.map(|(code, _)| code), Some(CLOSE_TRY_AGAIN));
+        assert_eq!(counts(), (1, 1), "round {round}: a refused hello");
+        holder.send_text("x".repeat(4097)).await;
+        assert_eq!(holder.read_close().await.map(|(code, _)| code), Some(CLOSE_FRAME_TOO_LARGE));
+        assert_eq!(counts(), (0, 0), "round {round}: a frame over the limit after hello");
+        // A frame over the limit before hello.
+        let mut raw = Client::connect_raw(server.port).await;
+        raw.send_text("x".repeat(4097)).await;
+        assert_eq!(raw.read_close().await.map(|(code, _)| code), Some(CLOSE_FRAME_TOO_LARGE));
+        assert_eq!(counts(), (0, 0), "round {round}: a frame over the limit before hello");
+        // The refusals of a hello: a protocol that the server does not speak, an unknown user, an id that is no ULID.
+        for (hello, code, close) in [
+            (hello(&test_id("alice"), 999), "unsupported_protocol", CLOSE_UNSUPPORTED_PROTOCOL),
+            (hello(&test_id("nobody"), 5), "unknown_user", CLOSE_UNKNOWN_USER),
+            (hello("not-a-ulid", 5), "invalid_message", CLOSE_UNKNOWN_USER),
+        ] {
+            let mut raw = Client::connect_raw(server.port).await;
+            raw.send(hello).await;
+            assert_eq!(raw.next().await["code"], code);
+            assert_eq!(raw.read_close().await.map(|(code, _)| code), Some(close));
+            assert_eq!(counts(), (0, 0), "round {round}: {code}");
+        }
+        // The client closes, with a close frame or by dropping the TCP connection, before and after hello.
+        let mut closing = Client::connect(server.port, &test_id("alice")).await;
+        closing.send_close().await;
+        hub.until(|hub| hub.open_sockets() == 0 && hub.user_connections(&alice_id) == 0).await;
+        let mut closing = Client::connect_raw(server.port).await;
+        closing.send_close().await;
+        hub.until(|hub| hub.open_sockets() == 0).await;
+        drop(Client::connect(server.port, &test_id("alice")).await);
+        hub.until(|hub| hub.open_sockets() == 0 && hub.user_connections(&alice_id) == 0).await;
+        drop(Client::connect_raw(server.port).await);
+        hub.until(|hub| hub.open_sockets() == 0).await;
+    }
+    // A client that falls behind: the hub drops it, and the task sends close 1013.
+    let mut slow = Client::connect(server.port, &test_id("alice")).await;
+    let held = hub.hold_sub_permits().await;
+    slow.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
+    // The pong comes after the server read the `sub`, which waits for its permit now and makes the task busy.
+    assert_eq!(slow.next_ping().await, json!({"t": "pong"}));
+    let alice = ferrobase_data::User { id: test_id("alice").into(), role: "member".into() };
+    for index in 0..3 {
+        let row = json!({"id": test_id(&format!("n{index}")), "title": "t"});
+        server.write_as(&alice, json!([{"op": "insert", "collection": "notes/notes", "row": row}])).unwrap();
+    }
+    drop(held);
+    assert_eq!(slow.read_close().await, Some((CLOSE_TRY_AGAIN, "fell_behind".to_string())));
+    assert_eq!(counts(), (0, 0), "a client that fell behind");
+    assert!(hub.live_tasks() > 0, "the tasks are still held at their end");
+    drop(ends);
+    hub.until(|hub| hub.live_tasks() == 0).await;
+    assert_eq!(counts(), (0, 0), "the end of the tasks gave nothing back a second time");
+    assert_eq!(hub.connection_count(), 0);
+}
+
+/// The closes of the server's times give the places back before the close frame too: the idle time after
+/// hello and the time to send hello.
+#[tokio::test]
+async fn the_closes_of_the_idle_times_give_the_places_back_before_the_close_frame() {
+    let alice_id = UserId::from(test_id("alice"));
+    let limits = Limits { idle_timeout: Duration::from_millis(200), pre_hello_timeout: Duration::from_millis(200), ..Limits::default() };
+    let server = serve(limits).await;
+    let hub = &server.hub;
+    let ends = hub.hold_task_ends().await;
+    let mut idle = Client::connect(server.port, &test_id("alice")).await;
+    assert_eq!(idle.read_close().await, Some((CLOSE_IDLE, "idle".to_string())));
+    assert_eq!((hub.open_sockets(), hub.user_connections(&alice_id)), (0, 0), "an idle connection");
+    let mut silent = Client::connect_raw(server.port).await;
+    assert_eq!(silent.read_close().await, Some((CLOSE_IDLE, "no_hello".to_string())));
+    assert_eq!(hub.open_sockets(), 0, "a socket with no hello");
+    drop(ends);
+    hub.until(|hub| hub.live_tasks() == 0).await;
+    assert_eq!((hub.open_sockets(), hub.user_connections(&alice_id)), (0, 0));
 }
 
 // ---- the rate of messages ----
