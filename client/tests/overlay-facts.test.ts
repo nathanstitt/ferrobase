@@ -1,6 +1,6 @@
 // The facts of the overlay (facts file, O1 to O11; 2c spec section 9), with TanStack DB alone. The mutation function
 // of a write resolves when the entry is stored, and the change stays visible through an overlay: a transaction that
-// is never committed (state `pending`; tests/restore-probe.ts). The tests prove: no event at the hand-over and no old
+// is never committed (state `pending`; client/src/restore.ts, through tests/overlay-kit.ts). The tests prove: no event at the hand-over and no old
 // value at the answer; the sync is free while the entry waits; a refusal; insert and delete; a row that the store does
 // not hold; two entries on one row; live queries; the scope of the overlay; the garbage collection.
 //
@@ -9,15 +9,32 @@
 
 import { createLiveQueryCollection, createTransaction, eq, type Transaction } from '@tanstack/db'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { deferred, distinct, type Handler, item, overlayOf, pendingWrite, probeCollection, record, stored } from './overlay-kit.ts'
-import { dropOverlay, refuseOverlay, showOverlay } from './restore-probe.ts'
+import {
+    deferred,
+    distinct,
+    dropOverlay,
+    type Handler,
+    item,
+    overlayOf,
+    pendingWrite,
+    probeCollection,
+    record,
+    refuseOverlay,
+    showOverlay,
+    stored,
+    testOverlay,
+} from './overlay-kit.ts'
 
-/** A handler as the queue's: it makes the overlay in the same tick, and resolves when the test says "stored". */
-function queueHandler(scope: 'own' | 'default' = 'own') {
+/**
+ * A handler as the queue's: it makes the overlay in the same tick, and resolves when the test says "stored". The overlay
+ * is the queue's (`showOverlay`), or with `probe` the first probe (`testOverlay`, which can be of the default scope: O5).
+ */
+function queueHandler(scope: 'own' | 'default' = 'own', probe = false) {
     const overlays: Transaction[] = []
     const storedSteps: Array<ReturnType<typeof deferred>> = []
     const handler: Handler = ({ transaction }) => {
-        overlays.push(showOverlay(stored(transaction.mutations), scope === 'own' ? { of: transaction } : { scope: 'default' }))
+        const mutations = stored(transaction.mutations)
+        overlays.push(probe ? testOverlay(mutations, scope === 'own' ? { of: transaction } : { scope: 'default' }) : showOverlay(mutations, { of: transaction }))
         const step = deferred()
         storedSteps.push(step)
         return step.promise
@@ -157,7 +174,7 @@ describe('facts: an overlay keeps a queued change visible and holds nothing (Tan
     it('O5 a failed transaction of the app on the same row: an overlay of the default scope is rolled back, an overlay of its own scope stays', async () => {
         const results: string[] = []
         for (const scope of ['default', 'own'] as const) {
-            const queue = queueHandler(scope)
+            const queue = queueHandler(scope, true)
             const a = probeCollection('a', { handler: queue.handler })
             a.sync([item('r1', 'server')])
             await queue.storeAll([
@@ -415,7 +432,8 @@ describe('facts: an overlay keeps a queued change visible and holds nothing (Tan
         const a = probeCollection('a', { gcTime: 1000 })
         a.sync([item('r1', 'server')])
         const screen = a.collection.subscribeChanges(() => {})
-        const waiting = overlayOf(a.collection, { type: 'update', modified: item('r1', 'queued'), original: item('r1', 'server'), changes: { title: 'queued' } })
+        // The first probe: the queue's overlay holds a subscription of its collection (O11), so it cannot show this fact.
+        const waiting = overlayOf(a.collection, { type: 'update', modified: item('r1', 'queued'), original: item('r1', 'server'), changes: { title: 'queued' } }, undefined, true)
         expect(a.collection.get('r1')?.title).toBe('queued')
         screen.unsubscribe()
         await vi.advanceTimersByTimeAsync(60_000)

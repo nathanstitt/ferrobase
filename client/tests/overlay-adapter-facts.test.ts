@@ -13,7 +13,7 @@ import { type Connection, connect, createFerrobaseCollection, type FerrobaseColl
 import type { CollectionHandle } from '../src/schema.ts'
 import { FrameGate } from './frame-gate.ts'
 import { mounted, testId, untilChanged, untilLoaded } from './helpers.ts'
-import { dropOverlay, type ProbeMutation, refuseOverlay, showOverlay } from './restore-probe.ts'
+import { dropOverlay, type ProbeMutation, refuseOverlay, showOverlay } from './overlay-kit.ts'
 import { startServer, type TestServer } from './server.ts'
 
 const NOTES = 'notes/notes'

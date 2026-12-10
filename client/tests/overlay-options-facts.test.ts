@@ -7,8 +7,7 @@
 
 import { coalesce, createCollection, createLiveQueryCollection, eq, localOnlyCollectionOptions, type Transaction } from '@tanstack/db'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { deferred, distinct, type Handler, type Item, item, pendingWrite, type Probe, probeCollection, record, stored } from './overlay-kit.ts'
-import { showOverlay } from './restore-probe.ts'
+import { deferred, distinct, type Handler, type Item, item, pendingWrite, type Probe, probeCollection, record, showOverlay, stored } from './overlay-kit.ts'
 
 afterEach(() => {
     vi.useRealTimers()

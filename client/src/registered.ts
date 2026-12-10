@@ -152,6 +152,7 @@ export function createFerrobaseCollection<C extends CollectionHandle>(options: F
         rows() {
             return links.running?.held
         },
+        collection: () => made$(),
         retire() {
             links.retired = true
             hold?.unsubscribe()

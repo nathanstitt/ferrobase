@@ -1,7 +1,7 @@
 // The facts of spike S1 (2c spec section 5, fact 11; plan Task 1): a stored change shows again as an overlay, a
 // TanStack DB transaction that is never committed (state `pending`), made with the calls that
 // `@tanstack/offline-transactions` uses, on the real Ferrobase adapter against the real server. `restoreProbe`
-// (tests/restore-probe.ts) is the restore; the tests prove that its change shows before any frame of the server, stays
+// (tests/overlay-kit.ts, over client/src/restore.ts) is the restore; the tests prove that its change shows before any frame of the server, stays
 // over a snapshot that is NOT held back, goes at a reject, goes at a resolve when the stream reached the commit, keeps
 // a row of a key set, and stays when a later transaction on the row fails. S1.10 to S1.13 pin what the queue reads
 // from a mutation handler and from a transaction.
@@ -20,7 +20,7 @@ import { type Connection, connect, createFerrobaseCollection, type FerrobaseColl
 import type { CollectionHandle } from '../src/schema.ts'
 import { FrameGate } from './frame-gate.ts'
 import { mounted, testId, untilChanged } from './helpers.ts'
-import { type ProbeMutation, restoreProbe } from './restore-probe.ts'
+import { type ProbeMutation, restoreProbe, testOverlay } from './overlay-kit.ts'
 import { startServer, type TestServer } from './server.ts'
 
 const NOTES = 'notes/notes'
@@ -382,7 +382,8 @@ describe('spike S1: a restored change with the Ferrobase adapter and the real se
     it('S1.9a a collection with an overlay and no subscriber is cleaned up, and the overlay is lost', async () => {
         const x = noteRow('s9ains', ALICE)
         const { alice, leave } = await unsubscribedNotes('s9amark')
-        const restored = restoreProbe(general(alice.notes), [insertOf(x)], never())
+        // The first probe: the queue's overlay holds a subscription of its collection (S1.9b), so it cannot show this fact.
+        const restored = testOverlay([{ ...insertOf(x), collection: general(alice.notes) }], { order: 0 })
         expect(alice.notes.has(x.id)).toBe(true)
         leave()
         // The async form: the cleanup queue sets its timer in a microtask.

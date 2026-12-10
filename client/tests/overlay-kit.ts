@@ -1,8 +1,112 @@
 // Tools of the facts tests of TanStack DB alone (tests/hold-facts.test.ts, overlay-facts.test.ts,
-// overlay-options-facts.test.ts): a collection whose sync the test drives by hand, with no adapter and no server.
+// overlay-options-facts.test.ts): a collection whose sync the test drives by hand, with no adapter and no server. Also
+// the overlay of the facts tests (`showOverlay`, `dropOverlay`, `refuseOverlay`, `restoreProbe`): small adapters over the
+// overlay of the queue (client/src/restore.ts), and `testOverlay`, a copy of the first probe for the three facts that the
+// queue's overlay cannot show (O5: an overlay of the default scope; O10 and S1.9a: an overlay with no subscription).
 
-import { BasicIndex, type Collection, createCollection, type Transaction } from '@tanstack/db'
-import { type OverlayPlace, type PlacedMutation, showOverlay } from './restore-probe.ts'
+import { BasicIndex, type Collection, createCollection, createTransaction, type Transaction, TransactionScope } from '@tanstack/db'
+import type { QueueLink } from '../src/connection.ts'
+import { dropShown, type OverlayPlace, refuseShown, type ShownMutation, showQueued } from '../src/restore.ts'
+
+/** One stored mutation: what a mutation handler got (`original`, `modified`, `changes`) for the row `key`. */
+export type ProbeMutation = Omit<ShownMutation, 'collection'>
+
+/** A stored mutation with the collection that shows it. */
+export type PlacedMutation = ShownMutation
+
+/** The place of a test overlay: a place of the queue's overlay, or a transaction of the default scope. */
+export type TestPlace = OverlayPlace | { scope: 'default' }
+
+let shownNow = 0
+let placed = 0
+
+// The link of the facts tests: no write goes through it; `shown()` counts the overlays that live.
+const testLink: QueueLink = {
+    write() {
+        throw new Error('the facts tests send no write through the queue link')
+    },
+    restored: { list: () => [], subscribe: () => () => {} },
+    shown() {
+        shownNow += 1
+        let ended = false
+        return () => {
+            if (!ended) {
+                ended = true
+                shownNow -= 1
+            }
+        }
+    },
+    track() {},
+}
+
+/** The overlays of `showOverlay` that live now. */
+export const overlaysShown = () => shownNow
+
+/** Shows `mutations` as one overlay of the queue (`showQueued`); with no place, below every transaction of the run, in the order of the calls. */
+export function showOverlay(mutations: readonly PlacedMutation[], place?: OverlayPlace): Transaction {
+    placed += 1
+    return showQueued(testLink, mutations, place ?? { order: placed })
+}
+
+/** The server accepted the entry: `dropShown`. */
+export const dropOverlay = (transaction: Transaction): void => dropShown(transaction)
+
+/** The server refused the entry: `refuseShown`. */
+export const refuseOverlay = (transaction: Transaction): void => refuseShown(transaction)
+
+/** Shows `mutations` on `collection` as one overlay; it ends as `settled` does: a resolve drops it, a reject refuses it. */
+export function restoreProbe(collection: Collection, mutations: readonly ProbeMutation[], settled: Promise<void>): Transaction {
+    const transaction = showOverlay(mutations.map((mutation) => ({ ...mutation, collection })))
+    settled.then(
+        () => dropOverlay(transaction),
+        () => refuseOverlay(transaction)
+    )
+    return transaction
+}
+
+// The scope of `testOverlay` with no `scope: 'default'`.
+const testScope = new TransactionScope()
+
+/**
+ * The first probe of Task 1: an overlay with NO subscription of its collections, of its own scope or of the default
+ * scope. Only O5 (the default scope), O10 and S1.9a (a collection with an overlay and no subscriber is cleaned up) use it.
+ */
+export function testOverlay(mutations: readonly PlacedMutation[], place: TestPlace): Transaction {
+    placed += 1
+    const config = { autoCommit: false, mutationFn: () => Promise.resolve() }
+    const transaction = 'scope' in place ? createTransaction(config) : testScope.createTransaction(config)
+    if ('of' in place) {
+        transaction.createdAt = place.of.createdAt
+        transaction.sequenceNumber = place.of.sequenceNumber
+    } else if ('order' in place) {
+        transaction.createdAt = new Date(0)
+        transaction.sequenceNumber = place.order
+    }
+    const number = placed
+    transaction.applyMutations(
+        mutations.map((mutation, index) => ({
+            mutationId: `test-overlay-${number}-${index}`,
+            type: mutation.type,
+            key: mutation.key,
+            globalKey: `KEY::${JSON.stringify([mutation.collection.id, 'string', mutation.key])}`,
+            original: mutation.original,
+            modified: mutation.modified,
+            changes: mutation.changes,
+            metadata: undefined,
+            syncMetadata: {},
+            optimistic: true,
+            createdAt: new Date(0),
+            updatedAt: new Date(0),
+            collection: mutation.collection,
+        }))
+    )
+    for (const collection of new Set(mutations.map((mutation) => mutation.collection))) {
+        if (collection._state.trackTransaction(transaction)) {
+            collection._state.recomputeOptimisticState(true)
+        }
+    }
+    return transaction
+}
 
 export interface Item {
     id: string
@@ -172,21 +276,25 @@ export function stored(mutations: readonly HandledMutation[]): PlacedMutation[] 
     }))
 }
 
-/** An overlay of one mutation on `collection`, as a restored entry has it. */
-export function overlayOf(collection: ItemCollection, mutation: { type: 'insert' | 'update' | 'delete'; modified: Item; original?: Item; changes?: Partial<Item> }, place?: OverlayPlace): Transaction {
-    return showOverlay(
-        [
-            {
-                type: mutation.type,
-                key: mutation.modified.id,
-                modified: { ...mutation.modified },
-                original: { ...(mutation.original ?? {}) },
-                changes: { ...(mutation.changes ?? mutation.modified) },
-                collection: general(collection),
-            },
-        ],
-        place
-    )
+/**
+ * An overlay of one mutation on `collection`, as a restored entry has it: the queue's overlay, or with `test` the
+ * first probe (`testOverlay`, no subscription).
+ */
+export function overlayOf(
+    collection: ItemCollection,
+    mutation: { type: 'insert' | 'update' | 'delete'; modified: Item; original?: Item; changes?: Partial<Item> },
+    place?: OverlayPlace,
+    test = false
+): Transaction {
+    const placedMutation: PlacedMutation = {
+        type: mutation.type,
+        key: mutation.modified.id,
+        modified: { ...mutation.modified },
+        original: { ...(mutation.original ?? {}) },
+        changes: { ...(mutation.changes ?? mutation.modified) },
+        collection: general(collection),
+    }
+    return test ? testOverlay([placedMutation], place ?? { order: 0 }) : showOverlay([placedMutation], place)
 }
 
 /** Each title that the row `id` showed, in order, from its state at the call: the test reads it to see a flicker. */
