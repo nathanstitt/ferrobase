@@ -45,7 +45,7 @@ fn setup(conn: &Connection, tokenize: &str, prefix: Option<&str>) {
 
 /// An in-memory database with the tables `p` and `t`, the index `_t:fts` and its three triggers.
 fn fts_db(tokenize: &str, prefix: Option<&str>) -> Connection {
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     setup(&conn, tokenize, prefix);
     conn
 }
@@ -103,7 +103,7 @@ fn is_shadow(event: &str) -> bool {
 
 #[test]
 fn f1_fts5_is_compiled_in_and_the_three_tokenizers_make_a_table() {
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     let options = strings(&conn, "SELECT compile_options FROM pragma_compile_options");
     assert!(options.iter().any(|o| o == "ENABLE_FTS5"), "{options:?}");
     for tokenize in [TOKENIZE_WORDS, TOKENIZE_ENGLISH, TOKENIZE_TRIGRAM] {
@@ -112,7 +112,7 @@ fn f1_fts5_is_compiled_in_and_the_three_tokenizers_make_a_table() {
         assert_eq!(found(&conn, r#"("hello")"#), ["a"], "{tokenize}");
     }
     // An unknown tokenizer fails, so the loop above proves the three names.
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     conn.execute_batch(TABLES).expect("tables");
     let error = conn.execute_batch(&index_sql("nosuch", None)).expect_err("an unknown tokenizer fails");
     println!("unknown tokenizer: {error}");
@@ -235,7 +235,7 @@ fn f5_an_update_with_equal_values_writes_nothing_to_the_index() {
 
 #[test]
 fn f7_a_rebuild_without_the_rowid_gives_new_rowids() {
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     conn.execute_batch(
         r#"CREATE TABLE "u" ("id" TEXT PRIMARY KEY NOT NULL, "v" TEXT) STRICT;
            INSERT INTO "u" VALUES ('a', '1'), ('b', '2'), ('c', '3'), ('d', '4'), ('e', '5');
@@ -291,7 +291,7 @@ fn f8_the_doc_layout_behaves_as_the_id_primary_key() {
     assert_eq!(code, rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE);
 
     // Today's layout, for comparison: the same plan text and the same message. The extended code differs.
-    let today = Connection::open_in_memory().expect("open");
+    let today = ferrobase_data::connection::open_in_memory().expect("open");
     today
         .execute_batch(r#"CREATE TABLE "t" ("id" TEXT PRIMARY KEY NOT NULL, "title" TEXT) STRICT; INSERT INTO "t"("id") VALUES ('a')"#)
         .expect("today");
@@ -362,7 +362,7 @@ fn f9_drop_of_the_content_table_drops_the_triggers_and_keeps_the_index() {
 
 #[test]
 fn f10_the_objects_are_made_filled_and_dropped_in_one_transaction() {
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON").expect("pragmas");
     conn.execute_batch(TABLES).expect("tables");
     conn.execute_batch(r#"INSERT INTO "t"("id", "title") VALUES ('a', 'red fox'), ('b', 'blue cat')"#).expect("rows");
@@ -569,14 +569,14 @@ fn f20_trigram_finds_a_substring_of_three_characters() {
 fn f21_a_read_only_connection_reads_the_index_and_a_colon_is_valid_in_the_name() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("fts.db");
-    let writer = Connection::open(&path).expect("open");
+    let writer = ferrobase_data::connection::open(&path).expect("open");
     let mode: String = writer.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0)).expect("wal");
     assert_eq!(mode, "wal");
     setup(&writer, TOKENIZE_WORDS, Some("2 3"));
     insert(&writer, "a", Some("red fox"), None);
 
     // The reader as `open_reader` opens it: read-write flags, then `query_only`.
-    let reader = Connection::open(&path).expect("open");
+    let reader = ferrobase_data::connection::open(&path).expect("open");
     reader.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON;").expect("query_only");
     assert_eq!(int(&reader, "PRAGMA query_only"), 1);
     assert_eq!(found(&reader, r#"("fox")"#), ["a"]);

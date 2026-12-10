@@ -70,7 +70,7 @@ fn alice() -> User {
 fn fixture() -> (tempfile::TempDir, Schema, Connection) {
     let schema = schema();
     let dir = tempfile::tempdir().unwrap();
-    let conn = Connection::open(dir.path().join("keys.db")).unwrap();
+    let conn = ferrobase_data::connection::open(dir.path().join("keys.db")).unwrap();
     conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
     conn.execute_batch(&support::ddl(&schema)).unwrap();
     conn.execute_batch(

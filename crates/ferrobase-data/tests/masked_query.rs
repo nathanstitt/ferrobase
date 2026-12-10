@@ -157,7 +157,7 @@ fn a_filter_whose_sql_would_bind_too_many_values_is_invalid_expression() {
 /// `select_rows`: the selected columns, the source, the read rule, the filter, the id chunk.
 #[test]
 fn the_derived_table_keeps_the_search_by_id_and_the_index_of_an_exists() {
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    let conn = ferrobase_data::connection::open_in_memory().unwrap();
     conn.execute_batch(&support::ddl(&schema(0))).unwrap();
     conn.execute_batch("CREATE TABLE mem (id TEXT PRIMARY KEY, status TEXT) STRICT; CREATE INDEX mem_status ON mem (status);").unwrap();
     let schema = schema(0);

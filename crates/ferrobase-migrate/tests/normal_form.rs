@@ -5,7 +5,7 @@ use ferrobase_migrate::lex::normalize;
 use rusqlite::{Connection, types::Value};
 
 fn sample() -> Connection {
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     conn.execute_batch(
         r#"CREATE TABLE r (x INTEGER, y TEXT, "key" INTEGER, z REAL);
            INSERT INTO r VALUES (0, 'a', 1, 0.5), (1, 'ab', -2, -1.5), (5, NULL, NULL, NULL), (NULL, 'b%', 3, 2.0), (-3, '', 0, 1e10);"#,
@@ -74,10 +74,15 @@ const DIFFERENT: [(&str, &str); 16] = [
 fn an_expression_and_its_normal_form_give_the_same_results() {
     let conn = sample();
     for expression in EQUAL.iter().chain(&DIFFERENT).flat_map(|(a, b)| [*a, *b]) {
-        if expression.contains("\"order\"") {
-            continue; // no such column: with the double-quoted-string misfeature it is a string.
-        }
         let normal = normalize(expression).expect("normalize");
+        // A double-quoted name that is no column of `r` is an error, as double-quoted text is off (decision 33 of the
+        // 1d spec): SQLite refuses both forms.
+        if ["\"order\"", "\"A\""].iter().any(|name| expression.contains(name)) {
+            for sql in [expression, normal.as_str()] {
+                assert!(conn.prepare(&format!("SELECT {sql} FROM r")).is_err(), "{sql} names no column and must be refused");
+            }
+            continue;
+        }
         assert_eq!(results(&conn, &normal), results(&conn, expression), "{expression} -> {normal}");
     }
 }

@@ -6,6 +6,9 @@
 //! `"x"` is a name only. SQLite's default reads `"x"` as the text 'x' when no column `x` exists: a migration that
 //! copies a missing column then copies its name as text and applies with no error. With the setting off, a
 //! missing name is the error `no such column`. A text value is written with single quotes.
+//!
+//! `clippy.toml` disallows rusqlite's open functions everywhere else, so clippy finds any other open.
+#![expect(clippy::disallowed_methods, reason = "the one module that may open a connection: it turns double-quoted text off")]
 use std::path::Path;
 
 use rusqlite::config::DbConfig;
@@ -16,7 +19,7 @@ use rusqlite::{Connection, OpenFlags};
 /// # Errors
 ///
 /// The file cannot be opened, or the setting cannot be changed.
-pub fn open(path: &Path) -> rusqlite::Result<Connection> {
+pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Connection> {
     strict(Connection::open(path)?)
 }
 
@@ -25,7 +28,7 @@ pub fn open(path: &Path) -> rusqlite::Result<Connection> {
 /// # Errors
 ///
 /// The file cannot be opened with these flags, or the setting cannot be changed.
-pub fn open_with_flags(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
+pub fn open_with_flags(path: impl AsRef<Path>, flags: OpenFlags) -> rusqlite::Result<Connection> {
     strict(Connection::open_with_flags(path, flags)?)
 }
 

@@ -58,6 +58,11 @@ pub struct IndexNames {
     pub check: String,
     /// The statements that remove the index and its objects.
     pub drop: Vec<String>,
+    /// The tables in which the engine keeps the index. `data reindex` reports a missing one.
+    pub shadow_tables: Vec<String>,
+    /// The statements that remove every object of the index, also when some are missing or damaged: `data reindex`
+    /// runs them before it makes the objects again.
+    pub reset: Vec<String>,
 }
 
 /// The interface of a search engine (spec section 12). Only the engine's file knows the words of the engine.
@@ -564,21 +569,27 @@ pub fn indexed_tables(conn: &Connection) -> rusqlite::Result<Vec<String>> {
     Ok(indexed)
 }
 
-/// Makes the index of each table again from its rows, in one `IMMEDIATE` transaction: all are rebuilt, or none.
+/// Makes the index of `table` again from the schema's `index` and from the rows: removes every object of the index,
+/// also a damaged or a partial one (`IndexNames::reset`), makes the virtual table and the triggers, and fills it. The
+/// caller holds the transaction (a savepoint for each table lets the other tables go on when one fails).
 ///
 /// # Errors
 ///
-/// The transaction cannot start, a rebuild fails (then nothing changes), or the commit fails.
-pub fn rebuild_indexes(conn: &mut Connection, tables: &[String]) -> rusqlite::Result<()> {
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    for table in tables {
-        tx.execute_batch(&engine().names(table).fill)?;
+/// A statement fails, for example when `table` does not exist.
+pub fn rebuild_index(conn: &Connection, table: &str, index: &SearchIndex) -> rusqlite::Result<()> {
+    let engine = engine();
+    for statement in engine.names(table).reset {
+        conn.execute_batch(&statement)?;
     }
-    tx.commit()
+    let objects = engine.objects(table, index);
+    for statement in &objects.create {
+        conn.execute_batch(statement)?;
+    }
+    conn.execute_batch(&objects.fill)
 }
 
-/// False when the index of `table` differs from its rows (SQLite's `SQLITE_CORRUPT_VTAB` from the check statement). The
-/// check reads the whole index and writes nothing.
+/// False when the index of `table` differs from its rows: the check statement fails with SQLite's `SQLITE_CORRUPT`
+/// (also its extended code `SQLITE_CORRUPT_VTAB`). The check reads the whole index and writes nothing.
 ///
 /// # Errors
 ///
@@ -586,7 +597,7 @@ pub fn rebuild_indexes(conn: &mut Connection, tables: &[String]) -> rusqlite::Re
 pub fn index_is_intact(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
     match conn.execute_batch(&engine().names(table).check) {
         Ok(()) => Ok(true),
-        Err(rusqlite::Error::SqliteFailure(error, _)) if error.extended_code == rusqlite::ffi::SQLITE_CORRUPT_VTAB => Ok(false),
+        Err(rusqlite::Error::SqliteFailure(error, _)) if error.code == rusqlite::ErrorCode::DatabaseCorrupt => Ok(false),
         Err(error) => Err(error),
     }
 }

@@ -63,7 +63,7 @@ const NOTES_DDL: &str = r#"CREATE TABLE "notes_notes" (
 ) STRICT;"#;
 
 fn database(statements: &[String]) -> Connection {
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     for statement in statements {
         conn.execute_batch(statement).unwrap_or_else(|e| panic!("{statement}: {e}"));
     }
@@ -235,7 +235,7 @@ fn defaults_fill_a_row_and_nullable_checks_pass_null() {
 #[test]
 fn null_passes_each_check_of_the_canonical_ddl() {
     // The SQLite facts that the nullable checks rely on: a CHECK that is NULL passes.
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     let facts: (Option<i64>, Option<i64>) =
         conn.query_row("SELECT json_valid(NULL), NULL IN (0, 1)", [], |r| Ok((r.get(0)?, r.get(1)?))).expect("select");
     assert_eq!(facts, (None, None));

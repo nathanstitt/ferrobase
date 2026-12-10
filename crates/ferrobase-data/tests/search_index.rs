@@ -12,7 +12,7 @@ use std::{
 
 use ferrobase_data::{
     Analyzer, CollectionName, Commit, Database, Op, Options, Row, Scope, User, Value, WriteError, engine, index_is_intact, indexed_tables,
-    read_text, rebuild_indexes, test_id,
+    read_text, rebuild_index, test_id,
 };
 use proptest::{
     prelude::*,
@@ -461,7 +461,7 @@ fn a_transaction_that_did_not_commit_before_a_crash_leaves_the_index_equal() {
     let (dir, db) = search_db(notes_schema(Analyzer::Words), Options::default());
     one_note(&db, "n0", "kept note");
     let file = dir.path().join("data").join("data.sqlite");
-    let mut other = rusqlite::Connection::open(&file).expect("second connection");
+    let mut other = ferrobase_data::connection::open(&file).expect("second connection");
     let tx = other.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).expect("begin");
     let ids: Vec<String> = (0..50).map(|n| test_id(&format!("c{n}"))).collect();
     for id in &ids {
@@ -503,19 +503,21 @@ fn a_duplicate_id_is_a_conflict_in_the_doc_layout() {
 /// The functions of `data reindex` (spec 7.4): the indexed tables are found, a wrong index is found, and the
 /// rebuild makes it equal to its rows again.
 #[test]
-fn index_is_intact_is_false_for_a_wrong_index_and_true_after_rebuild_indexes() {
+fn index_is_intact_is_false_for_a_wrong_index_and_true_after_rebuild_index() {
     let (_dir, db) = search_db(notes_schema(Analyzer::Words), Options::default());
     one_note(&db, "n1", "quick fox");
+    let index = notes_schema(Analyzer::Words).collections[&notes()].search.clone().expect("index");
     let au = engine().names(NOTES).triggers[2].clone();
-    let (tables, good, wrong, repaired) = db
-        .with_writer(move |conn| -> rusqlite::Result<(Vec<String>, bool, bool, bool)> {
+    let (tables, good, wrong, repaired, trigger_back) = db
+        .with_writer(move |conn| -> rusqlite::Result<(Vec<String>, bool, bool, bool, bool)> {
             let tables = indexed_tables(conn)?;
             let good = index_is_intact(conn, NOTES)?;
             conn.execute_batch(&format!(r#"DROP TRIGGER "{au}"; UPDATE "{NOTES}" SET "title" = 'zebra';"#))?;
             let wrong = index_is_intact(conn, NOTES)?;
-            rebuild_indexes(conn, &tables)?;
+            rebuild_index(conn, NOTES, &index)?;
             let repaired = index_is_intact(conn, NOTES)?;
-            Ok((tables, good, wrong, repaired))
+            let trigger_back = conn.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = ?1")?.exists([&au])?;
+            Ok((tables, good, wrong, repaired, trigger_back))
         })
         .expect("the writer runs the closure")
         .expect("the statements run");
@@ -523,6 +525,33 @@ fn index_is_intact_is_false_for_a_wrong_index_and_true_after_rebuild_indexes() {
     assert!(good, "a fresh index is intact");
     assert!(!wrong, "a title changed with no update trigger");
     assert!(repaired, "the rebuild makes the index equal to its rows");
+    assert!(trigger_back, "the rebuild makes the dropped trigger again");
     assert_eq!(search(&db, "zebra").len(), 1);
     assert!(search(&db, "quick").is_empty());
+}
+
+/// Any shadow table of the engine can go (another tool, a damaged file): `rebuild_index` makes the index again, also
+/// when the engine can no longer open its table.
+#[test]
+fn rebuild_index_makes_the_index_again_after_any_shadow_table_is_dropped() {
+    let shadows = engine().names(NOTES).shadow_tables;
+    assert!(!shadows.is_empty(), "the engine names its shadow tables");
+    let index = notes_schema(Analyzer::Words).collections[&notes()].search.clone().expect("index");
+    for shadow in shadows {
+        let (dir, db) = search_db(notes_schema(Analyzer::Words), Options::default());
+        one_note(&db, "n1", "quick fox");
+        drop(db);
+        let file = dir.path().join("data").join("data.sqlite");
+        ferrobase_data::connection::open(&file)
+            .expect("open")
+            .execute_batch(&format!(r#"DROP TABLE "{shadow}";"#))
+            .unwrap_or_else(|e| panic!("{shadow}: {e}"));
+        // A new connection: the engine opens its table from the stored objects, as `data reindex` does.
+        let conn = ferrobase_data::connection::open(&file).expect("open");
+        rebuild_index(&conn, NOTES, &index).unwrap_or_else(|e| panic!("{shadow}: {e}"));
+        assert!(index_is_intact(&conn, NOTES).unwrap_or_else(|e| panic!("{shadow}: {e}")), "{shadow}");
+        drop(conn);
+        let db = Database::open(&dir.path().join("data"), notes_schema(Analyzer::Words), Options::default()).expect("open");
+        assert_eq!(search(&db, "quick").len(), 1, "{shadow}");
+    }
 }

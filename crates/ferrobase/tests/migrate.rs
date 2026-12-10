@@ -475,7 +475,7 @@ fn down_refuses_a_down_step_that_copies_a_missing_column() {
     drop(start_app(app.path(), data.path()));
     let file = data.path().join("db/data.sqlite");
     // The down step of 0004_search.sql copies `_version`: the table loses it after the migration ran.
-    rusqlite::Connection::open(&file).unwrap().execute_batch(r#"ALTER TABLE "notes_notes" DROP COLUMN "_version""#).unwrap();
+    ferrobase_data::connection::open(&file).unwrap().execute_batch(r#"ALTER TABLE "notes_notes" DROP COLUMN "_version""#).unwrap();
     let refused = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", "0003_authors"]);
     refused.assert_code(1);
     assert!(refused.stderr.contains(r#"no such column: "_version""#), "{}", refused.stderr);
@@ -548,7 +548,7 @@ fn the_connection_of_down_has_recursive_triggers_on() {
     let data = tempfile::tempdir().unwrap();
     drop(start_app(app.path(), data.path()));
     let file = data.path().join("db/data.sqlite");
-    let probe = |sql: &str| rusqlite::Connection::open(&file).unwrap().execute_batch(sql).unwrap();
+    let probe = |sql: &str| ferrobase_data::connection::open(&file).unwrap().execute_batch(sql).unwrap();
     probe(
         "CREATE TABLE probe (value INTEGER);
         CREATE TRIGGER probe_down AFTER DELETE ON _migrations BEGIN
@@ -557,7 +557,7 @@ fn the_connection_of_down_has_recursive_triggers_on() {
     );
     let down = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", "0003_authors"]);
     down.assert_code(0);
-    let conn = rusqlite::Connection::open(&file).unwrap();
+    let conn = ferrobase_data::connection::open(&file).unwrap();
     let values: Vec<i64> =
         conn.prepare("SELECT value FROM probe").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
     assert_eq!(values, [1], "one reversed migration, with recursive triggers on");
@@ -679,7 +679,7 @@ fn a_web_build_error_stops_serve_before_a_pending_migration_runs() {
     assert!(stderr.lines().any(|l| l.starts_with("error: ") && l.contains("index.tsx")), "{stderr}");
     let status = migrate("status", app.path(), &["--data", text(data.path()), "--json"]).json();
     assert_eq!(status["packages"][1]["pending"], json!(["0005_add_pinned.sql"]));
-    let conn = rusqlite::Connection::open(data.path().join("db/data.sqlite")).unwrap();
+    let conn = ferrobase_data::connection::open(data.path().join("db/data.sqlite")).unwrap();
     let pinned: i64 =
         conn.query_row("SELECT count(*) FROM pragma_table_info('notes_notes') WHERE name = 'pinned'", [], |r| r.get(0)).unwrap();
     assert_eq!(pinned, 0, "the migration did not run");
@@ -750,7 +750,7 @@ async fn an_int_that_becomes_a_date_is_a_cast_and_a_value_outside_the_date_range
     let status = migrate("status", app.path(), &["--data", text(data.path()), "--json"]).json();
     assert_eq!(status["packages"][1]["pending"], json!(["0006_n_date.sql"]));
 
-    let conn = rusqlite::Connection::open(data.path().join("db/data.sqlite")).unwrap();
+    let conn = ferrobase_data::connection::open(data.path().join("db/data.sqlite")).unwrap();
     conn.execute("UPDATE notes_notes SET n = 0 WHERE id = ?1", [test_id("n2")]).unwrap();
     drop(conn);
     let server = start_app(app.path(), data.path());

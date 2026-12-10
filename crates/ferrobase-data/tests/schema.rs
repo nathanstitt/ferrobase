@@ -451,7 +451,7 @@ const FALLBACK: &[&str] = &[
 fn the_keyword_list_matches_what_sqlite_parses() {
     let keywords = ferrobase_data::schema::SQLITE_KEYWORDS;
     assert_eq!(keywords.len(), 147, "SQLite 3.50 has 147 keywords");
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    let conn = ferrobase_data::connection::open_in_memory().unwrap();
     let mut accepted = Vec::new();
     for word in keywords {
         let result = conn.execute_batch(&format!("CREATE TABLE t ({word} TEXT); DROP TABLE t;"));

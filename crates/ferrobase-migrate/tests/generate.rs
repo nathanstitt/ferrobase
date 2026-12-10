@@ -46,7 +46,7 @@ fn notes(fields: &str, indexes: &str) -> Schema {
 
 /// A database at the canonical DDL of `schema`, with foreign keys on, and these rows.
 fn database(schema: &Schema, rows: &str) -> Connection {
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     for name in schema.collections.keys() {
         for statement in create_statements(schema, &name.table()).expect("ddl") {
             conn.execute_batch(&statement).unwrap_or_else(|e| panic!("{statement}: {e}"));
@@ -1335,7 +1335,7 @@ fn a_nullable_field_that_becomes_an_enum_with_a_default_fills_its_nulls_with_the
 
 /// A database made by hand-written DDL: `users` and the table `notes_notes` with this column `v`.
 fn hand_written(column: &str, strict: bool) -> Connection {
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     let strict = if strict { " STRICT" } else { "" };
     conn.execute_batch(&ids(&format!(
         "CREATE TABLE users (id TEXT PRIMARY KEY NOT NULL, _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0) STRICT;

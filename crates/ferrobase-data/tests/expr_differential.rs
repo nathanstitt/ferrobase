@@ -262,7 +262,7 @@ fn ddl(nullable: &[bool]) -> String {
 
 /// The table in a new database, and its row as stored and read back through `Value::from_stored`.
 fn stored(table: &Table) -> (rusqlite::Connection, Row) {
-    let db = rusqlite::Connection::open_in_memory().unwrap();
+    let db = ferrobase_data::connection::open_in_memory().unwrap();
     db.execute_batch(&ddl(&table.nullable)).unwrap();
     db.execute("INSERT INTO x VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rusqlite::params_from_iter(&table.cells)).unwrap();
     let row: Row = db
@@ -635,7 +635,7 @@ fn a_filter_on_a_masked_field_can_match_more_and_shows_no_value() {
     assert!(!collection.project(&row, &user).contains_key("secret"));
     // The filter matches now, in memory and in SQL.
     assert!(collection.masked_filter(&filter).eval(&row, &user));
-    let db = rusqlite::Connection::open_in_memory().unwrap();
+    let db = ferrobase_data::connection::open_in_memory().unwrap();
     db.execute_batch("CREATE TABLE x (owner TEXT, secret TEXT) STRICT; INSERT INTO x VALUES (NULL, 's');").unwrap();
     assert_eq!(from_query_sql(&db, &collection, &filter, &user), Some(true));
 }

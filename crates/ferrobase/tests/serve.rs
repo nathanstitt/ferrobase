@@ -137,7 +137,7 @@ fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_
         assert!(error.contains(needle), "missing {needle:?} in: {stderr}");
     }
     // One transaction: no migration of core or notes is applied; only the bookkeeping tables of the database exist.
-    let conn = rusqlite::Connection::open(data.path().join("db/data.sqlite")).unwrap();
+    let conn = ferrobase_data::connection::open(data.path().join("db/data.sqlite")).unwrap();
     let tables: Vec<String> = conn
         .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
         .unwrap()
@@ -292,7 +292,7 @@ async fn dev_users_are_added_once_and_a_hello_by_a_user_that_is_not_in_users_is_
     bob.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
     assert_eq!(bob.next().await["rows"][0]["id"], test_id("n1"));
     drop((bob, again));
-    let conn = rusqlite::Connection::open(data.path().join("db/data.sqlite")).unwrap();
+    let conn = ferrobase_data::connection::open(data.path().join("db/data.sqlite")).unwrap();
     let users: Vec<String> =
         conn.prepare("SELECT id FROM users ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
     assert_eq!(users, [test_id("alice"), test_id("bob")]);
@@ -300,7 +300,7 @@ async fn dev_users_are_added_once_and_a_hello_by_a_user_that_is_not_in_users_is_
 
 /// The id and role of each user, read from the database file of a server that has stopped.
 fn roles(data: &Path) -> Vec<(String, String)> {
-    let conn = rusqlite::Connection::open(data.join("db/data.sqlite")).unwrap();
+    let conn = ferrobase_data::connection::open(data.join("db/data.sqlite")).unwrap();
     conn.prepare("SELECT id, role FROM users ORDER BY id")
         .unwrap()
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -342,7 +342,7 @@ async fn a_dev_user_with_a_role_creates_or_sets_it_and_a_bare_id_never_changes_a
 
     start_and_stop(data.path(), &["--dev-user", &with_role("carol", "member"), "--dev-user", &with_role("alice", "admin")]);
     assert_eq!(roles(data.path()), pairs(&[("alice", "admin"), ("bob", "member"), ("carol", "member")]));
-    let conn = rusqlite::Connection::open(data.path().join("db/data.sqlite")).unwrap();
+    let conn = ferrobase_data::connection::open(data.path().join("db/data.sqlite")).unwrap();
     let version: i64 = conn.query_row("SELECT _version FROM users WHERE id = ?1", [test_id("carol")], |r| r.get(0)).unwrap();
     assert_eq!(version, 2, "a changed role raises the version of the row");
 }
@@ -391,7 +391,7 @@ fn a_dev_user_with_a_bad_role_or_two_roles_for_one_id_is_an_argument_error() {
 fn a_data_directory_with_the_first_core_migration_only_gets_the_role_at_start() {
     let data = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(data.path().join("db")).unwrap();
-    let mut conn = rusqlite::Connection::open(data.path().join("db/data.sqlite")).unwrap();
+    let mut conn = ferrobase_data::connection::open(data.path().join("db/data.sqlite")).unwrap();
     let core = ferrobase::core_package::migrations();
     let first = ferrobase_migrate::PackageMigrations { package: core.package, files: core.files[..1].to_vec() };
     ferrobase_migrate::up(&mut conn, &[first]).unwrap();
@@ -414,12 +414,12 @@ fn a_data_directory_with_the_first_core_migration_only_gets_the_role_at_start() 
 }
 
 fn meta(data: &Path, key: &str) -> Option<i64> {
-    let conn = rusqlite::Connection::open(data.join("db/data.sqlite")).unwrap();
+    let conn = ferrobase_data::connection::open(data.join("db/data.sqlite")).unwrap();
     conn.query_row("SELECT value FROM _meta WHERE key = ?1", [key], |r| r.get(0)).ok()
 }
 
 fn note_seqs(data: &Path) -> Vec<(String, i64)> {
-    let conn = rusqlite::Connection::open(data.join("db/data.sqlite")).unwrap();
+    let conn = ferrobase_data::connection::open(data.join("db/data.sqlite")).unwrap();
     conn.prepare("SELECT id, _seq FROM notes_notes ORDER BY id")
         .unwrap()
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -440,7 +440,7 @@ fn note(id: &str, owner: &str) -> serde_json::Value {
 async fn a_data_directory_of_part_1b_starts_after_the_seq_migration_with_old_rows_at_0_and_the_horizon_at_its_number() {
     let data = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(data.path().join("db")).unwrap();
-    let mut conn = rusqlite::Connection::open(data.path().join("db/data.sqlite")).unwrap();
+    let mut conn = ferrobase_data::connection::open(data.path().join("db/data.sqlite")).unwrap();
     let core = ferrobase::core_package::migrations();
     let core_1b = ferrobase_migrate::PackageMigrations { package: core.package, files: core.files[..2].to_vec() };
     let notes = ferrobase_migrate::PackageMigrations::from_dir(

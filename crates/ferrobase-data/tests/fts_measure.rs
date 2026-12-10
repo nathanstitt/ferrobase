@@ -292,11 +292,11 @@ fn measured_database(writer_extra: &str) -> (tempfile::TempDir, Connection) {
     println!("database: {}", path.display());
     println!("SQLite {}", rusqlite::version());
     {
-        let writer = Connection::open(&path).expect("open the writer");
+        let writer = ferrobase_data::connection::open(&path).expect("open the writer");
         build(&writer);
         writer.execute_batch(writer_extra).expect("extra objects");
     }
-    let reader = Connection::open(&path).expect("open a reader");
+    let reader = ferrobase_data::connection::open(&path).expect("open a reader");
     reader.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON").expect("pragmas");
     println!("file size: {} bytes", std::fs::metadata(&path).expect("metadata").len());
     (dir, reader)

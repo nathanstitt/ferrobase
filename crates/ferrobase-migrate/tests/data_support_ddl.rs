@@ -6,7 +6,6 @@ mod data_support;
 
 use ferrobase_data::{PackageName, Schema};
 use ferrobase_migrate::{compare, read_shape, wanted_shape};
-use rusqlite::Connection;
 
 const TYPES: &str = r#"{
     "formatVersion": 5,
@@ -46,7 +45,7 @@ fn the_ddl_helper_makes_the_canonical_shape_of_a_collection_with_search() {
         analyzer: ferrobase_data::Analyzer::Words,
         prefix_index: true,
     });
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     conn.execute_batch(&data_support::ddl(&schema)).expect("helper DDL");
     let differences = compare(&read_shape(&conn).expect("read"), &wanted_shape(&schema).expect("wanted"));
     assert!(differences.is_empty(), "{}", differences.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"));
@@ -55,7 +54,7 @@ fn the_ddl_helper_makes_the_canonical_shape_of_a_collection_with_search() {
 #[test]
 fn the_ddl_helper_of_the_data_tests_makes_the_canonical_shape() {
     let schema = Schema::from_compiled(&PackageName::parse("app").expect("package"), TYPES).expect("schema");
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     conn.execute_batch(&data_support::ddl(&schema)).expect("helper DDL");
     let differences = compare(&read_shape(&conn).expect("read"), &wanted_shape(&schema).expect("wanted"));
     assert!(differences.is_empty(), "{}", differences.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"));

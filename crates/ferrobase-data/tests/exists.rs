@@ -63,7 +63,7 @@ fn notes() -> CollectionName {
 
 /// An in-memory database with the schema's tables, foreign keys off.
 fn open(schema: &Schema) -> Connection {
-    let conn = Connection::open_in_memory().unwrap();
+    let conn = ferrobase_data::connection::open_in_memory().unwrap();
     // The bundled SQLite turns foreign keys on by default.
     conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
     conn.execute_batch(&support::ddl(schema)).unwrap();
@@ -504,7 +504,7 @@ fn a_plain_pair_lets_the_exists_use_an_index_of_the_other_table() {
 fn a_nocase_column_still_compares_by_bytes_in_a_plain_pair() {
     let (schema, _) = fixture();
     // as in tests/database.rs: a table whose columns a migration declared NOCASE
-    let conn = Connection::open_in_memory().unwrap();
+    let conn = ferrobase_data::connection::open_in_memory().unwrap();
     conn.execute_batch(
         "CREATE TABLE t_members (id TEXT PRIMARY KEY, user TEXT COLLATE NOCASE, project TEXT, level INTEGER, score REAL, admin INTEGER, _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0) STRICT;
          CREATE TABLE t_notes (id TEXT PRIMARY KEY, owner TEXT COLLATE NOCASE, project TEXT, rank INTEGER, weight REAL, flag INTEGER, parent TEXT, _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0) STRICT;

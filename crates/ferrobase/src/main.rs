@@ -235,16 +235,20 @@ enum DataCommand {
         json: bool,
     },
     /// Check or make again the search indexes, for an operator who changed the database with another tool. Without
-    /// --check: makes each index again from its rows, in one transaction, and prints `reindexed <table>`. With
-    /// --check: writes nothing, prints `ok <table>` or `differs <table>`, and exits with 1 when an index differs
-    /// from its rows. Refused while a server holds the data directory.
+    /// --check: makes every object of each index again from the schema of the app (the index, its tables and its
+    /// triggers), fills it from the rows, and prints `reindexed <table>`. With --check: writes nothing, compares each
+    /// index with the schema and with its rows, and prints `ok <table>` or `differs <table>: <reasons>`. An index that
+    /// cannot be checked or made again prints `error <table>: <message>`, and the others go on. Exits with 1 when an
+    /// index differs or has an error. Refused while a server holds the data directory.
     Reindex {
+        #[arg(long)]
+        app: PathBuf,
         #[arg(long)]
         data: PathBuf,
         /// Only the index of this collection (for example `notes/notes`).
         #[arg(long)]
         collection: Option<String>,
-        /// Compare each index with its rows and change nothing.
+        /// Compare each index with the schema and with its rows, and change nothing.
         #[arg(long)]
         check: bool,
         /// Print one JSON document.
@@ -567,8 +571,8 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             MigrateCommand::Down { app, data, package, to, json } => migrate::down(&app, &data, &package, &to, json),
         },
         Command::Data { command: DataCommand::NewId { data, json } } => ferrobase::data_command::new_id(&data, json),
-        Command::Data { command: DataCommand::Reindex { data, collection, check, json } } => {
-            ferrobase::data_command::reindex(&data, collection.as_deref(), check, json)
+        Command::Data { command: DataCommand::Reindex { app, data, collection, check, json } } => {
+            ferrobase::data_command::reindex(&app, &data, collection.as_deref(), check, json).await
         }
         Command::Schema { command: SchemaCommand::Print { app, package, core, pretty } } => match (app, package) {
             (Some(app), Some(package)) if !core => migrate::print_schema(&app, &package, pretty).await,

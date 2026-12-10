@@ -68,7 +68,7 @@ fn core_files() -> Vec<MigrationFile> {
 
 /// The shape that the first `count` core migrations make, through the runner.
 fn shape_after(count: usize) -> Shape {
-    let mut conn = rusqlite::Connection::open_in_memory().expect("database");
+    let mut conn = ferrobase_data::connection::open_in_memory().expect("database");
     let first = PackageMigrations { package: PackageName::core(), files: core_files().into_iter().take(count).collect() };
     up(&mut conn, &[first]).expect("the core migrations run");
     read_shape(&conn).expect("shape")
@@ -116,7 +116,7 @@ async fn the_last_example_migration_is_what_the_generator_gives_from_the_files_b
         notes.files.iter().map(|file| file.name.as_str()).collect::<Vec<_>>(),
         ["0001_init.sql", "0002_seq.sql", "0003_authors.sql", "0004_search.sql"]
     );
-    let mut conn = rusqlite::Connection::open_in_memory().expect("database");
+    let mut conn = ferrobase_data::connection::open_in_memory().expect("database");
     let before = PackageMigrations { package: package.clone(), files: notes.files[..3].to_vec() };
     up(&mut conn, &[ferrobase::core_package::migrations(), before]).expect("the migrations run");
     let text = generated_from(&read_shape(&conn).expect("shape"), &schema, &package);

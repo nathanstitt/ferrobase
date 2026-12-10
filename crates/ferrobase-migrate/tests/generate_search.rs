@@ -71,7 +71,7 @@ fn generated(conn: &Connection, schema: &Schema, flags: &[&str]) -> Result<Optio
 
 /// A database at the wanted shape of `schema`, with the rows of `ROWS` in `table` when it is given.
 fn database(schema: &Schema, table: Option<&str>) -> Connection {
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON;").expect("pragmas");
     for name in schema.collections.keys() {
         for statement in ferrobase_migrate::create_statements(schema, &name.table()).expect("ddl") {

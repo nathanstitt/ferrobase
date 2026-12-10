@@ -25,7 +25,7 @@ fn index(analyzer: Analyzer) -> SearchIndex {
 /// An in-memory database with the `_doc` table `notes_notes` (and its `_seq` index) and no search object,
 /// then these statements.
 fn database_with(statements: &[String]) -> Connection {
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     let mut table = create_statements(&schema(Analyzer::Words), TABLE).expect("ddl");
     table.truncate(table.len() - canonical().len());
     for statement in table.iter().chain(statements) {

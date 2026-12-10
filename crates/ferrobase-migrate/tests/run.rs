@@ -60,7 +60,7 @@ fn notes_file() -> MigrationFile {
 }
 
 fn open() -> Connection {
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     conn.execute_batch("PRAGMA foreign_keys = ON").expect("on");
     conn
 }

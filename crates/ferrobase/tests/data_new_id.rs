@@ -13,7 +13,8 @@ fn text(path: &Path) -> &str {
 
 /// The id as the database holds it: the 8 bytes of `_meta('database_id')`, as 16 hex characters.
 fn stored_id(data: &Path) -> String {
-    let conn = rusqlite::Connection::open_with_flags(data.join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let conn =
+        ferrobase_data::connection::open_with_flags(data.join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
     let id: i64 = conn.query_row("SELECT value FROM _meta WHERE key = 'database_id'", [], |row| row.get(0)).unwrap();
     format!("{:016x}", u64::from_le_bytes(id.to_le_bytes()))
 }
@@ -65,7 +66,7 @@ fn the_connection_of_new_id_has_recursive_triggers_on() {
     let data = tempfile::tempdir().unwrap();
     drop(start_app(app.path(), data.path()));
     let file = data.path().join("db/data.sqlite");
-    rusqlite::Connection::open(&file)
+    ferrobase_data::connection::open(&file)
         .unwrap()
         .execute_batch(
             "CREATE TABLE probe (value INTEGER);
@@ -76,7 +77,7 @@ fn the_connection_of_new_id_has_recursive_triggers_on() {
         .unwrap();
     let output = ferrobase(&["data", "new-id", "--data", text(data.path())]).output().unwrap();
     assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
-    let conn = rusqlite::Connection::open(&file).unwrap();
+    let conn = ferrobase_data::connection::open(&file).unwrap();
     let values: Vec<i64> =
         conn.prepare("SELECT value FROM probe").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
     assert_eq!(values, [1], "one write of the id, with recursive triggers on");

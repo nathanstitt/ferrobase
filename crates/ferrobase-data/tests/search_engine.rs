@@ -57,6 +57,24 @@ const DROP: [&str; 4] = [
     r#"DROP TABLE "_notes_notes:fts";"#,
 ];
 
+/// The tables in which FTS5 keeps an index with external content.
+const SHADOW_TABLES: [&str; 4] = ["_notes_notes:fts_data", "_notes_notes:fts_idx", "_notes_notes:fts_docsize", "_notes_notes:fts_config"];
+
+/// `data reindex` removes a damaged index with these. FTS5 cannot open (and so cannot drop) its table without a
+/// config table that holds a version, so that table is made again first when it is missing.
+const RESET: [&str; 10] = [
+    r#"CREATE TABLE IF NOT EXISTS "_notes_notes:fts_config"(k PRIMARY KEY, v) WITHOUT ROWID;"#,
+    r#"INSERT OR IGNORE INTO "_notes_notes:fts_config"(k, v) VALUES ('version', 4);"#,
+    r#"DROP TRIGGER IF EXISTS "_notes_notes:fts_ai";"#,
+    r#"DROP TRIGGER IF EXISTS "_notes_notes:fts_ad";"#,
+    r#"DROP TRIGGER IF EXISTS "_notes_notes:fts_au";"#,
+    r#"DROP TABLE IF EXISTS "_notes_notes:fts";"#,
+    r#"DROP TABLE IF EXISTS "_notes_notes:fts_data";"#,
+    r#"DROP TABLE IF EXISTS "_notes_notes:fts_idx";"#,
+    r#"DROP TABLE IF EXISTS "_notes_notes:fts_docsize";"#,
+    r#"DROP TABLE IF EXISTS "_notes_notes:fts_config";"#,
+];
+
 #[test]
 fn the_objects_are_the_text_of_the_spec() {
     let names = engine().names(TABLE);
@@ -68,6 +86,8 @@ fn the_objects_are_the_text_of_the_spec() {
             fill: FILL.to_owned(),
             check: CHECK.to_owned(),
             drop: DROP.map(str::to_owned).to_vec(),
+            shadow_tables: SHADOW_TABLES.map(str::to_owned).to_vec(),
+            reset: RESET.map(str::to_owned).to_vec(),
         }
     );
     let cases = [
@@ -183,7 +203,7 @@ fn the_condition_and_the_snippet_are_the_text_of_the_spec() {
 
 /// An in-memory database with the table `notes_notes` in the layout with `_doc`, and its index.
 fn database(index: &SearchIndex) -> Connection {
-    let conn = Connection::open_in_memory().unwrap();
+    let conn = ferrobase_data::connection::open_in_memory().unwrap();
     conn.execute_batch(
         r#"PRAGMA recursive_triggers = ON;
         CREATE TABLE "notes_notes" ("id" TEXT NOT NULL UNIQUE, "body" TEXT, "title" TEXT,

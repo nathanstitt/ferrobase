@@ -111,7 +111,7 @@ fn by_hand(statement: &str) -> String {
 
 /// A database made by the hand-written DDL of `schema`, with foreign keys on.
 pub fn database(schema: &Schema) -> Connection {
-    let conn = Connection::open_in_memory().expect("open");
+    let conn = ferrobase_data::connection::open_in_memory().expect("open");
     conn.execute_batch("PRAGMA foreign_keys = ON").expect("on");
     for statement in statements(schema) {
         conn.execute_batch(&statement).unwrap_or_else(|e| panic!("{statement}: {e}"));

@@ -122,7 +122,7 @@ fn the_read_rule_hides_rows_and_the_filter_narrows_them() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     // Seeded through a second connection: Task 4 adds the write path.
-    let conn = rusqlite::Connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
+    let conn = ferrobase_data::connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
     for (id, title, private, owner) in [("1", "mine", 1, "alice"), ("2", "hers", 1, "bob"), ("3", "open", 0, "bob")] {
         conn.execute(
             "INSERT INTO notes_notes (id, title, private, owner) VALUES (?1, ?2, ?3, ?4)",
@@ -156,7 +156,7 @@ fn open_refuses_a_data_directory_whose_tombstone_table_has_the_old_shape() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     std::fs::create_dir_all(&data).unwrap();
-    let conn = rusqlite::Connection::open(data.join("data.sqlite")).unwrap();
+    let conn = ferrobase_data::connection::open(data.join("data.sqlite")).unwrap();
     conn.execute_batch(
         "CREATE TABLE _tombstones (
              collection TEXT NOT NULL, id TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL,
@@ -217,7 +217,7 @@ fn a_collection_with_no_read_rule_gives_no_rows() {
         &db,
         "CREATE TABLE secrets_secrets (id TEXT PRIMARY KEY, body TEXT NOT NULL, _version INTEGER NOT NULL DEFAULT 1, _seq INTEGER NOT NULL DEFAULT 0);",
     );
-    let conn = rusqlite::Connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
+    let conn = ferrobase_data::connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
     conn.execute("INSERT INTO secrets_secrets (id, body) VALUES (?1, 'x')", [test_id("1")]).unwrap();
     assert!(db.query(&alice(), &secrets, None).unwrap().rows.is_empty());
     let filter = Expr::Eq(Box::new(Expr::Field("id".into())), Box::new(Expr::Value(Scalar::Text(test_id("1")))));
@@ -1044,7 +1044,7 @@ fn a_json_field_takes_any_json_value_and_reads_back_equal() {
         assert_eq!(change["data"], Value::Json(json.clone()), "the change of {id}");
     }
     // Stored as compact JSON text.
-    let conn = rusqlite::Connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
+    let conn = ferrobase_data::connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
     let text: String = conn.query_row("SELECT data FROM app_items WHERE id = ?1", [test_id("j2")], |r| r.get(0)).unwrap();
     assert_eq!(text, r#"[1,[2,[3]],"four"]"#);
     let null: Option<String> = conn.query_row("SELECT data FROM app_items WHERE id = ?1", [test_id("j8")], |r| r.get(0)).unwrap();
@@ -1785,7 +1785,7 @@ fn a_cascaded_row_with_text_that_is_not_utf8_is_a_delete_with_its_id() {
     db.write(&alice(), vec![Op::Insert { collection: owners.clone(), row: values(&[("id", Value::Text(test_id("o1")))]) }]).unwrap();
     let note = values(&[("id", Value::Text(test_id("n1"))), ("owner", Value::Text(test_id("o1"))), ("body", Value::Text("x".into()))]);
     db.write(&alice(), vec![Op::Insert { collection: notes.clone(), row: note }]).unwrap();
-    let raw = rusqlite::Connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
+    let raw = ferrobase_data::connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
     raw.execute("UPDATE app_notes SET body = CAST(x'ff' AS TEXT) WHERE id = ?1", [test_id("n1")]).unwrap();
     drop(raw);
 
@@ -2279,7 +2279,7 @@ fn an_insert_with_an_id_that_is_no_ulid_is_refused() {
 fn an_update_of_a_row_is_not_checked_again() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    let conn = rusqlite::Connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
+    let conn = ferrobase_data::connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
     conn.execute("INSERT INTO notes_notes (id, title, private, owner) VALUES ('legacy', 'Old', 0, ?1)", [test_id("alice")]).unwrap();
     let set: Row = [("title".to_string(), Value::Text("New".into()))].into();
     db.write(&alice(), vec![Op::Update { collection: notes(), id: "legacy".into(), set }]).unwrap();
