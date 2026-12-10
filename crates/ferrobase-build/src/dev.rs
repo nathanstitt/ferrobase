@@ -183,8 +183,19 @@ struct Pending {
 }
 
 /// The web build of an app in dev mode: one dev engine, the plugin's shared state, and the React Compiler step.
+///
+/// Each call that runs the engine (`change`, `full_build`, `lazy`) runs in a task of its own that the caller only
+/// waits for. Rolldown runs the modules of a build in tasks of its own (`tokio::spawn`): a build that stops half way,
+/// because the future of its call was dropped (a page that went away), leaves those tasks running on a graph that the
+/// next build changes, and the engine panics or hangs. So a dropped call never stops a build; its results go to no
+/// caller.
 #[doc(hidden)]
 pub struct DevWeb {
+    core: Arc<Core>,
+}
+
+/// The engine and its state, which the task of each call shares.
+struct Core {
     engine: DevEngine,
     app: PathBuf,
     state: PluginState,
@@ -204,20 +215,27 @@ pub struct DevWeb {
     builds: Arc<std::sync::atomic::AtomicUsize>,
     /// Raised by each `change` and `full_build`: the source can differ from that of an earlier visit.
     generation: std::sync::atomic::AtomicU64,
-    /// For each route that a visit compiled and judged, by proxy id: what that visit gave.
-    judged: Mutex<std::collections::HashMap<String, Judged>>,
-}
-
-/// What a `lazy` call that waited for the rebuild gave for its route.
-struct Judged {
-    /// The generation of the source then (see `DevWeb::generation`).
-    generation: u64,
-    output: DevOutput,
-    warnings: Vec<Diagnostic>,
+    /// For each route that a visit compiled and judged with no error, by proxy id: the generation of the source then.
+    judged: Mutex<std::collections::HashMap<String, u64>>,
+    /// The output and the warnings of the last build of the engine that built (`take_task`). A repeat visit gives
+    /// these: a first visit of another route since its own first visit can have added files and stylesheets.
+    current: Mutex<Option<(DevOutput, Vec<Diagnostic>)>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The result of the task of a call; a panic of the task is a panic of the call, as it was before the task.
+async fn joined<T>(task: tokio::task::JoinHandle<T>) -> T {
+    match task.await {
+        Ok(value) => value,
+        // Nothing aborts the task, so only a panic (or the end of the runtime, which drops the caller too) ends it.
+        Err(error) => match error.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(error) => std::panic::panic_any(format!("the task of a dev build call ended: {error}")),
+        },
+    }
 }
 
 impl DevWeb {
@@ -230,6 +248,116 @@ impl DevWeb {
     /// of the route scan, of the tsconfig, of the env files and of the uniwind setup, as `build_web` gives them; and
     /// `BuildError::Bundler` when the engine cannot start.
     pub async fn start(app: &Path, options: DevOptions) -> Result<(DevWeb, Task), BuildError> {
+        let (core, task) = Core::start(app, options).await?;
+        Ok((DevWeb { core: Arc::new(core) }, task))
+    }
+
+    /// One task for `changes`. Waits until the task ended.
+    pub async fn change(&self, changes: &[FileChange]) -> Task {
+        let core = self.core.clone();
+        let changes = changes.to_vec();
+        joined(tokio::spawn(async move { core.change(&changes).await })).await
+    }
+
+    /// Reads the routes again and builds everything in the same engine.
+    ///
+    /// # Errors
+    ///
+    /// A route error of `scan_routes`, and `BuildError::Bundler` when the engine is closed.
+    pub async fn full_build(&self) -> Result<Task, BuildError> {
+        let core = self.core.clone();
+        joined(tokio::spawn(async move { core.full_build().await })).await
+    }
+
+    /// The lazy chunk of the proxy module `id` for the client `client`. Reads no file for an id that is no lazy route
+    /// of the build.
+    ///
+    /// The compile adds the route to the engine's graph and links nothing; the engine then rebuilds the app with the
+    /// route in it. This call waits for that build and judges it as a task: a missing export of the route is found
+    /// there (rule D35), and an error of that build is an error of the compile, and the route leaves the build again.
+    /// A route that an earlier call judged with no error, with no `change` or `full_build` since, gives the output and
+    /// the warnings of the last build that built and does not wait (ruling (b) of Task 2); the engine's rebuild still
+    /// runs.
+    ///
+    /// # Errors
+    ///
+    /// `LazyError::Unknown` for an id that `lazy_ids` does not hold; `LazyError::Failed` with the errors of the
+    /// compile (the plugin's first, as in a task) or of the build that follows it.
+    pub async fn lazy(&self, id: &str, client: &str) -> Result<LazyChunk, LazyError> {
+        if !self.lazy_ids().iter().any(|known| known == id) {
+            return Err(LazyError::Unknown);
+        }
+        let core = self.core.clone();
+        let (id, client) = (id.to_string(), client.to_string());
+        joined(tokio::spawn(async move { core.lazy(&id, &client).await })).await
+    }
+
+    /// The proxy ids that `lazy` accepts: one for each route file, sorted.
+    #[must_use]
+    pub fn lazy_ids(&self) -> Vec<String> {
+        self.core.lazy_ids()
+    }
+
+    /// Tells the engine that a page ran the patch or the lazy chunk `file`: its modules are then the page's, and a
+    /// later patch for the page carries them when they change.
+    pub async fn delivered(&self, file: &str) {
+        self.core.engine.notify_payload_delivered(file).await;
+    }
+
+    /// Registers the client `client`: the HMR stage of each later task gives it one update.
+    pub async fn register_client(&self, client: &str) {
+        self.core.engine.register_client(client.to_string()).await;
+    }
+
+    /// The count of the `lazy` calls that waited for the rebuild after their compile (for a test).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn lazy_waits(&self) -> usize {
+        self.core.waits.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The count of the builds of the engine that ended (for a test).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn builds_ended(&self) -> usize {
+        self.core.builds.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Waits until a lazy compile ended, also of a call whose future is dropped later (for a test). A compile that
+    /// ended before the wait began counts.
+    #[doc(hidden)]
+    pub async fn lazy_compile_ended(&self) {
+        self.core.compiled.notified().await;
+    }
+
+    /// The count of the parses of the importer search since the start (for the measurement test).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn importer_parses(&self) -> usize {
+        lock(&self.core.exports).parses
+    }
+
+    /// The count of the importers of the module `file` in the engine's graph (for the measurement test).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn importers_of(&self, file: &Path) -> usize {
+        self.core.engine.get_module_info(&file.to_string_lossy()).map_or(0, |info| info.importers.len())
+    }
+
+    /// Closes the engine. A call whose future was dropped still has its task; the close waits for its build.
+    ///
+    /// # Errors
+    ///
+    /// `BuildError::Bundler` when the plugins' `closeBundle` hook fails.
+    pub async fn close(self) -> Result<(), BuildError> {
+        let _turn = self.core.turn.lock().await;
+        self.core.engine.close().await.map_err(BuildError::Bundler)
+    }
+}
+
+impl Core {
+    /// The body of [`DevWeb::start`].
+    async fn start(app: &Path, options: DevOptions) -> Result<(Core, Task), BuildError> {
         let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
         let react_compiler = setting(&app, options.react_compiler)?;
         let cache = Cache::open(react_compiler, options.cache.as_deref(), &[], &app)?;
@@ -296,7 +424,7 @@ impl DevWeb {
             },
         )
         .map_err(BuildError::Bundler)?;
-        let dev = DevWeb {
+        let dev = Core {
             engine,
             app,
             state,
@@ -309,6 +437,7 @@ impl DevWeb {
             builds,
             generation: std::sync::atomic::AtomicU64::new(0),
             judged: Mutex::default(),
+            current: Mutex::default(),
         };
         dev.engine.run().await.map_err(BuildError::Bundler)?;
         dev.settle(None).await;
@@ -317,8 +446,8 @@ impl DevWeb {
         Ok((dev, task))
     }
 
-    /// One task for `changes`. Waits until the task ended.
-    pub async fn change(&self, changes: &[FileChange]) -> Task {
+    /// The body of [`DevWeb::change`].
+    async fn change(&self, changes: &[FileChange]) -> Task {
         let changed: FxIndexMap<PathBuf, WatcherChangeKind> = changes
             .iter()
             .map(|change| {
@@ -389,12 +518,8 @@ impl DevWeb {
         }
     }
 
-    /// Reads the routes again and builds everything in the same engine.
-    ///
-    /// # Errors
-    ///
-    /// A route error of `scan_routes`, and `BuildError::Bundler` when the engine is closed.
-    pub async fn full_build(&self) -> Result<Task, BuildError> {
+    /// The body of [`DevWeb::full_build`].
+    async fn full_build(&self) -> Result<Task, BuildError> {
         let scan = scan_routes(&self.app)?;
         let _turn = self.turn.lock().await;
         self.begin().await;
@@ -408,23 +533,8 @@ impl DevWeb {
         Ok(task)
     }
 
-    /// The lazy chunk of the proxy module `id` for the client `client`. Reads no file for an id that is no lazy route
-    /// of the build.
-    ///
-    /// The compile adds the route to the engine's graph and links nothing; the engine then rebuilds the app with the
-    /// route in it. This call waits for that build and judges it as a task: a missing export of the route is found
-    /// there (rule D35), and an error of that build is an error of the compile. A route that an earlier call judged,
-    /// with no `change` or `full_build` since, gives the output and the warnings of that call and does not wait (ruling
-    /// (b) of Task 2); the engine's rebuild still runs.
-    ///
-    /// # Errors
-    ///
-    /// `LazyError::Unknown` for an id that `lazy_ids` does not hold; `LazyError::Failed` with the errors of the
-    /// compile (the plugin's first, as in a task) or of the build that follows it.
-    pub async fn lazy(&self, id: &str, client: &str) -> Result<LazyChunk, LazyError> {
-        if !self.lazy_ids().iter().any(|known| known == id) {
-            return Err(LazyError::Unknown);
-        }
+    /// The body of [`DevWeb::lazy`], for an id that `lazy_ids` holds.
+    async fn lazy(&self, id: &str, client: &str) -> Result<LazyChunk, LazyError> {
         let _turn = self.turn.lock().await;
         self.begin().await;
         let compiled = match self.engine.compile_lazy_entry(id.to_string(), client.to_string()).await {
@@ -444,12 +554,11 @@ impl DevWeb {
         let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
         // Ruling (b) of Task 2: a route that a visit judged, with no change since, has the same diagnostics. The call
         // does not wait for the rebuild that the engine queued after the compile; the rebuild still runs, and the next
-        // call waits for it and drops its results (`begin`).
-        let known = lock(&self.judged)
-            .get(id)
-            .filter(|judged| judged.generation == generation)
-            .map(|judged| (judged.output.clone(), judged.warnings.clone()));
-        if let Some((output, warnings)) = known {
+        // call waits for it (`begin`). The route is in the last build that built, and the queued rebuild has the same
+        // graph, so the call gives that build's output: a first visit of another route can have changed it since.
+        let judged = lock(&self.judged).get(id) == Some(&generation);
+        let current = if judged { lock(&self.current).clone() } else { None };
+        if let Some((output, warnings)) = current {
             return Ok(LazyChunk {
                 file: compiled.filename,
                 code: compiled.code,
@@ -460,15 +569,22 @@ impl DevWeb {
             });
         }
         self.waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // When the build with the route fails, the route leaves the build again (`drop_route`), as after a failed
+        // compile: else each later build would hold it and fail with its error, and no other route could open. No page
+        // holds it: the page that asked gets no chunk.
         if let Err(error) = self.engine.ensure_latest_bundle_output().await {
-            self.settle(None).await;
+            let _ = self.take_task();
+            self.drop_route(id).await;
             return Err(LazyError::Failed(error.into_vec().iter().map(|d| Diagnostic::from_rolldown(d, &self.app)).collect()));
         }
         self.settle(None).await;
         let task = self.take_task();
+        if task.build.is_err() {
+            self.drop_route(id).await;
+        }
         match task.build {
             Ok(output) => {
-                lock(&self.judged).insert(id.to_string(), Judged { generation, output: output.clone(), warnings: task.warnings.clone() });
+                lock(&self.judged).insert(id.to_string(), generation);
                 Ok(LazyChunk {
                     file: compiled.filename,
                     code: compiled.code,
@@ -482,65 +598,25 @@ impl DevWeb {
         }
     }
 
-    /// The proxy ids that `lazy` accepts: one for each route file, sorted.
-    #[must_use]
-    pub fn lazy_ids(&self) -> Vec<String> {
+    /// Takes the route of the proxy `id` out of the build again, after the build with it failed. The failure can be a
+    /// rule of ours (a missing export of app code, rule D35) on a build that Rolldown passed: then the module table
+    /// holds the route, and an incremental build keeps each module of the table, also one that is no longer reached
+    /// (a task that names the proxy as changed loads the proxy again as the stub, and the next build still fails with
+    /// the route's error). So the proxy is marked as not asked for, and one full build reads the graph again from the
+    /// entry, with no route that no page asked for. Its results belong to no caller.
+    async fn drop_route(&self, id: &str) {
+        self.settle(Some(id)).await;
+        // A closed engine runs nothing; the next call gives the error.
+        if self.engine.trigger_full_build().is_ok() {
+            let _ = self.engine.wait_for_ongoing_bundle().await;
+        }
+        self.settle(None).await;
+        let _ = self.take_task();
+    }
+
+    /// The body of [`DevWeb::lazy_ids`].
+    fn lazy_ids(&self) -> Vec<String> {
         lock(&self.state.routes).files.iter().map(|file| format!("{}{LAZY_PROXY_QUERY}", self.app.join(file).display())).collect()
-    }
-
-    /// Tells the engine that a page ran the patch or the lazy chunk `file`: its modules are then the page's, and a
-    /// later patch for the page carries them when they change.
-    pub async fn delivered(&self, file: &str) {
-        self.engine.notify_payload_delivered(file).await;
-    }
-
-    /// Registers the client `client`: the HMR stage of each later task gives it one update.
-    pub async fn register_client(&self, client: &str) {
-        self.engine.register_client(client.to_string()).await;
-    }
-
-    /// The count of the `lazy` calls that waited for the rebuild after their compile (for a test).
-    #[doc(hidden)]
-    #[must_use]
-    pub fn lazy_waits(&self) -> usize {
-        self.waits.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    /// The count of the builds of the engine that ended (for a test).
-    #[doc(hidden)]
-    #[must_use]
-    pub fn builds_ended(&self) -> usize {
-        self.builds.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    /// Waits until a lazy compile ended, also of a call whose future is dropped later (for a test). A compile that
-    /// ended before the wait began counts.
-    #[doc(hidden)]
-    pub async fn lazy_compile_ended(&self) {
-        self.compiled.notified().await;
-    }
-
-    /// The count of the parses of the importer search since the start (for the measurement test).
-    #[doc(hidden)]
-    #[must_use]
-    pub fn importer_parses(&self) -> usize {
-        lock(&self.exports).parses
-    }
-
-    /// The count of the importers of the module `file` in the engine's graph (for the measurement test).
-    #[doc(hidden)]
-    #[must_use]
-    pub fn importers_of(&self, file: &Path) -> usize {
-        self.engine.get_module_info(&file.to_string_lossy()).map_or(0, |info| info.importers.len())
-    }
-
-    /// Closes the engine.
-    ///
-    /// # Errors
-    ///
-    /// `BuildError::Bundler` when the plugins' `closeBundle` hook fails.
-    pub async fn close(self) -> Result<(), BuildError> {
-        self.engine.close().await.map_err(BuildError::Bundler)
     }
 
     /// What the last task gave: the callbacks' results, the plugin's findings and the React Compiler tally, each taken.
@@ -608,6 +684,7 @@ impl DevWeb {
                     return Task { build: Err(dedup(errors)), updates, warnings, react_compiler, transformed };
                 }
                 let output = self.output(&assets);
+                *lock(&self.current) = Some((output.clone(), warnings.clone()));
                 Task { build: Ok(output), updates, warnings, react_compiler, transformed }
             }
             Some(Err(error)) => {

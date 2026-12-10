@@ -41,16 +41,32 @@ const PAGE: &str = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><meta nam
     const client = crypto.randomUUID();
     const waiting = [];
     const socket = new WebSocket(`ws://${location.host}/__ferrobase/dev/ws`);
-    const send = (frame) => (socket.readyState === 1 ? socket.send(JSON.stringify(frame)) : waiting.push(frame));
+    // The server acknowledges the hello and each delivered report after it handled them. `settled()` resolves when the
+    // server handled all that the page sent: a test waits for it before it changes a file.
+    let helloHandled;
+    const hello = new Promise((resolve) => (helloHandled = resolve));
+    let unacknowledged = 0;
+    const idle = [];
+    const send = (frame) => {
+        if (frame.t === 'delivered') unacknowledged++;
+        if (socket.readyState === 1) socket.send(JSON.stringify(frame));
+        else waiting.push(frame);
+    };
+    const settled = async () => {
+        await hello;
+        if (unacknowledged > 0) await new Promise((resolve) => idle.push(resolve));
+    };
     socket.onopen = () => {
         socket.send(JSON.stringify({ t: 'hello', client }));
         for (const frame of waiting.splice(0)) socket.send(JSON.stringify(frame));
     };
-    const dev = { client, build: 1, send };
+    const dev = { client, build: 1, send, settled };
     globalThis.__ferrobase_dev__ = dev;
     let applying = Promise.resolve();
     socket.onmessage = (event) => {
         const frame = JSON.parse(event.data);
+        if (frame.t === 'ack' && frame.of === 'hello') helloHandled();
+        if (frame.t === 'ack' && frame.of === 'delivered' && --unacknowledged === 0) for (const resolve of idle.splice(0)) resolve();
         if (frame.t !== 'update' || !frame.js) return;
         applying = applying.then(async () => {
             const result = await globalThis.__rolldown_runtime__.applyUpdate(frame.js);
@@ -225,8 +241,8 @@ async fn socket(State(spike): State<Arc<Spike>>, upgrade: WebSocketUpgrade) -> R
     upgrade.on_upgrade(move |socket| serve_socket(spike, socket))
 }
 
-/// The frames of one page: `hello` registers its client, `delivered` reports a payload that it ran; the updates of
-/// its client go out.
+/// The frames of one page: `hello` registers its client, `delivered` reports a payload that it ran; each is
+/// acknowledged (`{"t":"ack","of":…}`) after it was handled. The updates of its client go out.
 async fn serve_socket(spike: Arc<Spike>, mut socket: WebSocket) {
     let (sender, mut outgoing) = mpsc::unbounded_channel::<String>();
     loop {
@@ -240,13 +256,21 @@ async fn serve_socket(spike: Arc<Spike>, mut socket: WebSocket) {
             incoming = socket.recv() => {
                 let Some(Ok(Message::Text(text))) = incoming else { return };
                 let Ok(frame) = serde_json::from_str::<serde_json::Value>(&text) else { return };
-                match (frame["t"].as_str(), frame["client"].as_str(), frame["file"].as_str()) {
+                let handled = match (frame["t"].as_str(), frame["client"].as_str(), frame["file"].as_str()) {
                     (Some("hello"), Some(client), _) => {
                         spike.dev.register_client(client).await;
                         lock(&spike.sockets).insert(client.to_string(), sender.clone());
+                        "hello"
                     }
-                    (Some("delivered"), _, Some(file)) => spike.dev.delivered(file).await,
-                    _ => {}
+                    (Some("delivered"), _, Some(file)) => {
+                        spike.dev.delivered(file).await;
+                        "delivered"
+                    }
+                    _ => continue,
+                };
+                let ack = serde_json::json!({ "t": "ack", "of": handled }).to_string();
+                if socket.send(Message::Text(ack.into())).await.is_err() {
+                    return;
                 }
             }
         }

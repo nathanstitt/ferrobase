@@ -570,8 +570,8 @@ async fn u4_a_name_missing_behind_export_star_is_an_error_at_the_importer() {
 }
 
 /// Starts the dev build of an app whose home page uses `nope` of `lib/x.ts`, which `lib/y.ts` does not export, and
-/// registers the client `c1`, which opens the home page. The lazy compile fails with the error in `lib/x.ts`, and the
-/// next task too: the route is in the graph now.
+/// registers the client `c1`, which opens the home page. The lazy compile fails with the error in `lib/x.ts`. The route
+/// then leaves the build (fix round 3, item 2): the next task builds.
 async fn with_a_missing_export(app: &App) -> DevWeb {
     with_modules(
         app,
@@ -585,7 +585,8 @@ async fn with_a_missing_export(app: &App) -> DevWeb {
     let errors = failed(dev.lazy(&id_of(app, "app/index.tsx"), "c1").await);
     assert_eq!(errors.iter().map(|e| e.file.as_deref()).collect::<Vec<_>>(), [Some("lib/x.ts")]);
     let task = dev.change(&[update(app.root.join("app/_layout.tsx"))]).await;
-    assert_eq!(self::errors(&task).iter().map(|e| e.file.as_deref()).collect::<Vec<_>>(), [Some("lib/x.ts")]);
+    assert!(task.transformed.iter().all(|m| !m.contains("lib/x.ts")), "{:#?}", task.transformed);
+    output(&task);
     dev
 }
 
@@ -1109,17 +1110,18 @@ async fn u3_a_runtime_helper_in_a_failed_batch_then_its_fix_builds() {
     .await;
 }
 
-/// A repeat visit returns while the engine's rebuild runs (ruling (b)); the marks of what that rebuild loads are cleared
-/// only after it ended, by the next call. Each later task and visit builds in the debug profile.
+/// A repeat visit does not wait for the engine's rebuild (ruling (b)); the marks of what that rebuild loads are cleared
+/// only after it ended, by the next call. Each later task and visit builds in the debug profile. (The call runs in a
+/// task of its own since fix round 3, so the rebuild can end before the caller resumes: the count of waits, not the
+/// count of builds, shows that the call did not wait.)
 #[tokio::test]
 async fn u3_the_rebuild_after_a_visit_that_did_not_wait_leaves_no_mark() {
     let app = App::new();
     let (dev, _) = start(&app).await;
     let id = id_of(&app, "app/notes/[id].tsx");
     chunk(dev.lazy(&id, "c1").await);
-    let ended = dev.builds_ended();
     chunk(dev.lazy(&id, "c2").await);
-    assert_eq!(dev.builds_ended(), ended, "the call returned while the rebuild ran");
+    assert_eq!(dev.lazy_waits(), 1, "the repeat visit did not wait for the rebuild");
     for marker in ["U3_FIRST", "U3_SECOND"] {
         let note = app.write("app/notes/[id].tsx", original("app/notes/[id].tsx").replace("MARKER_NOTE_PAGE", marker));
         output(&dev.change(&[update(note)]).await);
@@ -1140,8 +1142,9 @@ async fn u3_a_repeat_visit_of_an_unchanged_route_does_not_wait_for_the_rebuild()
     // A second page (another client) opens the same route: it gets the chunk and the build's facts of the first visit.
     let ended = dev.builds_ended();
     let second = chunk(dev.lazy(&id, "c2").await);
+    // The count of waits shows that the call did not wait. (Since fix round 3 the call runs in a task of its own, so the
+    // rebuild can end before the caller resumes; the count of builds is no proof of that.)
     assert_eq!(dev.lazy_waits(), 1, "a repeat visit of an unchanged route does not wait");
-    assert_eq!(dev.builds_ended(), ended, "the call returned before the rebuild that the compile queued ended");
     assert!(second.code.contains("MARKER_NOTE_PAGE"), "{}", second.code);
     assert_eq!(second.output.files.keys().collect::<Vec<_>>(), first.output.files.keys().collect::<Vec<_>>());
     assert_eq!(second.warnings, first.warnings);
@@ -1154,6 +1157,111 @@ async fn u3_a_repeat_visit_of_an_unchanged_route_does_not_wait_for_the_rebuild()
     let third = chunk(dev.lazy(&id, "c3").await);
     assert_eq!(dev.lazy_waits(), 2, "a visit after a change waits");
     assert!(third.code.contains("U3_REVISITED"), "{}", third.code);
+    dev.close().await.unwrap();
+}
+
+/// Fix round 3, item 1: a repeat visit gives the output of the build as it is now, not the output of its first visit.
+/// A first visit of another route between the two adds that route's stylesheet and files.
+#[tokio::test]
+async fn u3_a_repeat_visit_after_a_first_visit_of_another_route_has_the_current_output() {
+    let app = App::new();
+    let css = app.write("app/(info)/about.css", ".about { color: red }\n");
+    app.write("app/(info)/about.tsx", format!("import './about.css'\n{}", app.read("app/(info)/about.tsx")));
+    let (dev, _) = start(&app).await;
+    let note = id_of(&app, "app/notes/[id].tsx");
+    let first = chunk(dev.lazy(&note, "c1").await);
+    assert!(!first.output.css_files.contains(&css), "{:?}", first.output.css_files);
+    let about = chunk(dev.lazy(&id_of(&app, "app/(info)/about.tsx"), "c1").await);
+    assert!(about.output.css_files.contains(&css), "{:?}", about.output.css_files);
+    let again = chunk(dev.lazy(&note, "c2").await);
+    assert_eq!(dev.lazy_waits(), 2, "the repeat visit does not wait (ruling (b))");
+    assert!(again.output.css_files.contains(&css), "the repeat visit lost the stylesheet of about: {:?}", again.output.css_files);
+    assert_eq!(again.output.files.keys().collect::<Vec<_>>(), about.output.files.keys().collect::<Vec<_>>());
+    dev.close().await.unwrap();
+}
+
+/// Fix round 3, item 2: a route whose compile passes but whose rebuild fails (a missing export of app code) does not
+/// stay in the build: a first visit of another route opens, and the route opens after its fix.
+#[tokio::test]
+async fn u3_a_route_whose_rebuild_fails_blocks_no_other_route_and_opens_after_its_fix() {
+    let app = App::new();
+    let about_text = app.read("app/(info)/about.tsx");
+    app.write("app/(info)/about.tsx", format!("import {{ nope }} from '../../lib/shared'\nexport const n = nope\n{about_text}"));
+    let (dev, _) = start(&app).await;
+    let note = id_of(&app, "app/notes/[id].tsx");
+    let about = id_of(&app, "app/(info)/about.tsx");
+    chunk(dev.lazy(&note, "c1").await);
+    let errors = failed(dev.lazy(&about, "c1").await);
+    assert!(errors.iter().any(|e| e.code == "missing_export" && e.file.as_deref() == Some("app/(info)/about.tsx")), "{errors:#?}");
+    chunk(dev.lazy(&note, "c2").await);
+    let index = chunk(dev.lazy(&id_of(&app, "app/notes/index.tsx"), "c3").await);
+    assert!(index.warnings.iter().all(|w| w.code != "missing_export"), "{:#?}", index.warnings);
+    let fixed = app.write("app/(info)/about.tsx", about_text);
+    output(&dev.change(&[update(fixed)]).await);
+    assert!(chunk(dev.lazy(&about, "c4").await).code.contains("MARKER_ABOUT_PAGE"));
+    dev.close().await.unwrap();
+}
+
+/// The bound of a test that would hang (as `HANG_GUARD` of `ferrobase_sync::test_support`): a failure, not a wait.
+const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Fix round 3, item 3: a `lazy` call whose future is dropped while its compile runs (a page that went away) does not
+/// cancel the compile half way: the next change and the next visits build. The 1 ms time-out only drops the future.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn u3_a_lazy_call_dropped_while_its_compile_runs_leaves_a_working_engine() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    let note = id_of(&app, "app/notes/[id].tsx");
+    let dropped = tokio::time::timeout(std::time::Duration::from_millis(1), dev.lazy(&note, "c1")).await.is_err();
+    assert!(dropped, "the call ended before it was dropped: the test did not drop a running compile");
+    let after = tokio::time::timeout(HANG_GUARD, async {
+        let index = app.write("app/index.tsx", home_page(&app, "U3_AFTER_CANCEL"));
+        let task = dev.change(&[update(index)]).await;
+        let again = dev.lazy(&note, "c1").await;
+        let about = dev.lazy(&id_of(&app, "app/(info)/about.tsx"), "c1").await;
+        (task, again, about)
+    })
+    .await;
+    let (task, again, about) = after.expect("the engine hangs after the dropped call");
+    assert!(text(output(&task), "assets/entry.js").contains("requestLazy("));
+    assert!(chunk(again).code.contains("MARKER_NOTE_PAGE"));
+    assert!(chunk(about).code.contains("MARKER_ABOUT_PAGE"));
+    dev.close().await.unwrap();
+}
+
+/// Copies the directory `from` to `to` (real files, no links).
+fn copy_dir(from: &Path, to: &Path) {
+    for entry in walkdir::WalkDir::new(from).follow_links(true).into_iter().map(Result::unwrap) {
+        let target = to.join(entry.path().strip_prefix(from).unwrap());
+        if entry.file_type().is_dir() {
+            std::fs::create_dir_all(&target).unwrap();
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+/// Fix round 3, item 4: with no `react-refresh` in the app, the preamble takes the one beside `react-native` itself,
+/// not the one beside `react-native-web` (the bundler's alias of `react-native` on the web).
+#[tokio::test]
+async fn u2_the_refresh_runtime_beside_react_native_is_found_without_the_alias() {
+    let app = App::new().with_thirdparty();
+    let modules = app.root.join("node_modules");
+    std::fs::remove_file(modules.join("react-refresh")).unwrap();
+    std::fs::remove_file(modules.join("react-native")).unwrap();
+    let example = repo().join("example/node_modules");
+    let native = modules.join("react-native");
+    std::fs::create_dir_all(&native).unwrap();
+    std::fs::copy(example.join("react-native/package.json"), native.join("package.json")).unwrap();
+    copy_dir(&example.join("react-refresh"), &native.join("node_modules/react-refresh"));
+    let (dev, first) = DevWeb::start(&app.root, DevOptions { fast_refresh: true, ..Default::default() }).await.unwrap();
+    let entry = text(output(&first), "assets/entry.js");
+    let registrations: Vec<&str> =
+        entry.lines().filter(|line| line.contains("registerModule(") && line.contains("react-refresh")).collect();
+    assert!(
+        registrations.iter().any(|line| line.contains("\"node_modules/react-native/node_modules/react-refresh/runtime.js\"")),
+        "{registrations:#?}"
+    );
     dev.close().await.unwrap();
 }
 

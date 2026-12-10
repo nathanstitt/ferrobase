@@ -16,6 +16,9 @@ declare global {
         __stay?: number
         __hookInjected?: boolean
         __rolldown_runtime__: { refresh: { _getMountedRootCount(): number } }
+        /** The shell of the scratch server: `settled()` resolves when the server handled all that the page sent. */
+        __ferrobase_dev__: { settled(): Promise<void> }
+        __applied?: Promise<unknown>
     }
 }
 
@@ -59,7 +62,6 @@ async function stop({ server, work }: Server) {
 }
 
 test('u1 a changed component keeps its state', async ({ page }) => {
-    test.setTimeout(300_000)
     const server = await start(base + 9)
     try {
         await page.goto(server.url)
@@ -67,19 +69,19 @@ test('u1 a changed component keeps its state', async ({ page }) => {
         await expect(count).toHaveText('count:0')
         for (let i = 0; i < 3; i++) await page.getByTestId('inc').click()
         await expect(count).toHaveText('count:3')
+        // The server handled the page's hello and the report of each chunk that it ran: the engine knows that the page
+        // holds Counter, so the change gives the page a patch.
+        await page.evaluate(() => window.__ferrobase_dev__.settled())
+        // The listener is in the page before the file changes.
         await page.evaluate(() => {
             window.__stay = 1
+            window.__applied = new Promise((resolve) =>
+                window.addEventListener('ferrobase:dev', (event) => resolve((event as CustomEvent).detail), { once: true }),
+            )
         })
-        // The wait is made before the file changes.
-        const applied = page.evaluate(
-            () =>
-                new Promise((resolve) =>
-                    window.addEventListener('ferrobase:dev', (event) => resolve((event as CustomEvent).detail), { once: true }),
-                ),
-        )
         const counter = join(server.app, 'app/Counter.tsx')
         writeFileSync(counter, readFileSync(counter, 'utf8').replace('count:', 'clicks:'))
-        expect(await applied).toEqual({ build: 2, result: 'refresh' })
+        expect(await page.evaluate(() => window.__applied)).toEqual({ build: 2, result: 'refresh' })
         await expect(count).toHaveText('clicks:3')
         expect(await page.evaluate(() => window.__stay)).toBe(1)
     } finally {
@@ -88,7 +90,6 @@ test('u1 a changed component keeps its state', async ({ page }) => {
 })
 
 test('u2 the hook exists before react-dom starts', async ({ page }) => {
-    test.setTimeout(300_000)
     const server = await start(base + 10)
     try {
         await page.goto(server.url)

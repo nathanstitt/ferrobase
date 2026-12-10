@@ -183,13 +183,23 @@ impl OneEntryPlugin {
         if let Ok(resolved) = ctx.resolve(args.specifier, Some(&from_app), Some(options())).await? {
             return Ok(Some(with_facts(&resolved, resolved.id.to_string())));
         }
-        if let Ok(native) = ctx.resolve("react-native/package.json", Some(&from_app), Some(options())).await?
-            && let Ok(resolved) = ctx.resolve(args.specifier, Some(native.id.as_str()), Some(options())).await?
+        // Not through `ctx.resolve`: the web build aliases `react-native` to `react-native-web`.
+        if let Some(native) = react_native_package(&self.app)
+            && let Ok(resolved) = ctx.resolve(args.specifier, Some(&native.display().to_string()), Some(options())).await?
         {
             return Ok(Some(with_facts(&resolved, resolved.id.to_string())));
         }
         anyhow::bail!("Fast Refresh needs the package react-refresh; the app has none, and react-native has none")
     }
+}
+
+/// The real path of `react-native/package.json` as Node finds it from `app` (the nearest `node_modules` up the tree),
+/// with no alias.
+fn react_native_package(app: &Path) -> Option<PathBuf> {
+    app.ancestors()
+        .map(|dir| dir.join("node_modules/react-native/package.json"))
+        .find(|file| file.is_file())
+        .and_then(|file| file.canonicalize().ok())
 }
 
 /// What each import of each module resolved to: importer id, then the specifier as written, then the module id.
