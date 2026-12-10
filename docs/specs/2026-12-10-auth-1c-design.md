@@ -65,7 +65,7 @@ Part 1c builds APIs only: HTTP routes below `/api/auth/`, CLI commands and serve
 
 ### 5.1 The `users` collection
 
-`users` stays the one core collection of persons (D3). A core migration (`0004_users_auth.sql`, generated) adds the columns.
+`users` stays the one core collection of persons (D3). A core migration (`0004_users_auth.sql`) adds the columns. The generator writes it: it is the last core migration, and the test `crates/ferrobase/tests/core.rs` requires the last core migration to equal the generator's output (it is written with `FERROBASE_BLESS=1`).
 
 | Field | Type | Read | Notes |
 |---|---|---|---|
@@ -79,15 +79,16 @@ Part 1c builds APIs only: HTTP routes below `/api/auth/`, CLI commands and serve
 | `superuser` | bool, default false | the user, or a manager | |
 
 - The row read rule is true for each authenticated caller. The create, update and delete rules are missing, so no client can write `users` (as in part 1b).
-- "The user, or a manager" is the field read rule `or(eq(u.id, user.id), inList(user.role, <auth.managerRoles>))`. The server fills the list from the app setting when it compiles the core schema. An empty list makes the second part false.
-- The builder exports `defineCore({ managerRoles })`. The handle `core.users` stays, for `exists` in an app rule. The compiled core schema is in the schema version, so a change of `auth.managerRoles` gives new sessions.
+- "The user, or a manager" is the field read rule `or(eq(u.id, user.id), inList(user.role, <auth.managerRoles>))`. An empty list makes the second part false.
+- **How the list gets in.** The server embeds the compiled core schema (`crates/ferrobase/core/schema.compiled.json`) and cannot run the schema builder at start. So `core/schema.ts` writes the rule with one marker value, `inList(user.role, ['$managerRoles'])`, and the compiled file holds `{"_in": ["$managerRoles"]}`. At start, Rust replaces the marker in the JSON by the roles of `auth.managerRoles`, before it validates the schema. `$managerRoles` cannot be a role (a role matches `[a-z][a-z0-9_]*`). A compiled core schema with no marker, or with the marker in another place, stops the start.
+- The handle `core.users` stays, for `exists` in an app rule. There is one core definition and no builder function with options. The core schema after the replacement is in the schema version, so a change of `auth.managerRoles` gives new sessions.
 - A superuser whose role is not a manager role reads the private fields of other users through route R39, not through the collection.
 - No field of `users` has a unique index: a field with a read rule cannot be in one (part 1b). The unique indexes are in `_credentials`.
 - Each write to `users` is a system write (section 5.4).
 
 ### 5.2 Private tables
 
-A hand-written core migration (`0005_auth_tables.sql`) makes these tables. Each name starts with `_`, so the table is not a collection, the shape reader skips it and the change capture ignores it (as `_writes`, part 2a). Each table is `STRICT`. Times are milliseconds. "Cascade" means `REFERENCES users(id) ON DELETE CASCADE`.
+The auth crate makes these tables at each start, after the migrations, with `CREATE TABLE IF NOT EXISTS` (`ferrobase_auth::schema::install`), as `Database::open` makes `_writes` and `_tombstones` (part 2a). They are not in a core migration: a migration by hand cannot be the last core migration (the test of `core.rs`), and the product is not live, so there is no older shape to upgrade. `install` also makes the triggers of section 6 and of section 5.5; a table rebuild of `users` by a later migration drops triggers, and the next `install` makes them again. Each name starts with `_`, so the table is not a collection, the shape reader skips it and the change capture ignores it (as `_writes`, part 2a). Each table is `STRICT`. Times are milliseconds. "Cascade" means `REFERENCES users(id) ON DELETE CASCADE`.
 
 | Table | Columns | Keys and indexes |
 |---|---|---|
@@ -127,10 +128,21 @@ Part 2a left this to 1c (its section 14). `Database::system_write(ops, also)` ru
 - `also` is a closure. It runs SQL on private tables inside the same transaction, so a user change, its credential change and its audit event commit together or not at all.
 - No client frame and no HTTP body reaches this function without a check of the actor (section 6).
 
+### 5.5 What server code cannot write (ruling R-c)
+
+Sub-project 3 gives package server code raw SQL on the writer. That code is full trust for the app's data, but it must not make a superuser, enable a user or move an account to another mailbox by accident or through an injection. So the writer connection has guards that hold outside an **auth scope**: a flag of the connection that only `system_write` calls of the auth crate set, for the time of their transaction.
+
+- An SQLite authorizer on the writer denies, outside the auth scope: an `UPDATE` of `users.superuser`, `users.disabled` or `users.email`; and each read or write of a private auth table of section 5.2. The reader connections that server code gets deny each read of a private auth table.
+- An insert has no column list for the authorizer. A trigger, `BEFORE INSERT ON users`, aborts with `auth_column` when the new row has `superuser` true, `disabled` true or an `email`, and the SQL function `ferrobase_auth_scope()` (a function of the connection) gives 0.
+- A delete of a `users` row by server code is allowed. The last-superuser trigger (section 6) and the reaction to the commit (section 9.4) apply to it.
+- Server code that needs such a change calls the functions of the auth crate (sub-project 3 gives them to JS).
+- A refused statement fails with a storage error whose message names the column or the table, and no value.
+
 ## 6. Who manages users
 
 - A superuser can do each user operation on each user (D3). This includes another superuser: a superuser can demote, disable or delete another superuser, and can take the flag away.
-- **The guard:** the last superuser who is not disabled cannot lose the flag, cannot be disabled and cannot be deleted (`last_superuser`). The check is in the transaction of the write, on each path: a route, the control socket and the CLI. Without it, nobody is left to recover the server.
+- **The guard:** the last superuser who is not disabled cannot lose the flag, cannot be disabled and cannot be deleted (`last_superuser`). Without it, nobody is left to recover the server.
+- **The guard is two SQLite triggers on `users`** (ruling R-c), so it holds on each path: a route, the control socket, the CLI, raw SQL of server code, and a cascade. `BEFORE UPDATE OF superuser, disabled` and `BEFORE DELETE` abort with the text `last_superuser` when the old row is an enabled superuser, the change removes that, and no other row has `superuser` true and `disabled` false. The auth functions map the abort to the code `last_superuser`. `install` (section 5.2) makes the triggers at each start.
 - An app setting, `auth.roles`, lists the roles of the app from the highest to the lowest. `auth.managerRoles` names the roles that manage users. The default of each is such that only a superuser manages users.
 - A manager who is not a superuser can act on a target only when the target is not a superuser and the target's role is strictly below the manager's role in `auth.roles`. The manager can give only a role strictly below the own role. A role that is not in `auth.roles` is below each listed role; a manager whose role is not in the list can act on nobody.
 - For TinyCld: `roles: ["owner", "admin", "member", "guest"]`, `managerRoles: ["owner", "admin"]`, `firstRole: "owner"`. An admin can change a member and a guest, and cannot change an admin or an owner. An owner can change an admin, and cannot change or make an owner: that needs a superuser.
@@ -199,6 +211,8 @@ ended (the row stays 30 days, then the trim deletes it)
 
 1c takes the next protocol version after the lanes that are merged when 1c merges. `PROTOCOL_VERSION` and `MIN_PROTOCOL_VERSION` both get that number: the server serves that version only (Q12). No released client exists.
 
+Ruling R-a (2026-12-10): "the next version" is the one version that is not released. 1c shares protocol 6, and the next schema `formatVersion` (5), with the other lanes that are not merged: no release speaks 6. The 1c branch writes 6 and 5. At the merge the numbers of `main` are read again, and the bump of the lane that merged first wins.
+
 ### 9.2 Changes to the frames
 
 | Frame | Change |
@@ -210,13 +224,13 @@ ended (the row stays 30 days, then the trim deletes it)
 | `error` | New codes, below |
 
 ```json
-{"t":"hello","protocol":7,"token":"eyJhbGciOiJFZERTQSIsInR5cCI6ImF0K2p3dCIsImtpZCI6Ims3ZjJxMWE5In0.…","resume":"9f2c41d07a6be3184c55e0a2d7f1b936"}
-{"t":"ready","protocol":7,"seq":57,"schemaVersion":"4be1…","session":"51c0…","resumed":true,"user":{"id":"01JEXAMPLE0000000000000001","role":"member"},"auth":{"kind":"user","mfa":false,"scopes":null},"limits":{…}}
+{"t":"hello","protocol":6,"token":"eyJhbGciOiJFZERTQSIsInR5cCI6ImF0K2p3dCIsImtpZCI6Ims3ZjJxMWE5In0.…","resume":"9f2c41d07a6be3184c55e0a2d7f1b936"}
+{"t":"ready","protocol":6,"seq":57,"schemaVersion":"4be1…","session":"51c0…","resumed":true,"user":{"id":"01JEXAMPLE0000000000000001","role":"member"},"auth":{"kind":"user","mfa":false,"scopes":null},"limits":{…}}
 {"t":"token","id":"t1"}
 {"t":"token","id":"t1","token":"eyJ…","expiresAt":1765400000000}
 ```
 
-(The number 7 is an example. The real number is the next version, section 9.1.)
+(The number is 6 by ruling R-a, section 9.1.)
 
 **`hello`.** After the protocol check, the server:
 
@@ -258,7 +272,7 @@ The server sends the `error` frame with the code before the close frame of 4002 
 
 - The hub keeps an index from the session id to its connections, from the API token id to its connections, and from the user id to its connections.
 - The hub gets three functions: `end_sessions(ids)` (close 4003), `end_user(user)` (close 4003 for each connection of the user, API tokens included) and `refresh_user(user)` (close 4004).
-- **User changes come from the commit, not from the caller.** Each write to `users` is a system write through the capture. The hub reads each commit that changes `users`: a delete or `disabled` true calls `end_user`; a change of `role` calls `refresh_user`. Thus no code path can change a user and miss the sockets (D12).
+- **User changes come from the commit, not from the caller.** Each write to `users` is a system write through the capture. The hub reads each commit that changes `users` and gives the changes of `role`, `disabled` and `superuser`, and each delete, to the auth crate (the trait `UserChanges`). Auth then does the whole effect of section 29a for that change, whoever wrote it (ruling R-c): for a delete or `disabled` true it ends the sessions of the user (the rows, the ended-session set, the pending steps) and closes the sockets with 4003; for `superuser` false it ends the impersonation sessions that the user started; for a change of `role` it closes the sockets with 4004. An end that the auth function did already is a no-op. Thus no code path, also raw SQL of server code, can change a user and miss the sessions or the sockets (D12).
 - **Session changes come from the auth crate.** The function that ends sessions is the only code that sets `ended_at`. It commits, adds the ids to the ended-session set, then calls `end_sessions`. A revoke of an API token closes the token's connections in the same way.
 - **The ended-session set (D12).** The server holds, in memory, the id of each ended session until no access token of the session can be valid: `ended_at` plus the access lifetime, or `expires_at` for an impersonation session. Each HTTP check of an access token and each `hello` reads it. At start, before the listener opens, the server fills it from `_sessions` (the index on `ended_at`). An HTTP check reads no database row.
 - A `hello` and a socket close can race with a revoke. The `hello` reads the session row after the connection is in the hub's index, so one of the two sees the other.
@@ -733,13 +747,15 @@ app ──R37 {code, clientVerifier}──► server: Session | Pending | {ident
 | Builder | Compiled operand | Value |
 |---|---|---|
 | `session.mfa` | `{"_session": "mfa"}` | bool: the session proved a second factor (`mfa_at` is set). False for an API token and for impersonation |
-| `session.kind` | `{"_session": "kind"}` | text: `user`, `api_token` or `impersonation` |
+| `session.kind` | `{"_session": "kind"}` | text: `user`, `api_token`, `impersonation` or `server` |
+
+- **The kind `server` (ruling R-b).** Server code that acts as a user (sub-project 3a: `db.as(user)`, hooks, jobs) has no session. For it, `session.kind` is `server` and `session.mfa` is false. `User` of `ferrobase-data` gets the field `session`, and `User::server(id, role)` makes this value. No connection and no token has the kind `server`: `ready.auth.kind` never holds it. 3a adapts at its merge.
 
 - `@ferrobase/client/schema` exports `session`. As a condition, the compiled form is that of `_user`: `{"_session": {"mfa": {"_eq": true}}}`. Example: `read: (doc) => and(eq(doc.owner, user.id), eq(session.mfa, true))`.
 - The values are valid in a row rule and in a field rule. They are refused in a client filter (`invalid_expression`), as `_user` is.
 - Each value is fixed for the life of a connection. It compiles to SQL as a bound value and to the in-memory check, as `user.role` does. The differential tests get both.
 - Both are in the session fingerprint (section 9.2). A change of `mfa` for a live session closes its sockets with 4004.
-- The compiled schema's `formatVersion` goes from 4 to 5. The binary reads only 5.
+- The compiled schema's `formatVersion` goes from 4 to 5. The binary reads only 5. The number is shared with the other lanes that are not merged (ruling R-a, section 9.1).
 - `user.verified` is not added.
 
 ## 23. The audit log (D29)
@@ -874,6 +890,10 @@ const connection = connect({ url, auth })                              // `userI
 - **Storage.** On web, the refresh token is in the cookie and the access token is in memory; `storage` is not used. On native, `secureStorage()` of `@ferrobase/client/auth/native` keeps the refresh token in the OS key store through `expo-secure-store` (Keychain, Keystore), under one key for each server URL. Tokens never go to AsyncStorage or `localStorage`.
 - **Change to part 5b's list:** `expo-secure-store` joins the fixed native module set of the store binary (the version checked on npm is 58.0.4). The fingerprint changes, so each app needs a new store binary one time.
 - **State.** `auth.state` is `unknown`, `signedOut`, `pending` (a pending step) or `signedIn`. `auth.user` and `auth.session` hold the last session answer. `auth.subscribe(listener)` reports each change. A close 4003 sets `signedOut`.
+- **Hooks for the offline queue of part 2c (ruling R-d).**
+  - `auth.lastUserId` is the id of the last signed-in user. The client keeps it between starts, in a store that is not for secrets (web: `localStorage`, key `ferrobase.user.<16 hex of the URL's SHA-256>`; native: the same key in the key store). It is not a secret. An offline cold start reads it to open the queue of that user before the first refresh answers.
+  - `auth.onSignOut(listener)` registers a function that `signOut()` and `signOutAll()` call before they drop the tokens. Part 2c registers its queue's `signOut()` there, which drops the queued writes of the user. A sign-out also clears `lastUserId`.
+  - A close 4003, and an `invalid_refresh`, set `signedOut` but do not call the listeners and do not clear `lastUserId`: the queue stays (spec 2c). A sign-in of another user changes `lastUserId`; 2c decides what its queue does then.
 - **Refresh.**
   - At start, `auth` calls R3 one time (web: the cookie; native: the stored token). `invalid_refresh` is `signedOut`.
   - `auth.accessToken()` gives a token that is valid for at least 60 s more. While the socket is open, it gets a new one with the `token` frame, which does not rotate. With no socket it calls R3.
@@ -1206,7 +1226,19 @@ An HTTP request with the access token of an ended session is refused at once thr
 3. **Tests with a time in them.** **The owner's second answer:** decision P3 of the plan is accepted. The tests of section 28 use the hash counter and wait on events; none asserts a time.
 4. **The existence leaks of the data core** are accepted for now and are in the "later" list (sections 2 and 29b).
 
-### 30.3 The questions of the first draft
+### 30.3 Rulings after the pre-flight review of the plan (2026-12-10; the owner can veto)
+
+| Ruling | Contents | Where |
+|---|---|---|
+| R-a | 1c shares protocol 6 and schema `formatVersion` 5 with the lanes that are not merged; the numbers are read again at the merge | Sections 9.1, 22a |
+| R-b | `User` gets `session`; server code that acts as a user has the kind `server` and `mfa` false | Section 22a |
+| R-c | The last-superuser guard is a trigger; server code cannot write `superuser`, `disabled` or `email`; the reaction to each `users` commit ends the sessions in auth, not only the sockets | Sections 5.5, 6, 9.4 |
+| R-d | The client keeps the last user id for an offline cold start; `signOut()` calls the queue's `signOut()`; a 4003 keeps the queue | Section 25 |
+| R-e | `auth-1c` is rebased onto `origin/main` before Task 1 | The plan |
+
+One reading of R-c is open (question for the owner): R-c says that a `users` commit that changes `role`, `disabled` or `superuser` "ends the sessions". This spec gives each change the effect of section 29a: `disabled` ends the sessions; `superuser` false ends impersonation; a change of `role` keeps the sessions and closes the sockets with 4004 (D12). If the owner wants a role change by server code to end the sessions too, sections 9.4 and 29a change.
+
+### 30.4 The questions of the first draft
 
 This text is the record of what the owner answered. Where an answer of 30.1 differs from a recommendation below, the answer and the sections above are in force.
 
@@ -1225,7 +1257,7 @@ Each stage ends with a server that builds, passes its tests and has no half-open
 
 | # | Stage | Contents |
 |---|---|---|
-| 1 | Base | The crate `ferrobase-auth`. The master key, the sub-keys, encryption at rest, signing keys, `rotate-key`. The system write. The migrations for the `users` columns and the private tables; `defineCore`. `--public-url`, `--trusted-proxy`, the client address. The router of `/api/auth` with the error form, the CSRF checks and class G. The CSP headers, with the inline-script check. The settings reader with its five sources, the `.env` rules, and `_settings` |
+| 1 | Base | The crate `ferrobase-auth`. The master key, the sub-keys, encryption at rest, signing keys, `rotate-key`. A clock-driven timer. The system write. The generated migration for the `users` columns, the `$managerRoles` marker, the private tables and triggers of `install`, and the guards of section 5.5. `--public-url`, `--trusted-proxy`, the client address. The router of `/api/auth` with the error form, the CSRF checks and class G. The CSP headers, with the inline-script check. The settings reader with its five sources, the `.env` rules, and `_settings` |
 | 2 | Passwords and sessions | Argon2id with the queue and the rules. Sign-in names. Sessions, the access token, the refresh token with rotation, grace and reuse. R1 to R11; step-up with the password (R8, section 19.3). Classes A and T. The audit table and its events. The trim task. The control socket, and the CLI commands for users, sessions and events on both paths (section 26) |
 | 3 | The protocol | The next protocol version: `hello.token`, `ready.user` and `ready.auth`, the `token` frame, the close codes 4002 to 4004. The `Authenticator` trait. The hub's index and its three functions, the reaction to `users` commits, the ended-session set. `--insecure-dev-auth` and `--dev-user` are removed. Each Rust test and each script moves to tokens |
 | 4 | The client | `@ferrobase/client/auth`: the token source, the state, refresh, `auth.fetch`, the web path and the native path with `expo-secure-store`. The example app's sign-in page. The client tests and the browser tests move to tokens. The revocation tests |
