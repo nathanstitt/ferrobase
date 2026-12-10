@@ -783,6 +783,110 @@ fn a_native_directory_is_found_in_any_case_with_its_name_on_the_disk() {
     assert_ne!(android.value, android2.value);
 }
 
+/// Writes `file` in pkg-a, then changes it by hand: whether each change moves the iOS and the Android value.
+fn hand_edit(app: &Path, file: &str) -> (bool, bool) {
+    let pkg = app.join("node_modules/pkg-a");
+    write(&pkg, file, "// first\n");
+    let before = both(app);
+    write(&pkg, file, "// edited by hand\n");
+    let after = both(app);
+    (after.0.value != before.0.value, after.1.value != before.1.value)
+}
+
+/// Each native source directory that the packages of the fixture and of the example use (their podspecs'
+/// `source_files`, their Gradle and CMake files): a hand edit of a file in it changes the value of the platforms
+/// that compile it.
+#[test]
+fn a_hand_edit_in_each_native_directory_changes_its_platforms() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    // (file, iOS changes, Android changes)
+    for (file, ios, android) in [
+        ("ios/Extra.m", true, false),
+        // react-native-worklets, react-native-reanimated, react-native-gesture-handler.
+        ("apple/worklets/Extra.mm", true, false),
+        // react-native.
+        ("React/Base/Extra.mm", true, false),
+        ("ReactApple/Extra.mm", true, false),
+        ("Libraries/Image/Extra.mm", true, false),
+        ("android/src/main/Extra.kt", false, true),
+        ("ReactAndroid/src/main/Extra.java", false, true),
+        ("cpp/extra.cpp", true, true),
+        ("common/cpp/extra.cpp", true, true),
+        ("shared/extra.cpp", true, true),
+        ("nitrogen/generated/shared/extra.hpp", true, true),
+        ("ReactCommon/extra.cpp", true, true),
+    ] {
+        assert_eq!(hand_edit(&app, file), (ios, android), "{file}: (iOS changes, Android changes)");
+    }
+}
+
+/// Build files at any depth of a package: CocoaPods loads `scripts/*.rb` (`require_relative` in the podspecs of
+/// worklets and gesture-handler), Gradle and CMake include files from other directories.
+#[test]
+fn a_hand_edit_of_a_build_file_at_any_depth_changes_its_platforms() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    for (file, ios, android) in [
+        ("scripts/worklets_utils.rb", true, false),
+        ("third-party-podspecs/extra.podspec", true, false),
+        ("gradle/extra.gradle", false, true),
+        ("gradle/extra.gradle.kts", false, true),
+        ("native-core/rn-core.cmake", true, true),
+        ("native-core/CMakeLists.txt", true, true),
+        // In android/: an Android input only (android/ is the Android tree).
+        ("android/CMakeLists.txt", false, true),
+        // JavaScript and JSON below the root are no build files.
+        ("src/index.js", false, false),
+        ("lib/module/package.json", false, false),
+    ] {
+        assert_eq!(hand_edit(&app, file), (ios, android), "{file}: (iOS changes, Android changes)");
+    }
+}
+
+/// Each fixed name is looked up with the case of the name on the disk, so that a file system that ignores case
+/// (macOS) gives the value of one that does not (Linux). Each part of this test fails on a file system that ignores
+/// case when a lookup is not exact.
+#[test]
+fn each_name_lookup_is_exact_on_each_file_system() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let before = both(&app);
+
+    // `Android/build.gradle` is no `android/build.gradle`: no native code for Android.
+    package(&app, "pkg-c", "1.0.0", &[("Android/build.gradle", "// gradle\n")]);
+    set_key(&app, "devDependencies", Some(serde_json::json!({ "pkg-c": "1.0.0" })));
+    let (ios, android) = both(&app);
+    assert!(!android.packages.iter().any(|p| p.name == "pkg-c"), "{:?}", android.packages);
+    assert_eq!((ios.value.as_str(), android.value.as_str()), (before.0.value.as_str(), before.1.value.as_str()));
+
+    // A dependency `pkg-d` whose directory is `Pkg-D` is not installed.
+    package(&app, "Pkg-D", "1.0.0", &[("pkg-d.podspec", "Pod::Spec.new\n"), ("android/build.gradle", "// gradle\n")]);
+    set_key(&app, "devDependencies", Some(serde_json::json!({ "pkg-d": "1.0.0" })));
+    let (ios, android) = both(&app);
+    for found in [&ios, &android] {
+        assert!(!found.packages.iter().any(|p| p.name.eq_ignore_ascii_case("pkg-d")), "{:?}", found.packages);
+    }
+
+    // `Vite.config.ts` is no Vite config file.
+    std::fs::rename(app.join("vite.config.ts"), app.join("Vite.config.ts")).unwrap();
+    let (ios, _) = both(&app);
+    assert!(lines(&ios, "app-config ").is_empty(), "{:?}", ios.inputs);
+    std::fs::rename(app.join("Vite.config.ts"), app.join("vite.config.ts")).unwrap();
+
+    // A listed native file in another case does not exist.
+    set_key(&app, "ferrobase", Some(serde_json::json!({ "nativeFiles": { "ios": ["IOS-extra/Extra.plist"] } })));
+    let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+    assert!(error.to_string().contains("IOS-extra/Extra.plist, which does not exist"), "{error}");
+    set_key(&app, "ferrobase", None);
+
+    // React Native's Hermes version file in another case does not exist.
+    let sdks = app.join("node_modules/react-native/sdks");
+    std::fs::rename(sdks.join("hermes-engine"), sdks.join("Hermes-engine")).unwrap();
+    let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+    assert!(error.to_string().contains("sdks/hermes-engine/version.properties"), "{error}");
+}
+
 #[test]
 fn peer_dependencies_of_the_app_are_candidates() {
     let work = tempfile::tempdir().unwrap();
