@@ -65,7 +65,9 @@ const LETTERS = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-
 
 /** `count` random letters: a text that the browser cannot compress (Chromium compresses the values of IndexedDB). */
 function randomText(count: number): string {
-    const bytes = crypto.getRandomValues(new Uint8Array(count))
+    const bytes = new Uint8Array(count)
+    // `getRandomValues` fills at most 65 536 bytes in one call.
+    for (let start = 0; start < count; start += 65_536) crypto.getRandomValues(bytes.subarray(start, Math.min(count, start + 65_536)))
     let text = ''
     for (const byte of bytes) text += LETTERS[byte & 63]
     return text
@@ -80,12 +82,12 @@ export async function addEntry(key: string, opsBytes?: number): Promise<number> 
 }
 
 /** `addEntry` that gives the outcome in place of a rejection. */
-export async function tryAdd(key: string, opsBytes: number): Promise<{ ok: boolean; error: string }> {
+export async function tryAdd(key: string, opsBytes: number): Promise<{ ok: boolean; error: string; message: string }> {
     try {
         await addEntry(key, opsBytes)
-        return { ok: true, error: '' }
+        return { ok: true, error: '', message: '' }
     } catch (error) {
-        return { ok: false, error: error instanceof Error ? error.name : String(error) }
+        return error instanceof Error ? { ok: false, error: error.name, message: error.message } : { ok: false, error: String(error), message: '' }
     }
 }
 

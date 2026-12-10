@@ -20,6 +20,8 @@ test.afterAll(async () => {
 
 const USER = 'alice'
 const BOB = 'bob'
+/** A quota override far above what the tests store. */
+const LARGE_QUOTA = 1024 * 1024 * 1024
 
 /** A server text of this test (and of its browser: the test id differs for each project). */
 function serverOf(): string {
@@ -182,6 +184,21 @@ test('destroy removes the database of the scope', async ({ context }) => {
     expect(await databaseNames(a)).not.toContain(`ferrobase-queue-v1:${s}:${USER}`)
 })
 
+test('destroy in one page closes the store of the scope in another page: its calls reject with the closed error', async ({ context }) => {
+    const s = serverOf()
+    const a = await openPage(context)
+    const b = await openPage(context, '/other')
+    await openStore(a, s, 'a')
+    await openStore(b, s, 'b')
+    await addEntry(a, 'k1')
+    expect(await b.evaluate(() => ferrobaseQueue.tryAdd('k2', 10))).toEqual({ ok: true, error: '', message: '' })
+    await a.evaluate(() => ferrobaseQueue.destroyStore())
+    expect(await b.evaluate(() => ferrobaseQueue.tryAdd('k3', 10))).toEqual({ ok: false, error: 'Error', message: 'the queue store is closed' })
+    const c = await openPage(context)
+    await openStore(c, s, 'c')
+    expect((await loadStore(c)).keys).toEqual([])
+})
+
 test('a store of another format is deleted and gives queue_format with the count', async ({ context }) => {
     const s = serverOf()
     const a = await openPage(context)
@@ -216,6 +233,26 @@ test('a quota error on add rejects the add and keeps the entries that are stored
     expect(stored.length, `the first add was refused: ${JSON.stringify(refused)}`).toBeGreaterThan(0)
     expect(refused?.error).toBe('QuotaExceededError')
     expect((await loadStore(a)).keys).toEqual(stored)
+})
+
+// Above 64 KiB, Chromium writes a value of IndexedDB as a separate blob. Firefox and WebKit have no quota override in
+// Playwright (CDP's Storage.overrideQuotaForOrigin is Chromium's), so they cannot run this test.
+test('an entry above 64 KiB is stored under a quota that allows it, and refused with QuotaExceededError under one that does not', async ({
+    browserName,
+    context,
+}) => {
+    test.skip(browserName !== 'chromium', 'only Chromium has a quota override (Storage.overrideQuotaForOrigin)')
+    const s = serverOf()
+    const a = await openPage(context)
+    const cdp = await context.newCDPSession(a)
+    await openStore(a, s, 'a')
+    // First the small quota: Chromium did not apply a quota lowered after a large one to the next add (seen in this task).
+    await cdp.send('Storage.overrideQuotaForOrigin', { origin: server.url, quotaSize: 64 * 1024 })
+    const refused = await a.evaluate(([k, bytes]) => ferrobaseQueue.tryAdd(k, bytes), ['big1', 128 * 1024] as const)
+    expect(refused.error).toBe('QuotaExceededError')
+    await cdp.send('Storage.overrideQuotaForOrigin', { origin: server.url, quotaSize: LARGE_QUOTA })
+    expect(await a.evaluate(([k, bytes]) => ferrobaseQueue.tryAdd(k, bytes), ['big2', 128 * 1024] as const)).toEqual({ ok: true, error: '', message: '' })
+    expect((await loadStore(a)).keys).toEqual(['big2'])
 })
 
 test('with no navigator.locks the store is in memory mode with the notice queue_unavailable', async ({ context }) => {
@@ -308,6 +345,24 @@ test.describe('with the back/forward cache of Chromium on', () => {
     test.afterEach(async () => {
         await context.close()
         await launched.kill()
+    })
+
+    test('a clearOlder that waits for a living page ends when that page goes into the back/forward cache: the page tells at pagehide, and the waiting store asks again', async () => {
+        const s = serverOf()
+        const a = await openPage(context)
+        const b = await openPage(context, '/other')
+        await openStore(a, s, 'a')
+        await openStore(b, s, 'b')
+        await addEntry(a, 'k1')
+        const n2 = await addEntry(b, 'k2')
+        // The call's NEW request for A's lock is queued while A lives: Chromium never grants it once A is in the cache.
+        const waiting = track(clearOlderOf(b, n2))
+        await addEntry(a, 'k3')
+        expect(waiting.settled(), 'clearOlder of B resolved while A holds an older entry').toBe(false)
+        expect(await b.evaluate((name) => ferrobaseQueue.pendingCount(name), ownerLock(s, USER, 'a'))).toBe(1)
+        await a.goto(`${server.url}/other`)
+        expect(await waiting.promise).toEqual(['k1'])
+        expect(await loadStore(b)).toEqual({ keys: ['k1', 'k2', 'k3'], owners: ['b', 'b', 'b'] })
     })
 
     test('the order over tabs: a page in the back/forward cache with an older entry; the page that writes later adopts it and gets it first', async () => {

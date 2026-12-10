@@ -191,17 +191,25 @@ interface Waiter {
     again: boolean
 }
 
-interface Message {
-    type: 'owner' | 'settled'
-    owner: string
-}
+/**
+ * The waits before a store asks again for the lock of an owner whose page went into the back/forward cache while a
+ * `clearOlder` waits for it (the last one repeats). The `hidden` message comes at `pagehide`, before the page is in the
+ * cache: a request made then can be queued before the page enters the cache, and Chromium never grants such a request
+ * (facts S3.3b, S3.3d; in this task 5 of 10 runs). A request made after the page is in the cache is granted at once.
+ */
+const RENEW_DELAYS_MS = [100, 500, 2000, 5000]
+
+/** `hidden`: the owner's page fired `pagehide`; `persisted` is true when it goes into the back/forward cache. `shown`: it came back. */
+type Message = { type: 'owner' | 'settled' | 'shown'; owner: string } | { type: 'hidden'; owner: string; persisted: boolean }
 
 function asMessage(data: unknown): Message | null {
     if (typeof data !== 'object' || data === null) return null
     const record = asRecord(data)
     const type = field(record, 'type')
     const owner = field(record, 'owner')
-    if ((type === 'owner' || type === 'settled') && typeof owner === 'string') return { type, owner }
+    if (typeof owner !== 'string') return null
+    if (type === 'owner' || type === 'settled' || type === 'shown') return { type, owner }
+    if (type === 'hidden') return { type, owner, persisted: field(record, 'persisted') === true }
     return null
 }
 
@@ -216,6 +224,17 @@ class IdbStore implements QueueStore {
      */
     private readonly watched = new Map<string, AbortController>()
     private readonly waiters = new Set<Waiter>()
+    /** The timers that ask again for the lock of an owner whose page is in the back/forward cache (`renew`). */
+    private readonly renewals = new Map<string, ReturnType<typeof setTimeout>>()
+    /** Tells the other stores of the scope that this page is going away (`pagehide`). */
+    private readonly hide = (event: Event) => {
+        const persisted = 'persisted' in event && event.persisted === true
+        this.channel?.postMessage({ type: 'hidden', owner: this.owner, persisted })
+    }
+    /** Tells the other stores of the scope that this page came back from the back/forward cache (`pageshow`). */
+    private readonly show = (event: Event) => {
+        if ('persisted' in event && event.persisted === true) this.channel?.postMessage({ type: 'shown', owner: this.owner })
+    }
 
     constructor(
         private readonly name: string,
@@ -224,7 +243,12 @@ class IdbStore implements QueueStore {
         private readonly db: IDBDatabase,
         private readonly holds: { release: () => void; released: Promise<unknown> }[],
         readonly notices: readonly QueueNotice[]
-    ) {}
+    ) {
+        // A delete of the database by another store of the scope (its `destroy`: a sign-out) ends this store: its calls
+        // reject with the closed error, as in the memory and SQL storages. A purge or a format change never deletes a
+        // database that an open store holds.
+        db.onversionchange = () => this.end()
+    }
 
     /** Listens on the channel, watches each living owner of the scope, and tells the others of this owner. */
     async start(): Promise<void> {
@@ -234,7 +258,13 @@ class IdbStore implements QueueStore {
             const message = asMessage(event.data)
             if (message === null || message.owner === this.owner) return
             if (message.type === 'owner') this.watch(message.owner)
+            else if (message.type === 'hidden') this.renew(message.owner, message.persisted, 0)
+            else if (message.type === 'shown') this.stopRenewal(message.owner)
             else for (const waiter of [...this.waiters]) void this.recheck(waiter)
+        }
+        if (typeof addEventListener === 'function') {
+            addEventListener('pagehide', this.hide)
+            addEventListener('pageshow', this.show)
         }
         const prefix = `${scopeLock(this.scope)}:`
         const snapshot = await navigator.locks.query()
@@ -268,6 +298,7 @@ class IdbStore implements QueueStore {
         navigator.locks
             .request(ownerLock(this.scope, other), { signal: abort.signal }, async () => {
                 if (this.closed || abort.signal.aborted) return
+                this.stopRenewal(other)
                 await this.takeOver(other)
             })
             .then(
@@ -277,6 +308,35 @@ class IdbStore implements QueueStore {
                 },
                 () => undefined
             )
+    }
+
+    /**
+     * The page of `other` fired `pagehide`. When it goes into the back/forward cache and a `clearOlder` of this store
+     * waits for it, the call's request (queued while that page lived) is never granted and Chromium does not drop the
+     * page (facts S3.3b, S3.3d): a NEW request takes its place, which Chromium grants at once and drops the cached page
+     * (S3.3c, S3.3e). The message comes before the page is in the cache, so the store asks again after each wait of
+     * `RENEW_DELAYS_MS` until the lock is granted, no call waits for that owner, or the page came back (`shown`). A page
+     * that unloads releases its lock, and the queued request gets it.
+     */
+    private renew(other: string, persisted: boolean, attempt: number): void {
+        this.stopRenewal(other)
+        if (this.closed || !persisted || ![...this.waiters].some((waiter) => waiter.asked.has(other))) return
+        this.watch(other, true)
+        const delay = RENEW_DELAYS_MS[Math.min(attempt, RENEW_DELAYS_MS.length - 1)] ?? 5000
+        this.renewals.set(
+            other,
+            setTimeout(() => {
+                this.renewals.delete(other)
+                this.renew(other, true, attempt + 1)
+            }, delay)
+        )
+    }
+
+    private stopRenewal(other: string): void {
+        const timer = this.renewals.get(other)
+        if (timer === undefined) return
+        clearTimeout(timer)
+        this.renewals.delete(other)
     }
 
     /**
@@ -475,7 +535,14 @@ class IdbStore implements QueueStore {
 
     /** Ends the store: its waits reject, its requests end, the channel and the database close, the locks go. */
     private end(): void {
+        if (this.closed) return
         this.closed = true
+        if (typeof removeEventListener === 'function') {
+            removeEventListener('pagehide', this.hide)
+            removeEventListener('pageshow', this.show)
+        }
+        for (const timer of this.renewals.values()) clearTimeout(timer)
+        this.renewals.clear()
         for (const waiter of [...this.waiters]) {
             this.waiters.delete(waiter)
             waiter.reject(closedError())
