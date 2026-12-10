@@ -1082,9 +1082,10 @@ fn a_bad_limit_or_origin_is_a_usage_error() {
     let data = tempfile::tempdir().unwrap();
     let missing = data.path().join("no-app");
     // The text of each is the reason that the value is refused, not only the name of the flag.
-    let cases: [(&[&str], &str); 7] = [
+    let cases: [(&[&str], &str); 8] = [
         (&["--max-connections", "0"], "0 is not in 1.."),
         (&["--max-connections-per-user", "0"], "0 is not in 1.."),
+        (&["--max-closing-sockets", "0"], "0 is not in 1.."),
         (&["--max-connections", "many"], "invalid digit"),
         (&["--allow-origin", "https://app.example.com/path"], "nothing else"),
         (&["--allow-origin", "*"], "starts with http"),
@@ -1113,7 +1114,11 @@ fn a_bad_limit_or_origin_is_a_usage_error() {
 #[tokio::test]
 async fn the_connection_limits_of_the_flags_are_in_force_and_ready_tells_the_frame_limit() {
     let data = tempfile::tempdir().unwrap();
-    let server = start_app_with(Path::new(EXAMPLE), data.path(), &["--max-connections", "3", "--max-connections-per-user", "2"]);
+    let server = start_app_with(
+        Path::new(EXAMPLE),
+        data.path(),
+        &["--max-connections", "3", "--max-connections-per-user", "2", "--max-closing-sockets", "4"],
+    );
     let port = server.port();
     let (_a1, ready) = Client::connect_resuming(port, &test_id("alice"), None).await;
     assert_eq!(ready["limits"]["maxFrameBytes"], 1_048_576);
