@@ -261,6 +261,24 @@ async fn a_batch_with_no_hooked_collection_takes_no_runtime() {
     drop(held);
 }
 
+// A test that starts many servers (the property tests of Task 15 start one for each case) must get back the files and
+// threads of each: a dropped server stops its listener, and with it the hub's hold on the pool and the database.
+#[tokio::test]
+async fn a_dropped_test_server_lets_its_pool_and_database_go() {
+    let (server, held) = start_with_pool(SCHEMA, BUNDLE, settings(1)).await;
+    let pool = Arc::downgrade(&held);
+    let database = Arc::downgrade(&server.database);
+    drop((server, held));
+    // The cancel of the listener's task comes on a later turn of the runtime: the loop gives it that turn.
+    tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, async {
+        while pool.upgrade().is_some() || database.upgrade().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("a dropped test server keeps its pool or its database");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn back_pressure() {
     let bundle = r"

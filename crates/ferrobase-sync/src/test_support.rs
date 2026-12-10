@@ -56,7 +56,7 @@ pub struct TestServer {
     /// The database, to change it outside the protocol (with `Database::with_writer`).
     pub database: Arc<Database>,
     /// The task that accepts connections.
-    serve: tokio::task::JoinHandle<std::io::Result<()>>,
+    serve: Listening,
     /// What `restart` needs to open the database again; none for `serve_again`.
     reopen: Option<Reopen>,
     _dir: tempfile::TempDir,
@@ -829,11 +829,22 @@ fn test_schema(schema_json: &str) -> Schema {
     schema
 }
 
+/// The task that accepts the connections of a test server. Its drop cancels the task: the task holds the hub, and the
+/// hub holds the database and the server code (a pool and its threads), so a task left to run would keep them all for
+/// the rest of the process, and a test that starts many servers would run out of files.
+struct Listening(tokio::task::JoinHandle<std::io::Result<()>>);
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Accepts connections for `hub` on a free port.
-async fn listen(hub: &Arc<Hub>) -> (u16, tokio::task::JoinHandle<std::io::Result<()>>) {
+async fn listen(hub: &Arc<Hub>) -> (u16, Listening) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    (port, tokio::spawn(axum::serve(crate::server::listener(listener), router(hub.clone())).into_future()))
+    (port, Listening(tokio::spawn(axum::serve(crate::server::listener(listener), router(hub.clone())).into_future())))
 }
 
 async fn start_with_options(
@@ -944,11 +955,11 @@ impl TestServer {
     }
 
     async fn restart_after(self, schema_version: &str, restore: Option<PathBuf>, clean: bool) -> TestServer {
-        let TestServer { hub, database, serve, reopen, _dir: dir, .. } = self;
+        let TestServer { hub, database, mut serve, reopen, _dir: dir, .. } = self;
         let reopen = reopen.expect("restart a server of start, not of serve_again");
-        serve.abort();
+        serve.0.abort();
         // A cancelled task gives a JoinError; nothing else is left to read from it.
-        let _ = serve.await;
+        let _ = (&mut serve.0).await;
         drop(hub);
         // The tasks of the connections end when their clients have gone; the last one drops the database.
         // Nothing signals the last drop, so the loop gives the runtime its turn until it comes.
