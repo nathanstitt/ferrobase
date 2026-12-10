@@ -9,6 +9,7 @@ import { createLiveQueryCollection, createTransaction, eq } from '@tanstack/db'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFailed } from 'vitest'
 import schema from '../../example/packages/notes/schema.ts'
 import { writeMutations } from '../src/collection.ts'
+import { queueLinkOf } from '../src/connection.ts'
 import { type Connection, connect, createFerrobaseCollection, type Row, type WriteOp } from '../src/index.ts'
 import { memoryQueue } from '../src/memory-queue.ts'
 import type { WriteQueue } from '../src/queue.ts'
@@ -418,5 +419,31 @@ describe('the restore of the queue with the real server', () => {
         await die(dying, 1)
         await at('the adopted row', untilChanged([query], () => has(query, x.id)))
         expect(living.gate.delivered).toEqual([])
+    })
+
+    it('an adopted entry above the number of a live write shows above that write, as the server applies them', async () => {
+        const inner = memoryQueue()
+        const user = 'alice'
+        const x = noteRow('abx', user)
+        await at('the row of the server', writer(user).write([insertOp(NOTES, x)]))
+        const living = run(user, inner)
+        const query = living.allNotes()
+        await living.deliverSnapshot()
+        await at('the row in the living run', untilChanged([query], () => has(query, x.id)))
+        const dying = await offlineRun(user, inner, [x])
+        // The live write gets the smaller number; the entry of the run that dies is sent after it, so it wins on the server.
+        living.notes().update(x.id, (draft) => {
+            draft.title = 'from the living run'
+        })
+        await at('the add of the living run', living.faults.untilDone('add', 1))
+        dying.notes().update(x.id, (draft) => {
+            draft.title = 'from the dead run'
+        })
+        const link = queueLinkOf(living.connection)
+        if (link === undefined) throw new Error('the living run has a queue')
+        const adopted = new Promise<void>((resolve) => link.restored.subscribe(() => resolve()))
+        await die(dying, 1)
+        await at('the adoption', adopted)
+        await at('the adopted change on top (the adoption came)', untilChanged([query], () => titleOf(query, x.id) === 'from the dead run'))
     })
 })

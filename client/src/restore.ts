@@ -193,6 +193,18 @@ export function moveShown(link: QueueLink, address: string, collection: Mutation
 }
 
 /**
+ * The place of the overlay of a restored write. Loaded, or adopted before every live write: below every transaction of
+ * this run, by its number. Adopted after a live write: just above the app's transaction of that write, and below the
+ * next transaction of the run (`sequenceNumber` grows by 1 for each transaction); two such writes sort by their numbers.
+ */
+export function placeOf(write: RestoredWrite): OverlayPlace {
+    if (write.after === null) {
+        return { order: write.n }
+    }
+    return { of: { createdAt: write.after.createdAt, sequenceNumber: write.after.sequenceNumber + 1 - 1 / (write.n + 1) } }
+}
+
+/**
  * Shows each restored write of the connection on the registered collections, now and when a collection registers later
  * (spec section 9, "Start", step 3). One overlay for each write and collection, at the place `order` of the write's
  * number; it ends as the write's `settled` does. A write with no mutation shows nothing. When an address registers again
@@ -209,7 +221,7 @@ export function createRestorer(link: QueueLink, target: (address: string) => Mut
         showTracked(
             link,
             mutations.map((stored) => ({ stored, collection })),
-            { order: write.n },
+            placeOf(write),
             write.settled
         )
     }

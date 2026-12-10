@@ -10,11 +10,14 @@ import {
     connect,
     createFerrobaseCollection,
     EXPIRY_MARGIN_MS,
+    type HandledTransaction,
     indexedDbQueue,
     MAX_QUEUE_BYTES,
     MAX_QUEUE_ENTRIES,
     MAX_REFUSED,
     memoryQueue,
+    type MutationCollection,
+    type MutationLike,
     type NewEntry,
     QUEUE_FORMAT,
     type QueueNotice,
@@ -70,14 +73,14 @@ describe('the types of the offline write queue', () => {
         })
     })
 
-    it('status() is a QueueStatus, refused() a promise of RefusedWrite[], signOut optional', () => {
+    it('status() is a QueueStatus, refused() a promise of RefusedWrite[], signOut required', () => {
         typeOnly(() => {
             const connection = connect({ url: 'wss://server.test/sync', userId: 'u1', queue: indexedDbQueue() })
             const queue = connection.queue
             if (queue === undefined) return
             expectTypeOf(queue.status()).toEqualTypeOf<QueueStatus>()
             expectTypeOf(queue.refused()).toEqualTypeOf<Promise<RefusedWrite[]>>()
-            expectTypeOf(connection.signOut).toEqualTypeOf<(() => Promise<void>) | undefined>()
+            expectTypeOf(connection.signOut).toEqualTypeOf<() => Promise<void>>()
         })
     })
 
@@ -112,6 +115,12 @@ describe('the types of the offline write queue', () => {
             type MutationFn = Parameters<typeof createTransaction>[0]['mutationFn']
             expectTypeOf(writeMutations(connection)).toExtend<MutationFn>()
         })
+    })
+
+    it('the types of the return type of writeMutations are exported', () => {
+        expectTypeOf(writeMutations).returns.toEqualTypeOf<(params: { transaction: HandledTransaction }) => Promise<void>>()
+        expectTypeOf<HandledTransaction['mutations'][number]>().toEqualTypeOf<MutationLike>()
+        expectTypeOf<MutationLike['collection']>().toEqualTypeOf<MutationCollection>()
     })
 
     it('status and subscribe fit useSyncExternalStore', () => {

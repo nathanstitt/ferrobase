@@ -134,7 +134,7 @@ describe('the fixes of the group review of Tasks 11 to 14', () => {
         const w1 = h.link.write(insert('n1'))
         await w1.stored
         h.connection.close()
-        await h.connection.signOut?.()
+        await h.connection.signOut()
         expect(h.faults.log).toContain('destroy')
         expect((await stored(inner)).entries).toEqual([])
     })
@@ -145,7 +145,7 @@ describe('the fixes of the group review of Tasks 11 to 14', () => {
         slowFaults.held.add('open')
         const h = opened(slow)
         await slowFaults.untilHeld('open')
-        const signingOut = h.connection.signOut?.()
+        const signingOut = h.connection.signOut()
         slowFaults.held.delete('open')
         slowFaults.release()
         await signingOut

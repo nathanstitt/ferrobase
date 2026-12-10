@@ -476,8 +476,8 @@ function windowRange(term: OrderTerm, end: Scalar): Expr {
     return term.nulls === 'first' ? { or: [isNull, bound] } : bound
 }
 
-// The parts of a TanStack DB PendingMutation that become a write, and that the queue keeps to show the change again.
-interface MutationLike {
+/** The parts of a TanStack DB PendingMutation that become a write, and that the queue keeps to show the change again. */
+export interface MutationLike {
     type: 'insert' | 'update' | 'delete'
     key: string | number
     modified: object
@@ -605,7 +605,7 @@ function queueWrite(link: QueueLink, transaction: HandledTransaction, ops: Write
         follow = resolve
     })
     const tracked = showTracked(link, placed, { of: transaction }, settled)
-    const write = link.write(ops, { jsonFields, mutations })
+    const write = link.write(ops, { jsonFields, mutations }, { createdAt: transaction.createdAt, sequenceNumber: transaction.sequenceNumber })
     follow(write.answered)
     link.track(transaction, write.answered)
     write.stored.catch(() => refuseShown(tracked.overlay))

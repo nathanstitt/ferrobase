@@ -155,6 +155,17 @@ export interface RestoredWrite {
     mutations: readonly StoredMutation[]
     createdAt: number
     settled: Promise<void>
+    /**
+     * An adopted entry that goes out after a live write of this connection: the place of the app's transaction of the
+     * nearest such write, so that its overlay sorts above it, as the server applies them. Null: below every transaction.
+     */
+    after: TransactionPlace | null
+}
+
+/** The place of a transaction of the app among the transactions of its collections (TanStack DB `Transaction.compareTo`). */
+export interface TransactionPlace {
+    createdAt: Date
+    sequenceNumber: number
 }
 
 export interface RestoredWrites {
@@ -173,8 +184,11 @@ export interface QueuedWrite {
 
 /** What the collection adapter and the overlay need of a connection with a queue (plan decision 12). Not exported from the package. */
 export interface QueueLink {
-    /** As `connection.write`, with both promises. `connection.write(ops, options)` of a connection with a queue is `link.write(ops, options).answered` without the `catch`. */
-    write(ops: WriteOp[], options?: WriteOptions): QueuedWrite
+    /**
+     * As `connection.write`, with both promises. `connection.write(ops, options)` of a connection with a queue is
+     * `link.write(ops, options).answered` without the `catch`. `place`: the place of the app's transaction of the write.
+     */
+    write(ops: WriteOp[], options?: WriteOptions, place?: TransactionPlace): QueuedWrite
     readonly restored: RestoredWrites
     /** `QueueCore.shown` and `QueueCore.track`. */
     shown(): () => void
@@ -231,9 +245,9 @@ export interface Connection {
     /**
      * Closes the connection and deletes the stored queue of this user: the entries, the refused writes and the limits.
      * Each write with no answer rejects with `signed_out`. With no queue it is `close()`. Read `queue.status().entries` first.
-     * Optional, so that a wrapper of a connection can leave it out.
+     * A failed delete rejects, and a later call tries it again.
      */
-    signOut?(): Promise<void>
+    signOut(): Promise<void>
     /** The offline write queue; absent when `connect` got no `queue`. */
     readonly queue?: WriteQueue
 }
@@ -377,6 +391,8 @@ interface PendingWrite {
     markedUnsent: boolean
     // Null for a write with a queue entry: the entry's stored text is the ops of each send.
     ops: WriteOp[] | null
+    // The place of the app's transaction of a live queued write (its overlay sorts there); null for any other write.
+    place: TransactionPlace | null
     // The queue entry of the write; null with no queue.
     entry: QueueEntry | null
     // True with no queue; with a queue, true after the entry is in the store. Only a stored write is sent.
@@ -568,8 +584,11 @@ export function connect(options: ConnectOptions): Connection {
     // The writes that the app made before the load ended, in call order: they run after it.
     // `run` does the write; `fail` ends it with an error (a close or a sign-out before the load ended).
     const beforeLoad: { run(): void; fail(error: FerrobaseError): void }[] = []
-    // `signOut` ran: a second call resolves.
+    // `signOut` ended the writes and the connection (once).
     let signedOut = false
+    // The delete of the store by `signOut`: a call while it runs or after it succeeded gets it; after a failure it is null,
+    // so that the next call tries the delete again.
+    let signingOut: Promise<void> | null = null
     // The socket number of the `markSent` in flight: no write goes out on that socket until it settled.
     let marking: number | null = null
     // The writes whose `clearOlder` is in flight: at most one call for each entry.
@@ -1033,6 +1052,7 @@ export function connect(options: ConnectOptions): Connection {
             withheld: false,
             markedUnsent: false,
             ops,
+            place: null,
             entry,
             stored: entry === null,
             storing: Promise.resolve(),
@@ -1073,7 +1093,7 @@ export function connect(options: ConnectOptions): Connection {
         const write = pendingWrite(entry.key, null, entry, resolve, reject)
         write.stored = true
         write.firstSentAt = entry.sentUnder === null ? null : entry.createdAt
-        restoredByKey.set(entry.key, { key: entry.key, n, mutations: entry.mutations, createdAt: entry.createdAt, settled })
+        restoredByKey.set(entry.key, { key: entry.key, n, mutations: entry.mutations, createdAt: entry.createdAt, settled, after: null })
         return write
     }
 
@@ -1097,6 +1117,10 @@ export function connect(options: ConnectOptions): Connection {
     // Entries that `clearOlder` adopted from an owner that died: they join `writes` in `n` order (so before the write
     // whose call adopted them), and the writes get new `order` values in the new order.
     function placeAdopted(entries: readonly QueueEntry[]) {
+        // After a close or a sign-out no write of the queue is made: it would never settle (see the load).
+        if (stopped) {
+            return
+        }
         // The store gives each list of adopted entries in `n` order (contract cases 12 and 21), so `added` is in order.
         const added: [string, PendingWrite][] = []
         for (const entry of entries) {
@@ -1115,9 +1139,20 @@ export function connect(options: ConnectOptions): Connection {
         }
         merged.push(...added)
         writes.clear()
+        // An adopted write after a live write sorts its overlay above that write (`RestoredWrite.after`): the server
+        // applies it later, so the screen must show it on top.
+        let livePlace: TransactionPlace | null = null
         for (const [wireId, write] of merged) {
             write.order = nextId++
             writes.set(wireId, write)
+            if (write.place !== null) {
+                livePlace = write.place
+                continue
+            }
+            const restored = restoredByKey.get(write.key)
+            if (restored !== undefined && entries.some((entry) => entry.key === write.key)) {
+                restored.after = livePlace
+            }
         }
         const keys = entries.map((entry) => entry.key)
         // The callback runs inside a storage operation (of this store or of another one): no store call and no app code here.
@@ -1172,19 +1207,28 @@ export function connect(options: ConnectOptions): Connection {
         const entries = batch.flatMap((frame) => (frame.write?.entry?.sentUnder === null ? [frame.write.entry] : []))
         const at = epoch
         marking = at
-        const leave = () => {
-            for (const frame of batch) {
+        // The frames that can leave now go; the others are given back (the final review of 2c, F1 to F3). The server can
+        // hold back an earlier write while the marks are stored, and a step of the overtaken rule can start: then the
+        // checks of `flushOutbox` apply. The batch is in order, so the frames from the first one that cannot leave stay.
+        // A write of the batch is not on the wire before its frame leaves, so the overtaken rule does not count it.
+        const leave = (): QueuedFrame[] => {
+            const blockedAfter = firstRefusedWrite()
+            for (const [index, frame] of batch.entries()) {
+                if (orderSteps > 0 || (frame.write?.order ?? 0) > blockedAfter) {
+                    return batch.slice(index)
+                }
                 const text = frame.prepare()
                 if (text !== null) {
                     ws.send(text)
                 }
             }
+            return []
         }
-        const stay = (): PendingWrite[] => {
+        const stay = (frames: QueuedFrame[]): PendingWrite[] => {
             // The frames did not leave: a later drain puts them in the send queue again. A write that the batch of a later
             // socket already holds (its `sentOn` is that socket's) keeps its place there: else that socket sent it twice.
             const stayed: PendingWrite[] = []
-            for (const frame of batch) {
+            for (const frame of frames) {
                 if (frame.write !== undefined && frame.write.sentOn === at) {
                     frame.write.sentOn = 0
                     stayed.push(frame.write)
@@ -1197,11 +1241,12 @@ export function connect(options: ConnectOptions): Connection {
                 if (marking === at) {
                     marking = null
                 }
-                if (epoch === at && socket === ws && isReady) {
-                    leave()
-                } else {
-                    clearMarks(stay().filter((write) => write.entry !== null && entries.includes(write.entry)))
+                const left = epoch === at && socket === ws && isReady ? leave() : batch
+                if (left.length > 0 && epoch === at && bucket !== null) {
+                    // The tokens of the frames that did not leave go back to the bucket of this socket.
+                    bucket.tokens = Math.min(bucket.capacity, bucket.tokens + left.length)
                 }
+                clearMarks(stay(left).filter((write) => write.entry !== null && entries.includes(write.entry)))
                 flushOutbox()
                 drain()
             },
@@ -1210,7 +1255,7 @@ export function connect(options: ConnectOptions): Connection {
                 if (marking === at) {
                     marking = null
                 }
-                stay()
+                stay(batch)
             }
         )
     }
@@ -1316,7 +1361,7 @@ export function connect(options: ConnectOptions): Connection {
     }
 
     // The body of `write` with a queue: the checks, the entry, and the storage step (plan decision 13).
-    function queued(ops: WriteOp[], writeOptions?: WriteOptions): QueuedWrite {
+    function queued(ops: WriteOp[], writeOptions?: WriteOptions, place?: TransactionPlace): QueuedWrite {
         const key = newWriteKey()
         let storedYes: () => void = () => {}
         let storedNo: (error: FerrobaseError) => void = () => {}
@@ -1373,6 +1418,7 @@ export function connect(options: ConnectOptions): Connection {
             }
             const entry = core.create(key, opsText, mutations)
             const write = pendingWrite(key, null, entry, answeredYes, answeredNo)
+            write.place = place ?? null
             writes.set(wireId, write)
             // No `sentUnder` at the add: an entry is marked only when its frame goes out (a drain marks it before the
             // frame), so an entry that waits (behind a held-back write, for the order check of a living owner) is never
@@ -2362,6 +2408,16 @@ export function connect(options: ConnectOptions): Connection {
         // also the adopted entries at or above the number of a `clearOlder`, spec correction 22).
         core.onAdopted(placeAdopted)
         core.start().then((entries) => {
+            // A close or a sign-out during the load ended the writes already (`endQueuedWrites`): a restored write made now
+            // would never settle, and its overlay would stay on the screen (after a sign-out, the rows of the user who left).
+            // A write that the app made after the stop fails now with `offline`.
+            if (stopped) {
+                loaded = true
+                for (const pending of beforeLoad.splice(0)) {
+                    pending.run()
+                }
+                return
+            }
             const keys: string[] = []
             for (const entry of entries ?? []) {
                 const write = refuseMarked(entry) ? null : restoredWrite(entry)
@@ -2535,22 +2591,32 @@ export function connect(options: ConnectOptions): Connection {
         }),
 
         signOut() {
-            if (signedOut) {
-                return Promise.resolve()
+            if (signingOut !== null) {
+                return signingOut
             }
-            signedOut = true
             const queue = core
             if (queue === null) {
                 made.close()
-                return Promise.resolve()
+                signingOut = Promise.resolve()
+                return signingOut
             }
-            entered(() => {
-                endQueuedWrites(new FerrobaseError('signed_out', 'The user signed out before the server answered; the write was deleted'))
-                shutDown()
-            })()
+            if (!signedOut) {
+                signedOut = true
+                entered(() => {
+                    endQueuedWrites(new FerrobaseError('signed_out', 'The user signed out before the server answered; the write was deleted'))
+                    shutDown()
+                })()
+            }
             // The store goes (the entries, the refused writes, the limits); then the storage object lets go what it
-            // keeps open with no store.
-            return queue.signOut().then(() => options.queue?.close?.())
+            // keeps open with no store. A failure lets the next call try the delete again.
+            const deleting = queue.signOut().then(() => options.queue?.close?.())
+            signingOut = deleting
+            deleting.catch(() => {
+                if (signingOut === deleting) {
+                    signingOut = null
+                }
+            })
+            return deleting
         },
     }
 
@@ -2611,8 +2677,8 @@ export function connect(options: ConnectOptions): Connection {
     }
     if (core !== null) {
         queueLinks.set(made, {
-            write: entered((ops: WriteOp[], writeOptions?: WriteOptions) => {
-                const write = queued(ops, writeOptions)
+            write: entered((ops: WriteOp[], writeOptions?: WriteOptions, place?: TransactionPlace) => {
+                const write = queued(ops, writeOptions, place)
                 write.answered.catch(() => {})
                 return write
             }),

@@ -1,7 +1,8 @@
 export { ferrobaseAggregate } from './aggregate.ts'
 export type { AggregateRow, FerrobaseAggregateOptions, GroupField, GroupFieldList, MeasureOf } from './aggregate.ts'
 export { ferrobaseCollection, tieOf, translateLoad, translateWhere, writeMutations } from './collection.ts'
-export type { FerrobaseCollectionOptions, FerrobaseRow, RowSchema } from './collection.ts'
+export type { FerrobaseCollectionOptions, FerrobaseRow, HandledTransaction, MutationLike, RowSchema } from './collection.ts'
+export type { MutationCollection } from './restore.ts'
 export { createFerrobaseCollection } from './registered.ts'
 export type { FerrobaseCollection } from './registered.ts'
 export {
