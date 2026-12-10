@@ -21,8 +21,9 @@
 #     environment than TMPDIR, FERROBASE_PUBLIC_E2E_NONCE and FERROBASE_PUBLIC_E2E_SERVER (it stops when node, bun,
 #     deno, npm, npx or pnpm is on that PATH): no Node in the build. The nonce is new for each run; the build inlines
 #     it into the bundle's code, and the app logs it in its start line: so the checks prove that the running app
-#     executes THIS run's bundle. The server value is the WebSocket address of the server of the flow queue: a port
-#     that was free at the start of the run, on the host's loopback as the device reaches it.
+#     executes THIS run's bundle. The server value is the WebSocket address of the server of the flow queue: the
+#     port of the runner's relay (lib/relay.py, bound at the start and held to the end), on the host's loopback as
+#     the device reaches it.
 #     It runs `build-native` two times: with React Compiler on (the bundle of every step) and with
 #     `--no-react-compiler` (the bundle of the step memo-off only). The JSON of each build must show its state.
 #  3. Stale check of the binary: the binary and its record (bin/<binary>.record, written by build-binaries.sh,
@@ -150,13 +151,93 @@ else
     echo "target/release/ferrobase is newer than its sources"
 fi
 
+# The server of the flow queue. The build inlines its address, so the address must exist before the build, and no
+# server may run before the step queue-read. The relay (lib/relay.py) binds port 0 at the start of the run, prints
+# the port that it got, and holds it to the end: no other process can take it. Until the server is ready it closes
+# each connection at once (a host with no server); then it relays to the server's own port (`--port 0`, read from
+# the server's ready line), which the runner writes into the relay's target file.
+QUEUE_RELAY_PID=
+QUEUE_SERVER_PID=
+QUEUE_DRAIN_PID=
+QUEUE_TARGET="$RUN/queue-relay.target"
+# queue_relay_start: starts the relay and reads its port (the first line of its output: an event) into QUEUE_PORT.
+queue_relay_start() {
+    local fifo="$RUN/queue-relay.fifo"
+    rm -f "$QUEUE_TARGET"
+    mkfifo "$fifo"
+    python3 -I "$HERE/lib/relay.py" "$QUEUE_TARGET" > "$fifo" 2> "$RUN/queue-relay.err" &
+    QUEUE_RELAY_PID=$!
+    exec 4< "$fifo"
+    IFS= read -r QUEUE_PORT <&4 || QUEUE_PORT=
+    exec 4<&-
+    case "$QUEUE_PORT" in '' | *[!0-9]*) return 1 ;; esac
+}
+queue_relay_stop() {
+    if [ -n "$QUEUE_RELAY_PID" ]; then
+        kill "$QUEUE_RELAY_PID" 2> /dev/null || true
+        wait "$QUEUE_RELAY_PID" 2> /dev/null || true
+        QUEUE_RELAY_PID=
+    fi
+}
+# queue_server_start: starts `ferrobase serve` of the example app (a new data directory, port 0) and waits for its
+# ready line on stdout (an event: the line, or the end of the server's output when it exits first); then the relay
+# forwards to the port of that line. Its output: queue-server.log and queue-server.err in $RUN.
+queue_server_start() {
+    local data fifo="$RUN/queue-server.fifo" line ready= port
+    data=$(mktemp -d "${TMPDIR:-/tmp}/ferrobase-queue-XXXXXX") || return 1
+    echo "$data" > "$RUN/queue-server.data"
+    mkfifo "$fifo"
+    # --allow-origin: React Native on Android sends the endpoint's own origin (`http://10.0.2.2:<relay port>`) in the
+    # upgrade, and the server lets in only localhost origins and the ones that this flag names.
+    "$FB" serve --app "$REPO/example" --data "$data" --port 0 --insecure-dev-auth \
+        --allow-origin "http://$HOST_LOOPBACK:$QUEUE_PORT" \
+        --dev-user 0616C696365000000000000000 > "$fifo" 2> "$RUN/queue-server.err" &
+    QUEUE_SERVER_PID=$!
+    echo "  waiting for the ready line of the server (pid $QUEUE_SERVER_PID; $RUN/queue-server.err)"
+    exec 3< "$fifo"
+    while IFS= read -r line <&3; do
+        echo "$line" >> "$RUN/queue-server.log"
+        case "$line" in *'"event":"ready"'*) ready=1; break ;; esac
+    done
+    if [ -z "$ready" ]; then
+        exec 3<&-
+        return 1
+    fi
+    # The rest of the server's output, so that a later line never blocks it.
+    cat <&3 >> "$RUN/queue-server.log" &
+    QUEUE_DRAIN_PID=$!
+    exec 3<&-
+    port=$(sed -n 's/.*"url":"http:\/\/127\.0\.0\.1:\([0-9]*\)".*/\1/p' <<< "$line")
+    [ -n "$port" ] || return 1
+    QUEUE_SERVER_PORT=$port
+    # A whole file at once: the relay reads it at each new connection.
+    echo "$port" > "$QUEUE_TARGET.tmp"
+    mv "$QUEUE_TARGET.tmp" "$QUEUE_TARGET"
+}
+# queue_server_stop: the relay closes new connections again; the server ends (SIGTERM); its data directory goes.
+queue_server_stop() {
+    rm -f "$QUEUE_TARGET"
+    if [ -n "$QUEUE_SERVER_PID" ]; then
+        kill "$QUEUE_SERVER_PID" 2> /dev/null || true
+        wait "$QUEUE_SERVER_PID" 2> /dev/null || true
+        QUEUE_SERVER_PID=
+    fi
+    if [ -n "$QUEUE_DRAIN_PID" ]; then
+        wait "$QUEUE_DRAIN_PID" 2> /dev/null || true
+        QUEUE_DRAIN_PID=
+    fi
+    if [ -f "$RUN/queue-server.data" ]; then
+        rm -rf "$(cat "$RUN/queue-server.data")"
+        rm -f "$RUN/queue-server.data"
+    fi
+}
+trap 'queue_server_stop; queue_relay_stop' EXIT
+
 echo "== fingerprint and build-native (PATH=/usr/bin:/bin, no Node)"
 NONCE=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
 [ ${#NONCE} = 16 ] || fail_setup "no nonce from /dev/urandom"
-# The port of the server of the flow queue: free now (the system gives it), taken by the server only in that flow.
-# The build inlines the address, so the port is chosen before the build.
-QUEUE_PORT=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()') \
-    || fail_setup "cannot find a free port for the server of the flow queue"
+queue_relay_start || fail_setup "the relay of the flow queue gave no port: $(cat "$RUN/queue-relay.err")"
+echo "the relay of the flow queue listens on port $QUEUE_PORT"
 QUEUE_SERVER="ws://$HOST_LOOPBACK:$QUEUE_PORT/ws"
 BUILD_ENV=(env -i PATH=/usr/bin:/bin TMPDIR="${TMPDIR:-/tmp}" FERROBASE_PUBLIC_E2E_NONCE="$NONCE"
     FERROBASE_PUBLIC_E2E_SERVER="$QUEUE_SERVER")
@@ -252,52 +333,9 @@ fi
 record ok "the copy with the compiler off holds its bundle.hbc (byte for byte), its assets and the bundle id $OFF_BUNDLE_ID"
 
 echo "== device"
-# The server of the flow queue: `ferrobase serve` of the example app, with a new data directory, on QUEUE_PORT.
-QUEUE_SERVER_PID=
-QUEUE_DRAIN_PID=
-# queue_server_start: starts the server and waits for its ready line on stdout (an event: the line, or the end of
-# the server's output when it exits first). Its output: queue-server.log and queue-server.err in $RUN.
-queue_server_start() {
-    local data fifo="$RUN/queue-server.fifo" line ready=
-    data=$(mktemp -d "${TMPDIR:-/tmp}/ferrobase-queue-XXXXXX") || return 1
-    echo "$data" > "$RUN/queue-server.data"
-    mkfifo "$fifo"
-    "$FB" serve --app "$REPO/example" --data "$data" --port "$QUEUE_PORT" --insecure-dev-auth \
-        --dev-user 0616C696365000000000000000 > "$fifo" 2> "$RUN/queue-server.err" &
-    QUEUE_SERVER_PID=$!
-    echo "  waiting for the ready line of the server (pid $QUEUE_SERVER_PID, port $QUEUE_PORT; $RUN/queue-server.err)"
-    exec 3< "$fifo"
-    while IFS= read -r line <&3; do
-        echo "$line" >> "$RUN/queue-server.log"
-        case "$line" in *'"event":"ready"'*) ready=1; break ;; esac
-    done
-    if [ -z "$ready" ]; then
-        exec 3<&-
-        return 1
-    fi
-    # The rest of the server's output, so that a later line never blocks it.
-    cat <&3 >> "$RUN/queue-server.log" &
-    QUEUE_DRAIN_PID=$!
-    exec 3<&-
-}
-# queue_server_stop: ends the server (SIGTERM), waits for it and deletes its data directory.
-queue_server_stop() {
-    if [ -n "$QUEUE_SERVER_PID" ]; then
-        kill "$QUEUE_SERVER_PID" 2> /dev/null || true
-        wait "$QUEUE_SERVER_PID" 2> /dev/null || true
-        QUEUE_SERVER_PID=
-    fi
-    if [ -n "$QUEUE_DRAIN_PID" ]; then
-        wait "$QUEUE_DRAIN_PID" 2> /dev/null || true
-        QUEUE_DRAIN_PID=
-    fi
-    if [ -f "$RUN/queue-server.data" ]; then
-        rm -rf "$(cat "$RUN/queue-server.data")"
-        rm -f "$RUN/queue-server.data"
-    fi
-}
 cleanup() {
     queue_server_stop
+    queue_relay_stop
     log_reader_stop
     if [ -n "${DEVICE:-}" ]; then
         appearance light 2> /dev/null || true
@@ -528,7 +566,7 @@ queue_steps() {
         'line:^\[fixture\] queue stored=2$' 'noline:^\[fixture\] queue rows=' 'noline:^\[fixture\] queue error'
     [ -z "$STOPPED" ] || return 0
     if queue_server_start; then
-        record ok "queue: the server of example/ is ready on port $QUEUE_PORT"
+        record ok "queue: the server of example/ is ready on port $QUEUE_SERVER_PORT, behind the relay on port $QUEUE_PORT"
     else
         record FAIL "queue: the server ended before its ready line: $(tail -3 "$RUN/queue-server.err" | tr '\n' ' ')(see $RUN/queue-server.err); queue-read does not run"
         queue_server_stop

@@ -38,6 +38,11 @@
         "vite": "^8"
     },
     "ferrobase": {
-        "nativeAppName": "Fixture"
+        "nativeAppName": "Fixture",
+        "nativeFiles": {
+            "android": [
+                "e2e-network/network_security_config.xml"
+            ]
+        }
     }
 }
