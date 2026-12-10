@@ -1072,6 +1072,7 @@ The compiled schema has `formatVersion` 4. Format 4 reads a rule with three valu
 | Frame from a client | 1 MiB | The server sends close 1009, then reads and drops the rest of the frame until the client closes |
 | Connections in all | 10 000 (`--max-connections`) | The upgrade gets HTTP 503 |
 | Connections of one user | 32 (`--max-connections-per-user`) | `error` `too_many_connections`, then close 1013 |
+| Sockets that the server closes at once | 1024 (`--max-closing-sockets`) | The server tries the close frame once with no wait and drops the socket at once: no drain, and the client can see a reset with no close code |
 | Message rate of one connection | 50 a second, bursts of 200; `hello` counts | `rate_limited`; `unsub` and `ping` after `hello` are never refused |
 | Subscriptions of one connection | 100 (aggregates count) | `too_many_subscriptions` |
 | Rows of one snapshot | 10 000 | `too_many_rows` |
@@ -1084,11 +1085,16 @@ The compiled schema has `formatVersion` 4. Format 4 reads a rule with three valu
 | Slow client | 1024 commits that it did not read; while one of its `sub` frames waits for the server, 8192 | Close 1013 (`fell_behind`) |
 | Frames while a `sub` waits | 200 frames wait in order; a `ping` gets its `pong` at once | Past 200, the server stops reading the socket until the `sub` is answered |
 
+The two connection limits count a socket from its upgrade (and for its user from its `hello`) until the server ends it or sees that the client ended it. When the server ends a connection, it first frees all that the connection holds (its places in the limits, its subscriptions, its queues and the query permits that it waits for), and then sends the close frame. So a client that has read the close frame and connects again at once finds its places free. The frames before the close frame (such as the `error` of a refused `hello`) go out while the places are still held.
+
+A socket that still sends its close frame (at most 500 ms) or reads and drops the rest of a frame over the limit (at most 2 s) holds only the socket, and takes one place of the closing budget (`--max-closing-sockets`). So the server holds at most `--max-connections` + `--max-closing-sockets` WebSockets (10 000 + 1024 by default). Ferrobase does not bound the TCP connections before the upgrade; put a proxy in front, or use the file limit of the operating system, to bound them.
+
 Close codes: 1009 frame too large; 1013 try again later (`too_many_connections` or `fell_behind`); 4000 idle or no `hello`; 4001 unsupported protocol; 4002 unknown user, or a user id that is no ULID. The client connects again after every close except 4001 and 4002.
 
 Flags of `serve`:
 
 - `--max-connections <n>` and `--max-connections-per-user <n>`: the connection limits above.
+- `--max-closing-sockets <n>` (1024 by default, at least 1): the closing budget above.
 - `--allow-origin <origin>`: lets web pages of this origin open the socket, in addition to `localhost`, `127.0.0.1` and `[::1]` on any port. An origin is a scheme, a host and an optional port, such as `https://app.example.com`. Give it once for each origin. A request with no `Origin` header (a native app, a script) is always let in.
 - `--tombstone-retention-days <n>` (7 by default, at least 1): how long the server keeps the record of a deleted row. A client that was away longer gets snapshots.
 - `--write-key-retention-days <n>` (7 by default, at least 1): how long the server keeps a write key. A write sent again after this time runs again.
