@@ -1,0 +1,3623 @@
+{
+  "one": "2.24.0",
+  "oxcParser": "0.112.0",
+  "catalog": {
+    "groups": {
+      "wallet": {
+        "frameworks": [
+          "PassKit"
+        ],
+        "components": [
+          "OneNativePayWithApplePayButton",
+          "OneNativeAddPassToWalletButton"
+        ],
+        "hybrids": [],
+        "modifiers": [
+          "addPassToWalletButtonStyle",
+          "onApplePayCouponCodeChange",
+          "onApplePayPaymentMethodChange",
+          "onApplePayShippingContactChange",
+          "onApplePayShippingMethodChange",
+          "payLaterViewAction",
+          "payLaterViewDisplayStyle",
+          "payWithApplePayButtonDisableCardArt",
+          "payWithApplePayButtonStyle",
+          "verifyIdentityWithWalletButtonStyle"
+        ],
+        "slots": [],
+        "values": []
+      },
+      "store": {
+        "frameworks": [
+          "StoreKit"
+        ],
+        "components": [
+          "OneNativeProductView",
+          "OneNativeStoreView",
+          "OneNativeSubscriptionStoreView"
+        ],
+        "hybrids": [
+          "OnePurchases",
+          "OneStoreReview"
+        ],
+        "uses": [
+          "Purchases",
+          "StoreReview"
+        ],
+        "modifiers": [
+          "appStoreMerchandising",
+          "appStoreOverlayWithAppClipConfiguration",
+          "appStoreOverlayWithAppConfiguration",
+          "currentEntitlementTask",
+          "inAppPurchaseOptions",
+          "manageSubscriptionsSheet",
+          "manageSubscriptionsSheetWithIsPresentedAndSubscriptionGroupID",
+          "offerCodeRedemption",
+          "onInAppPurchaseCompletion",
+          "onInAppPurchaseStart",
+          "preferredSubscriptionOffer",
+          "preferredSubscriptionPricingTerms",
+          "productDescription",
+          "productIconBorder",
+          "productViewStyle",
+          "refundRequestSheet",
+          "storeButton",
+          "storeProductTask",
+          "storeProductsTask",
+          "subscriptionIntroductoryOffer",
+          "subscriptionOfferViewButtonVisibility",
+          "subscriptionOfferViewDetailAction",
+          "subscriptionOfferViewStyle",
+          "subscriptionPromotionalOffer",
+          "subscriptionStatusTask",
+          "subscriptionStoreButtonLabel",
+          "subscriptionStoreControlBackground",
+          "subscriptionStoreControlStyle",
+          "subscriptionStoreOptionGroupStyle",
+          "subscriptionStorePickerItemBackground",
+          "subscriptionStorePolicyDestination",
+          "subscriptionStorePolicyForegroundStyle",
+          "subscriptionStoreSignInAction"
+        ],
+        "slots": [
+          "subscriptionStoreControlIcon",
+          "subscriptionStorePolicyDestination"
+        ],
+        "values": [
+          "subscriptionStore",
+          "subscriptionStoreFullHeight",
+          "subscriptionStoreHeader"
+        ]
+      },
+      "account": {
+        "frameworks": [
+          "AuthenticationServices",
+          "SafariServices"
+        ],
+        "components": [
+          "OneNativeSignInWithAppleButton"
+        ],
+        "hybrids": [
+          "OneAppleAuth",
+          "OneBrowser"
+        ],
+        "uses": [
+          "Auth",
+          "Browser"
+        ],
+        "modifiers": [
+          "signInWithAppleButtonStyle"
+        ],
+        "slots": [],
+        "values": []
+      },
+      "messaging": {
+        "frameworks": [
+          "MessageUI"
+        ],
+        "components": [],
+        "hybrids": [
+          "OneMailCompose",
+          "OneMessageCompose"
+        ],
+        "uses": [
+          "MFMailComposeViewController",
+          "MFMessageComposeViewController"
+        ],
+        "modifiers": [],
+        "slots": [],
+        "values": []
+      },
+      "photos": {
+        "frameworks": [
+          "PhotosUI",
+          "Photos"
+        ],
+        "components": [
+          "OneNativePhotosPicker",
+          "OneNativeLivePhotoView"
+        ],
+        "hybrids": [
+          "OneImagePicker",
+          "OnePhotoLibrary"
+        ],
+        "uses": [
+          "ImagePicker",
+          "PhotoLibrary",
+          "presentLimitedLibraryPicker"
+        ],
+        "modifiers": [
+          "photosPicker",
+          "photosPickerAccessoryVisibility",
+          "photosPickerDisabledCapabilities",
+          "photosPickerMetadataOptions",
+          "photosPickerSearchText",
+          "photosPickerStyle",
+          "photosReferenceImageViewer",
+          "photosSharedAlbumCreationSheet",
+          "photosSharedAlbumCustomizationSheet",
+          "photosSharedAlbumPostingSheet",
+          "postToPhotosSharedAlbumSheet"
+        ],
+        "slots": [],
+        "values": []
+      },
+      "charts": {
+        "frameworks": [
+          "Charts"
+        ],
+        "components": [
+          "OneNativeChart"
+        ],
+        "hybrids": [],
+        "modifiers": [],
+        "slots": [],
+        "values": []
+      },
+      "preview3d": {
+        "frameworks": [
+          "QuickLook",
+          "RealityKit",
+          "RealityFoundation",
+          "MusicKit"
+        ],
+        "components": [
+          "OneNativeQuickLook"
+        ],
+        "hybrids": [],
+        "uses": [
+          "MediaViewer"
+        ],
+        "modifiers": [
+          "environmentRealityViewCameraControls",
+          "musicPickerWithMusicVideo",
+          "musicPickerWithSong",
+          "musicPickerWithTrack",
+          "musicSubscriptionOffer",
+          "quickLookPreview",
+          "realityViewCameraControls",
+          "realityViewLayoutBehavior"
+        ],
+        "slots": [],
+        "values": []
+      },
+      "speech": {
+        "frameworks": [
+          "Speech"
+        ],
+        "components": [],
+        "hybrids": [
+          "OneSpeech"
+        ],
+        "uses": [
+          "Speech"
+        ],
+        "modifiers": [],
+        "slots": [],
+        "values": []
+      },
+      "maps": {
+        "frameworks": [
+          "MapKit",
+          "CoreLocation",
+          "CoreLocationUI"
+        ],
+        "components": [
+          "OneNativeMap",
+          "OneNativeMapUserLocationButton",
+          "OneNativeMapPitchToggle",
+          "OneNativeMapCompass",
+          "OneNativeUiMap",
+          "OneNativeLocationButton"
+        ],
+        "hybrids": [
+          "OneMapServices",
+          "OneLocation"
+        ],
+        "uses": [
+          "MapServices",
+          "Map",
+          "Location",
+          "LocationButton"
+        ],
+        "modifiers": [
+          "lookAroundViewer",
+          "mapCameraKeyframeAnimator",
+          "mapControlVisibility",
+          "mapFeatureSelectionAccessory",
+          "mapFeatureSelectionContent",
+          "mapFeatureSelectionDisabled",
+          "mapItemDetailPopoverWithCurrentLocation",
+          "mapItemDetailPopoverWithCurrentLocationAndArrowEdge",
+          "mapItemDetailSheetWithCurrentLocation",
+          "mapScope",
+          "mapStyle",
+          "onMapCameraChange",
+          "onMapCameraChangeWithEventStruct"
+        ],
+        "slots": [
+          "mapControls"
+        ],
+        "values": []
+      },
+      "video": {
+        "frameworks": [
+          "AVKit"
+        ],
+        "components": [
+          "OneNativeVideoPlayer",
+          "OneNativePictureInPicture"
+        ],
+        "hybrids": [],
+        "uses": [
+          "PictureInPicture",
+          "VideoPlayer"
+        ],
+        "modifiers": [
+          "onCameraCaptureEvent",
+          "onCameraCaptureEventWithIsEnabledAndDefaultSoundDisabledAndPrimaryActionAndSecondaryAction",
+          "onCameraCaptureEventWithIsEnabledAndPrimaryActionAndSecondaryAction"
+        ],
+        "slots": [],
+        "values": []
+      },
+      "contacts": {
+        "frameworks": [
+          "ContactsUI"
+        ],
+        "components": [],
+        "hybrids": [
+          "OneContacts",
+          "OneContactUI",
+          "NativeCNContact",
+          "NativeCNContactStore"
+        ],
+        "uses": [
+          "Contacts",
+          "CNContactViewController",
+          "CNMutableContact",
+          "CNContactStore"
+        ],
+        "modifiers": [],
+        "slots": [],
+        "values": []
+      },
+      "vision": {
+        "frameworks": [
+          "VisionKit"
+        ],
+        "components": [],
+        "hybrids": [
+          "OneDataScanner",
+          "OneDocumentCamera"
+        ],
+        "uses": [
+          "DataScannerViewController",
+          "VNDocumentCameraViewController"
+        ],
+        "modifiers": [],
+        "slots": [],
+        "values": []
+      },
+      "swiftdata": {
+        "frameworks": [
+          "SwiftData"
+        ],
+        "components": [],
+        "hybrids": [],
+        "modifiers": [
+          "modelContainer",
+          "modelContext"
+        ],
+        "slots": [],
+        "values": []
+      },
+      "translation": {
+        "frameworks": [
+          "Translation"
+        ],
+        "components": [],
+        "hybrids": [],
+        "modifiers": [
+          "translationPresentation",
+          "translationTask"
+        ],
+        "slots": [],
+        "values": []
+      },
+      "workout": {
+        "frameworks": [
+          "WorkoutKit"
+        ],
+        "components": [],
+        "hybrids": [],
+        "modifiers": [
+          "workoutPreview"
+        ],
+        "slots": [],
+        "values": []
+      },
+      "web": {
+        "frameworks": [
+          "WebKit"
+        ],
+        "components": [
+          "OneNativeWebView",
+          "OneDOMHost"
+        ],
+        "hybrids": [],
+        "uses": [
+          "WebView",
+          "createDOMComponent"
+        ],
+        "modifiers": [
+          "webViewBackForwardNavigationGestures",
+          "webViewContentBackground",
+          "webViewElementFullscreenBehavior",
+          "webViewLinkPreviews",
+          "webViewMagnificationGestures",
+          "webViewOnScrollGeometryChangeWithContainerSize",
+          "webViewOnScrollGeometryChangeWithContentOffset",
+          "webViewOnScrollGeometryChangeWithContentSize",
+          "webViewScrollPosition",
+          "webViewTextSelection"
+        ],
+        "slots": [],
+        "values": []
+      },
+      "intents": {
+        "frameworks": [
+          "AppIntents"
+        ],
+        "components": [
+          "OneNativeShortcutsLink"
+        ],
+        "hybrids": [],
+        "uses": [
+          "ShortcutsLink"
+        ],
+        "modifiers": [
+          "accessibilityAction",
+          "accessibilityActionWithAppIntent",
+          "appEntityIdentifier",
+          "appEntityUIElements",
+          "onAppIntentExecution",
+          "shortcutsLinkStyle",
+          "siriTipViewStyle"
+        ],
+        "slots": [],
+        "values": []
+      },
+      "widgets": {
+        "frameworks": [
+          "WidgetKit"
+        ],
+        "components": [],
+        "hybrids": [],
+        "uses": [],
+        "modifiers": [
+          "previewContext"
+        ],
+        "slots": [],
+        "values": [
+          "widget"
+        ]
+      },
+      "controllers": {
+        "frameworks": [
+          "GameController"
+        ],
+        "components": [],
+        "hybrids": [],
+        "uses": [],
+        "modifiers": [
+          "handlesGameControllerEvents"
+        ],
+        "slots": [],
+        "values": []
+      },
+      "credentials": {
+        "frameworks": [
+          "SecureElementCredential"
+        ],
+        "components": [],
+        "hybrids": [],
+        "uses": [],
+        "modifiers": [
+          "transactionTask"
+        ],
+        "slots": [],
+        "values": []
+      },
+      "detection": {
+        "frameworks": [
+          "DataDetection"
+        ],
+        "components": [],
+        "hybrids": [],
+        "uses": [],
+        "modifiers": [
+          "dataDetection"
+        ],
+        "slots": [],
+        "values": []
+      },
+      "media": {
+        "frameworks": [
+          "MediaPlayer"
+        ],
+        "components": [
+          "OneNativeCamera"
+        ],
+        "hybrids": [
+          "OneAudio",
+          "OneSpeechSynthesis"
+        ],
+        "uses": [
+          "Audio",
+          "Camera",
+          "SpeechSynthesis",
+          "CameraView",
+          "useAudioPlayer",
+          "useAudioPlayerStatus"
+        ],
+        "modifiers": [],
+        "slots": [],
+        "values": []
+      },
+      "fitness": {
+        "frameworks": [],
+        "components": [],
+        "hybrids": [
+          "OnePedometer",
+          "OneBarometer"
+        ],
+        "uses": [
+          "Pedometer",
+          "Barometer"
+        ],
+        "modifiers": [],
+        "slots": [],
+        "values": []
+      },
+      "biometrics": {
+        "frameworks": [],
+        "components": [],
+        "hybrids": [
+          "OneSecureStore",
+          "OneProtectedStore"
+        ],
+        "uses": [
+          "SecureStore",
+          "ProtectedStore"
+        ],
+        "modifiers": [],
+        "slots": [],
+        "values": []
+      }
+    }
+  },
+  "sdk": {
+    "generation": "b0e1456fef7e4b05",
+    "frameworks": [
+      "ARKit",
+      "AVFAudio",
+      "AVFoundation",
+      "AVKit",
+      "AVRouting",
+      "Accelerate",
+      "Accessibility",
+      "AccessoryLiveActivities",
+      "AccessoryNotifications",
+      "AccessorySetupKit",
+      "AccessoryTransportExtension",
+      "Accounts",
+      "ActivityKit",
+      "AdAttributionKit",
+      "AdServices",
+      "AdSupport",
+      "AddressBook",
+      "AddressBookUI",
+      "AlarmKit",
+      "AppClip",
+      "AppIntents",
+      "AppIntentsTypeSupport",
+      "AppMigrationKit",
+      "AppTrackingTransparency",
+      "AssetsLibrary",
+      "AudioToolbox",
+      "AudioUnit",
+      "AuthenticationServices",
+      "AutomatedDeviceEnrollment",
+      "AutomaticAssessmentConfiguration",
+      "BackgroundAssets",
+      "BackgroundTasks",
+      "BrowserEngineCore",
+      "BrowserEngineKit",
+      "BrowserKit",
+      "BusinessChat",
+      "CFNetwork",
+      "CallKit",
+      "CarKey",
+      "CarPlay",
+      "Charts",
+      "ClassKit",
+      "ClassKitUI",
+      "ClockKit",
+      "CloudKit",
+      "ColorSync",
+      "Combine",
+      "ComputeGraph",
+      "ContactProvider",
+      "Contacts",
+      "ContactsUI",
+      "CoreAudio",
+      "CoreAudioKit",
+      "CoreAudioTypes",
+      "CoreBluetooth",
+      "CoreData",
+      "CoreFoundation",
+      "CoreGraphics",
+      "CoreHaptics",
+      "CoreImage",
+      "CoreLocation",
+      "CoreLocationUI",
+      "CoreMIDI",
+      "CoreML",
+      "CoreMedia",
+      "CoreMotion",
+      "CoreNFC",
+      "CoreServices",
+      "CoreSpotlight",
+      "CoreTelephony",
+      "CoreText",
+      "CoreTransferable",
+      "CoreVideo",
+      "CreateMLComponents",
+      "CryptoKit",
+      "CryptoTokenKit",
+      "DataDetection",
+      "DeclaredAgeRange",
+      "DeveloperToolsSupport",
+      "DeviceActivity",
+      "DeviceCheck",
+      "DeviceDiscoveryExtension",
+      "DeviceDiscoveryUI",
+      "Dispatch",
+      "Distributed",
+      "EnergyKit",
+      "EventKit",
+      "EventKitUI",
+      "ExposureNotification",
+      "ExtensionFoundation",
+      "ExtensionKit",
+      "ExternalAccessory",
+      "FamilyControls",
+      "FileProvider",
+      "FileProviderUI",
+      "FinanceKit",
+      "FinanceKitUI",
+      "Foundation",
+      "FoundationModels",
+      "GLKit",
+      "GSS",
+      "GameController",
+      "GameKit",
+      "GameSave",
+      "GameplayKit",
+      "GeoToolbox",
+      "GroupActivities",
+      "HealthKit",
+      "HealthKitUI",
+      "HomeKit",
+      "IOSurface",
+      "IdentityDocumentServices",
+      "IdentityDocumentServicesUI",
+      "IdentityLookup",
+      "IdentityLookupUI",
+      "ImageCaptureCore",
+      "ImageIO",
+      "ImagePlayground",
+      "ImmersiveMediaSupport",
+      "Intents",
+      "IntentsUI",
+      "JavaScriptCore",
+      "LinkPresentation",
+      "LinkSecurity",
+      "LiveCommunicationKit",
+      "LocalAuthentication",
+      "LocalAuthenticationEmbeddedUI",
+      "LockedCameraCapture",
+      "ManagedApp",
+      "ManagedAppDistribution",
+      "ManagedSettings",
+      "ManagedSettingsUI",
+      "MapKit",
+      "MarketplaceKit",
+      "Matter",
+      "MatterSupport",
+      "MediaAccessibility",
+      "MediaIntelligence",
+      "MediaIntents",
+      "MediaPlayer",
+      "MediaToolbox",
+      "MessageUI",
+      "Messages",
+      "Metal",
+      "MetalKit",
+      "MetalPerformancePrimitives",
+      "MetalPerformanceShaders",
+      "MetalPerformanceShadersGraph",
+      "MetricKit",
+      "MobileCoreServices",
+      "ModelIO",
+      "MultipeerConnectivity",
+      "MusicKit",
+      "MusicUnderstanding",
+      "NaturalLanguage",
+      "NearbyInteraction",
+      "Network",
+      "NetworkExtension",
+      "NotificationCenter",
+      "NowPlaying",
+      "OSLog",
+      "ObjectiveC",
+      "Observation",
+      "OpenAL",
+      "OpenGLES",
+      "PDFKit",
+      "PHASE",
+      "PaperKit",
+      "PassKit",
+      "PencilKit",
+      "PermissionKit",
+      "Photos",
+      "PhotosUI",
+      "ProximityReader",
+      "PushKit",
+      "PushToTalk",
+      "QuartzCore",
+      "QuickLook",
+      "QuickLookThumbnailing",
+      "RealityFoundation",
+      "RealityKit",
+      "RegexBuilder",
+      "RelevanceKit",
+      "ReplayKit",
+      "RoomPlan",
+      "SafariServices",
+      "SafetyKit",
+      "SceneKit",
+      "ScreenTime",
+      "SecureElementCredential",
+      "Security",
+      "SecurityUI",
+      "SensitiveContentAnalysis",
+      "SensorKit",
+      "ServicesAccountLinking",
+      "SharedWithYou",
+      "SharedWithYouCore",
+      "ShazamKit",
+      "Social",
+      "SoundAnalysis",
+      "Spatial",
+      "Speech",
+      "SpriteKit",
+      "StateReporting",
+      "StoreKit",
+      "SuggestedActions",
+      "SwiftData",
+      "SwiftUI",
+      "SwiftUICore",
+      "Symbols",
+      "Synchronization",
+      "System",
+      "SystemConfiguration",
+      "SystemExtensions",
+      "TabularData",
+      "TelephonyMessagingKit",
+      "TipKit",
+      "TouchController",
+      "Translation",
+      "TranslationUIProvider",
+      "TrustInsights",
+      "UIKit",
+      "USDKit",
+      "UniformTypeIdentifiers",
+      "UserNotifications",
+      "UserNotificationsUI",
+      "VideoSubscriberAccount",
+      "VideoToolbox",
+      "Vision",
+      "VisionKit",
+      "WatchConnectivity",
+      "WeatherKit",
+      "WebKit",
+      "WiFiAware",
+      "WidgetKit",
+      "WorkoutKit",
+      "_AVKit_SwiftUI",
+      "_AdAttributionKit_StoreKit",
+      "_AppIntents_HealthKit",
+      "_AppIntents_SwiftUI",
+      "_AppIntents_UIKit",
+      "_AuthenticationServices_SwiftUI",
+      "_Contacts_AppIntents",
+      "_CoreData_CloudKit",
+      "_CoreLocationUI_SwiftUI",
+      "_CoreNFC_UIKit",
+      "_CoreSpotlight_FoundationModels",
+      "_DataDetection_SwiftUI",
+      "_DeviceActivity_SwiftUI",
+      "_DeviceDiscoveryUI_SwiftUI",
+      "_FinanceKit_AppIntents",
+      "_FoundationModels_SwiftUI",
+      "_FoundationModels_UIKit",
+      "_GameController_SwiftUI",
+      "_GeoToolbox_AppIntents",
+      "_GroupActivities_UIKit",
+      "_HomeKit_SwiftUI",
+      "_Intents_TipKit",
+      "_LinkPresentation_AppIntents",
+      "_LocationEssentials",
+      "_MapKit_SwiftUI",
+      "_MarketplaceKit_UIKit",
+      "_MediaIntents_AppIntents",
+      "_MediaPlayer_AppIntents",
+      "_MusicKit_SwiftUI",
+      "_NowPlaying_AppIntents",
+      "_PassKit_SwiftUI",
+      "_PermissionKit_SwiftUI",
+      "_PermissionKit_UIKit",
+      "_PhotosUI_SwiftUI",
+      "_PhotosUI_WidgetKit",
+      "_Photos_AppIntents",
+      "_QuickLook_SwiftUI",
+      "_RealityKit_ComputeGraph",
+      "_RealityKit_SwiftUI",
+      "_RelevanceKit_MapKit",
+      "_SceneKit_SwiftUI",
+      "_SecureElementCredential_SwiftUI",
+      "_SecureElementCredential_UIKit",
+      "_SharedWithYou_AppIntents",
+      "_SpriteKit_SwiftUI",
+      "_StoreKit_SwiftUI",
+      "_SwiftData_CoreData",
+      "_SwiftData_SwiftUI",
+      "_Translation_SwiftUI",
+      "_USDKit_RealityKit",
+      "_UserNotifications_AppIntents",
+      "_WebKit_SwiftUI",
+      "_WorkoutKit_SwiftUI",
+      "iAd"
+    ]
+  },
+  "cases": [
+    {
+      "name": "destructured import",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "import { useAudioPlayer } from 'one'\nexport const c = useAudioPlayer\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "useAudioPlayer"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "media"
+      ]
+    },
+    {
+      "name": "renamed import",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "import { useAudioPlayer as C } from 'one'\nexport const c = C\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "useAudioPlayer"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "media"
+      ]
+    },
+    {
+      "name": "renamed One",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "import { One as O } from 'one'\nexport const c = O.iOS.Camera\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "Camera",
+        "iOS"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "media"
+      ]
+    },
+    {
+      "name": "namespace import",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "import * as N from 'one'\nexport const c = N.One.Camera\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "Camera",
+        "One"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "media"
+      ]
+    },
+    {
+      "name": "dynamic import awaited",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "export async function f() { const m = await import('one'); return m.One.Camera }\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "Camera",
+        "One"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "media"
+      ]
+    },
+    {
+      "name": "dynamic import then",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "export const f = () => import('one').then(m => m.One.Camera)\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "dynamic import handed on",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "export const f = (g: any) => import('one').then(g)\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "re-export star through an app module",
+      "modules": [
+        {
+          "file": "src/o.ts",
+          "code": "export * from 'one'\n"
+        },
+        {
+          "file": "app/r.tsx",
+          "code": "import { useAudioPlayer } from '../src/o'\nexport const c = useAudioPlayer\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "re-export named through an app module",
+      "modules": [
+        {
+          "file": "src/o.ts",
+          "code": "export { useAudioPlayer } from 'one'\n"
+        },
+        {
+          "file": "app/r.tsx",
+          "code": "import { useAudioPlayer } from '../src/o'\nexport const c = useAudioPlayer\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "useAudioPlayer"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "media"
+      ]
+    },
+    {
+      "name": "re-export One through an app module",
+      "modules": [
+        {
+          "file": "src/o.ts",
+          "code": "export { One } from 'one'\n"
+        },
+        {
+          "file": "app/r.tsx",
+          "code": "import { One } from '../src/o'\nexport const c = One.iOS.Camera\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "One"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": []
+    },
+    {
+      "name": "namespace handed to another module",
+      "modules": [
+        {
+          "file": "src/use.ts",
+          "code": "export const use = (o: any) => o.iOS.Camera\n"
+        },
+        {
+          "file": "app/r.tsx",
+          "code": "import { One } from 'one'\nimport { use } from '../src/use'\nexport const c = use(One)\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "computed read",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "import { One } from 'one'\nconst k = 'Cam' + 'era'\nexport const c = (One as any)[k]\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "lazy component",
+      "modules": [
+        {
+          "file": "src/cam.tsx",
+          "code": "import { One } from 'one'\nexport default function Cam() { return One.Camera ? null : null }\n"
+        },
+        {
+          "file": "app/r.tsx",
+          "code": "import { lazy } from 'react'\nexport const L = lazy(() => import('../src/cam'))\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "Camera"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "media"
+      ]
+    },
+    {
+      "name": "lazy route",
+      "modules": [
+        {
+          "file": "app/_layout.tsx",
+          "code": "import { Slot } from 'one'\nexport default function Layout() { return <Slot /> }\n"
+        },
+        {
+          "file": "app/map.tsx",
+          "code": "import { One } from 'one'\nexport default function MapRoute() { return <One.iOS.Map /> }\n"
+        },
+        {
+          "file": "app/index.tsx",
+          "code": "import { lazy } from 'react'\nconst Map = lazy(() => import('./map'))\nexport default function Index() { return <Map /> }\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "Map",
+        "Slot",
+        "iOS"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "maps"
+      ]
+    },
+    {
+      "name": "name after a comment in a list",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "import { Link, /* x */ useAudioPlayer } from 'one'\nexport const c = [Link, useAudioPlayer]\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "Link",
+        "useAudioPlayer"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "media"
+      ]
+    },
+    {
+      "name": "name after a line comment in a list",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "import {\n    Link, // x\n    useAudioPlayer,\n} from 'one'\nexport const c = [Link, useAudioPlayer]\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "Link",
+        "useAudioPlayer"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "media"
+      ]
+    },
+    {
+      "name": "destructure from One with a comment",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "import { One } from 'one'\nconst { Link, /* x */ Camera } = One as any\nexport const c = [Link, Camera]\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "Camera",
+        "Link"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "media"
+      ]
+    },
+    {
+      "name": "name after a comment after a dot",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "import { One } from 'one'\nexport const c = One./* x */Camera\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "Camera"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "media"
+      ]
+    },
+    {
+      "name": "key in a JSX attribute",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "export default function R() { const P: any = 'v'; return <P widget /> }\n"
+        }
+      ],
+      "all": false,
+      "names": [],
+      "keys": [
+        "widget"
+      ],
+      "dom": false,
+      "groups": [
+        "widgets"
+      ]
+    },
+    {
+      "name": "name in a comment",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "import { Link } from 'one'\n// see One.Camera\nexport const l = Link\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "Link"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": []
+    },
+    {
+      "name": "name in a plain string",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "import { Link } from 'one'\nexport const label = 'Camera'\nexport const l = Link\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "Link"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": []
+    },
+    {
+      "name": "unrelated object key",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "import { Link } from 'one'\nexport const t = { Camera: 1 }\nexport const l = Link\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "Link"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": []
+    },
+    {
+      "name": "same-named import from another package",
+      "modules": [
+        {
+          "file": "src/audio.ts",
+          "code": "export const Audio = 1\nexport const WebView = 2\n"
+        },
+        {
+          "file": "app/r.tsx",
+          "code": "import { Link } from 'one'\nimport { Audio, WebView } from '../src/audio'\nexport const a = [Audio, WebView, Link]\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "Link"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": []
+    },
+    {
+      "name": "identifier with a key word",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "const widget = 1\nexport const w = widget\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": false,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": []
+    },
+    {
+      "name": "comment with a key word",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "// a widget for the list\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": false,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": []
+    },
+    {
+      "name": "prose string with a key word",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "export const t = 'the widget is here'\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": false,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": []
+    },
+    {
+      "name": "global One with no import",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "export const c = One.Camera\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": false,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": []
+    },
+    {
+      "name": "import from a package named like one",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "import { Camera } from 'oneself'\nimport { Map } from '@x/one'\nexport const c = [Camera, Map]\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": false,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": []
+    },
+    {
+      "name": "all: a module that does not parse names one",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "import { One } from 'one'\nexport const c = One.Camera(\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "all: a module that does not parse names a one entry point",
+      "modules": [
+        {
+          "file": "src/x.js",
+          "code": "const x = require('one/native') +\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "keys only: a module that does not parse with no one",
+      "modules": [
+        {
+          "file": "src/x.js",
+          "code": "const a = { widget: 1, mapStyle: 2 \nwidgets\n"
+        }
+      ],
+      "all": false,
+      "names": [],
+      "keys": [
+        "mapStyle",
+        "widget"
+      ],
+      "dom": false,
+      "groups": [
+        "maps",
+        "widgets"
+      ]
+    },
+    {
+      "name": "all: a computed key in a destructuring of One",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "import { One } from 'one'\nconst k = 'Camera'\nconst { [k]: c } = One\nexport { c }\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "all: an array pattern of One",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "import { One } from 'one'\nconst [c] = One as any\nexport { c }\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "all: a computed key in an assignment pattern of One",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "import { One } from 'one'\nlet c\nconst k = 'Camera'\n;({ [k]: c } = One)\nexport { c }\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "all: an array assignment of require",
+      "modules": [
+        {
+          "file": "src/x.js",
+          "code": "let a\n;[a] = require('one')\nexport { a }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "all: export star from one",
+      "modules": [
+        {
+          "file": "src/o.ts",
+          "code": "export * from 'one'\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "all: export star as from one",
+      "modules": [
+        {
+          "file": "src/o.ts",
+          "code": "export * as o from 'one'\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "all: export of the namespace",
+      "modules": [
+        {
+          "file": "src/o.ts",
+          "code": "import { One } from 'one'\nexport { One }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "all: export of an alias",
+      "modules": [
+        {
+          "file": "src/o.ts",
+          "code": "import * as o from 'one'\nconst a = o\nexport { a as b }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "all: a computed read of the module",
+      "modules": [
+        {
+          "file": "src/o.ts",
+          "code": "import * as o from 'one'\nexport const f = (k: string) => (o as any)[k]\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "all: One passed to a call",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "import { One } from 'one'\nconsole.log(One)\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "all: One returned",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "import { One } from 'one'\nexport function f() { return One }\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "all: One in an array",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "import { One } from 'one'\nexport const a = [One]\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "all: One as a shorthand property",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "import { One } from 'one'\nexport const a = { One }\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "all: One as the default export",
+      "modules": [
+        {
+          "file": "src/o.ts",
+          "code": "import { One } from 'one'\nexport default One\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "all: One as an arrow body",
+      "modules": [
+        {
+          "file": "src/o.ts",
+          "code": "import { One } from 'one'\nexport const f = () => One\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "all: One in a condition",
+      "modules": [
+        {
+          "file": "src/o.ts",
+          "code": "import { One } from 'one'\nexport const f = (x: boolean) => (x ? One : null)\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "all: One in a template",
+      "modules": [
+        {
+          "file": "src/o.ts",
+          "code": "import { One } from 'one'\nexport const t = `${One}`\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "all: One spread into JSX",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "import { One } from 'one'\nexport default function R() { return <div {...One} /> }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "all: One as a JSX value",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "import { One } from 'one'\nexport default function R() { return <div x={One} /> }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "all: a parameter named like the binding",
+      "modules": [
+        {
+          "file": "src/o.ts",
+          "code": "import { One } from 'one'\nexport function f(One: number) { return 1 }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "all: a default value of One",
+      "modules": [
+        {
+          "file": "src/o.ts",
+          "code": "import { One } from 'one'\nexport function f(a = One) { return a }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "all: a destructuring default of One",
+      "modules": [
+        {
+          "file": "src/o.ts",
+          "code": "import { One } from 'one'\nconst { a = One } = {} as any\nexport { a }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "all: an instantiation of One",
+      "modules": [
+        {
+          "file": "src/o.ts",
+          "code": "import { One } from 'one'\nexport const x = One<number>\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "an instantiation of a wrapped One",
+      "modules": [
+        {
+          "file": "src/o.ts",
+          "code": "import { One } from 'one'\nexport const x = (One as any)<number>\n"
+        }
+      ],
+      "all": false,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": []
+    },
+    {
+      "name": "all: a label named like the binding",
+      "modules": [
+        {
+          "file": "src/o.ts",
+          "code": "import { One } from 'one'\nOne: for (;;) { break One }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "all: a class that extends the binding",
+      "modules": [
+        {
+          "file": "src/o.ts",
+          "code": "import { One } from 'one'\nexport class X extends One {}\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "a class that extends a wrapped binding",
+      "modules": [
+        {
+          "file": "src/o.ts",
+          "code": "import { One } from 'one'\nexport class X extends (One as any) {}\n"
+        }
+      ],
+      "all": false,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": []
+    },
+    {
+      "name": "an import-equals of one is no binding",
+      "modules": [
+        {
+          "file": "src/o.ts",
+          "code": "import One = require('one')\nexport = One\n"
+        }
+      ],
+      "all": false,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": []
+    },
+    {
+      "name": "all: TypeScript export assignment of the binding",
+      "modules": [
+        {
+          "file": "src/o.ts",
+          "code": "import * as o from 'one'\nexport = o\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "all: a decorator of the binding",
+      "modules": [
+        {
+          "file": "src/o.ts",
+          "code": "import { One } from 'one'\n@One\nexport class X {}\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "a decorator of a class member is not read",
+      "modules": [
+        {
+          "file": "src/o.ts",
+          "code": "import { One } from 'one'\nexport class X { @One mapStyle = 1 }\n"
+        }
+      ],
+      "all": false,
+      "names": [],
+      "keys": [
+        "mapStyle"
+      ],
+      "dom": false,
+      "groups": [
+        "maps"
+      ]
+    },
+    {
+      "name": "a wrapped binding and a member in for-of heads",
+      "modules": [
+        {
+          "file": "src/o.ts",
+          "code": "import { One } from 'one'\nfor (const a of One as any) {}\nfor (One.x of []) {}\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "x"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": []
+    },
+    {
+      "name": "all: the binding in a for-of head",
+      "modules": [
+        {
+          "file": "src/x.js",
+          "code": "import { One } from 'one'\nfor (const a of One) {}\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "all: an update of the binding",
+      "modules": [
+        {
+          "file": "src/x.js",
+          "code": "import { One } from 'one'\nOne++\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "an update of a wrapped binding",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\n;(One as any)++\n"
+        }
+      ],
+      "all": false,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": []
+    },
+    {
+      "name": "all: new.target with a binding named target",
+      "modules": [
+        {
+          "file": "src/x.js",
+          "code": "import { One as target } from 'one'\nexport function F() { return new.target }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "all: a require call passed on",
+      "modules": [
+        {
+          "file": "src/x.js",
+          "code": "use(require('one'))\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "all: a require call in an array",
+      "modules": [
+        {
+          "file": "src/x.js",
+          "code": "export const a = [require('one/native')]\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "all: import of one passed on",
+      "modules": [
+        {
+          "file": "src/x.js",
+          "code": "export const p = import('one')\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "all: an awaited import of one in parentheses",
+      "modules": [
+        {
+          "file": "src/x.js",
+          "code": "export async function f() { return (await (import('one'))).One }\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "all: import.meta with a binding named meta",
+      "modules": [
+        {
+          "file": "src/x.js",
+          "code": "import { One as meta } from 'one'\nexport const u = import.meta.url\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "default import",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "import O from 'one'\nexport const c = O.iOS.Camera\nexport default function R() { return null }\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "Camera",
+        "iOS"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "media"
+      ]
+    },
+    {
+      "name": "type-only import",
+      "modules": [
+        {
+          "file": "src/t.ts",
+          "code": "import type { Camera } from 'one'\nexport type C = Camera\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "Camera"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "media"
+      ]
+    },
+    {
+      "name": "string import name",
+      "modules": [
+        {
+          "file": "src/t.ts",
+          "code": "import { 'useAudioPlayer' as p } from 'one'\nexport const c = p\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "useAudioPlayer"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "media"
+      ]
+    },
+    {
+      "name": "re-export of a renamed name",
+      "modules": [
+        {
+          "file": "src/t.ts",
+          "code": "export { Camera as C, default as D } from 'one'\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "Camera",
+        "default"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "media"
+      ]
+    },
+    {
+      "name": "require of one",
+      "modules": [
+        {
+          "file": "src/x.js",
+          "code": "const { One } = require('one')\nexport const c = One.iOS.Map\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "Map",
+        "One",
+        "iOS"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "maps"
+      ]
+    },
+    {
+      "name": "require of one/native with a nested pattern",
+      "modules": [
+        {
+          "file": "src/x.js",
+          "code": "const { One: { iOS: { Map, Camera: Cam } } } = require('one/native')\nexport const m = [Map, Cam]\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "Camera",
+        "Map",
+        "One",
+        "iOS"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "maps",
+        "media"
+      ]
+    },
+    {
+      "name": "require with a template is no require",
+      "modules": [
+        {
+          "file": "src/x.js",
+          "code": "const o = require(`one`)\nexport const c = o.One.Camera\n"
+        }
+      ],
+      "all": false,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": []
+    },
+    {
+      "name": "awaited import destructured",
+      "modules": [
+        {
+          "file": "src/x.js",
+          "code": "export async function f() { const { One: { Camera } } = await import('one'); return Camera }\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "Camera",
+        "One"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "media"
+      ]
+    },
+    {
+      "name": "alias after use",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport function f() { return a.iOS.Map }\nconst a = One\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "Map",
+        "iOS"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "maps"
+      ]
+    },
+    {
+      "name": "alias of an alias",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nconst a = One\nconst b = a\nexport const m = b.UI.Map\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "Map",
+        "UI"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "maps"
+      ]
+    },
+    {
+      "name": "assignment alias",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nlet a: any\na = One\nexport const m = a.Android.Location\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "Android",
+        "Location"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "maps"
+      ]
+    },
+    {
+      "name": "assignment pattern of One",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nlet Camera: any\n;({ Camera } = One)\nexport { Camera }\n"
+        }
+      ],
+      "all": true,
+      "names": [
+        "Camera"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "optional chain",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport const c = One?.iOS?.Camera\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "Camera",
+        "iOS"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "media"
+      ]
+    },
+    {
+      "name": "TypeScript wrappers",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport const a = (One as any).Camera\nexport const b = (One satisfies object).iOS.Map\nexport const d = One!.Location\nexport const e = (<any>One).Video\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "Camera",
+        "Location",
+        "Map",
+        "Video",
+        "iOS"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "maps",
+        "media"
+      ]
+    },
+    {
+      "name": "string and template member reads",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport const a = One['Camera']\nexport const b = One[`Map`]\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "Camera",
+        "Map"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "maps",
+        "media"
+      ]
+    },
+    {
+      "name": "template member read with a value",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nconst x = 'era'\nexport const a = One[`Cam${x}`]\n"
+        }
+      ],
+      "all": true,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "wallet",
+        "store",
+        "account",
+        "messaging",
+        "photos",
+        "charts",
+        "preview3d",
+        "speech",
+        "maps",
+        "video",
+        "contacts",
+        "vision",
+        "swiftdata",
+        "translation",
+        "workout",
+        "web",
+        "intents",
+        "widgets",
+        "controllers",
+        "credentials",
+        "detection",
+        "media",
+        "fitness",
+        "biometrics"
+      ]
+    },
+    {
+      "name": "JSX member of One",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "import { One } from 'one'\nexport default function R() { return <One.iOS.Map><One.UI.Camera /></One.iOS.Map> }\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "Camera",
+        "Map",
+        "UI",
+        "iOS"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": [
+        "maps",
+        "media"
+      ]
+    },
+    {
+      "name": "JSX member of a namespace import",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "import * as N from 'one'\nexport default function R() { return <N.One.Video /> }\n"
+        }
+      ],
+      "all": false,
+      "names": [
+        "One",
+        "Video"
+      ],
+      "keys": [],
+      "dom": false,
+      "groups": []
+    },
+    {
+      "name": "JSX of the binding alone",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "import { One } from 'one'\nexport default function R() { return <One /> }\n"
+        }
+      ],
+      "all": false,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": []
+    },
+    {
+      "name": "JSX attribute string value with a key",
+      "modules": [
+        {
+          "file": "app/r.tsx",
+          "code": "export default function R() { return <div title=\"widget\" data-mapStyle /> }\n"
+        }
+      ],
+      "all": false,
+      "names": [],
+      "keys": [
+        "widget"
+      ],
+      "dom": false,
+      "groups": [
+        "widgets"
+      ]
+    },
+    {
+      "name": "object keys of each form",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "export const a = { mapStyle: 1, 'widget': 2, [`translationTask`]: 3 }\n"
+        }
+      ],
+      "all": false,
+      "names": [],
+      "keys": [
+        "mapStyle",
+        "translationTask",
+        "widget"
+      ],
+      "dom": false,
+      "groups": [
+        "maps",
+        "translation",
+        "widgets"
+      ]
+    },
+    {
+      "name": "class keys",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "export class A { mapStyle = 1; widget() { return 1 }; static translationTask = 2 }\n"
+        }
+      ],
+      "all": false,
+      "names": [],
+      "keys": [
+        "mapStyle",
+        "translationTask",
+        "widget"
+      ],
+      "dom": false,
+      "groups": [
+        "maps",
+        "translation",
+        "widgets"
+      ]
+    },
+    {
+      "name": "destructuring key of a key word",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "const { mapStyle } = { mapStyle: 1 }\nexport { mapStyle }\n"
+        }
+      ],
+      "all": false,
+      "names": [],
+      "keys": [
+        "mapStyle"
+      ],
+      "dom": false,
+      "groups": [
+        "maps"
+      ]
+    },
+    {
+      "name": "string and template keys",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "export const a = 'mapStyle'\nexport const b = `widget`\nexport const c = `widget${1}`\n"
+        }
+      ],
+      "all": false,
+      "names": [],
+      "keys": [
+        "mapStyle",
+        "widget"
+      ],
+      "dom": false,
+      "groups": [
+        "maps",
+        "widgets"
+      ]
+    },
+    {
+      "name": "a hybrid and a component name as keys",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "export const a = [OneNativeCamera, OneLocation]\n"
+        }
+      ],
+      "all": false,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": []
+    },
+    {
+      "name": "an enum member with a key",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "export enum E { 'widget' = 1, mapStyle = 2 }\n"
+        }
+      ],
+      "all": false,
+      "names": [],
+      "keys": [
+        "widget"
+      ],
+      "dom": false,
+      "groups": [
+        "widgets"
+      ]
+    },
+    {
+      "name": "a module with no one and no key",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "export const a = { Camera: 1 }\n"
+        }
+      ],
+      "all": false,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": []
+    },
+    {
+      "name": "a key word in a type only",
+      "modules": [
+        {
+          "file": "src/x.ts",
+          "code": "import { One } from 'one'\nexport type T = { widget: typeof One }\nexport interface I { mapStyle: number }\n"
+        }
+      ],
+      "all": false,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": []
+    },
+    {
+      "name": "a DOM component",
+      "modules": [
+        {
+          "file": "src/web-view.tsx",
+          "code": "'use dom'\nexport default function Web() { return <div /> }\n"
+        },
+        {
+          "file": "app/r.tsx",
+          "code": "import Web from '../src/web-view'\nexport default function R() { return <Web /> }\n"
+        }
+      ],
+      "all": false,
+      "names": [],
+      "keys": [],
+      "dom": true,
+      "groups": [
+        "web"
+      ]
+    },
+    {
+      "name": "a directive that is not use dom",
+      "modules": [
+        {
+          "file": "src/x.tsx",
+          "code": "'use client'\nexport default function W() { return <div /> }\n"
+        }
+      ],
+      "all": false,
+      "names": [],
+      "keys": [],
+      "dom": false,
+      "groups": []
+    }
+  ],
+  "frameworks": [
+    {
+      "name": "a framework module of this generation",
+      "code": "callSDK(\"AVKit_b0e1456fef7e4b05\",1);registerSDKClass(\"x\",X,{module:\"CoreLocation_b0e1456fef7e4b05\"})",
+      "frameworks": [
+        "AVKit",
+        "CoreLocation"
+      ]
+    },
+    {
+      "name": "each quote and mixed quotes",
+      "code": "'MapKit_b0e1456fef7e4b05' `EventKit_b0e1456fef7e4b05` \"Contacts_b0e1456fef7e4b05'",
+      "frameworks": [
+        "Contacts",
+        "EventKit",
+        "MapKit"
+      ]
+    },
+    {
+      "name": "another generation",
+      "code": "\"AVKit_0123456789abcdef\"",
+      "frameworks": []
+    },
+    {
+      "name": "a name that is not a framework of the manifest",
+      "code": "\"NotAFramework_b0e1456fef7e4b05\"",
+      "frameworks": []
+    },
+    {
+      "name": "no quotes",
+      "code": "AVKit_b0e1456fef7e4b05",
+      "frameworks": []
+    },
+    {
+      "name": "no framework",
+      "code": "const a = 1",
+      "frameworks": []
+    }
+  ]
+}
