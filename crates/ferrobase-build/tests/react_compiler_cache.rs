@@ -432,6 +432,8 @@ const STEP_RECORDED: &[(u32, &str)] = &[
     // 12: the report counts a module that one window reads again with the same text once (a dev task reads each
     // changed module two times).
     (12, "f1d053359e9fd014797635dfd734ec3b0038152ae8bc86c3b95e57c5b152b31e"),
+    // 13: `Build::WebDev`, the dev build, with the options and the key text of the web build.
+    (13, "1b3dc376b6e86dff6a5e43c3b717ae4553a4d93f9fbe8db6bc2e560e1ffd6da1"),
 ];
 
 /// SHA-256 over, for each file of [`STEP_FILES`] below `root`, its path and a line end, then the SHA-256 of its bytes

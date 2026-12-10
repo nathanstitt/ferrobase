@@ -548,6 +548,11 @@ pub(crate) enum Build { Web, Native, /** The web build of dev mode: the options 
 - [ ] **Step 4: Run.** `$BURI cargo test -p ferrobase-build`. Expected: all pass; `dev_facts` `u4_the_first_build_has_the_entry_the_css_stub_and_an_asset` still finds its `assets/logo-` key.
 - [ ] **Step 5: All checks, then commit.** `git commit -m "Build: the env files and the defines of dev mode"`.
 
+**Corrections after Task 11 (as built; later tasks use these):**
+- `env_files(mode)` lists the files from the lowest precedence to the highest, and a later file replaces an earlier value in both modes. Production is `[".env", ".env.production"]`, which gives the same values as the old "first wins" list `[".env.production", ".env"]`. The process environment is applied last and wins.
+- `web::Mode` has `env_mode()` and `compiler_build()`: `Mode::Dev` gives `EnvMode::Development` and `Build::WebDev`. `dev::development_defines` is gone; `DevWeb::start` calls `client_defines(…, EnvMode::Development)`. Every form of `NODE_ENV` (`process.env`, `globalThis.process.env`, `global.process.env`, `import.meta.env`) follows the mode.
+- `STEP_VERSION` is 13. The recorded build id of `fixture-routes` did not change.
+
 ### Task 12: `DevWeb`, the engine of the product
 
 **Files:**

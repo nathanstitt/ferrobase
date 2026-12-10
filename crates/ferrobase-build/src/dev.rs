@@ -29,7 +29,7 @@ use rolldown_utils::indexmap::FxIndexMap;
 
 use crate::assets::AssetSink;
 use crate::diagnostic::Diagnostic;
-use crate::env::{BuildEnv, ClientTarget, PublicEnv, client_defines};
+use crate::env::{BuildEnv, ClientTarget, EnvMode, PublicEnv, client_defines};
 use crate::error::BuildError;
 use crate::output::{ReactCompiler, SourceMaps};
 use crate::react_compiler::{CompileWatch, ReactCompilerReport, Step, cache::Cache, off_report, setting};
@@ -414,7 +414,7 @@ impl Core {
         let cache = Cache::open(react_compiler, options.cache.as_deref(), &[], &app)?;
         let scan = scan_routes(&app)?;
         let tsconfig = Tsconfig::load(&app)?;
-        let public = PublicEnv::load(&app, &options.env)?;
+        let public = PublicEnv::load(&app, &options.env, EnvMode::Development)?;
         let uniwind = Uniwind::detect(&app)?;
         // A name only: the engine writes nothing (`skip_write`).
         let out = app.join(".ferrobase-dev");
@@ -435,7 +435,7 @@ impl Core {
         let step = react_compiler_step(&inputs)?;
         let state = PluginState::new(AssetSink::memory(), RouteState::of(&app, &scan));
         let plugin = web::plugin(&inputs, &state, step.as_ref().ok().cloned())?;
-        let defines = development_defines(client_defines(ClientTarget::Web, &app_name(&app), &public));
+        let defines = client_defines(ClientTarget::Web, &app_name(&app), &public, EnvMode::Development);
         let bundler_options = web::options(&inputs, true, Arc::default(), defines);
         let pending = Arc::new(Mutex::new(Pending::default()));
         let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -806,24 +806,6 @@ impl Core {
         let css_files = lock(&self.state.css_order).iter().map(|file| canonical(file)).collect();
         DevOutput { files, entry: "assets/entry.js".to_string(), css_files }
     }
-}
-
-/// The defines of the web build in development: React's development builds (Fast Refresh needs them) and One's.
-/// Task 11 moves this into `env.rs`, with the env files of development.
-fn development_defines(defines: Vec<(String, String)>) -> Vec<(String, String)> {
-    defines
-        .into_iter()
-        .map(|(key, value)| {
-            let value = match key.as_str() {
-                "__DEV__" | "import.meta.env.DEV" => "true".to_string(),
-                "import.meta.env.PROD" => "false".to_string(),
-                "import.meta.env.MODE" | "import.meta.env.NODE_ENV" => "\"development\"".to_string(),
-                name if name.ends_with("process.env.NODE_ENV") => "\"development\"".to_string(),
-                _ => value,
-            };
-            (key, value)
-        })
-        .collect()
 }
 
 /// What the dev build does with a warning of Rolldown.

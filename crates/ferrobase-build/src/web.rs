@@ -24,7 +24,7 @@ use crate::assets::{AssetSink, CODE_EXTENSIONS, extension, is_asset_extension};
 use crate::css;
 use crate::depfix;
 use crate::diagnostic::{Diagnostic, locate_specifier};
-use crate::env::{ClientTarget, DefinedNames, EnvReport, PublicEnv, client_defines, scan_env_uses};
+use crate::env::{ClientTarget, DefinedNames, EnvMode, EnvReport, PublicEnv, client_defines, scan_env_uses};
 use crate::error::{BuildError, Collected, FailedBuild, io};
 use crate::output::{BuildManifest, BuildOptions, Destination, ManifestParts, SourceMaps, write_manifest};
 use crate::public::copy_public;
@@ -938,6 +938,24 @@ pub(crate) enum Mode {
     },
 }
 
+impl Mode {
+    /// The env files and the fixed defines of the build (`env::EnvMode`).
+    pub(crate) fn env_mode(self) -> EnvMode {
+        match self {
+            Mode::Production => EnvMode::Production,
+            Mode::Dev { .. } => EnvMode::Development,
+        }
+    }
+
+    /// The build of the React Compiler step.
+    pub(crate) fn compiler_build(self) -> Build {
+        match self {
+            Mode::Production => Build::Web,
+            Mode::Dev { .. } => Build::WebDev,
+        }
+    }
+}
+
 /// What one web build reads, the same for both bundle runs (with and without shimmed exports).
 pub(crate) struct BuildInputs<'a> {
     pub(crate) app: &'a Path,
@@ -1047,7 +1065,7 @@ impl PluginState {
 pub(crate) fn react_compiler_step(inputs: &BuildInputs<'_>) -> Result<Result<Arc<Step>, &'static str>, BuildError> {
     Ok(match inputs.react_compiler {
         Setting::On => Ok(Arc::new(
-            Step::new(inputs.app, !matches!(inputs.source_maps, SourceMaps::None), Build::Web, inputs.cache.cloned())?
+            Step::new(inputs.app, !matches!(inputs.source_maps, SourceMaps::None), inputs.mode.compiler_build(), inputs.cache.cloned())?
                 .watched(inputs.watch),
         )),
         Setting::Off(state) => Err(state),
@@ -1074,7 +1092,7 @@ pub(crate) fn plugin(inputs: &BuildInputs<'_>, state: &PluginState, step: Option
         refused: state.refused.clone(),
         tsconfig: tsconfig.cloned(),
         unresolved: state.unresolved.clone(),
-        defined: DefinedNames::of(&client_defines(ClientTarget::Web, &app_name(app), public)),
+        defined: DefinedNames::of(&client_defines(ClientTarget::Web, &app_name(app), public, inputs.mode.env_mode())),
         env_report: state.env_report.clone(),
         react_compiler: step,
         mode: inputs.mode,
@@ -1096,7 +1114,7 @@ async fn bundle(
     clear_output(out)?;
     let step = react_compiler_step(inputs)?;
     let state = PluginState::new(AssetSink::new(out), RouteState::of(app, scan));
-    let defines = client_defines(ClientTarget::Web, &app_name(app), public);
+    let defines = client_defines(ClientTarget::Web, &app_name(app), public, inputs.mode.env_mode());
     let plugin = Pluginable::new(plugin(inputs, &state, step.as_ref().ok().cloned())?);
     let route_chunks = Arc::new(route_chunk_names(app, scan));
     let plugins = vec![Arc::new(plugin)];
@@ -1245,7 +1263,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
     let cache = Cache::open(react_compiler, cache.as_deref(), &outputs, app)?;
     let scan = scan_routes(app)?;
     let tsconfig = Tsconfig::load(app)?;
-    let public = PublicEnv::load(app, env)?;
+    let public = PublicEnv::load(app, env, EnvMode::Production)?;
     tracing::debug!(routes = scan.routes.len(), files = route_table_files(&scan.routes).len(), "routes");
     collected.warnings.extend(scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
     collected.warnings.extend(vite_config_warning(app));

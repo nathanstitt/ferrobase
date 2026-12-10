@@ -803,6 +803,8 @@ pub(crate) enum Build {
     Web,
     /// The native build.
     Native,
+    /// The web build of dev mode: the options of `Web`, so the two builds share the entries of the cache.
+    WebDev,
 }
 
 impl Build {
@@ -815,7 +817,7 @@ impl Build {
     ///   where the app wrote it (see [`Outlining`]).
     pub(crate) fn options(self) -> Options {
         match self {
-            Build::Web => Options { jsx_in_js: syntax::JSX_IN_JS, outlining: Outlining::On },
+            Build::Web | Build::WebDev => Options { jsx_in_js: syntax::JSX_IN_JS, outlining: Outlining::On },
             Build::Native => Options { jsx_in_js: syntax::JSX_IN_JS, outlining: Outlining::Off },
         }
     }
@@ -1311,6 +1313,14 @@ export const after = 'AFTER'
         let (line, _) = place(&code, "return c * 2", 0);
         assert_eq!(lookup((line, 1)), None, "the `return` of _temp2");
         assert_eq!(lookup((line + 1, 0)), None, "the `}}` of _temp2");
+    }
+
+    /// The dev build compiles as the web build does, so the two share the entries of the cache.
+    #[test]
+    fn the_dev_build_has_the_options_and_the_key_of_the_web_build() {
+        assert_eq!(Build::WebDev.options(), Build::Web.options());
+        assert_eq!(Build::WebDev.key_text(), Build::Web.key_text());
+        assert!(!Build::WebDev.worklet_directives());
     }
 
     #[test]
