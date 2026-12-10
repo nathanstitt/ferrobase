@@ -395,6 +395,24 @@ export class FrameGate {
         }
     }
 
+    /**
+     * Gives the client of the current socket a frame that the server never sent (for example the answer of a write that
+     * waits on the uplink, which the server never got). It goes as a frame of the server does: at once through `pass`
+     * when no frame of that socket waits, else behind the frames that wait. Fails with no open socket.
+     */
+    inject(frame: Record<string, unknown>): void {
+        const socket = this.sockets.at(-1)
+        if (socket === undefined || socket.dropped || socket.serverClosed) {
+            throw new Error('the gate has no open socket to give a frame to')
+        }
+        const held: HeldFrame = { socket: socket.index, frame }
+        if (!this.waits(socket) && this.options.pass?.(held.frame, held.socket)) {
+            this.deliver(socket, held)
+            return
+        }
+        this.hold({ held, socket })
+    }
+
     /** Called by a socket for each frame of the server. */
     arrive(socket: GatedSocket, data: unknown): void {
         const frame = parse(data)

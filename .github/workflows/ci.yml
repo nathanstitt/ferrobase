@@ -300,13 +300,14 @@ jobs:
               working-directory: example
             - run: pnpm exec vitest run
               working-directory: client
-            # The frame log of each failing seed of the keys property, and the junit results.
+            # The frame log of each failing seed of the keys property and of the queue property, and the junit results.
             - uses: actions/upload-artifact@v4
               if: failure()
               with:
                   name: client-vitest-${{ matrix.os }}
                   path: |
                       client/.vitest/keys-property-*.txt
+                      client/.vitest/queue-property-*.txt
                       client/.vitest/*.xml
                   if-no-files-found: ignore
     # The client suite again with the globals of React Native (client/tests/react-native-globals.ts). It shows that the
@@ -347,6 +348,7 @@ jobs:
                   name: client-vitest-react-native
                   path: |
                       client/.vitest/keys-property-*.txt
+                      client/.vitest/queue-property-*.txt
                       client/.vitest/*.xml
                   if-no-files-found: ignore
     e2e:
