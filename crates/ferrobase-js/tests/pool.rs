@@ -1,0 +1,253 @@
+//! The write runtimes of the pool (docs/specs/2026-12-06-js-runtime-3-design.md, sections 7.1, 7.4, 7.5 and 8.3;
+//! Task 12): leases, the queue in arrival order, recreation, a slot whose thread ended, and the drop of the pool.
+//!
+//! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. A test waits on
+//! `Pool::wait_for_counts`, on a channel, or on the result of a call; a time limit is a small setting with code that
+//! never ends. `HANG_GUARD` is a failure path only.
+#[allow(dead_code, reason = "each test binary uses a part of the support module")]
+mod support;
+
+use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+use ferrobase_data::{Busy, HookError, HookSession, TxRequest};
+use ferrobase_js::{Lease, LoadError, Pool, PoolError, PoolSettings, abandoned_threads};
+use support::{
+    MemoryTx, before_create, collect_events, far, guard_at, note, on_thread, pool_schema, pool_settings, pool_with, within_guard,
+};
+
+/// The message of a rejection, or a failure of the test.
+fn rejected(result: Result<ferrobase_data::HookReply, HookError>) -> String {
+    match result {
+        Err(HookError::Rejected { message, .. }) => message,
+        other => panic!("expected a rejection, got {other:?}"),
+    }
+}
+
+/// The count of a guard that rejects with `String(++count)`, on `lease`.
+fn count_on(lease: &mut Lease) -> String {
+    rejected(lease.call(guard_at(0, note("n", "x")), &mut MemoryTx::default(), far()))
+}
+
+/// A bundle whose guard 0 rejects with its count, and whose guard 1 never ends.
+const COUNTER: &str = "let count = 0
+hooks.guard('notes/notes', 'create', () => { throw rejectWith('count', String(++count)) })
+hooks.guard('notes/notes', 'update', () => { for (;;) {} })
+";
+
+/// A lease for the test; a refusal fails it.
+fn lease(pool: &Arc<Pool>) -> Lease {
+    pool.lease().unwrap_or_else(|Busy| panic!("the pool gave no lease"))
+}
+
+#[test]
+fn module_level_state_stays_on_one_write_runtime() {
+    let pool = pool_with(COUNTER, pool_settings(2));
+    let mut first = lease(&pool);
+    let mut second = lease(&pool);
+    assert_eq!(count_on(&mut first), "1");
+    assert_eq!(count_on(&mut first), "2");
+    assert_eq!(count_on(&mut second), "1", "the second runtime has its own module state");
+    assert_eq!(count_on(&mut first), "3");
+}
+
+#[test]
+fn two_runtimes_with_different_tables_refuse_the_bundle() {
+    let body = "jobs.define(crypto.randomUUID(), () => {})\n";
+    let result = Pool::start(support::bundle(&format!("{}{body}", support::POOL_PRELUDE)), Arc::new(pool_schema()), pool_settings(2));
+    match result {
+        Err(PoolError::Load(LoadError::RegistrationDiffers)) => {}
+        Err(other) => panic!("expected registration_differs, got {other}"),
+        Ok(_) => panic!("the pool started with two different tables"),
+    }
+}
+
+/// The settings with a queue limit and a queue wait.
+fn queued(write_runtimes: usize, queue_limit: usize, queue_wait: Duration) -> PoolSettings {
+    PoolSettings { queue_limit, queue_wait, ..pool_settings(write_runtimes) }
+}
+
+/// Takes a lease on a new thread and gives a receiver of its result.
+fn lease_on_thread(pool: &Arc<Pool>) -> Receiver<Result<Lease, Busy>> {
+    let pool = pool.clone();
+    on_thread(move || pool.lease())
+}
+
+#[test]
+fn a_write_session_beyond_the_queue_limit_is_busy_at_once() {
+    let pool = pool_with(COUNTER, queued(2, 1, Duration::from_secs(3600)));
+    let held = [lease(&pool), lease(&pool)];
+    let third = lease_on_thread(&pool);
+    pool.wait_for_counts(|counts| counts.waiting_sessions == 1);
+    // The fourth runs on a thread too, so that a pool that makes it wait fails at the hang guard and does not block.
+    let fourth = lease_on_thread(&pool);
+    assert!(matches!(within_guard(&fourth, "the answer of the fourth lease"), Err(Busy)), "the fourth session waited");
+    assert_eq!(pool.counts().waiting_sessions, 1);
+    let [first, _second] = held;
+    drop(first);
+    let mut granted = within_guard(&third, "the grant of the third lease").unwrap_or_else(|Busy| panic!("the third session got no lease"));
+    assert_eq!(count_on(&mut granted), "1");
+}
+
+#[test]
+fn waiting_sessions_get_a_runtime_in_arrival_order() {
+    let pool = pool_with(COUNTER, queued(2, 10, Duration::from_secs(3600)));
+    let mut held = vec![lease(&pool), lease(&pool)];
+    let (grants, granted) = std::sync::mpsc::channel();
+    let mut releases = Vec::new();
+    for number in 1..=3 {
+        let (waiter, grants) = (pool.clone(), grants.clone());
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        releases.push(release);
+        std::thread::spawn(move || {
+            let lease = waiter.lease();
+            let _ = grants.send((number, lease.is_ok()));
+            // The lease is held until the test releases it, so that each grant comes from one release.
+            let _ = released.recv();
+            drop(lease);
+        });
+        pool.wait_for_counts(|counts| counts.waiting_sessions == number);
+    }
+    held.remove(0);
+    assert_eq!(within_guard(&granted, "the first grant"), (1, true));
+    held.remove(0);
+    assert_eq!(within_guard(&granted, "the second grant"), (2, true));
+    releases[0].send(()).unwrap();
+    assert_eq!(within_guard(&granted, "the third grant"), (3, true));
+}
+
+#[test]
+fn a_session_that_waits_longer_than_the_queue_wait_is_busy() {
+    let pool = pool_with(COUNTER, queued(2, 10, Duration::from_millis(20)));
+    let held = [lease(&pool), lease(&pool)];
+    assert!(matches!(pool.lease(), Err(Busy)), "a session got a lease while each runtime was held");
+    assert_eq!(pool.counts().waiting_sessions, 0, "the session that gave up left the queue");
+    drop(held);
+    let mut free = lease(&pool);
+    assert_eq!(count_on(&mut free), "1");
+}
+
+#[test]
+fn a_recreated_runtime_has_fresh_state_and_the_next_call_works() {
+    let pool = pool_with(COUNTER, pool_settings(1));
+    let mut session = lease(&pool);
+    assert_eq!(count_on(&mut session), "1");
+    assert_eq!(count_on(&mut session), "2");
+    let mut update = guard_at(1, note("n", "x"));
+    update.operation = Some(ferrobase_data::Operation::Update);
+    let timed_out = session.call(update, &mut MemoryTx::default(), Instant::now() + Duration::from_millis(30));
+    assert_eq!(timed_out, Err(HookError::Timeout));
+    // The runtime thread serves its mailbox in order: this call runs after the end of the call that timed out, so on
+    // the runtime that was made again.
+    assert_eq!(count_on(&mut session), "1", "the module state of the runtime before the time-out is gone");
+    drop(session);
+    assert_eq!(pool.counts().write_recreations, 1);
+}
+
+#[test]
+fn a_runtime_whose_thread_ended_is_started_again_at_the_next_lease() {
+    let pool = pool_with(COUNTER, pool_settings(2));
+    // The first lease of a pool takes the first slot.
+    let mut session = lease(&pool);
+    pool.panic_runtime_for_tests(0);
+    let failed = session.call(guard_at(0, note("n", "x")), &mut MemoryTx::default(), far());
+    assert!(matches!(failed, Err(HookError::Failed(_))), "the call on a thread that ended gave {failed:?}");
+    drop(session);
+    let (first, second) = (lease_on_thread(&pool), lease_on_thread(&pool));
+    let mut first = within_guard(&first, "the first lease after the restart").unwrap_or_else(|Busy| panic!("no first lease"));
+    let mut second = within_guard(&second, "the second lease after the restart").unwrap_or_else(|Busy| panic!("no second lease"));
+    assert_eq!(count_on(&mut first), "1");
+    assert_eq!(count_on(&mut second), "1");
+}
+
+#[test]
+fn dropping_the_pool_stops_a_call_that_runs() {
+    let abandoned = abandoned_threads();
+    let pool = pool_with("hooks.before('notes/notes', 'create', () => { __test.mark('looping'); for (;;) {} })\n", pool_settings(1));
+    let (seen, looping) = std::sync::mpsc::channel();
+    let mut session = lease(&pool);
+    let call = on_thread(move || {
+        let mut tx = MemoryTx::with_seen(seen);
+        session.call(before_create(note("n", "x")), &mut tx, far())
+    });
+    assert_eq!(within_guard(&looping, "the start of the loop"), "mark:looping");
+    drop(pool);
+    let result = within_guard(&call, "the end of the call after the drop of the pool");
+    assert!(matches!(result, Err(HookError::Timeout | HookError::Failed(_))), "the call gave {result:?}");
+    assert_eq!(abandoned_threads(), abandoned, "the drop abandoned a thread");
+}
+
+#[test]
+fn a_floating_promise_makes_no_write_after_the_call_ended() {
+    // The threads of the pool log to the subscriber of the thread that starts the pool.
+    let events = collect_events();
+    let pool = pool_with(
+        r"
+        hooks.before('notes/notes', 'create', ({ record }) => {
+            __test.wait('update:' + record.title) // no await
+        })
+    ",
+        pool_settings(1),
+    );
+    let text_of = |request: &TxRequest| match request {
+        TxRequest::Sql { text, .. } => text.clone(),
+        other => format!("{other:?}"),
+    };
+    let (reply, requests) = {
+        let mut lease = pool.lease().unwrap();
+        let mut tx = MemoryTx::default();
+        let reply = lease.call(before_create(note("n1", "first")), &mut tx, far());
+        (reply, tx.requests())
+    };
+    assert!(reply.is_ok(), "{reply:?}");
+    // The update was sent before the hook returned, or never: it is not served after the call ended.
+    assert!(requests.len() <= 1, "{requests:?}");
+    assert_eq!(events.named("floating_promise").len(), 1);
+    assert_eq!(pool.counts().write_recreations, 1);
+    // A late request finds no server: the lease is gone, and the transaction (here the map) does not change. The
+    // second call runs the same hook, so its server sees the request of the second call only.
+    let mut tx = MemoryTx::default();
+    pool.lease().unwrap().call(before_create(note("n2", "second")), &mut tx, far()).unwrap();
+    let seen: Vec<String> = tx.requests().iter().map(text_of).collect();
+    assert_eq!(seen, ["wait:update:second"], "the second call saw a request of the first");
+}
+
+#[test]
+fn a_batch_gets_a_session_only_when_a_hook_can_run() {
+    use ferrobase_data::{Op, ServerCode};
+    let insert = || vec![Op::Insert { collection: support::notes(), row: note("n", "x") }];
+    let update = || vec![Op::Update { collection: support::notes(), id: ferrobase_data::test_id("n").into(), set: note("n", "y") }];
+    let guarded = pool_with("hooks.guard('notes/notes', 'update', () => {})\n", pool_settings(1));
+    assert!(guarded.session(&insert()).unwrap_or_else(|Busy| panic!("busy")).is_none(), "an insert with no hook got a session");
+    assert!(guarded.session(&update()).unwrap_or_else(|Busy| panic!("busy")).is_some(), "an update with a guard got no session");
+    let before = pool_with("hooks.before('notes/notes', 'create', () => {})\n", pool_settings(1));
+    assert!(before.session(&insert()).unwrap_or_else(|Busy| panic!("busy")).is_some(), "an insert with a before hook got no session");
+    let committed = pool_with("hooks.beforeCommit('notes/notes', () => {})\n", pool_settings(1));
+    assert!(committed.session(&update()).unwrap_or_else(|Busy| panic!("busy")).is_some(), "a beforeCommit hook gave no session");
+    let after = pool_with("hooks.after('notes/notes', 'create', () => {})\n", pool_settings(1));
+    assert!(after.session(&insert()).unwrap_or_else(|Busy| panic!("busy")).is_none(), "an after hook gave a session");
+}
+
+#[test]
+fn settings_that_cannot_work_refuse_the_start() {
+    let settings = PoolSettings { shared_threads: 1, shared_thread_memory_bytes: 1024, ..pool_settings(1) };
+    match Pool::start(support::bundle(""), Arc::new(pool_schema()), settings) {
+        Err(PoolError::Settings(text)) => {
+            assert!(text.contains("shared_thread_memory_bytes") && text.contains("shared_call_memory_bytes"), "{text}");
+        }
+        Err(other) => panic!("expected a settings error, got {other}"),
+        Ok(_) => panic!("the pool started with no place on its shared threads"),
+    }
+    let defaults = PoolSettings::default();
+    assert_eq!(defaults.places_of_a_thread(), 128);
+    assert!(defaults.write_runtimes >= 2 && defaults.shared_threads >= 1 && defaults.server_sessions >= 1);
+}
+
+#[test]
+fn the_table_of_a_lease_is_the_table_of_the_pool() {
+    let pool = pool_with(COUNTER, pool_settings(1));
+    let session = lease(&pool);
+    assert_eq!(session.table(), &pool.registrations().hooks);
+    assert_eq!(session.table().guard.values().map(Vec::len).sum::<usize>(), 2);
+}

@@ -57,7 +57,7 @@ pub use schema::{Collection, Field, FieldType, FilterSql, Index, OnDelete, Rules
 pub use server_read::MAX_FIND_ROWS;
 pub use session::{
     Busy, DbError, HookCall, HookError, HookInput, HookKind, HookLimits, HookReply, HookSession, HookTable, Limit, NoServerCode, Operation,
-    Origin, RecordChange, ServerCode, TxReply, TxRequest, TxServer, Written,
+    Origin, RecordChange, ServerCode, TxReply, TxRequest, TxServer, Written, write_error,
 };
 pub use tx::TxHandle;
 pub use wire::{Json, condition_from_str, read_condition, write_condition};

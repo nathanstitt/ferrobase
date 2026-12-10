@@ -1,12 +1,16 @@
-//! Test support for the call engine of a runtime thread: a driver of the events of calls, a timer that only the test
-//! moves, the gates and flags of `__test`, and a capture of the log.
-use std::collections::HashMap;
+//! Test support for the call engine of a runtime thread and for the pool: a driver of the events of calls, a timer
+//! that only the test moves, the gates and flags of `__test`, a capture of the log, and a transaction server over a
+//! map of rows (`MemoryTx`).
+use std::collections::{BTreeMap, HashMap};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ferrobase_data::{HookTimer, Origin};
-use ferrobase_js::{Bundle, CallEnd, CallEvent, CallStart, CallTarget, RuntimeKind, RuntimeSettings, RuntimeThread};
+use ferrobase_data::{
+    CollectionName, HookCall, HookError, HookInput, HookKind, HookReply, HookSession, HookTimer, Op, Operation, Origin, PackageName, Row,
+    Schema, TxReply, TxRequest, TxServer, User, Value, test_id,
+};
+use ferrobase_js::{Bundle, CallEnd, CallEvent, CallStart, CallTarget, Pool, PoolSettings, RuntimeKind, RuntimeSettings, RuntimeThread};
 use tracing_subscriber::layer::SubscriberExt;
 
 /// The longest wait for one event. It is a failure path only: no passing test waits this long.
@@ -391,5 +395,248 @@ pub fn run_child(variable: &str, name: &str) -> Child {
         status: output.status,
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+/// A nested hook call that `MemoryTx` makes on the request `wait:nest`: the call and the time to its deadline.
+pub struct Nest {
+    pub call: HookCall,
+    pub within: Duration,
+}
+
+/// A `TxServer` over a map of rows, which records each request.
+///
+/// A test request of the lease loop (`__test.wait(name)` and `__test.mark(name)`) comes as `TxRequest::Sql` with the
+/// text of the request (`wait:<name>`, `mark:<name>`). On `wait:nest` the server makes its nested call (`nest`) on the
+/// session and keeps the result. Each request text also goes to `seen`, when it is set.
+#[derive(Default)]
+pub struct MemoryTx {
+    rows: BTreeMap<(String, String), Row>,
+    requests: Vec<TxRequest>,
+    seen: Option<Sender<String>>,
+    nest: Option<Nest>,
+    nested: Vec<Result<HookReply, HookError>>,
+}
+
+impl MemoryTx {
+    /// A server that sends the text of each request to `seen`.
+    pub fn with_seen(seen: Sender<String>) -> MemoryTx {
+        MemoryTx { seen: Some(seen), ..MemoryTx::default() }
+    }
+
+    /// A server that makes `nest` on the request `wait:nest`.
+    pub fn with_nest(nest: Nest) -> MemoryTx {
+        MemoryTx { nest: Some(nest), ..MemoryTx::default() }
+    }
+
+    /// Each request so far, in order.
+    pub fn requests(&self) -> Vec<TxRequest> {
+        self.requests.clone()
+    }
+
+    /// The results of the nested calls so far.
+    pub fn nested(&self) -> Vec<Result<HookReply, HookError>> {
+        self.nested.clone()
+    }
+
+    fn key(collection: &CollectionName, id: &str) -> (String, String) {
+        (collection.to_string(), id.to_string())
+    }
+
+    fn apply(&mut self, ops: Vec<Op>) -> Vec<Row> {
+        let mut written = Vec::new();
+        for op in ops {
+            match op {
+                Op::Insert { collection, row } => {
+                    let id = match row.get("id") {
+                        Some(Value::Text(id)) => id.clone(),
+                        _ => String::new(),
+                    };
+                    self.rows.insert(MemoryTx::key(&collection, &id), row.clone());
+                    written.push(row);
+                }
+                Op::Update { collection, id, set } => {
+                    let row = self.rows.entry(MemoryTx::key(&collection, id.as_str())).or_default();
+                    row.extend(set);
+                    written.push(row.clone());
+                }
+                Op::Delete { collection, id } => {
+                    self.rows.remove(&MemoryTx::key(&collection, id.as_str()));
+                }
+            }
+        }
+        written
+    }
+}
+
+/// The text of a request for `MemoryTx::with_seen`: the text of a test request, else its debug form.
+fn request_text(request: &TxRequest) -> String {
+    match request {
+        TxRequest::Sql { text, .. } => text.clone(),
+        other => format!("{other:?}"),
+    }
+}
+
+impl TxServer for MemoryTx {
+    fn serve(&mut self, request: TxRequest, session: &mut dyn HookSession) -> TxReply {
+        self.requests.push(request.clone());
+        if let Some(seen) = &self.seen {
+            let _ = seen.send(request_text(&request));
+        }
+        match request {
+            TxRequest::Sql { text, .. } if text == "wait:nest" => {
+                if let Some(nest) = self.nest.take() {
+                    let result = session.call(nest.call, self, Instant::now() + nest.within);
+                    self.nested.push(result);
+                }
+                TxReply::Done
+            }
+            TxRequest::Get { collection, id, .. } => TxReply::Record(self.rows.get(&MemoryTx::key(&collection, id.as_str())).cloned()),
+            TxRequest::Find { collection, .. } => {
+                let name = collection.to_string();
+                TxReply::Records(self.rows.iter().filter(|((of, _), _)| *of == name).map(|(_, row)| row.clone()).collect())
+            }
+            TxRequest::Write { ops, .. } => TxReply::Written(self.apply(ops)),
+            _ => TxReply::Done,
+        }
+    }
+}
+
+/// The compiled schema of the pool tests: the package `notes` with one collection `notes`. A user reads a note that is
+/// not private, or that the user owns.
+const POOL_SCHEMA: &str = r#"{
+    "formatVersion": 4,
+    "collections": {
+        "notes": {
+            "fields": {
+                "title": { "type": "text", "required": false },
+                "owner": { "type": "text", "required": true },
+                "private": { "type": "bool", "required": true }
+            },
+            "indexes": [],
+            "rules": {
+                "read": { "_or": [{ "private": { "_eq": false } }, { "owner": { "_eq": { "_user": "id" } } }] },
+                "create": {}, "update": {}, "delete": {}
+            }
+        }
+    }
+}"#;
+
+/// The schema of the pool tests.
+pub fn pool_schema() -> Schema {
+    Schema::from_compiled(&PackageName::parse("notes").unwrap(), POOL_SCHEMA).unwrap()
+}
+
+/// The import of the bundles of the pool tests, and `rejectWith(reason, message)`: the error that `reject` of
+/// `ferrobase:server` will make (a `FerrobaseError` with the code `rejected`).
+pub const POOL_PRELUDE: &str = "import { hooks, jobs } from 'ferrobase:server'
+const rejectWith = (reason, message) => {
+    const error = new Error(message)
+    error.name = 'FerrobaseError'
+    error.code = 'rejected'
+    error.reason = reason
+    return error
+}
+";
+
+/// The settings of the pool tests: `write_runtimes` write runtimes, no shared thread, the other defaults.
+pub fn pool_settings(write_runtimes: usize) -> PoolSettings {
+    PoolSettings { write_runtimes, shared_threads: 0, ..PoolSettings::default() }
+}
+
+/// A pool for the bundle `POOL_PRELUDE` + `body`, with `settings`.
+pub fn pool_with(body: &str, settings: PoolSettings) -> Arc<Pool> {
+    match Pool::start(bundle(&format!("{POOL_PRELUDE}{body}")), Arc::new(pool_schema()), settings) {
+        Ok(pool) => pool,
+        Err(error) => panic!("the pool did not start: {error}"),
+    }
+}
+
+/// The collection `notes/notes`.
+pub fn notes() -> CollectionName {
+    CollectionName::parse("notes/notes").unwrap()
+}
+
+/// The user `alice`.
+pub fn alice() -> User {
+    User { id: test_id("alice").into(), role: "member".into() }
+}
+
+/// A note with the test id of `id`, the title `title`, owned by alice and not private.
+pub fn note(id: &str, title: &str) -> Row {
+    [
+        ("id".to_string(), Value::Text(test_id(id))),
+        ("title".to_string(), Value::Text(title.to_string())),
+        ("owner".to_string(), Value::Text(test_id("alice"))),
+        ("private".to_string(), Value::Bool(false)),
+    ]
+    .into()
+}
+
+/// The origin of a client write of alice.
+pub fn origin() -> Origin {
+    Origin { request_id: "pool-test".to_string(), caller: Some(alice()), depth: 0 }
+}
+
+/// A call of the `before` hook `index` of a create of `record` in `notes/notes`.
+pub fn before_at(index: usize, record: Row) -> HookCall {
+    HookCall {
+        kind: HookKind::Before,
+        index,
+        collection: notes(),
+        operation: Some(Operation::Create),
+        input: HookInput::Before { record, old: None },
+        origin: origin(),
+    }
+}
+
+/// A call of the first registration (index 0) as the `before` hook of a create of `record`.
+pub fn before_create(record: Row) -> HookCall {
+    before_at(0, record)
+}
+
+/// A call of the guard `index` of a create of `values` in `notes/notes`, for alice.
+pub fn guard_at(index: usize, values: Row) -> HookCall {
+    HookCall {
+        kind: HookKind::Guard,
+        index,
+        collection: notes(),
+        operation: Some(Operation::Create),
+        input: HookInput::Guard { user: alice(), values: Some(values), old: None },
+        origin: origin(),
+    }
+}
+
+/// A call of the `beforeCommit` hook `index` of `notes/notes`, with no change.
+pub fn before_commit_at(index: usize) -> HookCall {
+    HookCall {
+        kind: HookKind::BeforeCommit,
+        index,
+        collection: notes(),
+        operation: None,
+        input: HookInput::BeforeCommit { changes: Vec::new() },
+        origin: origin(),
+    }
+}
+
+/// One hour from now, on the real clock: the deadline of a call that must not end by time.
+pub fn far() -> Instant {
+    Instant::now() + Duration::from_secs(3600)
+}
+
+/// Runs `work` on a new thread and gives a receiver of its result.
+pub fn on_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = sender.send(work());
+    });
+    receiver
+}
+
+/// The value of `receiver`; a wait past `HANG_GUARD` fails the test with `what`.
+pub fn within_guard<T>(receiver: &Receiver<T>, what: &str) -> T {
+    match receiver.recv_timeout(HANG_GUARD) {
+        Ok(value) => value,
+        Err(error) => panic!("{what} did not happen in {HANG_GUARD:?}: {error}"),
     }
 }

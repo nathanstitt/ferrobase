@@ -12,6 +12,10 @@
 //! (`RuntimeKind::Shared`) gives each call a runtime of its own. `HookRuntime` is the thin slice's runtime; Task 14
 //! removes it.
 //!
+//! `Pool` holds the runtimes of an app's server code and implements `ferrobase_data::ServerCode`: a client batch that
+//! can need a hook takes a write runtime (`Lease`) from one queue in arrival order, runs its guards before the
+//! transaction, and runs its hooks on that runtime inside the transaction.
+//!
 //! A known open class: the engine does not poll the interrupt handler in some of its native loops (`join`, `sort`, a
 //! spread and others on a sparse array or an array-like with a length of 2^32 or more; `tests/native_loops.rs` lists
 //! them). A load that reaches one ends with `LoadError::Timeout` after its limit plus `THREAD_GRACE`, and its thread is
@@ -22,12 +26,17 @@
 mod call;
 mod engine;
 mod error;
+mod lease;
+mod pool;
 mod pure;
+mod queue;
 mod runtime;
 mod table;
 
 pub use call::{CallEnd, CallEvent, CallStart, CallTarget, RuntimeKind, ThreadGone, TimeoutOf};
 pub use error::LoadError;
+pub use lease::Lease;
+pub use pool::{Pool, PoolCounts, PoolError, PoolSettings};
 pub use pure::{MAX_RESULT_BYTES, evaluate_pure};
 pub use runtime::{
     LOG_BUDGET_BYTES, MAX_KEPT_RUNTIMES, MAX_LOG_TEXT_BYTES, RuntimeSettings, RuntimeThread, THREAD_GRACE, abandoned_threads,

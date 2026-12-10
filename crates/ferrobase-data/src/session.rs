@@ -430,8 +430,10 @@ pub struct Written {
     pub records: Vec<Row>,
 }
 
-/// The `WriteError` of a failed hook call. `limit` is the limit whose deadline the call had.
-pub(crate) fn write_error(error: HookError, limit: Limit) -> WriteError {
+/// The `WriteError` of a failed hook call. `limit` is the limit whose deadline the call had. The write path and the
+/// guards of a client batch (`ServerCode::guard`) use this one map.
+#[must_use]
+pub fn write_error(error: HookError, limit: Limit) -> WriteError {
     match error {
         // The same caps as the stored refusal, so that a repeat of a keyed write gets the same answer.
         HookError::Rejected { reason, message, field } => WriteError::Rejected {
