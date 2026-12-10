@@ -300,6 +300,20 @@ describe('the core', () => {
         expect(core.api.status().entries).toBe(1)
     })
 
+    it('refused() called before the load ended gives the stored refused writes, not an empty list', async () => {
+        const inner = memoryQueue()
+        const first = harness(inner)
+        await first.core.start()
+        const entry = await storedEntry(first.core, 'k1')
+        await first.core.settle(entry, { code: 'not_found', message: 'gone' })
+        first.core.close()
+        const { core } = harness(inner, 'second')
+        const started = core.start()
+        const early = core.api.refused()
+        await started
+        expect((await early).map((each) => each.key)).toEqual(['k1'])
+    })
+
     it('dismiss removes the write from refused() and from the store', async () => {
         const inner = memoryQueue()
         const { core } = harness(inner)

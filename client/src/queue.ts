@@ -166,6 +166,8 @@ export function createQueue(deps: QueueDeps): QueueCore {
     const tracked = new WeakMap<object, Promise<void>>()
     let shownCount = 0
     let idleWaiters: (() => void)[] = []
+    // Settles when `start` ended (with the load, or with its failure).
+    let started: Promise<unknown> = Promise.resolve()
 
     /** Runs `work` after every storage operation that the core started before. */
     function serial<T>(work: () => Promise<T>): Promise<T> {
@@ -269,7 +271,8 @@ export function createQueue(deps: QueueDeps): QueueCore {
             changeListeners.add(listener)
             return () => changeListeners.delete(listener)
         },
-        refused: () => serial(async () => refusedList.map((each) => ({ ...each }))),
+        // After the load: a list read before it would look like an empty one.
+        refused: () => started.then(() => serial(async () => refusedList.map((each) => ({ ...each })))),
         onRefused(listener) {
             refusedListeners.add(listener)
             return () => refusedListeners.delete(listener)
@@ -326,42 +329,49 @@ export function createQueue(deps: QueueDeps): QueueCore {
         },
     }
 
+    /** Opens the store and loads it (`start`). */
+    async function begin(): Promise<QueueEntry[] | null> {
+        let opened: QueueStore
+        try {
+            opened = await serial(() => storage.open(scope, owner))
+        } catch (error) {
+            failed = true
+            report(storageError('open its store; writes are refused until a restart', error))
+            return null
+        }
+        store = opened
+        for (const notice of opened.notices) report(new FerrobaseError(notice.code, NOTICE_MESSAGES[notice.code](notice.entries)))
+        const durable = await opened.durable().catch(() => null)
+        setStatus({ mode: opened.mode, durable })
+        opened.onAdopted((stored) => {
+            const entries = fromStore(stored)
+            for (const entry of entries) count(entry)
+            callEach(adoptedListeners, entries)
+        })
+        let loaded: Awaited<ReturnType<QueueStore['load']>>
+        try {
+            loaded = await serial(() => opened.load())
+        } catch (error) {
+            failed = true
+            report(storageError('read its store; writes are refused until a restart', error))
+            return null
+        }
+        limits = loaded.limits
+        refusedList = loaded.refused
+        const entries = fromStore(loaded.entries)
+        for (const entry of entries) count(entry)
+        return entries
+    }
+
     return {
         api,
         bind(next) {
             hooks = next
         },
-        async start() {
-            let opened: QueueStore
-            try {
-                opened = await serial(() => storage.open(scope, owner))
-            } catch (error) {
-                failed = true
-                report(storageError('open its store; writes are refused until a restart', error))
-                return null
-            }
-            store = opened
-            for (const notice of opened.notices) report(new FerrobaseError(notice.code, NOTICE_MESSAGES[notice.code](notice.entries)))
-            const durable = await opened.durable().catch(() => null)
-            setStatus({ mode: opened.mode, durable })
-            opened.onAdopted((stored) => {
-                const entries = fromStore(stored)
-                for (const entry of entries) count(entry)
-                callEach(adoptedListeners, entries)
-            })
-            let loaded: Awaited<ReturnType<QueueStore['load']>>
-            try {
-                loaded = await serial(() => opened.load())
-            } catch (error) {
-                failed = true
-                report(storageError('read its store; writes are refused until a restart', error))
-                return null
-            }
-            limits = loaded.limits
-            refusedList = loaded.refused
-            const entries = fromStore(loaded.entries)
-            for (const entry of entries) count(entry)
-            return entries
+        start() {
+            const run = begin()
+            started = run.catch(() => undefined)
+            return run
         },
         maxFrameBytes: () => limits?.maxFrameBytes ?? FIRST_MAX_FRAME_BYTES,
         refusalOf(size) {
