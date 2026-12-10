@@ -23,7 +23,7 @@ const ALL: &str = r#"{ "read": {}, "create": {}, "update": {}, "delete": {} }"#;
 fn schema_json() -> String {
     format!(
         r#"{{
-        "formatVersion": 4,
+        "formatVersion": 5,
         "collections": {{
             "parents": {{ "fields": {{ "title": {{ "type": "text", "required": true }} }}, "indexes": [], "rules": {ALL} }},
             "children": {{
@@ -546,7 +546,7 @@ fn a_database_of_a_binary_before_2a_gets_its_sequence_number_as_its_horizon_at_o
         db.write(&alice(), vec![parent("p1")]).unwrap();
     }
     // As a binary before 2a left it: `seq` 40, no `horizon`, no bookkeeping tables of 2a.
-    let conn = rusqlite::Connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
+    let conn = ferrobase_data::connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
     conn.execute_batch("UPDATE _meta SET value = 40 WHERE key = 'seq'; DELETE FROM _meta WHERE key = 'horizon'; DROP TABLE _tombstones; DROP TABLE _writes;").unwrap();
     drop(conn);
     let db = Database::open(&dir.path().join("data"), schema(), Options::default()).unwrap();
@@ -754,7 +754,7 @@ fn a_failed_with_writer_closure_that_changed_rows_still_raises_the_horizon() {
 
 /// `_meta('dirty')` as a separate connection sees it: the marker of a `with_writer` closure that has not ended.
 fn dirty_marker(dir: &Path) -> Option<i64> {
-    let conn = rusqlite::Connection::open(dir.join("data").join("data.sqlite")).unwrap();
+    let conn = ferrobase_data::connection::open(dir.join("data").join("data.sqlite")).unwrap();
     conn.query_row("SELECT value FROM _meta WHERE key = 'dirty'", [], |r| r.get(0)).optional().unwrap()
 }
 
@@ -770,7 +770,7 @@ fn an_open_that_finds_the_marker_of_an_unfinished_closure_raises_the_horizon_to_
         assert_eq!(db.horizon().unwrap(), 0);
     }
     // The crash, by hand: the marker is set, a row changes, and the horizon is not raised.
-    let conn = rusqlite::Connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
+    let conn = ferrobase_data::connection::open(dir.path().join("data").join("data.sqlite")).unwrap();
     conn.execute_batch("INSERT OR REPLACE INTO _meta (key, value) VALUES ('dirty', 1);").unwrap();
     conn.execute("UPDATE app_parents SET title = 'x' WHERE id = ?1", [test_id("p1")]).unwrap();
     drop(conn);

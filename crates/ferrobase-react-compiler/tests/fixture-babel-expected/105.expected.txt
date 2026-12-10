@@ -1,10 +1,10 @@
 import { c as _c } from "react/compiler-runtime";
 import { newId } from '@ferrobase/client';
 import { eq, useLiveQuery } from '@tanstack/react-db';
-import { useMemo, useState, useSyncExternalStore } from 'react';
+import { useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
 import { createSettle, type Settleable } from '../lib/settle';
-import { authorsCollection, type Note, notesCollection, publicCountCollection, userId, usersCollection } from '../lib/db';
+import { authorsCollection, type Note, notesCollection, notesSearchCollection, publicCountCollection, userId, usersCollection } from '../lib/db';
 
 // The user's own `users` row holds the role. Until it has loaded, the user is not an admin, so no extra delete buttons show.
 function useCurrentUser() {
@@ -116,7 +116,7 @@ function _temp3(t0) {
   return eq(author.id, userId);
 }
 function useNotes() {
-  const $ = _c(18);
+  const $ = _c(21);
   const {
     isAdmin
   } = useCurrentUser();
@@ -189,8 +189,23 @@ function useNotes() {
   }
   const toggleSigned = t4;
   let t5;
-  if ($[8] !== addNote || $[9] !== author || $[10] !== error || $[11] !== hasError || $[12] !== isAdmin || $[13] !== isPrivate || $[14] !== isReady || $[15] !== notes || $[16] !== title) {
-    t5 = {
+  if ($[8] !== title) {
+    t5 = async note_4 => {
+      const transaction_0 = notesCollection.update(note_4.id, draft_1 => {
+        draft_1.title = title;
+      });
+      setTitle("");
+      await settle(transaction_0);
+    };
+    $[8] = title;
+    $[9] = t5;
+  } else {
+    t5 = $[9];
+  }
+  const renameNote = t5;
+  let t6;
+  if ($[10] !== addNote || $[11] !== author || $[12] !== error || $[13] !== hasError || $[14] !== isAdmin || $[15] !== isPrivate || $[16] !== isReady || $[17] !== notes || $[18] !== renameNote || $[19] !== title) {
+    t6 = {
       notes,
       isReady,
       isAdmin,
@@ -204,25 +219,29 @@ function useNotes() {
       addNote,
       deleteNote,
       togglePrivate,
-      toggleSigned
+      toggleSigned,
+      renameNote
     };
-    $[8] = addNote;
-    $[9] = author;
-    $[10] = error;
-    $[11] = hasError;
-    $[12] = isAdmin;
-    $[13] = isPrivate;
-    $[14] = isReady;
-    $[15] = notes;
-    $[16] = title;
-    $[17] = t5;
+    $[10] = addNote;
+    $[11] = author;
+    $[12] = error;
+    $[13] = hasError;
+    $[14] = isAdmin;
+    $[15] = isPrivate;
+    $[16] = isReady;
+    $[17] = notes;
+    $[18] = renameNote;
+    $[19] = title;
+    $[20] = t6;
   } else {
-    t5 = $[17];
+    t6 = $[20];
   }
-  return t5;
+  return t6;
 }
 
-// The first five notes by title: an ordered and limited live query, which the server serves as a window.
+// The search box: each change of the text asks the live search for the new text. A refused text (for example one longer
+// than 256 bytes, or a word in too many notes) shows on the search's error line; the list keeps the rows of the last
+// text. Only the answer of the newest text sets the line, so the next good text clears it.
 function _temp8(query) {
   return query.from({
     note: notesCollection.fetchRelations("author")
@@ -253,18 +272,128 @@ function _temp5(t0) {
   } = t0;
   return eq(note.author, author_0.id);
 }
+function useSearch() {
+  const $ = _c(5);
+  const [text, setText] = useState("");
+  const [refusal, setRefusal] = useState("");
+  const newest = useRef(0);
+  const {
+    data: hits
+  } = useLiveQuery(_temp9);
+  let t0;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t0 = function changeSearch(next) {
+      setText(next);
+      newest.current = newest.current + 1;
+      const call = newest.current;
+      Promise.resolve(next).then(_temp0).then(() => {
+        if (call === newest.current) {
+          setRefusal("");
+        }
+      }, refused => {
+        if (call === newest.current) {
+          setRefusal(messageOf(refused));
+        }
+      });
+    };
+    $[0] = t0;
+  } else {
+    t0 = $[0];
+  }
+  const changeSearch = t0;
+  let t1;
+  if ($[1] !== hits || $[2] !== refusal || $[3] !== text) {
+    t1 = {
+      text,
+      hits,
+      refusal,
+      changeSearch
+    };
+    $[1] = hits;
+    $[2] = refusal;
+    $[3] = text;
+    $[4] = t1;
+  } else {
+    t1 = $[4];
+  }
+  return t1;
+}
+function _temp0(asked) {
+  return notesSearchCollection.utils.search(asked);
+}
+function _temp9(query) {
+  return query.from({
+    hit: notesSearchCollection
+  });
+}
+interface SearchRefusalProps {
+  message: string;
+}
+function SearchRefusal(t0) {
+  const $ = _c(2);
+  const {
+    message
+  } = t0;
+  if (message === "") {
+    return null;
+  }
+  let t1;
+  if ($[0] !== message) {
+    t1 = <Text style={styles.error} testID="search-error">{message}</Text>;
+    $[0] = message;
+    $[1] = t1;
+  } else {
+    t1 = $[1];
+  }
+  return t1;
+}
+function messageOf(refusal: unknown): string {
+  return refusal instanceof Error ? refusal.message : String(refusal);
+}
+interface SearchResultsProps {
+  hits: Pick<Note, 'id' | 'title'>[];
+}
+function SearchResults(t0) {
+  const $ = _c(4);
+  const {
+    hits
+  } = t0;
+  let t1;
+  if ($[0] !== hits) {
+    t1 = hits.map(_temp1);
+    $[0] = hits;
+    $[1] = t1;
+  } else {
+    t1 = $[1];
+  }
+  const rows = t1;
+  let t2;
+  if ($[2] !== rows) {
+    t2 = <View testID="search-results">{rows}</View>;
+    $[2] = rows;
+    $[3] = t2;
+  } else {
+    t2 = $[3];
+  }
+  return t2;
+}
+
+// The first five notes by title: an ordered and limited live query, which the server serves as a window.
+function _temp1(hit) {
+  return <Text key={hit.id} testID="search-hit">{hit.title}</Text>;
+}
 function useFirstFive() {
   const {
     data
-  } = useLiveQuery(_temp0);
+  } = useLiveQuery(_temp11);
   return data;
 }
-function _temp0(query) {
+function _temp11(query) {
   return query.from({
     note: notesCollection
-  }).orderBy(_temp9).limit(5);
+  }).orderBy(_temp10).limit(5);
 }
-function _temp9(t0) {
+function _temp10(t0) {
   const {
     note
   } = t0;
@@ -280,7 +409,7 @@ function FirstFive(t0) {
   } = t0;
   let t1;
   if ($[0] !== notes) {
-    t1 = notes.map(_temp1);
+    t1 = notes.map(_temp12);
     $[0] = notes;
     $[1] = t1;
   } else {
@@ -304,7 +433,7 @@ function FirstFive(t0) {
   }
   return t3;
 }
-function _temp1(note) {
+function _temp12(note) {
   return <Text key={note.id} testID={`first-five-row-${note.id}`}>{note.title}</Text>;
 }
 interface NoteRowProps {
@@ -314,18 +443,20 @@ interface NoteRowProps {
   onDelete: (id: string) => void;
   onTogglePrivate: (note: Note) => void;
   onToggleSigned: (note: Note) => void;
+  onRename: (note: Note) => void;
 }
 
 // The buttons follow the rules of the notes schema: the owner changes a note; the owner or an admin deletes it.
 function NoteRow(t0) {
-  const $ = _c(38);
+  const $ = _c(46);
   const {
     note,
     isAdmin,
     hasAuthor,
     onDelete,
     onTogglePrivate,
-    onToggleSigned
+    onToggleSigned,
+    onRename
   } = t0;
   const isMine = note.owner === userId;
   const canDelete = isMine || isAdmin;
@@ -393,18 +524,18 @@ function NoteRow(t0) {
     t9 = $[21];
   }
   let t10;
-  if ($[22] !== note.id || $[23] !== onDelete) {
-    t10 = () => onDelete(note.id);
-    $[22] = note.id;
-    $[23] = onDelete;
+  if ($[22] !== note || $[23] !== onRename) {
+    t10 = () => onRename(note);
+    $[22] = note;
+    $[23] = onRename;
     $[24] = t10;
   } else {
     t10 = $[24];
   }
   let t11;
-  if ($[25] !== canDelete || $[26] !== note.id || $[27] !== t10) {
-    t11 = <DeleteButton isVisible={canDelete} id={note.id} onPress={t10} />;
-    $[25] = canDelete;
+  if ($[25] !== isMine || $[26] !== note.id || $[27] !== t10) {
+    t11 = <RenameButton isVisible={isMine} id={note.id} onPress={t10} />;
+    $[25] = isMine;
     $[26] = note.id;
     $[27] = t10;
     $[28] = t11;
@@ -412,27 +543,47 @@ function NoteRow(t0) {
     t11 = $[28];
   }
   let t12;
-  if ($[29] !== t11 || $[30] !== t7 || $[31] !== t9) {
-    t12 = <View style={styles.actions}>{t7}{t9}{t11}</View>;
-    $[29] = t11;
-    $[30] = t7;
-    $[31] = t9;
-    $[32] = t12;
+  if ($[29] !== note.id || $[30] !== onDelete) {
+    t12 = () => onDelete(note.id);
+    $[29] = note.id;
+    $[30] = onDelete;
+    $[31] = t12;
   } else {
-    t12 = $[32];
+    t12 = $[31];
   }
   let t13;
-  if ($[33] !== t1 || $[34] !== t12 || $[35] !== t3 || $[36] !== t4) {
-    t13 = <View style={styles.row} testID={t1}>{t3}{t4}{t12}</View>;
-    $[33] = t1;
+  if ($[32] !== canDelete || $[33] !== note.id || $[34] !== t12) {
+    t13 = <DeleteButton isVisible={canDelete} id={note.id} onPress={t12} />;
+    $[32] = canDelete;
+    $[33] = note.id;
     $[34] = t12;
-    $[35] = t3;
-    $[36] = t4;
-    $[37] = t13;
+    $[35] = t13;
   } else {
-    t13 = $[37];
+    t13 = $[35];
   }
-  return t13;
+  let t14;
+  if ($[36] !== t11 || $[37] !== t13 || $[38] !== t7 || $[39] !== t9) {
+    t14 = <View style={styles.actions}>{t7}{t9}{t11}{t13}</View>;
+    $[36] = t11;
+    $[37] = t13;
+    $[38] = t7;
+    $[39] = t9;
+    $[40] = t14;
+  } else {
+    t14 = $[40];
+  }
+  let t15;
+  if ($[41] !== t1 || $[42] !== t14 || $[43] !== t3 || $[44] !== t4) {
+    t15 = <View style={styles.row} testID={t1}>{t3}{t4}{t14}</View>;
+    $[41] = t1;
+    $[42] = t14;
+    $[43] = t3;
+    $[44] = t4;
+    $[45] = t15;
+  } else {
+    t15 = $[45];
+  }
+  return t15;
 }
 interface AuthorNameProps {
   id: string;
@@ -496,6 +647,42 @@ function ToggleButton(t0) {
     $[5] = t3;
   } else {
     t3 = $[5];
+  }
+  return t3;
+}
+interface RenameButtonProps {
+  isVisible: boolean;
+  id: string;
+  onPress: () => void;
+}
+
+// Gives the note the text of the title input as its title.
+function RenameButton(t0) {
+  const $ = _c(4);
+  const {
+    isVisible,
+    id,
+    onPress
+  } = t0;
+  if (!isVisible) {
+    return null;
+  }
+  const t1 = `note-rename-${id}`;
+  let t2;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t2 = <Text>Rename</Text>;
+    $[0] = t2;
+  } else {
+    t2 = $[0];
+  }
+  let t3;
+  if ($[1] !== onPress || $[2] !== t1) {
+    t3 = <Pressable style={styles.button} onPress={onPress} testID={t1}>{t2}</Pressable>;
+    $[1] = onPress;
+    $[2] = t1;
+    $[3] = t3;
+  } else {
+    t3 = $[3];
   }
   return t3;
 }
@@ -659,17 +846,33 @@ function ErrorLine(t0) {
 // rows stay and the collection's status stays `ready`; the problem is in `health.failureReason`, and it
 // clears when the problem ends.
 function useSyncProblem() {
-  return useSyncExternalStore(_temp10, _temp11);
+  return useSyncExternalStore(_temp13, _temp14);
 }
-function _temp11() {
+
+// The same for the live search: a search that passes its budget later (`too_many_rows` with the limit `search`) ends,
+// its rows stay, and the line clears when the rows of another text come (or the box is empty).
+function _temp14() {
   const cause = notesCollection.health.failureReason?.cause;
   if (cause === undefined) {
     return "";
   }
   return cause instanceof Error ? cause.message : String(cause);
 }
-function _temp10(changed) {
+function _temp13(changed) {
   return notesCollection.on("health:change", changed);
+}
+function useSearchProblem() {
+  return useSyncExternalStore(_temp15, _temp16);
+}
+function _temp16() {
+  const cause = notesSearchCollection.health.failureReason?.cause;
+  if (cause === undefined) {
+    return "";
+  }
+  return cause instanceof Error ? cause.message : String(cause);
+}
+function _temp15(changed) {
+  return notesSearchCollection.on("health:change", changed);
 }
 interface SyncProblemProps {
   message: string;
@@ -725,7 +928,7 @@ function usePublicCount() {
   const {
     data,
     isReady
-  } = useLiveQuery(_temp12);
+  } = useLiveQuery(_temp17);
   const t0 = data[0]?.total ?? 0;
   let t1;
   if ($[0] !== isReady || $[1] !== t0) {
@@ -745,15 +948,15 @@ function usePublicCount() {
 // A problem of the count: a refusal of its first answer (status `error`, the error in `health.error`), or an error that
 // ended it after its first answer (`health.failureReason`; the last count stays). Without it a count in error would
 // show nothing for ever.
-function _temp12(query) {
+function _temp17(query) {
   return query.from({
     count: publicCountCollection
   });
 }
 function useCountProblem() {
-  return useSyncExternalStore(_temp13, _temp14);
+  return useSyncExternalStore(_temp18, _temp19);
 }
-function _temp14() {
+function _temp19() {
   const {
     error,
     failureReason
@@ -764,7 +967,7 @@ function _temp14() {
   }
   return cause instanceof Error ? cause.message : String(cause);
 }
-function _temp13(changed) {
+function _temp18(changed) {
   const offStatus = publicCountCollection.on("status:change", changed);
   const offHealth = publicCountCollection.on("health:change", changed);
   return () => {
@@ -796,7 +999,7 @@ function PublicCount(t0) {
   return t1;
 }
 export default function NotesScreen() {
-  const $ = _c(60);
+  const $ = _c(75);
   const {
     notes,
     isReady,
@@ -811,176 +1014,218 @@ export default function NotesScreen() {
     addNote,
     deleteNote,
     togglePrivate,
-    toggleSigned
+    toggleSigned,
+    renameNote
   } = useNotes();
+  const search = useSearch();
   const firstFive = useFirstFive();
   const syncProblem = useSyncProblem();
   const publicCount = usePublicCount();
   const countProblem = useCountProblem();
+  const searchProblem = useSearchProblem();
   let t0;
-  if ($[0] !== author.hasAuthor || $[1] !== deleteNote || $[2] !== isAdmin || $[3] !== notes || $[4] !== togglePrivate || $[5] !== toggleSigned) {
+  if ($[0] !== author.hasAuthor || $[1] !== deleteNote || $[2] !== isAdmin || $[3] !== notes || $[4] !== renameNote || $[5] !== togglePrivate || $[6] !== toggleSigned) {
     let t1;
-    if ($[7] !== author.hasAuthor || $[8] !== deleteNote || $[9] !== isAdmin || $[10] !== togglePrivate || $[11] !== toggleSigned) {
-      t1 = note => <NoteRow key={note.id} note={note} isAdmin={isAdmin} hasAuthor={author.hasAuthor} onDelete={deleteNote} onTogglePrivate={togglePrivate} onToggleSigned={toggleSigned} />;
-      $[7] = author.hasAuthor;
-      $[8] = deleteNote;
-      $[9] = isAdmin;
-      $[10] = togglePrivate;
-      $[11] = toggleSigned;
-      $[12] = t1;
+    if ($[8] !== author.hasAuthor || $[9] !== deleteNote || $[10] !== isAdmin || $[11] !== renameNote || $[12] !== togglePrivate || $[13] !== toggleSigned) {
+      t1 = note => <NoteRow key={note.id} note={note} isAdmin={isAdmin} hasAuthor={author.hasAuthor} onDelete={deleteNote} onTogglePrivate={togglePrivate} onToggleSigned={toggleSigned} onRename={renameNote} />;
+      $[8] = author.hasAuthor;
+      $[9] = deleteNote;
+      $[10] = isAdmin;
+      $[11] = renameNote;
+      $[12] = togglePrivate;
+      $[13] = toggleSigned;
+      $[14] = t1;
     } else {
-      t1 = $[12];
+      t1 = $[14];
     }
     t0 = notes.map(t1);
     $[0] = author.hasAuthor;
     $[1] = deleteNote;
     $[2] = isAdmin;
     $[3] = notes;
-    $[4] = togglePrivate;
-    $[5] = toggleSigned;
-    $[6] = t0;
+    $[4] = renameNote;
+    $[5] = togglePrivate;
+    $[6] = toggleSigned;
+    $[7] = t0;
   } else {
-    t0 = $[6];
+    t0 = $[7];
   }
   const rows = t0;
   let t1;
-  if ($[13] === Symbol.for("react.memo_cache_sentinel")) {
+  if ($[15] === Symbol.for("react.memo_cache_sentinel")) {
     t1 = <Text style={styles.heading}>Notes</Text>;
-    $[13] = t1;
+    $[15] = t1;
   } else {
-    t1 = $[13];
+    t1 = $[15];
   }
   let t2;
-  if ($[14] !== author.deleteName || $[15] !== author.hasAuthor || $[16] !== author.isReady || $[17] !== author.name || $[18] !== author.saveName || $[19] !== author.setName) {
+  if ($[16] !== author.deleteName || $[17] !== author.hasAuthor || $[18] !== author.isReady || $[19] !== author.name || $[20] !== author.saveName || $[21] !== author.setName) {
     t2 = <AuthorForm isVisible={author.isReady} hasAuthor={author.hasAuthor} name={author.name} onChangeName={author.setName} onSave={author.saveName} onDelete={author.deleteName} />;
-    $[14] = author.deleteName;
-    $[15] = author.hasAuthor;
-    $[16] = author.isReady;
-    $[17] = author.name;
-    $[18] = author.saveName;
-    $[19] = author.setName;
-    $[20] = t2;
+    $[16] = author.deleteName;
+    $[17] = author.hasAuthor;
+    $[18] = author.isReady;
+    $[19] = author.name;
+    $[20] = author.saveName;
+    $[21] = author.setName;
+    $[22] = t2;
   } else {
-    t2 = $[20];
+    t2 = $[22];
   }
   let t3;
-  if ($[21] !== setTitle || $[22] !== title) {
+  if ($[23] !== setTitle || $[24] !== title) {
     t3 = <TextInput style={styles.input} value={title} onChangeText={setTitle} placeholder="Title" testID="note-title-input" />;
-    $[21] = setTitle;
-    $[22] = title;
-    $[23] = t3;
+    $[23] = setTitle;
+    $[24] = title;
+    $[25] = t3;
   } else {
-    t3 = $[23];
+    t3 = $[25];
   }
   let t4;
-  if ($[24] === Symbol.for("react.memo_cache_sentinel")) {
+  if ($[26] === Symbol.for("react.memo_cache_sentinel")) {
     t4 = <Text>Private</Text>;
-    $[24] = t4;
+    $[26] = t4;
   } else {
-    t4 = $[24];
+    t4 = $[26];
   }
   let t5;
-  if ($[25] !== isPrivate || $[26] !== setIsPrivate) {
+  if ($[27] !== isPrivate || $[28] !== setIsPrivate) {
     t5 = <Switch value={isPrivate} onValueChange={setIsPrivate} testID="note-private-switch" />;
-    $[25] = isPrivate;
-    $[26] = setIsPrivate;
-    $[27] = t5;
+    $[27] = isPrivate;
+    $[28] = setIsPrivate;
+    $[29] = t5;
   } else {
-    t5 = $[27];
+    t5 = $[29];
   }
   let t6;
-  if ($[28] === Symbol.for("react.memo_cache_sentinel")) {
+  if ($[30] === Symbol.for("react.memo_cache_sentinel")) {
     t6 = <Text>Add</Text>;
-    $[28] = t6;
+    $[30] = t6;
   } else {
-    t6 = $[28];
+    t6 = $[30];
   }
   let t7;
-  if ($[29] !== addNote) {
+  if ($[31] !== addNote) {
     t7 = <Pressable style={styles.button} onPress={addNote} testID="note-add">{t6}</Pressable>;
-    $[29] = addNote;
-    $[30] = t7;
+    $[31] = addNote;
+    $[32] = t7;
   } else {
-    t7 = $[30];
+    t7 = $[32];
   }
   let t8;
-  if ($[31] !== t3 || $[32] !== t5 || $[33] !== t7) {
+  if ($[33] !== t3 || $[34] !== t5 || $[35] !== t7) {
     t8 = <View style={styles.form}>{t3}{t4}{t5}{t7}</View>;
-    $[31] = t3;
-    $[32] = t5;
-    $[33] = t7;
-    $[34] = t8;
+    $[33] = t3;
+    $[34] = t5;
+    $[35] = t7;
+    $[36] = t8;
   } else {
-    t8 = $[34];
+    t8 = $[36];
   }
   let t9;
-  if ($[35] !== error || $[36] !== hasError) {
-    t9 = <ErrorLine isVisible={hasError} message={error} />;
-    $[35] = error;
-    $[36] = hasError;
-    $[37] = t9;
+  if ($[37] !== search.changeSearch || $[38] !== search.text) {
+    t9 = <TextInput style={styles.input} value={search.text} onChangeText={search.changeSearch} placeholder="Search titles" testID="search-box" />;
+    $[37] = search.changeSearch;
+    $[38] = search.text;
+    $[39] = t9;
   } else {
-    t9 = $[37];
+    t9 = $[39];
   }
   let t10;
-  if ($[38] !== syncProblem) {
-    t10 = <SyncProblem message={syncProblem} />;
-    $[38] = syncProblem;
-    $[39] = t10;
+  if ($[40] !== search.hits) {
+    t10 = <SearchResults hits={search.hits} />;
+    $[40] = search.hits;
+    $[41] = t10;
   } else {
-    t10 = $[39];
+    t10 = $[41];
   }
   let t11;
-  if ($[40] !== countProblem) {
-    t11 = <SyncProblem message={countProblem} />;
-    $[40] = countProblem;
-    $[41] = t11;
+  if ($[42] !== search.refusal) {
+    t11 = <SearchRefusal message={search.refusal} />;
+    $[42] = search.refusal;
+    $[43] = t11;
   } else {
-    t11 = $[41];
+    t11 = $[43];
   }
   let t12;
-  if ($[42] !== firstFive) {
-    t12 = <FirstFive notes={firstFive} />;
-    $[42] = firstFive;
-    $[43] = t12;
+  if ($[44] !== error || $[45] !== hasError) {
+    t12 = <ErrorLine isVisible={hasError} message={error} />;
+    $[44] = error;
+    $[45] = hasError;
+    $[46] = t12;
   } else {
-    t12 = $[43];
+    t12 = $[46];
   }
   let t13;
-  if ($[44] !== publicCount.isReady || $[45] !== publicCount.total) {
-    t13 = <PublicCount isVisible={publicCount.isReady} total={publicCount.total} />;
-    $[44] = publicCount.isReady;
-    $[45] = publicCount.total;
-    $[46] = t13;
+  if ($[47] !== syncProblem) {
+    t13 = <SyncProblem message={syncProblem} />;
+    $[47] = syncProblem;
+    $[48] = t13;
   } else {
-    t13 = $[46];
+    t13 = $[48];
   }
   let t14;
-  if ($[47] !== isReady || $[48] !== notes.length) {
-    t14 = <NotesCount isVisible={isReady} count={notes.length} />;
-    $[47] = isReady;
-    $[48] = notes.length;
-    $[49] = t14;
+  if ($[49] !== countProblem) {
+    t14 = <SyncProblem message={countProblem} />;
+    $[49] = countProblem;
+    $[50] = t14;
   } else {
-    t14 = $[49];
+    t14 = $[50];
   }
   let t15;
-  if ($[50] !== rows || $[51] !== t10 || $[52] !== t11 || $[53] !== t12 || $[54] !== t13 || $[55] !== t14 || $[56] !== t2 || $[57] !== t8 || $[58] !== t9) {
-    t15 = <View style={styles.screen}>{t1}{t2}{t8}{t9}{t10}{t11}{t12}{t13}{t14}{rows}</View>;
-    $[50] = rows;
-    $[51] = t10;
-    $[52] = t11;
-    $[53] = t12;
-    $[54] = t13;
-    $[55] = t14;
-    $[56] = t2;
-    $[57] = t8;
-    $[58] = t9;
-    $[59] = t15;
+  if ($[51] !== searchProblem) {
+    t15 = <SyncProblem message={searchProblem} />;
+    $[51] = searchProblem;
+    $[52] = t15;
   } else {
-    t15 = $[59];
+    t15 = $[52];
   }
-  return t15;
+  let t16;
+  if ($[53] !== firstFive) {
+    t16 = <FirstFive notes={firstFive} />;
+    $[53] = firstFive;
+    $[54] = t16;
+  } else {
+    t16 = $[54];
+  }
+  let t17;
+  if ($[55] !== publicCount.isReady || $[56] !== publicCount.total) {
+    t17 = <PublicCount isVisible={publicCount.isReady} total={publicCount.total} />;
+    $[55] = publicCount.isReady;
+    $[56] = publicCount.total;
+    $[57] = t17;
+  } else {
+    t17 = $[57];
+  }
+  let t18;
+  if ($[58] !== isReady || $[59] !== notes.length) {
+    t18 = <NotesCount isVisible={isReady} count={notes.length} />;
+    $[58] = isReady;
+    $[59] = notes.length;
+    $[60] = t18;
+  } else {
+    t18 = $[60];
+  }
+  let t19;
+  if ($[61] !== rows || $[62] !== t10 || $[63] !== t11 || $[64] !== t12 || $[65] !== t13 || $[66] !== t14 || $[67] !== t15 || $[68] !== t16 || $[69] !== t17 || $[70] !== t18 || $[71] !== t2 || $[72] !== t8 || $[73] !== t9) {
+    t19 = <View style={styles.screen}>{t1}{t2}{t8}{t9}{t10}{t11}{t12}{t13}{t14}{t15}{t16}{t17}{t18}{rows}</View>;
+    $[61] = rows;
+    $[62] = t10;
+    $[63] = t11;
+    $[64] = t12;
+    $[65] = t13;
+    $[66] = t14;
+    $[67] = t15;
+    $[68] = t16;
+    $[69] = t17;
+    $[70] = t18;
+    $[71] = t2;
+    $[72] = t8;
+    $[73] = t9;
+    $[74] = t19;
+  } else {
+    t19 = $[74];
+  }
+  return t19;
 }
 const styles = StyleSheet.create({
   screen: {

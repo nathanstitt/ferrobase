@@ -54,14 +54,31 @@ export interface CompiledRules {
     delete: Condition | null
 }
 
+/** The most fields of a search index. */
+export const MAX_SEARCH_FIELDS = 8
+
+/** How a search index splits a text into terms (spec section 5.1). */
+export type Analyzer = 'words' | 'english' | 'trigram'
+
+const ANALYZERS: readonly Analyzer[] = ['words', 'english', 'trigram']
+
+/** The search index of a collection in the compiled schema: always the three keys. */
+export interface CompiledSearch {
+    fields: string[]
+    analyzer: Analyzer
+    prefixIndex: boolean
+}
+
 export interface CompiledCollection {
     fields: Record<string, CompiledField>
     indexes: CompiledIndex[]
     rules: CompiledRules
+    /** After `rules`; absent when the collection has no search index. */
+    search?: CompiledSearch
 }
 
 export interface CompiledSchema {
-    formatVersion: 4
+    formatVersion: 5
     collections: Record<string, CompiledCollection>
 }
 
@@ -375,8 +392,14 @@ function scalar<V, O extends FieldOptions<V>, K extends FieldKind>(type: ScalarT
     return spec(withDefault({ type, required: options?.required === true }, options), options?.unique)
 }
 
-export function text<O extends FieldOptions<string> = {}>(options?: O): FieldSpec<string, IsRequired<O>, HasDefault<O>, 'ordered'> {
-    return scalar('text', options)
+declare const textType: unique symbol
+
+/** `text()` returns this: a `FieldSpec<string, R, D, 'ordered'>` that the types know as a text field (for `search`). */
+export type TextSpec<R extends boolean, D extends boolean> = FieldSpec<string, R, D, 'ordered'> & { readonly [textType]: true }
+
+export function text<O extends FieldOptions<string> = {}>(options?: O): TextSpec<IsRequired<O>, HasDefault<O>> {
+    // The brand is a phantom type, as the value type is: the object is the same as for every field.
+    return scalar('text', options) as TextSpec<IsRequired<O>, HasDefault<O>>
 }
 export function int<O extends FieldOptions<number> = {}>(options?: O): FieldSpec<number, IsRequired<O>, HasDefault<O>, 'ordered'> {
     return scalar('int', options)
@@ -470,12 +493,26 @@ type ReadRuleKeys<R> = {
     [K in keyof R]-?: 'read' extends keyof NonNullable<R[K]> ? ([NonNullable<NonNullable<R[K]>['read' & keyof NonNullable<R[K]>]>] extends [never] ? never : K) : never
 }[keyof R]
 
-export interface CollectionOptions<F extends FieldMap, R = {}> {
+/** The names of the `text` fields of `F`. */
+export type TextFieldName<F extends FieldMap> = { [K in keyof F & string]: F[K] extends { readonly [textType]: true } ? K : never }[keyof F & string]
+
+/** The search index of a collection (spec section 5.1): 1 to `MAX_SEARCH_FIELDS` text fields, in the column order of the index. */
+export interface SearchOptions<X extends string> {
+    fields: readonly [X, ...X[]]
+    /** Default `words`. */
+    analyzer?: Analyzer
+    /** Default true; no effect with `trigram`. */
+    prefixIndex?: boolean
+}
+
+export interface CollectionOptions<F extends FieldMap, R = {}, X extends TextFieldName<F> = never> {
     fields: F
     indexes?: IndexDefinition[]
     rules?: { read?: Rule<F>; create?: Rule<F>; update?: Rule<F>; delete?: Rule<F> }
     /** Rules on single fields, with the same typed row as `rules`. In the compiled schema each rule is on its field. */
     fieldRules?: FieldRulesMap<F> & R
+    /** The search index of the collection: at most one, on text fields with no read rule. */
+    search?: SearchOptions<X>
 }
 
 /** The name under which a schema knows a collection definition, or undefined when it does not know it. */
@@ -483,20 +520,31 @@ type ResolveCollection = (definition: object) => string | undefined
 
 declare const readRulesType: unique symbol
 declare const unknownRuleKeysType: unique symbol
+declare const searchType: unique symbol
 
 /**
  * A collection as written in `schema.ts`; `defineSchema` compiles it under its name. `H` is the fields that have
  * a read rule. `U` is the keys of `fieldRules` that are not fields: `defineSchema` accepts only a definition whose
- * `U` is never (a key cannot be refused where it is written without losing the row type of the rules).
+ * `U` is never (a key cannot be refused where it is written without losing the row type of the rules). `X` is the
+ * fields of its search index: `never` with no search. `collection()` gives the exact `X`; the default `string` is
+ * the "any collection" of a constraint, so that a definition with search is a `CollectionDefinition<F>`.
  */
-export interface CollectionDefinition<F extends FieldMap = FieldMap, H extends PropertyKey = PropertyKey, U extends PropertyKey = never> {
+export interface CollectionDefinition<F extends FieldMap = FieldMap, H extends PropertyKey = PropertyKey, U extends PropertyKey = never, X extends string = string> {
     readonly compile: (name: string, resolve: ResolveCollection) => CompiledCollection
     readonly [fieldsType]: F
     readonly [readRulesType]: H
     readonly [unknownRuleKeysType]: U
+    readonly [searchType]: X
 }
 
 export type SchemaDefinition = Record<string, CollectionDefinition<FieldMap, PropertyKey, never>>
+
+/**
+ * The search fields of a collection definition or handle; `never` with no search. A definition or handle typed with the
+ * default of its search parameter (`string`: "any collection", also an annotation such as `CollectionDefinition<F>`)
+ * names no search field either: `string` is not a list of fields, so it gives `never`.
+ */
+export type SearchFieldsOf<C> = C extends { readonly [searchType]: infer X extends string } ? (string extends X ? never : X) : never
 
 declare const nameType: unique symbol
 declare const schemaType: unique symbol
@@ -511,13 +559,15 @@ declare const schemaType: unique symbol
  * const schema = defineSchema({ notes: collection({ fields: { title: text() } }) })
  * // typeof schema.notes is CollectionHandle<{ title: ... }, never, 'notes', { notes: ... }>
  */
-export interface CollectionHandle<F extends FieldMap = FieldMap, H extends PropertyKey = PropertyKey, N extends string = string, S = unknown> {
+export interface CollectionHandle<F extends FieldMap = FieldMap, H extends PropertyKey = PropertyKey, N extends string = string, S = unknown, X extends string = string> {
     readonly name: string
     readonly compiled: CompiledCollection
     readonly [fieldsType]: F
     readonly [readRulesType]: H
     readonly [nameType]: N
     readonly [schemaType]: S
+    /** The fields of the search index (see `CollectionDefinition`): `never` with no search. */
+    readonly [searchType]: X
 }
 
 const ORDERINGS: readonly string[] = ['lt', 'lte', 'gt', 'gte']
@@ -778,8 +828,62 @@ function refuseUniqueOnHiddenFields(collectionName: string, fields: Readonly<Rec
 /** `never` when every key of `fieldRules` is a field; else a message, which `defineSchema` refuses. */
 type UnknownRuleKeys<F extends FieldMap, R> = [Exclude<keyof R, keyof F>] extends [never] ? never : 'fieldRules has a key that is not a field'
 
+const SEARCH_KEYS: readonly string[] = ['fields', 'analyzer', 'prefixIndex']
+
+/**
+ * The compiled search index of a collection, after its field rules are compiled (a field with a read rule is
+ * refused). Each refusal names the collection and, where there is one, the field; the server refuses the same.
+ */
+function compileSearch(collectionName: string, fields: Readonly<Record<string, CompiledField>>, search: unknown): CompiledSearch {
+    const fail = (problem: string): never => {
+        throw new Error(`collection "${collectionName}": search: ${problem}`)
+    }
+    if (typeof search !== 'object' || search === null) {
+        return fail('must be an object with fields, and optional analyzer and prefixIndex')
+    }
+    const options = search as Record<string, unknown>
+    for (const key of Object.keys(options)) {
+        if (!SEARCH_KEYS.includes(key)) {
+            fail(`the key "${key}" is not an option of search (${SEARCH_KEYS.join(', ')})`)
+        }
+    }
+    const names = options.fields
+    if (!Array.isArray(names) || names.length === 0 || names.length > MAX_SEARCH_FIELDS) {
+        return fail(`fields must be a list of 1 to ${MAX_SEARCH_FIELDS} names of text fields`)
+    }
+    const seen = new Set<string>()
+    for (const name of Array.from(names as unknown[])) {
+        if (typeof name !== 'string' || !Object.hasOwn(fields, name)) {
+            fail(`"${String(name)}" is not a field of the collection (fields: ${Object.keys(fields).join(', ')})`)
+        }
+        const field = fields[name as string]
+        if (field?.type !== 'text') {
+            fail(`the field "${String(name)}" is ${field?.type}; a search index holds text fields only`)
+        }
+        if (field?.read !== undefined) {
+            fail(`the field "${String(name)}", which has a read rule; a search index cannot hold one`)
+        }
+        if (seen.has(name as string)) {
+            fail(`the field "${String(name)}" is given more than once`)
+        }
+        seen.add(name as string)
+    }
+    const analyzer = options.analyzer ?? 'words'
+    if (typeof analyzer !== 'string' || !(ANALYZERS as readonly string[]).includes(analyzer)) {
+        return fail(`the analyzer "${String(analyzer)}" is not one of ${ANALYZERS.join(', ')}`)
+    }
+    const prefixIndex = options.prefixIndex ?? true
+    if (typeof prefixIndex !== 'boolean') {
+        return fail('prefixIndex must be a boolean')
+    }
+    // The trigram analyzer has no prefix index: each term is a substring already.
+    return { fields: [...seen], analyzer: analyzer as Analyzer, prefixIndex: analyzer !== 'trigram' && prefixIndex }
+}
+
 // The return type is NoInfer: else the contextual type in defineSchema would infer `R` when there is no `fieldRules`.
-export function collection<F extends FieldMap, R = {}>(options: CollectionOptions<F, R>): NoInfer<CollectionDefinition<F, ReadRuleKeys<R>, UnknownRuleKeys<F, R>>> {
+export function collection<F extends FieldMap, R = {}, const X extends TextFieldName<F> = never>(
+    options: CollectionOptions<F, R, X>
+): NoInfer<CollectionDefinition<F, ReadRuleKeys<R>, UnknownRuleKeys<F, R>, X>> {
     // The rule functions are called here, from defineSchema, and not when the collection is declared: so a rule can
     // name with exists a collection constant that is declared later in the file, or this collection itself.
     const compile = (name: string, resolve: ResolveCollection): CompiledCollection => {
@@ -827,11 +931,15 @@ export function collection<F extends FieldMap, R = {}>(options: CollectionOption
         }
         refuseFieldRulesOnHiddenFields(name, fields, fieldRuleTrees)
         refuseUniqueOnHiddenFields(name, fields, indexes)
+        // The type `search?: SearchOptions` allows `undefined`, so `search: undefined` is the same as no search.
+        if (options.search !== undefined) {
+            compiled.search = compileSearch(name, fields, options.search)
+        }
         return compiled
     }
     const definition = { compile }
     definitionFields.set(definition, options.fields)
-    return definition as unknown as CollectionDefinition<F, ReadRuleKeys<R>, UnknownRuleKeys<F, R>>
+    return definition as unknown as CollectionDefinition<F, ReadRuleKeys<R>, UnknownRuleKeys<F, R>, X>
 }
 
 // ---- Row types ----
@@ -1101,7 +1209,9 @@ export function compileFilter<C extends CollectionHandle>(handle: C, where: (row
 // ---- defineSchema ----
 
 type Handles<S extends SchemaDefinition> = {
-    readonly [K in keyof S & string]: S[K] extends CollectionDefinition<infer F> ? CollectionHandle<F, S[K][typeof readRulesType], K, S> : never
+    readonly [K in keyof S & string]: S[K] extends CollectionDefinition<infer F>
+        ? CollectionHandle<F, S[K][typeof readRulesType], K, S, SearchFieldsOf<S[K]>>
+        : never
 }
 
 export type Schema<S extends SchemaDefinition> = Handles<S> & {
@@ -1128,7 +1238,7 @@ export function isSchema(value: unknown): boolean {
 }
 
 export function defineSchema<const S extends SchemaDefinition>(definitions: S): Schema<S> {
-    const compiled: CompiledSchema = { formatVersion: 4, collections: {} }
+    const compiled: CompiledSchema = { formatVersion: 5, collections: {} }
     const handles: Record<string, CollectionHandle> = {}
     // An exists names a collection of this schema by its name, and a core collection that is not in it as `core/<name>`.
     const names = new Map<object, string>()
@@ -1163,7 +1273,7 @@ export function defineSchema<const S extends SchemaDefinition>(definitions: S): 
  * `role` is the user's role, as a rule sees it in `user.role`. It is text of `[a-z][a-z0-9_]*`, at most 32
  * characters; each app names its own roles, so it is not an enum. The server reads it at `hello`.
  */
-export const core: { readonly users: CollectionDefinition<{ role: FieldSpec<string, true, true, 'ordered'> }, never> } = Object.freeze({
+export const core: { readonly users: CollectionDefinition<{ role: TextSpec<true, true> }, never, never, never> } = Object.freeze({
     users: collection({
         fields: {
             role: text({ required: true, default: 'member' }),

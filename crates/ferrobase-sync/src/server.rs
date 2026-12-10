@@ -48,9 +48,9 @@ use axum::{
     routing::get,
 };
 use ferrobase_data::{
-    AggregateQuery, AggregateSnapshot, CollectionName, Commit, Database, Delta, ExpandLimits, ExpandPlan, Expr, Extent, Json, KeyField,
-    MAX_SNAPSHOT_ROWS, NodeRows, Op, OrderTerm, QueryError, Resume, Row, RowId, Snapshot, User, UserId, Value, Window, WindowEnd, WriteKey,
-    effective_filter, is_ulid, read_condition,
+    AggregateQuery, AggregateSnapshot, CheckedSearch, CollectionName, Commit, Database, Delta, ExpandLimits, ExpandPlan, Expr, Extent,
+    Json, KeyField, MAX_SNAPSHOT_ROWS, NodeRows, Op, OrderTerm, QueryError, Resume, ResumeRefusal, Row, RowId, SearchError, SearchSpec,
+    Snapshot, User, UserId, Value, Window, WindowEnd, WriteKey, effective_filter, is_ulid, read_condition,
 };
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use hyper_util::rt::TokioIo;
@@ -967,7 +967,13 @@ struct Subscription {
     plan: Option<ExpandPlan>,
     /// The set of a key subscription (whose `filter` and `window` are none).
     keys: Option<KeySet>,
+    /// The search of a `sub` with `search`. With it, `tracking` is always `Queried` and `window` is always `Some`: the
+    /// feed asks `Database::search_window` and `search_window_ids`, as no in-memory path can see a match (1d spec 10.1).
+    search: Option<CheckedSearch>,
 }
+
+/// The message of `invalid_search` for a `sub` with `search` that lacks `orderBy` or `limit` (1d spec 8.5).
+const NEEDS_ORDER_AND_LIMIT: &str = "a sub with search needs orderBy and limit";
 
 /// A `sub` as it came, apart from its order.
 struct SubRequest {
@@ -978,6 +984,7 @@ struct SubRequest {
     keys: Option<KeySpec>,
     since: Option<u64>,
     expand: Option<Vec<String>>,
+    search: Option<SearchSpec>,
 }
 
 /// The order part of a `sub`, as it came.
@@ -1045,14 +1052,26 @@ struct SubQuery {
     plan: Option<(ExpandPlan, ExpandLimits)>,
     /// The key field and the values of a `sub` with `keys`: the query reads the rows of the values.
     keys: Option<(KeyField, Vec<RowId>)>,
+    /// The search of a `sub` with `search`, whose `ordered` is always a `limit`: the query is `Database::search`.
+    search: Option<CheckedSearch>,
+    /// The budget of a search, in progress-handler operations (`Limits::search_ops`).
+    search_ops: u64,
 }
 
 /// The query of a `sub`, on a blocking thread: a delta from `resume_from` when the server can give one,
 /// else a snapshot (an ordered window for an ordered `sub`). With a plan, either one reads the nodes of its
-/// rows in the same read transaction.
+/// rows in the same read transaction. A `sub` with a search always gets the snapshot of `Database::search`.
 fn answer_sub(database: &Database, user: &User, query: SubQuery) -> Result<Answer, QueryError> {
-    let SubQuery { collection, filter, ordered, since, resume_from, dependent, plan, keys } = query;
+    let SubQuery { collection, filter, ordered, since, resume_from, dependent, plan, keys, search, search_ops } = query;
     let (collection, filter) = (&collection, filter.as_ref());
+    if let Some(search) = search {
+        let Some((terms, Extent::Limit(limit))) = ordered else {
+            return Err(QueryError::InvalidSearch(SearchError::Shape(NEEDS_ORDER_AND_LIMIT)));
+        };
+        let snapshot = database.search(user, collection, filter, &search, &terms, limit, search_ops)?;
+        let window = Some(Window { order: terms, end: snapshot.end });
+        return Ok(Answer::Snapshot { rows: snapshot.rows, seq: snapshot.seq, window, nodes: Vec::new() });
+    }
     if let Some((key, values)) = keys {
         let no_delta = if dependent { "dependent" } else { "not_resumed" };
         return Ok(match answer_keys(database, user, KeysQuery { key, values, since, resume_from, no_delta, plan })? {
@@ -1203,6 +1222,11 @@ impl Session {
         self.subscriptions.len() + self.aggregates.len()
     }
 
+    /// The live subscriptions with `search`, which `Limits::search_subscriptions` counts.
+    fn searches(&self) -> usize {
+        self.subscriptions.values().filter(|subscription| subscription.search.is_some()).count()
+    }
+
     /// The client's `since` when it may give a delta (spec section 12): the session is resumed, or `since` is
     /// at or above the `seq` of this connection's `ready`. The other conditions are checked by the query.
     fn resume_from(&self, since: Option<u64>) -> Option<u64> {
@@ -1248,6 +1272,8 @@ pub(crate) struct PendingSub {
     plan: Option<ExpandPlan>,
     /// The key field and the values of a `sub` with `keys`; the subscription keeps them as its set.
     keys: Option<(KeyField, Vec<RowId>)>,
+    /// The search of a `sub` with `search`; the subscription keeps it.
+    search: Option<CheckedSearch>,
     span: Span,
     work: std::pin::Pin<Box<dyn std::future::Future<Output = SubResult> + Send>>,
 }
@@ -1452,11 +1478,15 @@ pub(crate) fn with_limit(mut frame: ServerMessage, limit: Option<Limit>) -> Serv
     frame
 }
 
-/// The limit of a query that failed: `limit` for `too_many_rows`, none for every other failure. The answer
-/// to a frame passes `Limit::Answer`; a query of the change feed passes `Limit::Subscription`, as there the
-/// rows of a live subscription grew past `MAX_SNAPSHOT_ROWS`.
+/// The limit of a query that failed: `limit` for `too_many_rows` of rows, `Limit::Search` for `too_many_rows` of a
+/// search's budget (1d spec 8.7), none for every other failure. The answer to a frame passes `Limit::Answer`; a query
+/// of the change feed passes `Limit::Subscription`, as there the rows of a live subscription grew past `MAX_SNAPSHOT_ROWS`.
 pub(crate) fn query_limit(failure: &QueryError, limit: Limit) -> Option<Limit> {
-    matches!(failure, QueryError::TooManyRows { .. }).then_some(limit)
+    match failure {
+        QueryError::TooManyRows { .. } => Some(limit),
+        QueryError::SearchBudget { .. } => Some(Limit::Search),
+        _ => None,
+    }
 }
 
 /// The error that answers the `keys` frame `n` of the subscription `sub` (spec section 8): it carries both.
@@ -1580,6 +1610,56 @@ fn key_request(
     Ok((key, values))
 }
 
+/// What `checked_search` reads of a `sub` beside its search: whether it has `keys` and `expand`, and its order.
+struct SearchRequest<'a> {
+    keys: bool,
+    expand: bool,
+    order: &'a Order,
+}
+
+/// The checks of a `sub` with `search` (1d spec 8.1, 10.4 and 15), in this order: its shape (`invalid_search`), the
+/// searches of the session (`too_many_subscriptions` at `max`), then the search itself (`Collection::checked_search`). A
+/// shape error is a `SearchError::Shape` through `QueryError::InvalidSearch`, so one path makes each `invalid_search`.
+///
+/// # Errors
+///
+/// The code and the message of the refusal. No message holds the search text.
+fn checked_search(
+    request: SearchRequest<'_>,
+    session: &Session,
+    max: usize,
+    definition: &ferrobase_data::Collection,
+    collection: &CollectionName,
+    spec: &SearchSpec,
+) -> Result<CheckedSearch, (&'static str, String)> {
+    let SearchRequest { keys, expand, order } = request;
+    let shape = if keys {
+        Some("a sub with search has no keys")
+    } else if expand {
+        Some("a sub with search has no expand")
+    } else if order.until.is_some() {
+        Some("a sub with search has no until")
+    } else if order.terms.is_none() || order.limit.is_none() {
+        Some(NEEDS_ORDER_AND_LIMIT)
+    } else {
+        None
+    };
+    let invalid = |failure: SearchError| {
+        let failure = QueryError::InvalidSearch(failure);
+        (failure.code(), failure.to_string())
+    };
+    if let Some(message) = shape {
+        return Err(invalid(SearchError::Shape(message)));
+    }
+    if session.searches() >= max {
+        return Err((
+            "too_many_subscriptions",
+            format!("a connection holds at most {max} subscriptions with search; send unsub for one first"),
+        ));
+    }
+    definition.checked_search(collection, spec).map_err(invalid)
+}
+
 /// Records a failure's code on the current span and logs it once: a storage error or a failed task
 /// is an error; any other code is the client's mistake or a rule, which is normal.
 fn record_failure(code: &str, message: &str) {
@@ -1686,9 +1766,10 @@ impl Connection {
                 }
                 self.hello(protocol, user_id, resume).await
             }
-            ClientMessage::Sub { id, collection, r#where, keys, order_by, limit, until, since, expand } => {
+            ClientMessage::Sub { id, collection, r#where, keys, order_by, limit, until, since, expand, search } => {
                 // The until value is never logged; only the number of terms and whether there is a limit.
-                // Of `expand`, only the number of paths, then of nodes and of their rows.
+                // Of `expand`, only the number of paths, then of nodes and of their rows. Of a search, never the
+                // text: only that there is one, and the numbers of its terms and snippets (after the check).
                 let terms = order_by.as_ref().map_or(0, Vec::len);
                 let span = tracing::debug_span!(
                     "sub",
@@ -1699,6 +1780,9 @@ impl Connection {
                     since = since,
                     paths = expand.as_ref().map(Vec::len),
                     key_values = keys.as_ref().map(|keys| keys.values.len()),
+                    search = search.is_some(),
+                    search.terms = Empty,
+                    search.snippets = Empty,
                     nodes = Empty,
                     node_rows = Empty,
                     answer = Empty,
@@ -1710,7 +1794,7 @@ impl Connection {
                     code = Empty
                 );
                 let order = Order { terms: order_by, limit, until };
-                let request = SubRequest { id, address: collection, filter: r#where, keys, since, expand };
+                let request = SubRequest { id, address: collection, filter: r#where, keys, since, expand, search };
                 // A refusal answers at once; a query becomes the pending `sub`, which the task loop waits for.
                 span.in_scope(|| self.subscribe(request, order, span.clone()))
             }
@@ -1885,8 +1969,12 @@ impl Connection {
     /// Its key field and its values are checked before the query (`invalid_keys`), and its answer is the rows
     /// of the values (`Database::query_keys`), or their delta (`Database::query_keys_delta`), with the nodes
     /// of the plan for a `sub` with `expand`.
+    ///
+    /// A `sub` with `search` (protocol 6, 1d spec section 8) is checked after its collection is found and before its
+    /// filter is read (`checked_search`). Its `since` is ignored: the answer is the snapshot of `Database::search`, and
+    /// the feed follows it by query (`Tracking::Queried`), as a dependent collection.
     fn subscribe(&mut self, request: SubRequest, order: Order, span: Span) -> Vec<ServerMessage> {
-        let SubRequest { id, address, filter, keys, since, expand } = request;
+        let SubRequest { id, address, filter, keys, since, expand, search } = request;
         let shape = match (&filter, &keys) {
             (Some(_), Some(_)) => Some("a sub has where or keys, not both"),
             (None, None) => Some("a sub needs where or keys"),
@@ -1935,6 +2023,23 @@ impl Connection {
         let Some(definition) = database.schema().collections.get(&collection) else {
             return unknown(format!("unknown collection \"{collection}\""));
         };
+        let search = match search {
+            None => None,
+            Some(spec) => {
+                let request = SearchRequest { keys: keys.is_some(), expand: expand.is_some(), order: &order };
+                match checked_search(request, session, self.hub.limits.search_subscriptions, definition, &collection, &spec) {
+                    Ok(search) => Some(search),
+                    Err((code, message)) => {
+                        record_failure(code, &message);
+                        return vec![error(code, message, Some(id))];
+                    }
+                }
+            }
+        };
+        if let Some(search) = &search {
+            span.record("search.terms", search.terms());
+            span.record("search.snippets", search.snippets());
+        }
         let keys = match keys.map(|spec| key_request(&database, &collection, &spec, limits)).transpose() {
             Ok(keys) => keys,
             Err(Refused { message, limit }) => return refuse("invalid_keys", message, &id, limit),
@@ -1973,8 +2078,12 @@ impl Connection {
         let definition = definition.clone();
         let user = session.user.clone();
         // `since` is a claim of the client: it is used only on a resumed connection or when it is at or above
-        // the `seq` of `ready`, and the delta is computed for this session's user and the rules of now.
-        let resume_from = session.resume_from(since).filter(|_| !dependent);
+        // the `seq` of `ready`, and the delta is computed for this session's user and the rules of now. A search
+        // never takes a delta: its feed needs the ids that a snapshot sent (1d spec 10.3).
+        let resume_from = session.resume_from(since).filter(|_| !dependent && search.is_none());
+        if search.is_some() && since.is_some() {
+            span.record("no_delta", ResumeRefusal::Search.reason());
+        }
         let query = SubQuery {
             collection: collection.clone(),
             filter: filter.clone(),
@@ -1984,6 +2093,8 @@ impl Connection {
             dependent,
             plan: plan.clone().map(|plan| (plan, self.hub.limits.expand)),
             keys: keys.clone(),
+            search: search.clone(),
+            search_ops: self.hub.limits.search_ops,
         };
         // The query takes a permit first (`SUB_QUERY_PERMITS`); the task loop waits for the permit and the
         // query and keeps reading the socket and the commits meanwhile.
@@ -1991,7 +2102,7 @@ impl Connection {
             answer_sub(&database, &user, query)
         });
         self.pending =
-            Some(PendingQuery::Sub(Box::new(PendingSub { id, collection, filter, definition, dependent, plan, keys, span, work })));
+            Some(PendingQuery::Sub(Box::new(PendingSub { id, collection, filter, definition, dependent, plan, keys, search, span, work })));
         Vec::new()
     }
 
@@ -2283,7 +2394,7 @@ impl Connection {
 
     /// Answers the pending `sub` with the result of its query: the `snapshot` or `delta` frame, or the error.
     fn finish_sub(&mut self, pending: PendingSub, result: SubResult) -> Vec<ServerMessage> {
-        let PendingSub { id, collection, filter, definition, dependent, plan, keys, span, .. } = pending;
+        let PendingSub { id, collection, filter, definition, dependent, plan, keys, search, span, .. } = pending;
         let _entered = span.enter();
         let Some(answer) = result else {
             return vec![error("storage", "the permits of the sub queries are closed", Some(id))];
@@ -2314,8 +2425,9 @@ impl Connection {
         if let Some(window) = window {
             span.record("open", window.end == WindowEnd::Open);
         }
-        // A dependent collection never takes a delta: `sent` holds exactly the rows of the snapshot.
-        if dependent && rows.len() > self.hub.limits.queried_rows {
+        // A dependent collection and a search never take a delta: `sent` holds exactly the rows of the snapshot.
+        let queried = dependent || search.is_some();
+        if queried && rows.len() > self.hub.limits.queried_rows {
             let failure = QueryError::TooManyRows { limit: self.hub.limits.queried_rows };
             return refuse(failure.code(), failure.to_string(), &id, Some(Limit::Subscription));
         }
@@ -2330,10 +2442,11 @@ impl Connection {
         // user can read in no row.
         // The values of a key subscription are live after the answer's number.
         let keys = keys.map(|(key, values)| KeySet::new(key, &values, seq, rows));
-        let tracking = if dependent {
-            // A rule with exists is never evaluated in memory: the feed queries the rows again. A
+        let tracking = if queried {
+            // A rule with exists, and a match, are never evaluated in memory: the feed queries the rows again. A
             // dependent collection never takes a delta (`resume_from` is none for it, and `query_delta`
-            // refuses it), so `sent` always holds exactly the rows of a snapshot.
+            // refuses it), nor does a search (`resume_from` is none for it), so `sent` always holds exactly the rows
+            // of a snapshot. `fingerprint` covers `_snippets`: it is a key of the row.
             let held = keys.as_ref().map_or_else(BTreeMap::new, |set| {
                 rows.iter().filter_map(|row| set.value_of(row).map(|value| (id_of(row), value.to_string()))).collect()
             });
@@ -2359,7 +2472,9 @@ impl Connection {
                 };
                 let expanded = plan.as_ref().map(|plan| expanded(plan, nodes));
                 span.record("node_rows", node_rows(expanded.as_deref()));
-                (ServerMessage::Snapshot { sub: id.clone(), rows, seq, until, expanded }, window)
+                // The user's own terms only (1d spec 8.2, decision 30): the member leaks nothing.
+                let ignored = search.as_ref().map(|search| search.ignored().to_vec()).unwrap_or_default();
+                (ServerMessage::Snapshot { sub: id.clone(), rows, seq, until, expanded, ignored }, window)
             }
             Answer::Delta { since, delta, window } => {
                 let Delta { rows, deletes, seq, nodes } = delta;
@@ -2369,7 +2484,7 @@ impl Connection {
             }
         };
         // After a delta as after a snapshot, the feed continues from its number: commits at or below it are skipped.
-        let subscription = Subscription { collection, filter, window, rows: count, tracking, synced_seq: seq, plan, keys };
+        let subscription = Subscription { collection, filter, window, rows: count, tracking, synced_seq: seq, plan, keys, search };
         session.subscriptions.insert(id, subscription);
         debug_assert!(session.rows_hold(), "the row counts after an answer");
         debug_assert!(session.key_values_hold(), "the key value count after an answer");
@@ -2615,6 +2730,8 @@ impl Connection {
                             filter: subscription.filter.as_ref(),
                             window: subscription.window.as_ref(),
                             keys: subscription.keys.as_ref(),
+                            search: subscription.search.as_ref(),
+                            search_ops: hub.limits.search_ops,
                             rows_limit: hub.limits.queried_rows,
                             counters: &hub.counters,
                             permits: &hub.feed_permits,
@@ -2872,6 +2989,11 @@ struct Query<'a> {
     /// rows whose value is in it. The read is at or above the `seq` of every `keyed` that the connection
     /// sent, so every value of the set is live for it, also for a commit at or below such a `seq`.
     keys: Option<&'a KeySet>,
+    /// The search of a subscription with `search`, whose `window` is always `Some`: a full query is
+    /// `Database::search_window`, an id query `search_window_ids`.
+    search: Option<&'a CheckedSearch>,
+    /// The budget of each query of a search (`Limits::search_ops`).
+    search_ops: u64,
     /// The most rows that the subscription holds (`Limits::queried_rows`).
     rows_limit: usize,
     counters: &'a Arc<Counters>,
@@ -2906,6 +3028,7 @@ async fn follow(
     let (database, user, collection, filter, window) =
         (query.database.clone(), query.user.clone(), query.collection.clone(), query.filter.cloned(), query.window.cloned());
     let keys = query.keys.map(|set| (set.key().clone(), set.values()));
+    let (search, search_ops) = (query.search.cloned(), query.search_ops);
     let (kind, scope) = match requery {
         Requery::Full => ("full", None),
         Requery::Ids(ids) => ("ids", Some(ids)),
@@ -2929,6 +3052,14 @@ async fn follow(
     };
     let result = blocking(move || {
         let answer = match (ids, window) {
+            // A search is always ordered (`subscribe` refuses one with no `orderBy` or no `limit`).
+            (None, Some(window)) if let Some(search) = &search => {
+                database.search_window(&user, &collection, filter.as_ref(), search, &window, search_ops)
+            }
+            (Some(ids), Some(window)) if let Some(search) = &search => {
+                database.search_window_ids(&user, &collection, filter.as_ref(), search, &window, &ids, search_ops)
+            }
+            (_, None) if search.is_some() => Err(QueryError::InvalidSearch(SearchError::Shape(NEEDS_ORDER_AND_LIMIT))),
             (None, _) if let Some((key, values)) = keys => database.query_keys(&user, &key, &values),
             // The key field has no field read rule: the projected rows carry it, and the caller keeps those of the set.
             (Some(ids), _) if keys.is_some() => database.query_ids(&user, &collection, None, &ids),

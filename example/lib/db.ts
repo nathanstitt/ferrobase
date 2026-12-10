@@ -1,4 +1,4 @@
-import { connect, createFerrobaseCollection, ferrobaseAggregate, type FerrobaseRow } from '@ferrobase/client'
+import { connect, createFerrobaseCollection, ferrobaseAggregate, type FerrobaseRow, ferrobaseSearch } from '@ferrobase/client'
 import { createCollection } from '@tanstack/react-db'
 import { coreSchema, eq } from '@ferrobase/client/schema'
 import schema from '../packages/notes/schema'
@@ -32,6 +32,13 @@ export const authorsCollection = createFerrobaseCollection({ connection, package
 
 // The core `users` collection: a user reads only the own row, which holds the user's role.
 export const usersCollection = createFerrobaseCollection({ connection, collection: coreSchema.users })
+
+// The live search of the search box: the notes whose title holds every term of the text, newest first. The last term is
+// also a prefix, so the list follows the user's typing. The empty first text sends nothing: the list starts empty. The
+// server sends only the notes that the user may read, and keeps the list live as titles change.
+export const notesSearchCollection = createCollection(
+    ferrobaseSearch({ connection, package: 'notes', collection: schema.notes, text: '', prefix: true, limit: 20 })
+)
 
 // A live count of the public notes: one row, because there is no `groupBy`. The server counts the notes that the user may
 // read, so a private note of another user never counts. The count can lag the list by up to the server's interval.

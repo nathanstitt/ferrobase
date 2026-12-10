@@ -11,7 +11,10 @@
 //! Decisions:
 //! - Tables whose name starts with `_` (the ledgers `_meta` and `_migrations`) or `sqlite_` are not read.
 //!   The shadow tables of a virtual table are not read; the virtual table is recorded as a
-//!   [`SchemaObject`], as are views and triggers.
+//!   [`SchemaObject`], as are views and triggers, also when its name starts with `_`.
+//! - The virtual table and the triggers of the search index of a table that the shape reads (the names
+//!   of `ferrobase_data::engine().names(table)`) are [`SearchObject`]s of that table, with their stored
+//!   SQL. A virtual table with the name of an index whose table does not exist is a [`SchemaObject`].
 //! - A `CHECK` belongs to a column when the only column that it names is that one, wherever it is
 //!   written (on the column or as a table constraint); any other `CHECK` is a table check.
 //! - A foreign key with more than one column, or a column with two foreign keys, is an error that
@@ -33,7 +36,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::{
     lex::{self, LexError, Token, TokenKind},
-    shape::{Check, Clause, Column, ConstraintKind, IndexShape, ObjectKind, Reference, SchemaObject, Shape, Table},
+    shape::{Check, Clause, Column, ConstraintKind, IndexShape, ObjectKind, Reference, SchemaObject, SearchObject, Shape, Table},
 };
 
 /// Why the shape of a database cannot be read or built.
@@ -111,7 +114,13 @@ pub fn read_shape(conn: &Connection) -> Result<Shape, ShapeError> {
         .prepare("SELECT name, type, wr, strict FROM pragma_table_list WHERE schema = 'main' ORDER BY name")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
         .collect::<Result<_, _>>()?;
+    let mut virtual_tables = Vec::new();
     for (name, kind, without_rowid, strict) in listed {
+        // A search index has a name that starts with `_`; it is read after the tables (below).
+        if kind == "virtual" && !name.starts_with("sqlite_") {
+            virtual_tables.push(name);
+            continue;
+        }
         if ignored(&name) {
             continue;
         }
@@ -121,16 +130,38 @@ pub fn read_shape(conn: &Connection) -> Result<Shape, ShapeError> {
                 shape.tables.insert(name, table);
             }
             "view" => shape.objects.push(SchemaObject { kind: ObjectKind::View, table: name.clone(), name }),
-            "virtual" => shape.objects.push(SchemaObject { kind: ObjectKind::VirtualTable, table: name.clone(), name }),
             // A shadow table belongs to a virtual table, which is recorded.
             _ => {}
+        }
+    }
+    let engine = ferrobase_data::engine();
+    let index_tables: BTreeMap<String, String> = shape.tables.keys().map(|table| (engine.names(table).index, table.clone())).collect();
+    for name in virtual_tables {
+        match index_tables.get(&name) {
+            Some(table) => {
+                let object = search_object(conn, ObjectKind::VirtualTable, name)?;
+                if let Some(entry) = shape.tables.get_mut(table) {
+                    entry.search.push(object);
+                }
+            }
+            None => shape.objects.push(SchemaObject { kind: ObjectKind::VirtualTable, table: name.clone(), name }),
         }
     }
     let triggers: Vec<(String, String)> = conn
         .prepare("SELECT name, tbl_name FROM sqlite_schema WHERE type = 'trigger'")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
-    shape.objects.extend(triggers.into_iter().map(|(name, table)| SchemaObject { kind: ObjectKind::Trigger, name, table }));
+    for (name, table) in triggers {
+        match shape.tables.get_mut(&table) {
+            Some(entry) if engine.names(&table).triggers.contains(&name) => {
+                entry.search.push(search_object(conn, ObjectKind::Trigger, name)?);
+            }
+            _ => shape.objects.push(SchemaObject { kind: ObjectKind::Trigger, name, table }),
+        }
+    }
+    for table in shape.tables.values_mut() {
+        table.search.sort();
+    }
     shape.objects.sort();
     let indexes: usize = shape.tables.values().map(|table| table.indexes.len()).sum();
     tracing::debug!(tables = shape.tables.len(), indexes, "read the database shape");
@@ -141,6 +172,18 @@ pub fn read_shape(conn: &Connection) -> Result<Shape, ShapeError> {
 /// table, so the type is part of the lookup.
 fn stored_sql(conn: &Connection, kind: &str, name: &str) -> Result<Option<String>, ShapeError> {
     Ok(conn.query_row("SELECT sql FROM sqlite_schema WHERE type = ?1 AND name = ?2", [kind, name], |r| r.get(0)).optional()?.flatten())
+}
+
+/// A search object with its stored SQL and the normal form of that SQL. A virtual table is stored with the type `table`.
+fn search_object(conn: &Connection, kind: ObjectKind, name: String) -> Result<SearchObject, ShapeError> {
+    let (stored_kind, object) = match kind {
+        ObjectKind::Trigger => ("trigger", format!("the trigger {name}")),
+        _ => ("table", format!("the virtual table {name}")),
+    };
+    let sql = stored_sql(conn, stored_kind, &name)?
+        .ok_or_else(|| ShapeError::Sql { object: object.clone(), message: "it has no stored SQL".to_string() })?;
+    let normal = lex::normalize(&sql).map_err(|e| sql_error(&object, &e))?;
+    Ok(SearchObject { kind, name, sql, normal })
 }
 
 fn sql_error(object: &str, error: &LexError) -> ShapeError {
@@ -221,7 +264,7 @@ fn read_table(conn: &Connection, name: &str, strict: bool, without_rowid: bool) 
         });
     }
 
-    Ok(Table { columns, indexes, checks, strict, without_rowid })
+    Ok(Table { columns, indexes, checks, strict, without_rowid, search: Vec::new() })
 }
 
 fn read_foreign_keys(conn: &Connection, table: &str, columns: &mut [Column]) -> Result<(), ShapeError> {

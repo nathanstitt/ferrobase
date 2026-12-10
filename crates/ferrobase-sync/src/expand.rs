@@ -110,7 +110,7 @@ mod tests {
     fn plan(paths: &[&str]) -> ExpandPlan {
         let schema = Schema::from_compiled(
             &PackageName::parse("app").unwrap(),
-            r#"{"formatVersion":4,"collections":{
+            r#"{"formatVersion":5,"collections":{
                 "authors":{"fields":{},"indexes":[],"rules":{"read":{}}},
                 "notes":{"fields":{"author":{"type":"relation","target":"authors","onDelete":"setNull","required":false},
                                    "editor":{"type":"relation","target":"authors","onDelete":"setNull","required":false}},
