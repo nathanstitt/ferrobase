@@ -22,7 +22,8 @@
 // frame, `whenIdle()`, a change of a query, a server's start; a hang fails at vitest's time-out with the name of its wait
 // (`at`). The transient step (see there) has a second stream of random numbers for its `atMark` choice.
 //
-// Replay: `pnpm exec vitest run tests/queue-property.test.ts -t 'seed <seed>$'` runs that seed alone. Each
+// Replay: `pnpm exec vitest run tests/queue-property.test.ts -t 'seed <seed>$'` runs that seed alone (a run with a
+// planted defect logs to a file of its own, with the `-t` line of its meta-test: `logOf`). Each
 // step draws the same count of random numbers in every state, so a seed gives the same choices in every run: which
 // client, which step, the id, the title, insert or update or delete, the stop of a client restart (k, mode), and the
 // outcome of a transient step (cut or die, aged or not). What depends on timing, and so can differ between two runs of
@@ -187,7 +188,7 @@ function watchAbove(failing: QueueStorage) {
                     adding.then(done, done)
                     return adding
                 },
-                markSent: counted('markSent', (ns: number[], sentUnder: number) => store.markSent(ns, sentUnder)),
+                markSent: counted('markSent', (ns: number[], sentUnder: number | null) => store.markSent(ns, sentUnder)),
                 markHeld: counted('markHeld', (n: number, heldFor: string | null) => store.markHeld(n, heldFor)),
                 clearOlder: counted('clearOlder', (n: number, adopted: (entries: StoredEntry[]) => void) => store.clearOlder(n, adopted)),
                 settle: counted('settle', (n: number, refused: Parameters<QueueStore['settle']>[1]) => store.settle(n, refused)),
@@ -390,6 +391,22 @@ interface RunOptions {
     design?: 'queue' | 'wait'
 }
 
+// The names of the two meta-tests: the replay line of a run with a planted defect names its test.
+const PLANTED_NEW_KEYS = 'a planted defect fails the property'
+const PLANTED_FIRST_DESIGN = 'a transaction that persists until the answer fails invariant 5'
+
+/** The log file name (in client/.vitest/) and the replay line of a run of `seed` with `options`. */
+function logOf(seed: number, options: RunOptions): { file: string; replay: string } {
+    const command = (name: string) => `pnpm exec vitest run tests/queue-property.test.ts -t '${name}$'`
+    if (options.newKeys === true) {
+        return { file: `queue-property-${seed}-new-keys.txt`, replay: `seed ${seed} (planted defect: new keys); replay: ${command(PLANTED_NEW_KEYS)}` }
+    }
+    if (options.design === 'wait') {
+        return { file: `queue-property-${seed}-first-design.txt`, replay: `seed ${seed} (first design); replay: ${command(PLANTED_FIRST_DESIGN)}` }
+    }
+    return { file: `queue-property-${seed}.txt`, replay: `seed ${seed}; replay: ${command(`seed ${seed}`)}` }
+}
+
 describe('the property of the offline queue against the real server', () => {
     let server: TestServer
     const connections: Connection[] = []
@@ -522,15 +539,15 @@ describe('the property of the offline queue against the real server', () => {
         const clients = [alice, bob]
         const other = (client: Client) => (client === alice ? bob : alice)
 
-        // Writes the steps and every frame of the run to client/.vitest/queue-property-<seed>.txt; gives the path.
+        // Writes the steps and every frame of the run to client/.vitest/queue-property-<seed>[-<defect>].txt; gives the path.
         function log(message: string): string {
             mkdirSync(FAILURE_DIR, { recursive: true })
-            const file = join(FAILURE_DIR, `queue-property-${seed}.txt`)
+            const named = logOf(seed, options)
+            const file = join(FAILURE_DIR, named.file)
             const frames = clients.flatMap((client) =>
                 client.incarnations.flatMap((incarnation, number) => incarnation.gate.log.map((each) => `${client.user}#${number} ${each.direction} s${each.held.socket} ${JSON.stringify(each.held.frame)}`))
             )
-            const replay = `seed ${seed}${options.newKeys === true ? ' (planted defect: new keys)' : ''}${design === 'wait' ? ' (first design)' : ''}; replay: pnpm exec vitest run tests/queue-property.test.ts -t 'seed ${seed}$'`
-            writeFileSync(file, `${message}\n\n${replay}\n\nhistory (each step and what it did):\n  ${steps.join('\n  ')}\n\nframes:\n${frames.join('\n')}\n`)
+            writeFileSync(file, `${message}\n\n${named.replay}\n\nhistory (each step and what it did):\n  ${steps.join('\n  ')}\n\nframes:\n${frames.join('\n')}\n`)
             return file
         }
         writeLog = log
@@ -866,15 +883,32 @@ describe('the property of the offline queue against the real server', () => {
         })
     }
 
+    // The log of a run with a planted defect names the meta-test that replays it (the seed alone runs with no defect),
+    // and has a file of its own (else it writes over the log of the seed's own run).
+    it('the log of a run with a planted defect has a replay line and a file of that run', () => {
+        expect(logOf(7005, {})).toEqual({
+            file: 'queue-property-7005.txt',
+            replay: "seed 7005; replay: pnpm exec vitest run tests/queue-property.test.ts -t 'seed 7005$'",
+        })
+        expect(logOf(7005, { newKeys: true })).toEqual({
+            file: 'queue-property-7005-new-keys.txt',
+            replay: "seed 7005 (planted defect: new keys); replay: pnpm exec vitest run tests/queue-property.test.ts -t 'a planted defect fails the property$'",
+        })
+        expect(logOf(7001, { design: 'wait' })).toEqual({
+            file: 'queue-property-7001-first-design.txt',
+            replay: "seed 7001 (first design); replay: pnpm exec vitest run tests/queue-property.test.ts -t 'a transaction that persists until the answer fails invariant 5$'",
+        })
+    })
+
     // Seed 7005 has a client restart with an entry on the wire whose answer the client never stored: sent again with a new
     // key, the server applies it a second time (found by running seeds 7000 to 7019 with the defect: 5 of 20 fail).
-    it('a planted defect fails the property', async () => {
+    it(PLANTED_NEW_KEYS, async () => {
         await expect(run(7005, { newKeys: true })).rejects.toThrow(/check [12]/)
     })
 
     // Seed 7001 has a write of alice that waits for its answer while the stream brings commits (found by running seeds 7000
     // to 7011 with the first design: 11 of 12 fail at invariant 5).
-    it('a transaction that persists until the answer fails invariant 5', async () => {
+    it(PLANTED_FIRST_DESIGN, async () => {
         await expect(run(7001, { design: 'wait' })).rejects.toThrow(/invariant 5/)
     })
 
