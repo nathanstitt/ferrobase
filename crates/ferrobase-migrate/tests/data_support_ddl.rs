@@ -38,6 +38,21 @@ const TYPES: &str = r#"{
 }"#;
 
 #[test]
+fn the_ddl_helper_makes_the_canonical_shape_of_a_collection_with_search() {
+    let mut schema = Schema::from_compiled(&PackageName::parse("app").expect("package"), TYPES).expect("schema");
+    let items = schema.collections.iter_mut().find(|(name, _)| name.table() == "app_items").expect("items").1;
+    items.search = Some(ferrobase_data::SearchIndex {
+        fields: vec!["title".into(), "note".into()],
+        analyzer: ferrobase_data::Analyzer::Words,
+        prefix_index: true,
+    });
+    let conn = Connection::open_in_memory().expect("open");
+    conn.execute_batch(&data_support::ddl(&schema)).expect("helper DDL");
+    let differences = compare(&read_shape(&conn).expect("read"), &wanted_shape(&schema).expect("wanted"));
+    assert!(differences.is_empty(), "{}", differences.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"));
+}
+
+#[test]
 fn the_ddl_helper_of_the_data_tests_makes_the_canonical_shape() {
     let schema = Schema::from_compiled(&PackageName::parse("app").expect("package"), TYPES).expect("schema");
     let conn = Connection::open_in_memory().expect("open");
