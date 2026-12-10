@@ -1,10 +1,12 @@
+import { spawn } from 'node:child_process'
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { NewEntry, QueueStorage } from '../src/queue-storage.ts'
-import { type OpSqliteDb, type OpSqliteOpen, type SqlDriver, type SqlValue, sqliteQueue, sqlQueue } from '../src/sqlite-queue.ts'
+import { type OpSqliteDb, type OpSqliteOpen, type SqlDatabase, type SqlDriver, type SqlValue, sqliteQueue, sqlQueue } from '../src/sqlite-queue.ts'
 import { nodeSqliteDriver } from './node-sqlite-driver.ts'
 import { CONTRACT, type ContractTools } from './queue-contract.ts'
 
@@ -30,13 +32,16 @@ function toolsOver(storage: QueueStorage): ContractTools {
 
 const scope = { server: 'https://sqlite.test', user: 'alice' }
 
+/** The error of an open on a directory that another storage object holds. */
+const HELD = 'another queue storage holds the files of this directory'
+
 function entry(key: string): NewEntry {
     return { key, ops: '[]', mutations: '[]', createdAt: 1, sentUnder: null, bytes: 2 }
 }
 
 describe('the contract, SQLite', () => {
-    it('the suite has 24 cases', () => {
-        expect(CONTRACT).toHaveLength(24)
+    it('the suite has 25 cases', () => {
+        expect(CONTRACT).toHaveLength(25)
     })
 
     for (const contractCase of CONTRACT) {
@@ -148,12 +153,75 @@ describe('the SQL adapter', () => {
         store.close()
     })
 
+    it('each connection of the adapter reads back WAL and synchronous FULL, the index file too', async () => {
+        const directory = newDirectory()
+        const inner = nodeSqliteDriver(directory)
+        const opened: { name: string; db: SqlDatabase }[] = []
+        const driver: SqlDriver = {
+            location: inner.location,
+            delete: (name) => inner.delete(name),
+            async open(name) {
+                const db = await inner.open(name)
+                opened.push({ name, db })
+                return db
+            },
+        }
+        const store = await sqlQueue(driver).open(scope, 'a')
+        await store.add(entry('k1'))
+        expect(opened.map((each) => each.name)).toEqual(['ferrobase-queue-v1-index.sqlite', 'ferrobase-queue-v1-1.sqlite'])
+        for (const { name, db } of opened) {
+            // `synchronous` belongs to one connection: it is read on the adapter's own connection.
+            expect({ name, mode: (await db.run('PRAGMA journal_mode')).rows }).toEqual({ name, mode: [{ journal_mode: 'wal' }] })
+            expect({ name, sync: (await db.run('PRAGMA synchronous')).rows }).toEqual({ name, sync: [{ synchronous: 2 }] })
+        }
+        store.close()
+    })
+
+    it('a second storage object on one directory is refused while the first has an open store, and opens after the first closed', async () => {
+        const directory = newDirectory()
+        const first = await sqlQueue(nodeSqliteDriver(directory)).open(scope, 'a')
+        await first.add(entry('k1'))
+        const second = sqlQueue(nodeSqliteDriver(directory))
+        await expect(second.open(scope, 'b')).rejects.toThrow(HELD)
+        // Another user: no purge of the file that the first object holds open.
+        await expect(second.open({ server: scope.server, user: 'bob' }, 'c')).rejects.toThrow(HELD)
+        expect(scopeFiles(directory)).toHaveLength(1)
+        expect((await first.load()).entries.map((each) => each.key)).toEqual(['k1'])
+        await first.add(entry('k2'))
+        first.close()
+        const again = await second.open(scope, 'b')
+        expect((await again.load()).entries.map((each) => [each.key, each.owner])).toEqual([
+            ['k1', 'b'],
+            ['k2', 'b'],
+        ])
+        again.close()
+    })
+
+    it('a storage object of another process holds the directory: an open here is refused until that process ended', async () => {
+        const directory = newDirectory()
+        const holder = spawn(process.execPath, [fileURLToPath(new URL('./sqlite-holder.ts', import.meta.url)), directory], { stdio: ['pipe', 'pipe', 'inherit'] })
+        const exited = new Promise<number | null>((resolve) => holder.on('exit', (code) => resolve(code)))
+        await new Promise<void>((resolve, reject) => {
+            holder.stdout.on('data', (chunk) => {
+                if (String(chunk).includes('ready')) resolve()
+            })
+            void exited.then((code) => reject(new Error(`the holder process ended with ${code} before it was ready`)))
+        })
+        await expect(sqlQueue(nodeSqliteDriver(directory)).open(scope, 'a')).rejects.toThrow(HELD)
+        holder.stdin.end()
+        expect(await exited).toBe(0)
+        const store = await sqlQueue(nodeSqliteDriver(directory)).open(scope, 'a')
+        expect((await store.load()).entries.map((each) => [each.key, each.owner])).toEqual([['held', 'a']])
+        store.close()
+    })
+
     it('a statement that fails rejects the method and leaves the store as it was', async () => {
         const directory = newDirectory()
         const inner = nodeSqliteDriver(directory)
         let failAt: number | null = null
         // In the next transaction, the statement number `failAt` (1 is the first) throws.
         const driver: SqlDriver = {
+            location: inner.location,
             delete: (name) => inner.delete(name),
             async open(name) {
                 const database = await inner.open(name)

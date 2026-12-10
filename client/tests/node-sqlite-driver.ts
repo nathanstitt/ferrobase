@@ -24,6 +24,7 @@ export function nodeSqliteDriver(directory: string): SqlDriver & { readonly log:
     const log: LoggedStatement[] = []
     return {
         log,
+        location: directory,
         async open(name: string): Promise<SqlDatabase> {
             const database = new DatabaseSync(join(directory, name))
             const run: SqlRunner['run'] = async (sql, params = []) => {

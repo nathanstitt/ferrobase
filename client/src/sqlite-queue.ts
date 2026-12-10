@@ -4,8 +4,11 @@
 //
 // The storage object keeps one connection for each scope file, shared by its stores, and runs its operations one after
 // another (a promise chain). So no other connection writes a file between a read and a write of one transaction, and
-// the binding's deferred `BEGIN` (facts S4.0) is enough: the adapter never issues its own `BEGIN IMMEDIATE`. Two storage
-// objects on one directory at the same time are not supported (one process, one `sqliteQueue`).
+// the binding's deferred `BEGIN` (facts S4.0) is enough: the adapter never issues its own `BEGIN IMMEDIATE` for its
+// operations. One storage object holds a directory while it has an open store: a second object on the same directory
+// (in this process: a registry by location; in another process: the index file is held in SQLite's exclusive locking
+// mode) is refused at once. Else the second object would take the entries of a living owner of the first, or delete a
+// file that the first holds open.
 
 import type { WriteOp } from './protocol.ts'
 import {
@@ -35,6 +38,8 @@ export interface SqlDatabase extends SqlRunner {
 }
 
 export interface SqlDriver {
+    /** The directory of the files (any text that names it): two storage objects of one location are not open at the same time. */
+    readonly location: string
     /** Opens (and makes) the database file `name` in the app's own data directory. */
     open(name: string): Promise<SqlDatabase>
     /** Deletes the closed database file `name`; a file that is not there is nothing. */
@@ -51,6 +56,25 @@ const SCOPE_SETUP = [
     'CREATE TABLE IF NOT EXISTS refused (seq INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE, ops TEXT NOT NULL, code TEXT NOT NULL, message TEXT NOT NULL, created_at INTEGER NOT NULL, refused_at INTEGER NOT NULL)',
     'CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)',
 ]
+
+// The index file: held in exclusive locking mode for the life of the storage object's claim, so that no other process
+// opens the same directory (the exclusive lock is taken by `BEGIN EXCLUSIVE` and kept after the commit in this mode).
+const INDEX_SETUP = [
+    'PRAGMA locking_mode = EXCLUSIVE',
+    'PRAGMA journal_mode = WAL',
+    'PRAGMA synchronous = FULL',
+    'CREATE TABLE IF NOT EXISTS scopes (id INTEGER PRIMARY KEY AUTOINCREMENT, server TEXT NOT NULL, user TEXT NOT NULL, UNIQUE (server, user))',
+    'BEGIN EXCLUSIVE',
+    'COMMIT',
+]
+
+/** The storage object of each location that holds it, in this process. */
+const claims = new Map<string, SqlStorage>()
+
+function heldError(location: string, detail?: string): Error {
+    const why = detail === undefined ? '' : ` (${detail})`
+    return new Error(`another queue storage holds the files of this directory${why}; use one storage object for ${location}, in one process`)
+}
 
 const ENTRY_COLUMNS = 'n, owner, key, ops, mutations, created_at, sent_under, bytes'
 const REFUSED_COLUMNS = 'seq, key, ops, code, message, created_at, refused_at'
@@ -131,11 +155,14 @@ class SqlStorage implements QueueStorage {
     private chain: Promise<unknown> = Promise.resolve()
     private index: SqlDatabase | null = null
     private readonly scopes = new Map<number, ScopeState>()
+    readonly driver: SqlDriver
+    readonly format: number
 
-    constructor(
-        readonly driver: SqlDriver,
-        readonly format: number
-    ) {}
+    // Plain fields, not parameter properties: Node runs this module with type stripping only (a test runs it in a child process).
+    constructor(driver: SqlDriver, format: number) {
+        this.driver = driver
+        this.format = format
+    }
 
     /** Runs `work` after every earlier operation of this storage object. `work` never calls `serial` itself. */
     serial<T>(work: () => Promise<T>): Promise<T> {
@@ -145,6 +172,11 @@ class SqlStorage implements QueueStorage {
             () => undefined
         )
         return result
+    }
+
+    /** True while a store of this object is open. */
+    hasOpenStores(): boolean {
+        return [...this.scopes.values()].some((state) => state.open.size > 0)
     }
 
     open(scope: QueueScope, owner: string): Promise<QueueStore> {
@@ -179,8 +211,32 @@ class SqlStorage implements QueueStorage {
         })
     }
 
-    /** The first open: deletes the stores of older formats, then opens the index. */
+    /**
+     * The first open (or the first after the object let the directory go): claims the directory, opens the index in
+     * exclusive locking mode, then deletes the stores of older formats.
+     */
     private async start(notices: QueueNotice[]): Promise<SqlDatabase> {
+        const { location } = this.driver
+        for (let holder = claims.get(location); holder !== undefined && holder !== this; holder = claims.get(location)) {
+            if (holder.hasOpenStores()) throw heldError(location)
+            // The holder has no open store: it lets the directory go after its queued work.
+            await holder.serial(() => holder.releaseIfIdle())
+        }
+        claims.set(location, this)
+        let opened: SqlDatabase | null = null
+        try {
+            opened = await this.driver.open(indexName(this.format))
+            for (const statement of INDEX_SETUP) await opened.run(statement)
+        } catch (error) {
+            if (claims.get(location) === this) claims.delete(location)
+            await opened?.close().catch(() => undefined)
+            const detail = error instanceof Error ? error.message : String(error)
+            // A lock of SQLite: another process holds the index file.
+            if (/locked|busy/i.test(detail)) throw heldError(location, detail)
+            throw error
+        }
+        const index = opened
+        this.index = index
         for (let version = 1; version < this.format; version++) {
             const name = indexName(version)
             const old = await this.driver.open(name)
@@ -198,10 +254,23 @@ class SqlStorage implements QueueStorage {
             await this.driver.delete(name)
             if (count > 0) notices.push({ code: 'queue_format', entries: count })
         }
-        const index = await this.driver.open(indexName(this.format))
-        await index.run('CREATE TABLE IF NOT EXISTS scopes (id INTEGER PRIMARY KEY AUTOINCREMENT, server TEXT NOT NULL, user TEXT NOT NULL, UNIQUE (server, user))')
-        this.index = index
         return index
+    }
+
+    /** With no open store, closes every connection and lets the directory go (another storage object can then open it). */
+    async releaseIfIdle(): Promise<void> {
+        if (this.hasOpenStores()) return
+        for (const state of [...this.scopes.values()]) {
+            for (const waiter of [...state.waiters]) {
+                state.waiters.delete(waiter)
+                waiter.reject(new Error('the queue store is closed'))
+            }
+            await this.drop(state)
+        }
+        const index = this.index
+        this.index = null
+        await index?.close()
+        if (claims.get(this.driver.location) === this) claims.delete(this.driver.location)
     }
 
     private async openScope(id: number): Promise<ScopeState> {
@@ -278,13 +347,17 @@ class SqlStore implements QueueStore {
     readonly mode = 'persistent'
     private closed = false
     private readonly listeners = new Set<(entries: StoredEntry[]) => void>()
+    private readonly storage: SqlStorage
+    private readonly state: ScopeState
+    readonly owner: string
+    readonly notices: readonly QueueNotice[]
 
-    constructor(
-        private readonly storage: SqlStorage,
-        private readonly state: ScopeState,
-        readonly owner: string,
-        readonly notices: readonly QueueNotice[]
-    ) {}
+    constructor(storage: SqlStorage, state: ScopeState, owner: string, notices: readonly QueueNotice[]) {
+        this.storage = storage
+        this.state = state
+        this.owner = owner
+        this.notices = notices
+    }
 
     private step<T>(work: (db: SqlDatabase) => Promise<T>): Promise<T> {
         if (this.closed) return Promise.reject(new Error('the queue store is closed'))
@@ -397,19 +470,16 @@ class SqlStore implements QueueStore {
     }
 
     destroy(): Promise<void> {
-        return this.step(async (db) => {
-            this.end()
+        return this.step(async () => {
             const { state } = this
-            if (state.open.size === 0) {
-                await this.storage.remove(state)
-            } else {
-                await db.transaction(async (tx) => {
-                    await tx.run('DELETE FROM entries')
-                    await tx.run('DELETE FROM refused')
-                    await tx.run('DELETE FROM meta')
-                })
+            // A sign-out ends the user's queue everywhere: every other open store of the scope closes too (one meaning
+            // in the three storages), so the file can go.
+            for (const other of [...state.open.values()]) {
+                if (other !== this) other.end()
             }
-            await this.storage.wake(state)
+            this.end()
+            await this.storage.remove(state)
+            await this.storage.releaseIfIdle()
         })
     }
 
@@ -432,6 +502,7 @@ class SqlStore implements QueueStore {
                 }
                 await this.storage.wake(state)
                 if (state.open.size === 0 && state.waiters.size === 0) await this.storage.drop(state)
+                await this.storage.releaseIfIdle()
             })
             .catch(() => {
                 // A failed hand-over leaves the entries with this owner: the next `load` of another owner takes them.
@@ -478,9 +549,13 @@ function result(raw: Awaited<ReturnType<OpSqliteDb['execute']>>): { rows: Record
     }
 }
 
-/** A queue storage on `@op-engineering/op-sqlite`: `sqliteQueue(open)`. */
-export function sqliteQueue(open: OpSqliteOpen): QueueStorage {
+/**
+ * A queue storage on `@op-engineering/op-sqlite`: `sqliteQueue(open)`. Its files are in op-sqlite's default directory, so
+ * a process has one such storage at a time; `location` names another directory when `open` uses one.
+ */
+export function sqliteQueue(open: OpSqliteOpen, location = 'op-sqlite'): QueueStorage {
     const driver: SqlDriver = {
+        location,
         async open(name) {
             const db = open({ name })
             return {
