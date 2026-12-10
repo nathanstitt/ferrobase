@@ -7,7 +7,7 @@
 # A dry run proves no fact: the app lines below are written by this file, not by an app.
 #
 # OTA_SPIKE_DRY_SCENARIO:
-#   stub        the steps of ota-spike.sh as they are (Task 2: not written)
+#   silent      the steps of ota-spike.sh as they are, with an app that writes no line (each fact must fail)
 #   pass        each step is a stand-in that passes its number of checks
 #   fail        as pass, but the app log of N2 has no fetch line (one check fails)
 #   count       as pass, but N6 evaluates 3 checks, not 4
@@ -17,7 +17,7 @@
 #   smoke-fail  as pass, but run.sh smoke fails
 # A missing tool needs no stand-in: the test takes Maestro off PATH.
 
-DRY_SCENARIO="${OTA_SPIKE_DRY_SCENARIO:-stub}"
+DRY_SCENARIO="${OTA_SPIKE_DRY_SCENARIO:-silent}"
 DRY_LOG="$RUN/dry-device.log"
 DRY_RV=5e9a21c0075632d98638
 
@@ -85,6 +85,11 @@ log_reader_stop() { :; }
 install_clean() { :; }
 app_pid() { echo 4242; }
 app_stop() { :; }
+app_launch() { :; }
+log_wait_start() { :; }
+log_wait_stop() { :; }
+# No device log: a wait for a line of the device ends at once as "the reader ended".
+log_wait_line() { echo "dry run: no device log" > "$1.wait-err"; return 1; }
 log_dump() { cp "$DRY_LOG" "$1"; }
 
 runner_log() {
@@ -115,6 +120,8 @@ DRY_NOFETCH=
 run_maestro() {
     local flow="$1" value server=
     shift
+    # The scenario "silent": an app that writes no line.
+    [ "$DRY_SCENARIO" != silent ] || return 0
     for value in "$@"; do
         case "$value" in SERVER=*) server="${value#SERVER=}" ;; esac
     done
@@ -182,7 +189,10 @@ dry_update_step() {
     [ ${#server[@]} = 0 ] || step_checks "$RUN/steps/$name.server.log" "${server[@]}"
 }
 
-if [ "$DRY_SCENARIO" != stub ]; then
+if [ "$DRY_SCENARIO" != silent ]; then
+    rollback_step() { dry_update_step "$B_DIR" 5; }
+    two_fetches() { dry_update_step "$C_DIR" 5; }
+    long_refusal() { dry_refusal_step; }
     n1_refusal() { dry_refusal_step; }
     n2_embedded() {
         [ "$DRY_SCENARIO" != fail ] || DRY_NOFETCH=1

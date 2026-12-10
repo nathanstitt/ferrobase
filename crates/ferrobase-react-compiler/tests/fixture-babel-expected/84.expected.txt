@@ -4,7 +4,7 @@ import { Slot } from 'one';
 import { useEffect, useState } from 'react';
 import { Pressable, Text, View } from 'react-native';
 import { failMode, log, logStart } from '../lib/app-log';
-import { startUpdateFlow } from '../lib/ota-spike';
+import { runUpdateFlowAgain, startUpdateFlow } from '../lib/ota-spike';
 logStart();
 
 // The bundles T and H of the OTA spikes (e2e-native/ota-spike.sh): a JavaScript error, or a JavaScript thread that
@@ -16,15 +16,16 @@ if (failMode === 'hang') {
 }
 
 // The end of the OTA spike's update flow, for its Maestro flows: `ota:end` when the flow of this JS context ended
-// with no reload. The state is this component's own, so that the layout and the screens do not render again.
+// with no reload. A tap runs the flow one more time (`ota:again:run`, then `ota:again:end`). The state is this
+// component's own, so that the layout and the screens do not render again.
 function OtaStatus() {
-  const $ = _c(5);
-  const [ended, setEnded] = useState(false);
+  const $ = _c(7);
+  const [text, setText] = useState("ota:run");
   let t0;
   let t1;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
     t0 = () => {
-      startUpdateFlow().then(() => setEnded(true));
+      startUpdateFlow().then(() => setText("ota:end"));
     };
     t1 = [];
     $[0] = t0;
@@ -34,29 +35,47 @@ function OtaStatus() {
     t1 = $[1];
   }
   useEffect(t0, t1);
-  const text = ended ? "ota:end" : "ota:run";
   let t2;
   if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = {
-      position: "absolute",
-      bottom: 8,
-      left: 8,
-      fontSize: 10,
-      color: "#111827"
+    t2 = () => {
+      setText("ota:again:run");
+      runUpdateFlowAgain().then(() => setText("ota:again:end"));
     };
     $[2] = t2;
   } else {
     t2 = $[2];
   }
+  const again = t2;
   let t3;
-  if ($[3] !== text) {
-    t3 = <Text testID="ota-status" style={t2}>{text}</Text>;
-    $[3] = text;
-    $[4] = t3;
+  if ($[3] === Symbol.for("react.memo_cache_sentinel")) {
+    t3 = {
+      position: "absolute",
+      bottom: 8,
+      left: 8
+    };
+    $[3] = t3;
   } else {
-    t3 = $[4];
+    t3 = $[3];
   }
-  return t3;
+  let t4;
+  if ($[4] === Symbol.for("react.memo_cache_sentinel")) {
+    t4 = {
+      fontSize: 10,
+      color: "#111827"
+    };
+    $[4] = t4;
+  } else {
+    t4 = $[4];
+  }
+  let t5;
+  if ($[5] !== text) {
+    t5 = <Pressable testID="ota-again" onPress={again} style={t3}><Text testID="ota-status" style={t4}>{text}</Text></Pressable>;
+    $[5] = text;
+    $[6] = t5;
+  } else {
+    t5 = $[6];
+  }
+  return t5;
 }
 
 // The step mark of the native e2e runner (e2e-native/run.sh), on every screen. A tap renders mark <n>; its effect

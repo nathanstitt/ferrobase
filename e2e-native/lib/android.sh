@@ -34,8 +34,9 @@ platform_tools() {
     usage=$("$BUILD_TOOLS/zipalign" 2>&1 || true)
     grep -q -- '-P <pagesize_kb>' <<< "$usage" \
         || fail_setup "$BUILD_TOOLS/zipalign has no -P (16 KB pages of .so files): install build-tools 35 or newer"
+    # One's prebuild writes the keystore: ota-spike.sh builds the binary after this check, so prepare_binary (its
+    # user) checks that it exists.
     KEYSTORE="$FIXTURE/android/app/debug.keystore"
-    [ -f "$KEYSTORE" ] || fail_setup "no $KEYSTORE (One's prebuild writes it): run e2e-native/build-binaries.sh android"
 }
 
 adb_device() { "$ADB" -s "$DEVICE" "$@"; }
@@ -59,6 +60,7 @@ binary_embedded_id() {
 prepare_binary() {
     local bundle="$1" id="$2" copy="$3"
     local work="$copy/apk"
+    [ -f "$KEYSTORE" ] || { echo "no $KEYSTORE (One's prebuild writes it): run e2e-native/build-binaries.sh android" >&2; return 1; }
     rm -rf "$copy" && mkdir -p "$work/assets" || return 1
     cp "$bundle/bundle.hbc" "$work/assets/index.android.bundle" || return 1
     unzip -p "$BINARY" assets/one-updates-embedded.json > "$work/embedded.json" || return 1
@@ -138,8 +140,13 @@ log_reader_start() {
     adb_device logcat -v brief ReactNativeJS:V ReactNative:V AndroidRuntime:V ActivityManager:I '*:S' > "$LOG_FILE" 2> "$LOG_FILE.err" &
     LOG_READER_PID=$!
 }
+# The wait takes the end of the reader here, so that bash does not print its job notice ("Terminated") later into
+# the output of another command (it ended up as the last line of the smoke run's log).
 log_reader_stop() {
-    [ -z "$LOG_READER_PID" ] || kill "$LOG_READER_PID" 2> /dev/null || true
+    [ -n "$LOG_READER_PID" ] || return 0
+    kill "$LOG_READER_PID" 2> /dev/null || true
+    wait "$LOG_READER_PID" 2> /dev/null || true
+    LOG_READER_PID=
 }
 
 # log_dump <file> <start time, not used> <end marker>: waits until the reader's file has the end marker (a file
@@ -147,6 +154,45 @@ log_reader_stop() {
 log_dump() {
     python3 -I "$HERE/lib/assert-log.py" wait "$LOG_FILE" 0 "$3" "$LOG_READER_PID" > /dev/null 2> "$1.err" || return 1
     cp "$LOG_FILE" "$1"
+}
+
+# log_wait_start <file>: a reader of the live device log into <file> (the app's lines, React Native's errors, the
+# crash and the end of the app's process); sets LOG_WAIT_PID. It replays the buffers from their start, so the step
+# reads only the lines after its own marker (log_wait_line counts from that line). It returns when the reader has
+# the runner's marker `wait <nonce>` (the event that the reader is attached), or 1 when the reader ended first.
+LOG_WAIT_PID=
+LOG_WAIT_AFTER=0
+log_wait_start() {
+    adb_device logcat -v brief ReactNativeJS:V ReactNative:V AndroidRuntime:V ActivityManager:I '*:S' > "$1" 2> "$1.err" &
+    LOG_WAIT_PID=$!
+    log_wait_attached "$1"
+}
+
+# log_wait_line <file> <regex> [<stop regex>]: returns when a line of the reader after the marker matches
+# (lib/assert-log.py wait); 1 when the reader ended first, 2 when a line matched the stop regex first.
+log_wait_line() {
+    python3 -I "$HERE/lib/assert-log.py" wait "$1" "$LOG_WAIT_AFTER" "$2" "$LOG_WAIT_PID" ${3:+"$3"} > /dev/null 2> "$1.wait-err"
+}
+
+log_wait_stop() {
+    [ -n "$LOG_WAIT_PID" ] || return 0
+    kill "$LOG_WAIT_PID" 2> /dev/null || true
+    wait "$LOG_WAIT_PID" 2> /dev/null || true
+    LOG_WAIT_PID=
+}
+
+# log_wait_attached <file>: writes the marker `wait <nonce>`, waits until the reader has it, and keeps its line
+# number in LOG_WAIT_AFTER.
+log_wait_attached() {
+    local marker
+    marker="e2e-runner wait $(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+    runner_log "${marker#e2e-runner }" > /dev/null || return 1
+    LOG_WAIT_AFTER=$(python3 -I "$HERE/lib/assert-log.py" wait "$1" 0 "$marker" "$LOG_WAIT_PID" 2> "$1.wait-err") || return 1
+}
+
+# app_launch: starts the app with no link and does not wait (its URL file stays).
+app_launch() {
+    adb_device shell monkey -p "$APP_ID" -c android.intent.category.LAUNCHER 1 > /dev/null 2>&1
 }
 
 # Android reads the whole buffer each time; no start time.

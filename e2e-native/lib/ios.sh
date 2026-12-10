@@ -116,10 +116,52 @@ install_clean() {
 # tool (runner_log) at the notice (default) level, which the store also keeps.
 log_reader_start() { :; }
 log_reader_stop() { :; }
+# `log show` writes a backslash of a message as \134 (an octal escape); the dump holds the bytes that the app wrote.
 log_dump() {
     xcrun simctl spawn "$DEVICE" log show --style compact --start "$2" \
         --predicate 'process == "Fixture" OR (process == "syslog" AND eventMessage BEGINSWITH "e2e-runner ")' \
-        > "$1" 2> "$1.err"
+        > "$1.raw" 2> "$1.err" || return 1
+    python3 -I "$HERE/lib/assert-log.py" oslog-decode "$1.raw" "$1"
+}
+
+# log_wait_start <file>: a reader of the live device log (the app's [fixture…] lines and the runner's markers) into
+# <file>; sets LOG_WAIT_PID. `log stream` writes `Filtering the log data using …` when it starts to read (its column
+# header comes only with the first event); after that line the runner writes its marker `wait <nonce>`, and the
+# function returns when the reader has it (the reader is attached), or 1 when the reader ended first.
+LOG_WAIT_PID=
+log_wait_start() {
+    xcrun simctl spawn "$DEVICE" log stream --style compact \
+        --predicate 'eventMessage CONTAINS "[fixture" OR eventMessage BEGINSWITH "e2e-runner "' > "$1" 2> "$1.err" &
+    LOG_WAIT_PID=$!
+    python3 -I "$HERE/lib/assert-log.py" wait "$1" 0 '^Filtering the log data ' "$LOG_WAIT_PID" > /dev/null 2> "$1.wait-err" \
+        || return 1
+    log_wait_attached "$1"
+}
+
+# log_wait_line <file> <regex> [<stop regex>]: returns when a line of the reader matches (lib/assert-log.py wait);
+# 1 when the reader ended first, 2 when a line matched the stop regex first.
+log_wait_line() {
+    python3 -I "$HERE/lib/assert-log.py" wait "$1" 0 "$2" "$LOG_WAIT_PID" ${3:+"$3"} > /dev/null 2> "$1.wait-err"
+}
+
+log_wait_stop() {
+    [ -n "$LOG_WAIT_PID" ] || return 0
+    kill "$LOG_WAIT_PID" 2> /dev/null || true
+    wait "$LOG_WAIT_PID" 2> /dev/null || true
+    LOG_WAIT_PID=
+}
+
+# log_wait_attached <file>: writes the marker `wait <nonce>` and waits until the reader has it.
+log_wait_attached() {
+    local marker
+    marker="e2e-runner wait $(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+    runner_log "${marker#e2e-runner }" > /dev/null || return 1
+    python3 -I "$HERE/lib/assert-log.py" wait "$1" 0 "$marker" "$LOG_WAIT_PID" > /dev/null 2> "$1.wait-err"
+}
+
+# app_launch: starts the app with no link and does not wait (its URL file stays).
+app_launch() {
+    xcrun simctl launch "$DEVICE" "$APP_ID" > /dev/null
 }
 
 # marker_time <dump file> <marker>: the store's own time of the marker line, to the second.

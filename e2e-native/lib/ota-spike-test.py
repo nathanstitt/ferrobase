@@ -424,10 +424,228 @@ class AndroidCleartext(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------------------------------------------
+# The second server of the extra device proofs (lib/ota-spike-aux.py): a refusal whose body never ends, and the
+# files of the spike server's root with a barrier on one path.
+
+AUX = os.path.join(HERE, 'ota-spike-aux.py')
+
+
+def wait_line(path, pattern, pid):
+    """The line number of the first line of a log file that matches, after an event wait (lib/assert-log.py)."""
+    result = subprocess.run([sys.executable, '-I', ASSERT_LOG, 'wait', path, '0', pattern, str(pid)],
+                            capture_output=True, text=True)
+    if result.returncode != 0:
+        raise AssertionError(f'no line /{pattern}/ in {path}: {result.stderr}')
+    return int(result.stdout)
+
+
+class AuxServer(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.work = tempfile.mkdtemp(prefix='ota-aux-test-')
+        cls.root = os.path.join(cls.work, 'root')
+        cls.barrier = '/hbc-99/ios/' + FINGERPRINT + '/assets/' + 'B' * 43
+        os.makedirs(os.path.join(cls.root, cls.barrier.lstrip('/').rsplit('/', 1)[0]))
+        with open(os.path.join(cls.root, cls.barrier.lstrip('/')), 'wb') as handle:
+            handle.write(b'barrier bytes')
+        with open(os.path.join(cls.root, 'plain.txt'), 'wb') as handle:
+            handle.write(b'plain')
+        cls.log = os.path.join(cls.work, 'aux.log')
+        open(cls.log, 'w').close()
+        cls.port = free_port()
+        cls.server = subprocess.Popen(
+            [sys.executable, '-I', AUX, '--root', cls.root, '--port', str(cls.port), '--log', cls.log,
+             '--barrier', cls.barrier, '--barrier-count', '2'], stderr=subprocess.PIPE, text=True)
+        line = cls.server.stderr.readline()
+        if not line.startswith('ota-spike-aux: '):
+            cls.server.kill()
+            raise RuntimeError(f'the aux server did not start: {line!r}')
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.terminate()
+        cls.server.wait()
+        cls.server.stderr.close()
+        shutil.rmtree(cls.work)
+
+    def get(self, path):
+        connection = http.client.HTTPConnection('127.0.0.1', self.port)
+        try:
+            connection.request('GET', path)
+            answer = connection.getresponse()
+            return answer.status, answer.read()
+        finally:
+            connection.close()
+
+    def test_the_endless_refusal_has_a_body_that_does_not_end(self):
+        path = f'/endless/hbc-99/ios/{FINGERPRINT}/manifest.json'
+        connection = http.client.HTTPConnection('127.0.0.1', self.port)
+        connection.request('GET', path)
+        answer = connection.getresponse()
+        self.assertEqual((answer.status, answer.getheader('Content-Type')), (426, 'application/json'))
+        data = answer.read(1_000_000)
+        self.assertEqual(len(data), 1_000_000)
+        self.assertEqual(data[:2], b'xy')
+        self.assertEqual(data[2:2 + 3 * 1364], '€'.encode() * 1364)
+        connection.close()
+        wait_line(self.log, rf' GET {re.escape(path)} 426 closed sent=\d+$', self.server.pid)
+        with open(self.log, encoding='utf-8') as handle:
+            text = handle.read()
+        self.assertIn(f' GET {path} 426 begin\n', text)
+
+    def test_the_expected_body_is_the_first_4096_bytes_cut_at_a_character(self):
+        result = subprocess.run([sys.executable, '-I', AUX, '--expected-body'], capture_output=True)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, ('xy' + '€' * 1364).encode())
+        self.assertEqual(len(result.stdout), 4094)
+
+    def test_the_barrier_holds_each_request_until_the_count(self):
+        import threading
+        answers = []
+
+        def fetch():
+            answers.append(self.get(self.barrier))
+
+        first = threading.Thread(target=fetch)
+        first.start()
+        wait_line(self.log, rf'barrier {re.escape(self.barrier)} waiting 1$', self.server.pid)
+        with open(self.log, encoding='utf-8') as handle:
+            self.assertNotIn(f' GET {self.barrier} 200 ', handle.read())
+        second = threading.Thread(target=fetch)
+        second.start()
+        first.join()
+        second.join()
+        self.assertEqual(answers, [(200, b'barrier bytes')] * 2)
+        with open(self.log, encoding='utf-8') as handle:
+            text = handle.read()
+        self.assertEqual(text.count(f' GET {self.barrier} 200 13 '), 2)
+        self.assertIn(f'barrier {self.barrier} released after 2 requests\n', text)
+
+    def test_other_paths_are_the_files_of_the_root(self):
+        self.assertEqual(self.get('/plain.txt'), (200, b'plain'))
+        self.assertEqual(self.get('/absent'), (404, b''))
+        self.assertEqual(self.get('/a/../plain.txt'), (400, b''))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The checks of lib/assert-log.py that the steps of the OTA spikes add (last, refusal-json, refusal-body, the stop
+# pattern of wait).
+
+ASSERT_LOG = os.path.join(HERE, 'assert-log.py')
+REFUSAL_PREFIX = '[fixture-ota] error code=E_UPDATES_REFUSED message='
+
+
+def refusal_line(status, body):
+    return REFUSAL_PREFIX + json.dumps({'status': status, 'body': body}, separators=(',', ':'), ensure_ascii=False)
+
+
+class AssertLogChecks(unittest.TestCase):
+    def setUp(self):
+        self.work = tempfile.mkdtemp(prefix='ota-assert-')
+
+    def tearDown(self):
+        shutil.rmtree(self.work)
+
+    def write(self, name, lines):
+        path = os.path.join(self.work, name)
+        with open(path, 'w', encoding='utf-8') as handle:
+            handle.writelines(line + '\n' for line in lines)
+        return path
+
+    def check(self, lines, *checks):
+        result = subprocess.run([sys.executable, '-I', ASSERT_LOG, 'check', 'step', self.write('w.log', lines), *checks],
+                                capture_output=True, text=True)
+        return result.returncode, result.stdout
+
+    def test_last_reads_the_last_selected_line(self):
+        lines = ['[fixture] start updateId=a embedded=false label=A', 'x', '[fixture] start updateId=e embedded=true label=undefined']
+        self.assertEqual(self.check(lines, 'last:^\\[fixture\\] start ::updateId=e embedded=true ')[0], 0)
+        code, out = self.check(lines, 'last:^\\[fixture\\] start ::label=A$')
+        self.assertEqual(code, 3)
+        self.assertIn('FAIL step: the last line /^\\[fixture\\] start / matches /label=A$/', out)
+        # No selected line is a failed check (the step did not run).
+        self.assertEqual(self.check(['x'], 'last:^\\[fixture\\] start ::label')[0], 3)
+
+    def test_refusal_json_parses_the_message_and_the_body(self):
+        body = json.dumps({'error': 'update-app', 'bytecodeVersion': '99'})
+        self.assertEqual(self.check([refusal_line(426, body)], 'refusal-json:426:error=update-app')[0], 0)
+        for name, lines in [('other word', [refusal_line(426, json.dumps({'error': 'update_app'}))]),
+                            ('other status', [refusal_line(404, body)]),
+                            ('body not JSON', [refusal_line(426, 'not json')]),
+                            ('message not JSON', [REFUSAL_PREFIX + '{"status":426,"body":']),
+                            ('two lines', [refusal_line(426, body)] * 2),
+                            ('no line', ['x'])]:
+            with self.subTest(name):
+                code, out = self.check(lines, 'refusal-json:426:error=update-app')
+                self.assertEqual(code, 3, out)
+
+    def test_refusal_body_compares_with_a_file(self):
+        expected = os.path.join(self.work, 'body.txt')
+        text = 'xy' + '€' * 1364
+        with open(expected, 'w', encoding='utf-8') as handle:
+            handle.write(text)
+        self.assertEqual(self.check([refusal_line(426, text)], f'refusal-body:426:{expected}')[0], 0)
+        code, out = self.check([refusal_line(426, text + '€')], f'refusal-body:426:{expected}')
+        self.assertEqual(code, 3)
+        self.assertIn('4097 bytes', out)
+
+    def test_a_long_refusal_is_read_from_its_parts(self):
+        # The device logs cut a long line (os_log near 1 KB, logcat near 4 KB): the app writes a long message in parts.
+        expected = os.path.join(self.work, 'body.txt')
+        text = 'xy' + '€' * 1364
+        with open(expected, 'w', encoding='utf-8') as handle:
+            handle.write(text)
+        message = json.dumps({'status': 426, 'body': text}, separators=(',', ':'), ensure_ascii=False)
+        parts = [message[i:i + 600] for i in range(0, len(message), 600)]
+        lines = [f'[fixture-ota] error code=E_UPDATES_REFUSED parts={len(parts)}']
+        lines += [f'[fixture-ota] error-part {n} {part}' for n, part in enumerate(parts, 1)]
+        self.assertEqual(self.check(lines, f'refusal-body:426:{expected}')[0], 0)
+        self.assertEqual(self.check(lines[:-1], f'refusal-body:426:{expected}')[0], 3)
+        swapped = lines[:1] + [lines[2], lines[1]] + lines[3:]
+        self.assertEqual(self.check(swapped, f'refusal-body:426:{expected}')[0], 3)
+
+    def test_error_reads_the_message_inline_or_in_parts(self):
+        inline = ['[fixture-ota] error code=E_UPDATES_BAD_UPDATE message={"id":"t1","reason":"r"}']
+        parted = ['[fixture-ota] error code=E_UPDATES_BAD_UPDATE parts=2', '[fixture-ota] error-part 1 {"id":"t1",',
+                  '[fixture-ota] error-part 2 "reason":"r"}']
+        for lines in (inline, parted):
+            self.assertEqual(self.check(lines, 'error:E_UPDATES_BAD_UPDATE:^\\{"id":"t1",.*\\}$')[0], 0)
+            self.assertEqual(self.check(lines, 'error:E_UPDATES_BAD_UPDATE:^\\{"id":"t2"')[0], 3)
+            self.assertEqual(self.check(lines, 'error:E_UPDATES_REFUSED:.')[0], 3)
+
+    def test_oslog_decode_gives_the_bytes_that_the_app_wrote(self):
+        # `log show` writes a backslash as \134 (and other bytes as octal escapes); the app wrote the JSON text.
+        source = os.path.join(self.work, 'show.txt')
+        with open(source, 'wb') as handle:
+            handle.write(b'2026 Fixture[1:2] [fixture-ota] message={"body":"{\\134"error\\134": 1} \\342\\202\\254 \xe2\x82\xac"}\n')
+        out = os.path.join(self.work, 'decoded.txt')
+        result = subprocess.run([sys.executable, '-I', ASSERT_LOG, 'oslog-decode', source, out], capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with open(out, 'rb') as handle:
+            self.assertEqual(handle.read(),
+                             '2026 Fixture[1:2] [fixture-ota] message={"body":"{\\"error\\": 1} € €"}\n'.encode())
+
+    def test_wait_ends_on_the_stop_pattern(self):
+        path = self.write('live.log', ['[fixture-ota] end'])
+        sleeper = subprocess.Popen(['/bin/sh', '-c', 'read line'], stdin=subprocess.PIPE)
+        try:
+            result = subprocess.run([sys.executable, '-I', ASSERT_LOG, 'wait', path, '0', r'\[fixture\] hang',
+                                     str(sleeper.pid), r'\[fixture-ota\] end'], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn('matched the stop pattern', result.stderr)
+            path = self.write('live2.log', ['[fixture] hang', '[fixture-ota] end'])
+            result = subprocess.run([sys.executable, '-I', ASSERT_LOG, 'wait', path, '0', r'\[fixture\] hang',
+                                     str(sleeper.pid), r'\[fixture-ota\] end'], capture_output=True, text=True)
+            self.assertEqual((result.returncode, result.stdout), (0, '1\n'))
+        finally:
+            sleeper.communicate(b'\n')
+
+
+# ---------------------------------------------------------------------------------------------------------------
 # The dry run of ota-spike.sh.
 
-FACTS = ['N1', 'N2', 'N3 throws', 'N3 again', 'N3 killed', 'N6']
-EXPECTED_ALL = 38
+FACTS = ['N1', 'N2', 'N3 throws', 'N3 again', 'N3 killed', 'N6', 'rollback', 'two fetches', 'long refusal']
+EXPECTED_ALL = 56
 POISON = ['xcrun', 'adb', 'emulator', 'maestro', 'xcodebuild', 'cargo', 'pnpm', 'pod', 'gradle', 'plutil', 'codesign',
           'aapt2', 'apksigner', 'zipalign']
 
@@ -490,13 +708,15 @@ class DryRun(unittest.TestCase):
                              f'ios: ota-spike {EXPECTED_ALL} checks ok, 0 failed')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_the_steps_as_written_in_task_2_are_not_written(self):
-        result = self.run_spike('stub', 'android')
-        facts = [('N1', 'FAIL: not written (Task 3)'), ('N2', 'FAIL: not written (Task 4)'),
-                 ('N3 throws', 'FAIL: not written (Task 5)'), ('N3 again', 'FAIL: not written (Task 5)'),
-                 ('N3 killed', 'FAIL: not written (Task 5)'), ('N6', 'FAIL: not written (Task 6)')]
-        # Each stub: its FAIL line and the count check; the whole-run count.
-        self.assert_platform(result, 'android', facts, 'ok', 'android: ota-spike 11 checks ok, 13 failed')
+    def test_the_steps_fail_each_fact_with_an_app_that_writes_no_line(self):
+        # The steps as written, against the dry device (its log has only the runner's markers): no fact passes.
+        result = self.run_spike('silent', 'android')
+        lines = self.owner_lines(result, 'android')
+        self.assertEqual([l.split(' FAIL')[0] for l in lines[:len(FACTS)]], [f'android: {f}' for f in FACTS],
+                         result.stdout + result.stderr)
+        self.assertTrue(all(' FAIL: ' in l for l in lines[:len(FACTS)]), lines)
+        self.assertEqual(lines[len(FACTS)], 'android: smoke ok')
+        self.assertRegex(lines[-1], r'^android: ota-spike \d+ checks ok, [1-9]\d* failed$')
         self.assertNotEqual(result.returncode, 0)
 
     def test_a_failed_check_names_the_check(self):
@@ -524,9 +744,10 @@ class DryRun(unittest.TestCase):
         result = self.run_spike('stopped', 'ios')
         facts = [('N1', 'ok'), ('N2', 'ok'),
                  ('N3 throws', 'FAIL: the device log does not have the end marker of N3 throws; the run stops')]
-        facts += [(f, 'FAIL: not reached: the run stopped at N3 throws') for f in ['N3 again', 'N3 killed', 'N6']]
-        # N3 throws: its FAIL line and the count check; 3 facts not reached; the whole-run count.
-        self.assert_platform(result, 'ios', facts, 'ok', 'ios: ota-spike 21 checks ok, 6 failed')
+        facts += [(f, 'FAIL: not reached: the run stopped at N3 throws') for f in FACTS[3:]]
+        # 13 setup checks, N1, N2 and smoke pass. N3 throws: its FAIL line and the count check; 6 facts not reached;
+        # the whole-run count.
+        self.assert_platform(result, 'ios', facts, 'ok', 'ios: ota-spike 24 checks ok, 9 failed')
         self.assertNotEqual(result.returncode, 0)
 
     def test_a_missing_tool_reaches_no_fact(self):
@@ -536,22 +757,22 @@ class DryRun(unittest.TestCase):
                          [f'android: setup FAIL: {reason}']
                          + [f'android: {f} FAIL: not reached: setup failed' for f in FACTS]
                          + ['android: smoke FAIL: not reached: setup failed',
-                            'android: ota-spike 0 checks ok, 8 failed'])
+                            'android: ota-spike 0 checks ok, 11 failed'])
         self.assertNotEqual(result.returncode, 0)
 
     def test_a_device_that_is_not_booted_reaches_no_fact(self):
         result = self.run_spike('no-device', 'ios')
         lines = self.owner_lines(result, 'ios')
         self.assertEqual(lines[0], "ios: setup FAIL: no booted simulator 'iPhone 17 Pro Max' (dry run)")
-        self.assertEqual(lines[1:7], [f'ios: {f} FAIL: not reached: setup failed' for f in FACTS])
-        # The checks before the device ran (build, bundles, copy, server).
-        self.assertEqual(lines[-1], 'ios: ota-spike 9 checks ok, 8 failed')
+        self.assertEqual(lines[1:1 + len(FACTS)], [f'ios: {f} FAIL: not reached: setup failed' for f in FACTS])
+        # The checks before the device ran (build, bundles, copy, the two servers).
+        self.assertEqual(lines[-1], 'ios: ota-spike 12 checks ok, 11 failed')
         self.assertNotEqual(result.returncode, 0)
 
     def test_a_failed_smoke_run_fails(self):
         result = self.run_spike('smoke-fail', 'ios')
         lines = self.owner_lines(result, 'ios')
-        self.assertEqual(lines[6], 'ios: smoke FAIL: run.sh ios smoke exited 1: ios: 9 checks ok, 1 failed')
+        self.assertEqual(lines[len(FACTS)], 'ios: smoke FAIL: run.sh ios smoke exited 1: ios: 9 checks ok, 1 failed')
         self.assertNotEqual(result.returncode, 0)
 
     def test_two_platforms_run_one_after_the_other(self):
@@ -560,8 +781,8 @@ class DryRun(unittest.TestCase):
         self.assertEqual(self.owner_lines(result, 'android')[-1], f'android: ota-spike {EXPECTED_ALL} checks ok, 0 failed')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         result = self.run_spike('no-tool', 'ios', 'android')
-        self.assertEqual(self.owner_lines(result, 'ios')[-1], 'ios: ota-spike 0 checks ok, 8 failed')
-        self.assertEqual(self.owner_lines(result, 'android')[-1], 'android: ota-spike 0 checks ok, 8 failed')
+        self.assertEqual(self.owner_lines(result, 'ios')[-1], 'ios: ota-spike 0 checks ok, 11 failed')
+        self.assertEqual(self.owner_lines(result, 'android')[-1], 'android: ota-spike 0 checks ok, 11 failed')
         self.assertNotEqual(result.returncode, 0)
 
     def test_a_bad_argument_is_the_usage(self):

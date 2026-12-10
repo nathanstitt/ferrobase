@@ -12,18 +12,25 @@
 # For each platform:
 #  1. build-binaries.sh <platform>: the release binary with the launcher patch (Task 1). Its embedded bundle is E
 #     (e2e-native/out/<platform>), and its embedded manifest id is the update id of E.
-#  2. The bundles A (FERROBASE_PUBLIC_E2E_LABEL=A), T (label T, FERROBASE_PUBLIC_E2E_FAIL=throw) and H (label H,
-#     FAIL=hang), with `ferrobase build-native --fingerprint <the binary's fingerprint>`.
-#  3. A copy of the binary (lib/<platform>.sh prepare_binary, with the id of E), and the spike server
-#     (spike/scripts/update-server.py) on a free port of 127.0.0.1. The runner waits for the server's log line of its
-#     answer to `GET /` before an app starts. The app gets http://127.0.0.1:<port> (iOS) or http://10.0.2.2:<port>
-#     (Android: the emulator's address of the host) in its start link ferrobasefixture:///?server=<url>.
+#  2. The bundles A (FERROBASE_PUBLIC_E2E_LABEL=A), T (label T, FERROBASE_PUBLIC_E2E_FAIL=throw), H (label H,
+#     FAIL=hang), B (label B) and C (label C), with `ferrobase build-native --fingerprint <the binary's fingerprint>`.
+#  3. A copy of the binary (lib/<platform>.sh prepare_binary, with the id of E), the spike server
+#     (spike/scripts/update-server.py) on a free port of 127.0.0.1, and the second server (lib/ota-spike-aux.py: a
+#     refusal whose body never ends below /endless/, and the spike server's files with a barrier on the launch file
+#     of C). The runner waits for each server's ready line before an app starts. The app gets
+#     http://127.0.0.1:<port> (iOS) or http://10.0.2.2:<port> (Android: the emulator's address of the host) in its
+#     start link ferrobasefixture:///?server=<url>&reload=<yes|no>&fetches=<1|2>.
 #  4. The device: started when it does not run, the copy installed clean, a begin marker in the device log.
-#  5. The steps N1, N2, N3 throws, N3 again, N3 killed and N6, in this order, on the same install. Each step reads
-#     only its own window: the app's lines of the device log after the previous marker up to its own end marker
-#     (as run.sh does), and the server's log lines after the previous step. Each check comes from the app log or the
-#     server log, never from the screen only. The script holds the number of checks of each step; another number is
-#     a failed check. A step that stops the run (a lost marker) leaves each later step "not reached", which fails.
+#  5. The steps N1, N2, N3 throws, N3 again, N3 killed and N6, then the extra proofs of Task 1's patch (rollback: a
+#     staged update that the server no longer names does not launch; two fetches: two fetch() calls of one id at the
+#     same time; long refusal: the launcher reads at most 4097 bytes of a refusal body), in this order. N6 installs
+#     the copy clean again (its update must have no proven launch before the step); the other steps run on the
+#     install of the step before. Each step reads only its own windows: the app's lines of the device log after the
+#     previous marker up to its own end marker (as run.sh does), and the server's log lines after the previous
+#     window. Each check comes from the app log or a server log, never from the screen only. The script holds the
+#     number of checks of each step; another number is a failed check. A failed precondition of a step (the state
+#     that the step starts from) is a failed check. A step that stops the run (a lost marker) leaves each later step
+#     "not reached", which fails.
 #  6. run.sh <platform> smoke: the binary with the patch still passes the smoke flow of part 5b.
 #
 # Output: one line for each fact, `<platform>: <fact> ok` or `<platform>: <fact> FAIL: <reason>`, then
@@ -72,11 +79,11 @@ STARTED_AT=$(date +%s)
 
 # The facts in the order of the run: the name in the output and the number of checks of its step (run_step names
 # the step function).
-FACT_NAMES=("N1" "N2" "N3 throws" "N3 again" "N3 killed" "N6")
-FACT_CHECKS=(5 5 5 3 5 4)
-# The checks before the device (10: the build, the fingerprint and the embedded id of E, the bundles A, T and H,
-# four different ids, the copy, the server, the device), the 27 of the steps, the smoke run.
-SETUP_CHECKS=10
+FACT_NAMES=("N1" "N2" "N3 throws" "N3 again" "N3 killed" "N6" "rollback" "two fetches" "long refusal")
+FACT_CHECKS=(5 5 5 3 5 4 5 5 5)
+# The checks before the device (13: the build, the fingerprint and the embedded id of E, the bundles A, T, H, B and
+# C, six different ids, the copy, the two servers, the device), the 42 of the steps, the smoke run.
+SETUP_CHECKS=13
 EXPECTED_CHECKS=$((SETUP_CHECKS + 1))
 for checks in "${FACT_CHECKS[@]}"; do EXPECTED_CHECKS=$((EXPECTED_CHECKS + checks)); done
 
@@ -93,6 +100,7 @@ FACT=
 STOPPED=
 SERVER_PID=
 SERVER_LINES=0
+AUX_PID=
 NONCE=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
 
 # shellcheck source=lib/ios.sh
@@ -145,10 +153,13 @@ fail_setup() {
 }
 
 cleanup() {
-    if [ -n "$SERVER_PID" ]; then
-        kill "$SERVER_PID" 2> /dev/null || true
-        wait "$SERVER_PID" 2> /dev/null || true
-    fi
+    local pid
+    for pid in "$SERVER_PID" "$AUX_PID"; do
+        [ -n "$pid" ] || continue
+        kill "$pid" 2> /dev/null || true
+        wait "$pid" 2> /dev/null || true
+    done
+    log_wait_stop
     log_reader_stop
     [ -z "${DEVICE:-}" ] || device_stop
 }
@@ -236,9 +247,26 @@ build_bundles() {
     H_DIR="$RUN/bundle-H"
     H_ID=$(labelled_bundle H hang "$H_DIR") || fail_setup "$(tail -1 "$H_DIR.fail")"
     record ok setup "bundle H (label H, fail hang): update id $H_ID"
-    [ "$(printf '%s\n' "$E_ID" "$A_ID" "$T_ID" "$H_ID" | sort -u | wc -l | tr -d ' ')" = 4 ] \
-        || fail_setup "the update ids of E, A, T and H are not four different ids ($E_ID $A_ID $T_ID $H_ID)"
-    record ok setup "E, A, T and H have four different update ids"
+    B_DIR="$RUN/bundle-B"
+    B_ID=$(labelled_bundle B '' "$B_DIR") || fail_setup "$(tail -1 "$B_DIR.fail")"
+    record ok setup "bundle B (label B): update id $B_ID"
+    C_DIR="$RUN/bundle-C"
+    C_ID=$(labelled_bundle C '' "$C_DIR") || fail_setup "$(tail -1 "$C_DIR.fail")"
+    record ok setup "bundle C (label C): update id $C_ID"
+    [ "$(printf '%s\n' "$E_ID" "$A_ID" "$T_ID" "$H_ID" "$B_ID" "$C_ID" | sort -u | wc -l | tr -d ' ')" = 6 ] \
+        || fail_setup "the update ids of E, A, T, H, B and C are not six different ids ($E_ID $A_ID $T_ID $H_ID $B_ID $C_ID)"
+    record ok setup "E, A, T, H, B and C have six different update ids"
+}
+
+# launch_hash <bundle dir>: the asset hash of the bundle's launch file (base64url of its SHA-256 in native.json); its
+# path on the servers is $PAIR/assets/<hash> (the manifest's launch URL).
+launch_hash() {
+    python3 -I - "$1" <<'PY'
+import base64, json, os, sys
+native = json.load(open(os.path.join(sys.argv[1], 'native.json')))
+digest = bytes.fromhex(native['files'][native['launch']]['sha256'])
+print(base64.urlsafe_b64encode(digest).decode().rstrip('='))
+PY
 }
 
 prepare_copy() {
@@ -269,7 +297,29 @@ server_start() {
         || fail_setup "the spike server ended before it logged its answer to GET /"
     SERVER_LINES=$(wc -l < "$SERVER_LOG" | tr -d ' ')
     SERVER_URL="http://$OTA_SERVER_HOST:$PORT"
+    # The path of the binary's pair below a server.
+    PAIR="/hbc-$BYTECODE/$PLATFORM/$RV"
     record ok setup "the spike server answers on port $PORT; the app gets $SERVER_URL"
+}
+
+# The second server (lib/ota-spike-aux.py) on the same root: the refusal with no end, and a barrier of two requests
+# on the launch file of C (step "two fetches"). The text that the launcher must give for the refusal body.
+aux_start() {
+    AUX_LOG="$RUN/aux.log"
+    : > "$AUX_LOG"
+    local port hash
+    port=$(free_port)
+    hash=$(launch_hash "$C_DIR") || fail_setup "cannot read the launch hash of bundle C"
+    C_LAUNCH="$PAIR/assets/$hash"
+    python3 -I "$HERE/lib/ota-spike-aux.py" --expected-body > "$RUN/expected-refusal-body.txt" \
+        || fail_setup "lib/ota-spike-aux.py --expected-body failed"
+    python3 -I "$HERE/lib/ota-spike-aux.py" --root "$SERVER_ROOT" --port "$port" --log "$AUX_LOG" \
+        --barrier "$C_LAUNCH" --barrier-count 2 2> "$RUN/aux.err" &
+    AUX_PID=$!
+    "${ASSERT[@]}" wait "$RUN/aux.err" 0 '^ota-spike-aux: ' "$AUX_PID" > /dev/null 2>&1 \
+        || fail_setup "the second server ended before it listened on port $port: $(tail -1 "$RUN/aux.err")"
+    AUX_URL="http://$OTA_SERVER_HOST:$port"
+    record ok setup "the second server answers on port $port (barrier on $C_LAUNCH); the app gets $AUX_URL"
 }
 
 device_prepare() {
@@ -361,12 +411,21 @@ run_maestro() {
     fi
 }
 
-# open_app [WAIT=end]: stops the app and opens it with the start link of the server (maestro/ota-spike-open.yaml);
-# with WAIT=end, the flow waits until the app's update flow ended with no reload.
+# open_app [URL=<server url>] [RELOAD=no] [FETCHES=2]: stops the app and opens it with the start link of the server
+# (maestro/ota-spike-open.yaml; the default server is the spike server); the flow waits until the app's update flow
+# ended with no reload.
 open_app() {
-    local server
-    server=$(python3 -I -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$SERVER_URL")
-    run_maestro ota-spike-open SERVER="$server" "${1:-WAIT=end}"
+    local url="$SERVER_URL" reload=yes fetches=1 value server
+    for value in "$@"; do
+        case "$value" in
+            URL=*) url="${value#URL=}" ;;
+            RELOAD=*) reload="${value#RELOAD=}" ;;
+            FETCHES=*) fetches="${value#FETCHES=}" ;;
+            *) step_record FAIL "open_app: unknown argument $value"; return 1 ;;
+        esac
+    done
+    server=$(python3 -I -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$url")
+    run_maestro ota-spike-open SERVER="$server" RELOAD="$reload" FETCHES="$fetches" WAIT=end
 }
 
 # start_app: stops the app and starts it with no link; waits until its update flow ended (maestro/ota-spike-start.yaml).
@@ -374,36 +433,197 @@ start_app() {
     run_maestro ota-spike-start
 }
 
-# ---- the steps; Tasks 3 to 6 write them (each holds its number of checks in FACT_CHECKS)
+# win_app <window name>, win_server <window name>: the files of a window of read_window.
+win_app() { echo "$RUN/steps/$(slug "$1").log"; }
+win_server() { echo "$RUN/steps/$(slug "$1").server.log"; }
+
+# precondition <file> <what> <check>...: the state that the step starts from (lib/assert-log.py checks). A failed
+# check is a failed check of the step, whose text names the state; a passed check is not counted.
+precondition() {
+    local file="$1" what="$2" status=0 line
+    shift 2
+    "${ASSERT[@]}" check "$PLATFORM $FACT" "$file" "$@" > "$RUN/pre.out" 2> "$RUN/pre.err" || status=$?
+    [ "$status" = 0 ] && return 0
+    line=$(grep -m1 '^  FAIL' "$RUN/pre.out" || tail -1 "$RUN/pre.err")
+    step_record FAIL "precondition ($what): ${line#"  FAIL $PLATFORM $FACT: "}"
+    return 1
+}
+
+# publish_step <bundle dir> <name>: publish, as a check that ends the step when it fails.
+publish_step() {
+    publish "$1" > /dev/null 2> "$RUN/publish.err" && return 0
+    step_record FAIL "the publish of bundle $2 failed: $(tail -1 "$RUN/publish.err")"
+    return 1
+}
+
+# app_alive: a check that the app's process runs at the end of the step.
+app_alive() {
+    local pid
+    pid=$(app_pid || true)
+    if [ -n "$pid" ]; then
+        step_record ok "the app's process runs at the end of the step (pid $pid)"
+    else
+        step_record FAIL "the app's process does not run at the end of the step"
+    fi
+}
+
+# start_re <update id> <embedded> <label>: the start line of a JS context of that update.
+start_re() {
+    echo "^\\[fixture\\] start updateId=$1 embedded=$2 .* label=$3\$"
+}
+
+START='^\[fixture\] start '
+NO_ASSETS='noline: GET [^ ]*/assets/'
+
+# ---- the steps (each holds its number of checks in FACT_CHECKS). A failed Maestro flow is a failed check; the step
+# then still reads its window and runs its checks (the evidence), and the count differs.
 
 # N1 (Task 3): the server has no update for the binary's fingerprint; the app gets E_UPDATES_REFUSED with the JSON.
 n1_refusal() {
-    step_record FAIL "not written (Task 3)"
+    unpublish
+    open_app || true
+    read_window "$FACT" || return 0
+    step_checks "$(win_app "$FACT")" \
+        'count:1:^\[fixture-ota\] error code=E_UPDATES_REFUSED message=\{"status":426,"body":"' \
+        'refusal-json:426:error=update-app' 'noline:^\[fixture-ota\] fetch'
+    step_checks "$(win_server "$FACT")" "count:1: GET $PAIR/manifest\\.json 426 " "$NO_ASSETS"
 }
 
 # N2 (Task 4): the app runs A; then the server names E; the app selects E with no download.
 n2_embedded() {
-    step_record FAIL "not written (Task 4)"
+    publish_step "$A_DIR" A || return 0
+    open_app || true
+    read_window "$FACT A" || return 0
+    precondition "$(win_app "$FACT A")" "the app runs A" "last:$START::$(start_re "$A_ID" false A)" || return 0
+    publish_step "$E_DIR" E || return 0
+    start_app || true
+    read_window "$FACT" || return 0
+    step_checks "$(win_app "$FACT")" "order:$START.* label=A\$|$START.* label=(?!A\$)" \
+        "last:$START::$(start_re "$E_ID" true undefined)" "line:^\\[fixture-ota\\] fetch fetched id=$E_ID\$"
+    step_checks "$(win_server "$FACT")" "$NO_ASSETS" "line: GET $PAIR/manifest\\.json 200 "
+}
+
+# The precondition of the N3 steps: the server names A, and the app runs A (`previous` is the embedded bundle E,
+# `selected` is A; A is on disk from N2, so the fetch selects it with no download).
+runs_a() {
+    publish_step "$A_DIR" A || return 1
+    start_app || true
+    read_window "$FACT A" || return 1
+    precondition "$(win_app "$FACT A")" "the app runs A" "last:$START::$(start_re "$A_ID" false A)"
 }
 
 # N3 throws (Task 5): T throws before the root layout; the launcher falls back to A and refuses T.
 n3_throws() {
-    step_record FAIL "not written (Task 5)"
+    runs_a || return 0
+    publish_step "$T_DIR" T || return 0
+    start_app || true
+    read_window "$FACT" || return 0
+    step_checks "$(win_app "$FACT")" "order:$START.* label=A\$|$START.* label=T\$|$START.* label=A\$" \
+        "count:3:$START" "error:E_UPDATES_BAD_UPDATE:^\\{\"id\":\"$T_ID\""
+    step_checks "$(win_server "$FACT")" "count:1: GET $PAIR/assets/$(launch_hash "$T_DIR") 200 "
+    app_alive
 }
 
 # N3 again (Task 5): T is still named; no download, E_UPDATES_BAD_UPDATE.
 n3_again() {
-    step_record FAIL "not written (Task 5)"
+    start_app || true
+    read_window "$FACT" || return 0
+    step_checks "$(win_app "$FACT")" "noline:$START.* label=T\$" "error:E_UPDATES_BAD_UPDATE:^\\{\"id\":\"$T_ID\""
+    step_checks "$(win_server "$FACT")" "$NO_ASSETS"
 }
 
-# N3 killed (Task 5): H hangs; the runner ends the app before the proof; the next start runs A and refuses H.
+# N3 killed (Task 5): H hangs before the root layout; the runner ends the app when the device log has the line
+# `[fixture] hang` (an event of a reader of the live device log, lib/<platform>.sh), and starts it again; the launcher
+# finds the launch of H not proved, refuses H, and runs A.
 n3_killed() {
-    step_record FAIL "not written (Task 5)"
+    publish_step "$H_DIR" H || return 0
+    app_stop > /dev/null 2>&1 || true
+    local wait_log="$RUN/steps/n3-killed.wait.log" status=0
+    log_wait_start "$wait_log" || { step_record FAIL "the reader of the live device log did not start"; return 0; }
+    app_launch || { step_record FAIL "the app did not start"; log_wait_stop; return 0; }
+    # The flow of A ends (no reload) or the app fails: then H never hangs, and the wait ends with a failure.
+    log_wait_line "$wait_log" '^.*\[fixture\] hang$' '\[fixture-ota\] end$|FATAL' || status=$?
+    case "$status" in
+        0) ;;
+        1) step_record FAIL "the reader of the device log ended before the line [fixture] hang" ;;
+        *) step_record FAIL "the line [fixture] hang did not come: $(tail -1 "$wait_log.wait-err")" ;;
+    esac
+    app_stop > /dev/null 2>&1 || true
+    log_wait_stop
+    # Two windows: up to the kill (the hang, the download of H), and the second start.
+    read_window "$FACT hang" || return 0
+    start_app || true
+    read_window "$FACT" || return 0
+    step_checks "$(win_app "$FACT hang")" 'count:1:^\[fixture\] hang$'
+    step_checks "$(win_app "$FACT")" "last:$START::label=A\$" "error:E_UPDATES_BAD_UPDATE:^\\{\"id\":\"$H_ID\""
+    step_checks "$(win_server "$FACT hang")" "count:1: GET $PAIR/assets/$(launch_hash "$H_DIR") 200 "
+    app_alive
 }
 
-# N6 (Task 6): A, proved by its root layout, runs again after the app is ended and started.
+# N6 (Task 6): A runs after a download and a reload, and its root layout has committed (the mark line); the runner
+# ends the app and starts it; A runs again. The copy is installed clean first, so that A has no proven launch
+# before this step (N2 proved it). The negative control is N3 killed (an update with no proof does not run again).
 n6_proof() {
-    step_record FAIL "not written (Task 6)"
+    install_clean "$RUN/copy" > "$RUN/install-n6.log" 2>&1 \
+        || { step_record FAIL "the clean install of the copy failed (see $RUN/install-n6.log)"; return 0; }
+    publish_step "$A_DIR" A || return 0
+    open_app || true
+    run_maestro mark MARK=1 || true
+    read_window "$FACT A" || return 0
+    precondition "$(win_app "$FACT A")" "A runs after a download and a reload, and its root layout committed" \
+        "order:^\\[fixture-ota\\] fetch fetched id=$A_ID\$|^\\[fixture-ota\\] reload\$|$(start_re "$A_ID" false A)|^\\[fixture\\] mark 1\$" \
+        || return 0
+    precondition "$(win_server "$FACT A")" "A was downloaded" "count:1: GET $PAIR/assets/$(launch_hash "$A_DIR") 200 " \
+        || return 0
+    app_stop > /dev/null 2>&1 || true
+    start_app || true
+    read_window "$FACT" || return 0
+    step_checks "$(win_app "$FACT")" "count:1:$START" "line:$(start_re "$A_ID" false A)" \
+        'line:^\[fixture-ota\] check none$' 'noline:E_UPDATES_BAD_UPDATE'
+}
+
+# rollback (Task 1's patch, change 6): the app runs A; a fetch stages B with no reload; the server names A again (a
+# release rollback); a check in the same JS context names the running update; the next cold start runs A, not B.
+rollback_step() {
+    publish_step "$B_DIR" B || return 0
+    open_app RELOAD=no || true
+    read_window "$FACT B" || return 0
+    precondition "$(win_app "$FACT B")" "A runs and a fetch staged B" \
+        "order:$(start_re "$A_ID" false A)|^\\[fixture-ota\\] fetch fetched id=$B_ID\$|^\\[fixture-ota\\] reload skipped\$" \
+        || return 0
+    precondition "$(win_server "$FACT B")" "B was downloaded" "count:1: GET $PAIR/assets/$(launch_hash "$B_DIR") 200 " \
+        || return 0
+    publish_step "$A_DIR" A || return 0
+    run_maestro ota-spike-again || true
+    start_app || true
+    read_window "$FACT" || return 0
+    step_checks "$(win_app "$FACT")" 'order:^\[fixture-ota\] again$|^\[fixture-ota\] check none$|^\[fixture-ota\] end$' \
+        "count:1:$START" "line:$(start_re "$A_ID" false A)" 'noline:^\[fixture-ota\] error '
+    step_checks "$(win_server "$FACT")" "$NO_ASSETS"
+}
+
+# two fetches (Task 1's patch: each fetch stages into its own directory): the app gets the second server, which holds
+# each request for C's launch file until two have come (so the two fetch() calls of one id run at the same time).
+# Both resolve `fetched`; the reload runs C.
+two_fetches() {
+    publish_step "$C_DIR" C || return 0
+    open_app URL="$AUX_URL" FETCHES=2 || true
+    read_window "$FACT" || return 0
+    step_checks "$(win_app "$FACT")" "count:2:^\\[fixture-ota\\] fetch fetched id=$C_ID\$" \
+        "order:^\\[fixture-ota\\] reload\$|$(start_re "$C_ID" false C)|^\\[fixture-ota\\] check none\$" \
+        'noline:^\[fixture-ota\] error '
+    step_checks "$AUX_LOG" "count:2: GET $C_LAUNCH 200 " "line:^barrier $C_LAUNCH released after 2 requests\$"
+}
+
+# long refusal (Task 1's patch, change 4): a refusal whose body never ends. The launcher reads at most 4097 bytes,
+# gives the first 4096 cut at a character (the text of `ota-spike-aux.py --expected-body`), and stops the request.
+long_refusal() {
+    open_app URL="$AUX_URL/endless" || true
+    read_window "$FACT" || return 0
+    step_checks "$(win_app "$FACT")" "refusal-body:426:$RUN/expected-refusal-body.txt" \
+        'count:1:^\[fixture-ota\] error code=E_UPDATES_REFUSED ' 'noline:^\[fixture-ota\] fetch'
+    step_checks "$AUX_LOG" "count:1: GET /endless$PAIR/manifest\\.json 426 begin\$" \
+        "line: GET /endless$PAIR/manifest\\.json 426 closed sent=[0-9]+\$"
 }
 
 # ---- the run
@@ -416,6 +636,9 @@ run_step() {
         "N3 again") n3_again ;;
         "N3 killed") n3_killed ;;
         N6) n6_proof ;;
+        rollback) rollback_step ;;
+        "two fetches") two_fetches ;;
+        "long refusal") long_refusal ;;
         *) step_record FAIL "no step for the fact $1" ;;
     esac
 }
@@ -479,8 +702,9 @@ main() {
     build_binary
     build_bundles
     prepare_copy
-    echo "== the spike server"
+    echo "== the spike server and the second server"
     server_start
+    aux_start
     echo "== device"
     device_prepare
     local i

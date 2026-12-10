@@ -1094,16 +1094,16 @@
         {
             "kind": "compiled",
             "function": [
-                20,
+                21,
                 1
             ],
             "name": "OtaStatus",
-            "memoSlots": 5
+            "memoSlots": 7
         },
         {
             "kind": "compiled",
             "function": [
-                37,
+                43,
                 1
             ],
             "name": "MarkButton",
@@ -1112,7 +1112,7 @@
         {
             "kind": "compiled",
             "function": [
-                56,
+                62,
                 16
             ],
             "name": "Layout",

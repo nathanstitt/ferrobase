@@ -3,7 +3,7 @@ import { Slot } from 'one'
 import { useEffect, useState } from 'react'
 import { Pressable, Text, View } from 'react-native'
 import { failMode, log, logStart } from '../lib/app-log'
-import { startUpdateFlow } from '../lib/ota-spike'
+import { runUpdateFlowAgain, startUpdateFlow } from '../lib/ota-spike'
 
 logStart()
 
@@ -16,17 +16,23 @@ if (failMode === 'hang') {
 }
 
 // The end of the OTA spike's update flow, for its Maestro flows: `ota:end` when the flow of this JS context ended
-// with no reload. The state is this component's own, so that the layout and the screens do not render again.
+// with no reload. A tap runs the flow one more time (`ota:again:run`, then `ota:again:end`). The state is this
+// component's own, so that the layout and the screens do not render again.
 function OtaStatus() {
-    const [ended, setEnded] = useState(false)
+    const [text, setText] = useState('ota:run')
     useEffect(() => {
-        startUpdateFlow().then(() => setEnded(true))
+        startUpdateFlow().then(() => setText('ota:end'))
     }, [])
-    const text = ended ? 'ota:end' : 'ota:run'
+    const again = () => {
+        setText('ota:again:run')
+        runUpdateFlowAgain().then(() => setText('ota:again:end'))
+    }
     return (
-        <Text testID="ota-status" style={{ position: 'absolute', bottom: 8, left: 8, fontSize: 10, color: '#111827' }}>
-            {text}
-        </Text>
+        <Pressable testID="ota-again" onPress={again} style={{ position: 'absolute', bottom: 8, left: 8 }}>
+            <Text testID="ota-status" style={{ fontSize: 10, color: '#111827' }}>
+                {text}
+            </Text>
+        </Pressable>
     )
 }
 
