@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use ferrobase_data::{
     Analyzer, CheckedSearch, CollectionName, Database, Direction, Expr, MAX_SEARCH_OPS, Nulls, Op, Options, OrderTerm, OrderedSnapshot,
-    PackageName, QueryError, Row, SEARCH_OPS_INTERVAL, Scalar, Schema, SearchError, SearchSpec, User, Value, WindowEnd, condition_from_str,
-    test_id,
+    PackageName, QueryError, Row, RowId, SEARCH_OPS_INTERVAL, Scalar, Schema, Scope, SearchError, SearchSpec, User, Value, Window,
+    WindowEnd, condition_from_str, engine, read_text, test_id,
 };
 use search_fixture::{integrity, notes_schema, search_db};
 use serde_json::json;
@@ -583,4 +583,151 @@ fn a_failed_search_leaves_the_reader_usable() {
         assert_eq!(db.query(&alice(), &notes(), None).expect("query").rows.len(), 4020);
         assert_eq!(budgeted(&db, &alice(), "few", MAX_SEARCH_OPS).expect("few").rows.len(), 20);
     }
+}
+
+// ---- Each analyzer (Review Focus 5) ----
+
+/// A database of the fixture's schema with `analyzer` and one note for each title; the note ids are `t0`, `t1`, ...
+fn analyzer_db(analyzer: Analyzer, titles: &[&str]) -> (tempfile::TempDir, Database) {
+    let (dir, db) = search_db(notes_schema(analyzer), Options::default());
+    let rows: Vec<(String, String)> =
+        titles.iter().enumerate().map(|(i, title)| (test_id(&format!("t{i}")), (*title).to_owned())).collect();
+    db.with_writer(move |conn| -> rusqlite::Result<()> {
+        for (id, title) in rows {
+            conn.execute(r#"INSERT INTO "app_notes" ("id", "title") VALUES (?1, ?2)"#, [id, title])?;
+        }
+        Ok(())
+    })
+    .expect("writer")
+    .expect("rows");
+    (dir, db)
+}
+
+/// The names (`t<i>`) of the notes that `text` finds.
+fn found(db: &Database, text: &str, prefix: bool) -> Vec<String> {
+    let search = checked(db, json!({ "text": text, "prefix": prefix }));
+    let snapshot = db.search(&alice(), &notes(), None, &search, &order("id", Direction::Asc), 100, MAX_SEARCH_OPS);
+    let rows = snapshot.unwrap_or_else(|e| panic!("{text:?}: {e}")).rows;
+    let all: Vec<String> = (0..10).map(|i| test_id(&format!("t{i}"))).collect();
+    ids(&rows).iter().map(|id| format!("t{}", all.iter().position(|a| a == id).expect("a note of the test"))).collect()
+}
+
+#[test]
+fn words_folds_case_and_diacritics_and_keeps_whole_words() {
+    let titles = ["Ünïcödé", "Straße", "foxes", "東京都に住んでいます", "مرحبا بالعالم", "שלום עולם", "🦊 here"];
+    let (_dir, db) = analyzer_db(Analyzer::Words, &titles);
+    assert_eq!(found(&db, "unicode", false), ["t0"]);
+    assert!(found(&db, "STRASSE", false).is_empty(), "ß is not ss");
+    assert!(found(&db, "fox", false).is_empty(), "words has no stemmer");
+    assert!(found(&db, "東京", false).is_empty(), "a run of CJK characters is one token");
+    assert_eq!(found(&db, "مرحبا", false), ["t4"]);
+    assert_eq!(found(&db, "שלום", false), ["t5"]);
+    // An emoji is a token of the analyzer (each character outside the Basic Multilingual Plane is): it finds the row that
+    // holds it, and an emoji that no row holds gives no row and no error.
+    assert_eq!(found(&db, "🦊", false), ["t6"]);
+    assert!(found(&db, "🐱", false).is_empty());
+}
+
+#[test]
+fn english_finds_the_stem() {
+    let (_dir, db) = analyzer_db(Analyzer::English, &["foxes", "run"]);
+    assert_eq!(found(&db, "fox", false), ["t0"]);
+    assert_eq!(found(&db, "running", false), ["t1"]);
+}
+
+#[test]
+fn trigram_finds_substrings_and_ignores_short_terms() {
+    let (_dir, db) = analyzer_db(Analyzer::Trigram, &["東京都に住んでいます", "the fox jumps"]);
+    assert_eq!(found(&db, "東京都", false), ["t0"]);
+    // A quoted term keeps its space: `ox ju` is a substring of `fox jumps`.
+    assert_eq!(found(&db, "\"ox ju\"", false), ["t1"]);
+    // No `*` with trigram: a prefix search is the same search.
+    let index = db.schema().collections[&notes()].search.clone().expect("index");
+    let prefixed = engine().condition("app_notes", &index, &read_text("fox jum", true).expect("text"), Scope::All);
+    let [Scalar::Text(text)] = prefixed.params.as_slice() else { panic!("{prefixed:?}") };
+    assert!(!text.contains('*'), "{text}");
+    assert_eq!(found(&db, "fox jum", true), found(&db, "fox jum", false));
+    assert_eq!(found(&db, "fox jum", true), ["t1"]);
+    // Fact F25, for the row `the fox jumps`.
+    assert!(found(&db, "ox", false).is_empty(), "a term of 2 characters alone gives no row");
+    assert_eq!(found(&db, "fox zz", false), ["t1"], "a term of 2 characters beside a longer term is ignored");
+    assert!(found(&db, "fox zzz", false).is_empty(), "a term of 3 characters is read");
+    assert_eq!(found(&db, "fox -ox", false), ["t1"], "an excluded term of 2 characters is ignored");
+}
+
+// ---- A live window and changed ids ----
+
+fn window_of(order: Vec<OrderTerm>, end: WindowEnd) -> Window {
+    Window { order, end }
+}
+
+fn row_ids(names: &[&str]) -> Vec<RowId> {
+    names.iter().map(|name| RowId::from(test_id(name).as_str())).collect()
+}
+
+#[test]
+fn a_live_window_over_the_budget_is_too_many_rows() {
+    let (_dir, db) = budget_db();
+    let many = checked(&db, json!({ "text": "many" }));
+    let window = window_of(id_desc(), WindowEnd::Open);
+    let answer = db.search_window(&alice(), &notes(), None, &many, &window, 20_000);
+    let Err(QueryError::SearchBudget { budget: 20_000, ops }) = answer else { panic!("{answer:?}") };
+    assert!(ops <= 20_000 + SEARCH_OPS_INTERVAL, "ops {ops}");
+    let three = row_ids(&["m00001", "m00002", "m00003"]);
+    let rows = db.search_window_ids(&alice(), &notes(), None, &many, &window, &three, 20_000).expect("the id query passes");
+    assert_eq!(ids(&rows.rows), names(&["m00001", "m00002", "m00003"]));
+}
+
+#[test]
+fn the_id_query_keeps_the_window() {
+    let rows: Vec<Note<'_>> = (1..=5).map(|i| note(&format!("n{i}"), "fox", None, "alice", false)).collect();
+    let (_dir, db) = ruled_db(&rows);
+    let fox = checked(&db, json!({ "text": "fox" }));
+    let snapshot = db.search(&alice(), &notes(), None, &fox, &id_desc(), 2, MAX_SEARCH_OPS).expect("search");
+    assert_eq!(snapshot.end, WindowEnd::Until(Scalar::Text(test_id("n4"))));
+    let window = window_of(id_desc(), snapshot.end);
+    let all = db.search_window(&alice(), &notes(), None, &fox, &window, MAX_SEARCH_OPS).expect("window");
+    assert_eq!(ids(&all.rows), names(&["n4", "n5"]), "in id order");
+    let asked = row_ids(&["n5", "n1", "n4", "n5"]);
+    let by_ids = db.search_window_ids(&alice(), &notes(), None, &fox, &window, &asked, MAX_SEARCH_OPS).expect("ids");
+    assert_eq!(ids(&by_ids.rows), names(&["n4", "n5"]), "n1 is after the end of the window");
+}
+
+#[test]
+fn an_id_that_does_not_exist_or_that_the_user_cannot_read_gives_no_row() {
+    let (_dir, db) =
+        ruled_db(&[note("a1", "fox", None, "alice", false), note("b1", "fox", None, "bob", true), note("a2", "cat", None, "alice", false)]);
+    let fox = checked(&db, json!({ "text": "fox" }));
+    let window = window_of(id_desc(), WindowEnd::Open);
+    let asked = row_ids(&["a1", "b1", "a2", "nobody"]);
+    let rows = db.search_window_ids(&alice(), &notes(), None, &fox, &window, &asked, MAX_SEARCH_OPS).expect("ids");
+    assert_eq!(ids(&rows.rows), names(&["a1"]));
+    assert_eq!(rows.seq, db.seq().expect("seq"));
+    let none = checked(&db, json!({ "text": "-fox" }));
+    let empty = db.search_window_ids(&alice(), &notes(), None, &none, &window, &asked, MAX_SEARCH_OPS).expect("no term");
+    assert!(empty.rows.is_empty());
+    assert_eq!(empty.seq, db.seq().expect("seq"));
+    assert!(db.search_window(&alice(), &notes(), None, &none, &window, MAX_SEARCH_OPS).expect("no term").rows.is_empty());
+}
+
+#[test]
+fn the_id_query_gives_the_snippets() {
+    let (_dir, db) = ruled_db(&[note("a1", "note", Some("Then the quick brown fox went home"), "alice", false)]);
+    let search = checked(&db, json!({ "text": "quick fox", "snippets": [{ "field": "body", "tokens": 16 }] }));
+    let window = window_of(id_desc(), WindowEnd::Open);
+    let rows = db.search_window_ids(&alice(), &notes(), None, &search, &window, &row_ids(&["a1"]), MAX_SEARCH_OPS).expect("ids");
+    assert_eq!(snippets(&rows.rows[0])["body"], json!(["Then the ", "quick", " brown ", "fox", " went home"]));
+    let all = db.search_window(&alice(), &notes(), None, &search, &window, MAX_SEARCH_OPS).expect("window");
+    assert_eq!(all.rows, rows.rows);
+}
+
+#[test]
+fn a_collection_with_no_search_is_refused_by_the_window_forms() {
+    let (_dir, db) = ruled_db(&[]);
+    let fox = checked(&db, json!({ "text": "fox" }));
+    let window = window_of(id_desc(), WindowEnd::Open);
+    let refused = || Err(QueryError::InvalidSearch(SearchError::NoIndex { collection: "app/projects".into() }));
+    assert_eq!(db.search_window(&alice(), &projects(), None, &fox, &window, MAX_SEARCH_OPS).map(|s| s.rows), refused());
+    let asked = row_ids(&["a1"]);
+    assert_eq!(db.search_window_ids(&alice(), &projects(), None, &fox, &window, &asked, MAX_SEARCH_OPS).map(|s| s.rows), refused());
 }

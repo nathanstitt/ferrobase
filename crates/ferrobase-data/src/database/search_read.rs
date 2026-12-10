@@ -1,19 +1,26 @@
 //! The snapshot of a search (spec sections 8.4 to 8.7): the match is one more condition beside the read rule
 //! and the filter, in the `IN` form, and the two statements of an answer run under one budget of operations.
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
 use rusqlite::Connection;
 
-use super::{Condition, Database, MAX_SNAPSHOT_ROWS, OrderedRead, QueryError, chain_text, end_value, projected, read_seq, storage};
+use super::{
+    Condition, Database, ID_CHUNK, MAX_SNAPSHOT_ROWS, OrderedRead, QueryError, Snapshot, chain_text, end_value, projected, read_seq,
+    storage,
+};
 use crate::{
     expr::Expr,
-    names::CollectionName,
-    order::{Extent, OrderTerm, OrderedSnapshot, WindowEnd, effective_filter},
+    names::{CollectionName, RowId},
+    order::{Extent, OrderTerm, OrderedSnapshot, Window, WindowEnd, effective_filter},
     rule::ROW_ALIAS,
     scalar::{Row, Scalar, User, Value},
+    schema::Collection,
     search::{CheckedSearch, SEARCH_OPS_INTERVAL, Scope, SearchError, SearchSql, engine},
 };
 
@@ -21,10 +28,10 @@ use crate::{
 const HIT_START: char = '\u{1}';
 const HIT_END: char = '\u{2}';
 
-/// The parts of a search that its statements need: the condition of the match over all rows, and the
-/// expression of each snippet with its field.
+/// The parts of a search that its statements need: the condition of the match (over all rows or for given ids),
+/// and the expression of each snippet with its field.
 struct SearchParts {
-    all: SearchSql,
+    matched: SearchSql,
     snippets: Vec<(String, SearchSql)>,
 }
 
@@ -57,7 +64,7 @@ impl Database {
     ) -> Result<OrderedSnapshot, QueryError> {
         let extent = Extent::Limit(limit);
         let read = self.ordered_read(user, collection, filter, order, &extent)?;
-        let parts = search_parts(&read, collection, search)?;
+        let parts = search_parts(read.definition, collection, search, Scope::All)?;
         let Some(parts) = parts else {
             let seq = self.with_reader(read_seq)?;
             tracing::debug!(collection = %collection, seq, "a search with no term gives no row");
@@ -101,46 +108,168 @@ impl Database {
     ) -> Result<Vec<Row>, QueryError> {
         let window = effective_filter(read.filter, read.order.terms(), end);
         let condition = self.condition(read.definition, user, collection, window.as_ref(), read.order)?;
-        let condition = with_condition(&condition, parts.all.clone());
-        let (rows, snippets) = select_search_rows(conn, collection, &condition, &parts.snippets, MAX_SNAPSHOT_ROWS + 1)?;
-        if rows.len() > MAX_SNAPSHOT_ROWS {
-            return Err(QueryError::TooManyRows { limit: MAX_SNAPSHOT_ROWS });
-        }
-        let mut rows = projected(read.definition, user, rows);
-        if !parts.snippets.is_empty() {
-            for (row, snippets) in rows.iter_mut().zip(snippets) {
-                row.insert("_snippets".into(), Value::Json(serde_json::Value::Object(snippets)));
-            }
-        }
-        Ok(rows)
+        let condition = with_condition(&condition, parts.matched.clone());
+        limited_search_rows(conn, collection, &condition, user, &parts.snippets)
+    }
+
+    /// The rows of a live search window, in id order: the full query of the change feed. At most `MAX_SNAPSHOT_ROWS`, else `TooManyRows`.
+    /// Under `budget` (spec 8.7), as `search`.
+    ///
+    /// The condition is that of `query_window` (the filter and the window's range, checked as there) AND the match over all rows.
+    /// A search with no term that the analyzer reads gives no row and the current `seq`.
+    ///
+    /// # Errors
+    ///
+    /// As `query_window`; also `QueryError::InvalidSearch` for a collection with no search index and `QueryError::SearchBudget`.
+    pub fn search_window(
+        &self,
+        user: &User,
+        collection: &CollectionName,
+        filter: Option<&Expr>,
+        search: &CheckedSearch,
+        window: &Window,
+        budget: u64,
+    ) -> Result<Snapshot, QueryError> {
+        let condition = self.checked_condition(user, collection, filter, Some(window))?;
+        let Some(parts) = search_parts(condition.definition, collection, search, Scope::All)? else {
+            return self.no_term_snapshot(collection);
+        };
+        let condition = with_condition(&condition, parts.matched.clone());
+        let snapshot = self.with_reader(|conn| {
+            with_budget(conn, budget, |conn| {
+                // The first read of the transaction fixes its snapshot; the rows come from the same one.
+                let seq = read_seq(conn)?;
+                let rows = limited_search_rows(conn, collection, &condition, user, &parts.snippets)?;
+                Ok(Snapshot { rows, seq })
+            })
+            .0
+        });
+        log_answer(collection, search, &snapshot, "search window");
+        snapshot
+    }
+
+    /// The rows among `ids` that `search_window` with the same arguments gives: the id query of the change feed. No row limit.
+    /// All chunks of ids together run under `budget`.
+    ///
+    /// The ids are sorted and made distinct, and bound in chunks of [`ID_CHUNK`], all in one read transaction. Each row asks
+    /// the index (`Scope::Ids`).
+    ///
+    /// # Errors
+    ///
+    /// As `search_window`, except that there is no row limit.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the inputs of `query_window_ids`, the search and its budget; a struct would only rename them"
+    )]
+    pub fn search_window_ids(
+        &self,
+        user: &User,
+        collection: &CollectionName,
+        filter: Option<&Expr>,
+        search: &CheckedSearch,
+        window: &Window,
+        ids: &[RowId],
+        budget: u64,
+    ) -> Result<Snapshot, QueryError> {
+        let condition = self.checked_condition(user, collection, filter, Some(window))?;
+        let Some(parts) = search_parts(condition.definition, collection, search, Scope::Ids)? else {
+            return self.no_term_snapshot(collection);
+        };
+        let condition = with_condition(&condition, parts.matched.clone());
+        // Sorted by bytes, as the rows are: the chunks' rows then follow each other in id order.
+        let unique: Vec<&RowId> = ids.iter().collect::<BTreeSet<_>>().into_iter().collect();
+        let snapshot = self.with_reader(|conn| {
+            with_budget(conn, budget, |conn| {
+                // The first read of the transaction fixes its snapshot; every chunk reads the same one.
+                let seq = read_seq(conn)?;
+                let mut rows = Vec::new();
+                for chunk in unique.chunks(ID_CHUNK) {
+                    let marks = vec!["?"; chunk.len()].join(", ");
+                    let mut asked =
+                        Condition { sql: format!("({}) AND {ROW_ALIAS}.\"id\" IN ({marks})", condition.sql), ..condition.clone() };
+                    asked.params.extend(chunk.iter().map(|id| Scalar::Text(id.to_string())));
+                    let (found, snippets) = select_search_rows(conn, collection, &asked, &parts.snippets, None)?;
+                    rows.extend(with_snippets(projected(condition.definition, user, found), snippets, !parts.snippets.is_empty()));
+                }
+                Ok(Snapshot { rows, seq })
+            })
+            .0
+        });
+        log_answer(collection, search, &snapshot, "search id query");
+        snapshot
+    }
+
+    /// The answer of a search with no term that the analyzer reads: no row, and the current `seq`.
+    fn no_term_snapshot(&self, collection: &CollectionName) -> Result<Snapshot, QueryError> {
+        let seq = self.with_reader(read_seq)?;
+        tracing::debug!(collection = %collection, seq, "a search with no term gives no row");
+        Ok(Snapshot { rows: Vec::new(), seq })
     }
 }
 
-/// The match and the snippets of `search` for the collection of `read`, or `None` for a search with no term
-/// that the analyzer reads.
-fn search_parts(read: &OrderedRead<'_>, collection: &CollectionName, search: &CheckedSearch) -> Result<Option<SearchParts>, QueryError> {
-    let index = read
-        .definition
-        .search
-        .as_ref()
-        .ok_or_else(|| QueryError::InvalidSearch(SearchError::NoIndex { collection: collection.to_string() }))?;
+/// Logs an answer of a live search: the collection and counts, or the error code; never the text.
+fn log_answer(collection: &CollectionName, search: &CheckedSearch, answer: &Result<Snapshot, QueryError>, what: &'static str) {
+    match answer {
+        Ok(snapshot) => {
+            tracing::debug!(collection = %collection, terms = search.terms(), rows = snapshot.rows.len(), seq = snapshot.seq, "{what}");
+        }
+        Err(error) => tracing::debug!(collection = %collection, terms = search.terms(), code = error.code(), "{what} is refused"),
+    }
+}
+
+/// The rows of `condition` with their snippets, projected for `user`, in its order: at most [`MAX_SNAPSHOT_ROWS`], else
+/// `QueryError::TooManyRows`.
+fn limited_search_rows(
+    conn: &Connection,
+    collection: &CollectionName,
+    condition: &Condition<'_>,
+    user: &User,
+    snippets: &[(String, SearchSql)],
+) -> Result<Vec<Row>, QueryError> {
+    let (rows, parts) = select_search_rows(conn, collection, condition, snippets, Some(MAX_SNAPSHOT_ROWS + 1))?;
+    if rows.len() > MAX_SNAPSHOT_ROWS {
+        return Err(QueryError::TooManyRows { limit: MAX_SNAPSHOT_ROWS });
+    }
+    Ok(with_snippets(projected(condition.definition, user, rows), parts, !snippets.is_empty()))
+}
+
+/// The rows with the key `_snippets`, when the search asks for snippets (spec 8.6).
+fn with_snippets(mut rows: Vec<Row>, snippets: Vec<RowSnippets>, asked: bool) -> Vec<Row> {
+    if asked {
+        for (row, snippets) in rows.iter_mut().zip(snippets) {
+            row.insert("_snippets".into(), Value::Json(serde_json::Value::Object(snippets)));
+        }
+    }
+    rows
+}
+
+/// The match (in the form of `scope`) and the snippets of `search` for `definition`, or `None` for a search with no
+/// term that the analyzer reads.
+fn search_parts(
+    definition: &Collection,
+    collection: &CollectionName,
+    search: &CheckedSearch,
+    scope: Scope,
+) -> Result<Option<SearchParts>, QueryError> {
+    let index =
+        definition.search.as_ref().ok_or_else(|| QueryError::InvalidSearch(SearchError::NoIndex { collection: collection.to_string() }))?;
     if !search.has_term() {
         return Ok(None);
     }
     let table = collection.table();
     let engine = engine();
-    let all = engine.condition(&table, index, search.query(), Scope::All);
+    let matched = engine.condition(&table, index, search.query(), scope);
     let snippets = search
         .snippet_fields()
         .iter()
         .map(|(field, tokens)| (field.clone(), engine.snippet(&table, index, search.query(), field, *tokens)))
         .collect();
-    Ok(Some(SearchParts { all, snippets }))
+    Ok(Some(SearchParts { matched, snippets }))
 }
 
 /// The end value of the window: `end_value` over the read rule, the filter and the match.
 fn search_end(conn: &Connection, read: &OrderedRead<'_>, parts: &SearchParts, limit: usize) -> Result<WindowEnd, QueryError> {
-    end_value(conn, &with_condition(&read.base, parts.all.clone()), read.order, limit)
+    end_value(conn, &with_condition(&read.base, parts.matched.clone()), read.order, limit)
 }
 
 /// `condition` AND `extra`: the text is `({condition.sql}) AND {extra.text}`, and the values of `extra` come after `condition.params`.
@@ -184,16 +313,16 @@ fn search_select(
 /// The snippets of one row: each asked field whose snippet is not NULL, with its parts.
 type RowSnippets = serde_json::Map<String, serde_json::Value>;
 
-/// The rows of `condition` with their snippets, in its order, at most `limit` of them.
+/// The rows of `condition` with their snippets, in its order, at most `limit` of them when there is a limit.
 fn select_search_rows(
     conn: &Connection,
     name: &CollectionName,
     condition: &Condition<'_>,
     snippets: &[(String, SearchSql)],
-    limit: usize,
+    limit: Option<usize>,
 ) -> Result<(Vec<Row>, Vec<RowSnippets>), QueryError> {
     let collection = condition.definition;
-    let (text, params) = search_select(condition, snippets, Some(limit))?;
+    let (text, params) = search_select(condition, snippets, limit)?;
     let mut statement = conn.prepare(&text).map_err(storage)?;
     let mut raw_rows = statement.query(rusqlite::params_from_iter(params.iter())).map_err(storage)?;
     let (mut rows, mut row_snippets) = (Vec::new(), Vec::new());
@@ -351,7 +480,7 @@ mod tests {
         let (_dir, db) = budget_db();
         let (user, order, extent) = (alice(), id_desc(), Extent::Limit(50));
         let read = db.ordered_read(&user, &notes(), None, &order, &extent).expect("read");
-        let parts = search_parts(&read, &notes(), &checked(&db, "many")).expect("parts").expect("a term");
+        let parts = search_parts(read.definition, &notes(), &checked(&db, "many"), Scope::All).expect("parts").expect("a term");
         let (end_ops, rows_ops) = db
             .with_reader(|conn| {
                 let (end, end_ops) = with_budget(conn, u64::MAX, |conn| search_end(conn, &read, &parts, 50));
