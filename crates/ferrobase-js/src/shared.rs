@@ -949,7 +949,14 @@ impl Place {
             Err(answer) => return answer,
         };
         let outside = Outside { database, pool, origin: call.origin.clone(), ends, claim };
-        serve_outside(scope, &outside, text).await
+        let answer = serve_outside(scope, &outside, text).await;
+        // This `Arc` of the pool can be the last one, and this future can run on the runtime of the watchdog's thread
+        // (an `after` run): the drop of the pool joins the threads of the pool, so it goes to a helper thread.
+        let Outside { pool, .. } = outside;
+        if Arc::strong_count(&pool) == 1 {
+            drop_later(&self.shared, pool);
+        }
+        answer
     }
 
     /// Serves one request of `__test` of the call `call`: in a build with the feature `test-support` the test server of

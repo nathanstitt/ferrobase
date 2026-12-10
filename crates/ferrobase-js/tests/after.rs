@@ -448,6 +448,35 @@ async fn a_run_whose_task_never_ran_is_lost_with_its_event() {
     settle(&server.pool).await;
 }
 
+/// Task 1 review, item 4: the last `Arc` of the pool can be the one that a request of an `after` run holds, on the
+/// runtime of the watchdog's thread; its drop (which joins the threads of the pool) must not run there. The `after` run
+/// writes an author, whose `before` hook needs a write runtime; the test holds both write runtimes, drops its own `Arc`
+/// of the pool, and then frees the runtimes. Mutation: no hand-over of that last `Arc` → the pool drops on
+/// `ferrobase-js-watchdog`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_last_drop_of_the_pool_is_not_on_the_watchdog_thread() {
+    let settings = PoolSettings { queue_wait: Duration::from_secs(3600), ..settings() };
+    let server = server_with(
+        SCHEMA,
+        "import { hooks, db } from 'ferrobase:server'
+hooks.after('notes/notes', 'create', async ({ record }) => { await db.create('notes/authors', { name: record.title }) })
+hooks.before('notes/authors', 'create', () => {})
+",
+        settings,
+        HookLimits::default(),
+    );
+    let held = [server.pool.lease().unwrap(), server.pool.lease().unwrap()];
+    let dropped_on = server.pool.drop_thread_for_tests();
+    server.write(&alice(), vec![insert_note("n1", "one", "alice")]).unwrap();
+    server.pool.wait_for_counts(|counts| counts.waiting_server_sessions == 1);
+    let Server { _dir: dir, db, pool, events: _events } = server;
+    drop(pool);
+    drop(held);
+    let thread = dropped_on.recv_timeout(HANG_GUARD).expect("the pool dropped in the guard time");
+    assert_ne!(thread, "ferrobase-js-watchdog");
+    drop((db, dir));
+}
+
 /// Races, item 6: the chain of `after_hook_depth` is exact also when a request branches at one depth. One commit has a
 /// note and an author; the `after` hook of each writes a note, so two chains of one request run at depth 1, and each goes
 /// on through notes to the depth limit (2). Each commit at the limit logs the chain of its own branch. Mutation: the

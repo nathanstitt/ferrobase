@@ -240,6 +240,9 @@ pub struct Pool {
     guard_limits: HookLimits,
     call_limit: Duration,
     database: Mutex<Option<Arc<Database>>>,
+    /// Gets the name of the thread of the drop of the pool (`drop_thread_for_tests`).
+    #[cfg(feature = "test-support")]
+    drop_thread: Mutex<Option<std::sync::mpsc::Sender<String>>>,
 }
 
 impl Pool {
@@ -342,6 +345,8 @@ impl Pool {
             guard_limits: settings.guard_limits,
             call_limit: settings.call_limit,
             database: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            drop_thread: Mutex::new(None),
         });
         // Set one time, here: a new `OnceLock` has no value.
         let _ = pool.shared.pool.set(Arc::downgrade(&pool));
@@ -519,6 +524,14 @@ impl Pool {
     #[cfg(feature = "test-support")]
     pub fn hold_requeue_for_tests(&self, on: bool) {
         self.shared.threads.set_hold_requeue(on);
+    }
+
+    /// The receiver of the name of the thread on which the pool drops.
+    #[cfg(feature = "test-support")]
+    pub fn drop_thread_for_tests(&self) -> std::sync::mpsc::Receiver<String> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        *self.drop_thread.lock().unwrap_or_else(PoisonError::into_inner) = Some(sender);
+        receiver
     }
 
     /// What the dispatcher of the `after` runs does for one run, and then the drop of the task before its first poll: the
@@ -737,6 +750,10 @@ impl Drop for Pool {
     /// the backlog are lost (spec 9.4), each with the `error` event `after_hook_lost`; the dispatcher ends, and with it
     /// each run that runs.
     fn drop(&mut self) {
+        #[cfg(feature = "test-support")]
+        if let Some(sender) = self.drop_thread.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            let _ = sender.send(std::thread::current().name().unwrap_or("").to_string());
+        }
         self.shared.stopped.store(true, Ordering::SeqCst);
         self.shared.watch.notify_one();
         let lost = self.shared.after.close();
