@@ -1437,18 +1437,20 @@ fn a_forged_template_of_db_sql_still_meets_the_authorizer() {
 #[test]
 fn an_endless_promise_chain_of_a_job_ends_at_a_limit() {
     const CHAIN: &str = "jobs.define('chain', () => { const again = () => Promise.resolve().then(again); again(); return 1 })\n";
-    let small = PoolSettings { turn_limit: Duration::from_millis(300), call_limit: Duration::from_millis(600), ..settings() };
+    // The first two cases are about the turn limit and the memory limit: the call limit (from the first attempt, with
+    // the load inside it) is long, so that a slow load does not let it come first (races round: 1 of 100 runs on Linux).
+    let small = PoolSettings { turn_limit: Duration::from_millis(300), ..settings() };
     let ended = server_with(CHAIN, small, options()).run("chain", "null");
     assert!(matches!(ended, Err(CallError::OutOfMemory | CallError::Timeout(TimeoutOf::Turn))), "{ended:?}");
     let big = PoolSettings {
         turn_limit: Duration::from_millis(300),
-        call_limit: Duration::from_millis(600),
         shared_call_memory_bytes: 256 * 1024 * 1024,
         shared_thread_memory_bytes: 1024 * 1024 * 1024,
         ..settings()
     };
     assert_eq!(server_with(CHAIN, big.clone(), options()).run("chain", "null"), Err(CallError::Timeout(TimeoutOf::Turn)));
-    let no_turn_limit = PoolSettings { turn_limit: Duration::from_secs(3600), ..big };
+    // The third case is about the call limit: no turn limit, and a call limit of 600 ms with code that never ends.
+    let no_turn_limit = PoolSettings { turn_limit: Duration::from_secs(3600), call_limit: Duration::from_millis(600), ..big };
     assert_eq!(server_with(CHAIN, no_turn_limit, options()).run("chain", "null"), Err(CallError::Timeout(TimeoutOf::Call)));
 }
 

@@ -145,7 +145,8 @@ fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(tables, ["_meta", "_tombstones", "_writes"], "{stderr}");
+    // The tables of the database itself (the open makes `_jobs` too, plan 2 Task 2), and none of a migration.
+    assert_eq!(tables, ["_jobs", "_meta", "_tombstones", "_writes"], "{stderr}");
 }
 
 #[test]
