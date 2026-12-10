@@ -27,7 +27,7 @@ import {
     shareKeyProbe,
 } from './key-subscriptions.ts'
 import { type Condition, toWire } from './wire.ts'
-import { createQueue, type QueueCore, type QueueEntry, type WriteQueue } from './queue.ts'
+import { answerKind, createQueue, isExpired, type QueueCore, type QueueEntry, type WriteQueue } from './queue.ts'
 import type { QueueStorage, StoredMutation } from './queue-storage.ts'
 
 /**
@@ -510,6 +510,8 @@ export function connect(options: ConnectOptions): Connection {
     let readyTime = 0
     // The number of the current socket: 1 for the first. A write with a queue goes out once on each socket (`sentOn`).
     let epoch = 0
+    // The write key retention of the `ready` of the current socket (s): the age rule of the queue reads it.
+    let readyRetention = 0
     // The offline write queue (sync 2c), when `options.queue` is given.
     const core: QueueCore | null =
         options.queue === undefined
@@ -751,8 +753,13 @@ export function connect(options: ConnectOptions): Connection {
         // The server closes the socket at a frame over its limit and would never answer this write: it
         // fails here, and is not sent again. Its `ready` can have a lower limit than an earlier one had.
         if (tooLarge(text)) {
+            const error = frameTooLarge('write')
+            if (write.entry !== null) {
+                refuseQueued(wireId, write, error.code, error.message)
+                return
+            }
             writes.delete(wireId)
-            write.reject(frameTooLarge('write'))
+            write.reject(error)
             return
         }
         const prepare = () => {
@@ -765,6 +772,47 @@ export function connect(options: ConnectOptions): Connection {
             return text
         }
         sendPaced({ prepare, write })
+    }
+
+    // Not an error for the app: the server did not run the write. It goes out again with its key, inside its wait limit;
+    // a socket that closes meanwhile sends it after its ready. The later writes wait behind it, so that the server gets
+    // the writes in the order of the app.
+    function holdForRate(write: PendingWrite) {
+        write.refusedForRate = true
+        write.retryDue = false
+        afterRateRetry(() => {
+            if (write.refusedForRate) {
+                write.retryDue = true
+                resendRefusedWrites()
+            }
+        })
+    }
+
+    // A write of the queue that the server refused, or that can never go out (its key is past the retention, its frame is
+    // over the limit): the entry leaves the queue with a refused write in the store (`onRefused`), and `answered` rejects.
+    // It is never sent again. The later writes go on.
+    function refuseQueued(wireId: string, write: PendingWrite, code: string, message: string) {
+        writes.delete(wireId)
+        unanswered.delete(wireId)
+        if (write.entry !== null) {
+            void core?.settle(write.entry, { code, message })
+        }
+        write.reject(new FerrobaseError(code, message))
+        core?.poke()
+        flushOutbox()
+    }
+
+    // On a ready socket: an entry that a connection sent before under a `ready` whose key the server no longer keeps
+    // cannot be sent again (the server would run it a second time: spec section 11). It ends as `unknown_outcome`. A
+    // write that this socket carries is not checked: its key is young.
+    function refuseExpired(retentionSeconds: number) {
+        for (const [wireId, write] of [...writes]) {
+            const sentUnder = write.entry?.sentUnder ?? null
+            if (!write.stored || write.seq !== null || write.sentOn === epoch || sentUnder === null || !isExpired(sentUnder, readyTime, retentionSeconds)) {
+                continue
+            }
+            refuseQueued(wireId, write, 'unknown_outcome', 'The server no longer keeps the key of this write; the write was sent before and may or may not be stored')
+        }
     }
 
     // The `write` frame of a queue entry, built from the stored text: every send has the same payload, so the server's
@@ -944,6 +992,8 @@ export function connect(options: ConnectOptions): Connection {
         if (core === null || !loaded || !isReady || marking === epoch) {
             return
         }
+        // Each pass checks the age, so that an entry that comes after the `ready` (loaded, adopted) is checked too.
+        refuseExpired(readyRetention)
         const batch: PendingWrite[] = []
         for (const write of writes.values()) {
             if (!unsent(write)) {
@@ -1322,10 +1372,13 @@ export function connect(options: ConnectOptions): Connection {
                 if (writes.get(wireId) !== pending.write) {
                     continue
                 }
+                const message = 'The server closed the connection because this write was larger than it takes in one frame; the write was not stored'
+                if (pending.write.entry !== null) {
+                    refuseQueued(wireId, pending.write, 'frame_too_large', message)
+                    return
+                }
                 writes.delete(wireId)
-                pending.write.reject(
-                    new FerrobaseError('frame_too_large', 'The server closed the connection because this write was larger than it takes in one frame; the write was not stored')
-                )
+                pending.write.reject(new FerrobaseError('frame_too_large', message))
             } else if ('sub' in pending) {
                 if (subByWireId.get(wireId) !== pending.sub) {
                     continue
@@ -1632,6 +1685,9 @@ export function connect(options: ConnectOptions): Connection {
                         }
                     }
                 } else {
+                    const { maxFrameBytes: frameLimit, writeKeyRetentionSeconds } = message.limits
+                    readyRetention = writeKeyRetentionSeconds
+                    core.limitsFromReady({ maxFrameBytes: frameLimit, writeKeyRetentionSeconds })
                     drain()
                 }
                 settleCarriedWrites()
@@ -1760,18 +1816,11 @@ export function connect(options: ConnectOptions): Connection {
                     } else {
                         settleWrites()
                     }
-                } else if (message.error.code === 'rate_limited') {
-                    // Not an error for the app: the server did not run the write. It goes out again with its
-                    // key, inside its wait limit; a socket that closes meanwhile sends it after its ready.
-                    // The later writes wait behind it, so that the server gets the writes in the order of the app.
-                    write.refusedForRate = true
-                    write.retryDue = false
-                    afterRateRetry(() => {
-                        if (write.refusedForRate) {
-                            write.retryDue = true
-                            resendRefusedWrites()
-                        }
-                    })
+                } else if (write.entry !== null && answerKind(message.error.code) === 'refusal') {
+                    refuseQueued(message.id, write, message.error.code, message.error.message)
+                } else if (message.error.code === 'rate_limited' || write.entry !== null) {
+                    // A transient code of a queued write takes this branch too (Task 13 gives it its own delays).
+                    holdForRate(write)
                 } else {
                     writes.delete(message.id)
                     write.reject(new FerrobaseError(message.error.code, message.error.message))
@@ -1899,6 +1948,17 @@ export function connect(options: ConnectOptions): Connection {
             return
         }
         const write = message.id === undefined ? undefined : writes.get(message.id)
+        if (write && message.id !== undefined && write.entry !== null) {
+            // An error frame of a queued write is decided by the rule of a failed `writeResult`.
+            if (answerKind(message.code) === 'refusal') {
+                refuseQueued(message.id, write, message.code, message.message)
+            } else {
+                unanswered.delete(message.id)
+                holdForRate(write)
+                resendRefusedWrites()
+            }
+            return
+        }
         if (write && message.id !== undefined) {
             writes.delete(message.id)
             unanswered.delete(message.id)
