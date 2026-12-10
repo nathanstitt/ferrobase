@@ -904,6 +904,42 @@ async fn a_hook_runs_only_for_the_collection_of_its_own_package() {
     }
 }
 
+/// `serve` gives each commit to the sync hub and to the `after` listener of the pool (plan 2, Task 1): a client write
+/// runs the `after` hook of the app, and the client's subscription gets the row that the hook wrote.
+#[tokio::test]
+async fn a_write_through_the_websocket_runs_the_after_hook_of_the_app() {
+    let app = example_copy();
+    std::fs::write(
+        app.path().join("server/index.ts"),
+        "import { db, hooks } from 'ferrobase:server'
+hooks.after('notes/notes', 'create', async ({ record }) => {
+    await db.create('notes/authors', { name: `after:${record.title}`, user: record.owner })
+})
+",
+    )
+    .unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let server = start_app(app.path(), data.path());
+    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+    alice.send(json!({"t": "sub", "id": "s1", "collection": "notes/authors", "where": null})).await;
+    let snapshot = loop {
+        let message = alice.next().await;
+        if message["t"] == "snapshot" {
+            break message;
+        }
+    };
+    assert_eq!(snapshot["rows"], json!([]), "{snapshot}");
+    let row = json!({"id": test_id("n1"), "title": "hello", "private": false, "owner": test_id("alice")});
+    let ok = alice.write("w1", json!([{"op": "insert", "collection": "notes/notes", "row": row}])).await;
+    assert_eq!(ok["ok"], true, "{ok}");
+    loop {
+        let message = alice.next().await;
+        if message.to_string().contains("after:hello") {
+            break;
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_second_server_on_the_same_data_directory_refuses_to_start() {
     let (first, data) = start();

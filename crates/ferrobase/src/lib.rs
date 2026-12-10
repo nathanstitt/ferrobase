@@ -25,7 +25,7 @@ use anyhow::{Context, bail};
 use app::App;
 use dev_users::DevUser;
 use ferrobase_build::{BuildOptions, SourceMaps};
-use ferrobase_data::{Database, Durability, Options, Schema};
+use ferrobase_data::{Commit, Database, Durability, Options, Schema};
 use ferrobase_js::{Bundle, Pool, PoolSettings};
 use ferrobase_migrate::{PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, up};
 use ferrobase_sync::{
@@ -484,8 +484,13 @@ async fn start(
         ..Limits::default()
     };
     let hub = Hub::with_config(HubConfig { limits, allowed_origins: sync.allowed_origins, write_key_retention: retention.write_keys });
+    // Each commit goes to the hub first, then to the `after` listener of the pool. Neither waits (spec 9.4).
+    let (to_hub, after) = (hub.on_commit(), pool.after_listener());
     let options = Options {
-        on_commit: hub.on_commit(),
+        on_commit: Box::new(move |commit: Arc<Commit>| {
+            to_hub(commit.clone());
+            after(commit);
+        }),
         tombstone_retention: retention.tombstones,
         write_key_retention: retention.write_keys,
         durability: Durability::Normal,

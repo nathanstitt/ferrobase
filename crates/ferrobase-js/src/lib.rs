@@ -21,6 +21,7 @@
 //! later by itself and frees its runtime. A call in an endless native loop holds one core and its memory until the
 //! process ends. Only a patch of the engine or a runtime in a separate process closes the class; the owner decides.
 
+mod after;
 mod call;
 mod engine;
 mod error;

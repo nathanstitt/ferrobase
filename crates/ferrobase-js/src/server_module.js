@@ -27,6 +27,7 @@ delete globalThis.__ferrobaseNative
 // The captured intrinsics.
 const ReflectApply = Reflect.apply
 const ReflectDefineProperty = Reflect.defineProperty
+const ReflectDeleteProperty = Reflect.deleteProperty
 const ReflectGetOwnPropertyDescriptor = Reflect.getOwnPropertyDescriptor
 const ReflectGetPrototypeOf = Reflect.getPrototypeOf
 const ObjectFreeze = Object.freeze
@@ -335,6 +336,16 @@ function recordValue(name, record) {
     return out
 }
 
+/**
+ * The record or the `set` of a write, and the record of a check: as `recordValue`, with no `_version`. A record that
+ * the database returned has `_version`, and a write ignores it (spec 6.2), so such a record can be written back.
+ */
+function writeValue(name, record) {
+    const out = recordValue(name, record)
+    ReflectDeleteProperty(out, '_version')
+    return out
+}
+
 function collectionArg(name, collection) {
     if (typeof collection !== 'string') throw typeError(name, 'the collection must be a string')
     return collection
@@ -397,11 +408,11 @@ function findOptions(name, collection, options) {
 function opValue(name, item) {
     if (item === null || typeof item !== 'object') throw typeError(name, 'each item must be an object')
     if (item.create !== undefined) {
-        const record = recordValue(name, item.record)
+        const record = writeValue(name, item.record)
         if (record.id === undefined) defineValue(record, 'id', native.newId())
         return { create: collectionArg(name, item.create), record }
     }
-    if (item.update !== undefined) return { update: collectionArg(name, item.update), id: idArg(name, item.id), set: recordValue(name, item.set) }
+    if (item.update !== undefined) return { update: collectionArg(name, item.update), id: idArg(name, item.id), set: writeValue(name, item.set) }
     if (item.delete !== undefined) return { delete: collectionArg(name, item.delete), id: idArg(name, item.id) }
     throw typeError(name, 'an item has create, update or delete')
 }
@@ -484,13 +495,13 @@ function makeView(view, as, prefix) {
         async create(collection, record) {
             checkScope(name('create'), view)
             collectionArg(name('create'), collection)
-            const row = recordValue(name('create'), record)
+            const row = writeValue(name('create'), record)
             if (row.id === undefined) defineValue(row, 'id', native.newId())
             return (await write('create', [{ create: collection, record: row }]))[0]
         },
         async update(collection, target, set) {
             checkScope(name('update'), view)
-            const op = { update: collectionArg(name('update'), collection), id: idArg(name('update'), target), set: recordValue(name('update'), set) }
+            const op = { update: collectionArg(name('update'), collection), id: idArg(name('update'), target), set: writeValue(name('update'), set) }
             return (await write('update', [op]))[0]
         },
         async delete(collection, target) {
@@ -573,8 +584,8 @@ function check(name, user, operation, collection, record, set) {
         user: checked,
         operation,
         collection: collectionArg(name, collection),
-        record: recordValue(name, record),
-        set: set === undefined || set === null ? null : recordValue(name, set),
+        record: writeValue(name, record),
+        set: set === undefined || set === null ? null : writeValue(name, set),
     }
     return ask(message)
 }

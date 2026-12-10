@@ -148,17 +148,20 @@ fn server(body: &str) -> Server {
     server_with(body, settings(), options())
 }
 
+/// The server with the pool `settings` and the database `options`; the commits of the database go to the `after`
+/// listener of the pool.
 fn server_with(body: &str, settings: PoolSettings, options: Options) -> Server {
     events::start();
-    let dir = tempfile::tempdir().unwrap();
-    let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
-    let ddl = data_support::ddl(&schema());
-    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
-    let db = Arc::new(db);
     let pool = match Pool::start(bundle(&format!("{PRELUDE}{body}")), Arc::new(schema()), settings) {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
+    let dir = tempfile::tempdir().unwrap();
+    let options = Options { on_commit: Box::new(pool.after_listener()), ..options };
+    let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
+    let ddl = data_support::ddl(&schema());
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    let db = Arc::new(db);
     pool.attach(db.clone());
     Server { _dir: dir, db, pool }
 }
@@ -364,6 +367,31 @@ fn can_and_authorize_agree_with_db_as_user() {
     );
 }
 
+/// Spec 6.2: a record that the database returned has `_version`, and a write ignores it. Mutation: `_version` kept in
+/// the record of a write → each write gives `invalid_row` (the field `_version` does not exist).
+#[test]
+fn a_write_of_a_record_that_the_database_returned_ignores_its_version() {
+    let n1 = test_id("n1");
+    let server = server(&format!(
+        "jobs.define('again', async ({{ payload }}) => {{
+    const note = await db.get('notes/notes', '{n1}')
+    const out = [typeof note._version]
+    const {{ id, ...rest }} = note
+    out.push((await db.update('notes/notes', id, {{ ...rest, title: 'changed' }})).title)
+    const copy = await db.create('notes/notes', {{ ...note, id: newId(), title: 'copy' }})
+    out.push(copy.title, copy._version)
+    out.push(String(await can(payload.user, 'create', 'notes/notes', {{ ...note, id: newId() }})))
+    await db.batch([{{ update: 'notes/notes', id, set: {{ ...rest, title: 'batch' }} }}])
+    out.push((await db.get('notes/notes', id)).title)
+    return out
+}})
+"
+    ));
+    server.seed(vec![insert(note("n1", "alice", false, "x"))]);
+    let result = server.run("again", &format!("{{\"user\":{}}}", user_json(&alice())));
+    assert_eq!(result.map(|text| json(&text)), Ok(serde_json::json!(["number", "changed", "copy", 1, "true", "batch"])));
+}
+
 #[test]
 fn sql_takes_only_a_template_and_binds_each_value() {
     let server = server(
@@ -451,14 +479,16 @@ jobs.define('commit', () => db.transaction(async (tx) => {{
     drop(held);
 }
 
-// The base of plan 2 (decision D1): a bundle with an `after` hook and a job loads, the `after` hook does not run (part
-// 3a has no outbox), and `jobs.enqueue` in a call throws `unavailable_here`.
+// The base of plan 2 (decision D1), as plan 2's Task 1 left it: a bundle with an `after` hook and a job loads, the
+// `after` hook runs after the commit of a client write (Task 1), and `jobs.enqueue` in a call throws
+// `unavailable_here` (until Task 2).
 #[test]
-fn the_base_of_plan_2_an_after_hook_loads_and_does_not_run_and_enqueue_is_unavailable() {
-    let (a1, a2, owner) = (test_id("a1"), test_id("a2"), test_id("alice"));
+fn the_base_of_plan_2_an_after_hook_runs_and_enqueue_is_unavailable() {
+    let (a1, a2, a3, owner) = (test_id("a1"), test_id("a2"), test_id("a3"), test_id("alice"));
     let server = server(&format!(
-        "hooks.after('notes/notes', 'create', async ({{ db }}) => {{
-    await db.create('notes/notes', {{ id: '{a1}', owner: '{owner}', private: false, title: 'after' }})
+        "hooks.after('notes/notes', 'create', async ({{ record, db }}) => {{
+    const ids = {{ job: '{a1}', x: '{a3}' }}
+    if (ids[record.title]) await db.create('notes/notes', {{ id: ids[record.title], owner: '{owner}', private: false, title: 'after:' + record.title }})
 }})
 jobs.define('enqueue', async () => {{
     await db.create('notes/notes', {{ id: '{a2}', owner: '{owner}', private: false, title: 'job' }})
@@ -467,9 +497,19 @@ jobs.define('enqueue', async () => {{
 "
     ));
     assert_eq!(server.run("enqueue", "null"), Ok("\"unavailable_here\"".to_string()));
+    // The write of the job fires the `after` hook: its run writes a1.
+    settle(&server.pool);
+    assert_eq!((server.title("a2"), server.title("a1")), (Some(text("job")), Some(text("after:job"))));
+    // A client write fires it too: its run writes a3.
     server.write(&alice(), vec![insert(note("n1", "alice", false, "x"))]).unwrap();
-    assert_eq!((server.title("a2"), server.title("n1")), (Some(text("job")), Some(text("x"))));
-    assert_eq!(server.title("a1"), None, "an after hook ran");
+    settle(&server.pool);
+    assert_eq!((server.title("n1"), server.title("a3")), (Some(text("x")), Some(text("after:x"))));
+}
+
+/// Waits for `Pool::settled()`; a wait past `HANG_GUARD` fails the test with the counts of the pool.
+fn settle(pool: &Arc<Pool>) {
+    let settled = tokio_runtime().block_on(async { tokio::time::timeout(support::HANG_GUARD, pool.settled()).await });
+    assert!(settled.is_ok(), "the after runs did not settle in {:?}; counts {:?}", support::HANG_GUARD, pool.counts());
 }
 
 #[test]

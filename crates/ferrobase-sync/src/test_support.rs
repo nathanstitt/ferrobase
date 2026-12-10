@@ -13,8 +13,8 @@ use std::{
 /// A fixed ULID for a short name: the id of a row or a user in a test.
 pub use ferrobase_data::test_id;
 use ferrobase_data::{
-    Clock, CollectionName, Database, ExpandLimits, Expr, Extent, Group, Op, Options, OrderTerm, PackageName, QueryError, Scalar, Schema,
-    ServerCode, SystemClock, User, WriteError, condition_from_str,
+    Clock, CollectionName, Commit, Database, ExpandLimits, Expr, Extent, Group, Op, Options, OrderTerm, PackageName, QueryError, Scalar,
+    Schema, ServerCode, SystemClock, User, WriteError, condition_from_str,
 };
 use ferrobase_js::{Bundle, Pool, PoolSettings};
 use ferrobase_migrate::{create_statements, run_statements};
@@ -749,7 +749,8 @@ pub async fn start_with_server_code(schema_json: &str, code: Arc<dyn ServerCode>
 }
 
 /// Like `start`, with a pool of server code: `bundle` is the text of the ES module (`server/index.js`) and `settings`
-/// the settings of the pool. The pool is attached to the database and is the server code of the hub.
+/// the settings of the pool. The pool is attached to the database and is the server code of the hub. The commits of
+/// the database go to the hub, then to the `after` listener of the pool, as `serve` gives them.
 ///
 /// # Panics
 ///
@@ -761,7 +762,9 @@ pub async fn start_with_pool(schema_json: &str, bundle: &str, settings: PoolSett
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
-    let server = start(schema_json).await;
+    let retention = ferrobase_data::DEFAULT_WRITE_KEY_RETENTION;
+    let server =
+        start_with_options(schema_json, Hub::new(), TEST_SCHEMA_VERSION, retention, Arc::new(SystemClock), None, Some(&pool)).await;
     pool.attach(server.database.clone());
     server.hub.attach_server_code(pool.clone());
     (server.with_code(pool.clone()), pool)
@@ -793,7 +796,7 @@ pub async fn start_with_sub_queries(schema_json: &str, sub_queries: usize) -> Te
 /// Like `start`, with a hub of this configuration. The database keeps write keys for `config.write_key_retention`.
 pub async fn start_with_config(schema_json: &str, config: HubConfig) -> TestServer {
     let retention = config.write_key_retention;
-    start_with_options(schema_json, Hub::with_config(config), TEST_SCHEMA_VERSION, retention, Arc::new(SystemClock), None).await
+    start_with_options(schema_json, Hub::with_config(config), TEST_SCHEMA_VERSION, retention, Arc::new(SystemClock), None, None).await
 }
 
 /// Like `start`, with a hub whose dirty aggregates run again `interval` after their last query
@@ -814,12 +817,12 @@ pub async fn start_with_back_relation_rows(schema_json: &str, cap: usize) -> Tes
 /// test of the trim. [`TestServer::restart`] opens the database again with the same settings.
 pub async fn start_with_clock(schema_json: &str, clock: TestClock, tombstone_retention: Duration) -> TestServer {
     let retention = ferrobase_data::DEFAULT_WRITE_KEY_RETENTION;
-    start_with_options(schema_json, Hub::new(), TEST_SCHEMA_VERSION, retention, Arc::new(clock), Some(tombstone_retention)).await
+    start_with_options(schema_json, Hub::new(), TEST_SCHEMA_VERSION, retention, Arc::new(clock), Some(tombstone_retention), None).await
 }
 
 async fn start_with_hub(schema_json: &str, hub: Arc<Hub>, schema_version: &str) -> TestServer {
     let retention = ferrobase_data::DEFAULT_WRITE_KEY_RETENTION;
-    start_with_options(schema_json, hub, schema_version, retention, Arc::new(SystemClock), None).await
+    start_with_options(schema_json, hub, schema_version, retention, Arc::new(SystemClock), None, None).await
 }
 
 /// The server's schema: `schema_json` as the package `notes`, merged with the core schema.
@@ -847,6 +850,18 @@ async fn listen(hub: &Arc<Hub>) -> (u16, Listening) {
     (port, Listening(tokio::spawn(axum::serve(crate::server::listener(listener), router(hub.clone())).into_future())))
 }
 
+/// The listener of the commits: the hub's first, then the `after` listener of `pool` when there is one (as `serve`).
+fn on_commit(hub: &Hub, pool: Option<&Arc<Pool>>) -> Box<dyn Fn(Arc<Commit>) + Send> {
+    let to_hub = hub.on_commit();
+    match pool.map(Pool::after_listener) {
+        Some(after) => Box::new(move |commit: Arc<Commit>| {
+            to_hub(commit.clone());
+            after(commit);
+        }),
+        None => to_hub,
+    }
+}
+
 async fn start_with_options(
     schema_json: &str,
     hub: Arc<Hub>,
@@ -854,13 +869,14 @@ async fn start_with_options(
     write_key_retention: Duration,
     clock: Arc<dyn Clock>,
     tombstone_retention: Option<Duration>,
+    pool: Option<&Arc<Pool>>,
 ) -> TestServer {
     let dir = tempfile::tempdir().unwrap();
     let tombstone_retention = tombstone_retention.unwrap_or(ferrobase_data::DEFAULT_TOMBSTONE_RETENTION);
     // The commits do not wait for the disk: a test that races its writer against the change feed (dependent_stress.rs)
     // needs the commit rate of the code, not of the machine's disk (an ARM runner's disk gave it about 1 in 20 of it).
     let options = Options {
-        on_commit: hub.on_commit(),
+        on_commit: on_commit(&hub, pool),
         write_key_retention,
         tombstone_retention,
         clock: clock.clone(),

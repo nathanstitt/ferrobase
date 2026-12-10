@@ -261,6 +261,36 @@ async fn a_batch_with_no_hooked_collection_takes_no_runtime() {
     drop(held);
 }
 
+/// `start_with_pool` gives the commits to the hub and to the `after` listener of the pool (plan 2, Task 1): a client
+/// write runs its `after` hook, and the subscription of the client gets the row that the hook wrote.
+#[tokio::test]
+async fn a_client_write_runs_its_after_hook_and_the_hub_gets_the_commit_of_the_hook() {
+    let bundle = "import { hooks, db } from 'ferrobase:server'
+hooks.after('notes/notes', 'create', async ({ record }) => {
+    await db.create('notes/authors', { name: `after:${record.title}` })
+})
+";
+    let (server, pool) = start_with_pool(SCHEMA, bundle, settings(1)).await;
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    alice.send(json!({"t": "sub", "id": "s1", "collection": "notes/authors", "where": null})).await;
+    let snapshot = loop {
+        let message = alice.next().await;
+        if message["t"] == "snapshot" {
+            break message;
+        }
+    };
+    assert_eq!(snapshot["rows"], json!([]), "{snapshot}");
+    let written = alice.write("w1", insert("n1", "hi", "alice")).await;
+    assert_eq!(written["ok"], true, "{written}");
+    tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, pool.settled()).await.expect("the after runs settle");
+    loop {
+        let message = alice.next().await;
+        if message.to_string().contains("after:hi") {
+            break;
+        }
+    }
+}
+
 // A test that starts many servers (the property tests of Task 15 start one for each case) must get back the files and
 // threads of each: a dropped server stops its listener, and with it the hub's hold on the pool and the database.
 #[tokio::test]

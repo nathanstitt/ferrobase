@@ -9,10 +9,11 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use ferrobase_data::{
-    Authority, Busy, Database, DbError, HookCall, HookInput, HookKind, HookLimits, HookReply, HookSession, HookTable, HookTimer, Limit, Op,
-    Operation, Origin, Row, Schema, ServerCode, SystemTimer, TxReply, TxRequest, TxServer, User, WriteError, write_error,
+    Authority, Busy, Commit, Database, DbError, HookCall, HookInput, HookKind, HookLimits, HookReply, HookSession, HookTable, HookTimer,
+    Limit, Op, Operation, Origin, Row, Schema, ServerCode, SystemTimer, TxReply, TxRequest, TxServer, User, WriteError, write_error,
 };
 
+use crate::after::{self, Backlog};
 use crate::lease::{Lease, NoRuntime};
 use crate::queue::{Changes, Grant, Kind, Queue};
 use crate::shared::{self, ThreadStart, Threads};
@@ -209,6 +210,8 @@ pub(crate) struct Shared {
     /// The pool, for the primitives of the calls on the shared threads (the server sessions, the guards and the
     /// database). Weak: a call does not keep the pool alive.
     pub(crate) pool: OnceLock<Weak<Pool>>,
+    /// The `after` runs that wait or run.
+    pub(crate) after: Backlog,
 }
 
 impl Shared {
@@ -330,6 +333,7 @@ impl Pool {
             watch,
             stopped: AtomicBool::new(false),
             pool: OnceLock::new(),
+            after: Backlog::new(settings.after_backlog, settings.call_limit),
         });
         watchdog::spawn(&shared).map_err(PoolError::Spawn)?;
         let pool = Arc::new(Pool {
@@ -342,6 +346,25 @@ impl Pool {
         // Set one time, here: a new `OnceLock` has no value.
         let _ = pool.shared.pool.set(Arc::downgrade(&pool));
         Ok(pool)
+    }
+
+    /// The listener for `Options::on_commit`. It puts the runs of a commit in the backlog and returns; it never waits.
+    /// For each change of the commit that a record write made (or a foreign-key action of one), and each `after` hook
+    /// of its collection and operation, one run. A commit at or above the hook depth limit (`guard_limits.depth`)
+    /// makes no run and logs `after_hook_depth`; a run beyond `after_backlog` is dropped and logs `after_hook_dropped`.
+    /// The listener holds no `Arc` of the pool: after the drop of the pool it does nothing.
+    pub fn after_listener(self: &Arc<Self>) -> impl Fn(Arc<Commit>) + Send + 'static {
+        let (shared, registrations, depth) = (self.shared.clone(), self.registrations.clone(), self.guard_limits.depth);
+        move |commit: Arc<Commit>| {
+            tracing::dispatcher::with_default(&shared.dispatch, || {
+                after::listen(&shared, &registrations.hooks, depth, &commit);
+            });
+        }
+    }
+
+    /// Resolves when no `after` run is queued or running.
+    pub fn settled(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.shared.after.settled()
     }
 
     /// Waits for a place of `class` on a shared thread. `None` when the pool ends. With no shared thread (the setting
@@ -638,6 +661,7 @@ impl Pool {
     pub fn counts(&self) -> PoolCounts {
         let queue = self.shared.queue.counts();
         let threads = self.shared.threads.counts();
+        let (after_running, after_queued) = self.shared.after.counts();
         PoolCounts {
             free_write: queue.free,
             waiting_sessions: queue.waiting,
@@ -648,7 +672,8 @@ impl Pool {
             write_recreations: queue.recreations,
             shared_recreations: threads.recreations,
             abandoned: threads.abandoned,
-            ..PoolCounts::default()
+            after_running,
+            after_queued,
         }
     }
 
@@ -693,10 +718,14 @@ impl Pool {
 
 impl Drop for Pool {
     /// Drops each thread of the pool: the stop flag of a thread stops a call that runs before the join. A lease that
-    /// still exists keeps its place in the queue until its own drop, and its calls fail.
+    /// still exists keeps its place in the queue until its own drop, and its calls fail. The `after` runs that wait in
+    /// the backlog are lost (spec 9.4), each with the `error` event `after_hook_lost`; the dispatcher ends, and with it
+    /// each run that runs.
     fn drop(&mut self) {
         self.shared.stopped.store(true, Ordering::SeqCst);
         self.shared.watch.notify_one();
+        let lost = self.shared.after.close();
+        tracing::dispatcher::with_default(&self.shared.dispatch, || after::log_lost_at_stop(&lost));
         let write = self.shared.queue.close();
         let shared = self.shared.threads.close();
         drop(write);
