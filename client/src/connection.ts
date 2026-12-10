@@ -335,10 +335,11 @@ export const RATE_RETRY_MS = 1000
 // client has for `storage`. The answer after the last one goes to the app.
 const BUSY_RETRY_ATTEMPTS = STORAGE_RETRY_ATTEMPTS
 
-// The refusals of a write that the server does not keep with the write key, and that may pass on a later send (spec
-// section 14.2 of the JS runtime): the write goes again with its key after a wait that doubles each time,
-// BUSY_RETRY_ATTEMPTS times at most in a row. `rate_limited` goes again with no such bound.
-const RESENT_WRITE_CODES: ReadonlySet<string> = new Set(['server_busy', 'hook_timeout', 'server_error'])
+// The refusals of a write that the server does not keep with the write key, and that load can clear (spec section 14.2
+// of the JS runtime): the write goes again with its key after a wait that doubles each time, BUSY_RETRY_ATTEMPTS times
+// at most in a row. `rate_limited` goes again with no such bound. `server_error` is not sent again: a hook that throws
+// throws again, and retries would only delay the app's error.
+const RESENT_WRITE_CODES: ReadonlySet<string> = new Set(['server_busy', 'hook_timeout'])
 
 // The client's copy of the server's message bucket, from `ready.limits`, with the margin of RATE_MARGIN.
 interface SendBucket {

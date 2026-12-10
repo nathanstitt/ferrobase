@@ -258,9 +258,10 @@ export type ServerMessage =
  * times at most in a row, and then the app gets the error.
  * `rejected`: server code refused the write (`reject(code, message, { field })`): `reason` is the app's code, the
  * message is the app's, and `field` names the field at fault when there is one. The write key keeps the answer.
- * `server_error`: server code failed (a throw, the memory limit); the message is fixed text. `hook_timeout`: a hook
- * of the write ran past its limit. The server does not keep either with the write key: the client sends the write
- * again with its key, as for `server_busy`.
+ * `hook_timeout`: a hook of the write ran past its limit. The server does not keep it with the write key: the client
+ * sends the write again with its key, as for `server_busy`. `server_error`: server code failed (a throw, the memory
+ * limit); the message is fixed text. The server does not keep it either, but the client does not send the write again
+ * (a hook that throws throws again): the app gets the error.
  */
 export type ServerErrorCode =
     | 'invalid_message'

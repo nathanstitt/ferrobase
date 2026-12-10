@@ -383,7 +383,20 @@ describe('a write that waits for the reconnect, on a fake socket', () => {
         await rejection
     })
 
-    for (const code of ['server_busy', 'hook_timeout', 'server_error']) {
+    it('a write refused with server_error is not sent again: a hook that throws throws again, and the app gets the error at once', async () => {
+        const { connection, at } = openFake()
+        at(0).fireOpen()
+        at(0).receive(ready())
+        const pending = connection.write(insert('n1'))
+        const rejection = expect(pending).rejects.toSatisfy(failure('server_error'))
+        const [first] = writeFrames(at(0))
+        at(0).receive({ t: 'writeResult', id: first?.id, ok: false, error: { code: 'server_error', message: 'the server could not do this write' } })
+        await rejection
+        vi.advanceTimersByTime(10 * RATE_RETRY_MS)
+        expect(writeFrames(at(0))).toHaveLength(1)
+    })
+
+    for (const code of ['server_busy', 'hook_timeout']) {
         it(`a write refused with ${code} (not stored with its key) is sent again with the same key, and resolves`, async () => {
             const { connection, at } = openFake()
             at(0).fireOpen()
