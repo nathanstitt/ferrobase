@@ -102,6 +102,18 @@ Run 4, both platforms `ok`. Each is a step of `e2e-native/ota-spike.sh` with its
 | Effect | The fingerprints of the fixture changed (iOS `d9ce1cfe…` → `a988eb09…`, Android `1698b50a…` → `a9633b16…`): the device binaries in `e2e-native/bin` are stale; `e2e-native/build-binaries.sh ios` and `android` build them again |
 | Date, who | 2026-12-10, the implementer agent of Tasks 7 and 8 |
 
+## N5: the bytecode of the fixture on Linux and on macOS — byte-equal on macOS arm64 and Linux x86_64; three CI targets: after the push
+
+| | |
+|---|---|
+| Fact | The Hermes bytecode build of `e2e-native/fixture` (with the fingerprint of N4) is byte-equal on the server's machine and on the Mac that built the binary |
+| Command | The CI step `fixture-numbers` as it is in `.github/workflows/ci.yml`: `cargo test --release -p ferrobase --test fixture_numbers -- --ignored --nocapture` (test `the_fixture_prints_its_bytecode_hashes`), on the Mac and on the Linux machine (`buri-run`); then the lines of the job `fixture-id-agree` on the two `fixture-ids.txt` files (with 2 files, not 3) |
+| Linux (x86_64) | `fixtureBundleId ios 67dd03211e570d868167`, `fixtureHbcSha256 ios 97d12091d8425fc7821df6c1cb4ed5dc8978604aaca989c037ea42c2e1dcc61e`, `fixtureFilesSha256 ios 7057d01e4e34cb16185a4e2ed85d27d1668a9acccc2633bbdb2afeb89e1d9a58`; `fixtureBundleId android 76965d919dd3ec102065`, `fixtureHbcSha256 android 2904514f6190aab5743a6d00ece0db98f2ed4a3903fbb2ddc722517019b741c5`, `fixtureFilesSha256 android 068ea3f08edc6bb37c16dc2e0d1a1fe65b47da7f3462121e1f0dc2a23f4a3b2d` |
+| macOS (arm64) | The same six values. The comparison printed `the fixture bytecode is byte-equal on the three targets` (for the two hosts) |
+| Three CI targets | After the push: the job `fixture-id-agree` fails when a `fixtureBundleId` differs, and prints whether the `fixtureHbcSha256` lines are equal. The owner adds the line of the first CI run here |
+| If CI shows other bytecode | Each phone then downloads the bundle one time after an install (spec section 5). No design change; the owner accepts that or asks for the cause |
+| Date, who | 2026-12-10, the implementer agent of Tasks 7 and 8 |
+
 ## Concerns
 
 - iOS: an in-session reload with `react-native-worklets` 0.13.x can crash the app (N3). Fixed in the fixture by 0.14.1; an app with OTA updates needs 0.14 or later (plan Task 16 warning `worklets_reload_crash`, Task 21 README).

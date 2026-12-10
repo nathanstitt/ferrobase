@@ -262,13 +262,17 @@ jobs:
                   path: native-ids.txt
             # The runtime fingerprint of the native e2e fixture for iOS and Android (fact N4 of the OTA spec), and the
             # input lines of each: the job fixture-id-agree fails when a fingerprint differs between the targets, and
-            # the fixtureInput line that differs names the cause.
+            # the fixtureInput line that differs names the cause. Then the Hermes bytecode build of the fixture with
+            # that fingerprint (fact N5): the bundle id, the SHA-256 of bundle.hbc, and the SHA-256 of the file list of
+            # native.json, for each platform.
             - name: fixture-numbers
               run: |
                   set -o pipefail
                   cargo test --release -p ferrobase --test fixture_numbers -- --ignored --nocapture | tee fixture-numbers.txt
-                  grep -E '^(fixtureFingerprint|fixtureInput) ' fixture-numbers.txt > fixture-ids.txt
-                  test "$(grep -c '^fixtureFingerprint ' fixture-ids.txt)" = 2
+                  grep -E '^(fixtureFingerprint|fixtureInput|fixtureBundleId|fixtureHbcSha256|fixtureFilesSha256) ' fixture-numbers.txt > fixture-ids.txt
+                  for key in fixtureFingerprint fixtureBundleId fixtureHbcSha256 fixtureFilesSha256; do
+                      test "$(grep -c "^$key " fixture-ids.txt)" = 2
+                  done
             - uses: actions/upload-artifact@v4
               with:
                   name: fixture-ids-${{ matrix.os }}
@@ -452,7 +456,9 @@ jobs:
                   fi
     fixture-id-agree:
         # The runtime fingerprint of the native e2e fixture is equal on every target (fact N4): a server on Linux
-        # computes the fingerprint that a binary built on a Mac has.
+        # computes the fingerprint that a binary built on a Mac has. The bundle id of its bytecode build is equal too.
+        # The bytecode can differ between hosts (fact N5): this job prints whether it is byte-equal, and does not fail
+        # on it (then each phone downloads the bundle one time after an install).
         needs: build-numbers
         runs-on: ubuntu-24.04
         steps:
@@ -463,6 +469,15 @@ jobs:
             - name: Compare the fixture fingerprints
               run: |
                   for f in ids/*/fixture-ids.txt; do echo "$f:"; cat "$f"; done
-                  test "$(ls ids/*/fixture-ids.txt | wc -l)" = 3
-                  test "$(grep -h '^fixtureFingerprint ' ids/*/fixture-ids.txt | sort -u | wc -l)" = 2
+                  set -- ids/*/fixture-ids.txt
+                  test "$#" -eq 3
+                  # -eq: the wc of macOS writes spaces before the number (the same lines run on a Mac).
+                  test "$(grep -h '^fixtureFingerprint ' ids/*/fixture-ids.txt | sort -u | wc -l)" -eq 2
                   echo "the fingerprints of the native fixture are equal on the three targets"
+                  test "$(grep -h '^fixtureBundleId ' ids/*/fixture-ids.txt | sort -u | wc -l)" -eq 2
+                  echo "the bundle ids of the native fixture are equal on the three targets"
+                  if [ "$(grep -h '^fixtureHbcSha256 ' ids/*/fixture-ids.txt | sort -u | wc -l)" -eq 2 ]; then
+                      echo "the fixture bytecode is byte-equal on the three targets"
+                  else
+                      echo "the fixture bytecode is not byte-equal on the three targets"
+                  fi
