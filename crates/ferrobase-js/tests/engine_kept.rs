@@ -241,14 +241,17 @@ fn a_call_whose_job_threw_does_not_keep_its_runtime() {
 fn a_load_that_fails_after_a_request_leaves_no_value() {
     const NAME: &str = "a_load_that_fails_after_a_request_leaves_no_value";
     if in_child_of(KEPT_CASE, NAME) {
-        let body =
-            code("if (__test.loads() === 2) { __test.wait('at the load'); throw new Error('second load') }\njobs.define('j', () => 'j')\n");
+        // The mark goes out at once; the request `wait:` is never sent (its call ends at the load, spec 7.3), but its
+        // resolve and reject functions are in the state of the runtime.
+        let body = code(
+            "if (__test.loads() === 2) { __test.mark('before the request'); __test.wait('at the load'); throw new Error('second load') }\njobs.define('j', () => 'j')\n",
+        );
         let timer = TestTimer::new();
         let thread = start(&body, shared(), timer.clone());
         let mut driver = Driver::new(timer);
         driver.begin(&thread, 1, job(0));
         driver.started(1);
-        if driver.request(1).1 == "wait:at the load" {
+        if driver.request(1).1 == "mark:before the request" {
             println!("request at the load");
         }
         if matches!(driver.ended(1), CallEnd::LoadFailed(_)) {

@@ -184,6 +184,9 @@ struct ControlState {
     senders: HashMap<u64, EventSink>,
     /// The wakers of `on_turn`.
     wakers: Vec<Arc<tokio::sync::Notify>>,
+    /// The primitive requests that the JS of the turn that runs made: the call, the request and its text. They go to
+    /// their callers at the end of the turn, when the engine knows that their call still lives (spec 7.3).
+    outbox: Vec<(u64, u64, String)>,
     /// The gates of `__test.block`.
     #[cfg(feature = "test-support")]
     gates: HashMap<String, Receiver<()>>,
@@ -211,6 +214,16 @@ impl Control {
     /// Sends `event` to the call `call`; false when the call has no channel or its receiver is gone.
     pub(crate) fn send(&self, call: u64, event: CallEvent) -> bool {
         self.state().senders.get(&call).is_some_and(|sender| sender.send(event))
+    }
+
+    /// Keeps a primitive request of the turn that runs, for `take_outbox`.
+    fn queue_request(&self, call: u64, request: u64, text: String) {
+        self.state().outbox.push((call, request, text));
+    }
+
+    /// The primitive requests that the turn made, in order.
+    pub(crate) fn take_outbox(&self) -> Vec<(u64, u64, String)> {
+        std::mem::take(&mut self.state().outbox)
     }
 
     /// Sends the end of the call `call`, and drops its channel. A caller that is gone gets nothing.
@@ -903,13 +916,20 @@ impl State {
         Ok((call, request))
     }
 
-    /// The native `request(text)`: a promise that the answer of the caller resolves.
+    /// The native `request(text)`: a promise that the answer of the caller resolves. The request goes to the caller at
+    /// the end of the turn, and only while its call lives: a request of a call that ended in the same turn (a promise
+    /// that the call did not await) is never served (spec 7.3).
     fn request<'js>(&self, ctx: &Ctx<'js>, text: String) -> rquickjs::Result<Promise<'js>> {
         let (call, request) = self.new_request("request")?;
         let (promise, resolve, reject) = ctx.promise()?;
         self.requests.borrow_mut().insert((call, request), (Persistent::save(ctx, resolve), Persistent::save(ctx, reject)));
-        self.control.send(call, CallEvent::Request { request, text });
+        self.control.queue_request(call, request, text);
         Ok(promise)
+    }
+
+    /// True when the request `request` of the call `call` is open.
+    pub(crate) fn has_request(&self, call: u64, request: u64) -> bool {
+        self.requests.borrow().contains_key(&(call, request))
     }
 
     /// True when the call `call` has an open request.

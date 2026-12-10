@@ -100,14 +100,12 @@ fn work_left_behind_ends_the_call_as_floating_and_is_never_served() {
         let mut driver = Driver::new(timer);
         driver.begin(&thread, 1, job(0));
         driver.started(1);
-        let (request, text) = driver.request(1);
-        assert_eq!(text, "wait:x");
+        // The request of the promise that the call did not await is never sent: the call ended in its turn (spec 7.3).
         assert_eq!(driver.ended(1), CallEnd::Floating(Box::new(done("\"done\""))), "{kind:?}");
         let floating = events.named("floating_promise");
         assert_eq!(floating.len(), 1, "{kind:?}: {floating:?}");
         assert_eq!(floating[0].level, tracing::Level::WARN);
         assert_eq!(thread.recreations(), recreations, "{kind:?}");
-        thread.answer(1, request, "null".to_string()).unwrap();
         driver.begin(&thread, 2, job(1));
         assert_eq!(driver.next(2), Some(CallEvent::Started), "{kind:?}");
         assert_eq!(driver.ended(2), done("\"b\""));
@@ -550,10 +548,9 @@ fn a_job_that_throws_does_not_end_the_turn() {
         let mut driver = Driver::new(timer);
         driver.begin(&thread, 1, job(0));
         driver.started(1);
+        // The mark after the throw is the proof that the throw did not end the turn. The call ends with the error of
+        // the job at the end of that turn, so its request `wait:w` of the same turn is never sent (spec 7.3).
         assert_eq!(driver.request(1).1, "mark:second", "{kind:?}");
-        let (request, text) = driver.request(1);
-        assert_eq!(text, "wait:w", "{kind:?}");
-        thread.answer(1, request, "null".to_string()).unwrap();
         match driver.ended(1) {
             CallEnd::Thrown { message, .. } => assert!(message.contains("micro"), "{kind:?}: {message}"),
             other => panic!("{kind:?}: {other:?}"),

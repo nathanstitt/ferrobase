@@ -367,6 +367,47 @@ fn can_and_authorize_agree_with_db_as_user() {
     );
 }
 
+/// Spec 7.3 (review I1): a request that a floating promise makes is not served once its hook has returned. Mutation:
+/// the engine sends each request at once (not at the end of its turn) → the lease serves the update, and `n0` gets the
+/// title `late` with the batch.
+#[test]
+fn a_floating_request_of_a_hook_is_not_served_and_the_batch_commits_without_it() {
+    let n0 = test_id("n0");
+    // The pool logs to the subscriber of the thread that starts it.
+    let events = support::collect_events();
+    let server = server(&format!(
+        "hooks.before('notes/notes', 'create', ({{ record, db }}) => {{
+    db.update('notes/notes', '{n0}', {{ title: 'late' }})
+    db.update('notes/notes', record.id, {{ title: 'late' }})
+}})
+"
+    ));
+    server.seed(vec![insert(note("n0", "alice", false, "seeded"))]);
+    let written = server.write(&alice(), vec![insert(note("n1", "alice", false, "x"))]);
+    assert!(written.is_ok(), "{written:?}");
+    assert_eq!((server.title("n0"), server.title("n1")), (Some(text("seeded")), Some(text("x"))));
+    assert_eq!(events.named("floating_promise").len(), 1);
+}
+
+/// The same for a job on a shared thread. Mutation: as above → `n0` gets the title `late`.
+#[test]
+fn a_floating_request_of_a_job_is_not_served() {
+    let n0 = test_id("n0");
+    let events = support::collect_events();
+    let server = server(&format!(
+        "jobs.define('float', () => {{
+    db.update('notes/notes', '{n0}', {{ title: 'late' }})
+    return 'done'
+}})
+"
+    ));
+    server.seed(vec![insert(note("n0", "alice", false, "seeded"))]);
+    assert_eq!(server.run("float", "null"), Ok("\"done\"".to_string()));
+    // The job's end is the proof that its runtime is gone: no JS of it runs again, and no request of it is open.
+    assert_eq!(server.title("n0"), Some(text("seeded")));
+    assert_eq!(events.named("floating_promise").len(), 1);
+}
+
 /// Spec 6.2: a record that the database returned has `_version`, and a write ignores it. Mutation: `_version` kept in
 /// the record of a write → each write gives `invalid_row` (the field `_version` does not exist).
 #[test]

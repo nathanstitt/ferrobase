@@ -827,7 +827,23 @@ impl Engine {
     /// When the interrupt fired, the call ends by its limit. On a write runtime, a call that the interrupt stopped
     /// can leave jobs in the one job queue of the runtime; each other call of the runtime then ends too, and the
     /// runtime is made again before any JS runs on it (spec 7.3).
+    ///
+    /// The primitive requests of the turn go to their callers after it, each only while its call lives and its request
+    /// is open: a call that ended in the turn dropped its requests, so the request of a promise that it did not await
+    /// is never served, and nothing of it is written (spec 7.3).
     async fn turn(&mut self, id: u64, action: Action) -> Flow {
+        let flow = self.run_turn(id, action).await;
+        for (call, request, text) in self.control.take_outbox() {
+            let open = self.calls.contains_key(&call) && self.unit_of(call).is_some_and(|unit| unit.state.has_request(call, request));
+            if open {
+                self.control.send(call, CallEvent::Request { request, text });
+            }
+        }
+        flow
+    }
+
+    /// The body of `turn`.
+    async fn run_turn(&mut self, id: u64, action: Action) -> Flow {
         let chain = self.chain(id);
         let top = chain.last().copied().unwrap_or(id);
         let Some(deadline) = chain.iter().filter_map(|call| self.calls.get(call)).map(|call| call.begun.deadline).min() else {

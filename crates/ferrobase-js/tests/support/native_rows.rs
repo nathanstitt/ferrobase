@@ -259,7 +259,9 @@ pub const NOT_QUICK: &[(&str, &str)] = &[
     // `Promise.all` catches an abrupt completion of its loop, so it catches the `null` form: macOS gave
     // `out_of_memory`, Linux `timeout`, after the module `ferrobase:server` of Task 12B changed the heap of a load.
     ("Promise.all (sparse)", "out_of_memory_or_timeout"),
-    ("Promise.all of arguments (grown)", "out_of_memory"),
+    // The same loop of `Promise.all` over the arguments: macOS gave `timeout` in one full run of the crate (part 1
+    // fixes), `out_of_memory` before. The class is the heap at the failure, as for the row above.
+    ("Promise.all of arguments (grown)", "out_of_memory_or_timeout"),
     ("regular expression backtracking", "timeout"),
     ("rest destructuring (sparse)", "out_of_memory"),
     ("Set.prototype.symmetricDifference (set)", "timeout"),

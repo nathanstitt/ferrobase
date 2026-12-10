@@ -184,8 +184,9 @@ fn a_floating_promise_makes_no_write_after_the_call_ended() {
     let events = collect_events();
     let pool = pool_with(
         r"
-        hooks.before('notes/notes', 'create', ({ record }) => {
-            __test.wait('update:' + record.title) // no await
+        hooks.before('notes/notes', 'create', async ({ record }) => {
+            if (record.title === 'second') await __test.wait('update:' + record.title)
+            else __test.wait('update:' + record.title) // no await
         })
     ",
         pool_settings(1),
@@ -201,12 +202,12 @@ fn a_floating_promise_makes_no_write_after_the_call_ended() {
         (reply, tx.requests())
     };
     assert!(reply.is_ok(), "{reply:?}");
-    // The update was sent before the hook returned, or never: it is not served after the call ended.
-    assert!(requests.len() <= 1, "{requests:?}");
+    // The request of the promise that the hook did not await is never sent: the hook ended in its turn (spec 7.3).
+    assert!(requests.is_empty(), "{requests:?}");
     assert_eq!(events.named("floating_promise").len(), 1);
     assert_eq!(pool.counts().write_recreations, 1);
     // A late request finds no server: the lease is gone, and the transaction (here the map) does not change. The
-    // second call runs the same hook, so its server sees the request of the second call only.
+    // second call awaits its request, so its server sees the request of the second call only.
     let mut tx = MemoryTx::default();
     pool.lease().unwrap().call(before_create(note("n2", "second")), &mut tx, far()).unwrap();
     let seen: Vec<String> = tx.requests().iter().map(text_of).collect();
