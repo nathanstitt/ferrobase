@@ -35,6 +35,7 @@ Part 1c builds APIs only: HTTP routes below `/api/auth/`, CLI commands and serve
 | Microsoft's `common`, `organizations` and `consumers` endpoints | Later. Their issuer is a template, and a generic client cannot check it (section 20) |
 | The request body and headers in rules (`@request`) | Dropped. `session.mfa` and `session.kind` replace it (D28) |
 | TLS, ACME, a listener on a public address | Part 1e |
+| The existence leaks of the data core: a `conflict` on a unique index tells that a row holds the value; an insert with an id that exists tells that the id is in use; an update or a delete answers `not_found` for an id that does not exist and `rule_denied` for a row that the user cannot change | Later. The owner accepts them for now (section 29b) |
 
 ## 3. Terms
 
@@ -289,7 +290,11 @@ Encryption at rest is XChaCha20-Poly1305 with a random nonce of 24 bytes. The ta
 **Rotation.**
 
 - `ferrobase auth rotate-key` adds a signing key. The old key is retired: its secret part is set to null at once, and its public part verifies for 60 minutes more (the longest life of an access token, that of impersonation). Then the trim deletes the row. Sessions stay, because a refresh token is opaque. The command works while a server runs.
-- `ferrobase auth rotate-master-key` makes a new master key, encrypts each wrapped value again in one transaction, and writes the new key file (or prints the new env value). It needs the data-directory lock, so the server must be stopped. It changes no user and no setting, and it is rare.
+- `ferrobase auth rotate-master-key` makes a new master key, encrypts each wrapped value again, and writes the new key file (or prints the new env value with `--to-env`). It works while the server runs, through the control socket (the op `key.rotate_master`), and directly when no server runs (the owner's second answer).
+  - The server does the work in one write transaction on the writer: it opens each wrapped value (signing keys, TOTP secrets, provider secrets, the verifiers of open provider flows) with the old sub-keys, seals it with the new ones, and writes the new `_meta('auth_key_check')`. A value that does not open stops the rotation, and the transaction rolls back.
+  - The order: the new key file is written beside the old one as `secret.key.new` (mode 0600) and synced; the transaction commits; the file is renamed over `secret.key`; the server swaps the master key and the sub-keys in memory. Requests that need a sub-key wait for the swap. A start that finds `secret.key.new` tries each of the two keys against the check value and keeps the one that matches.
+  - With `--to-env` the server writes no file. The answer holds the new value one time, the server uses it in memory at once, and the operator must set `FERROBASE_SECRET_KEY` before the next start. The audit event never holds the key.
+  - Sessions, access tokens, TOTP enrolments and provider secrets keep working, with no restart: refresh tokens and API tokens are plain hashes, and the signing keys do not change, only their wrapping. OTP codes that are live at the moment of the rotation stop working (their keyed hash uses a sub-key); the user asks for a new code. The throttle maps start again.
 - `ferrobase auth reset-secrets --yes` is for a lost master key: a new master key and a new signing key; each TOTP enrolment, each recovery code and each provider secret is deleted; each session ends. Users sign in again with the password, and enrol again.
 - Backups (part 1e) must leave `secret.key` out by default, and the restore command must say what a restore with no key loses (D13).
 - The master key, sub-keys, passwords and TOTP secrets are in `zeroize` types and never in a log line.
@@ -459,7 +464,7 @@ An API token can call these routes only with the scope `admin`, and never a rout
 | R43 | PATCH `/admin/users/:id` | manager; superuser and step for `superuser` | `{name?, role?, disabled?, superuser?}` | `{user}` | `forbidden`, `not_found`, `invalid_role`, `last_superuser` | G |
 | R44 | DELETE `/admin/users/:id` | manager, step | | 204 | `forbidden`, `not_found`, `last_superuser` | G |
 | R45 | POST `/admin/users/:id/password-reset` | manager, step | `{sendMail?, sendTo?}` | `{reset: {token, link, expiresAt}}` | `forbidden`, `not_found` | M |
-| R46 | POST `/admin/users/:id/mfa-reset` | manager, step | | 204. Each session of the target ends | `forbidden` (also for a superuser target), `not_found` | G |
+| R46 | POST `/admin/users/:id/mfa-reset` | manager, step | | 204. Each session of the target ends. A superuser target needs a superuser actor | `forbidden`, `not_found` | G |
 | R47 | POST `/admin/users/:id/sign-out` | manager | | 204. Each session of the target ends | `forbidden`, `not_found` | G |
 | R48 | GET `/admin/events?user=&event=&before=&limit=` | superuser | | `{events: [...], next}` | `forbidden` | G |
 | R49 | GET `/admin/settings` | superuser | | `{requireMfa}` | `forbidden` | G |
@@ -639,7 +644,8 @@ pub trait Mailer: Send + Sync { fn send(&self, mail: Mail) -> Result<(), MailErr
 ### 19.4 A lost second factor
 
 - A manager removes the enrolment of a user below the own role (section 6) with R46, with step-up. The TOTP row and the recovery codes are deleted, each session of the target ends, the event `mfa.reset` records the actor, and the target gets a notice mail. The target enrols again at the next sign-in when the policy requires it.
-- R46 refuses a superuser target, also for a superuser actor. `ferrobase auth reset-mfa --user` is the only path for a superuser (D23; see new question 1 of section 30).
+- A superuser can reset the MFA of another superuser with R46 (the owner's second answer; it replaces the CLI-only rule of D23 for this one operation). It needs step-up, it writes the event `mfa.reset` with the actor, and it sends the notice mail to the target. A manager who is not a superuser gets `forbidden` for a superuser target. No user resets the own MFA with R46: R27 is the route for that.
+- `ferrobase auth reset-mfa --user` does the same with the actor `cli`, for each target. It is the path when no superuser can sign in.
 - There is no "trust this device".
 
 ## 20. Provider sign-in: OIDC and GitHub (D24, D25)
@@ -917,6 +923,7 @@ Production cannot stop to change a user or a setting (the owner's answer). So ea
 | `user.end_sessions` | `{user}` | `{sessionsEnded}` |
 | `session.token` | `{user, refresh?}` | `{accessToken, expiresAt, refreshToken?}` |
 | `key.rotate` | | `{kid}` |
+| `key.rotate_master` | `{toEnv?}` | `{rewrapped, key?}`: the count of values, and the new key only with `toEnv` |
 | `provider.set` | `{id, kind, name?, issuer?, clientId, clientSecret?, apple?, scopes?, enabled?}` | The provider, with no secret |
 | `provider.remove` | `{id}` | `{}` |
 | `provider.list` | | `{providers}` |
@@ -927,7 +934,7 @@ Production cannot stop to change a user or a setting (the owner's answer). So ea
 - `user` is an id or an email. The checks of the routes apply, except the check of the actor: the password rules, the name rules, `conflict`, `invalid_role`, and the last-superuser guard.
 - **Errors.** The socket's own codes: `invalid_request` (not one line of JSON, a missing field), `unsupported_version` (`v` is not 1), `unknown_op`, `too_large`, `timeout`, `forbidden` (the uid of the peer). An op answers the codes of section 11.3 that fit it (`not_found`, `conflict`, `weak_password`, `invalid_email`, `invalid_username`, `invalid_role`, `last_superuser`, `busy`, `provider_error`, `storage`). The CLI has one more, which it makes itself: `server_unreachable`.
 - A request can hold a password or a client secret. The server never logs a request line. The audit event holds the op and no secret.
-- `rotate-master-key` and `reset-secrets` are not ops: they need a stopped server (section 10).
+- `reset-secrets` is not an op: it needs a stopped server (section 10).
 
 ### 26.3 The commands
 
@@ -942,7 +949,7 @@ Each command takes `--data <dir>` and `--json`, and never prompts. A secret come
 | `ferrobase auth end-sessions --user <u>` | Ends each session of the user | Both |
 | `ferrobase auth token --user <id or email> [--refresh]` | Makes a session with the method `cli` and prints an access token (and a refresh token with `--refresh`), for tests and scripts. It writes the event `token.cli` | Both |
 | `ferrobase auth rotate-key` | Section 10 | Both |
-| `ferrobase auth rotate-master-key [--to-env]` | Section 10 | Stopped server only |
+| `ferrobase auth rotate-master-key [--to-env]` | Section 10 | Both |
 | `ferrobase auth reset-secrets --yes` | Section 10 | Stopped server only |
 | `ferrobase auth provider set <id> --kind <oidc\|github> [--issuer <url>] --client-id <id> (--client-secret-stdin \| --client-secret-file <path>) [--name <n>] [--scopes <s>]`; `provider remove <id>`; `provider list` | The provider rows of R51 to R53 | Both |
 | `ferrobase auth settings get`; `settings set <key> <value>` | The org settings of section 24.2 | Both |
@@ -998,7 +1005,7 @@ Each row is a security property and the test that fails when the property breaks
 
 ### Revocation reaches sockets
 
-One test for each row of the table in section 29a. Each test holds an open, subscribed socket (and, where the row says so, a second session and an API token connection), does the event through its route, and requires: the close code within 1 s; no `change` frame after the close; an HTTP call with the old access token is `session_ended`; a `hello` with the old access token is refused.
+One test for each row of the table in section 29a. Each test holds an open, subscribed socket (and, where the row says so, a second session and an API token connection), does the event through its route, and requires: the close event with its close code (the test waits on the event, with no limit of time); no `change` frame after the close; an HTTP call with the old access token is `session_ended`; a `hello` with the old access token is refused.
 
 | Property | Test | It fails when |
 |---|---|---|
@@ -1012,7 +1019,7 @@ One test for each row of the table in section 29a. Each test holds an open, subs
 | Property | Test | It fails when |
 |---|---|---|
 | One answer for each sign-in failure | `sign_in_answers_equal`: an unknown name, a wrong password, a user with no password and a disabled user with a wrong password give byte-equal bodies and the same status | A message differs |
-| The same work for each case | `sign_in_hashes_once`: a counter in the hash function reads 1 for each of the four cases; and a timing test (200 runs each, medians within 20 %) | An unknown name returns with no hash |
+| The same work for each case | `sign_in_hashes_once`: a counter in the hash function reads exactly 1 for each of the four cases. No test asserts a time: the measured hash time is a number in the facts file | An unknown name returns with no hash |
 | A mail request tells nothing | `reset_request_answers_equal` and `otp_request_answers_equal`: a known and an unknown address give equal answers; the answer comes before the lookup (a hook that blocks the lookup does not delay the answer); the mail limit does not change the answer | The answer or its time depends on the user |
 | The throttle works by account and by address | `throttle_account`, `throttle_address`: the 11th failure for one account and the 31st for one address get 429 with `Retry-After`; an unknown name counts; a correct sign-in during the window is still refused | A counter is missing |
 | `X-Forwarded-For` is not trusted by default | `forwarded_for_needs_trusted_proxy`: with no `--trusted-proxy`, 31 failures with 31 different header values hit the address limit; with it, the right-most address that is not trusted counts | A client avoids the limit with a header |
@@ -1040,7 +1047,8 @@ One test for each row of the table in section 29a. Each test holds an open, subs
 | 5 wrong codes end the step | `pending_tries`: the 5th wrong code ends the step; the correct code then fails | A code can be guessed without a limit |
 | A recovery code works one time | `recovery_one_use`: a second use fails; the event and the notice exist; R28 ends the old set | A code is not marked |
 | A recovery code is stored with a password hash, and a check hashes one code | `recovery_storage`: each `hash` is an Argon2id PHC text with its own salt; the database file holds no code text. `recovery_hashes_one_code`: the counter of the hash function reads 1 for a correct code, a wrong code, an index with no row and a used code; the answers for the last three are byte-equal | A check costs 10 hashes, or the answer shows which index exists |
-| The policy cannot be removed | `require_mfa`: with the setting on, a user with no enrolment gets `mfa_enrol`; R27 is `mfa_required`; R46 on a superuser is `forbidden` | The org rule has a hole |
+| The policy cannot be removed | `require_mfa`: with the setting on, a user with no enrolment gets `mfa_enrol`; R27 is `mfa_required` | The org rule has a hole |
+| A superuser's MFA is reset only by a superuser, with a record | `mfa_reset_of_a_superuser`: a manager who is no superuser gets `forbidden` for a superuser target; a superuser with a proof of 11 minutes gets `reauth_required`; a superuser with step-up passes: the TOTP row and the recovery codes of the target are gone, each session of the target ends and its socket closes with 4003, the event `mfa.reset` holds the actor, and the target gets the notice mail; R46 on the own id is `forbidden` | A stolen manager session removes a superuser's second factor, or a reset leaves no trace |
 | Step-up is checked | `step_up_each_route`: each `step` route, with a proof of 11 minutes, is `reauth_required`; a refresh does not renew the proof; R8 with the password and no TOTP code, for a user with TOTP, fails | A sensitive route works with an old proof |
 
 ### Impersonation
@@ -1082,6 +1090,7 @@ One test for each row of the table in section 29a. Each test holds an open, subs
 | The ID token is checked | `oidc_id_token_checks`: against a test provider in the process, one test for each check of section 20.3 (a wrong `iss`, `aud`, `nonce`, signature, `alg: none`, an HMAC algorithm, an old `exp`) | One check is missing |
 | The flow belongs to its starter | `oauth_flow_binding`: R36 with another browser's cookie, a used `state`, a wrong `clientVerifier` in R37, a code used two times, and a `link` exchange with another user's bearer: each fails | A flow can be moved to a victim |
 | The secrets are not in the database | `secrets_wrapped`: the database file holds no TOTP secret, signing key or client secret in clear; a start with another master key fails | A database copy signs tokens |
+| The master key rotates with no restart | `rotate_master_key_online`: a server holds a signed-in user with an open socket, a user with TOTP, a provider with a stored client secret, and an API token. `ferrobase auth rotate-master-key` runs beside it. Then, on the same process: the socket is open and gets the next commit; the old access token and a refresh work; a new access token verifies; a TOTP sign-in works; a provider sign-in (the test provider) works; the API token works; `secret.key` holds a new key and no `secret.key.new` is left; a restart with the new key works, and a start with the old key fails. `rotate_master_key_rolls_back`: one sealed value is damaged; the rotation fails, no row and no file changed, and the server still works with the old key. `rotate_master_key_crash_window`: a start with `secret.key.new` beside `secret.key`, before and after the commit, finds the key that matches | A rotation signs users out, loses enrolments, or leaves a database that no key opens |
 | Key rotation keeps sessions | `rotate_key`: a token of the old key works for its life; new tokens have the new `kid`; a refresh works | A rotation signs users out |
 | Rule values match in SQL and in memory | The differential test of part 1b gets `session.mfa` and `session.kind` | The two evaluators disagree |
 
@@ -1150,6 +1159,9 @@ An HTTP request with the access token of an ended session is refused at once thr
 
 ## 29b. Risks
 
+- **The existence leaks of the data core** stay (the owner accepts them for now; section 2). A user can learn that a value of a unique index is in use (`conflict`), that a row id is in use (an insert), and that a row exists that the user cannot change (`rule_denied` against `not_found`). With auth, the caller is a known user, but class G does not count socket frames, so a signed-in user can test many values. No unique index holds a private `users` field (section 5.1), so the leaks do not reach emails or usernames.
+- **An MFA reset by a superuser** lets one stolen superuser session, with step-up, remove the second factor of each other superuser. The event and the mail to the target are the signals.
+- **The master key rotation with `--to-env`** leaves a server that restarts only with the new env value. An operator who does not set it must run `reset-secrets`.
 - **The size of the part.** 53 routes and 11 stages are much more than 1a or 1b. The stages are ordered so that the work can stop after each one with a server that works.
 - **A script on the page (D9).** A script that runs in the app's origin can use the session while the page is open, also through `auth.accessToken()`. It cannot copy the refresh token. Packages are full trust and run in that origin. The CSP is the defence.
 - **A missed revoke path.** The property "each event closes the right sockets" depends on a table. The tests of section 28 read the same table; a new event with no row there is the gap.
@@ -1189,8 +1201,10 @@ An HTTP request with the access token of an ended session is refused at once thr
 
 ### 30.2 New questions
 
-1. **A superuser's MFA reset of another superuser.** D23 says that the CLI is the only path to reset the MFA of a superuser. Answer 1 says that a superuser can do each operation on another superuser. This spec keeps D23 for this one operation: R46 refuses a superuser target, and `ferrobase auth reset-mfa` does it (now also while the server runs). Recommendation: keep D23. A stolen superuser session then cannot remove the second factor of the other superusers.
-2. **The master key while the server runs.** `rotate-master-key` and `reset-secrets` need a stopped server. They change no user and no setting, and they are rare. Recommendation: accept for 1c.
+1. **A superuser's MFA reset of another superuser.** D23 says that the CLI is the only path to reset the MFA of a superuser. Answer 1 says that a superuser can do each operation on another superuser. The first draft of this question kept D23. **The owner's second answer:** a superuser can reset the MFA of another superuser through R46, with step-up, an event and a mail to the target. This replaces D23's CLI-only rule for this one operation (section 19.4).
+2. **The master key while the server runs.** **The owner's second answer:** `rotate-master-key` runs while the server runs, through the control socket; the server encrypts the rows again in one write transaction and swaps the key in memory (section 10). `reset-secrets` stays a command for a stopped server.
+3. **Tests with a time in them.** **The owner's second answer:** decision P3 of the plan is accepted. The tests of section 28 use the hash counter and wait on events; none asserts a time.
+4. **The existence leaks of the data core** are accepted for now and are in the "later" list (sections 2 and 29b).
 
 ### 30.3 The questions of the first draft
 
