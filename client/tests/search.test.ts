@@ -298,6 +298,9 @@ describe('ferrobaseSearch on a fake socket', () => {
             ['limit 0', make({ limit: 0 })],
             ['limit 1001', make({ limit: 1001 })],
             ['the text of utils.search', () => collection.utils.search(`${secret}\u0000`)],
+            // The server reads the frame as UTF-8: a lone surrogate is not text, and it would answer `invalid_message`.
+            ['a lone high surrogate', make({ text: `${secret}\ud83e` })],
+            ['a lone low surrogate in utils.search', () => collection.utils.search(`${secret}\udc00`)],
         ]
         expect(new TextEncoder().encode(`${secret}${'é'.repeat(124)}`).length).toBe(258)
         for (const [name, call] of cases) {
@@ -311,6 +314,8 @@ describe('ferrobaseSearch on a fake socket', () => {
             expect((thrown as FerrobaseError).code, name).toBe('invalid_search')
             expect((thrown as FerrobaseError).message, name).not.toContain(secret)
         }
+        // A surrogate pair is one character: the text is valid.
+        expect(make({ text: 'fox 🦊' })).not.toThrow()
         expect(subs(socket(0))).toHaveLength(1)
     })
 
@@ -348,5 +353,102 @@ describe('ferrobaseSearch on a fake socket', () => {
             },
         ])
         expect(shown(collection.toArray)).toEqual([hit('n2'), hit('n3')])
+    })
+
+    /** The subscriptions that socket 0 holds on the server: each `sub` with no `unsub` after it. */
+    function held(socket: FakeSocket): unknown[] {
+        const ended = new Set(unsubs(socket).map((frame) => frame.id))
+        return subs(socket)
+            .map((frame) => frame.id)
+            .filter((id) => !ended.has(id))
+    }
+
+    it('cleanup_ends_the_current_and_the_pending_subscription', async () => {
+        const { socket, collection, preloaded } = await searching('fox')
+        answer(socket(0), 0, [hit('n1')])
+        await preloaded
+        const waiting = collection.utils.search('dog')
+        expect(held(socket(0))).toHaveLength(2)
+        await collection.cleanup()
+        await expect(waiting).rejects.toSatisfy((error: unknown) => error instanceof FerrobaseError && error.code === 'offline')
+        expect(unsubs(socket(0)).map((frame) => frame.id).sort()).toEqual(subs(socket(0)).map((frame) => frame.id).sort())
+        expect(held(socket(0))).toEqual([])
+    })
+
+    it('a_sync_after_cleanup_starts_with_the_last_text_of_utils_search', async () => {
+        const { socket, collection, preloaded } = await searching('fox')
+        answer(socket(0), 0, [hit('n1')])
+        await preloaded
+        const done = collection.utils.search('dog')
+        answer(socket(0), 1, [hit('d1', 'a dog')])
+        await done
+        await collection.cleanup()
+        expect(held(socket(0))).toEqual([])
+        const again = collection.preload()
+        await flush()
+        expect(subs(socket(0))).toHaveLength(3)
+        expect(subs(socket(0))[2]).toMatchObject({ search: { text: 'dog' } })
+        answer(socket(0), 2, [hit('d1', 'a dog')])
+        await again
+        expect(shown(collection.toArray)).toEqual([hit('d1', 'a dog')])
+    })
+
+    it('a_text_with_no_term_while_a_text_is_pending_ends_both_and_shows_no_row', async () => {
+        const { socket, collection, preloaded } = await searching('fox')
+        answer(socket(0), 0, [hit('n1')])
+        await preloaded
+        const order: string[] = []
+        const dog = collection.utils.search('dog').then(() => order.push('dog'))
+        const none = collection.utils.search('-dog').then(() => order.push('none'))
+        await Promise.all([dog, none])
+        expect(order).toEqual(['dog', 'none'])
+        expect(subs(socket(0))).toHaveLength(2)
+        expect(held(socket(0))).toEqual([])
+        expect(collection.size).toBe(0)
+        // A late snapshot of the ended text changes nothing.
+        answer(socket(0), 1, [hit('d1', 'a dog')])
+        await flush()
+        expect(collection.size).toBe(0)
+    })
+
+    it('a_reconnect_after_utils_search_sends_only_the_current_text', async () => {
+        const { socket, collection, preloaded } = await searching('fox')
+        answer(socket(0), 0, [hit('n1')])
+        await preloaded
+        const done = collection.utils.search('dog')
+        answer(socket(0), 1, [hit('d1', 'a dog')])
+        await done
+        socket(0).fireClose()
+        await vi.advanceTimersByTimeAsync((RECONNECT_DELAYS_MS[0] ?? 0) * 2)
+        socket(1).fireOpen()
+        socket(1).receive(ready(5))
+        await flush()
+        const again = subs(socket(1))
+        expect(again).toHaveLength(1)
+        expect(again[0]).toMatchObject({ search: { text: 'dog' } })
+    })
+
+    it('three_quick_calls_whose_answers_come_out_of_order_show_the_last_text', async () => {
+        const { socket, collection, preloaded } = await searching('fox')
+        answer(socket(0), 0, [hit('n1')])
+        await preloaded
+        const order: string[] = []
+        const calls = ['ant', 'bee', 'cat'].map((text) => collection.utils.search(text).then(() => order.push(text)))
+        const [, ant, bee, cat] = subs(socket(0))
+        expect([ant, bee, cat].map((frame) => (frame?.search as { text?: string } | undefined)?.text)).toEqual(['ant', 'bee', 'cat'])
+        // The replaced texts end at once; the shown text ends after the newest snapshot.
+        expect(held(socket(0))).toEqual([subs(socket(0))[0]?.id, cat?.id])
+        answer(socket(0), 2, [hit('b1', 'a bee')])
+        await flush()
+        expect(order).toEqual([])
+        expect(shown(collection.toArray)).toEqual([hit('n1')])
+        answer(socket(0), 3, [hit('c1', 'a cat')])
+        await Promise.all(calls)
+        expect(order).toEqual(['ant', 'bee', 'cat'])
+        expect(shown(collection.toArray)).toEqual([hit('c1', 'a cat')])
+        answer(socket(0), 1, [hit('a1', 'an ant')])
+        await flush()
+        expect(shown(collection.toArray)).toEqual([hit('c1', 'a cat')])
+        expect(held(socket(0))).toEqual([cat?.id])
     })
 })

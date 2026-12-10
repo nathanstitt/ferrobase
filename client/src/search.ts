@@ -138,8 +138,16 @@ function invalid(reason: string): FerrobaseError {
     return new FerrobaseError('invalid_search', `invalid search: ${reason}`)
 }
 
+const LONE_SURROGATE = /[\uD800-\uDFFF]/u
+
 /** Throws `invalid_search` for a text that the server would refuse. */
 function checkText(text: string) {
+    // A lone surrogate has no UTF-8 form: the server would refuse the whole frame (`invalid_message`). With the `u` flag a
+    // pair is one code point above U+FFFF, so only a lone surrogate matches (as `!isWellFormed()`, which the lib target
+    // ES2022 does not declare and not every JS engine of React Native has).
+    if (LONE_SURROGATE.test(text)) {
+        throw invalid('the search text holds a lone surrogate, which is not text')
+    }
     if (new TextEncoder().encode(text).length > MAX_SEARCH_TEXT_BYTES) {
         throw invalid(`the search text is longer than ${MAX_SEARCH_TEXT_BYTES} bytes`)
     }
@@ -169,6 +177,7 @@ function sameRow(a: Row, b: Row): boolean {
 
 /** One subscription of a text, with the callers of `utils.search` that wait for its rows. */
 interface Asked {
+    text: string
     end: (() => void) | null
     waiting: { resolve: () => void; reject: (error: FerrobaseError) => void }[]
 }
@@ -254,6 +263,8 @@ export function ferrobaseSearch<C extends CollectionHandle, const S extends Sear
 
     let running: Running | null = null
     let ignored: readonly string[] = []
+    // The text of the shown rows. A sync after a cleanup starts with it, not with `options.text`.
+    let shownText = options.text
     const utils: SearchUtils = {
         search: (text) => {
             checkText(text)
@@ -375,6 +386,7 @@ export function ferrobaseSearch<C extends CollectionHandle, const S extends Sear
                             if (asked === pending) {
                                 // The newest text: its rows replace the shown rows, then the old subscription ends.
                                 apply(rows, names)
+                                shownText = asked.text
                                 const old = current
                                 current = asked
                                 pending = null
@@ -421,7 +433,7 @@ export function ferrobaseSearch<C extends CollectionHandle, const S extends Sear
                 }
 
                 function subscribe(text: string): Asked {
-                    const asked: Asked = { end: null, waiting: [] }
+                    const asked: Asked = { text, end: null, waiting: [] }
                     const query: SubscriptionQuery = { where, orderBy, limit, search: specOf(text) }
                     try {
                         asked.end = connection.subscribe(address, query, handlersOf(asked))
@@ -444,6 +456,7 @@ export function ferrobaseSearch<C extends CollectionHandle, const S extends Sear
                         current = null
                         replace(new Map())
                         ignored = []
+                        shownText = text
                         ready()
                         if (replaced) {
                             settle(replaced)
@@ -472,8 +485,9 @@ export function ferrobaseSearch<C extends CollectionHandle, const S extends Sear
                 }
                 running = run
                 ignored = []
-                // The first text. A refusal of it goes to `fail`: this promise has no caller.
-                ask(options.text).catch(() => undefined)
+                // The first text: `options.text`, or after a cleanup the text of the rows that were shown. A refusal of it
+                // goes to `fail`: this promise has no caller.
+                ask(shownText).catch(() => undefined)
 
                 return {
                     cleanup: () => {
