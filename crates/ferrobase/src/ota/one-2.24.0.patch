@@ -1,8 +1,8 @@
 diff --git a/android/src/main/java/com/margelo/nitro/one/OneUpdatesLauncher.kt b/android/src/main/java/com/margelo/nitro/one/OneUpdatesLauncher.kt
-index d8d212001da3bef44defb4bedefe278c713385ad..1655c81adf1baf04bf448bfa68ac07a14c54d4d3 100644
+index d8d212001da3bef44defb4bedefe278c713385ad..2fab0bc1c03764713c16616cced1c2ede7ea485f 100644
 --- a/android/src/main/java/com/margelo/nitro/one/OneUpdatesLauncher.kt
 +++ b/android/src/main/java/com/margelo/nitro/one/OneUpdatesLauncher.kt
-@@ -24,6 +24,292 @@ import kotlin.concurrent.thread
+@@ -24,6 +24,300 @@ import kotlin.concurrent.thread
  import org.json.JSONArray
  import org.json.JSONObject
  
@@ -52,8 +52,13 @@ index d8d212001da3bef44defb4bedefe278c713385ad..1655c81adf1baf04bf448bfa68ac07a1
 +        text.length == 43 &&
 +            text.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it == '-' || it == '_' }
 +
-+    // "ok", "invalid-field" (a control character, or a hash that is not 43 characters of
-+    // base64url) or "wrong-id" (the id is not the update id of the content).
++    // a relative path: each part between two "/" is not empty, "." or "..". A Kotlin String is
++    // UTF-16, and "/" is one code unit, so a mark after it does not join it to the next part.
++    fun isRelativePath(path: String): Boolean =
++        path.split('/').all { it.isNotEmpty() && it != "." && it != ".." }
++
++    // "ok", "invalid-field" (a control character, a path that is not relative, or a hash that is
++    // not 43 characters of base64url) or "wrong-id" (the id is not the update id of the content).
 +    fun contentVerdict(
 +        id: String,
 +        runtimeVersion: String,
@@ -61,7 +66,10 @@ index d8d212001da3bef44defb4bedefe278c713385ad..1655c81adf1baf04bf448bfa68ac07a1
 +        assets: List<Pair<String, String>>
 +    ): String {
 +        if (hasControlCharacter(runtimeVersion) || !isAssetHash(launchHash)) return "invalid-field"
-+        if (assets.any { (path, hash) -> hasControlCharacter(path) || !isAssetHash(hash) }) {
++        if (assets.any { (path, hash) ->
++                hasControlCharacter(path) || !isRelativePath(path) || !isAssetHash(hash)
++            }
++        ) {
 +            return "invalid-field"
 +        }
 +        return if (id == updateId(runtimeVersion, launchHash, assets)) "ok" else "wrong-id"
@@ -295,7 +303,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..1655c81adf1baf04bf448bfa68ac07a1
  // launch selection, download, rollback, and reaping for One.Updates. the
  // prebuild patch builds the app's ReactHost on OneUpdatesReactHostDelegate,
  // whose jsBundleLoader asks this launcher on every access, before React
-@@ -35,7 +321,7 @@ import org.json.JSONObject
+@@ -35,7 +329,7 @@ import org.json.JSONObject
  //   one-updates/state.json          every downloaded update plus launching
  //   one-updates/<id>/main.jsbundle  the hermes bundle react native loads
  //   one-updates/<id>/<path>         each asset where the resolver looks
@@ -304,7 +312,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..1655c81adf1baf04bf448bfa68ac07a1
  object OneUpdatesLauncher {
      const val BUNDLE_FILE_NAME = "main.jsbundle"
      private const val EMBEDDED_MANIFEST_NAME = "one-updates-embedded.json"
-@@ -72,7 +358,9 @@ object OneUpdatesLauncher {
+@@ -72,7 +366,9 @@ object OneUpdatesLauncher {
          val createdAtMillis: Long,
          val runtimeVersion: String,
          val launchAsset: ManifestAsset,
@@ -315,7 +323,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..1655c81adf1baf04bf448bfa68ac07a1
      )
  
      data class Embedded(
-@@ -94,7 +382,12 @@ object OneUpdatesLauncher {
+@@ -94,7 +390,12 @@ object OneUpdatesLauncher {
  
      private data class LauncherState(
          val updates: MutableMap<String, StoredUpdate>,
@@ -329,7 +337,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..1655c81adf1baf04bf448bfa68ac07a1
      )
  
      // MARK: - config and paths
-@@ -111,7 +404,14 @@ object OneUpdatesLauncher {
+@@ -111,7 +412,14 @@ object OneUpdatesLauncher {
          return info.metaData?.getString(name)?.takeIf { it.isNotEmpty() }
      }
  
@@ -345,7 +353,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..1655c81adf1baf04bf448bfa68ac07a1
  
      fun runtimeVersion(): String? = metaData(RUNTIME_VERSION_META_DATA)
  
-@@ -119,7 +419,9 @@ object OneUpdatesLauncher {
+@@ -119,7 +427,9 @@ object OneUpdatesLauncher {
          // build type, not the debuggable flag: a debuggable release build
          // still takes updates, which is how the suite reaches its files.
          if (ReactBuildConfig.DEBUG) return false
@@ -356,7 +364,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..1655c81adf1baf04bf448bfa68ac07a1
      }
  
      fun directory(): File = File(context().filesDir, DIRECTORY_NAME)
-@@ -132,7 +434,8 @@ object OneUpdatesLauncher {
+@@ -132,7 +442,8 @@ object OneUpdatesLauncher {
          val base = updatesUrl() ?: return null
          val version = runtimeVersion() ?: return null
          val root = if (base.endsWith("/")) base.dropLast(1) else base
@@ -366,7 +374,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..1655c81adf1baf04bf448bfa68ac07a1
      }
  
      // MARK: - install
-@@ -263,7 +566,10 @@ object OneUpdatesLauncher {
+@@ -263,7 +574,10 @@ object OneUpdatesLauncher {
              val launching =
                  if (json.isNull("launching")) null
                  else json.optString("launching", "").takeIf { it.isNotEmpty() }
@@ -378,7 +386,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..1655c81adf1baf04bf448bfa68ac07a1
          } catch (_: Exception) {
              LauncherState(mutableMapOf(), null)
          }
-@@ -286,6 +592,13 @@ object OneUpdatesLauncher {
+@@ -286,6 +600,13 @@ object OneUpdatesLauncher {
          val launching = state.launching
          if (launching != null) json.put("launching", launching)
          else json.put("launching", JSONObject.NULL)
@@ -392,15 +400,18 @@ index d8d212001da3bef44defb4bedefe278c713385ad..1655c81adf1baf04bf448bfa68ac07a1
          directory().mkdirs()
          writeAtomically(stateFile(), json.toString().toByteArray())
      }
-@@ -328,13 +641,22 @@ object OneUpdatesLauncher {
+@@ -327,14 +648,24 @@ object OneUpdatesLauncher {
+             for (index in 0 until raw.length()) assets.add(asset(raw.getJSONObject(index)))
              val id = root.getString("id")
              root.getJSONObject("metadata")
-             if (!isPlainName(id) || !assets.all { isRelativePath(it.path) }) return null
+-            if (!isPlainName(id) || !assets.all { isRelativePath(it.path) }) return null
++            if (!isPlainName(id)) return null
 +            val runtimeVersion = root.getString("runtimeVersion")
 +            val launchAsset = asset(root.getJSONObject("launchAsset"))
-+            // Ferrobase: no control character in a field, each hash 43 characters of base64url, and
-+            // the id the update id of the content, so a server cannot give its own content the id of
-+            // another update.
++            // Ferrobase: no control character in a field, each asset path relative
++            // (FerrobaseOta.isRelativePath), each hash 43 characters of base64url, and the id the
++            // update id of the content, so a server cannot give its own content the id of another
++            // update.
 +            val pairs = assets.map { Pair(it.path, it.hash) }
 +            val verdict = FerrobaseOta.contentVerdict(id, runtimeVersion, launchAsset.hash, pairs)
 +            if (verdict != "ok") return null
@@ -418,7 +429,17 @@ index d8d212001da3bef44defb4bedefe278c713385ad..1655c81adf1baf04bf448bfa68ac07a1
              )
          } catch (_: Exception) {
              null
-@@ -368,6 +690,16 @@ object OneUpdatesLauncher {
+@@ -346,9 +677,6 @@ object OneUpdatesLauncher {
+     private fun isPlainName(name: String) =
+         name.isNotEmpty() && !name.startsWith(".") && !name.contains('/')
+ 
+-    private fun isRelativePath(path: String) =
+-        path.split('/').all { it.isNotEmpty() && it != "." && it != ".." }
+-
+     // the bundle re-hashes and every asset exists, like selection checks.
+     private fun updateIsComplete(id: String, manifest: Manifest): Boolean {
+         val dir = updateDirectory(id)
+@@ -368,6 +696,16 @@ object OneUpdatesLauncher {
          return embedded().createdAtMillis
      }
  
@@ -435,7 +456,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..1655c81adf1baf04bf448bfa68ac07a1
      // MARK: - selection
  
      // picks the bundle before React Native starts and records launching for a
-@@ -397,6 +729,13 @@ object OneUpdatesLauncher {
+@@ -397,6 +735,13 @@ object OneUpdatesLauncher {
                      val entry = state.updates[launching]
                      if (entry != null && entry.successes == 0) {
                          state.updates[launching] = entry.copy(failed = true)
@@ -449,7 +470,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..1655c81adf1baf04bf448bfa68ac07a1
                      }
                      state.launching = null
                      dirty = true
-@@ -404,9 +743,8 @@ object OneUpdatesLauncher {
+@@ -404,9 +749,8 @@ object OneUpdatesLauncher {
              }
  
              for ((id, entry) in state.updates.toMap()) {
@@ -461,7 +482,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..1655c81adf1baf04bf448bfa68ac07a1
                      updateDirectory(id).deleteRecursively()
                      state.updates.remove(id)
                      dirty = true
-@@ -415,11 +753,7 @@ object OneUpdatesLauncher {
+@@ -415,11 +759,7 @@ object OneUpdatesLauncher {
  
              val skip = skipOnce
              skipOnce = null
@@ -474,7 +495,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..1655c81adf1baf04bf448bfa68ac07a1
              for ((id, entry) in state.updates) {
                  if (id == skip) continue
                  if (entry.failed && entry.successes == 0) continue
-@@ -434,14 +768,10 @@ object OneUpdatesLauncher {
+@@ -434,14 +774,10 @@ object OneUpdatesLauncher {
                      dirty = true
                      continue
                  }
@@ -492,7 +513,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..1655c81adf1baf04bf448bfa68ac07a1
  
              launchProven = false
              if (winner != null) {
-@@ -506,6 +836,10 @@ object OneUpdatesLauncher {
+@@ -506,6 +842,10 @@ object OneUpdatesLauncher {
                      "update $launching failed before first render, rolling back: ${error.message}"
                  )
                  val entry = state.updates[launching]
@@ -503,7 +524,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..1655c81adf1baf04bf448bfa68ac07a1
                  if (entry != null) state.updates[launching] = entry.copy(failed = true)
                  state.launching = null
                  saveState(state)
-@@ -550,42 +884,13 @@ object OneUpdatesLauncher {
+@@ -550,42 +890,13 @@ object OneUpdatesLauncher {
  
      // MARK: - reaper
  
@@ -550,7 +571,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..1655c81adf1baf04bf448bfa68ac07a1
          for (id in state.updates.keys.toList()) {
              if (id !in keep) {
                  updateDirectory(id).deleteRecursively()
-@@ -722,6 +1027,25 @@ object OneUpdatesLauncher {
+@@ -722,6 +1033,25 @@ object OneUpdatesLauncher {
          data object NotFound : FetchResult
  
          data object Failed : FetchResult
@@ -576,7 +597,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..1655c81adf1baf04bf448bfa68ac07a1
      }
  
      private fun openConnection(url: URL): HttpURLConnection? {
-@@ -737,20 +1061,23 @@ object OneUpdatesLauncher {
+@@ -737,20 +1067,23 @@ object OneUpdatesLauncher {
          return try {
              val connection = openConnection(url) ?: return FetchResult.Failed
              connection.connect()
@@ -606,7 +627,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..1655c81adf1baf04bf448bfa68ac07a1
              }
          } catch (_: Exception) {
              FetchResult.Failed
-@@ -788,48 +1115,128 @@ object OneUpdatesLauncher {
+@@ -788,48 +1121,128 @@ object OneUpdatesLauncher {
  
      // MARK: - check and fetch
  
@@ -767,7 +788,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..1655c81adf1baf04bf448bfa68ac07a1
              }
          }
          return promise
-@@ -839,51 +1246,83 @@ object OneUpdatesLauncher {
+@@ -839,51 +1252,83 @@ object OneUpdatesLauncher {
          val promise = Promise<OneUpdatesFetchResult>()
          val url = if (isEnabled()) manifestUrl() else null
          if (url == null) {
@@ -886,7 +907,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..1655c81adf1baf04bf448bfa68ac07a1
      // downloads every file into a temp directory, hard-linking bytes already
      // on disk, verifies every hash, then renames into place and records the
      // update atomically. any failure stages nothing.
-@@ -911,14 +1350,25 @@ object OneUpdatesLauncher {
+@@ -911,14 +1356,25 @@ object OneUpdatesLauncher {
              }
          }
  
@@ -916,7 +937,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..1655c81adf1baf04bf448bfa68ac07a1
              if (source != null) {
                  try {
                      destination.parentFile?.mkdirs()
-@@ -961,7 +1411,7 @@ object OneUpdatesLauncher {
+@@ -961,7 +1417,7 @@ object OneUpdatesLauncher {
                          return
                      }
                  }
@@ -925,7 +946,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..1655c81adf1baf04bf448bfa68ac07a1
                      tmp.deleteRecursively()
                      promise.reject(
                          OneNativeError(
-@@ -971,8 +1421,22 @@ object OneUpdatesLauncher {
+@@ -971,8 +1427,22 @@ object OneUpdatesLauncher {
                  }
              }
          }
@@ -948,7 +969,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..1655c81adf1baf04bf448bfa68ac07a1
              // verify every hash once more over the staged tree, then rename
              // into place and record the update. no partial state survives a
              // failure.
-@@ -1009,6 +1473,10 @@ object OneUpdatesLauncher {
+@@ -1009,6 +1479,10 @@ object OneUpdatesLauncher {
                          failed = false,
                          manifestJson = manifestJson
                      )
@@ -960,10 +981,10 @@ index d8d212001da3bef44defb4bedefe278c713385ad..1655c81adf1baf04bf448bfa68ac07a1
              } catch (_: Exception) {
                  tmp.deleteRecursively()
 diff --git a/ios/Nitro/OneUpdatesLauncher.swift b/ios/Nitro/OneUpdatesLauncher.swift
-index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..0179955a68bd64f2e43bf0442e08201efc8ef4a5 100644
+index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..e2b06a349668b4d1c873435ad6ee15373e33d123 100644
 --- a/ios/Nitro/OneUpdatesLauncher.swift
 +++ b/ios/Nitro/OneUpdatesLauncher.swift
-@@ -3,6 +3,320 @@ import Foundation
+@@ -3,6 +3,331 @@ import Foundation
  import NitroModules
  import React
  
@@ -1047,13 +1068,24 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..0179955a68bd64f2e43bf0442e08201e
 +      }
 +  }
 +
-+  // "ok", "invalid-field" (a control character, or a hash that is not 43 characters of
-+  // base64url) or "wrong-id" (the id is not the update id of the content).
++  // a relative path: each part between two "/" is not empty, "." or "..". the parts are cut at each
++  // "/" scalar: a String split cuts at Characters, and "/" with a combining mark after it is one
++  // Character, so "../\u{301}x" would be one part and leave the update directory.
++  static func isRelativePath(_ path: String) -> Bool {
++    path.unicodeScalars.split(separator: "/", omittingEmptySubsequences: false).allSatisfy { part in
++      !part.isEmpty && !part.elementsEqual(".".unicodeScalars)
++        && !part.elementsEqual("..".unicodeScalars)
++    }
++  }
++
++  // "ok", "invalid-field" (a control character, a path that is not relative, or a hash that is not
++  // 43 characters of base64url) or "wrong-id" (the id is not the update id of the content).
 +  static func contentVerdict(
 +    id: String, runtimeVersion: String, launchHash: String, assets: [(path: String, hash: String)]
 +  ) -> String {
 +    if hasControlCharacter(runtimeVersion) || !isAssetHash(launchHash) { return "invalid-field" }
-+    for asset in assets where hasControlCharacter(asset.path) || !isAssetHash(asset.hash) {
++    for asset in assets
++    where hasControlCharacter(asset.path) || !isRelativePath(asset.path) || !isAssetHash(asset.hash) {
 +      return "invalid-field"
 +    }
 +    let expected = updateId(runtimeVersion: runtimeVersion, launchHash: launchHash, assets: assets)
@@ -1284,7 +1316,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..0179955a68bd64f2e43bf0442e08201e
  // launch selection, download, rollback, and reaping for One.Updates. the
  // prebuild patch points the release bundleURL at this class, which answers
  // before React Native starts and is re-read on every reload. there is no
-@@ -13,7 +327,7 @@ import React
+@@ -13,7 +338,7 @@ import React
  //   one-updates/state.json          every downloaded update plus launching
  //   one-updates/<id>/main.jsbundle  the bundle react native loads
  //   one-updates/<id>/<path>         each asset where the resolver looks
@@ -1293,7 +1325,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..0179955a68bd64f2e43bf0442e08201e
  
  // the static manifest shape, shared with the publish command and the js api.
  struct OneUpdatesAsset: Codable {
-@@ -75,6 +389,24 @@ struct OneUpdatesStoredUpdate: Codable {
+@@ -75,6 +400,24 @@ struct OneUpdatesStoredUpdate: Codable {
  struct OneUpdatesStateFile: Codable {
    var updates: [String: OneUpdatesStoredUpdate]
    var launching: String?
@@ -1318,7 +1350,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..0179955a68bd64f2e43bf0442e08201e
  }
  
  @objc public final class OneUpdatesLauncher: NSObject {
-@@ -104,7 +436,14 @@ struct OneUpdatesStateFile: Codable {
+@@ -104,7 +447,14 @@ struct OneUpdatesStateFile: Codable {
    // MARK: - config and paths
  
    static var updatesURL: String? {
@@ -1334,7 +1366,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..0179955a68bd64f2e43bf0442e08201e
    }
  
    static var runtimeVersion: String? {
-@@ -115,7 +454,8 @@ struct OneUpdatesStateFile: Codable {
+@@ -115,7 +465,8 @@ struct OneUpdatesStateFile: Codable {
      #if DEBUG
      return false
      #else
@@ -1344,12 +1376,16 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..0179955a68bd64f2e43bf0442e08201e
      guard let version = runtimeVersion, !version.isEmpty else { return false }
      return true
      #endif
-@@ -213,6 +553,12 @@ struct OneUpdatesStateFile: Codable {
+@@ -211,24 +562,26 @@ struct OneUpdatesStateFile: Codable {
+       return nil
+     }
      guard dateOf(createdAt: manifest.createdAt) != nil else { return nil }
-     guard isPlainName(manifest.id), manifest.assets.allSatisfy({ isRelativePath($0.path) })
-     else { return nil }
-+    // Ferrobase: no control character in a field, each hash 43 characters of base64url, and the id
-+    // the update id of the content, so a server cannot give its own content the id of another update.
+-    guard isPlainName(manifest.id), manifest.assets.allSatisfy({ isRelativePath($0.path) })
+-    else { return nil }
++    guard isPlainName(manifest.id) else { return nil }
++    // Ferrobase: no control character in a field, each asset path relative (FerrobaseOta.isRelativePath),
++    // each hash 43 characters of base64url, and the id the update id of the content, so a server cannot
++    // give its own content the id of another update.
 +    let verdict = FerrobaseOta.contentVerdict(
 +      id: manifest.id, runtimeVersion: manifest.runtimeVersion, launchHash: manifest.launchAsset.hash,
 +      assets: manifest.assets.map { (path: $0.path, hash: $0.hash) })
@@ -1357,7 +1393,16 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..0179955a68bd64f2e43bf0442e08201e
      return manifest
    }
  
-@@ -228,7 +574,8 @@ struct OneUpdatesStateFile: Codable {
+   // an id names a directory and each asset path a file under it, so a
+   // manifest may only name plain relative paths inside the updates directory.
+   static func isPlainName(_ name: String) -> Bool {
+-    !name.isEmpty && !name.hasPrefix(".") && !name.contains("/")
+-  }
+-
+-  static func isRelativePath(_ path: String) -> Bool {
+-    path.split(separator: "/", omittingEmptySubsequences: false)
+-      .allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
++    !name.isEmpty && !name.hasPrefix(".") && !name.unicodeScalars.contains("/")
    }
  
    static func parseManifest(data: Data) -> (OneUpdatesManifest, String)? {
@@ -1367,7 +1412,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..0179955a68bd64f2e43bf0442e08201e
      guard let manifest = parseManifest(json: json) else { return nil }
      return (manifest, json)
    }
-@@ -255,6 +602,15 @@ struct OneUpdatesStateFile: Codable {
+@@ -255,6 +608,15 @@ struct OneUpdatesStateFile: Codable {
      return dateOf(createdAt: embedded().createdAt) ?? .distantPast
    }
  
@@ -1383,7 +1428,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..0179955a68bd64f2e43bf0442e08201e
    // MARK: - selection
  
    // picks the bundle before React Native starts and records launching for a
-@@ -267,7 +623,6 @@ struct OneUpdatesStateFile: Codable {
+@@ -267,7 +629,6 @@ struct OneUpdatesStateFile: Codable {
      var state = loadState()
      var dirty = false
      let embeddedUpdate = embedded()
@@ -1391,7 +1436,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..0179955a68bd64f2e43bf0442e08201e
  
      // a crashed fetch leaves its temp directory behind; no fetch runs during
      // selection, so every temp directory is stale.
-@@ -287,6 +642,11 @@ struct OneUpdatesStateFile: Codable {
+@@ -287,6 +648,11 @@ struct OneUpdatesStateFile: Codable {
        if let launching = state.launching {
          if let entry = state.updates[launching], entry.successes == 0 {
            state.updates[launching]?.failed = true
@@ -1403,7 +1448,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..0179955a68bd64f2e43bf0442e08201e
          }
          state.launching = nil
          dirty = true
-@@ -294,8 +654,8 @@ struct OneUpdatesStateFile: Codable {
+@@ -294,8 +660,8 @@ struct OneUpdatesStateFile: Codable {
      }
  
      for (id, entry) in state.updates {
@@ -1414,7 +1459,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..0179955a68bd64f2e43bf0442e08201e
          try? FileManager.default.removeItem(at: updateDirectory(id: id))
          state.updates[id] = nil
          dirty = true
-@@ -304,11 +664,7 @@ struct OneUpdatesStateFile: Codable {
+@@ -304,11 +670,7 @@ struct OneUpdatesStateFile: Codable {
  
      let skip = skipOnce
      skipOnce = nil
@@ -1427,7 +1472,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..0179955a68bd64f2e43bf0442e08201e
      for (id, entry) in state.updates {
        if id == skip { continue }
        if entry.failed && entry.successes == 0 { continue }
-@@ -322,13 +678,11 @@ struct OneUpdatesStateFile: Codable {
+@@ -322,13 +684,11 @@ struct OneUpdatesStateFile: Codable {
          dirty = true
          continue
        }
@@ -1445,7 +1490,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..0179955a68bd64f2e43bf0442e08201e
  
      if let winner {
        runningId = winner
-@@ -410,6 +764,10 @@ struct OneUpdatesStateFile: Codable {
+@@ -410,6 +770,10 @@ struct OneUpdatesStateFile: Codable {
    private static func rollBack(launching: String, reason: String) {
      NSLog("[OneUpdates] update %@ failed before first render, rolling back: %@", launching, reason)
      var state = loadState()
@@ -1456,7 +1501,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..0179955a68bd64f2e43bf0442e08201e
      state.updates[launching]?.failed = true
      state.launching = nil
      saveState(state)
-@@ -430,41 +788,13 @@ struct OneUpdatesStateFile: Codable {
+@@ -430,41 +794,13 @@ struct OneUpdatesStateFile: Codable {
  
    // MARK: - reaper
  
@@ -1502,7 +1547,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..0179955a68bd64f2e43bf0442e08201e
      for id in state.updates.keys where !keep.contains(id) {
        try? FileManager.default.removeItem(at: updateDirectory(id: id))
        state.updates[id] = nil
-@@ -645,109 +975,193 @@ struct OneUpdatesStateFile: Codable {
+@@ -645,109 +981,193 @@ struct OneUpdatesStateFile: Codable {
  
    // MARK: - check and fetch
  
@@ -1778,7 +1823,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..0179955a68bd64f2e43bf0442e08201e
      return promise
    }
  
-@@ -793,8 +1207,10 @@ struct OneUpdatesStateFile: Codable {
+@@ -793,8 +1213,10 @@ struct OneUpdatesStateFile: Codable {
      }
      lock.unlock()
  
@@ -1791,7 +1836,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..0179955a68bd64f2e43bf0442e08201e
      // the bundle lands at the fixed name; assets land at their paths.
      var files: [(asset: OneUpdatesAsset, relative: String)] = [
        (manifest.launchAsset, bundleFileName)
-@@ -817,6 +1233,16 @@ struct OneUpdatesStateFile: Codable {
+@@ -817,6 +1239,16 @@ struct OneUpdatesStateFile: Codable {
      sources: [String: URL],
      promise: Promise<OneUpdatesFetchResult>
    ) {
@@ -1808,7 +1853,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..0179955a68bd64f2e43bf0442e08201e
      if index >= files.count {
        finishStaging(
          manifest: manifest, manifestJson: manifestJson, tmp: tmp, promise: promise)
-@@ -829,7 +1255,9 @@ struct OneUpdatesStateFile: Codable {
+@@ -829,7 +1261,9 @@ struct OneUpdatesStateFile: Codable {
          files: files, index: index + 1, manifest: manifest, manifestJson: manifestJson,
          manifestURL: manifestURL, tmp: tmp, sources: sources, promise: promise)
      }
@@ -1819,7 +1864,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..0179955a68bd64f2e43bf0442e08201e
        do {
          try FileManager.default.createDirectory(
            at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-@@ -864,6 +1292,22 @@ struct OneUpdatesStateFile: Codable {
+@@ -864,6 +1298,22 @@ struct OneUpdatesStateFile: Codable {
      }
    }
  
@@ -1842,7 +1887,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..0179955a68bd64f2e43bf0442e08201e
    static func finishStaging(
      manifest: OneUpdatesManifest,
      manifestJson: String,
-@@ -872,6 +1316,14 @@ struct OneUpdatesStateFile: Codable {
+@@ -872,6 +1322,14 @@ struct OneUpdatesStateFile: Codable {
    ) {
      lock.lock()
      defer { lock.unlock() }
@@ -1857,7 +1902,7 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..0179955a68bd64f2e43bf0442e08201e
      // verify every hash once more over the staged tree, then rename into
      // place and record the update. no partial state survives a failure.
      let bundle = tmp.appendingPathComponent(bundleFileName)
-@@ -902,6 +1354,11 @@ struct OneUpdatesStateFile: Codable {
+@@ -902,6 +1360,11 @@ struct OneUpdatesStateFile: Codable {
          failed: false,
          manifestJson: manifestJson
        )
