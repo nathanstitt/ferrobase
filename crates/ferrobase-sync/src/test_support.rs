@@ -1177,11 +1177,19 @@ impl Client {
     /// Sends a `write` under `key` and returns its `writeResult`; see [`Client::write`].
     pub async fn write_keyed(&mut self, id: &str, key: &str, ops: Value) -> Value {
         self.send(json!({"t": "write", "id": id, "key": key, "ops": ops})).await;
+        self.read_until(|message| message["t"] == "writeResult" && message["id"] == id).await
+    }
+
+    /// Reads until a message for which `is_answer` is true and returns it. The messages that came before it are kept for the
+    /// next calls of `next`, in arrival order: before the messages that the backlog still holds, which came after them.
+    async fn read_until(&mut self, is_answer: impl Fn(&Value) -> bool) -> Value {
         let mut earlier = Vec::new();
         loop {
             let message = self.next().await;
-            if message["t"] == "writeResult" && message["id"] == id {
-                self.backlog.extend(earlier);
+            if is_answer(&message) {
+                for message in earlier.into_iter().rev() {
+                    self.backlog.push_front(message);
+                }
                 return message;
             }
             earlier.push(message);
@@ -1202,20 +1210,11 @@ impl Client {
     /// Reads until the answer to the `sub` with this id (a `snapshot`, a `delta` or an `error` with the id) and returns it. A
     /// message that comes before the answer is kept, in order, for the next call of `next`.
     pub async fn answer_of(&mut self, id: &str) -> Value {
-        let mut earlier = Vec::new();
-        loop {
-            let message = self.next().await;
-            let answers = matches!(message["t"].as_str(), Some("snapshot" | "delta")) && message["sub"] == id
-                || message["t"] == "error" && message["id"] == id;
-            if answers {
-                // Before what is still in the backlog: the earlier messages came first.
-                for message in earlier.into_iter().rev() {
-                    self.backlog.push_front(message);
-                }
-                return message;
-            }
-            earlier.push(message);
-        }
+        self.read_until(|message| {
+            matches!(message["t"].as_str(), Some("snapshot" | "delta")) && message["sub"] == id
+                || message["t"] == "error" && message["id"] == id
+        })
+        .await
     }
 }
 
