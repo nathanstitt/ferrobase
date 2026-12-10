@@ -443,6 +443,29 @@ async fn status_reads_beside_a_running_server_and_down_is_refused_while_it_runs(
     assert_eq!(read_notes(server.port()).await[0]["id"], test_id("n1"));
 }
 
+/// The connection of `migrate down` has `recursive_triggers` on (spec section 6.2): a trigger that the test adds
+/// on `_migrations` records the value of the pragma when the command removes the row of a reversed migration.
+#[test]
+fn the_connection_of_down_has_recursive_triggers_on() {
+    let app = example_copy();
+    let data = tempfile::tempdir().unwrap();
+    drop(start_app(app.path(), data.path()));
+    let file = data.path().join("db/data.sqlite");
+    let probe = |sql: &str| rusqlite::Connection::open(&file).unwrap().execute_batch(sql).unwrap();
+    probe(
+        "CREATE TABLE probe (value INTEGER);
+        CREATE TRIGGER probe_down AFTER DELETE ON _migrations BEGIN
+            INSERT INTO probe SELECT recursive_triggers FROM pragma_recursive_triggers;
+        END;",
+    );
+    let down = migrate("down", app.path(), &["--data", text(data.path()), "--package", "notes", "--to", "0002_seq"]);
+    down.assert_code(0);
+    let conn = rusqlite::Connection::open(&file).unwrap();
+    let values: Vec<i64> =
+        conn.prepare("SELECT value FROM probe").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    assert_eq!(values, [1], "one reversed migration, with recursive triggers on");
+}
+
 #[test]
 fn down_refuses_the_core_package_and_an_unknown_target() {
     let app = example_copy();

@@ -57,6 +57,31 @@ async fn after_new_id_no_client_resumes_and_the_old_id_is_printed() {
     assert_ne!(after, before);
 }
 
+/// The connection of `data new-id` has `recursive_triggers` on (spec section 6.2): a trigger that the test adds on
+/// `_meta` records the value of the pragma when the command writes the new id.
+#[test]
+fn the_connection_of_new_id_has_recursive_triggers_on() {
+    let app = example_copy();
+    let data = tempfile::tempdir().unwrap();
+    drop(start_app(app.path(), data.path()));
+    let file = data.path().join("db/data.sqlite");
+    rusqlite::Connection::open(&file)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE probe (value INTEGER);
+            CREATE TRIGGER probe_new_id AFTER UPDATE ON _meta BEGIN
+                INSERT INTO probe SELECT recursive_triggers FROM pragma_recursive_triggers;
+            END;",
+        )
+        .unwrap();
+    let output = ferrobase(&["data", "new-id", "--data", text(data.path())]).output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    let conn = rusqlite::Connection::open(&file).unwrap();
+    let values: Vec<i64> =
+        conn.prepare("SELECT value FROM probe").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+    assert_eq!(values, [1], "one write of the id, with recursive triggers on");
+}
+
 #[test]
 fn json_prints_one_document_and_a_missing_database_is_an_error_that_makes_nothing() {
     let empty = tempfile::tempdir().unwrap();

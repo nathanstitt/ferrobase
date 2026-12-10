@@ -494,7 +494,8 @@ pub fn down(app: &Path, data: &Path, package: &str, to: &str, json: bool) -> any
     let migrations = migrations_of(&package)?;
     let mut conn = Connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .with_context(|| format!("cannot open {}", file.display()))?;
-    conn.execute_batch(ferrobase_data::search::WRITER_PRAGMAS).with_context(|| format!("cannot set the pragmas of {}", file.display()))?;
+    // No pragma here: `ferrobase_migrate::down` writes only in the runner's transaction procedure, which turns
+    // recursive triggers on (test: `the_connection_of_down_has_recursive_triggers_on`).
     let target = if to == "none" { None } else { Some(to) };
     let reversed = ferrobase_migrate::down(&mut conn, &migrations, target)?;
     if json {

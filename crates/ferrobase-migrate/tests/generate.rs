@@ -1526,6 +1526,31 @@ fn a_rebuild_for_another_reason_keeps_each_doc() {
     assert_eq!(rows(&conn, "SELECT count FROM notes_notes ORDER BY id"), [[Sql::Integer(1)], [Sql::Integer(5)], [Sql::Integer(9)]]);
 }
 
+/// Copy rule 4: `_doc` is never added in place. A table that already has the `id` of the `_doc` layout
+/// (`NOT NULL UNIQUE`, as a hand-written migration can leave it) but no `_doc` differs from the wanted table
+/// in the missing `_doc` only; `ALTER TABLE ... ADD COLUMN` cannot add a primary key, so the table is rebuilt.
+#[test]
+fn a_missing_doc_is_never_added_in_place() {
+    let new = with_search(notes(TITLE_AND_COUNT, ""), "notes", &["title"]);
+    let wanted = create_statements(&new, "notes_notes").expect("ddl");
+    let without_doc = wanted[0].replace(",\n    \"_doc\" INTEGER PRIMARY KEY", "");
+    assert_ne!(without_doc, wanted[0], "the table text has `_doc`");
+    let conn = database(&new, "");
+    conn.execute_batch(r#"DROP TABLE "notes_notes";"#).expect("drop");
+    for statement in [&without_doc, &wanted[1]] {
+        conn.execute_batch(statement).unwrap_or_else(|e| panic!("{statement}: {e}"));
+    }
+    conn.execute_batch(&ids(THREE_ROWS)).expect("rows");
+    let before = note_rows(&conn);
+    let m = migration(&conn, &new, &[]);
+    assert!(!m.up.iter().any(|s| s.contains("ADD COLUMN")), "{:?}", m.up);
+    assert!(!rebuild_insert(&m.up).contains("_doc"), "{:?}", m.up);
+    apply(&conn, &m.up).expect("up");
+    assert_shape(&conn, &new);
+    assert_eq!(note_rows(&conn), before);
+    assert_eq!(docs(&conn), [[id("n1"), Sql::Integer(2)], [id("n2"), Sql::Integer(3)], [id("n3"), Sql::Integer(1)]]);
+}
+
 #[test]
 fn a_gone_int_field_is_not_offered_a_rename_to_doc() {
     let old = notes(r#""title": {"type": "text", "required": true}, "n": {"type": "int", "required": false}"#, "");
