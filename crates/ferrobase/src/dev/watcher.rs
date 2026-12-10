@@ -6,7 +6,7 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, anyhow, bail};
@@ -109,6 +109,11 @@ impl ChangeSource for WatcherSource {
 /// What the handler keeps of a file to see a change that no event named (a rescan): its size, its time, and on Unix
 /// its identity (device and inode: another file renamed onto the path) and the time of the last change of its
 /// metadata (`ctime`: a write whose time was put back; no call can set it).
+///
+/// A file system keeps these times with a coarse clock (a tick of some milliseconds on Linux, one second or two on
+/// some file systems). A write in the same tick as the stamp, of the same size, with its time put back, changes no
+/// field. So a file whose last change is less than [`RACY_WINDOW`] older than its stamp also keeps the hash of its
+/// bytes, and a rescan compares them (git's "racily clean" rule).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Stamp {
     len: u64,
@@ -116,18 +121,54 @@ struct Stamp {
     /// Device, inode, and `ctime` in seconds and nanoseconds.
     #[cfg(unix)]
     identity: (u64, u64, i64, i64),
+    /// The SHA-256 of the bytes, for a file whose last change was in the window of the stamp.
+    content: Option<[u8; 32]>,
 }
+
+/// The coarsest clock of a common file system (FAT: two seconds).
+const RACY_WINDOW: Duration = Duration::from_secs(2);
 
 /// The stamp of `path` now; `None` when it cannot be read (it is then compared as such).
 fn stamp(path: &Path) -> Option<Stamp> {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(path).ok().map(|meta| Stamp {
+    let taken = SystemTime::now();
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let changed = u64::try_from(meta.ctime())
+        .ok()
+        .and_then(|secs| SystemTime::UNIX_EPOCH.checked_add(Duration::new(secs, u32::try_from(meta.ctime_nsec()).unwrap_or(0))));
+    #[cfg(not(unix))]
+    let changed = meta.modified().ok();
+    // A time that cannot be read, or a change in the window (or after the stamp: a clock step), keeps the bytes.
+    let racy = changed.is_none_or(|changed| taken.duration_since(changed).map_or(true, |age| age < RACY_WINDOW));
+    Some(Stamp {
         len: meta.len(),
         modified: meta.modified().ok(),
         #[cfg(unix)]
         identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+        content: if racy { content_hash(path) } else { None },
     })
+}
+
+/// The SHA-256 of the bytes of `path`; `None` when it cannot be read.
+fn content_hash(path: &Path) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    std::fs::read(path).ok().map(|bytes| Sha256::digest(bytes).into())
+}
+
+/// Whether the file `path`, known with the stamp `known`, changed: a field of its stamp `now` differs, or the hash of
+/// its bytes, which `known` keeps when its last change was in the window of its stamp.
+fn changed(path: &Path, known: Option<&Stamp>, now: Option<&Stamp>) -> bool {
+    let (Some(known), Some(now)) = (known, now) else { return known.is_some() != now.is_some() };
+    let fields = |stamp: &Stamp| Stamp { content: None, ..*stamp };
+    if fields(known) != fields(now) {
+        return true;
+    }
+    match known.content {
+        Some(hash) => now.content.or_else(|| content_hash(path)) != Some(hash),
+        None => false,
+    }
 }
 
 /// Gives the events of the watcher to the source, with no change below a directory that holds a `CACHEDIR.TAG`.
@@ -161,7 +202,9 @@ impl FsEventHandler for Handler {
         for (path, now_stamp) in &now {
             match self.files.get(path) {
                 None => batch.push(FileChange { path: path.clone(), kind: ChangeKind::Create }),
-                Some(known) if known != now_stamp => batch.push(FileChange { path: path.clone(), kind: ChangeKind::Update }),
+                Some(known) if changed(path, known.as_ref(), now_stamp.as_ref()) => {
+                    batch.push(FileChange { path: path.clone(), kind: ChangeKind::Update });
+                }
                 Some(_) => {}
             }
         }
