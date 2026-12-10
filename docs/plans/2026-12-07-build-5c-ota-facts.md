@@ -31,6 +31,13 @@ Earlier runs of the same day, and what they changed:
 | 3 | iOS 55 ok, 1 failed; Android 54 ok, 2 failed | long refusal on both: the device logs cut a line near 1 KB (os_log) and 4 KB (logcat) (fixed: the fixture writes a long message in parts). Android smoke: bash's job notice of the stopped log reader was the last line of the smoke log (fixed: the reader's end is waited for) |
 | 4 | 56 ok, 0 failed on each platform | |
 
+Runs of 2026-12-10 (the implementer agent, owner's permission for this lane):
+
+| Run | Result | Cause and fix |
+|---|---|---|
+| 5 (worklets 0.13.1, after commit 230d20f) | iOS 44 ok, 8 failed; Android 56 ok | iOS N2: the app crashed in the reload from E to A (the worklets crash of N3; crash report `Fixture-2026-12-10-010125.ips`); N3 throws, N3 again and N3 killed then started from the wrong state |
+| 6 (worklets 0.14.1, reanimated 4.8.1; new fingerprints: iOS `d9ce1cfe32a79073fb43`, was `d96d929fe17c09bbca08`; Android `1698b50acd44d6419c7a`, was `5d03ca5bff9050e766a7`) | `ios: ota-spike 56 checks ok, 0 failed`, `android: ota-spike 56 checks ok, 0 failed`; then `e2e-native/run.sh ios`: `ios: 211 checks ok, 0 failed`, `run.sh android`: `android: 211 checks ok, 0 failed` | |
+
 ## N1: the refusal carrier — true (iOS and Android)
 
 | | |
@@ -49,14 +56,14 @@ Earlier runs of the same day, and what they changed:
 | Device | Step `N2` (5 checks; first window: the app runs A): `ios: N2 ok`, `android: N2 ok`. After E is published and the app starts: the start lines are `label=A`, then `label=undefined`; the last start line is `updateId=<id of E> embedded=true` (iOS `3ea717d4…`, Android `fbc18d6b…`); `fetch fetched id=<id of E>`; the server log of the window has three `manifest.json 200` (check, fetch, and the check of E) and no request below `/assets/`. Android too downloads nothing (the "files once" fallback of section 5 is not needed) |
 | Date, who | 2026-12-09, the implementer agent (owner's permission) |
 
-## N3: the fallback to `previous` and the refused list — true on Android; iOS: true, with one open crash
+## N3: the fallback to `previous` and the refused list — true (iOS and Android)
 
 | | |
 |---|---|
 | Fact | Section 10, changes 7 and 8, for a JavaScript error before the root layout, a native crash, and a kill before the proof |
 | Host | Task 1 Step 5: the vectors `prune` (8) and `selection` (13) on both platforms (`tools/ota-patch-check.sh`) |
 | A throw before the root layout (`N3 throws`, then `N3 again`) | Runs 3 and 4: `ios: N3 throws ok`, `android: N3 throws ok`: the start lines `label=A`, `label=T`, `label=A` in one process (3 start lines); `error code=E_UPDATES_BAD_UPDATE` with `{"id":"<id of T>"`; one `200` for T's launch file; the process runs at the end. `N3 again ok` on both: no start of T, `E_UPDATES_BAD_UPDATE` again, no request below `/assets/` |
-| **Open defect (iOS, run 2 of 3)** | The launcher logged `[OneUpdates] update 5c7c4a4c… failed before first render, rolling back: Unhandled JS Exception: Error: fixture: throw before the root layout`, and 10 ms later `launchd_sim: [UIKitApplication:org.ferrobase.e2e.fixture …] exited due to SIGSEGV \| sent by exc handler[12357], ran for 780ms`. No crash report was written. The state was saved before the crash: in `N3 again` of the same run the next cold start ran A, refused T (`E_UPDATES_BAD_UPDATE`) and downloaded nothing. So the fallback and the refused list held, but the in-session reload of One's `rollBack` (`RCTTriggerReloadCommandListeners` from the fatal handler) crashed the process one time in three. Not root-caused: the crash is in React Native's reload after a fatal JS error (bridgeless), not in a line of the patch. It needs a backtrace (a run under lldb) before Task 17 trusts the in-session rollback on iOS |
+| **The iOS crash after the rollback (run 2 of 3; root-caused 2026-12-10, fixed by react-native-worklets 0.14)** | Run 2: the launcher logged `[OneUpdates] update 5c7c4a4c… failed before first render, rolling back: …`, and 10 ms later `launchd_sim: … exited due to SIGSEGV \| sent by exc handler[12357], ran for 780ms`. The state was saved before the crash (`N3 again` of that run: A ran, T refused, no download). **Cause** (crash reports of a capture loop: 3 crashes in 20 runs with no debugger, 0 in 17 under lldb; the full run of 2026-12-10 crashed the same way in N2): `react-native-worklets` 0.13.x frees a JSI value from Hermes's finalizer thread while the old runtime is destroyed. `cleanupRuntimeAware` (`Common/cpp/worklets/SharedItems/Serializable/Serializable.h:43-45`) calls `jsi::Value::~Value` when `WorkletRuntimeRegistry` says the React Native runtime is alive; Hermes runs the `NativeState` destructor (`SerializableJSRef`) on its own thread, and the registry entry goes only when `Runtime::~Runtime` (`HadesGC::finalizeAll`) finalizes the collector on the JavaScript thread. That is a use after free (SIGSEGV at 0x0). Not in the launcher patch and not in One. **Any in-session reload can hit it** (One's `reload()` and the rollback). Fixed upstream in 0.14.x: `cleanupRuntimeAware` reads `RNRuntimeStatus`, which `WorkletsModule invalidate` sets dead before the runtime is destroyed. The fixture now has `react-native-worklets` ~0.14.1 and `react-native-reanimated` ~4.8.1 (4.7 accepts only 0.13): the same capture loop gave 0 crashes in 20 rollbacks and 20 reloads (E to A). See `task-5-report.md`, "iOS rollback crash" and "Worklets 0.14" |
 | A kill before the proof (`N3 killed`) | `ios: N3 killed ok`, `android: N3 killed ok` (runs 3 and 4): one `[fixture] hang` line (the runner ended the app on that line of a live reader of the device log); after the next start the last start line is `label=A` and the app has `E_UPDATES_BAD_UPDATE` `{"id":"<id of H>","reason":"the app stopped before the …`; one `200` for H's launch file; the process runs |
 | A native crash | Not run as a step; same code path as the kill (plan Decision 9: `launching` set, the process gone). Run 2 above is in fact such a crash (SIGSEGV before the proof), and the next start fell back and refused the update |
 | Date, who | 2026-12-09, the implementer agent (owner's permission) |
@@ -83,6 +90,6 @@ Run 4, both platforms `ok`. Each is a step of `e2e-native/ota-spike.sh` with its
 
 ## Concerns
 
-- iOS: the in-session rollback after a fatal JS error crashed the process one time in three runs (N3). Not root-caused.
-- iOS `log stream`: the reader of the live device log is attached when its marker comes back; the runner writes the marker after the line `Filtering the log data`. If `log stream` lost that one event, the wait would not end.
-- `N3 killed`: the wait for `[fixture] hang` ends on the line, on the end of the reader, or on a stop line (`[fixture-ota] end`, `FATAL`). It does not end when the app's process ends with no line (for example a SIGSEGV of H on iOS).
+- iOS: an in-session reload with `react-native-worklets` 0.13.x can crash the app (N3). Fixed in the fixture by 0.14.1; an app with OTA updates needs 0.14 or later (plan Task 16 warning `worklets_reload_crash`, Task 21 README).
+- Ferrobase's worklets transform (`swc_react_native_worklets` 0.4.1, the newest) gives the same output for 0.13.1 and 0.14.1 (both use its "current" rules), and the 0.14 runtime runs it (the device runs). It does not have the new automatic workletization of the 0.14 Babel plugin (for example `createWorkletRuntime({ initializer })`, the config functions of `withTiming`'s `easing`, `useHandler`, `SharedTransition` methods): app code that depends on these with no `'worklet'` directive is not workletized.
+- iOS `log stream` and `N3 killed` waits: fixed (commit 230d20f). Each wait on the live device log ends on an event (the line, the end of the reader, a stop line, or the device's line for the end of the app's process) or else on a hang guard of 120 s, with a failure line that names the line that did not come.
