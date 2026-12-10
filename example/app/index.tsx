@@ -3,7 +3,7 @@ import { eq, useLiveQuery } from '@tanstack/react-db'
 import { useMemo, useState, useSyncExternalStore } from 'react'
 import { Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native'
 import { createSettle, type Settleable } from '../lib/settle'
-import { authorsCollection, type Note, notesCollection, publicCountCollection, userId, usersCollection } from '../lib/db'
+import { authorsCollection, type Note, notesCollection, notesSearchCollection, publicCountCollection, userId, usersCollection } from '../lib/db'
 
 // The user's own `users` row holds the role. Until it has loaded, the user is not an admin, so no extra delete buttons show.
 function useCurrentUser() {
@@ -84,8 +84,73 @@ function useNotes() {
                 draft.author = note.author === userId ? null : userId
             })
         )
+    // Rename a note to the text of the title input.
+    const renameNote = async (note: Note) => {
+        const transaction = notesCollection.update(note.id, (draft) => {
+            draft.title = title
+        })
+        setTitle('')
+        await settle(transaction)
+    }
 
-    return { notes, isReady, isAdmin, author, title, setTitle, isPrivate, setIsPrivate, error, hasError, addNote, deleteNote, togglePrivate, toggleSigned }
+    return {
+        notes,
+        isReady,
+        isAdmin,
+        author,
+        title,
+        setTitle,
+        isPrivate,
+        setIsPrivate,
+        error,
+        hasError,
+        setError,
+        addNote,
+        deleteNote,
+        togglePrivate,
+        toggleSigned,
+        renameNote,
+    }
+}
+
+// The search box: each change of the text asks the live search for the new text. A refused text (for example one longer
+// than 256 bytes, or a word in too many notes) shows on the page's error line; the list keeps the rows of the last text.
+function useSearch(showError: (message: string) => void) {
+    const [text, setText] = useState('')
+    const { data: hits } = useLiveQuery((query) => query.from({ hit: notesSearchCollection }))
+
+    function changeSearch(next: string) {
+        setText(next)
+        void askSearch(next).then((message) => {
+            if (message !== '') showError(message)
+        })
+    }
+
+    return { text, hits, changeSearch }
+}
+
+// Asks the live search for `text` and gives the message of a refusal, or '' when the rows came. Outside the hook: the
+// React Compiler does not compile a function that reads a catch parameter.
+async function askSearch(text: string): Promise<string> {
+    try {
+        await notesSearchCollection.utils.search(text)
+        return ''
+    } catch (caught) {
+        return caught instanceof Error ? caught.message : String(caught)
+    }
+}
+
+interface SearchResultsProps {
+    hits: Pick<Note, 'id' | 'title'>[]
+}
+
+function SearchResults({ hits }: SearchResultsProps) {
+    const rows = hits.map((hit) => (
+        <Text key={hit.id} testID="search-hit">
+            {hit.title}
+        </Text>
+    ))
+    return <View testID="search-results">{rows}</View>
 }
 
 // The first five notes by title: an ordered and limited live query, which the server serves as a window.
@@ -124,10 +189,11 @@ interface NoteRowProps {
     onDelete: (id: string) => void
     onTogglePrivate: (note: Note) => void
     onToggleSigned: (note: Note) => void
+    onRename: (note: Note) => void
 }
 
 // The buttons follow the rules of the notes schema: the owner changes a note; the owner or an admin deletes it.
-function NoteRow({ note, isAdmin, hasAuthor, onDelete, onTogglePrivate, onToggleSigned }: NoteRowProps) {
+function NoteRow({ note, isAdmin, hasAuthor, onDelete, onTogglePrivate, onToggleSigned, onRename }: NoteRowProps) {
     const isMine = note.owner === userId
     const canDelete = isMine || isAdmin
     const toggleLabel = note.private ? 'Make public' : 'Make private'
@@ -141,6 +207,7 @@ function NoteRow({ note, isAdmin, hasAuthor, onDelete, onTogglePrivate, onToggle
             <View style={styles.actions}>
                 <ToggleButton isVisible={isMine && hasAuthor} id={note.id} kind="sign" label={signLabel} onPress={() => onToggleSigned(note)} />
                 <ToggleButton isVisible={isMine} id={note.id} kind="private" label={toggleLabel} onPress={() => onTogglePrivate(note)} />
+                <RenameButton isVisible={isMine} id={note.id} onPress={() => onRename(note)} />
                 <DeleteButton isVisible={canDelete} id={note.id} onPress={() => onDelete(note.id)} />
             </View>
         </View>
@@ -170,6 +237,22 @@ function ToggleButton({ isVisible, id, kind, label, onPress }: ToggleButtonProps
     return (
         <Pressable style={styles.button} onPress={onPress} testID={`note-toggle-${kind}-${id}`}>
             <Text>{label}</Text>
+        </Pressable>
+    )
+}
+
+interface RenameButtonProps {
+    isVisible: boolean
+    id: string
+    onPress: () => void
+}
+
+// Gives the note the text of the title input as its title.
+function RenameButton({ isVisible, id, onPress }: RenameButtonProps) {
+    if (!isVisible) return null
+    return (
+        <Pressable style={styles.button} onPress={onPress} testID={`note-rename-${id}`}>
+            <Text>Rename</Text>
         </Pressable>
     )
 }
@@ -318,7 +401,25 @@ function PublicCount({ isVisible, total }: PublicCountProps) {
 }
 
 export default function NotesScreen() {
-    const { notes, isReady, isAdmin, author, title, setTitle, isPrivate, setIsPrivate, error, hasError, addNote, deleteNote, togglePrivate, toggleSigned } = useNotes()
+    const {
+        notes,
+        isReady,
+        isAdmin,
+        author,
+        title,
+        setTitle,
+        isPrivate,
+        setIsPrivate,
+        error,
+        hasError,
+        setError,
+        addNote,
+        deleteNote,
+        togglePrivate,
+        toggleSigned,
+        renameNote,
+    } = useNotes()
+    const search = useSearch(setError)
     const firstFive = useFirstFive()
     const syncProblem = useSyncProblem()
     const publicCount = usePublicCount()
@@ -332,6 +433,7 @@ export default function NotesScreen() {
             onDelete={deleteNote}
             onTogglePrivate={togglePrivate}
             onToggleSigned={toggleSigned}
+            onRename={renameNote}
         />
     ))
 
@@ -354,6 +456,8 @@ export default function NotesScreen() {
                     <Text>Add</Text>
                 </Pressable>
             </View>
+            <TextInput style={styles.input} value={search.text} onChangeText={search.changeSearch} placeholder="Search titles" testID="search-box" />
+            <SearchResults hits={search.hits} />
             <ErrorLine isVisible={hasError} message={error} />
             <SyncProblem message={syncProblem} />
             <SyncProblem message={countProblem} />
