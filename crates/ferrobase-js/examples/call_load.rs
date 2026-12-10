@@ -6,8 +6,10 @@
 //! then with one. A bundle with no job gets `jobs.define('call-load', () => {})`. Each bundle also gets one job that
 //! waits at `__test.wait` (feature `test-support`), for the memory of a call that waits. It prints one line `RESULT`
 //! with: the load average of the machine at the start and at the end; the median and the 99th percentile of the
-//! microseconds from `begin` to `Ended` (no idle runtime, one idle runtime); the `malloc_size` of one loaded call
-//! runtime that waits; and the resident memory of the process with 0, 128 and 512 calls that wait.
+//! microseconds from `begin` to `Ended` (no idle runtime, one idle runtime); the same through the pool, from
+//! `Pool::place` to the result of `Place::run` (`place_*`: a pool with one shared thread of one place); the
+//! `malloc_size` of one loaded call runtime that waits; and the resident memory of the process with 0, 128 and 512
+//! calls that wait.
 //!
 //! Run it in a release build: `cargo run --release -p ferrobase-js --features test-support --example call_load --
 //! <dir>/server/index.js 10000`.
@@ -16,8 +18,11 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use ferrobase_data::{Origin, SystemTimer};
-use ferrobase_js::{Bundle, CallEnd, CallEvent, CallStart, CallTarget, RegistrationKind, RuntimeKind, RuntimeSettings, RuntimeThread};
+use ferrobase_data::{Origin, PackageName, Schema, SystemTimer};
+use ferrobase_js::{
+    Bundle, CallEnd, CallEvent, CallStart, CallTarget, Class, Pool, PoolSettings, RegistrationKind, RuntimeKind, RuntimeSettings,
+    RuntimeThread, TopCall,
+};
 
 /// The memory limit of the runtime of one call: 16 MiB.
 const CALL_MEMORY: usize = 16 * 1024 * 1024;
@@ -70,12 +75,104 @@ fn main() {
     let malloc = memory_of_one(&code, wait, &mut next_id);
     let (median_0, p99_0) = timings(&code, kind(1, 0), job, count, &mut next_id);
     let (median_1, p99_1) = timings(&code, kind(1, 1), job, count, &mut next_id);
+    let (place_median_0, place_p99_0) = place_timings(&code, 0, job, count);
+    let (place_median_1, place_p99_1) = place_timings(&code, 1, job, count);
     let load_end = load_average();
     println!(
         "RESULT bytes={} load_start={load_start} load_end={load_end} median_0={median_0} p99_0={p99_0} median_1={median_1} \
-         p99_1={p99_1} malloc={malloc} rss_0={rss_0} rss_128={rss_128} rss_512={rss_512}",
+         p99_1={p99_1} place_median_0={place_median_0} place_p99_0={place_p99_0} place_median_1={place_median_1} \
+         place_p99_1={place_p99_1} malloc={malloc} rss_0={rss_0} rss_128={rss_128} rss_512={rss_512}",
         text.len()
     );
+}
+
+/// The schema of the pool of the measurement: the collection `notes/notes`, for a bundle with a hook on it (the
+/// server code of the npm fixture).
+const SCHEMA: &str = r#"{
+    "formatVersion": 4,
+    "collections": {
+        "notes": {
+            "fields": { "title": { "type": "text", "required": false } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        }
+    }
+}"#;
+
+/// The median and the 99th percentile, in microseconds, of `count` calls of the job `index` through the pool, one after
+/// the other: a pool with one shared thread of one place and `idle_runtimes` idle runtimes; the time is from the call
+/// of `Pool::place` to the result of `Place::run`, on a current-thread tokio runtime.
+fn place_timings(code: &str, idle_runtimes: usize, index: usize, count: usize) -> (u128, u128) {
+    let schema = match PackageName::parse("notes")
+        .map_err(|error| error.to_string())
+        .and_then(|name| Schema::from_compiled(&name, SCHEMA).map_err(|error| error.to_string()))
+    {
+        Ok(schema) => schema,
+        Err(error) => {
+            eprintln!("the schema of the measurement does not parse: {error}");
+            std::process::exit(1);
+        }
+    };
+    let settings = PoolSettings {
+        write_runtimes: 1,
+        shared_threads: 1,
+        runtime: RuntimeSettings::default(),
+        shared_call_memory_bytes: CALL_MEMORY,
+        shared_thread_memory_bytes: CALL_MEMORY,
+        turn_limit: Duration::from_secs(3600),
+        idle_runtimes,
+        ..PoolSettings::default()
+    };
+    let bundle = Bundle { code: code.to_string(), map: None, build_id: "call-load".to_string() };
+    let pool = match Pool::start(bundle, Arc::new(schema), settings) {
+        Ok(pool) => pool,
+        Err(error) => {
+            eprintln!("the pool did not start: {error}");
+            std::process::exit(1);
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread().enable_time().build() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("the tokio runtime did not start: {error}");
+            std::process::exit(1);
+        }
+    };
+    let call = TopCall {
+        target: CallTarget::Job { index },
+        input: "{\"payload\":null,\"job\":{\"id\":\"load\",\"name\":\"load\",\"attempt\":1}}".to_string(),
+        origin: Origin { request_id: "call-load".to_string(), caller: None, depth: 0 },
+        limit: Duration::from_secs(60),
+    };
+    let mut times = Vec::with_capacity(count);
+    runtime.block_on(async {
+        for _ in 0..count {
+            let started = Instant::now();
+            let result = match pool.place(Class::Job).await {
+                Some(place) => place.run(call.clone()).await,
+                None => {
+                    eprintln!("the pool gave no place");
+                    std::process::exit(1);
+                }
+            };
+            if let Err(error) = result {
+                eprintln!("a call through the pool failed: {error:?}");
+                std::process::exit(1);
+            }
+            times.push(started.elapsed().as_micros());
+        }
+    });
+    percentiles(times)
+}
+
+/// The median and the 99th percentile of `times`, each the value at the place rounded to the nearest.
+fn percentiles(mut times: Vec<u128>) -> (u128, u128) {
+    times.sort_unstable();
+    let at = |percent: usize| -> u128 {
+        let place = (times.len().saturating_sub(1) * percent + 50) / 100;
+        times.get(place).copied().unwrap_or(0)
+    };
+    (at(50), at(99))
 }
 
 fn kind(calls: usize, idle_runtimes: usize) -> RuntimeKind {
@@ -145,13 +242,7 @@ fn timings(code: &str, kind: RuntimeKind, index: usize, count: usize, next_id: &
         }
         times.push(started.elapsed().as_micros());
     }
-    times.sort_unstable();
-    // The place of a percentile, rounded to the nearest.
-    let at = |percent: usize| -> u128 {
-        let place = (times.len().saturating_sub(1) * percent + 50) / 100;
-        times.get(place).copied().unwrap_or(0)
-    };
-    (at(50), at(99))
+    percentiles(times)
 }
 
 /// Starts `count` calls of the waiting job on `thread` and waits until each one waits at its request.
