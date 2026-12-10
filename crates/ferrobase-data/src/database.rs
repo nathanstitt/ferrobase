@@ -13,6 +13,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 use crate::{
@@ -1433,6 +1434,10 @@ fn db_path(dir: &Path) -> PathBuf {
     dir.join("data.sqlite")
 }
 
+/// Opens the writer connection. It has the pragmas of `search::WRITER_PRAGMAS`, and `SQLITE_DBCONFIG_DEFENSIVE`
+/// (spec 1d section 21.3): SQL on the writer cannot write, empty or drop a shadow table of a virtual table (only FTS5
+/// writes the shadow tables of a search index), nor turn on `writable_schema`. Only the writer has it, not every
+/// connection of `crate::connection`: `data reindex` drops and makes again the shadow tables on a connection of its own.
 fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
     std::fs::create_dir_all(dir).map_err(|source| OpenError::CreateDir { path: dir.to_path_buf(), source })?;
     let path = db_path(dir);
@@ -1475,6 +1480,7 @@ fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
     )
     .map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     conn.execute_batch(crate::search::WRITER_PRAGMAS).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     // The id is made once, at creation: the OS gives random bytes only when the row is missing. The 8
     // random bytes are stored as the bits of an i64, as `_meta.value` is an INTEGER.
     let stored: Option<i64> = conn
@@ -1507,14 +1513,25 @@ fn open_reader(dir: &Path) -> Result<Connection, OpenError> {
 }
 
 /// Puts the writer connection back in the state that the write path needs, after a `with_writer`
-/// closure: no open transaction, the pragmas of `search::WRITER_PRAGMAS`, and foreign keys on (else
-/// cascades and set-null actions stop with no error). `Err` says what could not be restored.
+/// closure: no open transaction, the pragmas of `search::WRITER_PRAGMAS`, `SQLITE_DBCONFIG_DEFENSIVE`, and foreign
+/// keys on (else cascades and set-null actions stop with no error). `Err` says what could not be restored.
 fn restore_writer(conn: &Connection) -> Result<(), String> {
     if !conn.is_autocommit() {
         tracing::warn!("a closure on the writer thread left a transaction open; it is rolled back");
         conn.execute_batch("ROLLBACK").map_err(|e| format!("the open transaction does not roll back: {e}"))?;
     }
     crate::search::restore_write_pragmas(conn)?;
+    let defensive =
+        conn.db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE).map_err(|e| format!("the defensive setting cannot be read: {e}"))?;
+    if !defensive {
+        tracing::warn!("a closure on the writer thread turned the defensive setting off; it is turned on again");
+        let now = conn
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
+            .map_err(|e| format!("the defensive setting cannot be turned on: {e}"))?;
+        if !now {
+            return Err("the defensive setting does not turn on".to_owned());
+        }
+    }
     let read = || {
         conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0)).map_err(|e| format!("PRAGMA foreign_keys cannot be read: {e}"))
     };
