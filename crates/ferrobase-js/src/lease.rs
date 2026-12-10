@@ -12,7 +12,7 @@ use ferrobase_data::{
 use serde_json::{Map, Value, json};
 
 use crate::pool::Shared;
-use crate::{CallEnd, CallEvent, CallStart, CallTarget, Registrations, RuntimeThread, ThreadGone};
+use crate::{CallEnd, CallEvent, CallStart, CallTarget, EventSink, Registrations, RuntimeThread, ThreadGone};
 
 /// One write runtime, held for one transaction. Dropping it frees the runtime.
 ///
@@ -106,7 +106,7 @@ impl HookSession for Lease {
             input,
             origin: call.origin.clone(),
             deadline: self.shared.timer.now() + deadline.saturating_duration_since(Instant::now()),
-            events: sender,
+            events: EventSink::Std(sender),
         };
         if self.on_thread(|thread| thread.begin(start)).is_err() {
             return Err(HookError::Failed("the runtime thread of the session ended".to_string()));

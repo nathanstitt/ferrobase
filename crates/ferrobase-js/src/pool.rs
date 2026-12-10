@@ -386,8 +386,19 @@ impl Pool {
     /// No call made it in [`WAIT_GUARD`].
     #[cfg(feature = "test-support")]
     pub fn wait_for_request_for_tests(&self, text: &str) {
-        let reached = self.shared.changes.wait_until(|| self.shared.threads.seen().iter().any(|seen| seen == text), WAIT_GUARD);
-        assert!(reached, "wait_for_request_for_tests: no shared call made the request {text} in {WAIT_GUARD:?}");
+        self.wait_for_requests_for_tests(text, 1);
+    }
+
+    /// Blocks until the shared calls made the request `text` at least `count` times in all.
+    ///
+    /// # Panics
+    ///
+    /// The requests did not come in [`WAIT_GUARD`].
+    #[cfg(feature = "test-support")]
+    pub fn wait_for_requests_for_tests(&self, text: &str, count: usize) {
+        let made = || self.shared.threads.seen().iter().filter(|seen| *seen == text).count();
+        let reached = self.shared.changes.wait_until(|| made() >= count, WAIT_GUARD);
+        assert!(reached, "wait_for_requests_for_tests: the shared calls made the request {text} {} times, not {count}, in {WAIT_GUARD:?}", made());
     }
 
     /// The gate `name` of `__test.block(name)` on the shared thread of the slot `slot`.

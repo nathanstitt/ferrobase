@@ -15,7 +15,7 @@ use ferrobase_data::Origin;
 
 use crate::pool::{Shared, same_table};
 use crate::{
-    CallEnd, CallEvent, CallStart, CallTarget, LoadError, RawRegistration, RuntimeKind, RuntimeSettings, RuntimeThread, TimeoutOf,
+    CallEnd, CallEvent, CallStart, CallTarget, EventSink, LoadError, RawRegistration, RuntimeKind, RuntimeSettings, RuntimeThread, TimeoutOf,
 };
 
 /// The class of a call on the shared threads.
@@ -555,19 +555,8 @@ impl Place {
     async fn attempt(&self, call: &TopCall) -> Attempt {
         let shared = &self.shared;
         let id = shared.call_id();
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let (forward, mut events) = tokio::sync::mpsc::unbounded_channel();
-        // The events of the engine come on a std channel; a small thread moves them to the channel of this future.
-        let bridged = std::thread::Builder::new().name("ferrobase-js-bridge".to_string()).stack_size(64 * 1024).spawn(move || {
-            for event in receiver {
-                if forward.send(event).is_err() {
-                    break;
-                }
-            }
-        });
-        if let Err(error) = bridged {
-            return Attempt::Ended(Err(CallError::LoadFailed(format!("the bridge of the events of a call did not start: {error}"))));
-        }
+        // The engine sends the events of the call to this future's tokio channel: no thread waits for them.
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
         let start = CallStart {
             id,
             parent: None,
@@ -575,7 +564,7 @@ impl Place {
             input: call.input.clone(),
             origin: call.origin.clone(),
             deadline: shared.timer.now() + call.limit,
-            events: sender,
+            events: EventSink::Tokio(sender),
         };
         let begun = match self.thread.runtime().as_ref() {
             Some(runtime) => runtime.begin(start).is_ok(),

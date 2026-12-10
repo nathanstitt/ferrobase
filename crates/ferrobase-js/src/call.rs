@@ -76,7 +76,39 @@ pub struct CallStart {
     /// The end of the call, on the clock of the thread's `HookTimer`.
     pub deadline: Instant,
     /// The channel of the events of the call.
-    pub events: std::sync::mpsc::Sender<CallEvent>,
+    pub events: EventSink,
+}
+
+/// The sending end of the events of one call. A send never blocks: both channels are unbounded. A send to a caller
+/// that is gone (its receiver was dropped) is dropped, and the call goes on to its end or its cut.
+#[derive(Debug, Clone)]
+pub enum EventSink {
+    /// A std channel, for a caller that blocks on its receiver (the lease of a write runtime).
+    Std(std::sync::mpsc::Sender<CallEvent>),
+    /// A tokio channel, for a caller that awaits its receiver (`Place::run`): no thread of the server blocks.
+    Tokio(tokio::sync::mpsc::UnboundedSender<CallEvent>),
+}
+
+impl EventSink {
+    /// Sends `event`; false when the receiver is gone.
+    pub(crate) fn send(&self, event: CallEvent) -> bool {
+        match self {
+            EventSink::Std(sender) => sender.send(event).is_ok(),
+            EventSink::Tokio(sender) => sender.send(event).is_ok(),
+        }
+    }
+}
+
+impl From<std::sync::mpsc::Sender<CallEvent>> for EventSink {
+    fn from(sender: std::sync::mpsc::Sender<CallEvent>) -> EventSink {
+        EventSink::Std(sender)
+    }
+}
+
+impl From<tokio::sync::mpsc::UnboundedSender<CallEvent>> for EventSink {
+    fn from(sender: tokio::sync::mpsc::UnboundedSender<CallEvent>) -> EventSink {
+        EventSink::Tokio(sender)
+    }
 }
 
 /// What a call sends to its caller.

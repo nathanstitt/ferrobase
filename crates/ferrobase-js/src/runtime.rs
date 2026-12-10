@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use ferrobase_data::{HookTimer, SystemTimer};
 use rquickjs::{ArrayBuffer, Ctx, Function, Object, Persistent, Promise, Runtime, Value};
 
-use crate::call::{Begun, CallEnd, CallEvent, CallStart, RuntimeKind, ThreadGone};
+use crate::call::{Begun, CallEnd, CallEvent, CallStart, EventSink, RuntimeKind, ThreadGone};
 use crate::engine::{Engine, Fired};
 use crate::error::{Thrown, cut, escape_control};
 use crate::table::{MAX_ADDRESS_BYTES, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES, MAX_POSITION_BYTES, MAX_REGISTRATIONS};
@@ -179,7 +179,7 @@ struct ControlState {
     /// The calls that the owner cut and whose cut the thread did not serve yet.
     cut: HashSet<u64>,
     /// The events channel of each call that the thread took and did not end.
-    senders: HashMap<u64, Sender<CallEvent>>,
+    senders: HashMap<u64, EventSink>,
     /// The wakers of `on_turn`.
     wakers: Vec<Arc<tokio::sync::Notify>>,
     /// The gates of `__test.block`.
@@ -208,13 +208,13 @@ impl Control {
 
     /// Sends `event` to the call `call`; false when the call has no channel or its receiver is gone.
     pub(crate) fn send(&self, call: u64, event: CallEvent) -> bool {
-        self.state().senders.get(&call).is_some_and(|sender| sender.send(event).is_ok())
+        self.state().senders.get(&call).is_some_and(|sender| sender.send(event))
     }
 
-    /// Sends the end of the call `call`, and drops its channel.
+    /// Sends the end of the call `call`, and drops its channel. A caller that is gone gets nothing.
     pub(crate) fn end(&self, call: u64, end: CallEnd) {
         if let Some(sender) = self.state().senders.remove(&call) {
-            let _ = sender.send(CallEvent::Ended(end));
+            sender.send(CallEvent::Ended(end));
         }
     }
 

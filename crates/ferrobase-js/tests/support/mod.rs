@@ -114,7 +114,7 @@ impl Driver {
             input: input.to_string(),
             origin: Origin { request_id: format!("call-{id}"), caller: None, depth: 0 },
             deadline,
-            events,
+            events: events.into(),
         }
     }
 

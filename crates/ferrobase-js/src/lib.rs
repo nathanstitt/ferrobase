@@ -35,7 +35,7 @@ mod shared;
 mod table;
 mod watchdog;
 
-pub use call::{CallEnd, CallEvent, CallStart, CallTarget, RuntimeKind, ThreadGone, TimeoutOf};
+pub use call::{CallEnd, CallEvent, CallStart, CallTarget, EventSink, RuntimeKind, ThreadGone, TimeoutOf};
 pub use error::LoadError;
 pub use lease::Lease;
 pub use pool::{Pool, PoolCounts, PoolError, PoolSettings, WAIT_GUARD};

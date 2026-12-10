@@ -104,7 +104,7 @@ fn begin(thread: &RuntimeThread, id: u64, index: usize) -> Receiver<CallEvent> {
         input: "{\"payload\":null,\"job\":{\"id\":\"load\",\"name\":\"load\",\"attempt\":1}}".to_string(),
         origin: Origin { request_id: "call-load".to_string(), caller: None, depth: 0 },
         deadline: Instant::now() + Duration::from_secs(3600),
-        events,
+        events: events.into(),
     };
     if thread.begin(call).is_err() {
         eprintln!("the runtime thread ended");

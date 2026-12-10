@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferrobase_data::{HookKind, SystemTimer};
-use ferrobase_js::{CallEnd, CallEvent, CallTarget, RuntimeKind, ThreadGone, TimeoutOf, abandoned_threads};
-use support::{Driver, Gate, HANG_GUARD, Seen, TestTimer, collect_events, done, in_child, job, run_child, shared, start};
+use ferrobase_js::{CallEnd, CallEvent, CallTarget, EventSink, RuntimeKind, ThreadGone, TimeoutOf, abandoned_threads};
+use support::{Driver, Gate, HANG_GUARD, NO_INPUT, Seen, TestTimer, collect_events, done, in_child, job, run_child, shared, start};
 
 /// The import of the bundles of these tests.
 const IMPORT: &str = "import { jobs, hooks, log } from 'ferrobase:server'\n";
@@ -496,6 +496,42 @@ fn a_call_above_the_places_of_its_thread_waits() {
     assert_eq!(driver.next(7), Some(CallEvent::Ended(timeout(TimeoutOf::Call))));
     thread.answer(2, b_request, "null".to_string()).unwrap();
     assert_eq!(driver.ended(2), done("\"w\""));
+}
+
+#[test]
+fn the_events_of_a_call_go_to_a_tokio_channel_and_a_caller_that_is_gone_blocks_nothing() {
+    let body = code("jobs.define('b', () => 'b')\n");
+    let RuntimeKind::Shared { call_memory_bytes, turn_limit, idle_runtimes, .. } = shared() else { unreachable!() };
+    // One place: a call that kept its runtime would make the next call wait.
+    let kind = RuntimeKind::Shared { calls: 1, call_memory_bytes, turn_limit, idle_runtimes };
+    let timer = TestTimer::new();
+    let thread = start(&body, kind, timer.clone());
+    let mut driver = Driver::new(timer);
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let next = |receiver: &mut tokio::sync::mpsc::UnboundedReceiver<CallEvent>| {
+        runtime.block_on(async { tokio::time::timeout(HANG_GUARD, receiver.recv()).await }).expect("no event of the call came")
+    };
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let mut call = driver.call(1, None, job(0), NO_INPUT, driver.far());
+    call.events = EventSink::Tokio(sender);
+    thread.begin(call).unwrap();
+    assert_eq!(next(&mut receiver), Some(CallEvent::Started));
+    assert_eq!(next(&mut receiver), Some(CallEvent::Ended(done("\"b\""))));
+    assert_eq!(next(&mut receiver), None, "the channel of a call that ended disconnects");
+    // The receivers of calls 2 (tokio) and 3 (std) are dropped before their begin: the caller is gone.
+    let (gone_tokio, dropped) = tokio::sync::mpsc::unbounded_channel();
+    drop(dropped);
+    let mut call = driver.call(2, None, job(0), NO_INPUT, driver.far());
+    call.events = EventSink::Tokio(gone_tokio);
+    thread.begin(call).unwrap();
+    let (gone_std, dropped) = std::sync::mpsc::channel();
+    drop(dropped);
+    let mut call = driver.call(3, None, job(0), NO_INPUT, driver.far());
+    call.events = EventSink::Std(gone_std);
+    thread.begin(call).unwrap();
+    // Calls 2 and 3 ended and freed the one place, and the thread lives.
+    driver.begin(&thread, 4, job(0));
+    assert_eq!(driver.run(4), done("\"b\""));
 }
 
 #[test]
