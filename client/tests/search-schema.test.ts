@@ -79,6 +79,20 @@ describe('search in the schema builder', () => {
         refused({ fields: ['title'], prefixIndex: 'yes' }, /^collection "notes": search: prefixIndex must be a boolean/)
     })
 
+    it('takes search: undefined as no search, and refuses search: null', () => {
+        // The type `search?: SearchOptions` allows `undefined`, so the run-time check takes it too.
+        const compiled = notesWith(undefined).compiled
+        const plain = defineSchema({
+            notes: collection({
+                fields: { title: text({ required: true }), body: text(), count: int(), state: enumOf(['a', 'b']), owner: relation('users'), secret: text() },
+                fieldRules: { secret: { read: (row: { owner: FieldRef<'equality'> }) => eq(row.owner, user.id) } },
+            }),
+        }).compiled
+        expect(JSON.stringify(compiled)).toBe(JSON.stringify(plain))
+        expect(Object.keys(compiled.collections.notes ?? {})).toEqual(['fields', 'indexes', 'rules'])
+        refused(null, /^collection "notes": search: must be an object/)
+    })
+
     it('the_same_schema_gives_the_same_bytes_two_times', () => {
         const make = () => JSON.stringify(notesWith({ fields: ['title', 'body'], analyzer: 'trigram' }).compiled)
         expect(make()).toBe(make())

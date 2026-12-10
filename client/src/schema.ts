@@ -927,8 +927,8 @@ export function collection<F extends FieldMap, R = {}, const X extends TextField
         }
         refuseFieldRulesOnHiddenFields(name, fields, fieldRuleTrees)
         refuseUniqueOnHiddenFields(name, fields, indexes)
-        // `in`, not `!== undefined`: a JavaScript schema that writes `search: undefined` is refused as a wrong value.
-        if ('search' in options) {
+        // The type `search?: SearchOptions` allows `undefined`, so `search: undefined` is the same as no search.
+        if (options.search !== undefined) {
             compiled.search = compileSearch(name, fields, options.search)
         }
         return compiled
