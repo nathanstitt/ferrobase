@@ -379,9 +379,14 @@ pub(crate) fn serve_transaction(
         // The wait for the next request is on the real clock (`end.real`). With the system timer the two clocks agree.
         // With an injected timer the end on the timer's clock is checked when a request comes (`past_end`), so a
         // request after the end gets `hook_timeout` whether the writer began this wait before or after the timer moved.
-        let message = match end.real.checked_duration_since(Instant::now()) {
-            Some(rest) if !rest.is_zero() => requests.recv_timeout(rest),
-            _ => Err(RecvTimeoutError::Timeout),
+        // With a held timer (`HookTimer::held`) no wait ends by real time: the end is checked at each request.
+        let message = if tools.timer.held() {
+            requests.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            match end.real.checked_duration_since(Instant::now()) {
+                Some(rest) if !rest.is_zero() => requests.recv_timeout(rest),
+                _ => Err(RecvTimeoutError::Timeout),
+            }
         };
         let (request, reply, claim) = match message {
             Ok(envelope) => envelope,

@@ -20,7 +20,7 @@ use ferrobase_data::{
     SqlValue, User, Value, WriteError, Written, test_id,
 };
 use ferrobase_js::{Pool, PoolSettings};
-use support::{CALL_MEMORY, Events, HANG_GUARD, bundle, collect_events, seen, wait_for};
+use support::{CALL_MEMORY, Events, HANG_GUARD, TestTimer, bundle, collect_events, seen, wait_for};
 
 const SCHEMA: &str = r#"{
     "formatVersion": 4,
@@ -96,57 +96,57 @@ fn insert_note(id: &str, title: &str, owner: &str) -> Op {
 }
 
 /// The server of a test: a database in a temporary directory whose commits go to the `after` listener of the pool, and
-/// the pool, attached to it. The events of the log of the pool's threads are in `events`.
+/// the pool, attached to it. The events of the log of the pool's threads are in `events`. The pool and the writer
+/// share `timer`, a held timer (`TestTimer::held`): no limit comes by real time. A test about a limit moves the timer.
 struct Server {
     _dir: tempfile::TempDir,
     db: Arc<Database>,
     pool: Arc<Pool>,
     events: Events,
+    timer: Arc<TestTimer>,
 }
 
-/// The settings of the tests: two write runtimes, one shared thread of 8 places, no limit that a test reaches by
-/// chance, and at most 8 `after` runs at one time.
+/// The settings of the tests: two write runtimes, one shared thread of 8 places, the default limits (which the held
+/// timer holds), and at most 8 `after` runs at one time.
 fn settings() -> PoolSettings {
     PoolSettings {
         write_runtimes: 2,
         shared_threads: 1,
         shared_call_memory_bytes: CALL_MEMORY,
         shared_thread_memory_bytes: 8 * CALL_MEMORY,
-        turn_limit: Duration::from_secs(3600),
-        call_limit: Duration::from_secs(3600),
         after_calls: 8,
         ..PoolSettings::default()
     }
 }
 
 fn server(schema_json: &str, code: &str) -> Server {
-    server_with(schema_json, code, settings(), hour_limits())
+    server_with(schema_json, code, settings(), HookLimits::default())
 }
 
-/// Hook limits of one hour: the default limits (100 ms for the hooks of a record) are on the real clock, and a hook that
-/// waits at a gate of a test, or a run under the load of the other tests, must not reach them.
-fn hour_limits() -> HookLimits {
-    let hour = Duration::from_secs(3600);
-    HookLimits { record: hour, commit: hour, transaction: hour, db_transaction: hour, guard: hour, depth: HookLimits::default().depth }
-}
-
-/// A server with the pool `settings` and the hook limits `limits` for the pool and the database.
+/// A server with the pool `settings` and the hook limits `limits` for the pool and the database, on one held timer.
 fn server_with(schema_json: &str, code: &str, settings: PoolSettings, limits: HookLimits) -> Server {
     assert_eq!(schema_json, SCHEMA, "the tests of this file have one schema");
     let events = collect_events();
-    let pool = match Pool::start(bundle(code), Arc::new(schema()), PoolSettings { guard_limits: limits, ..settings }) {
-        Ok(pool) => pool,
-        Err(error) => panic!("the pool did not start: {error}"),
-    };
+    let timer = TestTimer::held();
+    let pool =
+        match Pool::start_with_timer(bundle(code), Arc::new(schema()), PoolSettings { guard_limits: limits, ..settings }, timer.clone()) {
+            Ok(pool) => pool,
+            Err(error) => panic!("the pool did not start: {error}"),
+        };
     let dir = tempfile::tempdir().unwrap();
-    let options =
-        Options { durability: Durability::Off, hook_limits: limits, on_commit: Box::new(pool.after_listener()), ..Options::default() };
+    let options = Options {
+        durability: Durability::Off,
+        hook_limits: limits,
+        hook_timer: timer.clone(),
+        on_commit: Box::new(pool.after_listener()),
+        ..Options::default()
+    };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
     let db = Arc::new(db);
     pool.attach(db.clone());
-    Server { _dir: dir, db, pool, events }
+    Server { _dir: dir, db, pool, events, timer }
 }
 
 impl Server {
@@ -268,7 +268,7 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
 })
 ",
         settings,
-        hour_limits(),
+        HookLimits::default(),
     );
     // Each commit is seen in the counts before the next: the run of the first holds the one place, the runs of the
     // next two wait in the backlog.
@@ -300,26 +300,29 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
 
 #[tokio::test]
 async fn a_throw_and_a_timeout_keep_the_write_and_are_logged_with_no_retry() {
-    let settings = PoolSettings { turn_limit: Duration::from_millis(30), ..settings() };
-    let server = server_with(
+    let server = server(
         SCHEMA,
         "import { hooks, db, reject } from 'ferrobase:server'
 hooks.after('notes/notes', 'create', async ({ record }) => {
     await db.create('notes/authors', { name: record.title })
-    if (record.title === 'loop') for (;;) {}
+    if (record.title === 'loop') { __test.block('loop'); for (;;) {} }
     if (record.title === 'wait') await __test.wait('never')
     if (record.title === 'throw') throw new Error('the hook throws')
     if (record.title === 'reject') throw reject('no_way', 'the hook rejects')
 })
 ",
-        settings,
-        hour_limits(),
     );
-    // The limit of a call ends here only when the test ends it.
-    server.pool.hold_limits_for_tests();
+    let loop_gate = server.pool.shared_gate_for_tests(0, "loop");
     let mut outcomes = Vec::new();
     for title in ["loop", "throw", "reject", "wait"] {
         let seq = server.write(&alice(), vec![insert_note(title, title, "alice")]).unwrap().seq;
+        if title == "loop" {
+            // The loop's turn began at the gate: the test moves the held timer past the turn limit (1 s), which is
+            // shorter than the call limit, and opens the gate.
+            seen(&server.pool, "block:loop");
+            server.timer.advance(settings().turn_limit);
+            loop_gate.send(()).unwrap();
+        }
         if title == "wait" {
             seen(&server.pool, "wait:never");
             server.pool.end_limits_for_tests();
@@ -389,7 +392,7 @@ hooks.after('notes/comments', 'delete', async ({ record }) => {
 /// commit) → each run writes at depth 0, the chain never ends, and the test fails at the hang guard of `settle`.
 #[tokio::test]
 async fn an_after_hook_that_writes_its_own_collection_stops_at_the_depth_limit() {
-    let limits = HookLimits { depth: 3, ..hour_limits() };
+    let limits = HookLimits { depth: 3, ..HookLimits::default() };
     let server = server_with(
         SCHEMA,
         "import { hooks, db, newId } from 'ferrobase:server'
@@ -470,13 +473,13 @@ hooks.after('notes/notes', 'create', async ({ record }) => { await db.create('no
 hooks.before('notes/authors', 'create', () => {})
 ",
         settings,
-        hour_limits(),
+        HookLimits::default(),
     );
     let held = [server.pool.lease().unwrap(), server.pool.lease().unwrap()];
     let dropped_on = server.pool.drop_thread_for_tests();
     server.write(&alice(), vec![insert_note("n1", "one", "alice")]).unwrap();
     server.pool.wait_for_counts(|counts| counts.waiting_server_sessions == 1);
-    let Server { _dir: dir, db, pool, events: _events } = server;
+    let Server { _dir: dir, db, pool, events: _events, timer: _timer } = server;
     drop(pool);
     drop(held);
     let thread = dropped_on.recv_timeout(HANG_GUARD).expect("the pool dropped in the guard time");
@@ -490,7 +493,7 @@ hooks.before('notes/authors', 'create', () => {})
 /// run's origin does not carry the chain (an empty chain) → the chains name `notes/notes` only.
 #[tokio::test]
 async fn the_chain_of_the_depth_event_is_exact_when_a_request_branches() {
-    let limits = HookLimits { depth: 2, ..hour_limits() };
+    let limits = HookLimits { depth: 2, ..HookLimits::default() };
     let owner = test_id("alice");
     let server = server_with(
         SCHEMA,
@@ -545,14 +548,14 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
 })
 ",
         settings,
-        hour_limits(),
+        HookLimits::default(),
     );
     server.write(&alice(), vec![insert_note("n1", "one", "alice")]).unwrap();
     wait_for(&server.pool, |counts| counts.after_running == 1);
     let queued = server.write(&alice(), vec![insert_note("n2", "two", "alice")]).unwrap().seq;
     wait_for(&server.pool, |counts| counts.after_queued == 1);
     let settled = server.pool.settled();
-    let Server { _dir, db, pool, events } = server;
+    let Server { _dir, db, pool, events, timer: _timer } = server;
     drop(pool);
     if tokio::time::timeout(HANG_GUARD, settled).await.is_err() {
         panic!("settled() did not resolve after the drop of the pool in {HANG_GUARD:?}");
@@ -618,7 +621,7 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
 })
 ",
         settings,
-        hour_limits(),
+        HookLimits::default(),
     );
     server.write(&alice(), vec![insert_note("n1", "one", "alice")]).unwrap();
     seen(&server.pool, "wait:hold");

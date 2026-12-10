@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use ferrobase_data::Busy;
+use ferrobase_data::{Busy, HookTimer};
 
 use crate::RuntimeThread;
 
@@ -204,6 +204,13 @@ impl Queue {
         self.changes.bump();
     }
 
+    /// Wakes the sessions that wait, so that each reads the held timer again (`HookTimer::held`).
+    #[cfg(feature = "test-support")]
+    pub(crate) fn wake_for_tests(&self) {
+        let _state = self.state();
+        self.wake();
+    }
+
     /// The slot and the thread of each slot that has one, for the watchdog.
     pub(crate) fn threads(&self) -> Vec<(usize, Runtime)> {
         self.state().slots.iter().enumerate().filter_map(|(slot, thread)| thread.clone().map(|thread| (slot, thread))).collect()
@@ -233,8 +240,9 @@ impl Queue {
     /// Takes a slot for a session of `kind`. A session that finds no free slot, or other sessions before it in the
     /// line, waits at most `wait` (wall time) behind them; a server session beyond the cap waits for the cap first,
     /// within the same `wait`. `Busy` at once when the pool is closed, and for a client session when `limit` client
-    /// sessions wait already; `Busy` after the wait.
-    pub(crate) fn take(&self, kind: Kind, limit: usize, wait: Duration) -> Result<Grant, Busy> {
+    /// sessions wait already; `Busy` after the wait. With a held timer (`HookTimer::held`) the wait is on the clock of
+    /// `timer`, and no wait ends by real time: a waiting session reads the timer at each wake (`wake_for_tests`).
+    pub(crate) fn take(&self, kind: Kind, limit: usize, wait: Duration, timer: &dyn HookTimer) -> Result<Grant, Busy> {
         let mut state = self.state();
         if state.closed {
             return Err(Busy);
@@ -268,7 +276,8 @@ impl Queue {
             state.capped.push_back(ticket);
         }
         self.wake();
-        let end = Instant::now().checked_add(wait);
+        let held = timer.held();
+        let end = if held { timer.now() } else { Instant::now() }.checked_add(wait);
         loop {
             if state.closed {
                 state.leave(ticket);
@@ -289,6 +298,14 @@ impl Queue {
             state = match end {
                 // A wait too long for an `Instant` is a wait with no end.
                 None => self.changed.wait(state).unwrap_or_else(PoisonError::into_inner),
+                Some(end) if held => {
+                    if timer.now() >= end {
+                        state.leave(ticket);
+                        self.wake();
+                        return Err(Busy);
+                    }
+                    self.changed.wait(state).unwrap_or_else(PoisonError::into_inner)
+                }
                 Some(end) => {
                     let rest = end.saturating_duration_since(Instant::now());
                     if rest.is_zero() {

@@ -102,10 +102,21 @@ pub fn dev_users() -> [String; 4] {
     ["--dev-user".into(), test_id("alice"), "--dev-user".into(), test_id("bob")]
 }
 
-/// `serve` of `app` on `data`, port 0, with the insecure flag and the dev users.
+/// `serve` of `app` on `data`, port 0, with the insecure flag, the dev users, and `--test-held-limits`: no limit of a
+/// hook, a call or the queue comes by real time, so that a test does not depend on the load of the machine (a `before`
+/// hook of the example app has the record limit of 100 ms).
 pub fn serve_command(app: &Path, data: &Path) -> Command {
-    let mut command =
-        ferrobase(&["serve", "--app", app.to_str().unwrap(), "--data", data.to_str().unwrap(), "--port", "0", "--insecure-dev-auth"]);
+    let mut command = ferrobase(&[
+        "serve",
+        "--app",
+        app.to_str().unwrap(),
+        "--data",
+        data.to_str().unwrap(),
+        "--port",
+        "0",
+        "--insecure-dev-auth",
+        "--test-held-limits",
+    ]);
     command.args(dev_users());
     command
 }

@@ -25,7 +25,7 @@ use anyhow::{Context, bail};
 use app::App;
 use dev_users::DevUser;
 use ferrobase_build::{BuildOptions, SourceMaps};
-use ferrobase_data::{Commit, Database, Durability, Options, Schema};
+use ferrobase_data::{Commit, Database, Durability, HookTimer, Options, Schema, SystemTimer};
 use ferrobase_js::{Bundle, Pool, PoolSettings};
 use ferrobase_migrate::{PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, up};
 use ferrobase_sync::{
@@ -123,6 +123,10 @@ pub struct TestSeams {
     pub hold_start: bool,
     /// `--test-kill-writer`: after the ready line, a line on stdin makes the writer thread panic.
     pub kill_writer: bool,
+    /// `--test-held-limits`: the pool and the writer get one frozen timer (`FrozenTimer`), so that no hook limit, call
+    /// limit, turn limit or wait of the queue comes by real time, and a test of the server does not depend on the
+    /// speed of the machine.
+    pub held_limits: bool,
 }
 
 /// Web build warnings go to stderr, one line each, and do not stop anything.
@@ -182,7 +186,17 @@ pub(crate) fn lock_data_dir(data: &Path) -> anyhow::Result<std::fs::File> {
 /// and the table is checked against `schema`. A load that fails, two loads that differ, or a registration for a
 /// collection that the schema does not have stop the caller here.
 pub(crate) async fn start_pool(bundle: Bundle, schema: Schema, settings: PoolSettings) -> anyhow::Result<Arc<Pool>> {
-    tokio::task::spawn_blocking(move || Pool::start(bundle, Arc::new(schema), settings))
+    start_pool_with_timer(bundle, schema, settings, Arc::new(SystemTimer)).await
+}
+
+/// `start_pool` with the timer of the limits of the pool (the writer of the server gets the same one).
+async fn start_pool_with_timer(
+    bundle: Bundle,
+    schema: Schema,
+    settings: PoolSettings,
+    timer: Arc<dyn HookTimer>,
+) -> anyhow::Result<Arc<Pool>> {
+    tokio::task::spawn_blocking(move || Pool::start_with_timer(bundle, Arc::new(schema), settings, timer))
         .await
         .context("the load of the server code did not end")?
         .context("the server code failed to load")
@@ -466,6 +480,11 @@ async fn start(
     let Settings { retention, sync, storage, test } = settings;
     #[cfg(not(feature = "test-support"))]
     let Settings { retention, sync, storage } = settings;
+    // The timer of the limits of the pool and of the writer: one frozen timer for `--test-held-limits`.
+    #[cfg(feature = "test-support")]
+    let timer: Arc<dyn HookTimer> = if test.held_limits { Arc::new(ferrobase_data::FrozenTimer::new()) } else { Arc::new(SystemTimer) };
+    #[cfg(not(feature = "test-support"))]
+    let timer: Arc<dyn HookTimer> = Arc::new(SystemTimer);
     // First, before anything reads or writes the data directory; held until the process ends.
     let lock = lock_data_dir(data)?;
     tracing::info!(data = %data.display(), "data directory locked");
@@ -506,7 +525,7 @@ async fn start(
     tracing::info!(%build_id, files = site.len(), %source, "web files ready");
     let code_bytes = server.code.len();
     // Before the database opens and before a migration runs: a bundle that fails to load stops the start here.
-    let pool = start_pool(server, app.schema.clone(), PoolSettings::default())
+    let pool = start_pool_with_timer(server, app.schema.clone(), PoolSettings::default(), timer.clone())
         .await
         .with_context(|| format!("the server code of {} failed to load", app.dir.display()))?;
     tracing::info!(%build_id, code_bytes, "server code loaded");
@@ -531,6 +550,7 @@ async fn start(
         write_key_retention: retention.write_keys,
         durability: Durability::Normal,
         wal_ceiling: storage.wal_ceiling,
+        hook_timer: timer,
         ..Options::default()
     };
     let db_dir = data.join("db");

@@ -738,9 +738,11 @@ async fn call_limit(shared: Arc<Shared>, limit: Duration, end: Instant) {
     #[cfg(feature = "test-support")]
     {
         let threads = &shared.threads;
+        // A held timer (`HookTimer::held`) holds the limits too: no limit ends by real time.
+        let held = shared.timer.held();
         let start = {
             let state = threads.state();
-            state.tests.hold_limits.then_some(state.tests.limits_ended)
+            (state.tests.hold_limits || held).then_some(state.tests.limits_ended)
         };
         if let Some(start) = start {
             loop {
@@ -755,7 +757,13 @@ async fn call_limit(shared: Arc<Shared>, limit: Duration, end: Instant) {
         }
     }
     #[cfg(not(feature = "test-support"))]
-    drop((shared, end));
+    {
+        let held = shared.timer.held();
+        drop((shared, end));
+        if held {
+            return std::future::pending().await;
+        }
+    }
     tokio::time::sleep(limit).await;
 }
 

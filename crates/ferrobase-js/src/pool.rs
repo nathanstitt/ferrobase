@@ -561,6 +561,7 @@ impl Pool {
     #[cfg(feature = "test-support")]
     pub fn wake_limits_for_tests(&self) {
         self.shared.threads.wake_limits();
+        self.shared.queue.wake_for_tests();
     }
 
     /// Ends the limit of each call whose limit started before now.
@@ -626,7 +627,8 @@ impl Pool {
         if !needed {
             return Ok(None);
         }
-        // The end of the call is on the timer's clock; the wait of the queue is wall time, so the rest is read once.
+        // The end of the call is on the timer's clock; the wait of the queue is wall time (or the timer's clock when it
+        // is held), so the rest is read once.
         let rest = until.saturating_duration_since(self.shared.timer.now());
         if rest.is_zero() {
             return Err(Busy);
@@ -650,7 +652,7 @@ impl Pool {
     /// not keep the pool alive.
     fn take_lease(&self, kind: Kind, wait: Duration) -> Result<Lease, Busy> {
         let shared = &self.shared;
-        let (slot, thread) = match shared.queue.take(kind, shared.queue_limit, wait)? {
+        let (slot, thread) = match shared.queue.take(kind, shared.queue_limit, wait, shared.timer.as_ref())? {
             Grant::Live { slot, thread } => (slot, thread),
             Grant::Dead { slot } => match shared.restart() {
                 Ok(thread) => match shared.queue.install(slot, thread) {
@@ -820,12 +822,22 @@ impl Pool {
         old: &[Option<Row>],
         until: Instant,
     ) -> Result<(), WriteError> {
-        // The deadlines of the guards are on the real clock; the rest of the call is read once from the pool's timer.
+        // The deadlines of the guards are on the clock of the session (`session_now`); the rest of the call is read once
+        // from the pool's timer. With a held timer the two clocks are one.
+        if self.shared.timer.held() {
+            return self.guard_ending(session, user, ops, old, Some(until));
+        }
         let rest = until.saturating_duration_since(self.shared.timer.now());
         self.guard_ending(session, user, ops, old, Instant::now().checked_add(rest))
     }
 
-    /// The guards of `ServerCode::guard`; `call_end` (real clock) also ends the guards of the batch.
+    /// The clock of the deadlines that a session gets: the real clock, or the pool's timer when it is held
+    /// (`HookTimer::held`).
+    fn session_now(&self) -> Instant {
+        if self.shared.timer.held() { self.shared.timer.now() } else { Instant::now() }
+    }
+
+    /// The guards of `ServerCode::guard`; `call_end` (on the clock of `session_now`) also ends the guards of the batch.
     fn guard_ending(
         &self,
         session: &mut dyn HookSession,
@@ -834,7 +846,7 @@ impl Pool {
         old: &[Option<Row>],
         call_end: Option<Instant>,
     ) -> Result<(), WriteError> {
-        let batch_end = match (Instant::now().checked_add(self.guard_limits.transaction), call_end) {
+        let batch_end = match (self.session_now().checked_add(self.guard_limits.transaction), call_end) {
             (Some(batch_end), Some(call_end)) => Some(batch_end.min(call_end)),
             (batch_end, None) => batch_end,
             (None, call_end) => call_end,
@@ -847,14 +859,14 @@ impl Pool {
             let Some(indexes) = session.table().guard.get(&(collection.clone(), operation)).cloned() else {
                 continue;
             };
-            let op_end = Instant::now().checked_add(self.guard_limits.guard);
+            let op_end = self.session_now().checked_add(self.guard_limits.guard);
             let (deadline, limit) = match (op_end, batch_end) {
                 (Some(op_end), Some(batch_end)) if batch_end < op_end => (Some(batch_end), Limit::GuardBatch),
                 (Some(op_end), _) => (Some(op_end), Limit::Guard),
                 (None, batch_end) => (batch_end, Limit::GuardBatch),
             };
             // A limit too long for an `Instant` is a limit that never comes.
-            let deadline = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(365 * 24 * 3600));
+            let deadline = deadline.unwrap_or_else(|| self.session_now() + Duration::from_secs(365 * 24 * 3600));
             let values = match op {
                 Op::Insert { row, .. } => Some(row.clone()),
                 Op::Update { set, .. } => Some(set.clone()),
@@ -862,7 +874,7 @@ impl Pool {
             };
             let stored = old.get(place).cloned().flatten();
             for index in indexes {
-                if Instant::now() >= deadline {
+                if self.session_now() >= deadline {
                     tracing::error!(event = "hook_timeout", collection = %collection, kind = "guard", limit = limit.as_str(), "the time of the guards was used up before a guard; the batch fails");
                     return Err(WriteError::HookTimeout { limit });
                 }

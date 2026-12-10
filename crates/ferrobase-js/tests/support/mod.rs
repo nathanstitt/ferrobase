@@ -23,12 +23,20 @@ pub const HANG_GUARD: Duration = Duration::from_secs(60);
 pub struct TestTimer {
     base: Instant,
     offset: Mutex<Duration>,
+    held: bool,
 }
 
 impl TestTimer {
     /// A timer at the time of now.
     pub fn new() -> Arc<TestTimer> {
-        Arc::new(TestTimer { base: Instant::now(), offset: Mutex::new(Duration::ZERO) })
+        Arc::new(TestTimer { base: Instant::now(), offset: Mutex::new(Duration::ZERO), held: false })
+    }
+
+    /// A timer at the time of now that holds each limit (`HookTimer::held`): the hook limits, the call limits, the
+    /// turn limits and the wait of the queue end only when the test moves the timer (then `Pool::wake_limits_for_tests`
+    /// for the waits that sleep), never by real time.
+    pub fn held() -> Arc<TestTimer> {
+        Arc::new(TestTimer { base: Instant::now(), offset: Mutex::new(Duration::ZERO), held: true })
     }
 
     /// Moves the time forward by `by`.
@@ -40,6 +48,10 @@ impl TestTimer {
 impl HookTimer for TestTimer {
     fn now(&self) -> Instant {
         self.base + *self.offset.lock().unwrap()
+    }
+
+    fn held(&self) -> bool {
+        self.held
     }
 }
 

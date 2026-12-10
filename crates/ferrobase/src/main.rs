@@ -192,6 +192,10 @@ enum Command {
         #[cfg(feature = "test-support")]
         #[arg(long, hide = true)]
         test_kill_writer: bool,
+        /// A test setting (feature `test-support`): no limit of a hook, a call or the queue comes by real time.
+        #[cfg(feature = "test-support")]
+        #[arg(long, hide = true)]
+        test_held_limits: bool,
     },
     /// Write, check, list and reverse migrations.
     Migrate {
@@ -512,6 +516,8 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             test_hold_start,
             #[cfg(feature = "test-support")]
             test_kill_writer,
+            #[cfg(feature = "test-support")]
+            test_held_limits,
         } => {
             if !insecure_dev_auth {
                 bail!(
@@ -537,7 +543,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
                 sync,
                 storage: storage_settings(wal_ceiling_mb),
                 #[cfg(feature = "test-support")]
-                test: ferrobase::TestSeams { hold_start: test_hold_start, kill_writer: test_kill_writer },
+                test: ferrobase::TestSeams { hold_start: test_hold_start, kill_writer: test_kill_writer, held_limits: test_held_limits },
             };
             ferrobase::serve(&app, &data, port, &dev_user, source_maps, prebuilt.as_deref(), settings).await.map(done)
         }

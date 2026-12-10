@@ -977,6 +977,9 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
     }
 }
 
+/// Its servers take a write through the `before` hook of the example app, under the record limit (100 ms). Under the
+/// load of the other tests that limit came by real time (Linux loops, races round); `serve_command` now gives each
+/// server of the tests `--test-held-limits`.
 #[tokio::test]
 async fn a_second_server_on_the_same_data_directory_refuses_to_start() {
     let (first, data) = start();

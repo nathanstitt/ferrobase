@@ -32,6 +32,8 @@ pub use aggregate::{
     MAX_MEASURE_NAME_BYTES, MAX_MEASURES, Measure, group_bytes,
 };
 pub use authority::{Authority, CheckOperation};
+#[cfg(any(test, feature = "test-support"))]
+pub use database::FrozenTimer;
 pub use database::{
     Change, Clock, Commit, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WAL_CEILING, DEFAULT_WRITE_KEY_RETENTION, Database, DatabaseIdError, Delta,
     Durability, HookTimer, MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, OldRow, Op, OpenError, Options, QueryError, RequestFault, Resume,

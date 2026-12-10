@@ -194,6 +194,45 @@ pub type RequestFault = Box<dyn Fn(&Connection, &TxRequest) -> Option<WriteError
 pub trait HookTimer: Send + Sync {
     /// The current time.
     fn now(&self) -> Instant;
+
+    /// True for a clock of tests whose limits are held: a limit comes only when the test moves the clock, never by
+    /// real time. Then the end of a deadline that a session and the wait of a transaction get is the end on this
+    /// clock, and no wait of the writer or of a session ends by the real clock. The default is false.
+    fn held(&self) -> bool {
+        false
+    }
+}
+
+/// A clock of tests (feature `test-support`) whose time does not move: each hook limit, call limit and turn limit on it
+/// is held, and never comes (`serve --test-held-limits`).
+#[cfg(any(test, feature = "test-support"))]
+pub struct FrozenTimer(Instant);
+
+#[cfg(any(test, feature = "test-support"))]
+impl FrozenTimer {
+    /// A clock that stays at the time of now.
+    #[must_use]
+    pub fn new() -> FrozenTimer {
+        FrozenTimer(Instant::now())
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Default for FrozenTimer {
+    fn default() -> Self {
+        FrozenTimer::new()
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl HookTimer for FrozenTimer {
+    fn now(&self) -> Instant {
+        self.0
+    }
+
+    fn held(&self) -> bool {
+        true
+    }
 }
 
 /// The real monotonic clock.
@@ -1310,9 +1349,12 @@ pub(crate) struct Deadline {
 }
 
 impl Deadline {
-    /// The deadline `duration` from now, on the clock of `timer` and on the real clock.
+    /// The deadline `duration` from now, on the clock of `timer` and on the real clock. With a held timer
+    /// (`HookTimer::held`) `real` is `at`: the session reads it on the timer's clock, and no wait ends by real time.
     pub(crate) fn after(timer: &dyn HookTimer, duration: Duration, limit: Limit) -> Deadline {
-        Deadline { at: later(timer.now(), duration), real: later(Instant::now(), duration), limit }
+        let at = later(timer.now(), duration);
+        let real = if timer.held() { at } else { later(Instant::now(), duration) };
+        Deadline { at, real, limit }
     }
 }
 

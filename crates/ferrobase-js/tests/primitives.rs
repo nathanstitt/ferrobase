@@ -24,7 +24,7 @@ use ferrobase_data::{
     Value, WriteError, Written, is_ulid, test_id,
 };
 use ferrobase_js::{CallError, Pool, PoolSettings, TimeoutOf};
-use support::{bundle, on_thread, seen, tokio_runtime, wait_for, within_guard};
+use support::{TestTimer, bundle, on_thread, seen, tokio_runtime, wait_for, within_guard};
 
 const SCHEMA: &str = r#"{
     "formatVersion": 4,
@@ -119,39 +119,32 @@ fn author(id: &str, name: &str) -> Op {
     }
 }
 
-/// The server of a test: a database in a temporary directory, and a pool of its bundle attached to it.
+/// The server of a test: a database in a temporary directory, and a pool of its bundle attached to it. The pool and
+/// the writer share `timer`, a held timer (`TestTimer::held`): no limit comes by real time, so no test depends on the
+/// speed of the machine. A test about a limit moves the timer past it.
 struct Server {
     _dir: tempfile::TempDir,
     db: Arc<Database>,
     pool: Arc<Pool>,
+    timer: Arc<TestTimer>,
 }
 
-/// Hook limits of one hour, for a test that is not about a hook limit: the default limits (100 ms for the hooks of a
-/// record and for the guards of an op) are on the real clock, and a test that ran under the load of the other tests of
-/// this binary reached them (races round: 8 of 100 runs of the whole binary on Linux). A test about a limit sets its own.
-fn hour_limits() -> HookLimits {
-    let hour = Duration::from_secs(3600);
-    HookLimits { record: hour, commit: hour, transaction: hour, db_transaction: hour, guard: hour, depth: HookLimits::default().depth }
-}
-
-/// The settings of the tests: two write runtimes, one shared thread of 4 places, a call limit of 1 h, guards of 1 h.
+/// The settings of the tests: two write runtimes, one shared thread of 4 places, and the default limits, which the
+/// held timer holds.
 fn settings() -> PoolSettings {
     PoolSettings {
         write_runtimes: 2,
         shared_threads: 1,
         shared_call_memory_bytes: support::CALL_MEMORY,
         shared_thread_memory_bytes: 4 * support::CALL_MEMORY,
-        turn_limit: Duration::from_secs(3600),
-        call_limit: Duration::from_secs(3600),
         after_calls: 4,
-        guard_limits: hour_limits(),
         ..PoolSettings::default()
     }
 }
 
-/// The options of the tests: hooks of 1 h (`hour_limits`).
+/// The options of the tests: the default hook limits, which the held timer holds.
 fn options() -> Options {
-    Options { durability: Durability::Off, hook_limits: hour_limits(), ..Options::default() }
+    Options { durability: Durability::Off, ..Options::default() }
 }
 
 fn server(body: &str) -> Server {
@@ -159,21 +152,31 @@ fn server(body: &str) -> Server {
 }
 
 /// The server with the pool `settings` and the database `options`; the commits of the database go to the `after`
-/// listener of the pool.
+/// listener of the pool. The pool and the writer get one held timer.
 fn server_with(body: &str, settings: PoolSettings, options: Options) -> Server {
     events::start();
-    let pool = match Pool::start(bundle(&format!("{PRELUDE}{body}")), Arc::new(schema()), settings) {
+    let timer = TestTimer::held();
+    let pool = match Pool::start_with_timer(bundle(&format!("{PRELUDE}{body}")), Arc::new(schema()), settings, timer.clone()) {
         Ok(pool) => pool,
         Err(error) => panic!("the pool did not start: {error}"),
     };
     let dir = tempfile::tempdir().unwrap();
-    let options = Options { on_commit: Box::new(pool.after_listener()), ..options };
+    let options = Options { on_commit: Box::new(pool.after_listener()), hook_timer: timer.clone(), ..options };
     let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
     let ddl = data_support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
     let db = Arc::new(db);
     pool.attach(db.clone());
-    Server { _dir: dir, db, pool }
+    Server { _dir: dir, db, pool, timer }
+}
+
+impl Server {
+    /// Moves the held timer by `by`, and wakes the limits and the waits that sleep: a test about a limit moves it past
+    /// that limit and not past a longer one.
+    fn advance(&self, by: Duration) {
+        self.timer.advance(by);
+        self.pool.wake_limits_for_tests();
+    }
 }
 
 impl Server {
@@ -464,13 +467,16 @@ jobs.define('ok', () => 'ok')
 }
 
 /// Review M6: the guards of a `db.as(user)` write of a call on a shared thread end at the end of the call, not at their
-/// own limits on the real clock: the write runtime that they hold is free again soon after the call ended. The call
-/// limit is a small setting with a guard that never ends. Mutation: `guard` with no end of the call → the guard runs to
-/// its own limit (1 h), the server session stays, and the test fails at the hang guard of `wait_for`.
+/// own limits: the write runtime that they hold is free again soon after the call ended. The guard never ends; its own
+/// limits are longer than the call limit, and the test moves the held timer past the call limit only, when the guard
+/// holds its server session. Mutation: `guard` with no end of the call → the guard runs to its own limit, which the
+/// timer never reaches, the server session stays, and the test fails at the hang guard of `wait_for`.
 #[test]
 fn the_guards_of_a_db_as_user_write_end_at_the_end_of_the_call() {
-    let limits = hour_limits();
-    let settings = PoolSettings { call_limit: Duration::from_millis(200), guard_limits: limits, ..settings() };
+    let hour = Duration::from_secs(3600);
+    let limits = HookLimits { guard: hour, transaction: hour, ..HookLimits::default() };
+    let settings = PoolSettings { guard_limits: limits, ..settings() };
+    let call_limit = settings.call_limit;
     let owner = test_id("alice");
     let server = server_with(
         &format!(
@@ -495,7 +501,10 @@ jobs.define('guarded', async ({{ payload }}) => {{
     }
     let runtime = Background(Some(tokio_runtime()));
     let Some(handle) = runtime.0.as_ref() else { unreachable!("the runtime is set above") };
-    let ended = within_guard(&server.job(handle, "guarded", &payload), "the end of the job");
+    let job = server.job(handle, "guarded", &payload);
+    wait_for(&server.pool, |counts| counts.server_sessions == 1);
+    server.advance(call_limit);
+    let ended = within_guard(&job, "the end of the job");
     // The guard stops at the end of the call, and the limit of the call ends it at the same moment: the job ends with
     // whichever of the two comes first. The free session below is the proof.
     let hook_timeout = |code: &Option<String>| code.as_deref() == Some("hook_timeout");
@@ -1030,15 +1039,22 @@ fn no_write_runtime_in_time_throws_server_busy_in_the_job() {
 }})
 "
     );
-    let short = PoolSettings { queue_wait: Duration::from_millis(20), ..settings() };
-    let server = server_with(&body, short.clone(), options());
+    // The wait of the queue is on the held timer: it ends when the test moves the timer past `queue_wait` (less than
+    // the call limit), not by real time.
+    let server = server_with(&body, settings(), options());
     let held = [server.pool.lease().unwrap(), server.pool.lease().unwrap()];
-    assert_eq!(server.run("j", "null"), Ok("\"server_busy\"".to_string()));
+    let runtime = tokio_runtime();
+    let job = server.job(&runtime, "j", "null");
+    wait_for(&server.pool, |counts| counts.waiting_server_sessions == 1);
+    server.advance(settings().queue_wait);
+    assert_eq!(within_guard(&job, "the end of the job"), Ok("\"server_busy\"".to_string()));
     assert!(server.get(&notes(), "n1").is_none());
+    // A session that waits gets the next free runtime.
+    let job = server.job(&runtime, "j", "null");
+    wait_for(&server.pool, |counts| counts.waiting_server_sessions == 1);
     drop(held);
-    let free = server_with(&body, short, options());
-    assert_eq!(free.run("j", "null"), Ok(format!("\"{n1}\"")));
-    assert!(free.get(&notes(), "n1").is_some());
+    assert_eq!(within_guard(&job, "the end of the job"), Ok(format!("\"{n1}\"")));
+    assert!(server.get(&notes(), "n1").is_some());
 }
 
 /// The jobs of the tests of the end of a call with an open transaction.
@@ -1141,20 +1157,21 @@ jobs.define('j', async ({ payload }) => {
 
 #[test]
 fn a_transaction_that_waits_for_the_writer_ends_with_its_call() {
-    let settings = PoolSettings { call_limit: Duration::from_millis(30), ..settings() };
-    let server = server_with(
+    let server = server(
         "hooks.before('notes/notes', 'create', async ({ record }) => { if (record.title === 'held') await __test.wait('w') })
 jobs.define('t', () => db.transaction(async () => 1))
 ",
-        settings,
-        options(),
     );
     server.pool.gate_hooks_for_tests("w");
     let first = server.write_on_thread(&alice(), vec![insert(note("c1", "alice", false, "held"))]);
     seen(&server.pool, "wait:w");
     // The tokio runtime lives past the gate: its blocking task still waits for "begun" after the job ended.
     let runtime = tokio_runtime();
-    assert_eq!(within_guard(&server.job(&runtime, "t", "null"), "the end of the job"), Err(CallError::Timeout(TimeoutOf::Call)));
+    let job = server.job(&runtime, "t", "null");
+    // The job holds its server session: its transaction goes to the writer, which the gate holds. Then its limit ends.
+    wait_for(&server.pool, |counts| counts.server_sessions == 1);
+    server.advance(settings().call_limit);
+    assert_eq!(within_guard(&job, "the end of the job"), Err(CallError::Timeout(TimeoutOf::Call)));
     server.pool.open_for_tests("w");
     let first = within_guard(&first, "the first client write").unwrap();
     let second = server.write(&alice(), vec![insert(note("c2", "alice", false, "c2"))]).unwrap();
@@ -1164,7 +1181,7 @@ jobs.define('t', () => db.transaction(async () => 1))
 
 #[test]
 fn a_read_that_the_writer_stopped_throws_server_busy_in_the_job() {
-    let options = Options { durability: Durability::Off, wal_ceiling: 1024 * 1024, hook_limits: hour_limits(), ..Options::default() };
+    let options = Options { wal_ceiling: 1024 * 1024, ..options() };
     let server = server_with(
         "jobs.define('read', async () => {
     __test.mark('reading')
@@ -1229,21 +1246,20 @@ jobs.define('out', async ({ payload }) => {
 #[test]
 fn the_write_of_a_call_that_ended_while_it_waited_is_not_stored() {
     let (n9, owner) = (test_id("n9"), test_id("alice"));
-    let settings = PoolSettings { call_limit: Duration::from_millis(30), ..settings() };
-    let server = server_with(
-        &format!(
-            "hooks.before('notes/notes', 'create', async ({{ record }}) => {{ if (record.title === 'held') await __test.wait('w') }})
+    let server = server(&format!(
+        "hooks.before('notes/notes', 'create', async ({{ record }}) => {{ if (record.title === 'held') await __test.wait('w') }})
 jobs.define('j', async () => {{ await db.create('notes/notes', {{ id: '{n9}', owner: '{owner}', private: false, title: 'late' }}); return 'ok' }})
 "
-        ),
-        settings,
-        options(),
-    );
+    ));
     server.pool.gate_hooks_for_tests("w");
     let first = server.write_on_thread(&alice(), vec![insert(note("c1", "alice", false, "held"))]);
     seen(&server.pool, "wait:w");
     let runtime = tokio_runtime();
-    assert_eq!(within_guard(&server.job(&runtime, "j", "null"), "the end of the job"), Err(CallError::Timeout(TimeoutOf::Call)));
+    let job = server.job(&runtime, "j", "null");
+    // The job holds its server session: its write goes to the writer, which the gate holds. Then its limit ends.
+    wait_for(&server.pool, |counts| counts.server_sessions == 1);
+    server.advance(settings().call_limit);
+    assert_eq!(within_guard(&job, "the end of the job"), Err(CallError::Timeout(TimeoutOf::Call)));
     server.pool.open_for_tests("w");
     let first = within_guard(&first, "the first client write").unwrap();
     wait_for(&server.pool, |counts| counts.server_sessions == 0);
@@ -1260,21 +1276,12 @@ jobs.define('j', async () => {{ await db.create('notes/notes', {{ id: '{n9}', ow
 #[test]
 fn the_end_of_a_call_waits_for_a_write_that_the_writer_has_begun() {
     let (n9, owner) = (test_id("n9"), test_id("alice"));
-    let settings = PoolSettings { call_limit: Duration::from_millis(500), ..settings() };
-    let long =
-        ferrobase_data::HookLimits { record: Duration::from_secs(3600), transaction: Duration::from_secs(3600), ..Default::default() };
-    let options = Options { hook_limits: long, ..options() };
-    let server = server_with(
-        &format!(
-            "hooks.before('notes/notes', 'create', async ({{ record }}) => {{ if (record.title === 'late') await __test.wait('w') }})
+    let server = server(&format!(
+        "hooks.before('notes/notes', 'create', async ({{ record }}) => {{ if (record.title === 'late') await __test.wait('w') }})
 jobs.define('j', async () => {{ await db.create('notes/notes', {{ id: '{n9}', owner: '{owner}', private: false, title: 'late' }}); return 'ok' }})
 "
-        ),
-        settings,
-        options,
-    );
+    ));
     server.pool.gate_hooks_for_tests("w");
-    server.pool.hold_limits_for_tests();
     let runtime = tokio_runtime();
     let job = server.job(&runtime, "j", "null");
     seen(&server.pool, "wait:w");
@@ -1290,13 +1297,6 @@ jobs.define('j', async () => {{ await db.create('notes/notes', {{ id: '{n9}', ow
 
 // ---- Write claim: the ruling "no write commits after its call's end" on each write path of a call ----
 
-/// Hook limits of one hour: a hook that waits at a gate holds the writer until the test opens it.
-fn long_hooks() -> Options {
-    let hour = Duration::from_secs(3600);
-    let limits = ferrobase_data::HookLimits { record: hour, commit: hour, transaction: hour, db_transaction: hour, ..Default::default() };
-    Options { hook_limits: limits, ..options() }
-}
-
 /// A job whose `db.transaction` creates n7; the `beforeCommit` hook waits at the gate `w` while the writer commits.
 fn commit_server() -> Server {
     let (n7, owner) = (test_id("n7"), test_id("alice"));
@@ -1309,8 +1309,8 @@ jobs.define('j', async () => {{
 }})
 "
         ),
-        PoolSettings { call_limit: Duration::from_millis(500), ..settings() },
-        long_hooks(),
+        settings(),
+        options(),
     )
 }
 
@@ -1320,7 +1320,6 @@ jobs.define('j', async () => {{
 fn the_end_of_a_call_waits_for_the_commit_of_its_transaction() {
     let server = commit_server();
     server.pool.gate_hooks_for_tests("w");
-    server.pool.hold_limits_for_tests();
     let runtime = tokio_runtime();
     let job = server.job(&runtime, "j", "null");
     seen(&server.pool, "wait:w");
@@ -1345,14 +1344,13 @@ jobs.define('raw', async () => {{
 }})
 "
     );
-    let server = server_with(&body, PoolSettings { call_limit: Duration::from_millis(500), ..settings() }, long_hooks());
+    let server = server(&body);
     server.seed(vec![insert(note("n1", "alice", false, "before"))]);
     // The twin: the raw write runs.
     assert_eq!(server.run("raw", "null"), Ok("\"ok\"".to_string()));
     assert_eq!(server.title("n1"), Some(text("raw")));
     server.seed(vec![Op::Update { collection: notes(), id: RowId::from(n1.clone()), set: [("title".to_string(), text("before"))].into() }]);
     server.pool.gate_hooks_for_tests("w");
-    server.pool.hold_limits_for_tests();
     let held = server.write_on_thread(&alice(), vec![insert(note("c1", "alice", false, "held"))]);
     seen(&server.pool, "wait:w");
     let runtime = tokio_runtime();
@@ -1379,15 +1377,11 @@ fn abortable(server: &Server, runtime: &tokio::runtime::Runtime, name: &str) -> 
 #[test]
 fn a_record_write_of_a_dropped_call_does_not_commit() {
     let (n9, owner) = (test_id("n9"), test_id("alice"));
-    let server = server_with(
-        &format!(
-            "hooks.before('notes/notes', 'create', async ({{ record }}) => {{ if (record.title === 'late') await __test.wait('w') }})
+    let server = server(&format!(
+        "hooks.before('notes/notes', 'create', async ({{ record }}) => {{ if (record.title === 'late') await __test.wait('w') }})
 jobs.define('j', async () => {{ await db.create('notes/notes', {{ id: '{n9}', owner: '{owner}', private: false, title: 'late' }}); return 'ok' }})
 "
-        ),
-        settings(),
-        long_hooks(),
-    );
+    ));
     server.pool.gate_hooks_for_tests("w");
     let runtime = tokio_runtime();
     let job = abortable(&server, &runtime, "j");
@@ -1433,41 +1427,81 @@ fn a_forged_template_of_db_sql_still_meets_the_authorizer() {
 }
 
 /// Probe of the review: an endless promise chain of a job ends at the turn limit, or at the memory limit of its call,
-/// and with no turn limit, at the limit of the call.
+/// and with a turn limit longer than the call limit, at the limit of the call. The chain blocks at a gate in its first
+/// turn; the test moves the held timer past one limit and opens the gate.
 #[test]
 fn an_endless_promise_chain_of_a_job_ends_at_a_limit() {
-    const CHAIN: &str = "jobs.define('chain', () => { const again = () => Promise.resolve().then(again); again(); return 1 })\n";
-    // The first two cases are about the turn limit and the memory limit: the call limit (from the first attempt, with
-    // the load inside it) is long, so that a slow load does not let it come first (races round: 1 of 100 runs on Linux).
-    let small = PoolSettings { turn_limit: Duration::from_millis(300), ..settings() };
-    let ended = server_with(CHAIN, small, options()).run("chain", "null");
-    assert!(matches!(ended, Err(CallError::OutOfMemory | CallError::Timeout(TimeoutOf::Turn))), "{ended:?}");
-    let big = PoolSettings {
-        turn_limit: Duration::from_millis(300),
-        shared_call_memory_bytes: 256 * 1024 * 1024,
-        shared_thread_memory_bytes: 1024 * 1024 * 1024,
-        ..settings()
+    const CHAIN: &str =
+        "jobs.define('chain', () => { __test.block('g'); const again = () => Promise.resolve().then(again); again(); return 1 })\n";
+    let chain = |settings: PoolSettings, by: Duration| {
+        let server = server_with(CHAIN, settings, options());
+        let gate = server.pool.shared_gate_for_tests(0, "g");
+        let runtime = tokio_runtime();
+        let job = server.job(&runtime, "chain", "null");
+        seen(&server.pool, "block:g");
+        server.advance(by);
+        gate.send(()).unwrap();
+        within_guard(&job, "the end of the chain")
     };
-    assert_eq!(server_with(CHAIN, big.clone(), options()).run("chain", "null"), Err(CallError::Timeout(TimeoutOf::Turn)));
-    // The third case is about the call limit: no turn limit, and a call limit of 600 ms with code that never ends.
-    let no_turn_limit = PoolSettings { turn_limit: Duration::from_secs(3600), call_limit: Duration::from_millis(600), ..big };
-    assert_eq!(server_with(CHAIN, no_turn_limit, options()).run("chain", "null"), Err(CallError::Timeout(TimeoutOf::Call)));
+    // The turn limit (1 s) is shorter than the call limit (10 s): the test moves the timer past the first only.
+    let ended = chain(settings(), settings().turn_limit);
+    assert!(matches!(ended, Err(CallError::OutOfMemory | CallError::Timeout(TimeoutOf::Turn))), "{ended:?}");
+    let big = PoolSettings { shared_call_memory_bytes: 256 * 1024 * 1024, shared_thread_memory_bytes: 1024 * 1024 * 1024, ..settings() };
+    assert_eq!(chain(big.clone(), big.turn_limit), Err(CallError::Timeout(TimeoutOf::Turn)));
+    // The third case is about the call limit: the turn limit is longer than the call limit.
+    let long_turn = PoolSettings { turn_limit: Duration::from_secs(3600), ..big };
+    assert_eq!(chain(long_turn.clone(), long_turn.call_limit), Err(CallError::Timeout(TimeoutOf::Call)));
 }
 
-/// Probe of the review: an endless promise chain in a `before` hook ends at the record limit (the default, 100 ms: a
-/// small setting with code that never ends).
+/// Probe of the review: an endless promise chain in a `before` hook ends at the record limit. The hook marks its start
+/// through a gate; the test moves the held timer past the record limit (100 ms), which is shorter than the other hook
+/// limits, and opens the gate.
 #[test]
 fn an_endless_promise_chain_in_a_hook_ends_at_the_record_limit() {
-    let record = Options { hook_limits: HookLimits { record: HookLimits::default().record, ..hour_limits() }, ..options() };
-    let server = server_with(
-        "hooks.before('notes/notes', 'create', () => { const again = () => Promise.resolve().then(again); again() })\n",
-        settings(),
-        record,
+    let server = server(
+        "hooks.before('notes/notes', 'create', async () => { await __test.wait('w'); const again = () => Promise.resolve().then(again); again() })\n",
     );
+    server.pool.gate_hooks_for_tests("w");
+    let write = server.write_on_thread(&alice(), vec![insert(note("n1", "alice", false, "x"))]);
+    seen(&server.pool, "wait:w");
+    server.advance(HookLimits::default().record);
+    server.pool.open_for_tests("w");
     assert_eq!(
-        server.write(&alice(), vec![insert(note("n1", "alice", false, "x"))]).map(|written| written.seq),
+        within_guard(&write, "the end of the write").map(|written| written.seq),
         Err(WriteError::HookTimeout { limit: ferrobase_data::Limit::Record })
     );
+}
+
+/// Held limits: with a held timer that the test does not move, no limit comes by real time, also a limit of 1 ns: the
+/// hook limits of the writer, the limits of the guards, the call limit and the turn limit of a shared call. The job
+/// runs a guard and a `before` hook outside a transaction, then a `before` hook and a `beforeCommit` hook in a
+/// transaction. Mutation: `TestTimer::held` gives false → the first limit on the real clock ends the job.
+#[test]
+fn a_held_timer_holds_each_limit_of_a_call_and_its_hooks() {
+    let tiny = Duration::from_nanos(1);
+    let limits = HookLimits { record: tiny, commit: tiny, transaction: tiny, db_transaction: tiny, guard: tiny, ..HookLimits::default() };
+    let settings = PoolSettings { call_limit: tiny, turn_limit: tiny, guard_limits: limits, ..settings() };
+    let options = Options { hook_limits: limits, ..options() };
+    let server = server_with(
+        "hooks.guard('notes/notes', 'create', () => {})
+hooks.before('notes/notes', 'create', () => {})
+hooks.beforeCommit('notes/notes', () => {})
+jobs.define('j', async ({ payload }) => {
+    try {
+        await db.as(payload.user).create('notes/notes', { owner: payload.user.id, private: false, title: 'out' })
+        await db.transaction((tx) => tx.create('notes/notes', { owner: payload.user.id, private: false, title: 'in' }))
+        return 'ran'
+    } catch (error) {
+        return error.code + ': ' + error.message
+    }
+})
+",
+        settings,
+        options,
+    );
+    let payload = format!("{{\"user\":{}}}", user_json(&alice()));
+    assert_eq!(server.run("j", &payload), Ok("\"ran\"".to_string()));
+    assert_eq!(server.db.find_records(&Authority::Full, &notes(), None, &[], None).unwrap().len(), 2);
 }
 
 /// Probe of the review: the codes and the messages of database calls that fail.
@@ -1667,12 +1701,11 @@ jobs.define('add', async () => { await jobs.enqueue('j', {}); return 'ok' })
 /// takes no claim → the row is added after the end of the call.
 #[test]
 fn an_enqueue_of_a_call_that_ended_before_the_writer_reached_it_adds_no_row() {
-    let server = server_with(HELD_ENQUEUE, PoolSettings { call_limit: Duration::from_millis(500), ..settings() }, long_hooks());
+    let server = server(HELD_ENQUEUE);
     // The twin: the enqueue adds its row.
     assert_eq!(server.run("add", "null"), Ok("\"ok\"".to_string()));
     assert_eq!(server.job_rows().len(), 1);
     server.pool.gate_hooks_for_tests("w");
-    server.pool.hold_limits_for_tests();
     let held = server.write_on_thread(&alice(), vec![insert(note("c1", "alice", false, "held"))]);
     seen(&server.pool, "wait:w");
     let runtime = tokio_runtime();
@@ -1691,7 +1724,7 @@ fn an_enqueue_of_a_call_that_ended_before_the_writer_reached_it_adds_no_row() {
 /// E10: an enqueue outside a transaction of a call that its caller drops (the drop of `Place::run`) adds no row.
 #[test]
 fn an_enqueue_of_a_dropped_call_adds_no_row() {
-    let server = server_with(HELD_ENQUEUE, settings(), long_hooks());
+    let server = server(HELD_ENQUEUE);
     server.pool.gate_hooks_for_tests("w");
     let held = server.write_on_thread(&alice(), vec![insert(note("c1", "alice", false, "held"))]);
     seen(&server.pool, "wait:w");

@@ -107,12 +107,20 @@ impl Lease {
         deadline: Instant,
         scope: &CallScope,
     ) -> Waited {
+        // With a held timer (`HookTimer::held`) the deadline is on the timer's clock: the engine ends the call there,
+        // and the wait has no end on the real clock.
+        let held = self.shared.timer.held();
         loop {
-            let rest = deadline.saturating_duration_since(Instant::now());
-            if rest.is_zero() {
-                return Waited::Deadline;
-            }
-            match events.recv_timeout(rest) {
+            let event = if held {
+                events.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            } else {
+                let rest = deadline.saturating_duration_since(Instant::now());
+                if rest.is_zero() {
+                    return Waited::Deadline;
+                }
+                events.recv_timeout(rest)
+            };
+            match event {
                 Ok(CallEvent::Started) => {}
                 Ok(CallEvent::Request { text, .. }) if is_primitive(&text) && self.over(id) => {
                     // The answers of the call went over its memory limit (the M5 ruling): it ends `OutOfMemory`, and
@@ -145,11 +153,15 @@ impl HookSession for Lease {
 
     /// Runs one hook on the runtime of the lease. The deadline is on the real clock (the writer gives `Deadline::real`);
     /// the call gets the same instant on the clock of the pool's timer. At the deadline the call is cut, and `call`
-    /// returns `HookError::Timeout` with no wait for the JS to stop.
+    /// returns `HookError::Timeout` with no wait for the JS to stop. With a held timer (`HookTimer::held`) the deadline
+    /// is on the timer's clock, and the call gets it as it is.
     fn call(&mut self, call: HookCall, tx: &mut dyn TxServer, deadline: Instant) -> Result<HookReply, HookError> {
-        if Instant::now() >= deadline {
+        let held = self.shared.timer.held();
+        let now = if held { self.shared.timer.now() } else { Instant::now() };
+        if now >= deadline {
             return Err(HookError::Timeout);
         }
+        let call_deadline = if held { deadline } else { self.shared.timer.now() + deadline.saturating_duration_since(Instant::now()) };
         let input = input_text(&call).map_err(|error| HookError::Failed(format!("the input of the hook cannot be sent: {error}")))?;
         let id = self.shared.call_id();
         let (sender, events) = std::sync::mpsc::channel();
@@ -159,7 +171,7 @@ impl HookSession for Lease {
             target: CallTarget::Hook { kind: call.kind, index: call.index },
             input,
             origin: call.origin.clone(),
-            deadline: self.shared.timer.now() + deadline.saturating_duration_since(Instant::now()),
+            deadline: call_deadline,
             events: EventSink::Std(sender),
         };
         if self.on_thread(|thread| thread.begin(start)).is_err() {
