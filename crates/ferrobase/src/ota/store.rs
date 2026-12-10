@@ -7,8 +7,11 @@
 //!                             and manifest.json (the One.Updates manifest of section 7)
 //! ```
 //!
-//! An import copies a bundle into a new directory `tmp-<16 hex>` beside `updates/`, verifies the copy, and renames it
-//! to `updates/<update id>`. So an update directory is complete or absent, and the store never changes or repairs one.
+//! An import copies a bundle into a new directory `tmp-<16 hex>` beside `updates/`, verifies the copy, writes each file
+//! and directory to the disk, renames it to `updates/<update id>`, and writes `updates/` to the disk. So an update
+//! directory is complete or absent, also after a power loss. A read never changes or repairs an update; an import of
+//! an id whose directory does not verify (a damaged disk, a hand edit) deletes that directory and copies the bundle
+//! again, under the lock.
 use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
 
@@ -222,8 +225,9 @@ impl Store {
     /// [`OtaError::BundleInvalid`] when the bundle does not verify against its `native.json` or a path breaks the
     /// grammar of the update id; [`OtaError::NoFingerprint`]; [`OtaError::PlainJsRefused`] for a plain JavaScript
     /// bundle with [`PlainJs::Refuse`]; [`OtaError::Limit`] for more than [`MAX_FILES`] files or a file larger than
-    /// [`MAX_FILE_BYTES`]; [`OtaError::StoreInvalid`] when the update is in the store and does not verify, or the copy
-    /// does not verify (the bundle changed while it was copied); [`OtaError::Io`].
+    /// [`MAX_FILE_BYTES`]; [`OtaError::BundleInvalid`] also when the copy does not verify (the bundle changed while it
+    /// was copied); [`OtaError::StoreInvalid`] when `updates/` is a symlink; [`OtaError::Io`]. An update of the same id
+    /// that is in the store and does not verify is deleted and copied again.
     pub fn import(&self, bundle: &Path, plain_js: PlainJs) -> Result<Imported, OtaError> {
         let invalid = |reason: String| OtaError::BundleInvalid { dir: bundle.to_path_buf(), reason };
         let native = read_native_manifest(bundle).map_err(|error: ManifestError| invalid(error.to_string()))?;
@@ -262,36 +266,76 @@ impl Store {
         };
 
         let _lock = self.lock()?;
-        let target = self.update_dir(&id);
-        if std::fs::symlink_metadata(&target).is_ok() {
-            self.verify_update(&id)?;
-            return Ok(imported(false));
+        let updates = self.updates_dir(true)?;
+        let target = updates.join(&id);
+        match std::fs::symlink_metadata(&target) {
+            Ok(_) => match self.verify_update(&id) {
+                Ok(_) => return Ok(imported(false)),
+                // A damaged copy of this id (a power loss, a hand edit): the bundle proves the content of the id, so
+                // the import deletes the copy and makes it again. A read never repairs.
+                Err(OtaError::StoreInvalid { .. }) => remove_entry(&target)?,
+                Err(other) => return Err(other),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io("read", &target)(error)),
         }
-        let updates = self.root.join("updates");
-        std::fs::create_dir_all(&updates).map_err(io("create", &updates))?;
         let tmp_path = self.root.join(format!("tmp-{}", random_hex()));
         std::fs::create_dir(&tmp_path).map_err(io("create", &tmp_path))?;
         let tmp = TmpDir(Some(tmp_path.clone()));
+        let mut dirs = std::collections::BTreeSet::from([tmp_path.clone()]);
         for path in native.files.keys().map(String::as_str).chain(["native.json"]) {
             let to = tmp_path.join(path);
             if let Some(parent) = to.parent() {
                 std::fs::create_dir_all(parent).map_err(io("create", parent))?;
+                dirs.extend(parent.ancestors().take_while(|dir| dir.starts_with(&tmp_path)).map(Path::to_path_buf));
             }
             std::fs::copy(bundle.join(path), &to).map_err(io("copy", &bundle.join(path)))?;
+            sync(&to)?;
         }
         let manifest_path = tmp_path.join(MANIFEST);
         std::fs::write(&manifest_path, &json).map_err(io("write", &manifest_path))?;
-        // The source can change during the copy: the copy must be the bundle that was read.
-        let (copied, copied_json) = verify_dir(&tmp_path, &id)?;
+        sync(&manifest_path)?;
+        // The source can change during the copy: the copy must be the bundle that was read. A copy that does not
+        // verify is the bundle's fault, not the store's.
+        let copy_invalid =
+            |reason: String| OtaError::BundleInvalid { dir: bundle.to_path_buf(), reason: format!("its copy does not verify: {reason}") };
+        let (copied, copied_json) = verify_dir(&tmp_path, &id).map_err(|error| match error {
+            OtaError::StoreInvalid { reason, .. } => copy_invalid(reason),
+            other => other,
+        })?;
         if copied != native || copied_json != json {
-            return Err(OtaError::StoreInvalid {
-                dir: tmp_path.clone(),
-                reason: format!("the bundle in {} changed while it was copied", bundle.display()),
-            });
+            return Err(copy_invalid("the bundle changed while it was copied".into()));
+        }
+        // Each file and directory is on the disk before the rename, and the rename is on the disk after it: a power
+        // loss leaves the update complete or absent.
+        for dir in dirs.iter().rev() {
+            sync(dir)?;
         }
         std::fs::rename(&tmp_path, &target).map_err(io("rename", &tmp_path))?;
         tmp.keep();
+        sync(&updates)?;
         Ok(imported(true))
+    }
+
+    /// `<root>/updates`, which must be a directory of the store and not a symlink to another place. With `create`, an
+    /// absent directory is made.
+    fn updates_dir(&self, create: bool) -> Result<PathBuf, OtaError> {
+        let updates = self.root.join("updates");
+        match std::fs::symlink_metadata(&updates) {
+            Ok(meta) if meta.file_type().is_symlink() => Err(OtaError::StoreInvalid {
+                dir: updates,
+                reason: "is a symlink; the store keeps its updates in a directory of its own".into(),
+            }),
+            Ok(meta) if !meta.is_dir() => Err(OtaError::StoreInvalid { dir: updates, reason: "is not a directory".into() }),
+            Ok(_) => Ok(updates),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if create {
+                    std::fs::create_dir_all(&updates).map_err(io("create", &updates))?;
+                }
+                Ok(updates)
+            }
+            Err(error) => Err(io("read", &updates)(error)),
+        }
     }
 
     /// Verifies an update of the store and gives its native manifest and the bytes of its `manifest.json`.
@@ -299,18 +343,32 @@ impl Store {
     /// # Errors
     ///
     /// [`OtaError::UnknownUpdate`] when `update_id` is no update id or the store has no such directory;
-    /// [`OtaError::StoreInvalid`] when the directory does not verify.
+    /// [`OtaError::StoreInvalid`] when the directory does not verify or `updates/` is a symlink; [`OtaError::Io`] when
+    /// the directory cannot be read. A read changes nothing: it never repairs.
     pub fn verify_update(&self, update_id: &str) -> Result<(NativeManifest, String), OtaError> {
         let unknown = || OtaError::UnknownUpdate { id: update_id.to_string() };
         if !is_update_id(update_id) {
             return Err(unknown());
         }
-        let dir = self.update_dir(update_id);
-        if std::fs::symlink_metadata(&dir).is_err() {
-            return Err(unknown());
+        let dir = self.updates_dir(false)?.join(update_id);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(_) => verify_dir(&dir, update_id),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(unknown()),
+            Err(error) => Err(io("read", &dir)(error)),
         }
-        verify_dir(&dir, update_id)
     }
+}
+
+/// Writes the file or directory `path` to the disk (`fsync`).
+fn sync(path: &Path) -> Result<(), OtaError> {
+    std::fs::File::open(path).and_then(|file| file.sync_all()).map_err(io("sync", path))
+}
+
+/// Deletes an entry of `updates/` that does not verify: a directory with what is in it, or a file or symlink (not its
+/// target).
+fn remove_entry(path: &Path) -> Result<(), OtaError> {
+    let meta = std::fs::symlink_metadata(path).map_err(io("read", path))?;
+    if meta.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) }.map_err(io("delete", path))
 }
 
 /// The checks of an update directory: it verifies against its `native.json` with `manifest.json` beside it, the bytes

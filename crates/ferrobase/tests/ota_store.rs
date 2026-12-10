@@ -172,9 +172,11 @@ fn an_update_that_was_changed_in_the_store_does_not_verify() {
     std::fs::write(&manifest, &bytes).unwrap();
     let error = store.verify_update(&id).unwrap_err();
     assert_eq!(error.code(), "ota_store_invalid", "{error}");
-    let error = store.import(&bundle, PlainJs::Refuse).unwrap_err();
-    assert_eq!(error.code(), "ota_store_invalid", "{error}");
-    assert_eq!(std::fs::read(&manifest).unwrap(), bytes, "the store never repairs an update");
+    assert_eq!(std::fs::read(&manifest).unwrap(), bytes, "a read never repairs an update");
+    // An import of the same id makes the update again from the bundle (review of Task 11).
+    assert!(store.import(&bundle, PlainJs::Refuse).unwrap().copied);
+    store.verify_update(&id).unwrap();
+    assert_ne!(std::fs::read(&manifest).unwrap(), bytes);
     assert_eq!(updates(&store), [id]);
     assert!(leftovers(&store).is_empty(), "{:?}", leftovers(&store));
 }
