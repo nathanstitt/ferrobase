@@ -27,7 +27,7 @@ import {
     shareKeyProbe,
 } from './key-subscriptions.ts'
 import { type Condition, toWire } from './wire.ts'
-import { answerKind, createQueue, isExpired, type QueueCore, type QueueEntry, type WriteQueue } from './queue.ts'
+import { answerKind, createQueue, isExpired, type QueueCore, type QueueEntry, STALLED_AFTER, transientDelay, type WriteQueue } from './queue.ts'
 import type { QueueStorage, StoredMutation } from './queue-storage.ts'
 
 /**
@@ -328,9 +328,14 @@ interface PendingWrite {
     key: string
     // The place of the write among the app's writes: writes go to the server in this order.
     order: number
-    // The server refused it with `rate_limited`: it waits to be sent again, and the later writes wait behind it.
-    refusedForRate: boolean
-    // Its wait of RATE_RETRY_MS after the refusal has passed: it goes out again as soon as no later write is on the wire.
+    // The server did not run it (`rate_limited`, or a transient code of a queued write): it waits to be sent again, and
+    // the later writes wait behind it.
+    heldBack: boolean
+    // The transient refusals of a queued write (a close keeps the count): the last code and the count.
+    transient: { code: string; attempts: number } | null
+    // The code of the current wait of a held-back write (`rate_limited` or the transient code): an overtaken write ends with it.
+    heldFor: string | null
+    // Its wait after the refusal has passed: it goes out again as soon as no later write is on the wire.
     retryDue: boolean
     // Null for a write with a queue entry: the entry's stored text is the ops of each send.
     ops: WriteOp[] | null
@@ -559,14 +564,15 @@ export function connect(options: ConnectOptions): Connection {
     // wire (see the write-order invariant). The first refused write that cannot go stops the later ones.
     function resendRefusedWrites() {
         for (const [wireId, write] of writes) {
-            if (!write.refusedForRate) {
+            if (!write.heldBack) {
                 continue
             }
             const laterOnWire = [...unanswered.values()].some((pending) => 'write' in pending && pending.write.order > write.order)
             if (!write.retryDue || laterOnWire) {
                 return
             }
-            write.refusedForRate = false
+            write.heldBack = false
+            write.heldFor = null
             write.retryDue = false
             sendWrite(wireId, write)
         }
@@ -576,7 +582,7 @@ export function connect(options: ConnectOptions): Connection {
     function firstRefusedWrite(): number {
         let first = Number.POSITIVE_INFINITY
         for (const write of writes.values()) {
-            if (write.refusedForRate) {
+            if (write.heldBack) {
                 first = Math.min(first, write.order)
             }
         }
@@ -647,10 +653,15 @@ export function connect(options: ConnectOptions): Connection {
     // Runs `then` after RATE_RETRY_MS, unless the socket closes first.
     // `retries`: how many times the frame went again before; each one doubles the wait.
     function afterRateRetry(then: () => void, retries = 0) {
+        afterDelay(then, RATE_RETRY_MS * 2 ** retries)
+    }
+
+    // Runs `then` after `delay` ms, unless the socket closes first.
+    function afterDelay(then: () => void, delay: number) {
         const timer = setTimeout(() => {
             retryTimers.delete(timer)
             then()
-        }, RATE_RETRY_MS * 2 ** retries)
+        }, delay)
         retryTimers.add(timer)
     }
 
@@ -777,15 +788,37 @@ export function connect(options: ConnectOptions): Connection {
     // Not an error for the app: the server did not run the write. It goes out again with its key, inside its wait limit;
     // a socket that closes meanwhile sends it after its ready. The later writes wait behind it, so that the server gets
     // the writes in the order of the app.
-    function holdForRate(write: PendingWrite) {
-        write.refusedForRate = true
+    // `rate_limited` waits RATE_RETRY_MS and counts nothing. A transient code of a queued write (the server did not run
+    // the batch) counts an attempt and waits `transientDelay(attempts)`; from STALLED_AFTER attempts the status says
+    // `stalled`, so that the app can show "not saved yet" and offer `discard`.
+    function holdBack(write: PendingWrite, code: string) {
+        write.heldBack = true
+        write.heldFor = code
         write.retryDue = false
-        afterRateRetry(() => {
-            if (write.refusedForRate) {
+        const due = () => {
+            if (write.heldBack) {
                 write.retryDue = true
                 resendRefusedWrites()
             }
-        })
+        }
+        if (code === 'rate_limited' || write.entry === null) {
+            clearStalled(write)
+            afterRateRetry(due)
+            return
+        }
+        const attempts = (write.transient?.attempts ?? 0) + 1
+        write.transient = { code, attempts }
+        if (attempts >= STALLED_AFTER) {
+            core?.setStalled({ key: write.key, code, attempts })
+        }
+        afterDelay(due, transientDelay(attempts))
+    }
+
+    // Another answer to a stalled write, or its end: the status no longer says `stalled` for it.
+    function clearStalled(write: PendingWrite) {
+        if (core !== null && core.api.status().stalled?.key === write.key) {
+            core.setStalled(null)
+        }
     }
 
     // A write of the queue that the server refused, or that can never go out (its key is past the retention, its frame is
@@ -794,6 +827,7 @@ export function connect(options: ConnectOptions): Connection {
     function refuseQueued(wireId: string, write: PendingWrite, code: string, message: string) {
         writes.delete(wireId)
         unanswered.delete(wireId)
+        clearStalled(write)
         if (write.entry !== null) {
             void core?.settle(write.entry, { code, message })
         }
@@ -833,7 +867,9 @@ export function connect(options: ConnectOptions): Connection {
         const write: PendingWrite = {
             key,
             order: nextId,
-            refusedForRate: false,
+            heldBack: false,
+            transient: null,
+            heldFor: null,
             retryDue: false,
             ops,
             entry,
@@ -1121,7 +1157,7 @@ export function connect(options: ConnectOptions): Connection {
         writes.delete(wireId)
         if (write.seq !== null) {
             write.resolve()
-        } else if (write.refusedForRate || (write.firstSentAt === null && isReady)) {
+        } else if (write.heldBack || (write.firstSentAt === null && isReady)) {
             // The socket was open: the write waited for the server's message rate, and it is not stored.
             write.reject(new FerrobaseError('rate_limited', `The server's message rate was exceeded for ${maxWriteWaitMs / 1000} s; the write was not stored`))
             flushOutbox()
@@ -1141,9 +1177,13 @@ export function connect(options: ConnectOptions): Connection {
     // for the reconnect, up to the limit of its own timer. A write that the server answered with `ok`
     // waits for the stream.
     function holdWritesOnClose() {
+        // No write waits for a transient retry now: the next `ready` sends them all.
+        core?.setStalled(null)
         for (const write of writes.values()) {
-            // The next `ready` sends every unanswered write again, in order.
-            write.refusedForRate = false
+            // The next `ready` sends every unanswered write again, in order. A queued write keeps its count of
+            // transient refusals (`transient`).
+            write.heldBack = false
+            write.heldFor = null
             write.retryDue = false
             if (write.seq !== null) {
                 write.carried = true
@@ -1235,19 +1275,24 @@ export function connect(options: ConnectOptions): Connection {
         settleCarriedWrites()
     }
 
-    // A write that the server applied after an earlier write that it refused with `rate_limited` (the two
-    // were on the way together): sending the earlier one again would apply it after the later one, so it
-    // rejects with `rate_limited` and is not stored.
+    // A write that the server applied after an earlier write that it did not run (the two were on the way
+    // together): sending the earlier one again would apply it after the later one, so it rejects with the code of its
+    // wait and is not stored. A queued write leaves the queue as a refusal, so the next start does not send it either.
     function rejectOvertakenWrites(applied: PendingWrite) {
         let rejected = false
         for (const [wireId, write] of writes) {
-            if (write.refusedForRate && write.order < applied.order) {
-                writes.delete(wireId)
-                rejected = true
-                write.reject(
-                    new FerrobaseError('rate_limited', 'The server refused this write for its message rate, and a later write was applied first; this write was not stored')
-                )
+            if (!write.heldBack || write.order >= applied.order) {
+                continue
             }
+            rejected = true
+            if (write.entry !== null) {
+                refuseQueued(wireId, write, write.heldFor ?? 'rate_limited', 'The server did not run this write, and a later write was applied first; this write was not stored')
+                continue
+            }
+            writes.delete(wireId)
+            write.reject(
+                new FerrobaseError('rate_limited', 'The server refused this write for its message rate, and a later write was applied first; this write was not stored')
+            )
         }
         // The writes that waited behind it can go now.
         if (rejected) {
@@ -1804,6 +1849,7 @@ export function connect(options: ConnectOptions): Connection {
                     if (write.entry !== null) {
                         // The server has the write: the entry leaves the store at once; the promise waits for the stream.
                         restoredByKey.delete(write.key)
+                        clearStalled(write)
                         void core?.settle(write.entry, null)
                     }
                     rejectOvertakenWrites(write)
@@ -1819,8 +1865,7 @@ export function connect(options: ConnectOptions): Connection {
                 } else if (write.entry !== null && answerKind(message.error.code) === 'refusal') {
                     refuseQueued(message.id, write, message.error.code, message.error.message)
                 } else if (message.error.code === 'rate_limited' || write.entry !== null) {
-                    // A transient code of a queued write takes this branch too (Task 13 gives it its own delays).
-                    holdForRate(write)
+                    holdBack(write, message.error.code)
                 } else {
                     writes.delete(message.id)
                     write.reject(new FerrobaseError(message.error.code, message.error.message))
@@ -1954,7 +1999,7 @@ export function connect(options: ConnectOptions): Connection {
                 refuseQueued(message.id, write, message.code, message.message)
             } else {
                 unanswered.delete(message.id)
-                holdForRate(write)
+                holdBack(write, message.code)
                 resendRefusedWrites()
             }
             return
@@ -1993,8 +2038,12 @@ export function connect(options: ConnectOptions): Connection {
             drop: (key, error) => {
                 for (const [wireId, write] of writes) {
                     if (write.key === key) {
+                        // A discarded write (held back, or waiting for the socket): the writes behind it go now.
                         writes.delete(wireId)
+                        clearStalled(write)
                         write.reject(error)
+                        resendRefusedWrites()
+                        flushOutbox()
                         drain()
                         return
                     }
