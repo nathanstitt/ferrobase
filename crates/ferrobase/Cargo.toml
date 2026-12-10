@@ -39,6 +39,10 @@ ureq = { version = "2", default-features = false }
 ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
 # `test_id`: the fixed ULIDs of the test rows and users.
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
+# `Pool::run_for_tests`: the proofs of `tests/authority_property.rs`, `server_sql.rs` and `server_filters.rs` run the
+# jobs of their fixture.
+ferrobase-js = { path = "../ferrobase-js", features = ["test-support"] }
+proptest.workspace = true
 
 # `tests/serve.rs` sends SIGTERM to the server (`nix::sys::signal::kill`).
 [target.'cfg(unix)'.dev-dependencies]

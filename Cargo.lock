@@ -979,6 +979,7 @@ dependencies = [
  "ferrobase-migrate",
  "ferrobase-sync",
  "nix",
+ "proptest",
  "rolldown",
  "rquickjs",
  "rusqlite",
