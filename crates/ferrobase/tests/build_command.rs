@@ -577,7 +577,8 @@ fn new_limit(seconds: f64, tried: &mut Vec<String>) -> String {
 /// runs than this shows a machine whose step times change by more than the window at each run.
 const SWEEP_RUNS: usize = 40;
 
-/// The time limit stops the build in the web step, and the output and its parent stay as they were. The window is
+/// The time limit stops the build in the web step, and the output stays as it was; beside it, only a staging
+/// directory of a step that the exit killed may be left, and the next build sweeps it (races, item 4). The window is
 /// the web step, whose length depends on the machine and its load: the first build (no limit) is the evidence that
 /// aims the first limit at the middle of the web step, and each run that misses the window gives the evidence for
 /// the next limit. A run that ended in an earlier step moves the limit later by one eighth (at least 20 ms); a run
@@ -622,10 +623,21 @@ fn the_time_limit_stops_the_build_and_leaves_the_output_as_it_was() {
         let message = error["message"].as_str().unwrap();
         assert!(message.contains("time limit") && message.contains(&limit), "{message}");
         assert_eq!(snapshot(&target), before, "the output changed at {limit} s");
-        assert_eq!(entries(parent.path()), parent_before, "a temporary directory is left at {limit} s");
+        // A step that the exit killed in a long synchronous section can leave its staging directory (races, item 4):
+        // only such a directory may be new beside the output, and nothing else changed there.
+        let after = entries(parent.path());
+        assert!(parent_before.iter().all(|name| after.contains(name)), "an entry beside the output is gone at {limit} s: {after:?}");
+        let left: Vec<_> = after.iter().filter(|name| !parent_before.contains(name)).collect();
+        assert!(
+            left.iter().all(|name| name.to_string_lossy().starts_with(".web.building-")),
+            "a directory that is not a staging directory is left at {limit} s: {left:?}"
+        );
+        // The next build sweeps it at its start (`remove_leftovers`), and writes the same output. 0 means no limit.
+        let next = build(app.path(), &target, &["--time-limit", "0"]);
+        assert_eq!(next.status.code(), Some(0), "{}", stderr(&next));
+        assert_eq!(entries(parent.path()), parent_before, "the next build left a staging directory after the stop at {limit} s");
+        before = snapshot(&target);
         if message.contains("building the web app") {
-            // 0 means no limit.
-            assert_eq!(build(app.path(), &target, &["--time-limit", "0"]).status.code(), Some(0));
             return;
         }
         runs.push(format!("{limit} s: {message}"));
