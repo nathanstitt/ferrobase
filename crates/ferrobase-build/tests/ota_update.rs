@@ -227,7 +227,16 @@ fn two_assets_with_one_path_are_refused() {
     let hash = "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU";
     let pairs = |paths: &[&'static str]| -> Vec<(&'static str, &'static str)> { paths.iter().map(|path| (*path, hash)).collect() };
     check_update_fields(FINGERPRINT, hash, &pairs(&["assets/a.png", "assets/b.png"])).unwrap();
-    for paths in [&["assets/a.png", "assets/a.png"][..], &["assets/caf\u{e9}.png", "assets/cafe\u{301}.png"][..], &["main.jsbundle"][..]] {
+    for paths in [
+        &["assets/a.png", "assets/a.png"][..],
+        &["assets/caf\u{e9}.png", "assets/cafe\u{301}.png"][..],
+        &["assets/\u{212b}.png", "assets/\u{c5}.png"][..],
+        &["main.jsbundle"][..],
+        // A file path that is a directory of another path: one of the two cannot be staged.
+        &["assets/x", "assets/x/y.png"][..],
+        &["assets/x/y.png", "assets/x"][..],
+        &["main.jsbundle/x.png"][..],
+    ] {
         let error = check_update_fields(FINGERPRINT, hash, &pairs(paths)).unwrap_err();
         assert_eq!(error.code(), "ota_bundle_invalid", "{paths:?}: {error}");
         assert!(matches!(error, UpdateError::DuplicatePath { .. }), "{paths:?}: {error:?}");

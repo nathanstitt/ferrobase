@@ -89,9 +89,10 @@ pub enum UpdateError {
         /// The path.
         path: String,
     },
-    /// Two assets have one path, also when the two differ only by their Unicode normal form (NFC and NFD), or an asset
-    /// has the path of the launch file: the phone stages each file by its path.
-    #[error("the path {path:?} names a file of the update that another path or the launch file names too")]
+    /// Two assets have one path, also when the two differ only by their Unicode normal form (NFC and NFD), an asset
+    /// has the path of the launch file, or a directory part of a path is the path of a file: the phone stages each file
+    /// by its path.
+    #[error("the path {path:?} names a file of the update that another path or the launch file names too, or a directory that is a file")]
     DuplicatePath {
         /// The path.
         path: String,
@@ -158,7 +159,7 @@ fn has_control(text: &str) -> bool {
 ///
 /// The first field that breaks a rule: [`UpdateError::ControlCharacter`], [`UpdateError::BadPath`],
 /// [`UpdateError::BadHash`], or [`UpdateError::DuplicatePath`] (a path that an asset before it or the launch file has,
-/// compared in NFC).
+/// or whose directory part is such a path; compared in NFC).
 pub fn check_update_fields(runtime_version: &str, launch_hash: &str, assets: &[(&str, &str)]) -> Result<(), UpdateError> {
     if has_control(runtime_version) {
         return Err(UpdateError::ControlCharacter { path: runtime_version.to_string() });
@@ -179,6 +180,14 @@ pub fn check_update_fields(runtime_version: &str, launch_hash: &str, assets: &[(
             return Err(UpdateError::BadHash { path: (*path).to_string() });
         }
         if !seen.insert(nfc.normalize(path).into_owned()) {
+            return Err(UpdateError::DuplicatePath { path: (*path).to_string() });
+        }
+    }
+    // A path whose directory part is the path of a file (`assets/x` and `assets/x/y.png`; `main.jsbundle/x.png`).
+    for (path, _) in assets {
+        let normal = nfc.normalize(path);
+        let mut ends = normal.match_indices('/').map(|(at, _)| at);
+        if ends.any(|at| seen.contains(&normal[..at])) {
             return Err(UpdateError::DuplicatePath { path: (*path).to_string() });
         }
     }
