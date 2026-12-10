@@ -1328,6 +1328,17 @@
             "memoSlots": 7
         }
     ],
+    "e2e-native/fixture/app/sqlite.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                34,
+                16
+            ],
+            "name": "SqliteScreen",
+            "memoSlots": 15
+        }
+    ],
     "e2e-native/fixture/app/styled.tsx": [
         {
             "kind": "compiled",

@@ -1,177 +1,1036 @@
 import { c as _c } from "react/compiler-runtime";
-import { useLayoutEffect, useRef, useState } from 'react';
-import { Pressable, Text, View } from 'react-native';
-import { count, rendered, said } from '../lib/render-log';
-function Fixed(t0) {
-  const $ = _c(4);
+import { newId } from '@ferrobase/client';
+import { eq, useLiveQuery } from '@tanstack/react-db';
+import { useMemo, useState, useSyncExternalStore } from 'react';
+import { Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
+import { createSettle, type Settleable } from '../lib/settle';
+import { authorsCollection, type Note, notesCollection, publicCountCollection, userId, usersCollection } from '../lib/db';
+
+// The user's own `users` row holds the role. Until it has loaded, the user is not an admin, so no extra delete buttons show.
+function useCurrentUser() {
+  const $ = _c(2);
   const {
-    name
-  } = t0;
-  let t1;
-  if ($[0] !== name) {
-    t1 = () => {
-      rendered(name);
+    data: users
+  } = useLiveQuery(_temp2);
+  const isAdmin = users[0]?.role === "admin";
+  let t0;
+  if ($[0] !== isAdmin) {
+    t0 = {
+      isAdmin
     };
-    $[0] = name;
-    $[1] = t1;
+    $[0] = isAdmin;
+    $[1] = t0;
   } else {
-    t1 = $[1];
+    t0 = $[1];
   }
-  useLayoutEffect(t1);
-  let t2;
-  if ($[2] !== name) {
-    t2 = <Text>{name}</Text>;
-    $[2] = name;
-    $[3] = t2;
+  return t0;
+}
+
+/** A note of the list, with the name of its author (undefined when the note has no author, or its author has no row). */
+function _temp2(query) {
+  return query.from({
+    user: usersCollection
+  }).where(_temp);
+}
+function _temp(t0) {
+  const {
+    user
+  } = t0;
+  return eq(user.id, userId);
+}
+type ListedNote = Note & {
+  authorName: string | undefined;
+};
+
+// The user's own author row (its id is the user id). The name form shows only after this query has loaded, so that a
+// save never inserts a second row for a user who has one.
+function useAuthor(settle) {
+  const $ = _c(12);
+  const {
+    data: authors,
+    isReady
+  } = useLiveQuery(_temp4);
+  const hasAuthor = authors.length > 0;
+  const [name, setName] = useState("");
+  let t0;
+  if ($[0] !== hasAuthor || $[1] !== name || $[2] !== settle) {
+    t0 = () => {
+      if (hasAuthor) {
+        return settle(authorsCollection.update(userId, draft => {
+          draft.name = name;
+        }));
+      }
+      return settle(authorsCollection.insert({
+        id: userId,
+        name,
+        user: userId
+      }));
+    };
+    $[0] = hasAuthor;
+    $[1] = name;
+    $[2] = settle;
+    $[3] = t0;
   } else {
-    t2 = $[3];
+    t0 = $[3];
+  }
+  const saveName = t0;
+  let t1;
+  if ($[4] !== settle) {
+    t1 = () => settle(authorsCollection.delete(userId));
+    $[4] = settle;
+    $[5] = t1;
+  } else {
+    t1 = $[5];
+  }
+  const deleteName = t1;
+  let t2;
+  if ($[6] !== deleteName || $[7] !== hasAuthor || $[8] !== isReady || $[9] !== name || $[10] !== saveName) {
+    t2 = {
+      isReady,
+      hasAuthor,
+      name,
+      setName,
+      saveName,
+      deleteName
+    };
+    $[6] = deleteName;
+    $[7] = hasAuthor;
+    $[8] = isReady;
+    $[9] = name;
+    $[10] = saveName;
+    $[11] = t2;
+  } else {
+    t2 = $[11];
   }
   return t2;
 }
-function Changing(t0) {
-  const $ = _c(4);
+function _temp4(query) {
+  return query.from({
+    author: authorsCollection
+  }).where(_temp3);
+}
+function _temp3(t0) {
   const {
-    name,
-    value
+    author
+  } = t0;
+  return eq(author.id, userId);
+}
+function useNotes() {
+  const $ = _c(18);
+  const {
+    isAdmin
+  } = useCurrentUser();
+  const [error, setError] = useState("");
+  const hasError = error !== "";
+  let t0;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t0 = createSettle(setError);
+    $[0] = t0;
+  } else {
+    t0 = $[0];
+  }
+  const settle = t0;
+  const author = useAuthor(settle);
+  const {
+    data: notes,
+    isReady
+  } = useLiveQuery(_temp8);
+  const [title, setTitle] = useState("");
+  const [isPrivate, setIsPrivate] = useState(false);
+  let t1;
+  if ($[1] !== author || $[2] !== isPrivate || $[3] !== title) {
+    t1 = async () => {
+      const noteAuthor = author.hasAuthor ? userId : null;
+      const transaction = notesCollection.insert({
+        id: newId(),
+        title,
+        private: isPrivate,
+        owner: userId,
+        author: noteAuthor
+      });
+      setTitle("");
+      setIsPrivate(false);
+      await settle(transaction);
+    };
+    $[1] = author;
+    $[2] = isPrivate;
+    $[3] = title;
+    $[4] = t1;
+  } else {
+    t1 = $[4];
+  }
+  const addNote = t1;
+  let t2;
+  if ($[5] === Symbol.for("react.memo_cache_sentinel")) {
+    t2 = id => settle(notesCollection.delete(id));
+    $[5] = t2;
+  } else {
+    t2 = $[5];
+  }
+  const deleteNote = t2;
+  let t3;
+  if ($[6] === Symbol.for("react.memo_cache_sentinel")) {
+    t3 = note_2 => settle(notesCollection.update(note_2.id, draft => {
+      draft.private = !note_2.private;
+    }));
+    $[6] = t3;
+  } else {
+    t3 = $[6];
+  }
+  const togglePrivate = t3;
+  let t4;
+  if ($[7] === Symbol.for("react.memo_cache_sentinel")) {
+    t4 = note_3 => settle(notesCollection.update(note_3.id, draft_0 => {
+      draft_0.author = note_3.author === userId ? null : userId;
+    }));
+    $[7] = t4;
+  } else {
+    t4 = $[7];
+  }
+  const toggleSigned = t4;
+  let t5;
+  if ($[8] !== addNote || $[9] !== author || $[10] !== error || $[11] !== hasError || $[12] !== isAdmin || $[13] !== isPrivate || $[14] !== isReady || $[15] !== notes || $[16] !== title) {
+    t5 = {
+      notes,
+      isReady,
+      isAdmin,
+      author,
+      title,
+      setTitle,
+      isPrivate,
+      setIsPrivate,
+      error,
+      hasError,
+      addNote,
+      deleteNote,
+      togglePrivate,
+      toggleSigned
+    };
+    $[8] = addNote;
+    $[9] = author;
+    $[10] = error;
+    $[11] = hasError;
+    $[12] = isAdmin;
+    $[13] = isPrivate;
+    $[14] = isReady;
+    $[15] = notes;
+    $[16] = title;
+    $[17] = t5;
+  } else {
+    t5 = $[17];
+  }
+  return t5;
+}
+
+// The first five notes by title: an ordered and limited live query, which the server serves as a window.
+function _temp8(query) {
+  return query.from({
+    note: notesCollection.fetchRelations("author")
+  }).join({
+    author: authorsCollection
+  }, _temp5, "left").orderBy(_temp6).select(_temp7);
+}
+function _temp7(t0) {
+  const {
+    note: note_1,
+    author: author_1
+  } = t0;
+  return {
+    ...note_1,
+    authorName: author_1?.name
+  };
+}
+function _temp6(t0) {
+  const {
+    note: note_0
+  } = t0;
+  return note_0.title;
+}
+function _temp5(t0) {
+  const {
+    note,
+    author: author_0
+  } = t0;
+  return eq(note.author, author_0.id);
+}
+function useFirstFive() {
+  const {
+    data
+  } = useLiveQuery(_temp0);
+  return data;
+}
+function _temp0(query) {
+  return query.from({
+    note: notesCollection
+  }).orderBy(_temp9).limit(5);
+}
+function _temp9(t0) {
+  const {
+    note
+  } = t0;
+  return note.title;
+}
+interface FirstFiveProps {
+  notes: Note[];
+}
+function FirstFive(t0) {
+  const $ = _c(5);
+  const {
+    notes
   } = t0;
   let t1;
-  if ($[0] !== name) {
-    t1 = () => {
-      rendered(name);
-    };
-    $[0] = name;
+  if ($[0] !== notes) {
+    t1 = notes.map(_temp1);
+    $[0] = notes;
     $[1] = t1;
   } else {
     t1 = $[1];
   }
-  useLayoutEffect(t1);
-  const t2 = `${name} value ${value}`;
-  let t3;
-  if ($[2] !== t2) {
-    t3 = <Text>{t2}</Text>;
+  const rows = t1;
+  let t2;
+  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
+    t2 = <Text style={styles.subheading}>First five</Text>;
     $[2] = t2;
+  } else {
+    t2 = $[2];
+  }
+  let t3;
+  if ($[3] !== rows) {
+    t3 = <View style={styles.firstFive} testID="first-five">{t2}{rows}</View>;
+    $[3] = rows;
+    $[4] = t3;
+  } else {
+    t3 = $[4];
+  }
+  return t3;
+}
+function _temp1(note) {
+  return <Text key={note.id} testID={`first-five-row-${note.id}`}>{note.title}</Text>;
+}
+interface NoteRowProps {
+  note: ListedNote;
+  isAdmin: boolean;
+  hasAuthor: boolean;
+  onDelete: (id: string) => void;
+  onTogglePrivate: (note: Note) => void;
+  onToggleSigned: (note: Note) => void;
+}
+
+// The buttons follow the rules of the notes schema: the owner changes a note; the owner or an admin deletes it.
+function NoteRow(t0) {
+  const $ = _c(38);
+  const {
+    note,
+    isAdmin,
+    hasAuthor,
+    onDelete,
+    onTogglePrivate,
+    onToggleSigned
+  } = t0;
+  const isMine = note.owner === userId;
+  const canDelete = isMine || isAdmin;
+  const toggleLabel = note.private ? "Make public" : "Make private";
+  const signLabel = note.author === userId ? "Unsign" : "Sign";
+  const t1 = `note-row-${note.id}`;
+  const t2 = `note-title-${note.id}`;
+  let t3;
+  if ($[0] !== note.title || $[1] !== t2) {
+    t3 = <Text style={styles.rowTitle} testID={t2}>{note.title}</Text>;
+    $[0] = note.title;
+    $[1] = t2;
+    $[2] = t3;
+  } else {
+    t3 = $[2];
+  }
+  let t4;
+  if ($[3] !== note.authorName || $[4] !== note.id) {
+    t4 = <AuthorName id={note.id} name={note.authorName} />;
+    $[3] = note.authorName;
+    $[4] = note.id;
+    $[5] = t4;
+  } else {
+    t4 = $[5];
+  }
+  const t5 = isMine && hasAuthor;
+  let t6;
+  if ($[6] !== note || $[7] !== onToggleSigned) {
+    t6 = () => onToggleSigned(note);
+    $[6] = note;
+    $[7] = onToggleSigned;
+    $[8] = t6;
+  } else {
+    t6 = $[8];
+  }
+  let t7;
+  if ($[9] !== note.id || $[10] !== signLabel || $[11] !== t5 || $[12] !== t6) {
+    t7 = <ToggleButton isVisible={t5} id={note.id} kind="sign" label={signLabel} onPress={t6} />;
+    $[9] = note.id;
+    $[10] = signLabel;
+    $[11] = t5;
+    $[12] = t6;
+    $[13] = t7;
+  } else {
+    t7 = $[13];
+  }
+  let t8;
+  if ($[14] !== note || $[15] !== onTogglePrivate) {
+    t8 = () => onTogglePrivate(note);
+    $[14] = note;
+    $[15] = onTogglePrivate;
+    $[16] = t8;
+  } else {
+    t8 = $[16];
+  }
+  let t9;
+  if ($[17] !== isMine || $[18] !== note.id || $[19] !== t8 || $[20] !== toggleLabel) {
+    t9 = <ToggleButton isVisible={isMine} id={note.id} kind="private" label={toggleLabel} onPress={t8} />;
+    $[17] = isMine;
+    $[18] = note.id;
+    $[19] = t8;
+    $[20] = toggleLabel;
+    $[21] = t9;
+  } else {
+    t9 = $[21];
+  }
+  let t10;
+  if ($[22] !== note.id || $[23] !== onDelete) {
+    t10 = () => onDelete(note.id);
+    $[22] = note.id;
+    $[23] = onDelete;
+    $[24] = t10;
+  } else {
+    t10 = $[24];
+  }
+  let t11;
+  if ($[25] !== canDelete || $[26] !== note.id || $[27] !== t10) {
+    t11 = <DeleteButton isVisible={canDelete} id={note.id} onPress={t10} />;
+    $[25] = canDelete;
+    $[26] = note.id;
+    $[27] = t10;
+    $[28] = t11;
+  } else {
+    t11 = $[28];
+  }
+  let t12;
+  if ($[29] !== t11 || $[30] !== t7 || $[31] !== t9) {
+    t12 = <View style={styles.actions}>{t7}{t9}{t11}</View>;
+    $[29] = t11;
+    $[30] = t7;
+    $[31] = t9;
+    $[32] = t12;
+  } else {
+    t12 = $[32];
+  }
+  let t13;
+  if ($[33] !== t1 || $[34] !== t12 || $[35] !== t3 || $[36] !== t4) {
+    t13 = <View style={styles.row} testID={t1}>{t3}{t4}{t12}</View>;
+    $[33] = t1;
+    $[34] = t12;
+    $[35] = t3;
+    $[36] = t4;
+    $[37] = t13;
+  } else {
+    t13 = $[37];
+  }
+  return t13;
+}
+interface AuthorNameProps {
+  id: string;
+  name: string | undefined;
+}
+function AuthorName(t0) {
+  const $ = _c(3);
+  const {
+    id,
+    name
+  } = t0;
+  if (name === undefined) {
+    return null;
+  }
+  const t1 = `note-author-${id}`;
+  let t2;
+  if ($[0] !== name || $[1] !== t1) {
+    t2 = <Text testID={t1}>by {name}</Text>;
+    $[0] = name;
+    $[1] = t1;
+    $[2] = t2;
+  } else {
+    t2 = $[2];
+  }
+  return t2;
+}
+interface ToggleButtonProps {
+  isVisible: boolean;
+  id: string;
+  kind: 'private' | 'sign';
+  label: string;
+  onPress: () => void;
+}
+function ToggleButton(t0) {
+  const $ = _c(6);
+  const {
+    isVisible,
+    id,
+    kind,
+    label,
+    onPress
+  } = t0;
+  if (!isVisible) {
+    return null;
+  }
+  const t1 = `note-toggle-${kind}-${id}`;
+  let t2;
+  if ($[0] !== label) {
+    t2 = <Text>{label}</Text>;
+    $[0] = label;
+    $[1] = t2;
+  } else {
+    t2 = $[1];
+  }
+  let t3;
+  if ($[2] !== onPress || $[3] !== t1 || $[4] !== t2) {
+    t3 = <Pressable style={styles.button} onPress={onPress} testID={t1}>{t2}</Pressable>;
+    $[2] = onPress;
+    $[3] = t1;
+    $[4] = t2;
+    $[5] = t3;
+  } else {
+    t3 = $[5];
+  }
+  return t3;
+}
+interface DeleteButtonProps {
+  isVisible: boolean;
+  id: string;
+  onPress: () => void;
+}
+function DeleteButton(t0) {
+  const $ = _c(4);
+  const {
+    isVisible,
+    id,
+    onPress
+  } = t0;
+  if (!isVisible) {
+    return null;
+  }
+  const t1 = `note-delete-${id}`;
+  let t2;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t2 = <Text>Delete</Text>;
+    $[0] = t2;
+  } else {
+    t2 = $[0];
+  }
+  let t3;
+  if ($[1] !== onPress || $[2] !== t1) {
+    t3 = <Pressable style={styles.button} onPress={onPress} testID={t1}>{t2}</Pressable>;
+    $[1] = onPress;
+    $[2] = t1;
     $[3] = t3;
   } else {
     t3 = $[3];
   }
   return t3;
 }
-function result(who: string) {
-  const line = `${who} fixed=${count(`${who}-fixed`)} changing=${count(`${who}-changing`)}`;
-  said(line);
-  return line;
+interface AuthorFormProps {
+  isVisible: boolean;
+  hasAuthor: boolean;
+  name: string;
+  onChangeName: (name: string) => void;
+  onSave: () => void;
+  onDelete: () => void;
 }
-function Compiled() {
+
+// "Your name": saves the user's author row (an insert the first time, then an update), or deletes it.
+function AuthorForm(t0) {
   const $ = _c(13);
-  const [tick, setTick] = useState(0);
-  const [report, setReport] = useState("");
-  let t0;
-  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = () => setTick(_temp);
-    $[0] = t0;
-  } else {
-    t0 = $[0];
+  const {
+    isVisible,
+    hasAuthor,
+    name,
+    onChangeName,
+    onSave,
+    onDelete
+  } = t0;
+  if (!isVisible) {
+    return null;
   }
-  const t1 = `compiled tick ${tick}`;
+  let t1;
+  if ($[0] !== name || $[1] !== onChangeName) {
+    t1 = <TextInput style={styles.input} value={name} onChangeText={onChangeName} placeholder="Your name" testID="author-name" />;
+    $[0] = name;
+    $[1] = onChangeName;
+    $[2] = t1;
+  } else {
+    t1 = $[2];
+  }
   let t2;
-  if ($[1] !== t1) {
-    t2 = <Pressable testID="compiled-tick" role="button" onPress={t0}><Text>{t1}</Text></Pressable>;
-    $[1] = t1;
+  if ($[3] === Symbol.for("react.memo_cache_sentinel")) {
+    t2 = <Text>Save name</Text>;
+    $[3] = t2;
+  } else {
+    t2 = $[3];
+  }
+  let t3;
+  if ($[4] !== onSave) {
+    t3 = <Pressable style={styles.button} onPress={onSave} testID="author-save">{t2}</Pressable>;
+    $[4] = onSave;
+    $[5] = t3;
+  } else {
+    t3 = $[5];
+  }
+  let t4;
+  if ($[6] !== hasAuthor || $[7] !== onDelete) {
+    t4 = <DeleteNameButton isVisible={hasAuthor} onPress={onDelete} />;
+    $[6] = hasAuthor;
+    $[7] = onDelete;
+    $[8] = t4;
+  } else {
+    t4 = $[8];
+  }
+  let t5;
+  if ($[9] !== t1 || $[10] !== t3 || $[11] !== t4) {
+    t5 = <View style={styles.form}>{t1}{t3}{t4}</View>;
+    $[9] = t1;
+    $[10] = t3;
+    $[11] = t4;
+    $[12] = t5;
+  } else {
+    t5 = $[12];
+  }
+  return t5;
+}
+interface DeleteNameButtonProps {
+  isVisible: boolean;
+  onPress: () => void;
+}
+function DeleteNameButton(t0) {
+  const $ = _c(3);
+  const {
+    isVisible,
+    onPress
+  } = t0;
+  if (!isVisible) {
+    return null;
+  }
+  let t1;
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+    t1 = <Text>Delete name</Text>;
+    $[0] = t1;
+  } else {
+    t1 = $[0];
+  }
+  let t2;
+  if ($[1] !== onPress) {
+    t2 = <Pressable style={styles.button} onPress={onPress} testID="author-delete">{t1}</Pressable>;
+    $[1] = onPress;
     $[2] = t2;
   } else {
     t2 = $[2];
   }
-  let t3;
-  if ($[3] === Symbol.for("react.memo_cache_sentinel")) {
-    t3 = <Pressable testID="compiled-report" role="button" onPress={() => setReport(result("compiled"))}><Text>compiled report</Text></Pressable>;
-    $[3] = t3;
+  return t2;
+}
+interface ErrorLineProps {
+  isVisible: boolean;
+  message: string;
+}
+function ErrorLine(t0) {
+  const $ = _c(2);
+  const {
+    isVisible,
+    message
+  } = t0;
+  if (!isVisible) {
+    return null;
+  }
+  let t1;
+  if ($[0] !== message) {
+    t1 = <Text style={styles.error} testID="note-error">{message}</Text>;
+    $[0] = message;
+    $[1] = t1;
   } else {
-    t3 = $[3];
+    t1 = $[1];
+  }
+  return t1;
+}
+
+// A sync problem after the first load: the server ended a subscription (for example `too_many_rows`). The
+// rows stay and the collection's status stays `ready`; the problem is in `health.failureReason`, and it
+// clears when the problem ends.
+function useSyncProblem() {
+  return useSyncExternalStore(_temp10, _temp11);
+}
+function _temp11() {
+  const cause = notesCollection.health.failureReason?.cause;
+  if (cause === undefined) {
+    return "";
+  }
+  return cause instanceof Error ? cause.message : String(cause);
+}
+function _temp10(changed) {
+  return notesCollection.on("health:change", changed);
+}
+interface SyncProblemProps {
+  message: string;
+}
+function SyncProblem(t0) {
+  const $ = _c(2);
+  const {
+    message
+  } = t0;
+  if (message === "") {
+    return null;
+  }
+  let t1;
+  if ($[0] !== message) {
+    t1 = <Text style={styles.error} testID="sync-problem">{message}</Text>;
+    $[0] = message;
+    $[1] = t1;
+  } else {
+    t1 = $[1];
+  }
+  return t1;
+}
+interface NotesCountProps {
+  isVisible: boolean;
+  count: number;
+}
+
+// Shown only once the first sync has loaded, so a test that waits for it waits for the list.
+function NotesCount(t0) {
+  const $ = _c(2);
+  const {
+    isVisible,
+    count
+  } = t0;
+  if (!isVisible) {
+    return null;
+  }
+  let t1;
+  if ($[0] !== count) {
+    t1 = <Text testID="notes-count">{count}</Text>;
+    $[0] = count;
+    $[1] = t1;
+  } else {
+    t1 = $[1];
+  }
+  return t1;
+}
+
+// The first row of the aggregate is the only one: the aggregate has no group field. It stays hidden until the first
+// answer of the server, so a test that waits for the text never reads a count that is not the server's.
+function usePublicCount() {
+  const $ = _c(3);
+  const {
+    data,
+    isReady
+  } = useLiveQuery(_temp12);
+  const t0 = data[0]?.total ?? 0;
+  let t1;
+  if ($[0] !== isReady || $[1] !== t0) {
+    t1 = {
+      isReady,
+      total: t0
+    };
+    $[0] = isReady;
+    $[1] = t0;
+    $[2] = t1;
+  } else {
+    t1 = $[2];
+  }
+  return t1;
+}
+
+// A problem of the count: a refusal of its first answer (status `error`, the error in `health.error`), or an error that
+// ended it after its first answer (`health.failureReason`; the last count stays). Without it a count in error would
+// show nothing for ever.
+function _temp12(query) {
+  return query.from({
+    count: publicCountCollection
+  });
+}
+function useCountProblem() {
+  return useSyncExternalStore(_temp13, _temp14);
+}
+function _temp14() {
+  const {
+    error,
+    failureReason
+  } = publicCountCollection.health;
+  const cause = error ?? failureReason?.cause;
+  if (cause === undefined || cause === null) {
+    return "";
+  }
+  return cause instanceof Error ? cause.message : String(cause);
+}
+function _temp13(changed) {
+  const offStatus = publicCountCollection.on("status:change", changed);
+  const offHealth = publicCountCollection.on("health:change", changed);
+  return () => {
+    offStatus();
+    offHealth();
+  };
+}
+interface PublicCountProps {
+  isVisible: boolean;
+  total: number;
+}
+function PublicCount(t0) {
+  const $ = _c(2);
+  const {
+    isVisible,
+    total
+  } = t0;
+  if (!isVisible) {
+    return null;
+  }
+  let t1;
+  if ($[0] !== total) {
+    t1 = <Text testID="public-count">Public notes: {total}</Text>;
+    $[0] = total;
+    $[1] = t1;
+  } else {
+    t1 = $[1];
+  }
+  return t1;
+}
+export default function NotesScreen() {
+  const $ = _c(60);
+  const {
+    notes,
+    isReady,
+    isAdmin,
+    author,
+    title,
+    setTitle,
+    isPrivate,
+    setIsPrivate,
+    error,
+    hasError,
+    addNote,
+    deleteNote,
+    togglePrivate,
+    toggleSigned
+  } = useNotes();
+  const firstFive = useFirstFive();
+  const syncProblem = useSyncProblem();
+  const publicCount = usePublicCount();
+  const countProblem = useCountProblem();
+  let t0;
+  if ($[0] !== author.hasAuthor || $[1] !== deleteNote || $[2] !== isAdmin || $[3] !== notes || $[4] !== togglePrivate || $[5] !== toggleSigned) {
+    let t1;
+    if ($[7] !== author.hasAuthor || $[8] !== deleteNote || $[9] !== isAdmin || $[10] !== togglePrivate || $[11] !== toggleSigned) {
+      t1 = note => <NoteRow key={note.id} note={note} isAdmin={isAdmin} hasAuthor={author.hasAuthor} onDelete={deleteNote} onTogglePrivate={togglePrivate} onToggleSigned={toggleSigned} />;
+      $[7] = author.hasAuthor;
+      $[8] = deleteNote;
+      $[9] = isAdmin;
+      $[10] = togglePrivate;
+      $[11] = toggleSigned;
+      $[12] = t1;
+    } else {
+      t1 = $[12];
+    }
+    t0 = notes.map(t1);
+    $[0] = author.hasAuthor;
+    $[1] = deleteNote;
+    $[2] = isAdmin;
+    $[3] = notes;
+    $[4] = togglePrivate;
+    $[5] = toggleSigned;
+    $[6] = t0;
+  } else {
+    t0 = $[6];
+  }
+  const rows = t0;
+  let t1;
+  if ($[13] === Symbol.for("react.memo_cache_sentinel")) {
+    t1 = <Text style={styles.heading}>Notes</Text>;
+    $[13] = t1;
+  } else {
+    t1 = $[13];
+  }
+  let t2;
+  if ($[14] !== author.deleteName || $[15] !== author.hasAuthor || $[16] !== author.isReady || $[17] !== author.name || $[18] !== author.saveName || $[19] !== author.setName) {
+    t2 = <AuthorForm isVisible={author.isReady} hasAuthor={author.hasAuthor} name={author.name} onChangeName={author.setName} onSave={author.saveName} onDelete={author.deleteName} />;
+    $[14] = author.deleteName;
+    $[15] = author.hasAuthor;
+    $[16] = author.isReady;
+    $[17] = author.name;
+    $[18] = author.saveName;
+    $[19] = author.setName;
+    $[20] = t2;
+  } else {
+    t2 = $[20];
+  }
+  let t3;
+  if ($[21] !== setTitle || $[22] !== title) {
+    t3 = <TextInput style={styles.input} value={title} onChangeText={setTitle} placeholder="Title" testID="note-title-input" />;
+    $[21] = setTitle;
+    $[22] = title;
+    $[23] = t3;
+  } else {
+    t3 = $[23];
   }
   let t4;
-  if ($[4] !== report) {
-    t4 = <Text testID="compiled-result">{report}</Text>;
-    $[4] = report;
-    $[5] = t4;
+  if ($[24] === Symbol.for("react.memo_cache_sentinel")) {
+    t4 = <Text>Private</Text>;
+    $[24] = t4;
   } else {
-    t4 = $[5];
+    t4 = $[24];
   }
   let t5;
-  if ($[6] === Symbol.for("react.memo_cache_sentinel")) {
-    t5 = <Fixed name="compiled-fixed" />;
-    $[6] = t5;
+  if ($[25] !== isPrivate || $[26] !== setIsPrivate) {
+    t5 = <Switch value={isPrivate} onValueChange={setIsPrivate} testID="note-private-switch" />;
+    $[25] = isPrivate;
+    $[26] = setIsPrivate;
+    $[27] = t5;
   } else {
-    t5 = $[6];
+    t5 = $[27];
   }
   let t6;
-  if ($[7] !== tick) {
-    t6 = <Changing name="compiled-changing" value={tick} />;
-    $[7] = tick;
-    $[8] = t6;
+  if ($[28] === Symbol.for("react.memo_cache_sentinel")) {
+    t6 = <Text>Add</Text>;
+    $[28] = t6;
   } else {
-    t6 = $[8];
+    t6 = $[28];
   }
   let t7;
-  if ($[9] !== t2 || $[10] !== t4 || $[11] !== t6) {
-    t7 = <View>{t2}{t3}{t4}{t5}{t6}</View>;
-    $[9] = t2;
-    $[10] = t4;
-    $[11] = t6;
-    $[12] = t7;
+  if ($[29] !== addNote) {
+    t7 = <Pressable style={styles.button} onPress={addNote} testID="note-add">{t6}</Pressable>;
+    $[29] = addNote;
+    $[30] = t7;
   } else {
-    t7 = $[12];
+    t7 = $[30];
   }
-  return t7;
-}
-function _temp(n) {
-  return n + 1;
-}
-function OptedOut() {
-  'use no memo';
-
-  const [tick, setTick] = useState(0);
-  const [report, setReport] = useState('');
-  return <View>
-            <Pressable testID="opted-out-tick" role="button" onPress={() => setTick(n => n + 1)}>
-                <Text>{`opted-out tick ${tick}`}</Text>
-            </Pressable>
-            <Pressable testID="opted-out-report" role="button" onPress={() => setReport(result('opted-out'))}>
-                <Text>opted-out report</Text>
-            </Pressable>
-            <Text testID="opted-out-result">{report}</Text>
-            <Fixed name="opted-out-fixed" />
-            <Changing name="opted-out-changing" value={tick} />
-        </View>;
-}
-function Violator() {
-  const renders = useRef(0);
-  renders.current += 1;
-  const [tick, setTick] = useState(0);
-  const [report, setReport] = useState('');
-  return <View>
-            <Pressable testID="violator-tick" role="button" onPress={() => setTick(n => n + 1)}>
-                <Text>{`violator tick ${tick}`}</Text>
-            </Pressable>
-            <Pressable testID="violator-report" role="button" onPress={() => setReport(result('violator'))}>
-                <Text>violator report</Text>
-            </Pressable>
-            <Text testID="violator-result">{report}</Text>
-            <Fixed name="violator-fixed" />
-            <Changing name="violator-changing" value={tick} />
-        </View>;
-}
-
-// The space at the top keeps the buttons below the status bar of a phone (e2e-native/maestro/memo.yaml taps them).
-export default function Memo() {
-  const $ = _c(1);
-  let t0;
-  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = <View style={{
-      paddingTop: 64
-    }}><Compiled /><OptedOut /><Violator /></View>;
-    $[0] = t0;
+  let t8;
+  if ($[31] !== t3 || $[32] !== t5 || $[33] !== t7) {
+    t8 = <View style={styles.form}>{t3}{t4}{t5}{t7}</View>;
+    $[31] = t3;
+    $[32] = t5;
+    $[33] = t7;
+    $[34] = t8;
   } else {
-    t0 = $[0];
+    t8 = $[34];
   }
-  return t0;
+  let t9;
+  if ($[35] !== error || $[36] !== hasError) {
+    t9 = <ErrorLine isVisible={hasError} message={error} />;
+    $[35] = error;
+    $[36] = hasError;
+    $[37] = t9;
+  } else {
+    t9 = $[37];
+  }
+  let t10;
+  if ($[38] !== syncProblem) {
+    t10 = <SyncProblem message={syncProblem} />;
+    $[38] = syncProblem;
+    $[39] = t10;
+  } else {
+    t10 = $[39];
+  }
+  let t11;
+  if ($[40] !== countProblem) {
+    t11 = <SyncProblem message={countProblem} />;
+    $[40] = countProblem;
+    $[41] = t11;
+  } else {
+    t11 = $[41];
+  }
+  let t12;
+  if ($[42] !== firstFive) {
+    t12 = <FirstFive notes={firstFive} />;
+    $[42] = firstFive;
+    $[43] = t12;
+  } else {
+    t12 = $[43];
+  }
+  let t13;
+  if ($[44] !== publicCount.isReady || $[45] !== publicCount.total) {
+    t13 = <PublicCount isVisible={publicCount.isReady} total={publicCount.total} />;
+    $[44] = publicCount.isReady;
+    $[45] = publicCount.total;
+    $[46] = t13;
+  } else {
+    t13 = $[46];
+  }
+  let t14;
+  if ($[47] !== isReady || $[48] !== notes.length) {
+    t14 = <NotesCount isVisible={isReady} count={notes.length} />;
+    $[47] = isReady;
+    $[48] = notes.length;
+    $[49] = t14;
+  } else {
+    t14 = $[49];
+  }
+  let t15;
+  if ($[50] !== rows || $[51] !== t10 || $[52] !== t11 || $[53] !== t12 || $[54] !== t13 || $[55] !== t14 || $[56] !== t2 || $[57] !== t8 || $[58] !== t9) {
+    t15 = <View style={styles.screen}>{t1}{t2}{t8}{t9}{t10}{t11}{t12}{t13}{t14}{rows}</View>;
+    $[50] = rows;
+    $[51] = t10;
+    $[52] = t11;
+    $[53] = t12;
+    $[54] = t13;
+    $[55] = t14;
+    $[56] = t2;
+    $[57] = t8;
+    $[58] = t9;
+    $[59] = t15;
+  } else {
+    t15 = $[59];
+  }
+  return t15;
 }
+const styles = StyleSheet.create({
+  screen: {
+    padding: 16,
+    gap: 8,
+    maxWidth: 640
+  },
+  heading: {
+    fontSize: 24,
+    fontWeight: '600'
+  },
+  subheading: {
+    fontSize: 18,
+    fontWeight: '600'
+  },
+  firstFive: {
+    gap: 4,
+    paddingVertical: 8
+  },
+  form: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8
+  },
+  input: {
+    flex: 1,
+    borderWidth: 1,
+    borderColor: '#999',
+    padding: 8
+  },
+  button: {
+    borderWidth: 1,
+    borderColor: '#999',
+    paddingVertical: 6,
+    paddingHorizontal: 10
+  },
+  error: {
+    color: '#b00020'
+  },
+  row: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 4
+  },
+  rowTitle: {
+    flex: 1
+  },
+  actions: {
+    flexDirection: 'row',
+    gap: 8
+  }
+});

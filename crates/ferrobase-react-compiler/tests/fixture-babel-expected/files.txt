@@ -91,6 +91,7 @@ e2e-native/fixture/app/memo.tsx
 e2e-native/fixture/app/native-views.tsx
 e2e-native/fixture/app/q6.tsx
 e2e-native/fixture/app/second.tsx
+e2e-native/fixture/app/sqlite.tsx
 e2e-native/fixture/app/styled.tsx
 e2e-native/fixture/app/worklet.tsx
 e2e-native/fixture/lib/app-log.ts
