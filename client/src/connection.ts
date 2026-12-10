@@ -1218,8 +1218,9 @@ export function connect(options: ConnectOptions): Connection {
     // The writes whose `sentUnder` a step stored and whose frames did not leave (the socket closed during the step): the
     // mark leaves the store before a write goes out again, so that a crash does not leave a never-sent write that a
     // restart would refuse for its age (the re-review of the Group 4 fixes, N3). Until then the age rule of this process
-    // does not refuse it (`markedUnsent`). A failed clear is reported by the core; the write then counts as sent, as a
-    // restart decides from the store (the mark stays): the age rule applies to it.
+    // does not refuse it (`markedUnsent`). A failed clear is reported by the core; this process still knows that the write
+    // never left, so `markedUnsent` stays and its age rule does not refuse it (the review of Tasks 17 and 18, P2). A
+    // restart decides from the store, where the mark stays.
     function clearMarks(stayed: PendingWrite[]) {
         const entries = stayed.flatMap((write) => (write.entry === null ? [] : [write.entry]))
         if (core === null || entries.length === 0) {
@@ -1229,14 +1230,19 @@ export function connect(options: ConnectOptions): Connection {
             write.markedUnsent = true
             write.unmarking = true
         }
-        const done = () => {
+        const done = (cleared: boolean) => {
             for (const write of stayed) {
-                write.markedUnsent = false
+                if (cleared) {
+                    write.markedUnsent = false
+                }
                 write.unmarking = false
             }
             drain()
         }
-        core.clearSent(entries).then(done, done)
+        core.clearSent(entries).then(
+            () => done(true),
+            () => done(false)
+        )
     }
 
     // A write of the queue that this socket has not carried and that has no answer.

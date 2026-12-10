@@ -215,3 +215,110 @@ describe('the re-review of the Group 4 fixes', () => {
         expect({ sent, refused, next: keysOn(second.sockets[0]) }).toEqual({ sent: [], refused: [], next: [w1.key] })
     })
 })
+
+// The probes of the review of Tasks 17 and 18 (P1 to P4, P1b): a mark of the first socket is held while that socket
+// closes (`staleMark`); then the order of the clear, the next socket and the frame.
+async function staleMark() {
+    const h = opened(memoryQueue())
+    await h.faults.untilDone('load', 1)
+    const first = online(h.sockets[0])
+    await h.faults.untilDone('setLimits', 1)
+    h.faults.held.add('markSent')
+    const w1 = h.link.write(insert('n1'))
+    await h.faults.untilHeld('markSent')
+    first.fireClose(1006)
+    vi.advanceTimersByTime(RECONNECT_MS)
+    return { h, first, w1 }
+}
+
+describe('the review of Tasks 17 and 18', () => {
+    // The next socket is ready while the stale mark is held: its own pass takes the write and marks it for itself (the
+    // second held step is that mark, not a clear: the stale step finds the write held by the later socket and leaves
+    // it). The frame goes out after that mark, once.
+    it('P1 the next socket is ready during the stale mark: its own mark is stored before the frame goes out, once', async () => {
+        const { h, w1 } = await staleMark()
+        const next = online(h.sockets[1])
+        await turns()
+        h.faults.release(1)
+        await h.faults.untilDone('markSent', 1)
+        await h.faults.untilHeld('markSent')
+        await turns(300)
+        const before = keysOn(next)
+        const marksBefore = h.watch.marked.map((m) => m.sentUnder)
+        h.faults.held.delete('markSent')
+        h.faults.release()
+        await next.sentFrame(withKey(w1.key))
+        await turns(200)
+        expect({ before, marksBefore, after: keysOn(next) }).toEqual({ before: [], marksBefore: [READY_TIME, READY_TIME], after: [w1.key] })
+    })
+
+    // The mark is stored while no socket is ready, so the frames stay and the clear starts; the clear is held while the
+    // next socket becomes ready. Only the `unmarking` stop of `drain` keeps the frame back until the clear is stored.
+    it('P1b the clear (frames stayed while offline) is stored before the frame goes out on the next socket', async () => {
+        const { h, w1 } = await staleMark()
+        h.faults.release(1)
+        await h.faults.untilDone('markSent', 1)
+        await h.faults.untilHeld('markSent')
+        const next = online(h.sockets[1])
+        await turns(300)
+        const before = keysOn(next)
+        const marksBefore = h.watch.marked.map((m) => m.sentUnder)
+        h.faults.held.delete('markSent')
+        h.faults.release()
+        await next.sentFrame(withKey(w1.key))
+        await turns(200)
+        expect({ before, marksBefore, after: keysOn(next), marks: h.watch.marked.map((m) => m.sentUnder) }).toEqual({
+            before: [],
+            marksBefore: [READY_TIME, null],
+            after: [w1.key],
+            marks: [READY_TIME, null, READY_TIME],
+        })
+    })
+
+    it('P2 a failed clear, then the next ready past the retention in the same process: the never-sent write goes out, not unknown_outcome', async () => {
+        const { h, w1 } = await staleMark()
+        h.faults.release(1)
+        await h.faults.untilDone('markSent', 1)
+        await h.faults.untilHeld('markSent')
+        h.faults.failing.add('markSent')
+        h.faults.held.delete('markSent')
+        h.faults.release()
+        await h.untilReported('queue_storage')
+        h.faults.failing.delete('markSent')
+        const next = online(h.sockets[1], READY_TIME + 8 * DAY)
+        await turns(300)
+        const refused = (await h.queue.refused()).map((r) => r.code)
+        expect({ refused, next: keysOn(next) }).toEqual({ refused: [], next: [w1.key] })
+    })
+
+    it('P3 a failed clear, then the next ready within the retention: the write goes out once with its key', async () => {
+        const { h, w1 } = await staleMark()
+        h.faults.release(1)
+        await h.faults.untilDone('markSent', 1)
+        await h.faults.untilHeld('markSent')
+        h.faults.failing.add('markSent')
+        h.faults.held.delete('markSent')
+        h.faults.release()
+        await h.untilReported('queue_storage')
+        h.faults.failing.delete('markSent')
+        const next = online(h.sockets[1], READY_TIME + 1000)
+        await next.sentFrame(withKey(w1.key))
+        await turns(300)
+        expect({ refused: (await h.queue.refused()).length, next: keysOn(next) }).toEqual({ refused: 0, next: [w1.key] })
+    })
+
+    it('P4 the stale step of socket 1 ends after socket 2 took the write and closed: the write goes out once, on socket 3', async () => {
+        const { h, w1 } = await staleMark()
+        const second = online(h.sockets[1])
+        await turns()
+        second.fireClose(1006)
+        vi.advanceTimersByTime(RECONNECT_MS)
+        const third = online(h.sockets[2])
+        await turns()
+        h.faults.held.delete('markSent')
+        h.faults.release()
+        await third.sentFrame(withKey(w1.key))
+        await turns(300)
+        expect({ second: keysOn(second), third: keysOn(third) }).toEqual({ second: [], third: [w1.key] })
+    })
+})
