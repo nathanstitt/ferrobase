@@ -625,15 +625,26 @@ impl Plugin for OneEntryPlugin {
             let code = Some(format!("{code}{footer}"));
             return Ok(Some(HookTransformOutput { code, map: HookTransformOutputMap::Null, ..Default::default() }));
         }
+        // Each edit below returns `map: null`, never an omitted map: Rolldown takes an omitted map as a broken one, and
+        // the module then has no mappings at all (fact U9, group 3 fixes).
         if let Some(suffix) = self.uniwind.as_ref().and_then(|u| u.config_suffix(args.id)) {
-            return Ok(Some(HookTransformOutput { code: Some(format!("{code}{suffix}")), ..Default::default() }));
+            // The suffix follows the last line: no position moves.
+            let code = Some(format!("{code}{suffix}"));
+            return Ok(Some(HookTransformOutput { code, map: HookTransformOutputMap::Null, ..Default::default() }));
         }
         const SERVER_IMPORT: &str = "import { AsyncLocalStorage } from \"node:async_hooks\"";
         if !args.id.contains("one-server-only") || !code.contains(SERVER_IMPORT) {
-            return Ok(patched.map(|code| HookTransformOutput { code: Some(code), ..Default::default() }));
+            // The patches of the web (`depfix`) change no line count: an export after the last line, or a field
+            // declaration in place, which moves the columns of that line only.
+            return Ok(patched.map(|code| HookTransformOutput {
+                code: Some(code),
+                map: HookTransformOutputMap::Null,
+                ..Default::default()
+            }));
         }
-        let code = code.replace(SERVER_IMPORT, "class AsyncLocalStorage {}");
-        Ok(Some(HookTransformOutput { code: Some(code), ..Default::default() }))
+        // The class takes the place of the import, padded to its length, so no position moves.
+        let code = code.replace(SERVER_IMPORT, &format!("{:<width$}", "class AsyncLocalStorage {}", width = SERVER_IMPORT.len()));
+        Ok(Some(HookTransformOutput { code: Some(code), map: HookTransformOutputMap::Null, ..Default::default() }))
     }
 
     /// The CSS files in import order: depth-first through the static imports, from the entry, then from

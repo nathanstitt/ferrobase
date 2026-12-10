@@ -16,7 +16,7 @@
 //! [`DevWeb::lazy`], compiled for it. A route enters the engine's graph when a page first asks for it (or when its
 //! file changes), so its errors, its CSS files and its assets are known from then on.
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
 };
@@ -162,13 +162,13 @@ pub struct LazyChunk {
     pub warnings: Vec<Diagnostic>,
 }
 
-/// The sizes of what a session keeps from task to task (for the measurement test of a long session).
-#[doc(hidden)]
+/// The sizes of what a session keeps from task to task (for the tests and the measurement test of a long session).
+#[cfg(feature = "test-support")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Kept {
     /// The module ids that the engine's graph holds or held.
     pub engine_modules: usize,
-    /// The routes that a visit gave to a page.
+    /// The routes that a page that is not removed holds (each route once).
     pub held_routes: usize,
     /// The importers in the record of resolutions.
     pub resolution_importers: usize,
@@ -236,10 +236,11 @@ struct Core {
     /// The output and the warnings of the last build of the engine that built (`take_task`). A repeat visit gives
     /// these: a first visit of another route since its own first visit can have added files and stylesheets.
     current: Mutex<Option<(DevOutput, Vec<Diagnostic>)>>,
-    /// The proxy ids of the routes that a visit gave to a page (a chunk with no error). A page can hold such a route,
-    /// so a later failure of it never takes it out of the build: the error stays an error for the pages that hold it,
-    /// and its fix reaches them as a patch.
-    held: Mutex<std::collections::HashSet<String>>,
+    /// For each client, the proxy ids of the routes that a visit gave to it (a chunk with no error). While a page holds
+    /// such a route, a later failure of it never takes it out of the build: the error stays an error for the pages that
+    /// hold it, and its fix reaches them as a patch. A page that goes (`remove_client`; a reload is a new client) holds
+    /// nothing any more.
+    held: Mutex<HashMap<String, HashSet<String>>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -329,6 +330,14 @@ impl DevWeb {
         self.core.engine.register_client(client.to_string()).await;
     }
 
+    /// Removes the client `client` (a page that closed; a reload is a new client): it gets no more updates, the engine
+    /// drops its payloads that wait, and it holds no route any more. A route that no other page holds then leaves
+    /// the build at its next failure, as a route that no page ever held.
+    pub async fn remove_client(&self, client: &str) {
+        self.core.engine.remove_client(client).await;
+        lock(&self.core.held).remove(client);
+    }
+
     /// The count of the `lazy` calls that waited for the rebuild after their compile (for a test).
     #[doc(hidden)]
     #[must_use]
@@ -365,21 +374,21 @@ impl DevWeb {
     }
 
     /// The count of the files of the asset sink and of their bytes (for the measurement test of a long session).
-    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
     #[must_use]
     pub fn sink_size(&self) -> (usize, usize) {
         self.core.state.assets.size()
     }
 
-    /// The sizes of what the session keeps (for the measurement test of a long session).
-    #[doc(hidden)]
+    /// The sizes of what the session keeps (for the tests and the measurement test of a long session).
+    #[cfg(feature = "test-support")]
     #[must_use]
     pub fn kept(&self) -> Kept {
         let core = &self.core;
         let resolved = lock(&core.state.resolved);
         Kept {
             engine_modules: core.engine.get_module_ids().len(),
-            held_routes: lock(&core.held).len(),
+            held_routes: lock(&core.held).values().flatten().collect::<HashSet<_>>().len(),
             resolution_importers: resolved.len(),
             resolutions: resolved.values().map(BTreeMap::len).sum(),
             parsed_modules: lock(&core.exports).len(),
@@ -604,7 +613,8 @@ impl Core {
         let judged = lock(&self.judged).get(id) == Some(&generation);
         let current = if judged { lock(&self.current).clone() } else { None };
         if let Some((output, warnings)) = current {
-            lock(&self.held).insert(id.to_string());
+            // Another page than the one of the first visit can ask: this page holds the route now too.
+            self.hold(client, id);
             return Ok(LazyChunk {
                 file: compiled.filename,
                 code: compiled.code,
@@ -631,7 +641,7 @@ impl Core {
         match task.build {
             Ok(output) => {
                 lock(&self.judged).insert(id.to_string(), generation);
-                lock(&self.held).insert(id.to_string());
+                self.hold(client, id);
                 Ok(LazyChunk {
                     file: compiled.filename,
                     code: compiled.code,
@@ -648,11 +658,17 @@ impl Core {
     /// After the build with the route of the proxy `id` failed: a route that a page holds stays in the build (its error
     /// is the error of the pages that hold it, and its fix reaches them as a patch); any other route leaves it.
     async fn after_failure(&self, id: &str) {
-        if lock(&self.held).contains(id) {
+        let held = lock(&self.held).values().any(|routes| routes.contains(id));
+        if held {
             self.settle(None).await;
         } else {
             self.drop_route(id).await;
         }
+    }
+
+    /// The page `client` holds the route of the proxy `id`: a visit gave it the route.
+    fn hold(&self, client: &str, id: &str) {
+        lock(&self.held).entry(client.to_string()).or_default().insert(id.to_string());
     }
 
     /// Takes the route of the proxy `id` out of the build again, after the build with it failed. The failure can be a

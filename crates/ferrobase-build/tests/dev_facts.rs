@@ -17,6 +17,7 @@
 #[path = "support/generate_app.rs"]
 mod generate_app;
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use ferrobase_build::Diagnostic;
@@ -1126,6 +1127,110 @@ async fn u3_a_route_that_a_page_holds_stays_when_its_compile_fails_for_another_p
     dev.close().await.unwrap();
 }
 
+/// Group 3 fixes, item 2: a page that closes holds no route any more. Each page load is a new client, so a reload is
+/// this case too. The page `c1` holds the note page and closes; a change breaks `lib/z.ts`, which the note page
+/// imports; a new page `c2` asks for the note page and gets the error. No page holds the route, so it leaves the build,
+/// and the other routes open for `c2`.
+#[tokio::test]
+async fn u3_a_route_that_only_a_removed_page_held_leaves_the_build_when_it_fails() {
+    let app = App::new();
+    app.write("lib/z.ts", "export const yes = 1\n");
+    let note = "app/notes/[id].tsx";
+    app.write(note, format!("import {{ yes }} from '../../lib/z'\nexport const zz = yes\n{}", app.read(note)));
+    let (dev, _) = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/_layout.tsx", "c1").await;
+    visit(&dev, &app, note, "c1").await;
+    assert_eq!(dev.kept().held_routes, 2);
+    dev.remove_client("c1").await;
+    assert_eq!(dev.kept().held_routes, 0, "a route that only a removed page held is held no more");
+    let z = app.write("lib/z.ts", "export const no = 1\n");
+    errors(&dev.change(&[update(z)]).await);
+    dev.register_client("c2").await;
+    let failed = failed(dev.lazy(&id_of(&app, note), "c2").await);
+    assert!(failed.iter().any(|e| e.code == "missing_export"), "{failed:#?}");
+    for other in ["app/index.tsx", "app/notes/index.tsx"] {
+        visit(&dev, &app, other, "c2").await;
+    }
+    dev.close().await.unwrap();
+}
+
+/// Group 3 fixes, item 2: a reload is a new client, and the old one is removed. The new page holds the route; the old
+/// page gets no update.
+#[tokio::test]
+async fn u3_a_reload_is_a_new_page_and_the_old_one_removed() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/index.tsx", "c1").await;
+    dev.register_client("c2").await;
+    dev.remove_client("c1").await;
+    visit(&dev, &app, "app/index.tsx", "c2").await;
+    assert_eq!(dev.kept().held_routes, 1);
+    let index = app.write("app/index.tsx", home_page(&app, "U3_RELOADED"));
+    let task = dev.change(&[update(index)]).await;
+    output(&task);
+    let [ClientUpdate::Patch { client, patch }] = task.updates.as_slice() else { panic!("one patch, for c2 only: {:#?}", task.updates) };
+    assert_eq!(client, "c2");
+    assert!(patch.code.contains("U3_RELOADED"), "{}", patch.code);
+    dev.close().await.unwrap();
+}
+
+/// The module ids of the factories of a patch, sorted: the first argument of each `registerFactory(`.
+fn factory_ids(code: &str) -> Vec<String> {
+    let mut ids: Vec<String> = code
+        .split("registerFactory(")
+        .skip(1)
+        .filter_map(|rest| {
+            let rest = rest.trim_start();
+            let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+            let rest = &rest[1..];
+            rest.find(quote).map(|end| rest[..end].to_string())
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// Fact U5, pinned (group 3 fixes, item 1): a page holds two routes that import one shared component. The first patch
+/// of the component carries the changed module and the virtual entry (the engine has no record that the page holds the
+/// modules of the first build), and the next patch only the changed module. No importer is carried, because the page
+/// reported each chunk and patch as run (`DevWeb::delivered`).
+#[tokio::test]
+async fn u5_a_patch_of_a_shared_component_carries_the_changed_module_and_then_only_it() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    dev.register_client("c1").await;
+    for route in ["app/_layout.tsx", "app/notes/index.tsx", "app/(info)/about.tsx"] {
+        visit(&dev, &app, route, "c1").await;
+    }
+    let shared = "lib/shared.tsx";
+    let text = app.read(shared);
+    let mut ids_of_patches = Vec::new();
+    for marker in ["U5_FIRST", "U5_SECOND"] {
+        let file = app.write(shared, text.replace("MARKER_SHARED_COMPONENT", marker));
+        let task = dev.change(&[update(file)]).await;
+        output(&task);
+        let patch = task
+            .updates
+            .iter()
+            .find_map(|u| match u {
+                ClientUpdate::Patch { client, patch } if client == "c1" => Some(patch.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no patch for c1: {:#?}", task.updates));
+        assert!(patch.code.contains(marker), "{}", patch.code);
+        dev.delivered(&patch.file).await;
+        ids_of_patches.push(factory_ids(&patch.code));
+    }
+    let [first, second] = ids_of_patches.as_slice() else { unreachable!("two patches") };
+    assert_eq!(first.len(), 2, "{first:#?}");
+    assert!(first.iter().any(|id| id.ends_with(shared)) && first.iter().any(|id| id.contains("virtual:one-entry")), "{first:#?}");
+    assert_eq!(second.len(), 1, "{second:#?}");
+    assert!(second[0].ends_with(shared), "{second:#?}");
+    dev.close().await.unwrap();
+}
+
 // Fix round 2. A failed task loads a module that our `load` hook never sees (a lazy proxy, a `data:` module, a helper
 // of Oxc's runtime); the fix of the task loads it again as a new module. In the debug profile Rolldown checks that no
 // load is marked complete twice.
@@ -1601,4 +1706,94 @@ async fn u9_a_patch_maps_a_line_of_a_compiled_component_to_its_source_line() {
     assert_eq!(place, Some(("app/memo.tsx".to_string(), 12)));
     assert_relative(&sources);
     dev.close().await.unwrap();
+}
+
+/// The sources of `map` that at least one mapping names.
+fn mapped_sources(map: &str) -> BTreeSet<String> {
+    let map = oxc_sourcemap::SourceMap::from_json_string(map).unwrap();
+    map.get_tokens().filter_map(|token| map.get_source(token.get_source_id()?)).map(ToString::to_string).collect()
+}
+
+/// The sources that have mappings in the dev build of the app at `root`, when a page opens every route: the maps of
+/// the first build and of each lazy chunk.
+async fn mapped_sources_of(root: &Path) -> BTreeSet<String> {
+    let (dev, first) = DevWeb::start(root, DevOptions { fast_refresh: true, ..Default::default() }).await.unwrap();
+    let mut found = BTreeSet::new();
+    for (name, bytes) in &output(&first).files {
+        if name.ends_with(".map") {
+            found.extend(mapped_sources(std::str::from_utf8(bytes).unwrap()));
+        }
+    }
+    dev.register_client("c1").await;
+    for id in dev.lazy_ids() {
+        let lazy = chunk(dev.lazy(&id, "c1").await);
+        dev.delivered(&lazy.file).await;
+        found.extend(mapped_sources(lazy.map.as_deref().expect("a lazy chunk has a map")));
+    }
+    dev.close().await.unwrap();
+    found
+}
+
+/// Group 3 fixes, item 4: a module that the plugin changes after its last line, or in place with no change of a line
+/// (One's server-only module, the export that react-native-web lacks), keeps its mappings. An omitted map is a broken
+/// map for Rolldown, and the module then had no mappings.
+#[tokio::test]
+async fn u9_a_dependency_that_the_plugin_patches_keeps_its_mappings() {
+    let app = App::new().with_thirdparty();
+    // A module that a patch of the web build (`depfix`, react-native-maps) changes: `context!:` becomes `declare context:`.
+    app.write("node_modules/react-native-maps/package.json", "{\"name\": \"react-native-maps\", \"main\": \"src/MapView.tsx\"}");
+    app.write(
+        "node_modules/react-native-maps/src/MapView.tsx",
+        "export class MapView {\n  context!: unknown\n  render(): number {\n    throw new Error('G3_MAPS')\n  }\n}\n",
+    );
+    app.write(
+        "app/index.tsx",
+        format!("import {{ MapView }} from 'react-native-maps'\n{}export const maps = MapView\n", app.read("app/index.tsx")),
+    );
+    let found = mapped_sources_of(&app.root).await;
+    let module = "node_modules/one/dist/esm/vite/one-server-only.mjs";
+    assert!(found.iter().any(|source| source.ends_with(module)), "{module} has no mapping: {found:#?}");
+
+    let (dev, _) = start(&app).await;
+    let home = chunk(dev.lazy(&id_of(&app, "app/index.tsx"), "c1").await);
+    assert!(home.code.contains("G3_MAPS"), "the patched module is not in the chunk");
+    let (place, _) = u9_place(&home.code, home.map.as_deref(), "G3_MAPS");
+    assert_eq!(place, Some(("node_modules/react-native-maps/src/MapView.tsx".to_string(), 4)));
+    dev.close().await.unwrap();
+}
+
+/// Copies `from` to `to`, with no `node_modules` directory.
+fn copy_tree(from: &Path, to: &Path) {
+    for entry in walkdir::WalkDir::new(from).into_iter().filter_entry(|e| e.file_name() != "node_modules") {
+        let entry = entry.unwrap();
+        let target = to.join(entry.path().strip_prefix(from).unwrap());
+        if entry.file_type().is_dir() {
+            std::fs::create_dir_all(&target).unwrap();
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+/// Group 3 fixes, item 4: the config module of uniwind, which the plugin gives a suffix, keeps its mappings. The app
+/// is `tests/fixture-uniwind` as a whole One app, as `tests/tailwind.rs` (`one_app`) makes it: the example's
+/// `node_modules`, a copy of uniwind, and links to tailwindcss and culori.
+#[tokio::test]
+async fn u9_the_config_module_of_uniwind_keeps_its_mappings() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-uniwind");
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app");
+    copy_tree(&fixture, &app);
+    let modules = app.join("node_modules");
+    std::fs::create_dir_all(&modules).unwrap();
+    for entry in std::fs::read_dir(repo().join("example/node_modules")).unwrap() {
+        let entry = entry.unwrap();
+        std::os::unix::fs::symlink(entry.path(), modules.join(entry.file_name())).unwrap();
+    }
+    copy_tree(&fixture.join("node_modules/uniwind"), &modules.join("uniwind"));
+    for name in ["tailwindcss", "culori"] {
+        std::os::unix::fs::symlink(fixture.join("node_modules").join(name), modules.join(name)).unwrap();
+    }
+    let found = mapped_sources_of(&app.canonicalize().unwrap()).await;
+    assert!(found.iter().any(|source| source.ends_with("uniwind/dist/module/core/config/config.js")), "{found:#?}");
 }

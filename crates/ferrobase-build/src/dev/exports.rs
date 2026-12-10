@@ -210,6 +210,7 @@ pub(crate) struct Cache {
 
 impl Cache {
     /// The count of the modules in the cache (for a measurement test).
+    #[cfg(feature = "test-support")]
     pub(crate) fn len(&self) -> usize {
         self.modules.len()
     }

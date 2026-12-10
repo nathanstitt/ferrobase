@@ -388,6 +388,15 @@ The fixture (`e2e/fixture-dev`): `app/_layout.tsx` is the layout of `tests/fixtu
 - **Routes are lazy:** the page opens the home page before the changes.
 - **New controls:** `u8_two_hundred_changes_of_text_only` and `u8_a_thousand_changes_of_text_only` show the resident size when no store grows. The test reads the resident size now (`ps`) as well as the peak.
 
+**Corrections after the group review of Tasks 5 to 8 (the fix round "Group 3 fixes"; later tasks use these):**
+- **U5 is pinned** by `u5_a_patch_of_a_shared_component_carries_the_changed_module_and_then_only_it` (`tests/dev_facts.rs`, not ignored). The first patch carries the changed module and the virtual entry, and the next one carries the changed module only. With `DevWeb::delivered` as a no-op, the test fails.
+- **A route is held by a client.** `Core::held` maps each client to its routes. `DevWeb::remove_client(id)` calls the engine's `remove_client`, and the page then holds no route. A route stays in the build after a failure only while some client holds it. Each page load is a new client, so a reload is a new client plus `remove_client` of the old one.
+  - **Task 22 must call `remove_client` when a page's socket closes.** Else the routes of every page that closed stay held, and one broken route blocks each first visit of other routes until its fix.
+  - A repeat visit (ruling (b)) records the route for the client that asks. So the insert on that path is necessary: it is not the redundant line that the review named.
+- `Kept`, `kept()`, `sink_size()` and `AssetSink::size` exist only with the feature `test-support` (the test crates have it). `held_routes` counts each held route once, and two tests assert it.
+- The plugin's other edits return `map: null`, never an omitted map. These edits are the uniwind config suffix, the patches of the web (`depfix`) and One's server-only module. One's import is replaced by a class padded to the same length, so no position moves. Tests: `u9_a_dependency_that_the_plugin_patches_keeps_its_mappings` and `u9_the_config_module_of_uniwind_keeps_its_mappings`.
+- **Task 23 (memory on Linux):** the growth of the resident size on Linux comes from glibc's per-thread arenas. With `GLIBC_TUNABLES=glibc.malloc.arena_max=1`, it stays flat at about 360 MB over 1000 tasks. Task 23 sets a malloc arena limit for the server on Linux, or uses another allocator, then measures U8 again with `crates/ferrobase/tests/dev_numbers.rs`.
+
 **PR group 3: Tasks 6 to 8.**
 
 ### Task 9: Fact U10, the watcher
@@ -1148,6 +1157,7 @@ pub const DEV_SHELL: &str = include_str!("shell.js");
 **Files:**
 - Create: `crates/ferrobase/src/dev/session.rs`, `crates/ferrobase/tests/dev_session.rs`, `crates/ferrobase/tests/common/dev.rs` (the harness)
 - Modify: `crates/ferrobase/src/dev/mod.rs`
+- **Memory on Linux (group 3 fixes):** set a malloc arena limit (`M_ARENA_MAX`, as `GLIBC_TUNABLES=glibc.malloc.arena_max=1` does) or another allocator for the server on Linux, then measure U8 again (`crates/ferrobase/tests/dev_numbers.rs`). See the facts file, U8.
 
 **Interfaces:**
 - Consumes: every item of Tasks 9 and 11 to 22; `backend::{BackendInputs, start_backend, Backend}`; `ferrobase_sync::server::upgrade_on`; `lock_data_dir` (`lib.rs:145`).

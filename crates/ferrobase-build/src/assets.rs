@@ -92,6 +92,7 @@ impl AssetSink {
     }
 
     /// The count of the files of a memory sink and of their bytes (for a measurement test).
+    #[cfg(feature = "test-support")]
     pub(crate) fn size(&self) -> (usize, usize) {
         match &self.target {
             Target::Dir(_) => (0, 0),

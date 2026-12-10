@@ -178,7 +178,7 @@ Consequence: none. The maps of patches stay on.
 
 ## U8: the memory of a long session
 
-State: Proved: the resident size levels off. Two stores grow by one entry for each task that adds a module, and they go to their owning tasks.
+State: Proved by the rule of the brief: on both machines the growth for each task from task 100 to task 200 is less than from task 10 to task 100. The resident size levels off on the Mac only; on Linux it grows more and more slowly, and the cause is glibc's allocator (below, group 3 fixes). Two stores grow by one entry for each task that adds a module, and they go to their owning tasks.
 
 Evidence: `crates/ferrobase/tests/dev_numbers.rs` (`#[ignore]`, release, `--ignored --nocapture`).
 - The session runs on a copy of the example app, with Fast Refresh on. The page `c1` opens the home page.
@@ -192,8 +192,10 @@ Resident size, `u8_two_hundred_changes`:
 
 | Machine (load average during the runs) | after 1 | 10 | 50 | 100 | 200 | MB per task, 10 to 100 | MB per task, 100 to 200 |
 |---|---|---|---|---|---|---|---|
-| Mac, 14 cores (53 to 114: the Mac was busy with other work) | 373.5 | 489.3 | 688.4 | 700.3 | 703.6 | 2.21 | 0.03 |
-| Linux brokkr, 24 cores (12 to 26) | 385.6 | 606.9 | 790.6 | 850.6 | 917.0 | 2.75 | 0.72 |
+| Mac, 14 cores (53 to 114: the Mac was busy with other work) | 373.5 | 489.3 | 688.4 | 700.3 | 703.6 | 2.34 | 0.03 |
+| Linux brokkr, 24 cores (12 to 26) | 385.6 | 606.9 | 790.6 | 850.6 | 917.0 | 2.71 | 0.66 |
+
+Each rate in this file is the difference of the two medians of the table, divided by the count of tasks between them (for example Mac, 10 to 100: (700.3 − 489.3) / 90 = 2.34). The first text of this section had other rates (2.21, 2.75, 0.72 and 0.70), which do not follow from the medians; the review of Tasks 5 to 8 found them, and they are corrected here.
 
 Peak resident size on the Mac (median): 373.5, 489.3, 688.4, 706.9, 712.0. On Linux the peak and the resident size are within 3 MB.
 
@@ -215,14 +217,19 @@ Resident size of the controls (MB, medians of 3 runs for 200 tasks; one run for 
 | Machine (load) | after 100 | 200 | 500 | 1000 | MB per task, 100 to 200 |
 |---|---|---|---|---|---|
 | Mac, 200 tasks (31 to 62) | 621.6 | 627.0 | | | 0.05 |
-| Linux, 200 tasks (7 to 9) | 807.2 | 863.7 | | | 0.70 |
+| Linux, 200 tasks (7 to 9) | 807.2 | 863.7 | | | 0.57 |
 | Mac, 1000 tasks (9.5 to 16) | 611.4 | 629.1 | 691.9 | 657.8 | |
 | Linux, 1000 tasks (6 to 11) | 834.7 | 890.8 | 959.1 | 1,015.5 | 0.56 (200 to 500: 0.23; 500 to 1000: 0.11) |
 
 What the numbers show:
-- **The brief's rule:** the growth between task 100 and task 200 is less than between task 10 and task 100, on each machine (Mac 0.03 against 2.21 MB per task; Linux 0.72 against 2.75). So U8 is Proved, and no limit of engine tasks is necessary now.
-- **The Mac** levels off at about 700 MB.
-- **Linux** grows more and more slowly (0.23 MB per task from 200 to 500, 0.11 from 500 to 1000), and is at about 1.0 GB after 1000 tasks. The growth is the same in the text-only control, where every count of the session is flat. So it is not in a store of ours, the sink or the engine's module list. The probable cause, not tested, is the allocator of glibc, which gives memory back to the system less than the Mac's.
+- **The brief's rule:** the growth between task 100 and task 200 is less than between task 10 and task 100, on each machine (Mac 0.03 against 2.34 MB per task; Linux 0.66 against 2.71). So U8 is Proved, and no limit of engine tasks is necessary now.
+- **The Mac** levels off at about 700 MB. Only the Mac levels off.
+- **Linux** grows more and more slowly (0.23 MB per task from 200 to 500, 0.11 from 500 to 1000), and is at about 1.0 GB after 1000 tasks. The growth is the same in the text-only control, where every count of the session is flat. So it is not in a store of ours, the sink or the engine's module list.
+- **The cause on Linux is glibc's allocator** (measured by the review of Tasks 5 to 8, not by Task 8). glibc gives each thread its own heap ("arena"), and memory that is free in an arena is seldom given back to the system:
+  - with `GLIBC_TUNABLES=glibc.malloc.arena_max=1`, the resident size stays flat at about 360 MB over 1000 tasks;
+  - a call of `malloc_trim(0)` frees 165 to 404 MB.
+
+  So the growth is free memory that the allocator keeps, not memory that the session holds. Task 23 sets an arena limit (or uses another allocator) for the server on Linux, then measures U8 again.
 - **The asset sink keeps each asset of the session** (one file for each task that imports a new asset, also after no module imports it). This is a defect for Task 12, as the brief says: `take_task` keeps only the assets of the modules of the current graph, with a test that an asset whose import was removed is not in `DevOutput::files` after the next task.
 - **The engine's module list grows by one for each new module id** (each `u8-<n>.png`) and keeps the old ones. Rolldown keeps every module that the graph held (fix round 3 found the same for the module table). A full build reads the graph again from the entry. I did not measure whether it also empties this list. This is for Task 23: a long session that makes many new files grows by one module record each. It is not a count of tasks: the control's tasks add nothing.
 - **The record of resolutions keeps only the current specifiers of each importer:** the entry of `app/index.tsx` held only `./u8-<n>.png` of the last task. It grows with the count of importers, not of tasks.
