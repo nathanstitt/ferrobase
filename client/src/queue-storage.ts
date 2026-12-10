@@ -53,7 +53,9 @@ export interface StoredLimits {
     writeKeyRetentionSeconds: number
 }
 
+/** A queued write that the server refused (`connection.queue.refused()`, `onRefused`). `createdAt` is the device's clock at the write, `refusedAt` at the refusal (ms). */
 export interface RefusedWrite {
+    /** The write key: the argument of `dismiss`. */
     key: string
     ops: WriteOp[]
     code: string
@@ -67,15 +69,21 @@ export interface QueueNotice {
     entries: number
 }
 
+/**
+ * Where the offline write queue keeps its entries (spec section 8). The package gives `indexedDbQueue()` (web),
+ * `sqliteQueue(open)` from `@ferrobase/client/sqlite-queue` (native) and `memoryQueue()` (tests). An app can give its
+ * own: an object with `open` is enough.
+ */
 export interface QueueStorage {
     /** Opens the store of one server and one user for `owner`. Deletes the stores of other users of that server that no open owner holds. */
     open(scope: QueueScope, owner: string): Promise<QueueStore>
     /**
      * Ends what the storage object keeps open while no store of it is open (the SQL adapter: its index connection;
      * memory and IndexedDB: nothing), after the operations that wait. It does not close an open store. A later `open`
-     * opens it again.
+     * opens it again. Optional: a storage that keeps nothing open has none. The connection calls it after `close()` and
+     * `signOut()`.
      */
-    close(): Promise<void>
+    close?(): Promise<void>
 }
 
 export interface QueueStore {

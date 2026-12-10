@@ -249,7 +249,7 @@ describe('the SQL adapter', () => {
             blocked.close()
         }
         store.close()
-        await storage.close()
+        await storage.close?.()
     })
 
     it('a statement that fails rejects the method and leaves the store as it was', async () => {

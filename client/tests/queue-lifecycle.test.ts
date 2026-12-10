@@ -64,7 +64,9 @@ function unavailableStorage(): QueueStorage {
             }
             return stub
         },
-        close: () => inner.close(),
+        close: async () => {
+            await inner.close?.()
+        },
     }
 }
 
@@ -202,6 +204,34 @@ describe('close and sign-out', () => {
         const own = second.link.write(insert('n2'))
         await again.sentFrame(withKey(own.key))
         expect(keysOn(again)).toEqual([own.key])
+    })
+
+    it('a storage of the app with only open: signOut resolves and deletes the store, and close reports nothing', async () => {
+        const inner = memoryQueue()
+        const own: QueueStorage = { open: (scope, owner) => inner.open(scope, owner) }
+        const reports: unknown[] = []
+        const make = () => {
+            const { factory } = fakeSockets()
+            const made = connect({ url: URL, userId: USER, webSocketFactory: factory, queue: own, onProtocolError: (error) => reports.push(error) })
+            connections.push(made)
+            return made
+        }
+        const queueOf = (connection: ReturnType<typeof make>) => {
+            if (connection.queue === undefined) throw new Error('no queue')
+            return connection.queue
+        }
+        const first = make()
+        const written = first.write(insert('n1'))
+        await untilEntries(queueOf(first), 1)
+        first.close()
+        await expect(written).rejects.toMatchObject({ code: 'closed' })
+        const second = make()
+        await untilEntries(queueOf(second), 1)
+        await second.signOut?.()
+        const probe = await inner.open(SCOPE, 'probe')
+        expect(await probe.load()).toEqual({ entries: [], refused: [], limits: null })
+        probe.close()
+        expect(reports).toEqual([])
     })
 
     it('signOut with no queue closes the connection and resolves', async () => {

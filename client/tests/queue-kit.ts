@@ -120,9 +120,9 @@ export function observed(storage: QueueStorage) {
     return {
         storage: {
             open: async (scope, owner) => wrap(await storage.open(scope, owner)),
-            close: () => {
+            close: async () => {
                 calls.push('storage.close')
-                return storage.close()
+                await storage.close?.()
             },
         } satisfies QueueStorage,
         added,

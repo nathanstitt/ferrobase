@@ -1,4 +1,6 @@
-import { describe, expect, it } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { describe, expect, it, vi } from 'vitest'
 import { indexedDbQueue } from '../src/idb-queue.ts'
 import { memoryQueue } from '../src/memory-queue.ts'
 import type { NewEntry } from '../src/queue-storage.ts'
@@ -48,6 +50,61 @@ describe('the IndexedDB adapter outside a browser', () => {
         expect({ mode: store.mode, notices: store.notices }).toEqual({ mode: 'memory', notices: [{ code: 'queue_unavailable', entries: 0 }] })
         const n = await store.add(entry('k1'))
         expect((await store.load()).entries.map((each) => [each.n, each.key])).toEqual([[n, 'k1']])
+    })
+})
+
+/** The globals of a browser that Node has. The main entry must load without each of them (React Native has none of them). */
+const BROWSER_GLOBALS = ['navigator', 'Navigator', 'BroadcastChannel', 'WebSocket', 'indexedDB', 'localStorage', 'window', 'document']
+
+/** Runs `work` with the globals of `names` deleted, and puts them back after it. */
+async function withoutGlobals<T>(names: readonly string[], work: () => Promise<T>): Promise<T> {
+    const saved = names.map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const)
+    for (const name of names) Reflect.deleteProperty(globalThis, name)
+    try {
+        return await work()
+    } finally {
+        for (const [name, descriptor] of saved) {
+            if (descriptor !== undefined) Object.defineProperty(globalThis, name, descriptor)
+        }
+    }
+}
+
+describe('the public entries of the package', () => {
+    it('the package does not export the queue link or the overlay', async () => {
+        const names = Object.keys(await import('../src/index.ts'))
+        for (const hidden of ['queueLinkOf', 'showQueued', 'dropShown', 'refuseShown', 'endWith', 'createRestorer', 'sqliteQueue', 'sqlQueue', 'createQueue']) {
+            expect(names, hidden).not.toContain(hidden)
+        }
+        expect(names).toEqual(expect.arrayContaining(['writeMutations', 'indexedDbQueue', 'memoryQueue']))
+    })
+
+    it("the package's main entry needs no browser global and no SQLite", async () => {
+        // A fresh evaluation of every module of the entry: the SQL adapter and node:sqlite throw when loaded.
+        vi.resetModules()
+        vi.doMock('../src/sqlite-queue.ts', () => {
+            throw new Error('the main entry loaded the SQL queue adapter')
+        })
+        vi.doMock('node:sqlite', () => {
+            throw new Error('the main entry loaded node:sqlite')
+        })
+        try {
+            const entry = await withoutGlobals(BROWSER_GLOBALS, () => import('../src/index.ts'))
+            expect(typeof entry.indexedDbQueue).toBe('function')
+            expect(typeof entry.memoryQueue).toBe('function')
+            expect(typeof entry.writeMutations).toBe('function')
+        } finally {
+            vi.doUnmock('../src/sqlite-queue.ts')
+            vi.doUnmock('node:sqlite')
+            vi.resetModules()
+        }
+    })
+
+    it('the package exports the SQL adapter as @ferrobase/client/sqlite-queue', async () => {
+        const manifest: unknown = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'package.json'), 'utf8'))
+        expect(manifest).toMatchObject({ exports: { '.': './src/index.ts' } })
+        expect(manifest).toMatchObject({ exports: { './sqlite-queue': './src/sqlite-queue.ts' } })
+        const names = Object.keys(await import('../src/sqlite-queue.ts'))
+        expect(names).toEqual(expect.arrayContaining(['sqliteQueue', 'sqlQueue']))
     })
 })
 

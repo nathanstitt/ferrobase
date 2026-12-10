@@ -210,7 +210,9 @@ export function faulty(inner: QueueStorage): { storage: QueueStorage; faults: Fa
             })
         },
         // Passed through: the storage's `close` is not a store operation (no `StorageOp`).
-        close: () => inner.close(),
+        close: async () => {
+            await inner.close?.()
+        },
     }
 
     const faults: Faults = {

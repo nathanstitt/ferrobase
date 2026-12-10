@@ -283,11 +283,12 @@ jobs:
             - uses: pnpm/action-setup@v4
               with:
                   version: 12
-            # Node 25 or later: node:sqlite (the tests of the SQL queue adapter) prints no ExperimentalWarning there
-            # (spec decision 32). A warning is removed at its source, not hidden.
+            # Node 26 or later (`engines` in client/package.json): node:sqlite (the tests of the SQL queue adapter) prints
+            # no ExperimentalWarning from Node 25 (spec decision 32), and the undici 8 of Node 26 does not throw
+            # `setTypeOfService EINVAL` for a socket that the peer reset. A warning is removed at its source, not hidden.
             - uses: actions/setup-node@v4
               with:
-                  node-version: 25
+                  node-version: 26
             - run: pnpm install --frozen-lockfile
               working-directory: client
             - run: pnpm install --frozen-lockfile
@@ -332,10 +333,10 @@ jobs:
             - uses: pnpm/action-setup@v4
               with:
                   version: 12
-            # Node 25 or later, as in the job client (spec decision 32).
+            # Node 26 or later, as in the job client.
             - uses: actions/setup-node@v4
               with:
-                  node-version: 25
+                  node-version: 26
             - run: pnpm install --frozen-lockfile
               working-directory: client
             - run: pnpm install --frozen-lockfile

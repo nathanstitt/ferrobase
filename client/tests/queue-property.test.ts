@@ -108,7 +108,9 @@ function spyBelow(inner: QueueStorage) {
                 },
             })
         },
-        close: () => inner.close(),
+        close: async () => {
+            await inner.close?.()
+        },
     }
     return { storage, spy }
 }
@@ -125,7 +127,9 @@ function newKeysAtLoad(inner: QueueStorage): QueueStorage {
                 },
             })
         },
-        close: () => inner.close(),
+        close: async () => {
+            await inner.close?.()
+        },
     }
 }
 
@@ -192,7 +196,9 @@ function watchAbove(failing: QueueStorage) {
                 destroy: counted('destroy', () => store.destroy()),
             })
         },
-        close: () => failing.close(),
+        close: async () => {
+            await failing.close?.()
+        },
     }
     return {
         storage,

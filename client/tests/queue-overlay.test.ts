@@ -231,7 +231,9 @@ function heldAdds(inner: QueueStorage) {
             }
             return wrapped
         },
-        close: () => inner.close(),
+        close: async () => {
+            await inner.close?.()
+        },
     }
     return {
         storage,

@@ -7,10 +7,15 @@ import type { QueueScope, QueueStorage, QueueStore, RefusedWrite, StoredEntry, S
 
 export { MAX_REFUSED, QUEUE_FORMAT } from './queue-storage.ts'
 
+/** The most writes that the queue holds; a write above it rejects with `queue_full`. */
 export const MAX_QUEUE_ENTRIES = 10_000
+/** The most bytes that the writes of the queue hold; a write above it rejects with `queue_full`. */
 export const MAX_QUEUE_BYTES = 67_108_864
+/** A write that was sent with no answer is sent again only while the server keeps its key by this margin; else it ends as `unknown_outcome`. */
 export const EXPIRY_MARGIN_MS = 3_600_000
+/** The waits before a write that got a transient answer (`storage`, `hook_timeout`) is sent again; the last one repeats. */
 export const TRANSIENT_RETRY_DELAYS_MS: readonly number[] = Object.freeze([1000, 2000, 5000, 10_000, 30_000, 60_000])
+/** `status().stalled` is set from this attempt of a transient answer, or this many `rate_limited` answers in a row. */
 export const STALLED_AFTER = 3
 /** The longest wait of a queued write after `rate_limited` answers in a row (the wait doubles from `RATE_RETRY_MS`). */
 export const RATE_RETRY_MAX_MS = 30_000
@@ -19,25 +24,66 @@ export const TRANSIENT_CODES: ReadonlySet<string> = new Set(['storage', 'hook_ti
 /** The frame limit before the first `ready` (the core does not import connection.ts). */
 const FIRST_MAX_FRAME_BYTES = 1_048_576
 
+/** The state of the offline write queue (`connection.queue.status()`). */
 export interface QueueStatus {
+    /** `persistent`: the entries are on the device and survive a reload. `memory`: they are in memory and a reload loses them (`memoryQueue()`, or no usable storage: `queue_unavailable`). */
     mode: 'persistent' | 'memory'
+    /** The count of the writes that have no answer of the server yet. */
     entries: number
+    /** The size of those writes in bytes. */
     bytes: number
+    /** Set while the first write gets a transient answer (`storage`, `hook_timeout`, `rate_limited`, ...) again and again: from the `STALLED_AFTER`th attempt. The app can show "not saved yet" and offer `discard(key)`. */
     stalled: { key: string; code: string; attempts: number } | null
+    /** False when the browser can delete the store under storage pressure (the app can call `navigator.storage.persist()`); null when unknown. */
     durable: boolean | null
 }
 
+/**
+ * The offline write queue of a connection (`connection.queue`; absent when `connect` got no `queue`). Each write is
+ * stored before it is sent, survives a reload and a restart of the app, is sent again in creation order until the
+ * server answers, and stays on the screen until then.
+ *
+ * **What `transaction.when('settled')` means with a queue.** The transaction of a collection write (`collection.insert`,
+ * `update`, `delete`, or `createTransaction` with `writeMutations`) settles when the queue took the write: in
+ * `persistent` mode when the entry is stored on the device; in `memory` mode when it is in memory, which a reload loses.
+ * It never means "the server has the change". It rejects only when the queue does not take the write: `queue_full`,
+ * `queue_storage`, `frame_too_large`, or a problem of the ops.
+ *
+ * **A refusal of the server never comes through `when('settled')`, `isPersisted` or a `catch` around a collection
+ * write.** It comes through `onRefused` and `refused()`, and the change leaves the screen then. Code that must have the
+ * answer of the server for one write calls `answered(transaction)`. A direct `connection.write(ops)` keeps its promise:
+ * it settles with the answer of the server.
+ */
 export interface WriteQueue {
+    /** The current state. The same object until something changes, so it fits `useSyncExternalStore` with `subscribe`. */
     status(): QueueStatus
+    /** Calls `listener` after each change of `status()`. The result ends the listening. */
     subscribe(listener: () => void): () => void
+    /** The writes that the server refused and that the app did not dismiss, oldest first (at most `MAX_REFUSED`). Also those refused while no screen listened. */
     refused(): Promise<RefusedWrite[]>
+    /** Calls `listener` for each write that the server refuses. The result ends the listening. */
     onRefused(listener: (refused: RefusedWrite) => void): () => void
-    /** Each refused write that the store deleted above `MAX_REFUSED` (spec decision 34). */
+    /** Calls `listener` for each refused write that the list deleted because it held more than `MAX_REFUSED` (the oldest goes). The result ends the listening. */
     onRefusedDropped(listener: (dropped: RefusedWrite) => void): () => void
+    /** Removes a refused write from `refused()`. An unknown key resolves. */
     dismiss(key: string): Promise<void>
+    /**
+     * Removes a write that has no answer and is not on the wire now (for example a stalled one); its change leaves the
+     * screen and its `answered` rejects with `discarded`. Rejects with `discard_refused` when the write is on the wire. An
+     * unknown key resolves.
+     */
     discard(key: string): Promise<void>
-    /** The answer of the server for the entry of `transaction` (`QueueCore.track`); REJECTS with `not_queued` for an object that the queue does not know (spec decision 30). The same promise for each call. */
+    /**
+     * The answer of the server for the write of `transaction` (the object that `collection.insert`, `update`, `delete`
+     * or `createTransaction` returned): it resolves when the server applied the write and the stream reached its
+     * commit, and it rejects with the code of the refusal, or with `discarded`, `signed_out` or `closed`. It resolves
+     * for a transaction whose handler ran in this queue and made no op. It REJECTS with `not_queued` for an object that
+     * this queue does not know: a transaction of another connection, one that is not committed, one whose own mutation
+     * function returned `connection.write(...)`, any other object. The same promise for each call. After a restart no
+     * transaction object exists: `refused()` is the record.
+     */
     answered(transaction: object): Promise<void>
+    /** Resolves when the queue holds no write and no change of the queue is on the screen as a change that waits. For tests and for "all changes saved". */
     whenIdle(): Promise<void>
 }
 

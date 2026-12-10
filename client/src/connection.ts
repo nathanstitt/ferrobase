@@ -294,7 +294,12 @@ export interface ConnectOptions {
      * `ready.limits.keyValues` and `keySetBytes` when the server tells them, else the two constants.
      */
     keyLimits?: { values?: number; bytes?: number }
-    /** Not public yet. The storage of the offline write queue. Left out: no queue, a write waits `MAX_WRITE_WAIT_MS`. */
+    /**
+     * The storage of the offline write queue: `indexedDbQueue()` on web, `sqliteQueue(open)` from
+     * `@ferrobase/client/sqlite-queue` on native, `memoryQueue()` for tests. With it, `connection.queue` is set and the
+     * transaction of a collection write settles when the write is stored (see {@link WriteQueue}). Left out: no queue,
+     * a write waits `MAX_WRITE_WAIT_MS`.
+     */
     queue?: QueueStorage
 }
 
@@ -2491,7 +2496,7 @@ export function connect(options: ConnectOptions): Connection {
             // index file and its claim of the directory).
             void core
                 ?.close()
-                .then(() => options.queue?.close())
+                .then(() => options.queue?.close?.())
                 .catch(() => undefined)
         }),
 
@@ -2511,7 +2516,7 @@ export function connect(options: ConnectOptions): Connection {
             })()
             // The store goes (the entries, the refused writes, the limits); then the storage object lets go what it
             // keeps open with no store.
-            return queue.signOut().then(() => options.queue?.close())
+            return queue.signOut().then(() => options.queue?.close?.())
         },
     }
 

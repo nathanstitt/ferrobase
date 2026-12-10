@@ -118,7 +118,9 @@ function stubStorage(notices: QueueNotice[], mode: 'persistent' | 'memory', dura
             }
             return stub
         },
-        close: () => inner.close(),
+        close: async () => {
+            await inner.close?.()
+        },
     }
 }
 

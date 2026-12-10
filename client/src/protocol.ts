@@ -297,6 +297,15 @@ export class FerrobaseError extends Error {
      * `createFerrobaseCollection` on the connection), `invalid_expand` also from the client (a
      * path that the registered collections cannot follow), `incomplete_connection` (reported once: a wrapper of a
      * connection has no `onReady` or no `onClose`, so the related rows lose retry and recovery).
+     *
+     * The codes of the offline write queue (`connect({ queue })`): `queue_full` (the queue holds `MAX_QUEUE_ENTRIES`
+     * writes or `MAX_QUEUE_BYTES`), `queue_storage` (the storage refused the write, or the open, the load or a removal
+     * failed; also reported one time), `signed_out` (`signOut()` ended the write before the server answered),
+     * `discarded` (the app called `queue.discard`), `closed` (`close()` ended the connection before the server answered;
+     * the write stays in the store), `discard_refused` (`queue.discard` of a write that is on the wire), `not_queued`
+     * (`queue.answered` of an object that the queue does not know), and, reported one time through `onProtocolError`:
+     * `queue_unavailable` (no usable storage: the queue runs in `memory` mode), `queue_format` (a store of another
+     * format was deleted) and `queue_purged` (the stores of other users were deleted).
      */
     readonly code: string
     /**
