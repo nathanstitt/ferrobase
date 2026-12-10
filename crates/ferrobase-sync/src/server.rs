@@ -2920,7 +2920,7 @@ fn frame_too_large(failure: &tokio_tungstenite::tungstenite::Error) -> bool {
     matches!(failure, tokio_tungstenite::tungstenite::Error::Capacity(_))
 }
 
-async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
+async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, slot: SocketSlot) {
     tracing::debug!("connection opened");
     let limits = hub.limits.clone();
     let opened = tokio::time::Instant::now();
@@ -3106,6 +3106,11 @@ async fn serve(mut socket: Socket, hub: Arc<Hub>, id: u64, _slot: SocketSlot) {
     }
     connection.clear_queues();
     tracing::debug!("connection closed");
+    // The places of the connection (the user's and the total one) are free before the socket closes: a client that
+    // sees the end of the TCP stream can count on them.
+    drop(connection);
+    drop(slot);
+    drop(socket);
 }
 
 #[cfg(test)]

@@ -1113,20 +1113,19 @@ fn a_bad_limit_or_origin_is_a_usage_error() {
 #[tokio::test]
 async fn the_connection_limits_of_the_flags_are_in_force_and_ready_tells_the_frame_limit() {
     let data = tempfile::tempdir().unwrap();
-    let server = start_app_with(Path::new(EXAMPLE), data.path(), &["--max-connections", "4", "--max-connections-per-user", "2"]);
+    let server = start_app_with(Path::new(EXAMPLE), data.path(), &["--max-connections", "3", "--max-connections-per-user", "2"]);
     let port = server.port();
     let (_a1, ready) = Client::connect_resuming(port, &test_id("alice"), None).await;
     assert_eq!(ready["limits"]["maxFrameBytes"], 1_048_576);
     assert_eq!(ready["limits"]["writeKeyRetentionSeconds"], 7 * 24 * 3600);
     let _a2 = Client::connect(port, &test_id("alice")).await;
-    // The server counts a socket from its upgrade to the end of its task, and that end comes after the client sees
-    // the close. So each check runs while all the sockets that it counts are open: a3 holds its place and has sent
-    // no `hello` yet.
     let mut a3 = Client::connect_raw(port).await;
-    let _b1 = Client::connect(port, &test_id("bob")).await;
-    // alice's 2, a3 and bob's 1: the total limit of 4 is reached, and the next upgrade gets 503.
-    assert_eq!(Client::try_connect_raw(port, None).await.map(|_| ()), Err(503));
     a3.send(json!({"t": "hello", "protocol": 5, "userId": test_id("alice")})).await;
     assert_eq!(a3.next().await["code"], "too_many_connections");
     assert_eq!(a3.read_close().await.map(|(code, _)| code), Some(1013));
+    // The event that a3's place is free: the server frees it before it closes the TCP stream.
+    a3.wait_tcp_end().await;
+    // alice holds 2 sockets; with bob's, the total limit of 3 is reached: the next upgrade gets 503.
+    let _b1 = Client::connect(port, &test_id("bob")).await;
+    assert_eq!(Client::try_connect_raw(port, None).await.map(|_| ()), Err(503));
 }
