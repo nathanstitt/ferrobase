@@ -23,6 +23,7 @@
 //! brief.
 use std::time::{Duration, Instant};
 
+use ferrobase_data::search::{Analyzer, SearchIndex, engine};
 use ferrobase_data::{Direction, Nulls, OrderTerm, Scalar, User, window_range};
 use rusqlite::{Connection, StatementStatus, ToSql, params, types::Value};
 
@@ -777,12 +778,14 @@ fn the_size_of_an_index_on_text_with_common_words() {
     let words: Vec<String> = (0..VOCABULARY).map(word).collect();
     let sums = zipf_sums();
     println!("SQLite {}; load {}", rusqlite::version(), load());
+    // The objects and the fill of the product (`engine().objects`), as a migration that adds `search` makes them.
     let cases = [
-        ("words, prefix index", TOKENIZE_WORDS, Some("2 3")),
-        ("words, no prefix index", TOKENIZE_WORDS, None),
-        ("trigram", "trigram remove_diacritics 1", None),
+        ("words, prefix index", Analyzer::Words, true),
+        ("words, no prefix index", Analyzer::Words, false),
+        ("trigram", Analyzer::Trigram, false),
     ];
-    for (name, tokenize, prefix) in cases {
+    for (name, analyzer, prefix_index) in cases {
+        let objects = engine().objects("t", &SearchIndex { fields: vec!["title".to_owned(), "body".to_owned()], analyzer, prefix_index });
         let dir = tempfile::TempDir::new().expect("a temporary directory");
         let conn = ferrobase_data::connection::open(dir.path().join("zipf.db")).expect("open");
         conn.execute_batch(
@@ -805,8 +808,10 @@ fn the_size_of_an_index_on_text_with_common_words() {
         let before = bytes(&conn);
         let started = Instant::now();
         conn.execute_batch("BEGIN").expect("begin");
-        conn.execute_batch(&index_sql(tokenize, prefix)).expect("index");
-        conn.execute(r#"INSERT INTO "_t:fts"("_t:fts") VALUES ('rebuild')"#, []).expect("fill");
+        for statement in &objects.create {
+            conn.execute_batch(statement).expect("index");
+        }
+        conn.execute_batch(&objects.fill).expect("fill");
         conn.execute_batch("COMMIT").expect("commit");
         let fill = started.elapsed();
         let after = bytes(&conn);
