@@ -312,7 +312,12 @@ The fixture (`e2e/fixture-dev`): `app/_layout.tsx` is the layout of `tests/fixtu
 - [ ] **Step 3: Facts file.** Record the six numbers. The owner's rule for "small enough" is not a number of this plan: record "Proved" when the first patch carries only the changed module and the modules that import it up to the route files; record "Refuted" when it carries each module of the app that reaches the file (the entry and all routes). If "Refuted": no stop (D14 names the fallback); Task 27 then adds `import.meta.hot.accept();` after the footer of each module in which an Oxc parse (`oxc::parser`, as `env::scan_env_uses` parses) finds an exported function or class whose name starts with an upper-case letter, and Task 28's rule 4 has only its second bullet.
 - [ ] **Step 4: Commit.** `git commit -m "Dev: fact U5, the numbers of the first patch of a shared component"`.
 
-**PR group 2: Tasks 3 to 5.** The scratch server is an example of the crate, not a command.
+**Corrections after Task 5 (as built; later tasks use these):**
+- U5 is Proved. No static `accept` is necessary (no change to Tasks 27 and 28).
+- The routes are lazy (U3), so a patch carries only modules that the page holds. The test measures two pages: one that opened only the home page, and one that opened every route. Each visit is reported as delivered. Each page registers `c1` and opens routes before the change.
+- `dev_numbers.rs` exists since Task 5, with `u5_the_first_patch_of_a_shared_component` and `drop_route_the_cost_of_a_failed_first_visit`. Later number tests go into the same file.
+- For Task 22: the first patch of each page also carries `\0virtual:one-entry` (about 75 to 95 KB in the app of 300 routes), because the engine has no record that the page holds the modules of the first build.
+: Tasks 3 to 5.** The scratch server is an example of the crate, not a command.
 
 ### Task 6: Fact U6, the transform hook runs only for the changed modules
 

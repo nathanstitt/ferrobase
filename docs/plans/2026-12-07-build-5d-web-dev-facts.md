@@ -88,3 +88,48 @@ Why the page check is the mounted-root count, not `__REACT_DEVTOOLS_GLOBAL_HOOK_
 - The refresh runtime wraps `inject` and keeps the helpers of each renderer that it got. It adds a root to its mounted roots at a commit only for a renderer with helpers. So a mounted root proves that `react-dom` found the hook when it started.
 
 Consequence: none. The fallback of spec 22 (a separate refresh script before the entry) is not necessary.
+
+## U5: the first patch of a shared component
+
+State: Proved. The first patch carries the changed module and one other module (the virtual entry), not the modules that import the changed module. This is the same when the page opened one route or every route.
+
+Evidence: `crates/ferrobase-build/tests/dev_numbers.rs`, `u5_the_first_patch_of_a_shared_component` (`#[ignore]`, release, `--ignored --nocapture`).
+- The setup: the generated app of 300 routes (334 route files with the layouts), `fast_refresh: true`, the client `c1`. The page opens the routes and reports each chunk as delivered. Then the text of `lib/components/c00.tsx` changes two times.
+- Two pages:
+  - "home only": the page opened `app/index.tsx`, which imports `c00` through `lib/components/gallery.tsx`;
+  - "every route": the page opened all 334 route files.
+- The times are the medians of 5 runs ("home only") and 3 runs ("every route"), each with a new engine. Each machine ran one test at a time.
+
+| Machine (load average at the start and end) | Page | Patch | Bytes | Modules carried | Task time, ms: median (low to high) |
+|---|---|---|---|---|---|
+| Mac, 14 cores (3.5 to 6.3) | home only | first | 94,126 | 2: `c00.tsx`, `\0virtual:one-entry` | 39 (38 to 42) |
+| | home only | second | 2,904 | 1: `c00.tsx` | 38 (37 to 39) |
+| | every route | first | 94,128 | 2: the same | 63 (63 to 64) |
+| | every route | second | 2,906 | 1: `c00.tsx` | 64 (64 to 64) |
+| Linux brokkr, 24 cores (26.6 to 121; the machine was busy with other work) | home only | first | 76,641 | 2: the same | 168 (165 to 188) |
+| | home only | second | 2,826 | 1: `c00.tsx` | 166 (162 to 171) |
+| | every route | first | 76,643 | 2: the same | 280 (276 to 365) |
+| | every route | second | 2,828 | 1: `c00.tsx` | 293 (288 to 332) |
+
+What the numbers show:
+- The patch carries no importer of the changed module: not `gallery.tsx`, not `app/index.tsx`, no layout, and no other route. A page with 334 routes open gets the same modules as a page with one.
+- The second patch has only the changed module (about 2.9 KB).
+- The first patch also carries the virtual entry (about 74 KB on Linux, 91 KB on the Mac). The entry holds the route table, with an absolute path for each of the 334 routes (D31), so its size depends on the length of the app's path. The Mac's temporary directory is longer. After the page ran the first patch, the engine knows that the page holds the entry, so the second patch does not carry it. The page got the entry from the first build, not from a payload, so the engine had no record that the page holds it. That is the probable reason; it was not tested.
+
+Consequence: none for the fallback of D14. No static `accept` is necessary. For Task 22: the engine has no record that a page holds the modules of the first build, so the first patch of each page carries the entry again (about 75 to 95 KB in this app). The size grows with the count of routes.
+
+## The cost of a failed first visit (`Core::drop_route`, fix round 3)
+
+Evidence: `crates/ferrobase-build/tests/dev_numbers.rs`, `drop_route_the_cost_of_a_failed_first_visit` (`#[ignore]`, release).
+- The setup: the generated app of 300 routes. The page opened 324 of the 334 route files.
+- Of the 10 other routes:
+  - 5 get a missing export of app code and fail at their first visit. Each failed visit is a compile, the rebuild, and one full build.
+  - 5 are good first visits.
+- Then the test runs 5 full builds of the engine. A full build transforms 1,345 modules.
+
+| Machine (load average at the start and end) | Failed first visit, ms | Good first visit, ms | Full build, ms |
+|---|---|---|---|
+| Mac (3.5 to 4.9) | 442 (435 to 465) | 77 (74 to 80) | 363 (358 to 370) |
+| Linux brokkr (121 to 32.9, busy) | 863 (779 to 885) | 359 (347 to 374) | 491 (469 to 555) |
+
+On each machine, a failed first visit costs about the time of a good first visit plus one full build.
