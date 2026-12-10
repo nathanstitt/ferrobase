@@ -77,11 +77,11 @@ test('a private note is hidden from Bob, appears when made public, and leaves wh
 })
 
 // What the count comparison proves: after the rejection the count equals the value it had before. It
-// cannot show that the optimistic row was on screen first. Probe: right after the click, a poll for
-// `before + 1` over 500 ms never saw it (seven polls all read `before`), so the revert is too fast to
-// observe here. The test therefore proves the end state: the error text shows, the count is back, and
+// cannot show that the optimistic row was on screen first. The test proves the end state: the refusal of the
+// server's hook is in the list of refused writes with its code and message (the example uses the offline queue,
+// so a refusal does not come through the write's transaction: sync 2c spec, decision 28), the count is back, and
 // no row with a blank title stays on Alice's page or, after a marker note, on Bob's page.
-test('a note with a blank title is rejected: the error shows and the row does not stay', async ({ open }) => {
+test('a note with a blank title is refused: the refusal shows and the row does not stay', async ({ open }) => {
     const alice = await open('alice')
     const bob = await open('bob')
     // `notes-count` appears when the first sync has loaded, and a first note makes `before` include the
@@ -91,7 +91,10 @@ test('a note with a blank title is rejected: the error shows and the row does no
     const before = (await alice.getByTestId('notes-count').textContent()) ?? ''
 
     await add(alice, '   ')
-    await expect(alice.getByTestId('note-error')).toHaveText('A note needs a title')
+    const refused = alice.locator('[data-testid^="refused-row-"]')
+    await expect(refused.locator('[data-testid^="refused-message-"]')).toHaveText('A note needs a title')
+    await expect(refused.locator('[data-testid^="refused-code-"]')).toHaveText('hook_rejected')
+    await expect(alice.getByTestId('note-error')).toHaveCount(0)
     await expect(alice.getByTestId('notes-count')).toHaveText(before)
     await expect.poll(async () => (await rawTitles(alice)).filter((title) => title.trim() === '')).toEqual([])
 

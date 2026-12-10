@@ -132,3 +132,72 @@ test('a cut of the proxy closes the page\'s WebSocket, and after the release a n
     await expect(page.getByTestId('notes-count')).toBeVisible()
     expect(errors).toEqual([])
 })
+
+/** The console errors and page errors of `page`. */
+function errorsOf(page: Page): string[] {
+    const errors: string[] = []
+    page.on('pageerror', (error) => errors.push(error.message))
+    page.on('console', (message) => {
+        if (message.type() === 'error') errors.push(message.text())
+    })
+    return errors
+}
+
+const addNote = async (page: Page, title: string) => {
+    await page.getByTestId('note-title-input').fill(title)
+    await page.getByTestId('note-add').click()
+}
+
+const noteRow = (page: Page, title: string) => page.locator('[data-testid^="note-row-"]', { hasText: title })
+
+test('holdSockets holds a WebSocket and lets a page load', async ({ page }) => {
+    proxy = await startProxy(port)
+    const errors = errorsOf(page)
+    proxy.holdSockets()
+    const opened = page.waitForEvent('websocket')
+    // `goto` waits for the `load` event: the document and its scripts came through the proxy.
+    await page.goto(`http://127.0.0.1:${proxy.port}/?user=${testId('alice')}`)
+    const socket = await opened
+    const received: string[] = []
+    socket.on('framereceived', ({ payload }) => received.push(String(payload)))
+    expect(received, 'a frame came while the socket was held').toEqual([])
+    const first = socket.waitForEvent('framereceived')
+    proxy.release()
+    expect(JSON.parse(String((await first).payload))).toMatchObject({ t: 'ready' })
+    await expect(page.getByTestId('notes-count')).toBeVisible()
+    expect(errors).toEqual([])
+})
+
+test('holdUplink holds what the page sends and lets the server\'s frames through', async ({ browser }) => {
+    proxy = await startProxy(port)
+    const [fromBob, fromAlice, marker] = ['bob', 'alice', 'marker'].map((name) => `Uplink ${name} ${test.info().testId}`)
+    const alice = await (await browser.newContext()).newPage()
+    const aliceErrors = errorsOf(alice)
+    const aliceSocket = alice.waitForEvent('websocket')
+    await alice.goto(`http://127.0.0.1:${proxy.port}/?user=${testId('alice')}`)
+    await expect(alice.getByTestId('notes-count')).toBeVisible()
+    const socket = await aliceSocket
+    const bob = await (await browser.newContext()).newPage()
+    const bobErrors = errorsOf(bob)
+    await bob.goto(`/?user=${testId('bob')}`)
+    await expect(bob.getByTestId('notes-count')).toBeVisible()
+
+    proxy.holdUplink()
+    // The server's frames still reach Alice: the change with Bob's note comes on her socket.
+    const bobsChange = socket.waitForEvent('framereceived', { predicate: ({ payload }) => String(payload).includes(fromBob) })
+    await addNote(bob, fromBob)
+    await bobsChange
+    await expect(noteRow(alice, fromBob)).toBeVisible()
+    // Alice's write stays in the proxy: Bob sees a later note of his own, and Alice's is not there then.
+    await addNote(alice, fromAlice)
+    await expect(noteRow(alice, fromAlice)).toBeVisible()
+    await addNote(bob, marker)
+    await expect(noteRow(bob, marker)).toBeVisible()
+    await expect(noteRow(bob, fromAlice)).toHaveCount(0)
+    proxy.release()
+    await expect(noteRow(bob, fromAlice)).toBeVisible()
+    expect(aliceErrors).toEqual([])
+    expect(bobErrors).toEqual([])
+    await alice.context().close()
+    await bob.context().close()
+})

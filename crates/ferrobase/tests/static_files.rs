@@ -34,8 +34,10 @@ fn prebuilt() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
         let app = example_copy();
+        // The example has a `public/` of its own (its favicon): the fixture's files go into it, and replace a file of
+        // the same name.
         let public = app.path().join("public");
-        std::fs::create_dir(&public).unwrap();
+        std::fs::create_dir_all(&public).unwrap();
         for (name, bytes, _) in PUBLIC {
             std::fs::write(public.join(name), bytes).unwrap();
         }

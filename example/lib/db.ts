@@ -1,4 +1,4 @@
-import { connect, createFerrobaseCollection, ferrobaseAggregate, type FerrobaseRow } from '@ferrobase/client'
+import { connect, createFerrobaseCollection, ferrobaseAggregate, type FerrobaseRow, indexedDbQueue } from '@ferrobase/client'
 import { createCollection } from '@tanstack/react-db'
 import { coreSchema, eq } from '@ferrobase/client/schema'
 import schema from '../packages/notes/schema'
@@ -21,7 +21,15 @@ export const userId = user === null ? USERS[0].id : userIdOf(user)
 const scheme = location?.protocol === 'https:' ? 'wss' : 'ws'
 const wsUrl = `${scheme}://${location?.host ?? '127.0.0.1:4200'}/ws`
 
-export const connection = connect({ url: wsUrl, userId })
+// The offline write queue: each write is stored in IndexedDB before it is sent, stays on the screen until the server
+// answers, and survives a reload. With the queue, a write's transaction settles when the write is stored; a refusal of
+// the server comes through `connection.queue.onRefused` and `refused()` (the page shows them).
+export const connection = connect({ url: wsUrl, userId, queue: indexedDbQueue() })
+
+// `connection.queue` is set: `connect` got a `queue`.
+const madeQueue = connection.queue
+if (madeQueue === undefined) throw new Error('connect made no offline queue')
+export const writeQueue = madeQueue
 
 // Each collection is registered with the connection, so that the client can put related rows into it and keep them
 // live. The page reads the notes through `notesCollection.fetchRelations('author')`: the server sends the author row of

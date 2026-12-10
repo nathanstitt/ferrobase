@@ -1,9 +1,82 @@
-import { newId } from '@ferrobase/client'
+import { newId, type RefusedWrite } from '@ferrobase/client'
 import { eq, useLiveQuery } from '@tanstack/react-db'
-import { useMemo, useState, useSyncExternalStore } from 'react'
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import { Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native'
 import { createSettle, type Settleable } from '../lib/settle'
-import { authorsCollection, type Note, notesCollection, publicCountCollection, userId, usersCollection } from '../lib/db'
+import { authorsCollection, connection, type Note, notesCollection, publicCountCollection, userId, usersCollection, writeQueue } from '../lib/db'
+
+/** The message of a failure, for the page. */
+function messageOf(cause: unknown): string {
+    return cause instanceof Error ? cause.message : String(cause)
+}
+
+// The offline write queue: its status (the count of unsent writes, the mode), and the writes that the server refused,
+// which stay in the list until the user dismisses each one. With the queue, a refusal of the server never comes through
+// the transaction of a write (it settles when the write is stored): it comes through `onRefused` and `refused()`.
+function useQueue() {
+    const status = useSyncExternalStore(writeQueue.subscribe, writeQueue.status)
+    const [refused, setRefused] = useState<RefusedWrite[]>([])
+    const [problem, setProblem] = useState('')
+    const [signedOut, setSignedOut] = useState(false)
+
+    const loadRefused = useMemo(
+        () => () =>
+            writeQueue.refused().then(
+                (list) => setRefused(list),
+                (cause: unknown) => setProblem(messageOf(cause))
+            ),
+        []
+    )
+    useEffect(() => {
+        void loadRefused()
+        return writeQueue.onRefused(() => void loadRefused())
+    }, [loadRefused])
+
+    const dismiss = (key: string) =>
+        writeQueue.dismiss(key).then(
+            () => loadRefused(),
+            (cause: unknown) => setProblem(messageOf(cause))
+        )
+    // Signing out deletes the stored queue of the user (the unsent writes too) and closes the connection.
+    const signOut = () =>
+        (connection.signOut?.() ?? Promise.resolve()).then(
+            () => setSignedOut(true),
+            (cause: unknown) => setProblem(messageOf(cause))
+        )
+
+    return { status, refused, problem, signedOut, dismiss, signOut }
+}
+
+interface RefusedRowProps {
+    write: RefusedWrite
+    onDismiss: (key: string) => void
+}
+
+// A write that the server refused: its code and message, until the user dismisses it.
+function RefusedRow({ write, onDismiss }: RefusedRowProps) {
+    return (
+        <View style={styles.row} testID={`refused-row-${write.key}`}>
+            <Text style={styles.error} testID={`refused-code-${write.key}`}>
+                {write.code}
+            </Text>
+            <Text style={styles.rowTitle} testID={`refused-message-${write.key}`}>
+                {write.message}
+            </Text>
+            <Pressable style={styles.button} onPress={() => onDismiss(write.key)} testID={`refused-dismiss-${write.key}`}>
+                <Text>Dismiss</Text>
+            </Pressable>
+        </View>
+    )
+}
+
+interface SignedOutProps {
+    isVisible: boolean
+}
+
+function SignedOut({ isVisible }: SignedOutProps) {
+    if (!isVisible) return null
+    return <Text testID="signed-out">signed out</Text>
+}
 
 // The user's own `users` row holds the role. Until it has loaded, the user is not an admin, so no extra delete buttons show.
 function useCurrentUser() {
@@ -43,8 +116,10 @@ function useNotes() {
     const [error, setError] = useState('')
     const hasError = error !== ''
 
-    // Optimistic changes revert when the server rejects them; the rejection is the message to show. A late success of an
-    // older write does not clear a newer rejection (see `createSettle`).
+    // With the offline queue, a write's transaction settles when the write is stored on the device. It rejects only when
+    // the queue does not take the write (a full queue, a storage error, a write the client refuses), and then the change
+    // reverts; that rejection is the message to show. A refusal of the server is in the refused list (`useQueue`). A late
+    // success of an older write does not clear a newer rejection (see `createSettle`).
     const settle = useMemo(() => createSettle(setError), [])
     const author = useAuthor(settle)
 
@@ -323,6 +398,8 @@ export default function NotesScreen() {
     const syncProblem = useSyncProblem()
     const publicCount = usePublicCount()
     const countProblem = useCountProblem()
+    const queue = useQueue()
+    const refusedRows = queue.refused.map((write) => <RefusedRow key={write.key} write={write} onDismiss={queue.dismiss} />)
     const rows = notes.map((note) => (
         <NoteRow
             key={note.id}
@@ -357,6 +434,17 @@ export default function NotesScreen() {
             <ErrorLine isVisible={hasError} message={error} />
             <SyncProblem message={syncProblem} />
             <SyncProblem message={countProblem} />
+            <SyncProblem message={queue.problem} />
+            <View style={styles.form}>
+                <Text>Unsent changes:</Text>
+                <Text testID="queue-entries">{queue.status.entries}</Text>
+                <Text testID="queue-mode">{queue.status.mode}</Text>
+                <Pressable style={styles.button} onPress={queue.signOut} testID="sign-out">
+                    <Text>Sign out</Text>
+                </Pressable>
+                <SignedOut isVisible={queue.signedOut} />
+            </View>
+            {refusedRows}
             <FirstFive notes={firstFive} />
             <PublicCount isVisible={publicCount.isReady} total={publicCount.total} />
             <NotesCount isVisible={isReady} count={notes.length} />
