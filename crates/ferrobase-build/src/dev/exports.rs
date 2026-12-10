@@ -209,6 +209,11 @@ pub(crate) struct Cache {
 }
 
 impl Cache {
+    /// The count of the modules in the cache (for a measurement test).
+    pub(crate) fn len(&self) -> usize {
+        self.modules.len()
+    }
+
     fn facts(&mut self, id: &str, code: String) -> Arc<Facts> {
         if let Some((text, facts)) = self.modules.get(id)
             && *text == code

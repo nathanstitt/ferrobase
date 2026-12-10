@@ -380,6 +380,14 @@ The fixture (`e2e/fixture-dev`): `app/_layout.tsx` is the layout of `tests/fixtu
 - [ ] **Step 3: Facts file.** Record the five numbers and the growth for each task between 100 and 200. No stop. If the growth between task 100 and task 200 is more than the growth between task 10 and task 100 for each task (it does not level off): record "Refuted", and Task 23 adds the rule "a new engine after 500 tasks" to the loop (the constant `ENGINE_TASK_LIMIT: usize = 500` in `session.rs`, with the test `the_engine_is_made_again_after_its_task_limit` that sets the limit to 3 through `SessionOptions`).
 - [ ] **Step 4: Commit.** `git commit -m "Dev: fact U8, the resident size after 200 changes"`.
 
+**Corrections after Task 8 (as built; later tasks use these):**
+- U8 is Proved. Task 23 adds no engine task limit.
+- `DevWeb` has hidden `sink_size()` and `kept()`. `kept()` returns the engine's modules, the held routes, the importers and resolutions of the record, and the parsed modules of the importer search. Task 12 uses them in its tests of the stores.
+- **Task 12:** the asset sink keeps one file for each asset that a task added, also after no module imports it (201 files after 200 tasks). Task 12 gives `take_task` the rule "the sink keeps only the assets of the modules of the current graph", with the brief's test.
+- **Task 23:** the engine's module list keeps each module id that it held (+1 for each new file; 1,152 after 200 tasks that each added an image). Task 23 measures whether a full build empties it. If it does not, the session may start a new engine after many new module ids.
+- **Routes are lazy:** the page opens the home page before the changes.
+- **New controls:** `u8_two_hundred_changes_of_text_only` and `u8_a_thousand_changes_of_text_only` show the resident size when no store grows. The test reads the resident size now (`ps`) as well as the peak.
+
 **PR group 3: Tasks 6 to 8.**
 
 ### Task 9: Fact U10, the watcher

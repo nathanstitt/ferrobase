@@ -162,6 +162,22 @@ pub struct LazyChunk {
     pub warnings: Vec<Diagnostic>,
 }
 
+/// The sizes of what a session keeps from task to task (for the measurement test of a long session).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Kept {
+    /// The module ids that the engine's graph holds or held.
+    pub engine_modules: usize,
+    /// The routes that a visit gave to a page.
+    pub held_routes: usize,
+    /// The importers in the record of resolutions.
+    pub resolution_importers: usize,
+    /// The resolutions in the record (importer and specifier).
+    pub resolutions: usize,
+    /// The modules in the parse cache of the importer search.
+    pub parsed_modules: usize,
+}
+
 /// Why [`DevWeb::lazy`] gave no chunk.
 #[derive(Debug)]
 pub enum LazyError {
@@ -346,6 +362,28 @@ impl DevWeb {
     #[must_use]
     pub fn importers_of(&self, file: &Path) -> usize {
         self.core.engine.get_module_info(&file.to_string_lossy()).map_or(0, |info| info.importers.len())
+    }
+
+    /// The count of the files of the asset sink and of their bytes (for the measurement test of a long session).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn sink_size(&self) -> (usize, usize) {
+        self.core.state.assets.size()
+    }
+
+    /// The sizes of what the session keeps (for the measurement test of a long session).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn kept(&self) -> Kept {
+        let core = &self.core;
+        let resolved = lock(&core.state.resolved);
+        Kept {
+            engine_modules: core.engine.get_module_ids().len(),
+            held_routes: lock(&core.held).len(),
+            resolution_importers: resolved.len(),
+            resolutions: resolved.values().map(BTreeMap::len).sum(),
+            parsed_modules: lock(&core.exports).len(),
+        }
     }
 
     /// Closes the engine. A call whose future was dropped still has its task; the close waits for its build.

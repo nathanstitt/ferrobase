@@ -91,6 +91,17 @@ impl AssetSink {
         }
     }
 
+    /// The count of the files of a memory sink and of their bytes (for a measurement test).
+    pub(crate) fn size(&self) -> (usize, usize) {
+        match &self.target {
+            Target::Dir(_) => (0, 0),
+            Target::Memory(files) => {
+                let files = files.lock().unwrap_or_else(PoisonError::into_inner);
+                (files.len(), files.values().map(Vec::len).sum())
+            }
+        }
+    }
+
     /// Copies `file` to `assets/` under its hashed name and returns that name.
     pub(crate) fn emit(&self, file: &Path) -> Result<String, BuildError> {
         let bytes = std::fs::read(file).map_err(io("read", file))?;
