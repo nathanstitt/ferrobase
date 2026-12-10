@@ -1,8 +1,10 @@
 //! A test server and a WebSocket test client. Compiled only with the `test-support` feature.
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque},
     future::IntoFuture,
     path::PathBuf,
+    pin::Pin,
     sync::{
         Arc, Mutex,
         atomic::{AtomicI64, Ordering},
@@ -19,13 +21,17 @@ use ferrobase_data::{
 use ferrobase_migrate::{create_statements, run_statements};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::net::TcpStream;
+use tokio::{
+    net::TcpStream,
+    sync::{Notify, oneshot},
+};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config, tungstenite::Message};
 
 use crate::{
     limits::{HubConfig, Limits},
     protocol::PROTOCOL_VERSION,
     server::{Hub, router},
+    time::Timer,
 };
 
 /// The longest time that a test waits for an event of the server (a frame, a close, the end of the
@@ -70,26 +76,128 @@ struct Reopen {
     tombstone_retention: Duration,
 }
 
-/// A clock for the writer that moves only when the test moves it, in milliseconds since the Unix epoch.
+/// A clock for the writer and a [`Timer`] that moves only when the test moves it, in milliseconds since the Unix
+/// epoch. A wait of `sleep_until` ends when `advance` or `set` moves the clock to its time or past it.
 #[derive(Debug, Clone, Default)]
-pub struct TestClock(Arc<AtomicI64>);
+pub struct TestClock(Arc<ClockState>);
+
+/// The time and the waits of a [`TestClock`].
+#[derive(Debug, Default)]
+struct ClockState {
+    now: AtomicI64,
+    /// The waits, the earliest first.
+    sleepers: Mutex<BinaryHeap<Reverse<Sleeper>>>,
+    /// Woken when a wait is added, for `sleeping`.
+    added: Notify,
+}
+
+/// One wait: its time, and the sender that ends it. Ordered by the time only.
+#[derive(Debug)]
+struct Sleeper {
+    at: i64,
+    wake: oneshot::Sender<()>,
+}
+
+impl PartialEq for Sleeper {
+    fn eq(&self, other: &Self) -> bool {
+        self.at == other.at
+    }
+}
+
+impl Eq for Sleeper {}
+
+impl PartialOrd for Sleeper {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Sleeper {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.at.cmp(&other.at)
+    }
+}
 
 impl TestClock {
     /// A clock at `ms`.
     #[must_use]
     pub fn at(ms: i64) -> TestClock {
-        TestClock(Arc::new(AtomicI64::new(ms)))
+        let clock = TestClock::default();
+        clock.0.now.store(ms, Ordering::SeqCst);
+        clock
     }
 
-    /// Moves the clock forward by `by`.
+    /// Moves the clock forward by `by`, and ends each wait whose time it reached.
     pub fn advance(&self, by: Duration) {
-        self.0.fetch_add(i64::try_from(by.as_millis()).expect("a test duration fits i64"), Ordering::SeqCst);
+        self.0.now.fetch_add(i64::try_from(by.as_millis()).expect("a test duration fits i64"), Ordering::SeqCst);
+        self.wake_due();
+    }
+
+    /// Sets the clock to `ms`, also back in time, and ends each wait whose time it reached.
+    pub fn set(&self, ms: i64) {
+        self.0.now.store(ms, Ordering::SeqCst);
+        self.wake_due();
+    }
+
+    /// Ends when at least `n` waits of `sleep_until` are waiting on this clock (a wait whose future was dropped does
+    /// not count). It waits for an event, not for a time: a hang is the caller's guard to catch.
+    pub async fn sleeping(&self, n: usize) {
+        loop {
+            let added = self.0.added.notified();
+            tokio::pin!(added);
+            added.as_mut().enable();
+            if self.waiting() >= n {
+                return;
+            }
+            added.await;
+        }
+    }
+
+    fn sleepers(&self) -> std::sync::MutexGuard<'_, BinaryHeap<Reverse<Sleeper>>> {
+        self.0.sleepers.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The waits whose future is still alive.
+    fn waiting(&self) -> usize {
+        let mut sleepers = self.sleepers();
+        sleepers.retain(|Reverse(sleeper)| !sleeper.wake.is_closed());
+        sleepers.len()
+    }
+
+    fn wake_due(&self) {
+        let now = self.now_ms();
+        let mut sleepers = self.sleepers();
+        while sleepers.peek().is_some_and(|Reverse(sleeper)| sleeper.at <= now) {
+            if let Some(Reverse(sleeper)) = sleepers.pop() {
+                // A wait whose future was dropped has no receiver: nothing to end.
+                let _ = sleeper.wake.send(());
+            }
+        }
     }
 }
 
 impl Clock for TestClock {
     fn now_ms(&self) -> i64 {
-        self.0.load(Ordering::SeqCst)
+        self.0.now.load(Ordering::SeqCst)
+    }
+}
+
+impl Timer for TestClock {
+    fn sleep_until(&self, at_ms: i64) -> Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> {
+        if self.now_ms() >= at_ms {
+            return Box::pin(std::future::ready(()));
+        }
+        let (wake, woken) = oneshot::channel();
+        self.sleepers().push(Reverse(Sleeper { at: at_ms, wake }));
+        // The clock can have moved between the check and the push.
+        self.wake_due();
+        self.0.added.notify_waiters();
+        Box::pin(async move {
+            // The sender is dropped only with the clock: then no time can come, and the wait never ends.
+            if woken.await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        })
     }
 }
 
