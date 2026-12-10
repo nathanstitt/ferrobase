@@ -54,6 +54,9 @@
 //!   shortened: SQLite has no practical length limit. The comparison does not use index names.
 //! - A `REFERENCES` to a table that does not exist yet is allowed at `CREATE TABLE` time, so the
 //!   tables need no dependency order (a test asserts it).
+//! - A collection with search gets, after its indexes, the objects of its search index: the
+//!   statements of `ferrobase_data::engine().objects(..).create` ([`search_statements`]). A new table
+//!   has no rows, so its index needs no fill.
 use std::collections::BTreeSet;
 
 use ferrobase_data::{Collection, Field, FieldType, Index, MAX_DATE, MAX_INT, OnDelete, Schema};
@@ -275,7 +278,7 @@ pub fn search_statements(schema: &Schema, table: &str) -> Result<Vec<String>, Dd
 }
 
 /// The canonical DDL of one table: `CREATE TABLE ... STRICT;`, then its indexes in schema order, then
-/// the index on [`SEQ_COLUMN`].
+/// the index on [`SEQ_COLUMN`], then the objects of its search index ([`search_statements`]).
 ///
 /// # Errors
 ///
@@ -283,10 +286,12 @@ pub fn search_statements(schema: &Schema, table: &str) -> Result<Vec<String>, Dd
 pub fn create_statements(schema: &Schema, table: &str) -> Result<Vec<String>, DdlError> {
     let mut statements = vec![create_table_statement(schema, table, table)?];
     statements.extend(index_statements(schema, table)?);
+    statements.extend(search_statements(schema, table)?);
     Ok(statements)
 }
 
-/// The shape of the database that the canonical DDL of every collection of the schema makes. Use
+/// The shape of the database that the canonical DDL of every collection of the schema makes, with the
+/// search objects of each table. Use
 /// [`Shape::for_package`] for one package.
 ///
 /// # Errors

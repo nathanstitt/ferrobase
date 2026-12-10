@@ -1457,8 +1457,11 @@ const THREE_ROWS: &str = r#"
 #[test]
 fn a_collection_with_search_gets_the_doc_layout() {
     let schema = with_search(notes(TITLE_AND_COUNT, ""), "notes", &["title"]);
+    let statements = create_statements(&schema, "notes_notes").expect("ddl");
+    // The objects of the search index come last (`generate_search.rs` has their text).
+    assert_eq!(statements[2..], ferrobase_migrate::search_statements(&schema, "notes_notes").expect("search statements"));
     assert_eq!(
-        create_statements(&schema, "notes_notes").expect("ddl"),
+        statements[..2],
         [
             "CREATE TABLE \"notes_notes\" (\n    \"id\" TEXT NOT NULL UNIQUE,\n    \"count\" TEXT,\n    \"title\" TEXT NOT NULL,\n    \"_version\" INTEGER NOT NULL DEFAULT 1,\n    \"_seq\" INTEGER NOT NULL DEFAULT 0,\n    \"_doc\" INTEGER PRIMARY KEY\n) STRICT;",
             r#"CREATE INDEX "ix_notes_notes:_seq" ON "notes_notes" ("_seq");"#,

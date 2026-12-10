@@ -22,10 +22,13 @@ fn index(analyzer: Analyzer) -> SearchIndex {
     SearchIndex { fields: vec!["title".to_owned(), "body".to_owned()], analyzer, prefix_index: analyzer != Analyzer::Trigram }
 }
 
-/// An in-memory database with the `_doc` table `notes_notes` (and its `_seq` index), then these statements.
+/// An in-memory database with the `_doc` table `notes_notes` (and its `_seq` index) and no search object,
+/// then these statements.
 fn database_with(statements: &[String]) -> Connection {
     let conn = Connection::open_in_memory().expect("open");
-    for statement in create_statements(&schema(Analyzer::Words), TABLE).expect("ddl").iter().chain(statements) {
+    let mut table = create_statements(&schema(Analyzer::Words), TABLE).expect("ddl");
+    table.truncate(table.len() - canonical().len());
+    for statement in table.iter().chain(statements) {
         conn.execute_batch(statement).unwrap_or_else(|e| panic!("{statement}: {e}"));
     }
     conn
