@@ -711,6 +711,7 @@ The owner decided this section on 2026-12-07. The measurement is in the facts fi
 - For `tx.as(user)` inside a transaction there is no "before the transaction": the guard runs before its op, inside the transaction. Its time counts in the record limit of that op (section 8.7).
 - **Limits.** Section 8.9.
 - Not for full-authority writes, and not for raw SQL.
+- **A repeat of a write key.** A repeat whose key has a stored answer gets that answer: no guard and no hook runs. A repeat that comes while the first attempt of the key is in the writer (sent again on a new socket, or by a second client) finds no stored answer yet, so its guards run again; a guard reads only, so this changes nothing. In the writer the key is decided one time: the first attempt commits, and the repeat gets the stored answer with no `before` hook and no second commit (a ruling, 2026-12-10).
 
 ### 9.2 `before`
 

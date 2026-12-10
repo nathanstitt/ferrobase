@@ -439,3 +439,70 @@ fn the_thin_slices_hook_path_is_gone() {
     }
     assert!(found.is_empty(), "the old hook path is still named:\n{}", found.join("\n"));
 }
+
+// ---- Task 14 fixes, item 2: the review's probes 1 and 4 as tests ----
+//
+// A repeat of a key that arrives while the first attempt is in the writer runs the guards again (spec 14.2: a guard
+// reads only, so a second run changes nothing), and the writer commits the key one time: one row, one `before` run, one
+// sequence number. The guard marks each run, so that the test knows the repeat reached the writer's queue.
+
+const REPEAT_BUNDLE: &str = r"
+import { hooks } from 'ferrobase:server'
+hooks.guard('notes/notes', 'create', ({ values }) => { __test.mark('guard-' + values.title) })
+hooks.before('notes/notes', 'create', async ({ record }) => {
+    __test.mark('before-' + record.title)
+    await __test.wait('g')
+})
+";
+
+/// The number of requests `text` that the hooks of `pool` made.
+fn marks(pool: &Arc<Pool>, text: &str) -> usize {
+    pool.requests_for_tests().iter().filter(|seen| *seen == text).count()
+}
+
+/// Blocks on the blocking pool until the hooks made the request `text` `count` times.
+async fn marked(pool: &Arc<Pool>, text: &'static str, count: usize) {
+    let pool = pool.clone();
+    tokio::task::spawn_blocking(move || pool.wait_for_requests_for_tests(text, count)).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repeat_of_a_key_while_the_first_is_in_the_writer_runs_the_guards_again_and_commits_one_time() {
+    let (server, pool) = start_with_pool(SCHEMA, REPEAT_BUNDLE, settings(2)).await;
+    pool.gate_hooks_for_tests("g");
+    let mut a = Client::connect(server.port, &test_id("alice")).await;
+    let mut b = Client::connect(server.port, &test_id("alice")).await;
+    let key = fresh_key();
+    a.send(json!({"t": "write", "id": "a", "key": key, "ops": insert("n1", "hold1", "alice")})).await;
+    requested(&pool, "wait:g").await;
+    b.send(json!({"t": "write", "id": "b", "key": key, "ops": insert("n1", "hold1", "alice")})).await;
+    marked(&pool, "mark:guard-hold1", 2).await;
+    pool.open_for_tests("g");
+    let (first, repeat) = (result_of(&mut a, "a").await, result_of(&mut b, "b").await);
+    assert_eq!((&first["ok"], &repeat["ok"]), (&json!(true), &json!(true)), "{first} {repeat}");
+    assert_eq!(first["seq"], repeat["seq"]);
+    assert_eq!(server.rows_of(&user("alice"), "notes/notes", &json!({})).unwrap().len(), 1);
+    assert_eq!((marks(&pool, "mark:guard-hold1"), marks(&pool, "mark:before-hold1")), (2, 1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resend_on_a_new_socket_while_the_first_is_in_the_writer_commits_one_time() {
+    let (server, pool) = start_with_pool(SCHEMA, REPEAT_BUNDLE, settings(2)).await;
+    pool.gate_hooks_for_tests("g");
+    let mut a = Client::connect(server.port, &test_id("alice")).await;
+    let key = fresh_key();
+    a.send(json!({"t": "write", "id": "a", "key": key, "ops": insert("n2", "hold2", "alice")})).await;
+    requested(&pool, "wait:g").await;
+    let seq = server.database.seq().unwrap();
+    drop(a);
+    let mut b = Client::connect(server.port, &test_id("alice")).await;
+    b.send(json!({"t": "write", "id": "b", "key": key, "ops": insert("n2", "hold2", "alice")})).await;
+    marked(&pool, "mark:guard-hold2", 2).await;
+    pool.open_for_tests("g");
+    let repeat = result_of(&mut b, "b").await;
+    assert_eq!(repeat["ok"], true, "{repeat}");
+    counts(&pool, |counts| counts.free_write == 2).await;
+    assert_eq!(server.rows_of(&user("alice"), "notes/notes", &json!({})).unwrap().len(), 1);
+    assert_eq!((marks(&pool, "mark:guard-hold2"), marks(&pool, "mark:before-hold2")), (2, 1));
+    assert_eq!(server.database.seq().unwrap(), seq + 1);
+}
