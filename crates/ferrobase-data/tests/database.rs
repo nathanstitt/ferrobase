@@ -6,9 +6,12 @@ use std::{
 };
 
 use ferrobase_data::{
-    Collection, CollectionName, Commit, Database, Expr, Field, FieldType, Hooks, Op, Options, PackageName, QueryError, Row, Rules, Scalar,
-    Schema, Snapshot, User, Value, WriteError, database::HookError, test_id,
+    Collection, CollectionName, Commit, Database, Expr, Field, FieldType, HookError, Op, Options, PackageName, QueryError, Row, Rules,
+    Scalar, Schema, Snapshot, User, Value, WriteError, test_id,
 };
+
+#[path = "support/before.rs"]
+mod before;
 
 const SCHEMA: &str = r#"{
     "formatVersion": 4,
@@ -245,10 +248,10 @@ fn bob() -> User {
 }
 
 /// Opens a database that records each commit.
-fn open_recording(dir: &Path, hooks: ferrobase_data::HooksFactory) -> (Database, Arc<Mutex<Vec<Arc<Commit>>>>) {
+fn open_recording(dir: &Path) -> (Database, Arc<Mutex<Vec<Arc<Commit>>>>) {
     let commits = Arc::new(Mutex::new(Vec::new()));
     let sink = commits.clone();
-    let options = Options { hooks, on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)), ..Options::default() };
+    let options = Options { on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)), ..Options::default() };
     let db = Database::open(&dir.join("data"), schema(), options).unwrap();
     create_tables(&db, MIGRATION);
     (db, commits)
@@ -257,7 +260,7 @@ fn open_recording(dir: &Path, hooks: ferrobase_data::HooksFactory) -> (Database,
 #[test]
 fn an_insert_is_stored_and_gets_sequence_one_and_one_change() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_recording(dir.path(), Box::new(|| Box::new(ferrobase_data::NoHooks)));
+    let (db, commits) = open_recording(dir.path());
     assert_eq!(db.write(&alice(), vec![insert(&test_id("n1"), "First", false, &test_id("alice"))]).unwrap(), 1);
     let snapshot = db.query(&alice(), &notes(), None).unwrap();
     assert_eq!(snapshot.seq, 1);
@@ -298,7 +301,7 @@ fn the_read_rule_hides_a_private_note_from_another_user() {
 #[test]
 fn an_update_changes_the_row_raises_the_version_and_reports_old_and_new() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_recording(dir.path(), Box::new(|| Box::new(ferrobase_data::NoHooks)));
+    let (db, commits) = open_recording(dir.path());
     db.write(&alice(), vec![insert(&test_id("n1"), "First", false, &test_id("alice"))]).unwrap();
     let set: Row = [("private".to_string(), Value::Bool(true))].into();
     assert_eq!(db.write(&alice(), vec![Op::Update { collection: notes(), id: test_id("n1").into(), set }]).unwrap(), 2);
@@ -323,7 +326,7 @@ fn another_user_cannot_update_or_delete_and_a_missing_row_is_not_found() {
 #[test]
 fn a_batch_with_a_failing_second_operation_stores_nothing() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_recording(dir.path(), Box::new(|| Box::new(ferrobase_data::NoHooks)));
+    let (db, commits) = open_recording(dir.path());
     let error = db
         .write(
             &alice(),
@@ -368,50 +371,43 @@ fn a_title_with_quotes_sql_text_and_emoji_is_stored_as_written() {
     assert_eq!(db.query(&alice(), &notes(), None).unwrap().rows[0]["title"], Value::Text(title.into()));
 }
 
-struct TrimOrReject;
+/// The `before` hook of the tests: it trims the title and refuses an empty one.
+fn trim_or_reject(mut row: Row) -> Result<Row, HookError> {
+    let Some(Value::Text(title)) = row.get("title").cloned() else { return Ok(row) };
+    if title.trim().is_empty() {
+        return Err(before::rejected("A note needs a title"));
+    }
+    row.insert("title".into(), Value::Text(title.trim().to_string()));
+    Ok(row)
+}
 
-impl Hooks for TrimOrReject {
-    fn before_create(&mut self, _collection: &CollectionName, mut row: Row) -> Result<Row, HookError> {
-        let Some(Value::Text(title)) = row.get("title").cloned() else { return Ok(row) };
-        if title.trim().is_empty() {
-            return Err(HookError::Rejected("A note needs a title".into()));
-        }
-        row.insert("title".into(), Value::Text(title.trim().to_string()));
-        Ok(row)
-    }
-    fn before_update(&mut self, _collection: &CollectionName, new: Row, _old: &Row) -> Result<Row, HookError> {
-        Ok(new)
-    }
+/// A write of `alice` with `hook` as the `before` hook of notes and scores.
+fn hooked(db: &Database, ops: Vec<Op>, hook: impl FnMut(Row) -> Result<Row, HookError> + Send + 'static) -> Result<u64, WriteError> {
+    before::write(db, &alice(), None, &[notes(), scores()], ops, Box::new(hook))
 }
 
 #[test]
 fn a_hook_can_change_the_row_or_reject_the_write() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, _) = open_recording(dir.path(), Box::new(|| Box::new(TrimOrReject)));
-    db.write(&alice(), vec![insert(&test_id("n1"), "  padded  ", false, &test_id("alice"))]).unwrap();
+    let (db, _) = open_recording(dir.path());
+    hooked(&db, vec![insert(&test_id("n1"), "  padded  ", false, &test_id("alice"))], trim_or_reject).unwrap();
     assert_eq!(db.query(&alice(), &notes(), None).unwrap().rows[0]["title"], Value::Text("padded".into()));
-    let error = db.write(&alice(), vec![insert(&test_id("n2"), "   ", false, &test_id("alice"))]).unwrap_err();
-    assert_eq!(error.code(), "hook_rejected");
-    assert!(matches!(error, WriteError::HookRejected(message) if message == "A note needs a title"));
+    let error = hooked(&db, vec![insert(&test_id("n2"), "   ", false, &test_id("alice"))], trim_or_reject).unwrap_err();
+    assert_eq!(error.code(), "rejected");
+    assert!(matches!(error, WriteError::Rejected { message, .. } if message == "A note needs a title"));
 }
 
 #[test]
 fn a_hooks_result_is_stored_with_no_second_rule_check() {
-    struct StealOwner;
-    impl Hooks for StealOwner {
-        fn before_create(&mut self, _c: &CollectionName, mut row: Row) -> Result<Row, HookError> {
-            row.insert("owner".into(), Value::Text(test_id("bob")));
-            Ok(row)
-        }
-        fn before_update(&mut self, _c: &CollectionName, new: Row, _old: &Row) -> Result<Row, HookError> {
-            Ok(new)
-        }
-    }
     let dir = tempfile::tempdir().unwrap();
-    let (db, _) = open_recording(dir.path(), Box::new(|| Box::new(StealOwner)));
+    let (db, _) = open_recording(dir.path());
     // A hook is full-trust server code (the overall design, "Packages: full trust"): the rule runs on the
     // client's row before the hook, and the hook's result is stored. The test fixes this behaviour.
-    db.write(&alice(), vec![insert(&test_id("n1"), "x", false, &test_id("alice"))]).unwrap();
+    let steal = |mut row: Row| {
+        row.insert("owner".into(), Value::Text(test_id("bob")));
+        Ok(row)
+    };
+    hooked(&db, vec![insert(&test_id("n1"), "x", false, &test_id("alice"))], steal).unwrap();
     assert_eq!(db.query(&bob(), &notes(), None).unwrap().rows[0]["owner"], Value::Text(test_id("bob")));
 }
 
@@ -421,7 +417,7 @@ fn a_hooks_result_is_stored_with_no_second_rule_check() {
 #[test]
 fn with_writer_makes_no_change_event_and_does_not_move_the_sequence_number() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_recording(dir.path(), plain());
+    let (db, commits) = open_recording(dir.path());
     let rows: Vec<Op> = (0..10).map(|n| insert(&test_id(&format!("n{n}")), "x", false, &test_id("alice"))).collect();
     assert_eq!(db.write(&alice(), rows).unwrap(), 1);
     let copied = db
@@ -448,7 +444,7 @@ fn with_writer_makes_no_change_event_and_does_not_move_the_sequence_number() {
 #[test]
 fn a_panic_in_with_writer_is_an_error_and_the_writer_keeps_running_with_capture_on() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_recording(dir.path(), plain());
+    let (db, commits) = open_recording(dir.path());
     let error = db.with_writer(|_| -> () { panic!("boom in the closure") }).unwrap_err();
     assert!(error.to_string().contains("boom in the closure"), "{error}");
     assert_eq!(db.write(&alice(), vec![insert(&test_id("n1"), "x", false, &test_id("alice"))]).unwrap(), 1);
@@ -458,7 +454,7 @@ fn a_panic_in_with_writer_is_an_error_and_the_writer_keeps_running_with_capture_
 #[test]
 fn a_delete_reports_the_old_row_and_a_batch_keeps_the_order_of_its_changes() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_recording(dir.path(), Box::new(|| Box::new(ferrobase_data::NoHooks)));
+    let (db, commits) = open_recording(dir.path());
     db.write(
         &alice(),
         vec![insert(&test_id("n2"), "Second", false, &test_id("alice")), insert(&test_id("n1"), "First", false, &test_id("alice"))],
@@ -474,38 +470,8 @@ fn a_delete_reports_the_old_row_and_a_batch_keeps_the_order_of_its_changes() {
     assert_eq!(deleted.old.row().unwrap()["id"], Value::Text(test_id("n1")));
 }
 
-fn plain() -> ferrobase_data::HooksFactory {
-    Box::new(|| Box::new(ferrobase_data::NoHooks))
-}
-
 fn ids(commit: &Commit) -> Vec<Value> {
     commit.changes.iter().map(|c| c.new.as_ref().unwrap()["id"].clone()).collect()
-}
-
-#[test]
-fn a_panicking_hook_fails_that_batch_and_the_writer_keeps_running() {
-    struct PanicOnce(bool);
-    impl Hooks for PanicOnce {
-        fn before_create(&mut self, _c: &CollectionName, row: Row) -> Result<Row, HookError> {
-            if !self.0 {
-                self.0 = true;
-                panic!("boom");
-            }
-            Ok(row)
-        }
-        fn before_update(&mut self, _c: &CollectionName, new: Row, _old: &Row) -> Result<Row, HookError> {
-            Ok(new)
-        }
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_recording(dir.path(), Box::new(|| Box::new(PanicOnce(false))));
-    let error = db.write(&alice(), vec![insert(&test_id("n1"), "x", false, &test_id("alice"))]).unwrap_err();
-    assert_eq!(error.code(), "hook_rejected");
-    assert!(error.to_string().contains("the hook panicked: boom"), "{error}");
-    assert!(db.query(&alice(), &notes(), None).unwrap().rows.is_empty());
-    assert_eq!(db.write(&alice(), vec![insert(&test_id("n1"), "x", false, &test_id("alice"))]).unwrap(), 1);
-    db.with_writer(|_| ()).unwrap();
-    assert_eq!(commits.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -514,7 +480,6 @@ fn a_panicking_on_commit_does_not_change_the_reply_or_stop_the_writer() {
     let calls = Arc::new(Mutex::new(0));
     let counter = calls.clone();
     let options = Options {
-        hooks: plain(),
         on_commit: Box::new(move |_| {
             let mut n = counter.lock().unwrap();
             *n += 1;
@@ -567,7 +532,7 @@ fn an_update_cannot_give_a_row_to_another_user() {
 #[test]
 fn an_empty_batch_returns_the_current_sequence_number_and_makes_no_commit() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_recording(dir.path(), plain());
+    let (db, commits) = open_recording(dir.path());
     assert_eq!(db.write(&alice(), vec![]).unwrap(), 0);
     db.write(&alice(), vec![insert(&test_id("n1"), "x", false, &test_id("alice"))]).unwrap();
     assert_eq!(db.write(&alice(), vec![]).unwrap(), 1);
@@ -577,18 +542,10 @@ fn an_empty_batch_returns_the_current_sequence_number_and_makes_no_commit() {
 
 #[test]
 fn a_hook_timeout_is_hook_timeout() {
-    struct Slow;
-    impl Hooks for Slow {
-        fn before_create(&mut self, _c: &CollectionName, _row: Row) -> Result<Row, HookError> {
-            Err(HookError::Timeout)
-        }
-        fn before_update(&mut self, _c: &CollectionName, new: Row, _old: &Row) -> Result<Row, HookError> {
-            Ok(new)
-        }
-    }
     let dir = tempfile::tempdir().unwrap();
-    let (db, _) = open_recording(dir.path(), Box::new(|| Box::new(Slow)));
-    assert_eq!(db.write(&alice(), vec![insert(&test_id("n1"), "x", false, &test_id("alice"))]).unwrap_err().code(), "hook_timeout");
+    let (db, _) = open_recording(dir.path());
+    let slow = |_| Err(HookError::Timeout);
+    assert_eq!(hooked(&db, vec![insert(&test_id("n1"), "x", false, &test_id("alice"))], slow).unwrap_err().code(), "hook_timeout");
 }
 
 #[test]
@@ -603,21 +560,13 @@ fn an_update_with_an_id_in_set_is_an_invalid_row() {
 
 #[test]
 fn a_hook_that_rejects_an_update_leaves_the_row_unchanged() {
-    struct RejectUpdate;
-    impl Hooks for RejectUpdate {
-        fn before_create(&mut self, _c: &CollectionName, row: Row) -> Result<Row, HookError> {
-            Ok(row)
-        }
-        fn before_update(&mut self, _c: &CollectionName, _new: Row, _old: &Row) -> Result<Row, HookError> {
-            Err(HookError::Rejected("no".into()))
-        }
-    }
     let dir = tempfile::tempdir().unwrap();
-    let (db, _) = open_recording(dir.path(), Box::new(|| Box::new(RejectUpdate)));
+    let (db, _) = open_recording(dir.path());
     db.write(&alice(), vec![insert(&test_id("n1"), "First", false, &test_id("alice"))]).unwrap();
     let set: Row = [("title".to_string(), Value::Text("Changed".into()))].into();
-    let error = db.write(&alice(), vec![Op::Update { collection: notes(), id: test_id("n1").into(), set }]).unwrap_err();
-    assert_eq!(error.code(), "hook_rejected");
+    let refuse = |_| Err(before::rejected("no"));
+    let error = hooked(&db, vec![Op::Update { collection: notes(), id: test_id("n1").into(), set }], refuse).unwrap_err();
+    assert_eq!(error.code(), "rejected");
     let rows = db.query(&alice(), &notes(), None).unwrap().rows;
     assert_eq!(rows[0]["title"], Value::Text("First".into()));
     assert_eq!(rows[0]["_version"], Value::Int(1));
@@ -626,7 +575,7 @@ fn a_hook_that_rejects_an_update_leaves_the_row_unchanged() {
 #[test]
 fn after_a_failed_batch_the_next_commit_has_only_its_own_changes() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_recording(dir.path(), plain());
+    let (db, commits) = open_recording(dir.path());
     db.write(
         &alice(),
         vec![insert(&test_id("n1"), "Good", false, &test_id("alice")), insert(&test_id("n2"), "Bad", false, &test_id("bob"))],
@@ -649,7 +598,7 @@ fn score(id: &str, points: Value, ratio: Value) -> Op {
 #[test]
 fn an_integer_for_a_real_field_is_stored_and_reported_as_real() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_recording(dir.path(), plain());
+    let (db, commits) = open_recording(dir.path());
     db.write(&alice(), vec![score(&test_id("s1"), Value::Int(1), Value::Int(2))]).unwrap();
     assert_eq!(db.query(&alice(), &scores(), None).unwrap().rows[0]["ratio"], Value::Real(2.0));
     assert_eq!(commits.lock().unwrap()[0].changes[0].new.as_ref().unwrap()["ratio"], Value::Real(2.0));
@@ -668,39 +617,27 @@ fn a_real_for_an_int_field_is_an_invalid_row_that_names_the_field() {
 
 #[test]
 fn a_hook_result_with_an_integer_for_a_real_field_is_stored_as_real() {
-    struct IntRatio;
-    impl Hooks for IntRatio {
-        fn before_create(&mut self, _c: &CollectionName, mut row: Row) -> Result<Row, HookError> {
-            row.insert("ratio".into(), Value::Int(3));
-            Ok(row)
-        }
-        fn before_update(&mut self, _c: &CollectionName, new: Row, _old: &Row) -> Result<Row, HookError> {
-            Ok(new)
-        }
-    }
     let dir = tempfile::tempdir().unwrap();
-    let (db, _) = open_recording(dir.path(), Box::new(|| Box::new(IntRatio)));
-    db.write(&alice(), vec![score(&test_id("s1"), Value::Int(1), Value::Real(1.0))]).unwrap();
+    let (db, _) = open_recording(dir.path());
+    let int_ratio = |mut row: Row| {
+        row.insert("ratio".into(), Value::Int(3));
+        Ok(row)
+    };
+    hooked(&db, vec![score(&test_id("s1"), Value::Int(1), Value::Real(1.0))], int_ratio).unwrap();
     assert_eq!(db.query(&alice(), &scores(), None).unwrap().rows[0]["ratio"], Value::Real(3.0));
 }
 
 #[test]
 fn a_hook_sees_an_integer_for_a_real_field_as_real() {
-    struct Sees(Arc<Mutex<Vec<Value>>>);
-    impl Hooks for Sees {
-        fn before_create(&mut self, _c: &CollectionName, row: Row) -> Result<Row, HookError> {
-            self.0.lock().unwrap().push(row["ratio"].clone());
-            Ok(row)
-        }
-        fn before_update(&mut self, _c: &CollectionName, new: Row, _old: &Row) -> Result<Row, HookError> {
-            Ok(new)
-        }
-    }
     let seen = Arc::new(Mutex::new(Vec::new()));
     let sink = seen.clone();
     let dir = tempfile::tempdir().unwrap();
-    let (db, _) = open_recording(dir.path(), Box::new(move || Box::new(Sees(sink))));
-    db.write(&alice(), vec![score(&test_id("s1"), Value::Int(1), Value::Int(2))]).unwrap();
+    let (db, _) = open_recording(dir.path());
+    let sees = move |row: Row| {
+        sink.lock().unwrap().push(row["ratio"].clone());
+        Ok(row)
+    };
+    hooked(&db, vec![score(&test_id("s1"), Value::Int(1), Value::Int(2))], sees).unwrap();
     assert_eq!(*seen.lock().unwrap(), vec![Value::Real(2.0)]);
 }
 
@@ -708,7 +645,7 @@ fn a_hook_sees_an_integer_for_a_real_field_as_real() {
 fn open_notes_table(dir: &Path, migration: &str) -> (Database, Arc<Mutex<Vec<Arc<Commit>>>>) {
     let commits = Arc::new(Mutex::new(Vec::new()));
     let sink = commits.clone();
-    let options = Options { hooks: plain(), on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)), ..Options::default() };
+    let options = Options { on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)), ..Options::default() };
     let schema = schema();
     let db = Database::open(&dir.join("data"), schema, options).unwrap();
     create_tables(&db, migration);
@@ -766,7 +703,7 @@ fn a_change_carries_the_same_keys_as_a_snapshot_row_when_the_table_has_more_colu
 #[test]
 fn a_change_names_the_collection_of_its_table() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_recording(dir.path(), plain());
+    let (db, commits) = open_recording(dir.path());
     let points = Value::Int(1);
     db.write(&alice(), vec![insert(&test_id("n1"), "First", false, &test_id("alice")), score(&test_id("s1"), points, Value::Real(0.5))])
         .unwrap();
@@ -820,10 +757,10 @@ fn people() -> CollectionName {
 }
 
 /// A database with the types schema, its tables made as the generator will make them, and the commits it records.
-fn open_types(dir: &Path, hooks: ferrobase_data::HooksFactory) -> (Database, Arc<Mutex<Vec<Arc<Commit>>>>) {
+fn open_types(dir: &Path) -> (Database, Arc<Mutex<Vec<Arc<Commit>>>>) {
     let commits = Arc::new(Mutex::new(Vec::new()));
     let sink = commits.clone();
-    let options = Options { hooks, on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)), ..Options::default() };
+    let options = Options { on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)), ..Options::default() };
     let db = Database::open(&dir.join("data"), types_schema(), options).unwrap();
     create_tables(&db, &support::ddl(&types_schema()));
     (db, commits)
@@ -861,7 +798,7 @@ fn assert_invalid(result: Result<u64, WriteError>, field: &str) {
 #[test]
 fn a_missing_field_gets_its_default_or_null() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_types(dir.path(), plain());
+    let (db, commits) = open_types(dir.path());
     db.write(&alice(), vec![insert_item(item(&test_id("i1")))]).unwrap();
     let row = stored_item(&db, &test_id("i1"));
     assert_eq!(row["count"], Value::Int(3));
@@ -876,21 +813,15 @@ fn a_missing_field_gets_its_default_or_null() {
 
 #[test]
 fn the_create_rule_and_the_hook_see_the_defaults() {
-    struct Sees(Arc<Mutex<Vec<Row>>>);
-    impl Hooks for Sees {
-        fn before_create(&mut self, _c: &CollectionName, row: Row) -> Result<Row, HookError> {
-            self.0.lock().unwrap().push(row.clone());
-            Ok(row)
-        }
-        fn before_update(&mut self, _c: &CollectionName, new: Row, _old: &Row) -> Result<Row, HookError> {
-            Ok(new)
-        }
-    }
     let seen = Arc::new(Mutex::new(Vec::new()));
     let sink = seen.clone();
     let dir = tempfile::tempdir().unwrap();
-    let (db, _) = open_types(dir.path(), Box::new(move || Box::new(Sees(sink))));
-    db.write(&alice(), vec![insert_item(item(&test_id("i1")))]).unwrap();
+    let (db, _) = open_types(dir.path());
+    let sees = move |row: Row| {
+        sink.lock().unwrap().push(row.clone());
+        Ok(row)
+    };
+    before::write(&db, &alice(), None, &[items()], vec![insert_item(item(&test_id("i1")))], Box::new(sees)).unwrap();
     let row = &seen.lock().unwrap()[0];
     assert_eq!(
         (row["count"].clone(), row["state"].clone(), row["note"].clone()),
@@ -914,7 +845,7 @@ fn the_create_rule_and_the_hook_see_the_defaults() {
 #[test]
 fn a_missing_required_field_or_a_null_for_a_field_that_cannot_hold_null_is_an_invalid_row() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, _) = open_types(dir.path(), plain());
+    let (db, _) = open_types(dir.path());
     let mut missing = item(&test_id("i1"));
     missing.remove("title");
     assert_invalid(db.write(&alice(), vec![insert_item(missing)]), "title");
@@ -937,7 +868,7 @@ fn a_missing_required_field_or_a_null_for_a_field_that_cannot_hold_null_is_an_in
 #[test]
 fn an_enum_value_outside_the_list_is_an_invalid_row() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, _) = open_types(dir.path(), plain());
+    let (db, _) = open_types(dir.path());
     for bad in [Value::Text("Draft".into()), Value::Text(String::new()), Value::Int(1)] {
         let mut row = item(&test_id("i1"));
         row.insert("state".into(), bad);
@@ -954,7 +885,7 @@ const MAX_DATE: i64 = 8_640_000_000_000_000;
 #[test]
 fn a_date_must_be_an_integer_inside_the_javascript_date_range() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, _) = open_types(dir.path(), plain());
+    let (db, _) = open_types(dir.path());
     for bad in
         [Value::Real(1.5), Value::Real(1000.0), Value::Text("2026-11-30".into()), Value::Int(MAX_DATE + 1), Value::Int(-MAX_DATE - 1)]
     {
@@ -975,7 +906,7 @@ const MAX_INT: i64 = 9_007_199_254_740_991;
 #[test]
 fn an_int_must_be_an_integer_inside_the_javascript_safe_range() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, _) = open_types(dir.path(), plain());
+    let (db, _) = open_types(dir.path());
     for bad in [Value::Int(MAX_INT + 1), Value::Int(-MAX_INT - 1), Value::Int(i64::MAX), Value::Real(1.5)] {
         let mut row = item(&test_id("i1"));
         row.insert("count".into(), bad.clone());
@@ -995,7 +926,7 @@ fn an_int_must_be_an_integer_inside_the_javascript_safe_range() {
 #[test]
 fn text_with_a_nul_character_is_an_invalid_row() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, _) = open_types(dir.path(), plain());
+    let (db, _) = open_types(dir.path());
     for (field, value) in [("title", "a\0b"), ("note", "\0"), ("state", "draft\0")] {
         let mut row = item(&test_id("i1"));
         row.insert(field.into(), Value::Text(value.into()));
@@ -1006,7 +937,7 @@ fn text_with_a_nul_character_is_an_invalid_row() {
 #[test]
 fn a_json_field_takes_any_json_value_and_reads_back_equal() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_types(dir.path(), plain());
+    let (db, commits) = open_types(dir.path());
     let cases = [
         (test_id("j1"), serde_json::json!({"b": [1, 2.5, "x", null, {"c": true}], "a": {}})),
         (test_id("j2"), serde_json::json!([1, [2, [3]], "four"])),
@@ -1054,7 +985,7 @@ fn a_json_field_takes_any_json_value_and_reads_back_equal() {
 #[test]
 fn a_bool_reads_back_as_a_boolean_and_an_int_or_text_for_it_is_an_invalid_row() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_types(dir.path(), plain());
+    let (db, commits) = open_types(dir.path());
     let mut row = item(&test_id("i1"));
     row.insert("done".into(), Value::Bool(true));
     db.write(&alice(), vec![insert_item(row)]).unwrap();
@@ -1070,7 +1001,7 @@ fn a_bool_reads_back_as_a_boolean_and_an_int_or_text_for_it_is_an_invalid_row() 
 #[test]
 fn an_object_or_array_for_a_field_that_is_not_json_is_an_invalid_row() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, _) = open_types(dir.path(), plain());
+    let (db, _) = open_types(dir.path());
     for field in ["title", "note", "count", "ratio", "done", "due", "state", "person"] {
         for bad in [serde_json::json!({"a": 1}), serde_json::json!([1])] {
             let mut row = item(&test_id("i1"));
@@ -1087,7 +1018,7 @@ fn person(id: &str) -> Op {
 #[test]
 fn a_relation_to_a_row_that_does_not_exist_is_an_invalid_row_that_names_the_field() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, _) = open_types(dir.path(), plain());
+    let (db, _) = open_types(dir.path());
     let mut row = item(&test_id("i1"));
     row.insert("person".into(), Value::Text(test_id("nobody")));
     assert_invalid(db.write(&alice(), vec![insert_item(row.clone())]), "person");
@@ -1106,7 +1037,7 @@ fn a_relation_to_a_row_that_does_not_exist_is_an_invalid_row_that_names_the_fiel
 #[test]
 fn a_delete_of_a_row_that_a_restrict_relation_references_is_a_conflict() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_types(dir.path(), plain());
+    let (db, commits) = open_types(dir.path());
     let mut row = item(&test_id("i1"));
     row.insert("person".into(), Value::Text(test_id("p1")));
     db.write(&alice(), vec![person(&test_id("p1")), insert_item(row)]).unwrap();
@@ -1121,7 +1052,7 @@ fn a_delete_of_a_row_that_a_restrict_relation_references_is_a_conflict() {
 #[test]
 fn an_update_follows_the_same_type_rules() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, _) = open_types(dir.path(), plain());
+    let (db, _) = open_types(dir.path());
     db.write(&alice(), vec![insert_item(item(&test_id("i1")))]).unwrap();
     let update = |field: &str, value: Value| db.write(&alice(), vec![update_item(&test_id("i1"), values(&[(field, value)]))]);
     for field in ["nope", "id", "_version", "_seq"] {
@@ -1146,22 +1077,13 @@ fn an_update_follows_the_same_type_rules() {
     assert_eq!(stored_item(&db, &test_id("i1"))["data"], Value::Null);
 }
 
-/// A hook that sets one field of each row to a fixed value.
-struct SetField(&'static str, Value);
-
-impl Hooks for SetField {
-    fn before_create(&mut self, _c: &CollectionName, mut row: Row) -> Result<Row, HookError> {
-        row.insert(self.0.into(), self.1.clone());
+/// A write of `alice` to the items whose `before` hook sets `field` of each row to `value`.
+fn with_set_field(db: &Database, ops: Vec<Op>, field: &'static str, value: Value) -> Result<u64, WriteError> {
+    let hook = move |mut row: Row| {
+        row.insert(field.into(), value.clone());
         Ok(row)
-    }
-    fn before_update(&mut self, _c: &CollectionName, mut new: Row, _old: &Row) -> Result<Row, HookError> {
-        new.insert(self.0.into(), self.1.clone());
-        Ok(new)
-    }
-}
-
-fn set_field(field: &'static str, value: Value) -> ferrobase_data::HooksFactory {
-    Box::new(move || Box::new(SetField(field, value)))
+    };
+    before::write(db, &alice(), None, &[items()], ops, Box::new(hook))
 }
 
 #[test]
@@ -1176,8 +1098,8 @@ fn a_hooks_result_gets_the_same_type_check() {
     ];
     for (field, value) in cases {
         let dir = tempfile::tempdir().unwrap();
-        let (db, _) = open_types(dir.path(), set_field(field, value));
-        assert_invalid(db.write(&alice(), vec![insert_item(item(&test_id("i1")))]), field);
+        let (db, _) = open_types(dir.path());
+        assert_invalid(with_set_field(&db, vec![insert_item(item(&test_id("i1")))], field, value), field);
         assert!(db.query(&alice(), &items(), None).unwrap().rows.is_empty());
     }
 }
@@ -1185,18 +1107,19 @@ fn a_hooks_result_gets_the_same_type_check() {
 #[test]
 fn a_hook_can_change_a_json_field_and_its_plain_values_are_normalized() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_types(dir.path(), set_field("data", Value::Json(serde_json::json!({"set": ["by", "hook"]}))));
-    db.write(&alice(), vec![insert_item(item(&test_id("i1")))]).unwrap();
+    let (db, commits) = open_types(dir.path());
+    let data = Value::Json(serde_json::json!({"set": ["by", "hook"]}));
+    with_set_field(&db, vec![insert_item(item(&test_id("i1")))], "data", data.clone()).unwrap();
     assert_eq!(stored_item(&db, &test_id("i1"))["data"], Value::Json(serde_json::json!({"set": ["by", "hook"]})));
-    db.write(&alice(), vec![update_item(&test_id("i1"), values(&[("note", Value::Text("n".into()))]))]).unwrap();
+    with_set_field(&db, vec![update_item(&test_id("i1"), values(&[("note", Value::Text("n".into()))]))], "data", data).unwrap();
     assert_eq!(
         commits.lock().unwrap()[1].changes[0].new.as_ref().unwrap()["data"],
         Value::Json(serde_json::json!({"set": ["by", "hook"]}))
     );
 
     let dir = tempfile::tempdir().unwrap();
-    let (db, _) = open_types(dir.path(), set_field("ratio", Value::Int(4)));
-    db.write(&alice(), vec![insert_item(item(&test_id("i1")))]).unwrap();
+    let (db, _) = open_types(dir.path());
+    with_set_field(&db, vec![insert_item(item(&test_id("i1")))], "ratio", Value::Int(4)).unwrap();
     assert_eq!(stored_item(&db, &test_id("i1"))["ratio"], Value::Real(4.0));
 }
 
@@ -1214,8 +1137,7 @@ fn a_stored_value_that_does_not_convert_is_a_storage_error_in_a_snapshot_and_is_
         let dir = tempfile::tempdir().unwrap();
         let commits = Arc::new(Mutex::new(Vec::new()));
         let sink = commits.clone();
-        let options =
-            Options { hooks: plain(), on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)), ..Options::default() };
+        let options = Options { on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)), ..Options::default() };
         let db = Database::open(&dir.path().join("data"), types_schema(), options).unwrap();
         create_tables(&db, LOOSE);
         let mut row = item(&test_id("i1"));
@@ -1240,7 +1162,7 @@ fn nested(depth: usize) -> serde_json::Value {
 #[test]
 fn a_json_value_may_be_nested_64_deep_and_no_deeper() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, _) = open_types(dir.path(), plain());
+    let (db, _) = open_types(dir.path());
     let mut row = item(&test_id("i1"));
     row.insert("data".into(), Value::Json(nested(64)));
     db.write(&alice(), vec![insert_item(row)]).unwrap();
@@ -1257,7 +1179,7 @@ fn a_json_value_may_be_nested_64_deep_and_no_deeper() {
 #[test]
 fn a_json_object_keeps_its_key_order_and_its_number_text() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_types(dir.path(), plain());
+    let (db, commits) = open_types(dir.path());
     let json: serde_json::Value = serde_json::from_str(r#"{"b":1,"a":2,"10":0,"n":[1.50,1e3,9007199254740991,2.5E-5]}"#).unwrap();
     let mut row = item(&test_id("i1"));
     row.insert("data".into(), Value::Json(json));
@@ -1274,7 +1196,7 @@ fn a_json_object_keeps_its_key_order_and_its_number_text() {
 #[test]
 fn a_json_number_that_a_javascript_number_cannot_hold_exactly_is_an_invalid_row() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, _) = open_types(dir.path(), plain());
+    let (db, _) = open_types(dir.path());
     for (index, bad) in [
         "9007199254740992",
         "[-9007199254740992]",
@@ -1309,8 +1231,8 @@ fn a_json_number_that_a_javascript_number_cannot_hold_exactly_is_an_invalid_row(
 #[test]
 fn an_insert_hook_cannot_change_the_id() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, _) = open_types(dir.path(), set_field("id", Value::Text(test_id("other"))));
-    let error = db.write(&alice(), vec![insert_item(item(&test_id("i1")))]).unwrap_err();
+    let (db, _) = open_types(dir.path());
+    let error = with_set_field(&db, vec![insert_item(item(&test_id("i1")))], "id", Value::Text(test_id("other"))).unwrap_err();
     assert_eq!(error.code(), "invalid_row");
     assert!(error.to_string().contains("a hook cannot change id"), "{error}");
     assert!(db.query(&alice(), &items(), None).unwrap().rows.is_empty());
@@ -1373,10 +1295,10 @@ fn rel(collection: &str) -> CollectionName {
     CollectionName::parse(&format!("rel/{collection}")).unwrap()
 }
 
-fn open_relations(dir: &Path, hooks: ferrobase_data::HooksFactory) -> (Database, Arc<Mutex<Vec<Arc<Commit>>>>) {
+fn open_relations(dir: &Path) -> (Database, Arc<Mutex<Vec<Arc<Commit>>>>) {
     let commits = Arc::new(Mutex::new(Vec::new()));
     let sink = commits.clone();
-    let options = Options { hooks, on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)), ..Options::default() };
+    let options = Options { on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)), ..Options::default() };
     let db = Database::open(&dir.join("data"), relations_schema(), options).unwrap();
     create_tables(&db, &support::ddl(&relations_schema()));
     (db, commits)
@@ -1439,7 +1361,7 @@ fn find<'a>(commit: &'a Commit, collection: &str, id: &str) -> &'a ferrobase_dat
 #[test]
 fn a_delete_cascades_to_two_children_and_nulls_a_third_in_the_same_commit() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_relations(dir.path(), plain());
+    let (db, commits) = open_relations(dir.path());
     db.write(
         &alice(),
         vec![
@@ -1477,7 +1399,7 @@ fn a_delete_cascades_to_two_children_and_nulls_a_third_in_the_same_commit() {
 #[test]
 fn a_row_with_two_set_null_relations_to_the_deleted_row_gets_one_change_and_one_version() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_relations(dir.path(), plain());
+    let (db, commits) = open_relations(dir.path());
     db.write(
         &alice(),
         vec![add("parents", &test_id("p1"), &[]), add("toys", &test_id("y1"), &[("a", &test_id("p1")), ("b", &test_id("p1"))])],
@@ -1494,7 +1416,7 @@ fn a_row_with_two_set_null_relations_to_the_deleted_row_gets_one_change_and_one_
 #[test]
 fn a_restrict_relation_blocks_the_delete_and_nothing_of_it_persists() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_relations(dir.path(), plain());
+    let (db, commits) = open_relations(dir.path());
     db.write(
         &alice(),
         vec![
@@ -1524,7 +1446,7 @@ fn a_restrict_relation_blocks_the_delete_and_nothing_of_it_persists() {
 #[test]
 fn the_delete_rule_is_checked_for_the_named_row_only() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_relations(dir.path(), plain());
+    let (db, commits) = open_relations(dir.path());
     db.write(
         &alice(),
         vec![
@@ -1545,28 +1467,20 @@ fn the_delete_rule_is_checked_for_the_named_row_only() {
     );
 }
 
-/// Counts the calls of `before_update`.
-struct CountUpdates(Arc<Mutex<usize>>);
-
-impl Hooks for CountUpdates {
-    fn before_create(&mut self, _collection: &CollectionName, row: Row) -> Result<Row, HookError> {
-        Ok(row)
-    }
-
-    fn before_update(&mut self, _collection: &CollectionName, new: Row, _old: &Row) -> Result<Row, HookError> {
-        *self.0.lock().unwrap() += 1;
-        Ok(new)
-    }
-}
-
 #[test]
 fn no_hook_runs_for_a_set_null_update() {
     let dir = tempfile::tempdir().unwrap();
     let calls = Arc::new(Mutex::new(0));
+    let (db, _) = open_relations(dir.path());
+    let collections = [rel("parents"), rel("toys")];
+    let ops = vec![add("parents", &test_id("p1"), &[]), add("toys", &test_id("y1"), &[("a", &test_id("p1"))])];
+    before::write(&db, &alice(), None, &collections, ops, Box::new(Ok)).unwrap();
     let counter = calls.clone();
-    let (db, _) = open_relations(dir.path(), Box::new(move || Box::new(CountUpdates(counter))));
-    db.write(&alice(), vec![add("parents", &test_id("p1"), &[]), add("toys", &test_id("y1"), &[("a", &test_id("p1"))])]).unwrap();
-    db.write(&alice(), vec![remove("parents", &test_id("p1"))]).unwrap();
+    let count = move |row: Row| {
+        *counter.lock().unwrap() += 1;
+        Ok(row)
+    };
+    before::write(&db, &alice(), None, &collections, vec![remove("parents", &test_id("p1"))], Box::new(count)).unwrap();
     assert_eq!(stored(&db, "toys", &test_id("y1")).unwrap()["a"], Value::Null);
     assert_eq!(*calls.lock().unwrap(), 0);
 }
@@ -1574,7 +1488,7 @@ fn no_hook_runs_for_a_set_null_update() {
 #[test]
 fn a_cascade_of_three_levels_deletes_each_level_and_raises_the_version_of_a_row_nulled_below_the_root() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_relations(dir.path(), plain());
+    let (db, commits) = open_relations(dir.path());
     db.write(
         &alice(),
         vec![
@@ -1604,7 +1518,7 @@ fn a_cascade_of_three_levels_deletes_each_level_and_raises_the_version_of_a_row_
 #[test]
 fn a_self_referencing_tree_of_depth_5_is_deleted_from_its_root() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_relations(dir.path(), plain());
+    let (db, commits) = open_relations(dir.path());
     let mut ops = vec![add("nodes", &test_id("n1"), &[])];
     for depth in 2..=5 {
         let (id, parent) = (test_id(&format!("n{depth}")), test_id(&format!("n{}", depth - 1)));
@@ -1625,7 +1539,7 @@ fn a_self_referencing_tree_of_depth_5_is_deleted_from_its_root() {
 #[test]
 fn a_cycle_of_two_collections_ends_and_deletes_each_row_once() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_relations(dir.path(), plain());
+    let (db, commits) = open_relations(dir.path());
     db.write(
         &alice(),
         vec![
@@ -1642,7 +1556,7 @@ fn a_cycle_of_two_collections_ends_and_deletes_each_row_once() {
 #[test]
 fn a_row_on_two_cascade_paths_is_deleted_once() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_relations(dir.path(), plain());
+    let (db, commits) = open_relations(dir.path());
     db.write(
         &alice(),
         vec![
@@ -1668,7 +1582,7 @@ fn a_row_on_two_cascade_paths_is_deleted_once() {
 #[test]
 fn a_row_nulled_and_deleted_by_the_same_delete_is_one_delete_with_the_first_old_row() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_relations(dir.path(), plain());
+    let (db, commits) = open_relations(dir.path());
     db.write(
         &alice(),
         vec![
@@ -1707,7 +1621,7 @@ fn a_row_with_several_changes_in_one_commit_has_one_change() {
     ];
     for (case, before, batch, expected) in cases {
         let dir = tempfile::tempdir().unwrap();
-        let (db, commits) = open_relations(dir.path(), plain());
+        let (db, commits) = open_relations(dir.path());
         if let Some(name) = before {
             db.write(&alice(), vec![put(name)]).unwrap();
         }
@@ -1745,7 +1659,7 @@ fn corrupt(db: &Database, sql: &'static str, id: String) {
 #[test]
 fn a_cascaded_row_that_does_not_convert_is_a_delete_with_its_id() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_relations(dir.path(), plain());
+    let (db, commits) = open_relations(dir.path());
     db.write(
         &alice(),
         vec![
@@ -1780,7 +1694,7 @@ fn a_cascaded_row_with_text_that_is_not_utf8_is_a_delete_with_its_id() {
     let dir = tempfile::tempdir().unwrap();
     let commits = Arc::new(Mutex::new(Vec::new()));
     let sink = commits.clone();
-    let options = Options { hooks: plain(), on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)), ..Options::default() };
+    let options = Options { on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)), ..Options::default() };
     let db = Database::open(&dir.path().join("data"), schema.clone(), options).unwrap();
     create_tables(&db, &support::ddl(&schema));
     let (owners, notes) = (CollectionName::parse("app/owners").unwrap(), CollectionName::parse("app/notes").unwrap());
@@ -1814,7 +1728,7 @@ fn cascades(db: &Database, commits: &Mutex<Vec<Arc<Commit>>>, name: &str) {
 #[test]
 fn a_closure_that_turns_foreign_keys_off_does_not_stop_the_cascades() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_relations(dir.path(), plain());
+    let (db, commits) = open_relations(dir.path());
     db.with_writer(|conn| conn.execute_batch("PRAGMA foreign_keys = OFF")).unwrap().unwrap();
     cascades(&db, &commits, "p1");
 }
@@ -1822,7 +1736,7 @@ fn a_closure_that_turns_foreign_keys_off_does_not_stop_the_cascades() {
 #[test]
 fn a_transaction_that_a_closure_leaves_open_is_rolled_back() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_relations(dir.path(), plain());
+    let (db, commits) = open_relations(dir.path());
     db.with_writer(|conn| {
         conn.execute_batch("BEGIN;")?;
         conn.execute("INSERT INTO rel_parents (id) VALUES (?1)", [test_id("left")])
@@ -1836,7 +1750,7 @@ fn a_transaction_that_a_closure_leaves_open_is_rolled_back() {
 #[test]
 fn a_closure_that_panics_in_a_transaction_is_rolled_back() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_relations(dir.path(), plain());
+    let (db, commits) = open_relations(dir.path());
     let error = db
         .with_writer(|conn| {
             conn.execute_batch("PRAGMA foreign_keys = OFF; BEGIN;").unwrap();
@@ -1866,8 +1780,7 @@ fn a_column_that_a_closure_adds_is_a_key_of_the_next_change() {
         let dir = tempfile::tempdir().unwrap();
         let commits = Arc::new(Mutex::new(Vec::new()));
         let sink = commits.clone();
-        let options =
-            Options { hooks: plain(), on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)), ..Options::default() };
+        let options = Options { on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)), ..Options::default() };
         let db = Database::open(&dir.path().join("data"), with_extra(), options).unwrap();
         create_tables(&db, &support::ddl(&relations_schema()));
         let _ = db.with_writer(move |conn| {
@@ -1964,10 +1877,10 @@ fn root() -> User {
 }
 
 /// A database with projects p1 and p2, and alice a member of p1 (m_alice).
-fn open_team(dir: &Path, hooks: ferrobase_data::HooksFactory) -> (Database, Arc<Mutex<Vec<Arc<Commit>>>>) {
+fn open_team(dir: &Path) -> (Database, Arc<Mutex<Vec<Arc<Commit>>>>) {
     let commits = Arc::new(Mutex::new(Vec::new()));
     let sink = commits.clone();
-    let options = Options { hooks, on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)), ..Options::default() };
+    let options = Options { on_commit: Box::new(move |commit| sink.lock().unwrap().push(commit)), ..Options::default() };
     let db = Database::open(&dir.join("data"), team_schema(), options).unwrap();
     create_tables(&db, &support::ddl(&team_schema()));
     let seed = vec![
@@ -2019,7 +1932,7 @@ fn assert_denied(result: Result<u64, WriteError>, collection: &str, op: &'static
 #[test]
 fn a_create_rule_with_exists_allows_a_member_and_denies_another_user_or_another_project() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, _) = open_team(dir.path(), plain());
+    let (db, _) = open_team(dir.path());
     db.write(&alice(), vec![note_add(&test_id("n1"), &test_id("p1"))]).unwrap();
     assert!(team_row(&db, "notes", &test_id("n1")).is_some());
     assert_denied(db.write(&bob(), vec![note_add(&test_id("n2"), &test_id("p1"))]), "notes", "create");
@@ -2050,7 +1963,7 @@ fn a_create_rule_with_exists_that_is_unknown_for_the_row_is_denied_with_the_rule
 #[test]
 fn a_member_inserted_earlier_in_the_batch_lets_the_note_in() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, _) = open_team(dir.path(), plain());
+    let (db, _) = open_team(dir.path());
     assert_denied(db.write(&root(), vec![note_add(&test_id("r1"), &test_id("p2"))]), "notes", "create");
     // no member row for root existed before the batch: the create rule sees the batch's first op
     db.write(&root(), vec![member_add(&test_id("m_root"), &test_id("p2"), &test_id("root")), note_add(&test_id("r1"), &test_id("p2"))])
@@ -2061,7 +1974,7 @@ fn a_member_inserted_earlier_in_the_batch_lets_the_note_in() {
 #[test]
 fn a_member_deleted_earlier_in_the_batch_denies_the_note_and_nothing_of_the_batch_is_stored() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, commits) = open_team(dir.path(), plain());
+    let (db, commits) = open_team(dir.path());
     db.write(&root(), vec![member_add(&test_id("m_root"), &test_id("p1"), &test_id("root"))]).unwrap();
     let before = commits.lock().unwrap().len();
     assert_denied(
@@ -2077,7 +1990,7 @@ fn a_member_deleted_earlier_in_the_batch_denies_the_note_and_nothing_of_the_batc
 #[test]
 fn an_update_rule_with_exists_allows_a_member_and_checks_the_merged_row() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, _) = open_team(dir.path(), plain());
+    let (db, _) = open_team(dir.path());
     db.write(&alice(), vec![note_add(&test_id("n1"), &test_id("p1"))]).unwrap();
     db.write(&alice(), vec![note_set(&test_id("n1"), &[("title", "b")])]).unwrap();
     assert_denied(db.write(&bob(), vec![note_set(&test_id("n1"), &[("title", "c")])]), "notes", "update");
@@ -2090,7 +2003,7 @@ fn an_update_rule_with_exists_allows_a_member_and_checks_the_merged_row() {
 #[test]
 fn an_update_of_a_note_in_a_project_that_the_user_left_is_denied_by_the_stored_row() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, _) = open_team(dir.path(), plain());
+    let (db, _) = open_team(dir.path());
     db.write(&alice(), vec![note_add(&test_id("n1"), &test_id("p1"))]).unwrap();
     db.write(
         &root(),
@@ -2105,7 +2018,7 @@ fn an_update_of_a_note_in_a_project_that_the_user_left_is_denied_by_the_stored_r
 #[test]
 fn a_delete_rule_with_exists_is_checked_on_the_stored_row() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, _) = open_team(dir.path(), plain());
+    let (db, _) = open_team(dir.path());
     db.write(&alice(), vec![note_add(&test_id("n1"), &test_id("p1"))]).unwrap();
     assert_denied(db.write(&bob(), vec![team_remove("notes", &test_id("n1"))]), "notes", "delete");
     db.write(&root(), vec![team_remove("members", &test_id("m_alice"))]).unwrap();
@@ -2118,22 +2031,14 @@ fn a_delete_rule_with_exists_is_checked_on_the_stored_row() {
 
 #[test]
 fn a_hook_can_move_a_note_after_the_create_rule_with_exists_ran() {
-    struct MoveToP2;
-    impl Hooks for MoveToP2 {
-        fn before_create(&mut self, collection: &CollectionName, mut row: Row) -> Result<Row, HookError> {
-            if collection.short() == "notes" {
-                row.insert("project".into(), Value::Text(test_id("p2")));
-            }
-            Ok(row)
-        }
-        fn before_update(&mut self, _c: &CollectionName, new: Row, _old: &Row) -> Result<Row, HookError> {
-            Ok(new)
-        }
-    }
     let dir = tempfile::tempdir().unwrap();
-    let (db, _) = open_team(dir.path(), Box::new(|| Box::new(MoveToP2)));
+    let (db, _) = open_team(dir.path());
+    let move_to_p2 = |mut row: Row| {
+        row.insert("project".into(), Value::Text(test_id("p2")));
+        Ok(row)
+    };
     // as for a pure rule: the rule runs on the client's row before the hook, and is not run again
-    db.write(&alice(), vec![note_add(&test_id("n1"), &test_id("p1"))]).unwrap();
+    before::write(&db, &alice(), None, &[team("notes")], vec![note_add(&test_id("n1"), &test_id("p1"))], Box::new(move_to_p2)).unwrap();
     assert_eq!(team_row(&db, "notes", &test_id("n1")).unwrap()["project"], text(&test_id("p2")));
 }
 
@@ -2149,7 +2054,7 @@ fn record(event: rusqlite::trace::TraceEvent<'_>) {
 #[test]
 fn a_rule_with_exists_runs_one_select_for_each_check_and_a_pure_rule_none() {
     let dir = tempfile::tempdir().unwrap();
-    let (db, _) = open_team(dir.path(), plain());
+    let (db, _) = open_team(dir.path());
     db.with_writer(|conn| conn.trace_v2(rusqlite::trace::TraceEventCodes::SQLITE_TRACE_STMT, Some(record))).unwrap();
     let run = |user: User, op: Op| {
         STATEMENTS.lock().unwrap().clear();

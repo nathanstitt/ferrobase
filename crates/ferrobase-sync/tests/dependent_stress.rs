@@ -5,7 +5,7 @@
 //! the rows of a new snapshot.
 use std::{collections::BTreeSet, sync::Arc, thread};
 
-use ferrobase_data::{Database, Hooks, HooksFactory, NoHooks, Op, Row, User, Value as Data};
+use ferrobase_data::{Database, Op, Row, User, Value as Data};
 use ferrobase_sync::test_support::{Client, Deletes, Held, PROJECTS_SCHEMA, start_with_commit_buffer, test_id};
 use serde_json::{Value, json};
 
@@ -16,10 +16,6 @@ const NOTE_IDS: usize = 40;
 const TITLES: [&str; 3] = ["x", "y", "z"];
 /// The names of the users whose memberships the writer changes (their ids are `test_id` of the names); `carol` (an admin) is a member of every project and writes every batch.
 const MOVERS: [&str; 2] = ["alice", "bob"];
-
-fn no_hooks() -> HooksFactory {
-    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
-}
 
 fn carol() -> User {
     User { id: test_id("carol").into(), role: "admin".into() }
@@ -161,7 +157,7 @@ async fn follow(mut client: Client, mut held: Held, last: u64) -> (Client, Held)
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn under_concurrent_commits_every_client_ends_with_the_rows_of_a_new_snapshot() {
-    let server = start_with_commit_buffer(PROJECTS_SCHEMA, no_hooks(), usize::try_from(COMMITS).unwrap() * 2).await;
+    let server = start_with_commit_buffer(PROJECTS_SCHEMA, usize::try_from(COMMITS).unwrap() * 2).await;
     server.add_user_with_role(&test_id("carol"), "admin");
     let mut setup: Vec<Op> =
         (0..PROJECTS).map(|project| Op::Insert { collection: name("projects"), row: row(&[("id", &project_id(project))]) }).collect();

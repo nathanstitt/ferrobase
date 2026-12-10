@@ -64,6 +64,28 @@ pub struct ServerModuleInputs<'a> {
     pub app_argument: &'a str,
 }
 
+/// The server code of an app, by canonical path, for the guard of the web and native builds: each file under the
+/// canonical `<app>/server/` (spec 5.1). The path is the real directory, wherever it is, so a file is server code by
+/// this directory, not by where its import points.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ServerCode {
+    /// The canonical `<app>/server/`; `None` when the app has none.
+    root: Option<PathBuf>,
+}
+
+impl ServerCode {
+    pub(crate) fn load(app: &Path) -> Self {
+        let dir = app.join("server");
+        Self { root: if dir.is_dir() { dir.canonicalize().ok() } else { None } }
+    }
+
+    /// Whether `canonical` (a canonical path) is a file under `<app>/server/`. The canonical path has the case on disk,
+    /// so an import with other letter case is judged by the real file.
+    pub(crate) fn contains(&self, canonical: &Path) -> bool {
+        self.root.as_ref().is_some_and(|root| canonical.starts_with(root))
+    }
+}
+
 /// The entry of an app with no `server/index.ts`: an empty module.
 const EMPTY_ENTRY: &str = "virtual:ferrobase-server-empty";
 const EMPTY_ENTRY_RESOLVED: &str = "\0virtual:ferrobase-server-empty";
@@ -280,7 +302,7 @@ fn module_name(app: &Path, file: &Path) -> String {
 /// `./schema` export of `@ferrobase/client` names.
 fn schema_files(app: &Path) -> Result<BTreeSet<PathBuf>, BuildError> {
     let mut files: BTreeSet<PathBuf> =
-        crate::server_bundle::package_dirs(app)?.into_iter().filter_map(|(_, dir)| dir.join("schema.ts").canonicalize().ok()).collect();
+        crate::schema_bundle::package_dirs(app)?.into_iter().filter_map(|(_, dir)| dir.join("schema.ts").canonicalize().ok()).collect();
     let client = node_package_root(app, "@ferrobase/client").map_err(|(path, source)| io("read", path)(source))?;
     if let Some(root) = client {
         let manifest = root.join("package.json");

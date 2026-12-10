@@ -12,8 +12,9 @@ use std::{
 };
 
 use ferrobase_data::{
-    Clock, CollectionName, Commit, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WRITE_KEY_RETENTION, Database, Expr, Hooks, Op, Options,
-    PackageName, Row, Schema, SchemaError, TRIM_INTERVAL, User, Value, WriteError, database::HookError, test_id,
+    Authority, Clock, CollectionName, Commit, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WRITE_KEY_RETENTION, Database, Expr, HookCall,
+    HookError, HookInput, HookReply, HookSession, HookTable, Op, Operation, Options, Origin, PackageName, Row, Schema, SchemaError,
+    TRIM_INTERVAL, TxServer, User, Value, WriteError, test_id,
 };
 
 use rusqlite::OptionalExtension;
@@ -421,18 +422,33 @@ fn after_the_trim_of_its_tombstone_an_id_starts_at_version_1_again() {
     assert_eq!(version_of(&db, "p1"), Some(1));
 }
 
-/// Records the rows that the hooks get.
-struct RecordingHooks(Arc<Mutex<Vec<Row>>>);
+/// A session whose `before` hooks of the parents and the tags record each record and each old record that they get.
+struct RecordingHooks {
+    seen: Arc<Mutex<Vec<Row>>>,
+    table: HookTable,
+}
 
-impl Hooks for RecordingHooks {
-    fn before_create(&mut self, _collection: &CollectionName, row: Row) -> Result<Row, HookError> {
-        self.0.lock().unwrap().push(row.clone());
-        Ok(row)
+impl RecordingHooks {
+    fn boxed(seen: &Arc<Mutex<Vec<Row>>>) -> Box<dyn HookSession> {
+        let mut table = HookTable::default();
+        for collection in ["parents", "tags"] {
+            for operation in [Operation::Create, Operation::Update, Operation::Delete] {
+                table.before.insert((name(collection), operation), vec![0]);
+            }
+        }
+        Box::new(RecordingHooks { seen: seen.clone(), table })
+    }
+}
+
+impl HookSession for RecordingHooks {
+    fn table(&self) -> &HookTable {
+        &self.table
     }
 
-    fn before_update(&mut self, _collection: &CollectionName, new: Row, old: &Row) -> Result<Row, HookError> {
-        self.0.lock().unwrap().extend([new.clone(), old.clone()]);
-        Ok(new)
+    fn call(&mut self, call: HookCall, _tx: &mut dyn TxServer, _deadline: Instant) -> Result<HookReply, HookError> {
+        let HookInput::Before { record, old } = call.input else { return Ok(HookReply::Done) };
+        self.seen.lock().unwrap().extend(std::iter::once(record.clone()).chain(old));
+        if call.operation == Some(Operation::Delete) { Ok(HookReply::Done) } else { Ok(HookReply::Record(record)) }
     }
 }
 
@@ -440,19 +456,18 @@ impl Hooks for RecordingHooks {
 fn seq_is_never_in_a_snapshot_row_a_change_row_or_a_hook_input() {
     let dir = tempfile::tempdir().unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let hooked = seen.clone();
     let commits = Arc::new(Mutex::new(Vec::new()));
     let sink = commits.clone();
-    let options = Options {
-        hooks: Box::new(move || Box::new(RecordingHooks(hooked))),
-        on_commit: Box::new(move |commit: Arc<Commit>| sink.lock().unwrap().push(commit)),
-        ..Options::default()
-    };
+    let options = Options { on_commit: Box::new(move |commit: Arc<Commit>| sink.lock().unwrap().push(commit)), ..Options::default() };
     let db = open_with(dir.path(), options);
     let user = alice();
-    db.write(&user, vec![parent("p1"), tag("t1", "p1")]).unwrap();
-    db.write(&user, vec![update("parents", "p1", "x"), update("tags", "t1", "y")]).unwrap();
-    db.write(&user, vec![delete("parents", "p1")]).unwrap();
+    let write = |ops: Vec<Op>| {
+        let origin = Origin { request_id: String::new(), caller: Some(user.clone()), depth: 0 };
+        db.write_keyed_with(&Authority::User(user.clone()), origin, None, ops, Some(RecordingHooks::boxed(&seen))).unwrap();
+    };
+    write(vec![parent("p1"), tag("t1", "p1")]);
+    write(vec![update("parents", "p1", "x"), update("tags", "t1", "y")]);
+    write(vec![delete("parents", "p1")]);
     let snapshot = db.query(&user, &name("tags"), None).unwrap();
     let mut rows: Vec<Row> = snapshot.rows;
     rows.extend(seen.lock().unwrap().iter().cloned());

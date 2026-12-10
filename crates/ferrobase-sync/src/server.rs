@@ -34,7 +34,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock,
+        Arc, Mutex, MutexGuard, OnceLock, RwLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
@@ -48,9 +48,9 @@ use axum::{
     routing::get,
 };
 use ferrobase_data::{
-    AggregateQuery, AggregateSnapshot, CollectionName, Commit, Database, Delta, ExpandLimits, ExpandPlan, Expr, Extent, Json, KeyField,
-    MAX_SNAPSHOT_ROWS, NodeRows, Op, OrderTerm, QueryError, Resume, Row, RowId, Snapshot, User, UserId, Value, Window, WindowEnd, WriteKey,
-    effective_filter, is_ulid, read_condition,
+    AggregateQuery, AggregateSnapshot, Authority, CollectionName, Commit, Database, Delta, ExpandLimits, ExpandPlan, Expr, Extent, Json,
+    KeyField, MAX_SNAPSHOT_ROWS, NoServerCode, NodeRows, Op, OrderTerm, Origin, QueryError, Resume, Row, RowId, ServerCode, Snapshot, User,
+    UserId, Value, Window, WindowEnd, WriteError, WriteKey, Written, effective_filter, is_ulid, new_ulid, read_condition,
 };
 use futures_util::{SinkExt, StreamExt};
 use hyper_util::rt::TokioIo;
@@ -283,6 +283,9 @@ pub struct Hub {
     sub_permits: Arc<Semaphore>,
     /// The permits of the re-runs of live aggregates: `AGGREGATE_QUERY_PERMITS`, or `Limits::aggregate_queries`.
     pub(crate) aggregate_permits: Arc<Semaphore>,
+    /// The server code of the app: the guards and hooks of a client batch run on it. `NoServerCode` until
+    /// `attach_server_code`.
+    server_code: RwLock<Arc<dyn ServerCode>>,
 }
 
 /// How many queries of `sub` wait for a permit, run now, and ran at once at most, for tests and diagnostics.
@@ -472,7 +475,19 @@ impl Hub {
             schema_version: OnceLock::new(),
             counters: Arc::default(),
             slots: Arc::default(),
+            server_code: RwLock::new(Arc::new(NoServerCode)),
         })
+    }
+
+    /// The server code of this hub. With none, a write runs no JS. A write that started before the call keeps the
+    /// server code that it had.
+    pub fn attach_server_code(&self, code: Arc<dyn ServerCode>) {
+        *self.server_code.write().unwrap_or_else(std::sync::PoisonError::into_inner) = code;
+    }
+
+    /// The server code now.
+    fn server_code(&self) -> Arc<dyn ServerCode> {
+        self.server_code.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
 
     /// Takes a place of the total limit, or `None` when the hub holds `max_connections` sockets.
@@ -1329,6 +1344,79 @@ pub(crate) async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send 
     tokio::task::spawn_blocking(move || span.in_scope(work)).await
 }
 
+/// A new request id for the log: a ULID of the time now and 80 random bits. When the system gives no random bytes, a
+/// count of the process takes their place: the id is for the log, not a secret.
+fn request_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX));
+    let mut random = [0u8; 10];
+    if getrandom::fill(&mut random).is_err() {
+        random[2..].copy_from_slice(&NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+    }
+    new_ulid(now_ms, random)
+}
+
+/// The `(collection, id)` of each op of a batch, for the read of the `old` records of its guards. An insert gives the
+/// id of its row (or an empty id, which no stored row has).
+fn op_ids(ops: &[Op]) -> Vec<(CollectionName, RowId)> {
+    ops.iter()
+        .map(|op| match op {
+            Op::Insert { collection, row } => {
+                let id = match row.get("id") {
+                    Some(Value::Text(id)) => id.clone(),
+                    _ => String::new(),
+                };
+                (collection.clone(), RowId::from(id))
+            }
+            Op::Update { collection, id, .. } | Op::Delete { collection, id } => (collection.clone(), id.clone()),
+        })
+        .collect()
+}
+
+/// A client batch under its write key, with the server code (spec section 8.4): the session first (it can wait for a
+/// write runtime), then, with a session, the stored answer of a repeat, the `old` records and the guards, and last the
+/// write with the session. The lock order is a write runtime, then the writer: the session exists before the command
+/// goes to the writer. A refusal of a guard that is a decision about the ops is stored with the key.
+///
+/// `server_busy` (no write runtime in time, or a read of the `old` records that the writer stopped) is not stored.
+fn write_batch(
+    database: &Database,
+    code: &dyn ServerCode,
+    user: &User,
+    key: &WriteKey,
+    ops: Vec<Op>,
+    request_id: String,
+) -> Result<Written, WriteError> {
+    let mut session = code.session(&ops).map_err(|_| WriteError::Busy)?;
+    if let Some(held) = session.as_mut() {
+        // A repeat gets the stored answer and runs no guard and no hook. A replayed key has no records.
+        if let Some(answer) = database.stored_answer(user, key, &ops).map_err(read_failure)? {
+            return answer;
+        }
+        let stored = database.stored_rows(user, &op_ids(&ops)).map_err(read_failure)?;
+        // An insert has no `old` record; an update or a delete of a row that the batch makes, or that the user cannot
+        // read, gets `None` from `stored_rows`.
+        let old: Vec<Option<Row>> =
+            ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
+        if let Err(refusal) = code.guard(held.as_mut(), user, &ops, &old) {
+            drop(session);
+            return database.store_refusal_for(user, key, &ops, &refusal);
+        }
+    }
+    let origin = Origin { request_id, caller: Some(user.clone()), depth: 0 };
+    database.write_keyed_with(&Authority::User(user.clone()), origin, Some(key), ops, session)
+}
+
+/// A failed read before the write: a read that the writer stopped is `server_busy`, which is not stored (spec 8.10).
+fn read_failure(error: QueryError) -> WriteError {
+    match error {
+        QueryError::Stopped => WriteError::Busy,
+        other => WriteError::Storage(other.to_string()),
+    }
+}
+
 /// The longest part of a user id that an error message shows.
 const SHOWN_ID_LIMIT: usize = 64;
 
@@ -1623,7 +1711,7 @@ impl Connection {
             }
             ClientMessage::Write { id, key, ops } => {
                 // The key is never logged.
-                let span = tracing::debug_span!("write", id = %id, ops = ops.len(), seq = Empty, code = Empty);
+                let span = tracing::debug_span!("write", id = %id, ops = ops.len(), request_id = Empty, seq = Empty, code = Empty);
                 self.write(id, key, ops).instrument(span).await
             }
         }
@@ -2306,7 +2394,7 @@ impl Connection {
                     id,
                     ok: false,
                     seq: None,
-                    error: Some(ErrorBody { code: "invalid_message".into(), message }),
+                    error: Some(ErrorBody::new("invalid_message", message)),
                 }];
             }
         };
@@ -2325,21 +2413,26 @@ impl Connection {
                     id,
                     ok: false,
                     seq: None,
-                    error: Some(ErrorBody { code: "unknown_collection".into(), message }),
+                    error: Some(ErrorBody::new("unknown_collection", message)),
                 }];
             }
         };
-        let result = blocking(move || database.write_keyed(&user, &key, ops)).await;
-        let (code, message) = match result {
-            Ok(Ok(seq)) => {
-                Span::current().record("seq", seq);
-                return vec![ServerMessage::WriteResult { id, ok: true, seq: Some(seq), error: None }];
+        let request_id = request_id();
+        Span::current().record("request_id", request_id.as_str());
+        let code = self.hub.server_code();
+        let result = blocking(move || write_batch(&database, &*code, &user, &key, ops, request_id)).await;
+        let failure = match result {
+            Ok(Ok(written)) => {
+                Span::current().record("seq", written.seq);
+                return vec![ServerMessage::WriteResult { id, ok: true, seq: Some(written.seq), error: None }];
             }
-            Ok(Err(failure)) => (failure.code(), failure.to_string()),
-            Err(failure) => ("storage", failure.to_string()),
+            Ok(Err(failure)) => failure,
+            Err(failure) => WriteError::Storage(failure.to_string()),
         };
-        record_failure(code, &message);
-        vec![ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(ErrorBody { code: code.into(), message }) }]
+        // The full error of a server error is the `error` event of the hook or the guard (`hook_failed`, in this span,
+        // with the request id); the client gets the fixed text (spec section 14.2).
+        record_failure(failure.code(), &failure.to_string());
+        vec![ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(ErrorBody::of(&failure)) }]
     }
 
     /// The changes of the commit for each subscription, then the `commit` marker. A queried

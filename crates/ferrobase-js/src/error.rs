@@ -8,7 +8,7 @@ use crate::call::CallEnd;
 /// The largest text of a thrown value in an error (the message and the stack): 8 KiB. Longer text is cut.
 pub(crate) const MAX_THROWN_BYTES: usize = 8 * 1024;
 
-/// Why a load failed: `HookRuntime::new`, `evaluate_pure`, `RuntimeThread::start` or `Registrations::check`.
+/// Why a load failed: `evaluate_pure`, `RuntimeThread::start` or `Registrations::check`.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum LoadError {
@@ -22,7 +22,7 @@ pub enum LoadError {
     /// The script ran past its time limit, which is given.
     #[error("the script ran past its time limit of {} ms", .0.as_millis())]
     Timeout(Duration),
-    /// The script ran past the memory limit of the runtime of `HookRuntime` or `evaluate_pure`. QuickJS throws
+    /// The script ran past the memory limit of the runtime of `evaluate_pure`. QuickJS throws
     /// `null` when it has no memory left for an error object, so a script's own `throw null` also gives this error.
     #[error("the script ran out of memory: the limit is 64 MiB (a thrown null also reads as this)")]
     OutOfMemory,

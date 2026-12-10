@@ -142,8 +142,8 @@ struct NativePlugin {
     minify: bool,
     /// The assets that the build loaded (`assets::asset_module`).
     assets: Arc<Mutex<Vec<NativeAsset>>>,
-    /// The app's server code by canonical path (`crate::server_bundle::ServerCode`).
-    server_code: crate::server_bundle::ServerCode,
+    /// The app's server code by canonical path (`crate::server_module::ServerCode`).
+    server_code: crate::server_module::ServerCode,
     /// The source of `virtual:one-entry-native`.
     entry_code: String,
     /// The app's tsconfig, for the read rule of an alias and the message of an import that does not resolve.
@@ -692,7 +692,7 @@ async fn run(inputs: &NativeInputs<'_>, shim: bool) -> Result<Result<Bundled, Ve
         platform: inputs.options.platform,
         minify: inputs.options.minify,
         assets: assets.clone(),
-        server_code: crate::server_bundle::ServerCode::load(app)?,
+        server_code: crate::server_module::ServerCode::load(app),
         entry_code: inputs.entry_code.to_string(),
         tsconfig: inputs.tsconfig.cloned(),
         errors: errors.clone(),

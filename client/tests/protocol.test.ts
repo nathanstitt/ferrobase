@@ -188,11 +188,48 @@ describe('parseServerMessage', () => {
     })
 })
 
+describe('the field and the reason of a failed write (protocol 6)', () => {
+    const connections: Connection[] = []
+    afterEach(() => {
+        for (const connection of connections.splice(0)) connection.close()
+        vi.useRealTimers()
+    })
+
+    it('reads field and reason of a writeResult error, and takes an error with neither', () => {
+        const rejected = { t: 'writeResult', id: 'w1', ok: false, error: { code: 'rejected', message: 'A note needs a title', field: 'title', reason: 'title_required' } }
+        expect(parseServerMessage(JSON.stringify(rejected))).toEqual(rejected)
+        const plain = { t: 'writeResult', id: 'w1', ok: false, error: { code: 'server_error', message: 'the server could not do this write' } }
+        expect(parseServerMessage(JSON.stringify(plain))).toEqual(plain)
+        const wrong = { t: 'writeResult', id: 'w1', ok: false, error: { code: 'rejected', message: 'x', field: 5 } }
+        expect(parseServerMessage(JSON.stringify(wrong))).toBeNull()
+    })
+
+    it('a rejected write gives a FerrobaseError with its field and reason', async () => {
+        vi.useFakeTimers()
+        const fakes = fakeSockets()
+        const connection = connect({ url: 'ws://fake/ws', userId: testId('alice'), webSocketFactory: fakes.factory })
+        connections.push(connection)
+        const socket = fakes.sockets[0] as FakeSocket
+        socket.fireOpen()
+        socket.receive(ready())
+        const pending = connection.write([{ op: 'insert', collection: 'notes/notes', row: { id: testId('n1'), title: ' ' } }])
+        const sent = socket.frames().at(-1) as unknown as { id: string }
+        socket.receive({ t: 'writeResult', id: sent.id, ok: false, error: { code: 'rejected', message: 'A note needs a title', field: 'title', reason: 'title_required' } })
+        const error = await pending.then(
+            () => null,
+            (failure: unknown) => failure
+        )
+        expect(error).toBeInstanceOf(FerrobaseError)
+        const { code, message, field, reason } = error as FerrobaseError
+        expect({ code, message, field, reason }).toEqual({ code: 'rejected', message: 'A note needs a title', field: 'title', reason: 'title_required' })
+    })
+})
+
 describe('aggregate frames (protocol 2)', () => {
     const group = { key: [testId('alice')], values: { notes: 3, last: 'c', none: null, flag: true } }
 
-    it('speaks protocol 5', () => {
-        expect(PROTOCOL_VERSION).toBe(5)
+    it('speaks protocol 6', () => {
+        expect(PROTOCOL_VERSION).toBe(6)
     })
 
     it('reads an aggSnapshot and an aggChange, with a key of any scalar kind and an empty key', () => {
@@ -365,7 +402,7 @@ describe('the filter of each frame that leaves the client', () => {
         const { socket } = openFake()
         socket(0).fireOpen()
         await flush()
-        expect(socket(0).frames()[0]).toMatchObject({ t: 'hello', protocol: 5 })
+        expect(socket(0).frames()[0]).toMatchObject({ t: 'hello', protocol: 6 })
     })
 
     it('a live query sends its where in the JSON form: _and, _eq and _is_null', async () => {

@@ -3,13 +3,9 @@
 //! The tests run on tokio's current-thread runtime. `TestServer::write_as` blocks that thread until the
 //! commit, so several commits made one after the other wait in each connection's channel before any
 //! connection task runs: the query of the first commit then reads the state after the last.
-use ferrobase_data::{Hooks, HooksFactory, NoHooks, User};
+use ferrobase_data::User;
 use ferrobase_sync::test_support::{Client, HANG_GUARD, Held, PROJECTS_SCHEMA, TestServer, start, start_with_feed_permits, test_id};
 use serde_json::{Value, json};
-
-fn no_hooks() -> HooksFactory {
-    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
-}
 
 fn user(id: &str, role: &str) -> User {
     User { id: id.into(), role: role.into() }
@@ -58,7 +54,7 @@ fn commit(server: &TestServer, user: &User, ops: Value) -> u64 {
 /// A server with the admin `carol`, the projects `p1` and `p2`, carol in both and alice in `p1`, the notes
 /// `n1` and `n2` in `p1` and `n3` in `p2`. Bob is in no project.
 async fn serve() -> TestServer {
-    fill(start(PROJECTS_SCHEMA, no_hooks()).await)
+    fill(start(PROJECTS_SCHEMA).await)
 }
 
 /// Gives `server` the rows that `serve` describes.
@@ -759,7 +755,7 @@ async fn a_commit_whose_feed_query_waits_for_a_permit_does_not_stop_the_connecti
 /// connection, a `hello` and the snapshot of a `sub` do not.
 #[tokio::test]
 async fn writes_hellos_and_snapshots_go_on_while_the_feed_queries_wait_for_a_permit() {
-    let server = fill(start_with_feed_permits(PROJECTS_SCHEMA, no_hooks(), 2).await);
+    let server = fill(start_with_feed_permits(PROJECTS_SCHEMA, 2).await);
     let mut alice_client = Client::connect(server.port, &test_id("alice")).await;
     let mut held = Held::default();
     subscribe(&mut alice_client, &mut held, "a", NOTES, &Value::Null).await;

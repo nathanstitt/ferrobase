@@ -130,51 +130,6 @@ pub struct Commit {
     pub origin: Origin,
 }
 
-/// Why a hook of the old path (`Hooks`) refused a row. It is `ferrobase_data::database::HookError`: the name
-/// `ferrobase_data::HookError` is the error of a hook session (`crate::session::HookError`). Task 14 of the plan
-/// removes the old path.
-#[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
-pub enum HookError {
-    /// The hook refused the row; the text goes to the client as the message of `hook_rejected`.
-    Rejected(String),
-    /// The hook ran past its time limit.
-    Timeout,
-}
-
-/// Server code that can change or refuse a row before it is stored. It runs on the writer thread, inside the write's transaction.
-pub trait Hooks {
-    /// Gets the row of an insert after the `create` rule passed, and returns the row to store.
-    ///
-    /// # Errors
-    ///
-    /// A `HookError` refuses the insert; the whole batch then fails.
-    fn before_create(&mut self, collection: &CollectionName, row: Row) -> Result<Row, HookError>;
-
-    /// Gets the merged row of an update and the stored row, and returns the row to store. The `id` must not change.
-    ///
-    /// # Errors
-    ///
-    /// A `HookError` refuses the update; the whole batch then fails.
-    fn before_update(&mut self, collection: &CollectionName, new: Row, old: &Row) -> Result<Row, HookError>;
-}
-
-/// Hooks that store every row as it is.
-pub struct NoHooks;
-
-impl Hooks for NoHooks {
-    fn before_create(&mut self, _collection: &CollectionName, row: Row) -> Result<Row, HookError> {
-        Ok(row)
-    }
-
-    fn before_update(&mut self, _collection: &CollectionName, new: Row, _old: &Row) -> Result<Row, HookError> {
-        Ok(new)
-    }
-}
-
-/// Runs on the writer thread, because a QuickJS runtime cannot move between threads.
-pub type HooksFactory = Box<dyn FnOnce() -> Box<dyn Hooks> + Send>;
-
 /// How long a tombstone is kept by default: 7 days. A client that was away longer takes snapshots.
 pub const DEFAULT_TOMBSTONE_RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
 
@@ -204,8 +159,6 @@ impl Clock for SystemClock {
 
 /// What `Database::open` runs on the writer thread.
 pub struct Options {
-    /// Makes the hooks, on the writer thread.
-    pub hooks: HooksFactory,
     /// Gets each commit on the writer thread, before `Database::write` returns. It must not block:
     /// every write waits for it. A panic in it is logged and does not fail the write.
     pub on_commit: Box<dyn Fn(Arc<Commit>) + Send>,
@@ -259,7 +212,6 @@ impl Default for Options {
             hook_timer: Arc::new(SystemTimer),
             #[cfg(any(test, feature = "test-support"))]
             request_fault: None,
-            hooks: Box::new(|| Box::new(NoHooks)),
             on_commit: Box::new(|_| {}),
             tombstone_retention: DEFAULT_TOMBSTONE_RETENTION,
             write_key_retention: DEFAULT_WRITE_KEY_RETENTION,
@@ -552,13 +504,6 @@ pub enum WriteError {
         /// The field at fault, when one field is.
         field: Option<String>,
     },
-    /// A hook of the old path (`Hooks`) refused the row.
-    #[error("{0}")]
-    HookRejected(String),
-    /// A hook of the old path (`Hooks`) panicked. Its code is `hook_rejected`, but it is not a decision about
-    /// the payload: the writer does not store it with a write key, so a retry runs the batch again.
-    #[error("{0}")]
-    HookPanicked(String),
     /// A guard, a `before` hook or a `beforeCommit` hook threw `reject(code, message, { field })`. Its code is
     /// `rejected`; `reason` is the app's code, and the message is the app's.
     #[error("{message}")]
@@ -650,7 +595,6 @@ impl WriteError {
             WriteError::UnknownCollection(_) => "unknown_collection",
             WriteError::RuleDenied { .. } | WriteError::FieldDenied { .. } | WriteError::Forbidden => "rule_denied",
             WriteError::InvalidRow { .. } => "invalid_row",
-            WriteError::HookRejected(_) | WriteError::HookPanicked(_) => "hook_rejected",
             WriteError::Rejected { .. } => "rejected",
             WriteError::ServerError(_) => "server_error",
             WriteError::HookTimeout { .. } => "hook_timeout",
@@ -687,9 +631,8 @@ impl WriteError {
     }
 
     /// Whether the refusal is a decision about this payload, which a retry would get again: the
-    /// writer stores it with the write key. `storage`, `server_error`, `hook_timeout`, `server_busy` and a
-    /// hook panic can pass on a retry, and `key_reused` and a stored answer are not new refusals, so none of
-    /// them is stored.
+    /// writer stores it with the write key. `storage`, `server_error`, `hook_timeout` and `server_busy` can pass on a
+    /// retry, and `key_reused` and a stored answer are not new refusals, so none of them is stored.
     pub(crate) fn is_decided(&self) -> bool {
         !matches!(
             self,
@@ -697,7 +640,6 @@ impl WriteError {
                 | WriteError::ServerError(_)
                 | WriteError::HookTimeout { .. }
                 | WriteError::Busy
-                | WriteError::HookPanicked(_)
                 | WriteError::KeyReused
                 | WriteError::Stored { .. }
         )
@@ -723,7 +665,7 @@ pub(crate) fn capped(text: &str, max: usize) -> &str {
 
 /// The codes that the writer stores (see `WriteError::is_decided`), to read a stored code back as a
 /// `&'static str`.
-const STORED_CODES: [&str; 7] = ["rule_denied", "invalid_row", "hook_rejected", "rejected", "not_found", "conflict", "unknown_collection"];
+const STORED_CODES: [&str; 6] = ["rule_denied", "invalid_row", "rejected", "not_found", "conflict", "unknown_collection"];
 
 /// Why `Database::open` failed.
 #[derive(Debug, thiserror::Error)]
@@ -826,36 +768,17 @@ pub(crate) fn write_storage(error: impl std::fmt::Display) -> WriteError {
     WriteError::Storage(error.to_string())
 }
 
-/// The old path has one time limit for the hook of one row: the record limit.
-fn hook_error(error: HookError) -> WriteError {
-    match error {
-        HookError::Rejected(message) => WriteError::HookRejected(message),
-        HookError::Timeout => WriteError::HookTimeout { limit: Limit::Record },
-    }
-}
-
 fn unknown<'a>(schema: &'a Schema, collection: &CollectionName) -> Result<&'a Collection, WriteError> {
     schema.collections.get(collection).ok_or_else(|| WriteError::UnknownCollection(collection.clone()))
 }
 
-/// A hook is full-trust code, but a panic in it must fail only its batch.
+/// The text of a panic's payload, for the log.
 fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     payload
         .downcast_ref::<&str>()
         .map(ToString::to_string)
         .or_else(|| payload.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "unknown panic".into())
-}
-
-fn run_hook(call: impl FnOnce() -> Result<Row, HookError>) -> Result<Row, WriteError> {
-    match std::panic::catch_unwind(AssertUnwindSafe(call)) {
-        Ok(result) => result.map_err(hook_error),
-        Err(payload) => {
-            let message = panic_message(payload);
-            tracing::error!(panic = %message, "a hook panicked; its batch fails");
-            Err(WriteError::HookPanicked(format!("the hook panicked: {message}")))
-        }
-    }
 }
 
 /// Whether `rule` allows `row` for `user`. A pure rule is evaluated in memory and runs no query. A rule
@@ -1441,12 +1364,11 @@ pub(crate) fn prepare_update(collection: &CollectionName, spec: &Collection, old
     Ok((set, new))
 }
 
-/// The writer's state for the ops of one transaction: its connection, the schema, the old hooks, the capture,
+/// The writer's state for the ops of one transaction: its connection, the schema, the capture,
 /// the hook limits, the batch, and the deadline of `db.transaction` for an explicit transaction.
 pub(crate) struct Writing<'a, 'f> {
     pub(crate) conn: &'a Connection,
     pub(crate) schema: &'a Schema,
-    pub(crate) hooks: &'a mut dyn Hooks,
     pub(crate) feed: &'a Feed<'f>,
     pub(crate) limits: HookLimits,
     pub(crate) batch: Batch,
@@ -1474,7 +1396,6 @@ impl<'t> Tools<'t> {
         self,
         conn: &'a Connection,
         schema: &'a Schema,
-        hooks: &'a mut dyn Hooks,
         feed: &'a Feed<'f>,
         batch: Batch,
         cap: Option<Deadline>,
@@ -1482,7 +1403,7 @@ impl<'t> Tools<'t> {
     where
         't: 'a,
     {
-        Writing { conn, schema, hooks, feed, limits: self.limits, batch, cap, timer: self.timer, fault: self.fault }
+        Writing { conn, schema, feed, limits: self.limits, batch, cap, timer: self.timer, fault: self.fault }
     }
 }
 
@@ -1515,8 +1436,8 @@ fn changed_id(collection: CollectionName) -> WriteError {
 
 /// Applies one op of the batch, for `authority`. The rule steps are the three `authorize_*` functions
 /// (`crate::authority`); the validation steps run for each authority. With a session, the guards (only with
-/// `place.guards_in_tx` and a user) run before the rules, and the `before` hooks run where the old hook runs:
-/// after the rules and the first type check, before the second `normalize`; for a delete, after the rule and
+/// `place.guards_in_tx` and a user) run before the rules, and the `before` hooks run after the rules and the first
+/// type check, before the second `normalize`; for a delete, after the rule and
 /// before the statement. The values that a hook gives back pass the type check, the id check and the relation
 /// check again; the field write rules do not apply to them (spec section 9.2: a hook is full-trust code).
 ///
@@ -1543,7 +1464,6 @@ pub(crate) fn apply(
             check_types(&collection, spec, &row, true)?;
             check_new_id(&collection, &row)?;
             let id = id_text(&row);
-            let row = run_hook(|| w.hooks.before_create(&collection, row))?;
             let mut row = match session.as_deref_mut() {
                 Some(session) => run_before_hooks(w, session, place, &mut deadline, &collection, Operation::Create, row, None)?,
                 None => row,
@@ -1572,7 +1492,6 @@ pub(crate) fn apply(
             // the old version of this row. Then the type check of `set`.
             authorize_update(w.conn, w.schema, &collection, spec, authority, &id, &old, &set, &new)?;
             check_types(&collection, spec, &set, false)?;
-            let new = run_hook(|| w.hooks.before_update(&collection, new, &old))?;
             let mut new = match session.as_deref_mut() {
                 Some(session) => run_before_hooks(w, session, place, &mut deadline, &collection, Operation::Update, new, Some(&old))?,
                 None => new,
@@ -1966,7 +1885,6 @@ pub(crate) fn begin_batch<'c>(conn: &'c mut Connection, key: Option<&Keyed>) -> 
 fn write_batch(
     conn: &mut Connection,
     schema: &Schema,
-    hooks: &mut dyn Hooks,
     feed: &Feed<'_>,
     tools: Tools<'_>,
     run: Run<'_>,
@@ -1978,7 +1896,7 @@ fn write_batch(
         Begun::Open(tx, seq) => (tx, seq),
         Begun::Replayed(applied) => return Ok((applied, Vec::new())),
     };
-    let mut w = tools.writing(&tx, schema, hooks, feed, Batch::new(seq), None);
+    let mut w = tools.writing(&tx, schema, feed, Batch::new(seq), None);
     let place = Place { origin, outer: None, chain: &[], guards_in_tx: false, records: wanted };
     // Each stored record with its collection, so that a batch with no net change can read it again after its rollback.
     let mut records: Vec<(CollectionName, Row)> = Vec::new();
@@ -2208,6 +2126,14 @@ pub(crate) enum WriterCommand {
     Trim {
         span: tracing::Span,
         reply: Sender<Result<TrimReport, WriterError>>,
+    },
+    /// Stores a decided refusal under a write key (a guard's refusal, before any transaction), then answers with what
+    /// the key holds after it: the refusal, or the answer of a write that took the key first.
+    StoreRefusal {
+        keyed: Keyed,
+        error: WriteError,
+        span: tracing::Span,
+        reply: Sender<Result<Written, WriteError>>,
     },
     /// The orderly stop: the writer removes the mark of an open database (`mark_closed`), closes its connection, and
     /// then answers `reply`.
@@ -2509,7 +2435,6 @@ fn writer_loop(
 ) {
     #[cfg(any(test, feature = "test-support"))]
     let Options {
-        hooks,
         on_commit,
         tombstone_retention,
         write_key_retention,
@@ -2522,25 +2447,13 @@ fn writer_loop(
     } = options;
     #[cfg(not(any(test, feature = "test-support")))]
     let (
-        Options {
-            hooks,
-            on_commit,
-            tombstone_retention,
-            write_key_retention,
-            clock,
-            durability: _,
-            wal_ceiling: _,
-            hook_limits,
-            hook_timer,
-        },
+        Options { on_commit, tombstone_retention, write_key_retention, clock, durability: _, wal_ceiling: _, hook_limits, hook_timer },
         request_fault,
     ) = (options, None::<RequestFault>);
     // The answer of an orderly stop; `None` when the loop ends in any other way, which leaves the mark of an open
     // database (spec section 8.10).
     let mut shutdown = None;
     let tools = Tools { limits: hook_limits, timer: &hook_timer, fault: request_fault.as_ref() };
-    // The factory must run here, on this thread.
-    let mut hooks = hooks();
     // The time of the last trim; `None` until the first, so the first write batch trims.
     let mut last_trim: Option<i64> = None;
     let capture = Capture::default();
@@ -2561,7 +2474,7 @@ fn writer_loop(
                 capture.clear();
                 let feed = Feed { capture: &capture, tables: &tables, columns: &columns };
                 let run = Run { authority: &authority, origin: &origin, ops, at: now, key: key.as_ref(), records };
-                let result = write_batch(&mut conn, &schema, hooks.as_mut(), &feed, tools, run, session.as_deref_mut());
+                let result = write_batch(&mut conn, &schema, &feed, tools, run, session.as_deref_mut());
                 // The session ends with its batch, before the answer goes out.
                 drop(session);
                 if let Err(problem) = close_open_transaction(&conn, &origin.request_id) {
@@ -2595,6 +2508,23 @@ fn writer_loop(
                 };
                 let _ = reply.send(answer);
             }
+            WriterCommand::StoreRefusal { keyed, error, span, reply } => {
+                let _entered = span.enter();
+                let now = clock.now_ms();
+                let Keyed { user, key, hash } = &keyed;
+                store_refusal(&mut conn, user, key, hash, now, &error);
+                let answer = match lookup_key(&conn, user, key) {
+                    Ok(Some(stored)) => match replay(stored, hash) {
+                        Ok(Applied::Replayed(seq) | Applied::Committed(seq) | Applied::Unchanged(seq)) => {
+                            Ok(Written { seq, records: Vec::new() })
+                        }
+                        Err(stored) => Err(stored),
+                    },
+                    // Not stored (the failure is logged): the refusal still answers this write.
+                    Ok(None) | Err(_) => Err(error),
+                };
+                let _ = reply.send(answer);
+            }
             WriterCommand::Transaction(command) => {
                 let TransactionCommand { origin, mut session, requests, begun, ended, span } = *command;
                 let _entered = span.enter();
@@ -2603,7 +2533,7 @@ fn writer_loop(
                 capture.clear();
                 let feed = Feed { capture: &capture, tables: &tables, columns: &columns };
                 let open = Open { origin: &origin, session: session.as_mut(), requests, begun, ended, at: now };
-                let end = serve_transaction(&mut conn, &schema, hooks.as_mut(), &feed, tools, open);
+                let end = serve_transaction(&mut conn, &schema, &feed, tools, open);
                 drop(session);
                 if let Err(problem) = close_open_transaction(&conn, &origin.request_id) {
                     tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a transaction; the writer stops");
@@ -4388,7 +4318,7 @@ impl Database {
     ///   the same refusal ([`WriteError::Stored`]). No hook, no rule check and no commit run.
     /// - A key that this user used before with other ops is [`WriteError::KeyReused`].
     /// - A refusal that is a decision about the ops is stored with the key: `rule_denied`,
-    ///   `invalid_row`, `hook_rejected`, `rejected`, `not_found`, `conflict`, `unknown_collection`. `storage`,
+    ///   `invalid_row`, `rejected`, `not_found`, `conflict`, `unknown_collection`. `storage`,
     ///   `server_error`, `hook_timeout` and `server_busy` are not stored, so a retry runs the batch again.
     /// - An empty batch, and a batch whose changes cancel out, makes no commit; it returns the current number,
     ///   and the key is stored with that number (a resend gets it; another payload is `key_reused`).
@@ -4401,6 +4331,60 @@ impl Database {
     pub fn write_keyed(&self, user: &User, key: &WriteKey, ops: Vec<Op>) -> Result<u64, WriteError> {
         let keyed = Keyed { user: user.clone(), key: key.clone(), hash: payload_hash(&ops) };
         self.send_write(Authority::User(user.clone()), plain_origin(Some(user)), ops, Some(keyed), None, false).map(|written| written.seq)
+    }
+
+    /// The stored answer of the write key `key` of `user` for `ops`, read on a reader connection: `None` when the key is
+    /// not stored; else the answer that a repeat gets (the stored number with no records, the stored refusal as
+    /// [`WriteError::Stored`], or [`WriteError::KeyReused`] for other ops). The sync server reads it before the guards
+    /// of a batch, so that a repeat runs no guard (spec section 8.4).
+    ///
+    /// # Errors
+    ///
+    /// The read failed; [`QueryError::Stopped`] when a stop round of the writer stopped it.
+    pub fn stored_answer(&self, user: &User, key: &WriteKey, ops: &[Op]) -> Result<Option<Result<Written, WriteError>>, QueryError> {
+        let hash = payload_hash(ops);
+        let stored = self.with_reader(|conn| {
+            conn.query_row(
+                "SELECT hash, seq, code, message, field, reason FROM _writes WHERE user = ?1 AND key = ?2",
+                [user.id.as_str(), key.as_str()],
+                |r| {
+                    Ok(StoredWrite {
+                        hash: r.get(0)?,
+                        seq: r.get(1)?,
+                        code: r.get(2)?,
+                        message: r.get(3)?,
+                        field: r.get(4)?,
+                        reason: r.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(storage)
+        })?;
+        Ok(stored.map(|stored| match replay(stored, &hash) {
+            Ok(Applied::Replayed(seq) | Applied::Committed(seq) | Applied::Unchanged(seq)) => Ok(Written { seq, records: Vec::new() }),
+            Err(error) => Err(error),
+        }))
+    }
+
+    /// Stores `error`, a refusal of `ops` that was decided before the transaction (a guard's), under the write key `key`
+    /// of `user` with the hash of `ops`, so that the same key gives the same answer with no guard call. Returns the
+    /// answer that the key holds after it: the refusal (as [`WriteError::Stored`]), or the answer of a write with the
+    /// key that came first. A refusal that is not a decision about the ops (`server_error`, `hook_timeout`,
+    /// `server_busy`, `storage`) is not stored, and is the answer as it is.
+    ///
+    /// # Errors
+    ///
+    /// The answer of the key, as above.
+    pub fn store_refusal_for(&self, user: &User, key: &WriteKey, ops: &[Op], error: &WriteError) -> Result<Written, WriteError> {
+        if !error.is_decided() {
+            return Err(error.clone());
+        }
+        let keyed = Keyed { user: user.clone(), key: key.clone(), hash: payload_hash(ops) };
+        let (reply, answer) = mpsc::channel();
+        let command = WriterCommand::StoreRefusal { keyed, error: error.clone(), span: tracing::Span::current(), reply };
+        self.writer.send(command).map_err(|_| WriteError::Storage("the writer thread has stopped".into()))?;
+        answer.recv().map_err(|_| WriteError::Storage("the writer thread stopped during the write".into()))?
     }
 
     /// The schema that the database was opened with.

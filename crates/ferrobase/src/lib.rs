@@ -11,7 +11,6 @@ pub mod data_command;
 pub mod dev_users;
 pub mod fingerprint_command;
 pub mod hermesc;
-mod hooks;
 mod http;
 pub mod memory;
 pub mod migrate;
@@ -20,14 +19,14 @@ pub mod schema_version;
 mod static_files;
 pub mod types_command;
 
-use std::{io::Write, path::Path, sync::Arc, time::Duration};
+use std::{future::Future, io::Write, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, bail};
 use app::App;
 use dev_users::DevUser;
 use ferrobase_build::{BuildOptions, SourceMaps};
-use ferrobase_data::{CollectionName, Database, Durability, Options, User, UserId};
-use ferrobase_js::HookRuntime;
+use ferrobase_data::{Database, Durability, Options, Schema};
+use ferrobase_js::{Bundle, Pool, PoolSettings};
 use ferrobase_migrate::{PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, up};
 use ferrobase_sync::{
     limits::{AllowedOrigin, HubConfig, Limits},
@@ -36,8 +35,6 @@ use ferrobase_sync::{
 pub use schema::load_schema;
 use sha2::Digest;
 use static_files::StaticSite;
-
-const HOOK_TIME_LIMIT: Duration = Duration::from_millis(100);
 
 /// How long the database keeps tombstones and write keys (`--tombstone-retention-days`,
 /// `--write-key-retention-days`).
@@ -170,31 +167,14 @@ pub(crate) fn lock_data_dir(data: &Path) -> anyhow::Result<std::fs::File> {
     }
 }
 
-/// Builds the server bundle and loads it once, so that an import, a throw at load, a wrong export
-/// shape or hooks for a collection that the package's schema does not declare fail here. The writer
-/// thread could not report a bundle that fails to load.
-async fn build_server(app: &App) -> anyhow::Result<String> {
-    // The messages name no path of the machine: the files of the app are named relative to it.
-    let bundle = ferrobase_build::build_server_bundle(&app.dir).await.context("the server code failed to build")?;
-    let runtime = HookRuntime::new(&bundle, HOOK_TIME_LIMIT).context("the server code failed to load")?;
-    let hooked = runtime.hooked_collections().context("the server code failed to load")?;
-    check_hooked_collections(app, &hooked)?;
-    Ok(bundle)
-}
-
-/// Every collection with hooks, by its address `<package>/<collection>`, must be in the schema: a
-/// hook for a collection that does not exist would never run, and a write it was meant to check would pass.
-fn check_hooked_collections(app: &App, hooked: &[String]) -> anyhow::Result<()> {
-    for address in hooked {
-        let known = CollectionName::parse(address).is_ok_and(|name| app.schema.collections.contains_key(&name));
-        if !known {
-            let (package, collection) = address.split_once('/').unwrap_or(("", address));
-            bail!(
-                "packages/{package}/server.ts defines hooks for the collection \"{collection}\", which packages/{package}/schema.ts does not declare"
-            );
-        }
-    }
-    Ok(())
+/// Starts the pool of the server code `bundle` with `settings`, on the blocking pool: each runtime loads the module
+/// and the table is checked against `schema`. A load that fails, two loads that differ, or a registration for a
+/// collection that the schema does not have stop the caller here.
+pub(crate) async fn start_pool(bundle: Bundle, schema: Schema, settings: PoolSettings) -> anyhow::Result<Arc<Pool>> {
+    tokio::task::spawn_blocking(move || Pool::start(bundle, Arc::new(schema), settings))
+        .await
+        .context("the load of the server code did not end")?
+        .context("the server code failed to load")
 }
 
 /// The migrations of core and of each package of the app.
@@ -226,24 +206,14 @@ fn mismatch_message(mismatch: &ShapeMismatch, db_dir: &Path) -> String {
     text
 }
 
-/// The text of the server bundle of a build: the module and its source map. Task 11 of the JS runtime replaces it
-/// with `ferrobase_js::Bundle`.
-pub(crate) struct ServerText {
-    /// The ES module, `server/index.js`.
-    pub(crate) code: String,
-    /// Its source map, `server/index.js.map`.
-    pub(crate) map: String,
-}
-
 /// A build output, verified and loaded: the web files to serve, the build id, and the server bundle.
 pub(crate) struct LoadedBuild {
     /// The files of `files` of the manifest, ready to serve. The server bundle is not among them.
     pub(crate) site: Arc<StaticSite>,
     /// The build id of the manifest.
     pub(crate) build_id: String,
-    /// The server bundle. In this version `serve` loads it and does not run it (the hooks of
-    /// `packages/*/server.ts` run until the pool replaces them).
-    pub(crate) server: ServerText,
+    /// The server bundle (`server/index.js` and its map), which the pool of `serve` runs.
+    pub(crate) server: Bundle,
 }
 
 /// Reads the file `path` of the server bundle in `dir` as text, and checks it against its entry in `files`: the
@@ -271,9 +241,10 @@ async fn load_build(dir: &Path) -> anyhow::Result<LoadedBuild> {
         let refused = || format!("the build in {} cannot be served", dir.display());
         let manifest = ferrobase_build::read_manifest(&dir).with_context(refused)?;
         let site = StaticSite::load(&dir, &manifest).with_context(refused)?;
-        let server = ServerText {
+        let server = Bundle {
             code: read_server_file(&dir, &manifest.server.entry, &manifest.server.files).with_context(refused)?,
-            map: read_server_file(&dir, &manifest.server.map, &manifest.server.files).with_context(refused)?,
+            map: Some(read_server_file(&dir, &manifest.server.map, &manifest.server.files).with_context(refused)?),
+            build_id: manifest.build_id.clone(),
         };
         Ok(LoadedBuild { site: Arc::new(site), build_id: manifest.build_id, server })
     })
@@ -297,11 +268,15 @@ fn read_ledger(conn: &mut rusqlite::Connection) -> rusqlite::Result<Vec<(String,
 /// verified against its `build.json` (see `ferrobase_build::read_manifest`), its web files are served as they
 /// are, its server bundle is read, and the server writes nothing there. The schema still comes from
 /// `app_dir`. Without it, the web app and the server bundle are built into `<data>/build` and loaded from
-/// there. The server bundle is loaded and not run in this version: the hooks of `packages/*/server.ts`,
-/// built from `app_dir` at start, still run.
+/// there. The pool of the server code (`ferrobase_js::Pool`) loads the server bundle before the database opens; a
+/// client batch runs its guards and hooks on it.
 ///
-/// The order at start: take the data-directory lock; evaluate the schemas (core and packages) and
-/// build the server code; build the web app; open the database; run the pending migrations of core
+/// When the engine keeps more runtimes aside than its bound (`ferrobase_js::kept_runtimes_full`, spec section 7.4),
+/// `serve` makes the same orderly stop and returns an error, so that the process ends with a failure status and its
+/// supervisor starts it again.
+///
+/// The order at start: take the data-directory lock; evaluate the schemas (core and packages); build the web app
+/// and the server bundle; load the server bundle into the pool; open the database; run the pending migrations of core
 /// and the packages (one transaction); compare the tables with the schema; add the `dev_users` that
 /// `users` lacks and set the roles they give ([`dev_users`]), and raise the horizon when that added or
 /// changed a row (those writes get no `_seq`); listen. Everything that can fail
@@ -332,9 +307,63 @@ pub async fn serve(
 ) -> anyhow::Result<()> {
     // Before the start opens the database: a signal during the start is an orderly stop too (spec section 8.10).
     let stop = stop_signal().context("cannot catch SIGTERM and SIGINT")?;
+    let serve = Serve { app_dir, data, port, dev_users, source_maps, prebuilt, settings };
+    let ready = |line: &serde_json::Value| -> anyhow::Result<()> {
+        println!("{line}");
+        std::io::stdout().flush()?;
+        Ok(())
+    };
+    serve_until(serve, Ends { stop, kept: ferrobase_js::kept_runtimes_full(), ready: Box::new(ready) }).await
+}
+
+/// What `serve` serves: the arguments of [`serve`].
+pub struct Serve<'a> {
+    /// The app directory.
+    pub app_dir: &'a Path,
+    /// The data directory.
+    pub data: &'a Path,
+    /// The port on 127.0.0.1; 0 for a free one.
+    pub port: u16,
+    /// The dev users to add or change at start.
+    pub dev_users: &'a [DevUser],
+    /// Whether the web build has source maps that are served.
+    pub source_maps: bool,
+    /// A directory of `ferrobase build` to serve in place of a build.
+    pub prebuilt: Option<&'a Path>,
+    /// The settings with a default.
+    pub settings: Settings,
+}
+
+/// The ends of `serve_until`, and what it calls when it is ready.
+pub struct Ends<S, K> {
+    /// The signals (SIGTERM, SIGINT): an orderly stop, and the result `Ok`.
+    pub stop: S,
+    /// The future of the kept runtimes (`ferrobase_js::kept_runtimes_full`): an orderly stop, and an error.
+    pub kept: K,
+    /// Gets the ready line (`{"event":"ready","url":...,"seq":...,"buildId":...}`) when the server listens.
+    pub ready: Ready,
+}
+
+/// What `serve_until` calls with its ready line when the server listens.
+pub type Ready = Box<dyn FnOnce(&serde_json::Value) -> anyhow::Result<()> + Send>;
+
+/// [`serve`] with its ends: the server runs until `ends.stop` (an orderly stop, `Ok`) or `ends.kept` (the same
+/// orderly stop, then an error that names `kept_runtimes_full`) resolves, from the first step of the start on.
+///
+/// # Errors
+///
+/// As [`serve`], and the stop at the kept runtimes.
+pub async fn serve_until<S, K>(serve: Serve<'_>, ends: Ends<S, K>) -> anyhow::Result<()>
+where
+    S: Future<Output = &'static str>,
+    K: Future<Output = ()>,
+{
+    let Serve { app_dir, data, port, dev_users, source_maps, prebuilt, settings } = serve;
+    let Ends { stop, kept, ready } = ends;
     tokio::pin!(stop);
+    tokio::pin!(kept);
     let start = start(app_dir, data, port, dev_users, source_maps, prebuilt, settings);
-    let Started { lock: _lock, database, hub, site, listener, seq, build_id } = tokio::select! {
+    let Started { lock: _lock, database, hub, site, listener, seq, build_id, pool: _pool } = tokio::select! {
         started = start => started?,
         signal = &mut stop => {
             // The start future is dropped here, and with it the database: its drop is the orderly stop of the
@@ -342,32 +371,47 @@ pub async fn serve(
             tracing::info!(event = "stopping", signal, "a signal stops the server during its start");
             return Ok(());
         }
+        () = &mut kept => {
+            // As for a signal: the dropped start future is the orderly stop.
+            tracing::info!(event = "stopping", "the engine kept too many runtimes; the server stops during its start");
+            bail!("kept_runtimes_full: the engine kept more runtimes than its bound; the server stopped in order");
+        }
     };
     let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
     tracing::info!(%url, "listening");
-    let ready = serde_json::json!({"event": "ready", "url": url, "seq": seq, "buildId": build_id});
-    println!("{ready}");
-    std::io::stdout().flush()?;
-    tokio::select! {
-        served = axum::serve(ferrobase_sync::server::listener(listener), http::app_router(hub, site)).into_future() => served?,
-        signal = stop => {
-            // The listener stops with the dropped server. No connection and no call of server code is waited for
-            // (spec section 8.10): the writer ends the command that runs and removes the mark of an open database.
-            tracing::info!(event = "stopping", signal, "a signal stops the server");
-            tokio::task::spawn_blocking(move || database.close())
-                .await
-                .context("the stop of the database did not end")?
-                .context("the database did not close in order")?;
+    ready(&serde_json::json!({"event": "ready", "url": url, "seq": seq, "buildId": build_id}))?;
+    let kept_full = tokio::select! {
+        served = axum::serve(ferrobase_sync::server::listener(listener), http::app_router(hub, site)).into_future() => {
+            served?;
+            return Ok(());
         }
+        signal = stop => {
+            tracing::info!(event = "stopping", signal, "a signal stops the server");
+            false
+        }
+        () = kept => {
+            tracing::info!(event = "stopping", "the engine kept too many runtimes; the server stops");
+            true
+        }
+    };
+    // The listener stops with the dropped server. No connection and no call of server code is waited for (spec
+    // section 8.10): the writer ends the command that runs and removes the mark of an open database.
+    tokio::task::spawn_blocking(move || database.close())
+        .await
+        .context("the stop of the database did not end")?
+        .context("the database did not close in order")?;
+    if kept_full {
+        bail!("kept_runtimes_full: the engine kept more runtimes than its bound; the server stopped in order");
     }
     Ok(())
 }
 
 /// What the start of `serve` made: the lock of the data directory (held until the process ends), the open database,
-/// the hub, the web files and the bound listener.
+/// the hub, the web files, the bound listener and the pool of the server code.
 struct Started {
     lock: std::fs::File,
     database: Arc<Database>,
+    pool: Arc<Pool>,
     hub: Arc<Hub>,
     site: Arc<StaticSite>,
     listener: tokio::net::TcpListener,
@@ -397,7 +441,6 @@ async fn start(
     let app = App::load(app_dir).await?;
     // Before the build: the server code that it bundles imports the field references (spec 6.9).
     let types = prebuilt.is_none().then(|| types_command::write_types_for_serve(&app));
-    let bundle = build_server(&app).await?;
     let migrations = migrations_of(&app)?;
     let (loaded, source) = match (prebuilt_build, prebuilt) {
         (Some(loaded), Some(dir)) => (loaded, format!("prebuilt {}", dir.display())),
@@ -425,8 +468,12 @@ async fn start(
     };
     let LoadedBuild { site, build_id, server } = loaded;
     tracing::info!(%build_id, files = site.len(), %source, "web files ready");
-    // Loaded, not run: the pool of the JS runtime takes it over the hooks of `packages/*/server.ts`.
-    tracing::info!(%build_id, code_bytes = server.code.len(), map_bytes = server.map.len(), "server bundle ready");
+    let code_bytes = server.code.len();
+    // Before the database opens and before a migration runs: a bundle that fails to load stops the start here.
+    let pool = start_pool(server, app.schema.clone(), PoolSettings::default())
+        .await
+        .with_context(|| format!("the server code of {} failed to load", app.dir.display()))?;
+    tracing::info!(%build_id, code_bytes, "server code loaded");
 
     let limits = Limits {
         max_connections: sync.max_connections,
@@ -437,9 +484,7 @@ async fn start(
         ..Limits::default()
     };
     let hub = Hub::with_config(HubConfig { limits, allowed_origins: sync.allowed_origins, write_key_retention: retention.write_keys });
-    let (hooks, load_failure) = hooks::factory(bundle, HOOK_TIME_LIMIT);
     let options = Options {
-        hooks,
         on_commit: hub.on_commit(),
         tombstone_retention: retention.tombstones,
         write_key_retention: retention.write_keys,
@@ -451,15 +496,6 @@ async fn start(
     std::fs::create_dir_all(&db_dir).with_context(|| format!("cannot create {}", db_dir.display()))?;
     let database = Database::open(&db_dir, app.schema.clone(), options)
         .with_context(|| format!("cannot open the database in {}", db_dir.display()))?;
-    // `open` returns before the writer thread runs the hooks factory; the writer answers this empty
-    // batch only after the factory has run, so the failure slot is final after it. An empty batch
-    // checks no rule, so its user has no id and no role.
-    database
-        .write(&User { id: UserId::default(), role: String::new() }, Vec::new())
-        .map_err(|e| anyhow::anyhow!("the database writer is not ready: {e}"))?;
-    if let Some(message) = load_failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
-        bail!("the server code of {} failed to load: {message}", app.dir.display());
-    }
     tracing::info!(db = %db_dir.display(), "database open");
     if hold_start {
         tracing::info!("the start waits for a line on stdin (--test-hold-start)");
@@ -500,10 +536,12 @@ async fn start(
     let seq = database.seq().map_err(|e| anyhow::anyhow!("cannot read the sequence number: {e}"))?;
     let database = Arc::new(database);
     hub.attach(database.clone(), version);
+    pool.attach(database.clone());
+    hub.attach_server_code(pool.clone());
 
     let listener =
         tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
-    Ok(Started { lock, database, hub, site, listener, seq, build_id })
+    Ok(Started { lock, database, pool, hub, site, listener, seq, build_id })
 }
 
 /// The first SIGTERM or SIGINT from the call on, by its name. On a system with no Unix signals: Ctrl-C.

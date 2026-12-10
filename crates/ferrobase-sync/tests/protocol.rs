@@ -1,8 +1,7 @@
 //! The sync protocol over a real WebSocket, against a test server.
 use std::time::Duration;
 
-use ferrobase_data::{Hooks, HooksFactory, NoHooks};
-use ferrobase_sync::test_support::{Client, TestServer, start, start_with_commit_buffer, test_id};
+use ferrobase_sync::test_support::{Client, TestServer, start, start_with_commit_buffer, start_with_pool, test_id};
 use serde_json::{Value, json};
 
 const SCHEMA: &str = r#"{
@@ -40,12 +39,8 @@ const SCHEMA: &str = r#"{
     }
 }"#;
 
-fn no_hooks() -> HooksFactory {
-    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
-}
-
 async fn serve() -> TestServer {
-    start(SCHEMA, no_hooks()).await
+    start(SCHEMA).await
 }
 
 fn insert(id: &str, title: &str, owner: &str, private: bool) -> Value {
@@ -64,7 +59,7 @@ async fn a_message_before_hello_gets_not_ready() {
     client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
     let error = client.next().await;
     assert_eq!((error["t"].as_str(), error["code"].as_str()), (Some("error"), Some("not_ready")), "{error}");
-    client.send(json!({"t": "hello", "protocol": 5, "userId": test_id("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 6, "userId": test_id("alice")})).await;
     assert_eq!(client.next().await["t"], "ready");
 }
 
@@ -179,7 +174,7 @@ async fn bad_messages_get_an_error_and_the_connection_stays_open() {
     assert_eq!((with_user["code"].clone(), with_user["id"].clone()), (json!("invalid_expression"), json!("s2")), "{with_user}");
     client.send(json!({"t": "sub", "id": "s3", "collection": "notes/notes", "where": {"nope": {"_eq": 1}}})).await;
     assert_eq!(client.next().await["code"], "invalid_expression");
-    client.send(json!({"t": "hello", "protocol": 5, "userId": test_id("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 6, "userId": test_id("alice")})).await;
     assert_eq!(client.next().await["code"], "invalid_message");
     assert_eq!(subscribe(&mut client, "s4", Value::Null).await["t"], "snapshot");
 }
@@ -219,10 +214,10 @@ async fn a_write_with_a_bad_row_value_or_a_bad_shape_gets_a_write_result_with_it
 async fn a_frame_with_an_unknown_key_gets_invalid_message_with_its_id() {
     let server = serve().await;
     let mut client = Client::connect_raw(server.port).await;
-    client.send(json!({"t": "hello", "protocol": 5, "userId": test_id("alice"), "token": "x"})).await;
+    client.send(json!({"t": "hello", "protocol": 6, "userId": test_id("alice"), "token": "x"})).await;
     let error = client.next().await;
     assert_eq!((error["t"].as_str(), error["code"].as_str(), error.get("id")), (Some("error"), Some("invalid_message"), None), "{error}");
-    client.send(json!({"t": "hello", "protocol": 5, "userId": test_id("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 6, "userId": test_id("alice")})).await;
     assert_eq!(client.next().await["t"], "ready");
 
     client.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null, "offset": 5})).await;
@@ -257,11 +252,11 @@ async fn a_frame_with_an_unknown_key_gets_invalid_message_with_its_id() {
 
 #[tokio::test]
 async fn an_endless_hook_fails_one_write_and_the_next_one_works() {
-    const BUNDLE: &str =
-        "globalThis.__ferrobaseHooks = { 'notes/notes': { beforeCreate(row) { if (row.title === 'loop') { for (;;) {} } return row } } }";
-    let hooks: HooksFactory =
-        Box::new(|| Box::new(ferrobase_js::HookRuntime::new(BUNDLE, Duration::from_millis(100)).unwrap()) as Box<dyn Hooks>);
-    let server = start(SCHEMA, hooks).await;
+    const BUNDLE: &str = "import { hooks } from 'ferrobase:server'
+hooks.before('notes/notes', 'create', ({ record }) => { if (record.title === 'loop') { for (;;) {} } })
+";
+    let settings = ferrobase_js::PoolSettings { write_runtimes: 1, shared_threads: 1, ..ferrobase_js::PoolSettings::default() };
+    let (server, _pool) = start_with_pool(SCHEMA, BUNDLE, settings).await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     let stuck = alice.write("w1", insert(&test_id("n1"), "loop", &test_id("alice"), false)).await;
     assert_eq!((stuck["ok"].clone(), stuck["error"]["code"].clone()), (json!(false), json!("hook_timeout")), "{stuck}");
@@ -461,7 +456,7 @@ const COMMIT_BUFFER: usize = 4;
 
 #[tokio::test]
 async fn a_connection_that_does_not_read_is_closed_and_the_others_get_every_commit() {
-    let server = start_with_commit_buffer(SCHEMA, no_hooks(), COMMIT_BUFFER).await;
+    let server = start_with_commit_buffer(SCHEMA, COMMIT_BUFFER).await;
     let mut slow = Client::connect(server.port, &test_id("bob")).await;
     assert_eq!(subscribe(&mut slow, "s1", Value::Null).await["t"], "snapshot");
     let mut fast = Client::connect(server.port, &test_id("alice")).await;
@@ -704,7 +699,7 @@ async fn write_ok(client: &mut Client, id: &str, ops: Value) -> u64 {
 
 #[tokio::test]
 async fn a_cascaded_delete_reaches_each_subscriber_of_the_child_for_the_rows_it_could_read() {
-    let server = start(RELATIONS, no_hooks()).await;
+    let server = start(RELATIONS).await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     let mut bob = Client::connect(server.port, &test_id("bob")).await;
     let kid =
@@ -736,7 +731,7 @@ async fn a_cascaded_delete_reaches_each_subscriber_of_the_child_for_the_rows_it_
 
 #[tokio::test]
 async fn a_set_null_child_is_an_update_with_the_raised_version_or_a_delete_where_it_leaves_the_filter() {
-    let server = start(RELATIONS, no_hooks()).await;
+    let server = start(RELATIONS).await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     let mut bob = Client::connect(server.port, &test_id("bob")).await;
     let setup = write_ok(
@@ -774,7 +769,7 @@ async fn a_set_null_child_is_an_update_with_the_raised_version_or_a_delete_where
 
 #[tokio::test]
 async fn a_cascaded_row_that_does_not_convert_is_deleted_for_every_subscriber_of_its_collection() {
-    let server = start(RELATIONS, no_hooks()).await;
+    let server = start(RELATIONS).await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     let mut bob = Client::connect(server.port, &test_id("bob")).await;
     let setup = write_ok(
@@ -805,7 +800,7 @@ async fn a_cascaded_row_that_does_not_convert_is_deleted_for_every_subscriber_of
 }
 
 async fn hello_error(client: &mut Client, user: &str) -> Value {
-    client.send(json!({"t": "hello", "protocol": 5, "userId": user})).await;
+    client.send(json!({"t": "hello", "protocol": 6, "userId": user})).await;
     client.next().await
 }
 
@@ -1037,7 +1032,7 @@ const WITH_EXISTS: &str = r#"{
 
 #[tokio::test]
 async fn a_write_under_a_rule_with_exists_is_checked_and_a_sub_whose_read_rule_has_exists_gets_its_rows() {
-    let server = start(WITH_EXISTS, no_hooks()).await;
+    let server = start(WITH_EXISTS).await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     let joined = alice
         .write("w1", json!([{"op": "insert", "collection": "notes/members", "row": {"id": test_id("m1"), "user": test_id("alice")}}]))
@@ -1084,7 +1079,7 @@ const FIELD_WRITE: &str = r#"{
 
 #[tokio::test]
 async fn a_field_write_rule_denies_a_change_of_its_field_with_rule_denied_that_names_the_field() {
-    let server = start(FIELD_WRITE, no_hooks()).await;
+    let server = start(FIELD_WRITE).await;
     server.add_user_with_role(&test_id("carol"), "admin");
     let mut carol = Client::connect(server.port, &test_id("carol")).await;
     let row = json!({"id": test_id("p1"), "owner": test_id("alice"), "title": "a", "salary": 100});
@@ -1271,20 +1266,20 @@ async fn a_number_that_is_not_finite_in_a_where_fails_the_whole_frame() {
 }
 
 #[tokio::test]
-async fn a_hello_with_protocol_1_to_4_gets_unsupported_protocol() {
+async fn a_hello_with_protocol_1_to_5_gets_unsupported_protocol() {
     let server = serve().await;
-    // Version 4 read a comparison with null as false. Version 5 reads it as unknown. No server serves both.
-    for protocol in [1, 2, 3, 4] {
+    // Version 4 read a comparison with null as false; version 5 had no `field` or `reason` in the error of a write.
+    for protocol in [1, 2, 3, 4, 5] {
         let mut client = Client::connect_raw(server.port).await;
         client.send(json!({"t": "hello", "protocol": protocol, "userId": test_id("alice")})).await;
         let error = client.next().await;
         assert_eq!(error["code"], "unsupported_protocol", "{error}");
-        assert_eq!(error["supported"], json!({"min": 5, "max": 5}), "{error}");
+        assert_eq!(error["supported"], json!({"min": 6, "max": 6}), "{error}");
         // The README quotes this text.
-        assert_eq!(error["message"], format!("this server speaks protocol 5 to 5; the client sent protocol {protocol}"), "{error}");
+        assert_eq!(error["message"], format!("this server speaks protocol 6 to 6; the client sent protocol {protocol}"), "{error}");
     }
-    let (_, ready) = Client::connect_with_protocol(server.port, &test_id("alice"), 5).await;
-    assert_eq!((ready["t"].clone(), ready["protocol"].clone()), (json!("ready"), json!(5)), "{ready}");
+    let (_, ready) = Client::connect_with_protocol(server.port, &test_id("alice"), 6).await;
+    assert_eq!((ready["t"].clone(), ready["protocol"].clone()), (json!("ready"), json!(6)), "{ready}");
 }
 
 #[tokio::test]

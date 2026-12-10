@@ -365,6 +365,14 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::query_keys_delta_expanded", Bound::User),
     ("database::Database::write", Bound::User),
     ("database::Database::write_keyed", Bound::User),
+    (
+        "database::Database::stored_answer",
+        Bound::Unruled("reads `_writes` only (the stored answer of the user's own write key), a table of the server"),
+    ),
+    (
+        "database::Database::store_refusal_for",
+        Bound::Unruled("writes `_writes` only (a refusal under the user's own write key), a table of the server"),
+    ),
     ("database::Database::write_as", Bound::Authority),
     ("database::Database::write_keyed_with", Bound::Authority),
     (

@@ -108,8 +108,8 @@ pub(crate) fn app_name(app: &Path) -> String {
 #[derive(Debug)]
 struct OneEntryPlugin {
     app: PathBuf,
-    /// The app's server code by canonical path (`crate::server_bundle::ServerCode`).
-    server_code: crate::server_bundle::ServerCode,
+    /// The app's server code by canonical path (`crate::server_module::ServerCode`).
+    server_code: crate::server_module::ServerCode,
     /// The app's uniwind setup, when it lists uniwind: its resolver rule and its `config.js` suffix apply.
     uniwind: Option<Uniwind>,
     /// The source of `virtual:one-entry`: One's route table and `createApp`.
@@ -761,7 +761,7 @@ async fn bundle(inputs: &BuildInputs<'_>, shim: bool) -> Result<Result<Bundled, 
     let defines = client_defines(ClientTarget::Web, &app_name(app), public);
     let plugin = Pluginable::new(OneEntryPlugin {
         app: app.to_path_buf(),
-        server_code: crate::server_bundle::ServerCode::load(app)?,
+        server_code: crate::server_module::ServerCode::load(app),
         uniwind: uniwind.cloned(),
         entry_code: route_table_module(&scan.routes),
         assets: assets.clone(),

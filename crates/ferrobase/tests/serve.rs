@@ -208,7 +208,6 @@ fn a_table_of_a_package_that_is_gone_is_named_with_its_package() {
     let app = example_copy();
     let journal = app.path().join("packages/journal");
     copy_dir(&app.path().join("packages/notes"), &journal);
-    std::fs::remove_file(journal.join("server.ts")).unwrap();
     for table in ["notes", "authors"] {
         rename_tables(&journal, &format!("notes_{table}"), &format!("journal_{table}"));
     }
@@ -253,7 +252,7 @@ async fn dev_users_are_added_once_and_a_hello_by_a_user_that_is_not_in_users_is_
     // The create rule needs the owner to be the caller, so a note of a user that is not in `users` cannot
     // be written any more: the hello of that user is refused.
     let mut carol = Client::connect_raw(server.port()).await;
-    carol.send(json!({"t": "hello", "protocol": 5, "userId": test_id("carol")})).await;
+    carol.send(json!({"t": "hello", "protocol": 6, "userId": test_id("carol")})).await;
     assert_eq!(carol.next().await["code"], "unknown_user");
     drop((alice, carol, server));
     // A second start with the same users adds none and keeps the note.
@@ -591,6 +590,59 @@ fn serve_keeps_the_database_id_over_sigterm_and_changes_it_over_a_kill() {
     assert!(!open_mark(data.path()));
 }
 
+/// Spec section 7.4, row A6: when the engine keeps too many runtimes, `serve` makes the orderly stop and ends with a
+/// failure status (the `Err` that `main` turns into exit code 1). The server runs in this process, with a future of the
+/// test in the place of `ferrobase_js::kept_runtimes_full()`, so that the test wakes it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn serve_stops_in_order_with_a_failure_status_when_the_kept_runtimes_are_full() {
+    let app = example_copy();
+    let data = tempfile::tempdir().unwrap();
+    let kept = std::sync::Arc::new(tokio::sync::Notify::new());
+    let (sent, url) = tokio::sync::oneshot::channel::<String>();
+    let (app_dir, data_dir, woken) = (app.path().to_path_buf(), data.path().to_path_buf(), kept.clone());
+    let server = tokio::spawn(async move {
+        let users: Vec<ferrobase::dev_users::DevUser> =
+            ["alice", "bob"].iter().map(|name| ferrobase::dev_users::DevUser::parse(&test_id(name)).unwrap()).collect();
+        let serve = ferrobase::Serve {
+            app_dir: &app_dir,
+            data: &data_dir,
+            port: 0,
+            dev_users: &users,
+            source_maps: false,
+            prebuilt: None,
+            settings: ferrobase::Settings::default(),
+        };
+        let ends = ferrobase::Ends {
+            stop: std::future::pending::<&'static str>(),
+            kept: async move { woken.notified().await },
+            ready: Box::new(move |line: &serde_json::Value| {
+                let _ = sent.send(line["url"].as_str().unwrap_or_default().to_string());
+                Ok(())
+            }),
+        };
+        ferrobase::serve_until(serve, ends).await
+    });
+    let url = tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, url).await.expect("the server is ready").unwrap();
+    let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
+    let mut alice = Client::connect(port, &test_id("alice")).await;
+    let written = alice.write("w1", note("n1", "alice")).await;
+    assert_eq!(written["ok"], true, "{written}");
+    drop(alice);
+    kept.notify_one();
+    let ended = tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, server)
+        .await
+        .expect("serve ended after the kept runtimes were full")
+        .unwrap();
+    let error = ended.expect_err("serve ends with a failure status");
+    assert!(format!("{error:#}").contains("kept_runtimes_full"), "{error:#}");
+    assert!(!open_mark(data.path()), "the stop removed the row `open`");
+    let a = database_id(data.path());
+    assert_eq!(note_seqs(data.path()).len(), 1, "the row is stored");
+    stop_with_sigterm(start_app(app.path(), data.path()));
+    assert_eq!(database_id(data.path()), a, "the next start keeps the id");
+}
+
 #[test]
 fn a_negative_or_text_aggregate_interval_is_a_usage_error() {
     let data = tempfile::tempdir().unwrap();
@@ -638,16 +690,16 @@ async fn the_aggregate_interval_flag_sets_the_time_between_the_queries_of_an_agg
 }
 
 #[test]
-fn serve_reports_a_server_ts_that_throws_at_load() {
+fn serve_reports_server_code_that_throws_at_load() {
     let app = example_copy();
-    std::fs::write(app.path().join("packages/notes/server.ts"), "throw new Error('boom at load')\nexport default {}\n").unwrap();
+    std::fs::write(app.path().join("server/index.ts"), "throw new Error('boom at load')\n").unwrap();
     serve_fails(app.path(), 0, &["boom at load"]);
 }
 
 #[test]
-fn serve_names_a_missing_import_of_a_server_ts() {
+fn serve_names_a_missing_import_of_server_code() {
     let app = example_copy();
-    std::fs::write(app.path().join("packages/notes/server.ts"), "import './no-such-file'\nexport default {}\n").unwrap();
+    std::fs::write(app.path().join("server/index.ts"), "import './no-such-file'\n").unwrap();
     serve_fails(app.path(), 0, &["no-such-file"]);
 }
 
@@ -748,11 +800,11 @@ fn a_schema_import_that_is_not_allowed_stops_serve_and_build_with_the_file_and_t
 fn hooks_for_a_collection_that_the_schema_does_not_declare_stop_serve_and_build() {
     let app = example_copy();
     std::fs::write(
-        app.path().join("packages/notes/server.ts"),
-        "import { defineHooks } from 'ferrobase:server'\nexport default defineHooks({ tasks: { beforeCreate: (row) => row } })\n",
+        app.path().join("server/index.ts"),
+        "import { hooks } from 'ferrobase:server'\nhooks.before('notes/tasks', 'create', () => {})\n",
     )
     .unwrap();
-    serve_and_build_fail(app.path(), &["packages/notes/server.ts", "\"tasks\""]);
+    serve_and_build_fail(app.path(), &["notes/tasks"]);
 }
 
 #[test]
@@ -818,7 +870,9 @@ async fn a_write_through_the_websocket_runs_the_typescript_hook() {
 
     let rejected = alice.write("w2", note("n2", "   ")).await;
     assert_eq!(rejected["ok"], false);
-    assert_eq!(rejected["error"]["code"], "hook_rejected");
+    assert_eq!(rejected["error"]["code"], "rejected");
+    assert_eq!(rejected["error"]["reason"], "title_required");
+    assert_eq!(rejected["error"]["field"], "title");
     assert_eq!(rejected["error"]["message"], "A note needs a title");
 }
 
@@ -828,7 +882,6 @@ async fn a_hook_runs_only_for_the_collection_of_its_own_package() {
     let app = example_copy();
     let journal = app.path().join("packages/journal");
     copy_dir(&app.path().join("packages/notes"), &journal);
-    std::fs::remove_file(journal.join("server.ts")).unwrap();
     for table in ["notes", "authors"] {
         rename_tables(&journal, &format!("notes_{table}"), &format!("journal_{table}"));
     }
@@ -903,19 +956,23 @@ fn build_fails(app: &Path, needles: &[&str]) {
 }
 
 #[test]
-fn build_names_a_missing_import_of_a_server_ts() {
+fn build_names_a_missing_import_of_server_code() {
     let app = example_copy();
-    std::fs::write(app.path().join("packages/notes/server.ts"), "import './no-such-file'\nexport default {}\n").unwrap();
+    std::fs::write(app.path().join("server/index.ts"), "import './no-such-file'\n").unwrap();
     build_fails(app.path(), &["no-such-file"]);
 }
 
 #[test]
-fn build_reports_a_server_ts_that_throws_at_load_or_has_a_wrong_export() {
+fn build_reports_server_code_that_throws_at_load_or_has_a_bad_registration() {
     let app = example_copy();
-    std::fs::write(app.path().join("packages/notes/server.ts"), "throw new Error('boom at load')\nexport default {}\n").unwrap();
+    std::fs::write(app.path().join("server/index.ts"), "throw new Error('boom at load')\n").unwrap();
     build_fails(app.path(), &["boom at load"]);
-    std::fs::write(app.path().join("packages/notes/server.ts"), "export default 42\n").unwrap();
-    build_fails(app.path(), &["defineHooks"]);
+    std::fs::write(
+        app.path().join("server/index.ts"),
+        "import { hooks } from 'ferrobase:server'\nhooks.before('notes/notes', 'frobnicate', () => {})\n",
+    )
+    .unwrap();
+    build_fails(app.path(), &["frobnicate"]);
 }
 
 /// Three broken forms of `app/index.tsx`, with what stderr must name for each.
@@ -1024,7 +1081,7 @@ fn serve_with_source_maps_serves_the_maps_with_the_source_text_of_the_client_mod
 /// The `ready` of a `hello` from alice.
 async fn ready_of_alice(server: &Server) -> serde_json::Value {
     let mut client = Client::connect_raw(server.port()).await;
-    client.send(json!({"t": "hello", "protocol": 5, "userId": test_id("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 6, "userId": test_id("alice")})).await;
     let ready = client.next().await;
     assert_eq!(ready["t"], "ready", "{ready}");
     ready
@@ -1120,7 +1177,7 @@ async fn the_connection_limits_of_the_flags_are_in_force_and_ready_tells_the_fra
     assert_eq!(ready["limits"]["writeKeyRetentionSeconds"], 7 * 24 * 3600);
     let _a2 = Client::connect(port, &test_id("alice")).await;
     let mut a3 = Client::connect_raw(port).await;
-    a3.send(json!({"t": "hello", "protocol": 5, "userId": test_id("alice")})).await;
+    a3.send(json!({"t": "hello", "protocol": 6, "userId": test_id("alice")})).await;
     assert_eq!(a3.next().await["code"], "too_many_connections");
     assert_eq!(a3.read_close().await.map(|(code, _)| code), Some(1013));
     drop(a3);

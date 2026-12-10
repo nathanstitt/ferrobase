@@ -38,9 +38,7 @@ use std::{
     time::Duration,
 };
 
-use ferrobase_data::{
-    AggregateFn, AggregateQuery, CollectionName, Expr, Group, Hooks, HooksFactory, MAX_INT, Measure, NoHooks, Scalar, User,
-};
+use ferrobase_data::{AggregateFn, AggregateQuery, CollectionName, Expr, Group, MAX_INT, Measure, Scalar, User};
 use ferrobase_sync::test_support::{
     Client, Deletes, Held, HeldAggregates, TEST_SCHEMA_VERSION, TestServer, name_of, start_with_aggregate_interval, test_id,
 };
@@ -1069,12 +1067,8 @@ impl Run<'_> {
     }
 }
 
-fn no_hooks() -> HooksFactory {
-    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
-}
-
 async fn run(case: Case, counts: &Counts, defect: Defect) {
-    let server = start_with_aggregate_interval(SCHEMA, no_hooks(), Duration::ZERO).await;
+    let server = start_with_aggregate_interval(SCHEMA, Duration::ZERO).await;
     server.add_users(&[test_id("carol")]);
     let deletes = Deletes::default();
     let mut next = 0;

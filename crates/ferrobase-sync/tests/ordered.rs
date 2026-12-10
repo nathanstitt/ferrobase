@@ -2,7 +2,7 @@
 //! "Limits of queries"). A window is the range of the first order term's value up to a fixed end value,
 //! ties included: after the snapshot, a row that enters the range is an `insert`, a row that leaves it is
 //! a `delete`, a row that changes inside it is an `update`, and the server never sends a fill row.
-use ferrobase_data::{Hooks, HooksFactory, MAX_SNAPSHOT_ROWS, NoHooks, User};
+use ferrobase_data::{MAX_SNAPSHOT_ROWS, User};
 use ferrobase_sync::{
     server::MAX_CONNECTION_ROWS,
     test_support::{Client, TestServer, start, test_id},
@@ -76,12 +76,8 @@ const SCHEMA: &str = r#"{
 const NOTES: &str = "notes/notes";
 const TASKS: &str = "notes/tasks";
 
-fn no_hooks() -> HooksFactory {
-    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
-}
-
 async fn serve() -> TestServer {
-    start(SCHEMA, no_hooks()).await
+    start(SCHEMA).await
 }
 
 fn user(id: &str) -> User {

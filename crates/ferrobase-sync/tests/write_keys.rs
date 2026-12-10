@@ -4,8 +4,13 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use ferrobase_data::{CollectionName, Hooks, HooksFactory, Row, User, Value, database::HookError};
-use ferrobase_sync::test_support::{Client, TestServer, start, test_id};
+use std::time::Instant;
+
+use ferrobase_data::{
+    Busy, CollectionName, HookCall, HookError, HookInput, HookReply, HookSession, HookTable, Op, Operation, Row, ServerCode, TxServer,
+    User, Value, WriteError,
+};
+use ferrobase_sync::test_support::{Client, TestServer, start_with_server_code, test_id};
 use serde_json::{Value as Json, json};
 
 const SCHEMA: &str = r#"{
@@ -29,28 +34,48 @@ const SCHEMA: &str = r#"{
 
 const KEY: &str = "0123456789abcdef0123456789abcdef";
 
-/// Counts its calls; refuses the title "reject".
+/// Scripted server code with no JS: one `before` hook on the creates of `notes/notes` that counts its calls and refuses
+/// the title "reject".
 struct Counting(Arc<AtomicUsize>);
 
-impl Hooks for Counting {
-    fn before_create(&mut self, _collection: &CollectionName, row: Row) -> Result<Row, HookError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        match row.get("title") {
-            Some(Value::Text(title)) if title == "reject" => Err(HookError::Rejected("not this one".into())),
-            _ => Ok(row),
-        }
+/// The session of a batch of `Counting`.
+struct CountingSession {
+    calls: Arc<AtomicUsize>,
+    table: HookTable,
+}
+
+impl ServerCode for Counting {
+    fn session(&self, _ops: &[Op]) -> Result<Option<Box<dyn HookSession>>, Busy> {
+        let mut table = HookTable::default();
+        table.before.insert((CollectionName::parse("notes/notes").unwrap(), Operation::Create), vec![0]);
+        Ok(Some(Box::new(CountingSession { calls: self.0.clone(), table })))
     }
 
-    fn before_update(&mut self, _collection: &CollectionName, new: Row, _old: &Row) -> Result<Row, HookError> {
-        Ok(new)
+    fn guard(&self, _session: &mut dyn HookSession, _user: &User, _ops: &[Op], _old: &[Option<Row>]) -> Result<(), WriteError> {
+        Ok(())
+    }
+}
+
+impl HookSession for CountingSession {
+    fn table(&self) -> &HookTable {
+        &self.table
+    }
+
+    fn call(&mut self, call: HookCall, _tx: &mut dyn TxServer, _deadline: Instant) -> Result<HookReply, HookError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let HookInput::Before { record, .. } = call.input else { return Ok(HookReply::Done) };
+        match record.get("title") {
+            Some(Value::Text(title)) if title == "reject" => {
+                Err(HookError::Rejected { reason: "no".into(), message: "not this one".into(), field: None })
+            }
+            _ => Ok(HookReply::Record(record)),
+        }
     }
 }
 
 async fn serve() -> (TestServer, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
-    let counter = calls.clone();
-    let hooks: HooksFactory = Box::new(move || Box::new(Counting(counter)));
-    (start(SCHEMA, hooks).await, calls)
+    (start_with_server_code(SCHEMA, Arc::new(Counting(calls.clone()))).await, calls)
 }
 
 fn insert(id: &str, title: &str, owner: &str) -> Json {
@@ -146,7 +171,8 @@ async fn a_refused_write_sent_again_gets_the_same_refusal_and_no_hook_runs() {
     let (server, calls) = serve().await;
     let mut alice = Client::connect(server.port, &test_id("alice")).await;
     let first = alice.write_keyed("w1", KEY, insert(&test_id("n1"), "reject", &test_id("alice"))).await;
-    assert_eq!(first["error"]["code"], "hook_rejected", "{first}");
+    assert_eq!(first["error"]["code"], "rejected", "{first}");
+    assert_eq!((first["error"]["reason"].as_str(), first["error"]["message"].as_str()), (Some("no"), Some("not this one")), "{first}");
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let again = alice.write_keyed("w1", KEY, insert(&test_id("n1"), "reject", &test_id("alice"))).await;
     assert_eq!(again["error"], first["error"]);

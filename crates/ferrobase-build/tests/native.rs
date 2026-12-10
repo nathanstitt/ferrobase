@@ -411,14 +411,10 @@ async fn native_bundle_refuses_an_import_inside_a_data_url_module() {
 }
 
 /// The guard of server code in the native bundle, as in the web build: a file under the canonical `<app>/server/`,
-/// `ferrobase:server`, and (until the old hook path goes) a package's `server.ts` are refused with their code.
+/// and `ferrobase:server` are refused with their code.
 #[tokio::test]
 async fn native_bundle_refuses_server_code() {
-    let cases = [
-        ("../server/lib/secret", "server/lib/secret.ts"),
-        ("ferrobase:server", "server/index.ts"),
-        ("../packages/notes/server", "packages/notes/server.ts"),
-    ];
+    let cases = [("../server/lib/secret", "server/lib/secret.ts"), ("ferrobase:server", "server/index.ts")];
     for (import, server_file) in cases {
         let (_work, app) = app();
         let server = app.join(server_file);

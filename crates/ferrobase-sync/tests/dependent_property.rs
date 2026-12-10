@@ -17,7 +17,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use ferrobase_data::{Hooks, HooksFactory, NoHooks, User};
+use ferrobase_data::User;
 use ferrobase_sync::test_support::{Client, Deletes, Held, PROJECTS_SCHEMA, TestServer, name_of, start, test_id};
 use proptest::{
     prelude::*,
@@ -302,10 +302,6 @@ fn without_versions(rows: &BTreeMap<String, Value>) -> BTreeMap<String, Value> {
         .collect()
 }
 
-fn no_hooks() -> HooksFactory {
-    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
-}
-
 /// The users with their roles, in the order of `USERS`.
 fn users(case: &Case) -> Vec<User> {
     USERS
@@ -550,7 +546,7 @@ async fn check(server: &TestServer, connections: &mut [Connection], seq: u64, co
 }
 
 async fn run(case: Case, coverage: &Coverage) {
-    let server = start(&schema(), no_hooks()).await;
+    let server = start(&schema()).await;
     let deletes = Deletes::default();
     load(&server, &case);
     let users = users(&case);

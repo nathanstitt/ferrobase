@@ -49,7 +49,7 @@ async fn evaluate(app: &Path) -> Result<String, String> {
 #[tokio::test]
 async fn the_fixture_schema_bundles_and_evaluates_to_its_compiled_json() {
     let app = app();
-    for file in ["schema.ts", "fields.ts", "server.ts", "clean.ts"] {
+    for file in ["schema.ts", "fields.ts", "clean.ts"] {
         let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture/packages/notes").join(file)).unwrap();
         write(app.path(), &format!("packages/notes/{file}"), &text);
     }

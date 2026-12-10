@@ -303,9 +303,10 @@ fn without_json_a_failure_prints_nothing_on_stdout_and_one_error_line() {
 #[test]
 fn a_server_code_error_has_a_code_and_the_file() {
     let app = example_copy();
-    write(app.path(), "packages/notes/server.ts", "import { x } from './nowhere'\nexport default {}\n");
+    write(app.path(), "server/index.ts", "import { x } from './nowhere'\nexport default x\n");
     let (result, _) = failure(app.path());
-    assert_eq!(result["error"]["code"], "server_bundle_failed", "{result}");
+    assert_eq!(result["error"]["code"], "unresolved_import", "{result}");
+    assert_eq!(result["error"]["file"], "server/index.ts", "{result}");
     assert!(result["error"]["message"].as_str().unwrap().contains("nowhere"), "{result}");
 }
 
@@ -768,10 +769,10 @@ fn error_without_paths(app: &tempfile::TempDir) -> Value {
 #[test]
 fn a_server_file_with_an_unresolved_import_has_no_absolute_path_and_a_place() {
     let app = example_copy();
-    write(app.path(), "packages/notes/server.ts", "import { x } from './nowhere'\nexport default {}\n");
+    write(app.path(), "server/index.ts", "import { x } from './nowhere'\nexport default x\n");
     let error = error_without_paths(&app);
-    assert_eq!(error["code"], "server_bundle_failed", "{error}");
-    assert_eq!(error["file"], "packages/notes/server.ts", "{error}");
+    assert_eq!(error["code"], "unresolved_import", "{error}");
+    assert_eq!(error["file"], "server/index.ts", "{error}");
     assert_eq!((error["line"].as_u64(), error["column"].as_u64()), (Some(1), Some(19)), "{error}");
     assert!(error["message"].as_str().unwrap().contains("./nowhere"), "{error}");
 }
@@ -785,9 +786,9 @@ fn a_broken_schema_has_no_absolute_path() {
 }
 
 #[test]
-fn a_hook_file_that_throws_at_load_has_no_absolute_path() {
+fn server_code_that_throws_at_load_has_no_absolute_path() {
     let app = example_copy();
-    write(app.path(), "packages/notes/server.ts", "throw new Error('boom at load')\nexport default {}\n");
+    write(app.path(), "server/index.ts", "throw new Error('boom at load')\n");
     let error = error_without_paths(&app);
     assert_eq!(error["code"], "server_code_invalid", "{error}");
     assert!(error["message"].as_str().unwrap().contains("boom at load"), "{error}");

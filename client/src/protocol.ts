@@ -11,8 +11,11 @@ import type { Condition } from './wire.ts'
  * `keyed` answer, the `n` of an error that answers a `keys`), puts `expanded` on `delta`, `change` and `keyed`,
  * and removes `cap` and the `path` of `change` (2b spec section 8). Version 5 reads a `where` with three
  * values: a comparison with a field that is null is unknown, and `_is_null` is the only test for null.
+ * Version 6, the additions of part 3a (server code; other parts that take version 6 add their own): the error of a
+ * failed `writeResult` has the optional keys `field` and `reason`; the write codes `rejected` (with `reason`),
+ * `server_error` and `server_busy` are new; the refusal code of the thin slice's hooks is gone.
  */
-export const PROTOCOL_VERSION = 5
+export const PROTOCOL_VERSION = 6
 
 export type Scalar = string | number | boolean | null
 /** The value of a `json` field: any value that JSON can carry. */
@@ -154,6 +157,10 @@ export type ClientMessage =
 export interface ErrorBody {
     code: string
     message: string
+    /** The field at fault, when one field is (`invalid_row`, `rejected`, `conflict` of a unique index on one field). */
+    field?: string
+    /** The app's code of `rejected`. */
+    reason?: string
 }
 
 /** The limits of the server that `ready` tells (spec section 5). */
@@ -246,8 +253,14 @@ export type ServerMessage =
  * `invalid_keys`: the server refuses the field or the values of a key subscription (a value that is not a ULID,
  * an empty `values` in `sub`, more than 10 000 values or 1 MiB of value text, a field that is not allowed).
  * `forbidden`: the user may not read what a `keys` asks for.
- * `server_busy`: the server did not do the request now (for a read: it stopped it to free its WAL). The client sends a
- * `sub`, a `keys` frame or an `agg` again, 5 times at most in a row, and then the app gets the error.
+ * `server_busy`: the server did not do the request now (for a read: it stopped it to free its WAL; for a write: no
+ * runtime of server code was free in time). The client sends a `sub`, a `keys` frame, an `agg` or a `write` again, 5
+ * times at most in a row, and then the app gets the error.
+ * `rejected`: server code refused the write (`reject(code, message, { field })`): `reason` is the app's code, the
+ * message is the app's, and `field` names the field at fault when there is one. The write key keeps the answer.
+ * `server_error`: server code failed (a throw, the memory limit); the message is fixed text. `hook_timeout`: a hook
+ * of the write ran past its limit. The server does not keep either with the write key: the client sends the write
+ * again with its key, as for `server_busy`.
  */
 export type ServerErrorCode =
     | 'invalid_message'
@@ -258,7 +271,8 @@ export type ServerErrorCode =
     | 'invalid_order'
     | 'rule_denied'
     | 'invalid_row'
-    | 'hook_rejected'
+    | 'rejected'
+    | 'server_error'
     | 'hook_timeout'
     | 'not_found'
     | 'conflict'
@@ -297,13 +311,23 @@ export class FerrobaseError extends Error {
      * otherwise.
      */
     readonly limit?: ErrorLimit
+    /** The field at fault of a failed write, when one field is: a form puts the error on that field. */
+    readonly field?: string
+    /** The app's code of a `rejected` write. */
+    readonly reason?: string
 
-    constructor(code: string, message: string, limit?: ErrorLimit) {
+    constructor(code: string, message: string, limit?: ErrorLimit, detail?: { field?: string; reason?: string }) {
         super(message)
         this.name = 'FerrobaseError'
         this.code = code
         if (limit !== undefined) {
             this.limit = limit
+        }
+        if (detail?.field !== undefined) {
+            this.field = detail.field
+        }
+        if (detail?.reason !== undefined) {
+            this.reason = detail.reason
         }
     }
 }
@@ -449,7 +473,16 @@ function parseErrorBody(value: unknown): ErrorBody | null {
     if (!isObj(value) || typeof value.code !== 'string' || typeof value.message !== 'string') {
         return null
     }
-    return { code: value.code, message: value.message }
+    const { field, reason } = value
+    if ((field !== undefined && typeof field !== 'string') || (reason !== undefined && typeof reason !== 'string')) {
+        return null
+    }
+    return {
+        code: value.code,
+        message: value.message,
+        ...(field === undefined ? {} : { field }),
+        ...(reason === undefined ? {} : { reason }),
+    }
 }
 
 /** Checks the shape of one server frame. Returns null for a frame that is not valid. */

@@ -2,7 +2,7 @@
 //! only a few queries at a time, and every one is answered.
 use std::time::Duration;
 
-use ferrobase_data::{Hooks, HooksFactory, NoHooks, User};
+use ferrobase_data::User;
 use ferrobase_sync::{
     limits::{HubConfig, Limits},
     server::{CLOSE_TRY_AGAIN, SUB_QUERY_PERMITS},
@@ -57,10 +57,6 @@ async fn write_range(server: &TestServer, from: usize, to: usize) -> u64 {
     .unwrap()
 }
 
-fn no_hooks() -> HooksFactory {
-    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
-}
-
 #[test]
 fn the_default_is_8() {
     assert_eq!(SUB_QUERY_PERMITS, 8);
@@ -72,7 +68,7 @@ fn the_default_is_8() {
 async fn no_more_subscription_queries_run_than_the_limit_and_all_are_answered() {
     const LIMIT: usize = 2;
     const CLIENTS: usize = 6;
-    let server = start_with_sub_queries(PROJECTS_SCHEMA, no_hooks(), LIMIT).await;
+    let server = start_with_sub_queries(PROJECTS_SCHEMA, LIMIT).await;
     let mut clients = Vec::new();
     for _ in 0..CLIENTS {
         clients.push(Client::connect(server.port, &test_id("alice")).await);
@@ -107,7 +103,7 @@ async fn no_more_subscription_queries_run_than_the_limit_and_all_are_answered() 
 async fn a_connection_that_waits_for_a_permit_takes_its_commits_and_its_other_subscription_misses_none() {
     const COMMITS: usize = 5000;
     let config = HubConfig { limits: Limits { sub_queries: 1, ..Limits::default() }, ..HubConfig::default() };
-    let server = start_with_config(NOTES_SCHEMA, no_hooks(), config).await;
+    let server = start_with_config(NOTES_SCHEMA, config).await;
     let mut client = Client::connect(server.port, &test_id("alice")).await;
     let mut held = Held::default();
     client.send(json!({"t": "sub", "id": "a", "collection": "notes/notes", "where": null})).await;
@@ -142,7 +138,7 @@ async fn a_connection_that_waits_for_a_permit_takes_its_commits_and_its_other_su
 async fn a_waiting_connection_whose_queue_passes_its_bound_is_closed_with_fell_behind() {
     const BUFFER: usize = 2;
     let config = HubConfig { limits: Limits { sub_queries: 1, commit_buffer: BUFFER, ..Limits::default() }, ..HubConfig::default() };
-    let server = start_with_config(NOTES_SCHEMA, no_hooks(), config).await;
+    let server = start_with_config(NOTES_SCHEMA, config).await;
     let mut client = Client::connect(server.port, &test_id("alice")).await;
     let _permits = server.hub.hold_sub_permits().await;
     client.send(json!({"t": "sub", "id": "b", "collection": "notes/notes", "where": null})).await;
@@ -163,7 +159,7 @@ async fn a_waiting_connection_whose_queue_passes_its_bound_is_closed_with_fell_b
 #[tokio::test]
 async fn during_a_permit_wait_a_ping_gets_its_pong_and_other_frames_are_handled_in_order_after_the_answer() {
     let config = HubConfig { limits: Limits { sub_queries: 1, ..Limits::default() }, ..HubConfig::default() };
-    let server = start_with_config(NOTES_SCHEMA, no_hooks(), config).await;
+    let server = start_with_config(NOTES_SCHEMA, config).await;
     let mut client = Client::connect(server.port, &test_id("alice")).await;
     client.send(json!({"t": "sub", "id": "a", "collection": "notes/notes", "where": null})).await;
     assert_eq!(client.next().await["t"], "snapshot");
@@ -203,7 +199,7 @@ async fn a_client_with_the_keepalive_rule_of_the_client_stays_through_a_long_per
     const PING_AFTER: Duration = Duration::from_millis(150);
     const PONG_TIMEOUT: Duration = Duration::from_millis(100);
     let config = HubConfig { limits: Limits { sub_queries: 1, ..Limits::default() }, ..HubConfig::default() };
-    let server = start_with_config(NOTES_SCHEMA, no_hooks(), config).await;
+    let server = start_with_config(NOTES_SCHEMA, config).await;
     let mut client = Client::connect(server.port, &test_id("alice")).await;
     let permits = server.hub.hold_sub_permits().await;
     client.send(json!({"t": "sub", "id": "b", "collection": "notes/notes", "where": null})).await;
@@ -230,7 +226,7 @@ async fn a_client_with_the_keepalive_rule_of_the_client_stays_through_a_long_per
 #[tokio::test]
 async fn a_binary_frame_during_a_permit_wait_is_refused_in_its_order() {
     let config = HubConfig { limits: Limits { sub_queries: 1, ..Limits::default() }, ..HubConfig::default() };
-    let server = start_with_config(NOTES_SCHEMA, no_hooks(), config).await;
+    let server = start_with_config(NOTES_SCHEMA, config).await;
     let mut client = Client::connect(server.port, &test_id("alice")).await;
     let permits = server.hub.hold_sub_permits().await;
     client.send(json!({"t": "sub", "id": "b", "collection": "notes/notes", "where": null})).await;
@@ -261,7 +257,7 @@ async fn a_binary_frame_during_a_permit_wait_is_refused_in_its_order() {
 #[tokio::test]
 async fn keys_item7_a_frame_behind_a_waiting_sub_is_queued_and_handled_after_that_sub_in_arrival_order() {
     let config = HubConfig { limits: Limits { sub_queries: 1, ..Limits::default() }, ..HubConfig::default() };
-    let server = start_with_config(NOTES_SCHEMA, no_hooks(), config).await;
+    let server = start_with_config(NOTES_SCHEMA, config).await;
     let mut client = Client::connect(server.port, &test_id("alice")).await;
     let permits = server.hub.hold_sub_permits().await;
     client.send(json!({"t": "sub", "id": "b", "collection": "notes/notes", "where": null})).await;

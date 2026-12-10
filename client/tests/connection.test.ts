@@ -76,7 +76,7 @@ describe('connection', () => {
         const alice = open('alice')
         const result = alice.write([{ op: 'insert', collection: 'notes/notes', row: note('n1', 'alice', { title: '   ' }) }])
         await expect(result).rejects.toSatisfy(
-            (error: unknown) => error instanceof FerrobaseError && error.code === 'hook_rejected' && error.message === 'A note needs a title'
+            (error: unknown) => error instanceof FerrobaseError && error.code === 'rejected' && error.message === 'A note needs a title' && error.field === 'title'
         )
     })
 

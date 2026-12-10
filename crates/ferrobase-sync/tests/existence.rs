@@ -2,7 +2,7 @@
 //! that the client's user cannot read gets the `writeResult` of a row that does not exist (`not_found`), the same
 //! stored answer of its write key, and no commit. A row that the user can read and may not write stays
 //! `rule_denied`.
-use ferrobase_data::{Authority, CollectionName, Hooks, HooksFactory, NoHooks, Op, Row, Value};
+use ferrobase_data::{Authority, CollectionName, Op, Row, Value};
 use ferrobase_sync::test_support::{Client, TestServer, start, test_id};
 use serde_json::{Value as Json, json};
 
@@ -35,8 +35,7 @@ fn notes() -> CollectionName {
 /// alice owns each note. bob cannot read `secret` (he is its editor, so the update and delete rules alone let
 /// him write it) nor `private`; he can read `public`, whose rules refuse him.
 async fn serve() -> TestServer {
-    let hooks: HooksFactory = Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>);
-    let server = start(SCHEMA, hooks).await;
+    let server = start(SCHEMA).await;
     let note = |id: &str, editor: Option<&str>, shared: bool| {
         let mut row: Row = [
             ("id".to_string(), Value::Text(test_id(id))),

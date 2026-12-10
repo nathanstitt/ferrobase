@@ -3,7 +3,7 @@
 //! the errors. Each frame is asserted whole.
 use std::time::Duration;
 
-use ferrobase_data::{Hooks, HooksFactory, MAX_SNAPSHOT_ROWS, NoHooks, QueryError, User};
+use ferrobase_data::{MAX_SNAPSHOT_ROWS, QueryError, User};
 use ferrobase_sync::{
     limits::{HubConfig, Limits},
     protocol::{ClientMessage, ServerMessage},
@@ -72,16 +72,12 @@ const SCHEMA: &str = r#"{
 const ITEMS: &str = "notes/items";
 const TASKS: &str = "notes/tasks";
 
-fn no_hooks() -> HooksFactory {
-    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
-}
-
 async fn serve() -> TestServer {
-    start(SCHEMA, no_hooks()).await
+    start(SCHEMA).await
 }
 
 async fn serve_with(limits: Limits) -> TestServer {
-    start_with_config(SCHEMA, no_hooks(), HubConfig { limits, ..HubConfig::default() }).await
+    start_with_config(SCHEMA, HubConfig { limits, ..HubConfig::default() }).await
 }
 
 fn id(name: &str) -> String {

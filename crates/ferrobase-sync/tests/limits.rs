@@ -2,7 +2,7 @@
 //! a frame, the connections, the rate of messages, the idle time, the slow client and the origins.
 use std::time::{Duration, Instant};
 
-use ferrobase_data::{Hooks, HooksFactory, NoHooks, UserId};
+use ferrobase_data::UserId;
 use ferrobase_sync::{
     limits::{AllowedOrigin, HubConfig, Limits, OriginError, PRE_HELLO_TIMEOUT},
     protocol::MAX_ID_BYTES,
@@ -22,16 +22,12 @@ const SCHEMA: &str = r#"{
     }
 }"#;
 
-fn no_hooks() -> HooksFactory {
-    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
-}
-
 fn config(limits: Limits) -> HubConfig {
     HubConfig { limits, ..HubConfig::default() }
 }
 
 async fn serve(limits: Limits) -> TestServer {
-    start_with_config(SCHEMA, no_hooks(), config(limits)).await
+    start_with_config(SCHEMA, config(limits)).await
 }
 
 /// A `sub` of a collection that does not exist: the cheapest message that gets an answer.
@@ -116,7 +112,7 @@ fn an_origin_matches_on_scheme_host_and_port_exactly() {
 #[tokio::test]
 async fn a_configured_origin_is_let_in_and_a_look_alike_is_not() {
     let config = HubConfig { allowed_origins: vec![AllowedOrigin::parse("https://app.example.com").unwrap()], ..HubConfig::default() };
-    let server = start_with_config(SCHEMA, no_hooks(), config).await;
+    let server = start_with_config(SCHEMA, config).await;
     let status = |origin: Option<&str>| {
         let origin = origin.map(str::to_string);
         async move { Client::try_connect_raw(server.port, origin.as_deref()).await.map(|_| ()) }
@@ -138,7 +134,7 @@ async fn a_configured_origin_is_let_in_and_a_look_alike_is_not() {
 async fn ready_tells_the_limits_of_the_server() {
     let limits = Limits { max_frame_bytes: 4096, rate_per_second: 7, rate_burst: 30, ..Limits::default() };
     let config = HubConfig { limits, write_key_retention: Duration::from_secs(2 * 24 * 3600), ..HubConfig::default() };
-    let server = start_with_config(SCHEMA, no_hooks(), config).await;
+    let server = start_with_config(SCHEMA, config).await;
     let (_client, ready) = Client::connect_resuming(server.port, &test_id("alice"), None).await;
     assert_eq!(
         ready["limits"],
@@ -224,7 +220,7 @@ async fn the_connection_of_a_user_over_the_limit_gets_an_error_and_1013_and_anot
     let alice_id = UserId::from(test_id("alice"));
     assert_eq!(server.hub.user_connections(&alice_id), 3);
     let mut fourth = Client::connect_raw(server.port).await;
-    fourth.send(json!({"t": "hello", "protocol": 5, "userId": test_id("alice")})).await;
+    fourth.send(json!({"t": "hello", "protocol": 6, "userId": test_id("alice")})).await;
     let refusal = fourth.next().await;
     assert_eq!((refusal["t"].as_str(), refusal["code"].as_str()), (Some("error"), Some("too_many_connections")), "{refusal}");
     assert_eq!(fourth.read_close().await.map(|(code, _)| code), Some(CLOSE_TRY_AGAIN));
@@ -402,7 +398,7 @@ async fn an_unknown_user_gets_the_error_and_then_close_4002_at_once() {
     // The pre-hello time and the idle time are long: the close comes from the refusal.
     let server = serve(Limits::default()).await;
     let mut refused = Client::connect_raw(server.port).await;
-    refused.send(json!({"t": "hello", "protocol": 5, "userId": test_id("nobody")})).await;
+    refused.send(json!({"t": "hello", "protocol": 6, "userId": test_id("nobody")})).await;
     assert_eq!(refused.next().await["code"], "unknown_user");
     assert_eq!(refused.read_close().await, Some((CLOSE_UNKNOWN_USER, "unknown_user".to_string())));
     until("the socket is gone", || server.hub.open_sockets() == 0).await;
@@ -421,7 +417,7 @@ async fn before_hello_every_message_takes_a_token_also_ping_and_unsub() {
     }
     client.send(json!({"t": "ping"})).await;
     client.send(json!({"t": "unsub", "id": "s3"})).await;
-    client.send(json!({"t": "hello", "protocol": 5, "userId": test_id("alice")})).await;
+    client.send(json!({"t": "hello", "protocol": 6, "userId": test_id("alice")})).await;
     for _ in 0..3 {
         assert_eq!(client.next().await["code"], "rate_limited");
     }
@@ -477,7 +473,7 @@ async fn a_rate_limited_frame_with_a_long_id_is_not_echoed() {
 #[tokio::test]
 async fn a_client_that_falls_behind_is_closed_with_1013_and_its_queue_is_bounded() {
     const BUFFER: usize = 2;
-    let server = start_with_config(SCHEMA, no_hooks(), config(Limits { commit_buffer: BUFFER, sub_queries: 1, ..Limits::default() })).await;
+    let server = start_with_config(SCHEMA, config(Limits { commit_buffer: BUFFER, sub_queries: 1, ..Limits::default() })).await;
     let mut slow = Client::connect(server.port, &test_id("alice")).await;
     // The task of this connection waits for a permit of the queries of `sub`, so it takes no commit.
     let held = server.hub.hold_sub_permits().await;

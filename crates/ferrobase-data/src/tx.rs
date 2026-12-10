@@ -17,8 +17,8 @@ use crate::{
     authority::{Authority, check_on},
     capture::has_net_change,
     database::{
-        Batch, Begun, Database, Deadline, Feed, Hooks, Op, Place, QueryError, Tools, WriteError, WriterCommand, Writing, apply,
-        begin_batch, finish_batch, log_slow, run_before_commit, transaction_gone, write_storage,
+        Batch, Begun, Database, Deadline, Feed, Op, Place, QueryError, Tools, WriteError, WriterCommand, Writing, apply, begin_batch,
+        finish_batch, log_slow, run_before_commit, transaction_gone, write_storage,
     },
     names::CollectionName,
     raw_sql::{RawFailure, SqlValue, raw_on_writer},
@@ -321,7 +321,6 @@ fn roll_back(tx: rusqlite::Transaction<'_>, origin: &Origin) {
 pub(crate) fn serve_transaction(
     conn: &mut Connection,
     schema: &crate::schema::Schema,
-    hooks: &mut dyn Hooks,
     feed: &Feed<'_>,
     tools: Tools<'_>,
     open: Open<'_>,
@@ -347,7 +346,7 @@ pub(crate) fn serve_transaction(
         roll_back(tx, origin);
         return Ended::RolledBack;
     }
-    let mut w: Writing<'_, '_> = tools.writing(&tx, schema, hooks, feed, Batch::new(seq), Some(end));
+    let mut w: Writing<'_, '_> = tools.writing(&tx, schema, feed, Batch::new(seq), Some(end));
     let stop = loop {
         if let Some(fatal) = &w.batch.fatal {
             let _ = ended.set(fatal.code());
@@ -518,9 +517,9 @@ mod tests {
     /// A wait for an event that does not come within this time is a hang: the test fails.
     const HANG_GUARD: Duration = Duration::from_secs(60);
 
-    struct NoHooks(HookTable);
+    struct EmptySession(HookTable);
 
-    impl HookSession for NoHooks {
+    impl HookSession for EmptySession {
         fn table(&self) -> &HookTable {
             &self.0
         }
@@ -571,7 +570,7 @@ mod tests {
     }
 
     fn begin(db: &Database) -> TxHandle {
-        db.transaction(origin(), Box::new(NoHooks(HookTable::default()))).unwrap()
+        db.transaction(origin(), Box::new(EmptySession(HookTable::default()))).unwrap()
     }
 
     fn queued(db: &Database, id: &str) -> Receiver<Result<Written, WriteError>> {

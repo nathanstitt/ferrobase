@@ -5,7 +5,7 @@ use rolldown_error::BatchedBuildDiagnostic;
 
 use crate::diagnostic::Diagnostic;
 
-/// Why `build_web`, `build_server_bundle` or `build_schema_bundle` failed.
+/// Why `build_web`, `build_server_module` or `build_schema_bundle` failed.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum BuildError {

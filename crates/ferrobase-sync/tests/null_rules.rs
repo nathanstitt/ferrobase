@@ -4,13 +4,9 @@
 //! live aggregate, the change feed and the delta.
 use std::time::Duration;
 
-use ferrobase_data::{Hooks, HooksFactory, NoHooks, QueryError, User, WriteError};
+use ferrobase_data::{QueryError, User, WriteError};
 use ferrobase_sync::test_support::{Client, TestServer, start, start_with_aggregate_interval, test_id};
 use serde_json::{Value, json};
-
-fn no_hooks() -> HooksFactory {
-    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
-}
 
 fn alice() -> User {
     User { id: test_id("alice").into(), role: "member".into() }
@@ -44,7 +40,7 @@ async fn serve_update(rule: &str) -> TestServer {
 }
 
 async fn serve_schema(schema: &str) -> TestServer {
-    let server = start(schema, no_hooks()).await;
+    let server = start(schema).await;
     server.write_as(&alice(), json!([{"op": "insert", "collection": "notes/things", "row": {"id": test_id("t1")}}])).unwrap();
     server
 }
@@ -167,7 +163,7 @@ const TASKS: &str = r#"{
 
 #[tokio::test]
 async fn a_rule_with_exists_and_an_unknown_part_denies_a_new_row_with_rule_denied() {
-    let server = start(TASKS, no_hooks()).await;
+    let server = start(TASKS).await;
     server.write_as(&alice(), insert("members", json!({"id": test_id("m1"), "project": "p1", "user": test_id("alice")}))).unwrap();
     let mut client = Client::connect(server.port, &test_id("alice")).await;
     let unknown = client.write("w1", insert("tasks", json!({"id": test_id("k1"), "project": "p1"}))).await;
@@ -194,7 +190,7 @@ const DOCS: &str = r#"{
 
 #[tokio::test]
 async fn a_field_write_rule_on_a_null_field_denies_a_change_of_the_field() {
-    let server = start(DOCS, no_hooks()).await;
+    let server = start(DOCS).await;
     server.write_as(&alice(), insert("docs", json!({"id": test_id("d1")}))).unwrap();
     let mut client = Client::connect(server.port, &test_id("alice")).await;
     let message = denied(&client.write("w1", update("docs", &test_id("d1"), json!({"title": "a"}))).await);
@@ -223,7 +219,7 @@ const STAFF: &str = r#"{
 
 /// A server with the staff rows `s1` (alice, salary 10) and `s2` (bob, salary 100).
 async fn serve_staff() -> TestServer {
-    let server = start(STAFF, no_hooks()).await;
+    let server = start(STAFF).await;
     let person = |id: &str, owner: &str, salary: i64| json!({"op": "insert", "collection": "notes/staff", "row": {"id": test_id(id), "name": id, "owner": test_id(owner), "salary": salary}});
     server.write_as(&alice(), json!([person("s1", "alice", 10), person("s2", "bob", 100)])).unwrap();
     server
@@ -280,7 +276,7 @@ const PAPERS: &str = r#"{
 /// comes, and no hidden value is sent.
 #[tokio::test]
 async fn is_null_on_a_field_hidden_by_an_unknown_rule_matches_only_rows_of_the_read_rule() {
-    let server = start(PAPERS, no_hooks()).await;
+    let server = start(PAPERS).await;
     let paper = |id: &str, team: &str, owner: Value, secret: &str| json!({"op": "insert", "collection": "notes/papers", "row": {"id": test_id(id), "team": team, "owner": owner, "secret": secret}});
     server
         .write_as(
@@ -326,7 +322,7 @@ const BOOKINGS: &str = r#"{
 
 #[tokio::test]
 async fn a_second_booking_with_a_null_hour_is_denied() {
-    let server = start(BOOKINGS, no_hooks()).await;
+    let server = start(BOOKINGS).await;
     server.write_as(&alice(), insert("bookings", json!({"id": test_id("b1"), "room": "A"}))).unwrap();
     let mut client = Client::connect(server.port, &test_id("alice")).await;
     denied(&client.write("w1", insert("bookings", json!({"id": test_id("b2"), "room": "A"}))).await);
@@ -362,7 +358,7 @@ const ITEMS: &str = r#"{
 
 #[tokio::test]
 async fn a_live_aggregate_counts_by_the_three_valued_filter() {
-    let server = start_with_aggregate_interval(ITEMS, no_hooks(), Duration::ZERO).await;
+    let server = start_with_aggregate_interval(ITEMS, Duration::ZERO).await;
     let item = |id: &str, f: Value| json!({"op": "insert", "collection": "notes/items", "row": {"id": test_id(id), "f": f}});
     server
         .write_as(
@@ -432,14 +428,14 @@ async fn leaves_and_comes_back(server: &TestServer, collection: &str, id: &str) 
 
 #[tokio::test]
 async fn a_row_whose_field_becomes_null_leaves_a_live_subscription_and_comes_back() {
-    let server = start(ITEMS, no_hooks()).await;
+    let server = start(ITEMS).await;
     server.write_as(&alice(), insert("items", json!({"id": test_id("i1"), "f": "y"}))).unwrap();
     leaves_and_comes_back(&server, "items", &test_id("i1")).await;
 }
 
 #[tokio::test]
 async fn a_delta_after_a_reconnect_puts_a_row_whose_filter_became_unknown_in_deletes() {
-    let server = start(ITEMS, no_hooks()).await;
+    let server = start(ITEMS).await;
     server.write_as(&alice(), insert("items", json!({"id": test_id("i1"), "f": "y"}))).unwrap();
     let (first, ready) = Client::connect_resuming(server.port, &test_id("alice"), None).await;
     let session = ready["session"].as_str().expect("a session").to_string();
@@ -462,7 +458,7 @@ async fn a_delta_after_a_reconnect_puts_a_row_whose_filter_became_unknown_in_del
 /// C1 on a collection whose read rule has `_exists`: the path through the dependent rows.
 #[tokio::test]
 async fn the_same_for_a_dependent_collection() {
-    let server = start(ITEMS, no_hooks()).await;
+    let server = start(ITEMS).await;
     server.write_as(&alice(), insert("members", json!({"id": test_id("m1"), "project": "p1", "user": test_id("alice")}))).unwrap();
     server.write_as(&alice(), insert("deps", json!({"id": test_id("d1"), "project": "p1", "f": "y"}))).unwrap();
     leaves_and_comes_back(&server, "deps", &test_id("d1")).await;
@@ -490,7 +486,7 @@ const NOT_MINE_IN_A_TEAM: &str =
 
 /// The stored row is allowed (owner `bob`), and the new row is unknown (owner null): the update is denied.
 async fn update_to_unknown_is_denied(rule: &str) {
-    let server = start(&owned(rule, "{}"), no_hooks()).await;
+    let server = start(&owned(rule, "{}")).await;
     let thing = |id: &str| json!({"id": test_id(id), "owner": test_id("bob"), "team": "a"});
     server.write_as(&alice(), insert("things", thing("t1"))).unwrap();
     server.write_as(&alice(), insert("things", thing("t2"))).unwrap();
@@ -513,7 +509,7 @@ async fn an_update_whose_new_row_makes_a_rule_with_exists_unknown_is_denied() {
 /// A delete is judged on the stored row: unknown (owner null) is denied, and true (owner `bob`) is allowed.
 #[tokio::test]
 async fn a_delete_whose_rule_is_unknown_for_the_stored_row_is_denied() {
-    let server = start(&owned("{}", NOT_MINE), no_hooks()).await;
+    let server = start(&owned("{}", NOT_MINE)).await;
     server.write_as(&alice(), insert("things", json!({"id": test_id("t1")}))).unwrap();
     server.write_as(&alice(), insert("things", json!({"id": test_id("t2"), "owner": test_id("bob")}))).unwrap();
     let mut client = Client::connect(server.port, &test_id("alice")).await;
@@ -529,7 +525,7 @@ fn read_not_mine() -> String {
 /// A row leaves a live subscription with no filter when its read rule goes from true to unknown.
 #[tokio::test]
 async fn a_row_whose_read_rule_becomes_unknown_leaves_a_live_subscription() {
-    let server = start(&read_not_mine(), no_hooks()).await;
+    let server = start(&read_not_mine()).await;
     let id = test_id("t1");
     server.write_as(&alice(), insert("things", json!({"id": id, "owner": test_id("bob")}))).unwrap();
     let mut client = Client::connect(server.port, &test_id("alice")).await;
@@ -543,7 +539,7 @@ async fn a_row_whose_read_rule_becomes_unknown_leaves_a_live_subscription() {
 /// The same after a resume: the delta puts the row whose read rule became unknown in `deletes`.
 #[tokio::test]
 async fn a_delta_puts_a_row_whose_read_rule_became_unknown_in_deletes() {
-    let server = start(&read_not_mine(), no_hooks()).await;
+    let server = start(&read_not_mine()).await;
     let id = test_id("t1");
     server.write_as(&alice(), insert("things", json!({"id": id, "owner": test_id("bob")}))).unwrap();
     let (first, ready) = Client::connect_resuming(server.port, &test_id("alice"), None).await;
@@ -568,7 +564,7 @@ async fn a_delta_puts_a_row_whose_read_rule_became_unknown_in_deletes() {
 /// is grouped by `f`, so that a row that stays counted by mistake makes a group of its own: the change then shows it.
 #[tokio::test]
 async fn a_row_whose_condition_becomes_unknown_leaves_a_live_count() {
-    let server = start_with_aggregate_interval(ITEMS, no_hooks(), Duration::ZERO).await;
+    let server = start_with_aggregate_interval(ITEMS, Duration::ZERO).await;
     let item = |id: &str, f: &str| json!({"op": "insert", "collection": "notes/items", "row": {"id": test_id(id), "f": f}});
     server.write_as(&alice(), json!([item("i1", "x"), item("i2", "y"), item("i3", "y")])).unwrap();
     let mut counter = Client::connect(server.port, &test_id("alice")).await;

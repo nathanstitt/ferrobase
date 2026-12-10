@@ -1,0 +1,423 @@
+//! A client batch runs its guards and hooks on the pool of server code (docs/specs/2026-12-06-js-runtime-3-design.md,
+//! sections 8.4, 8.9, 9.1 and 14.2; Task 14), through real client frames.
+//!
+//! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. A test waits on a frame,
+//! on a gate of the pool, on a request that the pool recorded, or on `Pool::wait_for_counts`. A check that passes because
+//! a step did not run is a failed check: each test also proves that the step ran.
+#[path = "../../ferrobase-data/tests/support/events.rs"]
+#[allow(dead_code, reason = "this binary uses a part of the log capture of the data core")]
+mod events;
+
+use std::{path::Path, sync::Arc, time::Duration};
+
+use ferrobase_data::User;
+use ferrobase_js::{Pool, PoolCounts, PoolSettings};
+use ferrobase_sync::test_support::{Client, TestServer, fresh_key, start, start_with_pool, test_id};
+use serde_json::{Value, json};
+
+const SCHEMA: &str = r#"{
+    "formatVersion": 4,
+    "collections": {
+        "notes": {
+            "fields": {
+                "title": { "type": "text", "required": true },
+                "owner": { "type": "text", "required": true }
+            },
+            "indexes": [],
+            "rules": {
+                "read": {},
+                "create": {},
+                "update": { "owner": { "_eq": { "_user": "id" } } },
+                "delete": { "owner": { "_eq": { "_user": "id" } } }
+            }
+        },
+        "authors": {
+            "fields": { "name": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        }
+    }
+}"#;
+
+const BUNDLE: &str = r"
+import { hooks, reject } from 'ferrobase:server'
+hooks.guard('notes/notes', 'create', ({ user, values }) => {
+    if (values.owner !== user.id) throw reject('forged_owner', 'The owner must be the caller', { field: 'owner' })
+})
+hooks.before('notes/notes', 'create', ({ record }) => {
+    record.title = record.title.trim()
+    if (!record.title) throw reject('title_required', 'A note needs a title', { field: 'title' })
+    if (record.title === 'boom') throw new Error('secret detail')
+})
+";
+
+fn user(name: &str) -> User {
+    User { id: test_id(name).into(), role: "member".into() }
+}
+
+/// The row of a note with the test id of `id`, owned by the user with the test id of `owner`.
+fn note(id: &str, title: &str, owner: &str) -> Value {
+    json!({"id": test_id(id), "title": title, "owner": test_id(owner)})
+}
+
+fn insert(id: &str, title: &str, owner: &str) -> Value {
+    json!([{"op": "insert", "collection": "notes/notes", "row": note(id, title, owner)}])
+}
+
+fn author(id: &str) -> Value {
+    json!([{"op": "insert", "collection": "notes/authors", "row": {"id": test_id(id), "name": "ann"}}])
+}
+
+/// The settings of a test: `write_runtimes` write runtimes, one shared thread, and a wait of one hour for a write
+/// runtime (a test that wants `server_busy` sets `queue_limit` to 0, or holds the queue full).
+fn settings(write_runtimes: usize) -> PoolSettings {
+    PoolSettings { write_runtimes, shared_threads: 1, queue_wait: Duration::from_secs(3600), ..PoolSettings::default() }
+}
+
+/// Blocks on the blocking pool until `done` is true for the counts of `pool`.
+async fn counts(pool: &Arc<Pool>, done: impl Fn(&PoolCounts) -> bool + Send + 'static) {
+    let pool = pool.clone();
+    tokio::task::spawn_blocking(move || pool.wait_for_counts(done)).await.unwrap();
+}
+
+/// Blocks on the blocking pool until a hook made the request `text`.
+async fn requested(pool: &Arc<Pool>, text: &'static str) {
+    let pool = pool.clone();
+    tokio::task::spawn_blocking(move || pool.wait_for_request_for_tests(text)).await.unwrap();
+}
+
+/// Reads until the `writeResult` of `id`.
+async fn result_of(client: &mut Client, id: &str) -> Value {
+    loop {
+        let message = client.next().await;
+        if message["t"] == "writeResult" && message["id"] == id {
+            return message;
+        }
+    }
+}
+
+/// The number of `log.info('ran', title)` events of server code with this title.
+fn ran(title: &str) -> usize {
+    events::with_field("context", "ran").iter().filter(|event| event.fields.get("message").is_some_and(|text| text == title)).count()
+}
+
+/// The rows of `_writes` with the code `code`.
+fn stored_with_code(server: &TestServer, code: &'static str) -> i64 {
+    server
+        .database
+        .with_writer(move |conn| conn.query_row("SELECT count(*) FROM _writes WHERE code = ?1", [code], |row| row.get(0)).unwrap())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_rejection_has_the_shape_of_a_validation_error_and_a_throw_has_no_detail() {
+    let (server, _pool) = start_with_pool(SCHEMA, BUNDLE, PoolSettings::default()).await;
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    let rejected = alice.write("w1", insert("n1", "   ", "alice")).await;
+    assert_eq!(
+        rejected["error"],
+        json!({"code": "rejected", "reason": "title_required", "message": "A note needs a title", "field": "title"}),
+        "{rejected}"
+    );
+    let thrown = alice.write("w2", insert("n2", "boom", "alice")).await;
+    assert_eq!(thrown["error"], json!({"code": "server_error", "message": "the server could not do this write"}), "{thrown}");
+    let forged = alice.write("w3", insert("n3", "x", "bob")).await;
+    assert_eq!(forged["error"]["reason"], "forged_owner", "{forged}");
+    assert_eq!(forged["error"]["field"], "owner", "{forged}");
+    let good = alice.write("w4", insert("n4", "  hi  ", "alice")).await;
+    assert_eq!(good["ok"], true, "{good}");
+    let rows = server.rows_of(&user("alice"), "notes/notes", &json!({})).unwrap();
+    assert_eq!(rows[&test_id("n4")]["title"], "hi");
+    assert_eq!(rows.len(), 1, "only the good write stored a row: {rows:?}");
+}
+
+#[tokio::test]
+async fn a_stored_rejection_answers_a_repeat_with_no_hook_call() {
+    let bundle = r"
+import { hooks, reject } from 'ferrobase:server'
+let guards = 0
+let befores = 0
+hooks.guard('notes/notes', 'create', ({ values }) => {
+    if (values.title === 'guard') {
+        guards += 1
+        throw reject('no_guard', 'guard ' + guards)
+    }
+})
+hooks.before('notes/notes', 'create', ({ record }) => {
+    if (record.title === 'reject') {
+        befores += 1
+        throw reject('no_before', 'before ' + befores)
+    }
+})
+";
+    let (server, _pool) = start_with_pool(SCHEMA, bundle, settings(1)).await;
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    for (title, prefix) in [("reject", "before"), ("guard", "guard")] {
+        let key = fresh_key();
+        let first = alice.write_keyed("w1", &key, insert("n1", title, "alice")).await;
+        assert_eq!(first["error"]["message"], format!("{prefix} 1"), "{first}");
+        assert_eq!(first["error"]["code"], "rejected", "{first}");
+        let again = alice.write_keyed("w2", &key, insert("n1", title, "alice")).await;
+        assert_eq!(again["error"], first["error"], "the repeat gets the stored answer: {again}");
+        // A new key runs the hook again: its count changes the message, so the repeat above ran no hook.
+        let other = alice.write("w3", insert("n1", title, "alice")).await;
+        assert_eq!(other["error"]["message"], format!("{prefix} 2"), "{other}");
+    }
+    assert_eq!(stored_with_code(&server, "rejected"), 4);
+}
+
+#[tokio::test]
+async fn a_server_error_a_timeout_and_busy_are_not_stored() {
+    events::start();
+    let bundle = r"
+import { hooks, log } from 'ferrobase:server'
+hooks.before('notes/notes', 'create', ({ record }) => {
+    log.info('ran', record.title)
+    if (record.title === 'boom-14') throw new Error('boom')
+    if (record.title === 'loop-14') for (;;) {}
+})
+";
+    let settings = PoolSettings { queue_limit: 0, ..settings(1) };
+    let (server, pool) = start_with_pool(SCHEMA, bundle, settings).await;
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    for (title, code) in [("boom-14", "server_error"), ("loop-14", "hook_timeout")] {
+        let key = fresh_key();
+        let first = alice.write_keyed("w1", &key, insert("n1", title, "alice")).await;
+        assert_eq!(first["error"]["code"], code, "{first}");
+        assert_eq!(ran(title), 1, "{title}");
+        let again = alice.write_keyed("w2", &key, insert("n1", title, "alice")).await;
+        assert_eq!(again["error"]["code"], code, "{again}");
+        assert_eq!(ran(title), 2, "the repeat of {title} ran the hook again: the refusal was not stored");
+    }
+    let key = fresh_key();
+    let held = pool.lease().unwrap();
+    let busy = alice.write_keyed("w3", &key, insert("n1", "busy-14", "alice")).await;
+    assert_eq!(busy["error"], json!({"code": "server_busy", "message": "the server is busy; send the write again"}), "{busy}");
+    assert_eq!(ran("busy-14"), 0);
+    drop(held);
+    let again = alice.write_keyed("w4", &key, insert("n1", "busy-14", "alice")).await;
+    assert_eq!(again["ok"], true, "{again}");
+    assert_eq!(ran("busy-14"), 1, "the repeat got a session and ran the hook");
+    for code in ["server_error", "hook_timeout", "server_busy"] {
+        assert_eq!(stored_with_code(&server, code), 0, "{code}");
+    }
+}
+
+#[tokio::test]
+async fn a_guard_runs_before_the_row_rule() {
+    let bundle = r"
+import { hooks, reject } from 'ferrobase:server'
+hooks.guard('notes/notes', 'update', ({ user, old }) => {
+    if (old && old.owner !== user.id) throw reject('not_owner', 'Only the owner changes a note')
+})
+";
+    let (server, _pool) = start_with_pool(SCHEMA, bundle, settings(1)).await;
+    server.write_full(insert("n1", "x", "alice")).unwrap();
+    let mut bob = Client::connect(server.port, &test_id("bob")).await;
+    let update = json!([{"op": "update", "collection": "notes/notes", "id": test_id("n1"), "set": {"title": "y"}}]);
+    let refused = bob.write("w1", update.clone()).await;
+    assert_eq!(refused["error"]["code"], "rejected", "{refused}");
+    assert_eq!(refused["error"]["reason"], "not_owner", "{refused}");
+    // With no guard the row rule refuses the same write: the guard came first.
+    let (plain, _pool) = start_with_pool(SCHEMA, "import { hooks } from 'ferrobase:server'\n", settings(1)).await;
+    plain.write_full(insert("n1", "x", "alice")).unwrap();
+    let mut bob = Client::connect(plain.port, &test_id("bob")).await;
+    assert_eq!(bob.write("w1", update).await["error"]["code"], "rule_denied");
+}
+
+#[tokio::test]
+async fn a_guard_gets_old_and_null_for_a_row_that_the_batch_makes() {
+    let bundle = r"
+import { hooks, reject } from 'ferrobase:server'
+const seen = []
+hooks.guard('notes/notes', 'update', ({ values, old }) => {
+    seen.push(old ? old.title : 'null')
+    if (values.title === 'end') throw reject('seen', seen.join(','))
+})
+";
+    let (server, _pool) = start_with_pool(SCHEMA, bundle, settings(1)).await;
+    server.write_full(insert("n1", "stored", "alice")).unwrap();
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    let batch = json!([
+        {"op": "insert", "collection": "notes/notes", "row": note("n2", "x", "alice")},
+        {"op": "update", "collection": "notes/notes", "id": test_id("n2"), "set": {"title": "a"}},
+        {"op": "update", "collection": "notes/notes", "id": test_id("n1"), "set": {"title": "end"}},
+    ]);
+    let result = alice.write("w1", batch).await;
+    assert_eq!(result["error"]["message"], "null,stored", "{result}");
+}
+
+#[tokio::test]
+async fn a_batch_with_no_hooked_collection_takes_no_runtime() {
+    let settings = PoolSettings { queue_limit: 0, ..settings(2) };
+    let (server, pool) = start_with_pool(SCHEMA, BUNDLE, settings).await;
+    let held = [pool.lease().unwrap(), pool.lease().unwrap()];
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    // The write runtimes are all held: a hooked write gets no session.
+    let hooked = alice.write("w1", insert("n1", "x", "alice")).await;
+    assert_eq!(hooked["error"]["code"], "server_busy", "{hooked}");
+    let plain = alice.write("w2", author("a1")).await;
+    assert_eq!(plain["ok"], true, "{plain}");
+    drop(held);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn back_pressure() {
+    let bundle = r"
+import { hooks } from 'ferrobase:server'
+hooks.before('notes/notes', 'create', async ({ record }) => {
+    if (record.title === 'hold') await __test.wait('g')
+})
+";
+    let settings = PoolSettings { queue_limit: 1, ..settings(2) };
+    let (server, pool) = start_with_pool(SCHEMA, bundle, settings).await;
+    pool.gate_hooks_for_tests("g");
+    let mut clients = Vec::new();
+    for _ in 0..5 {
+        clients.push(Client::connect(server.port, &test_id("alice")).await);
+    }
+    let [a, b, c, d, e] = &mut clients[..] else { unreachable!() };
+    // A holds one write runtime and the writer in its hook.
+    a.send(json!({"t": "write", "id": "a", "key": fresh_key(), "ops": insert("na", "hold", "alice")})).await;
+    requested(&pool, "wait:g").await;
+    // B holds the other write runtime and waits for the writer.
+    b.send(json!({"t": "write", "id": "b", "key": fresh_key(), "ops": insert("nb", "b", "alice")})).await;
+    counts(&pool, |counts| counts.free_write == 0).await;
+    // C waits in the queue.
+    c.send(json!({"t": "write", "id": "c", "key": fresh_key(), "ops": insert("nc", "c", "alice")})).await;
+    counts(&pool, |counts| counts.waiting_sessions == 1).await;
+    // D is beyond the queue limit: refused at once, while the gate still holds A.
+    let refused = d.write("d", insert("nd", "d", "alice")).await;
+    assert_eq!(refused["error"]["code"], "server_busy", "{refused}");
+    // E needs no runtime: it waits for the writer only.
+    e.send(json!({"t": "write", "id": "e", "key": fresh_key(), "ops": author("a1")})).await;
+    pool.open_for_tests("g");
+    for (client, id) in [(a, "a"), (b, "b"), (c, "c"), (e, "e")] {
+        let result = result_of(client, id).await;
+        assert_eq!(result["ok"], true, "{id}: {result}");
+    }
+    assert_eq!(stored_with_code(&server, "server_busy"), 0);
+}
+
+#[tokio::test]
+async fn a_repeat_of_a_keyed_write_answers_with_no_records_and_no_hook_call() {
+    let bundle = r"
+import { hooks } from 'ferrobase:server'
+let calls = 0
+hooks.before('notes/notes', 'create', ({ record }) => {
+    calls += 1
+    record.title = String(calls)
+})
+";
+    let (server, _pool) = start_with_pool(SCHEMA, bundle, settings(1)).await;
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    let key = fresh_key();
+    let first = alice.write_keyed("w1", &key, insert("n1", "x", "alice")).await;
+    assert_eq!(first["ok"], true, "{first}");
+    let again = alice.write_keyed("w2", &key, insert("n1", "x", "alice")).await;
+    assert_eq!((again["ok"].clone(), again["seq"].clone()), (json!(true), first["seq"].clone()), "{again}");
+    let third = alice.write("w3", insert("n2", "x", "alice")).await;
+    assert_eq!(third["ok"], true, "{third}");
+    let rows = server.rows_of(&user("alice"), "notes/notes", &json!({})).unwrap();
+    assert_eq!((rows[&test_id("n1")]["title"].clone(), rows[&test_id("n2")]["title"].clone()), (json!("1"), json!("2")));
+}
+
+#[tokio::test]
+async fn a_unique_conflict_of_one_field_names_its_field() {
+    let schema = r#"{
+        "formatVersion": 4,
+        "collections": {
+            "tags": {
+                "fields": {
+                    "slug": { "type": "text", "required": true },
+                    "a": { "type": "text", "required": true },
+                    "b": { "type": "text", "required": true }
+                },
+                "indexes": [{ "fields": ["slug"], "unique": true }, { "fields": ["a", "b"], "unique": true }],
+                "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+            }
+        }
+    }"#;
+    let server = start(schema).await;
+    let tag = |id: &str, slug: &str, a: &str| json!([{"op": "insert", "collection": "notes/tags", "row": {"id": test_id(id), "slug": slug, "a": a, "b": "b"}}]);
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    assert_eq!(alice.write("w1", tag("t1", "s1", "a1")).await["ok"], true);
+    let one = alice.write("w2", tag("t2", "s1", "a2")).await;
+    assert_eq!((one["error"]["code"].clone(), one["error"]["field"].clone()), (json!("conflict"), json!("slug")), "{one}");
+    let two = alice.write("w3", tag("t3", "s3", "a1")).await;
+    assert_eq!(two["error"]["code"], "conflict", "{two}");
+    assert!(two["error"].get("field").is_none(), "an index on two fields names no field: {two}");
+    let message = two["error"]["message"].as_str().unwrap();
+    assert!(message.contains("a, b"), "{message}");
+}
+
+#[tokio::test]
+async fn an_older_client_gets_unsupported_protocol() {
+    let server = start(SCHEMA).await;
+    let mut client = Client::connect_raw(server.port).await;
+    client.send(json!({"t": "hello", "protocol": 5, "userId": test_id("alice")})).await;
+    let error = client.next().await;
+    assert_eq!(error["code"], "unsupported_protocol", "{error}");
+    assert_eq!(error["supported"], json!({"min": 6, "max": 6}), "{error}");
+}
+
+#[tokio::test]
+async fn invalid_row_names_its_field() {
+    let server = start(SCHEMA).await;
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    let row = json!([{"op": "insert", "collection": "notes/notes", "row": {"id": test_id("n1"), "title": 5, "owner": test_id("alice")}}]);
+    let result = alice.write("w1", row).await;
+    assert_eq!((result["error"]["code"].clone(), result["error"]["field"].clone()), (json!("invalid_row"), json!("title")), "{result}");
+}
+
+/// The names of the thin slice's hook path, made at run time so that this file does not hold them.
+fn removed_names() -> Vec<String> {
+    [
+        ["Hooks", "Factory"],
+        ["No", "Hooks"],
+        ["Hook", "Runtime"],
+        ["define", "Hooks"],
+        ["__ferrobase", "Hooks"],
+        ["hook_", "rejected"],
+        ["Hook", "Panicked"],
+    ]
+    .iter()
+    .map(|parts| parts.concat())
+    .collect()
+}
+
+/// Each `.rs`, `.ts` and `.js` file under `dir`, with no `node_modules`, `target` or `dist` directory.
+fn source_files(dir: &Path, found: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if path.is_dir() {
+            if !matches!(name.as_str(), "node_modules" | "target" | "dist") {
+                source_files(&path, found);
+            }
+        } else if path.extension().is_some_and(|extension| extension == "rs" || extension == "ts" || extension == "js") {
+            found.push(path);
+        }
+    }
+}
+
+#[test]
+fn the_thin_slices_hook_path_is_gone() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut files = Vec::new();
+    for dir in ["crates", "client/src", "example"] {
+        source_files(&root.join(dir), &mut files);
+    }
+    assert!(files.len() > 100, "the walk saw {} files", files.len());
+    let names = removed_names();
+    let mut found = Vec::new();
+    for file in &files {
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        for name in &names {
+            if text.contains(name.as_str()) {
+                found.push(format!("{}: {name}", file.display()));
+            }
+        }
+    }
+    assert!(found.is_empty(), "the old hook path is still named:\n{}", found.join("\n"));
+}

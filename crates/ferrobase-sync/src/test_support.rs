@@ -13,9 +13,10 @@ use std::{
 /// A fixed ULID for a short name: the id of a row or a user in a test.
 pub use ferrobase_data::test_id;
 use ferrobase_data::{
-    Clock, CollectionName, Database, ExpandLimits, Expr, Extent, Group, HooksFactory, Op, Options, OrderTerm, PackageName, QueryError,
-    Scalar, Schema, SystemClock, User, WriteError, condition_from_str,
+    Clock, CollectionName, Database, ExpandLimits, Expr, Extent, Group, Op, Options, OrderTerm, PackageName, QueryError, Scalar, Schema,
+    ServerCode, SystemClock, User, WriteError, condition_from_str,
 };
+use ferrobase_js::{Bundle, Pool, PoolSettings};
 use ferrobase_migrate::{create_statements, run_statements};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -68,6 +69,9 @@ struct Reopen {
     limits: Limits,
     clock: Arc<dyn Clock>,
     tombstone_retention: Duration,
+    /// The server code of the hub, when the test gave one. A pool keeps the database of the first start for the
+    /// primitives of its calls; its guards and hooks run on the database of each write.
+    code: Option<Arc<dyn ServerCode>>,
 }
 
 /// A clock for the writer that moves only when the test moves it, in milliseconds since the Unix epoch.
@@ -733,63 +737,89 @@ pub const USERS: [&str; 2] = ["alice", "bob"];
 /// Serves a new database on a free port. `schema_json` is the compiled schema of the package `notes`;
 /// the server's schema is it merged with the core schema. The tables are made by the canonical DDL
 /// of `ferrobase-migrate`, and `users` holds [`USERS`].
-pub async fn start(schema_json: &str, hooks: HooksFactory) -> TestServer {
-    start_with_hub(schema_json, hooks, Hub::new(), TEST_SCHEMA_VERSION).await
+pub async fn start(schema_json: &str) -> TestServer {
+    start_with_hub(schema_json, Hub::new(), TEST_SCHEMA_VERSION).await
+}
+
+/// Like `start`, with `code` as the server code of the hub: a client batch runs its guards and hooks on it.
+pub async fn start_with_server_code(schema_json: &str, code: Arc<dyn ServerCode>) -> TestServer {
+    let server = start(schema_json).await;
+    server.hub.attach_server_code(code.clone());
+    server.with_code(code)
+}
+
+/// Like `start`, with a pool of server code: `bundle` is the text of the ES module (`server/index.js`) and `settings`
+/// the settings of the pool. The pool is attached to the database and is the server code of the hub.
+///
+/// # Panics
+///
+/// When the pool does not start.
+pub async fn start_with_pool(schema_json: &str, bundle: &str, settings: PoolSettings) -> (TestServer, Arc<Pool>) {
+    let bundle = Bundle { code: bundle.to_string(), map: None, build_id: "test-server".to_string() };
+    let schema = Arc::new(test_schema(schema_json));
+    let pool = match tokio::task::spawn_blocking(move || Pool::start(bundle, schema, settings)).await.unwrap() {
+        Ok(pool) => pool,
+        Err(error) => panic!("the pool did not start: {error}"),
+    };
+    let server = start(schema_json).await;
+    pool.attach(server.database.clone());
+    server.hub.attach_server_code(pool.clone());
+    (server.with_code(pool.clone()), pool)
 }
 
 /// The schema version that `start` gives the hub. The real server computes it (a hash); a test server needs a fixed one.
 pub const TEST_SCHEMA_VERSION: &str = "00112233445566778899aabbccddeeff";
 
 /// Like `start`, with the schema version `schema_version` for the hub.
-pub async fn start_with_schema_version(schema_json: &str, hooks: HooksFactory, schema_version: &str) -> TestServer {
-    start_with_hub(schema_json, hooks, Hub::new(), schema_version).await
+pub async fn start_with_schema_version(schema_json: &str, schema_version: &str) -> TestServer {
+    start_with_hub(schema_json, Hub::new(), schema_version).await
 }
 
 /// Like `start`, with a hub whose connections buffer at most `commits` commits each.
-pub async fn start_with_commit_buffer(schema_json: &str, hooks: HooksFactory, commits: usize) -> TestServer {
-    start_with_hub(schema_json, hooks, Hub::with_commit_buffer(commits), TEST_SCHEMA_VERSION).await
+pub async fn start_with_commit_buffer(schema_json: &str, commits: usize) -> TestServer {
+    start_with_hub(schema_json, Hub::with_commit_buffer(commits), TEST_SCHEMA_VERSION).await
 }
 
 /// Like `start`, with a hub whose change-feed queries run at most `feed_queries` at a time.
-pub async fn start_with_feed_permits(schema_json: &str, hooks: HooksFactory, feed_queries: usize) -> TestServer {
-    start_with_hub(schema_json, hooks, Hub::with_limits(crate::server::COMMIT_BUFFER, feed_queries), TEST_SCHEMA_VERSION).await
+pub async fn start_with_feed_permits(schema_json: &str, feed_queries: usize) -> TestServer {
+    start_with_hub(schema_json, Hub::with_limits(crate::server::COMMIT_BUFFER, feed_queries), TEST_SCHEMA_VERSION).await
 }
 
 /// Like `start`, with a hub whose queries of `sub` run at most `sub_queries` at a time.
-pub async fn start_with_sub_queries(schema_json: &str, hooks: HooksFactory, sub_queries: usize) -> TestServer {
-    start_with_hub(schema_json, hooks, Hub::with_sub_queries(sub_queries), TEST_SCHEMA_VERSION).await
+pub async fn start_with_sub_queries(schema_json: &str, sub_queries: usize) -> TestServer {
+    start_with_hub(schema_json, Hub::with_sub_queries(sub_queries), TEST_SCHEMA_VERSION).await
 }
 
 /// Like `start`, with a hub of this configuration. The database keeps write keys for `config.write_key_retention`.
-pub async fn start_with_config(schema_json: &str, hooks: HooksFactory, config: HubConfig) -> TestServer {
+pub async fn start_with_config(schema_json: &str, config: HubConfig) -> TestServer {
     let retention = config.write_key_retention;
-    start_with_options(schema_json, hooks, Hub::with_config(config), TEST_SCHEMA_VERSION, retention, Arc::new(SystemClock), None).await
+    start_with_options(schema_json, Hub::with_config(config), TEST_SCHEMA_VERSION, retention, Arc::new(SystemClock), None).await
 }
 
 /// Like `start`, with a hub whose dirty aggregates run again `interval` after their last query
 /// (`Limits::aggregate_interval`). `Duration::ZERO` runs them at the first free turn of the connection's loop.
-pub async fn start_with_aggregate_interval(schema_json: &str, hooks: HooksFactory, interval: Duration) -> TestServer {
+pub async fn start_with_aggregate_interval(schema_json: &str, interval: Duration) -> TestServer {
     let limits = Limits { aggregate_interval: interval, ..Limits::default() };
-    start_with_config(schema_json, hooks, HubConfig { limits, ..HubConfig::default() }).await
+    start_with_config(schema_json, HubConfig { limits, ..HubConfig::default() }).await
 }
 
 /// Like `start`, with a hub whose back-relation nodes keep at most `cap` children for each parent
 /// (`Limits::expand`).
-pub async fn start_with_back_relation_rows(schema_json: &str, hooks: HooksFactory, cap: usize) -> TestServer {
+pub async fn start_with_back_relation_rows(schema_json: &str, cap: usize) -> TestServer {
     let limits = Limits { expand: ExpandLimits { back_relation_rows: cap, ..ExpandLimits::default() }, ..Limits::default() };
-    start_with_config(schema_json, hooks, HubConfig { limits, ..HubConfig::default() }).await
+    start_with_config(schema_json, HubConfig { limits, ..HubConfig::default() }).await
 }
 
 /// Like `start`, with the writer's clock `clock` and the tombstone retention `tombstone_retention`, for a
 /// test of the trim. [`TestServer::restart`] opens the database again with the same settings.
-pub async fn start_with_clock(schema_json: &str, hooks: HooksFactory, clock: TestClock, tombstone_retention: Duration) -> TestServer {
+pub async fn start_with_clock(schema_json: &str, clock: TestClock, tombstone_retention: Duration) -> TestServer {
     let retention = ferrobase_data::DEFAULT_WRITE_KEY_RETENTION;
-    start_with_options(schema_json, hooks, Hub::new(), TEST_SCHEMA_VERSION, retention, Arc::new(clock), Some(tombstone_retention)).await
+    start_with_options(schema_json, Hub::new(), TEST_SCHEMA_VERSION, retention, Arc::new(clock), Some(tombstone_retention)).await
 }
 
-async fn start_with_hub(schema_json: &str, hooks: HooksFactory, hub: Arc<Hub>, schema_version: &str) -> TestServer {
+async fn start_with_hub(schema_json: &str, hub: Arc<Hub>, schema_version: &str) -> TestServer {
     let retention = ferrobase_data::DEFAULT_WRITE_KEY_RETENTION;
-    start_with_options(schema_json, hooks, hub, schema_version, retention, Arc::new(SystemClock), None).await
+    start_with_options(schema_json, hub, schema_version, retention, Arc::new(SystemClock), None).await
 }
 
 /// The server's schema: `schema_json` as the package `notes`, merged with the core schema.
@@ -808,7 +838,6 @@ async fn listen(hub: &Arc<Hub>) -> (u16, tokio::task::JoinHandle<std::io::Result
 
 async fn start_with_options(
     schema_json: &str,
-    hooks: HooksFactory,
     hub: Arc<Hub>,
     schema_version: &str,
     write_key_retention: Duration,
@@ -820,7 +849,6 @@ async fn start_with_options(
     // The commits do not wait for the disk: a test that races its writer against the change feed (dependent_stress.rs)
     // needs the commit rate of the code, not of the machine's disk (an ARM runner's disk gave it about 1 in 20 of it).
     let options = Options {
-        hooks,
         on_commit: hub.on_commit(),
         write_key_retention,
         tombstone_retention,
@@ -845,11 +873,19 @@ async fn start_with_options(
     let database = Arc::new(database);
     hub.attach(database.clone(), schema_version.to_string());
     let (port, serve) = listen(&hub).await;
-    let reopen = Some(Reopen { schema_json: schema_json.to_string(), limits: hub.limits.clone(), clock, tombstone_retention });
+    let reopen = Some(Reopen { schema_json: schema_json.to_string(), limits: hub.limits.clone(), clock, tombstone_retention, code: None });
     TestServer { port, hub, database, serve, reopen, _dir: dir }
 }
 
 impl TestServer {
+    /// The server, with `code` kept for `restart`: the new hub of a restart gets the same server code.
+    fn with_code(mut self, code: Arc<dyn ServerCode>) -> TestServer {
+        if let Some(reopen) = self.reopen.as_mut() {
+            reopen.code = Some(code);
+        }
+        self
+    }
+
     /// Serves the same database on another free port, through a new hub with the schema version
     /// `schema_version`. The new hub gets no commits (its `on_commit` is not the database's), so use it
     /// for `hello` and `ready` only.
@@ -952,6 +988,9 @@ impl TestServer {
         };
         let database = Arc::new(Database::open(&data, test_schema(&reopen.schema_json), options).unwrap());
         hub.attach(database.clone(), schema_version.to_string());
+        if let Some(code) = &reopen.code {
+            hub.attach_server_code(code.clone());
+        }
         let (port, serve) = listen(&hub).await;
         TestServer { port, hub, database, serve, reopen: Some(reopen), _dir: dir }
     }

@@ -3,8 +3,8 @@
 //! 6.1, 6.7 and 7.1 to 7.4). The calls of the thread and their runtimes are in `engine.rs`.
 //!
 //! The thread owns its QuickJS runtimes and a current-thread tokio runtime that drives their job queues. Other threads
-//! reach it only through its mailbox, and never wait for it without a bound. Also here: the runtime of the thin slice's
-//! `HookRuntime` and of `evaluate_pure` (`limited_runtime`, `CONSOLE`), until Task 14 removes `HookRuntime`.
+//! reach it only through its mailbox, and never wait for it without a bound. Also here: the runtime of `evaluate_pure`
+//! (`limited_runtime`).
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -23,7 +23,7 @@ use crate::error::{Thrown, cut, escape_control};
 use crate::table::{MAX_ADDRESS_BYTES, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES, MAX_POSITION_BYTES, MAX_REGISTRATIONS};
 use crate::{Bundle, LoadError, RawRegistration, RegistrationKind};
 
-/// The memory limit of the runtime of `HookRuntime` and `evaluate_pure`.
+/// The memory limit of the runtime of `evaluate_pure`.
 pub(crate) const MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 
 /// The longest text of one field of a log event of server code (`context`, `message`, `extra`): 8 KiB, after the
@@ -1073,10 +1073,10 @@ pub(crate) fn thrown_text(thrown: Thrown) -> String {
     }
 }
 
-/// The deadline of the running script of `HookRuntime` or `evaluate_pure`, `None` when no script runs.
+/// The deadline of the running script of `evaluate_pure`, `None` when no script runs.
 pub(crate) type Deadline = Arc<Mutex<Option<Instant>>>;
 
-/// A runtime with the memory limit of `HookRuntime` and `evaluate_pure`, and an interrupt handler that stops a script
+/// A runtime with the memory limit of `evaluate_pure`, and an interrupt handler that stops a script
 /// at the deadline and sets the flag, so that a timeout is told apart from a thrown error.
 pub(crate) fn limited_runtime() -> Result<(Runtime, Deadline, Arc<AtomicBool>), LoadError> {
     let runtime = Runtime::new()?;
@@ -1096,28 +1096,3 @@ pub(crate) fn limited_runtime() -> Result<(Runtime, Deadline, Arc<AtomicBool>), 
     }
     Ok((runtime, deadline, interrupted))
 }
-
-/// The console of `HookRuntime`. It turns every argument into text in JS so the native function takes one string and
-/// cannot throw.
-pub(crate) const CONSOLE: &str = r#"
-(native) => {
-    const text = (value) => {
-        if (typeof value === 'string') return value
-        try {
-            const json = JSON.stringify(value)
-            if (json !== undefined) return json
-        } catch (e) {}
-        try { return String(value) } catch (e) { return '[unprintable]' }
-    }
-    // A log call must never change a hook's result: the native call rejects strings that
-    // are not valid UTF-8 (a lone surrogate), so every failure ends in a fixed ASCII line.
-    const log = (...args) => {
-        try {
-            native(args.map(text).join(' '))
-        } catch (e) {
-            try { native('[unprintable log call]') } catch (e2) {}
-        }
-    }
-    return { log }
-}
-"#;

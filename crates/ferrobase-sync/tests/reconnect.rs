@@ -2,7 +2,7 @@
 //! connection that sends `sub` with `since: N` gets a `delta` (the rows changed after N that match, and
 //! deletes), when the server can give one, else a `snapshot`. After either, the live feed continues from
 //! its `seq` with no gap and no repeat.
-use ferrobase_data::{Hooks, HooksFactory, MAX_DELTA_ENTRIES, NoHooks, User};
+use ferrobase_data::{MAX_DELTA_ENTRIES, User};
 use ferrobase_sync::{
     protocol::{ClientMessage, ServerMessage},
     server::MAX_CONNECTION_ROWS,
@@ -48,12 +48,8 @@ const SCHEMA: &str = r#"{
 const NOTES: &str = "notes/notes";
 const TASKS: &str = "notes/tasks";
 
-fn no_hooks() -> HooksFactory {
-    Box::new(|| Box::new(NoHooks) as Box<dyn Hooks>)
-}
-
 async fn serve() -> TestServer {
-    start(SCHEMA, no_hooks()).await
+    start(SCHEMA).await
 }
 
 fn user(id: &str) -> User {

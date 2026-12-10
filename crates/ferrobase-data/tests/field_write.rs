@@ -2,13 +2,14 @@
 //! row for an update and on the new row for an insert, after the row rule and before the type check.
 use std::path::Path;
 
-use ferrobase_data::{
-    Authority, CollectionName, Database, Hooks, Op, Options, PackageName, Row, Schema, User, Value, WriteError, database::HookError,
-    test_id,
-};
+use ferrobase_data::{Authority, CollectionName, Database, Op, Options, PackageName, Row, Schema, User, Value, WriteError, test_id};
 use serde_json::json;
 
 mod support;
+
+#[path = "support/before.rs"]
+#[allow(dead_code, reason = "this binary uses a part of the hook support")]
+mod before;
 
 /// `pay`: `salary` is readable by the row's owner and an admin, and writable by an admin; `locked` is
 /// writable by the row's owner (a rule that reads the row); `rate` (real) and `meta` (json) are
@@ -61,15 +62,11 @@ fn carol() -> User {
     User { id: test_id("carol").into(), role: "admin".into() }
 }
 
-fn open_with(dir: &Path, hooks: ferrobase_data::HooksFactory) -> Database {
-    let db = Database::open(&dir.join("data"), schema(), Options { hooks, ..Options::default() }).unwrap();
+fn open(dir: &Path) -> Database {
+    let db = Database::open(&dir.join("data"), schema(), Options::default()).unwrap();
     let ddl = support::ddl(&schema());
     db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
     db
-}
-
-fn open(dir: &Path) -> Database {
-    open_with(dir, Box::new(|| Box::new(ferrobase_data::NoHooks)))
 }
 
 fn row(pairs: &[(&str, Value)]) -> Row {
@@ -291,22 +288,18 @@ fn several_denied_fields_name_the_first_in_name_order() {
 
 #[test]
 fn a_hook_may_set_a_write_protected_field() {
-    struct Raise;
-    impl Hooks for Raise {
-        fn before_create(&mut self, _collection: &CollectionName, mut row: Row) -> Result<Row, HookError> {
-            row.insert("salary".into(), Value::Int(999));
+    let raise = |salary: i64| -> before::Hook {
+        Box::new(move |mut row: Row| {
+            row.insert("salary".into(), Value::Int(salary));
             Ok(row)
-        }
-        fn before_update(&mut self, _collection: &CollectionName, mut new: Row, _old: &Row) -> Result<Row, HookError> {
-            new.insert("salary".into(), Value::Int(777));
-            Ok(new)
-        }
-    }
+        })
+    };
     let dir = tempfile::tempdir().unwrap();
-    let db = open_with(dir.path(), Box::new(|| Box::new(Raise)));
-    db.write(&alice(), vec![insert(&[("id", text(&test_id("h1"))), ("owner", text(&test_id("alice"))), ("title", text("t"))])]).unwrap();
+    let db = open(dir.path());
+    let made = insert(&[("id", text(&test_id("h1"))), ("owner", text(&test_id("alice"))), ("title", text("t"))]);
+    before::write(&db, &alice(), None, &[pay()], vec![made], raise(999)).unwrap();
     assert_eq!(stored(&db, &test_id("h1")).unwrap()["salary"], Value::Int(999));
-    db.write(&alice(), vec![update(&test_id("h1"), &[("title", text("u"))])]).unwrap();
+    before::write(&db, &alice(), None, &[pay()], vec![update(&test_id("h1"), &[("title", text("u"))])], raise(777)).unwrap();
     assert_eq!(stored(&db, &test_id("h1")).unwrap()["salary"], Value::Int(777));
 }
 
