@@ -121,6 +121,8 @@ pub(crate) struct Stylesheets<'a> {
     /// The files read, in order, and the first refusal or failure.
     read: RefCell<Vec<PathBuf>>,
     failure: RefCell<Option<String>>,
+    /// The bytes of each file read from disk, by its canonical path, as the compile read them (the digest of dev mode).
+    bytes: RefCell<BTreeMap<PathBuf, Vec<u8>>>,
 }
 
 impl<'a> Stylesheets<'a> {
@@ -141,12 +143,26 @@ impl<'a> Stylesheets<'a> {
             main_fields: vec!["style".into()],
             ..ResolveOptions::default()
         });
-        Self { app, overlay, marks, version, resolver, read: RefCell::new(Vec::new()), failure: RefCell::new(None) }
+        Self {
+            app,
+            overlay,
+            marks,
+            version,
+            resolver,
+            read: RefCell::new(Vec::new()),
+            failure: RefCell::new(None),
+            bytes: RefCell::default(),
+        }
     }
 
     /// The files read so far.
     pub(crate) fn files(&self) -> Vec<PathBuf> {
         self.read.borrow().clone()
+    }
+
+    /// The bytes of each file read from disk so far, by its canonical path.
+    pub(crate) fn inputs(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        self.bytes.borrow().clone()
     }
 
     fn resolve(&self, id: &str, base: &Path) -> Result<PathBuf, String> {
@@ -170,6 +186,7 @@ impl<'a> Stylesheets<'a> {
                 check_not_hidden(self.app, &canonical).map_err(|refusal| format!("the @import \"{id}\": {refusal}"))?;
                 let text =
                     std::fs::read_to_string(&canonical).map_err(|e| format!("cannot read {}: {e}", display(self.app, &canonical)))?;
+                self.bytes.borrow_mut().entry(canonical.clone()).or_insert_with(|| text.as_bytes().to_vec());
                 crate::css::check_no_marks(&text).map_err(|reason| format!("{}: {reason}", display(self.app, &canonical)))?;
                 // The compiled entry holds this text: for the web's CSS step its relative `url()`s keep the file that
                 // they belong to.
@@ -338,10 +355,10 @@ pub(crate) fn compile_entry(
 pub(crate) struct EntryScan {
     /// The class candidates of the scan, sorted, each once.
     pub(crate) candidates: Vec<String>,
-    /// The stylesheets that the compile read (`@import` targets, also files in memory), in order.
-    pub(crate) read: Vec<PathBuf>,
     /// The base directories of the scan sources that are not negated, sorted, each once.
     pub(crate) scan_dirs: Vec<PathBuf>,
+    /// The bytes of each file that the compile read from disk (the entry too), by its canonical path, as it read them.
+    pub(crate) inputs: BTreeMap<PathBuf, Vec<u8>>,
     compiler: tailwind::Compiler,
 }
 
@@ -388,7 +405,9 @@ pub(crate) fn scan_entry(
     let mut candidates = tailwindcss_oxide::Scanner::new(sources).scan();
     candidates.sort();
     candidates.dedup();
-    Ok(EntryScan { candidates, read: stylesheets.files(), scan_dirs, compiler })
+    let mut inputs = stylesheets.inputs();
+    inputs.insert(entry.canonicalize().unwrap_or_else(|_| entry.to_path_buf()), css.into_bytes());
+    Ok(EntryScan { candidates, scan_dirs, inputs, compiler })
 }
 
 const fn version(major: u32, minor: u32) -> Option<u32> {

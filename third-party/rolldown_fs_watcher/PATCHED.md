@@ -9,20 +9,26 @@ This directory is the crates.io package `rolldown_fs_watcher` 1.3.2 (the file wa
 - Package: `rolldown_fs_watcher` 1.3.2 from crates.io (checksum in `Cargo.lock` before the patch).
 - Its `.cargo_vcs_info.json`: commit `67e2203c42de55b525c532922830b5df791a84a4`, directory `crates/rolldown_fs_watcher`
   of `https://github.com/rolldown/rolldown`.
-- Licence: MIT (the `license` field of its manifest). The package has no licence file, so this copy has none either;
-  the text of the licence is the `LICENSE` file of the Rolldown repository at that commit.
+- Licence: MIT (the `license` field of its manifest). The package has no licence file. `LICENSE` in this directory is
+  the `LICENSE` file of the Rolldown repository at that commit
+  (`https://raw.githubusercontent.com/rolldown/rolldown/67e2203c42de55b525c532922830b5df791a84a4/LICENSE`, SHA-256
+  `23ecfff35a5a2e80d92142f75228912c3b1abc4b5a8337a821ff4397e2f9f734`), added on 2026-12-10.
 - Copied: every file of the extracted package but `.cargo-ok`, on 2026-12-10.
 
 ## The change
 
 `LOCAL-CHANGES.patch` is the whole change (`patch -R -p1` in a copy of this directory, then the removal of the
-patch file and of this file, gives the package byte for byte). It changes two files; each changed place has a
-comment that starts with "ferrobase patch (lost events)".
+patch file, of this file and of `LICENSE`, gives the package byte for byte). It changes two files; each changed
+place has a comment that starts with "ferrobase patch (lost events)" or "ferrobase patch (rescan last)".
 
 - `src/event.rs`: `FsEventHandler` gets `handle_rescan(&mut self, paths: Vec<PathBuf>)`, with a default that does
   nothing (as upstream: a handler that does not want it changes nothing).
-- `src/notify/mod.rs`: `NotifyEventHandlerAdapter::deliver` gives each event with the flag `Rescan` to
-  `handle_rescan`, in order with the events around it (the events before it go out first).
+- `src/notify/mod.rs`: `NotifyEventHandlerAdapter::deliver` gives the paths of each event with the flag `Rescan` of
+  a batch to `handle_rescan`, in one call, after the other events of the batch went to `handle_events`. The debouncer
+  (`rolldown-notify-debouncer-full` 0.8.1, `event_queues.rs`, `debounced_events`) puts a rescan first in its batch,
+  also when the other events of the batch happened before it; the handler's walk must see the state after them (review
+  of Task 13). The test `ferrobase_tests::a_rescan_goes_to_the_handler_after_the_events_of_its_batch` is in the same
+  file; run it with `cargo test -p rolldown_fs_watcher --lib` (CI's part `rest` runs it).
 
 Why: in a burst, FSEvents drops events and says so with one event with `MustScanSubDirs` and `UserDropped` (or
 `KernelDropped`); `notify` gives it as `EventKind::Other` with the flag `Rescan`. Upstream,

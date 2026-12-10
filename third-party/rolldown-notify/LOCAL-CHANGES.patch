@@ -1,10 +1,10 @@
 diff -ruN a/Cargo.toml b/Cargo.toml
---- a/Cargo.toml	2026-12-10 07:38:31
-+++ b/Cargo.toml	2026-12-10 07:38:31
+--- a/Cargo.toml	2026-12-10 09:36:37
++++ b/Cargo.toml	2026-12-10 09:36:37
 @@ -159,6 +159,11 @@
      "Win32_System_IO",
  ]
- 
+
 +# ferrobase: Cargo caps the lints of a crates.io dependency, not of a path dependency, and the workspace denies
 +# warnings. This table does for the copy what Cargo does for the package (third-party/rolldown-notify/PATCHED.md).
 +[lints.rust]
@@ -14,12 +14,12 @@ diff -ruN a/Cargo.toml b/Cargo.toml
  allow_attributes = "deny"
  case_sensitive_file_extension_comparisons = "allow"
 diff -ruN a/src/inotify.rs b/src/inotify.rs
---- a/src/inotify.rs	2026-12-10 07:38:31
-+++ b/src/inotify.rs	2026-12-10 07:38:31
+--- a/src/inotify.rs	2026-12-10 09:36:37
++++ b/src/inotify.rs	2026-12-10 09:36:37
 @@ -277,10 +277,13 @@
          let mut remove_watches = Vec::new();
          let mut remove_watches_no_syscall = Vec::new();
- 
+
 -        if let Some(ref mut inotify) = self.inotify {
 +        // ferrobase patch (race of a new directory): `self.inotify` is borrowed for each read only, so that the loop
 +        // can add the watch of a new directory (`&mut self`) before its event goes to the handler.
@@ -31,10 +31,10 @@ diff -ruN a/src/inotify.rs b/src/inotify.rs
                  match inotify.read_events(&mut buffer) {
                      Ok(events) => {
                          let mut num_events = 0;
-@@ -372,16 +375,20 @@
+@@ -372,16 +375,24 @@
                                      }
                                  }
- 
+
 -                                let is_file_without_hardlinks = !event
 -                                    .mask
 -                                    .contains(EventMask::ISDIR)
@@ -49,7 +49,11 @@ diff -ruN a/src/inotify.rs b/src/inotify.rs
 -                                );
 +                                if is_dir {
 +                                    // ferrobase patch (race of a new directory): see the CREATE branch.
-+                                    self.watch_new_directory(&path);
++                                    self.watch_new_directory(
++                                        &path,
++                                        &mut remove_watches,
++                                        &mut remove_watches_no_syscall,
++                                    );
 +                                } else {
 +                                    add_watch_by_event(
 +                                        &path,
@@ -61,7 +65,7 @@ diff -ruN a/src/inotify.rs b/src/inotify.rs
                              }
                              if event.mask.contains(EventMask::MOVE_SELF) {
                                  remove_watch_by_event(
-@@ -415,12 +422,21 @@
+@@ -415,12 +426,25 @@
                                  }
                                  let is_file_without_hardlinks = !is_dir
                                      && metadata(&path).is_ok_and(|m| m.is_file_without_hardlinks());
@@ -77,7 +81,11 @@ diff -ruN a/src/inotify.rs b/src/inotify.rs
 +                                    // loop has read every event that waits; the handler can walk the directory
 +                                    // before that, and a file written between the walk and the watch gives no
 +                                    // event at all.
-+                                    self.watch_new_directory(&path);
++                                    self.watch_new_directory(
++                                        &path,
++                                        &mut remove_watches,
++                                        &mut remove_watches_no_syscall,
++                                    );
 +                                } else {
 +                                    add_watch_by_event(
 +                                        &path,
@@ -89,7 +97,37 @@ diff -ruN a/src/inotify.rs b/src/inotify.rs
                              }
                              if event.mask.contains(EventMask::DELETE) {
                                  if Self::is_watched_path(&self.watches, &path) {
-@@ -590,6 +606,22 @@
+@@ -553,26 +577,13 @@
+             "processing inotify watch changes"
+         );
+
++        // ferrobase patch (a directory made again): the removal is one function, which `watch_new_directory` runs too.
+         for path in remove_watches_no_syscall {
+-            if self
+-                .watches
+-                .get(&path)
+-                .is_some_and(|watch_mode| watch_mode.target_mode == TargetMode::NoTrack)
+-            {
+-                self.watches.remove(&path);
+-            }
+-            self.remove_maybe_recursive_watch(&path, true, true).ok();
++            self.remove_deferred_watch(&path, true);
+         }
+
+         for path in remove_watches {
+-            if self
+-                .watches
+-                .get(&path)
+-                .is_some_and(|watch_mode| watch_mode.target_mode == TargetMode::NoTrack)
+-            {
+-                self.watches.remove(&path);
+-            }
+-            self.remove_maybe_recursive_watch(&path, true, false).ok();
++            self.remove_deferred_watch(&path, false);
+         }
+
+         for (path, is_recursive, is_file_without_hardlinks) in add_watches {
+@@ -590,6 +601,60 @@
                      // will return us only the same error.
                      break;
                  }
@@ -97,10 +135,48 @@ diff -ruN a/src/inotify.rs b/src/inotify.rs
 +        }
 +    }
 +
++    /// ferrobase patch (a directory made again): the removal of a watch whose event the loop of `handle_inotify` read
++    /// (a delete, a move away), as upstream runs it after the loop.
++    fn remove_deferred_watch(&mut self, path: &Path, without_os_call: bool) {
++        if self
++            .watches
++            .get(path)
++            .is_some_and(|watch_mode| watch_mode.target_mode == TargetMode::NoTrack)
++        {
++            self.watches.remove(path);
++        }
++        self.remove_maybe_recursive_watch(path, true, without_os_call).ok();
++    }
++
 +    /// ferrobase patch (race of a new directory): adds the watch of the new directory `path` (created or moved in)
 +    /// at once, as the list of `handle_inotify` would add it after the loop. A failure is handled as there: the limit
 +    /// of watches goes to the handler.
-+    fn watch_new_directory(&mut self, path: &PathBuf) {
++    ///
++    /// ferrobase patch (a directory made again): a directory that was removed or moved away and is made again at the
++    /// same path (`rm -rf gen && mkdir gen`, a `git checkout`) still has the watch of the old directory, and its
++    /// removal waits in `remove_watches` (or `remove_watches_no_syscall`) for the end of the loop. The new watch would
++    /// then not be added (the path has a watch), and the removal at the end of the loop would take the path's watch
++    /// away: no later event in the directory. So each removal that waits for `path` or a path below it runs first,
++    /// and leaves its list.
++    fn watch_new_directory(
++        &mut self,
++        path: &PathBuf,
++        remove_watches: &mut Vec<PathBuf>,
++        remove_watches_no_syscall: &mut Vec<PathBuf>,
++    ) {
++        for (waiting, without_os_call) in [(remove_watches_no_syscall, true), (remove_watches, false)] {
++            let mut now = Vec::new();
++            waiting.retain(|waiting_path| {
++                let below = waiting_path.starts_with(path);
++                if below {
++                    now.push(waiting_path.clone());
++                }
++                !below
++            });
++            for waiting_path in now {
++                self.remove_deferred_watch(&waiting_path, without_os_call);
++            }
++        }
 +        let mut now = Vec::new();
 +        add_watch_by_event(path, false, &self.watches, &mut now);
 +        for (path, is_recursive, is_file_without_hardlinks) in now {

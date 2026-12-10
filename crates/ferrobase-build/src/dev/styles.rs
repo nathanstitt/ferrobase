@@ -33,7 +33,7 @@ pub struct DevStylesheet {
     pub map: Option<(String, Vec<u8>)>,
     /// The `url()` assets, by `assets/<name>`.
     pub assets: BTreeMap<String, Vec<u8>>,
-    /// Each CSS file that the stylesheet read (`@import` targets too), canonical, sorted.
+    /// Each file on disk that the stylesheet read (the CSS files, `@import` targets, `url()` targets), canonical, sorted.
     pub read: Vec<PathBuf>,
     /// The directories whose files the class scan reads, canonical, sorted.
     pub scan_dirs: Vec<PathBuf>,
@@ -55,6 +55,28 @@ pub enum StyleStep {
 pub struct DevStyles {
     digest: Option<[u8; 32]>,
     read: Vec<PathBuf>,
+    /// Runs after each build of a stylesheet, before the digest is made (a test hook).
+    #[cfg(feature = "test-support")]
+    on_built: Option<OnBuilt>,
+}
+
+/// The test hook of [`DevStyles::on_built`].
+#[cfg(feature = "test-support")]
+struct OnBuilt(Box<dyn Fn() + Send + Sync>);
+
+#[cfg(feature = "test-support")]
+impl std::fmt::Debug for OnBuilt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnBuilt")
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl DevStyles {
+    /// Runs `hook` after each build of a stylesheet, before the digest is made: a test writes a file then.
+    pub fn on_built(&mut self, hook: impl Fn() + Send + Sync + 'static) {
+        self.on_built = Some(OnBuilt(Box::new(hook)));
+    }
 }
 
 /// The Tailwind scans of one run.
@@ -103,12 +125,20 @@ impl DevStyles {
         let scans = Scans { uniwind: uniwind_scan, plain };
         let candidates: Vec<(PathBuf, Vec<String>)> = scans.each().map(|(entry, scan)| (entry.clone(), scan.candidates.clone())).collect();
 
-        let last: BTreeSet<PathBuf> =
-            self.read.iter().cloned().chain(scans.each().flat_map(|(_, scan)| scan.read.iter().cloned())).collect();
+        // The bytes that the scans of this run read: they are inputs of this run's stylesheet.
+        let mut inputs: BTreeMap<PathBuf, Vec<u8>> =
+            scans.each().flat_map(|(_, scan)| scan.inputs.iter().map(|(path, bytes)| (path.clone(), bytes.clone()))).collect();
+        // The files of the last good run and of this run's scans: when nothing changed, the same files as the last
+        // good run read. The bytes of a file that a scan read now are those; of any other file, those on disk now.
+        let last: BTreeMap<PathBuf, Option<Vec<u8>>> = self
+            .read
+            .iter()
+            .chain(inputs.keys())
+            .map(|path| (path.clone(), inputs.get(path).cloned().or_else(|| std::fs::read(path).ok())))
+            .collect();
         if self.digest == Some(digest(&app, uniwind.as_ref(), css_files, &last, &candidates)) {
             return Ok(StyleStep::Unchanged);
         }
-        let mut read: BTreeSet<PathBuf> = scans.each().flat_map(|(_, scan)| scan.read.iter().cloned()).collect();
         let scan_dirs: BTreeSet<PathBuf> = scans.each().flat_map(|(_, scan)| scan.scan_dirs.iter().cloned()).collect();
         let mut compiled = BTreeMap::new();
         let mut warnings = Vec::new();
@@ -124,7 +154,7 @@ impl DevStyles {
         let sink = AssetSink::memory();
         let sheet = bundle_css(&app, css_files, &compiled, &marks, false, true, &sink)?;
         let sheet = sheet.map(|sheet| {
-            read.extend(sheet.read);
+            inputs.extend(sheet.inputs);
             let name = asset_file_name("app", "css", sheet.code.as_bytes());
             // As `SourceMaps::Served` of the production build: the file is named by its text without the comment.
             let map = sheet.map.map(|map| (format!("{name}.map"), map.into_bytes()));
@@ -142,47 +172,47 @@ impl DevStyles {
                 warnings,
             }
         });
-        // A file that exists only in memory (uniwind's artifact) is no input on disk.
-        let read: BTreeSet<PathBuf> =
-            read.into_iter().filter(|file| file.is_file()).map(|file| file.canonicalize().unwrap_or(file)).collect();
-        // The digest that the next run compares with is of the files that this run read: the next run makes its own
-        // from the same list (this run's files and its own scans' files, which are among them when nothing changed).
-        // A file is read here a second time; a write between the build and this read is seen at the next change.
-        self.digest = Some(digest(&app, uniwind.as_ref(), css_files, &read, &candidates));
-        self.read = read.into_iter().collect();
+        #[cfg(feature = "test-support")]
+        if let Some(hook) = &self.on_built {
+            (hook.0)();
+        }
+        // The digest that the next run compares with is of the bytes that this run read (the scans', the CSS step's
+        // and the `url()` targets'), never of the disk after the build: a write after a read is then seen at the next
+        // run. The next run makes its own from the same files. A file in memory only (uniwind's artifact) is no input.
+        let built: BTreeMap<PathBuf, Option<Vec<u8>>> = inputs.into_iter().map(|(path, bytes)| (path, Some(bytes))).collect();
+        self.digest = Some(digest(&app, uniwind.as_ref(), css_files, &built, &candidates));
+        self.read = built.into_keys().collect();
         Ok(StyleStep::Changed(sheet.map(|sheet| DevStylesheet { read: self.read.clone(), ..sheet })))
     }
 }
 
-/// The digest of the inputs of a stylesheet: uniwind's options, each CSS file of `css_files` (in order), each file of
-/// `read`, each by its path in the app and its bytes; and the candidates of each Tailwind entry.
+/// The digest of the inputs of a stylesheet: uniwind's options, the path of each CSS file of `css_files` (in order),
+/// each file of `inputs` by its path in the app and its bytes (`None`: no file), and the candidates of each Tailwind
+/// entry. The bytes of each CSS file of `css_files` are in `inputs`: the CSS step or a scan read it.
 fn digest(
     app: &Path,
     uniwind: Option<&Uniwind>,
     css_files: &[PathBuf],
-    read: &BTreeSet<PathBuf>,
+    inputs: &BTreeMap<PathBuf, Option<Vec<u8>>>,
     candidates: &[(PathBuf, Vec<String>)],
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
     put(&mut hasher, "ferrobase dev styles");
     put(&mut hasher, &uniwind.map(Uniwind::stringified_themes).unwrap_or_default());
-    let file = |hasher: &mut Sha256, path: &Path| {
-        put(hasher, &display(app, path));
-        match std::fs::read(path) {
-            Ok(bytes) => {
-                hasher.update((bytes.len() as u64).to_be_bytes());
-                hasher.update(&bytes);
-            }
-            Err(_) => put(hasher, "no file"),
-        }
-    };
     put(&mut hasher, &css_files.len().to_string());
     for path in css_files {
-        file(&mut hasher, path);
+        put(&mut hasher, &display(app, path));
     }
-    put(&mut hasher, &read.len().to_string());
-    for path in read {
-        file(&mut hasher, path);
+    put(&mut hasher, &inputs.len().to_string());
+    for (path, bytes) in inputs {
+        put(&mut hasher, &display(app, path));
+        match bytes {
+            Some(bytes) => {
+                hasher.update((bytes.len() as u64).to_be_bytes());
+                hasher.update(bytes);
+            }
+            None => put(&mut hasher, "no file"),
+        }
     }
     for (entry, candidates) in candidates {
         put(&mut hasher, &display(app, entry));

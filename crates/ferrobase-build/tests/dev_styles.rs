@@ -234,6 +234,67 @@ async fn a_uniwind_entry_runs_the_adapter_again_only_for_a_css_change() {
     unchanged(styles.run(&app.root, std::slice::from_ref(&entry)).await);
 }
 
+/// The bytes of a small PNG file.
+const PNG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+
+/// Review of Task 13, s1: the bytes of a `url()` target change, and no CSS text does: the stylesheet names the new
+/// asset.
+#[tokio::test]
+async fn s1_a_changed_url_target_gives_a_new_asset() {
+    let app = App::plain();
+    std::fs::write(app.root.join("app/bg.png"), PNG).unwrap();
+    app.write("app/a.css", ".a {\n    background: url(./bg.png);\n}\n");
+    let mut styles = DevStyles::default();
+    let first = changed(styles.run(&app.root, &app.css_files()).await);
+    std::fs::write(app.root.join("app/bg.png"), [&PNG[..], &[1, 2, 3]].concat()).unwrap();
+    let second = changed(styles.run(&app.root, &app.css_files()).await);
+    assert_ne!(second.assets.keys().collect::<Vec<_>>(), first.assets.keys().collect::<Vec<_>>());
+    assert_ne!(second.name, first.name, "the text names the new asset");
+}
+
+/// Review of Task 13, s2: the `url()` target is deleted: the error of a missing target, as at the first run.
+#[tokio::test]
+async fn s2_a_deleted_url_target_is_an_error() {
+    let app = App::plain();
+    std::fs::write(app.root.join("app/bg.png"), PNG).unwrap();
+    app.write("app/a.css", ".a {\n    background: url(./bg.png);\n}\n");
+    let mut styles = DevStyles::default();
+    changed(styles.run(&app.root, &app.css_files()).await);
+    std::fs::remove_file(app.root.join("app/bg.png")).unwrap();
+    let step = styles.run(&app.root, &app.css_files()).await;
+    assert!(matches!(&step, Err(BuildError::Css { file, .. }) if file == "app/a.css"), "{step:?}");
+}
+
+/// Review of Task 13, s3: a stylesheet of a package that an `@import` reads is an input.
+#[tokio::test]
+async fn s3_a_changed_package_stylesheet_gives_its_rule() {
+    let app = App::plain();
+    app.write("node_modules/pkg/package.json", "{\"name\":\"pkg\",\"version\":\"1.0.0\",\"style\":\"s.css\"}");
+    app.write("node_modules/pkg/s.css", ".p { color: #111111; }\n");
+    app.write("app/a.css", "@import \"pkg/s.css\";\n.a { color: red; }\n");
+    let mut styles = DevStyles::default();
+    let sheet = changed(styles.run(&app.root, &app.css_files()).await);
+    assert!(code(&sheet).contains("#111"), "{}", code(&sheet));
+    app.write("node_modules/pkg/s.css", ".p { color: #222222; }\n");
+    let sheet = changed(styles.run(&app.root, &app.css_files()).await);
+    assert!(code(&sheet).contains("#222"), "{}", code(&sheet));
+}
+
+/// Review of Task 13: a write after the step read a file, before the step made its digest, is seen at the next run.
+/// The digest is of the bytes that the step read, not of the bytes on disk after it.
+#[tokio::test]
+async fn a_write_while_the_step_runs_is_seen_at_the_next_run() {
+    let app = App::plain();
+    app.write("app/a.css", ".a { color: #123456; }\n");
+    let mut styles = DevStyles::default();
+    let file = app.root.join("app/a.css");
+    styles.on_built(move || std::fs::write(&file, ".a { color: #654321; }\n").unwrap());
+    let sheet = changed(styles.run(&app.root, &app.css_files()).await);
+    assert!(code(&sheet).contains("#123456"), "the step read the text before the write: {}", code(&sheet));
+    let sheet = changed(styles.run(&app.root, &app.css_files()).await);
+    assert!(code(&sheet).contains("#654321"), "{}", code(&sheet));
+}
+
 /// The session runs the step in a task of its own (Task 23), so the future of `run` must be `Send`.
 #[tokio::test]
 async fn a_run_can_run_in_a_task() {

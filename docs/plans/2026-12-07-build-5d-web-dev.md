@@ -692,6 +692,12 @@ The digest is a SHA-256 (with `output::put` for each field) over: the uniwind op
 - Lightning CSS gives the place of an error as it finds it: `.a { color: }}` is "Unexpected end of input" at line 2. A changed color must be one that Lightning CSS prints as written (`blue` prints as `#00f`).
 - The future of `DevStyles::run` is `Send` (a test runs it in `tokio::spawn`).
 
+**Corrections after the review of Task 13 and the watcher patches (the fix round "Review fixes"; later tasks use these; they replace the bullets above where they differ):**
+- **The digest of the dev stylesheet is of the bytes that the step read**, never of the disk after the build: the scans' files (`EntryScan::inputs`, the entry too), the CSS step's files and each `url()` target (`css::Stylesheet::inputs`). `DevStylesheet::read` lists these files (`url()` targets too), so the session (Task 23) runs the styles step for a change of an image behind `url()`. A deleted `url()` target gives `BuildError::Css`. `css::Stylesheet::read`, `EntryScan::read` and `AssetSink::emit` are gone (`AssetSink::emit_read` gives the name and the bytes). Test hook: `DevStyles::on_built` (feature `test-support`).
+- **Watcher, inotify:** a directory that is removed or moved away and made again at the same path is watched again (the second part of the patch of `third-party/rolldown-notify`; tests `w1_…`, `w2_…`).
+- **Watcher, rescan:** `rolldown_fs_watcher`'s patch gives the rescans of a batch to `handle_rescan` after the other events of the batch (the debouncer puts a rescan first). The stamp of a known file has its device, inode and `ctime` too. Below a directory that the walk cannot read, the known files stay, with no `Delete`. CI's part `rest` runs `cargo test -p rolldown_fs_watcher --lib`.
+- `missed` in `tests/dev_watcher.rs` counts only `Create` and `Update`.
+
 ### Task 14: The dev HTML, the runtime of stage 1, and the type check of the dev client
 
 **Files:**

@@ -179,20 +179,67 @@ async fn missed_files_of_new_directories() -> Vec<PathBuf> {
         std::fs::write(&path, "export const x = 1\n").unwrap();
         path
     });
-    let mut waiting: BTreeSet<PathBuf> = files.into_iter().collect();
-    // Each change names a file; the round ends when each file was named. A file that is never named is a hang, which
-    // the guard ends: the files that wait then are the missed ones.
+    missed(&mut source, files).await
+}
+
+/// The files of `paths` that no `Create` or `Update` named. The wait ends when each file was named; a file that is
+/// never named is a hang, which the guard ends: the files that wait then are the missed ones. A `Delete` names no
+/// file that exists.
+async fn missed(source: &mut WatcherSource, paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut waiting: BTreeSet<PathBuf> = paths.into_iter().collect();
     let _ = tokio::time::timeout(HANG_GUARD, async {
         while !waiting.is_empty() {
             for batch in source.next().await.expect("the watcher ended") {
                 for change in batch {
-                    waiting.remove(&change.path);
+                    if matches!(change.kind, ChangeKind::Create | ChangeKind::Update) {
+                        waiting.remove(&change.path);
+                    }
                 }
             }
         }
     })
     .await;
     waiting.into_iter().collect()
+}
+
+/// Review of Task 13, w1 and w2: a directory that is removed (or renamed away) and made again at the same path at once
+/// (`rm -rf gen && mkdir gen`, a `git checkout`). A first file in each new directory is named by an event or by the
+/// walk of the new directory; a second file, written after that, only by an event of the new directory's watch. The
+/// inotify patch first added the new watch, and then its deferred removal of the old directory took the new watch
+/// away: no later write in the directory gave an event.
+async fn missed_files_of_directories_made_again(rename: bool) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    const DIRECTORIES: usize = 300;
+    let dir = Dir::new();
+    for i in 0..DIRECTORIES {
+        std::fs::create_dir(dir.root.join(format!("d{i}"))).unwrap();
+    }
+    let mut source = WatcherSource::start(&dir.roots(), false).unwrap();
+    for i in 0..DIRECTORIES {
+        let path = dir.root.join(format!("d{i}"));
+        if rename {
+            std::fs::rename(&path, dir.root.join(format!("e{i}"))).unwrap();
+        } else {
+            std::fs::remove_dir(&path).unwrap();
+        }
+        std::fs::create_dir(&path).unwrap();
+    }
+    let first: Vec<PathBuf> = (0..DIRECTORIES).map(|i| dir.write(&format!("d{i}/a.ts"), "1")).collect();
+    let first = missed(&mut source, first).await;
+    let second: Vec<PathBuf> = (0..DIRECTORIES).map(|i| dir.write(&format!("d{i}/b.ts"), "2")).collect();
+    let second = missed(&mut source, second).await;
+    (first, second)
+}
+
+#[tokio::test]
+async fn w1_a_directory_removed_and_made_again_is_watched() {
+    let (first, second) = missed_files_of_directories_made_again(false).await;
+    assert!(first.is_empty() && second.is_empty(), "missed first files {first:?}, second files {second:?}");
+}
+
+#[tokio::test]
+async fn w2_a_directory_renamed_away_and_made_again_is_watched() {
+    let (first, second) = missed_files_of_directories_made_again(true).await;
+    assert!(first.is_empty() && second.is_empty(), "missed first files {first:?}, second files {second:?}");
 }
 
 #[tokio::test]

@@ -113,6 +113,10 @@ jobs:
                       *) echo "error: no packages for the part $PART" >&2; exit 1 ;;
                   esac
                   cargo test $packages 2>&1 | tee cargo-test.log
+            # The patched watcher copy of third-party/ is no member of the workspace (`--workspace` leaves it out); the
+            # tests of its patch (third-party/rolldown_fs_watcher/PATCHED.md).
+            - run: cargo test -p rolldown_fs_watcher --lib
+              if: matrix.part == 'rest'
             - name: No __eh_frame warning of the macOS linker
               if: runner.os == 'macOS'
               run: |

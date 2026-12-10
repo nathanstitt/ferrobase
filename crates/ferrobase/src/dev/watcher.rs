@@ -106,16 +106,28 @@ impl ChangeSource for WatcherSource {
     }
 }
 
-/// What the handler keeps of a file to see a change that no event named (a rescan): its size and its time.
+/// What the handler keeps of a file to see a change that no event named (a rescan): its size, its time, and on Unix
+/// its identity (device and inode: another file renamed onto the path) and the time of the last change of its
+/// metadata (`ctime`: a write whose time was put back; no call can set it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Stamp {
     len: u64,
     modified: Option<SystemTime>,
+    /// Device, inode, and `ctime` in seconds and nanoseconds.
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
 }
 
 /// The stamp of `path` now; `None` when it cannot be read (it is then compared as such).
 fn stamp(path: &Path) -> Option<Stamp> {
-    std::fs::metadata(path).ok().map(|meta| Stamp { len: meta.len(), modified: meta.modified().ok() })
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|meta| Stamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+    })
 }
 
 /// Gives the events of the watcher to the source, with no change below a directory that holds a `CACHEDIR.TAG`.
@@ -135,10 +147,16 @@ struct Handler {
 impl FsEventHandler for Handler {
     /// The backend lost events (FSEvents in a burst; the patch of `rolldown_fs_watcher`): no event names what changed.
     /// The roots are walked again and compared with the known files: a new file is a `Create`, a file that is gone a
-    /// `Delete`, a file whose size or time changed an `Update`. One batch, sorted by path.
+    /// `Delete`, a file whose stamp changed an `Update`. One batch, sorted by path. Below a path that the walk could not
+    /// read, nothing is known now: the known files there stay as they are, with no `Delete`.
     fn handle_rescan(&mut self, _paths: Vec<PathBuf>) {
         let found = walk(&self.roots, &self.ignored);
-        let now = stamped(found.files);
+        let mut now = stamped(found.files);
+        for (path, known) in &self.files {
+            if found.failed.iter().any(|failed| path.starts_with(failed)) {
+                now.entry(path.clone()).or_insert(*known);
+            }
+        }
         let mut batch: Vec<FileChange> = Vec::new();
         for (path, now_stamp) in &now {
             match self.files.get(path) {
@@ -266,20 +284,26 @@ struct Found {
     tagged: Vec<PathBuf>,
     /// The files that are watched.
     files: BTreeSet<PathBuf>,
+    /// The paths that the walk could not read (a directory with no read access, a file that went during the walk):
+    /// what is below them is not known.
+    failed: Vec<PathBuf>,
 }
 
 /// Walks `roots`. The walk does not enter a directory that is never watched or that `ignored` holds.
 fn walk(roots: &[PathBuf], ignored: &[PathBuf]) -> Found {
     let mut tagged = Vec::new();
     let mut files = BTreeSet::new();
+    let mut failed = Vec::new();
     for root in roots {
         let walk = walkdir::WalkDir::new(root).into_iter().filter_entry(|entry| {
             entry.depth() == 0
                 || !(entry.file_type().is_dir()
                     && (NEVER_WATCHED.iter().any(|name| entry.file_name() == *name) || ignored.iter().any(|dir| dir == entry.path())))
         });
-        // A directory that cannot be read cannot be watched either; the walk goes on.
-        for entry in walk.filter_map(Result::ok) {
+        // A directory that cannot be read cannot be watched either; the walk goes on, and keeps its path.
+        let entries =
+            walk.filter_map(|entry| entry.map_err(|error| failed.push(error.path().map_or_else(|| root.clone(), Path::to_path_buf))).ok());
+        for entry in entries {
             if entry.file_type().is_dir() {
                 continue;
             }
@@ -293,7 +317,7 @@ fn walk(roots: &[PathBuf], ignored: &[PathBuf]) -> Found {
         }
     }
     files.retain(|file| !tagged.iter().any(|dir| file.starts_with(dir)));
-    Found { tagged, files }
+    Found { tagged, files, failed }
 }
 
 /// The canonical form of `dir`; for a directory that does not exist yet, its canonical parent joined with its name;
@@ -370,5 +394,68 @@ mod tests {
         );
         handler.handle_rescan(vec![root]);
         assert!(batches.try_recv().is_err(), "no change since the last rescan: no batch");
+    }
+
+    /// A temporary root with the file `a.ts` (and `lib/b.ts` when `lib`), and a handler that knows them.
+    fn root_with_a(lib: bool) -> (tempfile::TempDir, PathBuf, Handler, UnboundedReceiver<Vec<FileChange>>) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("a.ts"), "1").unwrap();
+        if lib {
+            std::fs::create_dir(root.join("lib")).unwrap();
+            std::fs::write(root.join("lib/b.ts"), "1").unwrap();
+        }
+        let (sender, batches) = unbounded_channel();
+        let handler = Handler::new(vec![root.clone()], Vec::new(), sender);
+        (dir, root, handler, batches)
+    }
+
+    /// Review of Task 13: a write that keeps the size, with the time of the file put back (a tool that keeps the
+    /// time, a clock step), is still an `Update` at a rescan: the stamp has the time of the last change of the file's
+    /// metadata, which no one can put back.
+    #[test]
+    fn a_rescan_sees_a_write_of_the_same_size_with_the_old_time() {
+        let (_dir, root, mut handler, mut batches) = root_with_a(false);
+        let a = root.join("a.ts");
+        let modified = std::fs::metadata(&a).unwrap().modified().unwrap();
+        std::fs::write(&a, "2").unwrap();
+        std::fs::File::options().write(true).open(&a).unwrap().set_modified(modified).unwrap();
+        assert_eq!(std::fs::metadata(&a).unwrap().modified().unwrap(), modified, "the test put the time back");
+        handler.handle_rescan(vec![root]);
+        assert_eq!(batches.try_recv().ok(), Some(vec![FileChange { path: a, kind: ChangeKind::Update }]));
+    }
+
+    /// Review of Task 13: another file renamed onto a known path, with the same size and time, is an `Update` at a
+    /// rescan: the stamp has the identity of the file.
+    #[test]
+    fn a_rescan_sees_a_rename_onto_a_known_path() {
+        let (_dir, root, mut handler, mut batches) = root_with_a(false);
+        let a = root.join("a.ts");
+        let modified = std::fs::metadata(&a).unwrap().modified().unwrap();
+        let other = root.join("a.ts.tmp");
+        std::fs::write(&other, "1").unwrap();
+        std::fs::File::options().write(true).open(&other).unwrap().set_modified(modified).unwrap();
+        std::fs::rename(&other, &a).unwrap();
+        handler.handle_rescan(vec![root]);
+        assert_eq!(batches.try_recv().ok(), Some(vec![FileChange { path: a, kind: ChangeKind::Update }]));
+    }
+
+    /// Review of Task 13: a directory that the walk of a rescan cannot read gives no `Delete` for the files below it,
+    /// which still exist; when it can be read again, a change below it is seen.
+    #[cfg(unix)]
+    #[test]
+    fn a_rescan_gives_no_delete_below_a_directory_that_it_cannot_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_dir, root, mut handler, mut batches) = root_with_a(true);
+        let lib = root.join("lib");
+        let b = lib.join("b.ts");
+        std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o000)).unwrap();
+        handler.handle_rescan(vec![root.clone()]);
+        let unreadable = batches.try_recv().ok();
+        std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(unreadable, None, "no change: the files below lib/ still exist");
+        std::fs::write(&b, "a longer text").unwrap();
+        handler.handle_rescan(vec![root]);
+        assert_eq!(batches.try_recv().ok(), Some(vec![FileChange { path: b, kind: ChangeKind::Update }]));
     }
 }

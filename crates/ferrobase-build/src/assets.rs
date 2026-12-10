@@ -159,10 +159,12 @@ impl AssetSink {
         }
     }
 
-    /// Copies `file` to `assets/` under its hashed name and returns that name.
-    pub(crate) fn emit(&self, file: &Path) -> Result<String, BuildError> {
+    /// Copies `file` to `assets/` under its hashed name and returns that name and the bytes that it read (the name is
+    /// the hash of those bytes).
+    pub(crate) fn emit_read(&self, file: &Path) -> Result<(String, Vec<u8>), BuildError> {
         let (stem, ext, bytes) = read_asset(file)?;
-        self.emit_bytes(&stem, &ext, &bytes)
+        let name = self.emit_bytes(&stem, &ext, &bytes)?;
+        Ok((name, bytes))
     }
 
     /// Writes `bytes` to `assets/<stem>-<hash>.<ext>` and returns that name.
@@ -243,8 +245,9 @@ mod tests {
         let src = dir.path().join("logo.svg");
         std::fs::write(&src, "<svg/>").unwrap();
         let sink = AssetSink::new(dir.path());
-        let name = sink.emit(&src).unwrap();
-        assert_eq!(sink.emit(&src).unwrap(), name);
+        let (name, bytes) = sink.emit_read(&src).unwrap();
+        assert_eq!(bytes, b"<svg/>");
+        assert_eq!(sink.emit_read(&src).unwrap().0, name);
         assert_eq!(std::fs::read(dir.path().join("assets").join(&name)).unwrap(), b"<svg/>");
         assert_eq!(std::fs::read_dir(dir.path().join("assets")).unwrap().count(), 1);
     }
@@ -255,8 +258,8 @@ mod tests {
         let src = dir.path().join("logo.svg");
         std::fs::write(&src, "<svg/>").unwrap();
         let sink = AssetSink::memory();
-        let name = sink.emit(&src).unwrap();
-        assert_eq!(sink.emit(&src).unwrap(), name);
+        let name = sink.emit_read(&src).unwrap().0;
+        assert_eq!(sink.emit_read(&src).unwrap().0, name);
         assert_eq!(sink.files(), BTreeMap::from([(format!("assets/{name}"), b"<svg/>".to_vec())]));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "only the source");
         assert!(AssetSink::new(dir.path()).files().is_empty());

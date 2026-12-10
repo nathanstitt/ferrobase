@@ -19,6 +19,7 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
 };
 
 use lightningcss::{
@@ -80,6 +81,8 @@ struct Provider<'a> {
     compiled: &'a BTreeMap<PathBuf, String>,
     disk: FileProvider,
     packages: Resolver,
+    /// The bytes of each file read from disk, by its canonical path, as the bundle first read them.
+    read_bytes: Mutex<BTreeMap<PathBuf, Vec<u8>>>,
 }
 
 impl SourceProvider for Provider<'_> {
@@ -97,6 +100,7 @@ impl SourceProvider for Provider<'_> {
         let canonical = file.canonicalize().map_err(|e| ProviderError(format!("cannot read {}: {e}", name_of(self.app, file))))?;
         let text = self.disk.read(&canonical).map_err(|e| ProviderError(format!("cannot read {}: {e}", name_of(self.app, &canonical))))?;
         check_no_marks(text).map_err(|reason| ProviderError(format!("{}: {reason}", name_of(self.app, &canonical))))?;
+        self.read_bytes.lock().unwrap_or_else(PoisonError::into_inner).entry(canonical).or_insert_with(|| text.as_bytes().to_vec());
         Ok(text)
     }
 
@@ -326,9 +330,9 @@ fn error_at(app: &Path, file: &str, line: usize, column: usize, message: impl In
 pub(crate) struct Stylesheet {
     pub(crate) code: String,
     pub(crate) map: Option<String>,
-    /// Each file of the bundle (the files given and their `@import` targets), canonical when it can be, in the
-    /// order of the bundle.
-    pub(crate) read: Vec<PathBuf>,
+    /// The bytes of each file that the step read from disk (the CSS files of the bundle that are not compiled, and the
+    /// `url()` targets), by its canonical path, as the step read them (the digest of dev mode).
+    pub(crate) inputs: BTreeMap<PathBuf, Vec<u8>>,
 }
 
 /// Replaces each occurrence of `from` in `code` with `to`, and shifts the columns of the map after it on
@@ -408,7 +412,9 @@ pub(crate) fn bundle_css(
             main_fields: vec!["style".into()],
             ..ResolveOptions::default()
         }),
+        read_bytes: Mutex::default(),
     };
+    let mut url_targets = BTreeMap::new();
     let mut bundler = Bundler::new(&provider, None, ParserOptions::default());
     let mut sheet = bundler.bundle(&provider.entry_path).map_err(|e| {
         let (file, line, column) =
@@ -445,7 +451,7 @@ pub(crate) fn bundle_css(
             }
             Dependency::Url(url) => {
                 let in_compiled = compiled.contains_key(Path::new(&url.loc.file_path));
-                let value = rewrite_url(
+                let (value, target) = rewrite_url(
                     app,
                     sink,
                     marks,
@@ -454,6 +460,9 @@ pub(crate) fn bundle_css(
                     &url.loc.file_path,
                     (url.loc.start.line as usize, url.loc.start.column as usize),
                 )?;
+                if let Some((file, bytes)) = target {
+                    url_targets.entry(file).or_insert(bytes);
+                }
                 let replacement = if plain_url(&value) { format!("url({value})") } else { format!("url(\"{}\")", css_escape(&value)) };
                 replace_with_map(&mut code, &format!("url(\"{}\")", url.placeholder), &replacement, map.as_mut());
                 replace_with_map(&mut code, &format!("url({})", url.placeholder), &replacement, map.as_mut());
@@ -477,14 +486,9 @@ pub(crate) fn bundle_css(
         Some(mut map) => Some(source_map_json(app, &provider, &sheet.sources, &mut map)?),
         None => None,
     };
-    let read = sheet
-        .sources
-        .iter()
-        .map(PathBuf::from)
-        .filter(|source| *source != provider.entry_path)
-        .map(|source| source.canonicalize().unwrap_or(source))
-        .collect();
-    Ok(Some(Stylesheet { code, map, read }))
+    let mut inputs = std::mem::take(&mut *provider.read_bytes.lock().unwrap_or_else(PoisonError::into_inner));
+    inputs.extend(url_targets);
+    Ok(Some(Stylesheet { code, map, inputs }))
 }
 
 /// The source map as JSON text: the printer's mappings, the files named as the app names them (relative to
@@ -515,7 +519,10 @@ fn source_map_json(
     serde_json::to_string(&json).map_err(|e| fail(e.to_string()))
 }
 
-/// The URL that a `url()` of `css_file` gets in the output.
+/// A file that a `url()` names (canonical), and the bytes that its asset got.
+type UrlTarget = (PathBuf, Vec<u8>);
+
+/// The URL that a `url()` of `css_file` gets in the output, and the target when it is a file.
 fn rewrite_url(
     app: &Path,
     sink: &AssetSink,
@@ -524,16 +531,16 @@ fn rewrite_url(
     url: &str,
     css_file: &str,
     (line, column): (usize, usize),
-) -> Result<String, BuildError> {
+) -> Result<(String, Option<UrlTarget>), BuildError> {
     let (css_file, url) = unrebase(url, css_file, marks, in_compiled).map_err(|message| error_at(app, css_file, line, column, message))?;
     let css_file = css_file.as_ref();
     if leaves_alone(url) {
-        return Ok(url.to_string());
+        return Ok((url.to_string(), None));
     }
     let split = url.find(['?', '#']).unwrap_or(url.len());
     let (path_part, suffix) = url.split_at(split);
     if path_part.is_empty() {
-        return Ok(url.to_string());
+        return Ok((url.to_string(), None));
     }
     let fail = |message: String| error_at(app, css_file, line, column, message);
     let from = Path::new(css_file).parent().unwrap_or(Path::new("."));
@@ -557,8 +564,8 @@ fn rewrite_url(
             ASSET_EXTENSIONS.join(", ")
         )));
     }
-    let name = sink.emit(&target)?;
-    Ok(format!("/assets/{name}{suffix}"))
+    let (name, bytes) = sink.emit_read(&target)?;
+    Ok((format!("/assets/{name}{suffix}"), Some((target, bytes))))
 }
 
 #[cfg(test)]

@@ -102,14 +102,12 @@ struct NotifyEventHandlerAdapter<T> {
 impl<T: FsEventHandler> NotifyEventHandlerAdapter<T> {
   fn deliver(&mut self, notify_events: impl IntoIterator<Item = Event>) {
     let mut events = Vec::new();
+    // ferrobase patch (lost events): the paths of each rescan of the batch; `map_notify_event` would drop a rescan
+    // (its last arm).
+    let mut rescans = Vec::new();
     for notify_event in notify_events {
-      // ferrobase patch (lost events): a rescan goes to the handler as one call, in order with the events around
-      // it; `map_notify_event` would drop it (its last arm).
       if notify_event.need_rescan() {
-        if !events.is_empty() {
-          self.handler.handle_events(std::mem::take(&mut events));
-        }
-        self.handler.handle_rescan(notify_event.paths);
+        rescans.extend(notify_event.paths);
         continue;
       }
       event_map::map_notify_event(notify_event, self.filter.as_deref(), &mut events);
@@ -117,5 +115,68 @@ impl<T: FsEventHandler> NotifyEventHandlerAdapter<T> {
     if !events.is_empty() {
       self.handler.handle_events(events);
     }
+    // ferrobase patch (rescan last): the debouncer puts a rescan first in its batch, also when the other events of
+    // the batch happened before it. So the rescan goes to the handler after them, as one call: the walk of the
+    // handler then sees the state after every event of the batch, and no older event changes what it found.
+    if !rescans.is_empty() {
+      self.handler.handle_rescan(rescans);
+    }
+  }
+}
+
+/// ferrobase patch (rescan last): the tests of the order of `deliver`.
+#[cfg(test)]
+mod ferrobase_tests {
+  use std::path::PathBuf;
+
+  use notify::{
+    Event, EventKind,
+    event::{Flag, RemoveKind},
+  };
+
+  use super::NotifyEventHandlerAdapter;
+  use crate::{FsEvent, FsEventHandler};
+
+  /// What the handler got, in order.
+  #[derive(Debug, PartialEq, Eq)]
+  enum Call {
+    Events(Vec<FsEvent>),
+    Rescan(Vec<PathBuf>),
+  }
+
+  struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<Call>>>);
+
+  impl FsEventHandler for Recorder {
+    fn handle_events(&mut self, events: Vec<FsEvent>) {
+      self.0.lock().unwrap().push(Call::Events(events));
+    }
+
+    fn handle_rescan(&mut self, paths: Vec<PathBuf>) {
+      self.0.lock().unwrap().push(Call::Rescan(paths));
+    }
+  }
+
+  fn rescan(path: &str) -> Event {
+    Event::new(EventKind::Other).set_flag(Flag::Rescan).add_path(PathBuf::from(path))
+  }
+
+  /// The debouncer puts a rescan first in its batch (`event_queues.rs`, `debounced_events`), also when the events
+  /// after it happened before it. The handler applies the events first and walks last, so that an event that is older
+  /// than the walk never changes what the walk found.
+  #[test]
+  fn a_rescan_goes_to_the_handler_after_the_events_of_its_batch() {
+    let calls = std::sync::Arc::default();
+    let mut adapter =
+      NotifyEventHandlerAdapter { handler: Recorder(std::sync::Arc::clone(&calls)), filter: None };
+    let removed = |path: &str| Event::new(EventKind::Remove(RemoveKind::File)).add_path(PathBuf::from(path));
+    adapter.deliver([rescan("/r"), removed("/r/a"), rescan("/s"), removed("/r/b")]);
+    let delete = |path: &str| FsEvent::new(PathBuf::from(path), rolldown_common::WatcherChangeKind::Delete);
+    assert_eq!(
+      *calls.lock().unwrap(),
+      vec![
+        Call::Events(vec![delete("/r/a"), delete("/r/b")]),
+        Call::Rescan(vec![PathBuf::from("/r"), PathBuf::from("/s")]),
+      ]
+    );
   }
 }
