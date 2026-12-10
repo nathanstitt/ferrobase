@@ -10,8 +10,8 @@ mod support;
 use std::{cell::RefCell, collections::BTreeMap};
 
 use ferrobase_data::{
-    Analyzer, CollectionName, Database, Direction, MAX_SEARCH_OPS, Nulls, Options, OrderTerm, Row, RowId, SearchSpec, User, Value, Window,
-    read_text, test_id,
+    Analyzer, CollectionName, Database, Direction, MAX_SEARCH_OPS, Nulls, Options, OrderTerm, Row, RowId, Scalar, SearchSpec, User, Value,
+    Window, WindowEnd, read_text, test_id,
 };
 use proptest::{
     prelude::*,
@@ -54,6 +54,10 @@ struct Case {
     cut: usize,
     fields: usize,
     subset: Vec<bool>,
+    /// The `limit` of `search`: `None` is 1000; `Some(p)` is 1 + `p` modulo the number of rows.
+    limit: Option<usize>,
+    /// The end of a second window, at the id of this row (it can be a row that does not match, or no row).
+    cursor: Option<usize>,
 }
 
 fn case(analyzer: Analyzer) -> impl Strategy<Value = Case> {
@@ -75,8 +79,10 @@ fn case(analyzer: Analyzer) -> impl Strategy<Value = Case> {
         0..4_usize,
         0..4_usize,
         prop::collection::vec(any::<bool>(), MAX_ROWS),
+        prop::option::weighted(0.75, 0..MAX_ROWS),
+        prop::option::weighted(0.5, 0..MAX_ROWS),
     )
-        .prop_map(|(pool, rows, terms, excluded, prefix, cut, fields, subset)| Case {
+        .prop_map(|(pool, rows, terms, excluded, prefix, cut, fields, subset, limit, cursor)| Case {
             pool,
             rows,
             terms,
@@ -85,6 +91,8 @@ fn case(analyzer: Analyzer) -> impl Strategy<Value = Case> {
             cut,
             fields,
             subset,
+            limit,
+            cursor,
         })
 }
 
@@ -187,26 +195,69 @@ fn one_case(db: &Database, analyzer: Analyzer, case: &Case, stats: &Stats) -> Re
         .map(|(id, _, _)| id.clone())
         .collect();
 
-    let snapshot = db.search(&reader(), &notes(), None, &checked, &id_asc(), 1000, MAX_SEARCH_OPS).map_err(|e| format!("search: {e}"))?;
+    // The window of `search`: the first `limit` rows of the model in id order; its end is the id of the `limit`-th row,
+    // or open when fewer rows match (an id is unique, so the window has no tie).
+    let limit = case.limit.map_or(1000, |pick| 1 + pick % stored.len().max(1));
+    let snapshot = db.search(&reader(), &notes(), None, &checked, &id_asc(), limit, MAX_SEARCH_OPS).map_err(|e| format!("search: {e}"))?;
     let found = ids(&snapshot.rows);
-    if found != model {
-        return Err(format!("{text:?} ({query:?}): search gives {found:?}, the model keeps {model:?}"));
+    let first: Vec<String> = model.iter().take(limit).cloned().collect();
+    if found != first {
+        return Err(format!("{text:?} ({query:?}), limit {limit}: search gives {found:?}, the model keeps {first:?}"));
     }
-    let window = Window { order: id_asc(), end: snapshot.end.clone() };
-    let in_window =
-        db.search_window(&reader(), &notes(), None, &checked, &window, MAX_SEARCH_OPS).map_err(|e| format!("search_window: {e}"))?;
-    if ids(&in_window.rows) != model {
-        return Err(format!("{text:?}: search_window gives {:?}, the model keeps {model:?}", ids(&in_window.rows)));
+    let end = match model.get(limit - 1) {
+        Some(id) => WindowEnd::Until(Scalar::Text(id.clone())),
+        None => WindowEnd::Open,
+    };
+    if snapshot.end != end {
+        return Err(format!("{text:?}, limit {limit}: the end is {:?}, the model's is {end:?}", snapshot.end));
     }
+    let mut ends = vec![snapshot.end];
+    if let Some(cursor) = case.cursor {
+        ends.push(WindowEnd::Until(Scalar::Text(row_id(cursor))));
+    }
+
     let subset: Vec<String> = stored.iter().zip(&case.subset).filter(|(_, keep)| **keep).map(|((id, _, _), _)| id.clone()).collect();
     let asked: Vec<RowId> = subset.iter().map(|id| RowId::from(id.as_str())).collect();
-    let by_ids = db
-        .search_window_ids(&reader(), &notes(), None, &checked, &window, &asked, MAX_SEARCH_OPS)
-        .map_err(|e| format!("search_window_ids: {e}"))?;
-    let expected: Vec<String> = model.iter().filter(|id| subset.contains(id)).cloned().collect();
-    if ids(&by_ids.rows) != expected {
-        return Err(format!("{text:?}: search_window_ids of {subset:?} gives {:?}, the model keeps {expected:?}", ids(&by_ids.rows)));
+    let mut expected_ids = Vec::new();
+    for end in ends {
+        // The model of a window in id order: the matching rows at or before the end.
+        let in_model: Vec<String> = model
+            .iter()
+            .filter(|id| match &end {
+                WindowEnd::Open => true,
+                WindowEnd::Until(Scalar::Text(last)) => id.as_str() <= last.as_str(),
+                WindowEnd::Until(other) => panic!("an end that is not an id: {other:?}"),
+            })
+            .cloned()
+            .collect();
+        let window = Window { order: id_asc(), end: end.clone() };
+        let in_window =
+            db.search_window(&reader(), &notes(), None, &checked, &window, MAX_SEARCH_OPS).map_err(|e| format!("search_window: {e}"))?;
+        if ids(&in_window.rows) != in_model {
+            return Err(format!("{text:?}, {end:?}: search_window gives {:?}, the model keeps {in_model:?}", ids(&in_window.rows)));
+        }
+        let by_ids = db
+            .search_window_ids(&reader(), &notes(), None, &checked, &window, &asked, MAX_SEARCH_OPS)
+            .map_err(|e| format!("search_window_ids: {e}"))?;
+        let expected: Vec<String> = in_model.iter().filter(|id| subset.contains(id)).cloned().collect();
+        if ids(&by_ids.rows) != expected {
+            return Err(format!(
+                "{text:?}, {end:?}: search_window_ids of {subset:?} gives {:?}, the model keeps {expected:?}",
+                ids(&by_ids.rows)
+            ));
+        }
+        // A closed window was compared when it leaves out a matching row; the id form was tested on it when such a
+        // row was asked for.
+        let after: Vec<&String> = model.iter().filter(|id| !in_model.contains(id)).collect();
+        if !after.is_empty() {
+            stats.add("a closed window that leaves out a matching row");
+            if after.iter().any(|id| subset.contains(id)) {
+                stats.add("an asked id that matches after the end of the window");
+            }
+        }
+        expected_ids.extend(expected);
     }
+    let expected = expected_ids;
 
     if case.terms.iter().any(|t| matches!(t, TermSpec::Phrase(..))) {
         stats.add("a phrase");
@@ -260,8 +311,17 @@ fn the_strategy_reaches_every_kind_of_query_on_a_fixed_seed() {
         let config = Config { cases: 100, failure_persistence: None, max_shrink_iters: 0, ..Config::default() };
         let stats = run(&mut TestRunner::new_with_rng(config, TestRng::deterministic_rng(RngAlgorithm::ChaCha)), analyzer);
         let counts = stats.0.borrow();
-        let mut counters =
-            vec!["a phrase", "an excluded term", "fields", "a null field", "no match", "a match", "an id of the subset that matches"];
+        let mut counters = vec![
+            "a phrase",
+            "an excluded term",
+            "fields",
+            "a null field",
+            "no match",
+            "a match",
+            "an id of the subset that matches",
+            "a closed window that leaves out a matching row",
+            "an asked id that matches after the end of the window",
+        ];
         if analyzer == Analyzer::Words {
             counters.push("a prefix term");
         }
