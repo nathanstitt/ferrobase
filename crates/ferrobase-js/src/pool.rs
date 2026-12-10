@@ -13,8 +13,8 @@ use ferrobase_data::{
     Operation, Origin, Row, Schema, ServerCode, SystemTimer, TxReply, TxRequest, TxServer, User, WriteError, write_error,
 };
 
-use crate::lease::Lease;
-use crate::queue::{Changes, Grant, Queue};
+use crate::lease::{Lease, NoRuntime};
+use crate::queue::{Changes, Grant, Kind, Queue};
 use crate::shared::{self, ThreadStart, Threads};
 #[cfg(feature = "test-support")]
 use crate::shared::{CallError, SharedTestCounts, TopCall};
@@ -100,6 +100,11 @@ impl PoolSettings {
         if self.write_runtimes == 0 {
             return Some("write_runtimes is 0: the sessions of client batches need at least one write runtime".to_string());
         }
+        if self.server_sessions == 0 {
+            return Some(
+                "server_sessions is 0: a write with hooks of a call on a shared thread would never get a write runtime".to_string(),
+            );
+        }
         if self.shared_threads > 0 && self.places_of_a_thread() == 0 {
             return Some(format!(
                 "shared_thread_memory_bytes ({}) is below shared_call_memory_bytes ({}): a shared thread has no place for a call",
@@ -162,6 +167,15 @@ pub struct PoolCounts {
     pub shared_recreations: u64,
     /// The threads that this pool ever abandoned (Task 12C). A thread that ends later by itself stays counted.
     pub abandoned: usize,
+}
+
+/// What a write of server code needs a session for.
+#[derive(Debug, Clone, Copy)]
+pub enum SessionFor<'a> {
+    /// One record write: a session only when a client batch of these ops gets one.
+    Write(&'a [Op]),
+    /// An explicit transaction: a session when the bundle has a guard, a `before` hook or a `beforeCommit` hook.
+    Transaction,
 }
 
 /// What the pool and its leases share.
@@ -299,7 +313,7 @@ impl Pool {
         let shared_threads = threads.split_off(settings.write_runtimes);
         let changes = Arc::new(Changes::default());
         let shared = Arc::new(Shared {
-            queue: Queue::new(threads, changes.clone()),
+            queue: Queue::new(threads, settings.server_sessions, changes.clone()),
             timer,
             next_call: AtomicU64::new(1),
             bundle,
@@ -505,13 +519,56 @@ impl Pool {
     /// `Busy`: the queue is full, the wait ended, the pool is dropped, or the new thread of a slot whose thread ended
     /// did not start.
     pub fn lease(self: &Arc<Self>) -> Result<Lease, Busy> {
-        self.take_lease()
+        self.take_lease(Kind::Client, self.shared.queue_wait)
     }
 
-    /// The lease of `lease`; it needs no `Arc` of the pool, so that a lease does not keep the pool alive.
-    fn take_lease(&self) -> Result<Lease, Busy> {
+    /// A write runtime for the guards and hooks of a write or a transaction that a call on a shared thread makes (spec
+    /// sections 7.5, 8.4 and 8.5). `Ok(None)`: no hook can run, so no runtime is taken. It blocks until `until` at
+    /// most (on the clock of the pool's timer), and `queue_wait` at most. At most `server_sessions` such leases are
+    /// held at one time; one beyond that number waits, also when a write runtime is free, and it joins the arrival
+    /// order of the queue when one of its kind ends. A waiting server session does not count in `queue_limit`.
+    ///
+    /// The caller blocks, so an async caller runs it on its blocking pool. A caller takes its server session before
+    /// its command goes to the writer, and never while its command holds the writer (the lock order of spec 8.2).
+    ///
+    /// # Errors
+    ///
+    /// `Busy`: `until` is past, the wait ended, the pool is dropped, or the new thread of a slot whose thread ended
+    /// did not start.
+    pub fn server_session(self: &Arc<Self>, what: SessionFor<'_>, until: Instant) -> Result<Option<Lease>, Busy> {
+        let hooks = &self.registrations.hooks;
+        let needed = match what {
+            SessionFor::Write(ops) => needs_session(hooks, ops),
+            SessionFor::Transaction => transaction_needs_session(hooks),
+        };
+        if !needed {
+            return Ok(None);
+        }
+        // The end of the call is on the timer's clock; the wait of the queue is wall time, so the rest is read once.
+        let rest = until.saturating_duration_since(self.shared.timer.now());
+        if rest.is_zero() {
+            return Err(Busy);
+        }
+        self.take_lease(Kind::Server, rest.min(self.shared.queue_wait)).map(Some)
+    }
+
+    /// A session with the table of the pool and no runtime, for a transaction when `server_session` gave `None`: the
+    /// table has no guard, no `before` hook and no `beforeCommit` hook, so the writer never calls it. Its `call`
+    /// returns `HookError::Failed`.
+    #[must_use]
+    pub fn no_hooks_session(&self) -> Box<dyn HookSession> {
+        debug_assert!(
+            !transaction_needs_session(&self.registrations.hooks),
+            "no_hooks_session is only for a table with no guard, no before hook and no beforeCommit hook"
+        );
+        Box::new(NoRuntime { registrations: self.registrations.clone() })
+    }
+
+    /// A lease for a session of `kind`, which waits at most `wait`; it needs no `Arc` of the pool, so that a lease does
+    /// not keep the pool alive.
+    fn take_lease(&self, kind: Kind, wait: Duration) -> Result<Lease, Busy> {
         let shared = &self.shared;
-        let (slot, thread) = match shared.queue.take(shared.queue_limit, shared.queue_wait)? {
+        let (slot, thread) = match shared.queue.take(kind, shared.queue_limit, wait)? {
             Grant::Live { slot, thread } => (slot, thread),
             Grant::Dead { slot } => match shared.restart() {
                 Ok(thread) => match shared.queue.install(slot, thread) {
@@ -527,7 +584,7 @@ impl Pool {
                     }
                     Err(thread) => {
                         drop(thread);
-                        shared.queue.give_back(slot, false);
+                        shared.queue.give_back(slot, kind, false);
                         return Err(Busy);
                     }
                 },
@@ -537,12 +594,12 @@ impl Pool {
                         code = error.code(),
                         "runtime_start_failed: the new thread of a write runtime did not start; the next lease tries again: {error}"
                     );
-                    shared.queue.give_back(slot, false);
+                    shared.queue.give_back(slot, kind, false);
                     return Err(Busy);
                 }
             },
         };
-        Ok(Lease::new(shared.clone(), slot, thread, self.registrations.clone()))
+        Ok(Lease::new(shared.clone(), slot, kind, thread, self.registrations.clone()))
     }
 
     /// The counts of the pool now.
@@ -553,6 +610,8 @@ impl Pool {
         PoolCounts {
             free_write: queue.free,
             waiting_sessions: queue.waiting,
+            server_sessions: queue.server_held,
+            waiting_server_sessions: queue.server_waiting,
             shared_calls: threads.calls,
             waiting_calls: threads.waiting,
             write_recreations: queue.recreations,
@@ -624,6 +683,12 @@ pub(crate) fn needs_session(table: &HookTable, ops: &[Op]) -> bool {
         })
 }
 
+/// True when an explicit transaction can need a session: the bundle has a guard, a `before` hook or a `beforeCommit`
+/// hook (spec section 8.5). An `after` hook runs after the commit, with no session.
+pub(crate) fn transaction_needs_session(table: &HookTable) -> bool {
+    !table.guard.is_empty() || !table.before.is_empty() || !table.before_commit.is_empty()
+}
+
 fn collection_of(op: &Op) -> &ferrobase_data::CollectionName {
     match op {
         Op::Insert { collection, .. } | Op::Update { collection, .. } | Op::Delete { collection, .. } => collection,
@@ -635,7 +700,7 @@ impl ServerCode for Pool {
         if !needs_session(&self.registrations.hooks, ops) {
             return Ok(None);
         }
-        Ok(Some(Box::new(self.take_lease()?)))
+        Ok(Some(Box::new(self.take_lease(Kind::Client, self.shared.queue_wait)?)))
     }
 
     /// Runs the guards of each op, in order, before the transaction (spec section 9.1). The guards of one op have

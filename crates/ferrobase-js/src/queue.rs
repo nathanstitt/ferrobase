@@ -1,8 +1,13 @@
 //! The queue of the write runtimes (docs/specs/2026-12-06-js-runtime-3-design.md, section 7.5): the slots of the
-//! write runtimes, which of them a session holds, and the client sessions that wait for one, in arrival order.
+//! write runtimes, which of them a session holds, and the sessions that wait for one, in arrival order.
 //!
 //! A session that waits sleeps on a condition variable with the rest of its wait as the limit: an event with a limit,
-//! not a poll. Only the session at the head of the queue takes a free slot, so the grants come in arrival order.
+//! not a poll. Only the session at the head of the line takes a free slot, so the grants come in arrival order.
+//!
+//! Client sessions and server sessions wait in one line. At most `server_cap` server sessions are in the line or hold
+//! a slot at one time; a server session beyond the cap waits outside the line, with no position in the arrival order,
+//! and it goes to the end of the line when a server session of the line or of a slot ends. Only client sessions count
+//! in the queue limit.
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -31,14 +36,38 @@ pub(crate) enum Grant {
     },
 }
 
+/// The kind of a session of the write runtimes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// The session of a client batch.
+    Client,
+    /// A server session: the write or the transaction of a call on a shared thread.
+    Server,
+}
+
+/// A session in the line.
+#[derive(Debug, Clone, Copy)]
+struct Ticket {
+    id: u64,
+    kind: Kind,
+}
+
 /// The state of the queue, behind its lock.
 struct State {
     /// The thread of each slot; `None` when the slot is dead.
     slots: Vec<Option<Runtime>>,
     /// True for each slot that no session holds.
     free: Vec<bool>,
-    /// The tickets of the client sessions that wait, in arrival order.
-    waiting: VecDeque<u64>,
+    /// The sessions that wait in the line, in arrival order.
+    waiting: VecDeque<Ticket>,
+    /// The server sessions that wait for the cap, outside the line, in arrival order.
+    capped: VecDeque<u64>,
+    /// The server sessions that can be in the line or hold a slot at one time.
+    server_cap: usize,
+    /// The server sessions in the line or in a slot.
+    server_admitted: usize,
+    /// The server sessions that hold a slot.
+    server_held: usize,
     /// The ticket of the next session that waits.
     next_ticket: u64,
     /// True after the drop of the pool: each wait ends with `Busy`.
@@ -59,8 +88,31 @@ impl State {
         })
     }
 
+    /// Moves the server sessions that wait for the cap to the end of the line while the cap has room.
+    fn admit(&mut self) {
+        while self.server_admitted < self.server_cap
+            && let Some(id) = self.capped.pop_front()
+        {
+            self.waiting.push_back(Ticket { id, kind: Kind::Server });
+            self.server_admitted += 1;
+        }
+    }
+
+    /// Takes the session `ticket` out of the line or out of the wait for the cap. A server session that leaves the line
+    /// gives its room in the cap to the next one.
     fn leave(&mut self, ticket: u64) {
-        self.waiting.retain(|waiting| *waiting != ticket);
+        let in_line = self.waiting.iter().find(|waiting| waiting.id == ticket).map(|waiting| waiting.kind);
+        self.waiting.retain(|waiting| waiting.id != ticket);
+        self.capped.retain(|capped| *capped != ticket);
+        if in_line == Some(Kind::Server) {
+            self.server_admitted = self.server_admitted.saturating_sub(1);
+            self.admit();
+        }
+    }
+
+    /// The client sessions in the line.
+    fn clients_waiting(&self) -> usize {
+        self.waiting.iter().filter(|waiting| waiting.kind == Kind::Client).count()
     }
 }
 
@@ -71,6 +123,10 @@ pub(crate) struct QueueCounts {
     pub(crate) free: usize,
     /// The client sessions that wait.
     pub(crate) waiting: usize,
+    /// The slots that server sessions hold.
+    pub(crate) server_held: usize,
+    /// The server sessions that wait: in the line, or for the cap.
+    pub(crate) server_waiting: usize,
     /// The recreations of the write runtimes, with the restarts of dead slots.
     pub(crate) recreations: u64,
 }
@@ -120,12 +176,23 @@ impl Changes {
 }
 
 impl Queue {
-    /// A queue of the threads `threads`, each free.
-    pub(crate) fn new(threads: Vec<RuntimeThread>, changes: Arc<Changes>) -> Queue {
+    /// A queue of the threads `threads`, each free, with at most `server_cap` server sessions in the line or in a slot.
+    pub(crate) fn new(threads: Vec<RuntimeThread>, server_cap: usize, changes: Arc<Changes>) -> Queue {
         let free = vec![true; threads.len()];
         let slots = threads.into_iter().map(|thread| Some(Arc::new(Mutex::new(thread)))).collect();
         Queue {
-            state: Mutex::new(State { slots, free, waiting: VecDeque::new(), next_ticket: 0, closed: false, retired: 0 }),
+            state: Mutex::new(State {
+                slots,
+                free,
+                waiting: VecDeque::new(),
+                capped: VecDeque::new(),
+                server_cap,
+                server_admitted: 0,
+                server_held: 0,
+                next_ticket: 0,
+                closed: false,
+                retired: 0,
+            }),
             changed: Condvar::new(),
             changes,
         }
@@ -163,25 +230,43 @@ impl Queue {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Takes a slot for a client session. A session that finds no free slot, or other sessions before it, waits at most
-    /// `wait` (wall time) behind them. `Busy` at once when `limit` sessions wait already, and when the pool is closed;
-    /// `Busy` after the wait.
-    pub(crate) fn take(&self, limit: usize, wait: Duration) -> Result<Grant, Busy> {
+    /// Takes a slot for a session of `kind`. A session that finds no free slot, or other sessions before it in the
+    /// line, waits at most `wait` (wall time) behind them; a server session beyond the cap waits for the cap first,
+    /// within the same `wait`. `Busy` at once when the pool is closed, and for a client session when `limit` client
+    /// sessions wait already; `Busy` after the wait.
+    pub(crate) fn take(&self, kind: Kind, limit: usize, wait: Duration) -> Result<Grant, Busy> {
         let mut state = self.state();
         if state.closed {
             return Err(Busy);
         }
-        if state.waiting.is_empty()
+        let admitted = match kind {
+            Kind::Client => true,
+            Kind::Server => state.capped.is_empty() && state.server_admitted < state.server_cap,
+        };
+        if admitted
+            && state.waiting.is_empty()
             && let Some(grant) = state.grant()
         {
+            if kind == Kind::Server {
+                state.server_admitted += 1;
+                state.server_held += 1;
+            }
+            self.wake();
             return Ok(grant);
         }
-        if state.waiting.len() >= limit {
+        if kind == Kind::Client && state.clients_waiting() >= limit {
             return Err(Busy);
         }
         let ticket = state.next_ticket;
         state.next_ticket += 1;
-        state.waiting.push_back(ticket);
+        if admitted {
+            state.waiting.push_back(Ticket { id: ticket, kind });
+            if kind == Kind::Server {
+                state.server_admitted += 1;
+            }
+        } else {
+            state.capped.push_back(ticket);
+        }
         self.wake();
         let end = Instant::now().checked_add(wait);
         loop {
@@ -190,10 +275,13 @@ impl Queue {
                 self.wake();
                 return Err(Busy);
             }
-            if state.waiting.front() == Some(&ticket)
+            if state.waiting.front().is_some_and(|front| front.id == ticket)
                 && let Some(grant) = state.grant()
             {
                 state.waiting.pop_front();
+                if kind == Kind::Server {
+                    state.server_held += 1;
+                }
                 // The next session of the queue can be at the head now.
                 self.wake();
                 return Ok(grant);
@@ -214,10 +302,16 @@ impl Queue {
         }
     }
 
-    /// Frees the slot `slot`. When `gone`, its thread ended: the slot becomes dead, and the thread is given back for its
-    /// drop, which the caller makes after the lock.
-    pub(crate) fn give_back(&self, slot: usize, gone: bool) -> Option<Runtime> {
+    /// Frees the slot `slot`, which a session of `kind` held; a server session gives its room in the cap to the next
+    /// one. When `gone`, its thread ended: the slot becomes dead, and the thread is given back for its drop, which the
+    /// caller makes after the lock.
+    pub(crate) fn give_back(&self, slot: usize, kind: Kind, gone: bool) -> Option<Runtime> {
         let mut state = self.state();
+        if kind == Kind::Server {
+            state.server_held = state.server_held.saturating_sub(1);
+            state.server_admitted = state.server_admitted.saturating_sub(1);
+            state.admit();
+        }
         let thread = if gone { state.slots.get_mut(slot).and_then(Option::take) } else { None };
         if let Some(thread) = &thread {
             let recreations = thread.lock().unwrap_or_else(PoisonError::into_inner).recreations();
@@ -274,7 +368,9 @@ impl QueueCounts {
             state.slots.iter().flatten().map(|thread| thread.lock().unwrap_or_else(PoisonError::into_inner).recreations()).sum();
         QueueCounts {
             free: state.free.iter().filter(|free| **free).count(),
-            waiting: state.waiting.len(),
+            waiting: state.clients_waiting(),
+            server_held: state.server_held,
+            server_waiting: state.waiting.len() - state.clients_waiting() + state.capped.len(),
             recreations: state.retired + live,
         }
     }

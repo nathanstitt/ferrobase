@@ -38,7 +38,7 @@ mod watchdog;
 pub use call::{CallEnd, CallEvent, CallStart, CallTarget, EventSink, RuntimeKind, ThreadGone, TimeoutOf};
 pub use error::LoadError;
 pub use lease::Lease;
-pub use pool::{Pool, PoolCounts, PoolError, PoolSettings, WAIT_GUARD};
+pub use pool::{Pool, PoolCounts, PoolError, PoolSettings, SessionFor, WAIT_GUARD};
 pub use pure::{MAX_RESULT_BYTES, evaluate_pure};
 pub use runtime::{
     LOG_BUDGET_BYTES, MAX_KEPT_RUNTIMES, MAX_LOG_TEXT_BYTES, RuntimeSettings, RuntimeThread, THREAD_GRACE, abandoned_threads,

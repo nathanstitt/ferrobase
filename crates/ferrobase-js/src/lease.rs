@@ -12,14 +12,19 @@ use ferrobase_data::{
 use serde_json::{Map, Value, json};
 
 use crate::pool::Shared;
+use crate::queue::Kind;
 use crate::{CallEnd, CallEvent, CallStart, CallTarget, EventSink, Registrations, RuntimeThread, ThreadGone};
 
-/// One write runtime, held for one transaction. Dropping it frees the runtime.
+/// One write runtime, held for one transaction: the session of a client batch, or a server session (the write or the
+/// transaction of a call on a shared thread). Dropping it frees the runtime, and for a server session one server
+/// session of the cap.
 ///
 /// A lease does not keep the pool alive: after the drop of the pool, its calls fail.
 pub struct Lease {
     shared: Arc<Shared>,
     slot: usize,
+    /// The kind of the session, which its drop gives back to the queue.
+    kind: Kind,
     thread: Weak<Mutex<RuntimeThread>>,
     registrations: Arc<Registrations>,
     /// The calls of this lease that wait for their end, the outermost first: a call that a hook makes through a write
@@ -30,8 +35,14 @@ pub struct Lease {
 }
 
 impl Lease {
-    pub(crate) fn new(shared: Arc<Shared>, slot: usize, thread: Weak<Mutex<RuntimeThread>>, registrations: Arc<Registrations>) -> Lease {
-        Lease { shared, slot, thread, registrations, active: Vec::new(), gone: false }
+    pub(crate) fn new(
+        shared: Arc<Shared>,
+        slot: usize,
+        kind: Kind,
+        thread: Weak<Mutex<RuntimeThread>>,
+        registrations: Arc<Registrations>,
+    ) -> Lease {
+        Lease { shared, slot, kind, thread, registrations, active: Vec::new(), gone: false }
     }
 
     /// Runs `work` on the thread of the slot. `ThreadGone` when the thread ended or the pool dropped it.
@@ -145,9 +156,29 @@ impl HookSession for Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let gone = self.shared.queue.give_back(self.slot, self.gone);
+        let gone = self.shared.queue.give_back(self.slot, self.kind, self.gone);
         // The drop of a thread that ended joins it; it is not done under the lock of the queue.
         drop(gone);
+    }
+}
+
+/// The message of `NoRuntime::call`.
+const NO_RUNTIME: &str = "a session with no runtime got a hook call";
+
+/// The session of a transaction that no hook can need (spec section 8.5): the table of the pool, and no runtime.
+pub(crate) struct NoRuntime {
+    pub(crate) registrations: Arc<Registrations>,
+}
+
+impl HookSession for NoRuntime {
+    fn table(&self) -> &HookTable {
+        &self.registrations.hooks
+    }
+
+    /// Never reached: the session is made only for a table with no guard, no `before` hook and no `beforeCommit` hook
+    /// (`Pool::no_hooks_session` asserts it), so the writer has no hook to call.
+    fn call(&mut self, _call: HookCall, _tx: &mut dyn TxServer, _deadline: Instant) -> Result<HookReply, HookError> {
+        Err(HookError::Failed(NO_RUNTIME.to_string()))
     }
 }
 

@@ -434,6 +434,12 @@ impl MemoryTx {
         (MemoryTx { gate: Some((format!("wait:{name}"), gate)), ..MemoryTx::default() }, open)
     }
 
+    /// The same server, which also sends the text of each request to `seen` (for a gate: before its wait).
+    #[must_use]
+    pub fn and_seen(self, seen: Sender<String>) -> MemoryTx {
+        MemoryTx { seen: Some(seen), ..self }
+    }
+
     /// A server that makes `nest` on the request `wait:nest`.
     pub fn with_nest(nest: Nest) -> MemoryTx {
         MemoryTx { nest: Some(nest), ..MemoryTx::default() }
