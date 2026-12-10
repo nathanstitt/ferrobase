@@ -91,7 +91,8 @@ fn skipped(name: &str) -> bool {
 ///
 /// A package's hash covers, for iOS, its root `*.podspec` and `*.rb` files and `ios/`; for Android its
 /// root `*.gradle` and `*.kts` files and `android/`; for both its root `*.cmake`, `CMakeLists.txt` and
-/// `*.json` files (not `package.json` or `tsconfig*.json`) and `cpp/`, `common/`, `nitrogen/`.
+/// `*.json` files (not `package.json` or `tsconfig*.json`) and `cpp/`, `common/`, `nitrogen/`. A directory name
+/// matches in any case (`Common/`), on each host.
 ///
 /// # Errors
 ///
@@ -638,6 +639,25 @@ fn has_native_code(app: &Path, root: &Path, platform: Platform) -> Result<bool, 
     }
 }
 
+/// The directories directly in a package root (links followed) whose name is one of `names` in any case, with the
+/// name on the disk. A lookup of `root.join("common")` finds `Common/` on a file system that ignores case (macOS)
+/// and not on Linux, and it names the files `common/…` on macOS: the value then depends on the host. A read of the
+/// directory gives the same entries, with the same names, on each host (react-native-worklets and
+/// react-native-reanimated keep their shared C++ in `Common/`).
+fn native_dirs(app: &Path, root: &Path, names: &[&str]) -> Result<Vec<PathBuf>, BuildError> {
+    let unreadable = |error: std::io::Error| fail(format!("cannot read {}: {error}", sources::display(app, root)));
+    let mut dirs = vec![];
+    for entry in std::fs::read_dir(root).map_err(unreadable)? {
+        let entry = entry.map_err(unreadable)?;
+        let wanted = names.iter().any(|name| entry.file_name().to_string_lossy().eq_ignore_ascii_case(name));
+        if wanted && metadata(app, &entry.path())?.is_some_and(|m| m.is_dir()) {
+            dirs.push(entry.path());
+        }
+    }
+    dirs.sort();
+    Ok(dirs)
+}
+
 /// The SHA-256 over the native files of a package for the platform, in the order of their paths in the
 /// package (each: the path, a zero byte, the SHA-256 of the contents), and the number of files.
 fn native_hash(app: &Path, package: &str, root: &Path, platform: Platform) -> Result<(String, usize), BuildError> {
@@ -651,11 +671,7 @@ fn native_hash(app: &Path, package: &str, root: &Path, platform: Platform) -> Re
         Platform::Ios => ["ios", "cpp", "common", "nitrogen"],
         Platform::Android => ["android", "cpp", "common", "nitrogen"],
     };
-    for dir in dirs {
-        let top = root.join(dir);
-        if !metadata(app, &top)?.is_some_and(|m| m.is_dir()) {
-            continue;
-        }
+    for top in native_dirs(app, root, &dirs)? {
         let walker = walkdir::WalkDir::new(&top)
             .into_iter()
             .filter_entry(|entry| !skipped(&entry.file_name().to_string_lossy()) && gradle_copy.as_deref() != Some(entry.path()));

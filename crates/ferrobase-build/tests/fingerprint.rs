@@ -758,6 +758,31 @@ fn root_build_files_of_a_package_are_inputs_of_their_platform() {
     assert_eq!(both(&app), last);
 }
 
+/// react-native-worklets and react-native-reanimated keep their shared C++ in `Common/`. On a file system that
+/// ignores case (macOS) a lookup of `common` finds it, on Linux it does not: the fingerprint of one app was not
+/// equal on the two hosts (fact N4). A native directory is found by its name in any case, and its files are
+/// named with the name on the disk, on each host.
+#[test]
+fn a_native_directory_is_found_in_any_case_with_its_name_on_the_disk() {
+    let work = tempfile::tempdir().unwrap();
+    let upper = app(&work.path().join("upper"));
+    let lower = app(&work.path().join("lower"));
+    write(&upper.join("node_modules/pkg-a"), "Common/shared.cpp", "// shared\n");
+    write(&lower.join("node_modules/pkg-a"), "common/shared.cpp", "// shared\n");
+    let (ios, android) = both(&upper);
+    for found in [&ios, &android] {
+        assert!(found.packages.iter().any(|p| p.name == "pkg-a" && p.native_files == 4), "{:?}", found.packages);
+    }
+    // The name on the disk is part of the hash: `Common` and `common` are two inputs on each host.
+    let (lower_ios, lower_android) = both(&lower);
+    assert_ne!(ios.value, lower_ios.value);
+    assert_ne!(android.value, lower_android.value);
+    write(&upper.join("node_modules/pkg-a"), "Common/shared.cpp", "// changed\n");
+    let (ios2, android2) = both(&upper);
+    assert_ne!(ios.value, ios2.value);
+    assert_ne!(android.value, android2.value);
+}
+
 #[test]
 fn peer_dependencies_of_the_app_are_candidates() {
     let work = tempfile::tempdir().unwrap();

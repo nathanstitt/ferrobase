@@ -88,6 +88,20 @@ Run 4, both platforms `ok`. Each is a step of `e2e-native/ota-spike.sh` with its
 | Rollback of a staged update | `rollback` (5 checks): the app runs A; a fetch stages B (`fetch fetched id=<B>`, `reload skipped`, one `200` for B's launch file); the server names A again; a check in the same JS context gives `check none`; the next cold start has one start line, `updateId=<A> embedded=false … label=A`; no error; no request below `/assets/` |
 | Two concurrent fetches of one id | `two fetches` (5 checks): the second server holds each request for C's launch file until two have come (`barrier … released after 2 requests`); two `200` for C's launch file; two `fetch fetched id=<C>`; then `reload`, the start line of C, `check none`; no error |
 
+## N4: the fingerprint on Linux and on macOS — true on macOS arm64 and Linux x86_64; three CI targets: after the push
+
+| | |
+|---|---|
+| Fact | `ferrobase fingerprint` of `e2e-native/fixture` gives the same value on macOS and on Linux, for iOS and Android |
+| Command | `cargo test -p ferrobase --test fixture_numbers the_fixture_prints_its_fingerprints -- --ignored --nocapture` (`crates/ferrobase/tests/fixture_numbers.rs`; also in release, as the CI step `fixture-numbers` runs it), on the Mac and on the Linux machine (`buri-run`), each after `pnpm install --frozen-lockfile` in `e2e-native/fixture` |
+| First result: false | Mac: iOS `d9ce1cfe32a79073fb43`, Android `1698b50acd44d6419c7a`; Linux: iOS `d1f5d65821b1f19d0103`, Android `0c1acebbd85af405b1a2`. The `fixtureInput` lines that differed: `native react-native-reanimated 4.8.1 <hash>` and `native react-native-worklets 0.14.1 <hash>`, on both platforms. The files of the two packages were byte-equal on the two hosts |
+| Cause | Both packages keep their shared C++ in `Common/`. The fingerprint looked up `root.join("common")`: APFS ignores case, so on the Mac it found `Common/` and hashed its files as `common/…`; on Linux it found nothing. Smallest input: a package with one file `Common/shared.cpp` (test `a_native_directory_is_found_in_any_case_with_its_name_on_the_disk` in `crates/ferrobase-build/tests/fingerprint.rs`: RED on the Mac, because `Common` and `common` gave one value, and RED on Linux, because the file was not counted) |
+| Fix | `fingerprint.rs` reads the package root and takes each native directory whose name matches in any case, with its name on the disk (`native_dirs`). `Common/` is now an input on each host, named `Common/…` |
+| Result | Mac (arm64) and Linux (x86_64), debug and release: `fixtureFingerprint ios a988eb0980a2b7239a94`, `fixtureFingerprint android a9633b163ea6e658e581`; the 35 `fixtureInput` lines are equal |
+| Three CI targets | After the push: the job `fixture-id-agree` compares the `fixtureFingerprint` lines of macOS arm64, Linux x86_64 and Linux arm64 and fails when they differ |
+| Effect | The fingerprints of the fixture changed (iOS `d9ce1cfe…` → `a988eb09…`, Android `1698b50a…` → `a9633b16…`): the device binaries in `e2e-native/bin` are stale; `e2e-native/build-binaries.sh ios` and `android` build them again |
+| Date, who | 2026-12-10, the implementer agent of Tasks 7 and 8 |
+
 ## Concerns
 
 - iOS: an in-session reload with `react-native-worklets` 0.13.x can crash the app (N3). Fixed in the fixture by 0.14.1; an app with OTA updates needs 0.14 or later (plan Task 16 warning `worklets_reload_crash`, Task 21 README).
