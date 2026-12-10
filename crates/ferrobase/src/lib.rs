@@ -109,9 +109,20 @@ pub struct Settings {
     pub sync: SyncSettings,
     /// The writer and the disk.
     pub storage: StorageSettings,
-    /// A test setting (`--test-hold-start`): after the database opened, the start waits for a line on stdin (or its
-    /// end), so that a test can send a signal while the start waits.
+    /// The seams of the tests (feature `test-support`).
+    #[cfg(feature = "test-support")]
+    pub test: TestSeams,
+}
+
+/// The seams of the tests of `serve` (feature `test-support`; a release build has none).
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TestSeams {
+    /// `--test-hold-start`: after the database opened, the start waits for a line on stdin (or its end), so that a
+    /// test can send a signal while the start waits.
     pub hold_start: bool,
+    /// `--test-kill-writer`: after the ready line, a line on stdin makes the writer thread panic.
+    pub kill_writer: bool,
 }
 
 /// Web build warnings go to stderr, one line each, and do not stop anything.
@@ -359,6 +370,8 @@ where
     K: Future<Output = ()>,
 {
     let Serve { app_dir, data, port, dev_users, source_maps, prebuilt, settings } = serve;
+    #[cfg(feature = "test-support")]
+    let kill_writer = settings.test.kill_writer;
     let Ends { stop, kept, ready } = ends;
     tokio::pin!(stop);
     tokio::pin!(kept);
@@ -380,6 +393,19 @@ where
     let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
     tracing::info!(%url, "listening");
     ready(&serde_json::json!({"event": "ready", "url": url, "seq": seq, "buildId": build_id}))?;
+    // A writer that dies takes no more writes: the server stops, so that its supervisor starts it again (part 1 fixes,
+    // M3). The wait ends at the orderly stop below too (`WriterEnd::Closed`), and frees its thread then.
+    let watched = database.clone();
+    let writer_end = tokio::task::spawn_blocking(move || watched.wait_for_writer_end());
+    #[cfg(feature = "test-support")]
+    if kill_writer {
+        let killed = database.clone();
+        tokio::spawn(async move {
+            let mut line = String::new();
+            let _ = tokio::io::AsyncBufReadExt::read_line(&mut tokio::io::BufReader::new(tokio::io::stdin()), &mut line).await;
+            killed.kill_writer_for_tests();
+        });
+    }
     let kept_full = tokio::select! {
         served = axum::serve(ferrobase_sync::server::listener(listener), http::app_router(hub, site)).into_future() => {
             served?;
@@ -392,6 +418,13 @@ where
         () = kept => {
             tracing::info!(event = "stopping", "the engine kept too many runtimes; the server stops");
             true
+        }
+        end = writer_end => {
+            // The writer cannot remove the mark of an open database: the next start gives the database a new id, and
+            // each client takes new snapshots (spec 8.10, W5). `Closed` here has no orderly stop behind it either.
+            let end = end.map_or_else(|error| format!("the wait for the writer failed: {error}"), |end| format!("{end:?}"));
+            tracing::error!(event = "stopping", writer = %end, "writer_died: the writer of the database ended; the server stops");
+            bail!("writer_died: the writer of the database ended ({end}); the server stopped");
         }
     };
     // The listener stops with the dropped server. No connection and no call of server code is waited for (spec
@@ -429,7 +462,10 @@ async fn start(
     prebuilt: Option<&Path>,
     settings: Settings,
 ) -> anyhow::Result<Started> {
-    let Settings { retention, sync, storage, hold_start } = settings;
+    #[cfg(feature = "test-support")]
+    let Settings { retention, sync, storage, test } = settings;
+    #[cfg(not(feature = "test-support"))]
+    let Settings { retention, sync, storage } = settings;
     // First, before anything reads or writes the data directory; held until the process ends.
     let lock = lock_data_dir(data)?;
     tracing::info!(data = %data.display(), "data directory locked");
@@ -502,7 +538,8 @@ async fn start(
     let database = Database::open(&db_dir, app.schema.clone(), options)
         .with_context(|| format!("cannot open the database in {}", db_dir.display()))?;
     tracing::info!(db = %db_dir.display(), "database open");
-    if hold_start {
+    #[cfg(feature = "test-support")]
+    if test.hold_start {
         tracing::info!("the start waits for a line on stdin (--test-hold-start)");
         let mut line = String::new();
         // A failed read or the end of stdin also ends the wait.

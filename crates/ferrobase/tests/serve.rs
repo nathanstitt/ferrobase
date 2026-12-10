@@ -554,6 +554,36 @@ fn sigterm_during_the_start_is_an_orderly_stop() {
     assert_eq!(database_id(data.path()), a, "the next start keeps the id");
 }
 
+/// Review M3: a writer that dies does not leave a server that answers `storage` to each write. The server stops and
+/// ends with a failure status, so that its supervisor starts it again. The seam is the hidden test flag
+/// `--test-kill-writer` (feature `test-support`): after the ready line, a line on stdin makes the writer thread panic.
+/// Mutation: `serve_until` does not wait for the end of the writer → the server serves on, and the test fails at the
+/// hang guard of `wait_guarded`.
+#[cfg(unix)]
+#[test]
+fn a_writer_that_dies_stops_the_server_with_a_failure_status() {
+    let app = example_copy();
+    let data = tempfile::tempdir().unwrap();
+    let mut child = serve_command(app.path(), data.path())
+        .arg("--test-kill-writer")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready).unwrap();
+    assert!(ready.contains("\"ready\""), "{ready}");
+    let mut stdin = child.stdin.take().unwrap();
+    std::io::Write::write_all(&mut stdin, b"kill\n").unwrap();
+    let status = wait_guarded(&mut child).unwrap_or_else(|message| panic!("{message}"));
+    drop(stdin);
+    let mut log = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut log).unwrap();
+    assert!(!status.success(), "a dead writer ends serve with a failure status: {status:?}\n{log}");
+    assert!(log.contains("writer_died"), "{log}");
+}
+
 /// Whether `_meta` has the row `open`: the mark of a database that is open, or that did not close in order.
 #[cfg(unix)]
 fn open_mark(data: &Path) -> bool {

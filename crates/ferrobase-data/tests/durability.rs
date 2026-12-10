@@ -128,6 +128,7 @@ fn close_ends_the_writer_and_a_later_write_fails() {
     let row: Row =
         [("id".to_string(), Value::Text(test_id("n1"))), ("title".to_string(), Value::Text("Milk".into()))].into_iter().collect();
     let error = db.write_as(&Authority::Full, vec![Op::Insert { collection: notes(), row }]).unwrap_err();
-    assert!(matches!(error, WriteError::Storage(_)), "{error:?}");
+    // `server_busy`: the client sends it again after the restart (part 1 fixes, M4).
+    assert!(matches!(error, WriteError::Busy), "{error:?}");
     assert!(!open_mark(dir.path()), "close removes the row `open`");
 }

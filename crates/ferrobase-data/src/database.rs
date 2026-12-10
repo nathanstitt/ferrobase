@@ -752,6 +752,48 @@ pub enum WriterError {
     Storage(#[source] rusqlite::Error),
 }
 
+/// How the writer thread ended (`Database::wait_for_writer_end`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriterEnd {
+    /// An orderly stop (`Database::close`, the drop of the database), or the end of its commands.
+    Closed,
+    /// The writer died: a panic, or a state of its connection that it cannot serve on (a transaction that stays open,
+    /// a connection that cannot be restored). The database takes no more writes; its owner stops the server, so that
+    /// its supervisor starts it again (part 1 fixes, M3).
+    Died,
+}
+
+/// The end of the writer thread, for `Database::wait_for_writer_end`.
+#[derive(Default)]
+struct WriterLife {
+    end: Mutex<Option<WriterEnd>>,
+    changed: std::sync::Condvar,
+}
+
+impl WriterLife {
+    fn set(&self, end: WriterEnd) {
+        *self.end.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(end);
+        self.changed.notify_all();
+    }
+
+    fn wait(&self) -> WriterEnd {
+        let mut end = self.end.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if let Some(end) = *end {
+                return end;
+            }
+            end = self.changed.wait(end).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+/// The error of a write that reaches a writer that has stopped: `server_busy`, so that the client sends it again
+/// (a write key makes that safe). The writer stops at an orderly stop of the server (SIGTERM), and when it dies, after
+/// which the server stops; either way a new start takes the write (part 1 fixes, M4).
+fn writer_gone() -> WriteError {
+    WriteError::Busy
+}
+
 /// The error and each of its sources, joined with ": ", for an error that keeps its cause as text.
 fn chain_text(error: &dyn std::error::Error) -> String {
     let mut text = error.to_string();
@@ -2227,6 +2269,9 @@ pub(crate) enum WriterCommand {
     /// Ends the loop with no `mark_closed`, as a kill of the process does.
     #[cfg(any(test, feature = "test-support"))]
     StopUnclean,
+    /// Panics on the writer thread: the writer dies (`WriterEnd::Died`).
+    #[cfg(any(test, feature = "test-support"))]
+    PanicForTests,
 }
 
 /// The reads that run on reader connections, so that a stop round of the writer can interrupt them (spec section
@@ -2314,6 +2359,8 @@ pub struct Database {
     /// The hook timer and the limits of the writer: a raw read on a reader has the same clock and limit.
     timer: Arc<dyn HookTimer>,
     limits: HookLimits,
+    /// The end of the writer thread, when it ended.
+    life: Arc<WriterLife>,
 }
 
 fn db_path(dir: &Path) -> PathBuf {
@@ -2520,7 +2567,7 @@ fn writer_loop(
     commands: mpsc::Receiver<WriterCommand>,
     options: Options,
     mut wal: WalCeiling,
-) {
+) -> WriterEnd {
     #[cfg(any(test, feature = "test-support"))]
     let Options {
         on_commit,
@@ -2541,6 +2588,8 @@ fn writer_loop(
     // The answer of an orderly stop; `None` when the loop ends in any other way, which leaves the mark of an open
     // database (spec section 8.10).
     let mut shutdown = None;
+    // True when the loop ends because the writer cannot serve on its connection any more.
+    let mut died = false;
     let tools = Tools { limits: hook_limits, timer: &hook_timer, fault: request_fault.as_ref() };
     // The time of the last trim; `None` until the first, so the first write batch trims.
     let mut last_trim: Option<i64> = None;
@@ -2574,6 +2623,7 @@ fn writer_loop(
                 drop(session);
                 if let Err(problem) = close_open_transaction(&conn, &origin.request_id) {
                     tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a batch; the writer stops");
+                    died = true;
                     break;
                 }
                 let answer = match result {
@@ -2632,6 +2682,7 @@ fn writer_loop(
                 drop(session);
                 if let Err(problem) = close_open_transaction(&conn, &origin.request_id) {
                     tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a transaction; the writer stops");
+                    died = true;
                     break;
                 }
                 match end {
@@ -2665,6 +2716,7 @@ fn writer_loop(
                 // (rolls back) it. This check holds the writer to that before the next command.
                 if let Err(problem) = close_open_transaction(&conn, &command.origin.request_id) {
                     tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a raw statement; the writer stops");
+                    died = true;
                     break;
                 }
                 let answer = match result {
@@ -2705,6 +2757,7 @@ fn writer_loop(
                     // open, so the writer stops: every later call gets its "stopped" error.
                     tracing::error!(problem = %problem, "the writer connection cannot be restored after a closure; the writer stops");
                     let _ = done.send(Err(WriterError::Stopped));
+                    died = true;
                     break;
                 }
                 capture.set_enabled(true);
@@ -2751,6 +2804,8 @@ fn writer_loop(
             }
             #[cfg(any(test, feature = "test-support"))]
             WriterCommand::StopUnclean => break,
+            #[cfg(any(test, feature = "test-support"))]
+            WriterCommand::PanicForTests => panic!("a test killed the writer thread"),
         }
     }
     if let Some(reply) = shutdown {
@@ -2762,6 +2817,7 @@ fn writer_loop(
         drop(conn);
         let _ = reply.send(closed);
     }
+    if died { WriterEnd::Died } else { WriterEnd::Closed }
 }
 
 /// The source of a query that reads the table of `name` as it is, aliased [`ROW_ALIAS`].
@@ -3378,6 +3434,8 @@ impl Database {
         let (timer, limits) = (options.hook_timer.clone(), options.hook_limits);
         let reads = ReadRegistry::default();
         let wal = WalCeiling { path: wal_path(dir), ceiling: wal_ceiling, next_round: 0, reads: reads.clone() };
+        let life = Arc::new(WriterLife::default());
+        let writer_life = life.clone();
         let writer_thread = std::thread::Builder::new()
             .name("ferrobase-writer".into())
             .spawn(move || {
@@ -3399,12 +3457,21 @@ impl Database {
                         let _ = ready_tx.send(Ok(()));
                         let run =
                             std::panic::catch_unwind(AssertUnwindSafe(|| writer_loop(conn, writer_schema, columns, commands, options, wal)));
-                        if let Err(payload) = run {
-                            // The callers see a storage error: their reply channel closes.
-                            tracing::error!(panic = %panic_message(payload), "the writer thread panicked; the database takes no more writes");
+                        let end = match run {
+                            Ok(end) => end,
+                            Err(payload) => {
+                                // The callers get `server_busy`: their reply channel closes.
+                                tracing::error!(panic = %panic_message(payload), "the writer thread panicked; the database takes no more writes");
+                                WriterEnd::Died
+                            }
+                        };
+                        if end == WriterEnd::Died {
+                            tracing::error!(event = "writer_died", "the writer thread died; the database takes no more writes");
                         }
+                        writer_life.set(end);
                     }
                     Err(error) => {
+                        writer_life.set(WriterEnd::Closed);
                         let _ = ready_tx.send(Err(error));
                     }
                 }
@@ -3421,7 +3488,22 @@ impl Database {
             reads,
             timer,
             limits,
+            life,
         })
+    }
+
+    /// Blocks until the writer thread ends, and gives how: `Closed` after an orderly stop (`close`, the drop) or
+    /// `Died` (a panic, or a connection that it cannot serve on). The owner of a server stops it at `Died`, so that its
+    /// supervisor starts it again (part 1 fixes, M3). The caller blocks, so an async caller runs it on its blocking
+    /// pool.
+    pub fn wait_for_writer_end(&self) -> WriterEnd {
+        self.life.wait()
+    }
+
+    /// Makes the writer thread panic: it dies (`WriterEnd::Died`), as a defect of the writer would make it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn kill_writer_for_tests(&self) {
+        let _ = self.writer.send(WriterCommand::PanicForTests);
     }
 
     /// Stops the writer in order: it ends the command that runs, removes the mark of an open database, and ends its
@@ -3516,7 +3598,7 @@ impl Database {
         }
         let (reply, answer) = mpsc::channel();
         let command = SqlCommand { origin, text: text.into(), params: params.to_vec(), claim, span: tracing::Span::current(), reply };
-        let stopped = || DbError::from(&WriteError::Storage("the writer thread has stopped".into()));
+        let stopped = || DbError::from(&writer_gone());
         self.writer.send(WriterCommand::Sql(Box::new(command))).map_err(|_| stopped())?;
         answer.recv().map_err(|_| stopped())?
     }
@@ -4410,7 +4492,7 @@ impl Database {
         records: bool,
     ) -> Result<Written, WriteError> {
         let answer = self.enqueue_write(authority, origin, ops, key, session, records)?;
-        answer.recv().map_err(|_| WriteError::Storage("the writer thread stopped during the write".into()))?
+        answer.recv().map_err(|_| writer_gone())?
     }
 
     /// A record write of server code outside a transaction (spec section 8.4), as [`Database::write_keyed_with`] with
@@ -4443,7 +4525,7 @@ impl Database {
             span: tracing::Span::current(),
             reply,
         })?;
-        answer.recv().map_err(|_| WriteError::Storage("the writer thread stopped during the write".into()))?
+        answer.recv().map_err(|_| writer_gone())?
     }
 
     /// Puts the write in the writer's queue and returns the channel of its answer: when it returns, the command
@@ -4476,9 +4558,7 @@ impl Database {
         make: impl FnOnce(Sender<Result<Written, WriteError>>) -> WriteCommand,
     ) -> Result<mpsc::Receiver<Result<Written, WriteError>>, WriteError> {
         let (reply, answer) = mpsc::channel();
-        self.writer
-            .send(WriterCommand::Write(Box::new(make(reply))))
-            .map_err(|_| WriteError::Storage("the writer thread has stopped".into()))?;
+        self.writer.send(WriterCommand::Write(Box::new(make(reply)))).map_err(|_| writer_gone())?;
         Ok(answer)
     }
 
@@ -4555,8 +4635,8 @@ impl Database {
         let keyed = Keyed { user: user.clone(), key: key.clone(), hash: payload_hash(ops) };
         let (reply, answer) = mpsc::channel();
         let command = WriterCommand::StoreRefusal { keyed, error: error.clone(), span: tracing::Span::current(), reply };
-        self.writer.send(command).map_err(|_| WriteError::Storage("the writer thread has stopped".into()))?;
-        answer.recv().map_err(|_| WriteError::Storage("the writer thread stopped during the write".into()))?
+        self.writer.send(command).map_err(|_| writer_gone())?;
+        answer.recv().map_err(|_| writer_gone())?
     }
 
     /// The schema that the database was opened with.

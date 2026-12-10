@@ -5,6 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# The hidden test flags of `serve` (`--test-hold-start`, `--test-kill-writer`). A release build has neither: the tests
+# of this crate turn the feature on through the dev-dependency on the crate itself.
+test-support = ["ferrobase-data/test-support"]
+
 [dependencies]
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -42,6 +47,8 @@ ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 # `Pool::run_for_tests`: the proofs of `tests/authority_property.rs`, `server_sql.rs` and `server_filters.rs` run the
 # jobs of their fixture.
 ferrobase-js = { path = "../ferrobase-js", features = ["test-support"] }
+# The hidden test flags of `serve` for `tests/serve.rs`.
+ferrobase = { path = ".", features = ["test-support"] }
 proptest.workspace = true
 
 # `tests/serve.rs` sends SIGTERM to the server (`nix::sys::signal::kill`).

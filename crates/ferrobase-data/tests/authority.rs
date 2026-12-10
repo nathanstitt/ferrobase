@@ -391,6 +391,8 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("server_read::Database::stored_rows", Bound::User),
     ("database::Database::schema", Bound::NoRows),
     ("database::Database::close", Bound::NoRows),
+    ("database::Database::wait_for_writer_end", Bound::NoRows),
+    ("database::Database::kill_writer_for_tests", Bound::NoRows),
     ("database::Database::stop_unclean_for_tests", Bound::NoRows),
     ("database::Database::script_reads_for_tests", Bound::NoRows),
     (

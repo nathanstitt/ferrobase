@@ -501,16 +501,14 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// `storage` when the writer thread has stopped or the transaction cannot begin.
+    /// `server_busy` when the writer thread has stopped (part 1 fixes, M4); `storage` when the transaction cannot begin.
     pub fn transaction(&self, origin: Origin, session: Box<dyn HookSession>) -> Result<TxHandle, WriteError> {
         let (requests, inbox) = mpsc::channel();
         let (begun, started) = mpsc::channel();
         let ended = Arc::new(OnceLock::new());
         let command = TransactionCommand { origin, session, requests: inbox, begun, ended: ended.clone(), span: tracing::Span::current() };
-        self.writer
-            .send(WriterCommand::Transaction(Box::new(command)))
-            .map_err(|_| WriteError::Storage("the writer thread has stopped".into()))?;
-        started.recv().map_err(|_| WriteError::Storage("the writer thread stopped before the transaction began".into()))??;
+        self.writer.send(WriterCommand::Transaction(Box::new(command))).map_err(|_| WriteError::Busy)?;
+        started.recv().map_err(|_| WriteError::Busy)??;
         Ok(TxHandle { requests, ended })
     }
 }
