@@ -1053,3 +1053,32 @@ async fn u3_a_held_route_with_an_error_then_its_fix_gives_a_patch() {
     );
     dev.close().await.unwrap();
 }
+
+/// Ruling (b) of Task 2: a repeat visit of a route that is compiled in this session and did not change since does not
+/// wait for the rebuild that the engine queues after the compile; a first visit and a visit after a change wait.
+#[tokio::test]
+async fn u3_a_repeat_visit_of_an_unchanged_route_does_not_wait_for_the_rebuild() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    let id = id_of(&app, "app/notes/[id].tsx");
+    let first = chunk(dev.lazy(&id, "c1").await);
+    assert_eq!(dev.lazy_waits(), 1, "a first visit waits");
+    // A second page (another client) opens the same route: it gets the chunk and the build's facts of the first visit.
+    let ended = dev.builds_ended();
+    let second = chunk(dev.lazy(&id, "c2").await);
+    assert_eq!(dev.lazy_waits(), 1, "a repeat visit of an unchanged route does not wait");
+    assert_eq!(dev.builds_ended(), ended, "the call returned before the rebuild that the compile queued ended");
+    assert!(second.code.contains("MARKER_NOTE_PAGE"), "{}", second.code);
+    assert_eq!(second.output.files.keys().collect::<Vec<_>>(), first.output.files.keys().collect::<Vec<_>>());
+    assert_eq!(second.warnings, first.warnings);
+    // The rebuild still runs: the next call waits for it, and its results belong to no call.
+    let note = app.write("app/notes/[id].tsx", app.read("app/notes/[id].tsx").replace("MARKER_NOTE_PAGE", "U3_REVISITED"));
+    let task = dev.change(&[update(note)]).await;
+    output(&task);
+    assert!(dev.builds_ended() >= ended + 2, "the queued rebuild and the task ended");
+    // A visit after a change waits.
+    let third = chunk(dev.lazy(&id, "c3").await);
+    assert_eq!(dev.lazy_waits(), 2, "a visit after a change waits");
+    assert!(third.code.contains("U3_REVISITED"), "{}", third.code);
+    dev.close().await.unwrap();
+}

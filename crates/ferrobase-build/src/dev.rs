@@ -198,6 +198,22 @@ pub struct DevWeb {
     turn: tokio::sync::Mutex<()>,
     /// The count of the lazy compiles that ended (for a test of a dropped call).
     compiles: std::sync::atomic::AtomicUsize,
+    /// The count of the `lazy` calls that waited for the engine's rebuild (for a test of ruling (b) of Task 2).
+    waits: std::sync::atomic::AtomicUsize,
+    /// The count of the builds of the engine that ended: each call of its output callback (for the same test).
+    builds: Arc<std::sync::atomic::AtomicUsize>,
+    /// Raised by each `change` and `full_build`: the source can differ from that of an earlier visit.
+    generation: std::sync::atomic::AtomicU64,
+    /// For each route that a visit compiled and judged, by proxy id: what that visit gave.
+    judged: Mutex<std::collections::HashMap<String, Judged>>,
+}
+
+/// What a `lazy` call that waited for the rebuild gave for its route.
+struct Judged {
+    /// The generation of the source then (see `DevWeb::generation`).
+    generation: u64,
+    output: DevOutput,
+    warnings: Vec<Diagnostic>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -243,6 +259,7 @@ impl DevWeb {
         let defines = client_defines(ClientTarget::Web, &app_name(&app), &public);
         let bundler_options = web::options(&inputs, true, Arc::default(), defines);
         let pending = Arc::new(Mutex::new(Pending::default()));
+        let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let engine = DevEngine::new(
             BundlerConfig::new(bundler_options, vec![Arc::new(Pluginable::new(plugin))]),
             rolldown_dev::DevOptions {
@@ -255,7 +272,9 @@ impl DevWeb {
                 })),
                 on_output: Some(Arc::new({
                     let pending = pending.clone();
+                    let builds = builds.clone();
                     move |result| {
+                        builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         let mut pending = lock(&pending);
                         // A task gives one output; an error is kept over a later output of the same task.
                         if !matches!(pending.output, Some(Err(_))) {
@@ -286,6 +305,10 @@ impl DevWeb {
             exports: Mutex::default(),
             turn: tokio::sync::Mutex::default(),
             compiles: std::sync::atomic::AtomicUsize::new(0),
+            waits: std::sync::atomic::AtomicUsize::new(0),
+            builds,
+            generation: std::sync::atomic::AtomicU64::new(0),
+            judged: Mutex::default(),
         };
         dev.engine.run().await.map_err(BuildError::Bundler)?;
         dev.settle(None).await;
@@ -309,6 +332,7 @@ impl DevWeb {
             .collect();
         let _turn = self.turn.lock().await;
         self.begin().await;
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.engine.ensure_task_with_changed_files(changed).await;
         self.settle(None).await;
         self.take_task()
@@ -360,6 +384,7 @@ impl DevWeb {
         let scan = scan_routes(&self.app)?;
         let _turn = self.turn.lock().await;
         self.begin().await;
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         *lock(&self.state.routes) = RouteState::of(&self.app, &scan);
         self.engine.trigger_full_build().map_err(BuildError::Bundler)?;
         self.engine.wait_for_ongoing_bundle().await.map_err(BuildError::Bundler)?;
@@ -374,7 +399,9 @@ impl DevWeb {
     ///
     /// The compile adds the route to the engine's graph and links nothing; the engine then rebuilds the app with the
     /// route in it. This call waits for that build and judges it as a task: a missing export of the route is found
-    /// there (rule D35), and an error of that build is an error of the compile.
+    /// there (rule D35), and an error of that build is an error of the compile. A route that an earlier call judged,
+    /// with no `change` or `full_build` since, gives the output and the warnings of that call and does not wait (ruling
+    /// (b) of Task 2); the engine's rebuild still runs.
     ///
     /// # Errors
     ///
@@ -400,6 +427,25 @@ impl DevWeb {
             }
         };
         self.compiles.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        // Ruling (b) of Task 2: a route that a visit judged, with no change since, has the same diagnostics. The call
+        // does not wait for the rebuild that the engine queued after the compile; the rebuild still runs, and the next
+        // call waits for it and drops its results (`begin`).
+        let known = lock(&self.judged)
+            .get(id)
+            .filter(|judged| judged.generation == generation)
+            .map(|judged| (judged.output.clone(), judged.warnings.clone()));
+        if let Some((output, warnings)) = known {
+            return Ok(LazyChunk {
+                file: compiled.filename,
+                code: compiled.code,
+                map: compiled.sourcemap,
+                map_file: compiled.sourcemap_filename,
+                output,
+                warnings,
+            });
+        }
+        self.waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if let Err(error) = self.engine.ensure_latest_bundle_output().await {
             self.settle(None).await;
             return Err(LazyError::Failed(error.into_vec().iter().map(|d| Diagnostic::from_rolldown(d, &self.app)).collect()));
@@ -407,14 +453,17 @@ impl DevWeb {
         self.settle(None).await;
         let task = self.take_task();
         match task.build {
-            Ok(output) => Ok(LazyChunk {
-                file: compiled.filename,
-                code: compiled.code,
-                map: compiled.sourcemap,
-                map_file: compiled.sourcemap_filename,
-                output,
-                warnings: task.warnings,
-            }),
+            Ok(output) => {
+                lock(&self.judged).insert(id.to_string(), Judged { generation, output: output.clone(), warnings: task.warnings.clone() });
+                Ok(LazyChunk {
+                    file: compiled.filename,
+                    code: compiled.code,
+                    map: compiled.sourcemap,
+                    map_file: compiled.sourcemap_filename,
+                    output,
+                    warnings: task.warnings,
+                })
+            }
             Err(errors) => Err(LazyError::Failed(errors)),
         }
     }
@@ -434,6 +483,20 @@ impl DevWeb {
     /// Registers the client `client`: the HMR stage of each later task gives it one update.
     pub async fn register_client(&self, client: &str) {
         self.engine.register_client(client.to_string()).await;
+    }
+
+    /// The count of the `lazy` calls that waited for the rebuild after their compile (for a test).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn lazy_waits(&self) -> usize {
+        self.waits.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The count of the builds of the engine that ended (for a test).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn builds_ended(&self) -> usize {
+        self.builds.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The count of the lazy compiles that ended, also of calls whose future was dropped later (for a test).
