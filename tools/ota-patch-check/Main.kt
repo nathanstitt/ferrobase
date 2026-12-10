@@ -175,15 +175,9 @@ fun main(args: Array<String>) {
                     check("selection", "$label action", action.name.lowercase(), step.text("action"))
                 }
                 "check" -> {
-                    val id = step.text("id")
-                    val result =
-                        if (id == running) {
-                            selection = FerrobaseOta.afterNamed(selection, id, running, embeddedId, false).first
-                            "none"
-                        } else {
-                            "available"
-                        }
-                    check("selection", "$label result", result, step.text("result"))
+                    val (next, available) = FerrobaseOta.afterChecked(selection, step.text("id"), running, embeddedId)
+                    selection = next
+                    check("selection", "$label result", if (available) "available" else "none", step.text("result"))
                 }
                 "staged" -> selection = FerrobaseOta.select(selection, step.text("id"), running)
                 "launch" -> {

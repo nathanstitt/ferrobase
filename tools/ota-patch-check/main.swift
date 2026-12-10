@@ -224,17 +224,10 @@ for (name, v) in vectors("selection") {
       selection = next
       check("selection", "\(label) action", action.rawValue, text(step["action"], label))
     case "check":
-      let id = text(step["id"], label)
-      let result: String
-      if id == running {
-        selection = FerrobaseOta.afterNamed(
-          selection, id: id, running: running, embeddedId: embeddedId, onDisk: false
-        ).selection
-        result = "none"
-      } else {
-        result = "available"
-      }
-      check("selection", "\(label) result", result, text(step["result"], label))
+      let (next, available) = FerrobaseOta.afterChecked(
+        selection, id: text(step["id"], label), running: running, embeddedId: embeddedId)
+      selection = next
+      check("selection", "\(label) result", available ? "available" : "none", text(step["result"], label))
     case "staged":
       selection = FerrobaseOta.select(selection, id: text(step["id"], label), running: running)
     case "launch":
