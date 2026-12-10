@@ -519,3 +519,126 @@ fn a_native_loop_on_a_shared_thread_loses_each_runtime_of_the_thread() {
         assert!(child.printed(line), "no line {line:?}: {report}");
     }
 }
+
+/// Task 12B fix round 1, finding 1. The engine reads the end value of a call (its thrown value, through `toString` or a
+/// `message` getter) inside the turn of the call: the limits stay armed and `running()` names the call. The getter
+/// blocks at a gate on its third read (the rejection tracker reads the value two times in the turn): the test sees the
+/// block while `running()` names the call, moves the timer past the turn limit and opens the gate; the loop after the
+/// gate then ends the call by the turn limit.
+#[test]
+fn the_end_value_of_a_call_is_read_inside_its_turn() {
+    let body = code(
+        "jobs.define('text', async () => { let n = 0; throw { toString() { if (n++ < 2) return 'fast'; __test.block('g'); for (;;) {} } } })\n\
+         jobs.define('message', async () => {\n\
+             const error = new Error('m'); let n = 0\n\
+             Object.defineProperty(error, 'message', { get() { if (n++ < 2) return 'fast'; __test.block('g'); for (;;) {} } })\n\
+             throw error\n\
+         })\n",
+    );
+    let timer = TestTimer::new();
+    let thread = start(&body, shared_with_turn(Duration::from_secs(1)), timer.clone());
+    let mut driver = Driver::new(timer.clone());
+    for (id, index) in [(1, 0), (2, 1)] {
+        let gate = Gate::new(&thread, "g");
+        driver.begin(&thread, id, job(index));
+        driver.started(id);
+        assert_eq!(driver.request(id).1, "block:g", "job {index}");
+        assert_eq!(thread.running().map(|(call, _)| call), Some(id), "job {index}: the read ran outside the turn of its call");
+        timer.advance(Duration::from_secs(2));
+        gate.open();
+        assert_eq!(driver.ended(id), timeout(TimeoutOf::Turn), "job {index}");
+    }
+}
+
+/// Task 12B fix round 1, finding 1: a `toString` that throws gives the fixed text of a value with no text, and the
+/// thread goes on.
+#[test]
+fn an_end_value_whose_reading_throws_gives_a_fixed_text() {
+    let body = code("jobs.define('t', async () => { throw { toString() { throw new Error('inner') } } })\njobs.define('b', () => 'b')\n");
+    let timer = TestTimer::new();
+    let thread = start(&body, shared(), timer.clone());
+    let mut driver = Driver::new(timer);
+    driver.begin(&thread, 1, job(0));
+    match driver.run(1) {
+        CallEnd::Thrown { message, .. } => assert_eq!(message, "the script threw a value with no text"),
+        other => panic!("expected a throw, got {other:?}"),
+    }
+    driver.begin(&thread, 2, job(1));
+    assert_eq!(driver.run(2), done("\"b\""));
+}
+
+/// Task 12B fix round 1, finding 2. A nested call of a write runtime that a limit stops inside its turn can leave jobs
+/// in the one job queue of the runtime. The engine ends each call of the runtime and makes the runtime again, so that
+/// no job of the stopped call runs in the turn of its parent (spec 7.3).
+#[test]
+fn a_stopped_nested_call_ends_its_parents_and_none_of_its_jobs_runs() {
+    let body = code(
+        "hooks.before('notes/notes', 'create', async () => { await __test.wait('w'); return 'a' })\n\
+         jobs.define('b', () => { Promise.resolve().then(() => __test.mark('late of b')); __test.block('g'); for (;;) {} })\n\
+         jobs.define('c', () => 'c')\n",
+    );
+    let timer = TestTimer::new();
+    let thread = start(&body, RuntimeKind::Write, timer.clone());
+    let gate = Gate::new(&thread, "g");
+    let mut driver = Driver::new(timer.clone());
+    let before = CallTarget::Hook { kind: HookKind::Before, index: 0 };
+    let far = driver.far();
+    driver.begin_with(&thread, 1, None, before, "{\"record\":{}}", far);
+    driver.started(1);
+    let (request, _) = driver.request(1);
+    let soon = driver.after(Duration::from_secs(1));
+    driver.begin_with(&thread, 2, Some(1), job(1), "{}", soon);
+    driver.started(2);
+    assert_eq!(driver.request(2).1, "block:g");
+    timer.advance(Duration::from_secs(2));
+    gate.open();
+    assert_eq!(driver.ended(2), timeout(TimeoutOf::Call));
+    assert_eq!(driver.next(1), Some(CallEvent::Ended(timeout(TimeoutOf::Call))), "the parent of the stopped call did not end");
+    assert!(thread.answer(1, request, "null".to_string()).is_ok());
+    driver.gone(1);
+    assert_eq!(thread.recreations(), 1);
+    driver.begin(&thread, 3, job(2));
+    assert_eq!(driver.run(3), done("\"c\""));
+}
+
+/// Task 12B fix round 1, finding 4: a cut of a call whose JS runs stops it at once, through the flag that `cut` sets
+/// (the message of the cut comes after the turn). The timer never moves, so no limit ends the loop.
+#[test]
+fn a_cut_stops_a_call_whose_js_runs() {
+    let body = code("jobs.define('loop', () => { __test.block('g'); for (;;) {} })\n");
+    for kind in [shared(), RuntimeKind::Write] {
+        let timer = TestTimer::new();
+        let thread = start(&body, kind, timer.clone());
+        let gate = Gate::new(&thread, "g");
+        let mut driver = Driver::new(timer);
+        driver.begin(&thread, 1, job(0));
+        driver.started(1);
+        assert_eq!(driver.request(1).1, "block:g");
+        thread.cut(1).unwrap();
+        gate.open();
+        assert_eq!(driver.ended(1), timeout(TimeoutOf::Call), "{kind:?}");
+    }
+}
+
+/// Task 12B fix round 1, finding 5: an idle runtime whose heap is above half of the memory limit of a call is not kept
+/// for the next call: the next call loads a new runtime.
+#[test]
+fn an_idle_runtime_with_a_large_heap_is_not_used_again() {
+    let body = code(
+        "jobs.define('large', () => { globalThis.held = 'a'.repeat(10 << 20); return __test.loads() })\n\
+         jobs.define('small', () => __test.loads())\n",
+    );
+    let RuntimeKind::Shared { calls, call_memory_bytes, turn_limit, .. } = shared() else { unreachable!() };
+    let kind = RuntimeKind::Shared { calls, call_memory_bytes, turn_limit, idle_runtimes: 1 };
+    let timer = TestTimer::new();
+    let thread = start(&body, kind, timer.clone());
+    let mut driver = Driver::new(timer);
+    driver.begin(&thread, 1, job(1));
+    assert_eq!(driver.run(1), done("2"), "the start and call 1");
+    driver.begin(&thread, 2, job(1));
+    assert_eq!(driver.run(2), done("2"), "call 2 takes the idle runtime of call 1");
+    driver.begin(&thread, 3, job(0));
+    assert_eq!(driver.run(3), done("2"), "call 3 takes the idle runtime too");
+    driver.begin(&thread, 4, job(1));
+    assert_eq!(driver.run(4), done("3"), "call 4 got the runtime of call 3, which holds 10 MiB of a limit of 16 MiB");
+}

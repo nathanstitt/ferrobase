@@ -210,3 +210,79 @@ fn the_drop_of_a_thread_keeps_a_runtime_with_a_value_left() {
     }
     assert_child(NAME, &["kept_runtimes before the drop 0", "kept_runtimes 1"]);
 }
+
+/// Task 12B fix round 1, finding 4: a call whose job threw leaves its runtime with an object count above 0 (`rquickjs`
+/// keeps the exception of the job, and the exception holds the context: facts J10). The engine drops that runtime with
+/// no read of the count, so it is not kept; else each such call would keep a runtime and the server would stop after
+/// eight of them.
+#[test]
+fn a_call_whose_job_threw_does_not_keep_its_runtime() {
+    const NAME: &str = "a_call_whose_job_threw_does_not_keep_its_runtime";
+    if in_child_of(KEPT_CASE, NAME) {
+        let body = code("jobs.define('micro', () => { queueMicrotask(() => { throw new Error('micro') }); return 1 })\n");
+        let timer = TestTimer::new();
+        let thread = start(&body, shared(), timer.clone());
+        let mut driver = Driver::new(timer);
+        driver.begin(&thread, 1, job(0));
+        if matches!(driver.run(1), CallEnd::Thrown { ref message, .. } if message == "micro") {
+            println!("thrown micro");
+        }
+        println!("kept {}", thread.kept());
+        println!("kept_runtimes {}", kept_runtimes());
+        return;
+    }
+    assert_child(NAME, &["thrown micro", "kept 0", "kept_runtimes 0"]);
+}
+
+/// Task 12B fix round 1, finding 4: a load of a call runtime that makes a request and then fails leaves the resolve and
+/// reject functions of the request in the state of the runtime; no call ended, so only the rule of the drop (step 1)
+/// removes them. A runtime dropped with them aborts the process.
+#[test]
+fn a_load_that_fails_after_a_request_leaves_no_value() {
+    const NAME: &str = "a_load_that_fails_after_a_request_leaves_no_value";
+    if in_child_of(KEPT_CASE, NAME) {
+        let body =
+            code("if (__test.loads() === 2) { __test.wait('at the load'); throw new Error('second load') }\njobs.define('j', () => 'j')\n");
+        let timer = TestTimer::new();
+        let thread = start(&body, shared(), timer.clone());
+        let mut driver = Driver::new(timer);
+        driver.begin(&thread, 1, job(0));
+        driver.started(1);
+        if driver.request(1).1 == "wait:at the load" {
+            println!("request at the load");
+        }
+        if matches!(driver.ended(1), CallEnd::LoadFailed(_)) {
+            println!("load failed");
+        }
+        driver.begin(&thread, 2, job(0));
+        if driver.run(2) == done("\"j\"") {
+            println!("next call done");
+        }
+        println!("kept {}", thread.kept());
+        return;
+    }
+    assert_child(NAME, &["request at the load", "load failed", "next call done", "kept 0"]);
+}
+
+/// Task 12B fix round 1, finding 5: the invariant of the rule of the drop. A runtime with a failed job is dropped with
+/// no read of the object count, so the engine must leave no Rust-held value in it: a value that is left (here by the
+/// test-only `__test.leak()`) aborts the process at the drop. This test pins that edge: the child ends by `SIGABRT`.
+#[test]
+fn a_value_left_beside_a_failed_job_aborts_the_process() {
+    const NAME: &str = "a_value_left_beside_a_failed_job_aborts_the_process";
+    if in_child_of(KEPT_CASE, NAME) {
+        let body = code("jobs.define('p', () => { queueMicrotask(() => { throw new Error('m') }); __test.leak(); return 1 })\n");
+        let timer = TestTimer::new();
+        let thread = start(&body, shared(), timer.clone());
+        let mut driver = Driver::new(timer);
+        driver.begin(&thread, 1, job(0));
+        let end = driver.run(1);
+        println!("survived {end:?}");
+        return;
+    }
+    let child = run_child(KEPT_CASE, NAME);
+    let report = format!("status {:?}\n{}\n{}", child.status, child.stdout, child.stderr);
+    assert_eq!(std::os::unix::process::ExitStatusExt::signal(&child.status), Some(6), "{report}");
+    assert!(child.stderr.contains("list_empty(&rt->gc_obj_list)"), "{report}");
+    assert!(!child.stdout.contains("survived"), "{report}");
+}

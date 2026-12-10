@@ -438,6 +438,10 @@ impl Unit {
 /// A runtime with a failed job is dropped with no read too: `rquickjs` keeps the exception of the job, and with it the
 /// context, so the count is above 0 for that cause (facts file, section 13.1, J10); the drop frees those exceptions
 /// before the runtime. In both cases the count cannot tell a leftover value, so the engine itself must leave none.
+///
+/// The invariant: the engine leaves no Rust-held JS value in a runtime at its drop (step 1 removes each one that it
+/// holds: the open requests, the entry function, the promise of each call). A value that is left beside a pending or
+/// a failed job is not seen, and the drop aborts the process (`tests/engine_kept.rs` pins it with `__test.leak()`).
 pub(crate) async fn release(unit: Unit, kind: &'static str, control: &Control) {
     let Unit { runtime, context, state, ends: _, job_failed, memory: _ } = unit;
     state.clear_values();
@@ -790,6 +794,12 @@ impl Engine {
     }
 
     /// One turn of the call `id`: `action`, then the job queue to its end; then the state of each call of the runtime.
+    ///
+    /// The reading of the state of the calls is a part of the turn: it can run JS of the call (a `toString` or a
+    /// getter of a thrown value), so the limits of the turn stay armed and `running()` names the call until it ends.
+    /// When the interrupt fired, the call ends by its limit. On a write runtime, a call that the interrupt stopped
+    /// can leave jobs in the one job queue of the runtime; each other call of the runtime then ends too, and the
+    /// runtime is made again before any JS runs on it (spec 7.3).
     async fn turn(&mut self, id: u64, action: Action) -> Flow {
         let chain = self.chain(id);
         let top = chain.last().copied().unwrap_or(id);
@@ -809,16 +819,7 @@ impl Engine {
         unit.state.budget.set(budget);
         self.control.set_running(Some((id, turn_end.map_or(deadline, |end| end.min(deadline)))));
         let ran = unit.run(action).await;
-        self.control.set_running(None);
-        unit.state.call.set(None);
-        let budget = unit.state.budget.get();
-        let fired = unit.take_fired();
-        if let Some(call) = self.calls.get_mut(&top) {
-            call.budget = budget;
-        }
-        if fired == Some(Fired::Stop) {
-            return Flow::Stop;
-        }
+        let stopped = unit.fired();
         if let Some(call) = self.calls.get_mut(&id) {
             if ran.promise.is_some() {
                 call.promise = ran.promise;
@@ -827,24 +828,54 @@ impl Engine {
                 call.job_error = ran.job_error;
             }
         }
-        if let Some(fired) = fired {
-            let of = match fired {
-                Fired::Turn => TimeoutOf::Turn,
-                Fired::Load => TimeoutOf::Load,
-                Fired::Call | Fired::Cut | Fired::Stop => TimeoutOf::Call,
-            };
-            return self.finish(id, CallEnd::Timeout(of)).await;
-        }
-        if let Some(end) = ran.failed {
-            return self.finish(id, end).await;
-        }
         let mut ids: Vec<u64> = match self.start.kind {
             RuntimeKind::Write => self.calls.keys().copied().collect(),
             RuntimeKind::Shared { .. } => vec![id],
         };
         ids.sort_unstable();
-        for call in ids {
-            if let Some(end) = self.judge(call).await
+        // The state of the calls is read while the limits of the turn are armed.
+        let mut judged = Vec::new();
+        if !stopped && ran.failed.is_none() {
+            for call in ids {
+                judged.push((call, self.judge(call).await));
+            }
+        }
+        let Some(unit) = self.unit_of(id) else {
+            return Flow::Go;
+        };
+        self.control.set_running(None);
+        unit.state.call.set(None);
+        let budget = unit.state.budget.get();
+        let fired = unit.take_fired();
+        if let Some(call) = self.calls.get_mut(&top) {
+            call.budget = budget;
+        }
+        if let Some(fired) = fired {
+            let of = match fired {
+                Fired::Stop => return Flow::Stop,
+                Fired::Turn => TimeoutOf::Turn,
+                Fired::Load => TimeoutOf::Load,
+                Fired::Call | Fired::Cut => TimeoutOf::Call,
+            };
+            let flow = self.finish(id, CallEnd::Timeout(of)).await;
+            if flow == Flow::Stop || self.start.kind != RuntimeKind::Write {
+                return flow;
+            }
+            // The nested calls first, then their parents: the last call to end makes the runtime again.
+            let mut others: Vec<u64> = self.calls.keys().copied().collect();
+            others.sort_unstable_by(|left, right| right.cmp(left));
+            for other in others {
+                if self.finish(other, CallEnd::Timeout(TimeoutOf::Call)).await == Flow::Stop {
+                    return Flow::Stop;
+                }
+            }
+            return Flow::Go;
+        }
+        if let Some(end) = ran.failed {
+            return self.finish(id, end).await;
+        }
+        for (call, end) in judged {
+            if let Some(end) = end
                 && self.finish(call, end).await == Flow::Stop
             {
                 return Flow::Stop;
@@ -891,10 +922,14 @@ impl Engine {
         match self.start.kind {
             RuntimeKind::Shared { idle_runtimes, .. } => {
                 if let Some(unit) = call.unit.take() {
+                    // A runtime goes to the idle list only with at most half of its memory limit in use, so that the
+                    // next call does not start near the limit (a call that caught the `null` form of the limit ends
+                    // with its heap full).
                     let clean = matches!(end, CallEnd::Done { .. })
                         && !unit.job_failed.get()
                         && self.idle.len() < idle_runtimes
-                        && !unit.runtime.is_job_pending().await;
+                        && !unit.runtime.is_job_pending().await
+                        && usize::try_from(unit.runtime.memory_usage().await.malloc_size).is_ok_and(|used| used <= unit.memory / 2);
                     if clean {
                         self.idle.push(unit);
                     } else {

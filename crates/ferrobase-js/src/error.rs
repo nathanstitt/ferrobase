@@ -163,6 +163,17 @@ impl Thrown {
 /// the message and the stack, and `code`, `reason` and `field` of a `FerrobaseError`. Each text is cut at
 /// `MAX_THROWN_BYTES`.
 pub(crate) fn call_end_of(thrown: rquickjs::Value<'_>) -> CallEnd {
+    let ctx = thrown.ctx().clone();
+    let end = read_end(thrown);
+    // A getter or a `toString` of the value that threw left its exception in the context; it is not the error of a
+    // later step.
+    drop(ctx.catch());
+    end
+}
+
+/// The reading of `call_end_of`. Each read of the value can run JS of the call (`toString`, a getter): the engine reads
+/// it inside the turn of the call, under its limits. A read that throws gives a fixed text.
+fn read_end(thrown: rquickjs::Value<'_>) -> CallEnd {
     if matches!(Thrown::read(thrown.clone(), false), Thrown::OutOfMemory) {
         return CallEnd::OutOfMemory;
     }

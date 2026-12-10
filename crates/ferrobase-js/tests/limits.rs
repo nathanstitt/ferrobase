@@ -124,11 +124,17 @@ hooks.before('notes/notes', 'update', () => { for (;;) {} })
     let mut nested = before_at(1, note("n", "x"));
     nested.operation = Some(ferrobase_data::Operation::Update);
     let mut tx = MemoryTx::with_nest(Nest { call: nested, within: Duration::from_millis(30) });
+    // The outer deadline is one hour away: the outer call ends at once, or the test waits for the hour.
     let outer = lease(&pool).call(before_create(note("n", "x")), &mut tx, far());
     assert_eq!(tx.nested(), vec![Err(HookError::Timeout)], "the nested call did not end at its own deadline");
-    match outer {
+    // A nested call stopped inside its turn ends each call of its write runtime, which is made again (spec 7.3): the
+    // outer call does not go on (its write fails with `hook_timeout` in the writer too).
+    assert_eq!(outer, Err(HookError::Timeout));
+    assert_eq!(pool.counts().write_recreations, 1);
+    let next = lease(&pool).call(before_create(note("n", "y")), &mut MemoryTx::default(), Instant::now() + HANG_GUARD);
+    match next {
         Ok(HookReply::Record(record)) => assert_eq!(record.get("title"), Some(&Value::Text("outer".to_string()))),
-        other => panic!("the outer call gave {other:?}"),
+        other => panic!("the call on the runtime made again gave {other:?}"),
     }
 }
 
