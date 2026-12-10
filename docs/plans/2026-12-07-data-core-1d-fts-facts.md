@@ -85,7 +85,7 @@ With `trigram`, a term of fewer than three characters matches no row when it is 
 
 **N1: true.** With the pragma on, every test of the workspace that passed before passes, and no test changed its result.
 
-The change (commit `b07136f`): `ferrobase_data::search::WRITER_PRAGMAS` (`PRAGMA recursive_triggers = ON;`) runs on the writer connection after its set-up batch (`open_writer_connection`), again after each `with_writer` closure that turned it off (`restore_write_pragmas`, called by `restore_writer`), before `BEGIN IMMEDIATE` of each migration transaction (`in_migration_transaction`), and after the open of `migrate down` and `data new-id`. The product has no trigger before part 1d, so the pragma has no effect on any write of the product today.
+The change (commit `b07136f`): `ferrobase_data::search::WRITER_PRAGMAS` (`PRAGMA recursive_triggers = ON;`) runs on the writer connection after its set-up batch (`open_writer_connection`), again after each `with_writer` closure that turned it off (`restore_write_pragmas`, called by `restore_writer`), before `BEGIN IMMEDIATE` of each migration transaction (`in_migration_transaction`), and after the open of `data new-id`. (The group review of Tasks 1 to 5 removed the line after the open of `migrate down`: that command writes only through `in_migration_transaction`, so the line had no effect. The tests `the_connection_of_down_has_recursive_triggers_on` and `the_connection_of_new_id_has_recursive_triggers_on` read the pragma from a trigger on `_migrations` and on `_meta`.) The product has no trigger before part 1d, so the pragma has no effect on any write of the product today.
 
 The commands, on the Linux build machine `brokkr` (Rust 1.100.1, Node 26.14.0, pnpm 12), first on `b950a7b` (before) and then on `b07136f` (after), each state in one run:
 
@@ -124,6 +124,8 @@ The copy itself was already right: a column that both tables have is copied (`"_
 The fixed tests (`crates/ferrobase-migrate/tests/generate.rs`): the canonical text of section 6.1; search added (no decision, no loss, `_doc` assigned in the rowid order of the old table: rows inserted as n3, n1, n2 get 1, 2, 3 in that order); search removed (no decision, no loss); a rebuild for a type change keeps `_doc` 1, 5 and 9 (rows deleted between); no rename to `_doc` is offered; the down of "search added" gives the first shape and rows back.
 
 The property test (`generate_property.rs`): a collection gets a search index with the chance 1 in 3 when it has a `text` field (1 to 8 such fields, a random analyzer and `prefix_index`); the edit "search added or removed" is new (`EDITS` is 19); an edit that removes, renames or retypes an indexed field keeps the index valid. The rows of a table with search have keys with gaps (1, 4, 7, ...), so a rebuild that let SQLite assign the keys again would not keep them; with that defect put into the copy on purpose, the property failed (`app_a_b._doc ...: expected Exact(Integer(4)), found Integer(2)`). After `up` and after `down`, each row of a table that has `_doc` before and after keeps its `_doc`, and each table with `_doc` has a distinct integer key in each row. The hand-written DDL of a table with search is `id text not null, ..., _doc integer primary key, unique (id)`.
+
+Note (the group review of Tasks 1 to 5 corrected two statements of the Task 4 report): the gaps in the keys are not necessary to find that copy defect: the review put the defect in with consecutive `_doc` values, and the property also failed. And rule 1 is not covered by the fixed tests only: the property test also fails when a gone `_doc` asks for a decision.
 
 The counters of the two fixed-seed tests (`the_strategy_reaches_every_arm_...`), each asserted above zero:
 
@@ -319,7 +321,7 @@ No one form is safe for every case. The 8.4 form (`IN`) is correct and bounded b
 
 ### The ruling (2026-12-07)
 
-The controller's ruling, under the owner's standing rule (the owner can veto): **part 1d ships the `IN` form only**, with a budget of **5 000 000 progress-handler operations** for each answer of a search (the two statements of a snapshot together, and each query of a live search) and `too_many_rows` with `"limit": "search"` above it, and a **default `limit` of 50**. The chooser of the recommendation (the bounded probe, the walk with `INDEXED BY` under its own budget, the fall back to `IN`) is not built in part 1d: it needs a choice between forms on the server and a bare window range, which changes the window code that part 2a shares. It is a later improvement, with the numbers above. The spec has it in section 8.7, section 2 and decisions 31 and 32; the plan has it as rulings D and E.
+The controller's ruling, which the owner then decided (2026-12-07: "1d ships the simple form for now"; spec decisions 31 and 32 are `Owner` rows): **part 1d ships the `IN` form only**, with a budget of **5 000 000 progress-handler operations** for each answer of a search (the two statements of a snapshot together, and each query of a live search) and `too_many_rows` with `"limit": "search"` above it, and a **default `limit` of 50**. The chooser of the recommendation (the bounded probe, the walk with `INDEXED BY` under its own budget, the fall back to `IN`) is not built in part 1d: it needs a choice between forms on the server and a bare window range, which changes the window code that part 2a shares. It is a later improvement, with the numbers above. The spec has it in section 8.7, section 2 and decisions 31 and 32; the plan has it as rulings D and E.
 
 ## Finding for the owner: the window range of part 2a stops an index from bounding a window
 
@@ -345,7 +347,15 @@ ORDER BY r."rank" ASC NULLS LAST, r."id" COLLATE BINARY ASC LIMIT 10001;
 | The product's form (above) | `SCAN r USING INDEX ix_t:rank` | 23 001 378 | 999 999 | 51 |
 | A bare comparison, `r."rank" <= 150` | `SEARCH r USING INDEX ix_t:rank (rank<?)` | 1 777 | 0 | 51 |
 
-These numbers come from the sqlite3 shell 3.54.0 on the Mac (`.stats on`), on a scratch database with that table (no search index). On the bundled SQLite 3.50.2, the same effect was measured inside a search statement (the follow-up above, "the range form"): with the product's range the rows statement took 18 to 28 million operations; with a bare range, 1 to 5 million (the rest is the search list). The plain window of part 2a was not measured on the bundled SQLite.
+These numbers come from the sqlite3 shell 3.54.0 on the Mac (`.stats on`), on a scratch database with that table (no search index). On the bundled SQLite 3.50.2, the same effect was measured inside a search statement (the follow-up above, "the range form"): with the product's range the rows statement took 18 to 28 million operations; with a bare range, 1 to 5 million (the rest is the search list).
+
+The plain window of part 2a on the bundled SQLite 3.50.2 (measured by the group review of Tasks 1 to 5): 1 000 000 `STRICT` rows, the read rule `owner = 'u1'`, the window of limit 50, the range of `effective_filter` against a bare range:
+
+| Order | The product's range | A bare range |
+|---|---|---|
+| `rank` ascending, nulls last | 23 001 096 VM steps, `SCAN r USING INDEX ix_t:rank` | 1 281, `SEARCH r USING INDEX ix_t:rank (rank<?)` |
+| `rank` descending, nulls last | 22 000 143 | 336 |
+| `rank` ascending, nulls first | 23 001 089 | 1 281 |
 
 **What it means.** Each snapshot of an ordered window, and each full query of a live window, on a large table with an index on the first order term reads the whole index. On a table of 1 000 000 rows that is about 23 million VM steps (about 2 to 3 s on the build machine) for a window of 50 rows.
 
