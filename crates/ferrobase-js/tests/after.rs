@@ -399,6 +399,36 @@ hooks.after('notes/notes', 'create', ({ record }) => db.create('notes/notes', { 
     assert_eq!((counts.after_running, counts.after_queued), (0, 0));
 }
 
+/// Task 1 review, item 1 (spec 9.2): the `user` of an `after` hook is the user of the commit, and its writes have full
+/// authority with no caller: the `before` hook of such a write and the `after` hook of its commit get `user` = `null`.
+/// Mutation: the run's origin keeps the commit's caller → the names are `one:user>user` and `nested:user`.
+#[tokio::test]
+async fn the_writes_of_an_after_hook_have_no_user_for_their_hooks() {
+    let owner = test_id("alice");
+    let server = server(
+        SCHEMA,
+        &format!(
+            "import {{ hooks, db }} from 'ferrobase:server'
+const who = (user) => (user === null ? 'null' : 'user')
+hooks.after('notes/notes', 'create', async ({{ record, user }}) => {{
+    if (record.title.startsWith('nested')) return
+    await db.create('notes/authors', {{ name: `${{record.title}}:${{who(user)}}` }})
+}})
+hooks.before('notes/authors', 'create', ({{ record, user }}) => {{ record.name = `${{record.name}}>${{who(user)}}` }})
+hooks.after('notes/authors', 'create', async ({{ user }}) => {{
+    await db.create('notes/notes', {{ title: `nested:${{who(user)}}`, owner: '{owner}' }})
+}})
+"
+        ),
+    );
+    server.write(&alice(), vec![insert_note("n1", "one", "alice")]).unwrap();
+    settle(&server.pool).await;
+    assert_eq!(server.names(), ["one:user>null"]);
+    let rows = server.db.find_records(&Authority::Full, &notes(), None, &[], None).unwrap();
+    let titles: Vec<Value> = rows.into_iter().filter_map(|row| row.get("title").cloned()).collect();
+    assert!(titles.contains(&text("nested:null")), "{titles:?}");
+}
+
 /// Races, item 6: the chain of `after_hook_depth` is exact also when a request branches at one depth. One commit has a
 /// note and an author; the `after` hook of each writes a note, so two chains of one request run at depth 1, and each goes
 /// on through notes to the depth limit (2). Each commit at the limit logs the chain of its own branch. Mutation: the

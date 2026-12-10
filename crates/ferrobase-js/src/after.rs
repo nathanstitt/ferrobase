@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use ferrobase_data::{CollectionName, Commit, HookTable, OldRow, Operation, Origin, Row, Value as RowValue};
+use ferrobase_data::{CollectionName, Commit, HookTable, OldRow, Operation, Origin, Row, User, Value as RowValue};
 use serde_json::{Map, Value, json};
 
 use crate::CallTarget;
@@ -37,7 +37,10 @@ pub(crate) struct AfterRun {
     pub old: Option<Row>,
     /// The sequence number of the commit.
     pub seq: u64,
-    /// The origin of the run: the commit's, one level deeper, with the collection of the change added to its chain.
+    /// The user of the commit: the `user` of the hook's context.
+    pub user: Option<User>,
+    /// The origin of the run: the commit's, one level deeper, with the collection of the change added to its chain,
+    /// and no caller: the writes of an `after` hook have full authority, and their hooks get `user` = `null` (spec 9.2).
     pub origin: Origin,
 }
 
@@ -170,7 +173,7 @@ pub(crate) fn listen(shared: &Shared, hooks: &HookTable, depth_limit: u8, commit
         // it in their origin, so a later commit of the chain names it exactly.
         let mut chain = origin.chain.clone();
         chain.push(change.collection.clone());
-        let run_origin = Origin { depth: origin.depth.saturating_add(1), chain, ..origin.clone() };
+        let run_origin = Origin { request_id: origin.request_id.clone(), caller: None, depth: origin.depth.saturating_add(1), chain };
         for &index in indexes {
             runs.push(AfterRun {
                 index,
@@ -179,6 +182,7 @@ pub(crate) fn listen(shared: &Shared, hooks: &HookTable, depth_limit: u8, commit
                 record: record.clone(),
                 old: old.clone(),
                 seq: commit.seq,
+                user: origin.caller.clone(),
                 origin: run_origin.clone(),
             });
         }
@@ -359,7 +363,7 @@ fn input_text(run: &AfterRun) -> Result<String, serde_json::Error> {
     if run.operation == Operation::Update {
         context.insert("old".to_string(), run.old.as_ref().map_or(Ok(Value::Null), serde_json::to_value)?);
     }
-    let user = run.origin.caller.as_ref().map_or(Value::Null, |user| json!({ "id": user.id.as_str(), "role": user.role }));
+    let user = run.user.as_ref().map_or(Value::Null, |user| json!({ "id": user.id.as_str(), "role": user.role }));
     context.insert("user".to_string(), user);
     context.insert("seq".to_string(), json!(run.seq));
     serde_json::to_string(&Value::Object(context))
