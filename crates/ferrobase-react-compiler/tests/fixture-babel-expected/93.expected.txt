@@ -96,7 +96,8 @@ function useQueuePage() {
         url: SERVER,
         userId: USER_ID,
         queue: storage,
-        onProtocolError: _temp
+        onProtocolError: _temp,
+        webSocketFactory: _temp3
       });
       connection.current = made;
       const queue = made.queue;
@@ -125,7 +126,7 @@ function useQueuePage() {
       queue.refused().then(() => {
         loaded = true;
         showStatus();
-      }, _temp2);
+      }, _temp4);
       const titles = new Map();
       const showRows = () => {
         log(`queue rows=${titles.size}`);
@@ -167,7 +168,7 @@ function useQueuePage() {
           titles.delete(id_0);
           showRows();
         },
-        onError: _temp3
+        onError: _temp5
       });
       return () => {
         stopRows();
@@ -201,7 +202,7 @@ function useQueuePage() {
           private: false,
           owner: USER_ID
         }
-      }]).catch(_temp4);
+      }]).catch(_temp6);
     };
     $[3] = t3;
   } else {
@@ -221,14 +222,22 @@ function useQueuePage() {
   }
   return t4;
 }
-function _temp4(error_2) {
+function _temp6(error_2) {
   return log(`queue error write ${String(error_2)}`);
 }
-function _temp3(error_1) {
+function _temp5(error_1) {
   return log(`queue error subscription ${error_1.code} ${error_1.message}`);
 }
-function _temp2(error_0) {
+function _temp4(error_0) {
   return log(`queue error load ${String(error_0)}`);
+}
+function _temp3(url) {
+  const socket = new WebSocket(url);
+  socket.addEventListener("close", _temp2);
+  return socket;
+}
+function _temp2(event) {
+  return log(`queue socket closed ${event.code} ${event.reason}`);
 }
 function _temp(error) {
   return log(`queue error ${error.code} ${error.message}`);
