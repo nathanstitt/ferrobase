@@ -96,14 +96,20 @@ impl AssetSink {
         Self { target: Target::Memory(Mutex::new(BTreeMap::new())), written: Mutex::new(BTreeSet::new()), owners: Mutex::default() }
     }
 
-    /// Copies the file of the module `file` (an import of code) to `assets/` under its hashed name and returns that
-    /// name. A memory sink records the module, for `keep_live`.
-    pub(crate) fn emit_module(&self, file: &Path) -> Result<String, BuildError> {
+    /// Copies `file`, the file of the module `module` (an import of code; the id with its query), to `assets/` under
+    /// its hashed name and returns that name. A memory sink records the module, for `keep_live`; when the module had
+    /// another name before (its file changed), the old file goes unless another module or another step holds it.
+    pub(crate) fn emit_module(&self, module: &str, file: &Path) -> Result<String, BuildError> {
         let (stem, ext, bytes) = read_asset(file)?;
         let name = asset_file_name(&stem, &ext, &bytes);
         self.put(&name, &bytes)?;
         if matches!(self.target, Target::Memory(_)) {
-            self.owners.lock().unwrap_or_else(PoisonError::into_inner).modules.insert(file.to_string_lossy().into_owned(), name.clone());
+            let mut owners = self.owners.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(old) = owners.modules.insert(module.to_string(), name.clone())
+                && old != name
+            {
+                self.forget(&owners, [old]);
+            }
         }
         Ok(name)
     }
@@ -111,15 +117,17 @@ impl AssetSink {
     /// For a memory sink: drops each file that only modules asked for of which none is `live` now (a module that no
     /// module imports any more), and forgets those modules. A file that another step asked for stays.
     pub(crate) fn keep_live(&self, live: impl Fn(&str) -> bool) {
+        let mut owners = self.owners.lock().unwrap_or_else(PoisonError::into_inner);
+        let dead: Vec<String> = owners.modules.keys().filter(|module| !live(module)).cloned().collect();
+        let names: BTreeSet<String> = dead.iter().filter_map(|module| owners.modules.remove(module)).collect();
+        self.forget(&owners, names);
+    }
+
+    /// Drops each file of `names` from a memory sink, unless a module of `owners` or another step holds it.
+    fn forget(&self, owners: &Owners, names: impl IntoIterator<Item = String>) {
         let Target::Memory(files) = &self.target else {
             return;
         };
-        let mut owners = self.owners.lock().unwrap_or_else(PoisonError::into_inner);
-        let dead: Vec<String> = owners.modules.keys().filter(|module| !live(module)).cloned().collect();
-        if dead.is_empty() {
-            return;
-        }
-        let names: BTreeSet<String> = dead.iter().filter_map(|module| owners.modules.remove(module)).collect();
         let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
         let mut files = files.lock().unwrap_or_else(PoisonError::into_inner);
         for name in names {

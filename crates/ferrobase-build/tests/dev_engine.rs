@@ -365,6 +365,268 @@ async fn a_module_deleted_under_an_importer_fails_and_its_restore_builds() {
     app.write("lib/shared.tsx", &text);
     let task = dev.change(&[change(shared, ChangeKind::Create)]).await;
     output(&task);
+    // The page shows the error; the restore reaches it as a patch (spec 10, the exception after a failed batch).
+    assert!(patch_of(&task, "c1").code.contains("MARKER_SHARED_COMPONENT"), "{:#?}", task.updates);
+    assert_eq!(task.page_change, PageChange::Code);
+    dev.close().await.unwrap();
+}
+
+// Task 12 fixes (review of Task 12, probes p1 to p9).
+
+/// Whether `task` gives `client` a patch that holds `marker`.
+fn has_patch(task: &Task, client: &str, marker: &str) -> bool {
+    task.updates.iter().any(|u| matches!(u, ClientUpdate::Patch { client: c, patch } if c == client && patch.code.contains(marker)))
+}
+
+/// Whether `task` gives `client` a reload.
+fn has_reload(task: &Task, client: &str) -> bool {
+    task.updates.iter().any(|u| matches!(u, ClientUpdate::FullReload { client: c, .. } if c == client))
+}
+
+/// p1: a module deleted under its importer (an error), then written again with new bytes: the page gets the new code.
+#[tokio::test]
+async fn a_deleted_module_written_again_with_new_bytes_reaches_the_page() {
+    let app = App::new();
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/notes/index.tsx", "c1").await;
+    let shared = app.root.join("lib/shared.tsx");
+    let text = std::fs::read_to_string(&shared).unwrap();
+    std::fs::remove_file(&shared).unwrap();
+    errors(&dev.change(&[change(shared.clone(), ChangeKind::Delete)]).await);
+    app.write("lib/shared.tsx", text.replace("MARKER_SHARED_COMPONENT", "P1_NEW"));
+    let task = dev.change(&[change(shared, ChangeKind::Create)]).await;
+    output(&task);
+    assert!(has_patch(&task, "c1", "P1_NEW") || has_reload(&task, "c1"), "{:#?}", task.updates);
+    assert_ne!(task.page_change, PageChange::None);
+    dev.close().await.unwrap();
+}
+
+/// p2: a module deleted under its importer, then the importer no longer imports it: the fix reaches the page.
+#[tokio::test]
+async fn the_fix_of_the_importer_of_a_deleted_module_reaches_the_page() {
+    let app = App::new();
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/notes/index.tsx", "c1").await;
+    let shared = app.root.join("lib/shared.tsx");
+    std::fs::remove_file(&shared).unwrap();
+    errors(&dev.change(&[change(shared, ChangeKind::Delete)]).await);
+    let notes = app.write(
+        "app/notes/index.tsx",
+        "import { Text, View } from 'react-native'\nexport default function NotesPage() {\n    return <View><Text>P2_FIX</Text></View>\n}\n",
+    );
+    let task = dev.change(&[update(notes)]).await;
+    output(&task);
+    assert!(has_patch(&task, "c1", "P2_FIX") || has_reload(&task, "c1"), "{:#?}", task.updates);
+    assert_ne!(task.page_change, PageChange::None);
+    dev.close().await.unwrap();
+}
+
+/// p3: a rename in one batch (a create, a delete, and the importer changed to the new name).
+#[tokio::test]
+async fn a_rename_with_its_importer_in_one_batch_patches_the_page() {
+    let app = App::new();
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/notes/index.tsx", "c1").await;
+    let shared = app.root.join("lib/shared.tsx");
+    let text = std::fs::read_to_string(&shared).unwrap();
+    let other = app.write("lib/other.tsx", text.replace("MARKER_SHARED_COMPONENT", "P3_RENAMED"));
+    std::fs::remove_file(&shared).unwrap();
+    let notes = app.write("app/notes/index.tsx", app.read("app/notes/index.tsx").replace("lib/shared'", "lib/other'"));
+    let task = dev.change(&[change(other.clone(), ChangeKind::Create), change(shared, ChangeKind::Delete), update(notes)]).await;
+    output(&task);
+    assert!(has_patch(&task, "c1", "P3_RENAMED"), "{:#?}", task.updates);
+    dev.delivered(&patch_of(&task, "c1").file.clone()).await;
+    app.write("lib/other.tsx", text.replace("MARKER_SHARED_COMPONENT", "P3_NEXT"));
+    let task = dev.change(&[update(other)]).await;
+    assert!(has_patch(&task, "c1", "P3_NEXT"), "{:#?}", task.updates);
+    dev.close().await.unwrap();
+}
+
+/// p4: a delete (an error) and an edit of another held module in one batch, then the restore: the edit reaches the
+/// page.
+#[tokio::test]
+async fn an_edit_in_the_batch_of_a_failed_delete_reaches_the_page_after_the_restore() {
+    let app = App::new();
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/index.tsx", "c1").await;
+    visit(&dev, &app, "app/notes/index.tsx", "c1").await;
+    let shared = app.root.join("lib/shared.tsx");
+    let text = std::fs::read_to_string(&shared).unwrap();
+    std::fs::remove_file(&shared).unwrap();
+    let index = app.write("app/index.tsx", home_page(&app, "P4_EDIT"));
+    errors(&dev.change(&[change(shared.clone(), ChangeKind::Delete), update(index)]).await);
+    app.write("lib/shared.tsx", &text);
+    let task = dev.change(&[change(shared, ChangeKind::Create)]).await;
+    output(&task);
+    assert!(has_patch(&task, "c1", "P4_EDIT") || has_reload(&task, "c1"), "{:#?}", task.updates);
+    dev.close().await.unwrap();
+}
+
+/// p5: a delete whose importer stops importing it in the same batch builds; the module written again and imported
+/// again reaches the page.
+#[tokio::test]
+async fn a_module_deleted_and_no_longer_imported_then_back_reaches_the_page() {
+    let app = App::new();
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/notes/index.tsx", "c1").await;
+    let shared = app.root.join("lib/shared.tsx");
+    let text = std::fs::read_to_string(&shared).unwrap();
+    let original = app.read("app/notes/index.tsx");
+    std::fs::remove_file(&shared).unwrap();
+    let notes = app.write(
+        "app/notes/index.tsx",
+        "import { Text, View } from 'react-native'\nexport default function NotesPage() {\n    return <View><Text>P5_NO_SHARED</Text></View>\n}\n",
+    );
+    let task = dev.change(&[change(shared.clone(), ChangeKind::Delete), update(notes.clone())]).await;
+    output(&task);
+    assert!(has_patch(&task, "c1", "P5_NO_SHARED"), "{:#?}", task.updates);
+    dev.delivered(&patch_of(&task, "c1").file.clone()).await;
+    app.write("lib/shared.tsx", text.replace("MARKER_SHARED_COMPONENT", "P5_BACK"));
+    app.write("app/notes/index.tsx", &original);
+    let task = dev.change(&[change(shared, ChangeKind::Create), update(notes)]).await;
+    assert!(has_patch(&task, "c1", "P5_BACK"), "{:#?}", task.updates);
+    dev.close().await.unwrap();
+}
+
+/// p6: the delivery statement has no mapping, and the line of the changed text still maps.
+#[tokio::test]
+async fn the_delivery_statement_leaves_the_map_of_the_code() {
+    let app = App::new();
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    let lazy = visit(&dev, &app, "app/index.tsx", "c1").await;
+    let index = app.write("app/index.tsx", home_page(&app, "P6_MARK"));
+    let task = dev.change(&[update(index)]).await;
+    let patch = patch_of(&task, "c1").clone();
+    for (code, map) in [(lazy.code, lazy.map), (patch.code, patch.map)] {
+        let map: serde_json::Value = serde_json::from_str(&map.expect("a map")).unwrap();
+        let mapped: Vec<usize> =
+            map["mappings"].as_str().unwrap().split(';').enumerate().filter(|(_, line)| !line.is_empty()).map(|(i, _)| i).collect();
+        let lines: Vec<&str> = code.lines().collect();
+        let statement = lines.iter().position(|l| l.starts_with("__rolldown_runtime__.payloadDelivered")).unwrap();
+        let marker = lines.iter().position(|l| l.contains("P6_MARK") || l.contains("MARKER_HOME_PAGE")).unwrap();
+        assert!(mapped.iter().all(|line| *line < statement), "{mapped:?} {statement}");
+        assert!(mapped.contains(&marker));
+    }
+    dev.close().await.unwrap();
+}
+
+/// p7: each edit of an imported image gives a new name; the sink keeps only the current one.
+#[tokio::test]
+async fn an_edited_image_leaves_one_file_in_the_sink() {
+    let app = App::new();
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/index.tsx", "c1").await;
+    let home = app.read("app/index.tsx");
+    let png = app.write("app/img.png", [0x89, b'P', b'N', b'G', 0]);
+    let index = app.write("app/index.tsx", format!("import logo from './img.png'\n{home}export const logoUrl = logo\n"));
+    output(&dev.change(&[change(png.clone(), ChangeKind::Create), update(index)]).await);
+    let base = dev.sink_size().0;
+    for n in 1..=5u8 {
+        app.write("app/img.png", [0x89, b'P', b'N', b'G', n]);
+        let task = dev.change(&[update(png.clone())]).await;
+        let names: Vec<&String> = output(&task).files.keys().filter(|k| k.starts_with("assets/img-")).collect();
+        assert_eq!(names.len(), 1, "edit {n}: {names:?}");
+    }
+    assert_eq!(dev.sink_size().0, base);
+    dev.close().await.unwrap();
+}
+
+/// p8: an asset that only a dynamic `import()` reaches. In dev mode each dynamic import is a lazy proxy (fact R13), so
+/// the page asks for it as for a route: `lazy` gives it (the engine made the proxy), its output has the asset, and the
+/// asset stays in the output of later tasks while the page uses it.
+#[tokio::test]
+async fn an_asset_of_a_dynamic_import_stays() {
+    let app = App::new();
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/index.tsx", "c1").await;
+    let home = app.read("app/index.tsx");
+    let png = app.write("app/dyn.png", [0x89, b'P', b'N', b'G', 7]);
+    let index = app.write("app/index.tsx", format!("{home}export const later = () => import('./dyn.png')\n"));
+    let task = dev.change(&[change(png, ChangeKind::Create), update(index.clone())]).await;
+    output(&task);
+    dev.delivered(&patch_of(&task, "c1").file.clone()).await;
+    let chunk = visit(&dev, &app, "app/dyn.png", "c1").await;
+    assert!(chunk.output.files.keys().any(|k| k.starts_with("assets/dyn-")), "{:?}", chunk.output.files.keys().collect::<Vec<_>>());
+    app.write("app/index.tsx", format!("{home}export const later = () => import('./dyn.png')\nexport const other = 1\n"));
+    let task = dev.change(&[update(index)]).await;
+    let names: Vec<&String> = output(&task).files.keys().filter(|k| k.starts_with("assets/dyn-")).collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    dev.close().await.unwrap();
+}
+
+/// Each dynamic import of app code is a lazy proxy of the engine, which `lazy` gives as it gives a route; an id that
+/// no dynamic import made stays unknown.
+#[tokio::test]
+async fn a_dynamic_import_of_app_code_is_a_lazy_chunk() {
+    let app = App::new();
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/index.tsx", "c1").await;
+    app.write("lib/later.ts", "export const later = 'ENGINE_LATER'\n");
+    assert!(matches!(dev.lazy(&app.id_of("lib/later.ts"), "c1").await, Err(LazyError::Unknown)));
+    let index = app.write("app/index.tsx", format!("{}export const load = () => import('../lib/later')\n", app.read("app/index.tsx")));
+    let task = dev.change(&[update(index)]).await;
+    output(&task);
+    let chunk = visit(&dev, &app, "lib/later.ts", "c1").await;
+    assert!(chunk.code.contains("ENGINE_LATER"), "{}", chunk.code);
+    dev.close().await.unwrap();
+}
+
+/// Review item 4: an import of an asset with a query is the module of that id; its file stays.
+#[tokio::test]
+async fn an_asset_imported_with_a_query_stays() {
+    let app = App::new();
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/index.tsx", "c1").await;
+    let home = app.read("app/index.tsx");
+    let png = app.write("app/q.png", [0x89, b'P', b'N', b'G', 9]);
+    let index = app.write("app/index.tsx", format!("import q from './q.png?x'\n{home}export const qUrl = q\n"));
+    let task = dev.change(&[change(png, ChangeKind::Create), update(index)]).await;
+    let names: Vec<&String> = output(&task).files.keys().filter(|k| k.starts_with("assets/q-")).collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    dev.close().await.unwrap();
+}
+
+/// p9: a full build with a page connected: the page loads again.
+#[tokio::test]
+async fn a_full_build_reloads_each_page() {
+    let app = App::new();
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/index.tsx", "c1").await;
+    let task = dev.full_build().await.unwrap();
+    output(&task);
+    assert_eq!(task.updates, vec![ClientUpdate::FullReload { client: "c1".into(), reason: "full build".into() }]);
+    assert_eq!(task.page_change, PageChange::Reload("full build".into()));
+    dev.close().await.unwrap();
+}
+
+/// A full build that fails leaves the engine to give the next change as a full build with no updates: that build,
+/// when it builds, reloads each page.
+#[tokio::test]
+async fn a_good_change_after_a_failed_full_build_reloads_each_page() {
+    let app = App::new();
+    let dev = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/index.tsx", "c1").await;
+    let index = app.root.join("app/index.tsx");
+    let good = home_page(&app, "ENGINE_AFTER_FAILED_FULL_BUILD");
+    app.write("app/index.tsx", "export default function (");
+    errors(&dev.full_build().await.unwrap());
+    app.write("app/index.tsx", &good);
+    let task = dev.change(&[update(index)]).await;
+    output(&task);
+    assert!(has_patch(&task, "c1", "ENGINE_AFTER_FAILED_FULL_BUILD") || has_reload(&task, "c1"), "{:#?}", task.updates);
+    assert_ne!(task.page_change, PageChange::None);
     dev.close().await.unwrap();
 }
 

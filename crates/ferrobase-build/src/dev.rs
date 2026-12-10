@@ -341,7 +341,7 @@ impl DevWeb {
     /// `LazyError::Failed` with the errors of the compile (the plugin's first, as in a task) or of the build that
     /// follows it.
     pub async fn lazy(&self, id: &str, client: &str) -> Result<LazyChunk, LazyError> {
-        if client == OBSERVER || !self.lazy_ids().iter().any(|known| known == id) {
+        if client == OBSERVER || !(self.lazy_ids().iter().any(|known| known == id) || self.core.is_proxy(id).await) {
             return Err(LazyError::Unknown);
         }
         let core = self.core.clone();
@@ -568,8 +568,9 @@ impl Core {
         dev.engine.register_client(OBSERVER.to_string()).await;
         dev.engine.run().await.map_err(BuildError::Bundler)?;
         dev.settle(None).await;
+        let mut task = dev.take_task().await;
         // The first build: no page holds an earlier output.
-        let mut task = dev.take_task(false).await;
+        task.page_change = PageChange::None;
         task.warnings.splice(0..0, scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
         Ok((dev, task))
     }
@@ -596,25 +597,32 @@ impl Core {
         self.engine.ensure_task_with_changed_files(changed).await;
         self.settle(None).await;
         if !deletes_a_module {
-            return self.take_task(false).await;
+            return self.take_task().await;
         }
-        // The HMR stage of the task starts the update of a deleted module from its importers, so its updates are
-        // right. The build after it scans each changed file again, as an entry, and a deleted file cannot be resolved
+        // The HMR stage of the task starts the update of a deleted module from its importers, so its result is right.
+        // The build after it scans each changed file again, as an entry, and a deleted file cannot be resolved
         // ("Cannot resolve entry module"): its result says nothing about the files (an editor rename or a `git
-        // checkout` is such a batch, review of Task 1). The updates are kept, and one full build reads the graph again
-        // from the entry: an importer of the deleted module then fails as in production, or resolves the module that
-        // took its place, and the deleted module leaves the module table.
-        {
+        // checkout` is such a batch, review of Task 1), so it is dropped.
+        let hmr_failed = {
             let mut pending = lock(&self.pending);
             pending.output = None;
-            pending.hmr_error = None;
+            pending.hmr_error.is_some()
+        };
+        if hmr_failed {
+            // The errors of the HMR stage are the task's: an importer of the deleted module fails as in production.
+            // No full build runs: a full build that fails makes the engine run the next change as a full build with
+            // no HMR stage, and the page would get nothing (review of Task 12, p1, p2, p4). After this failed task the
+            // engine runs the HMR stage again for the next change, with the files that failed.
+            return self.take_task().await;
         }
-        // A closed engine runs nothing; the task then has no output, which is its error.
+        // The updates are kept, and one full build reads the graph again from the entry: an importer of the deleted
+        // module resolves the module that took its place, or fails as in production, and the deleted module leaves the
+        // module table. A closed engine runs nothing; the task then has no output, which is its error.
         if self.engine.trigger_full_build().is_ok() {
             let _ = self.engine.wait_for_ongoing_bundle().await;
         }
         self.settle(None).await;
-        self.take_task(true).await
+        self.take_task().await
     }
 
     /// The start of a turn: what an earlier call left behind is dropped. A call whose future was dropped (a page that
@@ -623,7 +631,7 @@ impl Core {
     async fn begin(&self) {
         // A closed engine has nothing running; the call that follows gives the error.
         let _ = self.engine.wait_for_ongoing_bundle().await;
-        let _ = self.take_task(false).await;
+        let _ = self.take_task().await;
         self.settle(None).await;
     }
 
@@ -678,7 +686,7 @@ impl Core {
         self.engine.trigger_full_build().map_err(BuildError::Bundler)?;
         self.engine.wait_for_ongoing_bundle().await.map_err(BuildError::Bundler)?;
         self.settle(None).await;
-        let mut task = self.take_task(true).await;
+        let mut task = self.take_task().await;
         task.warnings.splice(0..0, scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
         Ok(task)
     }
@@ -698,7 +706,7 @@ impl Core {
                 // the same, and its fix reaches the page (`u3_a_route_that_a_page_holds_stays_when_its_compile_fails_for_another_page`).
                 self.settle(Some(id)).await;
                 // The compile ran no task: what the plugin found while it ran belongs to no later task.
-                let _ = self.take_task(false).await;
+                let _ = self.take_task().await;
                 return Err(LazyError::Failed(errors));
             }
         };
@@ -728,12 +736,12 @@ impl Core {
         // after a failed compile: else each later build would hold it and fail with its error, and no other route could
         // open.
         if let Err(error) = self.engine.ensure_latest_bundle_output().await {
-            let _ = self.take_task(false).await;
+            let _ = self.take_task().await;
             self.after_failure(id).await;
             return Err(LazyError::Failed(error.into_vec().iter().map(|d| Diagnostic::from_rolldown(d, &self.app)).collect()));
         }
         self.settle(None).await;
-        let task = self.take_task(false).await;
+        let task = self.take_task().await;
         if task.build.is_err() {
             self.after_failure(id).await;
         }
@@ -789,7 +797,16 @@ impl Core {
             let _ = self.engine.wait_for_ongoing_bundle().await;
         }
         self.settle(None).await;
-        let _ = self.take_task(false).await;
+        let _ = self.take_task().await;
+    }
+
+    /// Whether `id` is a lazy proxy that the engine made: each dynamic `import()` of the graph is one (fact R13), so a
+    /// page asks for the module of a dynamic import of app code as it asks for a route. An id that no import made is
+    /// none, and no file is read for it.
+    async fn is_proxy(&self, id: &str) -> bool {
+        let bundler = self.engine.bundler();
+        let bundler = bundler.lock().await;
+        bundler.lazy_compilation_context.as_ref().is_some_and(|context| context.lazy_entries.contains(id))
     }
 
     /// The body of [`DevWeb::lazy_ids`].
@@ -798,14 +815,25 @@ impl Core {
     }
 
     /// What the last task gave, each part taken, with the observer's update in place of an update in the task: its
-    /// patch is reported as run, so that its record of the modules follows the output. `full_build`: the task was a
-    /// full build (no observer's update and a build then is a reload of each page).
-    async fn take_task(&self, full_build: bool) -> Task {
+    /// patch is reported as run, so that its record of the modules follows the output.
+    ///
+    /// A task that built with no update of the observer ran no HMR stage: it was a full build. That is a call of
+    /// `full_build`, the full build after a delete, or a change that the engine ran as a full build (after a full build
+    /// that failed, the engine runs the next change so, with no updates). No page can know what changed then, so each
+    /// registered client with no update gets a reload, and `page_change` is that reload (review of Task 12).
+    async fn take_task(&self) -> Task {
         let mut task = self.collect();
-        let (observer, pages): (Vec<ClientUpdate>, Vec<ClientUpdate>) =
+        let (observer, mut pages): (Vec<ClientUpdate>, Vec<ClientUpdate>) =
             std::mem::take(&mut task.updates).into_iter().partition(|update| update.client() == OBSERVER);
+        let full_build = observer.is_empty() && task.build.is_ok();
+        if full_build {
+            let mut clients: Vec<String> =
+                lock(&self.held).keys().filter(|client| !pages.iter().any(|u| u.client() == *client)).cloned().collect();
+            clients.sort();
+            pages.extend(clients.into_iter().map(|client| ClientUpdate::FullReload { client, reason: FULL_BUILD.to_string() }));
+        }
         task.updates = pages;
-        task.page_change = page_change(observer.iter().chain(&task.updates), observer.is_empty() && full_build && task.build.is_ok());
+        task.page_change = page_change(observer.iter().chain(&task.updates), full_build);
         for update in &observer {
             if let ClientUpdate::Patch { patch, .. } = update {
                 #[cfg(feature = "test-support")]
@@ -914,10 +942,12 @@ impl Core {
                 Task { build: Err(build), updates, page_change: PageChange::None, warnings, react_compiler, transformed }
             }
             None => {
-                let error = pending.hmr_error.map_or_else(
-                    || vec![Diagnostic::new("dev_engine", "the dev engine ended the task with no output")],
-                    |error| dedup(error.into_vec().iter().map(|d| Diagnostic::from_rolldown(d, app)).collect()),
-                );
+                // The plugin's finding first, as for a failed build: the HMR stage's error is then "the plugin threw".
+                let error = match (plugin_error, pending.hmr_error) {
+                    (Some(error), _) => error.diagnostics(),
+                    (None, Some(error)) => dedup(error.into_vec().iter().map(|d| Diagnostic::from_rolldown(d, app)).collect()),
+                    (None, None) => vec![Diagnostic::new("dev_engine", "the dev engine ended the task with no output")],
+                };
                 Task { build: Err(error), updates, page_change: PageChange::None, warnings, react_compiler, transformed }
             }
         }
@@ -936,7 +966,12 @@ impl Core {
     /// The files of `assets` and of the asset sink, by `assets/<name>`. The sink first drops the assets of the modules
     /// that no module imports any more (fact U8: else it keeps one file for each asset that a task ever added).
     fn output(&self, assets: &[Output]) -> DevOutput {
-        self.state.assets.keep_live(|module| self.engine.get_module_info(module).is_some_and(|info| !info.importers.is_empty()));
+        // A module is live while a module imports it, statically or by `import()`. A dynamic import reaches a module
+        // through its lazy proxy (fact R13), and the engine records no importer for the module that a lazy compile
+        // added: the importer is then the proxy's.
+        let imported =
+            |id: &str| self.engine.get_module_info(id).is_some_and(|info| !info.importers.is_empty() || !info.dynamic_importers.is_empty());
+        self.state.assets.keep_live(|module| imported(module) || imported(&format!("{module}{LAZY_PROXY_QUERY}")));
         let mut files = self.state.assets.files();
         for output in assets {
             match output {
@@ -1031,6 +1066,9 @@ impl ClientUpdate {
     }
 }
 
+/// The reason of the reload after a full build.
+const FULL_BUILD: &str = "full build";
+
 /// The strongest of `updates`: a reload (the reason of the first), then a patch; else a reload "full build" when
 /// `reload_for_full_build`; else nothing.
 fn page_change<'a>(updates: impl Iterator<Item = &'a ClientUpdate> + Clone, reload_for_full_build: bool) -> PageChange {
@@ -1044,7 +1082,7 @@ fn page_change<'a>(updates: impl Iterator<Item = &'a ClientUpdate> + Clone, relo
         return PageChange::Code;
     }
     if reload_for_full_build {
-        return PageChange::Reload("full build".to_string());
+        return PageChange::Reload(FULL_BUILD.to_string());
     }
     PageChange::None
 }

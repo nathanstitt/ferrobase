@@ -621,6 +621,13 @@ A patch code and a lazy chunk code end with the statement `__rolldown_runtime__.
 - **The asset sink keeps only the assets of the modules of the current graph** (correction after Task 8): the plugin's import of an asset records its module (`AssetSink::emit_module`), and `DevWeb` drops each file whose modules no module imports any more (`keep_live`) before it makes the output. A file that the CSS step or a stylesheet asked for stays (Task 13 decides on those).
 - The counters and the test hooks of `DevWeb` (`lazy_waits`, `builds_ended`, `lazy_compile_ended`, `importer_parses`, `importers_of`, `observer_patch_modules`) exist only with the feature `test-support`. `DevWeb` and the module `dev` are no longer hidden.
 
+**Corrections after the review of Task 12 (the fix round "Task 12 fixes"; later tasks use these; they replace the bullets above where they differ):**
+- **A batch that deletes a module:** when the HMR stage of the task failed (an importer of the deleted module cannot resolve it), the task gives the HMR stage's errors (the plugin's finding first) and runs no full build. A full build that fails puts the engine in the state "full build failed", in which it runs the next change as a full build with no HMR stage, so the page would get nothing. Only when the HMR stage built does one full build run.
+- **A task that builds with no update of the observer ran no HMR stage** (a `full_build`, the full build after a delete, or a change that the engine ran as a full build after a failed full build): each registered client with no update gets `FullReload { reason: "full build" }`, and `page_change` is `Reload("full build")`. The first build of `start` gives `PageChange::None`.
+- **A dynamic `import()` of app code is a lazy proxy** (fact R13): `DevWeb::lazy` accepts each proxy that the engine made (its lazy entries), not only the routes. An id that no import made is still `Unknown`, and no file is read for it. Task 22 serves `/__ferrobase/dev/lazy` for these ids too.
+- **The asset sink:** a module is live while it, or its lazy proxy, has an importer or a dynamic importer. `emit_module` takes the module id (with its query); a new name for a module (its file changed) drops the old file unless another module or another step holds it. A dynamic import that is removed keeps its asset until the next full build (the engine keeps the proxy's importer).
+- Tests: the reviewer's probes p1 to p9 are tests of `tests/dev_engine.rs`.
+
 ### Task 13: The stylesheet of dev mode
 
 **Files:**
@@ -1128,6 +1135,8 @@ impl DevSite {
 - [ ] **Step 5: All checks, then commit.** `git commit -m "Dev: the site in memory, with the last patches"`.
 
 ### Task 22: The dev sockets and the shell part of the dev client
+
+**Required by the review of Task 12:** a page's client id (the `client` of `hello`, of `/__ferrobase/dev/lazy` and of each frame) must be a UUID (`crypto.randomUUID()` in the shell); the server refuses any other text (the socket closes; the lazy path answers 400). So no page can use the id of the observer (`ferrobase-observer`) or the id of another page by a guess. `/__ferrobase/dev/lazy` serves each proxy that `DevWeb::lazy` accepts (routes and the dynamic imports of app code).
 
 **Files:**
 - Create: `crates/ferrobase/src/dev/clients.rs`, `crates/ferrobase/src/dev/shell.js`, `crates/ferrobase/tests/dev_socket.rs`
