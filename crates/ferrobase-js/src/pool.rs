@@ -768,7 +768,45 @@ impl ServerCode for Pool {
     /// `guard_limits.guard` together; the guards of the batch have `guard_limits.transaction` together, with their own
     /// count. A guard reads through the attached database as `user`, and cannot write.
     fn guard(&self, session: &mut dyn HookSession, user: &User, ops: &[Op], old: &[Option<Row>]) -> Result<(), WriteError> {
-        let batch_end = Instant::now().checked_add(self.guard_limits.transaction);
+        self.guard_ending(session, user, ops, old, None)
+    }
+}
+
+impl Pool {
+    /// `ServerCode::guard` for a `db.as(user)` write of a call on a shared thread: the guards also end at the end of
+    /// the call, `until` on the clock of the pool's timer (part 1 fixes, M6), so that a guard does not hold its write
+    /// runtime after the call ended.
+    ///
+    /// # Errors
+    ///
+    /// As `ServerCode::guard`; a guard that the end of the call stops is `hook_timeout` (limit `guard_batch`).
+    pub(crate) fn guard_until(
+        &self,
+        session: &mut dyn HookSession,
+        user: &User,
+        ops: &[Op],
+        old: &[Option<Row>],
+        until: Instant,
+    ) -> Result<(), WriteError> {
+        // The deadlines of the guards are on the real clock; the rest of the call is read once from the pool's timer.
+        let rest = until.saturating_duration_since(self.shared.timer.now());
+        self.guard_ending(session, user, ops, old, Instant::now().checked_add(rest))
+    }
+
+    /// The guards of `ServerCode::guard`; `call_end` (real clock) also ends the guards of the batch.
+    fn guard_ending(
+        &self,
+        session: &mut dyn HookSession,
+        user: &User,
+        ops: &[Op],
+        old: &[Option<Row>],
+        call_end: Option<Instant>,
+    ) -> Result<(), WriteError> {
+        let batch_end = match (Instant::now().checked_add(self.guard_limits.transaction), call_end) {
+            (Some(batch_end), Some(call_end)) => Some(batch_end.min(call_end)),
+            (batch_end, None) => batch_end,
+            (None, call_end) => call_end,
+        };
         let mut reader = Reader { database: self.database(), user };
         let origin = Origin { request_id: String::new(), caller: Some(user.clone()), depth: 0 };
         for (place, op) in ops.iter().enumerate() {

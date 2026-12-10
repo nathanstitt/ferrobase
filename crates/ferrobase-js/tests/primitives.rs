@@ -389,6 +389,97 @@ fn a_floating_request_of_a_hook_is_not_served_and_the_batch_commits_without_it()
     assert_eq!(events.named("floating_promise").len(), 1);
 }
 
+/// Review M5: a loop of large requests ends the call as out of memory (16 MiB), and the next call works. The bound is
+/// the JS heap of the call: `ask` of `ferrobase:server` awaits with its message in its frame, so the text of each request
+/// that waits in Rust is held in the JS heap too, and the limit of the call stops the loop after a few requests (this
+/// test passed before any change of the part 1 fixes). The answers of a call that queue while its thread runs other JS
+/// are not counted; that is open for a ruling (task-1-report.md, "Part 1 fixes").
+#[test]
+fn the_requests_of_a_call_that_wait_in_rust_count_against_its_memory_limit() {
+    let settings = PoolSettings { turn_limit: Duration::from_secs(2), ..settings() };
+    let server = server_with(
+        "jobs.define('flood', () => { for (;;) db.get('notes/notes', 'x'.repeat(4e6)) })
+jobs.define('ok', () => 'ok')
+",
+        settings,
+        options(),
+    );
+    assert_eq!(server.run("flood", "null"), Err(CallError::OutOfMemory));
+    assert_eq!(server.run("ok", "null"), Ok("\"ok\"".to_string()));
+}
+
+/// Review M6: the guards of a `db.as(user)` write of a call on a shared thread end at the end of the call, not at their
+/// own limits on the real clock: the write runtime that they hold is free again soon after the call ended. The call
+/// limit is a small setting with a guard that never ends. Mutation: `guard` with no end of the call → the guard runs to
+/// its own limit (1 h), the server session stays, and the test fails at the hang guard of `wait_for`.
+#[test]
+fn the_guards_of_a_db_as_user_write_end_at_the_end_of_the_call() {
+    let limits = HookLimits { guard: Duration::from_secs(3600), transaction: Duration::from_secs(3600), ..HookLimits::default() };
+    let settings = PoolSettings { call_limit: Duration::from_millis(200), guard_limits: limits, ..settings() };
+    let owner = test_id("alice");
+    let server = server_with(
+        &format!(
+            "hooks.guard('notes/notes', 'create', () => {{ for (;;) {{}} }})
+jobs.define('guarded', async ({{ payload }}) => {{
+    await db.as(payload.user).create('notes/notes', {{ owner: '{owner}', private: false, title: 'g' }})
+}})
+"
+        ),
+        settings,
+        options(),
+    );
+    let payload = format!("{{\"user\":{}}}", user_json(&alice()));
+    /// Drops its runtime in the background: a blocking task of the write (the guard) must not hold the drop.
+    struct Background(Option<tokio::runtime::Runtime>);
+    impl Drop for Background {
+        fn drop(&mut self) {
+            if let Some(runtime) = self.0.take() {
+                runtime.shutdown_background();
+            }
+        }
+    }
+    let runtime = Background(Some(tokio_runtime()));
+    let Some(handle) = runtime.0.as_ref() else { unreachable!("the runtime is set above") };
+    let ended = within_guard(&server.job(handle, "guarded", &payload), "the end of the job");
+    // The guard stops at the end of the call, and the limit of the call ends it at the same moment: the job ends with
+    // whichever of the two comes first. The free session below is the proof.
+    let hook_timeout = |code: &Option<String>| code.as_deref() == Some("hook_timeout");
+    assert!(
+        matches!(&ended, Err(CallError::Timeout(TimeoutOf::Call)))
+            || matches!(&ended, Err(CallError::Thrown { code, .. }) if hook_timeout(code)),
+        "{ended:?}"
+    );
+    wait_for(&server.pool, |counts| counts.server_sessions == 0);
+    drop(runtime);
+    assert!(server.db.find_records(&Authority::Full, &notes(), None, &[], None).unwrap().is_empty());
+}
+
+/// Review M7: a `db.transaction` that the job does not await, and that is open when the job returns, rolls back: its
+/// row is not stored, and the writer goes on. The gate `go` is open before the job: each `__test.wait('go')` is one
+/// turn of the job, so the `begin` of the transaction is served before the job returns.
+#[test]
+fn a_floating_transaction_rolls_back_at_the_end_of_its_call() {
+    let (n1, owner) = (test_id("n1"), test_id("alice"));
+    let server = server(&format!(
+        "{HOOKED}jobs.define('float', async () => {{
+    db.transaction(async (tx) => {{
+        await tx.create('notes/notes', {{ id: '{n1}', owner: '{owner}', private: false, title: 'floating' }})
+        await new Promise(() => {{}})
+    }})
+    await __test.wait('go')
+    await __test.wait('go')
+    return 'done'
+}})
+"
+    ));
+    server.pool.open_for_tests("go");
+    assert_eq!(server.run("float", "null"), Ok("\"done\"".to_string()));
+    assert_eq!(server.title("n1"), None, "the floating transaction rolled back");
+    server.write(&alice(), vec![insert(note("n2", "alice", false, "after"))]).unwrap();
+    assert_eq!(server.title("n2"), Some(text("after")));
+    wait_for(&server.pool, |counts| counts.server_sessions == 0);
+}
+
 /// The same for a job on a shared thread. Mutation: as above → `n0` gets the title `late`.
 #[test]
 fn a_floating_request_of_a_job_is_not_served() {

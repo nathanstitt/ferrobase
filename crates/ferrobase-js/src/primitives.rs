@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use ferrobase_data::{
-    Authority, CheckOperation, CollectionName, Database, DbError, HookSession, Op, OrderTerm, Origin, Row, RowId, ServerCode, SqlValue,
-    TxHandle, TxReply, TxRequest, User, Value as RowValue, WriteClaim, condition_from_str,
+    Authority, CheckOperation, CollectionName, Database, DbError, HookSession, Op, OrderTerm, Origin, Row, RowId, SqlValue, TxHandle,
+    TxReply, TxRequest, User, Value as RowValue, WriteClaim, condition_from_str,
 };
 use serde_json::{Map, Value, json};
 
@@ -533,7 +533,7 @@ fn write(
         let stored = database.stored_rows(user, &ids).map_err(|cause| DbError::from(&cause))?;
         let old: Vec<Option<Row>> =
             ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
-        pool.guard(lease, user, &ops, &old).map_err(|cause| DbError::from(&cause))?;
+        pool.guard_until(lease, user, &ops, &old, ends).map_err(|cause| DbError::from(&cause))?;
     }
     if claim.is_gone() {
         // The session ends here, with this function.
