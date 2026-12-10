@@ -335,6 +335,14 @@ pub(crate) async fn run_limited<T: Send + 'static>(
     let mut interrupt = limits.interrupt.clone();
     let outcome = {
         let deadline = async {
+            // A test fires the limit itself (`test_hooks`).
+            #[cfg(feature = "test-support")]
+            if time_limit.is_some()
+                && let Some(fired) = crate::test_hooks::time_limit_on_stdin()
+            {
+                fired.await;
+                return;
+            }
             match time_limit {
                 Some(limit) => tokio::time::sleep(limit).await,
                 None => std::future::pending().await,

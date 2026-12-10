@@ -19,6 +19,8 @@ pub mod ota;
 mod schema;
 pub mod schema_version;
 mod static_files;
+#[cfg(feature = "test-support")]
+mod test_hooks;
 
 use std::{
     io::Write,
