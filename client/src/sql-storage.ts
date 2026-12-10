@@ -421,10 +421,13 @@ class SqlStore implements QueueStore {
         })
     }
 
-    markSent(ns: number[], sentUnder: number): Promise<void> {
+    markSent(ns: number[], sentUnder: number | null): Promise<void> {
         return this.step(async (db) => {
             await db.transaction(async (tx) => {
-                for (const n of ns) await tx.run('UPDATE entries SET sent_under = ? WHERE n = ? AND sent_under IS NULL', [sentUnder, n])
+                for (const n of ns) {
+                    if (sentUnder === null) await tx.run('UPDATE entries SET sent_under = NULL WHERE n = ?', [n])
+                    else await tx.run('UPDATE entries SET sent_under = ? WHERE n = ? AND sent_under IS NULL', [sentUnder, n])
+                }
             })
         })
     }

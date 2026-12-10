@@ -156,6 +156,8 @@ export interface QueueCore {
     /** Stores the entry. Rejects with `queue_storage` (the entry then leaves the status). */
     store(entry: QueueEntry, sentUnder: number | null): Promise<void>
     markSent(entries: readonly QueueEntry[], sentUnder: number): Promise<void>
+    /** Clears the stored `sentUnder` of `entries` (their frames did not leave), then in memory. A failure is reported (`queue_storage`) and rejects; the marks stay. */
+    clearSent(entries: readonly QueueEntry[]): Promise<void>
     /** Stores the mark of the overtaken rule of the entry (`StoredEntry.heldFor`; null clears it). Rejects with `queue_storage` (reported one time). */
     markHeld(entry: QueueEntry, heldFor: string | null): Promise<void>
     /**
@@ -494,6 +496,21 @@ export function createQueue(deps: QueueDeps): QueueCore {
                 })
             } catch (error) {
                 const failure = storageError('mark writes as sent', error)
+                report(failure)
+                throw failure
+            }
+        },
+        async clearSent(entries) {
+            const target = store
+            if (target === null) throw new FerrobaseError('queue_storage', 'The offline queue cannot use its store')
+            try {
+                await serial(async () => {
+                    const ns = entries.flatMap((entry) => (entry.n === null ? [] : [entry.n]))
+                    await target.markSent(ns, null)
+                    for (const entry of entries) entry.sentUnder = null
+                })
+            } catch (error) {
+                const failure = storageError('clear the marks of writes that were not sent', error)
                 report(failure)
                 throw failure
             }

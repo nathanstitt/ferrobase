@@ -424,7 +424,7 @@ class IdbStore implements QueueStore {
         return key
     }
 
-    async markSent(ns: number[], sentUnder: number): Promise<void> {
+    async markSent(ns: number[], sentUnder: number | null): Promise<void> {
         this.guard()
         await inTransaction(this.db, ['entries'], 'readwrite', async (tx) => {
             const store = tx.objectStore('entries')
@@ -432,7 +432,7 @@ class IdbStore implements QueueStore {
                 const found: unknown = await request(store.get(n))
                 if (found === undefined) continue
                 const record = asRecord(found)
-                if (field(record, 'sentUnder') === null) store.put({ ...record, sentUnder })
+                if (sentUnder === null || field(record, 'sentUnder') === null) store.put({ ...record, sentUnder })
             }
         })
     }
@@ -599,7 +599,7 @@ class Unavailable implements QueueStore {
     add(entry: NewEntry) {
         return this.inner.add(entry)
     }
-    markSent(ns: number[], sentUnder: number) {
+    markSent(ns: number[], sentUnder: number | null) {
         return this.inner.markSent(ns, sentUnder)
     }
     markHeld(n: number, heldFor: string | null) {

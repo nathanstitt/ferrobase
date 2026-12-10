@@ -14,8 +14,8 @@ function tools(): ContractTools {
 }
 
 describe('the contract, memory', () => {
-    it('the suite has 27 cases', () => {
-        expect(CONTRACT).toHaveLength(27)
+    it('the suite has 28 cases', () => {
+        expect(CONTRACT).toHaveLength(28)
     })
 
     for (const contractCase of CONTRACT) {

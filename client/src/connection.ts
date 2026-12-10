@@ -366,13 +366,14 @@ interface PendingWrite {
     // unknown (the socket closed, the app stopped), this write ends as overtaken. The entry stores the mark
     // (`markHeld`), so that a restart decides the same.
     behind: boolean
-    // The stored mark of `behind` is being cleared (the later write was not applied): the write does not go out before.
+    // A stored mark of the write is being cleared: the mark of `behind` (the later write was not applied), or the
+    // `sentUnder` that a step stored for a frame that did not leave (`markLeaving`). The write does not go out before.
     unmarking: boolean
     // A `discard` of the write waits for its storage step: the write does not go out (a frame in the send queue is
     // dropped), and the writes behind it wait.
     withheld: boolean
     // This process stored its `sentUnder`, and its socket closed before the frame left (`markLeaving`): the age rule
-    // does not refuse it, because its key never reached the server. Cleared when its frame leaves.
+    // does not refuse it while the clear of that mark is stored, because its key never reached the server.
     markedUnsent: boolean
     // Null for a write with a queue entry: the entry's stored text is the ops of each send.
     ops: WriteOp[] | null
@@ -1179,13 +1180,17 @@ export function connect(options: ConnectOptions): Connection {
                 }
             }
         }
-        const stay = () => {
-            // The frames did not leave: a later drain puts them in the send queue again.
+        const stay = (): PendingWrite[] => {
+            // The frames did not leave: a later drain puts them in the send queue again. A write that the batch of a later
+            // socket already holds (its `sentOn` is that socket's) keeps its place there: else that socket sent it twice.
+            const stayed: PendingWrite[] = []
             for (const frame of batch) {
-                if (frame.write !== undefined) {
+                if (frame.write !== undefined && frame.write.sentOn === at) {
                     frame.write.sentOn = 0
+                    stayed.push(frame.write)
                 }
             }
+            return stayed
         }
         core.markSent(entries, readyTime).then(
             () => {
@@ -1195,10 +1200,7 @@ export function connect(options: ConnectOptions): Connection {
                 if (epoch === at && socket === ws && isReady) {
                     leave()
                 } else {
-                    for (const frame of batch) {
-                        if (frame.write !== undefined) frame.write.markedUnsent = true
-                    }
-                    stay()
+                    clearMarks(stay().filter((write) => write.entry !== null && entries.includes(write.entry)))
                 }
                 flushOutbox()
                 drain()
@@ -1211,6 +1213,30 @@ export function connect(options: ConnectOptions): Connection {
                 stay()
             }
         )
+    }
+
+    // The writes whose `sentUnder` a step stored and whose frames did not leave (the socket closed during the step): the
+    // mark leaves the store before a write goes out again, so that a crash does not leave a never-sent write that a
+    // restart would refuse for its age (the re-review of the Group 4 fixes, N3). Until then the age rule of this process
+    // does not refuse it (`markedUnsent`). A failed clear is reported by the core; the write then counts as sent, as a
+    // restart decides from the store (the mark stays): the age rule applies to it.
+    function clearMarks(stayed: PendingWrite[]) {
+        const entries = stayed.flatMap((write) => (write.entry === null ? [] : [write.entry]))
+        if (core === null || entries.length === 0) {
+            return
+        }
+        for (const write of stayed) {
+            write.markedUnsent = true
+            write.unmarking = true
+        }
+        const done = () => {
+            for (const write of stayed) {
+                write.markedUnsent = false
+                write.unmarking = false
+            }
+            drain()
+        }
+        core.clearSent(entries).then(done, done)
     }
 
     // A write of the queue that this socket has not carried and that has no answer.
@@ -1239,7 +1265,7 @@ export function connect(options: ConnectOptions): Connection {
             if (!unsent(write)) {
                 continue
             }
-            if (!write.stored || write.withheld || write.order > blockedAfter) {
+            if (!write.stored || write.withheld || write.unmarking || write.order > blockedAfter) {
                 break
             }
             if (!write.ordered) {

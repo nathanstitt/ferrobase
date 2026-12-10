@@ -16,7 +16,7 @@ test.afterAll(async () => {
     await server.close()
 })
 
-const CASES = 27
+const CASES = 28
 
 for (let index = 0; index < CASES; index += 1) {
     test(`contract case ${index + 1}`, async ({ page }) => {
@@ -26,10 +26,10 @@ for (let index = 0; index < CASES; index += 1) {
     })
 }
 
-test('the page has the 27 cases of the contract, with the names of the suite', async ({ page }) => {
+test('the page has the 28 cases of the contract, with the names of the suite', async ({ page }) => {
     await page.goto(`${server.url}/`)
     const names = await page.evaluate(() => ferrobaseQueue.contractNames)
     expect(names).toHaveLength(CASES)
     expect(names[0]).toBe('add gives numbers that grow, and load gives the entries in that order')
-    expect(names[CASES - 1]).toBe('markHeld stores the code of a wait with the entry, a new open loads it, null clears it, and a number that is gone is nothing')
+    expect(names[CASES - 1]).toBe('markSent with null clears sentUnder (the frames did not leave), a new open loads it, and a number that is gone is nothing')
 })

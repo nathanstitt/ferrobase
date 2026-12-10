@@ -150,7 +150,7 @@ export function faulty(inner: QueueStorage): { storage: QueueStorage; faults: Fa
             return run('add', () => this.inner.add(entry))
         }
 
-        markSent(ns: number[], sentUnder: number) {
+        markSent(ns: number[], sentUnder: number | null) {
             return run('markSent', () => this.inner.markSent(ns, sentUnder))
         }
 

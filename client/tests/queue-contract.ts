@@ -653,4 +653,29 @@ export const CONTRACT: readonly ContractCase[] = [
             b.close()
         },
     },
+    {
+        name: 'markSent with null clears sentUnder (the frames did not leave), a new open loads it, and a number that is gone is nothing',
+        async run(t) {
+            const scope = { server: t.server(), user: ALICE }
+            const storage = t.storage()
+            const a = await storage.open(scope, 'a')
+            const n1 = await a.add(entry('k1'))
+            const n2 = await a.add(entry('k2'))
+            const gone = await a.add(entry('k3'))
+            await a.markSent([n1, n2], 5)
+            await a.settle(gone, null)
+            await a.markSent([n1, gone], null)
+            a.close()
+            const b = await storage.open(scope, 'b')
+            same(
+                (await b.load()).entries.map((each) => [each.key, each.sentUnder]),
+                [
+                    ['k1', null],
+                    ['k2', 5],
+                ],
+                'sentUnder after markSent with null, after a new open'
+            )
+            b.close()
+        },
+    },
 ]

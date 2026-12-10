@@ -64,7 +64,8 @@ export function observed(storage: QueueStorage) {
     const counts = new Map<StorageOp, number>()
     const waiters: { name: StorageOp; count: number; resolve: () => void }[] = []
     const added: NewEntry[] = []
-    const marked: { ns: number[]; sentUnder: number }[] = []
+    // Each `markSent` call; `sentUnder` null is a clear of the marks (their frames did not leave).
+    const marked: { ns: number[]; sentUnder: number | null }[] = []
     /** Each call of a store operation and of the storage's `close` (`storage.close`), in order. */
     const calls: string[] = []
 
@@ -102,7 +103,7 @@ export function observed(storage: QueueStorage) {
                 added.push({ ...entry })
                 return store.add(entry)
             }),
-            markSent: op('markSent', (ns: number[], sentUnder: number) => {
+            markSent: op('markSent', (ns: number[], sentUnder: number | null) => {
                 marked.push({ ns: [...ns], sentUnder })
                 return store.markSent(ns, sentUnder)
             }),

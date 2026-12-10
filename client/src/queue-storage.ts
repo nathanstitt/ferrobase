@@ -94,7 +94,11 @@ export interface QueueStore {
     durable(): Promise<boolean | null>
     load(): Promise<{ entries: StoredEntry[]; refused: RefusedWrite[]; limits: StoredLimits | null }>
     add(entry: NewEntry): Promise<number>
-    markSent(ns: number[], sentUnder: number): Promise<void>
+    /**
+     * Stores `sentUnder` of the entries `ns` where it is null (their frames leave now). Null clears it (their frames
+     * did not leave: the socket closed during the step). A number that is gone is nothing.
+     */
+    markSent(ns: number[], sentUnder: number | null): Promise<void>
     /** Stores `heldFor` of the entry `n` (null clears it). A number that is gone is nothing. */
     markHeld(n: number, heldFor: string | null): Promise<void>
     /**
