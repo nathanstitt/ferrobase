@@ -451,6 +451,27 @@ jobs.define('commit', () => db.transaction(async (tx) => {{
     drop(held);
 }
 
+// The base of plan 2 (decision D1): a bundle with an `after` hook and a job loads, the `after` hook does not run (part
+// 3a has no outbox), and `jobs.enqueue` in a call throws `unavailable_here`.
+#[test]
+fn the_base_of_plan_2_an_after_hook_loads_and_does_not_run_and_enqueue_is_unavailable() {
+    let (a1, a2, owner) = (test_id("a1"), test_id("a2"), test_id("alice"));
+    let server = server(&format!(
+        "hooks.after('notes/notes', 'create', async ({{ db }}) => {{
+    await db.create('notes/notes', {{ id: '{a1}', owner: '{owner}', private: false, title: 'after' }})
+}})
+jobs.define('enqueue', async () => {{
+    await db.create('notes/notes', {{ id: '{a2}', owner: '{owner}', private: false, title: 'job' }})
+    try {{ await jobs.enqueue('enqueue', {{}}); return 'no error' }} catch (error) {{ return error.code }}
+}})
+"
+    ));
+    assert_eq!(server.run("enqueue", "null"), Ok("\"unavailable_here\"".to_string()));
+    server.write(&alice(), vec![insert(note("n1", "alice", false, "x"))]).unwrap();
+    assert_eq!((server.title("a2"), server.title("n1")), (Some(text("job")), Some(text("x"))));
+    assert_eq!(server.title("a1"), None, "an after hook ran");
+}
+
 #[test]
 fn reject_gives_the_client_code_reason_message_and_field() {
     let server = server(

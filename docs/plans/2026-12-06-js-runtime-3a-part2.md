@@ -135,6 +135,15 @@ A task that finds an earlier interface wrong stops and reports. It does not chan
 
 ### Task 1: `after` hooks
 
+**The base** (plan 1, "After the last task", item 2; checked on 2026-12-10 at the end of plan 1 by
+`crates/ferrobase-js/tests/primitives.rs::the_base_of_plan_2_an_after_hook_loads_and_does_not_run_and_enqueue_is_unavailable`):
+1. A bundle with an `after` hook and a job loads.
+2. The `after` hook does not run: a client write and a write of a job each commit, and the row that the hook would
+   write is absent.
+3. `jobs.enqueue` in a job throws `unavailable_here`.
+
+Change that test in this task (fact 2 becomes false) and in Task 2 (fact 3 becomes false).
+
 **Files:**
 - Create: `crates/ferrobase-js/src/after.rs`; `crates/ferrobase-js/tests/after.rs`
 - Modify: `crates/ferrobase-js/src/pool.rs`, `queue.rs`, `shared.rs` (the counts `after_running` and `after_queued`), `server_module.js`, `lib.rs`; `crates/ferrobase/src/lib.rs`; `crates/ferrobase-sync/src/test_support.rs` (`start_with_pool` installs the listener)
@@ -240,7 +249,7 @@ impl Database {
 - **An enqueue counts as a change (E10; spec 10.4; the ledger's note).** `has_net_change` reads only the change capture, and the capture ignores `_jobs` (its name starts with `_`). So today a transaction that only enqueues has "no net change": it rolls back at its commit, and the job is lost. One new function, `commits(feed: &Feed<'_>, batch: &Batch) -> bool`, is `has_net_change(feed) || batch.jobs_added > 0`. It replaces `has_net_change` at the commit decision of `write_batch` and of `serve_transaction`. The condition that runs the `beforeCommit` hooks stays `has_net_change(feed)`: an enqueue changes no collection. A transaction that commits for its enqueue alone goes through `finish_batch` as each commit: it takes a sequence number, stamps what the capture holds, stores its write key when it has one, and publishes a `Commit` (with no change when the capture has none).
 - An enqueue outside a transaction is a small write with no hook: it takes no server session, no sequence number, and it publishes no `Commit`.
 - Inside a hook, `jobs.enqueue` goes to the lease loop (`hook_request` gives `TxRequest::Enqueue`). In a call on a shared thread it goes through `serve_outside`: to the `TxHandle` inside `db.transaction`, else to `Database::enqueue_job`.
-- The raw-SQL authorizer of plan 1's Task 10 already refuses a write of `_jobs`: remove the hand-made table from that test's set-up.
+- The raw-SQL authorizer of plan 1's Task 10 already refuses a write of `_jobs`: remove the hand-made table from that test's set-up, and from the set-up of `crates/ferrobase/tests/server_sql.rs` (`seeded`, plan 1's Task 15), which makes `_jobs` by hand for the same reason.
 - JS: `jobs.enqueue(name, payload, { delay, key })` with the checks of E4, in the order: `name` (a string, else `TypeError`; defined, else `unknown_job`), `delay`, `key`, `payload`. At load it throws `unavailable_here`. In a guard it throws `unavailable_here` (a guard reads only). It is permitted in the writer scope: it goes to the transaction.
 
 - [ ] **Step 1: Write the failing tests.**
