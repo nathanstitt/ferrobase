@@ -216,12 +216,17 @@ pub(crate) fn listen(shared: &Shared, hooks: &HookTable, depth_limit: u8, commit
         }
         backlog.publish(&state);
     }
-    for run in &dropped {
+    // One summary for the commit, not one event for each run: the listener runs on the writer thread.
+    if let (Some(first), Some(last)) = (dropped.first(), dropped.last()) {
+        let mut collections: Vec<String> = dropped.iter().map(|run| run.collection.to_string()).collect();
+        collections.sort();
+        collections.dedup();
         tracing::error!(
-            collection = %run.collection,
-            operation = run.operation.as_str(),
-            seq = run.seq,
-            "after_hook_dropped: the backlog of after hooks is full; the run is dropped and the write stays"
+            runs = dropped.len(),
+            first_seq = first.seq,
+            last_seq = last.seq,
+            collections = %collections.join(", "),
+            "after_hook_dropped: the backlog of after hooks is full; the runs are dropped and the write stays"
         );
     }
     backlog.ready.notify_one();

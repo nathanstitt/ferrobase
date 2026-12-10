@@ -271,20 +271,24 @@ hooks.after('notes/notes', 'create', async ({ record }) => {
     wait_for(&server.pool, |counts| counts.after_queued == 1);
     seqs.push(server.write(&alice(), vec![insert_note("n3", "n3", "alice")]).unwrap().seq);
     wait_for(&server.pool, |counts| counts.after_queued == 2);
-    let fourth = server.write(&alice(), vec![insert_note("n4", "n4", "alice")]).unwrap().seq;
+    // The fourth commit has two notes: both runs are beyond the backlog. The log gets one summary for the commit, not
+    // one event for each run (Task 1 review, item 3).
+    let fourth = server.write(&alice(), vec![insert_note("n4", "n4", "alice"), insert_note("n5", "n5", "alice")]).unwrap().seq;
     let dropped = server.events("after_hook_dropped");
     assert_eq!(dropped.len(), 1, "{dropped:?}");
-    assert_eq!(field(&dropped[0], "seq"), fourth.to_string());
-    assert_eq!((field(&dropped[0], "collection"), field(&dropped[0], "operation")), ("notes/notes".to_string(), "create".to_string()));
+    let summary = (field(&dropped[0], "runs"), field(&dropped[0], "first_seq"), field(&dropped[0], "last_seq"));
+    assert_eq!(summary, ("2".to_string(), fourth.to_string(), fourth.to_string()));
+    assert_eq!(field(&dropped[0], "collections"), "notes/notes");
     assert_eq!(dropped[0].level, tracing::Level::ERROR);
     assert_eq!(server.pool.counts().after_queued, 2);
     server.pool.open_for_tests("hold");
     settle(&server.pool).await;
     let ran = server.names();
     assert_eq!(ran, ["n1", "n2", "n3"]);
-    assert!(!dropped.is_empty());
-    assert_eq!(ran.len() + dropped.len(), seqs.len() + 1);
-    assert_eq!(server.count(&notes()), 4, "each write stays");
+    let dropped_runs: usize = field(&dropped[0], "runs").parse().unwrap();
+    assert!(dropped_runs > 0);
+    assert_eq!(ran.len() + dropped_runs, seqs.len() + 2, "each run ran or is counted as dropped");
+    assert_eq!(server.count(&notes()), 5, "each write stays");
 }
 
 #[tokio::test]
