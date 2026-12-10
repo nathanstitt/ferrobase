@@ -20,9 +20,9 @@ use std::{
 use rolldown::{
     Bundler, BundlerOptions, BundlerTransformOptions, Either, InputItem, JsxOptions, ModuleType, OutputFormat, RawMinifyOptions,
     plugin::{
-        __inner::Pluginable, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookRenderChunkArgs, HookRenderChunkOutput,
-        HookRenderChunkReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn, HookTransformArgs, HookTransformOutput,
-        HookTransformReturn, HookUsage, Plugin, PluginContext, PluginContextResolveOptions, SharedLoadPluginContext,
+        __inner::Pluginable, HookGenerateBundleArgs, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookNoopReturn, HookRenderChunkArgs,
+        HookRenderChunkOutput, HookRenderChunkReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn, HookTransformArgs,
+        HookTransformOutput, HookTransformReturn, HookUsage, Plugin, PluginContext, PluginContextResolveOptions, SharedLoadPluginContext,
         SharedTransformPluginContext,
     },
 };
@@ -61,6 +61,7 @@ mod worklet_sites;
 use assets::{NativeAsset, is_native_asset_extension};
 use entry::{ENTRY, ENTRY_RESOLVED, entry_module};
 pub use hermes::{BYTECODE_VERSION, HERMES_COMMIT, HERMES_TAG, HermesCompiler, bytecode_version};
+pub use link_set::{IosLinkSet, LinkCatalog, LinkUsage, LinkedSet, SdkManifest, check_linked, is_dom_component};
 pub use output::{
     Bytecode, KnownBytecode, NATIVE_FORMAT_VERSION, NativeManifest, NativeOutput, build_native, build_native_with_report,
     read_native_manifest, read_native_manifest_allowing,
@@ -154,6 +155,8 @@ pub(crate) struct NativeBundle {
     pub uniwind_resolutions: UniwindResolutions,
     /// What React Compiler did in the bundle run whose output the build keeps.
     pub react_compiler: ReactCompilerReport,
+    /// The iOS link set of the bundle ([`link_set`]): none for Android; empty when the app's One has no catalog.
+    pub ios_link_set: Option<link_set::IosLinkSet>,
 }
 
 /// Takes the value of a lock, also after a panic in another thread.
@@ -196,7 +199,7 @@ struct NativePlugin {
     resolutions: Arc<Mutex<ResolutionLog>>,
     /// The React Compiler step, when the setting is on.
     react_compiler: Option<Arc<Step>>,
-    /// The scan of One's iOS feature groups (`link_set`): iOS only, when the app's One has a catalog.
+    /// The analysis of One's iOS link set (`link_set`): iOS only, when the app's One has a catalog.
     link_scan: Option<Arc<link_set::LinkScan>>,
 }
 
@@ -371,7 +374,9 @@ impl Plugin for NativePlugin {
         match resolution {
             Ok(resolved) if self.is_server_file(resolved.id.as_str()) => Err(self.refuse(importer, args.specifier)),
             Ok(resolved) => {
-                if !importer.starts_with('\0') && !resolved.id.starts_with('\0') {
+                // An import that One's member rewrite wrote is the build's, not the app's.
+                let rewrite = self.link_scan.as_ref().is_some_and(|scan| scan.is_rewrite_import(args.specifier));
+                if !importer.starts_with('\0') && !resolved.id.starts_with('\0') && !rewrite {
                     self.check_target(origin, args.specifier, resolved.id.as_str())?;
                 }
                 if let Some(redirected) = self.uniwind_rule(ctx, importer, args, &resolved).await? {
@@ -446,19 +451,19 @@ impl Plugin for NativePlugin {
         Ok(None)
     }
 
-    /// The scan of One's iOS feature groups on the source as it is (`link_set`), then One's dependency patches
+    /// The analysis of One's iOS link set on the source as it is (`link_set`), then One's dependency patches
     /// (`crate::depfix`), then the env checks of app code (as on the web), then
     /// [`source_transforms`]: React Compiler on app and package source, the view-config codegen of a spec, then
     /// the Flow strip or else the worklets transform.
     async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
-        if let Some(scan) = &self.link_scan {
-            scan.module(args.id, args.code);
-        }
-        let patched = match depfix::apply(depfix::Target::Native, args.id, args.code) {
+        // iOS: One's analysis reads the source, and One's member rewrite gives the module that the next steps read.
+        let rewritten = self.link_scan.as_ref().and_then(|scan| scan.module(args.id, args.code));
+        let source = rewritten.as_deref().unwrap_or(args.code);
+        let patched = match depfix::apply(depfix::Target::Native, args.id, source) {
             Ok(patched) => patched,
             Err(error) => return Err(self.fail(display(&self.app, Path::new(args.id)), error)),
         };
-        let code = patched.as_deref().unwrap_or(args.code);
+        let code = patched.as_deref().unwrap_or(source);
         if code.contains("env") && is_app_code(&self.app, args.id) {
             let uses = scan_env_uses(args.id, code);
             if !uses.is_empty() {
@@ -472,9 +477,25 @@ impl Plugin for NativePlugin {
         }
         match source_transforms(self.react_compiler.as_deref(), args.id, code, self.worklets_version.as_deref(), file) {
             Ok(Some(code)) => Ok(Some(HookTransformOutput { code: Some(code), ..Default::default() })),
-            Ok(None) => Ok(patched.map(|code| HookTransformOutput { code: Some(code), ..Default::default() })),
+            Ok(None) => Ok(patched.or(rewritten).map(|code| HookTransformOutput { code: Some(code), ..Default::default() })),
             Err(error) => Err(self.fail(file(), error)),
         }
+    }
+
+    /// iOS: One's rule for the SDK frameworks of the link set, on the output chunk and the module graph.
+    async fn generate_bundle(&self, ctx: &PluginContext, args: &mut HookGenerateBundleArgs<'_>) -> HookNoopReturn {
+        if let Some(scan) = &self.link_scan {
+            let code: String = args
+                .bundle
+                .iter()
+                .filter_map(|output| match output {
+                    Output::Chunk(chunk) => Some(chunk.code.as_str()),
+                    Output::Asset(_) => None,
+                })
+                .collect();
+            scan.bundle(ctx, &code);
+        }
+        Ok(())
     }
 
     /// Lowers block scoping in the one chunk, always: Hermes gives a loop one binding for all its turns.
@@ -486,7 +507,7 @@ impl Plugin for NativePlugin {
     }
 
     fn register_hook_usage(&self) -> HookUsage {
-        HookUsage::ResolveId | HookUsage::Load | HookUsage::Transform | HookUsage::RenderChunk
+        HookUsage::ResolveId | HookUsage::Load | HookUsage::Transform | HookUsage::RenderChunk | HookUsage::GenerateBundle
     }
 }
 
@@ -536,9 +557,9 @@ struct NativeInputs<'a> {
     react_compiler: Setting,
     /// The React Compiler cache of the build, for both bundle runs.
     cache: Option<&'a Arc<Cache>>,
-    /// One's catalog of iOS feature groups and the directories of One's package, for an iOS build whose One has
-    /// a catalog: each bundle run scans its modules.
-    link_catalog: Option<&'a (link_set::LinkCatalog, Vec<PathBuf>)>,
+    /// One's catalog of iOS feature groups, its SDK manifest and the directories of One's package, for an iOS build
+    /// whose One has a catalog: each bundle run reads its modules.
+    link_files: Option<&'a link_set::OneLinkFiles>,
 }
 
 /// The transforms of the native build on the source of the module `id` (after One's patches and the env scan),
@@ -775,8 +796,8 @@ struct Bundled {
     assets: Vec<NativeAsset>,
     /// What React Compiler did in this run (its warnings are in `Collected::pending`).
     react_compiler: ReactCompilerReport,
-    /// The iOS feature groups that the modules of this run use, each with its first use (empty with no scan).
-    link_uses: BTreeMap<String, (String, String)>,
+    /// The analysis of the iOS link set of this run (none with no catalog).
+    link_scan: Option<Arc<link_set::LinkScan>>,
 }
 
 /// One bundle run. Each run has its own React Compiler step, so the report is of the run whose output the
@@ -800,7 +821,7 @@ async fn run(
     let unresolved = Arc::new(Mutex::new(Vec::new()));
     let env_report = Arc::new(Mutex::new(EnvReport::default()));
     let assets = Arc::new(Mutex::new(Vec::new()));
-    let link_scan = inputs.link_catalog.map(|(catalog, own)| Arc::new(link_set::LinkScan::new(app, catalog.clone(), own.clone())));
+    let link_scan = inputs.link_files.map(|files| Arc::new(link_set::LinkScan::new(files.clone())));
     let plugin = Pluginable::new(NativePlugin {
         app: app.to_path_buf(),
         platform: inputs.options.platform,
@@ -862,7 +883,7 @@ async fn run(
             env_warnings: env_report.warnings(ClientTarget::Native(inputs.options.platform)),
             assets,
             react_compiler: report,
-            link_uses: link_scan.map(|scan| scan.finish()).unwrap_or_default(),
+            link_scan,
         }),
         Err(errors) => Err(errors.into_vec()),
     })
@@ -884,8 +905,8 @@ fn failure(diagnostics: &[BuildDiagnostic], app: &Path) -> BuildError {
 ///
 /// A missing app directory, a route error, app code that imports server code, a file that the read
 /// rule refuses, an SWC error (`BuildError::NativeTransform`), Rolldown errors (`BuildError::Native`),
-/// an iOS bundle that uses a One feature group that the app's `ios/one-link-set.json` does not link
-/// (`BuildError::IosGroupNotLinked`; [`link_set`]), or a cancelled build (`BuildError::Cancelled`).
+/// One's catalog or SDK manifest that cannot be read (`BuildError::IosLinkSetInvalid`; [`link_set`]), or a cancelled
+/// build (`BuildError::Cancelled`).
 ///
 /// The React Compiler cache is `options.cache`, checked against `outputs`, the directories that the caller replaces
 /// ([`Cache::open`]: with React Compiler off it is not touched); a refused cache is an error before any other work.
@@ -913,12 +934,11 @@ pub(crate) async fn bundle_native(
     let entry_code = entry_module(&scan.routes);
     let worklets_version = worklets_version(app)?;
     let uniwind = Uniwind::detect(app)?;
-    // The interim guard of One's iOS link set: the file is read before the bundle, so a bad file fails first.
-    let link_catalog = match options.platform {
-        Platform::Ios => link_set::LinkCatalog::of_app(app)?,
+    // One's files of the iOS link set are read before the bundle, so a bad file fails first.
+    let link_files = match options.platform {
+        Platform::Ios => link_set::OneLinkFiles::of_app(app)?,
         Platform::Android => None,
     };
-    let linked = link_catalog.as_ref().map(|(catalog, _)| link_set::linked(app, catalog)).transpose()?;
     let css_entries = Arc::default();
     let styles = Arc::default();
     let resolutions = Arc::default();
@@ -937,7 +957,7 @@ pub(crate) async fn bundle_native(
         resolutions: &resolutions,
         react_compiler,
         cache: cache.as_ref(),
-        link_catalog: link_catalog.as_ref(),
+        link_files: link_files.as_ref(),
     };
     let bundled = match run(&inputs, false, collected).await? {
         Ok(bundled) => bundled,
@@ -959,9 +979,6 @@ pub(crate) async fn bundle_native(
     if !fatal.is_empty() {
         return Err(failure(&fatal, app));
     }
-    if let Some(linked) = &linked {
-        link_set::check(linked, &bundled.link_uses)?;
-    }
     collected.warnings.extend(bundled.env_warnings);
     collected.keep_pending();
     // uniwind's CSS entry, by the rule of the web build.
@@ -980,12 +997,18 @@ pub(crate) async fn bundle_native(
     if options.cancel.is_cancelled() {
         return Err(BuildError::Cancelled);
     }
+    // One's plugin finds the SDK frameworks in the code of the output chunk.
+    let ios_link_set = match options.platform {
+        Platform::Ios => Some(bundled.link_scan.map(|scan| scan.finish(&code)).unwrap_or_default()),
+        Platform::Android => None,
+    };
     Ok(NativeBundle {
         code,
         assets: bundled.assets,
         styles: styles.map(|styles| styles.module),
         uniwind_resolutions: take(&resolutions).finish(),
         react_compiler: bundled.react_compiler,
+        ios_link_set,
     })
 }
 

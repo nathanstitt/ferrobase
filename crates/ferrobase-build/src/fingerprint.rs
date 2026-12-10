@@ -29,24 +29,27 @@
 //!   covers each file of the package that is not on the deny list (JavaScript, `package.json`, Markdown, licence
 //!   text), its codegen specs and its `codegenConfig` (see [`fingerprint`]);
 //! - `native-app-name <name as JSON>`: the name under which the bundle registers the app, from the function
-//!   that `build-native` uses. The binary starts the component of that name, so a new name needs a new binary.
+//!   that `build-native` uses. The binary starts the component of that name, so a new name needs a new binary;
+//! - iOS, when the app's One has a catalog of feature groups: `ios-link-set groups=[…] frameworks=[…]` (each list
+//!   as JSON), One's iOS link set (`native::link_set`). In a release binary One's pod links only these groups. For
+//!   the binary ([`fingerprint`]) the set is the app's `ios/one-link-set.json`, which `one prebuild` writes and the
+//!   pod reads; with no file the value is not known ([`BuildError::IosLinkSetMissing`]). For an update
+//!   ([`update_fingerprint`]) it is the set of its own bundle. So an update that uses another set of groups than the
+//!   binary links has another value. Android has no link set.
 //!
 //! No line holds an absolute path, a time or a fact of the machine.
 //!
 //! Known gaps: a package's own `react-native.config.js` is not read (it is JavaScript, and the build runs
 //! none). Such a file can turn the linking of a platform off, or point it at other source directories;
 //! the fingerprint then still follows the rules above. A JavaScript file that a native build script reads is not an
-//! input; a new version of the package, or a pnpm patch of it, changes the value. One's iOS link set (the feature groups that a release binary links, which
-//! `one prebuild` writes to `ios/one-link-set.json` from the APIs of the production bundle) is not an input yet:
-//! a JavaScript-only update that starts to use another group gets the value of a binary that does not link it
-//! (an open finding of the review of part 5c). Until it is, `build-native` refuses an iOS bundle that uses a group
-//! that the app's `ios/one-link-set.json` does not link (`native::link_set`). Android has no such link set.
+//! input; a new version of the package, or a pnpm patch of it, changes the value.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
 use crate::error::BuildError;
+use crate::native::link_set::{IosLinkSet, OneLinkFiles, binary_link_set};
 use crate::native::{self, Platform};
 use crate::sources;
 
@@ -259,8 +262,27 @@ impl PackageRules<'_> {
 ///   list is not installed, op-sqlite's tokenizers are set and the app has no `c_sources/`, or a file
 ///   or directory cannot be read;
 /// - `BuildError::FileRefused` when a file of the app that is an input is outside the app, under
-///   `node_modules` or hidden (the read rule of the web build).
+///   `node_modules` or hidden (the read rule of the web build);
+/// - iOS: `BuildError::IosLinkSetMissing` when the app's One has a catalog and the app has no
+///   `ios/one-link-set.json`, and `BuildError::IosLinkSetInvalid` when that file, the catalog or One's SDK manifest
+///   cannot be read or has another form.
 pub fn fingerprint(app: &Path, platform: Platform, bytecode_version: u32) -> Result<Fingerprint, BuildError> {
+    fingerprint_of(app, platform, bytecode_version, None)
+}
+
+/// The fingerprint of the app's native tree with the iOS link set of an update's bundle (`link_set`, from the
+/// bundle's `native.json`) in place of the binary's `ios/one-link-set.json`. It is the value of the binaries that the
+/// update fits: equal to [`fingerprint`] only when the binary links exactly this set. For Android it is
+/// [`fingerprint`].
+///
+/// # Errors
+///
+/// As [`fingerprint`], except that no `ios/one-link-set.json` is read.
+pub fn update_fingerprint(app: &Path, platform: Platform, bytecode_version: u32, link_set: &IosLinkSet) -> Result<Fingerprint, BuildError> {
+    fingerprint_of(app, platform, bytecode_version, Some(link_set))
+}
+
+fn fingerprint_of(app: &Path, platform: Platform, bytecode_version: u32, update: Option<&IosLinkSet>) -> Result<Fingerprint, BuildError> {
     let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
     let app = app.as_path();
     let package = parse_json(app, &app.join("package.json"), read_exact(app, app, "package.json")?)?;
@@ -268,6 +290,15 @@ pub fn fingerprint(app: &Path, platform: Platform, bytecode_version: u32) -> Res
     let mut inputs = BTreeSet::new();
     inputs.insert(format!("platform {platform}"));
     inputs.insert(format!("hermes-bytecode-version {bytecode_version}"));
+    if platform == Platform::Ios
+        && let Some(files) = OneLinkFiles::of_app(app)?
+    {
+        let set = match update {
+            Some(set) => set.clone(),
+            None => binary_link_set(app, &files.catalog)?,
+        };
+        inputs.insert(set.fingerprint_line());
+    }
     let (native_name, _) = native::native_app_name(app)?;
     inputs.insert(format!("native-app-name {}", serde_json::Value::from(native_name)));
 

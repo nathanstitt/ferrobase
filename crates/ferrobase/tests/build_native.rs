@@ -113,10 +113,11 @@ fn plain_js_flag_writes_js() {
     let work = tempfile::tempdir().unwrap();
     let app = app(work.path());
     let out = work.path().join("native");
-    let output = build_native(&app, &out, &["--platform", "ios", "--plain-js", "--no-minify", "--fingerprint", "fp-1", "--json"]);
+    // Android: an iOS fingerprint must be the value of the app (`ios_fingerprint_is_checked`).
+    let output = build_native(&app, &out, &["--platform", "android", "--plain-js", "--no-minify", "--fingerprint", "fp-1", "--json"]);
     assert!(output.status.success(), "{}", stderr(&output));
     let value = json(&output);
-    assert_eq!(value["platform"], "ios");
+    assert_eq!(value["platform"], "android");
     assert_eq!(value["bytecodeVersion"], Value::Null);
     assert!(out.join("bundle.js").is_file());
     assert!(!out.join("bundle.hbc").exists());
@@ -132,18 +133,41 @@ fn the_json_has_the_update_id_with_a_fingerprint_and_null_without() {
     let work = tempfile::tempdir().unwrap();
     let app = app(work.path());
     let out = work.path().join("native");
-    let output = build_native(&app, &out, &["--platform", "ios", "--plain-js", "--fingerprint", "0123456789abcdef0123", "--json"]);
+    let output = build_native(&app, &out, &["--platform", "android", "--plain-js", "--fingerprint", "0123456789abcdef0123", "--json"]);
     assert!(output.status.success(), "{}", stderr(&output));
     let id = json(&output)["updateId"].as_str().map_or_else(|| panic!("no updateId: {}", stdout(&output)), String::from);
     assert_eq!(id, ferrobase_build::update_id(&ferrobase_build::read_native_manifest(&out).unwrap()).unwrap());
     assert_eq!(id.len(), 32);
     // The text result is the output path only.
-    let output = build_native(&app, &out, &["--platform", "ios", "--plain-js", "--fingerprint", "0123456789abcdef0123"]);
+    let output = build_native(&app, &out, &["--platform", "android", "--plain-js", "--fingerprint", "0123456789abcdef0123"]);
     assert_eq!(stdout(&output), format!("{}\n", out.display()));
     let output = build_native(&app, &out, &["--platform", "ios", "--plain-js", "--json"]);
     assert!(output.status.success(), "{}", stderr(&output));
     let value = json(&output);
     assert!(value.get("updateId").is_some_and(Value::is_null), "{value}");
+}
+
+/// An iOS `--fingerprint` is the value of the app's native tree with the bundle's link set: the value of
+/// `ferrobase fingerprint` (the binary that links the bundle's groups) builds, another value is refused.
+#[test]
+fn ios_fingerprint_is_checked() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(work.path());
+    let out = work.path().join("native");
+    // The bundle's own link set, written as `one prebuild` writes the binary's.
+    let output = build_native(&app, &out, &["--platform", "ios", "--plain-js", "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let set = ferrobase_build::read_native_manifest(&out).unwrap().ios_link_set.expect("an iOS build records its link set");
+    std::fs::create_dir_all(app.join("ios")).unwrap();
+    std::fs::write(app.join("ios/one-link-set.json"), serde_json::to_string(&set).unwrap()).unwrap();
+    let value = String::from_utf8(fingerprint(&["--app", app.to_str().unwrap(), "--platform", "ios"]).stdout).unwrap();
+    let value = value.trim();
+    assert_eq!(value.len(), 20, "{value:?}");
+    let output = build_native(&app, &out, &["--platform", "ios", "--plain-js", "--fingerprint", value, "--json"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let output = build_native(&app, &out, &["--platform", "ios", "--plain-js", "--fingerprint", "0123456789abcdef0123", "--json"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(json(&output)["error"]["code"], "fingerprint_mismatch");
 }
 
 #[test]

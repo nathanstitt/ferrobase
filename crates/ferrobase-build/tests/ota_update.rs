@@ -37,6 +37,7 @@ fn native(files: &[(&str, &str)]) -> NativeManifest {
         files: map,
         fingerprint: Some(FINGERPRINT.to_string()),
         format_version: NATIVE_FORMAT_VERSION,
+        ios_link_set: Some(ferrobase_build::IosLinkSet::default()),
         launch: "bundle.hbc".to_string(),
         platform: "ios".to_string(),
     }
@@ -166,6 +167,7 @@ fn write_plain_js_output(dir: &Path) {
         files,
         fingerprint: Some(FINGERPRINT.to_string()),
         format_version: NATIVE_FORMAT_VERSION,
+        ios_link_set: None,
         launch: "bundle.js".to_string(),
         platform: "android".to_string(),
     };

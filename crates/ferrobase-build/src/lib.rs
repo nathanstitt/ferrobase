@@ -29,7 +29,7 @@ mod web;
 pub use diagnostic::{Diagnostic, hides_text, printable};
 pub use env::{BuildEnv, PUBLIC_PREFIX, process_environment};
 pub use error::{BuildError, FailedBuild};
-pub use fingerprint::{FINGERPRINT_MAX_DEPTH, FINGERPRINT_MAX_FILES, Fingerprint, NativePackage, fingerprint};
+pub use fingerprint::{FINGERPRINT_MAX_DEPTH, FINGERPRINT_MAX_FILES, Fingerprint, NativePackage, fingerprint, update_fingerprint};
 pub use output::{
     BuildManifest, BuildOptions, Cancel, FORMAT_VERSION, FileEntry, ManifestError, PIPELINE_VERSION, ReactCompiler, SourceMaps,
     read_manifest,
@@ -42,10 +42,11 @@ pub use server_bundle::build_server_bundle;
 pub use web::{EntryCss, WebOutput, build_web, build_web_with_report, one_artifact_stub, tailwind_entry_css};
 
 pub use native::{
-    BYTECODE_VERSION, Bytecode, HERMES_COMMIT, HERMES_TAG, HermesCompiler, KnownBytecode, NATIVE_FORMAT_VERSION, NativeManifest,
-    NativeOptions, NativeOutput, Platform, UPDATE_CREATED_AT, UPDATE_FORMAT, UPDATE_LAUNCH_PATH, UpdateAsset, UpdateError, UpdateManifest,
-    UpdateMetadata, asset_hash, build_native, build_native_with_report, bytecode_version, check_update_fields, read_native_manifest,
-    read_native_manifest_allowing, update_id, update_id_of, update_manifest, update_manifest_json,
+    BYTECODE_VERSION, Bytecode, HERMES_COMMIT, HERMES_TAG, HermesCompiler, IosLinkSet, KnownBytecode, LinkCatalog, LinkUsage, LinkedSet,
+    NATIVE_FORMAT_VERSION, NativeManifest, NativeOptions, NativeOutput, Platform, SdkManifest, UPDATE_CREATED_AT, UPDATE_FORMAT,
+    UPDATE_LAUNCH_PATH, UpdateAsset, UpdateError, UpdateManifest, UpdateMetadata, asset_hash, build_native, build_native_with_report,
+    bytecode_version, check_linked, check_update_fields, is_dom_component, read_native_manifest, read_native_manifest_allowing, update_id,
+    update_id_of, update_manifest, update_manifest_json,
 };
 
 /// One's member rewrite of the iOS bundle (`native::one_members`) on the module `id` with the code `code`, against

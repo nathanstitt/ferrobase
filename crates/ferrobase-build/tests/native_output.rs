@@ -286,7 +286,12 @@ async fn output_has_the_bundle_the_assets_and_the_manifest() {
         // The manifest is JSON with the names of the format.
         let json: serde_json::Value = serde_json::from_slice(&std::fs::read(out.join("native.json")).unwrap()).unwrap();
         let keys: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, ["bundleId", "bytecodeVersion", "files", "fingerprint", "formatVersion", "launch", "platform"]);
+        // iOS also has the link set of the bundle (One's feature groups and SDK frameworks; `native_link_set`).
+        let expected: &[&str] = match platform {
+            Platform::Ios => &["bundleId", "bytecodeVersion", "files", "fingerprint", "formatVersion", "iosLinkSet", "launch", "platform"],
+            _ => &["bundleId", "bytecodeVersion", "files", "fingerprint", "formatVersion", "launch", "platform"],
+        };
+        assert_eq!(keys, expected, "{platform}");
         // No path of the build machine in the output.
         for (path, bytes) in read_tree(&out) {
             let text = String::from_utf8_lossy(&bytes);
@@ -533,7 +538,8 @@ async fn a_build_that_cannot_be_an_update_keeps_the_last_output() {
     let work = tempfile::tempdir().unwrap();
     let app = pixel_app(work.path());
     let out = work.path().join("out");
-    let fingerprint = |text: &str| NativeOptions { fingerprint: Some(text.to_string()), ..options(Platform::Ios) };
+    // Android: an iOS build checks its fingerprint against the app's native tree (`native_link_set`).
+    let fingerprint = |text: &str| NativeOptions { fingerprint: Some(text.to_string()), ..options(Platform::Android) };
     build_native(&app, &out, &fingerprint("0123456789abcdef0123")).await.unwrap();
     let before = read_tree(&out);
     let error = build_native(&app, &out, &fingerprint("ab\u{1}c")).await.unwrap_err();
@@ -551,7 +557,8 @@ async fn bundle_id_changes_with_the_platform_the_fingerprint_and_a_source_change
     let base = id(build_native(&app, &out, &options(Platform::Ios)).await.unwrap());
     assert_eq!(base, id(build_native(&app, &out, &options(Platform::Ios)).await.unwrap()), "one input gave two ids");
     let android = id(build_native(&app, &out, &options(Platform::Android)).await.unwrap());
-    let fingerprint = |text: &str| NativeOptions { fingerprint: Some(text.to_string()), ..options(Platform::Ios) };
+    // Android: an iOS build checks its fingerprint against the app's native tree (`native_link_set`).
+    let fingerprint = |text: &str| NativeOptions { fingerprint: Some(text.to_string()), ..options(Platform::Android) };
     let output = build_native(&app, &out, &fingerprint("abc")).await.unwrap();
     assert_eq!(output.manifest.fingerprint.as_deref(), Some("abc"));
     let abc = id(output);

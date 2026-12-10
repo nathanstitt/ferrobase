@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use ferrobase_build::{FileEntry, NATIVE_FORMAT_VERSION, NativeManifest};
+use ferrobase_build::{FileEntry, IosLinkSet, NATIVE_FORMAT_VERSION, NativeManifest};
 use sha2::{Digest, Sha256};
 
 fn hex(bytes: &[u8]) -> String {
@@ -38,6 +38,8 @@ fn write_bundle(
         files: entries,
         fingerprint: fingerprint.map(String::from),
         format_version: NATIVE_FORMAT_VERSION,
+        // An iOS build always records its link set; this bundle uses no group.
+        ios_link_set: (platform == "ios").then(IosLinkSet::default),
         launch: launch.to_string(),
         platform: platform.to_string(),
     };

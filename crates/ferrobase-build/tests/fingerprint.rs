@@ -1,7 +1,10 @@
 //! The runtime fingerprint of an app binary, one for each platform: what changes it and what does not.
 use std::path::{Path, PathBuf};
 
-use ferrobase_build::{BYTECODE_VERSION, BuildError, FINGERPRINT_MAX_DEPTH, Fingerprint, Platform, fingerprint};
+use ferrobase_build::{
+    BYTECODE_VERSION, BuildError, Bytecode, Cancel, FINGERPRINT_MAX_DEPTH, Fingerprint, IosLinkSet, NativeOptions, Platform, build_native,
+    fingerprint, update_fingerprint,
+};
 
 const EXAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../example");
 
@@ -344,8 +347,10 @@ fn example_app_lists_react_native() {
         example.join("node_modules/react-native/package.json").is_file(),
         "example/node_modules is not installed; run `pnpm install --frozen-lockfile` in example/"
     );
+    // The example has no iOS binary and so no ios/one-link-set.json: its iOS value is that of an update with no group.
+    assert_eq!(fingerprint(example, Platform::Ios, BYTECODE_VERSION).unwrap_err().code(), "ios_link_set_missing");
     for platform in [Platform::Ios, Platform::Android] {
-        let found = fingerprint(example, platform, BYTECODE_VERSION).unwrap();
+        let found = update_fingerprint(example, platform, BYTECODE_VERSION, &IosLinkSet::default()).unwrap();
         println!("{platform}: {} ({} packages)", found.value, found.packages.len());
         for line in &found.inputs {
             println!("  {line}");
@@ -1692,4 +1697,36 @@ fn more_name_lookups_are_exact_on_each_file_system() {
     );
     let error = fingerprint(&app_dir, Platform::Ios, BYTECODE_VERSION).unwrap_err();
     assert!(error.to_string().contains("react-native-config.cjs"), "{error}");
+}
+
+/// The native e2e fixture with its committed `ios/one-link-set.json` (what `one prebuild` wrote from One's analysis of
+/// the fixture's production bundle): the binary's value (`ferrobase fingerprint`) is the value of a `--fingerprint`
+/// build of the same source, so the port finds the set that One found.
+#[tokio::test]
+async fn the_binary_and_its_bundle_have_one_fingerprint() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../e2e-native/fixture");
+    assert!(
+        fixture.join("node_modules/one/package.json").is_file(),
+        "the native fixture has no node_modules; run `pnpm install --frozen-lockfile` in e2e-native/fixture/"
+    );
+    let binary = fingerprint(&fixture, Platform::Ios, BYTECODE_VERSION).unwrap();
+    let line = binary.inputs.iter().find(|i| i.starts_with("ios-link-set ")).expect("the iOS value has the link set");
+    assert_eq!(line, "ios-link-set groups=[\"maps\"] frameworks=[]");
+    let out = tempfile::tempdir().unwrap();
+    let options = NativeOptions {
+        platform: Platform::Ios,
+        minify: true,
+        bytecode: Bytecode::PlainJs,
+        fingerprint: Some(binary.value.clone()),
+        env: ferrobase_build::BuildEnv::new(),
+        cancel: Cancel::new(),
+        react_compiler: ferrobase_build::ReactCompiler::FromApp,
+        cache: None,
+        watch: ferrobase_build::CompileWatch::default(),
+        known_bytecode: Vec::new(),
+    };
+    let output = build_native(&fixture, &out.path().join("native"), &options).await.unwrap();
+    let set = output.manifest.ios_link_set.expect("an iOS build records its link set");
+    assert_eq!((set.groups.as_slice(), set.frameworks.as_slice()), (["maps".to_string()].as_slice(), [].as_slice()));
+    assert_eq!(update_fingerprint(&fixture, Platform::Ios, BYTECODE_VERSION, &set).unwrap(), binary);
 }

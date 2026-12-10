@@ -4,14 +4,20 @@
 # (bin/<binary>.record); run.sh computes it from its own build-native output and stops as stale when the two differ.
 #
 #   fingerprint <runtime version>                 both platforms: the native side
+#   ios-link-set <JSON>                           iOS only: the link-set record of the binary (spec F18), which
+#                                                 build-binaries.sh checks against what the Release pod compiled
 #   asset <path in the output> <sha256>           Android only, sorted: each file of drawable-*/ and raw/, which are
 #                                                 resources of the APK (iOS takes its assets from the run's output)
 #
 # binary_record <ios|android> <fingerprint> <build-native output directory>
 binary_record() {
-    local platform="$1" fingerprint="$2" out="$3"
+    local platform="$1" fingerprint="$2" out="$3" set
     echo "fingerprint $fingerprint"
-    [ "$platform" = android ] || return 0
+    if [ "$platform" = ios ]; then
+        set=$(python3 -I "$(dirname "${BASH_SOURCE[0]}")/ios-link-set.py" bundle "$out") || return 1
+        echo "ios-link-set $set"
+        return 0
+    fi
     (
         cd "$out" || exit 1
         for file in drawable-*/* raw/*; do

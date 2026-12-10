@@ -176,6 +176,10 @@ pub struct NativeManifest {
     pub fingerprint: Option<String>,
     /// The version of this format: [`NATIVE_FORMAT_VERSION`].
     pub format_version: u32,
+    /// iOS: the link set of the bundle (One's feature groups and SDK frameworks that its JavaScript uses;
+    /// `native::link_set`). Absent for Android.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ios_link_set: Option<super::link_set::IosLinkSet>,
     /// The file that the app runs, relative to the output: `bundle.js` or `bundle.hbc`.
     pub launch: String,
     /// The platform: `ios` or `android`.
@@ -265,6 +269,7 @@ async fn build_native_in_span(
     // The destination is refused before any work; `bundle_native` refuses the cache first.
     let destination = Destination::native_output(out, &app)?;
     let bundle = bundle_native(&app, options, &[out], collected).await?;
+    check_ios_fingerprint(&app, options, bundle.ios_link_set.as_ref())?;
     let launch = options.bytecode.launch();
     let copies = asset_copies(&bundle.assets, options.platform)?;
     // A failed step deletes the stage, so the output stays as it was. The one await from here on is the
@@ -291,6 +296,7 @@ async fn build_native_in_span(
         files,
         fingerprint: options.fingerprint.clone(),
         format_version: NATIVE_FORMAT_VERSION,
+        ios_link_set: bundle.ios_link_set.clone(),
         launch: launch.to_string(),
         platform: options.platform.as_str().to_string(),
     };
@@ -316,6 +322,22 @@ async fn build_native_in_span(
         react_compiler: bundle.react_compiler,
         bytecode_reused,
     })
+}
+
+/// An iOS build with a fingerprint is an update of the binaries of that value: the value must be the fingerprint of
+/// the app's native tree with the link set of this bundle (spec F18). So a bundle that uses a group that the binary
+/// does not link is refused here, before any file is written.
+///
+/// # Errors
+///
+/// A [`BuildError::FingerprintMismatch`], or the error of [`crate::fingerprint::update_fingerprint`].
+fn check_ios_fingerprint(app: &Path, options: &NativeOptions, link_set: Option<&super::link_set::IosLinkSet>) -> Result<(), BuildError> {
+    let (Some(given), Some(link_set)) = (&options.fingerprint, link_set) else { return Ok(()) };
+    let computed = crate::fingerprint::update_fingerprint(app, Platform::Ios, BYTECODE_VERSION, link_set)?;
+    if computed.value == *given {
+        return Ok(());
+    }
+    Err(BuildError::FingerprintMismatch { given: given.clone(), computed: computed.value, link_set: link_set.fingerprint_line() })
 }
 
 /// The file of each asset scale in the output, with its source.

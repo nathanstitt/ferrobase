@@ -15,6 +15,10 @@
 # manifest (one-updates-embedded.json) has the `id` = the update id of the bundle (tools/ota-update-id.py, design 5c
 # section 6) and the `createdAt` 1970-01-01T00:00:00.000Z, so that a server that names this bundle names the
 # binary's own bundle (e2e-native/ota-spike.sh, N2).
+# iOS: the fingerprint reads the committed ios/one-link-set.json (the One feature groups and SDK frameworks that the
+# Release pod links); `one prebuild` must write the same file again, and the pod's compiled set must be the set of the
+# embedded bundle. The app gets that set as its link-set record, ferrobase-link-set.json (spec F18), and the binary
+# record (lib/record.sh) gets it too.
 # The fixture's node_modules has the launcher patch of One (patches/one@2.24.0.patch, part 5c): updates are on in
 # the release binary, with no build-time update URL.
 #
@@ -124,6 +128,15 @@ EMBEDDED="{\"id\":\"$UPDATE_ID\",\"createdAt\":\"1970-01-01T00:00:00.000Z\",\"ru
 step "one prebuild --platform $PLATFORM"
 # vite.config.ts reads the runtimeVersion from FIXTURE_RUNTIME_VERSION (the fingerprint hashes vite.config.ts).
 FIXTURE_RUNTIME_VERSION="$RV" pnpm exec one prebuild --platform "$PLATFORM"
+if [ "$PLATFORM" = ios ]; then
+    # The iOS fingerprint above read the committed ios/one-link-set.json. One's prebuild writes that file again from
+    # One's own analysis of the production bundle: it must be the committed file, or the binary links another set than
+    # its runtimeVersion says.
+    git -C "$REPO" diff --quiet -- e2e-native/fixture/ios/one-link-set.json \
+        || { git -C "$REPO" diff -- e2e-native/fixture/ios/one-link-set.json >&2
+             echo "error: one prebuild wrote another ios/one-link-set.json than the committed one; commit One's file and build again" >&2
+             exit 1; }
+fi
 if [ "$PLATFORM" = android ]; then
     # For the local test server only (see the header).
     python3 -I "$HERE/lib/android-cleartext.py" set "$FIXTURE/android/app/src/main/AndroidManifest.xml"
@@ -147,6 +160,14 @@ if [ "$PLATFORM" = ios ]; then
     cp "$OUT/bundle.hbc" "$DST/main.jsbundle"
     [ ! -d "$OUT/assets" ] || cp -R "$OUT/assets" "$DST/"
     printf '%s' "$EMBEDDED" > "$DST/one-updates-embedded.json"
+    # The binary's link-set record (spec F18): what the Release pod compiled. It must be the link set of the bundle
+    # that the binary embeds (both are in the fingerprint, so a difference is a defect of the port of One's analysis).
+    LINKED=$(python3 -I "$HERE/lib/ios-link-set.py" linked "$FIXTURE/ios" "$FIXTURE/node_modules/one")
+    BUNDLE_SET=$(python3 -I "$HERE/lib/ios-link-set.py" bundle "$OUT")
+    [ "$LINKED" = "$BUNDLE_SET" ] \
+        || { echo "error: the binary links $LINKED, and its bundle uses $BUNDLE_SET" >&2; exit 1; }
+    printf '%s\n' "$LINKED" > "$DST/ferrobase-link-set.json"
+    echo "link set (ios): $LINKED"
     # The files above changed the app after Xcode signed it: sign it again (ad hoc, as Xcode does for the simulator).
     codesign --force --sign - --timestamp=none "$DST" > /dev/null
     step "check the app"
@@ -158,6 +179,7 @@ if [ "$PLATFORM" = ios ]; then
     case "$PLIST_JSON" in
         *'"OneUpdatesURL"'*) echo "error: the app has an update URL" >&2; exit 1 ;;
     esac
+    [ "$(cat "$DST/ferrobase-link-set.json")" = "$LINKED" ] || { echo "error: the app has no link-set record" >&2; exit 1; }
     codesign --verify "$DST"
 else
     step "gradle (assembleRelease)"
