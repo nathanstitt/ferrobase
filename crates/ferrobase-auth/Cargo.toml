@@ -1,0 +1,21 @@
+[package]
+name = "ferrobase-auth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# The test helpers of the auth crate (a test server with a clock that the test moves), for its tests and the
+# tests of the crates that serve it. Later tasks add to it.
+test-support = []
+
+[dependencies]
+
+[dev-dependencies]
+# The example `hash_cost` measures one Argon2id hash with the parameters of the spec (fact B4).
+argon2.workspace = true
+
+[lints]
+workspace = true
