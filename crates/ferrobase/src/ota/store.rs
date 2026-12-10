@@ -244,18 +244,28 @@ thread_local! {
     static STOP_AFTER: std::cell::Cell<Option<Step>> = const { std::cell::Cell::new(None) };
     /// The count of changes that stopped.
     static STOPPED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The step after which the change of this thread fails as an error fails: its clean-up runs.
+    static FAIL_AFTER: std::cell::Cell<Option<Step>> = const { std::cell::Cell::new(None) };
+    /// Each path that this thread synced, in order.
+    static SYNCED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// In a test: `Err(OtaError::Io { action: "stop", .. })` when the test stops the change after `step`.
+/// In a test: `Err(OtaError::Io { action: "stop", .. })` when the test stops the change after `step`, as a killed
+/// process stops (the caller does no clean-up), or `Err(OtaError::Io { action: "fail", .. })` when the test makes it
+/// fail there (the clean-up runs).
 #[cfg(test)]
 fn stop_after(step: Step, path: &Path) -> Result<(), OtaError> {
+    let error = |action| OtaError::Io {
+        action,
+        path: path.to_path_buf(),
+        source: std::io::Error::other(format!("the test {action}s after {step:?}")),
+    };
     if STOP_AFTER.get() == Some(step) {
         STOPPED.set(STOPPED.get() + 1);
-        return Err(OtaError::Io {
-            action: "stop",
-            path: path.to_path_buf(),
-            source: std::io::Error::other(format!("the test stops the change after the step {step:?}")),
-        });
+        return Err(error("stop"));
+    }
+    if FAIL_AFTER.get() == Some(step) {
+        return Err(error("fail"));
     }
     Ok(())
 }
@@ -266,6 +276,16 @@ fn stop_after(step: Step, path: &Path) -> Result<(), OtaError> {
 fn stop_after(_step: Step, _path: &Path) -> Result<(), OtaError> {
     Ok(())
 }
+
+/// In a test: records a sync.
+#[cfg(test)]
+fn record_sync(path: &Path) {
+    SYNCED.with_borrow_mut(|synced| synced.push(path.to_path_buf()));
+}
+
+#[cfg(not(test))]
+#[inline]
+fn record_sync(_path: &Path) {}
 
 /// Whether the store takes a plain JavaScript bundle (only the test flag allows it: a phone runs bytecode).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -418,8 +438,12 @@ impl TmpDir {
 impl Drop for TmpDir {
     fn drop(&mut self) {
         if let Some(dir) = self.0.take() {
-            // A directory that cannot be deleted stays; the next release sweeps it.
-            let _ = std::fs::remove_dir_all(dir);
+            // A directory that cannot be deleted stays; the next release sweeps it. A deletion is put on the disk, as
+            // each other change of the store directory is.
+            let synced = std::fs::remove_dir_all(&dir).map_err(io("delete", &dir)).and_then(|()| dir.parent().map_or(Ok(()), sync));
+            if let Err(error) = synced {
+                tracing::warn!(%error, "the copy of a failed import is not deleted; the next release sweeps it");
+            }
         }
     }
 }
@@ -552,7 +576,9 @@ impl Store {
             sync(dir)?;
         }
         if let Err(error) = stop_after(Step::Copied, &tmp_path) {
-            tmp.keep();
+            if matches!(error, OtaError::Io { action: "stop", .. }) {
+                tmp.keep();
+            }
             return Err(error);
         }
         std::fs::rename(&tmp_path, &target).map_err(io("rename", &tmp_path))?;
@@ -576,6 +602,8 @@ impl Store {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if create {
                     std::fs::create_dir_all(&updates).map_err(io("create", &updates))?;
+                    // The new entry is on the disk before an update is renamed into it.
+                    sync(&self.root)?;
                 }
                 Ok(updates)
             }
@@ -718,22 +746,33 @@ impl Store {
         let named = index.named();
         let index_tmp = format!("{INDEX}.tmp-");
         let mut errors = Vec::new();
-        let mut doomed = Vec::new();
+        let updates = self.root.join("updates");
         // `updates/` is a directory of the store here, not a symlink: the release verified an update in it.
-        match entries(&self.root.join("updates")) {
-            Ok(found) => doomed.extend(found.into_iter().filter(|(name, _)| !named.contains(name.as_str())).map(|(_, path)| path)),
-            Err(error) => errors.push(error),
-        }
-        match entries(&self.root) {
-            Ok(found) => doomed.extend(
-                found.into_iter().filter(|(name, _)| name.starts_with("tmp-") || name.starts_with(&index_tmp)).map(|(_, path)| path),
-            ),
-            Err(error) => errors.push(error),
-        }
-        errors.extend(doomed.iter().filter_map(|path| remove_entry(path).err()));
+        sweep_dir(&updates, |name| !named.contains(name), &mut errors);
+        sweep_dir(&self.root, |name| name.starts_with("tmp-") || name.starts_with(&index_tmp), &mut errors);
         for error in errors {
             tracing::warn!(store = %self.root.display(), %error, "the sweep of the update store left an entry; the next change sweeps again");
         }
+    }
+}
+
+/// Deletes each entry of `dir` whose name is `doomed`, and then syncs `dir` when it deleted one. Each failure goes to
+/// `errors`; the sweep goes on.
+fn sweep_dir(dir: &Path, doomed: impl Fn(&str) -> bool, errors: &mut Vec<OtaError>) {
+    let found = match entries(dir) {
+        Ok(found) => found,
+        Err(error) => {
+            errors.push(error);
+            return;
+        }
+    };
+    let paths: Vec<PathBuf> = found.into_iter().filter(|(name, _)| doomed(name)).map(|(_, path)| path).collect();
+    errors.extend(paths.iter().filter_map(|path| remove_entry(path).err()));
+    // The deletions are on the disk.
+    if !paths.is_empty()
+        && let Err(error) = sync(dir)
+    {
+        errors.push(error);
     }
 }
 
@@ -749,6 +788,7 @@ fn entries(dir: &Path) -> Result<Vec<(String, PathBuf)>, OtaError> {
 
 /// Writes the file or directory `path` to the disk (`fsync`).
 fn sync(path: &Path) -> Result<(), OtaError> {
+    record_sync(path);
     std::fs::File::open(path).and_then(|file| file.sync_all()).map_err(io("sync", path))
 }
 
@@ -876,5 +916,62 @@ mod tests {
             }
         }
         assert_eq!(STOPPED.get(), steps.len(), "each step was reached");
+    }
+
+    /// The paths that this thread synced since the last call, and clears the list.
+    fn take_synced() -> Vec<PathBuf> {
+        SYNCED.take()
+    }
+
+    /// Review of Task 20a, finding 5: a new entry of the store directory is on the disk before it is used.
+    #[test]
+    fn the_first_import_syncs_the_store_directory_after_it_makes_updates() {
+        let work = tempfile::tempdir().unwrap();
+        let store = Store::open(&work.path().join("data"));
+        let (dir, _) = bundle(work.path(), "first");
+        take_synced();
+        store.import(&dir, PlainJs::Refuse).unwrap();
+        let synced = take_synced();
+        let root = synced.iter().position(|path| path == store.root()).expect("the store directory is synced");
+        let first_copy = synced.iter().position(|path| path.starts_with(store.root()) && path != store.root()).unwrap();
+        assert!(root < first_copy, "{synced:?}");
+        // The next import makes no directory of the store: no sync of it before the copy.
+        let (dir, _) = bundle(work.path(), "second");
+        store.import(&dir, PlainJs::Refuse).unwrap();
+        let synced = take_synced();
+        let first_copy = synced.iter().position(|path| path.starts_with(store.root()) && path != store.root()).unwrap();
+        assert!(!synced[..first_copy].iter().any(|path| path == store.root()), "{synced:?}");
+    }
+
+    #[test]
+    fn a_failed_import_syncs_the_store_directory_after_it_deletes_its_copy() {
+        let work = tempfile::tempdir().unwrap();
+        let store = Store::open(&work.path().join("data"));
+        store.import(&bundle(work.path(), "first").0, PlainJs::Refuse).unwrap();
+        let (dir, _) = bundle(work.path(), "second");
+        take_synced();
+        FAIL_AFTER.set(Some(Step::Copied));
+        let error = store.import(&dir, PlainJs::Refuse).unwrap_err();
+        FAIL_AFTER.set(None);
+        assert!(matches!(error, OtaError::Io { action: "fail", .. }), "{error:?}");
+        assert!(!names(store.root()).iter().any(|name| name.starts_with("tmp-")), "{:?}", names(store.root()));
+        assert_eq!(take_synced().last().map(PathBuf::as_path), Some(store.root()), "the deletion is on the disk");
+    }
+
+    #[test]
+    fn a_sweep_syncs_the_directories_that_it_changed() {
+        let work = tempfile::tempdir().unwrap();
+        let store = Store::open(&work.path().join("data"));
+        store.import(&bundle(work.path(), "first").0, PlainJs::Refuse).unwrap();
+        let (dir, second) = bundle(work.path(), "second");
+        store.import(&dir, PlainJs::Refuse).unwrap();
+        std::fs::create_dir(store.root().join("tmp-0123456789abcdef")).unwrap();
+        take_synced();
+        store.release(&Channel::production(), &second, Source::Serve, 1).unwrap();
+        let synced = take_synced();
+        assert_eq!(names(&store.root().join("updates")), [second]);
+        let renamed = synced.iter().position(|path| path == store.root()).expect("the rename of the index is synced");
+        let after: Vec<&Path> = synced[renamed + 1..].iter().map(PathBuf::as_path).collect();
+        assert_eq!(after, [store.root().join("updates").as_path(), store.root()], "{synced:?}");
     }
 }
