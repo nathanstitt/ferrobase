@@ -212,7 +212,7 @@ The other options keep the defaults of FTS5 (`detail=full`, `columnsize=1`): a p
 
 - The fill runs inside the one migration transaction of the start (F10). When the transaction commits, the index is complete. No state "index not ready" exists.
 - No client is connected while migrations run. The cost of a fill is start time: about 0.15 ms for each row of 100 words with `words` and prefix indexes, and about 0.26 ms with `trigram` (F11). A table of 1 000 000 such rows needs minutes. During a zero-downtime restart, writes wait for this time (main design, section 10).
-- `migrate generate` prints one line for each fill that it writes: the table, and that the migration reads every row.
+- `migrate generate` prints one line for each fill that it writes: the step (up or down), the table, and that the step reads every row. The down step of a migration that removes an index, or changes its fields, its analyzer or its prefix index, also fills an index. With `--json`, `fills` names the tables that the up step fills and `downFills` the tables that the down step fills (empty when the migration has no down section).
 - The start-up check (`check_shape`) compares the search objects too. It does not run `integrity-check`: that reads the whole index (F11).
 
 ### 7.4 Commands

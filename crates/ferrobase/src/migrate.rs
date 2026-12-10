@@ -310,11 +310,12 @@ fn written_json(migration: &Migration, path: &str, status: &str) -> Value {
         "down": down,
         "downOmittedReason": reason,
         "fills": migration.fills,
+        "downFills": migration.down_fills,
     })
 }
 
 /// The warning block of a migration that loses data on its up step or has no down section, and a note
-/// for each search index that its up step fills (the fill reads every row of the table: spec section 7.3).
+/// for each search index that its up or down step fills (the fill reads every row of the table: spec section 7.3).
 fn warnings(migration: &Migration, path: &str) -> String {
     let mut text = String::new();
     if !migration.loses_on_up.is_empty() {
@@ -325,6 +326,9 @@ fn warnings(migration: &Migration, path: &str) -> String {
     }
     for table in &migration.fills {
         let _ = writeln!(text, "note: the up step of {path} fills the search index of {table}: it reads every row of the table");
+    }
+    for table in &migration.down_fills {
+        let _ = writeln!(text, "note: the down step of {path} fills the search index of {table}: it reads every row of the table");
     }
     text
 }
@@ -610,15 +614,19 @@ mod tests {
             loses_on_down: Vec::new(),
             reads_json_on_down: Vec::new(),
             fills: vec!["notes_notes".into()],
+            down_fills: vec!["notes_memos".into()],
         };
         let path = "packages/notes/migrations/0002_search.sql";
         assert_eq!(
             warnings(&migration, path),
-            "note: the up step of packages/notes/migrations/0002_search.sql fills the search index of notes_notes: it reads every row of the table\n"
+            "note: the up step of packages/notes/migrations/0002_search.sql fills the search index of notes_notes: it reads every row of the table\n\
+             note: the down step of packages/notes/migrations/0002_search.sql fills the search index of notes_memos: it reads every row of the table\n"
         );
         assert_eq!(written_json(&migration, path, "written")["fills"], json!(["notes_notes"]));
-        let none = Migration { fills: Vec::new(), ..migration };
+        assert_eq!(written_json(&migration, path, "written")["downFills"], json!(["notes_memos"]));
+        let none = Migration { fills: Vec::new(), down_fills: Vec::new(), ..migration };
         assert_eq!(warnings(&none, path), "");
         assert_eq!(written_json(&none, path, "written")["fills"], json!([]));
+        assert_eq!(written_json(&none, path, "written")["downFills"], json!([]));
     }
 }

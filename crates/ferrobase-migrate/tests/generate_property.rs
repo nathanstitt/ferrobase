@@ -146,7 +146,8 @@ const SEARCH_EDITS: [&str; 3] = ["cases with search added", "cases with search r
 const SEARCH_EDIT_PERCENT: usize = 4;
 
 /// The changes of the table layout with `_doc` and of the search index that the fixed-seed runs must reach.
-const SEARCH_COUNTERS: [&str; 8] = [
+const SEARCH_COUNTERS: [&str; 9] = [
+    "cases where down fills an index",
     "cases with search added",
     "cases with search removed",
     "cases with a rebuild that keeps _doc",
@@ -576,6 +577,19 @@ fn one_case(input: &Case, hand: bool, stats: &Stats) -> Result<(), String> {
     fills.sort();
     if fills != filled {
         return Err(ctx(format!("fills {:?}, and up fills {filled:?}", migration.fills)));
+    }
+    // `down_fills` names each table whose index `down` fills, and no other (a table of A: down goes back to A).
+    let down = down_statements.clone().unwrap_or_default();
+    let mut down_filled: Vec<String> =
+        a.collections.keys().map(ferrobase_data::CollectionName::table).filter(|t| down.contains(&engine().names(t).fill)).collect();
+    down_filled.sort();
+    let mut down_fills = migration.down_fills.clone();
+    down_fills.sort();
+    if down_fills != down_filled {
+        return Err(ctx(format!("down_fills {:?}, and down fills {down_filled:?}", migration.down_fills)));
+    }
+    if !down_fills.is_empty() {
+        stats.add("cases where down fills an index");
     }
 
     // Property 3, the model of up.

@@ -135,6 +135,7 @@ fn generate_writes_the_next_migration_and_prints_its_path() {
             "down": "written",
             "downOmittedReason": null,
             "fills": [],
+            "downFills": [],
         })
     );
     assert_eq!(written.stderr, "");
@@ -176,6 +177,8 @@ fn generate_writes_the_search_index_and_names_its_fill() {
     let json = generate(app.path(), &["--name", "search", "--json"]);
     json.assert_code(0);
     assert_eq!(json.json()["fills"], json!(["notes_notes"]));
+    // The down removes the index: it fills nothing.
+    assert_eq!(json.json()["downFills"], json!([]));
     assert_eq!(json.stderr, "");
     migrate("check", app.path(), &[]).assert_code(0);
 }

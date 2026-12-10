@@ -204,6 +204,9 @@ pub struct Migration {
     pub reads_json_on_down: Vec<String>,
     /// The tables whose search index `up` fills: the migration reads every row of each.
     pub fills: Vec<String>,
+    /// The tables whose search index `down` fills (the down of a change that removes or changes an index);
+    /// empty when the down section is omitted.
+    pub down_fills: Vec<String>,
 }
 
 /// The down section of a migration.
@@ -353,16 +356,20 @@ pub fn generate_part(
     let up = emit(&forward, &Source::Schema(schema)).map_err(GenerateError::Ddl)?;
     let old = Source::Shape(current);
     let backward = Planner::plan(&wanted, current, &choices.reversed(), &names, &old)?;
-    let (down, loses_on_down, reads_json_on_down) = if backward.needed.is_empty() {
+    let (down, loses_on_down, reads_json_on_down, down_fills) = if backward.needed.is_empty() {
         match emit(&backward, &old) {
-            Ok(statements) => (Down::Statements(statements), backward.loses, backward.reads_json),
+            Ok(statements) => {
+                let down_fills = backward.fills();
+                (Down::Statements(statements), backward.loses, backward.reads_json, down_fills)
+            }
             Err(DdlError::NotWritable { table, reason }) => {
-                (Down::Omitted(format!("the down cannot write the table {table} as it was: {reason}")), Vec::new(), Vec::new())
+                (Down::Omitted(format!("the down cannot write the table {table} as it was: {reason}")), Vec::new(), Vec::new(), Vec::new())
             }
             Err(error) => return Err(GenerateError::Ddl(error)),
         }
     } else {
-        (Down::Omitted(backward.needed.iter().map(|needed| needed.reason.clone()).collect::<Vec<_>>().join("; ")), Vec::new(), Vec::new())
+        let reason = backward.needed.iter().map(|needed| needed.reason.clone()).collect::<Vec<_>>().join("; ");
+        (Down::Omitted(reason), Vec::new(), Vec::new(), Vec::new())
     };
     tracing::debug!(
         package = %package,
@@ -374,7 +381,7 @@ pub fn generate_part(
         "generated a migration"
     );
     let fills = forward.fills();
-    Ok(Some(Migration { up, down, loses_on_up: forward.loses, loses_on_down, reads_json_on_down, fills }))
+    Ok(Some(Migration { up, down, loses_on_up: forward.loses, loses_on_down, reads_json_on_down, fills, down_fills }))
 }
 
 /// Maps the short names of decisions to the tables of the package.

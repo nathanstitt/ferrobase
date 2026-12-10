@@ -163,6 +163,7 @@ fn added() {
     let m = case("added", &notes(None), Some("notes_notes"), &notes(words()), Some("notes_notes"), &[]);
     assert_eq!(&down_statements(&m)[..4], FOUR_DROPS);
     assert_eq!(m.fills, ["notes_notes"]);
+    assert_eq!(m.down_fills, Vec::<String>::new());
 }
 
 #[test]
@@ -183,6 +184,9 @@ fn removed() {
     assert_eq!(&m.up[..4], FOUR_DROPS);
     assert_eq!(fts_statements(&m).len(), 4);
     assert_eq!(m.fills, Vec::<String>::new());
+    // The down makes the index again and fills it from the rows.
+    assert!(down_statements(&m).contains(&engine().names("notes_notes").fill));
+    assert_eq!(m.down_fills, ["notes_notes"]);
 }
 
 /// A change of the index alone: the four drops, the new objects and the fill; the table is not rebuilt.
@@ -194,6 +198,8 @@ fn index_only(name: &str, old: Option<SearchIndex>, new: Option<SearchIndex>) {
     assert_eq!(m.up.len(), 9, "{:?}", m.up);
     assert!(!m.up.iter().any(|s| s.starts_with("CREATE TABLE")));
     assert_eq!(m.fills, ["notes_notes"]);
+    assert!(down_statements(&m).contains(&engine().names("notes_notes").fill));
+    assert_eq!(m.down_fills, ["notes_notes"]);
 }
 
 #[test]
@@ -228,6 +234,7 @@ fn rebuilt_for_another_reason() {
     assert!(insert.contains(r#""_doc""#), "{insert}");
     assert!(m.up.contains(&engine().names("notes_notes").fill));
     assert_eq!(m.fills, ["notes_notes"]);
+    assert_eq!(m.down_fills, ["notes_notes"]);
 }
 
 #[test]
@@ -238,6 +245,7 @@ fn renamed_collection() {
     assert!(m.up.iter().any(|s| s.starts_with(r#"CREATE VIRTUAL TABLE "_notes_memos:fts""#)));
     assert!(m.up.contains(&engine().names("notes_memos").fill));
     assert_eq!(m.fills, ["notes_memos"]);
+    assert_eq!(m.down_fills, ["notes_notes"]);
 }
 
 #[test]
@@ -258,6 +266,8 @@ fn field_added_in_place() {
         case("field_added_in_place", &notes(words()), Some("notes_notes"), &schema("notes", &more, "", words()), Some("notes_notes"), &[]);
     assert_eq!(m.up, [r#"ALTER TABLE "notes_notes" ADD COLUMN "extra" TEXT;"#]);
     assert_eq!(m.fills, Vec::<String>::new());
+    let refills = down_statements(&m).contains(&engine().names("notes_notes").fill);
+    assert_eq!(m.down_fills, if refills { vec!["notes_notes".to_owned()] } else { Vec::new() }, "{:?}", m.down);
 }
 
 #[test]
