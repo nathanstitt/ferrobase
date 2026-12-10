@@ -16,7 +16,7 @@ mod support;
 mod two_valued;
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "projects": { "fields": { "name": { "type": "text", "required": false } }, "indexes": [], "rules": {} },
         "members": {

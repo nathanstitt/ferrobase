@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 /// `items`: every user reads and writes every row; `secret` is readable by the row's owner only.
 /// `drafts`: a row is readable by its owner only.
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "items": {
             "fields": {

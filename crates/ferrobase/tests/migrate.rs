@@ -150,6 +150,65 @@ fn generate_writes_the_next_migration_and_prints_its_path() {
     assert_eq!(migration_files(app.path()), [&RELEASED[..], &["0004_add_pinned.sql", "0005_add_stars.sql"]].concat());
 }
 
+/// The end of the fields of `notes` in the example's schema: a test adds the search option after it.
+const NOTES_FIELDS_END: &str = "author: relation('authors', { onDelete: 'setNull' }),\n        },\n";
+
+/// A search on `notes` makes the index, its triggers and its fill, and the command names the fill. The note is
+/// on stderr with the other warnings of `generate`: stdout holds only the path.
+#[test]
+fn generate_writes_the_search_index_and_names_its_fill() {
+    let fill = "fills the search index of notes_notes: it reads every row of the table";
+    let with_search =
+        |app: &Path| edit_schema(app, NOTES_FIELDS_END, &format!("{NOTES_FIELDS_END}        search: {{ fields: ['title'] }},\n"));
+
+    let app = example_copy();
+    with_search(app.path());
+    let plain = generate(app.path(), &["--name", "search"]);
+    plain.assert_code(0);
+    assert_eq!(plain.stdout, "packages/notes/migrations/0004_search.sql\n");
+    assert!(plain.stderr.lines().any(|line| line.ends_with(fill)), "{}", plain.stderr);
+    let file = std::fs::read_to_string(app.path().join(MIGRATIONS).join("0004_search.sql")).unwrap();
+    assert!(file.contains("CREATE VIRTUAL TABLE \"_notes_notes:fts\""), "{file}");
+    migrate("check", app.path(), &[]).assert_code(0);
+
+    let app = example_copy();
+    with_search(app.path());
+    let json = generate(app.path(), &["--name", "search", "--json"]);
+    json.assert_code(0);
+    assert_eq!(json.json()["fills"], json!(["notes_notes"]));
+    assert_eq!(json.stderr, "");
+    migrate("check", app.path(), &[]).assert_code(0);
+}
+
+/// The schema check of the server refuses a search on a field with a read rule. The file adds the search to
+/// the compiled form after `defineSchema`, so that the builder's own check (which refuses the same) does not
+/// run: the refusal comes from the server.
+#[test]
+fn serve_refuses_a_schema_whose_search_names_a_field_with_a_read_rule() {
+    let app = example_copy();
+    let source = r#"import { collection, defineSchema, eq, text, user } from '@ferrobase/client/schema'
+
+const schema = defineSchema({
+    notes: collection({
+        fields: { title: text({ required: true }), secret: text() },
+        fieldRules: { secret: { read: () => eq(user.role, 'admin') } },
+    }),
+})
+Object.assign(schema.compiled.collections.notes ?? {}, { search: { fields: ['title', 'secret'], analyzer: 'words', prefixIndex: true } })
+export default schema
+"#;
+    std::fs::write(app.path().join(SCHEMA), source).unwrap();
+    let refused = migrate("check", app.path(), &[]);
+    refused.assert_code(1);
+    assert!(
+        refused.stderr.contains("packages/notes/schema.ts")
+            && refused.stderr.contains("collection \"notes/notes\", field \"secret\"")
+            && refused.stderr.contains("a search index cannot hold one"),
+        "{}",
+        refused.stderr
+    );
+}
+
 #[test]
 fn generate_dry_run_prints_the_file_and_writes_nothing() {
     let app = example_copy();

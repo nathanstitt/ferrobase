@@ -5,12 +5,14 @@
 //! each connection that writes rows sets [`WRITER_PRAGMAS`].
 mod fts5;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use rusqlite::Connection;
 
 use crate::database::Change;
 use crate::scalar::Scalar;
+use crate::schema::{Field, FieldType};
 
 /// SQL text and the values that it binds, in the order of its `?` marks.
 #[derive(Debug, Clone, PartialEq)]
@@ -127,6 +129,42 @@ pub struct SearchIndex {
     pub analyzer: Analyzer,
     /// True when the index holds the prefixes of 2 and 3 characters (not for `Trigram`).
     pub prefix_index: bool,
+}
+
+impl SearchIndex {
+    /// The checks of spec section 5.2 against the fields of the collection: the field with the problem (when
+    /// one has it), and the message.
+    pub(crate) fn check(&self, fields: &BTreeMap<String, Field>) -> Result<(), (Option<String>, String)> {
+        if self.fields.is_empty() {
+            return Err((None, "a search index needs at least one field".into()));
+        }
+        if self.fields.len() > MAX_SEARCH_FIELDS {
+            return Err((None, format!("a search index has at most {MAX_SEARCH_FIELDS} fields")));
+        }
+        let mut seen = BTreeSet::new();
+        for name in &self.fields {
+            let problem = |message: String| Err((Some(name.clone()), message));
+            if name == "id" {
+                return problem("a search index cannot hold id".into());
+            }
+            let Some(field) = fields.get(name) else {
+                return problem("a search index names a field that does not exist".into());
+            };
+            if field.field_type != FieldType::Text {
+                return problem(format!("a search index holds only text fields; this field is of type {}", field.field_type.name()));
+            }
+            if !seen.insert(name.as_str()) {
+                return problem("a search index names the field more than once".into());
+            }
+            // A match on a hidden field would tell the user what the field holds.
+            if field.read.is_some() {
+                return problem(format!(
+                    "the search index holds the field \"{name}\", which has a read rule; a search index cannot hold one"
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The most fields of a search index.

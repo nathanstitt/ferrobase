@@ -78,7 +78,7 @@ export interface CompiledCollection {
 }
 
 export interface CompiledSchema {
-    formatVersion: 4
+    formatVersion: 5
     collections: Record<string, CompiledCollection>
 }
 
@@ -1234,7 +1234,7 @@ export function isSchema(value: unknown): boolean {
 }
 
 export function defineSchema<const S extends SchemaDefinition>(definitions: S): Schema<S> {
-    const compiled: CompiledSchema = { formatVersion: 4, collections: {} }
+    const compiled: CompiledSchema = { formatVersion: 5, collections: {} }
     const handles: Record<string, CollectionHandle> = {}
     // An exists names a collection of this schema by its name, and a core collection that is not in it as `core/<name>`.
     const names = new Map<object, string>()

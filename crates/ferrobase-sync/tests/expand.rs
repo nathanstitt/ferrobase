@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 /// - `tasks` is dependent: a user reads the tasks of a project that a `members` row of the user names. Its
 ///   `author` points to `authors` and has an index.
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "authors": {
             "fields": {
@@ -392,7 +392,7 @@ fn snapshot_change_and_delta_with_expanded_serialize_to_the_json_of_the_spec() {
 /// Package `notes` of the example of spec section 8: `notes.author` to `authors`, `comments.note` to `notes`
 /// (indexed). Every user reads every author and comment, and the notes that are not private and the own ones.
 const EXAMPLE: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "authors": {
             "fields": { "name": { "type": "text", "required": false }, "user": { "type": "text", "required": true } },

@@ -6,7 +6,7 @@ use ferrobase_sync::test_support::{Client, TestServer, start, start_with_commit_
 use serde_json::{Value, json};
 
 const SCHEMA: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "notes": {
             "fields": {
@@ -625,7 +625,7 @@ async fn a_json_value_keeps_its_key_order_and_the_number_text_inside_it() {
 
 /// `kids` hides a private kid from all but its owner. No child can be updated or deleted directly.
 const RELATIONS: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "parents": {
             "fields": {},
@@ -1008,7 +1008,7 @@ async fn a_filter_with_exists_other_or_a_user_value_is_an_invalid_expression() {
 
 /// `members` is pure; `notes` reads and writes through `exists` on `members`, which Tasks 5 to 7 evaluate.
 const WITH_EXISTS: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "members": {
             "fields": { "user": { "type": "text", "required": true } },
@@ -1057,7 +1057,7 @@ async fn a_write_under_a_rule_with_exists_is_checked_and_a_sub_whose_read_rule_h
 
 /// `pay`: `salary` is readable by the owner and an admin, and writable by an admin.
 const FIELD_WRITE: &str = r#"{
-    "formatVersion": 4,
+    "formatVersion": 5,
     "collections": {
         "pay": {
             "fields": {

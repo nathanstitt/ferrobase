@@ -10,7 +10,7 @@ const NO_RULES: &str = r#""rules":{"read":null,"create":null,"update":null,"dele
 fn schema(analyzer: Analyzer) -> Schema {
     let package = PackageName::parse("notes").expect("package");
     let body = format!(
-        r#"{{"formatVersion":4,"collections":{{"notes":{{"fields":{{"title":{{"type":"text","required":false}},"body":{{"type":"text","required":false}}}},"indexes":[],{NO_RULES}}}}}}}"#
+        r#"{{"formatVersion":5,"collections":{{"notes":{{"fields":{{"title":{{"type":"text","required":false}},"body":{{"type":"text","required":false}}}},"indexes":[],{NO_RULES}}}}}}}"#
     );
     let mut schema = Schema::from_compiled(&package, &body).expect("schema");
     let collection = schema.collections.values_mut().next().expect("the collection");

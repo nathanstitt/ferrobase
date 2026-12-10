@@ -28,7 +28,7 @@ fn schema(collection: &str, fields: &str, indexes: &str, search: Option<SearchIn
 /// Core `users`, and these collections of the package `notes`.
 fn schema_of(collections: &[(&str, &str, &str, Option<SearchIndex>)]) -> Schema {
     let compiled = |package: &PackageName, body: &str| {
-        Schema::from_compiled(package, &format!(r#"{{"formatVersion":4,"collections":{{{body}}}}}"#)).expect("schema")
+        Schema::from_compiled(package, &format!(r#"{{"formatVersion":5,"collections":{{{body}}}}}"#)).expect("schema")
     };
     let mut schema = compiled(&PackageName::core(), &format!(r#""users":{{"fields":{{}},"indexes":[],{NO_RULES}}}"#));
     let body: Vec<String> = collections

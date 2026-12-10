@@ -12,13 +12,14 @@ use crate::{
     order::{CheckedOrder, Direction, Nulls},
     rule::{ROW_ALIAS, RowRule, parse_field_rule, parse_row_rule},
     scalar::{Row, Scalar, User, Value, value_problem},
-    search::SearchIndex,
+    search::{Analyzer, SearchIndex},
     wire::{Json, shown_key},
 };
 
-/// The `formatVersion` of the compiled schema that this crate reads. Format 4 reads a rule with three
-/// values for null and refuses a null literal. Format 3 used two values for null.
-pub const FORMAT_VERSION: u64 = 4;
+/// The `formatVersion` of the compiled schema that this crate reads. Format 5 adds the `search` of a
+/// collection. Format 4 read a rule with three values for null and refused a null literal. Format 3 used
+/// two values for null.
+pub const FORMAT_VERSION: u64 = 5;
 
 /// The keywords of SQLite 3.50 (<https://www.sqlite.org/lang_keywords.html>), in upper case. A name
 /// of a collection, a field or a table must not be one of them. A test compares the list with what SQLite parses.
@@ -627,6 +628,22 @@ struct CompiledCollection {
     fields: Entries<CompiledField>,
     indexes: Vec<Index>,
     rules: CompiledRules,
+    #[serde(default, deserialize_with = "present_search")]
+    search: Option<CompiledSearch>,
+}
+
+/// The compiled `search` of a collection. The builder always writes the three keys.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct CompiledSearch {
+    fields: Vec<String>,
+    analyzer: String,
+    prefix_index: bool,
+}
+
+/// A key `search` that is present must be a search, so that `"search": null` is refused.
+fn present_search<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<CompiledSearch>, D::Error> {
+    CompiledSearch::deserialize(deserializer).map(Some)
 }
 
 /// The entries of a JSON object in their order, a key that appears twice included. A `BTreeMap` would
@@ -904,6 +921,9 @@ fn check_collection(name: &CollectionName, collection: &Collection) -> Result<()
             }
         }
     }
+    if let Some(search) = &collection.search {
+        search.check(&collection.fields).map_err(|(field, message)| invalid(field.as_deref(), message))?;
+    }
     Ok(())
 }
 
@@ -966,7 +986,7 @@ impl Schema {
             CollectionName::new(&owner, short).map_err(|e| format!("\"_exists\" names the collection {}: {e}", shown_key(text)))
         };
         let mut collections = BTreeMap::new();
-        for (short, CompiledCollection { fields: compiled_fields, indexes, rules }) in compiled_collections {
+        for (short, CompiledCollection { fields: compiled_fields, indexes, rules, search }) in compiled_collections {
             let name = CollectionName::new(package, &short).map_err(|source| SchemaError::Name {
                 collection: if package.is_core() { short.clone() } else { format!("{package}/{short}") },
                 source,
@@ -1003,8 +1023,17 @@ impl Schema {
                 update: row_rule("update", rules.update)?,
                 delete: row_rule("delete", rules.delete)?,
             };
-            // The compiled form has no `search` yet.
-            let collection = Collection { fields, indexes, rules, search: None };
+            let search = search
+                .map(|CompiledSearch { fields, analyzer, prefix_index }| {
+                    let analyzer = Analyzer::parse(&analyzer).ok_or_else(|| SchemaError::Invalid {
+                        collection: name.to_string(),
+                        field: None,
+                        message: format!("unknown analyzer {}; use words, english or trigram", shown_key(&analyzer)),
+                    })?;
+                    Ok(SearchIndex { fields, analyzer, prefix_index })
+                })
+                .transpose()?;
+            let collection = Collection { fields, indexes, rules, search };
             check_collection(&name, &collection)?;
             collections.insert(name, collection);
         }
