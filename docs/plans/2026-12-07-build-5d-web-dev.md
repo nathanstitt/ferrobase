@@ -860,6 +860,9 @@ mod tests {
 - [ ] **Step 4: Run.** Expected: `6 passed`.
 - [ ] **Step 5: All checks, then commit.** `git commit -m "Dev: the merge of the change batches that wait"`.
 
+**Corrections after Task 15 (as built; later tasks use these):**
+- `merge(waiting, known: &BTreeSet<PathBuf>)`: `known` is the set of paths that the session knows (the modules of the engine, the files of the classes; Task 23 makes it). A `Delete` of a path with known paths below it (the one `Delete` of a directory that the watcher gives) is a `Delete` of each of them and of each path below it that an earlier batch of the same merge named. The path itself keeps its `Delete` only when it is known, or when nothing is below it. Test: `the_delete_of_a_directory_is_a_delete_of_each_known_path_below_it` (7 tests, not 6). Task 23 calls `merge(waiting, &known)`.
+
 ### Task 16: The classes of a path
 
 **Files:**
@@ -1240,7 +1243,7 @@ impl DevSession {
 }
 ```
 
-The loop, for one merged batch (`merge(waiting)`; an empty result takes the next batch with no event):
+The loop, for one merged batch (`merge(waiting, &known)`, see "Corrections after Task 15"; an empty result takes the next batch with no event):
 
 1. `classes` is the union of `classify` over the changes. A batch whose changes all have no class gives no event.
 2. Config: close the engine and `DevWeb::start` again. A `BuildError` of the start is a failed batch (`Event::failed` with `BuildError`'s diagnostics); the session then has no engine, and the next Config batch starts one. With no engine, a batch with no Config path gives `failed` again with the same errors.
