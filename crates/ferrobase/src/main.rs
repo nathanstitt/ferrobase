@@ -188,6 +188,11 @@ enum Command {
         /// socket closes with code 1013.
         #[arg(long, value_name = "N", default_value_t = ferrobase_sync::limits::MAX_CONNECTIONS_PER_USER as u32, value_parser = clap::value_parser!(u32).range(1..))]
         max_connections_per_user: u32,
+        /// The most sync sockets that the server closes at once: each sends its close frame (at most 500 ms) or reads
+        /// and drops the rest of a frame over the limit (at most 2 s) after it stopped counting in the connection
+        /// limits. One past it is dropped at once, and its client can see a reset with no close code.
+        #[arg(long, value_name = "N", default_value_t = ferrobase_sync::limits::MAX_CLOSING_SOCKETS as u32, value_parser = clap::value_parser!(u32).range(1..))]
+        max_closing_sockets: u32,
         /// A test setting: the time between the WebSocket pings of the server, in ms.
         #[arg(long, value_name = "MS", hide = true, value_parser = clap::value_parser!(u64).range(1..))]
         ping_interval_ms: Option<u64>,
@@ -507,6 +512,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             allow_origin,
             max_connections,
             max_connections_per_user,
+            max_closing_sockets,
             ping_interval_ms,
             idle_timeout_ms,
             aggregate_interval_ms,
@@ -525,6 +531,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             let sync = ferrobase::SyncSettings {
                 max_connections: usize::try_from(max_connections)?,
                 max_connections_per_user: usize::try_from(max_connections_per_user)?,
+                max_closing_sockets: usize::try_from(max_closing_sockets)?,
                 allowed_origins: allow_origin,
                 ping_interval,
                 idle_timeout,

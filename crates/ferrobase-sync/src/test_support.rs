@@ -1020,6 +1020,11 @@ impl Client {
         self.socket.send(Message::text(text)).await.unwrap();
     }
 
+    /// Sends a close frame with no code: the client closes the connection.
+    pub async fn send_close(&mut self) {
+        self.socket.send(Message::Close(None)).await.unwrap();
+    }
+
     /// Sends a binary frame.
     pub async fn send_binary(&mut self, bytes: Vec<u8>) {
         self.socket.send(Message::binary(bytes)).await.unwrap();

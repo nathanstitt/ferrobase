@@ -59,14 +59,16 @@ impl Default for Retention {
 }
 
 /// What `serve` takes for the sync server: the connection limits and the allowed origins
-/// (`--max-connections`, `--max-connections-per-user`, `--allow-origin`), and the three times that only a test
-/// changes.
+/// (`--max-connections`, `--max-connections-per-user`, `--max-closing-sockets`, `--allow-origin`), and the
+/// three times that only a test changes.
 #[derive(Debug, Clone)]
 pub struct SyncSettings {
     /// The most connections in all; an upgrade beyond it gets HTTP 503.
     pub max_connections: usize,
     /// The most connections of one user; a `hello` beyond it gets `too_many_connections` and close 1013.
     pub max_connections_per_user: usize,
+    /// The most sockets that the server closes at once (close frame or drain); one past it is dropped at once.
+    pub max_closing_sockets: usize,
     /// The origins that may open a socket, in addition to the local ones.
     pub allowed_origins: Vec<AllowedOrigin>,
     /// The time between the WebSocket pings of the server. A test setting (`--ping-interval-ms`).
@@ -83,6 +85,7 @@ impl Default for SyncSettings {
         SyncSettings {
             max_connections: limits.max_connections,
             max_connections_per_user: limits.max_connections_per_user,
+            max_closing_sockets: limits.max_closing_sockets,
             allowed_origins: Vec::new(),
             ping_interval: limits.ping_interval,
             idle_timeout: limits.idle_timeout,
@@ -313,6 +316,7 @@ pub async fn serve(
     let limits = Limits {
         max_connections: sync.max_connections,
         max_connections_per_user: sync.max_connections_per_user,
+        max_closing_sockets: sync.max_closing_sockets,
         ping_interval: sync.ping_interval,
         idle_timeout: sync.idle_timeout,
         aggregate_interval: sync.aggregate_interval,
