@@ -119,6 +119,7 @@ Run 4, both platforms `ok`. Each is a step of `e2e-native/ota-spike.sh` with its
 | Three CI targets | After the push: the job `fixture-id-agree` fails when a `fixtureBundleId` differs, and prints whether the `fixtureHbcSha256` lines are equal. The owner adds the line of the first CI run here |
 | If CI shows other bytecode | Each phone then downloads the bundle one time after an install (spec section 5). No design change; the owner accepts that or asks for the cause |
 | Date, who | 2026-12-10, the implementer agent of Tasks 7 and 8 |
+| The source hash in the header (review of Task 11) | A Hermes bytecode file of version 99 (`hermes-v260318099.0.4`) holds at bytes 12 to 31 the SHA-1 of the JavaScript that `hermesc` compiled. A build uses a known bytecode file (Task 10, `KnownBytecode`) only when those bytes are the SHA-1 of its own plain JavaScript, so the file of another bundle is never used under a wrong bundle id. Proof: `crates/ferrobase-build/tests/fingerprint_review11.rs`, `the_bytecode_header_holds_the_sha1_of_its_javascript` (a real `hermesc` build and a plain JavaScript build of one app: the bytes equal the SHA-1 of `bundle.js`), on Linux x86_64 |
 
 ## Concerns
 

@@ -1018,12 +1018,16 @@ impl ManifestReader<'_> {
     }
 
     /// Checks every listed file against the disk, and that the directory holds no other file than
-    /// these, the manifest, and the regular files `extra` (names directly in the directory).
+    /// these, the manifest, and the regular files `extra` (names directly in the directory), and no directory that
+    /// holds no listed file (an empty one too).
     pub(crate) fn verify(&self, files: &BTreeMap<String, FileEntry>, extra: &[&str]) -> Result<(), ManifestError> {
         let dir = self.dir;
         for (path, entry) in files {
             verify_file(self.name, dir, path, entry)?;
         }
+        // The directories that a listed file is in.
+        let listed_dirs: std::collections::BTreeSet<&str> =
+            files.keys().flat_map(|path| path.match_indices('/').map(move |(at, _)| &path[..at])).collect();
         for found in walkdir::WalkDir::new(dir).follow_links(false).sort_by_file_name().min_depth(1) {
             let found = found.map_err(|e| {
                 let file = e.path().and_then(|p| p.strip_prefix(dir).ok()).map_or_else(String::new, |p| p.to_string_lossy().into_owned());
@@ -1038,9 +1042,20 @@ impl ManifestReader<'_> {
                 return Err(ManifestError::Unlisted { manifest: self.name, file: raw.into_owned() });
             }
             let relative = raw.replace('\\', "/");
-            // A directory of an extra name is no file: it is refused below.
-            if (found.file_type().is_dir() && !extra.contains(&relative.as_str())) || relative == self.name {
+            if relative == self.name {
                 continue;
+            }
+            // A directory of an extra name is no file: it is refused below. A directory with no listed file in it is
+            // no part of the output: the walk names what is in it, or the directory itself when it is empty.
+            if found.file_type().is_dir() && !extra.contains(&relative.as_str()) {
+                let empty = std::fs::read_dir(found.path())
+                    .map_err(|source| ManifestError::Read { file: relative.clone(), source })?
+                    .next()
+                    .is_none();
+                if listed_dirs.contains(relative.as_str()) || !empty {
+                    continue;
+                }
+                return Err(ManifestError::Unlisted { manifest: self.name, file: format!("{relative}/") });
             }
             if !found.file_type().is_file() {
                 return Err(ManifestError::NotAFile { file: relative });

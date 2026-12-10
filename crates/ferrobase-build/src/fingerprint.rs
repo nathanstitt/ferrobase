@@ -186,6 +186,18 @@ impl PackageRules<'_> {
             && lower_extension(rel.rsplit_once('/').map_or(rel, |(_, name)| name)).is_some_and(|x| SCRIPT_EXTENSIONS.contains(&x.as_str()))
     }
 
+    /// Whether the directory `rel` is a codegen directory, is below one, or is on the way to one. The walk enters such a
+    /// directory also when its name is one that it skips elsewhere (hidden, `node_modules`, build output): codegen reads
+    /// the specs there, so they are inputs ("when in doubt, an input").
+    fn toward_codegen(&self, rel: &str) -> bool {
+        self.codegen.iter().any(|dir| {
+            !dir.is_empty()
+                && (dir == rel
+                    || dir.strip_prefix(rel).is_some_and(|rest| rest.starts_with('/'))
+                    || rel.strip_prefix(dir.as_str()).is_some_and(|rest| rest.starts_with('/')))
+        })
+    }
+
     /// Whether the file `rel` is on the deny list: a script ([`SCRIPT_EXTENSIONS`]) that is not a codegen source, a
     /// `package.json` (its version and its `codegenConfig` are inputs of their own), Markdown, or a licence or document
     /// text ([`TEXT_NAMES`]).
@@ -200,14 +212,15 @@ impl PackageRules<'_> {
         name == "package.json" || has(&SCRIPT_EXTENSIONS) || has(&MARKDOWN_EXTENSIONS) || TEXT_NAMES.contains(&stem.as_str())
     }
 
-    /// The one platform whose build reads the entry `rel`, or `None` for both: its platform directory, else a codegen
-    /// source (both), else its kind ([`IOS_EXTENSIONS`], `Podfile`, [`ANDROID_EXTENSIONS`]).
+    /// The one platform whose build reads the entry `rel`, or `None` for both: a codegen source wherever it is (both:
+    /// React Native's codegen writes native code of each platform from it, also from a spec below `ios/`), else its
+    /// platform directory, else its kind ([`IOS_EXTENSIONS`], `Podfile`, [`ANDROID_EXTENSIONS`]).
     fn platform(&self, rel: &str) -> Option<Platform> {
-        if let Some(platform) = self.platform_dir(rel) {
-            return Some(platform);
-        }
         if self.is_codegen_source(rel) {
             return None;
+        }
+        if let Some(platform) = self.platform_dir(rel) {
+            return Some(platform);
         }
         let name = rel.rsplit_once('/').map_or(rel, |(_, name)| name);
         let extension = lower_extension(name);
@@ -997,10 +1010,11 @@ impl Walk<'_> {
         // The order of a directory read depends on the file system (APFS sorts, ext4 does not).
         children.sort();
         for (name, path) in children {
-            if skipped_name(&name) || self.gradle_copy.as_deref() == Some(path.as_path()) {
+            let rel = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+            let codegen = self.rules.toward_codegen(&rel);
+            if (skipped_name(&name) && !codegen) || self.gradle_copy.as_deref() == Some(path.as_path()) {
                 continue;
             }
-            let rel = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
             self.count += 1;
             if self.count > FINGERPRINT_MAX_FILES {
                 return Err(self.too_many());
@@ -1012,7 +1026,7 @@ impl Walk<'_> {
             if meta.file_type().is_symlink() {
                 self.link(&path, &rel)?;
             } else if meta.is_dir() {
-                if !self.rules.is_build_output(&rel) {
+                if codegen || !self.rules.is_build_output(&rel) {
                     self.enter(&dir.join(&name), &rel)?;
                 }
             } else if meta.is_file() && !self.rules.denied(&rel) {
@@ -1071,7 +1085,7 @@ impl Walk<'_> {
         if meta.is_dir() {
             // The files of the target are read under the link's path, by the rules of that path: a native build that
             // follows the link reads them there, whatever the real path of the target is (a hidden or build directory).
-            if self.rules.is_build_output(rel) {
+            if self.rules.is_build_output(rel) && !self.rules.toward_codegen(rel) {
                 return Ok(());
             }
             if !self.allowed(&target) {
