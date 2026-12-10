@@ -131,7 +131,19 @@ fn run_fixed(name: &str, cases: u32, hand: bool) {
     for counter in SEARCH_COUNTERS {
         assert!(stats.get(counter) > 0, "{name}: no case reaches '{counter}'");
     }
+    // Each kind of search edit takes at least `SEARCH_EDIT_PERCENT` % of the cases.
+    for counter in SEARCH_EDITS {
+        let count = stats.get(counter);
+        assert!(
+            count * 100 >= usize::try_from(cases).expect("cases") * SEARCH_EDIT_PERCENT,
+            "{name}: '{counter}' takes {count} of {cases} cases, less than {SEARCH_EDIT_PERCENT} %: the strategy is too weak there"
+        );
+    }
 }
+
+/// The search edits, each of which must take at least `SEARCH_EDIT_PERCENT` % of the fixed-seed cases.
+const SEARCH_EDITS: [&str; 3] = ["cases with search added", "cases with search removed", "cases with search changed"];
+const SEARCH_EDIT_PERCENT: usize = 4;
 
 /// The changes of the table layout with `_doc` and of the search index that the fixed-seed runs must reach.
 const SEARCH_COUNTERS: [&str; 8] = [

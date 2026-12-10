@@ -237,6 +237,18 @@ pub fn schema_a(count: usize, seed: u64) -> Schema {
     for short in &shorts {
         schema.collections.insert(name(short), random_collection(&mut p, &all, 6));
     }
+    // In half of the cases A has at least one collection with search, so that the edits of a search index
+    // (removed, changed) have one to work on: the first collection of the package gets a text field when it
+    // has none, and a random index.
+    if p.chance(1, 2) && !schema.collections.values().any(|c| c.search.is_some()) {
+        let first = name(shorts[0]);
+        let collection = schema.collections.get_mut(&first).expect("the first collection");
+        if searchable(collection).is_empty() {
+            let field = FIELDS.iter().find(|f| !collection.fields.contains_key(**f)).expect("a free field name");
+            collection.fields.insert((*field).to_string(), field_of_kind(0, &mut p, &all));
+        }
+        collection.search = random_search(collection, &mut p);
+    }
     schema.validate().unwrap_or_else(|e| panic!("the strategy makes valid schemas: {e}"));
     schema
 }
@@ -475,8 +487,23 @@ pub fn apply_edit(schema: &Schema, (kind, seed): EditSpec) -> Option<(Schema, Ed
             format!("drop collection {c}")
         }
         // Add a search index, or remove it.
+        // Half of the time it adds (to a collection with no search and a searchable field), half of the time it
+        // removes, when the package has such a collection; else the other one.
         18 => {
-            let c = chosen?;
+            let (with, without): (Vec<CollectionName>, Vec<CollectionName>) = mine
+                .iter()
+                .filter(|n| out.collections[*n].search.is_some() || !searchable(&out.collections[*n]).is_empty())
+                .cloned()
+                .partition(|n| out.collections[n].search.is_some());
+            let c = match (with.is_empty(), without.is_empty()) {
+                (true, true) => return None,
+                (true, false) => p.pick(&without).clone(),
+                (false, true) => p.pick(&with).clone(),
+                (false, false) => {
+                    let list = if p.chance(1, 2) { &without } else { &with };
+                    p.pick(list).clone()
+                }
+            };
             let collection = out.collections.get_mut(&c)?;
             if collection.search.take().is_some() {
                 format!("remove search of {c}")
@@ -487,7 +514,9 @@ pub fn apply_edit(schema: &Schema, (kind, seed): EditSpec) -> Option<(Schema, Ed
         }
         // Change a search index: another list of fields, another analyzer, or another `prefix_index`.
         19 => {
-            let c = chosen?;
+            // A collection with search, when the package has one.
+            let searched: Vec<CollectionName> = mine.iter().filter(|n| out.collections[*n].search.is_some()).cloned().collect();
+            let c = if searched.is_empty() { chosen? } else { p.pick(&searched).clone() };
             let collection = out.collections.get_mut(&c)?;
             let old = collection.search.clone()?;
             let mut new = old.clone();
