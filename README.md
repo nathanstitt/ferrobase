@@ -1137,7 +1137,9 @@ cargo build --release -p ferrobase
 (cd e2e && pnpm exec playwright test)
 ```
 
-Run `pnpm install --frozen-lockfile` in `client`, `example`, `e2e`, `crates/ferrobase-build/tests/fixture-uniwind` and `e2e-native/fixture` first. The client tests and the end-to-end tests need the release binary. The Rust tests need the `node_modules` of `example`, of the uniwind fixture and of the native e2e fixture.
+Run `pnpm install --frozen-lockfile` in `client`, `example`, `e2e`, `crates/ferrobase-build/tests/fixture-uniwind` and `e2e-native/fixture` first. The client tests and the end-to-end tests need the release binary.
+
+The client's tests need Node 25 or later (`engines` in `client/package.json`): the tests of the SQL queue use Node's built-in SQLite, which prints a warning on older versions. On an older Node the test set-up stops at once with "the client needs Node 25 or later; this is Node X". With an older system Node, run the suite with a newer one through npx: `(cd client && npx -p node@25 -- node node_modules/vitest/vitest.mjs run)`. The Rust tests need the `node_modules` of `example`, of the uniwind fixture and of the native e2e fixture.
 
 The Rust tests of the native build also need the Hermes compiler: run `tools/build-hermesc.sh` first.
 

@@ -3,6 +3,9 @@
     "version": "0.0.0",
     "private": true,
     "type": "module",
+    "engines": {
+        "node": ">=25"
+    },
     "exports": {
         ".": "./src/index.ts",
         "./schema": "./src/schema.ts"
