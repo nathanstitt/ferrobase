@@ -422,6 +422,12 @@ impl Pool {
         self.registrations.clone()
     }
 
+    /// The limit of an `after` hook run and of a job step (`PoolSettings::call_limit`): the `limit` of their `TopCall`.
+    #[must_use]
+    pub fn call_limit(&self) -> Duration {
+        self.call_limit
+    }
+
     /// Takes a write runtime for the session of a client batch. It waits at most `queue_wait`; `Busy` beyond the
     /// queue limit or the wait.
     ///

@@ -135,14 +135,14 @@ fn warning_codes(result: &Value) -> Vec<String> {
     result["warnings"].as_array().unwrap().iter().map(|w| w["code"].as_str().unwrap().to_string()).collect()
 }
 
-/// `pnpm exec tsc --noEmit` in `app`. The app's `node_modules` is the example's.
+/// `tsc --noEmit` of the example's `node_modules` in `app`. The app's `node_modules` is the example's. The binary runs
+/// directly, not through `pnpm exec`: a recent pnpm (12.26) checks the dependencies of `app` before it runs and installs
+/// them into that shared `node_modules`, which writes the `link:../client` of the copy (a link to a path beside the
+/// temporary directory) over the example's link, and each later test that needs `@ferrobase/client` fails.
 fn tsc(app: &Path) -> Output {
-    let modules = Path::new(EXAMPLE).join("node_modules");
-    assert!(
-        modules.join(".bin/tsc").is_file(),
-        "example/node_modules has no tsc: run `pnpm install` in example/ (this test does not skip)"
-    );
-    std::process::Command::new("pnpm").args(["exec", "tsc", "--noEmit", "--pretty", "false"]).current_dir(app).output().unwrap()
+    let binary = Path::new(EXAMPLE).join("node_modules/.bin/tsc");
+    assert!(binary.is_file(), "example/node_modules has no tsc: run `pnpm install` in example/ (this test does not skip)");
+    std::process::Command::new(binary).args(["--noEmit", "--pretty", "false"]).current_dir(app).output().unwrap()
 }
 
 #[test]
