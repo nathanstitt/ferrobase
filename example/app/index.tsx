@@ -2,6 +2,7 @@ import { newId, type RefusedWrite } from '@ferrobase/client'
 import { eq, useLiveQuery } from '@tanstack/react-db'
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import { Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native'
+import { latestOnly } from '../lib/latest-load'
 import { createSettle, type Settleable } from '../lib/settle'
 import { authorsCollection, connection, type Note, notesCollection, publicCountCollection, userId, usersCollection, writeQueue } from '../lib/db'
 
@@ -19,14 +20,18 @@ function useQueue() {
     const [problem, setProblem] = useState('')
     const [signedOut, setSignedOut] = useState(false)
 
-    const loadRefused = useMemo(
-        () => () =>
-            writeQueue.refused().then(
-                (list) => setRefused(list),
-                (cause: unknown) => setProblem(messageOf(cause))
-            ),
-        []
-    )
+    // Loads of the list can end out of order (after a refusal and after a dismiss): only the newest one shows, else a
+    // dismissed row could come back for a moment. A load that succeeds ends the problem of an earlier one.
+    const loadRefused = useMemo(() => {
+        const run = latestOnly<RefusedWrite[]>(
+            (list) => {
+                setRefused(list)
+                setProblem('')
+            },
+            (cause) => setProblem(messageOf(cause))
+        )
+        return () => run(() => writeQueue.refused())
+    }, [])
     useEffect(() => {
         void loadRefused()
         return writeQueue.onRefused(() => void loadRefused())
@@ -40,7 +45,10 @@ function useQueue() {
     // Signing out deletes the stored queue of the user (the unsent writes too) and closes the connection.
     const signOut = () =>
         (connection.signOut?.() ?? Promise.resolve()).then(
-            () => setSignedOut(true),
+            () => {
+                setSignedOut(true)
+                setProblem('')
+            },
             (cause: unknown) => setProblem(messageOf(cause))
         )
 

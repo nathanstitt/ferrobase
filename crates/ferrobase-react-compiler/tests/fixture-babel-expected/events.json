@@ -1422,7 +1422,7 @@
         {
             "kind": "compiled",
             "function": [
-                16,
+                17,
                 1
             ],
             "name": "useQueue",
@@ -1431,7 +1431,7 @@
         {
             "kind": "compiled",
             "function": [
-                56,
+                64,
                 1
             ],
             "name": "RefusedRow",
@@ -1440,7 +1440,7 @@
         {
             "kind": "compiled",
             "function": [
-                76,
+                84,
                 1
             ],
             "name": "SignedOut",
@@ -1449,7 +1449,7 @@
         {
             "kind": "compiled",
             "function": [
-                82,
+                90,
                 1
             ],
             "name": "useCurrentUser",
@@ -1458,7 +1458,7 @@
         {
             "kind": "compiled",
             "function": [
-                93,
+                101,
                 1
             ],
             "name": "useAuthor",
@@ -1467,7 +1467,7 @@
         {
             "kind": "compiled",
             "function": [
-                114,
+                122,
                 1
             ],
             "name": "useNotes",
@@ -1476,7 +1476,7 @@
         {
             "kind": "compiled",
             "function": [
-                167,
+                175,
                 1
             ],
             "name": "useFirstFive",
@@ -1485,7 +1485,7 @@
         {
             "kind": "compiled",
             "function": [
-                181,
+                189,
                 1
             ],
             "name": "FirstFive",
@@ -1494,7 +1494,7 @@
         {
             "kind": "compiled",
             "function": [
-                205,
+                213,
                 1
             ],
             "name": "NoteRow",
@@ -1503,7 +1503,7 @@
         {
             "kind": "compiled",
             "function": [
-                230,
+                238,
                 1
             ],
             "name": "AuthorName",
@@ -1512,7 +1512,7 @@
         {
             "kind": "compiled",
             "function": [
-                243,
+                251,
                 1
             ],
             "name": "ToggleButton",
@@ -1521,7 +1521,7 @@
         {
             "kind": "compiled",
             "function": [
-                258,
+                266,
                 1
             ],
             "name": "DeleteButton",
@@ -1530,7 +1530,7 @@
         {
             "kind": "compiled",
             "function": [
-                277,
+                285,
                 1
             ],
             "name": "AuthorForm",
@@ -1539,7 +1539,7 @@
         {
             "kind": "compiled",
             "function": [
-                295,
+                303,
                 1
             ],
             "name": "DeleteNameButton",
@@ -1548,7 +1548,7 @@
         {
             "kind": "compiled",
             "function": [
-                309,
+                317,
                 1
             ],
             "name": "ErrorLine",
@@ -1557,7 +1557,7 @@
         {
             "kind": "compiled",
             "function": [
-                321,
+                329,
                 1
             ],
             "name": "useSyncProblem",
@@ -1566,7 +1566,7 @@
         {
             "kind": "compiled",
             "function": [
-                336,
+                344,
                 1
             ],
             "name": "SyncProblem",
@@ -1575,7 +1575,7 @@
         {
             "kind": "compiled",
             "function": [
-                351,
+                359,
                 1
             ],
             "name": "NotesCount",
@@ -1584,7 +1584,7 @@
         {
             "kind": "compiled",
             "function": [
-                358,
+                366,
                 1
             ],
             "name": "usePublicCount",
@@ -1593,7 +1593,7 @@
         {
             "kind": "compiled",
             "function": [
-                366,
+                374,
                 1
             ],
             "name": "useCountProblem",
@@ -1602,7 +1602,7 @@
         {
             "kind": "compiled",
             "function": [
-                390,
+                398,
                 1
             ],
             "name": "PublicCount",
@@ -1611,7 +1611,7 @@
         {
             "kind": "compiled",
             "function": [
-                395,
+                403,
                 16
             ],
             "name": "NotesScreen",
@@ -1695,6 +1695,7 @@
         }
     ],
     "example/lib/db.ts": [],
+    "example/lib/latest-load.ts": [],
     "example/lib/queue-storage.native.ts": [],
     "example/lib/queue-storage.web.ts": [],
     "example/lib/render-log.ts": [],

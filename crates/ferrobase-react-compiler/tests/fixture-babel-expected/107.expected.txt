@@ -3,6 +3,7 @@ import { newId, type RefusedWrite } from '@ferrobase/client';
 import { eq, useLiveQuery } from '@tanstack/react-db';
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
+import { latestOnly } from '../lib/latest-load';
 import { createSettle, type Settleable } from '../lib/settle';
 import { authorsCollection, connection, type Note, notesCollection, publicCountCollection, userId, usersCollection, writeQueue } from '../lib/db';
 
@@ -29,7 +30,11 @@ function useQueue() {
   const [signedOut, setSignedOut] = useState(false);
   let t1;
   if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
-    t1 = () => writeQueue.refused().then(list => setRefused(list), cause => setProblem(messageOf(cause)));
+    const run = latestOnly(list => {
+      setRefused(list);
+      setProblem("");
+    }, cause => setProblem(messageOf(cause)));
+    t1 = () => run(_temp);
     $[1] = t1;
   } else {
     t1 = $[1];
@@ -60,7 +65,10 @@ function useQueue() {
   const dismiss = t4;
   let t5;
   if ($[5] === Symbol.for("react.memo_cache_sentinel")) {
-    t5 = () => (connection.signOut?.() ?? Promise.resolve()).then(() => setSignedOut(true), cause_1 => setProblem(messageOf(cause_1)));
+    t5 = () => (connection.signOut?.() ?? Promise.resolve()).then(() => {
+      setSignedOut(true);
+      setProblem("");
+    }, cause_1 => setProblem(messageOf(cause_1)));
     $[5] = t5;
   } else {
     t5 = $[5];
@@ -85,6 +93,9 @@ function useQueue() {
     t6 = $[10];
   }
   return t6;
+}
+function _temp() {
+  return writeQueue.refused();
 }
 interface RefusedRowProps {
   write: RefusedWrite;
@@ -184,7 +195,7 @@ function useCurrentUser() {
   const $ = _c(2);
   const {
     data: users
-  } = useLiveQuery(_temp2);
+  } = useLiveQuery(_temp3);
   const isAdmin = users[0]?.role === "admin";
   let t0;
   if ($[0] !== isAdmin) {
@@ -200,12 +211,12 @@ function useCurrentUser() {
 }
 
 /** A note of the list, with the name of its author (undefined when the note has no author, or its author has no row). */
-function _temp2(query) {
+function _temp3(query) {
   return query.from({
     user: usersCollection
-  }).where(_temp);
+  }).where(_temp2);
 }
-function _temp(t0) {
+function _temp2(t0) {
   const {
     user
   } = t0;
@@ -222,7 +233,7 @@ function useAuthor(settle) {
   const {
     data: authors,
     isReady
-  } = useLiveQuery(_temp4);
+  } = useLiveQuery(_temp5);
   const hasAuthor = authors.length > 0;
   const [name, setName] = useState("");
   let t0;
@@ -277,12 +288,12 @@ function useAuthor(settle) {
   }
   return t2;
 }
-function _temp4(query) {
+function _temp5(query) {
   return query.from({
     author: authorsCollection
-  }).where(_temp3);
+  }).where(_temp4);
 }
-function _temp3(t0) {
+function _temp4(t0) {
   const {
     author
   } = t0;
@@ -307,7 +318,7 @@ function useNotes() {
   const {
     data: notes,
     isReady
-  } = useLiveQuery(_temp8);
+  } = useLiveQuery(_temp9);
   const [title, setTitle] = useState("");
   const [isPrivate, setIsPrivate] = useState(false);
   let t1;
@@ -396,14 +407,14 @@ function useNotes() {
 }
 
 // The first five notes by title: an ordered and limited live query, which the server serves as a window.
-function _temp8(query) {
+function _temp9(query) {
   return query.from({
     note: notesCollection.fetchRelations("author")
   }).join({
     author: authorsCollection
-  }, _temp5, "left").orderBy(_temp6).select(_temp7);
+  }, _temp6, "left").orderBy(_temp7).select(_temp8);
 }
-function _temp7(t0) {
+function _temp8(t0) {
   const {
     note: note_1,
     author: author_1
@@ -413,13 +424,13 @@ function _temp7(t0) {
     authorName: author_1?.name
   };
 }
-function _temp6(t0) {
+function _temp7(t0) {
   const {
     note: note_0
   } = t0;
   return note_0.title;
 }
-function _temp5(t0) {
+function _temp6(t0) {
   const {
     note,
     author: author_0
@@ -429,15 +440,15 @@ function _temp5(t0) {
 function useFirstFive() {
   const {
     data
-  } = useLiveQuery(_temp0);
+  } = useLiveQuery(_temp1);
   return data;
 }
-function _temp0(query) {
+function _temp1(query) {
   return query.from({
     note: notesCollection
-  }).orderBy(_temp9).limit(5);
+  }).orderBy(_temp0).limit(5);
 }
-function _temp9(t0) {
+function _temp0(t0) {
   const {
     note
   } = t0;
@@ -453,7 +464,7 @@ function FirstFive(t0) {
   } = t0;
   let t1;
   if ($[0] !== notes) {
-    t1 = notes.map(_temp1);
+    t1 = notes.map(_temp10);
     $[0] = notes;
     $[1] = t1;
   } else {
@@ -477,7 +488,7 @@ function FirstFive(t0) {
   }
   return t3;
 }
-function _temp1(note) {
+function _temp10(note) {
   return <Text key={note.id} testID={`first-five-row-${note.id}`}>{note.title}</Text>;
 }
 interface NoteRowProps {
@@ -832,16 +843,16 @@ function ErrorLine(t0) {
 // rows stay and the collection's status stays `ready`; the problem is in `health.failureReason`, and it
 // clears when the problem ends.
 function useSyncProblem() {
-  return useSyncExternalStore(_temp10, _temp11);
+  return useSyncExternalStore(_temp11, _temp12);
 }
-function _temp11() {
+function _temp12() {
   const cause = notesCollection.health.failureReason?.cause;
   if (cause === undefined) {
     return "";
   }
   return cause instanceof Error ? cause.message : String(cause);
 }
-function _temp10(changed) {
+function _temp11(changed) {
   return notesCollection.on("health:change", changed);
 }
 interface SyncProblemProps {
@@ -898,7 +909,7 @@ function usePublicCount() {
   const {
     data,
     isReady
-  } = useLiveQuery(_temp12);
+  } = useLiveQuery(_temp13);
   const t0 = data[0]?.total ?? 0;
   let t1;
   if ($[0] !== isReady || $[1] !== t0) {
@@ -918,15 +929,15 @@ function usePublicCount() {
 // A problem of the count: a refusal of its first answer (status `error`, the error in `health.error`), or an error that
 // ended it after its first answer (`health.failureReason`; the last count stays). Without it a count in error would
 // show nothing for ever.
-function _temp12(query) {
+function _temp13(query) {
   return query.from({
     count: publicCountCollection
   });
 }
 function useCountProblem() {
-  return useSyncExternalStore(_temp13, _temp14);
+  return useSyncExternalStore(_temp14, _temp15);
 }
-function _temp14() {
+function _temp15() {
   const {
     error,
     failureReason
@@ -937,7 +948,7 @@ function _temp14() {
   }
   return cause instanceof Error ? cause.message : String(cause);
 }
-function _temp13(changed) {
+function _temp14(changed) {
   const offStatus = publicCountCollection.on("status:change", changed);
   const offHealth = publicCountCollection.on("health:change", changed);
   return () => {
