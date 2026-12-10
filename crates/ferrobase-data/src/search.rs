@@ -541,6 +541,56 @@ fn check_names<'a>(names: impl Iterator<Item = &'a str>, in_index: impl Fn(&str)
 /// The pragmas of each connection that writes rows: an `INSERT OR REPLACE` that removes a row then runs the delete trigger.
 pub const WRITER_PRAGMAS: &str = "PRAGMA recursive_triggers = ON;";
 
+/// The tables of the database that have a search index (the virtual table of `engine().names(table).index` exists), in
+/// name order. A table whose name starts with `_` or `sqlite_` is not a collection and is not read.
+///
+/// # Errors
+///
+/// A catalog read fails.
+pub fn indexed_tables(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut tables = conn
+        .prepare("SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'table'")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    tables.retain(|table| !table.starts_with('_') && !table.starts_with("sqlite_"));
+    tables.sort();
+    let mut exists = conn.prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND name = ?1")?;
+    let mut indexed = Vec::new();
+    for table in tables {
+        if exists.exists([engine().names(&table).index])? {
+            indexed.push(table);
+        }
+    }
+    Ok(indexed)
+}
+
+/// Makes the index of each table again from its rows, in one `IMMEDIATE` transaction: all are rebuilt, or none.
+///
+/// # Errors
+///
+/// The transaction cannot start, a rebuild fails (then nothing changes), or the commit fails.
+pub fn rebuild_indexes(conn: &mut Connection, tables: &[String]) -> rusqlite::Result<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    for table in tables {
+        tx.execute_batch(&engine().names(table).fill)?;
+    }
+    tx.commit()
+}
+
+/// False when the index of `table` differs from its rows (SQLite's `SQLITE_CORRUPT_VTAB` from the check statement). The
+/// check reads the whole index and writes nothing.
+///
+/// # Errors
+///
+/// The check fails for another reason, for example when `table` has no index.
+pub fn index_is_intact(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
+    match conn.execute_batch(&engine().names(table).check) {
+        Ok(()) => Ok(true),
+        Err(rusqlite::Error::SqliteFailure(error, _)) if error.extended_code == rusqlite::ffi::SQLITE_CORRUPT_VTAB => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Sets the pragmas again after a `with_writer` closure. `Err` says what could not be set.
 pub(crate) fn restore_write_pragmas(conn: &Connection) -> Result<(), String> {
     let read = || {

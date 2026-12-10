@@ -11,7 +11,8 @@ use std::{
 };
 
 use ferrobase_data::{
-    Analyzer, CollectionName, Commit, Database, Op, Options, Row, Scope, User, Value, WriteError, engine, read_text, test_id,
+    Analyzer, CollectionName, Commit, Database, Op, Options, Row, Scope, User, Value, WriteError, engine, index_is_intact, indexed_tables,
+    read_text, rebuild_indexes, test_id,
 };
 use proptest::{
     prelude::*,
@@ -497,4 +498,31 @@ fn a_duplicate_id_is_a_conflict_in_the_doc_layout() {
     let again = db.write(&alice(), vec![Op::Insert { collection: notes(), row: note(&id, "other", "x", None, None) }]);
     assert!(matches!(again, Err(WriteError::Conflict { .. })), "{again:?}");
     assert!(integrity(&db, NOTES));
+}
+
+/// The functions of `data reindex` (spec 7.4): the indexed tables are found, a wrong index is found, and the
+/// rebuild makes it equal to its rows again.
+#[test]
+fn index_is_intact_is_false_for_a_wrong_index_and_true_after_rebuild_indexes() {
+    let (_dir, db) = search_db(notes_schema(Analyzer::Words), Options::default());
+    one_note(&db, "n1", "quick fox");
+    let au = engine().names(NOTES).triggers[2].clone();
+    let (tables, good, wrong, repaired) = db
+        .with_writer(move |conn| -> rusqlite::Result<(Vec<String>, bool, bool, bool)> {
+            let tables = indexed_tables(conn)?;
+            let good = index_is_intact(conn, NOTES)?;
+            conn.execute_batch(&format!(r#"DROP TRIGGER "{au}"; UPDATE "{NOTES}" SET "title" = 'zebra';"#))?;
+            let wrong = index_is_intact(conn, NOTES)?;
+            rebuild_indexes(conn, &tables)?;
+            let repaired = index_is_intact(conn, NOTES)?;
+            Ok((tables, good, wrong, repaired))
+        })
+        .expect("the writer runs the closure")
+        .expect("the statements run");
+    assert_eq!(tables, [NOTES], "app_projects and users have no index");
+    assert!(good, "a fresh index is intact");
+    assert!(!wrong, "a title changed with no update trigger");
+    assert!(repaired, "the rebuild makes the index equal to its rows");
+    assert_eq!(search(&db, "zebra").len(), 1);
+    assert!(search(&db, "quick").is_empty());
 }
