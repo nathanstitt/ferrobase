@@ -15,6 +15,7 @@ mod hooks;
 mod http;
 pub mod memory;
 pub mod migrate;
+pub mod ota;
 mod schema;
 pub mod schema_version;
 mod static_files;
