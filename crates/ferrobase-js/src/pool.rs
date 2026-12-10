@@ -17,7 +17,7 @@ use crate::lease::Lease;
 use crate::queue::{Changes, Grant, Queue};
 use crate::shared::{self, ThreadStart, Threads};
 #[cfg(feature = "test-support")]
-use crate::shared::{CallError, TopCall};
+use crate::shared::{CallError, SharedTestCounts, TopCall};
 use crate::watchdog;
 use crate::{Bundle, LoadError, RawRegistration, Registrations, RuntimeKind, RuntimeSettings, RuntimeThread};
 use crate::{Class, Place};
@@ -160,7 +160,7 @@ pub struct PoolCounts {
     pub write_recreations: u64,
     /// The shared threads that were started again (Task 12C).
     pub shared_recreations: u64,
-    /// The threads that this pool abandoned (Task 12C).
+    /// The threads that this pool ever abandoned (Task 12C). A thread that ends later by itself stays counted.
     pub abandoned: usize,
 }
 
@@ -326,7 +326,7 @@ impl Pool {
     /// Waits for a place of `class` on a shared thread. `None` when the pool ends. With no shared thread (the setting
     /// 0, or each slot empty) it waits.
     pub async fn place(self: &Arc<Self>, class: Class) -> Option<Place> {
-        shared::place(&self.shared, class, false).await
+        shared::place(&self.shared, class).await
     }
 
     /// Runs the registered job `job` as a top-level call on a shared thread, with the limit `settings.call_limit`.
@@ -398,7 +398,11 @@ impl Pool {
     pub fn wait_for_requests_for_tests(&self, text: &str, count: usize) {
         let made = || self.shared.threads.seen().iter().filter(|seen| *seen == text).count();
         let reached = self.shared.changes.wait_until(|| made() >= count, WAIT_GUARD);
-        assert!(reached, "wait_for_requests_for_tests: the shared calls made the request {text} {} times, not {count}, in {WAIT_GUARD:?}", made());
+        assert!(
+            reached,
+            "wait_for_requests_for_tests: the shared calls made the request {text} {} times, not {count}, in {WAIT_GUARD:?}",
+            made()
+        );
     }
 
     /// The gate `name` of `__test.block(name)` on the shared thread of the slot `slot`.
@@ -413,6 +417,60 @@ impl Pool {
             Some(gate) => gate,
             None => panic!("the shared slot {slot} has no thread"),
         }
+    }
+
+    /// Makes each restart helper of a shared slot wait for `step_restarts_for_tests` in place of the load limit
+    /// between two loads.
+    #[cfg(feature = "test-support")]
+    pub fn pace_restarts_for_tests(&self) {
+        self.shared.threads.pace_restarts();
+    }
+
+    /// One step for the restart helpers that `pace_restarts_for_tests` paces: one waiting helper loads again.
+    #[cfg(feature = "test-support")]
+    pub fn step_restarts_for_tests(&self) {
+        self.shared.threads.step_restarts();
+    }
+
+    /// The test counts of the shared threads now.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn shared_counts_for_tests(&self) -> SharedTestCounts {
+        self.shared.threads.test_counts()
+    }
+
+    /// Blocks until `done` is true for the test counts of the shared threads.
+    ///
+    /// # Panics
+    ///
+    /// The counts did not come in [`WAIT_GUARD`].
+    #[cfg(feature = "test-support")]
+    pub fn wait_for_shared_counts_for_tests(&self, done: impl Fn(&SharedTestCounts) -> bool) {
+        let reached = self.shared.changes.wait_until(|| done(&self.shared.threads.test_counts()), WAIT_GUARD);
+        assert!(
+            reached,
+            "wait_for_shared_counts_for_tests: the counts did not come in {WAIT_GUARD:?}; now {:?}",
+            self.shared_counts_for_tests()
+        );
+    }
+
+    /// Sets or clears a hold of the calls that a thread ended before it started them: such a call stops after the
+    /// drop of its place, before its wait for a new place, until the hold is cleared.
+    #[cfg(feature = "test-support")]
+    pub fn hold_requeue_for_tests(&self, on: bool) {
+        self.shared.threads.set_hold_requeue(on);
+    }
+
+    /// Makes the limit of each later call end only at `end_limits_for_tests`, not by time.
+    #[cfg(feature = "test-support")]
+    pub fn hold_limits_for_tests(&self) {
+        self.shared.threads.hold_limits();
+    }
+
+    /// Ends the limit of each call whose limit started before now.
+    #[cfg(feature = "test-support")]
+    pub fn end_limits_for_tests(&self) {
+        self.shared.threads.end_limits();
     }
 
     /// Sets or clears the flag `name` of `__test.flag(name)` for each runtime thread of the process, also for a thread

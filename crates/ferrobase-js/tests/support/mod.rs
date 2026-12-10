@@ -12,7 +12,7 @@ use ferrobase_data::{
 };
 use ferrobase_js::{
     Bundle, CallEnd, CallError, CallEvent, CallStart, CallTarget, Class, Pool, PoolCounts, PoolSettings, RuntimeKind, RuntimeSettings,
-    RuntimeThread, TopCall,
+    RuntimeThread, SharedTestCounts, TopCall,
 };
 use tracing_subscriber::layer::SubscriberExt;
 
@@ -666,6 +666,16 @@ pub fn wait_for(pool: &Arc<Pool>, done: impl Fn(&PoolCounts) -> bool + Send + 's
     }
 }
 
+/// Blocks until `done` is true for the test counts of the shared threads of `pool` (restarts and held calls); a wait
+/// past `HANG_GUARD` fails the test with the counts.
+pub fn wait_for_shared(pool: &Arc<Pool>, done: impl Fn(&SharedTestCounts) -> bool + Send + 'static) {
+    let waiter = pool.clone();
+    let reached = on_thread(move || waiter.wait_for_shared_counts_for_tests(done));
+    if reached.recv_timeout(HANG_GUARD).is_err() {
+        panic!("the test counts of the shared threads did not come in {HANG_GUARD:?}; now {:?}", pool.shared_counts_for_tests());
+    }
+}
+
 /// Blocks until a shared call of `pool` made the request `text`; a wait past `HANG_GUARD` fails the test.
 pub fn seen(pool: &Arc<Pool>, text: &str) {
     let (waiter, wanted) = (pool.clone(), text.to_string());
@@ -716,10 +726,21 @@ pub fn spawn_job(
     name: &str,
     limit: Duration,
 ) -> Receiver<Option<Result<String, CallError>>> {
+    spawn_call(runtime, pool, name, limit, Class::Job)
+}
+
+/// As `spawn_job`, on a place of the class `class`.
+pub fn spawn_call(
+    runtime: &tokio::runtime::Runtime,
+    pool: &Arc<Pool>,
+    name: &str,
+    limit: Duration,
+    class: Class,
+) -> Receiver<Option<Result<String, CallError>>> {
     let (sender, receiver) = std::sync::mpsc::channel();
     let (pool, call) = (pool.clone(), job_call(pool, name, limit));
     runtime.spawn(async move {
-        let result = match pool.place(Class::Job).await {
+        let result = match pool.place(class).await {
             Some(place) => Some(place.run(call).await),
             None => None,
         };

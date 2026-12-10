@@ -9,7 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -63,8 +63,10 @@ fn full_wakers() -> &'static tokio::sync::Notify {
     FULL.get_or_init(tokio::sync::Notify::new)
 }
 
-/// The number of runtime threads that this process abandoned: a load or a stop that did not answer in its limit plus
-/// [`THREAD_GRACE`]. Each one keeps one core busy until the process ends (see [`RuntimeThread`]).
+/// The number of runtime threads that this process ever abandoned: a load or a stop that did not answer in its limit
+/// plus [`THREAD_GRACE`]. The count never goes down: a thread in a bounded native call that ends later by itself (and
+/// frees its runtimes) stays counted, and a thread in an endless native loop keeps one core busy until the process
+/// ends (see [`RuntimeThread`]). It does not say how many abandoned threads still run.
 #[must_use]
 pub fn abandoned_threads() -> usize {
     ABANDONED.load(Ordering::SeqCst)
@@ -565,7 +567,7 @@ impl RuntimeThread {
 
     /// The gate `name` of `__test.block(name)`: the JS that calls it waits until the test sends on the result.
     #[cfg(feature = "test-support")]
-    pub fn gate_for_tests(&self, name: &str) -> Sender<()> {
+    pub fn gate_for_tests(&self, name: &str) -> std::sync::mpsc::Sender<()> {
         let (open, gate) = std::sync::mpsc::channel();
         self.control.state().gates.insert(name.to_string(), gate);
         open

@@ -14,7 +14,7 @@ use ferrobase_data::{HookReply, HookSession};
 use ferrobase_js::{CallError, Class, Pool, PoolError, PoolSettings, TimeoutOf};
 use support::{
     CALL_MEMORY, MemoryTx, collect_events, far, guard_at, job_call, job_result, note, pool_schema, pool_with, seen, shared_settings,
-    spawn_job, tokio_runtime, wait_for, within_guard,
+    spawn_call, spawn_job, tokio_runtime, wait_for, wait_for_shared, within_guard,
 };
 
 /// One hour: the limit of a call that must not end by time.
@@ -248,27 +248,70 @@ fn after_runs_take_at_most_their_share_of_the_places() {
     wait_for(&pool, |counts| counts.shared_calls == 3 && counts.waiting_calls == 0);
 }
 
+/// The bundle of a pool whose load fails while the flag `flag` is set, with the job `panic`: it blocks the thread at the
+/// gate `g` and then panics.
+fn failing_load(flag: &str) -> String {
+    format!(
+        "if (__test.flag('{flag}')) throw new Error('the load fails while the flag is set')
+jobs.define('panic', () => {{ __test.block('g'); __test.panic() }})
+"
+    )
+}
+
+/// Ends the one shared thread of `pool` by a panic while the flag `flag` is set, so that the restart of its slot fails;
+/// waits until that restart ended with no caller that waits (the slot is empty and no helper runs).
+fn empty_the_slot(runtime: &tokio::runtime::Runtime, pool: &Arc<Pool>, flag: &str) {
+    let gate = pool.shared_gate_for_tests(0, "g");
+    let a = spawn_job(runtime, pool, "panic", HOUR);
+    seen(pool, "block:g");
+    pool.set_flag_for_tests(flag, true);
+    gate.send(()).unwrap();
+    assert_eq!(job_result(&a, "A"), Err(CallError::Recreated("panic")));
+    wait_for_shared(pool, |counts| counts.restart_attempts == 1 && counts.restart_helpers == 0);
+}
+
 #[test]
 fn a_slot_whose_restart_fails_is_empty_and_the_next_call_tries_again() {
     let runtime = tokio_runtime();
-    let pool = pool(
-        "if (__test.flag('h8-fail-load')) throw new Error('the load fails while the flag is set')
-jobs.define('panic', () => { __test.block('g'); __test.panic() })
-",
-        shared_settings(1, 2),
-    );
-    let gate = pool.shared_gate_for_tests(0, "g");
-    let a = spawn_job(&runtime, &pool, "panic", HOUR);
-    seen(&pool, "block:g");
-    pool.set_flag_for_tests("h8-fail-load", true);
-    gate.send(()).unwrap();
-    assert_eq!(job_result(&a, "A"), Err(CallError::Recreated("panic")));
+    let pool = pool(&failing_load("h8-fail-load"), shared_settings(1, 2));
+    pool.pace_restarts_for_tests();
+    empty_the_slot(&runtime, &pool, "h8-fail-load");
+    // B finds the slot empty and tries again; the load fails, and the helper waits one load limit while B waits.
     let b = spawn_job(&runtime, &pool, "ok", HOUR);
     wait_for(&pool, |counts| counts.waiting_calls == 1);
+    wait_for_shared(&pool, |counts| counts.restart_attempts == 2 && counts.paced_restarts == 1);
     pool.set_flag_for_tests("h8-fail-load", false);
-    let c = spawn_job(&runtime, &pool, "ok", HOUR);
+    // No other call comes: the helper itself tries again after the load limit.
+    pool.step_restarts_for_tests();
     assert_eq!(job_result(&b, "B"), Ok("\"ok\"".to_string()));
-    assert_eq!(job_result(&c, "C"), Ok("\"ok\"".to_string()));
+    assert_eq!(pool.counts().shared_recreations, 1);
+    assert_eq!(pool.shared_counts_for_tests().restart_attempts, 3);
+}
+
+#[test]
+fn a_load_that_always_fails_is_tried_once_for_each_load_limit_while_calls_wait() {
+    let events = collect_events();
+    let runtime = tokio_runtime();
+    let pool = pool(&failing_load("h8b-fail-load"), shared_settings(1, 2));
+    pool.pace_restarts_for_tests();
+    empty_the_slot(&runtime, &pool, "h8b-fail-load");
+    let waiting: Vec<_> = (0..3).map(|_| spawn_job(&runtime, &pool, "ok", HOUR)).collect();
+    wait_for(&pool, |counts| counts.waiting_calls == 3);
+    // The three callers start one load, not three.
+    wait_for_shared(&pool, |counts| counts.restart_attempts == 2 && counts.paced_restarts == 1);
+    for attempts in 3..=6 {
+        pool.step_restarts_for_tests();
+        wait_for_shared(&pool, move |counts| counts.restart_attempts == attempts && counts.paced_restarts == 1);
+    }
+    assert_eq!(pool.shared_counts_for_tests().restart_attempts, 6);
+    assert_eq!(events.named("runtime_start_failed").len(), 6, "one log event for each load, not for each call");
+    pool.set_flag_for_tests("h8b-fail-load", false);
+    pool.step_restarts_for_tests();
+    for (index, call) in waiting.iter().enumerate() {
+        assert_eq!(job_result(call, &format!("call {index}")), Ok("\"ok\"".to_string()));
+    }
+    assert_eq!(pool.counts().shared_recreations, 1);
+    assert_eq!(pool.shared_counts_for_tests().restart_attempts, 7);
 }
 
 #[test]
@@ -301,8 +344,13 @@ fn run_for_tests_of_an_unknown_job_is_an_error() {
 #[test]
 fn a_call_that_waits_is_cut_at_its_limit_and_frees_its_place() {
     let runtime = tokio_runtime();
+    // The limits of the calls end when the test says so; the deadline of the engine (one hour) never comes. So only
+    // the cut of the pool at the limit can end A, and A waits at its request when the limit ends.
     let pool = pool("", shared_settings(1, 1));
-    let a = spawn_job(&runtime, &pool, "wait-a", Duration::from_millis(30));
+    pool.hold_limits_for_tests();
+    let a = spawn_job(&runtime, &pool, "wait-a", HOUR);
+    seen(&pool, "wait:a");
+    pool.end_limits_for_tests();
     assert_eq!(job_result(&a, "A"), Err(CallError::Timeout(TimeoutOf::Call)));
     let b = spawn_job(&runtime, &pool, "ok", HOUR);
     assert_eq!(job_result(&b, "B"), Ok("\"ok\"".to_string()));
@@ -335,4 +383,153 @@ fn a_dropped_place_run_cuts_its_call() {
     wait_for(&pool, |counts| counts.shared_calls == 0);
     let b = spawn_job(&runtime, &pool, "ok", HOUR);
     assert_eq!(job_result(&b, "B"), Ok("\"ok\"".to_string()));
+}
+
+/// The job `panic` of the tests of a call put back at the head: it blocks the thread at the gate `g` and then panics.
+const PANIC_JOB: &str = "jobs.define('panic', () => { __test.block('g'); __test.panic() })\n";
+
+/// The receiver of the result of a call of `spawn_job` or `spawn_call`.
+type CallResult = std::sync::mpsc::Receiver<Option<Result<String, CallError>>>;
+
+/// Makes call A (`wait-a`, of `class`) a call that its thread ends before it starts: X blocks the one shared thread and
+/// then panics while A holds another place of the thread, and the caller of `waiting` waits for a place. The test holds
+/// A after the drop of its place (`hold_requeue_for_tests`). Returns the results of A and of the waiting call, after
+/// the new thread of the slot is in place and A is held.
+fn put_back_at_the_head(
+    runtime: &tokio::runtime::Runtime,
+    pool: &Arc<Pool>,
+    class: Class,
+    waiting: impl Fn() -> CallResult,
+) -> (CallResult, CallResult) {
+    pool.hold_requeue_for_tests(true);
+    let gate = pool.shared_gate_for_tests(0, "g");
+    let x = spawn_job(runtime, pool, "panic", HOUR);
+    seen(pool, "block:g");
+    let a = spawn_call(runtime, pool, "wait-a", HOUR, class);
+    wait_for(pool, |counts| counts.shared_calls == 2);
+    let w = waiting();
+    wait_for(pool, |counts| counts.waiting_calls == 1);
+    gate.send(()).unwrap();
+    assert_eq!(job_result(&x, "X"), Err(CallError::Recreated("panic")));
+    wait_for_shared(pool, |counts| counts.held_requeues == 1);
+    wait_for(pool, |counts| counts.shared_recreations == 1);
+    (a, w)
+}
+
+#[test]
+fn a_call_put_back_at_the_head_is_counted_before_its_place_is_freed() {
+    let runtime = tokio_runtime();
+    let pool = pool(PANIC_JOB, shared_settings(1, 2));
+    let (a, w) = put_back_at_the_head(&runtime, &pool, Class::Job, || spawn_job(&runtime, &pool, "wait-b", HOUR));
+    // The new thread has two free places, A is held after the drop of its place: W must not take a place before A.
+    wait_for(&pool, |counts| counts.shared_calls == 0 && counts.waiting_calls == 2);
+    assert_eq!(pool.calls_of_shared_for_tests(), vec![0]);
+    pool.hold_requeue_for_tests(false);
+    seen(&pool, "wait:a");
+    seen(&pool, "wait:b");
+    pool.open_for_tests("a");
+    pool.open_for_tests("b");
+    assert_eq!(job_result(&a, "A"), Ok("\"a\"".to_string()));
+    assert_eq!(job_result(&w, "W"), Ok("\"b\"".to_string()));
+}
+
+#[test]
+fn a_call_at_the_head_goes_first_only_in_its_class() {
+    let runtime = tokio_runtime();
+    let settings = PoolSettings { after_calls: 1, ..shared_settings(1, 3) };
+    let pool = pool(PANIC_JOB, settings);
+    // A is an `after` run at the head; W, an `after` run, waits for the one `after` place of the pool.
+    let (a, w) = put_back_at_the_head(&runtime, &pool, Class::After, || spawn_call(&runtime, &pool, "wait-b", HOUR, Class::After));
+    wait_for(&pool, |counts| counts.shared_calls == 0 && counts.waiting_calls == 2);
+    // A job is of another class: the `after` run at the head does not hold it back while places are free.
+    let job = spawn_job(&runtime, &pool, "wait-c", HOUR);
+    seen(&pool, "wait:c");
+    wait_for(&pool, |counts| counts.shared_calls == 1 && counts.waiting_calls == 2);
+    pool.hold_requeue_for_tests(false);
+    seen(&pool, "wait:a");
+    // A took the `after` place; W waits for it.
+    wait_for(&pool, |counts| counts.shared_calls == 2 && counts.waiting_calls == 1);
+    pool.open_for_tests("a");
+    pool.open_for_tests("c");
+    assert_eq!(job_result(&a, "A"), Ok("\"a\"".to_string()));
+    assert_eq!(job_result(&job, "the job"), Ok("\"c\"".to_string()));
+    pool.open_for_tests("b");
+    assert_eq!(job_result(&w, "W"), Ok("\"b\"".to_string()));
+}
+
+/// Jobs of the test of the ends of a call: `never-wait` awaits a gate that the test never opens; `throw` throws;
+/// `never` awaits a promise that nothing resolves.
+const ENDS: &str = "jobs.define('never-wait', async () => { await __test.wait('never'); return 1 })
+jobs.define('throw', () => { throw new Error('x') })
+jobs.define('never', () => new Promise(() => {}))
+";
+
+/// Runs the call `name` of `class` on `runtime`; `outer`, when given, drops the future of the caller after that time
+/// (in `place` or in `run`).
+fn churn(
+    runtime: &tokio::runtime::Runtime,
+    pool: &Arc<Pool>,
+    name: &str,
+    limit: Duration,
+    class: Class,
+    outer: Option<Duration>,
+) -> tokio::task::JoinHandle<()> {
+    let (pool, call) = (pool.clone(), job_call(pool, name, limit));
+    runtime.spawn(async move {
+        let work = async move {
+            if let Some(place) = pool.place(class).await {
+                let _ = place.run(call).await;
+            }
+        };
+        match outer {
+            Some(outer) => {
+                let _ = tokio::time::timeout(outer, work).await;
+            }
+            None => work.await,
+        }
+    })
+}
+
+#[test]
+fn each_end_of_a_call_frees_its_place_and_its_runtime() {
+    let runtime = tokio_runtime();
+    let pool = pool(ENDS, PoolSettings { after_calls: 2, ..shared_settings(1, 4) });
+    let mut handles = Vec::new();
+    for round in 0..150 {
+        let class = if round % 2 == 0 { Class::After } else { Class::Job };
+        // Ended by its own limit; dropped by the caller (in `place` or in `run`).
+        handles.push(churn(&runtime, &pool, "never-wait", Duration::from_millis(5), class, None));
+        handles.push(churn(&runtime, &pool, "never-wait", HOUR, class, Some(Duration::from_millis(3))));
+        // A caller that panics while its call waits.
+        let (panicking, call) = (pool.clone(), job_call(&pool, "never-wait", HOUR));
+        handles.push(runtime.spawn(async move {
+            if let Some(place) = panicking.place(class).await {
+                let run = place.run(call);
+                let mut run = std::pin::pin!(run);
+                let _ = tokio::time::timeout(Duration::from_millis(2), &mut run).await;
+                panic!("the caller panics while its call waits");
+            }
+        }));
+        // A task that is aborted.
+        let aborted = churn(&runtime, &pool, "never-wait", HOUR, class, None);
+        for name in ["ok", "throw", "never"] {
+            handles.push(churn(&runtime, &pool, name, HOUR, class, None));
+        }
+        aborted.abort();
+    }
+    for handle in handles {
+        let _ = runtime.block_on(handle);
+    }
+    wait_for(&pool, |counts| counts.shared_calls == 0 && counts.waiting_calls == 0);
+    // Each runtime of the engine is free: four calls wait at their gate, and a fifth waits in the pool.
+    let made = pool.requests_for_tests().iter().filter(|text| *text == "wait:never").count();
+    let holders: Vec<_> = (0..4).map(|_| churn(&runtime, &pool, "never-wait", HOUR, Class::Job, None)).collect();
+    pool.wait_for_requests_for_tests("wait:never", made + 4);
+    let fifth = churn(&runtime, &pool, "never-wait", HOUR, Class::Job, None);
+    wait_for(&pool, |counts| counts.shared_calls == 4 && counts.waiting_calls == 1);
+    for holder in holders {
+        holder.abort();
+    }
+    fifth.abort();
+    wait_for(&pool, |counts| counts.shared_calls == 0 && counts.waiting_calls == 0);
 }

@@ -44,6 +44,8 @@ pub use runtime::{
     LOG_BUDGET_BYTES, MAX_KEPT_RUNTIMES, MAX_LOG_TEXT_BYTES, RuntimeSettings, RuntimeThread, THREAD_GRACE, abandoned_threads,
     kept_runtimes, kept_runtimes_full,
 };
+#[cfg(feature = "test-support")]
+pub use shared::SharedTestCounts;
 pub use shared::{CallError, Class, Place, TopCall};
 pub use table::{
     Bundle, MAX_ADDRESS_BYTES, MAX_JOB_ATTEMPTS, MAX_JOB_NAME_BYTES, MAX_OPERATION_BYTES, MAX_POSITION_BYTES, MAX_REGISTRATIONS,
