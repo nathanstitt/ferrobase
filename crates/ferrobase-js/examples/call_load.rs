@@ -1,0 +1,225 @@
+//! The cost of a runtime for each call on a shared thread (docs/specs/2026-12-06-js-runtime-3-design.md, section 21,
+//! risk 10; Task 12C, Step 5). Not a test: it measures, and no test asserts its numbers.
+//!
+//! `call_load <module file> <count>` starts a shared runtime thread on the module (one place, 16 MiB for a call, a turn
+//! limit of 1 h) and runs `count` calls of the first job of the bundle, one after the other, with no idle runtime and
+//! then with one. A bundle with no job gets `jobs.define('call-load', () => {})`. Each bundle also gets one job that
+//! waits at `__test.wait` (feature `test-support`), for the memory of a call that waits. It prints one line `RESULT`
+//! with: the load average of the machine at the start and at the end; the median and the 99th percentile of the
+//! microseconds from `begin` to `Ended` (no idle runtime, one idle runtime); the `malloc_size` of one loaded call
+//! runtime that waits; and the resident memory of the process with 0, 128 and 512 calls that wait.
+//!
+//! Run it in a release build: `cargo run --release -p ferrobase-js --features test-support --example call_load --
+//! <dir>/server/index.js 10000`.
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+
+use ferrobase_data::{Origin, SystemTimer};
+use ferrobase_js::{Bundle, CallEnd, CallEvent, CallStart, CallTarget, RegistrationKind, RuntimeKind, RuntimeSettings, RuntimeThread};
+
+/// The memory limit of the runtime of one call: 16 MiB.
+const CALL_MEMORY: usize = 16 * 1024 * 1024;
+
+/// The job that waits, which the example adds to each bundle.
+const WAIT_JOB: &str = "\nimport { jobs as __callLoadJobs } from 'ferrobase:server'\n__callLoadJobs.define('call-load-wait', async () => { await __test.wait('w') })\n";
+
+/// The job that the example adds to a bundle with no job.
+const EMPTY_JOB: &str = "__callLoadJobs.define('call-load', () => {})\n";
+
+fn main() {
+    let arguments: Vec<String> = std::env::args().collect();
+    let (Some(path), Some(count)) = (arguments.get(1), arguments.get(2).and_then(|count| count.parse::<usize>().ok())) else {
+        eprintln!("usage: call_load <module file> <count>");
+        std::process::exit(2);
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("cannot read {path}: {error}");
+            std::process::exit(2);
+        }
+    };
+    let load_start = load_average();
+    let mut code = format!("{text}{WAIT_JOB}");
+    let (probe, raw) = start(&code, kind(1, 0));
+    drop(probe);
+    let mut jobs = raw.iter().enumerate().filter(|(_, registration)| registration.kind == RegistrationKind::Job).map(|(index, _)| index);
+    let first = jobs.next();
+    let wait_index = raw.iter().position(|registration| registration.job.as_deref() == Some("call-load-wait"));
+    let (job, wait) = match (first, wait_index) {
+        (Some(job), Some(wait)) if job != wait => (job, wait),
+        _ => {
+            code.push_str(EMPTY_JOB);
+            let (probe, raw) = start(&code, kind(1, 0));
+            drop(probe);
+            let index = |name: &str| raw.iter().position(|registration| registration.job.as_deref() == Some(name));
+            match (index("call-load"), index("call-load-wait")) {
+                (Some(job), Some(wait)) => (job, wait),
+                _ => {
+                    eprintln!("the added jobs are not in the table");
+                    std::process::exit(1);
+                }
+            }
+        }
+    };
+    let mut next_id = 1;
+    // The memory first: after the timings the allocator of the process keeps memory that it does not give back.
+    let (rss_0, rss_128, rss_512) = memory_of_waiting(&code, wait, &mut next_id);
+    let malloc = memory_of_one(&code, wait, &mut next_id);
+    let (median_0, p99_0) = timings(&code, kind(1, 0), job, count, &mut next_id);
+    let (median_1, p99_1) = timings(&code, kind(1, 1), job, count, &mut next_id);
+    let load_end = load_average();
+    println!(
+        "RESULT bytes={} load_start={load_start} load_end={load_end} median_0={median_0} p99_0={p99_0} median_1={median_1} \
+         p99_1={p99_1} malloc={malloc} rss_0={rss_0} rss_128={rss_128} rss_512={rss_512}",
+        text.len()
+    );
+}
+
+fn kind(calls: usize, idle_runtimes: usize) -> RuntimeKind {
+    RuntimeKind::Shared { calls, call_memory_bytes: CALL_MEMORY, turn_limit: Duration::from_secs(3600), idle_runtimes }
+}
+
+fn start(code: &str, kind: RuntimeKind) -> (RuntimeThread, Vec<ferrobase_js::RawRegistration>) {
+    let bundle = Bundle { code: code.to_string(), map: None, build_id: "call-load".to_string() };
+    let settings = RuntimeSettings { memory_bytes: CALL_MEMORY, ..RuntimeSettings::default() };
+    match RuntimeThread::start_kind(&bundle, &settings, kind, Arc::new(SystemTimer)) {
+        Ok(started) => started,
+        Err(error) => {
+            eprintln!("the runtime thread did not start: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Begins the call `id` of the job `index` and gives the receiver of its events.
+fn begin(thread: &RuntimeThread, id: u64, index: usize) -> Receiver<CallEvent> {
+    let (events, receiver) = channel();
+    let call = CallStart {
+        id,
+        parent: None,
+        target: CallTarget::Job { index },
+        input: "{\"payload\":null,\"job\":{\"id\":\"load\",\"name\":\"load\",\"attempt\":1}}".to_string(),
+        origin: Origin { request_id: "call-load".to_string(), caller: None, depth: 0 },
+        deadline: Instant::now() + Duration::from_secs(3600),
+        events,
+    };
+    if thread.begin(call).is_err() {
+        eprintln!("the runtime thread ended");
+        std::process::exit(1);
+    }
+    receiver
+}
+
+/// The next event of a call; the measurement stops when none comes in 60 s.
+fn next(receiver: &Receiver<CallEvent>) -> CallEvent {
+    match receiver.recv_timeout(Duration::from_secs(60)) {
+        Ok(event) => event,
+        Err(error) => {
+            eprintln!("no event of a call came: {error}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// The median and the 99th percentile, in microseconds, of `count` calls of the job `index`, one after the other.
+fn timings(code: &str, kind: RuntimeKind, index: usize, count: usize, next_id: &mut u64) -> (u128, u128) {
+    let (thread, _) = start(code, kind);
+    let mut times = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = *next_id;
+        *next_id += 1;
+        let started = Instant::now();
+        let events = begin(&thread, id, index);
+        loop {
+            match next(&events) {
+                CallEvent::Ended(CallEnd::Done { .. }) => break,
+                CallEvent::Ended(end) => {
+                    eprintln!("a call ended with {end:?}");
+                    std::process::exit(1);
+                }
+                CallEvent::Started | CallEvent::Request { .. } => {}
+            }
+        }
+        times.push(started.elapsed().as_micros());
+    }
+    times.sort_unstable();
+    // The place of a percentile, rounded to the nearest.
+    let at = |percent: usize| -> u128 {
+        let place = (times.len().saturating_sub(1) * percent + 50) / 100;
+        times.get(place).copied().unwrap_or(0)
+    };
+    (at(50), at(99))
+}
+
+/// Starts `count` calls of the waiting job on `thread` and waits until each one waits at its request.
+fn wait_calls(thread: &RuntimeThread, index: usize, count: usize, next_id: &mut u64) -> Vec<(u64, u64, Receiver<CallEvent>)> {
+    let mut waiting = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = *next_id;
+        *next_id += 1;
+        let events = begin(thread, id, index);
+        let request = loop {
+            match next(&events) {
+                CallEvent::Started => {}
+                CallEvent::Request { request, .. } => break request,
+                CallEvent::Ended(end) => {
+                    eprintln!("a waiting call ended with {end:?}");
+                    std::process::exit(1);
+                }
+            }
+        };
+        waiting.push((id, request, events));
+    }
+    waiting
+}
+
+/// The `malloc_size` of one call runtime that waits.
+fn memory_of_one(code: &str, wait: usize, next_id: &mut u64) -> i64 {
+    let (thread, _) = start(code, kind(1, 0));
+    let waiting = wait_calls(&thread, wait, 1, next_id);
+    let size = waiting.first().and_then(|(id, _, _)| thread.call_memory_for_tests(*id)).unwrap_or(-1);
+    release(&thread, waiting);
+    size
+}
+
+/// The resident memory of the process, in KiB, with 0, 128 and 512 calls that wait.
+fn memory_of_waiting(code: &str, wait: usize, next_id: &mut u64) -> (u64, u64, u64) {
+    let (thread, _) = start(code, kind(512, 0));
+    let none = resident();
+    let first = wait_calls(&thread, wait, 128, next_id);
+    let at_128 = resident();
+    let rest = wait_calls(&thread, wait, 384, next_id);
+    let at_512 = resident();
+    release(&thread, first);
+    release(&thread, rest);
+    (none, at_128, at_512)
+}
+
+/// Answers each waiting call and waits for its end.
+fn release(thread: &RuntimeThread, waiting: Vec<(u64, u64, Receiver<CallEvent>)>) {
+    for (id, request, events) in waiting {
+        let _ = thread.answer(id, request, "null".to_string());
+        while !matches!(next(&events), CallEvent::Ended(_)) {}
+    }
+}
+
+/// The resident memory of this process, in KiB, from `ps`.
+fn resident() -> u64 {
+    let output = Command::new("ps").args(["-o", "rss=", "-p", &std::process::id().to_string()]).output();
+    output.ok().and_then(|output| String::from_utf8_lossy(&output.stdout).trim().parse().ok()).unwrap_or(0)
+}
+
+/// The load average of the last minute: `/proc/loadavg` on Linux, `sysctl vm.loadavg` on macOS.
+fn load_average() -> String {
+    if let Ok(text) = std::fs::read_to_string("/proc/loadavg") {
+        return text.split_whitespace().next().unwrap_or("?").to_string();
+    }
+    let output = Command::new("sysctl").args(["-n", "vm.loadavg"]).output();
+    output
+        .ok()
+        .and_then(|output| String::from_utf8_lossy(&output.stdout).split_whitespace().nth(1).map(str::to_string))
+        .unwrap_or_else(|| "?".to_string())
+}

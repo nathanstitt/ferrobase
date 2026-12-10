@@ -144,6 +144,9 @@ pub(crate) enum Message {
     /// Calls a host function that panics, from JS.
     #[cfg(feature = "test-support")]
     PanicInHost { reply: std::sync::mpsc::Sender<Result<String, String>> },
+    /// Replies with the `malloc_size` of the runtime of the call `call`; `None` when the call has no runtime.
+    #[cfg(feature = "test-support")]
+    CallMemory { call: u64, reply: std::sync::mpsc::Sender<Option<i64>> },
 }
 
 /// What a runtime thread does at its start.
@@ -541,6 +544,17 @@ impl RuntimeThread {
         let (reply, answer) = std::sync::mpsc::channel();
         self.message(Message::PanicInHost { reply }).map_err(|gone| gone.to_string())?;
         answer.recv_timeout(THREAD_GRACE).map_err(|error| format!("the runtime thread did not answer: {error}"))?
+    }
+
+    /// The `malloc_size` of the runtime of the call `call` (on a write thread: of the write runtime), for the
+    /// measurement of `examples/call_load.rs`. `None` when the call has no runtime, or the thread does not answer in
+    /// [`THREAD_GRACE`].
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn call_memory_for_tests(&self, call: u64) -> Option<i64> {
+        let (reply, answer) = std::sync::mpsc::channel();
+        self.message(Message::CallMemory { call, reply }).ok()?;
+        answer.recv_timeout(THREAD_GRACE).ok().flatten()
     }
 
     /// A channel that disconnects when the thread returns; `None` after the first call.

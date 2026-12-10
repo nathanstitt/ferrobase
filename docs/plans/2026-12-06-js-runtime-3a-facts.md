@@ -758,11 +758,13 @@ Not measured: a total cap by a shared allocator (`AsyncRuntime::new_with_alloc`)
 
 | Fill | Plain runtime, no module, macOS | Plain runtime, no module, Linux | Call of the engine (`ferrobase:server` loaded), macOS | Call of the engine, Linux | Facts test (module loaded, no engine), macOS | Facts test, Linux |
 |---|---|---|---|---|---|---|
-| strings of 64 KiB | not caught | not caught | caught `null` | not caught | not caught | LINUX_64K |
-| small objects `a.push({ i: a.length })` | not caught | **caught `null`** | caught `null` | **caught `null`** | caught `null` | LINUX_OBJ |
-| small strings | – | – | caught `null` | not caught | caught `null` | LINUX_STR |
-| strings of 1 KiB | – | – | caught `null` | not caught | not caught | LINUX_1K |
-| one growing array | – | – | not caught | not caught | not caught | LINUX_ARR |
+| strings of 64 KiB | not caught | not caught | caught `null` | not caught | not caught | not caught |
+| small objects `a.push({ i: a.length })` | not caught | **caught `null`** | caught `null` | **caught `null`** | caught `null` | **caught `null`** |
+| small strings | – | – | caught `null` | not caught | caught `null` | not caught |
+| strings of 1 KiB | – | – | caught `null` | not caught | not caught | not caught |
+| one growing array | – | – | not caught | not caught | not caught | not caught |
+
+(The Linux column of the facts test: brokkr, Debian 13, a debug build, 2026-12-10. The test passes in a release build too; its lines were not read there.)
 
 "Not caught" is always the `InternalError` form; no fill gave a caught `InternalError` or another value. The smallest program on Linux: `rquickjs::Runtime` with `set_memory_limit(16 MiB)`, `Context::full`, `let r = 'not caught'; try { const a = []; for (;;) a.push({ i: a.length }) } catch (e) { r = 'caught ' + String(e) } r` gives `caught null`.
 
@@ -801,3 +803,55 @@ The abort of J17 has its tests (section 12, the drop order). J2, J5, J11, J12, J
 | J15, J16, J17 | The guard of section 13.6 at each drop of a runtime (Task 12B) |
 | Section 13.5 | An out-of-memory error ends one call on a shared thread; no recreation there (spec 7.4, Q12) |
 | Section 13.3, the GC | No shared heap for calls. The cost of a call with a real bundle is still not measured (Task 12C, step 5) |
+
+## 14. The cost of a runtime for a call, with the engine (Task 12C, 2026-12-10)
+
+`crates/ferrobase-js/examples/call_load.rs`, release build, 20 runs for each bundle and each system; each number is the
+median of the 20 runs with the lowest and the highest. One run: a shared `RuntimeThread` with one place, 16 MiB for a
+call and a turn limit of 1 h runs 10,000 calls of a job one after the other, first with no idle runtime and then with
+one; the time is from `begin` to `Ended`. `malloc_size` is that of one loaded call runtime that waits at a request.
+The resident memory (from `ps`) is that of the process with 0, 128 and 512 calls that wait (a thread of 512 places),
+measured before the timings in the same process. The example adds to each bundle one job that waits at `__test.wait`,
+and `jobs.define('call-load', () => {})` to a bundle with no job (each of the three).
+
+**The machines.** macOS: Apple M4 Pro (Mac16,7), 14 cores; the load average of the last minute during the runs was
+very high (median 70 to 102, from 9 to 250): other work ran on the machine, so the macOS times are noisy, mostly the
+99th percentiles. Linux (the production system): brokkr, Debian 13, kernel 6.12, x86_64 Xeon E5-2680 v4, 24 cores; load
+median 8 to 17 (from 1.5 to 121).
+
+**The bundles.** No real app bundle exists yet: the example app has no server code until Task 14 and plan 2, Task 8.
+- "Example": `ferrobase build --app example`: `server/index.js` is 0 bytes (only the module `ferrobase:server`
+  loads).
+- "Npm": the server code of `crates/ferrobase-build/tests/fixture-server-pure` (a `before` hook that imports a pure
+  ESM module and a pure CommonJS module), built in a copy of the example app: 1,581 bytes.
+- "Made": a made module of 169,970 bytes (1,500 small functions in a table, in the form of the big module of section
+  13.3, which had 153,005 bytes).
+
+| Number | Example, macOS | Example, Linux | Npm, macOS | Npm, Linux | Made, macOS | Made, Linux |
+|---|---|---|---|---|---|---|
+| A call with a new runtime, median, µs | 623 (542–1,305) | 1,964 (1,942–2,046) | 1,453 (748–1,519) | 2,162 (2,140–2,213) | 6,468 (5,870–13,100) | 18,112 (17,750–18,556) |
+| A call with a new runtime, 99th percentile, µs | 5,463 (2,449–46,423) | 2,506 (2,129–5,396) | 29,720 (10,111–87,789) | 2,817 (2,223–5,686) | 34,474 (6,391–145,389) | 23,034 (19,065–26,701) |
+| A call on the idle runtime, median, µs | 18 (13–29) | 66 (56–72) | 24 (13–27) | 68 (62–75) | 43 (39–86) | 139 (125–143) |
+| A call on the idle runtime, 99th percentile, µs | 216 (25–787) | 94 (77–209) | 239 (29–1,430) | 88 (75–125) | 64 (50–1,549) | 182 (141–291) |
+| `malloc_size` of a loaded call runtime, bytes (limit 16,777,216) | 215,680 (1.3 %) | 228,504 (1.4 %) | 224,664 (1.3 %) | 238,384 (1.4 %) | 1,330,840 (7.9 %) | 1,417,060 (8.4 %) |
+| Resident memory, 0 calls waiting, KiB | 4,368 | 4,944 | 4,464 | 5,004 | 8,280 | 7,744 |
+| Resident memory, 128 calls waiting, KiB | 44,384 | 43,144 | 45,552 | 44,348 | 202,072 | 196,064 |
+| Resident memory, 512 calls waiting, KiB | 164,336 | 158,518 | 168,888 | 163,184 | 786,808 | 764,860 |
+| Resident memory of one waiting call (512 less 0, divided by 512), KiB | 312 | 300 | 321 | 309 | 1,521 | 1,479 |
+
+The memory numbers vary little (the lowest and the highest are within 1 % of the median, except one npm run on macOS
+that read 25,792 KiB at 512: a reading of `ps` while the system compressed memory). The made module agrees with
+sections 13.3 and 13.4: set-up 4,748 µs (macOS) and 19,276 µs (Linux) there, 6,468 and 18,112 µs here; one waiting call
+1,546 and 1,516 KiB there, 1,521 and 1,479 KiB here. The small module of section 13.3 (335 bytes) took 388 and 1,484 µs;
+the example and npm bundles here take 0.6 to 2.2 ms, because the engine's load also has the real natives, the
+registration table and the table check of each call.
+
+What the numbers say for the defaults (the owner decides):
+- **The idle runtime.** With one idle runtime a clean call costs 18 to 139 µs in place of 0.6 to 18 ms: 30 to 130 times
+  less. Its cost is the module state that the next call sees (spec 7.3) and the memory of one runtime for each idle one.
+- **The places of a thread.** A loaded call runtime uses 0.2 MiB (the small bundles) to 1.4 MiB (the made module) of
+  its 16 MiB, so the 16 MiB limit is far above the need of a call that only loads. 128 places of 16 MiB (2 GiB) hold
+  in practice 39 to 190 MiB of resident memory when 128 calls wait; the 2 GiB is the case in which each call fills
+  its heap.
+- **The limit.** A real app bundle is not measured: plan 2, Task 8 runs the example again with the example app's
+  server code and adds its numbers here.

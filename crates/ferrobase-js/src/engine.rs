@@ -596,6 +596,15 @@ impl Engine {
                 Flow::Go
             }
             #[cfg(feature = "test-support")]
+            Message::CallMemory { call, reply } => {
+                let size = match self.unit_of(call) {
+                    Some(unit) => Some(unit.runtime.memory_usage().await.malloc_size),
+                    None => None,
+                };
+                let _ = reply.send(size);
+                Flow::Go
+            }
+            #[cfg(feature = "test-support")]
             Message::PanicInHost { reply } => {
                 let answer = match &self.write {
                     Some(unit) => unit.panic_in_host().await,

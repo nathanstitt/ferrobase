@@ -37,5 +37,12 @@ name = "pool_model"
 path = "examples/pool_model/main.rs"
 test = true
 
+# The cost of a runtime for each call on a shared thread (spec 21, risk 10). It measures; no test asserts it. It uses
+# the test functions of a runtime thread, so it needs the feature `test-support`.
+[[example]]
+name = "call_load"
+path = "examples/call_load.rs"
+required-features = ["test-support"]
+
 [lints]
 workspace = true
