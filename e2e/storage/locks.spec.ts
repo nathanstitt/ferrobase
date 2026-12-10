@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync } from 'node:fs'
-import { type Browser, type BrowserContext, expect, type Page, test } from '@playwright/test'
+import { type BrowserContext, type BrowserServer, expect, type Page, test } from '@playwright/test'
 import { type StoragePage, startStoragePage } from './serve'
 
 // Spike S3 of the sync 2c plan (docs/plans/2026-12-07-sync-2c-offline.md, Task 3): the facts of Web Locks and
@@ -256,14 +256,21 @@ test.describe('with the back/forward cache of Chromium on', () => {
     // off in its embedder (the reason BackForwardCacheDisabledForDelegate).
     test.skip(({ browserName }) => browserName !== 'chromium', 'only Chromium has a switch of Playwright that turns its back/forward cache off')
 
-    let browser: Browser
+    // The browser is ended with `kill()`, not with `browser.close()`. The full Chromium on macOS does a long teardown at
+    // a graceful close (also with one plain page and no lock); when it passes 10 s, its "Teardown watchdog" records a
+    // crash dump and ends the process with exit code 2. Under load that took up to 30 s, the whole test budget. No test
+    // here reads the browser's own shutdown, and its profile is a temporary directory, which `kill()` also deletes.
+    let launched: BrowserServer
     let context: BrowserContext
     test.beforeEach(async ({ playwright }) => {
-        browser = await playwright.chromium.launch({ channel: 'chromium', ignoreDefaultArgs: ['--disable-back-forward-cache'] })
+        launched = await playwright.chromium.launchServer({ channel: 'chromium', ignoreDefaultArgs: ['--disable-back-forward-cache'] })
+        const browser = await playwright.chromium.connect(launched.wsEndpoint())
         context = await browser.newContext()
     })
     test.afterEach(async () => {
-        await browser.close()
+        // The context closes its pages (each releases its locks), then the process ends.
+        await context.close()
+        await launched.kill()
     })
 
     /** The reasons that Chromium gives to the DevTools protocol when it does not restore `page` from the cache. */
