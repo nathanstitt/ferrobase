@@ -582,6 +582,12 @@ fn a_writer_that_dies_stops_the_server_with_a_failure_status() {
     std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut log).unwrap();
     assert!(!status.success(), "a dead writer ends serve with a failure status: {status:?}\n{log}");
     assert!(log.contains("writer_died"), "{log}");
+    // W5 (Task 1 review, item 5): the dead writer could not remove the mark of an open database, so the next start
+    // gives the database a new id, and each client takes new snapshots.
+    assert!(open_mark(data.path()), "the row `open` stays after a dead writer");
+    let before = database_id(data.path());
+    stop_with_sigterm(start_app(app.path(), data.path()));
+    assert_ne!(database_id(data.path()), before, "the next start gives the database a new id");
 }
 
 /// Whether `_meta` has the row `open`: the mark of a database that is open, or that did not close in order.
