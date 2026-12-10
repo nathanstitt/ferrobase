@@ -318,7 +318,7 @@ fn run(path: Path, kind: Kind, target: Target) -> Result<Observed, String> {
             let session: Box<dyn HookSession> = Scripted::with_seen(table(false), vec![keeps(), never_ends()], &seen);
             let tx = fx.db.transaction(origin(), session).map_err(|e| e.to_string())?;
             let answer = tx.request(TxRequest::Write { authority: Authority::User(bob), ops: vec![op] });
-            let TxReply::Committed(_) = tx.request(TxRequest::Commit) else { return Err("the transaction commits".into()) };
+            let TxReply::Committed(_) = tx.request(TxRequest::Commit { key: None }) else { return Err("the transaction commits".into()) };
             match answer {
                 TxReply::Failed(e) => (of_db_error(&e, target), None),
                 other => return Err(format!("{path:?} {kind:?} {target:?}: the write passed: {other:?}")),
@@ -403,7 +403,7 @@ fn a_row_that_the_user_can_read_and_may_write_is_written() {
         else {
             panic!("{kind:?}: the write passes in a transaction")
         };
-        let TxReply::Committed(_) = tx.request(TxRequest::Commit) else { panic!("the transaction commits") };
+        let TxReply::Committed(_) = tx.request(TxRequest::Commit { key: None }) else { panic!("the transaction commits") };
         assert_eq!(seen.count(), 2, "{kind:?}: the guard and the before hook ran");
     }
 }

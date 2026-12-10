@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use ferrobase_data::{Origin, WriteClaim};
 
 use crate::pool::{Shared, same_table};
-use crate::primitives::{CallScope, Outside, is_primitive, serve_outside};
+use crate::primitives::{CallScope, JobRun, Outside, is_primitive, serve_outside};
 use crate::{
     CallEnd, CallEvent, CallStart, CallTarget, EventSink, LoadError, RawRegistration, RuntimeKind, RuntimeSettings, RuntimeThread,
     TimeoutOf,
@@ -51,6 +51,9 @@ pub struct TopCall {
     /// The limit of the call, from its first attempt (when it first has a place). It covers each later attempt of the
     /// call and each wait for a new place when a thread ended before it started the call.
     pub limit: Duration,
+    /// The id of the job (`_jobs.id`) of a job run: each write of the run has a key from it and its order number in the
+    /// attempt (plan 2, Task 2B). `None` for a call that is not a job run.
+    pub job: Option<String>,
 }
 
 /// Why a top-level call failed.
@@ -849,6 +852,9 @@ impl Place {
         // The writer scope of this call (spec 8.6): its own, not its thread's. Its drop at the end of the attempt drops
         // an open transaction, which the writer then rolls back.
         let mut scope = CallScope::Outside;
+        // The writes of a job run count from 0 in each attempt (plan 2, Task 2B): an attempt whose thread ended before
+        // the call started made no write.
+        let job = call.job.clone().map(JobRun::new);
         loop {
             tokio::select! {
                 event = events.recv() => match event {
@@ -867,7 +873,7 @@ impl Place {
                         // read). A record write that the writer has begun is the exception: no write commits after the
                         // end of its call (spec 8.9), so the end waits for its answer; the hook limits bound the wait.
                         let claim = WriteClaim::new();
-                        let primitive = self.primitive(&mut scope, call, deadline, &text, claim.clone());
+                        let primitive = self.primitive(&mut scope, call, deadline, &text, (claim.clone(), job.clone()));
                         let mut primitive = std::pin::pin!(primitive);
                         let answer = tokio::select! {
                             answer = primitive.as_mut() => answer,
@@ -942,8 +948,16 @@ impl Place {
         }
     }
 
-    /// Serves one request of the database primitive of `call`, which ends at `ends` on the clock of the pool's timer.
-    async fn primitive(&self, scope: &mut CallScope, call: &TopCall, ends: Instant, text: &str, claim: Arc<WriteClaim>) -> String {
+    /// Serves one request of the database primitive of `call`, which ends at `ends` on the clock of the pool's timer,
+    /// with the claim of the request and the job run of the attempt.
+    async fn primitive(
+        &self,
+        scope: &mut CallScope,
+        call: &TopCall,
+        ends: Instant,
+        text: &str,
+        (claim, job): (Arc<WriteClaim>, Option<JobRun>),
+    ) -> String {
         let Some(pool) = self.shared.pool.get().and_then(Weak::upgrade) else {
             return crate::primitives::error_text(&ferrobase_data::DbError {
                 code: "unavailable_here",
@@ -956,7 +970,7 @@ impl Place {
             Ok(database) => database,
             Err(answer) => return answer,
         };
-        let outside = Outside { database, pool, origin: call.origin.clone(), ends, claim };
+        let outside = Outside { database, pool, origin: call.origin.clone(), ends, claim, job };
         let answer = serve_outside(scope, &outside, text).await;
         // This `Arc` of the pool can be the last one, and this future can run on the runtime of the watchdog's thread
         // (an `after` run): the drop of the pool joins the threads of the pool, so it goes to a helper thread.

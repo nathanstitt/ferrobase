@@ -107,11 +107,19 @@ declare module 'ferrobase:server' {
         get<A extends Address>(collection: A, id: string): Promise<Rec<A> | null>
         find<A extends Address>(collection: A, query?: { readonly where?: Where<NoInfer<A>>; readonly orderBy?: OrderBy<NoInfer<A>>; readonly limit?: number }): Promise<Rec<A>[]>
     }
+    /**
+     * The options of a write. `key` is the own write key of a write of a job run (spec section 11.4): 16 to 64
+     * characters of `[A-Za-z0-9_-]`. Give it to a write whose place or values depend on the time or on chance; such a
+     * write takes no order number. Outside a job run, and on a write inside a transaction, it is a `TypeError`.
+     */
+    export interface WriteOptions {
+        readonly key?: string
+    }
     export interface UserDb extends ReadDb {
-        create<A extends Address>(collection: A, record: New<NoInfer<A>>): Promise<Rec<A>>
-        update<A extends Address>(collection: A, id: string, set: Partial<New<NoInfer<A>>>): Promise<Rec<A>>
-        delete<A extends Address>(collection: A, id: string): Promise<void>
-        batch(operations: readonly BatchOperation[]): Promise<void>
+        create<A extends Address>(collection: A, record: New<NoInfer<A>>, options?: WriteOptions): Promise<Rec<A>>
+        update<A extends Address>(collection: A, id: string, set: Partial<New<NoInfer<A>>>, options?: WriteOptions): Promise<Rec<A>>
+        delete<A extends Address>(collection: A, id: string, options?: WriteOptions): Promise<void>
+        batch(operations: readonly BatchOperation[], options?: WriteOptions): Promise<void>
     }
     export interface Tx extends UserDb {
         /** The same API with the rules of `user` on every read and write. It has no `sql`. */
@@ -119,7 +127,8 @@ declare module 'ferrobase:server' {
         sql<R = Record<string, unknown>>(text: TemplateStringsArray, ...values: SqlValue[]): Promise<R[]>
     }
     export interface Db extends Tx {
-        transaction<T>(run: (tx: Tx) => Promise<T>): Promise<T>
+        /** In a job run the transaction is one write: `options.key` is its own key (`WriteOptions`). */
+        transaction<T>(run: (tx: Tx) => Promise<T>, options?: WriteOptions): Promise<T>
     }
 
     // The contexts of the hooks (spec section 9), one for each kind and operation.

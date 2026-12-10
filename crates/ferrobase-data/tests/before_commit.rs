@@ -482,11 +482,11 @@ fn a_refusal_at_the_commit_of_an_explicit_transaction_rolls_it_back() {
         let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![hook]);
         let tx = fx.db.transaction(origin(&format!("tx-{case}")), session).unwrap();
         assert!(matches!(tx.request(full_write(vec![line("l1", "e1", 1), delete("lines", "l0")])), TxReply::Written(_)));
-        let error = failed(tx.request(TxRequest::Commit));
+        let error = failed(tx.request(TxRequest::Commit { key: None }));
         assert_eq!(error.code, code, "{case}: {error:?}");
         assert_eq!(seen.count(), 1, "{case}");
         assert_eq!(state(&fx), start, "{case}");
-        let after = failed(tx.request(TxRequest::Commit));
+        let after = failed(tx.request(TxRequest::Commit { key: None }));
         assert_eq!(after.code, "transaction_closed", "{case}");
         assert_eq!(after.reason.as_deref(), Some(code), "{case}");
     }
@@ -755,7 +755,7 @@ fn a_before_commit_hook_runs_one_time_at_the_commit_of_an_explicit_transaction()
     assert!(matches!(tx.request(full_write(vec![line("l1", "e1", 1)])), TxReply::Written(_)));
     assert!(matches!(tx.request(full_write(vec![line("l2", "e1", 2)])), TxReply::Written(_)));
     assert_eq!(seen.count(), 0, "not before the commit");
-    let seq = committed(tx.request(TxRequest::Commit));
+    let seq = committed(tx.request(TxRequest::Commit { key: None }));
     assert_eq!(seen.count(), 1);
     assert_eq!(changes_of(&seen.calls()[0].0).len(), 2, "the changes of all requests");
     let commit = fx.commits.lock().unwrap().last().cloned().unwrap();
@@ -779,7 +779,7 @@ fn the_end_of_db_transaction_limits_a_before_commit_hook() {
     let tx = fx.db.transaction(origin("tx-cap"), session).unwrap();
     assert!(matches!(tx.request(full_write(vec![line("l1", "e1", 1)])), TxReply::Written(_)));
     timer.advance(Duration::from_secs(59 * 60));
-    let error = failed(tx.request(TxRequest::Commit));
+    let error = failed(tx.request(TxRequest::Commit { key: None }));
     assert_eq!((error.code, error.reason.as_deref()), ("hook_timeout", Some("db_transaction")));
     assert_eq!(seen.count(), 1);
     assert_eq!(state(&fx), start);
@@ -793,7 +793,7 @@ fn a_transaction_with_no_record_change_runs_no_before_commit_hook() {
     let tx = fx.db.transaction(origin("tx-read"), session).unwrap();
     let find = TxRequest::Find { authority: Authority::Full, collection: name("lines"), filter: None, order: Vec::new(), limit: None };
     assert!(matches!(tx.request(find), TxReply::Records(_)));
-    assert_eq!(committed(tx.request(TxRequest::Commit)), start.seq);
+    assert_eq!(committed(tx.request(TxRequest::Commit { key: None })), start.seq);
     assert_eq!(seen.count(), 0);
     assert_eq!(state(&fx), start);
 
@@ -802,7 +802,7 @@ fn a_transaction_with_no_record_change_runs_no_before_commit_hook() {
     let tx = fx.db.transaction(origin("tx-cancel"), session).unwrap();
     assert!(matches!(tx.request(full_write(vec![line("l9", "e1", 1)])), TxReply::Written(_)));
     assert!(matches!(tx.request(full_write(vec![delete("lines", "l9")])), TxReply::Written(_)));
-    committed(tx.request(TxRequest::Commit));
+    committed(tx.request(TxRequest::Commit { key: None }));
     assert_eq!(seen.count(), 0);
     assert!(stored(&fx, "lines", "l9").is_none());
 }
@@ -823,7 +823,7 @@ fn a_transaction_whose_changes_cancel_out_makes_no_commit() {
         let tx = fx.db.transaction(origin(case), session).unwrap();
         assert!(matches!(tx.request(full_write(first)), TxReply::Written(_)), "{case}");
         assert!(matches!(tx.request(full_write(second)), TxReply::Written(_)), "{case}");
-        assert_eq!(committed(tx.request(TxRequest::Commit)), start.seq, "{case}: the current number");
+        assert_eq!(committed(tx.request(TxRequest::Commit { key: None })), start.seq, "{case}: the current number");
         assert_eq!(seen.count(), 0, "{case}: no beforeCommit hook runs");
         assert_eq!(state(&fx), start, "{case}: no commit, no stamp, no tombstone");
     }
@@ -848,7 +848,7 @@ fn the_records_of_a_transaction_with_no_net_change_are_those_of_the_open_transac
     };
     assert_eq!((first[0]["amount"].clone(), version(&first[0])), (Value::Int(7), Value::Int(2)), "the open transaction's record");
     assert_eq!(version(&last[0]), Value::Int(3));
-    assert_eq!(committed(tx.request(TxRequest::Commit)), start.seq);
+    assert_eq!(committed(tx.request(TxRequest::Commit { key: None })), start.seq);
     let after = stored(&fx, "lines", "l0").unwrap();
     assert_eq!(after, stored_l0, "the stored record is as before, with its _version");
     let without_version =
@@ -875,7 +875,7 @@ fn a_hook_that_sets_a_row_back_leaves_the_caller_a_record_that_is_never_stored()
         panic!("the update is written")
     };
     assert_eq!(last[0]["amount"], Value::Int(7), "the caller's last record of l0");
-    assert_eq!(committed(tx.request(TxRequest::Commit)), start.seq, "no net change after the hook: no commit");
+    assert_eq!(committed(tx.request(TxRequest::Commit { key: None })), start.seq, "no net change after the hook: no commit");
     assert_eq!(seen.count(), 1);
     assert_eq!(stored(&fx, "lines", "l0").unwrap(), stored_l0, "amount 7 was never stored");
     assert_eq!(state(&fx), start);
@@ -983,7 +983,7 @@ fn a_storage_error_in_a_before_commit_hook_is_fatal() {
     let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![reads_tags()]);
     let tx = fx.db.transaction(origin("fault-tx"), session).unwrap();
     assert!(matches!(tx.request(full_write(vec![line("l1", "e1", 1)])), TxReply::Written(_)));
-    let error = failed(tx.request(TxRequest::Commit));
+    let error = failed(tx.request(TxRequest::Commit { key: None }));
     assert_eq!((error.code, seen.count()), ("storage", 1));
     assert_eq!(state(&fx), start);
     assert_writer_serves(&fx, "after-fault");
@@ -1080,12 +1080,12 @@ fn a_late_change_at_the_commit_of_an_explicit_transaction_ends_it() {
     let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "entries"), (1, "lines")]), vec![done(), sets_total(5)]);
     let tx = fx.db.transaction(origin("tx-late"), session).unwrap();
     assert!(matches!(tx.request(full_write(vec![line("l1", "e1", 1)])), TxReply::Written(_)));
-    let error = failed(tx.request(TxRequest::Commit));
+    let error = failed(tx.request(TxRequest::Commit { key: None }));
     assert_eq!(error.code, "server_error");
     assert!(!error.message.contains("register"), "server code gets the fixed text: {error:?}");
     assert_eq!(seen.count(), 1);
     assert_eq!(state(&fx), start);
-    let after = failed(tx.request(TxRequest::Commit));
+    let after = failed(tx.request(TxRequest::Commit { key: None }));
     assert_eq!((after.code, after.reason.as_deref()), ("transaction_closed", Some("server_error")));
     assert_eq!(events_named("tx-late", "before_commit_late_change").len(), 1);
 }
@@ -1198,7 +1198,7 @@ fn raw_sql_cannot_make_a_row_that_does_not_convert_and_can_repair_one() {
     let tx = fx.db.transaction(origin("raw-repair-and-write"), session).unwrap();
     assert!(matches!(tx.request(repair()), TxReply::SqlRows(_)));
     assert!(matches!(tx.request(full_write(vec![set("lines", "l0", &[("amount", Value::Int(4))])])), TxReply::Written(_)));
-    assert_eq!((failed(tx.request(TxRequest::Commit)).code, seen.count()), ("server_error", 0));
+    assert_eq!((failed(tx.request(TxRequest::Commit { key: None })).code, seen.count()), ("server_error", 0));
     assert!(fx.db.get_record(&Authority::Full, &name("lines"), &id("l0")).is_err(), "rolled back: the row is still bad");
 
     let (session, seen) = Scripted::boxed(commit_hooks(&[(0, "lines")]), vec![done()]);
@@ -1206,7 +1206,7 @@ fn raw_sql_cannot_make_a_row_that_does_not_convert_and_can_repair_one() {
     let repaired = tx.request(repair());
     assert!(matches!(repaired, TxReply::SqlRows(_)), "{repaired:?}");
     assert!(matches!(tx.request(full_write(vec![line("l3", "e1", 3)])), TxReply::Written(_)));
-    committed(tx.request(TxRequest::Commit));
+    committed(tx.request(TxRequest::Commit { key: None }));
     assert_eq!(seen.count(), 1);
     let changes = changes_of(&seen.calls()[0].0);
     assert_eq!(changes.iter().map(|change| change.id.clone()).collect::<Vec<_>>(), vec![id("l3")], "the raw repair is not hook input");
@@ -1249,7 +1249,7 @@ fn a_collection_with_only_raw_changes_gets_no_before_commit_call() {
     let tx = fx.db.transaction(origin("raw-only-tx"), session).unwrap();
     let reply = tx.request(raw("UPDATE app_lines SET amount = 8 WHERE id = ?", vec![SqlValue::Text(test_id("l7"))]));
     assert!(matches!(reply, TxReply::SqlRows(_)), "{reply:?}");
-    let seq = committed(tx.request(TxRequest::Commit));
+    let seq = committed(tx.request(TxRequest::Commit { key: None }));
     assert_eq!(seen.count(), 0);
     assert_eq!(fx.commits.lock().unwrap().last().unwrap().seq, seq, "the raw change commits");
 }

@@ -342,8 +342,32 @@ const HOLDS_THE_WRITER = 'db is not available while a transaction is open: use c
 // the call's own (its writer scope).
 let openTransactions = 0
 
+// True while the call is a job run (a job with a job id): only its writes have keys (plan 2, Task 2B). `runCall` sets
+// it for each call of the runtime.
+let jobRun = false
+
+// A write key: 16 to 64 characters of `[A-Za-z0-9_-]` (`WriteKey::parse`).
+const WRITE_KEY = /^[A-Za-z0-9_-]{16,64}$/
+
 function typeError(name, message) {
     return new TypeErrorConstructor(`${name}: ${message}`)
+}
+
+/**
+ * The own key of a write of a job run, from the options of the write (`{ key }`), or null. A key outside a job run, a
+ * key of a write in a transaction, and a key that is not a write key are a `TypeError` that names `key`.
+ */
+function writeKeyOption(name, view, options) {
+    if (options === undefined) return null
+    if (options === null || typeof options !== 'object') throw typeError(name, 'the options must be an object')
+    const key = options.key
+    if (key === undefined) return null
+    if (!jobRun) throw typeError(name, 'only a job run has write keys: key works in a job only')
+    if (view === 'tx') throw typeError(name, 'a write in a transaction has the key of its transaction: give key to db.transaction')
+    if (typeof key !== 'string' || !RegExpTest(WRITE_KEY, key)) {
+        throw typeError(name, 'the key must be 16 to 64 characters of A-Z, a-z, 0-9, "_" and "-"')
+    }
+    return key
 }
 
 /** Appends `value` to the array `list` with no call of a replaceable method. */
@@ -543,7 +567,8 @@ function makeView(view, as, prefix) {
         for (let i = 0; i < keys.length; i++) defineValue(message, keys[i], fields[keys[i]])
         return ask(message)
     }
-    const write = async (fn, ops) => (await request(fn, 'write', { ops })).written
+    // `key` is the own key of a write of a job run, or null (`writeKeyOption`).
+    const write = async (fn, ops, key) => (await request(fn, 'write', { ops, key })).written
     // Each function checks its arguments and sends its request before its first `await`, in the turn of its caller.
     const functions = {
         async get(collection, id) {
@@ -558,29 +583,30 @@ function makeView(view, as, prefix) {
             defineValue(fields, 'collection', collection)
             return (await request('find', 'find', fields)).records
         },
-        async create(collection, record) {
+        async create(collection, record, options) {
             checkScope(name('create'), view)
             collectionArg(name('create'), collection)
             const row = writeValue(name('create'), record)
+            const key = writeKeyOption(name('create'), view, options)
             if (row.id === undefined) defineValue(row, 'id', native.newId())
-            return (await write('create', [{ create: collection, record: row }]))[0]
+            return (await write('create', [{ create: collection, record: row }], key))[0]
         },
-        async update(collection, target, set) {
+        async update(collection, target, set, options) {
             checkScope(name('update'), view)
             const op = { update: collectionArg(name('update'), collection), id: idArg(name('update'), target), set: writeValue(name('update'), set) }
-            return (await write('update', [op]))[0]
+            return (await write('update', [op], writeKeyOption(name('update'), view, options)))[0]
         },
-        async delete(collection, target) {
+        async delete(collection, target, options) {
             checkScope(name('delete'), view)
             const op = { delete: collectionArg(name('delete'), collection), id: idArg(name('delete'), target) }
-            await write('delete', [op])
+            await write('delete', [op], writeKeyOption(name('delete'), view, options))
         },
-        async batch(items) {
+        async batch(items, options) {
             checkScope(name('batch'), view)
             if (!ArrayIsArray(items)) throw typeError(name('batch'), 'the argument must be an array of ops')
             const ops = []
             for (let i = 0; i < items.length; i++) append(ops, opValue(name('batch'), items[i]))
-            await write('batch', ops)
+            await write('batch', ops, writeKeyOption(name('batch'), view, options))
         },
         async sql(strings, ...values) {
             if (as !== null) throw unavailable(name('sql'), 'raw SQL needs full authority; db.as(user) has no sql')
@@ -612,12 +638,14 @@ const txDb = makeView('tx', null, 'tx')
 
 /**
  * `db.transaction(run)` (spec 6.4 and 8.5): Rust takes the write runtime of the hooks and then opens the transaction;
- * `run(tx)`'s result commits it, a throw rolls it back and is thrown again.
+ * `run(tx)`'s result commits it, a throw rolls it back and is thrown again. In a job run the transaction is one write
+ * with a key (`{ key }` in `options`, or its order number), which its commit looks up (plan 2, Task 2B).
  */
-async function transaction(run) {
+async function transaction(run, options) {
     if (typeof run !== 'function') throw typeError('db.transaction', 'the argument must be a function')
     checkScope('db.transaction', 'global')
-    await ask({ op: 'begin', name: 'db.transaction', view: 'global', as: null })
+    const key = writeKeyOption('db.transaction', 'global', options)
+    await ask({ op: 'begin', name: 'db.transaction', view: 'global', as: null, key })
     openTransactions++
     let result
     try {
@@ -708,6 +736,8 @@ async function runCall(kind, index, input) {
         throw new TypeErrorConstructor(`the ${kind} registration ${index} has no function`)
     }
     const context = JSONParse(input)
+    // Read before the function runs: the function can change its context. Rust checks it again for each key.
+    jobRun = kind === 'job' && context.job !== null && typeof context.job === 'object' && typeof context.job.id === 'string'
     defineValue(context, 'db', dbFor(kind))
     const value = await entry.run(context)
     const result = JSONStringify(value)

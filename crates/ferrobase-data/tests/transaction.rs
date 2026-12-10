@@ -288,7 +288,7 @@ fn a_transaction_reads_its_own_writes_and_commits_one_commit() {
     assert!(fx.db.find_records(&Authority::Full, &name("notes"), None, &[], None).unwrap().is_empty());
     assert!(fx.commits.lock().unwrap().is_empty(), "nothing is published before the commit");
 
-    let seq = committed(tx.request(TxRequest::Commit));
+    let seq = committed(tx.request(TxRequest::Commit { key: None }));
     assert_eq!(seq, fx.db.seq().unwrap(), "the reply has the number that the database stored");
     let commits = fx.commits.lock().unwrap().clone();
     assert_eq!(commits.len(), 1, "one commit for the whole transaction, published before the reply");
@@ -316,7 +316,7 @@ fn a_reader_during_the_transaction_sees_the_state_before_it_and_the_new_state_af
     let during = result.recv_timeout(HANG_GUARD).expect("a reader is not blocked by an open transaction");
     assert_eq!(during, None);
     reader.join().unwrap();
-    committed(tx.request(TxRequest::Commit));
+    committed(tx.request(TxRequest::Commit { key: None }));
     assert!(stored_note(&fx, "a").is_some());
 }
 
@@ -371,12 +371,12 @@ fn a_request_after_the_end_gets_transaction_closed_and_never_writes() {
     let fx = open();
     let tx = begin(&fx, "after-commit");
     written(tx.request(full_write(vec![note("a", "one")])));
-    committed(tx.request(TxRequest::Commit));
+    committed(tx.request(TxRequest::Commit { key: None }));
     let before = state(&fx);
     let late = failed(tx.request(full_write(vec![note("late", "late")])));
     assert_eq!(late.code, "transaction_closed");
     assert_eq!(late.reason, None, "a commit is a plain end");
-    assert_eq!(failed(tx.request(TxRequest::Commit)).code, "transaction_closed", "a second commit");
+    assert_eq!(failed(tx.request(TxRequest::Commit { key: None })).code, "transaction_closed", "a second commit");
     assert_eq!(failed(tx.request(all_notes())).code, "transaction_closed");
     assert_eq!(state(&fx), before, "the late write ran nowhere");
 
@@ -395,7 +395,7 @@ fn a_failed_write_request_leaves_the_transaction_usable() {
     let missing = Op::Update { collection: name("notes"), id: test_id("nobody").into(), set: row(&[("title", text("x"))]) };
     assert_eq!(failed(tx.request(full_write(vec![missing]))).code, "not_found");
     written(tx.request(full_write(vec![note("good", "good")])));
-    committed(tx.request(TxRequest::Commit));
+    committed(tx.request(TxRequest::Commit { key: None }));
     assert!(stored_note(&fx, "good").is_some());
     assert_eq!(fx.commits.lock().unwrap()[0].changes.len(), 1);
 }
@@ -408,7 +408,7 @@ fn a_failed_write_request_is_undone_whole() {
     assert_eq!(failed(tx.request(full_write(vec![note("first", "first"), missing]))).code, "not_found");
     assert!(records(tx.request(all_notes())).is_empty(), "the op before the failed op is undone with it");
     written(tx.request(full_write(vec![note("good", "good")])));
-    committed(tx.request(TxRequest::Commit));
+    committed(tx.request(TxRequest::Commit { key: None }));
     assert!(stored_note(&fx, "first").is_none());
     assert!(stored_note(&fx, "good").is_some());
     assert_eq!(fx.commits.lock().unwrap()[0].changes.len(), 1, "the commit has no change of the undone request");
@@ -423,10 +423,10 @@ fn a_failed_commit_reports_an_error_and_publishes_nothing() {
     written(tx.request(full_write(vec![note("other", "other")])));
     // The tag still points to the note: the deferred foreign key fails at the commit.
     written(tx.request(full_write(vec![Op::Delete { collection: name("notes"), id: test_id("n").into() }])));
-    let error = failed(tx.request(TxRequest::Commit));
+    let error = failed(tx.request(TxRequest::Commit { key: None }));
     assert_eq!(error.code, "storage");
     assert_eq!(state(&fx), before, "no row, no number and no commit of the failed transaction");
-    assert_eq!(failed(tx.request(TxRequest::Commit)).code, "transaction_closed");
+    assert_eq!(failed(tx.request(TxRequest::Commit { key: None })).code, "transaction_closed");
     assert_writer_serves(&fx, "next");
     assert_closed_by_its_end("failed-commit");
 }
@@ -446,7 +446,7 @@ fn the_limit_of_db_transaction_ends_an_idle_transaction() {
         .expect("the limit ends the transaction and the writer serves the next write")
         .unwrap();
     assert_eq!(seq, before.seq + 1);
-    let closed = failed(tx.request(TxRequest::Commit));
+    let closed = failed(tx.request(TxRequest::Commit { key: None }));
     assert_eq!(closed.code, "transaction_closed");
     assert_eq!(closed.reason.as_deref(), Some("db_transaction"), "the reason names the limit that ended it");
     assert_eq!(fx.db.seq().unwrap(), before.seq + 1, "the transaction made no commit");
@@ -482,7 +482,7 @@ fn a_hook_in_a_transaction_gets_the_earliest_of_the_three_limits() {
     // limit (2 hours).
     assert!(deadline.saturating_duration_since(called) <= Duration::from_secs(3600), "the deadline is the end of db.transaction");
     // A time-out is fatal: the transaction cannot commit.
-    let closed = failed(tx.request(TxRequest::Commit));
+    let closed = failed(tx.request(TxRequest::Commit { key: None }));
     assert_eq!(closed.code, "transaction_closed");
     assert_eq!(closed.reason.as_deref(), Some("hook_timeout"));
     assert_eq!(state(&fx), before);
@@ -507,7 +507,7 @@ fn a_request_past_the_end_of_db_transaction_stops_before_its_next_op() {
     let error = failed(tx.request(full_write(vec![note("a", "one"), author("taken")])));
     assert_eq!((error.code, error.reason.as_deref()), ("hook_timeout", Some("db_transaction")), "op 2 did not run");
     assert_eq!(seen.count(), 1);
-    let closed = failed(tx.request(TxRequest::Commit));
+    let closed = failed(tx.request(TxRequest::Commit { key: None }));
     assert_eq!((closed.code, closed.reason.as_deref()), ("transaction_closed", Some("hook_timeout")));
     assert_eq!(state(&fx), before);
     assert_writer_serves(&fx, "next");
@@ -526,7 +526,7 @@ fn a_read_past_the_end_of_db_transaction_does_not_run() {
     timer.advance(Duration::from_secs(3601));
     let late = failed(tx.request(all_notes()));
     assert_eq!((late.code, late.reason.as_deref()), ("hook_timeout", Some("db_transaction")));
-    let closed = failed(tx.request(TxRequest::Commit));
+    let closed = failed(tx.request(TxRequest::Commit { key: None }));
     assert_eq!((closed.code, closed.reason.as_deref()), ("transaction_closed", Some("hook_timeout")));
     assert_eq!(state(&fx), before);
     assert_writer_serves(&fx, "next");
@@ -543,9 +543,9 @@ fn a_commit_after_the_end_of_db_transaction_is_refused_and_a_rollback_is_done() 
     let tx = begin(&fx, "late-commit");
     written(tx.request(full_write(vec![note("a", "one")])));
     timer.advance(Duration::from_secs(3601));
-    let late = failed(tx.request(TxRequest::Commit));
+    let late = failed(tx.request(TxRequest::Commit { key: None }));
     assert_eq!((late.code, late.reason.as_deref()), ("hook_timeout", Some("db_transaction")));
-    let closed = failed(tx.request(TxRequest::Commit));
+    let closed = failed(tx.request(TxRequest::Commit { key: None }));
     assert_eq!((closed.code, closed.reason.as_deref()), ("transaction_closed", Some("hook_timeout")));
     assert_eq!(state(&fx), before, "nothing is stored");
     assert_writer_serves(&fx, "next");
@@ -596,13 +596,13 @@ fn a_transaction_with_no_change_makes_no_commit() {
 
     let tx = begin(&fx, "read-only");
     assert_eq!(records(tx.request(all_notes())).len(), 1);
-    assert_eq!(committed(tx.request(TxRequest::Commit)), before.seq);
+    assert_eq!(committed(tx.request(TxRequest::Commit { key: None })), before.seq);
     assert_eq!(state(&fx), before);
 
     let tx = begin(&fx, "undone-only");
     let missing = Op::Update { collection: name("notes"), id: test_id("nobody").into(), set: row(&[("title", text("x"))]) };
     assert_eq!(failed(tx.request(full_write(vec![note("first", "first"), missing]))).code, "not_found");
-    assert_eq!(committed(tx.request(TxRequest::Commit)), before.seq);
+    assert_eq!(committed(tx.request(TxRequest::Commit { key: None })), before.seq);
     assert_eq!(state(&fx), before);
     assert_writer_serves(&fx, "next");
     assert_closed_by_its_end("read-only");
@@ -635,7 +635,7 @@ fn on_commit_runs_after_the_commit_is_visible_to_a_reader() {
     db.write_as(&Authority::Full, vec![note("a", "one")]).unwrap();
     let tx = db.transaction(origin("published"), no_hooks()).unwrap();
     written(tx.request(full_write(vec![note("b", "two"), note("c", "three")])));
-    committed(tx.request(TxRequest::Commit));
+    committed(tx.request(TxRequest::Commit { key: None }));
     assert_eq!(*seen.lock().unwrap(), vec![1, 3]);
 }
 
@@ -657,7 +657,7 @@ fn a_guard_runs_before_its_op_inside_a_transaction_for_a_user_write() {
     assert_eq!(denied.code, "rule_denied");
     written(tx.request(full_write(vec![note("d", "frozen")])));
     assert_eq!(seen.count(), 5, "the denied write ran its guard and stopped at the rule");
-    committed(tx.request(TxRequest::Commit));
+    committed(tx.request(TxRequest::Commit { key: None }));
     assert!(stored_note(&fx, "d").is_some());
     assert!(stored_note(&fx, "c").is_none());
 }
@@ -683,7 +683,7 @@ fn check_reads_the_transaction() {
         TxRequest::Check { user: bob(), operation: CheckOperation::Create, collection: name("docs"), record: doc.clone(), set: None };
     assert_eq!(tx.request(check), TxReply::Allowed(true), "the check reads the transaction's own member row");
     assert!(!fx.db.check(&bob(), CheckOperation::Create, &name("docs"), &doc, None).unwrap(), "a reader sees no member yet");
-    committed(tx.request(TxRequest::Commit));
+    committed(tx.request(TxRequest::Commit { key: None }));
     assert!(fx.db.check(&bob(), CheckOperation::Create, &name("docs"), &doc, None).unwrap());
 }
 
@@ -694,7 +694,7 @@ fn a_hook_in_a_transaction_writes_and_cannot_end_the_transaction() {
     let slot = ends.clone();
     let hook = script(move |call, tx, session, _| {
         let mut replies = slot.lock().unwrap();
-        replies.push(tx.serve(TxRequest::Commit, session));
+        replies.push(tx.serve(TxRequest::Commit { key: None }, session));
         replies.push(tx.serve(TxRequest::Rollback, session));
         let nested = tx.serve(TxRequest::Write { authority: Authority::Full, ops: vec![author("by-hook")] }, session);
         assert!(matches!(nested, TxReply::Written(_)), "{nested:?}");
@@ -708,7 +708,7 @@ fn a_hook_in_a_transaction_writes_and_cannot_end_the_transaction() {
     for reply in ends.lock().unwrap().drain(..) {
         assert_eq!(failed(reply).code, "unavailable_here", "a hook cannot commit or roll back the transaction of its write");
     }
-    committed(tx.request(TxRequest::Commit));
+    committed(tx.request(TxRequest::Commit { key: None }));
     let commits = fx.commits.lock().unwrap().clone();
     assert_eq!(commits.len(), 1);
     assert_eq!(commits[0].changes.len(), 2, "the note and the hook's author");
@@ -752,7 +752,7 @@ fn a_request_that_ended_the_transaction_ends_the_explicit_transaction_and_leaves
         // The owner goes on: nothing that follows may run outside a transaction.
         let late = failed(tx.request(full_write(vec![note("b", "two")])));
         assert_eq!(late.code, "transaction_closed", "{case}");
-        let closed = failed(tx.request(TxRequest::Commit));
+        let closed = failed(tx.request(TxRequest::Commit { key: None }));
         assert_eq!((closed.code, closed.reason.as_deref()), ("transaction_closed", Some("storage")), "{case}");
         assert_eq!(state(&fx), before, "{case}: no row, no number and no commit");
         assert_writer_serves(&fx, "next");
@@ -774,7 +774,7 @@ fn a_guard_in_a_transaction_cannot_write() {
     assert_eq!(seen.count(), 1);
     let reply = reply.lock().unwrap().take();
     assert!(matches!(&reply, Some(TxReply::Failed(DbError { code: "unavailable_here", .. }))), "{reply:?}");
-    committed(tx.request(TxRequest::Commit));
+    committed(tx.request(TxRequest::Commit { key: None }));
     assert!(state(&fx).authors.is_empty());
 }
 
@@ -786,7 +786,7 @@ fn a_fatal_error_ends_the_transaction_and_it_cannot_commit() {
     let tx = fx.db.transaction(deep, no_hooks()).unwrap();
     let error = failed(tx.request(full_write(vec![note("a", "one")])));
     assert_eq!(error.code, "server_error");
-    let closed = failed(tx.request(TxRequest::Commit));
+    let closed = failed(tx.request(TxRequest::Commit { key: None }));
     assert_eq!(closed.code, "transaction_closed");
     assert_eq!(closed.reason.as_deref(), Some("server_error"));
     assert_eq!(state(&fx), before);

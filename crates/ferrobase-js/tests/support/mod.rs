@@ -725,14 +725,16 @@ pub fn tokio_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap()
 }
 
-/// The top-level call of the job `name` of `pool`, with an empty payload and the limit `limit`.
+/// The top-level call of the job `name` of `pool`, with an empty payload and the limit `limit`. It is not a job run:
+/// it has no job id, so its writes have no key.
 pub fn job_call(pool: &Pool, name: &str, limit: Duration) -> TopCall {
     let index = *pool.registrations().jobs.get(name).unwrap_or_else(|| panic!("no job {name}"));
     TopCall {
         target: CallTarget::Job { index },
-        input: format!("{{\"payload\":null,\"job\":{{\"id\":\"test\",\"name\":\"{name}\",\"attempt\":1}}}}"),
+        input: format!("{{\"payload\":null,\"job\":{{\"id\":null,\"name\":\"{name}\",\"attempt\":1}}}}"),
         origin: Origin { request_id: format!("job-{name}"), caller: None, depth: 0, chain: Vec::new() },
         limit,
+        job: None,
     }
 }
 

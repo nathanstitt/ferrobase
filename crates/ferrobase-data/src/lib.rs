@@ -65,4 +65,4 @@ pub use session::{
 };
 pub use tx::TxHandle;
 pub use wire::{Json, condition_from_str, read_condition, write_condition};
-pub use write_key::{WriteKey, WriteKeyError};
+pub use write_key::{JobWriteKey, WriteKey, WriteKeyError};

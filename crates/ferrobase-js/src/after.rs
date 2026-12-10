@@ -341,6 +341,8 @@ async fn run_one(place: Place, run: AfterRun, mut running: Running) {
                 input,
                 origin: run.origin.clone(),
                 limit: shared.after.call_limit,
+                // An `after` run is not part of a job run: its writes have no key.
+                job: None,
             };
             place.run(call).await
         }

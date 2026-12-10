@@ -437,7 +437,7 @@ fn the_same_statements_are_refused_inside_a_transaction() {
         assert_eq!(written, TxReply::SqlRows(Vec::new()), "the transaction is usable after {text:?}");
     }
     // A statement that had ended the transaction would make each later statement fail (`transaction_gone`).
-    let TxReply::Committed(seq) = tx.request(TxRequest::Commit) else { panic!("the commit fails") };
+    let TxReply::Committed(seq) = tx.request(TxRequest::Commit { key: None }) else { panic!("the commit fails") };
     assert_eq!(seq, 2);
     assert_eq!(fx.commits().len(), 2, "one commit for the whole transaction");
     assert_eq!(fx.stored("notes", "n1").unwrap().get("title"), Some(&text(&format!("after {}", texts.len() - 1))));
@@ -484,7 +484,7 @@ fn a_raw_write_feeds_the_commit_and_runs_no_hook() {
     let tx = fx.db.transaction(origin(), session).unwrap();
     let reply = tx.request(sql("UPDATE app_notes SET n = 5 WHERE id = ?", vec![SqlValue::Text(test_id("n1"))]));
     assert_eq!(reply, TxReply::SqlRows(Vec::new()));
-    let TxReply::Committed(seq) = tx.request(TxRequest::Commit) else { panic!("the commit fails") };
+    let TxReply::Committed(seq) = tx.request(TxRequest::Commit { key: None }) else { panic!("the commit fails") };
     assert_eq!(seen.count(), 0, "a raw write runs no hook");
     let commit = fx.last();
     assert_eq!(commit.seq, seq);
@@ -521,7 +521,7 @@ fn a_row_that_a_record_write_and_raw_sql_both_changed_is_a_record_change() {
     let write = TxRequest::Write { authority: Authority::Full, ops: vec![Op::Update { collection: name("notes"), id: id("n1"), set }] };
     assert!(matches!(tx.request(write), TxReply::Written(_)));
     assert_eq!(tx.request(sql("UPDATE app_notes SET n = n + 1", Vec::new())), TxReply::SqlRows(Vec::new()));
-    assert!(matches!(tx.request(TxRequest::Commit), TxReply::Committed(_)));
+    assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(_)));
     let kinds: Vec<HookKind> = seen.calls().into_iter().map(|(call, _, _)| call.kind).collect();
     assert_eq!(kinds, vec![HookKind::Before, HookKind::BeforeCommit], "the before hook of the record write and one beforeCommit call");
     let Some((call, _, _)) = seen.calls().pop() else { panic!("no call") };
@@ -548,7 +548,7 @@ fn the_version_goes_up_by_exactly_one_for_two_raw_updates_of_one_row_in_one_tran
     for value in [1, 2] {
         assert_eq!(tx.request(sql("UPDATE app_notes SET n = ?", vec![SqlValue::Int(value)])), TxReply::SqlRows(Vec::new()));
     }
-    assert!(matches!(tx.request(TxRequest::Commit), TxReply::Committed(_)));
+    assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(_)));
     assert_eq!(fx.version("n1"), version + 1);
     let commit = fx.last();
     assert_eq!(commit.changes.len(), 1);
@@ -585,7 +585,7 @@ fn a_raw_write_that_changes_no_row_makes_no_commit() {
     assert_eq!(fx.db.seq().unwrap(), seq);
     let tx = fx.transaction();
     assert_eq!(tx.request(sql("DELETE FROM app_notes WHERE id = ?", vec![SqlValue::Text(test_id("none"))])), TxReply::SqlRows(Vec::new()));
-    assert_eq!(tx.request(TxRequest::Commit), TxReply::Committed(seq));
+    assert_eq!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(seq));
     assert_eq!(fx.commits().len(), 1);
 }
 
@@ -907,7 +907,7 @@ fn a_raw_write_that_leaves_a_row_that_its_schema_cannot_hold_is_refused() {
         tx.request(sql("UPDATE app_notes SET n = 3 WHERE id = ?", vec![SqlValue::Text(test_id("n1"))])),
         TxReply::SqlRows(Vec::new())
     );
-    assert!(matches!(tx.request(TxRequest::Commit), TxReply::Committed(3)));
+    assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(3)));
     assert_eq!(fx.last().changes.len(), 1, "the refused statement left nothing in the capture");
     assert_eq!(fx.stored("notes", "n1").unwrap().get("n"), Some(&Value::Int(3)));
 }
@@ -927,7 +927,7 @@ fn the_authorizer_is_off_for_the_servers_own_statements() {
     let tx = fx.transaction();
     assert!(matches!(tx.request(sql("PRAGMA foreign_keys = OFF", Vec::new())), TxReply::Failed(DbError { code: "forbidden_sql", .. })));
     assert!(matches!(tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![note("n2", "two")] }), TxReply::Written(_)));
-    assert!(matches!(tx.request(TxRequest::Commit), TxReply::Committed(_)));
+    assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(_)));
 }
 
 /// A raw statement is never served from the statement cache of the server: after a commit whose stamp prepared
@@ -1145,7 +1145,7 @@ fn a_function_call_cannot_make_a_value_larger_than_the_result_bound() {
     let TxReply::Failed(error) = tx.request(sql(big[1], Vec::new())) else { panic!("not refused") };
     assert_eq!(error.code, "too_many_rows");
     assert_eq!(tx.request(sql("UPDATE app_notes SET n = 1", Vec::new())), TxReply::SqlRows(Vec::new()), "the transaction goes on");
-    assert!(matches!(tx.request(TxRequest::Commit), TxReply::Committed(2)));
+    assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(2)));
 }
 
 /// Raw SQL cannot reach `_version` (spec 15.2): whatever a raw statement writes there, the commit stores one above
@@ -1207,7 +1207,7 @@ fn the_stamp_of_many_raw_rows_stops_at_the_end_of_the_time() {
     assert_eq!((error.code, error.reason.as_deref()), ("hook_timeout", Some("db_transaction")), "{}", error.message);
     let tx = fx.transaction();
     assert_eq!(tx.request(sql(many, Vec::new())), TxReply::SqlRows(Vec::new()));
-    let TxReply::Failed(error) = tx.request(TxRequest::Commit) else { panic!("the commit is not stopped") };
+    let TxReply::Failed(error) = tx.request(TxRequest::Commit { key: None }) else { panic!("the commit is not stopped") };
     assert_eq!((error.code, error.reason.as_deref()), ("hook_timeout", Some("db_transaction")));
     assert_eq!(fx.rows("SELECT count(*) AS n FROM app_audit", &[]), vec![row_of(&[("n", 0.into())])]);
     assert_eq!(fx.commits().len(), 1);

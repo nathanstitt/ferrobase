@@ -17,8 +17,9 @@ use crate::{
     authority::{Authority, check_on},
     capture::has_net_change,
     database::{
-        Batch, Begun, Database, Deadline, Feed, Op, Place, QueryError, Tools, WriteClaim, WriteError, WriterCommand, Writing, apply,
-        begin_batch, finish_batch, log_slow, run_before_commit, transaction_gone, write_storage,
+        Batch, Begun, Database, Deadline, Feed, Keyed, Op, Place, QueryError, Tools, WriteClaim, WriteError, WriterCommand, Writing, apply,
+        begin_batch, finish_batch, log_slow, run_before_commit, store_keyed_refusal, store_unchanged, stored_key, transaction_gone,
+        transaction_hash, write_storage,
     },
     names::CollectionName,
     raw_sql::{RawFailure, SqlValue, raw_on_writer},
@@ -80,7 +81,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
         let user = self.guard.as_ref()?;
         let as_caller = |authority: &Authority| authority.user() == Some(user);
         match request {
-            TxRequest::Write { .. } | TxRequest::Commit | TxRequest::Rollback => {
+            TxRequest::Write { .. } | TxRequest::Commit { .. } | TxRequest::Rollback => {
                 Some(unavailable("a guard cannot write: its database handle is the caller's view"))
             }
             TxRequest::Enqueue(_) => Some(unavailable("jobs.enqueue does not work in a guard: a guard reads only")),
@@ -131,7 +132,7 @@ impl<'s, 'a, 'f> TxScope<'s, 'a, 'f> {
             TxRequest::Sql { text, params } => self.raw(&text, &params),
             TxRequest::Enqueue(job) => self.enqueue(&job),
             // The explicit transaction handles its own end before it calls `serve`: only a hook comes here.
-            TxRequest::Commit | TxRequest::Rollback => unavailable("a hook cannot commit or roll back the transaction of its write"),
+            TxRequest::Commit { .. } | TxRequest::Rollback => unavailable("a hook cannot commit or roll back the transaction of its write"),
         }
     }
 
@@ -320,7 +321,8 @@ pub(crate) enum Ended {
 
 /// Why the loop of an explicit transaction stopped.
 enum Stop {
-    Commit(Sender<TxReply>, Option<Arc<WriteClaim>>),
+    /// The commit, with the claim of its request and the key of the transaction of a job run.
+    Commit(Sender<TxReply>, Option<Arc<WriteClaim>>, Option<Keyed>),
     Rollback(Option<Sender<TxReply>>),
 }
 
@@ -410,12 +412,12 @@ pub(crate) fn serve_transaction(
             // The limit of `db.transaction` counts to the commit (spec section 8.7): a commit that comes after the end
             // is refused as any request after it is (fatal `hook_timeout`, reason `db_transaction`), and the next turn
             // of the loop rolls the transaction back.
-            TxRequest::Commit => match TxScope::for_transaction(&mut w, origin).past_end() {
+            TxRequest::Commit { key } => match TxScope::for_transaction(&mut w, origin).past_end() {
                 Some(late) => {
                     let answer = TxReply::Failed(DbError::from(&*w.batch.fatal.get_or_insert(late)));
                     let _ = reply.send(answer);
                 }
-                None => break Stop::Commit(reply, claim),
+                None => break Stop::Commit(reply, claim, key.map(|key| Keyed::job(&key, transaction_hash()))),
             },
             // A rollback after the end gets what it asks for: the transaction rolls back, and the answer is `Done`.
             TxRequest::Rollback => break Stop::Rollback(Some(reply)),
@@ -425,6 +427,22 @@ pub(crate) fn serve_transaction(
             }
         }
     };
+    // The key of the transaction of a job run is looked up at its commit, before the `beforeCommit` hooks (plan 2, Task
+    // 2B): a stored key rolls the transaction back and answers its stored number, or its stored refusal.
+    if let Stop::Commit(_, _, Some(keyed)) = &stop {
+        let stored = stored_key(&tx, keyed);
+        if !matches!(stored, Ok(None)) {
+            let Stop::Commit(reply, ..) = stop else { unreachable!("the stop is a commit: matched above") };
+            roll_back(tx, origin);
+            let answer = match stored {
+                Ok(Some(Ok(seq))) => TxReply::Committed(seq),
+                Ok(Some(Err(error))) | Err(error) => TxReply::Failed(DbError::from(&error)),
+                Ok(None) => unreachable!("a key that is not stored goes on to the commit"),
+            };
+            let _ = reply.send(answer);
+            return Ended::RolledBack;
+        }
+    }
     // The `beforeCommit` hooks run at the commit, when there is a net change (`has_net_change`: changes that cancel
     // out are none); their time counts in `hooks_slow`.
     let refused = match &stop {
@@ -436,19 +454,28 @@ pub(crate) fn serve_transaction(
     let Writing { batch, .. } = w;
     log_slow(&batch.clock, &limits, origin);
     match (stop, refused) {
-        (Stop::Commit(reply, _), Some(error)) => {
+        (Stop::Commit(reply, _, keyed), Some(error)) => {
             let _ = ended.set(error.code());
             tracing::warn!(request_id = %origin.request_id, code = error.code(), "a beforeCommit hook failed the commit of a transaction; it is rolled back");
             roll_back(tx, origin);
+            // A decided refusal is the answer of the key, as for a record write.
+            if let Some(keyed) = keyed.filter(|_| error.is_decided()) {
+                store_keyed_refusal(conn, &keyed, at, &error);
+            }
             let _ = reply.send(TxReply::Failed(DbError::from(&error)));
             Ended::RolledBack
         }
         // No net change (also after the `beforeCommit` hooks), as an empty batch: no stamp, no new number, no publish. An
         // enqueue is a change (plan 2, E10): a transaction that only enqueued commits.
-        (Stop::Commit(reply, _), None) if !crate::jobs::commits(feed, &batch) => {
+        (Stop::Commit(reply, _, keyed), None) if !crate::jobs::commits(feed, &batch) => {
             roll_back(tx, origin);
             match u64::try_from(batch.seq - 1) {
-                Ok(seq) => Ended::Unchanged { seq, reply },
+                Ok(seq) => {
+                    if let Some(keyed) = keyed {
+                        store_unchanged(conn, &keyed, seq, at);
+                    }
+                    Ended::Unchanged { seq, reply }
+                }
                 Err(error) => {
                     let error = write_storage(format!("the sequence number {} is out of range: {error}", batch.seq - 1));
                     let _ = reply.send(TxReply::Failed(DbError::from(&error)));
@@ -457,8 +484,8 @@ pub(crate) fn serve_transaction(
             }
         }
         // The stamp of the commit stops at the end of `db.transaction`, as each statement of the transaction does.
-        (Stop::Commit(reply, claim), None) => {
-            match finish_batch(tx, feed, batch.seq, at, None, Some((end, tools.timer.as_ref())), claim.as_deref()) {
+        (Stop::Commit(reply, claim, keyed), None) => {
+            match finish_batch(tx, feed, batch.seq, at, keyed.as_ref(), Some((end, tools.timer.as_ref())), claim.as_deref()) {
                 Ok(seq) => {
                     tools.wake_jobs(batch.jobs_added);
                     Ended::Committed { seq, reply }
@@ -643,7 +670,7 @@ mod tests {
         let waiting: Vec<_> = ["w1", "w2", "w3"].into_iter().map(|id| queued(&db, id)).collect();
         let find = || TxRequest::Find { authority: Authority::Full, collection: notes(), filter: None, order: Vec::new(), limit: None };
         assert_eq!(titles(tx.request(find())), vec![Value::Text("own".into())], "no queued write ran inside the transaction");
-        let TxReply::Committed(seq) = tx.request(TxRequest::Commit) else { panic!("the commit fails") };
+        let TxReply::Committed(seq) = tx.request(TxRequest::Commit { key: None }) else { panic!("the commit fails") };
         let seqs: Vec<u64> = waiting.into_iter().map(|answer| answer.recv_timeout(HANG_GUARD).unwrap().unwrap().seq).collect();
         assert_eq!(seqs, vec![seq + 1, seq + 2, seq + 3]);
         let commits = commits.lock().unwrap();
@@ -660,11 +687,11 @@ mod tests {
         assert!(matches!(tx.request(TxRequest::Write { authority: Authority::Full, ops: vec![note("own")] }), TxReply::Written(_)));
         let (reply, answer) = mpsc::channel();
         drop(answer);
-        tx.requests.send((TxRequest::Commit, reply, None)).unwrap();
+        tx.requests.send((TxRequest::Commit { key: None }, reply, None)).unwrap();
         let next = queued(&db, "next").recv_timeout(HANG_GUARD).expect("the writer serves the next write").unwrap();
         assert_eq!(next.seq, 2);
         assert_eq!(commits.lock().unwrap().len(), 2);
         assert_eq!(db.seq().unwrap(), 2);
-        assert!(matches!(tx.request(TxRequest::Commit), TxReply::Failed(DbError { code: "transaction_closed", .. })));
+        assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Failed(DbError { code: "transaction_closed", .. })));
     }
 }

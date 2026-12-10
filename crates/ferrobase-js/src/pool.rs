@@ -380,14 +380,31 @@ impl Pool {
     }
 
     /// Runs the registered job `job` as a top-level call on a shared thread, with the limit `settings.call_limit`.
-    /// The function gets `{ payload: <input>, job: { id: "test", name: <job>, attempt: 1 }, db }`; `input` is JSON text.
-    /// A name that is not a registered job gives `CallError::Thrown` with the code `unknown_job`.
+    /// The function gets `{ payload: <input>, job: { id: null, name: <job>, attempt: 1 }, db }`; `input` is JSON text.
+    /// The call is not a job run: it has no job id, and its writes have no key. A name that is not a registered job
+    /// gives `CallError::Thrown` with the code `unknown_job`.
     ///
     /// # Errors
     ///
     /// As for `Place::run`; `CallError::Recreated("thread_ended")` when the pool ends before the call gets a place.
     #[cfg(feature = "test-support")]
     pub async fn run_for_tests(self: &Arc<Self>, job: &str, input: &str) -> Result<String, CallError> {
+        self.run_test_call(None, job, input).await
+    }
+
+    /// `run_for_tests` as a run of the job with the id `id`: each write of the run has a key from the id and its order
+    /// number (plan 2, Task 2B), and the function gets `job.id`. Task 3's runner makes such calls for the claimed jobs.
+    ///
+    /// # Errors
+    ///
+    /// As for `run_for_tests`.
+    #[cfg(feature = "test-support")]
+    pub async fn run_job_for_tests(self: &Arc<Self>, id: &str, job: &str, input: &str) -> Result<String, CallError> {
+        self.run_test_call(Some(id), job, input).await
+    }
+
+    #[cfg(feature = "test-support")]
+    async fn run_test_call(self: &Arc<Self>, id: Option<&str>, job: &str, input: &str) -> Result<String, CallError> {
         let Some(index) = self.registrations.jobs.get(job).copied() else {
             return Err(CallError::Thrown {
                 code: Some("unknown_job".to_string()),
@@ -396,11 +413,13 @@ impl Pool {
             });
         };
         let name = serde_json::to_string(job).unwrap_or_else(|_| "null".to_string());
+        let id_text = id.map_or_else(|| "null".to_string(), |id| serde_json::to_string(id).unwrap_or_else(|_| "null".to_string()));
         let call = TopCall {
             target: crate::CallTarget::Job { index },
-            input: format!("{{\"payload\":{input},\"job\":{{\"id\":\"test\",\"name\":{name},\"attempt\":1}}}}"),
+            input: format!("{{\"payload\":{input},\"job\":{{\"id\":{id_text},\"name\":{name},\"attempt\":1}}}}"),
             origin: ferrobase_data::Origin { request_id: "test".to_string(), caller: None, depth: 0, chain: Vec::new() },
             limit: self.call_limit,
+            job: id.map(str::to_string),
         };
         match self.place(Class::Job).await {
             Some(place) => place.run(call).await,

@@ -120,7 +120,7 @@ fn an_enqueue_in_a_transaction_exists_exactly_when_it_commits() {
     // The twin: the same with a commit.
     let tx = begin(&fx, "r2");
     let id = enqueued(tx.request(TxRequest::Enqueue(job("j", None, 500))));
-    assert!(matches!(tx.request(TxRequest::Commit), TxReply::Committed(_)));
+    assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(_)));
     assert_eq!(rows(&fx), vec![(id, "j".to_string(), "waiting".to_string(), 0, NOW + 500, Some("r2".to_string()))]);
 }
 
@@ -173,7 +173,7 @@ fn a_payload_of_256_kib_passes_and_one_byte_more_is_refused() {
         TxReply::Failed(error) => assert_eq!(error.code, "invalid_row"),
         other => panic!("expected the refusal, got {other:?}"),
     }
-    assert!(matches!(tx.request(TxRequest::Commit), TxReply::Committed(_)));
+    assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(_)));
     assert_eq!(rows(&fx).len(), 1);
 }
 
@@ -186,7 +186,7 @@ fn a_transaction_that_only_enqueues_commits_its_job() {
     let start = *wake.borrow_and_update();
     let tx = begin(&fx, "only");
     enqueued(tx.request(TxRequest::Enqueue(job("j", None, 0))));
-    assert_eq!(tx.request(TxRequest::Commit), TxReply::Committed(before + 1));
+    assert_eq!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(before + 1));
     assert_eq!(rows(&fx).len(), 1);
     let commits = fx.commits.lock().unwrap().clone();
     assert_eq!(commits.len(), 1);
@@ -253,7 +253,7 @@ fn a_commit_that_added_a_job_wakes_the_runner_and_a_rollback_does_not() {
     let start = *wake.borrow_and_update();
     let tx = begin(&fx, "one");
     enqueued(tx.request(TxRequest::Enqueue(job("j", None, 0))));
-    assert!(matches!(tx.request(TxRequest::Commit), TxReply::Committed(_)));
+    assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(_)));
     assert!(wake.has_changed().unwrap());
     assert_eq!(*wake.borrow_and_update(), start + 1);
     let tx = begin(&fx, "two");
@@ -263,7 +263,7 @@ fn a_commit_that_added_a_job_wakes_the_runner_and_a_rollback_does_not() {
     // The event that ends the wait: a later commit with a job. The value went up by exactly 1.
     let tx = begin(&fx, "three");
     enqueued(tx.request(TxRequest::Enqueue(job("j", None, 0))));
-    assert!(matches!(tx.request(TxRequest::Commit), TxReply::Committed(_)));
+    assert!(matches!(tx.request(TxRequest::Commit { key: None }), TxReply::Committed(_)));
     assert!(wake.has_changed().unwrap());
     assert_eq!(*wake.borrow_and_update(), start + 2);
 }

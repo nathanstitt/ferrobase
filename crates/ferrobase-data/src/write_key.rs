@@ -65,6 +65,57 @@ impl WriteKey {
     }
 }
 
+/// The key of one write of a job run (spec sections 10.4 and 11.4): the job id and the write's order number in the
+/// run, or a key that the job gave. A run again of the job gets the stored answer of each write that committed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobWriteKey {
+    /// The write with the order number `number` of a run of the job `job`.
+    Order {
+        /// The id of the job (`_jobs.id`).
+        job: String,
+        /// The order number of the write in the run, from 0.
+        number: u32,
+    },
+    /// A write with a key that the job gave.
+    Own {
+        /// The id of the job (`_jobs.id`).
+        job: String,
+        /// The key that the job gave.
+        key: WriteKey,
+    },
+}
+
+impl JobWriteKey {
+    /// The key that `_writes.key` stores: the SHA-256 of the text `j<job id>-<number>` or `j<job id>-k-<key>`, written
+    /// as a `WriteKey` (the 32 bytes in base64url with no padding: 43 characters of `[A-Za-z0-9_-]`). The text can be
+    /// longer than a write key (94 bytes); a hash keeps one key type for the key lookup, the stored refusal and the
+    /// trim. The user column of a job key is the empty text, which no user id can be, so a job key is never a client key.
+    #[must_use]
+    pub fn stored(&self) -> WriteKey {
+        let text = match self {
+            JobWriteKey::Order { job, number } => format!("j{job}-{number}"),
+            JobWriteKey::Own { job, key } => format!("j{job}-k-{}", key.as_str()),
+        };
+        let hash: [u8; 32] = Sha256::digest(text.as_bytes()).into();
+        WriteKey(base64url(&hash))
+    }
+}
+
+/// `bytes` in base64url (RFC 4648, section 5) with no padding.
+fn base64url(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let letter = |index: u32| char::from(ALPHABET[(index & 63) as usize]);
+    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let group = chunk.iter().enumerate().fold(0_u32, |group, (place, byte)| group | (u32::from(*byte) << (16 - 8 * place)));
+        // A chunk of n bytes gives n + 1 letters.
+        for place in 0..=chunk.len() {
+            text.push(letter(group >> (18 - 6 * place)));
+        }
+    }
+    text
+}
+
 /// The SHA-256 of a canonical encoding of the ops of a write: what a repeated key must match.
 pub(crate) type PayloadHash = [u8; 32];
 
@@ -175,6 +226,32 @@ fn put_json(hasher: &mut Sha256, json: &serde_json::Value) {
 mod tests {
     use super::*;
     use crate::names::CollectionName;
+
+    /// The vectors of RFC 4648, section 10, with the letters of base64url and no padding.
+    #[test]
+    fn base64url_gives_the_vectors_of_the_rfc() {
+        let cases =
+            [("", ""), ("f", "Zg"), ("fo", "Zm8"), ("foo", "Zm9v"), ("foob", "Zm9vYg"), ("fooba", "Zm9vYmE"), ("foobar", "Zm9vYmFy")];
+        for (bytes, text) in cases {
+            assert_eq!(base64url(bytes.as_bytes()), text);
+        }
+        assert_eq!(base64url(&[0xfb, 0xff]), "-_8");
+    }
+
+    /// A job key is a write key of 43 characters; the two kinds and two numbers give different keys.
+    #[test]
+    fn a_job_key_is_a_write_key_of_a_hash() {
+        let order = |number| JobWriteKey::Order { job: "J".to_string(), number }.stored();
+        let own = JobWriteKey::Own { job: "J".to_string(), key: WriteKey::parse("chance-write-0001").unwrap() }.stored();
+        for key in [order(0), order(1), own.clone()] {
+            assert_eq!(key.as_str().len(), 43);
+            assert_eq!(WriteKey::parse(key.as_str()), Ok(key.clone()));
+        }
+        assert_ne!(order(0), order(1));
+        assert_ne!(order(0), own);
+        let expected: [u8; 32] = Sha256::digest(b"jJ-0").into();
+        assert_eq!(order(0).as_str(), base64url(&expected));
+    }
 
     fn insert(row: &[(&str, Value)]) -> Op {
         Op::Insert {

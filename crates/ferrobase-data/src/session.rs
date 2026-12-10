@@ -350,7 +350,12 @@ pub enum TxRequest {
     /// Ends an explicit transaction ([`crate::TxHandle`]) with its commit: the answer is [`TxReply::Committed`] after
     /// the commit and its publish. The commit survives a crash of the process; a power loss can lose it (spec section
     /// 8.10). A hook gets `unavailable_here`: it cannot end the transaction of its write.
-    Commit,
+    Commit {
+        /// The key of the transaction of a job run (plan 2, Task 2B): it is looked up at the commit. A stored key rolls
+        /// the transaction back and answers `Committed` with the stored number; else the key is stored with the
+        /// commit. `None` for a transaction with no key.
+        key: Option<crate::write_key::JobWriteKey>,
+    },
     /// Ends an explicit transaction with a rollback: the answer is [`TxReply::Done`]. A hook gets `unavailable_here`.
     Rollback,
 }
