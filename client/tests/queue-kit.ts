@@ -65,8 +65,11 @@ export function observed(storage: QueueStorage) {
     const waiters: { name: StorageOp; count: number; resolve: () => void }[] = []
     const added: NewEntry[] = []
     const marked: { ns: number[]; sentUnder: number }[] = []
+    /** Each call of a store operation and of the storage's `close` (`storage.close`), in order. */
+    const calls: string[] = []
 
     function called(name: StorageOp): void {
+        calls.push(name)
         const count = (counts.get(name) ?? 0) + 1
         counts.set(name, count)
         for (const waiter of [...waiters]) {
@@ -114,9 +117,16 @@ export function observed(storage: QueueStorage) {
     }
 
     return {
-        storage: { open: async (scope, owner) => wrap(await storage.open(scope, owner)) } satisfies QueueStorage,
+        storage: {
+            open: async (scope, owner) => wrap(await storage.open(scope, owner)),
+            close: () => {
+                calls.push('storage.close')
+                return storage.close()
+            },
+        } satisfies QueueStorage,
         added,
         marked,
+        calls,
         untilCalled(name: StorageOp, count: number): Promise<void> {
             if ((counts.get(name) ?? 0) >= count) return Promise.resolve()
             return new Promise((resolve) => waiters.push({ name, count, resolve }))
@@ -142,7 +152,7 @@ export function counterStorage(): QueueStorage {
         destroy: async () => {},
         close: () => {},
     }
-    return { open: async () => store }
+    return { open: async () => store, close: async () => {} }
 }
 
 /** The connections that the tools made; a test file closes them after each test (`closeConnections`). */

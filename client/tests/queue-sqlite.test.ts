@@ -40,8 +40,8 @@ function entry(key: string): NewEntry {
 }
 
 describe('the contract, SQLite', () => {
-    it('the suite has 25 cases', () => {
-        expect(CONTRACT).toHaveLength(25)
+    it('the suite has 26 cases', () => {
+        expect(CONTRACT).toHaveLength(26)
     })
 
     for (const contractCase of CONTRACT) {

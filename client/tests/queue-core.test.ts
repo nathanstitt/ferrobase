@@ -111,6 +111,7 @@ function stubStorage(notices: QueueNotice[], mode: 'persistent' | 'memory', dura
             }
             return stub
         },
+        close: () => inner.close(),
     }
 }
 

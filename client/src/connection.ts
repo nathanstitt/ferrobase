@@ -227,6 +227,12 @@ export interface Connection {
     write(ops: WriteOp[], options?: WriteOptions): Promise<void>
     status(): ConnectionStatus
     close(): void
+    /**
+     * Closes the connection and deletes the stored queue of this user: the entries, the refused writes and the limits.
+     * Each write with no answer rejects with `signed_out`. With no queue it is `close()`. Read `queue.status().entries` first.
+     * Optional, so that a wrapper of a connection can leave it out.
+     */
+    signOut?(): Promise<void>
     /** The offline write queue; absent when `connect` got no `queue`. */
     readonly queue?: WriteQueue
 }
@@ -355,6 +361,9 @@ interface PendingWrite {
     entry: QueueEntry | null
     // True with no queue; with a queue, true after the entry is in the store. Only a stored write is sent.
     stored: boolean
+    // Settles (never rejects) when the storage step of the write settled: its `stored` promise settles before
+    // `answered` does (see `rejectAfterStored`). Resolved for a write with no queue and for a loaded entry.
+    storing: Promise<void>
     // True with no queue; with a queue, true after `clearOlder` of the entry resolved (spec decision 33): no older
     // entry of a living other owner is left, so the write can go out.
     ordered: boolean
@@ -537,7 +546,10 @@ export function connect(options: ConnectOptions): Connection {
     // The load of the queue is done: the loaded entries are in `writes`, before every write of the app.
     let loaded = core === null
     // The writes that the app made before the load ended, in call order: they run after it.
-    const beforeLoad: (() => void)[] = []
+    // `run` does the write; `fail` ends it with an error (a close or a sign-out before the load ended).
+    const beforeLoad: { run(): void; fail(error: FerrobaseError): void }[] = []
+    // `signOut` ran: a second call resolves.
+    let signedOut = false
     // The socket number of the `markSent` in flight: no write goes out on that socket until it settled.
     let marking: number | null = null
     // The writes whose `clearOlder` is in flight: at most one call for each entry.
@@ -902,6 +914,7 @@ export function connect(options: ConnectOptions): Connection {
             ops,
             entry,
             stored: entry === null,
+            storing: Promise.resolve(),
             ordered: entry === null,
             sentOn: 0,
             firstSentAt: null,
@@ -1148,7 +1161,8 @@ export function connect(options: ConnectOptions): Connection {
             const entry = core.create(key, opsText, mutations)
             const write = pendingWrite(key, null, entry, answeredYes, answeredNo)
             writes.set(wireId, write)
-            core.store(entry, isReady ? readyTime : null).then(
+            const storing = core.store(entry, isReady ? readyTime : null)
+            storing.then(
                 () => {
                     write.stored = true
                     storedYes()
@@ -1164,13 +1178,50 @@ export function connect(options: ConnectOptions): Connection {
                     drain()
                 }
             )
+            // Registered after the handlers above, so a reaction on `write.storing` runs after `stored` settled.
+            write.storing = storing.then(
+                () => undefined,
+                () => undefined
+            )
         }
         if (loaded) {
             run()
         } else {
-            beforeLoad.push(run)
+            beforeLoad.push({ run, fail })
         }
         return { key, stored, answered }
+    }
+
+    // Ends a queued write that has no answer with `error` (a close, a sign-out, a discard): `answered` rejects after
+    // `stored` settled, so a caller never sees the answer of a write before it knows whether it was stored.
+    function rejectAfterStored(write: PendingWrite, error: FerrobaseError) {
+        if (write.stored) {
+            write.reject(error)
+            return
+        }
+        void write.storing.then(() => write.reject(error))
+    }
+
+    // `close()` or `signOut()` with a queue: each queued write that the server answered `ok` resolves (its row is
+    // stored); each one with no answer rejects with `error`, and so does each write that waits for the load. The
+    // entries stay in the store (a sign-out deletes the store after this).
+    function endQueuedWrites(error: FerrobaseError) {
+        for (const pending of beforeLoad.splice(0)) {
+            pending.fail(error)
+        }
+        for (const [wireId, write] of [...writes]) {
+            if (write.entry === null) {
+                continue
+            }
+            writes.delete(wireId)
+            unanswered.delete(wireId)
+            if (write.seq !== null) {
+                write.resolve()
+            } else {
+                rejectAfterStored(write, error)
+            }
+        }
+        core?.setStalled(null)
     }
 
     function endWait(write: PendingWrite) {
@@ -1932,9 +1983,13 @@ export function connect(options: ConnectOptions): Connection {
         socket = null
         subByWireId.clear()
         awaitedSnapshots.clear()
-        const pending = [...writes.values()]
-        writes.clear()
-        for (const write of pending) {
+        for (const [wireId, write] of [...writes]) {
+            // A queued write with no answer stays, with its promise pending: its entry stays in the store for a new app
+            // version, and `signOut` decides (spec section 9).
+            if (write.entry !== null && write.seq === null) {
+                continue
+            }
+            writes.delete(wireId)
             if (write.carried || write.seq !== null) {
                 write.resolve()
             } else if (write.firstSentAt !== null) {
@@ -2069,7 +2124,7 @@ export function connect(options: ConnectOptions): Connection {
                         // A discarded write (held back, or waiting for the socket): the writes behind it go now.
                         writes.delete(wireId)
                         clearStalled(write)
-                        write.reject(error)
+                        rejectAfterStored(write, error)
                         resendRefusedWrites()
                         flushOutbox()
                         drain()
@@ -2079,6 +2134,9 @@ export function connect(options: ConnectOptions): Connection {
             },
             settled: () => beforeLoad.length === 0 && ![...writes.values()].some((write) => write.entry !== null),
         })
+        // The entries of an owner that died, given to this connection: they join `writes` by `n` (spec decision 33;
+        // also the adopted entries at or above the number of a `clearOlder`, spec correction 22).
+        core.onAdopted(placeAdopted)
         core.start().then((entries) => {
             const keys: string[] = []
             for (const entry of entries ?? []) {
@@ -2090,8 +2148,8 @@ export function connect(options: ConnectOptions): Connection {
             }
             loaded = true
             announceRestored(keys)
-            for (const run of beforeLoad.splice(0)) {
-                run()
+            for (const pending of beforeLoad.splice(0)) {
+                pending.run()
             }
             drain()
         })
@@ -2233,59 +2291,87 @@ export function connect(options: ConnectOptions): Connection {
 
         // The app can call close() inside a callback of TanStack DB (a store commit): every handler that it calls runs
         // in a later microtask (the rule of `entered`), so that no handler writes to a store inside that write.
+        // With a queue, each queued write with no answer rejects with `closed` and stays in the store for the next
+        // connection (plan decision 3).
         close: entered(() => {
-            stopped = true
-            stopKeepalive()
-            // A subscription or an aggregate that has no answer yet, and every key subscription, can never be answered
-            // now: they end with `offline`, so that their loads do not wait for ever. A subscription or an aggregate
-            // that has its snapshot keeps its rows and gets no error.
-            const offline = new FerrobaseError('offline', 'The connection is closed')
-            for (const [id, sub] of [...subs]) {
-                if (sub.established) {
-                    continue
-                }
-                subs.delete(id)
-                if (sub.wireId !== null) {
-                    subByWireId.delete(sub.wireId)
-                    sub.wireId = null
-                }
-                const onError = sub.handlers.onError
-                if (onError) {
-                    callHandler(() => onError(offline))
-                }
-            }
-            for (const [id, agg] of [...aggs]) {
-                if (agg.established) {
-                    continue
-                }
-                aggs.delete(id)
-                if (agg.wireId !== null) {
-                    aggByWireId.delete(agg.wireId)
-                    agg.wireId = null
-                }
-                const onError = agg.handlers.onError
-                if (onError) {
-                    callHandler(() => onError(offline))
-                }
-            }
-            keys.fail(offline)
-            for (const listener of [...closeListeners]) {
-                callHandler(listener)
-            }
-            closeListeners.clear()
-            state = 'closed'
-            if (reconnectTimer !== null) {
-                clearTimeout(reconnectTimer)
-                reconnectTimer = null
-            }
-            const ws = socket
-            if (ws) {
-                // handleClose runs on the close event and rejects the writes.
-                ws.close()
-            } else {
-                resolveWritesOnClose()
-            }
+            endQueuedWrites(new FerrobaseError('closed', 'The connection was closed; the write stays in the queue for the next connection'))
+            shutDown()
+            core?.close()
         }),
+
+        signOut() {
+            if (signedOut) {
+                return Promise.resolve()
+            }
+            signedOut = true
+            const queue = core
+            if (queue === null) {
+                made.close()
+                return Promise.resolve()
+            }
+            entered(() => {
+                endQueuedWrites(new FerrobaseError('signed_out', 'The user signed out before the server answered; the write was deleted'))
+                shutDown()
+            })()
+            // The store goes (the entries, the refused writes, the limits); then the storage object lets go what it
+            // keeps open with no store.
+            return queue.signOut().then(() => options.queue?.close())
+        },
+    }
+
+    // The end of the connection by the app (`close`, `signOut`).
+    function shutDown() {
+        stopped = true
+        stopKeepalive()
+        // A subscription or an aggregate that has no answer yet, and every key subscription, can never be answered
+        // now: they end with `offline`, so that their loads do not wait for ever. A subscription or an aggregate
+        // that has its snapshot keeps its rows and gets no error.
+        const offline = new FerrobaseError('offline', 'The connection is closed')
+        for (const [id, sub] of [...subs]) {
+            if (sub.established) {
+                continue
+            }
+            subs.delete(id)
+            if (sub.wireId !== null) {
+                subByWireId.delete(sub.wireId)
+                sub.wireId = null
+            }
+            const onError = sub.handlers.onError
+            if (onError) {
+                callHandler(() => onError(offline))
+            }
+        }
+        for (const [id, agg] of [...aggs]) {
+            if (agg.established) {
+                continue
+            }
+            aggs.delete(id)
+            if (agg.wireId !== null) {
+                aggByWireId.delete(agg.wireId)
+                agg.wireId = null
+            }
+            const onError = agg.handlers.onError
+            if (onError) {
+                callHandler(() => onError(offline))
+            }
+        }
+        keys.fail(offline)
+        for (const listener of [...closeListeners]) {
+            callHandler(listener)
+        }
+        closeListeners.clear()
+        state = 'closed'
+        if (reconnectTimer !== null) {
+            clearTimeout(reconnectTimer)
+            reconnectTimer = null
+        }
+        const ws = socket
+        if (ws) {
+            // handleClose runs on the close event and rejects the writes.
+            ws.close()
+        } else {
+            resolveWritesOnClose()
+        }
     }
     if (core !== null) {
         queueLinks.set(made, {

@@ -64,6 +64,12 @@ export interface QueueNotice {
 export interface QueueStorage {
     /** Opens the store of one server and one user for `owner`. Deletes the stores of other users of that server that no open owner holds. */
     open(scope: QueueScope, owner: string): Promise<QueueStore>
+    /**
+     * Ends what the storage object keeps open while no store of it is open (the SQL adapter: its index connection;
+     * memory and IndexedDB: nothing), after the operations that wait. It does not close an open store. A later `open`
+     * opens it again.
+     */
+    close(): Promise<void>
 }
 
 export interface QueueStore {

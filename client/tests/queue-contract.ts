@@ -610,4 +610,20 @@ export const CONTRACT: readonly ContractCase[] = [
             bob.close()
         },
     },
+    {
+        name: 'close of the storage ends nothing that a store uses, and an open after it works',
+        async run(t) {
+            const scope = { server: t.server(), user: ALICE }
+            const storage = t.storage()
+            const a = await storage.open(scope, 'a')
+            await storage.close()
+            await a.add(entry('a1'))
+            a.close()
+            await storage.close()
+            const b = await storage.open(scope, 'b')
+            same(keysOf((await b.load()).entries), ['a1'], 'a new open after the close loads the entry of A')
+            b.close()
+            await storage.close()
+        },
+    },
 ]

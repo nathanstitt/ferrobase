@@ -678,5 +678,7 @@ export function indexedDbQueue(options?: { format?: number }): QueueStorage {
                 throw error
             }
         },
+        // Each store holds its own database connection and locks; the storage object keeps nothing open.
+        async close(): Promise<void> {},
     }
 }

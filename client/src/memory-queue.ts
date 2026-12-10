@@ -260,5 +260,7 @@ export function memoryQueue(): QueueStorage {
             found.open.set(owner, store)
             return store
         },
+        // Nothing is kept open outside the stores: the data stays for a later `open`.
+        async close(): Promise<void> {},
     }
 }

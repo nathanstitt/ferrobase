@@ -16,7 +16,7 @@ test.afterAll(async () => {
     await server.close()
 })
 
-const CASES = 25
+const CASES = 26
 
 for (let index = 0; index < CASES; index += 1) {
     test(`contract case ${index + 1}`, async ({ page }) => {
@@ -26,12 +26,10 @@ for (let index = 0; index < CASES; index += 1) {
     })
 }
 
-test('the page has the 25 cases of the contract, with the names of the suite', async ({ page }) => {
+test('the page has the 26 cases of the contract, with the names of the suite', async ({ page }) => {
     await page.goto(`${server.url}/`)
     const names = await page.evaluate(() => ferrobaseQueue.contractNames)
     expect(names).toHaveLength(CASES)
     expect(names[0]).toBe('add gives numbers that grow, and load gives the entries in that order')
-    expect(names[CASES - 1]).toBe(
-        'destroy by one store closes every other open store of the scope: its calls and its waiting clearOlder reject with the closed error'
-    )
+    expect(names[CASES - 1]).toBe('close of the storage ends nothing that a store uses, and an open after it works')
 })

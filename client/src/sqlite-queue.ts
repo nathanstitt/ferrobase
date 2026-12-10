@@ -179,6 +179,11 @@ class SqlStorage implements QueueStorage {
         return [...this.scopes.values()].some((state) => state.open.size > 0)
     }
 
+    /** With no open store: closes the index connection and lets the directory go, after the operations that wait. */
+    close(): Promise<void> {
+        return this.serial(() => this.releaseIfIdle())
+    }
+
     open(scope: QueueScope, owner: string): Promise<QueueStore> {
         return this.serial(async () => {
             const notices: QueueNotice[] = []
