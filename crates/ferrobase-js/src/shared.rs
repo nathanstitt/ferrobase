@@ -675,12 +675,25 @@ pub(crate) fn start_shared(shared: &Shared) -> Result<RuntimeThread, LoadError> 
     Ok(thread)
 }
 
-/// The engine deadline of a call whose limit is too long for an `Instant`: about a hundred years.
+/// The longest span of a deadline that never comes: about a hundred years.
 const NEVER: Duration = Duration::from_secs(100 * 365 * 24 * 3600);
 
-/// Ends when the rest `limit` of the limit of a call has passed. In a test that holds the limits, it ends at the next
-/// `end_limits` of the test instead.
-async fn call_limit(shared: Arc<Shared>, limit: Duration) {
+/// A deadline that never comes: the latest instant after `from` that the platform holds, up to `NEVER` after it.
+fn never_after(from: Instant) -> Instant {
+    let mut span = NEVER;
+    while !span.is_zero() {
+        if let Some(end) = from.checked_add(span) {
+            return end;
+        }
+        span /= 2;
+    }
+    from
+}
+
+/// Ends when the limit `limit` of a call has passed: wall time from the first poll, which `Place::run` makes at its
+/// first attempt. In a test that holds the limits, it ends at the next `end_limits` of the test, or at a wake of the
+/// test (`wake_limits`) when the pool's timer is past `end`.
+async fn call_limit(shared: Arc<Shared>, limit: Duration, end: Instant) {
     #[cfg(feature = "test-support")]
     {
         let threads = &shared.threads;
@@ -693,7 +706,7 @@ async fn call_limit(shared: Arc<Shared>, limit: Duration) {
                 let notified = threads.limits.notified();
                 let mut notified = std::pin::pin!(notified);
                 notified.as_mut().enable();
-                if threads.state().tests.limits_ended > start {
+                if threads.state().tests.limits_ended > start || shared.timer.now() >= end {
                     return;
                 }
                 notified.await;
@@ -701,7 +714,7 @@ async fn call_limit(shared: Arc<Shared>, limit: Duration) {
         }
     }
     #[cfg(not(feature = "test-support"))]
-    drop(shared);
+    drop((shared, end));
     tokio::time::sleep(limit).await;
 }
 
@@ -719,9 +732,10 @@ impl Place {
     pub async fn run(mut self, call: TopCall) -> Result<String, CallError> {
         let shared = self.shared.clone();
         let first = shared.timer.now();
-        // A limit too long for an `Instant` is a limit that never comes.
-        let deadline = first.checked_add(call.limit).unwrap_or_else(|| first.checked_add(NEVER).unwrap_or(first));
-        let limit = call_limit(shared.clone(), call.limit);
+        // A limit too long for an `Instant` is a limit that never comes. The one limit of the call runs from here; a
+        // new place after a thread end does not start it again.
+        let deadline = first.checked_add(call.limit).unwrap_or_else(|| never_after(first));
+        let limit = call_limit(shared.clone(), call.limit, deadline);
         let mut limit = std::pin::pin!(limit);
         loop {
             match self.attempt(&call, deadline, limit.as_mut()).await {
@@ -925,6 +939,11 @@ impl Threads {
     /// Makes the limits of the calls end only at `end_limits`.
     pub(crate) fn hold_limits(&self) {
         self.state().tests.hold_limits = true;
+    }
+
+    /// Wakes each held limit: a limit whose end on the pool's timer is past ends.
+    pub(crate) fn wake_limits(&self) {
+        self.limits.notify_waiters();
     }
 
     /// Ends the limit of each call whose limit started before now.

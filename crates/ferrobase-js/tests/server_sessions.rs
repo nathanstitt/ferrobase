@@ -349,3 +349,107 @@ fn a_pool_with_no_server_session_is_refused() {
         Ok(_) => panic!("the pool started with no server session"),
     }
 }
+
+#[test]
+fn a_remade_write_runtime_of_a_server_session_ends_each_call_on_it() {
+    // Hook 0 waits for its nested call; hook 1 never ends: its limit remakes the runtime (spec 7.3).
+    let timer = TestTimer::new();
+    let pool = pool_at(
+        "hooks.before('notes/notes', 'create', async () => { await __test.wait('nest') })
+hooks.before('notes/notes', 'create', () => { for (;;) {} })
+",
+        settings(1, 1, 10),
+        &timer,
+    );
+    let mut session = match pool.server_session(SessionFor::Transaction, far()) {
+        Ok(Some(lease)) => lease,
+        other => panic!("no server session: {:?}", other.map(|lease| lease.is_some())),
+    };
+    let nest = support::Nest { call: support::before_at(1, note("inner", "x")), within: Duration::from_millis(30) };
+    let mut tx = MemoryTx::with_nest(nest);
+    let outer = session.call(before_create(note("outer", "x")), &mut tx, far());
+    assert_eq!(tx.nested(), vec![Err(HookError::Timeout)], "the nested call");
+    assert!(outer.is_err(), "the outer call went on after the remake: {outer:?}");
+    assert_eq!(pool.counts().write_recreations, 1);
+    drop(session);
+    let counts = pool.counts();
+    assert_eq!((counts.server_sessions, counts.free_write), (0, 1), "{counts:?}");
+}
+
+/// A pool of `write` runtimes with a cap of `cap` server sessions, on a test clock (the reviewer's probes of Task 12D).
+fn capped(write: usize, cap: usize) -> (Arc<Pool>, Arc<TestTimer>) {
+    let timer = TestTimer::new();
+    let settings = PoolSettings { server_sessions: cap, queue_limit: 100, queue_wait: Duration::from_secs(3600), ..pool_settings(write) };
+    (pool_at(GATED, settings, &timer), timer)
+}
+
+#[test]
+fn a_drop_of_a_server_session_that_races_a_give_up_keeps_the_cap_and_the_counts() {
+    let (pool, timer) = capped(2, 1);
+    for _ in 0..300 {
+        let held = pool.server_session(SessionFor::Transaction, far()).unwrap().unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let (waiter, start) = (pool.clone(), barrier.clone());
+        // A wait of 200 microseconds: the give-up comes near the drop.
+        let until = timer.now() + Duration::from_micros(200);
+        let answer = on_thread(move || {
+            start.wait();
+            waiter.server_session(SessionFor::Transaction, until).map(|lease| lease.is_some())
+        });
+        barrier.wait();
+        assert!(pool.counts().server_sessions <= 1);
+        drop(held);
+        let answer = within_guard(&answer, "the answer of the racing server session");
+        let counts = pool.counts();
+        assert_eq!(
+            (counts.server_sessions, counts.waiting_server_sessions, counts.waiting_sessions, counts.free_write),
+            (0, 0, 0, 2),
+            "{answer:?} {counts:?}"
+        );
+    }
+}
+
+#[test]
+fn the_cap_holds_while_many_server_sessions_come_and_go() {
+    let (pool, timer) = capped(4, 2);
+    let most = Arc::new(std::sync::Mutex::new(0_usize));
+    let ends: Vec<Receiver<()>> = (0..16)
+        .map(|thread| {
+            let (pool, timer, most) = (pool.clone(), timer.clone(), most.clone());
+            on_thread(move || {
+                for _ in 0..200 {
+                    let until = if thread % 2 == 0 { far() } else { timer.now() + Duration::from_micros(50) };
+                    if let Ok(Some(lease)) = pool.server_session(SessionFor::Transaction, until) {
+                        let held = pool.counts().server_sessions;
+                        let mut most = most.lock().unwrap();
+                        *most = (*most).max(held);
+                        drop(most);
+                        drop(lease);
+                    }
+                }
+            })
+        })
+        .collect();
+    for end in &ends {
+        within_guard(end, "the end of a thread of server sessions");
+    }
+    assert!(*most.lock().unwrap() <= 2, "most {}", most.lock().unwrap());
+    assert!(*most.lock().unwrap() >= 1, "no server session was held");
+    let counts = pool.counts();
+    assert_eq!((counts.server_sessions, counts.waiting_server_sessions, counts.free_write), (0, 0, 4), "{counts:?}");
+}
+
+#[test]
+fn a_caller_that_panics_with_a_server_session_frees_it() {
+    let (pool, _timer) = capped(1, 1);
+    let caller = pool.clone();
+    let ended = std::thread::spawn(move || {
+        let _lease = caller.server_session(SessionFor::Transaction, far()).unwrap().unwrap();
+        panic!("the caller panics while it holds its server session");
+    })
+    .join();
+    assert!(ended.is_err());
+    let counts = pool.counts();
+    assert_eq!((counts.server_sessions, counts.free_write), (0, 1), "{counts:?}");
+    assert!(pool.server_session(SessionFor::Transaction, far()).unwrap().is_some());
+}

@@ -476,6 +476,32 @@ fn a_call_put_back_at_the_head_ends_at_its_limit_while_it_waits_for_a_place() {
 }
 
 #[test]
+fn a_call_put_back_late_and_waiting_with_no_js_ends_at_its_first_limit() {
+    let runtime = tokio_runtime();
+    let timer = TestTimer::new();
+    let body = format!("{POOL_PRELUDE}{WAITERS}{PANIC_JOB}");
+    let clock: Arc<dyn HookTimer> = timer.clone();
+    let pool = Pool::start_with_timer(support::bundle(&body), Arc::new(pool_schema()), shared_settings(1, 2), clock)
+        .unwrap_or_else(|error| panic!("the pool did not start: {error}"));
+    // The limits end only by the test clock, when the test wakes them: no wall time and no JS turn takes part.
+    pool.hold_limits_for_tests();
+    let gate = pool.shared_gate_for_tests(0, "g");
+    let x = spawn_job(&runtime, &pool, "panic", HOUR);
+    seen(&pool, "block:g");
+    let a = spawn_job(&runtime, &pool, "wait-a", Duration::from_secs(10));
+    wait_for(&pool, |counts| counts.shared_calls == 2);
+    // 9 s of A's 10 s pass before its thread ends; A is put back and waits at its request on the new thread.
+    timer.advance(Duration::from_secs(9));
+    gate.send(()).unwrap();
+    assert_eq!(job_result(&x, "X"), Err(CallError::Recreated("panic")));
+    seen(&pool, "wait:a");
+    // At 10 s from A's first attempt its limit ends, not 10 s after its new place.
+    timer.advance(Duration::from_secs(1));
+    pool.wake_limits_for_tests();
+    assert_eq!(job_result(&a, "A"), Err(CallError::Timeout(TimeoutOf::Call)));
+}
+
+#[test]
 fn a_call_that_waits_long_for_its_first_place_gets_its_full_limit() {
     let runtime = tokio_runtime();
     let timer = TestTimer::new();

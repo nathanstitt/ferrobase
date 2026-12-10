@@ -476,10 +476,18 @@ impl Pool {
         self.shared.threads.set_hold_requeue(on);
     }
 
-    /// Makes the limit of each later call end only at `end_limits_for_tests`, not by time.
+    /// Makes the limit of each later call end only at `end_limits_for_tests`, or at `wake_limits_for_tests` when the
+    /// pool's timer is past its end; not by wall time.
     #[cfg(feature = "test-support")]
     pub fn hold_limits_for_tests(&self) {
         self.shared.threads.hold_limits();
+    }
+
+    /// Ends each held limit whose end, on the clock of the pool's timer, is past: the test moves the timer, then wakes
+    /// the limits.
+    #[cfg(feature = "test-support")]
+    pub fn wake_limits_for_tests(&self) {
+        self.shared.threads.wake_limits();
     }
 
     /// Ends the limit of each call whose limit started before now.
