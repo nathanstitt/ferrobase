@@ -223,7 +223,11 @@ The page opens `ferrobase-probe.sqlite`, sets `journal_mode = WAL` and `synchron
 
 | Id | Fact | Result | Evidence | Consequence |
 |---|---|---|---|---|
-| S4.1 (fact 19, part 1) | op-sqlite 18.2.5 opens a file in the release binary of the fixture (React Native 0.88, the bundle of `ferrobase build-native`), takes WAL, keeps the rows of a committed transaction over a stop of the app's process, and AUTOINCREMENT does not give a number again (`rows=1 last=2`, then `n=3`). | Not run: needs a device | The command below | If false: the spec's fallback for S4 (an AsyncStorage adapter), in a plan change that the owner approves. |
+| S4.1 (fact 19, part 1) | op-sqlite 18.2.5 opens a file in the release binary of the fixture (React Native 0.88, the bundle of `ferrobase build-native`), takes WAL, keeps the rows of a committed transaction over a stop of the app's process, and AUTOINCREMENT does not give a number again (`rows=1 last=2`, then `n=3`). | **Proved on iOS and on Android** (2026-12-09) | iOS: simulator iPhone 17 Pro Max, iOS 26.5, `ios: 26 checks ok, 0 failed`. Android: emulator Medium_Phone, `android: 26 checks ok, 0 failed`. In each: the step `sqlite` logged `sqlite rows=0 last=0 journal=wal` and `sqlite added n=2`; the step `sqlite-again` (after `stopApp`) logged `sqlite rows=1 last=2 journal=wal` and `sqlite added n=3`. Binaries of `build-binaries.sh` at 5c8f336 (fingerprints iOS `02a9401111a4cc9d666a`, Android `125e60240ebabdb19c40`) | op-sqlite stays the documented binding. Task 8 writes `sqliteQueue(open)` from row S4.0. |
+
+Deliberate wrong expectation (failed, then restored): the step `sqlite-again` with `rows=0 last=0` and `added n=1` (the result if the file did not survive the stop): `android: 24 checks ok, 2 failed`. The whole runner on Android with the new steps: `android: 225 checks ok, 0 failed` (26 steps, 224 checks).
+
+Not proved here: a stop of the whole device (power), and the flush of `synchronous = FULL` to the medium (no test can see it); the queue itself on a device (Task 19).
 
 The command (macOS; for Android put `ANDROID_HOME=<Android SDK>` in front of both scripts and use `android`):
 
@@ -231,4 +235,4 @@ The command (macOS; for Android put `ANDROID_HOME=<Android SDK>` in front of bot
 cd /Users/nas/code/ferrobase-2c && (cd e2e-native/fixture && pnpm install --frozen-lockfile) && e2e-native/build-binaries.sh ios && JAVA_HOME=<JDK 17> e2e-native/run.sh ios sqlite
 ```
 
-The fact is proved when the last line is `ios: 16 checks ok, 0 failed` and `e2e-native/out/run-ios/result.txt` shows the steps `sqlite` and `sqlite-again` with each check ok (8 checks before the device, 7 for each step, 3 of the whole log, 1 that steps ran).
+The fact is proved when the last line is `ios: 26 checks ok, 0 failed` and `e2e-native/out/run-ios/result.txt` shows the steps `sqlite` and `sqlite-again` with each check ok (8 checks before the device, 7 for each step, 3 of the whole log, 1 that steps ran).
