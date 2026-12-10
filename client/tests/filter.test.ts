@@ -87,4 +87,19 @@ describe('the filter module', () => {
             ['and', 'eq', 'fieldRefs', 'filterAddress', 'gt', 'gte', 'inList', 'isFilter', 'isNull', 'lt', 'lte', 'ne', 'not', 'or', 'toFilterJson'].sort()
         )
     })
+    it('F10 a filter carries its JSON writer under Symbol.for(ferrobase.filter)', () => {
+        const key = Symbol.for('ferrobase.filter')
+        const filter = and(eq(note.owner, 'u1'), not(isNull(note.title)))
+        const descriptor = Object.getOwnPropertyDescriptor(filter, key)
+        expect(descriptor?.enumerable).toBe(false)
+        expect(descriptor?.writable).toBe(false)
+        expect(Object.isFrozen(descriptor?.value)).toBe(true)
+        const write = descriptor?.value as () => { json: unknown; address: string | undefined }
+        expect(write.call(filter)).toEqual({ json: toFilterJson(filter), address: 'notes/notes' })
+        expect(Object.keys(filter)).toEqual(['and'])
+        const nullish = eq(note.title, null as never)
+        expect(() => (Object.getOwnPropertyDescriptor(nullish, key)?.value as () => unknown).call(nullish)).toThrow(
+            /use isNull\(x\), or not\(isNull\(x\)\)$/
+        )
+    })
 })

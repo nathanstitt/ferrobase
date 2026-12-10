@@ -700,6 +700,8 @@ pub(crate) struct State {
     requests: RefCell<Requests>,
     /// The entry function of the calls, which `ferrobase:server` gives at its load.
     entry: RefCell<Option<Persistent<Function<'static>>>>,
+    /// The maker of the ids of `newId()`: they go up within the runtime.
+    ids: RefCell<ferrobase_data::UlidMaker>,
     control: Arc<Control>,
 }
 
@@ -762,7 +764,25 @@ impl State {
             next_request: Cell::new(0),
             requests: RefCell::default(),
             entry: RefCell::default(),
+            ids: RefCell::default(),
             control,
+        }
+    }
+
+    /// The native `newId()`: a ULID of the time now; two ids of one runtime go up (spec 6.7).
+    fn new_id(&self) -> rquickjs::Result<String> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX));
+        let mut failed = None;
+        let id = self.ids.borrow_mut().next(now_ms, |bytes| {
+            if let Err(error) = getrandom::fill(bytes) {
+                failed = Some(error);
+            }
+        });
+        match failed {
+            Some(error) => Err(native_error("newId", &format!("no random bytes: {error}"))),
+            None => Ok(id),
         }
     }
 
@@ -964,6 +984,10 @@ pub(crate) fn set_natives<'js>(ctx: &Ctx<'js>, state: &Rc<State>) -> rquickjs::R
         })?,
     )?;
     natives.set("randomBytes", Function::new(ctx.clone(), random_bytes)?)?;
+    let ids = state.clone();
+    natives.set("newId", Function::new(ctx.clone(), move || ids.new_id())?)?;
+    let calls = state.clone();
+    natives.set("inCall", Function::new(ctx.clone(), move || calls.call.get().is_some())?)?;
     let requests = state.clone();
     natives.set(
         "request",

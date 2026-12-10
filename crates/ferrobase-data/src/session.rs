@@ -209,6 +209,14 @@ pub enum HookError {
     },
     /// An uncaught forbidden error.
     Denied,
+    /// An uncaught `invalid_row` error: a value of the hook that cannot cross to the data core (the strict writer of a
+    /// record), or the error of a database call that the hook did not catch.
+    InvalidRow {
+        /// The field at fault, when one is.
+        field: Option<String>,
+        /// The message.
+        message: String,
+    },
     /// Any other throw, or a wrong return value. The text is for the log only.
     Failed(String),
     /// The runtime reached its memory limit.
@@ -430,11 +438,16 @@ pub struct Written {
     pub records: Vec<Row>,
 }
 
-/// The `WriteError` of a failed hook call. `limit` is the limit whose deadline the call had. The write path and the
-/// guards of a client batch (`ServerCode::guard`) use this one map.
+/// The `WriteError` of a failed hook call of `collection`. `limit` is the limit whose deadline the call had. The write
+/// path and the guards of a client batch (`ServerCode::guard`) use this one map.
 #[must_use]
-pub fn write_error(error: HookError, limit: Limit) -> WriteError {
+pub fn write_error(error: HookError, limit: Limit, collection: &CollectionName) -> WriteError {
     match error {
+        HookError::InvalidRow { field, message } => WriteError::InvalidRow {
+            collection: collection.clone(),
+            message: capped(&message, MAX_STORED_MESSAGE).to_string(),
+            field: field.map(|field| capped(&field, MAX_STORED_NAME).to_string()),
+        },
         // The same caps as the stored refusal, so that a repeat of a keyed write gets the same answer.
         HookError::Rejected { reason, message, field } => WriteError::Rejected {
             reason: capped(&reason, MAX_STORED_NAME).to_string(),

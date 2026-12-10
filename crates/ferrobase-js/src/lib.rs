@@ -28,6 +28,7 @@ mod engine;
 mod error;
 mod lease;
 mod pool;
+mod primitives;
 mod pure;
 mod queue;
 mod runtime;

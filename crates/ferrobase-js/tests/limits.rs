@@ -199,10 +199,9 @@ fn database_with_two_notes(dir: &std::path::Path) -> Arc<Database> {
 fn a_guard_reads_as_the_user_and_cannot_write() {
     let dir = tempfile::tempdir().unwrap();
     let pool = pool_with(
-        "hooks.guard('notes/notes', 'create', async () => {
-    const found = JSON.parse(await __test.wait('find:notes/notes'))
-    const written = JSON.parse(await __test.wait('write:notes/notes'))
-    throw rejectWith('seen', found.records.length + ' ' + written.error.code)
+        "hooks.guard('notes/notes', 'create', async ({ db }) => {
+    const found = await db.find('notes/notes')
+    throw rejectWith('seen', found.length + ' ' + typeof db.create)
 })
 ",
         pool_settings(1),
@@ -213,7 +212,7 @@ fn a_guard_reads_as_the_user_and_cannot_write() {
     match result {
         Err(WriteError::Rejected { reason, message, .. }) => {
             assert_eq!(reason, "seen");
-            assert_eq!(message, "1 unavailable_here", "alice reads one of the two notes, and the write is refused");
+            assert_eq!(message, "1 undefined", "alice reads one of the two notes, and the db of a guard has no write");
         }
         other => panic!("expected the rejection of the guard, got {other:?}"),
     }

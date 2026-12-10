@@ -275,6 +275,61 @@ pub fn is_ulid(text: &str) -> bool {
         && bytes.iter().all(|byte| matches!(byte, b'0'..=b'9' | b'A'..=b'H' | b'J' | b'K' | b'M' | b'N' | b'P'..=b'T' | b'V'..=b'Z'))
 }
 
+/// The alphabet of a ULID: Crockford base 32.
+const ULID_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/// The ULID of the time `now_ms` (milliseconds; only its low 48 bits are used) and 10 random bytes, with the encoding
+/// of `encodeUlid` of the client (`client/src/id.ts`): 10 characters of time, then 16 of the random bytes.
+#[must_use]
+pub fn new_ulid(now_ms: u64, random: [u8; 10]) -> String {
+    let value = (u128::from(now_ms & ((1 << 48) - 1)) << 80)
+        | u128::from_be_bytes({
+            let mut bytes = [0_u8; 16];
+            bytes[6..].copy_from_slice(&random);
+            bytes
+        });
+    (0..26)
+        .map(|place| {
+            let shift = 5 * (25 - place);
+            // The mask keeps 5 bits, so the index is below 32.
+            let index = usize::try_from((value >> shift) & 31).unwrap_or(0);
+            char::from(ULID_ALPHABET[index])
+        })
+        .collect()
+}
+
+/// A maker of ULIDs that go up, as `newId` of the client makes them: a new millisecond draws new random bytes; the
+/// same millisecond, or a clock that went back, adds one to the random part of the last id.
+#[derive(Debug, Default)]
+pub struct UlidMaker {
+    last: Option<(u64, [u8; 10])>,
+}
+
+impl UlidMaker {
+    /// The next id at the time `now_ms`; `fill` gives the random bytes of a new millisecond.
+    pub fn next(&mut self, now_ms: u64, fill: impl FnOnce(&mut [u8; 10])) -> String {
+        let (time, random) = match self.last {
+            Some((time, mut random)) if now_ms <= time => {
+                for byte in random.iter_mut().rev() {
+                    let (next, carry) = byte.overflowing_add(1);
+                    *byte = next;
+                    if !carry {
+                        break;
+                    }
+                }
+                (time, random)
+            }
+            _ => {
+                let mut random = [0_u8; 10];
+                fill(&mut random);
+                (now_ms, random)
+            }
+        };
+        self.last = Some((time, random));
+        new_ulid(time, random)
+    }
+}
+
 /// A fixed ULID for a short name, for tests: `0`, then the name's bytes as upper-case hex, then `0`s.
 /// The ids sort as the names do (by bytes), so a test that needs an order picks names in that order.
 ///
@@ -299,7 +354,30 @@ pub fn test_id(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_ulid, test_id};
+    use super::{UlidMaker, is_ulid, new_ulid, test_id};
+
+    #[test]
+    fn new_ulid_encodes_as_the_client_does_and_two_ids_of_one_millisecond_go_up() {
+        assert_eq!(new_ulid(1_469_918_176_385, [0; 10]), "01ARYZ6S410000000000000000");
+        assert_eq!(new_ulid(0, [255; 10]), "0000000000ZZZZZZZZZZZZZZZZ");
+        assert_eq!(new_ulid((1 << 48) - 1, [0; 10]), "7ZZZZZZZZZ0000000000000000");
+        let mut maker = UlidMaker::default();
+        let mut fills = 0;
+        let mut fill = |bytes: &mut [u8; 10]| {
+            fills += 1;
+            *bytes = [0, 0, 0, 0, 0, 0, 0, 0, 0, 255];
+        };
+        let first = maker.next(1_000, &mut fill);
+        let second = maker.next(1_000, &mut fill);
+        let third = maker.next(999, &mut fill);
+        let later = maker.next(1_001, &mut fill);
+        assert_eq!(fills, 2, "the random part is drawn only for a new millisecond");
+        for id in [&first, &second, &third, &later] {
+            assert!(is_ulid(id), "{id}");
+        }
+        assert!(first < second && second < third && third < later, "{first} {second} {third} {later}");
+        assert_eq!(second, new_ulid(1_000, [0, 0, 0, 0, 0, 0, 0, 0, 1, 0]), "the carry goes to the byte before");
+    }
 
     #[test]
     fn a_ulid_is_26_characters_of_crockford_base_32_in_upper_case() {

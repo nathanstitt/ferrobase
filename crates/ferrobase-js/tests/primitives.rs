@@ -1,0 +1,946 @@
+//! The database primitive of `ferrobase:server` and the writer scope of a call (docs/specs/2026-12-06-js-runtime-3-design.md,
+//! sections 6.3 to 6.7, 8.2 and 8.4 to 8.6; Task 13), on a real `Database`.
+//!
+//! Test rules: no assertion on an upper bound of elapsed time, no poll with a deadline, no sleep. A test waits on a
+//! result, on a gate, on a request that the pool's test server recorded, or on `Pool::wait_for_counts`; a wait limit is
+//! a small setting with a runtime or a writer that a gate holds. `HANG_GUARD` is a failure path only.
+#[allow(dead_code, reason = "each test binary uses a part of the support module")]
+mod support;
+
+#[path = "../../ferrobase-data/tests/support/mod.rs"]
+#[allow(dead_code, reason = "this binary uses the DDL of the support module of the data core")]
+mod data_support;
+
+#[path = "../../ferrobase-data/tests/support/events.rs"]
+#[allow(dead_code, reason = "this binary uses a part of the log capture of the data core")]
+mod events;
+
+use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+use std::time::Duration;
+
+use ferrobase_data::{
+    Authority, CollectionName, Database, Durability, HookLimits, Op, Options, Origin, PackageName, Row, RowId, Schema, ServerCode, User,
+    Value, WriteError, Written, is_ulid, test_id,
+};
+use ferrobase_js::{CallError, Pool, PoolSettings, TimeoutOf};
+use support::{bundle, on_thread, seen, tokio_runtime, wait_for, within_guard};
+
+const SCHEMA: &str = r#"{
+    "formatVersion": 4,
+    "collections": {
+        "notes": {
+            "fields": {
+                "title": { "type": "text", "required": false },
+                "owner": { "type": "text", "required": true },
+                "private": { "type": "bool", "required": true },
+                "count": { "type": "int", "required": false }
+            },
+            "indexes": [],
+            "rules": {
+                "read": { "_or": [{ "private": { "_eq": false } }, { "owner": { "_eq": { "_user": "id" } } }] },
+                "create": {},
+                "update": { "owner": { "_eq": { "_user": "id" } } },
+                "delete": { "owner": { "_eq": { "_user": "id" } } }
+            }
+        },
+        "authors": {
+            "fields": { "name": { "type": "text", "required": true } },
+            "indexes": [],
+            "rules": { "read": {}, "create": {}, "update": {}, "delete": {} }
+        }
+    }
+}"#;
+
+/// The imports of each bundle, and `eq(address, field, value)`: a filter object made by hand as the builder of the
+/// client makes one, with its JSON writer under `Symbol.for('ferrobase.filter')`.
+const PRELUDE: &str = "import { hooks, jobs, db, can, authorize, reject, newId, log } from 'ferrobase:server'
+const FILTER = Symbol.for('ferrobase.filter')
+const eq = (address, field, value) => {
+    const filter = {}
+    Object.defineProperty(filter, FILTER, {
+        value: Object.freeze(() => {
+            if (value === null) throw new Error('toFilterJson: eq compares null with \"eq\"; use isNull(x), or not(isNull(x))')
+            return { json: { [field]: { _eq: value } }, address }
+        }),
+    })
+    return filter
+}
+";
+
+fn schema() -> Schema {
+    Schema::from_compiled(&PackageName::parse("notes").unwrap(), SCHEMA).unwrap()
+}
+
+fn notes() -> CollectionName {
+    CollectionName::parse("notes/notes").unwrap()
+}
+
+fn authors() -> CollectionName {
+    CollectionName::parse("notes/authors").unwrap()
+}
+
+fn user(name: &str) -> User {
+    User { id: test_id(name).into(), role: "member".into() }
+}
+
+fn alice() -> User {
+    user("alice")
+}
+
+fn bob() -> User {
+    user("bob")
+}
+
+/// The JSON text of a user for a payload.
+fn user_json(user: &User) -> String {
+    format!("{{\"id\":\"{}\",\"role\":\"{}\"}}", user.id.as_str(), user.role)
+}
+
+/// A note with the test id of `id`.
+fn note(id: &str, owner: &str, private: bool, title: &str) -> Row {
+    [
+        ("id".to_string(), Value::Text(test_id(id))),
+        ("title".to_string(), Value::Text(title.to_string())),
+        ("owner".to_string(), Value::Text(test_id(owner))),
+        ("private".to_string(), Value::Bool(private)),
+    ]
+    .into()
+}
+
+fn insert(row: Row) -> Op {
+    Op::Insert { collection: notes(), row }
+}
+
+fn author(id: &str, name: &str) -> Op {
+    Op::Insert {
+        collection: authors(),
+        row: [("id".to_string(), Value::Text(test_id(id))), ("name".to_string(), Value::Text(name.into()))].into(),
+    }
+}
+
+/// The server of a test: a database in a temporary directory, and a pool of its bundle attached to it.
+struct Server {
+    _dir: tempfile::TempDir,
+    db: Arc<Database>,
+    pool: Arc<Pool>,
+}
+
+/// The settings of the tests: two write runtimes, one shared thread of 4 places, a call limit of 1 h.
+fn settings() -> PoolSettings {
+    PoolSettings {
+        write_runtimes: 2,
+        shared_threads: 1,
+        shared_call_memory_bytes: support::CALL_MEMORY,
+        shared_thread_memory_bytes: 4 * support::CALL_MEMORY,
+        turn_limit: Duration::from_secs(3600),
+        call_limit: Duration::from_secs(3600),
+        after_calls: 4,
+        ..PoolSettings::default()
+    }
+}
+
+fn options() -> Options {
+    Options { durability: Durability::Off, ..Options::default() }
+}
+
+fn server(body: &str) -> Server {
+    server_with(body, settings(), options())
+}
+
+fn server_with(body: &str, settings: PoolSettings, options: Options) -> Server {
+    events::start();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("data"), schema(), options).unwrap();
+    let ddl = data_support::ddl(&schema());
+    db.with_writer(move |conn| conn.execute_batch(&ddl)).unwrap().unwrap();
+    let db = Arc::new(db);
+    let pool = match Pool::start(bundle(&format!("{PRELUDE}{body}")), Arc::new(schema()), settings) {
+        Ok(pool) => pool,
+        Err(error) => panic!("the pool did not start: {error}"),
+    };
+    pool.attach(db.clone());
+    Server { _dir: dir, db, pool }
+}
+
+impl Server {
+    fn seed(&self, ops: Vec<Op>) {
+        self.db.write_as(&Authority::Full, ops).unwrap();
+    }
+
+    /// A client write of `user`, as the sync server makes it: the session, the guards, then the write.
+    fn write(&self, user: &User, ops: Vec<Op>) -> Result<Written, WriteError> {
+        write_of(&self.pool, &self.db, user, ops)
+    }
+
+    /// `write` on a new thread.
+    fn write_on_thread(&self, user: &User, ops: Vec<Op>) -> Receiver<Result<Written, WriteError>> {
+        let (pool, db, user) = (self.pool.clone(), self.db.clone(), user.clone());
+        on_thread(move || write_of(&pool, &db, &user, ops))
+    }
+
+    fn get(&self, collection: &CollectionName, id: &str) -> Option<Row> {
+        self.db.get_record(&Authority::Full, collection, &RowId::from(test_id(id))).unwrap()
+    }
+
+    fn title(&self, id: &str) -> Option<Value> {
+        self.get(&notes(), id).and_then(|row| row.get("title").cloned())
+    }
+
+    /// The `_seq` of the note `id`.
+    fn seq(&self, id: &str) -> i64 {
+        let id = test_id(id);
+        self.db.read_for_tests(move |conn| conn.query_row("SELECT _seq FROM notes_notes WHERE id = ?1", [id], |row| row.get(0))).unwrap()
+    }
+
+    /// Runs the job `name` with `payload` (JSON text) on `runtime`; the receiver gets its result.
+    fn job(&self, runtime: &tokio::runtime::Runtime, name: &str, payload: &str) -> Receiver<Result<String, CallError>> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (pool, name, payload) = (self.pool.clone(), name.to_string(), payload.to_string());
+        runtime.spawn(async move {
+            let _ = sender.send(pool.run_for_tests(&name, &payload).await);
+        });
+        receiver
+    }
+
+    /// Runs the job `name` with `payload` and gives its result.
+    fn run(&self, name: &str, payload: &str) -> Result<String, CallError> {
+        let runtime = tokio_runtime();
+        within_guard(&self.job(&runtime, name, payload), &format!("the end of the job {name}"))
+    }
+}
+
+fn write_of(pool: &Arc<Pool>, db: &Database, user: &User, ops: Vec<Op>) -> Result<Written, WriteError> {
+    let mut session = pool.session(&ops).map_err(|_| WriteError::Busy)?;
+    if let Some(session) = session.as_mut() {
+        let ids: Vec<(CollectionName, RowId)> = ops
+            .iter()
+            .map(|op| match op {
+                Op::Insert { collection, row } => {
+                    let id = match row.get("id") {
+                        Some(Value::Text(id)) => id.clone(),
+                        _ => String::new(),
+                    };
+                    (collection.clone(), RowId::from(id))
+                }
+                Op::Update { collection, id, .. } | Op::Delete { collection, id } => (collection.clone(), id.clone()),
+            })
+            .collect();
+        let stored = db.stored_rows(user, &ids).unwrap();
+        let old: Vec<Option<Row>> =
+            ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
+        pool.guard(session.as_mut(), user, &ops, &old)?;
+    }
+    let origin = Origin { request_id: "primitives-test".to_string(), caller: Some(user.clone()), depth: 0 };
+    db.write_keyed_with(&Authority::User(user.clone()), origin, None, ops, session)
+}
+
+/// The JSON text of a job's result as a value.
+fn json(text: &str) -> serde_json::Value {
+    serde_json::from_str(text).unwrap_or_else(|error| panic!("the result {text} is not JSON: {error}"))
+}
+
+fn text(value: &str) -> Value {
+    Value::Text(value.to_string())
+}
+
+#[test]
+fn each_read_and_write_of_db_works_in_a_before_hook() {
+    let a1 = test_id("a1");
+    let a2 = test_id("a2");
+    let server = server(&format!(
+        "hooks.before('notes/notes', 'create', async ({{ record, db }}) => {{
+    const seen = []
+    seen.push((await db.get('notes/authors', '{a1}')).name)
+    seen.push((await db.find('notes/authors', {{ where: {{ name: {{ _eq: 'ann' }} }} }})).length)
+    const made = await db.create('notes/authors', {{ name: 'cat' }})
+    seen.push(typeof made.id)
+    seen.push((await db.update('notes/authors', made.id, {{ name: 'cy' }})).name)
+    await db.delete('notes/authors', '{a1}')
+    const none = await db.batch([{{ create: 'notes/authors', record: {{ id: '{a2}', name: 'dee' }} }}, {{ update: 'notes/authors', id: '{a2}', set: {{ name: 'di' }} }}])
+    seen.push(String(none))
+    seen.push((await db.get('notes/authors', '{a2}')).name)
+    record.title = seen.join(',')
+}})
+"
+    ));
+    server.seed(vec![author("a1", "ann")]);
+    server.write(&alice(), vec![insert(note("n1", "alice", false, "x"))]).unwrap();
+    assert_eq!(server.title("n1"), Some(text("ann,1,string,cy,undefined,di")));
+    assert!(server.get(&authors(), "a1").is_none(), "the delete of the hook was undone");
+    assert_eq!(server.get(&authors(), "a2").and_then(|row| row.get("name").cloned()), Some(text("di")));
+    let names: Vec<Value> = server
+        .db
+        .find_records(&Authority::Full, &authors(), None, &[], None)
+        .unwrap()
+        .into_iter()
+        .filter_map(|row| row.get("name").cloned())
+        .collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert!(names.contains(&text("cy")));
+}
+
+#[test]
+fn db_as_user_obeys_the_rules_in_a_hook() {
+    let aq = test_id("aq");
+    let server = server(&format!(
+        "hooks.before('notes/notes', 'create', async ({{ record, user, db }}) => {{
+    const mine = await db.as(user).find('notes/notes', {{ where: {{ private: {{ _eq: true }} }} }})
+    record.title = mine.map((note) => note.id).join(',')
+    if (record.private) await db.as(user).update('notes/notes', '{aq}', {{ title: 'taken' }})
+}})
+"
+    ));
+    server.seed(vec![
+        insert(note("ap", "alice", true, "ap")),
+        insert(note("aq", "alice", false, "aq")),
+        insert(note("bp", "bob", true, "bp")),
+    ]);
+    server.write(&bob(), vec![insert(note("b1", "bob", false, "x"))]).unwrap();
+    assert_eq!(server.title("b1"), Some(text(&test_id("bp"))), "bob reads only his own private note");
+    let refused = server.write(&bob(), vec![insert(note("b2", "bob", true, "x"))]);
+    match refused {
+        Err(error) => {
+            assert_eq!(error.code(), "rule_denied");
+            assert_eq!(error.to_string(), "this write is not permitted");
+        }
+        Ok(written) => panic!("the write of bob passed: {written:?}"),
+    }
+    assert!(server.get(&notes(), "b2").is_none());
+    assert_eq!(server.title("aq"), Some(text("aq")));
+}
+
+#[test]
+fn can_and_authorize_agree_with_db_as_user() {
+    let server = server(
+        "jobs.define('check', async ({ payload }) => {
+    const out = []
+    for (const [op, id, set] of payload.cases) {
+        const record = op === 'create' ? { id: newId(), owner: payload.user.id, private: false, title: 't' } : { id }
+        const allowed = await can(payload.user, op, 'notes/notes', record, set)
+        let demand = 'ok'
+        try { await authorize(payload.user, op, 'notes/notes', record, set) } catch (error) { demand = error.code }
+        let write = 'ok'
+        try {
+            await db.transaction(async (tx) => {
+                const view = tx.as(payload.user)
+                if (op === 'read') {
+                    if ((await view.get('notes/notes', id)) === null) throw Object.assign(new Error('none'), { code: 'none' })
+                } else if (op === 'create') await view.create('notes/notes', record)
+                else if (op === 'update') await view.update('notes/notes', id, set)
+                else await view.delete('notes/notes', id)
+                throw Object.assign(new Error('undo'), { code: 'undo' })
+            })
+        } catch (error) {
+            write = error.code === 'undo' ? 'ok' : error.code
+        }
+        out.push([allowed, demand, write].join(' '))
+    }
+    return out
+})
+",
+    );
+    server.seed(vec![
+        insert(note("ap", "alice", true, "ap")),
+        insert(note("aq", "alice", false, "aq")),
+        insert(note("bq", "bob", false, "bq")),
+    ]);
+    let (ap, aq, bq) = (test_id("ap"), test_id("aq"), test_id("bq"));
+    let payload = format!(
+        "{{\"user\":{},\"cases\":[[\"read\",\"{aq}\"],[\"read\",\"{ap}\"],[\"update\",\"{aq}\",{{\"title\":\"x\"}}],[\"update\",\"{bq}\",{{\"title\":\"x\"}}],[\"create\",null],[\"delete\",\"{ap}\"]]}}",
+        user_json(&bob())
+    );
+    let result = server.run("check", &payload).unwrap();
+    assert_eq!(
+        json(&result),
+        serde_json::json!([
+            "true ok ok",
+            "false rule_denied none",
+            "false rule_denied rule_denied",
+            "true ok ok",
+            "true ok ok",
+            "false rule_denied not_found"
+        ])
+    );
+}
+
+#[test]
+fn sql_takes_only_a_template_and_binds_each_value() {
+    let server = server(
+        "jobs.define('sql', async ({ payload }) => {
+    const out = []
+    try { await db.sql('SELECT 1') } catch (error) { out.push(error instanceof TypeError) }
+    try { await db.sql(['SELECT ', ''], 1) } catch (error) { out.push(error instanceof TypeError) }
+    const evil = \"'; DROP TABLE notes_notes; --\"
+    const [row] = await db.sql`SELECT ${evil} AS v`
+    out.push(row.v === evil)
+    const rows = await db.sql`SELECT value FROM json_each(${[1, 2, 3]})`
+    out.push(rows.map((r) => r.value).join(','))
+    try { await db.as(payload.user).sql`SELECT 1` } catch (error) { out.push(error.code) }
+    out.push((await db.sql`SELECT count(*) AS n FROM notes_notes`)[0].n)
+    return out
+})
+",
+    );
+    server.seed(vec![insert(note("n1", "alice", false, "x"))]);
+    let result = server.run("sql", &format!("{{\"user\":{}}}", user_json(&alice()))).unwrap();
+    assert_eq!(json(&result), serde_json::json!([true, true, true, "1,2,3", "unavailable_here", 1]));
+}
+
+/// A bundle with a `before` hook on `notes/notes`, so that a transaction takes a server session.
+const HOOKED: &str = "hooks.before('notes/notes', 'create', async () => {})\n";
+
+#[test]
+fn a_transaction_commits_its_result_and_rolls_back_on_a_throw() {
+    let (t1, t2) = (test_id("t1"), test_id("t2"));
+    let owner = test_id("alice");
+    let server = server(&format!(
+        "{HOOKED}jobs.define('commit', () => db.transaction(async (tx) => {{
+    await tx.create('notes/notes', {{ id: '{t1}', owner: '{owner}', private: false, title: 't1' }})
+    return 7
+}}))
+jobs.define('throw', async () => {{
+    try {{
+        await db.transaction(async (tx) => {{
+            await tx.create('notes/notes', {{ id: '{t2}', owner: '{owner}', private: false, title: 't2' }})
+            throw new Error('no')
+        }})
+    }} catch (error) {{
+        return error.message
+    }}
+}})
+"
+    ));
+    assert_eq!(server.run("commit", "null"), Ok("7".to_string()));
+    assert_eq!(server.title("t1"), Some(text("t1")));
+    assert_eq!(server.run("throw", "null"), Ok("\"no\"".to_string()));
+    assert!(server.get(&notes(), "t2").is_none());
+    wait_for(&server.pool, |counts| counts.server_sessions == 0);
+}
+
+#[test]
+fn a_tx_call_after_the_end_throws_transaction_closed() {
+    let n1 = test_id("n1");
+    let server = server(&format!(
+        "{HOOKED}jobs.define('late', async () => {{
+    let saved
+    await db.transaction(async (tx) => {{ saved = tx }})
+    try {{ await saved.get('notes/notes', '{n1}') }} catch (error) {{ return error.code }}
+}})
+"
+    ));
+    assert_eq!(server.run("late", "null"), Ok("\"transaction_closed\"".to_string()));
+}
+
+#[test]
+fn a_transaction_of_a_bundle_with_no_hook_takes_no_write_runtime() {
+    let (t1, owner) = (test_id("t1"), test_id("alice"));
+    let server = server(&format!(
+        "hooks.after('notes/notes', 'create', () => {{}})
+jobs.define('commit', () => db.transaction(async (tx) => {{
+    await tx.create('notes/notes', {{ id: '{t1}', owner: '{owner}', private: false, title: 't1' }})
+    return 'done'
+}}))
+"
+    ));
+    let held = [server.pool.lease().unwrap(), server.pool.lease().unwrap()];
+    assert_eq!(server.pool.counts().free_write, 0);
+    assert_eq!(server.run("commit", "null"), Ok("\"done\"".to_string()));
+    assert_eq!(server.title("t1"), Some(text("t1")));
+    assert_eq!(server.pool.counts().server_sessions, 0);
+    drop(held);
+}
+
+#[test]
+fn reject_gives_the_client_code_reason_message_and_field() {
+    let server = server(
+        "hooks.before('notes/notes', 'create', () => {
+    let kind = 'none'
+    try { reject('Bad Code', 'm') } catch (error) { kind = error instanceof TypeError ? 'type' : 'other' }
+    throw reject('too_long', kind, { field: 'title' })
+})
+",
+    );
+    match server.write(&alice(), vec![insert(note("n1", "alice", false, "x"))]) {
+        Err(WriteError::Rejected { reason, message, field }) => {
+            assert_eq!((reason.as_str(), message.as_str(), field.as_deref()), ("too_long", "type", Some("title")));
+        }
+        other => panic!("expected the rejection, got {other:?}"),
+    }
+    assert!(server.get(&notes(), "n1").is_none());
+}
+
+/// The probe of the writer scope: the global `db.get`, `fetch` and `setTimeout` (each named in its refusal), then
+/// `can`, `authorize`, `newId`, `log.info` and `eq`.
+const PROBE: &str = "async function probe(user, id) {
+    const out = []
+    const tries = [['db.get', () => db.get('notes/notes', id)], ['fetch', () => fetch('https://example.com')], ['setTimeout', () => setTimeout(() => {}, 1)]]
+    for (let i = 0; i < tries.length; i++) {
+        const [name, run] = tries[i]
+        try { await run(); out.push(name + ' ran') } catch (error) { out.push(error.code + (String(error.message).includes(name) ? ' named' : ' ' + error.message)) }
+    }
+    out.push(String(await can(user, 'read', 'notes/notes', { id })))
+    try { await authorize(user, 'read', 'notes/notes', { id }); out.push('authorized') } catch (error) { out.push(error.code) }
+    out.push(String(newId().length))
+    log.info('probe', 'the probe runs')
+    out.push(typeof eq('notes/notes', 'title', 'x'))
+    return out
+}
+";
+
+#[test]
+fn the_writer_scope_refuses_the_global_db_fetch_and_the_timers() {
+    let (n0, a1) = (test_id("n0"), test_id("a1"));
+    let server = server(&format!(
+        "{PROBE}hooks.before('notes/notes', 'create', async ({{ record, user }}) => {{
+    record.title = (await probe(user, '{n0}')).join('|')
+}})
+hooks.beforeCommit('notes/notes', async ({{ user, db: tx }}) => {{
+    if ((await tx.get('notes/authors', '{a1}')) === null) await tx.create('notes/authors', {{ id: '{a1}', name: (await probe(user, '{n0}')).join('|') }})
+}})
+jobs.define('tx', ({{ payload }}) => db.transaction(async (tx) => {{
+    const out = await probe(payload.user, '{n0}')
+    await tx.create('notes/authors', {{ name: 'x' }})
+    return out
+}}))
+"
+    ));
+    server.seed(vec![insert(note("n0", "alice", false, "n0"))]);
+    let expected = "unavailable_here named|unavailable_here named|unavailable_here named|true|authorized|26|object";
+    server.write(&alice(), vec![insert(note("n1", "alice", false, "x"))]).unwrap();
+    assert_eq!(server.title("n1"), Some(text(expected)), "the before hook");
+    assert_eq!(server.get(&authors(), "a1").and_then(|row| row.get("name").cloned()), Some(text(expected)), "the beforeCommit hook");
+    let job = server.run("tx", &format!("{{\"user\":{}}}", user_json(&alice()))).unwrap();
+    let list: Vec<String> = serde_json::from_str(&job).unwrap();
+    assert_eq!(list.join("|"), expected, "the transaction of a job");
+    let refusals = [expected, expected, &list.join("|")].iter().map(|text| text.matches("unavailable_here named").count()).sum::<usize>();
+    assert_eq!(refusals, 9);
+}
+
+#[test]
+fn a_filter_of_another_collection_and_a_null_literal_are_refused_with_invalid_expression() {
+    let server = server(
+        "jobs.define('filters', async ({ payload }) => {
+    const out = []
+    const hint = /use isNull\\(x\\), or not\\(isNull\\(x\\)\\)/
+    for (const view of [db, db.as(payload.user)]) {
+        try { await view.find('notes/notes', { where: eq('notes/authors', 'name', 'x') }); out.push('ran') } catch (error) { out.push(error.code) }
+        try { await view.find('notes/notes', { where: eq('notes/notes', 'title', null) }); out.push('ran') } catch (error) { out.push(error.code + ' ' + hint.test(error.message)) }
+        try { await view.find('notes/notes', { where: { owner: { _eq: null } } }); out.push('ran') } catch (error) { out.push(error.code + ' ' + hint.test(error.message)) }
+    }
+    return out
+})
+",
+    );
+    let result = server.run("filters", &format!("{{\"user\":{}}}", user_json(&alice()))).unwrap();
+    let one = ["invalid_expression", "invalid_expression true", "invalid_expression true"];
+    let expected: Vec<&str> = one.iter().chain(one.iter()).copied().collect();
+    assert_eq!(json(&result), serde_json::json!(expected));
+}
+
+#[test]
+fn a_before_hook_that_returns_the_record_is_a_server_error() {
+    let server = server("hooks.before('notes/notes', 'create', ({ record }) => ({ ...record, title: 'x' }))\n");
+    let before = events::with_field("event", "hook_failed").len();
+    let error = server.write(&alice(), vec![insert(note("n1", "alice", false, "y"))]).unwrap_err();
+    assert_eq!(error.code(), "server_error");
+    assert_eq!(error.to_string(), "the server could not do this write");
+    assert!(server.get(&notes(), "n1").is_none());
+    let failed: Vec<_> = events::with_field("event", "hook_failed")
+        .into_iter()
+        .filter(|event| event.fields.get("request_id").is_some_and(|id| id == "primitives-test"))
+        .filter(|event| event.fields.values().any(|value| value.contains("change record in place")))
+        .collect();
+    assert!(events::with_field("event", "hook_failed").len() > before);
+    assert_eq!(failed.len(), 1, "{failed:?}");
+}
+
+#[test]
+fn a_value_that_cannot_be_stored_is_invalid_row_with_its_field() {
+    let server = server(
+        "hooks.before('notes/notes', 'create', ({ record }) => {
+    if (record.title === 'u') record.title = undefined
+    else if (record.title === 'n') record.title = NaN
+    else if (record.title === 'd') record.title = new Date()
+    else record.count = 2 ** 53 + 1
+})
+",
+    );
+    for (id, title, field) in [("u", "u", "title"), ("n", "n", "title"), ("d", "d", "title"), ("c", "c", "count")] {
+        match server.write(&alice(), vec![insert(note(id, "alice", false, title))]) {
+            Err(error) => {
+                assert_eq!((error.code(), error.field()), ("invalid_row", Some(field)), "{title}: {error}");
+            }
+            Ok(written) => panic!("{title}: the write passed: {written:?}"),
+        }
+        assert!(server.get(&notes(), id).is_none(), "{title}: a row was stored");
+    }
+}
+
+#[test]
+fn a_hook_that_catches_a_database_error_goes_on() {
+    let (aq, au) = (test_id("aq"), test_id("au"));
+    let server = server(&format!(
+        "hooks.before('notes/notes', 'create', async ({{ record, user, db }}) => {{
+    try {{ await db.as(user).update('notes/notes', '{aq}', {{ title: 'x' }}) }} catch (error) {{ record.title = error.code }}
+    await db.create('notes/authors', {{ id: '{au}', name: 'z' }})
+}})
+"
+    ));
+    server.seed(vec![insert(note("aq", "alice", false, "aq"))]);
+    server.write(&bob(), vec![insert(note("b1", "bob", false, "x"))]).unwrap();
+    assert_eq!(server.title("b1"), Some(text("rule_denied")));
+    assert!(server.get(&authors(), "au").is_some());
+    assert_eq!(server.title("aq"), Some(text("aq")));
+}
+
+#[test]
+fn a_read_in_a_hook_sees_the_batch_so_far_and_not_its_own_record() {
+    let server = server(
+        "hooks.before('notes/notes', 'create', async ({ record, db }) => {
+    record.count = (await db.find('notes/notes')).length
+})
+",
+    );
+    server.write(&alice(), vec![insert(note("n1", "alice", false, "x")), insert(note("n2", "alice", false, "y"))]).unwrap();
+    let count = |id: &str| server.get(&notes(), id).and_then(|row| row.get("count").cloned());
+    assert_eq!((count("n1"), count("n2")), (Some(Value::Int(0)), Some(Value::Int(1))));
+}
+
+#[test]
+fn new_id_is_a_ulid_and_db_create_fills_the_id() {
+    let server = server(
+        "jobs.define('ids', async () => {
+    const id = newId()
+    const made = await db.create('notes/authors', { name: 'x' })
+    return [id, made.id]
+})
+",
+    );
+    let result = json(&server.run("ids", "null").unwrap());
+    let ids: Vec<String> = serde_json::from_value(result).unwrap();
+    assert!(ids.iter().all(|id| is_ulid(id)), "{ids:?}");
+    assert!(ids[0] < ids[1], "the ids do not go up: {ids:?}");
+    assert!(server.db.get_record(&Authority::Full, &authors(), &RowId::from(ids[1].clone())).unwrap().is_some());
+}
+
+#[test]
+fn a_wrong_argument_type_is_a_type_error_that_names_the_primitive() {
+    let server = server(
+        "jobs.define('types', async () => {
+    const out = []
+    const tries = [
+        () => db.get(1, 'x'),
+        () => db.find('notes/notes', { orderBy: 'title' }),
+        () => db.as({ id: 1 }),
+        () => can(null, 'read', 'notes/notes', {}),
+        () => db.create('notes/notes', 5),
+        () => db.batch('x'),
+    ]
+    for (let i = 0; i < tries.length; i++) {
+        try { await tries[i](); out.push('ran') } catch (error) { out.push(error instanceof TypeError ? error.message.split(':')[0] : 'other ' + error.message) }
+    }
+    return out
+})
+",
+    );
+    let result = server.run("types", "null").unwrap();
+    assert_eq!(json(&result), serde_json::json!(["db.get", "db.find", "db.as", "can", "db.create", "db.batch"]));
+}
+
+#[test]
+fn a_guard_that_calls_the_db_view_of_a_hook_saved_in_a_global_cannot_write() {
+    let a1 = test_id("a1");
+    let server = server(&format!(
+        "let saved = null
+hooks.before('notes/notes', 'create', ({{ db }}) => {{ saved = db }})
+hooks.guard('notes/notes', 'update', async () => {{
+    let code = 'ran'
+    try {{ await saved.create('notes/authors', {{ id: '{a1}', name: 'x' }}) }} catch (error) {{ code = error.code }}
+    throw reject('seen', code)
+}})
+"
+    ));
+    server.write(&alice(), vec![insert(note("n1", "alice", false, "x"))]).unwrap();
+    let update = Op::Update { collection: notes(), id: test_id("n1").into(), set: [("title".to_string(), text("y"))].into() };
+    match server.write(&alice(), vec![update]) {
+        Err(WriteError::Rejected { message, .. }) => assert_eq!(message, "unavailable_here"),
+        other => panic!("expected the rejection of the guard, got {other:?}"),
+    }
+    assert!(server.get(&authors(), "a1").is_none());
+}
+
+#[test]
+fn two_calls_on_one_shared_thread_have_each_their_own_writer_scope() {
+    let (n1, owner) = (test_id("n1"), test_id("alice"));
+    let server = server(&format!(
+        "jobs.define('a', () => db.transaction(async (tx) => {{
+    await tx.create('notes/notes', {{ id: '{n1}', owner: '{owner}', private: false, title: 'a' }})
+    let code = 'ran'
+    try {{ await db.get('notes/notes', '{n1}') }} catch (error) {{ code = error.code }}
+    await __test.wait('a')
+    return code
+}}))
+jobs.define('b', async () => {{
+    await db.get('notes/notes', '{n1}')
+    return 'read'
+}})
+"
+    ));
+    let runtime = tokio_runtime();
+    let a = server.job(&runtime, "a", "null");
+    seen(&server.pool, "wait:a");
+    let b = server.job(&runtime, "b", "null");
+    assert_eq!(within_guard(&b, "the result of B"), Ok("\"read\"".to_string()));
+    server.pool.open_for_tests("a");
+    assert_eq!(within_guard(&a, "the result of A"), Ok("\"unavailable_here\"".to_string()));
+    assert_eq!(server.title("n1"), Some(text("a")));
+}
+
+#[test]
+fn a_hooked_write_of_a_job_runs_its_hooks_on_a_write_runtime() {
+    let (n1, owner) = (test_id("n1"), test_id("alice"));
+    let server = server(&format!(
+        "let seen = 'fresh'
+hooks.before('notes/notes', 'create', async ({{ record }}) => {{
+    await __test.wait('g')
+    record.title = seen
+}})
+jobs.define('j', async () => {{
+    seen = 'job'
+    await db.create('notes/notes', {{ id: '{n1}', owner: '{owner}', private: false, title: 'x' }})
+    return 'ok'
+}})
+"
+    ));
+    server.pool.gate_hooks_for_tests("g");
+    let runtime = tokio_runtime();
+    let job = server.job(&runtime, "j", "null");
+    wait_for(&server.pool, |counts| counts.server_sessions == 1);
+    seen(&server.pool, "wait:g");
+    server.pool.open_for_tests("g");
+    assert_eq!(within_guard(&job, "the result of the job"), Ok("\"ok\"".to_string()));
+    assert_eq!(server.title("n1"), Some(text("fresh")));
+}
+
+#[test]
+fn a_write_with_no_hooked_collection_takes_no_write_runtime() {
+    let a1 = test_id("a1");
+    let server = server(&format!(
+        "{HOOKED}jobs.define('j', async () => {{
+    await db.create('notes/authors', {{ id: '{a1}', name: 'x' }})
+    return 'ok'
+}})
+"
+    ));
+    let held = [server.pool.lease().unwrap(), server.pool.lease().unwrap()];
+    assert_eq!(server.run("j", "null"), Ok("\"ok\"".to_string()));
+    assert_eq!(server.pool.counts().free_write, 0);
+    assert!(server.get(&authors(), "a1").is_some());
+    drop(held);
+}
+
+#[test]
+fn a_transaction_of_a_job_takes_its_write_runtime_before_the_writer() {
+    let (t1, owner) = (test_id("t1"), test_id("alice"));
+    let settings = PoolSettings { server_sessions: 1, queue_wait: Duration::from_secs(3600), ..settings() };
+    let server = server_with(
+        &format!(
+            "{HOOKED}jobs.define('t', () => db.transaction(async (tx) => {{
+    await __test.wait('t')
+    await tx.create('notes/notes', {{ id: '{t1}', owner: '{owner}', private: false, title: 't' }})
+    return 'ok'
+}}))
+"
+        ),
+        settings,
+        options(),
+    );
+    let runtime = tokio_runtime();
+    let t = server.job(&runtime, "t", "null");
+    seen(&server.pool, "wait:t");
+    let c1 = server.write_on_thread(&alice(), vec![insert(note("c1", "alice", false, "c1"))]);
+    wait_for(&server.pool, |counts| counts.free_write == 0);
+    let c2 = server.write_on_thread(&alice(), vec![insert(note("c2", "alice", false, "c2"))]);
+    wait_for(&server.pool, |counts| counts.free_write == 0 && counts.waiting_sessions == 1);
+    server.pool.open_for_tests("t");
+    assert_eq!(within_guard(&t, "the result of T"), Ok("\"ok\"".to_string()));
+    assert!(within_guard(&c1, "the first client write").is_ok());
+    assert!(within_guard(&c2, "the second client write").is_ok());
+    let seq = server.seq("t1");
+    assert!(seq < server.seq("c1") && seq < server.seq("c2"), "T did not commit first: {seq}, {}, {}", server.seq("c1"), server.seq("c2"));
+}
+
+#[test]
+fn no_write_runtime_in_time_throws_server_busy_in_the_job() {
+    let (n1, owner) = (test_id("n1"), test_id("alice"));
+    let body = format!(
+        "{HOOKED}jobs.define('j', async () => {{
+    try {{ return (await db.create('notes/notes', {{ id: '{n1}', owner: '{owner}', private: false, title: 'x' }})).id }} catch (error) {{ return error.code }}
+}})
+"
+    );
+    let short = PoolSettings { queue_wait: Duration::from_millis(20), ..settings() };
+    let server = server_with(&body, short.clone(), options());
+    let held = [server.pool.lease().unwrap(), server.pool.lease().unwrap()];
+    assert_eq!(server.run("j", "null"), Ok("\"server_busy\"".to_string()));
+    assert!(server.get(&notes(), "n1").is_none());
+    drop(held);
+    let free = server_with(&body, short, options());
+    assert_eq!(free.run("j", "null"), Ok(format!("\"{n1}\"")));
+    assert!(free.get(&notes(), "n1").is_some());
+}
+
+/// The jobs of the tests of the end of a call with an open transaction.
+fn ending_jobs() -> String {
+    let owner = test_id("alice");
+    let (n1, n3) = (test_id("n1"), test_id("n3"));
+    format!(
+        "jobs.define('oom', () => db.transaction(async (tx) => {{
+    await tx.create('notes/notes', {{ id: '{n1}', owner: '{owner}', private: false, title: 'n1' }})
+    const held = []
+    for (;;) held.push({{ i: held.length }})
+}}))
+jobs.define('hold', () => db.transaction(async (tx) => {{
+    await tx.create('notes/notes', {{ id: '{n1}', owner: '{owner}', private: false, title: 'n1' }})
+    await __test.wait('hold')
+}}))
+jobs.define('keep', () => db.transaction(async (tx) => {{
+    await tx.create('notes/notes', {{ id: '{n3}', owner: '{owner}', private: false, title: 'n3' }})
+    await __test.wait('keep')
+    return 'kept'
+}}))
+jobs.define('fill', () => {{
+    const held = []
+    for (;;) held.push({{ i: held.length }})
+}})
+jobs.define('panic', async () => {{ __test.panic() }})
+"
+    )
+}
+
+/// The `hook_timeout` events of the transactions of this test: there must be none.
+fn transaction_timeouts() -> usize {
+    events::with_field("event", "hook_timeout")
+        .into_iter()
+        .filter(|event| event.fields.get("limit").is_some_and(|limit| limit == "db_transaction"))
+        .count()
+}
+
+#[test]
+fn the_end_of_a_call_rolls_back_its_open_transaction_and_the_writer_goes_on() {
+    let before = transaction_timeouts();
+    // (a) The memory limit of the call.
+    let memory = server(&ending_jobs());
+    assert_eq!(memory.run("oom", "null"), Err(CallError::OutOfMemory));
+    memory.write(&alice(), vec![insert(note("n2", "alice", false, "n2"))]).unwrap();
+    assert!(memory.get(&notes(), "n1").is_none());
+    // (b) The end of the thread.
+    let ended = server(&ending_jobs());
+    let runtime = tokio_runtime();
+    let a = ended.job(&runtime, "hold", "null");
+    seen(&ended.pool, "wait:hold");
+    let b = ended.job(&runtime, "panic", "null");
+    assert_eq!(within_guard(&b, "the result of B"), Err(CallError::Recreated("panic")));
+    assert_eq!(within_guard(&a, "the result of A"), Err(CallError::Recreated("panic")));
+    ended.write(&alice(), vec![insert(note("n2", "alice", false, "n2"))]).unwrap();
+    assert!(ended.get(&notes(), "n1").is_none());
+    // (c) The memory of another call ends no transaction.
+    let other = server(&ending_jobs());
+    let a = other.job(&runtime, "keep", "null");
+    seen(&other.pool, "wait:keep");
+    let b = other.job(&runtime, "fill", "null");
+    assert_eq!(within_guard(&b, "the result of B"), Err(CallError::OutOfMemory));
+    other.pool.open_for_tests("keep");
+    assert_eq!(within_guard(&a, "the result of A"), Ok("\"kept\"".to_string()));
+    assert_eq!(other.title("n3"), Some(text("n3")));
+    assert_eq!(transaction_timeouts(), before, "a transaction waited for its limit");
+}
+
+#[test]
+fn the_guards_of_a_db_as_user_write_of_a_job_run_before_its_transaction() {
+    let server = server(
+        "hooks.guard('notes/notes', 'create', ({ values }) => { if (values.title === 'no') throw reject('no_title', 'no') })
+hooks.guard('notes/notes', 'update', ({ old }) => { throw reject(old === null ? 'none' : 'some', 'x') })
+jobs.define('j', async ({ payload }) => {
+    try {
+        if (payload.id === null) await db.as(payload.user).create('notes/notes', { owner: payload.user.id, private: false, title: 'no' })
+        else await db.as(payload.user).update('notes/notes', payload.id, { title: 'x' })
+        return 'ran'
+    } catch (error) {
+        return error.code + ' ' + error.reason
+    }
+})
+",
+    );
+    server.seed(vec![insert(note("bq", "bob", false, "bq")), insert(note("bp", "bob", true, "bp"))]);
+    let run = |id: Option<&str>| {
+        let id = id.map_or("null".to_string(), |id| format!("\"{}\"", test_id(id)));
+        server.run("j", &format!("{{\"user\":{},\"id\":{id}}}", user_json(&alice()))).unwrap()
+    };
+    assert_eq!(run(None), "\"rejected no_title\"");
+    assert_eq!(server.db.find_records(&Authority::Full, &notes(), None, &[], None).unwrap().len(), 2, "a row was stored");
+    assert_eq!(run(Some("bq")), "\"rejected some\"");
+    assert_eq!(run(Some("bp")), "\"rejected none\"");
+}
+
+#[test]
+fn a_transaction_that_waits_for_the_writer_ends_with_its_call() {
+    let settings = PoolSettings { call_limit: Duration::from_millis(30), ..settings() };
+    let server = server_with(
+        "hooks.before('notes/notes', 'create', async ({ record }) => { if (record.title === 'held') await __test.wait('w') })
+jobs.define('t', () => db.transaction(async () => 1))
+",
+        settings,
+        options(),
+    );
+    server.pool.gate_hooks_for_tests("w");
+    let first = server.write_on_thread(&alice(), vec![insert(note("c1", "alice", false, "held"))]);
+    seen(&server.pool, "wait:w");
+    // The tokio runtime lives past the gate: its blocking task still waits for "begun" after the job ended.
+    let runtime = tokio_runtime();
+    assert_eq!(within_guard(&server.job(&runtime, "t", "null"), "the end of the job"), Err(CallError::Timeout(TimeoutOf::Call)));
+    server.pool.open_for_tests("w");
+    let first = within_guard(&first, "the first client write").unwrap();
+    let second = server.write(&alice(), vec![insert(note("c2", "alice", false, "c2"))]).unwrap();
+    assert_eq!(second.seq, first.seq + 1, "the transaction that the job left made a commit");
+    wait_for(&server.pool, |counts| counts.server_sessions == 0);
+}
+
+#[test]
+fn a_read_that_the_writer_stopped_throws_server_busy_in_the_job() {
+    let options = Options {
+        durability: Durability::Off,
+        wal_ceiling: 1024 * 1024,
+        hook_limits: HookLimits { db_transaction: Duration::from_secs(3600), ..HookLimits::default() },
+        ..Options::default()
+    };
+    let server = server_with(
+        "jobs.define('read', async () => {
+    __test.mark('reading')
+    try { await db.sql`WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) AS n FROM c`; return 'ended' } catch (error) { return error.code }
+})
+",
+        settings(),
+        options,
+    );
+    let runtime = tokio_runtime();
+    let job = server.job(&runtime, "read", "null");
+    seen(&server.pool, "mark:reading");
+    // Each commit of 64 KiB starts a stop round once the WAL is above its ceiling; the rounds go on until the read is
+    // stopped and the job answers. The count bounds the loop: a read that is never stopped fails the test.
+    let mut answer = None;
+    for number in 0..10_000 {
+        let body = "x".repeat(64 * 1024);
+        server.seed(vec![Op::Insert {
+            collection: authors(),
+            row: [("id".to_string(), Value::Text(test_id(&format!("w{number}")))), ("name".to_string(), Value::Text(body))].into(),
+        }]);
+        if let Ok(result) = job.try_recv() {
+            answer = Some(result);
+            break;
+        }
+    }
+    let answer = answer.unwrap_or_else(|| within_guard(&job, "the result of the read"));
+    assert_eq!(answer, Ok("\"server_busy\"".to_string()));
+}

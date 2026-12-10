@@ -402,10 +402,14 @@ fn a_nested_call_that_is_cut_or_never_ends_ends_its_parent() {
 }
 
 /// Task 12 fix round 1, finding 4. An out-of-memory error in a promise reaction rejects a promise that nothing
-/// handles; the call ends `OutOfMemory`, not with its own result.
+/// handles; the call ends `OutOfMemory`, not with its own result. Each reaction keeps an object: a chain that keeps
+/// nothing is garbage that the collector frees, and it reaches the limit only when the collector runs late (on macOS
+/// it ran for minutes after Task 13 made the module larger).
 #[test]
 fn an_out_of_memory_error_in_a_promise_reaction_ends_the_call() {
-    let body = code("jobs.define('chain', () => { const again = () => Promise.resolve().then(again); again(); return 1 })\n");
+    let body = code(
+        "jobs.define('chain', () => { const held = []; const again = () => { held.push({ i: held.length }); return Promise.resolve().then(again) }; again(); return 1 })\n",
+    );
     let timer = TestTimer::new();
     let thread = start(&body, shared(), timer.clone());
     let mut driver = Driver::new(timer);

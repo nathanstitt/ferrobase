@@ -17,6 +17,8 @@
 // - request(text): a promise of the answer of the caller of the call that runs now. Each primitive is one request (the
 //   bridge of a primitive); Rust holds the resolve and reject functions, and resolves the promise in a turn of the call.
 // - setEntry(run): gives Rust the entry function of the calls, `run(kind, index, input)`, one time at the load.
+// - newId(): a ULID that Rust makes; the ids of one runtime go up.
+// - inCall(): true while the JS of a call runs (false at the load).
 // - test: the natives of the object `__test`, only in a build with the feature `test-support`.
 
 const native = globalThis.__ferrobaseNative
@@ -254,58 +256,364 @@ export const jobs = ObjectFreeze({
     },
 })
 
-function primitive(name) {
-    return function () {
-        throw unavailable(name, AT_LOAD)
+// The database primitive (spec 6.3 to 6.6). Each database call is one request: a JSON text `{ op, name, view, as,
+// … }` that Rust serves for the call that runs (section 8.6). Rust decides what a request may do from the call that it
+// serves; the view in the text only names the object that made it (`global`: the module's `db`; `ctx`: the `db` of the
+// context, and `can` and `authorize` outside a transaction; `tx`: the handle of `db.transaction`).
+
+const FILTER = Symbol.for('ferrobase.filter')
+const SNAKE_CASE = /^[a-z][a-z0-9]*(_[a-z0-9]+)*$/
+const RegExpTest = uncurry(RegExp.prototype.test)
+const ObjectIsFrozen = Object.isFrozen
+const ObjectPrototype = Object.prototype
+const ReflectOwnKeys = Reflect.ownKeys
+const NumberIsFinite = Number.isFinite
+const OPERATIONS = ObjectFreeze(['read', 'create', 'update', 'delete'])
+const HOLDS_THE_WRITER = 'db is not available while a transaction is open: use ctx.db or tx; the call holds the single writer'
+
+// The transactions of the call that are open. A call on a shared thread has a runtime of its own, so this count is
+// the call's own (its writer scope).
+let openTransactions = 0
+
+function typeError(name, message) {
+    return new TypeErrorConstructor(`${name}: ${message}`)
+}
+
+/** Appends `value` to the array `list` with no call of a replaceable method. */
+function append(list, value) {
+    defineValue(list, list.length, value)
+}
+
+function invalidRow(field, why) {
+    return new FerrobaseError('invalid_row', `the value of the field ${field} ${why}: it cannot be stored`, { field })
+}
+
+function isPlainObject(value) {
+    if (value === null || typeof value !== 'object' || ArrayIsArray(value)) return false
+    const prototype = ReflectGetPrototypeOf(value)
+    return prototype === ObjectPrototype || prototype === null
+}
+
+/**
+ * The strict writer of a value of a record: null, a boolean, a finite number, a string, an array or a plain object of
+ * those. Each other value (`undefined`, a function, a symbol, a `bigint`, a number that is not finite, a `Date`, a
+ * `Map`) throws `invalid_row` with the field.
+ */
+function plainValue(value, field) {
+    if (value === null) return null
+    const type = typeof value
+    if (type === 'string' || type === 'boolean') return value
+    if (type === 'number') {
+        if (!NumberIsFinite(value)) throw invalidRow(field, 'is not a finite number')
+        return value
+    }
+    if (type === 'object' && ArrayIsArray(value)) {
+        const list = []
+        for (let i = 0; i < value.length; i++) append(list, plainValue(value[i], field))
+        return list
+    }
+    if (type === 'object') {
+        if (!isPlainObject(value)) throw invalidRow(field, 'is not a plain object or an array')
+        const object = {}
+        const keys = ReflectOwnKeys(value)
+        for (let i = 0; i < keys.length; i++) {
+            if (typeof keys[i] === 'string') defineValue(object, keys[i], plainValue(value[keys[i]], field))
+        }
+        return object
+    }
+    throw invalidRow(field, `is ${type === 'undefined' ? 'undefined' : 'a ' + type}`)
+}
+
+/** A record for the data core: an object whose values pass the strict writer. */
+function recordValue(name, record) {
+    if (!isPlainObject(record)) throw typeError(name, 'the record must be a plain object')
+    const out = {}
+    const keys = ReflectOwnKeys(record)
+    for (let i = 0; i < keys.length; i++) {
+        if (typeof keys[i] === 'string') defineValue(out, keys[i], plainValue(record[keys[i]], keys[i]))
+    }
+    return out
+}
+
+function collectionArg(name, collection) {
+    if (typeof collection !== 'string') throw typeError(name, 'the collection must be a string')
+    return collection
+}
+
+function idArg(name, target) {
+    if (typeof target === 'string') return target
+    if (target !== null && typeof target === 'object' && typeof target.id === 'string') return target.id
+    throw typeError(name, 'the id must be a string, or a record with a string id')
+}
+
+function userArg(name, user) {
+    if (user === null || typeof user !== 'object' || typeof user.id !== 'string' || typeof user.role !== 'string') {
+        throw typeError(name, 'the user must be an object with a string id and a string role')
+    }
+    return { id: user.id, role: user.role }
+}
+
+function messageOf(error) {
+    if (error !== null && typeof error === 'object' && typeof error.message === 'string') return error.message
+    return StringConstructor(error)
+}
+
+/** The JSON of a `where`: a filter object of the builder (its JSON writer), or a plain object, sent as it is. */
+function whereValue(name, collection, where) {
+    if (where === null || typeof where !== 'object') throw typeError(name, 'where must be a filter or a plain object')
+    const write = where[FILTER]
+    if (typeof write === 'function') {
+        let made
+        try {
+            made = write()
+        } catch (error) {
+            throw new FerrobaseError('invalid_expression', `${name}: ${messageOf(error)}`)
+        }
+        if (made.address !== undefined && made.address !== collection) {
+            throw new FerrobaseError('invalid_expression', `${name}: the filter is of the collection ${made.address}, not of ${collection}`)
+        }
+        return made.json
+    }
+    if (!isPlainObject(where)) throw typeError(name, 'where must be a filter or a plain object')
+    return plainValue(where, 'where')
+}
+
+function findOptions(name, collection, options) {
+    const out = { where: null, orderBy: null, limit: null }
+    if (options === undefined || options === null) return out
+    if (typeof options !== 'object') throw typeError(name, 'the options must be an object')
+    if (options.where !== undefined && options.where !== null) out.where = whereValue(name, collection, options.where)
+    if (options.orderBy !== undefined) {
+        if (!ArrayIsArray(options.orderBy)) throw typeError(name, 'orderBy must be an array')
+        out.orderBy = plainValue(options.orderBy, 'orderBy')
+    }
+    if (options.limit !== undefined) {
+        if (typeof options.limit !== 'number' || !NumberIsFinite(options.limit)) throw typeError(name, 'limit must be a number')
+        out.limit = options.limit
+    }
+    return out
+}
+
+function opValue(name, item) {
+    if (item === null || typeof item !== 'object') throw typeError(name, 'each item must be an object')
+    if (item.create !== undefined) {
+        const record = recordValue(name, item.record)
+        if (record.id === undefined) defineValue(record, 'id', native.newId())
+        return { create: collectionArg(name, item.create), record }
+    }
+    if (item.update !== undefined) return { update: collectionArg(name, item.update), id: idArg(name, item.id), set: recordValue(name, item.set) }
+    if (item.delete !== undefined) return { delete: collectionArg(name, item.delete), id: idArg(name, item.id) }
+    throw typeError(name, 'an item has create, update or delete')
+}
+
+/** Sends one request and gives the answer object; an answer with an error throws its `FerrobaseError`. */
+async function ask(message) {
+    const answer = JSONParse(await native.request(JSONStringify(message)))
+    if (answer.error !== undefined) {
+        const error = answer.error
+        throw new FerrobaseError(error.code, error.message, {
+            field: error.field === null ? undefined : error.field,
+            reason: error.reason === null ? undefined : error.reason,
+        })
+    }
+    return answer
+}
+
+/** Throws before anything when the module's `db` is used while a transaction of the call is open (spec 8.6). */
+function checkScope(name, view) {
+    if (view === 'global' && openTransactions > 0) throw unavailable(name, HOLDS_THE_WRITER)
+}
+
+/** The value of a bound parameter of `sql`: an array or a plain object binds as its JSON text. */
+function sqlParam(name, value) {
+    if (value === null || typeof value === 'boolean' || typeof value === 'string') return value
+    if (typeof value === 'number') {
+        if (!NumberIsFinite(value)) throw typeError(name, 'a value is a number that is not finite')
+        return value
+    }
+    if (ArrayIsArray(value) || isPlainObject(value)) return JSONStringify(plainValue(value, 'value'))
+    throw typeError(name, 'a value is null, a boolean, a number, a string, an array or a plain object')
+}
+
+/** The text and the values of a tagged template; anything else is a `TypeError`. */
+function sqlRequest(name, strings, values) {
+    if (!ArrayIsArray(strings) || !ObjectIsFrozen(strings) || !ArrayIsArray(strings.raw) || strings.length !== values.length + 1) {
+        throw typeError(name, 'sql takes a tagged template only: db.sql`SELECT ... ${value}`')
+    }
+    let text = ''
+    const params = []
+    for (let i = 0; i < strings.length; i++) {
+        if (typeof strings[i] !== 'string') throw typeError(name, 'sql takes a tagged template only')
+        text += strings[i]
+        if (i < values.length) {
+            // A plain `?`: the data core takes only plain markers, bound in order (Task 10).
+            text += '?'
+            append(params, sqlParam(name, values[i]))
+        }
+    }
+    return { text, params }
+}
+
+/**
+ * A view of the database: `view` is `global`, `ctx` or `tx`; `as` is the user of `db.as(user)`, or null. `prefix`
+ * names the functions in messages (`db` or `tx`).
+ */
+function makeView(view, as, prefix) {
+    const name = (fn) => `${prefix}${as === null ? '' : '.as(user)'}.${fn}`
+    const request = (fn, op, fields) => {
+        const message = { op, name: name(fn), view, as }
+        const keys = ReflectOwnKeys(fields)
+        for (let i = 0; i < keys.length; i++) defineValue(message, keys[i], fields[keys[i]])
+        return ask(message)
+    }
+    const write = async (fn, ops) => (await request(fn, 'write', { ops })).written
+    // Each function checks its arguments and sends its request before its first `await`, in the turn of its caller.
+    const functions = {
+        async get(collection, id) {
+            checkScope(name('get'), view)
+            const fields = { collection: collectionArg(name('get'), collection), id: idArg(name('get'), id) }
+            return (await request('get', 'get', fields)).record
+        },
+        async find(collection, options) {
+            checkScope(name('find'), view)
+            collectionArg(name('find'), collection)
+            const fields = findOptions(name('find'), collection, options)
+            defineValue(fields, 'collection', collection)
+            return (await request('find', 'find', fields)).records
+        },
+        async create(collection, record) {
+            checkScope(name('create'), view)
+            collectionArg(name('create'), collection)
+            const row = recordValue(name('create'), record)
+            if (row.id === undefined) defineValue(row, 'id', native.newId())
+            return (await write('create', [{ create: collection, record: row }]))[0]
+        },
+        async update(collection, target, set) {
+            checkScope(name('update'), view)
+            const op = { update: collectionArg(name('update'), collection), id: idArg(name('update'), target), set: recordValue(name('update'), set) }
+            return (await write('update', [op]))[0]
+        },
+        async delete(collection, target) {
+            checkScope(name('delete'), view)
+            const op = { delete: collectionArg(name('delete'), collection), id: idArg(name('delete'), target) }
+            await write('delete', [op])
+        },
+        async batch(items) {
+            checkScope(name('batch'), view)
+            if (!ArrayIsArray(items)) throw typeError(name('batch'), 'the argument must be an array of ops')
+            const ops = []
+            for (let i = 0; i < items.length; i++) append(ops, opValue(name('batch'), items[i]))
+            await write('batch', ops)
+        },
+        async sql(strings, ...values) {
+            if (as !== null) throw unavailable(name('sql'), 'raw SQL needs full authority; db.as(user) has no sql')
+            checkScope(name('sql'), view)
+            return (await request('sql', 'sql', sqlRequest(name('sql'), strings, values))).rows
+        },
+    }
+    if (as === null) {
+        defineValue(functions, 'as', (user) => makeView(view, userArg(`${prefix}.as`, user), prefix))
+    }
+    if (view === 'global' && as === null) defineValue(functions, 'transaction', transaction)
+    const guarded = {}
+    const keys = ReflectOwnKeys(functions)
+    for (let i = 0; i < keys.length; i++) defineValue(guarded, keys[i], inCallOnly(name(keys[i]), functions[keys[i]]))
+    return ObjectFreeze(guarded)
+}
+
+/** `run` as a function that throws `unavailable_here` at once outside a call: at the load, so that each runtime gets
+ * the same table. */
+function inCallOnly(name, run) {
+    return function (...args) {
+        if (!native.inCall()) throw unavailable(name, AT_LOAD)
+        return ReflectApply(run, undefined, args)
     }
 }
 
-export const db = ObjectFreeze({
-    get: primitive('db.get'),
-    find: primitive('db.find'),
-    create: primitive('db.create'),
-    update: primitive('db.update'),
-    delete: primitive('db.delete'),
-    batch: primitive('db.batch'),
-    as: primitive('db.as'),
-    sql: primitive('db.sql'),
-    transaction: primitive('db.transaction'),
-})
+/** The handle of an open transaction of the call (spec 6.4): the API of `db`, with no `transaction`. */
+const txDb = makeView('tx', null, 'tx')
 
-export const can = primitive('can')
-export const authorize = primitive('authorize')
-export const reject = primitive('reject')
-export const newId = primitive('newId')
-
-/** A view of `db` in the context of a call. Each function throws `unavailable_here` until the database primitive. */
-function callDb(view) {
-    const why = `the database primitive (${view}) is not in this version yet`
-    const unbuilt = (name) =>
-        function () {
-            throw unavailable(name, why)
-        }
-    return ObjectFreeze({
-        get: unbuilt('db.get'),
-        find: unbuilt('db.find'),
-        create: unbuilt('db.create'),
-        update: unbuilt('db.update'),
-        delete: unbuilt('db.delete'),
-        batch: unbuilt('db.batch'),
-        as: unbuilt('db.as'),
-        sql: unbuilt('db.sql'),
-        transaction: unbuilt('db.transaction'),
-    })
+/**
+ * `db.transaction(run)` (spec 6.4 and 8.5): Rust takes the write runtime of the hooks and then opens the transaction;
+ * `run(tx)`'s result commits it, a throw rolls it back and is thrown again.
+ */
+async function transaction(run) {
+    if (typeof run !== 'function') throw typeError('db.transaction', 'the argument must be a function')
+    checkScope('db.transaction', 'global')
+    await ask({ op: 'begin', name: 'db.transaction', view: 'global', as: null })
+    openTransactions++
+    let result
+    try {
+        result = await run(txDb)
+    } catch (error) {
+        openTransactions--
+        try {
+            await ask({ op: 'rollback', name: 'tx.rollback', view: 'tx', as: null })
+        } catch {}
+        throw error
+    }
+    openTransactions--
+    await ask({ op: 'commit', name: 'tx.commit', view: 'tx', as: null })
+    return result
 }
 
-const readerDb = callDb('the reader view of a guard')
-const transactionDb = callDb('the transaction of a hook')
-const globalDb = callDb('the db of an after hook or a job')
+export const db = makeView('global', null, 'db')
+
+/** The request of `can` and `authorize`: inside a transaction of the call it reads that transaction (spec 6.6). */
+function check(name, user, operation, collection, record, set) {
+    const checked = userArg(name, user)
+    let known = false
+    for (let i = 0; i < OPERATIONS.length; i++) known = known || OPERATIONS[i] === operation
+    if (!known) throw typeError(name, 'the operation must be read, create, update or delete')
+    const message = {
+        op: 'check',
+        name,
+        view: openTransactions > 0 ? 'tx' : 'ctx',
+        as: null,
+        user: checked,
+        operation,
+        collection: collectionArg(name, collection),
+        record: recordValue(name, record),
+        set: set === undefined || set === null ? null : recordValue(name, set),
+    }
+    return ask(message)
+}
+
+export const can = inCallOnly('can', async (user, operation, collection, record, set) => {
+    return (await check('can', user, operation, collection, record, set)).allowed
+})
+
+export const authorize = inCallOnly('authorize', async (user, operation, collection, record, set) => {
+    const answer = await check('authorize', user, operation, collection, record, set)
+    if (!answer.allowed) throw new FerrobaseError('rule_denied', 'this write is not permitted')
+})
+
+/** `throw reject(code, message, { field })` (spec 6.7): `code` is the app's code, in `snake_case`. */
+export function reject(code, message, options) {
+    if (typeof code !== 'string' || !RegExpTest(SNAKE_CASE, code)) throw typeError('reject', 'the code must be snake_case text')
+    const field = options !== undefined && options !== null && typeof options.field === 'string' ? options.field : undefined
+    return new FerrobaseError('rejected', StringConstructor(message), { reason: code, field })
+}
+
+/** A ULID that Rust makes (spec 6.7). */
+export function newId() {
+    return native.newId()
+}
+
+/** The `db` of a guard: `get` and `find`, which read as the user of the write. */
+const guardDb = (() => {
+    const view = makeView('ctx', null, 'db')
+    return ObjectFreeze({ get: view.get, find: view.find })
+})()
+
+/** The `db` of a `before` or `beforeCommit` hook: the transaction of its write. */
+const hookDb = makeView('ctx', null, 'db')
 
 /** The `db` of the context of a call of `kind`. */
 function dbFor(kind) {
-    if (kind === 'guard') return readerDb
-    if (kind === 'before' || kind === 'beforeCommit') return transactionDb
-    return globalDb
+    if (kind === 'guard') return guardDb
+    if (kind === 'before' || kind === 'beforeCommit') return hookDb
+    return db
 }
 
 /**
@@ -328,8 +636,8 @@ async function runCall(kind, index, input) {
     const result = JSONStringify(value)
     let record = null
     if (kind === 'before' && (entry.operation === 'create' || entry.operation === 'update')) {
-        const text = JSONStringify(context.record)
-        if (text !== undefined) record = text
+        // The strict writer: a value that cannot be stored is `invalid_row` with its field, not a dropped key.
+        if (isPlainObject(context.record)) record = JSONStringify(recordValue('the record of a before hook', context.record))
     }
     return { __proto__: null, result: result === undefined ? 'null' : result, record }
 }

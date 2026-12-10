@@ -1749,7 +1749,7 @@ fn call_hook(
     let outcome = match result {
         Ok(Ok(reply)) => Ok(reply),
         Ok(Err(error)) => {
-            let error = write_error(error, deadline.limit);
+            let error = write_error(error, deadline.limit, &collection);
             match &error {
                 WriteError::HookTimeout { limit } => {
                     tracing::error!(event = "hook_timeout", request_id = %place.origin.request_id, collection = %collection, kind = kind.as_str(), limit = limit.as_str(), "a hook did not end in time; its batch fails");

@@ -45,7 +45,7 @@ pub use expr::{Expr, ExprError};
 pub use keys::{KeyError, KeyField};
 #[cfg(any(test, feature = "test-support"))]
 pub use names::test_id;
-pub use names::{CollectionName, NameError, PackageName, RowId, UserId, is_ulid};
+pub use names::{CollectionName, NameError, PackageName, RowId, UlidMaker, UserId, is_ulid, new_ulid};
 pub use order::{
     Direction, Extent, MAX_LIMIT, MAX_ORDER_TERMS, Nulls, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, compare_rows,
     effective_filter, window_range,

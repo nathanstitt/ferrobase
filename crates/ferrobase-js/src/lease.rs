@@ -5,13 +5,19 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Instant;
 
+#[cfg(not(feature = "test-support"))]
+use ferrobase_data::DbError;
+#[cfg(feature = "test-support")]
+use ferrobase_data::TxRequest;
 use ferrobase_data::{
-    DbError, HookCall, HookError, HookInput, HookKind, HookReply, HookSession, HookTable, Operation, Row, TxReply, TxRequest, TxServer,
-    User, Value as RowValue,
+    HookCall, HookError, HookInput, HookKind, HookReply, HookSession, HookTable, Operation, Row, TxServer, User, Value as RowValue,
 };
 use serde_json::{Map, Value, json};
 
 use crate::pool::Shared;
+#[cfg(not(feature = "test-support"))]
+use crate::primitives::error_text;
+use crate::primitives::{CallScope, hook_request, is_primitive, reply_text};
 use crate::queue::Kind;
 use crate::{CallEnd, CallEvent, CallStart, CallTarget, EventSink, Registrations, RuntimeThread, ThreadGone};
 
@@ -57,17 +63,45 @@ impl Lease {
         result
     }
 
-    /// Serves one request of a hook: its text as a `TxRequest`, on `tx`; the reply as text.
-    fn serve(&mut self, text: &str, tx: &mut dyn TxServer) -> String {
-        let reply = match request_of(text) {
-            Ok(request) => tx.serve(request, self),
-            Err(error) => TxReply::Failed(error),
+    /// Serves one request of a hook: its text as a `TxRequest`, on `tx`; the reply as text. What the request may do
+    /// comes from `scope`, the kind of the call that made it, not from the text (spec 8.6).
+    fn serve(&mut self, text: &str, tx: &mut dyn TxServer, scope: &CallScope) -> String {
+        let request = if is_primitive(text) {
+            hook_request(scope, text)
+        } else {
+            // A request of `__test` (feature `test-support`): a gate of the test, or a `Sql` request with the text
+            // (`wait:<name>`, `mark:<name>`), which the transaction server of a test reads. With no test functions,
+            // only the primitive makes requests.
+            #[cfg(feature = "test-support")]
+            {
+                if self.shared.threads.hook_test_request(text, &self.shared.changes) {
+                    return "null".to_string();
+                }
+                Ok(TxRequest::Sql { text: text.to_string(), params: Vec::new() })
+            }
+            #[cfg(not(feature = "test-support"))]
+            Err(error_text(&DbError {
+                code: "server_error",
+                message: "a request of a hook is not a request of the database primitive".to_string(),
+                field: None,
+                reason: None,
+            }))
         };
-        reply_text(&reply)
+        match request {
+            Ok(request) => reply_text(&tx.serve(request, self)),
+            Err(answer) => answer,
+        }
     }
 
     /// Waits for the end of the call `id`, and serves its requests, until `deadline` on the real clock.
-    fn run(&mut self, id: u64, events: &std::sync::mpsc::Receiver<CallEvent>, tx: &mut dyn TxServer, deadline: Instant) -> Waited {
+    fn run(
+        &mut self,
+        id: u64,
+        events: &std::sync::mpsc::Receiver<CallEvent>,
+        tx: &mut dyn TxServer,
+        deadline: Instant,
+        scope: &CallScope,
+    ) -> Waited {
         loop {
             let rest = deadline.saturating_duration_since(Instant::now());
             if rest.is_zero() {
@@ -76,7 +110,7 @@ impl Lease {
             match events.recv_timeout(rest) {
                 Ok(CallEvent::Started) => {}
                 Ok(CallEvent::Request { request, text }) => {
-                    let reply = self.serve(&text, tx);
+                    let reply = self.serve(&text, tx, scope);
                     // A thread that ended disconnects the events too: the next wait sees it.
                     let _ = self.on_thread(|thread| thread.answer(id, request, reply));
                 }
@@ -126,7 +160,8 @@ impl HookSession for Lease {
         // A panic of the transaction server (the writer catches it: it fails only its batch) must not leave the call
         // waiting in the engine with its runtime: the engine reads no deadline of a call that waits. So an unwind
         // cuts the call, and the lease forgets it, before the panic goes on.
-        let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run(id, &events, tx, deadline)));
+        let scope = if call.kind == HookKind::Guard { CallScope::Guard } else { CallScope::Hook };
+        let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run(id, &events, tx, deadline, &scope)));
         self.active.pop();
         let waited = match waited {
             Ok(waited) => waited,
@@ -199,6 +234,7 @@ fn result_of(kind: HookKind, operation: Option<Operation>, end: CallEnd) -> Resu
         CallEnd::Thrown { code, reason, field, message, stack } => match (code.as_deref(), reason) {
             (Some("rejected"), Some(reason)) => Err(HookError::Rejected { reason, message, field }),
             (Some("rule_denied"), _) => Err(HookError::Denied),
+            (Some("invalid_row"), _) => Err(HookError::InvalidRow { field, message }),
             _ if stack.is_empty() => Err(HookError::Failed(message)),
             _ => Err(HookError::Failed(format!("{message}\n{stack}"))),
         },
@@ -266,79 +302,4 @@ fn input_text(call: &HookCall) -> Result<String, serde_json::Error> {
         }
     }
     serde_json::to_string(&Value::Object(context))
-}
-
-/// The `TxRequest` of the text of a request. The database primitive of `ferrobase:server` is not in this version, so
-/// no request of server code is served: each one gets `unavailable_here`.
-#[cfg(not(feature = "test-support"))]
-fn request_of(_text: &str) -> Result<TxRequest, DbError> {
-    Err(DbError {
-        code: "unavailable_here",
-        message: "the database primitive of server code is not in this version yet".to_string(),
-        field: None,
-        reason: None,
-    })
-}
-
-/// The `TxRequest` of the text of a request of `__test` (feature `test-support`): `wait:find:<collection>` is a `Find`
-/// of each record of the collection, `wait:write:<collection>` a `Write` with no op, and each other text (`wait:<name>`,
-/// `mark:<name>`) a `Sql` request with the text, which the server of the test reads. The database primitive of
-/// `ferrobase:server` comes later; its requests replace these.
-#[cfg(feature = "test-support")]
-fn request_of(text: &str) -> Result<TxRequest, DbError> {
-    use ferrobase_data::{Authority, CollectionName};
-    let collection = |name: &str| {
-        CollectionName::parse(name).map_err(|error| DbError {
-            code: "invalid_request",
-            message: format!("the test request names no collection: {error}"),
-            field: None,
-            reason: None,
-        })
-    };
-    let request = text.strip_prefix("wait:").unwrap_or(text);
-    if let Some(name) = request.strip_prefix("find:") {
-        return Ok(TxRequest::Find {
-            authority: Authority::Full,
-            collection: collection(name)?,
-            filter: None,
-            order: Vec::new(),
-            limit: None,
-        });
-    }
-    if let Some(name) = request.strip_prefix("write:") {
-        collection(name)?;
-        return Ok(TxRequest::Write { authority: Authority::Full, ops: Vec::new() });
-    }
-    Ok(TxRequest::Sql { text: text.to_string(), params: Vec::new() })
-}
-
-fn rows_value(rows: &[Row]) -> Result<Value, serde_json::Error> {
-    serde_json::to_value(rows)
-}
-
-/// The text of the answer to a request: a JSON object with one key that names the kind of the reply.
-fn reply_text(reply: &TxReply) -> String {
-    let value = match reply {
-        TxReply::Record(record) => row_value(record.as_ref()).map(|record| json!({ "record": record })),
-        TxReply::Records(records) => rows_value(records).map(|records| json!({ "records": records })),
-        TxReply::Written(records) => rows_value(records).map(|records| json!({ "written": records })),
-        TxReply::Allowed(allowed) => Ok(json!({ "allowed": allowed })),
-        TxReply::SqlRows(rows) => Ok(json!({ "rows": rows })),
-        TxReply::Done => Ok(json!({ "done": true })),
-        TxReply::Committed(seq) => Ok(json!({ "committed": seq })),
-        TxReply::Failed(error) => Ok(error_value(error)),
-    };
-    let value = value.unwrap_or_else(|error| {
-        error_value(&DbError {
-            code: "server_error",
-            message: format!("the answer cannot be sent to the hook: {error}"),
-            field: None,
-            reason: None,
-        })
-    });
-    value.to_string()
-}
-
-fn error_value(error: &DbError) -> Value {
-    json!({ "error": { "code": error.code, "message": error.message, "field": error.field, "reason": error.reason } })
 }

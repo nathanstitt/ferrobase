@@ -1,0 +1,507 @@
+//! The database primitive of server code (docs/specs/2026-12-06-js-runtime-3-design.md, sections 6.3 to 6.6 and 8.4
+//! to 8.6): the requests of the JS half of `ferrobase:server`, their routes, and the writer scope of a call.
+//!
+//! A request is one JSON text: `{ op, name, view, as, … }`. `op` is `get`, `find`, `write`, `check`, `sql`, `begin`,
+//! `commit` or `rollback`; `name` is the name of the primitive for a message; `view` is `global` (the module's `db`),
+//! `ctx` (the `db` of the context of a call, and `can` and `authorize` outside a transaction) or `tx` (the handle of a
+//! `db.transaction`); `as` is the user of `db.as(user)`, or null. The host does not trust the view: it decides what a
+//! request may do from the scope of the call that it serves. A view name can only narrow it (a request of the global
+//! `db` is refused in a hook).
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use ferrobase_data::{
+    Authority, CheckOperation, CollectionName, Database, DbError, HookSession, Op, OrderTerm, Origin, Row, RowId, ServerCode, SqlValue,
+    TxHandle, TxReply, TxRequest, User, Value as RowValue, condition_from_str,
+};
+use serde_json::{Map, Value, json};
+
+use crate::{Pool, SessionFor};
+
+/// Where a call is, for the route of its requests and for the writer scope (spec 8.6). It is a state of one call.
+pub(crate) enum CallScope {
+    /// A guard: `ctx.db` reads as the caller, through the lease loop.
+    Guard,
+    /// A `before` or `beforeCommit` hook: `ctx.db` goes to the lease loop, which serves it on the write's transaction.
+    Hook,
+    /// A call on a shared thread, outside a transaction.
+    Outside,
+    /// The same call inside its `db.transaction`: a request on `tx` goes to the handle. The handle is shared with the
+    /// blocking task of the request that runs; the drop of the scope and the end of that task drop it, and the writer
+    /// rolls an open transaction back.
+    InTransaction {
+        /// The open transaction.
+        tx: Arc<TxHandle>,
+    },
+}
+
+/// What the primitives of a call on a shared thread use.
+pub(crate) struct Outside {
+    /// The attached database.
+    pub(crate) database: Arc<Database>,
+    /// The pool, for the server sessions and the guards.
+    pub(crate) pool: Arc<Pool>,
+    /// The origin of the writes of the call.
+    pub(crate) origin: Origin,
+    /// The end of the call, on the clock of the pool's timer.
+    pub(crate) ends: Instant,
+}
+
+/// True when `text` is a request of the database primitive (a JSON object), not a request of `__test`.
+pub(crate) fn is_primitive(text: &str) -> bool {
+    text.starts_with('{')
+}
+
+/// The message of a request of the global `db` while the call holds the writer.
+const HOLDS_THE_WRITER: &str = "db is not available while a transaction is open: use ctx.db or tx; the call holds the single writer";
+
+/// The view that a request names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum View {
+    Global,
+    Context,
+    Transaction,
+}
+
+/// One request of the JS half.
+enum Request {
+    /// `db.transaction`: the start.
+    Begin,
+    /// The end of the callback of `db.transaction`.
+    Commit,
+    /// A throw of the callback of `db.transaction`.
+    Rollback,
+    /// A request for the database.
+    Data(TxRequest),
+}
+
+/// A parsed request: the primitive's name, its view and the request.
+struct Parsed {
+    name: String,
+    view: View,
+    request: Request,
+}
+
+fn error(code: &'static str, message: impl Into<String>) -> DbError {
+    DbError { code, message: message.into(), field: None, reason: None }
+}
+
+fn unavailable(name: &str, why: &str) -> DbError {
+    error("unavailable_here", format!("{name} does not work here: {why}"))
+}
+
+/// A refusal of a request whose form is wrong. The JS half checks the types first (a `TypeError`), so this is a defect
+/// of the JS half: `server_error`.
+fn invalid(name: &str, why: &str) -> DbError {
+    error("server_error", format!("{name}: the request of the primitive is not valid: {why}"))
+}
+
+fn text_of<'a>(message: &'a Map<String, Value>, key: &str, name: &str) -> Result<&'a str, DbError> {
+    message.get(key).and_then(Value::as_str).ok_or_else(|| invalid(name, &format!("the request has no text {key}")))
+}
+
+fn collection_of(message: &Map<String, Value>, name: &str) -> Result<CollectionName, DbError> {
+    let text = text_of(message, "collection", name)?;
+    CollectionName::parse(text).map_err(|cause| error("unknown_collection", format!("{name}: {cause}")))
+}
+
+fn user_of(value: Option<&Value>, name: &str) -> Result<Option<User>, DbError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(user)) => {
+            let id = user.get("id").and_then(Value::as_str);
+            let role = user.get("role").and_then(Value::as_str);
+            match (id, role) {
+                (Some(id), Some(role)) => Ok(Some(User { id: id.into(), role: role.into() })),
+                _ => Err(invalid(name, "a user has a text id and a text role")),
+            }
+        }
+        Some(_) => Err(invalid(name, "a user is an object")),
+    }
+}
+
+/// A row from a JSON object. Each value is read as `Value::from_json` reads it; the write path then checks it against
+/// its field.
+pub(crate) fn row_of(value: Option<&Value>, name: &str) -> Result<Row, DbError> {
+    match value {
+        Some(Value::Object(fields)) => Ok(fields.iter().map(|(key, value)| (key.clone(), RowValue::from_json(value.clone()))).collect()),
+        _ => Err(invalid(name, "a record is an object")),
+    }
+}
+
+fn op_of(item: &Value, name: &str) -> Result<Op, DbError> {
+    let Value::Object(item) = item else {
+        return Err(invalid(name, "each op is an object"));
+    };
+    let collection = |key: &str| -> Result<CollectionName, DbError> {
+        let text = item.get(key).and_then(Value::as_str).ok_or_else(|| invalid(name, "the collection of an op is text"))?;
+        CollectionName::parse(text).map_err(|cause| error("unknown_collection", format!("{name}: {cause}")))
+    };
+    let id = || -> Result<RowId, DbError> {
+        item.get("id").and_then(Value::as_str).map(RowId::from).ok_or_else(|| invalid(name, "the id of an op is text"))
+    };
+    if item.contains_key("create") {
+        return Ok(Op::Insert { collection: collection("create")?, row: row_of(item.get("record"), name)? });
+    }
+    if item.contains_key("update") {
+        return Ok(Op::Update { collection: collection("update")?, id: id()?, set: row_of(item.get("set"), name)? });
+    }
+    if item.contains_key("delete") {
+        return Ok(Op::Delete { collection: collection("delete")?, id: id()? });
+    }
+    Err(invalid(name, "an op has create, update or delete"))
+}
+
+/// The filter of `db.find`, read as a `sub` reads it: each value is a bound parameter; a null literal is refused.
+fn filter_of(value: Option<&Value>, name: &str) -> Result<Option<ferrobase_data::Expr>, DbError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => condition_from_str(&value.to_string()).map(Some).map_err(|cause| {
+            let hint = if cause.contains("null") { "; use isNull(x), or not(isNull(x))" } else { "" };
+            error("invalid_expression", format!("{name}: the filter is not valid: {cause}{hint}"))
+        }),
+    }
+}
+
+fn order_of(value: Option<&Value>, name: &str) -> Result<Vec<OrderTerm>, DbError> {
+    match value {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(value) => serde_json::from_value(value.clone()).map_err(|cause| error("invalid_order", format!("{name}: orderBy: {cause}"))),
+    }
+}
+
+fn limit_of(value: Option<&Value>, name: &str) -> Result<Option<usize>, DbError> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .and_then(|limit| usize::try_from(limit).ok())
+            .map(Some)
+            .ok_or_else(|| invalid(name, "limit is a whole number of rows")),
+    }
+}
+
+fn check_of(text: &str, name: &str) -> Result<CheckOperation, DbError> {
+    match text {
+        "read" => Ok(CheckOperation::Read),
+        "create" => Ok(CheckOperation::Create),
+        "update" => Ok(CheckOperation::Update),
+        "delete" => Ok(CheckOperation::Delete),
+        _ => Err(invalid(name, "the operation is read, create, update or delete")),
+    }
+}
+
+/// A bound value of `db.sql`: the JS half sends an array or an object as its JSON text.
+fn sql_value(value: &Value, name: &str) -> Result<SqlValue, DbError> {
+    match value {
+        Value::Null => Ok(SqlValue::Null),
+        Value::Bool(flag) => Ok(SqlValue::Bool(*flag)),
+        Value::Number(number) => match (number.as_i64(), number.as_f64()) {
+            (Some(int), _) => Ok(SqlValue::Int(int)),
+            (None, Some(real)) => Ok(SqlValue::Real(real)),
+            (None, None) => Err(invalid(name, "a number that SQLite cannot hold")),
+        },
+        Value::String(text) => Ok(SqlValue::Text(text.clone())),
+        Value::Array(_) | Value::Object(_) => Ok(SqlValue::Text(value.to_string())),
+    }
+}
+
+/// Parses one request.
+fn parse(text: &str) -> Result<Parsed, DbError> {
+    let message: Map<String, Value> =
+        serde_json::from_str(text).map_err(|cause| invalid("db", &format!("the request is not a JSON object: {cause}")))?;
+    let name = message.get("name").and_then(Value::as_str).unwrap_or("db").to_string();
+    let view = match message.get("view").and_then(Value::as_str) {
+        Some("global") => View::Global,
+        Some("ctx") => View::Context,
+        Some("tx") => View::Transaction,
+        _ => return Err(invalid(&name, "the request names no view")),
+    };
+    let authority = match user_of(message.get("as"), &name)? {
+        Some(user) => Authority::User(user),
+        None => Authority::Full,
+    };
+    let op = text_of(&message, "op", &name)?;
+    let request = match op {
+        "begin" => Request::Begin,
+        "commit" => Request::Commit,
+        "rollback" => Request::Rollback,
+        "get" => Request::Data(TxRequest::Get {
+            authority,
+            collection: collection_of(&message, &name)?,
+            id: RowId::from(text_of(&message, "id", &name)?),
+        }),
+        "find" => Request::Data(TxRequest::Find {
+            authority,
+            collection: collection_of(&message, &name)?,
+            filter: filter_of(message.get("where"), &name)?,
+            order: order_of(message.get("orderBy"), &name)?,
+            limit: limit_of(message.get("limit"), &name)?,
+        }),
+        "write" => {
+            let Some(Value::Array(items)) = message.get("ops") else {
+                return Err(invalid(&name, "a write has a list of ops"));
+            };
+            let ops = items.iter().map(|item| op_of(item, &name)).collect::<Result<Vec<Op>, DbError>>()?;
+            Request::Data(TxRequest::Write { authority, ops })
+        }
+        "check" => {
+            let Some(user) = user_of(message.get("user"), &name)? else {
+                return Err(invalid(&name, "a check names its user"));
+            };
+            let set = match message.get("set") {
+                None | Some(Value::Null) => None,
+                set => Some(row_of(set, &name)?),
+            };
+            Request::Data(TxRequest::Check {
+                user,
+                operation: check_of(text_of(&message, "operation", &name)?, &name)?,
+                collection: collection_of(&message, &name)?,
+                record: row_of(message.get("record"), &name)?,
+                set,
+            })
+        }
+        "sql" => {
+            if !matches!(authority, Authority::Full) {
+                return Err(unavailable(&name, "raw SQL needs full authority; db.as(user) has no sql"));
+            }
+            let params = match message.get("params") {
+                Some(Value::Array(values)) => values.iter().map(|value| sql_value(value, &name)).collect::<Result<Vec<_>, _>>()?,
+                _ => Vec::new(),
+            };
+            Request::Data(TxRequest::Sql { text: text_of(&message, "text", &name)?.to_string(), params })
+        }
+        _ => return Err(invalid(&name, "the request names no known operation")),
+    };
+    Ok(Parsed { name, view, request })
+}
+
+/// Turns one request of a guard or a hook into a `TxRequest`, or gives the refusal as the answer text. A guard reads
+/// as its user (`get` and `find` only); a hook reads and writes in the transaction of its write. A request of the
+/// global `db`, a `tx` request and the begin or end of a transaction are refused.
+pub(crate) fn hook_request(scope: &CallScope, request: &str) -> Result<TxRequest, String> {
+    let parsed = parse(request).map_err(|refusal| error_text(&refusal))?;
+    let refuse = |refusal: DbError| Err(error_text(&refusal));
+    let name = parsed.name.as_str();
+    match (scope, parsed.view, parsed.request) {
+        (CallScope::Guard | CallScope::Hook, View::Global, _) => {
+            refuse(unavailable(name, "db is not available in a guard or a hook: use ctx.db; the call holds the single writer"))
+        }
+        (CallScope::Guard | CallScope::Hook, View::Transaction, _) => refuse(unavailable(name, "a guard or a hook has no db.transaction")),
+        (CallScope::Guard | CallScope::Hook, _, Request::Begin | Request::Commit | Request::Rollback) => {
+            refuse(unavailable(name, "a guard or a hook cannot open or end a transaction"))
+        }
+        (CallScope::Guard, _, Request::Data(request @ (TxRequest::Get { .. } | TxRequest::Find { .. }))) => Ok(request),
+        (CallScope::Guard, _, Request::Data(_)) => {
+            refuse(unavailable(name, "a guard reads as the user of the write; it can only get and find"))
+        }
+        (CallScope::Hook, _, Request::Data(request)) => Ok(request),
+        (CallScope::Outside | CallScope::InTransaction { .. }, ..) => refuse(unavailable(name, "the request is not of a guard or a hook")),
+    }
+}
+
+/// Runs `work` on tokio's blocking pool. A panic of the work is a server error.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, DbError> + Send + 'static) -> Result<T, DbError> {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(result) => result,
+        Err(cause) => Err(error("server_error", format!("a database call of server code failed: {cause}"))),
+    }
+}
+
+/// Serves one request of a call on a shared thread, and changes `scope` at the begin and the end of a transaction.
+/// The answer is the JSON text for the JS half.
+pub(crate) async fn serve_outside(scope: &mut CallScope, outside: &Outside, request: &str) -> String {
+    let reply = match parse(request) {
+        Ok(parsed) => serve_parsed(scope, outside, parsed).await,
+        Err(refusal) => TxReply::Failed(refusal),
+    };
+    reply_text(&reply)
+}
+
+async fn serve_parsed(scope: &mut CallScope, outside: &Outside, parsed: Parsed) -> TxReply {
+    let Parsed { name, view, request } = parsed;
+    let in_transaction = match scope {
+        CallScope::InTransaction { tx } => Some(tx.clone()),
+        CallScope::Outside => None,
+        CallScope::Guard | CallScope::Hook => {
+            return TxReply::Failed(unavailable(&name, "a guard or a hook is served by its lease"));
+        }
+    };
+    match (in_transaction, view, request) {
+        (Some(tx), View::Transaction, Request::Data(request)) => on_handle(tx, request).await,
+        (Some(tx), View::Transaction, Request::Commit) => {
+            *scope = CallScope::Outside;
+            on_handle(tx, TxRequest::Commit).await
+        }
+        (Some(tx), View::Transaction, Request::Rollback) => {
+            *scope = CallScope::Outside;
+            on_handle(tx, TxRequest::Rollback).await
+        }
+        (Some(_), _, _) => TxReply::Failed(unavailable(&name, HOLDS_THE_WRITER)),
+        (None, View::Transaction, _) | (None, _, Request::Commit | Request::Rollback) => {
+            TxReply::Failed(error("transaction_closed", format!("{name}: the transaction has ended")))
+        }
+        (None, _, Request::Begin) => match begin(outside).await {
+            Ok(tx) => {
+                *scope = CallScope::InTransaction { tx: Arc::new(tx) };
+                TxReply::Done
+            }
+            Err(refusal) => TxReply::Failed(refusal),
+        },
+        (None, _, Request::Data(request)) => outside_request(outside, request).await,
+    }
+}
+
+/// A request on the handle of the open transaction, on the blocking pool.
+async fn on_handle(tx: Arc<TxHandle>, request: TxRequest) -> TxReply {
+    blocking(move || Ok(tx.request(request))).await.unwrap_or_else(TxReply::Failed)
+}
+
+/// The refusal of a session that did not come in time.
+fn busy(what: &str) -> DbError {
+    error("server_busy", format!("no write runtime was free in time for the hooks of this {what}"))
+}
+
+/// `db.transaction` (spec 8.5, the lock order of spec 8.2): the server session first, on the blocking pool; then the
+/// command to the writer, whose "begun" the caller awaits. When the call ends first (its future is dropped), the
+/// blocking task drops the handle as soon as the writer gives it, and the writer rolls the transaction back.
+async fn begin(outside: &Outside) -> Result<TxHandle, DbError> {
+    let (pool, ends) = (outside.pool.clone(), outside.ends);
+    let session = blocking(move || {
+        let session: Box<dyn HookSession> = match pool.server_session(SessionFor::Transaction, ends) {
+            Ok(Some(lease)) => Box::new(lease),
+            Ok(None) => pool.no_hooks_session(),
+            Err(_) => return Err(busy("transaction")),
+        };
+        Ok(session)
+    })
+    .await?;
+    /// Sets the flag at its drop: the caller of `begin` went away.
+    struct Gone(Arc<AtomicBool>);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let gone = Gone(Arc::new(AtomicBool::new(false)));
+    let (flag, database, origin) = (gone.0.clone(), outside.database.clone(), outside.origin.clone());
+    let begun = blocking(move || {
+        let handle = database.transaction(origin, session).map_err(|cause| DbError::from(&cause))?;
+        if flag.load(Ordering::SeqCst) {
+            drop(handle);
+            return Err(error("hook_timeout", "the call ended before its transaction began"));
+        }
+        Ok(handle)
+    })
+    .await;
+    drop(gone);
+    begun
+}
+
+/// A request of a call outside a transaction: a read on a reader connection, a write through a server session.
+async fn outside_request(outside: &Outside, request: TxRequest) -> TxReply {
+    let database = outside.database.clone();
+    let answer = match request {
+        TxRequest::Get { authority, collection, id } => {
+            blocking(move || database.get_record(&authority, &collection, &id).map(TxReply::Record).map_err(|cause| DbError::from(&cause)))
+                .await
+        }
+        TxRequest::Find { authority, collection, filter, order, limit } => {
+            blocking(move || {
+                database
+                    .find_records(&authority, &collection, filter.as_ref(), &order, limit)
+                    .map(TxReply::Records)
+                    .map_err(|cause| DbError::from(&cause))
+            })
+            .await
+        }
+        TxRequest::Check { user, operation, collection, record, set } => {
+            blocking(move || {
+                database
+                    .check(&user, operation, &collection, &record, set.as_ref())
+                    .map(TxReply::Allowed)
+                    .map_err(|cause| DbError::from(&cause))
+            })
+            .await
+        }
+        TxRequest::Sql { text, params } => {
+            let origin = outside.origin.clone();
+            blocking(move || database.sql(origin, &text, &params).map(TxReply::SqlRows)).await
+        }
+        TxRequest::Write { authority, ops } => {
+            let (pool, origin, ends) = (outside.pool.clone(), outside.origin.clone(), outside.ends);
+            blocking(move || write(&pool, &database, &authority, origin, ops, ends)).await
+        }
+        TxRequest::Commit | TxRequest::Rollback => Err(error("transaction_closed", "the transaction has ended")),
+    };
+    answer.unwrap_or_else(TxReply::Failed)
+}
+
+/// A record write of a call outside a transaction (spec 8.4): a server session when a hook can run; with it and a
+/// user, the guards; then the write.
+fn write(
+    pool: &Arc<Pool>,
+    database: &Database,
+    authority: &Authority,
+    origin: Origin,
+    ops: Vec<Op>,
+    ends: Instant,
+) -> Result<TxReply, DbError> {
+    let mut session = pool.server_session(SessionFor::Write(&ops), ends).map_err(|_| busy("write"))?;
+    if let (Some(lease), Authority::User(user)) = (session.as_mut(), authority) {
+        let ids: Vec<(CollectionName, RowId)> = ops
+            .iter()
+            .map(|op| match op {
+                Op::Insert { collection, row } => {
+                    let id = match row.get("id") {
+                        Some(RowValue::Text(id)) => id.clone(),
+                        _ => String::new(),
+                    };
+                    (collection.clone(), RowId::from(id))
+                }
+                Op::Update { collection, id, .. } | Op::Delete { collection, id } => (collection.clone(), id.clone()),
+            })
+            .collect();
+        let stored = database.stored_rows(user, &ids).map_err(|cause| DbError::from(&cause))?;
+        let old: Vec<Option<Row>> =
+            ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
+        pool.guard(lease, user, &ops, &old).map_err(|cause| DbError::from(&cause))?;
+    }
+    let session = session.map(|lease| -> Box<dyn HookSession> { Box::new(lease) });
+    database
+        .write_keyed_with(authority, origin, None, ops, session)
+        .map(|written| TxReply::Written(written.records))
+        .map_err(|cause| DbError::from(&cause))
+}
+
+/// The text of the answer to a request: a JSON object with one key that names the kind of the reply.
+pub(crate) fn reply_text(reply: &TxReply) -> String {
+    let value = match reply {
+        TxReply::Record(record) => record.as_ref().map_or(Ok(Value::Null), serde_json::to_value).map(|record| json!({ "record": record })),
+        TxReply::Records(records) => serde_json::to_value(records).map(|records| json!({ "records": records })),
+        TxReply::Written(records) => serde_json::to_value(records).map(|records| json!({ "written": records })),
+        TxReply::Allowed(allowed) => Ok(json!({ "allowed": allowed })),
+        TxReply::SqlRows(rows) => Ok(json!({ "rows": rows })),
+        TxReply::Done => Ok(json!({ "done": true })),
+        TxReply::Committed(seq) => Ok(json!({ "committed": seq })),
+        TxReply::Failed(refusal) => Ok(error_value(refusal)),
+    };
+    value
+        .unwrap_or_else(|cause| error_value(&error("server_error", format!("the answer cannot be sent to server code: {cause}"))))
+        .to_string()
+}
+
+/// The answer text of a refusal.
+pub(crate) fn error_text(refusal: &DbError) -> String {
+    error_value(refusal).to_string()
+}
+
+fn error_value(refusal: &DbError) -> Value {
+    json!({ "error": { "code": refusal.code, "message": refusal.message, "field": refusal.field, "reason": refusal.reason } })
+}
+
+/// The attached database of `pool`, or the refusal of a call of a pool with none.
+pub(crate) fn attached(pool: &Pool) -> Result<Arc<Database>, String> {
+    pool.database().ok_or_else(|| error_text(&unavailable("db", "the database is not attached to the pool")))
+}

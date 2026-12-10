@@ -5,7 +5,7 @@
 //! (`watchdog.rs`).
 use std::num::NonZero;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use ferrobase_data::{
@@ -206,6 +206,9 @@ pub(crate) struct Shared {
     pub(crate) watch: Arc<tokio::sync::Notify>,
     /// True after the drop of the pool: the watchdog ends.
     pub(crate) stopped: AtomicBool,
+    /// The pool, for the primitives of the calls on the shared threads (the server sessions, the guards and the
+    /// database). Weak: a call does not keep the pool alive.
+    pub(crate) pool: OnceLock<Weak<Pool>>,
 }
 
 impl Shared {
@@ -326,15 +329,19 @@ impl Pool {
             changes,
             watch,
             stopped: AtomicBool::new(false),
+            pool: OnceLock::new(),
         });
         watchdog::spawn(&shared).map_err(PoolError::Spawn)?;
-        Ok(Arc::new(Pool {
+        let pool = Arc::new(Pool {
             shared,
             registrations,
             guard_limits: settings.guard_limits,
             call_limit: settings.call_limit,
             database: Mutex::new(None),
-        }))
+        });
+        // Set one time, here: a new `OnceLock` has no value.
+        let _ = pool.shared.pool.set(Arc::downgrade(&pool));
+        Ok(pool)
     }
 
     /// Waits for a place of `class` on a shared thread. `None` when the pool ends. With no shared thread (the setting
@@ -385,6 +392,15 @@ impl Pool {
     #[cfg(feature = "test-support")]
     pub fn open_for_tests(&self, name: &str) {
         self.shared.threads.open(name);
+        self.shared.changes.bump();
+    }
+
+    /// Makes each request `wait:<name>` of a hook on a write runtime wait in the lease loop of its session until
+    /// `open_for_tests(name)`: the hook then holds its write runtime, and the writer when it runs in a write. The
+    /// request is recorded in `requests_for_tests`.
+    #[cfg(feature = "test-support")]
+    pub fn gate_hooks_for_tests(&self, name: &str) {
+        self.shared.threads.gate_hooks(name);
     }
 
     /// The text of each request of the shared calls so far.
@@ -663,7 +679,8 @@ impl Pool {
         }
     }
 
-    fn database(&self) -> Option<Arc<Database>> {
+    /// The attached database.
+    pub(crate) fn database(&self) -> Option<Arc<Database>> {
         self.database.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 }
@@ -762,7 +779,7 @@ impl ServerCode for Pool {
                         )));
                     }
                     Err(error) => {
-                        let error = write_error(error, limit);
+                        let error = write_error(error, limit, collection);
                         match &error {
                             WriteError::HookTimeout { limit } => {
                                 tracing::error!(event = "hook_timeout", collection = %collection, kind = "guard", limit = limit.as_str(), "a guard did not end in time; the batch fails");

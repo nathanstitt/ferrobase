@@ -9,12 +9,13 @@ use std::collections::HashSet;
 use std::pin::Pin;
 #[cfg(feature = "test-support")]
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use ferrobase_data::Origin;
 
 use crate::pool::{Shared, same_table};
+use crate::primitives::{CallScope, Outside, is_primitive, serve_outside};
 use crate::{
     CallEnd, CallEvent, CallStart, CallTarget, EventSink, LoadError, RawRegistration, RuntimeKind, RuntimeSettings, RuntimeThread,
     TimeoutOf,
@@ -213,6 +214,8 @@ struct TestRequests {
     hold_limits: bool,
     /// The count of `end_limits`: a limit ends when this count is above its value at the start of the limit.
     limits_ended: u64,
+    /// The names of the gates of hooks on write runtimes (`Pool::gate_hooks_for_tests`).
+    hook_gates: HashSet<String>,
 }
 
 /// The test counts of the shared threads (feature `test-support`).
@@ -789,10 +792,30 @@ impl Place {
         }
         let mut guard = CutOnDrop { thread: self.thread.clone(), call: id, armed: true };
         let mut started = false;
+        // The writer scope of this call (spec 8.6): its own, not its thread's. Its drop at the end of the attempt drops
+        // an open transaction, which the writer then rolls back.
+        let mut scope = CallScope::Outside;
         loop {
             tokio::select! {
                 event = events.recv() => match event {
                     Some(CallEvent::Started) => started = true,
+                    Some(CallEvent::Request { request, text }) if is_primitive(&text) => {
+                        // The limit of the call also ends a request that waits (for a write runtime, the writer or a
+                        // read).
+                        let answer = tokio::select! {
+                            answer = self.primitive(&mut scope, call, deadline, &text) => answer,
+                            () = limit.as_mut() => {
+                                guard.armed = false;
+                                if let Some(runtime) = self.thread.runtime().as_ref() {
+                                    let _ = runtime.cut(id);
+                                }
+                                return Attempt::Ended(Err(CallError::Timeout(TimeoutOf::Call)));
+                            }
+                        };
+                        if let Some(runtime) = self.thread.runtime().as_ref() {
+                            let _ = runtime.answer(id, request, answer);
+                        }
+                    }
                     Some(CallEvent::Request { request, text }) => self.serve(id, request, &text),
                     Some(CallEvent::Ended(end)) => {
                         guard.armed = false;
@@ -825,9 +848,27 @@ impl Place {
         }
     }
 
-    /// Serves one request of the call `call`. The database primitive comes later (Task 13): in a build with the feature
-    /// `test-support` the test server of the pool records it and answers `wait:<name>` when the test opened `name`;
-    /// else the request gets `unavailable_here`.
+    /// Serves one request of the database primitive of `call`, which ends at `ends` on the clock of the pool's timer.
+    async fn primitive(&self, scope: &mut CallScope, call: &TopCall, ends: Instant, text: &str) -> String {
+        let Some(pool) = self.shared.pool.get().and_then(Weak::upgrade) else {
+            return crate::primitives::error_text(&ferrobase_data::DbError {
+                code: "unavailable_here",
+                message: "db does not work here: the pool has ended".to_string(),
+                field: None,
+                reason: None,
+            });
+        };
+        let database = match crate::primitives::attached(&pool) {
+            Ok(database) => database,
+            Err(answer) => return answer,
+        };
+        let outside = Outside { database, pool, origin: call.origin.clone(), ends };
+        serve_outside(scope, &outside, text).await
+    }
+
+    /// Serves one request of `__test` of the call `call`: in a build with the feature `test-support` the test server of
+    /// the pool records it and answers `wait:<name>` when the test opened `name`; else the request gets a server error
+    /// (only the database primitive makes requests there).
     fn serve(&self, call: u64, request: u64, text: &str) {
         #[cfg(feature = "test-support")]
         {
@@ -851,7 +892,7 @@ impl Place {
         #[cfg(not(feature = "test-support"))]
         {
             let _ = text;
-            let reply = r#"{"error":{"code":"unavailable_here","message":"the database primitive of server code is not in this version yet","field":null,"reason":null}}"#;
+            let reply = r#"{"error":{"code":"server_error","message":"a request of a call is not a request of the database primitive","field":null,"reason":null}}"#;
             if let Some(runtime) = self.thread.runtime().as_ref() {
                 let _ = runtime.answer(call, request, reply.to_string());
             }
@@ -876,6 +917,31 @@ impl Threads {
                 let _ = runtime.answer(call, request, "null".to_string());
             }
         }
+    }
+
+    /// Makes the request `wait:<name>` of a hook on a write runtime wait in its lease loop until `open(name)`.
+    pub(crate) fn gate_hooks(&self, name: &str) {
+        self.state().tests.hook_gates.insert(name.to_string());
+    }
+
+    /// A test request of a hook, in its lease loop: it is recorded in the requests. A `wait:<name>` of a gate of
+    /// `gate_hooks` waits (it holds the lease loop, and the writer when the hook runs in a write) until the gate is
+    /// open, and gives true: its answer is `null`. Each other text gives false.
+    pub(crate) fn hook_test_request(&self, text: &str, changes: &crate::queue::Changes) -> bool {
+        let gate = {
+            let mut state = self.state();
+            state.tests.seen.push(text.to_string());
+            text.strip_prefix("wait:").filter(|name| state.tests.hook_gates.contains(*name)).map(str::to_string)
+        };
+        changes.bump();
+        let Some(name) = gate else {
+            return false;
+        };
+        let opened = changes.wait_until(|| self.state().tests.opened.contains(&name), crate::pool::WAIT_GUARD);
+        if !opened {
+            tracing::error!(gate = %name, "the gate of a hook of a test was not opened in the guard time");
+        }
+        true
     }
 
     /// Makes each restart helper wait for a step of the test (`step_restarts`) in place of the load limit.

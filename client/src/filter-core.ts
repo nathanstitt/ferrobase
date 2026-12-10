@@ -147,12 +147,23 @@ export function madeOperand<T extends object>(value: T): T {
     return value
 }
 
+/** The key of the JSON writer of a filter: `db.find` of `ferrobase:server` reads it. */
+const FILTER_WRITER = Symbol.for('ferrobase.filter')
+
 /**
  * Brands `expr` as an expression of this module. The cast gives it the filter mark, which exists only as a type.
  * @internal For the builder functions and the schema module (`exists`).
  */
 export function made<A extends string = string>(expr: RuleExpr): Filter<A> {
     madeExpressions.add(expr)
+    // The module `ferrobase:server` cannot import this module, so a filter carries its JSON writer (Task 13): a
+    // non-enumerable, frozen method under a registered symbol, which `db.find` calls.
+    Object.defineProperty(expr, FILTER_WRITER, {
+        value: Object.freeze(() => ({ json: toFilterJson(expr as Filter), address: filterAddress(expr as Filter) })),
+        enumerable: false,
+        writable: false,
+        configurable: false,
+    })
     return expr as Filter<A>
 }
 
