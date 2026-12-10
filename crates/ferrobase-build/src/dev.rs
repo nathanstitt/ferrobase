@@ -425,27 +425,43 @@ impl DevWeb {
                 }
                 let (shims, rolldown_warnings): (Vec<BuildDiagnostic>, Vec<BuildDiagnostic>) =
                     rolldown_warnings.into_iter().partition(|w| w.kind().to_string() == "SHIMMED_EXPORT");
-                let mut explained = self.explain(&shims);
-                for warning in explained.found.into_iter().chain(rolldown_warnings) {
+                let explained = self.explain(&shims);
+                if let Some(error) = plugin_error {
+                    return Task { build: Err(error.diagnostics()), updates, warnings, react_compiler, transformed };
+                }
+                // `ferrobase build` runs with no shims first. A missing export fails that run: when the importer of one
+                // is app code, the build stops with every missing export as an error and none of the run's warnings;
+                // when all are of library code, they are warnings, and the second run, with shims, gives the rest of
+                // the warnings (a member of a namespace is then a shim, not an `IMPORT_IS_UNDEFINED`).
+                let (missing, undefined): (Vec<BuildDiagnostic>, Vec<BuildDiagnostic>) =
+                    explained.found.into_iter().partition(|d| d.kind().to_string() == "MISSING_EXPORT");
+                let library_shims: Vec<Diagnostic> = explained
+                    .shims
+                    .iter()
+                    .filter_map(|(exporter, name)| {
+                        shims.iter().find(|d| d.exporter().as_ref() == Some(exporter) && d.binding().as_ref() == Some(name))
+                    })
+                    .map(|shim| Diagnostic { code: "missing_export".into(), ..Diagnostic::from_rolldown(shim, app) })
+                    .collect();
+                let app_fails = !explained.unexplained.is_empty() || missing.iter().any(|d| !is_dependency_missing_export(d, app));
+                if app_fails {
+                    errors.extend(missing.iter().map(|d| Diagnostic::from_rolldown(d, app)));
+                    errors.extend(explained.unexplained);
+                    errors.extend(library_shims);
+                    return Task { build: Err(dedup(errors)), updates, warnings, react_compiler, transformed };
+                }
+                let first_run_failed = !missing.is_empty() || !library_shims.is_empty();
+                warnings.extend(missing.iter().map(|d| Diagnostic::from_rolldown(d, app)));
+                warnings.extend(library_shims);
+                let undefined = if first_run_failed { Vec::new() } else { undefined };
+                for warning in undefined.into_iter().chain(rolldown_warnings) {
                     match sort_warning(&warning, app) {
                         Kind::Dropped => {}
                         Kind::Error => errors.push(Diagnostic::from_rolldown(&warning, app)),
                         Kind::Warning => warnings.push(Diagnostic::from_rolldown(&warning, app)),
                     }
                 }
-                errors.append(&mut explained.unexplained);
-                for (exporter, name) in &explained.shims {
-                    let shim = shims.iter().find(|d| d.exporter().as_ref() == Some(exporter) && d.binding().as_ref() == Some(name));
-                    if let Some(shim) = shim {
-                        let mut found = Diagnostic::from_rolldown(shim, app);
-                        found.code = "missing_export".into();
-                        warnings.push(found);
-                    }
-                }
                 warnings.extend(env_report.warnings(ClientTarget::Web));
-                if let Some(error) = plugin_error {
-                    return Task { build: Err(error.diagnostics()), updates, warnings, react_compiler, transformed };
-                }
                 if !errors.is_empty() {
                     return Task { build: Err(dedup(errors)), updates, warnings, react_compiler, transformed };
                 }

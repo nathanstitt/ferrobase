@@ -24,7 +24,8 @@ rolldown_utils.workspace = true
 rolldown_common.workspace = true
 rolldown_error.workspace = true
 oxc_resolver.workspace = true
-oxc = { workspace = true, features = ["ast_visit"] }
+# `semantic`: the scope analysis of the importer search of dev mode (`dev/exports.rs`).
+oxc = { workspace = true, features = ["ast_visit", "semantic"] }
 serde_json.workspace = true
 tempfile.workspace = true
 walkdir.workspace = true

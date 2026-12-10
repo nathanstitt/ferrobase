@@ -263,21 +263,32 @@ async fn u4_a_missing_export_of_a_dependency_is_shimmed_and_one_of_app_code_is_a
     let y = app.write("lib/y.ts", "export const yes = 1\n");
     let x = app.write("lib/x.ts", "import { nope } from './y'\nexport const x = nope\n");
     let index =
-        app.write("app/index.tsx", format!("import {{ x }} from '../lib/x'\n{}export const value = x\n", app.read("app/index.tsx")));
+        app.write("app/index.tsx", format!("import {{ x }} from '../lib/x'\n{}export const fromX = x\n", app.read("app/index.tsx")));
     let task = dev.change(&[create(y), create(x), update(index)]).await;
-    // The error of `ferrobase build` for the same input: the importer, the place of the imported name.
+    // The errors of `ferrobase build` for the same input, at the importers. Its first run (with no shims) fails, so the
+    // missing export of the dependency is an error there too, and the run's warnings are not given.
     assert_eq!(
-        errors(&task),
-        [Diagnostic {
-            code: "missing_export".into(),
-            message: "\"nope\" is not exported by \"lib/y.ts\", imported by \"lib/x.ts\".".into(),
-            file: Some("lib/x.ts".into()),
-            line: Some(1),
-            column: Some(10),
-        }]
+        of_exports(errors(&task)),
+        [
+            Diagnostic {
+                code: "missing_export".into(),
+                message: "\"nope\" is not exported by \"lib/y.ts\", imported by \"lib/x.ts\".".into(),
+                file: Some("lib/x.ts".into()),
+                line: Some(1),
+                column: Some(10),
+            },
+            Diagnostic {
+                code: "missing_export".into(),
+                message: "\"notThere\" is not exported by \"node_modules/thirdparty/other.js\", imported by \"node_modules/thirdparty/index.js\"."
+                    .into(),
+                file: Some("node_modules/thirdparty/index.js".into()),
+                line: Some(1),
+                column: Some(10),
+            },
+        ]
     );
-    // The dependency's missing export is still a warning of the same task.
-    assert!(task.warnings.iter().any(|w| w.code == "missing_export" && w.message.contains("notThere")), "{:#?}", task.warnings);
+    assert_eq!(of_exports(&task.warnings), []);
+    assert_eq!((of_exports(errors(&task)), Vec::new()), production(&app).await);
     dev.close().await.unwrap();
 }
 
@@ -364,6 +375,131 @@ async fn u4_a_namespace_member_that_is_not_exported_is_the_warning_of_production
     assert_eq!(production.0, Vec::new());
     assert_eq!(production.1.iter().map(|w| w.code.as_str()).collect::<Vec<_>>(), ["import_is_undefined"], "{:#?}", production.1);
     assert_eq!(development(&app).await, production);
+}
+
+/// The diagnostics of dev mode equal those of `ferrobase build`.
+async fn assert_as_production(app: &App) {
+    let production = production(app).await;
+    assert_eq!(development(app).await, production, "dev mode (left) and production (right)");
+}
+
+/// The module `y.ts` of the review probes: it has `yes` and `a`, and no `nope`.
+const Y: (&str, &str) = ("lib/y.ts", "export const yes = 1\nexport const a = 2\n");
+
+#[tokio::test]
+async fn u4_a_name_missing_behind_export_star_of_a_re_export_is_the_error_of_production() {
+    let app = App::new();
+    with_modules(
+        &app,
+        &[
+            Y,
+            ("lib/s1.ts", "export * from './d'\n"),
+            ("lib/d.ts", "export { nope } from './y'\n"),
+            ("lib/u.ts", "import { nope } from './s1'\nexport const u = nope\n"),
+        ],
+        "import { u } from '../lib/u'",
+        "u",
+    );
+    assert_as_production(&app).await;
+}
+
+#[tokio::test]
+async fn u4_a_name_of_a_dependency_lost_behind_export_star_of_a_re_export_is_the_error_of_production() {
+    let app = App::new().with_thirdparty();
+    app.write("node_modules/dep3/package.json", "{\"name\":\"dep3\",\"main\":\"index.js\"}");
+    app.write("node_modules/dep3/index.js", "export * from './d.js'\n");
+    app.write("node_modules/dep3/d.js", "export { nope } from './inner.js'\n");
+    app.write("node_modules/dep3/inner.js", "export const here = 1\n");
+    with_modules(&app, &[], "import { nope } from 'dep3'", "nope");
+    assert_as_production(&app).await;
+}
+
+#[tokio::test]
+async fn u4_a_computed_namespace_member_is_the_warning_of_production() {
+    let app = App::new();
+    with_modules(&app, &[Y, ("lib/e.ts", "import * as ns from './y'\nexport const e = ns['nope']\n")], "import { e } from '../lib/e'", "e");
+    assert_as_production(&app).await;
+}
+
+#[tokio::test]
+async fn u4_a_member_of_a_re_exported_namespace_is_the_warning_of_production() {
+    let app = App::new();
+    with_modules(
+        &app,
+        &[Y, ("lib/s.ts", "export * as ns from './y'\n"), ("lib/e.ts", "import { ns } from './s'\nexport const e = ns.nope\n")],
+        "import { e } from '../lib/e'",
+        "e",
+    );
+    assert_as_production(&app).await;
+}
+
+#[tokio::test]
+async fn u4_a_parameter_that_shadows_a_namespace_is_no_warning() {
+    let app = App::new();
+    with_modules(
+        &app,
+        &[Y, ("lib/e.ts", "import * as ns from './y'\nexport const e = ns.nope\nexport function f(ns: any) { return ns.nope }\n")],
+        "import { e, f } from '../lib/e'",
+        "e, f",
+    );
+    assert_as_production(&app).await;
+}
+
+#[tokio::test]
+async fn u4_a_namespace_member_beside_a_missing_export_of_app_code_is_as_production() {
+    // A failed lazy compile gives no warnings, so the change comes as a task, which gives both lists.
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    visit(&dev, &app, "app/index.tsx", "c1").await;
+    with_modules(
+        &app,
+        &[
+            Y,
+            ("lib/e.ts", "import * as ns from './y'\nexport const e = ns.nope\n"),
+            ("lib/x.ts", "import { nope } from './y'\nexport const x = nope\n"),
+        ],
+        "import { e } from '../lib/e'\nimport { x } from '../lib/x'",
+        "e, x",
+    );
+    let changes = ["lib/y.ts", "lib/e.ts", "lib/x.ts"].map(|file| create(app.root.join(file)));
+    let task = dev.change(&[changes.as_slice(), &[update(app.root.join("app/index.tsx"))]].concat()).await;
+    dev.close().await.unwrap();
+    let development = (of_exports(errors(&task)), of_exports(&task.warnings));
+    assert_eq!(development, production(&app).await, "dev mode (left) and production (right)");
+}
+
+#[tokio::test]
+async fn u4_a_namespace_member_beside_a_missing_export_of_a_dependency_is_as_production() {
+    let app = App::new().with_thirdparty();
+    with_modules(
+        &app,
+        &[Y, ("lib/e.ts", "import * as ns from './y'\nexport const e = ns.nope\n")],
+        "import { e } from '../lib/e'\nimport { value } from 'thirdparty'",
+        "e, value",
+    );
+    assert_as_production(&app).await;
+}
+
+#[tokio::test]
+async fn u4_a_re_export_chain_of_a_dependency_is_as_production() {
+    let app = App::new().with_thirdparty();
+    app.write("node_modules/dep2/package.json", "{\"name\":\"dep2\",\"main\":\"index.js\"}");
+    app.write("node_modules/dep2/index.js", "export { nope } from './inner.js'\n");
+    app.write("node_modules/dep2/inner.js", "export const here = 1\n");
+    with_modules(&app, &[], "import { nope } from 'dep2'", "nope");
+    assert_as_production(&app).await;
+}
+
+#[tokio::test]
+async fn u4_a_missing_export_of_app_code_beside_one_of_a_dependency_is_as_production() {
+    let app = App::new().with_thirdparty();
+    with_modules(
+        &app,
+        &[Y, ("lib/x.ts", "import { nope } from './y'\nexport const x = nope\n")],
+        "import { x } from '../lib/x'\nimport { value } from 'thirdparty'",
+        "x, value",
+    );
+    assert_as_production(&app).await;
 }
 
 #[tokio::test]
