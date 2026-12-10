@@ -26,7 +26,8 @@ A fact that turns out different from what the plan assumes is not a reason to gu
 | `url` | 2.5.9 | In `Cargo.lock` |
 | `reqwest` | 0.13.5 | Feature `rustls` brings `aws-lc-rs`; features `json`, `form`; minimum Rust 1.85 |
 | `jsonwebtoken` | 12.0.0 | Feature `rust_crypto` (`rsa` 0.10, `p256` 0.14, `p384` 0.14, `ed25519-dalek` 3); default feature `use_pem`; minimum Rust 1.88 |
-| `expo-secure-store` (npm) | 58.0.4 | |
+| `expo-secure-store` (npm) | 58.0.4 | Not used: an Expo module (fact B17, ruling R-h) |
+| `react-native-keychain` (npm) | 11.0.0 | Checked 2026-12-10. Peers: `react` 19.1.1 or later, `react-native` 0.82.0 or later; the fixture and the example have 19.3.0 and 0.88.0 |
 
 Not used: `openidconnect` 4.1.0, `totp-rs` 6.0.0, `rand`.
 
@@ -72,6 +73,23 @@ Each item: the question, how to find the answer, and the tasks that read it.
 Task 1 checked the items on 2026-12-10 on `aa6e439` (the branch after the rebase onto `1989a3f`). The probes for B3, B7, B13, B14, B15, B18 and B20 were small programs outside the repository; their results are below.
 
 Summary. False, and a task cannot be done as written (STOP for the owner): B5 (Tasks 15, 20), B7 (Task 6), B17 (Task 18). Different from the plan, with a change to a task but no stop: B8 (Task 5), B9 (Task 7), B14 (Tasks 18, 37), B16 (Tasks 13, 14), B20 (Task 6), B24 (Task 16). Not checked (a check by hand on the Mac): real Safari in B14; `Linking` and the deep link on the simulators in B15. The other items are true.
+
+The rulings that answer the stops (2026-12-10; `.superpowers/sdd/1c-decisions/decisions.md`; spec section 30.3). The plan and the spec were changed to match in the commit "docs: the 1c plan after the facts of Task 1".
+
+| Fact | Ruling | What changed |
+|---|---|---|
+| B5 | R-f: triggers on `users` write `_auth_changes`; the writer empties it after each write path and gives the rows to auth | Plan Tasks 6 (the triggers, the table, the drain, `Options.on_user_changes`), 15 (`Auth::users_changed`; the hub has no part), 20. `raw_sql_reaches_auth` and `deleted_user_leftovers` use `with_writer` and pass without 3a. Spec 5.2, 9.4 |
+| B7 | R-g: the shape check skips the explicit list `PRIVATE_OBJECTS`; `install` checks its objects and makes them again | Plan Task 6 (`ferrobase-migrate` is in its files). Spec 5.2 |
+| B17 | R-h: `react-native-keychain` in place of `expo-secure-store` | Plan Tasks 18, 37. Spec 25, 27 |
+| B20, note 2 | R-i: `PRAGMA recursive_triggers = ON` in the writer | Plan Task 6. Spec 5.5 |
+| B20, note 3 | R-i: at the merge with 3a, one authorizer calls `Database::auth_guard` first; 3a must not set `authorizer(None)` | Plan Task 6 (a merge note in the code). Spec 5.5 |
+| B20, note 1 | The deny message is built by our code from what the guard recorded | Plan Task 6. Spec 5.5 |
+| B8 | The bless test's file list and its path change to `0004_users_auth.sql` before the bless; `app.rs:47` keeps the filled core text | Plan Task 5 |
+| B9 | The policy holds the SHA-256 of each inline script | Plan Task 7. Spec 11.2 |
+| B14 | The browser tests stay on Chromium; the README states WebKit's refusal | Plan Tasks 18, 37. Spec 29b |
+| B16 | The file lists of Tasks 13 and 14 | Plan Tasks 13, 14 |
+| B21 | The three production `User` literals | Plan Task 30 |
+| B24 | CI's job `release` builds `ferrobase-test` and uploads it with its SHA-256; the job `client` checks it | Plan Task 16 |
 
 **B0. The places of A3 after the rebase.** Read each row of A3 again on the rebased branch and correct the line numbers. Which functions of `server.rs` close a connection now (pull request 19: "release all of a connection before its close frame, and bound closing sockets")? Name the one place where a close by the hub must go through. Read by: Tasks 13, 15.
 Answer (checked 2026-12-10 on `aa6e439`, base `1989a3f`): true; the places moved. New places of A3:

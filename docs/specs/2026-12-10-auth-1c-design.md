@@ -88,7 +88,11 @@ Part 1c builds APIs only: HTTP routes below `/api/auth/`, CLI commands and serve
 
 ### 5.2 Private tables
 
-The auth crate makes these tables at each start, after the migrations, with `CREATE TABLE IF NOT EXISTS` (`ferrobase_auth::schema::install`), as `Database::open` makes `_writes` and `_tombstones` (part 2a). They are not in a core migration: a migration by hand cannot be the last core migration (the test of `core.rs`), and the product is not live, so there is no older shape to upgrade. `install` also makes the triggers of section 6 and of section 5.5; a table rebuild of `users` by a later migration drops triggers, and the next `install` makes them again. Each name starts with `_`, so the table is not a collection, the shape reader skips it and the change capture ignores it (as `_writes`, part 2a). Each table is `STRICT`. Times are milliseconds. "Cascade" means `REFERENCES users(id) ON DELETE CASCADE`.
+The auth crate makes these tables at each start, after the migrations, with `CREATE TABLE IF NOT EXISTS` (`ferrobase_auth::schema::install`), as `Database::open` makes `_writes` and `_tombstones` (part 2a). They are not in a core migration: a migration by hand cannot be the last core migration (the test of `core.rs`), and the product is not live, so there is no older shape to upgrade. `install` also makes the triggers of section 6 and of section 5.5; a table rebuild of `users` by a later migration drops triggers, and the next `install` makes them again.
+
+Ruling R-g: `install` checks each of its objects at each start. A trigger that is missing, or whose SQL text is not the expected text, is made again. The shape check of the migration tools reads each trigger and stops the start for one that the schema does not declare. So the auth crate exports an explicit list of the names of its triggers on `users` (`PRIVATE_OBJECTS`), the binary gives the list to the shape check, and the check skips exactly these names. There is no skip by a name prefix: another trigger on `users` still stops the start.
+
+ Each name starts with `_`, so the table is not a collection, the shape reader skips it and the change capture ignores it (as `_writes`, part 2a). Each table is `STRICT`. Times are milliseconds. "Cascade" means `REFERENCES users(id) ON DELETE CASCADE`.
 
 | Table | Columns | Keys and indexes |
 |---|---|---|
@@ -107,6 +111,7 @@ The auth crate makes these tables at each start, after the migrations, with `CRE
 | `_auth_events` | `id` (integer, the row id), `at`, `event`, `user` (null), `actor` (null), `session` (null), `api_token` (null), `ip` (cut), `user_agent`, `detail` (JSON) | PK `id`; index `(user, at)`; index `at` |
 | `_impersonation_commits` | `seq`, `session`, `actor`, `user`, `at` | PK `seq`; index `session` |
 | `_settings` | `key`, `value` (JSON), `updated_at`, `updated_by` | PK `key` |
+| `_auth_changes` | `n` (integer, the row id), `user`, `kind` (`role`, `disabled`, `superuser_removed`, `deleted`) | PK `n`. Triggers on `users` fill it, and the writer empties it (section 9.4) |
 
 - `_sessions.user` and `_auth_events.user` have no foreign key. The session rows of a deleted user stay as ended rows, so the ended-session set is correct after a restart (section 9.4), and the events stay as history.
 - Each hash column holds SHA-256 of the full token text. The `code_mac` column of `_otp` holds HMAC-SHA-256 with the code key (section 10).
@@ -136,7 +141,10 @@ Sub-project 3 gives package server code raw SQL on the writer. That code is full
 - An insert has no column list for the authorizer. A trigger, `BEFORE INSERT ON users`, aborts with `auth_column` when the new row has `superuser` true, `disabled` true or an `email`, and the SQL function `ferrobase_auth_scope()` (a function of the connection) gives 0.
 - A delete of a `users` row by server code is allowed. The last-superuser trigger (section 6) and the reaction to the commit (section 9.4) apply to it.
 - Server code that needs such a change calls the functions of the auth crate (sub-project 3 gives them to JS).
-- A refused statement fails with a storage error whose message names the column or the table, and no value.
+- A refused statement fails with a storage error whose message names the column or the table, and no value. SQLite's own text does not name the column of an update, so the guard records what it denied, and Ferrobase's code builds the message.
+- The triggers of section 9.4 write `_auth_changes` from a statement of server code. The guard lets that one insert pass, and only when it comes from one of those triggers.
+- **`recursive_triggers` is ON in the writer connection (ruling R-i).** Without it, `INSERT OR REPLACE INTO users` deletes the old row with no delete trigger, so it could remove the last superuser and hide a delete from auth.
+- **One authorizer (ruling R-i).** SQLite has one authorizer for each connection. Sub-project 3a sets its own authorizer around each raw statement. At the merge, the two become one: 3a's authorizer calls the guard of this section first, then its own checks, and it never removes the authorizer. 3a allows raw reads of `_` tables today; the guard closes that for the auth tables.
 
 ## 6. Who manages users
 
@@ -272,7 +280,7 @@ The server sends the `error` frame with the code before the close frame of 4002 
 
 - The hub keeps an index from the session id to its connections, from the API token id to its connections, and from the user id to its connections.
 - The hub gets three functions: `end_sessions(ids)` (close 4003), `end_user(user)` (close 4003 for each connection of the user, API tokens included) and `refresh_user(user)` (close 4004).
-- **User changes come from the commit, not from the caller.** Each write to `users` is a system write through the capture. The hub reads each commit that changes `users` and gives the changes of `role`, `disabled` and `superuser`, and each delete, to the auth crate (the trait `UserChanges`). Auth then does the whole effect of section 29a for that change, whoever wrote it (ruling R-c): for a delete or `disabled` true it ends the sessions of the user (the rows, the ended-session set, the pending steps) and closes the sockets with 4003; for `superuser` false it ends the impersonation sessions that the user started; for a change of `role` it closes the sockets with 4004. An end that the auth function did already is a no-op. Thus no code path, also raw SQL of server code, can change a user and miss the sessions or the sockets (D12).
+- **User changes come from the database, not from the caller (rulings R-c and R-f).** Four triggers on `users` (`AFTER UPDATE OF role`, `OF disabled`, `OF superuser`, and `AFTER DELETE`) write one row (the user id and the kind of the change) into the private table `_auth_changes`. The writer empties that table after each write path: a write batch, a system write, and raw SQL (`with_writer` today, the raw SQL of sub-project 3a later). After the commit it gives the rows to the auth crate. This does not depend on the change capture, which is off for `with_writer`, and it does not depend on 3a. Rows that a crash left in the table are given at the next start. Auth then does the whole effect of section 29a for that change, whoever wrote it (ruling R-c): for a delete or `disabled` true it ends the sessions of the user (the rows, the ended-session set, the pending steps) and closes the sockets with 4003; for `superuser` false it ends the impersonation sessions that the user started; for a change of `role` it closes the sockets with 4004. An end that the auth function did already is a no-op. Thus no code path, also raw SQL of server code, can change a user and miss the sessions or the sockets (D12).
 - **Session changes come from the auth crate.** The function that ends sessions is the only code that sets `ended_at`. It commits, adds the ids to the ended-session set, then calls `end_sessions`. A revoke of an API token closes the token's connections in the same way.
 - **The ended-session set (D12).** The server holds, in memory, the id of each ended session until no access token of the session can be valid: `ended_at` plus the access lifetime, or `expires_at` for an impersonation session. Each HTTP check of an access token and each `hello` reads it. At start, before the listener opens, the server fills it from `_sessions` (the index on `ended_at`). An HTTP check reads no database row.
 - A `hello` and a socket close can race with a revoke. The `hello` reads the session row after the connection is in the hub's index, so one of the two sees the other.
@@ -351,7 +359,7 @@ Referrer-Policy: no-referrer
 
 - The app setting `http.csp` adds sources to a directive (for example `{"img-src": ["https://images.example.com"]}`). It cannot add `'unsafe-inline'` or `'unsafe-eval'` to `script-src`, and it cannot change `frame-ancestors`, `object-src` or `base-uri`.
 - This is the main defence for the risk that D9 leaves: a script on the page can use the session while the page is open.
-- The plan's first task must check that the output of `ferrobase build` (part 5a) has no inline script. If it has one, the build must give it a hash for the policy.
+- The `index.html` of `ferrobase build` (part 5a) has four inline scripts with fixed text (fact B9 of the plan's facts file). At load, the server computes the SHA-256 of each inline script of the built `index.html`, and `script-src` is `'self'` and one `'sha256-…'` value for each.
 
 ### 11.3 Error codes
 
@@ -887,8 +895,8 @@ const connection = connect({ url, auth })                              // `userI
 
 - **The token source.** `connect` takes `auth`: an `Auth` object, or a function `(reason: 'connect' | 'refused') => Promise<string | null>` for a script (an API token is `() => token`). The connection calls it before each `hello`. `null` means "signed out": the connection waits, with no socket, until the source reports a change.
 - **`ready`.** The connection exposes `connection.user` (`{id, role}`) and `connection.auth` (`{kind, mfa, scopes}`) from `ready`.
-- **Storage.** On web, the refresh token is in the cookie and the access token is in memory; `storage` is not used. On native, `secureStorage()` of `@ferrobase/client/auth/native` keeps the refresh token in the OS key store through `expo-secure-store` (Keychain, Keystore), under one key for each server URL. Tokens never go to AsyncStorage or `localStorage`.
-- **Change to part 5b's list:** `expo-secure-store` joins the fixed native module set of the store binary (the version checked on npm is 58.0.4). The fingerprint changes, so each app needs a new store binary one time.
+- **Storage.** On web, the refresh token is in the cookie and the access token is in memory; `storage` is not used. On native, `secureStorage()` of `@ferrobase/client/auth/native` keeps the refresh token in the OS key store through `react-native-keychain` (Keychain, Keystore), under one key for each server URL. Tokens never go to AsyncStorage or `localStorage`.
+- **Change to part 5b's native modules (ruling R-h):** `react-native-keychain` joins the native modules of the store binary (the version checked on npm is 11.0.0; it needs React Native 0.82 or later, and the fixture has 0.88). The owner's choice of round 3, the OS key store, stands; only the module changes. `expo-secure-store`, which the owner named first, is an Expo module: it needs the package `expo` and Expo's autolinking, and the native projects of One use the autolinking of the React Native CLI, with no Expo. The native module set is what the app links; no file lists it. The fingerprint changes, so each app needs a new store binary one time.
 - **State.** `auth.state` is `unknown`, `signedOut`, `pending` (a pending step) or `signedIn`. `auth.user` and `auth.session` hold the last session answer. `auth.subscribe(listener)` reports each change. A close 4003 sets `signedOut`.
 - **Hooks for the offline queue of part 2c (ruling R-d).**
   - `auth.lastUserId` is the id of the last signed-in user. The client keeps it between starts, in a store that is not for secrets (web: `localStorage`, key `ferrobase.user.<16 hex of the URL's SHA-256>`; native: the same key in the key store). It is not a secret. An offline cold start reads it to open the queue of that user before the first refresh answers.
@@ -1005,7 +1013,7 @@ Not used, and why: `openidconnect` 4.1.0 (large; it also brings `oauth2`; the ch
 
 Checks for the plan: `reqwest`'s `rustls` feature brings `aws-lc-rs`, which has a C build (the workspace builds C already, for SQLite); the plan measures the binary size with it. `jsonwebtoken` 12 and `ed25519-dalek` 3 state a minimum Rust of 1.88 and 1.85; the workspace is at 1.97.
 
-Client: `expo-secure-store` 58.0.4 (native only; section 25).
+Client: `react-native-keychain` 11.0.0 (native only; section 25; ruling R-h).
 
 ## 28. Tests that prove it
 
@@ -1195,7 +1203,9 @@ An HTTP request with the access token of an ended session is refused at once thr
 - **Apple and Microsoft** each differ from the generic client in one point (section 20.1). A change on their side breaks one provider, not the others.
 - **GitHub** has no ID token. The identity depends on one HTTPS call and on GitHub's numeric id.
 - **Impersonation writes** look like the target's to each other user. Only the audit tables tell the truth, and no UI shows them in 1c.
-- **Safari and `Secure` cookies on `http://localhost`.** Chrome and Firefox accept them. The plan must test Safari; if it refuses, local web development on Safari needs dev TLS.
+- **Safari and `Secure` cookies on `http://localhost`.** Chromium and Firefox accept the `__Host-` refresh cookie on `http://localhost` and on `http://127.0.0.1`. WebKit (Playwright's, on Linux) refuses it on both. Real Safari was not checked; a refusal is likely. So local web development on Safari needs dev TLS, the README says so, and the browser tests run on Chromium.
+- **The inline scripts of the web build.** `index.html` of part 5a has four inline scripts. The policy of section 11.2 holds the SHA-256 of each, which the server computes from the built file. A change of the build changes the hashes with no other work.
+- **A trigger that calls a function of the connection.** The insert guard of section 5.5 calls `ferrobase_auth_scope()`, which only Ferrobase's writer has. A plain `sqlite3` shell can read `users` and update a name, but its insert into `users` fails with "no such function".
 - **The inline-script check** of section 11.2 can show that the 5a build needs a change for the CSP.
 - **Each test of 2a and 2b** that sends `userId` changes. The test support gets one helper that makes a user and a token, so the change is mechanical, but it is large.
 - **A new store binary** is necessary for each native app, because the native module set changes.
@@ -1235,6 +1245,12 @@ An HTTP request with the access token of an ended session is refused at once thr
 | R-c | The last-superuser guard is a trigger; server code cannot write `superuser`, `disabled` or `email`; the reaction to each `users` commit ends the sessions in auth, not only the sockets | Sections 5.5, 6, 9.4 |
 | R-d | The client keeps the last user id for an offline cold start; `signOut()` calls the queue's `signOut()`; a 4003 keeps the queue | Section 25 |
 | R-e | `auth-1c` is rebased onto `origin/main` before Task 1 | The plan |
+| R-f | A change of a user reaches auth by triggers and the table `_auth_changes`, which the writer empties after each write path; not by the change capture | Sections 5.2, 9.4 |
+| R-g | The shape check skips an explicit list of the core's private objects; `install` checks its objects and makes them again | Section 5.2 |
+| R-h | The native key store is `react-native-keychain`, not `expo-secure-store` | Sections 25, 27 |
+| R-i | `recursive_triggers` is ON in the writer; at the merge with 3a, one authorizer chains the guard of 1c and the checks of 3a | Section 5.5 |
+
+R-f to R-i came after Task 1 found three facts false (the facts file, B5, B7, B17) and a hole in the guard (B20).
 
 One reading of R-c is open (question for the owner): R-c says that a `users` commit that changes `role`, `disabled` or `superuser` "ends the sessions". This spec gives each change the effect of section 29a: `disabled` ends the sessions; `superuser` false ends impersonation; a change of `role` keeps the sessions and closes the sockets with 4004 (D12). If the owner wants a role change by server code to end the sessions too, sections 9.4 and 29a change.
 
@@ -1260,7 +1276,7 @@ Each stage ends with a server that builds, passes its tests and has no half-open
 | 1 | Base | The crate `ferrobase-auth`. The master key, the sub-keys, encryption at rest, signing keys, `rotate-key`. A clock-driven timer. The system write. The generated migration for the `users` columns, the `$managerRoles` marker, the private tables and triggers of `install`, and the guards of section 5.5. `--public-url`, `--trusted-proxy`, the client address. The router of `/api/auth` with the error form, the CSRF checks and class G. The CSP headers, with the inline-script check. The settings reader with its five sources, the `.env` rules, and `_settings` |
 | 2 | Passwords and sessions | Argon2id with the queue and the rules. Sign-in names. Sessions, the access token, the refresh token with rotation, grace and reuse. R1 to R11; step-up with the password (R8, section 19.3). Classes A and T. The audit table and its events. The trim task. The control socket, and the CLI commands for users, sessions and events on both paths (section 26) |
 | 3 | The protocol | The next protocol version: `hello.token`, `ready.user` and `ready.auth`, the `token` frame, the close codes 4002 to 4004. The `Authenticator` trait. The hub's index and its three functions, the reaction to `users` commits, the ended-session set. `--insecure-dev-auth` and `--dev-user` are removed. Each Rust test and each script moves to tokens |
-| 4 | The client | `@ferrobase/client/auth`: the token source, the state, refresh, `auth.fetch`, the web path and the native path with `expo-secure-store`. The example app's sign-in page. The client tests and the browser tests move to tokens. The revocation tests |
+| 4 | The client | `@ferrobase/client/auth`: the token source, the state, refresh, `auth.fetch`, the web path and the native path with `react-native-keychain`. The example app's sign-in page. The client tests and the browser tests move to tokens. The revocation tests |
 | 5 | Managers, invites, setup | Section 6 with `auth.roles`. R39 to R44 and R47. Invites (R19, R20). First-run setup (R21) and the setup token. `create-user --superuser` and `--invite` |
 | 6 | Mail flows | The `Mailer` and the capture mailer. URL templates. Reset, verification and email change (R12 to R18, R45). Class M. The notices |
 | 7 | TOTP and the MFA policy | TOTP, recovery codes, the pending step, R24 to R28. `requireMfa`, R49 and R50, `auth settings`. Step-up with the second factor. R46 and `reset-mfa` |
@@ -1269,4 +1285,4 @@ Each stage ends with a server that builds, passes its tests and has no half-open
 | 10 | Rule values and impersonation | `session.mfa` and `session.kind` (`formatVersion` 5, the fingerprint, the differential tests). Impersonation (R33), its limits and its records |
 | 11 | Providers (last) | The HTTPS client. The generic OIDC client with discovery; Google, Microsoft, Apple. GitHub. R34 to R38, R51 to R53, `auth provider`. The native flow. The provider path of invites and of step-up. A test provider in the process |
 
-After stage 11: the design document gets the new state of "Auth" and of the protocol version, part 5b's native module list gets `expo-secure-store`, and this spec gets its section "Changes made during the build".
+After stage 11: the design document gets the new state of "Auth" and of the protocol version, part 5b's native modules get `react-native-keychain`, and this spec gets its section "Changes made during the build".
