@@ -251,8 +251,8 @@ pub type EditSpec = (u8, u64);
 
 /// The number of edit kinds: the fourteen of `apply_edit`, four more that repeat a type change
 /// (twice), a change of `required` and a change of a default, the edits that the cast matrix and
-/// the fills of values depend on, and "search added or removed".
-pub const EDITS: u8 = 19;
+/// the fills of values depend on, "search added or removed", and "search changed".
+pub const EDITS: u8 = 20;
 
 /// What one edit did, for the messages of a failure.
 pub type EditNote = String;
@@ -484,6 +484,30 @@ pub fn apply_edit(schema: &Schema, (kind, seed): EditSpec) -> Option<(Schema, Ed
                 collection.search = Some(random_search(collection, &mut p)?);
                 format!("add search of {c}: {:?}", collection.search)
             }
+        }
+        // Change a search index: another list of fields, another analyzer, or another `prefix_index`.
+        19 => {
+            let c = chosen?;
+            let collection = out.collections.get_mut(&c)?;
+            let old = collection.search.clone()?;
+            let mut new = old.clone();
+            match p.below(3) {
+                0 => new.fields = random_search(collection, &mut p)?.fields,
+                1 => {
+                    let others: Vec<Analyzer> =
+                        [Analyzer::Words, Analyzer::English, Analyzer::Trigram].into_iter().filter(|a| *a != old.analyzer).collect();
+                    new.analyzer = *p.pick(&others);
+                    new.prefix_index = new.analyzer != Analyzer::Trigram && new.prefix_index;
+                }
+                _ if old.analyzer == Analyzer::Trigram => return None,
+                _ => new.prefix_index = !old.prefix_index,
+            }
+            if new == old {
+                return None;
+            }
+            let note = format!("change search of {c}: {old:?} to {new:?}");
+            collection.search = Some(new);
+            note
         }
         // Rename a collection; the relations to it follow, also its own.
         _ => {

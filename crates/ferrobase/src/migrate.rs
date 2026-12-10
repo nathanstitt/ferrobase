@@ -309,10 +309,12 @@ fn written_json(migration: &Migration, path: &str, status: &str) -> Value {
         "losesOnDown": migration.loses_on_down,
         "down": down,
         "downOmittedReason": reason,
+        "fills": migration.fills,
     })
 }
 
-/// The warning block of a migration that loses data on its up step or has no down section.
+/// The warning block of a migration that loses data on its up step or has no down section, and a note
+/// for each search index that its up step fills (the fill reads every row of the table: spec section 7.3).
 fn warnings(migration: &Migration, path: &str) -> String {
     let mut text = String::new();
     if !migration.loses_on_up.is_empty() {
@@ -320,6 +322,9 @@ fn warnings(migration: &Migration, path: &str) -> String {
     }
     if let Down::Omitted(reason) = &migration.down {
         let _ = writeln!(text, "warning: {path} has no down section, so `migrate down` cannot reverse it: {reason}");
+    }
+    for table in &migration.fills {
+        let _ = writeln!(text, "note: the up step of {path} fills the search index of {table}: it reads every row of the table");
     }
     text
 }
@@ -593,5 +598,27 @@ mod tests {
             .push(MigrationFile::new("0001_wrong.sql", "-- ferrobase migration, format 1\n-- up\nCREATE TABLE notes_x (id TEXT);\n"));
         let error = verify(&mut current, &wrong, &schema, &package).expect_err("refused");
         assert!(error.to_string().contains("notes_x"), "{error}");
+    }
+
+    /// A migration that fills a search index says that it reads every row of the table (spec section 7.3).
+    #[test]
+    fn a_fill_is_named_in_the_warnings_and_in_the_json() {
+        let migration = Migration {
+            up: vec!["SELECT 1;".into()],
+            down: Down::Statements(Vec::new()),
+            loses_on_up: Vec::new(),
+            loses_on_down: Vec::new(),
+            reads_json_on_down: Vec::new(),
+            fills: vec!["notes_notes".into()],
+        };
+        let path = "packages/notes/migrations/0002_search.sql";
+        assert_eq!(
+            warnings(&migration, path),
+            "note: the up step of packages/notes/migrations/0002_search.sql fills the search index of notes_notes: it reads every row of the table\n"
+        );
+        assert_eq!(written_json(&migration, path, "written")["fills"], json!(["notes_notes"]));
+        let none = Migration { fills: Vec::new(), ..migration };
+        assert_eq!(warnings(&none, path), "");
+        assert_eq!(written_json(&none, path, "written")["fills"], json!([]));
     }
 }

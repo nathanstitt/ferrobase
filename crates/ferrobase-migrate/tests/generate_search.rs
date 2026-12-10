@@ -162,6 +162,7 @@ const FOUR_DROPS: [&str; 4] = [
 fn added() {
     let m = case("added", &notes(None), Some("notes_notes"), &notes(words()), Some("notes_notes"), &[]);
     assert_eq!(&down_statements(&m)[..4], FOUR_DROPS);
+    assert_eq!(m.fills, ["notes_notes"]);
 }
 
 #[test]
@@ -173,6 +174,7 @@ fn new_collection() {
     assert!(m.up.iter().any(|s| s.starts_with(r#"CREATE TABLE "notes_notes""#)));
     assert!(!m.up.iter().any(|s| s.contains("'rebuild'")), "a new table needs no fill");
     assert_eq!(fts_statements(&m).len(), 4);
+    assert_eq!(m.fills, Vec::<String>::new(), "a new table has no rows to read");
 }
 
 #[test]
@@ -180,6 +182,7 @@ fn removed() {
     let m = case("removed", &notes(words()), Some("notes_notes"), &notes(None), Some("notes_notes"), &[]);
     assert_eq!(&m.up[..4], FOUR_DROPS);
     assert_eq!(fts_statements(&m).len(), 4);
+    assert_eq!(m.fills, Vec::<String>::new());
 }
 
 /// A change of the index alone: the four drops, the new objects and the fill; the table is not rebuilt.
@@ -190,6 +193,7 @@ fn index_only(name: &str, old: Option<SearchIndex>, new: Option<SearchIndex>) {
     assert_eq!(m.up[5], engine().names("notes_notes").fill);
     assert_eq!(m.up.len(), 9, "{:?}", m.up);
     assert!(!m.up.iter().any(|s| s.starts_with("CREATE TABLE")));
+    assert_eq!(m.fills, ["notes_notes"]);
 }
 
 #[test]
@@ -223,6 +227,7 @@ fn rebuilt_for_another_reason() {
     let insert = m.up.iter().find(|s| s.starts_with(r#"INSERT INTO "_new_notes_notes""#)).expect("the copy");
     assert!(insert.contains(r#""_doc""#), "{insert}");
     assert!(m.up.contains(&engine().names("notes_notes").fill));
+    assert_eq!(m.fills, ["notes_notes"]);
 }
 
 #[test]
@@ -232,6 +237,7 @@ fn renamed_collection() {
     assert_eq!(&m.up[..4], FOUR_DROPS);
     assert!(m.up.iter().any(|s| s.starts_with(r#"CREATE VIRTUAL TABLE "_notes_memos:fts""#)));
     assert!(m.up.contains(&engine().names("notes_memos").fill));
+    assert_eq!(m.fills, ["notes_memos"]);
 }
 
 #[test]
@@ -242,6 +248,7 @@ fn dropped_collection() {
     let new = schema_of(&[other]);
     let m = case("dropped_collection", &old, Some("notes_notes"), &new, None, &["--allow-drop notes"]);
     assert_eq!(m.up, [FOUR_DROPS.as_slice(), &[r#"DROP TABLE "notes_notes";"#]].concat());
+    assert_eq!(m.fills, Vec::<String>::new());
 }
 
 #[test]
@@ -250,6 +257,7 @@ fn field_added_in_place() {
     let m =
         case("field_added_in_place", &notes(words()), Some("notes_notes"), &schema("notes", &more, "", words()), Some("notes_notes"), &[]);
     assert_eq!(m.up, [r#"ALTER TABLE "notes_notes" ADD COLUMN "extra" TEXT;"#]);
+    assert_eq!(m.fills, Vec::<String>::new());
 }
 
 #[test]

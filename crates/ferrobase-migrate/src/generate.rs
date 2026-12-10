@@ -202,6 +202,8 @@ pub struct Migration {
     /// json to text, enum or relation): text written after `up` such as `123` comes back as the
     /// number. Each is in `loses_on_down` too.
     pub reads_json_on_down: Vec<String>,
+    /// The tables whose search index `up` fills: the migration reads every row of each.
+    pub fills: Vec<String>,
 }
 
 /// The down section of a migration.
@@ -371,7 +373,8 @@ pub fn generate_part(
         down = match &down { Down::Statements(statements) => statements.len(), Down::Omitted(_) => 0 },
         "generated a migration"
     );
-    Ok(Some(Migration { up, down, loses_on_up: forward.loses, loses_on_down, reads_json_on_down }))
+    let fills = forward.fills();
+    Ok(Some(Migration { up, down, loses_on_up: forward.loses, loses_on_down, reads_json_on_down, fills }))
 }
 
 /// Maps the short names of decisions to the tables of the package.
@@ -733,6 +736,21 @@ struct Plan {
     reads_json: Vec<String>,
     needed: Vec<Needed>,
     used: Used,
+}
+
+impl Plan {
+    /// The tables whose search index the plan fills: each op that makes the objects again (a new table
+    /// has no fill), in the order of the ops.
+    fn fills(&self) -> Vec<String> {
+        self.ops
+            .iter()
+            .filter_map(|op| match op {
+                TableOp::InPlace { table, search, .. } | TableOp::Rebuild { new: table, search, .. } => {
+                    (!search.create.is_empty()).then(|| table.clone())
+                }
+            })
+            .collect()
+    }
 }
 
 /// The kind of a column, as the cast matrix sees it (see the module documentation).

@@ -134,6 +134,7 @@ fn generate_writes_the_next_migration_and_prints_its_path() {
             "losesOnDown": ["notes_notes.pinned"],
             "down": "written",
             "downOmittedReason": null,
+            "fills": [],
         })
     );
     assert_eq!(written.stderr, "");
