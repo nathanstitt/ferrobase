@@ -48,6 +48,16 @@ pub use native::{
     read_native_manifest_allowing, update_id, update_id_of, update_manifest, update_manifest_json,
 };
 
+/// One's member rewrite of the iOS bundle (`native::one_members`) on the module `id` with the code `code`, against
+/// One's `one-shared.native.js` at `shared`, for the tests of the crate: the new code (none when the module stays), the
+/// escapes, and the modules that the new imports name.
+#[doc(hidden)]
+#[must_use]
+pub fn one_members_rewrite_for_tests(shared: &std::path::Path, code: &str, id: &str) -> (Option<String>, Vec<String>, Vec<String>) {
+    let rewritten = native::one_members::OneMembers::new(shared).rewrite(code, id);
+    (rewritten.code, rewritten.escapes, rewritten.imports)
+}
+
 /// The Tailwind version that uniwind's native path of `app` compiles as (the dependency of uniwind's own
 /// `@tailwindcss/node`), for the tests of the crate; `None` when the app does not list uniwind.
 ///

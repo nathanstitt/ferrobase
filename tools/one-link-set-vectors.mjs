@@ -18,7 +18,7 @@
 // and a module that One's `readDOMDirective` reads as a DOM component adds `web` (`generateBundle`). The SDK scan is the
 // regular expression of `generateBundle` (it is not exported, so it is copied here; the tool checks the copy against
 // the plugin's source text).
-import { readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -30,6 +30,8 @@ const version = (dir) => JSON.parse(readFileSync(join(dir, 'package.json'), 'utf
 
 const analysis = await import(pathToFileURL(join(one, 'dist/esm/cli/iosLinkSetAnalysis.mjs')).href)
 const { readDOMDirective } = await import(pathToFileURL(join(one, 'dist/esm/vite/dom/directive.mjs')).href)
+const { nativeOneMembers } = await import(pathToFileURL(join(one, 'dist/esm/vite/plugins/oneNativeMembers.mjs')).href)
+const membersOut = join(repo, 'crates/ferrobase-build/tests/fixture-ota/one-members-vectors.json')
 const catalogText = readFileSync(join(one, 'ios-link-set.json'), 'utf8')
 const catalog = JSON.parse(catalogText)
 const sdk = JSON.parse(readFileSync(join(one, 'ios-bindings/manifest.json'), 'utf8'))
@@ -256,3 +258,66 @@ const text = JSON.stringify(
 writeFileSync(out, `${text}\n`)
 const counts = { all: results.filter((r) => r.all).length, groups: results.filter((r) => !r.all && r.groups.length).length }
 console.log(`wrote ${results.length} cases (${counts.all} all, ${counts.groups} with groups) and ${frameworks.length} SDK cases to ${out}`)
+
+// The member rewrite of One's plugin (`oneNativeMembers`, `src/vite/plugins/oneNativeMembers.ts`): in an iOS production
+// build, each module that names `one` in quotes is rewritten so that each read of `One.X` imports the module that
+// defines X. One's object then leaves the bundle, and with it the SDK frameworks of the namespaces that the app does not
+// read. Each vector is a module, the code that the rewrite gives (null: unchanged) and the escapes that it reports. The
+// absolute directory of One is written as `<one>` in the code. It is written to one-members-vectors.json.
+const rewrite = nativeOneMembers(join(one, 'dist/esm/one-shared.native.js'))
+const memberCases = [
+    ['a namespace read', 'app/a.tsx', "import { One } from 'one'\nexport const p = One.Location.getCurrentPositionAsync\n"],
+    ['two namespaces and one twice', 'app/a.tsx', "import { One } from 'one'\nexport const a = [One.Print, One.Network, One.Print.printAsync]\n"],
+    ['a member of a platform namespace', 'app/a.tsx', "import { One } from 'one'\nexport const m = One.iOS.CameraView\n"],
+    ['a spread member of a platform namespace', 'app/a.tsx', "import { One } from 'one'\nexport const m = One.iOS.Map\n"],
+    ['UI and its members', 'app/a.tsx', "import { One } from 'one'\nexport const a = [One.UI.Fonts, One.UI.SafeArea.View, One.UI.VStack]\n"],
+    ['an Android member', 'app/a.tsx', "import { One } from 'one'\nexport const a = One.Android.Menu\n"],
+    ['a renamed One', 'app/a.tsx', "import { One as O } from 'one'\nexport const a = O.Haptics.impactAsync\n"],
+    ['a namespace import', 'app/a.tsx', "import * as N from 'one'\nexport const a = [N.One.Clipboard, N.Link]\n"],
+    ['a JSX member', 'app/a.tsx', "import { One } from 'one'\nexport default function A() { return <One.iOS.CameraView /> }\n"],
+    ['a JSX member of a namespace import', 'app/a.tsx', "import * as N from 'one'\nexport default function A() { return <N.One.UI.VStack /> }\n"],
+    ['a getter of One', 'app/a.tsx', "import { One } from 'one'\nexport const p = One.platform\n"],
+    ['a function of Open', 'app/a.tsx', "import { One } from 'one'\nexport const f = One.openURL\n"],
+    ['One alone', 'app/a.tsx', "import { One } from 'one'\nexport const o = One\n"],
+    ['a computed read', 'app/a.tsx', "import { One } from 'one'\nexport const o = One['Location']\n"],
+    ['an unknown member', 'app/a.tsx', "import { One } from 'one'\nexport const o = One.Teleport\n"],
+    ['a module alias', 'app/a.tsx', "import { One } from 'one'\nconst Swift = One.iOS\nexport const a = [Swift.CameraView, Swift.Map]\n"],
+    ['a module alias of a namespace', 'app/a.tsx', "import { One } from 'one'\nconst L = One.Location\nexport const a = L.getCurrentPositionAsync\n"],
+    ['a let alias is a read', 'app/a.tsx', "import { One } from 'one'\nlet L = One.Location\nexport const a = L\n"],
+    ['a shadowing parameter', 'app/a.tsx', "import { One } from 'one'\nexport function f(One: any) { return One.Location }\n"],
+    ['a shadowing catch', 'app/a.tsx', "import { One } from 'one'\ntry {} catch (One) {}\nexport const a = One.Print\n"],
+    ['a write', 'app/a.tsx', "import { One } from 'one'\n;(One as any).x = 1\nexport const a = One.Print\n"],
+    ['an update and a delete', 'src/a.js', "import { One } from 'one'\nOne.x++\ndelete One.y\n"],
+    ['a type read', 'app/a.tsx', "import { One } from 'one'\nexport type L = typeof One.Location\nexport const a = One.Print\n"],
+    ['an object key and a method', 'app/a.tsx', "import { One } from 'one'\nexport const o = { One: 1, Location: One.Location, m() { return One.Print } }\n"],
+    ['an optional chain', 'app/a.tsx', "import { One } from 'one'\nexport const a = One?.Location\n"],
+    ['a dynamic import', 'src/a.js', "export const p = import('one')\n"],
+    ['a require', 'src/a.js', "const o = require('one')\nexport const a = o.One.Print\n"],
+    ['a re-export of One', 'src/a.ts', "export { One } from 'one'\n"],
+    ['an export star', 'src/a.ts', "export * from 'one'\n"],
+    ['a type import of One', 'app/a.tsx', "import type { One } from 'one'\nexport type O = typeof One\n"],
+    ['an import of one/native is no root', 'app/a.tsx', "import { One } from 'one/native'\nexport const a = One.Print\n"],
+    ['no root', 'app/a.tsx', "import { Link } from 'one'\nexport const l = Link\n"],
+    ['a parse error', 'app/a.tsx', "import { One } from 'one'\nexport const a = One.Print(\n"],
+    ['an alias name that the source has', 'app/a.tsx', "import { One } from 'one'\nconst __one_member_0 = 1\nexport const a = [One.Print, __one_member_0]\n"],
+    ['a label and an export of One', 'app/a.tsx', "import { One } from 'one'\nOne: for (;;) break One\nexport { One }\n"],
+    ['a call of a namespace member', 'app/a.tsx', "import { One } from 'one'\nexport const f = () => One.Clipboard.setStringAsync('x')\n"],
+    ['the Updates namespace', 'app/a.tsx', "import { One } from 'one'\nexport const u = One.Updates.check\n"],
+    ['two imports and an import after', 'app/a.tsx', "import React from 'react'\nimport { One } from 'one'\nimport { View } from 'react-native'\nexport const a = [One.Print, React, View]\n"],
+    ['a text with characters of two UTF-16 units', 'app/a.tsx', "import { One } from 'one'\nconst s = '😀'\nexport const a = [One.Print, s, One]\n"],
+]
+const fromCases = results.flatMap(({ name, modules }) => modules.map(({ file, code }) => [`${name}: ${file}`, file, code]))
+const oneDirs = [...new Set([one, realpathSync(one)])].sort((a, b) => b.length - a.length)
+const normalize = (code) => oneDirs.reduce((text, dir) => text.split(dir).join('<one>'), code)
+const members = [...memberCases, ...fromCases]
+    .filter(([, , code]) => /["'`]one["'`]/.test(code))
+    .map(([name, file, code]) => {
+        const escapes = []
+        const result = rewrite(code, `${ROOT}/${file}`, (reason) => escapes.push(reason))
+        return { name, file, code, output: result ? normalize(result.code) : null, escapes }
+    })
+const membersText = JSON.stringify({ one: version(one), oxcParser: version(join(fixture, 'node_modules/oxc-parser')), cases: members }, null, 2)
+writeFileSync(membersOut, `${membersText}\n`)
+const rewritten = members.filter((m) => m.output !== null).length
+const escaped = members.filter((m) => m.escapes.length).length
+console.log(`wrote ${members.length} rewrite cases (${rewritten} rewritten, ${escaped} with escapes) to ${membersOut}`)

@@ -51,6 +51,7 @@ pub(crate) mod assets;
 pub(crate) mod entry;
 pub(crate) mod hermes;
 pub(crate) mod link_set;
+pub(crate) mod one_members;
 pub(crate) mod output;
 pub(crate) mod resolve;
 pub(crate) mod swc;
