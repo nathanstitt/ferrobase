@@ -229,6 +229,43 @@ export function say(channel: string, text: string): void {
     listener.channel.postMessage(text)
 }
 
+/** The resources that this page keeps open for its whole life (each can change the back/forward cache's decision). */
+const kept: Array<WebSocket | IDBDatabase | BroadcastChannel> = []
+/** The resources of `kept` that the browser closed (a `close` event of the WebSocket or of the IndexedDB connection). */
+const closedByBrowser: string[] = []
+
+/**
+ * Opens one resource that the queue keeps while a page lives, and keeps it open: `websocket` (to `/ws` of the page's
+ * server), `indexeddb` (a connection of the database `db`), `broadcastchannel` (a channel object with a listener).
+ * Resolves when the resource is open.
+ */
+export async function keepOpen(resource: 'websocket' | 'indexeddb' | 'broadcastchannel', name: string): Promise<'open'> {
+    if (resource === 'websocket') {
+        const socket = new WebSocket(`ws://${location.host}/ws`)
+        await new Promise<void>((resolve, reject) => {
+            socket.onopen = () => resolve()
+            socket.onerror = () => reject(new Error('the WebSocket did not open'))
+        })
+        socket.onclose = () => closedByBrowser.push('websocket')
+        kept.push(socket)
+    } else if (resource === 'indexeddb') {
+        const database = await open(name)
+        database.onclose = () => closedByBrowser.push('indexeddb')
+        kept.push(database)
+    } else {
+        const channel = new BroadcastChannel(name)
+        channel.onmessage = () => undefined
+        kept.push(channel)
+    }
+    return 'open'
+}
+
+/** The resources of this page that the browser closed, and the `readyState` of each WebSocket that the page keeps. */
+export function keptState(): { closed: string[]; websockets: number[] } {
+    const websockets = kept.flatMap((each) => (each instanceof WebSocket ? [each.readyState] : []))
+    return { closed: [...closedByBrowser], websockets }
+}
+
 /** The page's secure context, Web Locks, and the persistence of its storage (null where `navigator.storage` is missing). */
 export async function context(): Promise<{ secure: boolean; locks: boolean; persisted: boolean | null }> {
     const persisted = 'storage' in navigator ? await navigator.storage.persisted() : null

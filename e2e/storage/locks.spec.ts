@@ -332,6 +332,63 @@ test.describe('with the back/forward cache of Chromium on', () => {
             })
         })
     }
+
+    // A page of the queue keeps a WebSocket (the connection), an IndexedDB connection (the store) and a BroadcastChannel
+    // open while it lives. Each can change whether Chromium puts the page into the cache. For each resource: A holds it
+    // and a lock; B queues a hold of the lock; A goes to `/other` and back. If Chromium does not cache A, A's document
+    // ends: B gets the lock, and A comes back as a new document. If Chromium caches A, B waits as in the test above.
+    // Chromium 159 caches A with each of the three, and A keeps its lock.
+    const RESOURCES = {
+        // Chromium closes the WebSocket when the page enters the cache (the page gets its `close` event), and caches it.
+        websocket: { cached: true, reasons: [], bGranted: false, kept: { closed: ['websocket'], websockets: [3] } },
+        indexeddb: { cached: true, reasons: [], bGranted: false, kept: { closed: [], websockets: [] } },
+        broadcastchannel: { cached: true, reasons: [], bGranted: false, kept: { closed: [], websockets: [] } },
+    }
+    for (const [resource, expected] of Object.entries(RESOURCES)) {
+        test(`a page in the cache with an open ${resource} and a lock`, async () => {
+            const name = nameOf()
+            const a = await openPage(context, '/')
+            const b = await openPage(context, '/other')
+            const reasons = await notUsedReasons(a)
+            expect(await a.evaluate(([kind, db]) => ferrobaseTest.keepOpen(kind, db), [resource as 'websocket' | 'indexeddb' | 'broadcastchannel', name] as const)).toBe('open')
+            expect(await hold(a, name)).toBe('held')
+            const before = await documentState(a)
+            const bHolds = track(hold(b, name))
+            expect(await tryLock(b, name), 'tryLock in B while A holds the lock').toBe(false)
+            await awayAndBack(a, 'A goes back and shows')
+            const after = await documentState(a)
+            const cached = after.id === before.id
+            // A new document: the old one ended, so its lock went to B (the grant can come after the `pageshow`).
+            const bGranted = cached ? bHolds.settled() : (await bHolds.promise) === 'held'
+            const record = { cached, reasons, bGranted, heldHere: await heldHere(a), kept: await a.evaluate(() => ferrobaseTest.keptState()) }
+            test.info().annotations.push({ type: resource, description: JSON.stringify({ ...record, notRestored: after.notRestoredReasons }) })
+            expect(record).toEqual({ ...expected, heldHere: expected.cached ? [name] : [] })
+        })
+    }
+
+    test('a new request for the lock of a page in the cache that keeps all three resources open gets the lock, and the cache drops that page', async () => {
+        // The rule of the queue for an older entry of another owner: it makes a NEW lock request for that owner.
+        const name = nameOf()
+        const a = await openPage(context, '/')
+        const reasons = await notUsedReasons(a)
+        for (const resource of ['websocket', 'indexeddb', 'broadcastchannel'] as const) {
+            expect(await a.evaluate(([kind, db]) => ferrobaseTest.keepOpen(kind, db), [resource, name] as const)).toBe('open')
+        }
+        expect(await hold(a, name)).toBe('held')
+        const before = await documentState(a)
+        await awayAndBack(a, 'A goes back and shows', async () => {
+            const c = await openPage(context, '/')
+            await test.step('C gets the lock while A is in the cache', async () => {
+                expect(await waitLock(c, name)).toBe('granted')
+            })
+        })
+        const after = await documentState(a)
+        expect({ sameDocument: after.id === before.id, heldHere: await heldHere(a), reasons }).toEqual({
+            sameDocument: false,
+            heldHere: [],
+            reasons: ['WebLocksContention'],
+        })
+    })
 })
 
 test('a lock of a page in the background stays, and is released when that page closes', async ({ browserName, context }) => {

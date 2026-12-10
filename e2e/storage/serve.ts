@@ -1,9 +1,11 @@
+import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
 import { resolve } from 'node:path'
+import type { Duplex } from 'node:stream'
 import { build } from 'esbuild'
 
 export interface StoragePage {
-    /** `http://127.0.0.1:<port>`; `/` and `/other` are two pages of one origin, each with the bundle. */
+    /** `http://127.0.0.1:<port>`; `/` and `/other` are two pages of one origin, each with the bundle; `/ws` is a WebSocket. */
     url: string
     close(): Promise<void>
 }
@@ -39,6 +41,21 @@ export async function startStoragePage(entry: string): Promise<StoragePage> {
             response.end()
         }
     })
+    // `/ws` accepts a WebSocket and keeps it open with no frames: a page with an open WebSocket (the facts of the
+    // back/forward cache). The handshake of RFC 6455, section 4.2.2.
+    const sockets = new Set<Duplex>()
+    server.on('upgrade', (request, socket) => {
+        const key = request.headers['sec-websocket-key']
+        if (request.url !== '/ws' || typeof key !== 'string') {
+            socket.end('HTTP/1.1 404 Not Found\r\n\r\n')
+            return
+        }
+        const accept = createHash('sha1').update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64')
+        socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`)
+        sockets.add(socket)
+        socket.on('close', () => sockets.delete(socket))
+        socket.on('error', () => sockets.delete(socket))
+    })
     await new Promise<void>((done, fail) => {
         server.once('error', fail)
         server.listen(0, '127.0.0.1', done)
@@ -49,6 +66,7 @@ export async function startStoragePage(entry: string): Promise<StoragePage> {
         url: `http://127.0.0.1:${address.port}`,
         close: () =>
             new Promise<void>((done, fail) => {
+                for (const socket of sockets) socket.destroy()
                 server.closeAllConnections()
                 server.close((error) => (error === undefined ? done() : fail(error)))
             }),

@@ -31,7 +31,8 @@ function queueHandler(scope: 'own' | 'default' = 'own') {
         return found
     }
     /** Stores every entry, and waits until each transaction of the app settled. */
-    const storeAll = async (transactions: Transaction[]) => {
+    // Any transaction of the app: a collection write gives a `Transaction` of its row type, `createTransaction` one of `object`.
+    const storeAll = async (transactions: ReadonlyArray<{ when(state: 'settled'): Promise<unknown> }>) => {
         for (const step of storedSteps) {
             step.resolve()
         }
@@ -177,16 +178,22 @@ describe('facts: an overlay keeps a queued change visible and holds nothing (Tan
     })
 
     it('O6 two entries on one row keep their order when the storage steps settle out of order, and at each answer', async () => {
+        // Each transaction gets its own time: with an equal `createdAt`, DB compares the sequence numbers of two scopes
+        // (the app's and the overlays'), and the result would depend on the tests that ran before.
+        vi.useFakeTimers({ toFake: ['Date'] })
         const queue = queueHandler()
         const a = probeCollection('a', { handler: queue.handler })
         a.sync([item('r1', 'server')])
         const seen = record(a.collection, 'r1')
+        vi.setSystemTime(1000)
         const one = a.collection.update('r1', (row) => {
             row.title = 'one'
         })
+        vi.setSystemTime(2000)
         const two = a.collection.update('r1', (row) => {
             row.title = 'two'
         })
+        vi.setSystemTime(3000)
         // The second entry is stored first.
         queue.storedSteps[1]?.resolve()
         await two.when('settled')
@@ -283,6 +290,105 @@ describe('facts: an overlay keeps a queued change visible and holds nothing (Tan
         a.sync([{ ...item('r1', 'local'), _version: 2 }])
         dropOverlay(queue.overlay(0))
         expect(live.toArray.map((row) => row.$hasPendingWrites)).toEqual([false])
+    })
+
+    it('O13 a transaction of the app committed after a later transaction on the same row: the overlays sort by creation, the queue by commit', async () => {
+        vi.useFakeTimers({ toFake: ['Date'] })
+        const queue = queueHandler()
+        const a = probeCollection('a')
+        a.sync([item('r1', 'server')])
+        const seen = record(a.collection, 'r1')
+        vi.setSystemTime(1000)
+        const first = createTransaction({ autoCommit: false, mutationFn: queue.handler })
+        first.mutate(() => {
+            a.collection.update('r1', (row) => {
+                row.title = 'first'
+            })
+        })
+        vi.setSystemTime(2000)
+        const second = createTransaction({ autoCommit: false, mutationFn: queue.handler })
+        second.mutate(() => {
+            a.collection.update('r1', (row) => {
+                row.title = 'second'
+            })
+        })
+        // The app commits the later transaction first. The queue stores and sends its entries in the order of the
+        // handler calls: `second`, then `first`. So the server's last value is `first`.
+        vi.setSystemTime(3000)
+        second.commit()
+        vi.setSystemTime(4000)
+        first.commit()
+        await queue.storeAll([first, second])
+        expect([queue.overlay(0).mutations[0]?.modified, queue.overlay(1).mutations[0]?.modified]).toMatchObject([{ title: 'second' }, { title: 'first' }])
+        // The overlays take the places of the app's transactions (`of`): created 1000 and 2000. So `second` is on top,
+        // as DB shows two `persisting` transactions. Overlays that sorted by the time they were made (3000, 4000)
+        // would show `first`.
+        expect(a.collection.get('r1')?.title).toBe('second')
+        // The answers in the order of the queue: `second`, then `first`. The row shows `first` again at the second
+        // answer: the screen showed `second` while the server's last value was `first`.
+        a.sync([{ ...item('r1', 'second'), _version: 2 }])
+        dropOverlay(queue.overlay(0))
+        expect(a.collection.get('r1')?.title).toBe('first')
+        a.sync([{ ...item('r1', 'first'), _version: 3 }])
+        dropOverlay(queue.overlay(1))
+        expect(a.collection.get('r1')).toMatchObject({ title: 'first', _version: 3 })
+        expect(distinct(seen)).toEqual(['insert:server', 'update:first', 'update:second', 'update:first'])
+    })
+
+    it('O14 a restored or adopted entry that shows after a live write on the same row sorts below the live write', async () => {
+        vi.useFakeTimers({ toFake: ['Date'] })
+        vi.setSystemTime(5000)
+        const queue = queueHandler()
+        const a = probeCollection('a', { handler: queue.handler })
+        a.sync([item('r1', 'server')])
+        const live = a.collection.update('r1', (row) => {
+            row.title = 'live, newer'
+        })
+        await queue.storeAll([live])
+        // The collection registers late (or another tab's entry is adopted): the older entry shows after the live one.
+        vi.setSystemTime(6000)
+        const older = overlayOf(a.collection, { type: 'update', modified: item('r1', 'restored, older'), original: item('r1', 'server'), changes: { title: 'restored, older' } }, { order: 1 })
+        expect(a.collection.get('r1')?.title).toBe('live, newer')
+        // Its answer comes first (the queue sends in order); the live overlay stays on top.
+        dropOverlay(older)
+        expect(a.collection.get('r1')?.title).toBe('live, newer')
+        dropOverlay(queue.overlay(0))
+    })
+
+    it('O15 the server deletes a row that has a queued update: the row shows with the queued value until the refusal', async () => {
+        const queue = queueHandler()
+        const a = probeCollection('a', { handler: queue.handler })
+        a.sync([item('r1', 'server')])
+        const seen = record(a.collection, 'r1')
+        await queue.storeAll([
+            a.collection.update('r1', (row) => {
+                row.title = 'local'
+            }),
+        ])
+        // Another user deletes the row. The delete is applied to the synced rows; the overlay still shows the row.
+        expect(a.sync([{ delete: 'r1' }])).toBe(true)
+        expect(a.collection.base.has('r1')).toBe(false)
+        expect(a.collection.get('r1')?.title).toBe('local')
+        expect(pendingWrite(a.collection, 'r1')).toBe(true)
+        // Nothing else ends it: only the answer of the entry (`not_found`) does.
+        refuseOverlay(queue.overlay(0))
+        expect(a.collection.has('r1')).toBe(false)
+        expect(distinct(seen)).toEqual(['insert:server', 'update:local', 'delete:local'])
+    })
+
+    it('O16 a queued insert whose id the server holds hides the server row until the refusal', async () => {
+        const queue = queueHandler()
+        const a = probeCollection('a', { handler: queue.handler })
+        const seen = record(a.collection, 'x')
+        await queue.storeAll([a.collection.insert(item('x', 'mine'))])
+        // The server has a row with the same id (another device made it): it is applied to the synced rows, and hidden.
+        expect(a.sync([item('x', 'theirs')])).toBe(true)
+        expect(a.collection.base.get('x')?.title).toBe('theirs')
+        expect(a.collection.get('x')?.title).toBe('mine')
+        // The `conflict` refusal ends the overlay: the server's row shows.
+        refuseOverlay(queue.overlay(0))
+        expect(a.collection.get('x')?.title).toBe('theirs')
+        expect(distinct(seen)).toEqual(['insert:mine', 'update:theirs'])
     })
 
     it('O12 the transaction that a handler gets is the object that the write call returned', async () => {
