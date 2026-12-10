@@ -620,7 +620,10 @@ impl Plugin for OneEntryPlugin {
             return Ok(Some(HookTransformOutput { code: Some(format!("{}{footer}", module.code)), map, ..Default::default() }));
         }
         if !footer.is_empty() {
-            return Ok(Some(HookTransformOutput { code: Some(format!("{code}{footer}")), ..Default::default() }));
+            // `map: null` (not an omitted map): the footer follows the last line, so no position moves, and the module
+            // keeps its mappings (fact U9). An omitted map breaks the chain, and the module has no mappings at all.
+            let code = Some(format!("{code}{footer}"));
+            return Ok(Some(HookTransformOutput { code, map: HookTransformOutputMap::Null, ..Default::default() }));
         }
         if let Some(suffix) = self.uniwind.as_ref().and_then(|u| u.config_suffix(args.id)) {
             return Ok(Some(HookTransformOutput { code: Some(format!("{code}{suffix}")), ..Default::default() }));

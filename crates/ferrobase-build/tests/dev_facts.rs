@@ -9,6 +9,11 @@
 //! route is a lazy compile for one client, judged by the same rules as the rest of the build.
 //!
 //! U2: with Fast Refresh, the preamble is the first import of the entry, before the code of `react-dom`.
+//!
+//! U6: a task runs the plugin's `transform` hook only for the changed module, and its React Compiler counts are of
+//! that task.
+//!
+//! U9: the source map of a patch and of a lazy chunk gives the source line, through React Compiler and the dev footer.
 #[path = "support/generate_app.rs"]
 mod generate_app;
 
@@ -1444,5 +1449,156 @@ async fn u6_the_compiler_counts_are_of_the_task() {
     let report = &task.react_compiler;
     assert_eq!((report.compiled_files, report.cache_hits, report.cache_misses), (1, 1, 0), "{report:#?}");
     assert_eq!(cache_files(&cache), before, "a hit writes no cache file");
+    dev.close().await.unwrap();
+}
+
+/// The text of `app/memo.tsx` for U9: a component that React Compiler compiles, with `throw new Error('U9_THROW')` on
+/// line 12. `label` changes the text of line 7 only, so the line of the throw stays.
+fn u9_memo(label: &str) -> String {
+    [
+        "import { useState } from 'react'",
+        "import { Pressable, Text } from 'react-native'",
+        "",
+        "export default function Memo() {",
+        "    const [n, setN] = useState(0)",
+        "    const next = () => setN(n + 1)",
+        &format!("    const label = `{label} ${{n}}`"),
+        "    if (n > 1000) {",
+        "        setN(0)",
+        "    }",
+        "    if (n < 0) {",
+        "        throw new Error('U9_THROW')",
+        "    }",
+        "    return (",
+        "        <Pressable onPress={next}>",
+        "            <Text>{label}</Text>",
+        "        </Pressable>",
+        "    )",
+        "}",
+        "",
+    ]
+    .join("\n")
+}
+
+/// A copy of `tests/fixture-react-compiler` with the U9 text of `app/memo.tsx`, started with Fast Refresh (so the dev
+/// footer is in the chain): the engine, the app root and the proxy id of the route.
+async fn u9_start() -> (tempfile::TempDir, PathBuf, DevWeb, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("app");
+    std::fs::create_dir_all(&root).unwrap();
+    copy_app(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-react-compiler"), &root);
+    let root = root.canonicalize().unwrap();
+    std::fs::write(root.join("app/memo.tsx"), u9_memo("count")).unwrap();
+    let (dev, first) = DevWeb::start(&root, DevOptions { fast_refresh: true, ..Default::default() }).await.unwrap();
+    output(&first);
+    let id = format!("{}/app/memo.tsx?rolldown-lazy=1", root.display());
+    (dir, root, dev, id)
+}
+
+/// The source and line (from 1, as an editor counts lines) that `map` gives for the `throw` on the first line of `code`
+/// that holds `needle`; and the sources of the map.
+fn u9_place(code: &str, map: Option<&str>, needle: &str) -> (Option<(String, u32)>, Vec<String>) {
+    let map = oxc_sourcemap::SourceMap::from_json_string(map.expect("the code has a source map")).unwrap();
+    let (line, text) = code.lines().enumerate().find(|(_, text)| text.contains(needle)).expect("the code has the throw");
+    let column = text.find("throw").expect("the line has the throw");
+    let table = map.generate_lookup_table();
+    let place = map
+        .lookup_token_approx(&table, u32::try_from(line).unwrap(), u32::try_from(column).unwrap())
+        .and_then(|token| Some((map.get_source(token.get_source_id()?)?.to_string(), token.get_src_line() + 1)));
+    (place, map.get_sources().map(ToString::to_string).collect())
+}
+
+/// The throw of `u9_memo` as the output writes it.
+const MEMO_THROW: &str = "\"U9_THROW\"";
+
+/// The memo cache of the compiled `Memo` (7 slots), as the dev output calls `c` of `react/compiler-runtime`.
+const COMPILED: &str = ".c)(7)";
+
+/// Each source of a map is a name relative to the app or a virtual name: none is absolute or starts with `..`.
+fn assert_relative(sources: &[String]) {
+    assert!(sources.iter().all(|s| !s.starts_with('/') && !s.starts_with("..")), "{sources:#?}");
+}
+
+/// Fact U9 (spec 22): the map of a lazy chunk gives the line of the source of a compiled component.
+#[tokio::test]
+async fn u9_a_lazy_chunk_maps_the_same_way() {
+    let (_dir, _root, dev, id) = u9_start().await;
+    let lazy = chunk(dev.lazy(&id, "c1").await);
+    assert!(lazy.code.contains(COMPILED), "the component is not compiled:\n{}", lazy.code);
+    let (place, sources) = u9_place(&lazy.code, lazy.map.as_deref(), MEMO_THROW);
+    assert_eq!(place, Some(("app/memo.tsx".to_string(), 12)));
+    assert_relative(&sources);
+    dev.close().await.unwrap();
+}
+
+/// Fact U9 (spec 22), for a source module that React Compiler leaves as it is: the dev footer is then added with no
+/// map of the compiler. The lazy chunk and a patch of `lib/u9.ts` map its throw to line 4.
+#[tokio::test]
+async fn u9_a_module_that_the_compiler_leaves_maps_the_same_way() {
+    let text = |marker: &str| {
+        [
+            "// U9: a module with no component.",
+            "export function u9(n: number): number {",
+            "    if (n < 0) {",
+            &format!("        throw new Error('U9_THROW {marker}')"),
+            "    }",
+            "    return n + 1",
+            "}",
+            "",
+        ]
+        .join("\n")
+    };
+    let (_dir, root, dev, id) = u9_start().await;
+    let module = root.join("lib/u9.ts");
+    std::fs::write(&module, text("first")).unwrap();
+    let memo = root.join("app/memo.tsx");
+    std::fs::write(&memo, format!("import {{ u9 }} from '../lib/u9'\nexport const u9n = u9(1)\n{}", u9_memo("count"))).unwrap();
+    dev.register_client("c1").await;
+    let lazy = chunk(dev.lazy(&id, "c1").await);
+    dev.delivered(&lazy.file).await;
+    let (place, sources) = u9_place(&lazy.code, lazy.map.as_deref(), "U9_THROW first");
+    assert_eq!(place, Some(("lib/u9.ts".to_string(), 4)));
+    assert_relative(&sources);
+    std::fs::write(&module, text("second")).unwrap();
+    let task = dev.change(&[update(module)]).await;
+    output(&task);
+    let patch = task
+        .updates
+        .iter()
+        .find_map(|u| match u {
+            ClientUpdate::Patch { client, patch } if client == "c1" => Some(patch.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no patch for c1: {:#?}", task.updates));
+    let (place, sources) = u9_place(&patch.code, patch.map.as_deref(), "U9_THROW second");
+    assert_eq!(place, Some(("lib/u9.ts".to_string(), 4)));
+    assert_relative(&sources);
+    dev.close().await.unwrap();
+}
+
+/// Fact U9 (spec 22): the map of a patch gives the line of the source of a compiled component.
+#[tokio::test]
+async fn u9_a_patch_maps_a_line_of_a_compiled_component_to_its_source_line() {
+    let (_dir, root, dev, id) = u9_start().await;
+    dev.register_client("c1").await;
+    let lazy = chunk(dev.lazy(&id, "c1").await);
+    dev.delivered(&lazy.file).await;
+    let memo = root.join("app/memo.tsx");
+    std::fs::write(&memo, u9_memo("clicks")).unwrap();
+    let task = dev.change(&[update(memo)]).await;
+    output(&task);
+    assert_eq!(task.react_compiler.compiled_files, 1, "{:#?}", task.react_compiler);
+    let patch = task
+        .updates
+        .iter()
+        .find_map(|u| match u {
+            ClientUpdate::Patch { client, patch } if client == "c1" => Some(patch.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no patch for c1: {:#?}", task.updates));
+    assert!(patch.code.contains(COMPILED) && patch.code.contains("clicks"), "{}", patch.code);
+    let (place, sources) = u9_place(&patch.code, patch.map.as_deref(), MEMO_THROW);
+    assert_eq!(place, Some(("app/memo.tsx".to_string(), 12)));
+    assert_relative(&sources);
     dev.close().await.unwrap();
 }

@@ -157,3 +157,21 @@ Why two runs:
 The change: `Step::run_marked` keeps, until `finish`, a set of each module id and a hash of its text. The second read of the same text gives the same module and adds nothing to the counts or the lists. Test: `crates/ferrobase-build/src/react_compiler.rs`, `a_file_read_again_with_the_same_text_is_counted_once`. `STEP_VERSION` is now 12, and its hash is recorded.
 
 Consequence: none for the `built` event (spec 5): it keeps `reactCompiler`, with the counts of the task. A lazy compile gives no counts to its caller (noted for Task 12).
+
+## U9: the source maps of a patch and of a lazy chunk
+
+State: Proved, after one fix in the plugin. The fix is a dev footer with `map: null`.
+
+Evidence: `crates/ferrobase-build/tests/dev_facts.rs`. Each test runs on a copy of `tests/fixture-react-compiler`, with React Compiler on and Fast Refresh on, so the dev footer is in the chain.
+- `u9_a_lazy_chunk_maps_the_same_way` (line 1524): `app/memo.tsx` is a component that React Compiler compiles, with `throw new Error('U9_THROW')` on line 12. The chunk holds the compiled code (`.c)(7)`). The map of the lazy chunk gives `app/memo.tsx`, line 12, for the `throw`.
+- `u9_a_patch_maps_a_line_of_a_compiled_component_to_its_source_line` (line 1569): the page holds the route. A change of line 7 gives a patch with the compiled code (`compiled_files == 1`), and its map gives `app/memo.tsx`, line 12.
+- `u9_a_module_that_the_compiler_leaves_maps_the_same_way` (line 1537): `lib/u9.ts` has no component, so the compiler leaves it as it is. Its `throw` on line 4 maps to `lib/u9.ts`, line 4, in the lazy chunk and in a patch.
+- No source of a map is absolute or starts with `..`. The lazy chunk's map has 267 sources (`app/…`, `node_modules/…`), and the patch's map has only `app/memo.tsx`. `dev.rs` renames nothing: Rolldown's names are already relative.
+- A mutation check: with the footer put before the compiled code (in a line of its own), both compiled-component tests fail: the map gives nothing for the `throw`.
+
+The fix:
+- The plugin added the footer to a module that the compiler did not change with an omitted map. Rolldown takes that as a broken map (`SOURCEMAP_BROKEN`), and the module had no mappings in a lazy chunk or a patch. The third test failed: `None`.
+- The footer path now returns `HookTransformOutputMap::Null` (Rollup's `map: null`: the edit moves no position), which is true for text after the last line (`crates/ferrobase-build/src/web.rs:626`).
+- A module that the compiler changed already had the compiler's map, which the footer after the last line does not change.
+
+Consequence: none. The maps of patches stay on.

@@ -362,6 +362,12 @@ The fixture (`e2e/fixture-dev`): `app/_layout.tsx` is the layout of `tests/fixtu
 - [ ] **Step 3: Facts file and spec 22.** If a map gives a wrong line after the chain was read (the compiler's map, `HookTransformOutputMap`, the footer, the HMR finalizer): record "Refuted" and **STOP.** The fallback (no maps for patches, a README sentence) changes what a developer sees in the debugger.
 - [ ] **Step 4: Commit.** `git commit -m "Dev: fact U9, the source maps of a patch and of a lazy chunk"`.
 
+**Corrections after Task 7 (as built; later tasks use these):**
+- U9 is Proved. The tests run with Fast Refresh on (the footer is in the chain). The throw is on line 12, inside an `if`, so it has 8 spaces before it.
+- The dev footer of a module that the compiler did not change returns `map: null` (`HookTransformOutputMap::Null`), not an omitted map. Task 27 keeps this when it moves the footer to `preamble.rs`: an omitted map takes all mappings of the module.
+- The names of a patch's map are already relative to the app, so `dev.rs` renames nothing.
+- A third test, `u9_a_module_that_the_compiler_leaves_maps_the_same_way`, covers a module with no component.
+
 ### Task 8: Fact U8, the memory of a long session
 
 **Files:**
