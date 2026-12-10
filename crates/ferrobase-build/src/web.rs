@@ -903,7 +903,7 @@ pub async fn build_web(app: &Path, out: &Path, options: &BuildOptions) -> Result
 }
 
 async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Result<WebOutput, BuildError> {
-    let BuildOptions { minify, env, source_maps, cancel: _, server_fields_module, app_argument } = options;
+    let BuildOptions { minify, env, source_maps, cancel: _, server_fields_module, app_argument, server_module: _ } = options;
     let minify = *minify;
     let server_inputs =
         crate::server_module::ServerModuleInputs { fields_module: server_fields_module.as_deref(), app_argument: app_argument.as_str() };
@@ -937,6 +937,8 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Re
         BuildInputs { app, out, minify, source_maps, scan: &scan, tsconfig: tsconfig.as_ref(), public: &public, uniwind: uniwind.as_ref() };
     let bundled = match bundle_web(&inputs, &mut warnings).await {
         Ok(bundled) => bundled,
+        // A server module that the caller built has no error to add.
+        Err(web) if options.server_module.is_some() => return Err(web),
         Err(web) => return Err(with_server_errors(web, app, server_inputs).await),
     };
     warnings.extend(bundled.env_warnings);
@@ -983,7 +985,10 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions) -> Re
     let entry = chunk_names.iter().find(|name| name.starts_with("entry-") && name.ends_with(".js")).ok_or(BuildError::NoEntryChunk)?;
     // The server bundle (spec 5.4): in the output under the same build id, and never served (it is not in `files`).
     // It comes after the web bundle, so that a web module that imports server code gets the web guard's error.
-    let server = crate::server_module::build_server_module_with(app, server_inputs).await?;
+    let server = match &options.server_module {
+        Some(server) => server.clone(),
+        None => crate::server_module::build_server_module_with(app, server_inputs).await?,
+    };
     write_server_module(out, &server)?;
     warnings.extend(server.warnings);
     let public_env = public.pairs();

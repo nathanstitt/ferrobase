@@ -193,6 +193,9 @@ pub struct BuildOptions {
     pub server_fields_module: Option<String>,
     /// The `--app` text of the command as the user gave it, for the message of `server_fields_stale`.
     pub app_argument: String,
+    /// The server module of the app when the caller built it already (with the same `server_fields_module` and
+    /// `app_argument`): the build writes it as it is and does not build it again. `None`: the build builds it.
+    pub server_module: Option<crate::ServerModule>,
 }
 
 /// The size and the SHA-256 of one file of the output.

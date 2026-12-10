@@ -267,6 +267,25 @@ async fn the_manifest_has_format_version_2_and_lists_the_server_files_apart() {
     assert_eq!(&read_manifest(&out).unwrap(), manifest);
 }
 
+/// A server module that the caller built (`ferrobase build` builds it one time, for its load check) is written as it
+/// is, and the build does not build it again: the app's `server/index.ts` here does not even parse.
+#[tokio::test]
+async fn a_server_module_given_in_the_options_is_written_and_not_built_again() {
+    let root = tempfile::tempdir().unwrap();
+    let app = root.path().join("app");
+    tiny_app(&app, &[("app/index.tsx", PAGE), ("server/index.ts", "this is not ( code\n")]);
+    let out = root.path().join("out");
+    let given = ferrobase_build::ServerModule {
+        code: "export const given = 'MARKER_GIVEN'\n".to_string(),
+        map: r#"{"version":3,"sources":[],"names":[],"mappings":""}"#.to_string(),
+        warnings: Vec::new(),
+    };
+    let options = BuildOptions { server_module: Some(given.clone()), ..options(true, SourceMaps::None) };
+    ferrobase_build::build_web(&app, &out, &options).await.unwrap();
+    assert_eq!(std::fs::read_to_string(out.join("server/index.js")).unwrap(), given.code);
+    assert_eq!(std::fs::read_to_string(out.join("server/index.js.map")).unwrap(), given.map);
+}
+
 /// The README tells the user that `server/` holds the server code, not minified, and that its map holds no source
 /// text. A minified build, with maps served, keeps both facts.
 #[tokio::test]

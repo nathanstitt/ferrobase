@@ -328,7 +328,7 @@ async fn steps(args: BuildArgs, step: Step, cancel: Cancel) -> Result<ferrobase_
     let generated = crate::types_command::generated_types(&app).map_err(|e| failure_of(&e, "app_invalid"))?;
     set_step(&step, "loading the server code");
     tracing::info!("loading the server code");
-    check_server_code(&app, &generated.fields, &args.app).await?;
+    let server_module = check_server_code(&app, &generated.fields, &args.app).await?;
     set_step(&step, "building the web app");
     tracing::info!("building the web app");
     let stale_types = crate::types_command::stale_declaration_warning(&app.dir, &generated.env, &args.app);
@@ -339,6 +339,8 @@ async fn steps(args: BuildArgs, step: Step, cancel: Cancel) -> Result<ferrobase_
         cancel,
         server_fields_module: Some(generated.fields),
         app_argument: args.app.to_string_lossy().into_owned(),
+        // The one build of the server module: the output gets the module that the check loaded.
+        server_module: Some(server_module),
     };
     let mut output =
         ferrobase_build::build_web(&app.dir, &args.out, &options).await.map_err(|error| BuildFailure { errors: error.diagnostics() })?;
@@ -349,20 +351,21 @@ async fn steps(args: BuildArgs, step: Step, cancel: Cancel) -> Result<ferrobase_
 /// Builds the server module and loads it one time, before the web build writes the output, so that a throw at load, a
 /// registration for a collection that the schema does not have, or two loads that differ fail the build and leave the
 /// output as it was. It loads with one write runtime and one shared thread: two loads, so that `registration_differs`
-/// has two tables to compare. The pool is dropped after the check. A module that does not build is left to the web
-/// build, which reports its errors with those of the web bundle.
-async fn check_server_code(app: &App, fields: &str, app_argument: &std::path::Path) -> Result<(), BuildFailure> {
+/// has two tables to compare. The pool is dropped after the check. This is the one build of the server module: the web
+/// build writes the module that this returns. A module that does not build stops the build here with its errors (the
+/// errors of the web bundle then come at the next build).
+async fn check_server_code(app: &App, fields: &str, app_argument: &std::path::Path) -> Result<ferrobase_build::ServerModule, BuildFailure> {
     let app_argument = app_argument.to_string_lossy();
     let inputs = ferrobase_build::ServerModuleInputs { fields_module: Some(fields), app_argument: &app_argument };
-    let Ok(module) = ferrobase_build::build_server_module_with(&app.dir, inputs).await else {
-        return Ok(());
-    };
-    let bundle = ferrobase_js::Bundle { code: module.code, map: Some(module.map), build_id: "build-check".to_string() };
+    let module =
+        ferrobase_build::build_server_module_with(&app.dir, inputs).await.map_err(|error| BuildFailure { errors: error.diagnostics() })?;
+    let bundle = ferrobase_js::Bundle { code: module.code.clone(), map: Some(module.map.clone()), build_id: "build-check".to_string() };
     let settings = ferrobase_js::PoolSettings { write_runtimes: 1, shared_threads: 1, ..ferrobase_js::PoolSettings::default() };
     let pool = crate::start_pool(bundle, app.schema.clone(), settings).await.map_err(|e| failure_of(&e, "server_code_invalid"))?;
-    tokio::task::spawn_blocking(move || drop(pool))
-        .await
-        .map_err(|error| BuildFailure::one(Diagnostic::new("build_task_failed", format!("the check of the server code stopped: {error}"))))
+    tokio::task::spawn_blocking(move || drop(pool)).await.map_err(|error| {
+        BuildFailure::one(Diagnostic::new("build_task_failed", format!("the check of the server code stopped: {error}")))
+    })?;
+    Ok(module)
 }
 
 /// The failure for an error of a step: the diagnostics of the build error in its chain, or one diagnostic
