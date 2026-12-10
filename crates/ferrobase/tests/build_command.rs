@@ -454,13 +454,20 @@ fn the_time_limit_stops_the_build_and_leaves_the_output_as_it_was() {
 /// done, and the result is `time_limit`, not the schema's own timeout), and the process ended before the
 /// evaluation did (no `schema_evaluation` line). The limit sweeps from short to long until it fires after the
 /// bundle: a limit that fires before it proves nothing, because then no blocking task runs.
+///
+/// The sweep goes on in steps of one second until the event "the bundle of the schema was done" is in the log, so it
+/// does not depend on the speed of the machine: a step is shorter than the 5 s of the evaluation, so one limit always
+/// falls between the end of the bundle and the schema's own timeout. A fixed list of three limits (up to 3 s) failed
+/// on a loaded machine whose bundle took longer. A build that never bundles the schema ends the sweep with the panic.
 #[test]
 fn a_limit_ends_the_process_promptly() {
     let app = example_copy();
     write(app.path(), "packages/notes/schema.ts", "let n = 0\nwhile (n >= 0) {\n    n++\n}\nexport default n\n");
     let parent = tempfile::tempdir().unwrap();
     let target = parent.path().join("web");
-    for limit in ["0.25", "1", "3"] {
+    let limits = ["0.25".to_string()].into_iter().chain((1..=120).map(|seconds| seconds.to_string()));
+    for limit in limits {
+        let limit = limit.as_str();
         let output = build(app.path(), &target, &["--json", "--time-limit", limit]);
         let log = stderr(&output);
         assert_eq!(output.status.code(), Some(1), "{log}");
