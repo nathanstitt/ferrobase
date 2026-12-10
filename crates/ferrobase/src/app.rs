@@ -43,10 +43,16 @@ pub(crate) fn packages(dir: &Path) -> anyhow::Result<Vec<Package>> {
 impl App {
     /// Lists `packages/*` in name order and loads the merged schema of their `schema.ts` files.
     pub async fn load(dir: &Path) -> anyhow::Result<App> {
+        Ok(App::load_with_files(dir).await?.0)
+    }
+
+    /// As `load`, and each file that the schema bundles read (canonical, sorted): the dev session watches them
+    /// (spec 7, the class Server).
+    pub async fn load_with_files(dir: &Path) -> anyhow::Result<(App, Vec<PathBuf>)> {
         let packages = packages(dir)?;
-        let (schema, texts) = crate::schema::compiled_schemas(dir, &packages).await?;
+        let (schema, texts, files) = crate::schema::compiled_schemas_with_files(dir, &packages).await?;
         let mut compiled = vec![(PackageName::core().to_string(), crate::core_package::COMPILED_SCHEMA.to_string())];
         compiled.extend(texts.into_iter().map(|(name, json)| (name.to_string(), json)));
-        Ok(App { dir: dir.to_path_buf(), schema, packages, compiled })
+        Ok((App { dir: dir.to_path_buf(), schema, packages, compiled }, files))
     }
 }

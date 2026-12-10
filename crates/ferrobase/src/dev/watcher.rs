@@ -28,6 +28,35 @@ pub struct WatchRoots {
     pub ignored: Vec<PathBuf>,
 }
 
+impl WatchRoots {
+    /// The roots of `app` (canonical): the real directory of each package of `<app>/packages` that is a link to a
+    /// place outside the app (sorted), and `data` as ignored when it is inside the app.
+    ///
+    /// # Errors
+    ///
+    /// When `app` cannot be made canonical, `packages` cannot be read or has a directory with no valid package name,
+    /// or a linked package cannot be made canonical.
+    pub fn of(app: &Path, data: &Path) -> anyhow::Result<WatchRoots> {
+        let app = app.canonicalize().with_context(|| format!("the app directory {}", app.display()))?;
+        let mut linked = Vec::new();
+        for package in crate::app::packages(&app)? {
+            let is_link = std::fs::symlink_metadata(&package.dir).is_ok_and(|meta| meta.file_type().is_symlink());
+            if !is_link {
+                continue;
+            }
+            let real = package.dir.canonicalize().with_context(|| format!("the linked package {}", package.dir.display()))?;
+            if !real.starts_with(&app) {
+                linked.push(real);
+            }
+        }
+        linked.sort();
+        linked.dedup();
+        let data = canonical_or_given(data);
+        let ignored = if data.starts_with(&app) && data != app { vec![data] } else { Vec::new() };
+        Ok(WatchRoots { app, linked, ignored })
+    }
+}
+
 /// The debounce of the watcher, inside the change source (spec 7).
 pub const DEBOUNCE_MS: u64 = 20;
 
@@ -460,6 +489,25 @@ mod tests {
         );
         handler.handle_rescan(vec![root]);
         assert!(batches.try_recv().is_err(), "no change since the last rescan: no batch");
+    }
+
+    #[test]
+    fn the_roots_have_each_linked_package_and_ignore_the_data_directory_inside_the_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let app = base.join("app");
+        std::fs::create_dir_all(app.join("packages/todo")).unwrap();
+        std::fs::create_dir_all(base.join("notes")).unwrap();
+        std::os::unix::fs::symlink(base.join("notes"), app.join("packages/notes")).unwrap();
+        let roots = WatchRoots::of(&app, &app.join(".data")).unwrap();
+        assert_eq!(roots, WatchRoots { app: app.clone(), linked: vec![base.join("notes")], ignored: vec![app.join(".data")] });
+        // A data directory outside the app is no part of the roots; a relative app is made canonical.
+        let roots = WatchRoots::of(&app.join("packages/.."), &base.join("data")).unwrap();
+        assert_eq!(roots, WatchRoots { app: app.clone(), linked: vec![base.join("notes")], ignored: Vec::new() });
+        // A package that links to a place inside the app is watched with the app.
+        std::fs::create_dir_all(app.join("shared")).unwrap();
+        std::os::unix::fs::symlink(app.join("shared"), app.join("packages/shared")).unwrap();
+        assert_eq!(WatchRoots::of(&app, &base.join("data")).unwrap().linked, vec![base.join("notes")]);
     }
 
     /// A temporary root with the file `a.ts` (and `lib/b.ts` when `lib`), and a handler that knows them.

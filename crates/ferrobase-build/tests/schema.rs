@@ -270,3 +270,50 @@ async fn the_example_schema_compiles_to_the_expected_json_and_gives_the_same_byt
     let expected: serde_json::Value = serde_json::from_str(EXAMPLE_COMPILED).unwrap();
     assert_eq!(compiled, expected);
 }
+
+/// Each file of a list is absolute, canonical and exists; the list is sorted and has each file once.
+fn assert_files(files: &[PathBuf]) {
+    for file in files {
+        assert!(file.is_absolute() && *file == file.canonicalize().unwrap() && !file.to_string_lossy().contains('\0'), "{file:?}");
+    }
+    let mut sorted = files.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted, files);
+}
+
+/// The files that the dev session watches for a schema (spec 7, the class Server): `schema.ts`, each file of the
+/// package that it imports (also a module that the bundle leaves out, because nothing of it is used: a change can give
+/// it a side effect), and the builder's files; no virtual module.
+#[tokio::test]
+async fn the_schema_bundle_names_each_file_that_it_read() {
+    let app = app();
+    let source = format!("{BUILDER}import {{ name }} from './rules'\nimport './pure'\n{}", EMPTY.replace("text()", "name()"));
+    write(app.path(), "packages/notes/schema.ts", &source);
+    write(app.path(), "packages/notes/rules.ts", "import { text } from '@ferrobase/client/schema'\nexport const name = () => text()\n");
+    write(app.path(), "packages/notes/pure.ts", "export const unused = 1\n");
+    let (bundle, files) = ferrobase_build::build_schema_bundle_with_files(app.path(), "notes").await.unwrap();
+    assert_eq!(bundle, build_schema_bundle(app.path(), "notes").await.unwrap());
+    assert_files(&files);
+    let package = app.path().canonicalize().unwrap().join("packages/notes");
+    let own: Vec<&PathBuf> = files.iter().filter(|file| file.starts_with(&package)).collect();
+    assert_eq!(own, [package.join("pure.ts"), package.join("rules.ts"), package.join("schema.ts")].iter().collect::<Vec<_>>());
+    // The builder: the files of the client package that the bundle read.
+    let client = repo().join("client");
+    assert!(files.iter().any(|file| file.starts_with(&client)), "{files:#?}");
+    assert!(files.iter().all(|file| file.starts_with(&package) || file.starts_with(&client)), "{files:#?}");
+}
+
+/// The same for the server bundle: each `server.ts` and what it imports; no virtual module.
+#[tokio::test]
+async fn the_server_bundle_names_each_file_that_it_read() {
+    let app = app();
+    write(app.path(), "packages/notes/server.ts", "import { help } from './helper'\nexport default { help }\n");
+    write(app.path(), "packages/notes/helper.ts", "export const help = 1\n");
+    write(app.path(), "packages/todo/server.ts", "export default {}\n");
+    let (bundle, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await.unwrap();
+    assert_eq!(bundle, ferrobase_build::build_server_bundle(app.path()).await.unwrap());
+    assert_files(&files);
+    let packages = app.path().canonicalize().unwrap().join("packages");
+    assert_eq!(files, [packages.join("notes/helper.ts"), packages.join("notes/server.ts"), packages.join("todo/server.ts")]);
+}

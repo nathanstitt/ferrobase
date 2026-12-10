@@ -951,6 +951,12 @@ impl WatchRoots { /** The roots of `app` (canonical): the linked packages, and `
 - [ ] **Step 4: Run.** `$BURI cargo test -p ferrobase-build --test schema --test assets && $BURI cargo test -p ferrobase --lib`. Expected: all pass.
 - [ ] **Step 5: All checks, then commit.** `git commit -m "Build: the files that a server or schema bundle read, and the list of public files"`.
 
+**Corrections after Task 17 (as built; later tasks use these):**
+- The `_with_files` functions record the id of each module that the bundle's `load` hook saw, not the `module_ids` of the output chunk: a module that tree shaking leaves out (an import of which nothing is used) was read all the same, and a change can give it a side effect. Each id that is an absolute path of a file, canonical, sorted, each once (`schema_bundle::read_files`).
+- The files of a schema bundle include the builder's files (`@ferrobase/client/schema` and what it imports), not only the package's: the test checks the package's files exactly and that every other file is of the client package.
+- `App::load_with_files` gives the union of the files of every schema bundle of the app (`schema::compiled_schemas_with_files`).
+- `WatchRoots::of` leaves out a package that is a link to a place inside the app (the app root watches it already).
+
 ### Task 18: The table of spec 10 and the events
 
 **Files:**

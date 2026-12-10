@@ -2,6 +2,7 @@
 //! pure context of `ferrobase_js::evaluate_pure`.
 use std::{
     borrow::Cow,
+    collections::BTreeSet,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -61,6 +62,24 @@ struct SchemaPlugin {
     builder_dir: Mutex<Option<PathBuf>>,
     /// The imports that were refused, one line each: reported instead of Rolldown's plugin errors.
     refused: Arc<Mutex<Vec<String>>>,
+    /// The id of each module that the bundle loaded (`read_files`).
+    loaded: Arc<Mutex<BTreeSet<String>>>,
+}
+
+/// The files of the module ids `loaded`: each id that is an absolute path of a file, made canonical, sorted, each once.
+/// A virtual module (`\0…`) is no file. Every module that a bundle loads is in it, also one that the bundle then leaves
+/// out because nothing of it is used: a change of it can give it a side effect.
+pub(crate) fn read_files(loaded: &Mutex<BTreeSet<String>>) -> Vec<PathBuf> {
+    let loaded = loaded.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let files: BTreeSet<PathBuf> = loaded
+        .iter()
+        .filter(|id| !id.starts_with('\0'))
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+        .filter_map(|path| path.canonicalize().ok())
+        .filter(|path| path.is_file())
+        .collect();
+    files.into_iter().collect()
 }
 
 impl SchemaPlugin {
@@ -132,6 +151,7 @@ impl Plugin for SchemaPlugin {
 
     async fn load(&self, _ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
         if args.id != ENTRY_RESOLVED {
+            self.loaded.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(args.id.to_string());
             return Ok(None);
         }
         Ok(Some(HookLoadOutput { code: self.entry_code.clone().into(), ..Default::default() }))
@@ -168,17 +188,27 @@ fn explain(diagnostic: &BuildDiagnostic, app: &Path) -> String {
 /// A missing app directory or `schema.ts`, a syntax error, an import that is not allowed or not
 /// found, or a missing export (`BuildError::SchemaBundle`, which names the file relative to the app).
 pub async fn build_schema_bundle(app: &Path, package: &str) -> Result<String, BuildError> {
+    Ok(build_schema_bundle_with_files(app, package).await?.0)
+}
+
+/// As [`build_schema_bundle`], and each file that the bundle read (canonical, sorted; no virtual module): the
+/// package's files and the builder's.
+///
+/// # Errors
+///
+/// As [`build_schema_bundle`].
+pub async fn build_schema_bundle_with_files(app: &Path, package: &str) -> Result<(String, Vec<PathBuf>), BuildError> {
     let span = tracing::info_span!("schema_bundle", package, duration_ms = tracing::field::Empty, size = tracing::field::Empty);
     let started = std::time::Instant::now();
     let result = build_in_span(app, package).instrument(span.clone()).await;
     span.record("duration_ms", u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
-    if let Ok(bundle) = &result {
+    if let Ok((bundle, _)) = &result {
         span.record("size", bundle.len());
     }
     result
 }
 
-async fn build_in_span(app: &Path, package: &str) -> Result<String, BuildError> {
+async fn build_in_span(app: &Path, package: &str) -> Result<(String, Vec<PathBuf>), BuildError> {
     let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
     let package_dir = app.join("packages").join(package);
     let file = package_dir.join("schema.ts");
@@ -197,11 +227,12 @@ pub async fn build_schema_bundle_at(file: &Path, resolve_root: &Path) -> Result<
     let root = resolve_root.canonicalize().map_err(|source| BuildError::AppDir { path: resolve_root.to_path_buf(), source })?;
     let file = file.canonicalize().map_err(io("read", file.to_path_buf()))?;
     let dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
-    build_file(&root, &dir, &file, &root.join("schema.ts")).instrument(tracing::info_span!("schema_bundle_at")).await
+    Ok(build_file(&root, &dir, &file, &root.join("schema.ts")).instrument(tracing::info_span!("schema_bundle_at")).await?.0)
 }
 
-/// The bundle of `file`, which may import files of `package_dir`; the builder is resolved from `resolve_from`.
-async fn build_file(app: &Path, package_dir: &Path, file: &Path, resolve_from: &Path) -> Result<String, BuildError> {
+/// The bundle of `file`, which may import files of `package_dir`, and the files that it read; the builder is resolved
+/// from `resolve_from`.
+async fn build_file(app: &Path, package_dir: &Path, file: &Path, resolve_from: &Path) -> Result<(String, Vec<PathBuf>), BuildError> {
     let app = app.to_path_buf();
     let package_dir = package_dir.to_path_buf();
     let file = file.to_path_buf();
@@ -232,6 +263,7 @@ async fn build_file(app: &Path, package_dir: &Path, file: &Path, resolve_from: &
         ..Default::default()
     };
     let refused = Arc::new(Mutex::new(Vec::new()));
+    let loaded = Arc::new(Mutex::new(BTreeSet::new()));
     let plugin = SchemaPlugin {
         app: app.clone(),
         entry_code: entry_code(&file, &name),
@@ -240,6 +272,7 @@ async fn build_file(app: &Path, package_dir: &Path, file: &Path, resolve_from: &
         resolve_from: resolve_from.to_path_buf(),
         builder_dir: Mutex::new(None),
         refused: refused.clone(),
+        loaded: loaded.clone(),
     };
     let mut bundler = Bundler::with_plugins(options, vec![Arc::new(Pluginable::new(plugin))]).map_err(BuildError::Bundler)?;
     let output = match bundler.write().await {
@@ -262,5 +295,6 @@ async fn build_file(app: &Path, package_dir: &Path, file: &Path, resolve_from: &
         return Err(failure(fatal));
     }
     let script = out.path().join("schema.js");
-    std::fs::read_to_string(&script).map_err(io("read", script))
+    let bundle = std::fs::read_to_string(&script).map_err(io("read", script))?;
+    Ok((bundle, read_files(&loaded)))
 }
