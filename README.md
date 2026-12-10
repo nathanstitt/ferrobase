@@ -922,7 +922,7 @@ const { data } = useLiveQuery((query) => query.from({ hit: hits }))
 ```
 
 - The collection is read-only. Its rows are the rows that match, projected for the user, with the key `id`. Write through the collection of `ferrobaseCollection`: a change shows in the search when the server confirms it.
-- `utils.search(text)` changes the text. The rows of the new text replace the old rows in one step, so the list is never empty between two texts. The promise resolves when the rows of that text are in. When you call it again before the answer, the last call wins, and the earlier promises resolve with it. A text that the server refuses rejects the promise, and the old rows stay.
+- `utils.search(text)` changes the text. The rows of the new text replace the old rows in one step, so the list is never empty between two texts. The promise resolves when the rows of that text are in. When you call it again before the answer, the last call wins, and the earlier promises settle with it: they resolve when its rows are in, and they reject when the server refuses it. A text that the server refuses rejects the promise, and the old rows stay.
 - `utils.ignored()` gives the terms that the server ignored (a `trigram` term of 1 or 2 characters), so that the app can show a hint such as "type 3 or more characters".
 - `orderBy` and `limit` are optional. The defaults are `id` descending (newest first, as an id is a ULID) and 50 (`DEFAULT_SEARCH_LIMIT`). There is no order by relevance.
 - `fields` searches only these fields of the index. Without it, all fields of the index.
@@ -938,7 +938,8 @@ Every text is valid: no text is a syntax error.
 - A piece that starts with `-` (and has more characters) is an excluded term: a row that holds it does not match.
 - With `prefix: true`, the last piece is a prefix when it is not excluded, the text does not end with white space or a double quote, and its last run of letters and digits has 2 or more characters.
 - `AND`, `OR`, `NEAR`, `*`, `^`, `:` and parentheses are text. There are no operators.
-- A term with no letter or digit (`!!!`) is ignored. A text with no term that has a letter or digit (the empty text, or excluded terms only) matches no row, and the client sends nothing. With `words` and `english`, an emoji is a token, as a letter is: `🦊` finds the rows that hold `🦊`.
+- A text with no term (the empty text, white space only, or excluded terms only) matches no row, and the client sends nothing (`hasTerm` is false).
+- A term with no letter or digit (`!!!`) is ignored. A text whose terms all have no letter or digit matches no row too, but it is a text with a term (`hasTerm('!!!')` is true): the client sends it, and the server answers with no row. With `words` and `english`, an emoji is a token, as a letter is: `🦊` finds the rows that hold `🦊`.
 
 | The user types | `prefix` | The search |
 |---|---|---|
@@ -964,12 +965,12 @@ The time of a search grows with the rows that match, also the rows that the user
 | Index fields | 8 | a schema error |
 | Snippets | 2, each 1 to 64 tokens | `invalid_search` |
 | `limit` | 1 to 1000 (default 50) | `invalid_search` in the client; `invalid_order` on the server |
-| Live searches of one connection | 8 (each also counts as a subscription) | `too_many_subscriptions` |
+| Live searches of one connection | 8 (each also counts as a subscription). While `utils.search` changes the text, a search collection holds 2 (the old text's until the new text's snapshot), so 5 search collections that change their text at the same time can pass 8 | `too_many_subscriptions` |
 | The budget of one answer | 5 000 000 operations | `too_many_rows` with `"limit": "search"` |
 
 `invalid_search` also comes for a collection with no search index, for `search` with `keys`, `expand` or `until`, or without `orderBy` or `limit`, for a name of `fields` or `snippets` that is not a field of the index or is there two times, and for an empty `fields`. The client checks what it can before it sends, and throws a `FerrobaseError` with the code `invalid_search`. No message holds the text.
 
-**The budget.** Each answer of a search (the snapshot, and each query of a live search) runs under a budget of 5 000 000 operations that SQLite's progress handler counts. The count does not depend on the speed of the machine. It limits the rows that SQLite reads, sorts and tests. It does not limit the work that FTS5 does in C before SQLite sees a row, and it is not a time. A search that passes it ends with `too_many_rows`, `"limit": "search"` and the message "the search reads too many rows; narrow the search". A search costs about 24 operations for each row that holds the word, also a row that the user cannot read. So a word in more than about 200 000 rows of the collection gives `too_many_rows`, whatever the order and the limit. A longer text with a rarer term passes. A first search that gets it puts the collection in the status `error`; a refused `utils.search` rejects its promise, and the old rows stay; a live search that passes it later ends, and the error is in `health.failureReason`. The client does not send that search again: only another text cures it. The sync server's setting is `Limits::search_ops`.
+**The budget.** Each answer of a search (the snapshot, and each query of a live search) runs under a budget of 5 000 000 operations that SQLite's progress handler counts. The count does not depend on the speed of the machine. It limits the rows that SQLite reads, sorts and tests. It does not limit the work that FTS5 does in C before SQLite sees a row, and it is not a time. A search that passes it ends with `too_many_rows`, `"limit": "search"` and the message "the search reads too many rows; narrow the search". A search costs about 24 operations for each row that holds the word, also a row that the user cannot read. So a word in more than about 200 000 rows of the collection gives `too_many_rows`, whatever the order and the limit. A longer text with a rarer term passes. A first search that gets it puts the collection in the status `error`; a refused `utils.search` rejects its promise, and the old rows stay; a live search that passes it later ends, and the error is in `health.failureReason`. The client does not send that search again. The error clears from `health.failureReason` when the rows of another text replace the rows (or a text with no term empties the collection); a later error replaces it, so `failureReason` holds at most one error of the search. The sync server's setting is `Limits::search_ops`.
 
 ### Cost of a first search on a table with rows
 
@@ -1290,7 +1291,7 @@ notes.on('health:change', () => {/* read health again */})
 
 Do not read `collection.status` for a sync problem: it stays `ready` after the first load. The example app shows the problem in the element `sync-problem` (`example/app/index.tsx`).
 
-A search collection (see "Search") follows the same rules. A live search that passes its budget ends with `too_many_rows` and `"limit": "search"` in `health.failureReason`, and its rows stay. A search that the server refuses at once has the code `invalid_search` (the message names the reason, never the text).
+A search collection (see "Search") follows the same rules. A live search that passes its budget ends with `too_many_rows` and `"limit": "search"` in `health.failureReason`, and its rows stay; the problem clears when the rows of another text come. A search that the server refuses at once has the code `invalid_search` (the message names the reason, never the text).
 
 ## Checks
 

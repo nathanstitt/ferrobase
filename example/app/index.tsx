@@ -1,6 +1,6 @@
 import { newId } from '@ferrobase/client'
 import { eq, useLiveQuery } from '@tanstack/react-db'
-import { useMemo, useState, useSyncExternalStore } from 'react'
+import { useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native'
 import { createSettle, type Settleable } from '../lib/settle'
 import { authorsCollection, type Note, notesCollection, notesSearchCollection, publicCountCollection, userId, usersCollection } from '../lib/db'
@@ -104,7 +104,6 @@ function useNotes() {
         setIsPrivate,
         error,
         hasError,
-        setError,
         addNote,
         deleteNote,
         togglePrivate,
@@ -114,20 +113,45 @@ function useNotes() {
 }
 
 // The search box: each change of the text asks the live search for the new text. A refused text (for example one longer
-// than 256 bytes, or a word in too many notes) shows on the page's error line; the list keeps the rows of the last text.
-function useSearch(showError: (message: string) => void) {
+// than 256 bytes, or a word in too many notes) shows on the search's error line; the list keeps the rows of the last
+// text. Only the answer of the newest text sets the line, so the next good text clears it.
+function useSearch() {
     const [text, setText] = useState('')
+    const [refusal, setRefusal] = useState('')
+    const newest = useRef(0)
     const { data: hits } = useLiveQuery((query) => query.from({ hit: notesSearchCollection }))
 
     function changeSearch(next: string) {
         setText(next)
+        newest.current += 1
+        const call = newest.current
         // `then` turns a throw of `utils.search` (a text that the server would refuse) into a rejection too.
         Promise.resolve(next)
             .then((asked) => notesSearchCollection.utils.search(asked))
-            .catch((refusal: unknown) => showError(messageOf(refusal)))
+            .then(
+                () => {
+                    if (call === newest.current) setRefusal('')
+                },
+                (refused: unknown) => {
+                    if (call === newest.current) setRefusal(messageOf(refused))
+                }
+            )
     }
 
-    return { text, hits, changeSearch }
+    return { text, hits, refusal, changeSearch }
+}
+
+interface SearchRefusalProps {
+    message: string
+}
+
+function SearchRefusal({ message }: SearchRefusalProps) {
+    if (message === '') return null
+    return (
+        <Text style={styles.error} testID="search-error">
+            {message}
+        </Text>
+    )
 }
 
 function messageOf(refusal: unknown): string {
@@ -332,7 +356,7 @@ function useSyncProblem(): string {
 }
 
 // The same for the live search: a search that passes its budget later (`too_many_rows` with the limit `search`) ends,
-// its rows stay, and only another text cures it.
+// its rows stay, and the line clears when the rows of another text come (or the box is empty).
 function useSearchProblem(): string {
     return useSyncExternalStore(
         (changed) => notesSearchCollection.on('health:change', changed),
@@ -419,14 +443,13 @@ export default function NotesScreen() {
         setIsPrivate,
         error,
         hasError,
-        setError,
         addNote,
         deleteNote,
         togglePrivate,
         toggleSigned,
         renameNote,
     } = useNotes()
-    const search = useSearch(setError)
+    const search = useSearch()
     const firstFive = useFirstFive()
     const syncProblem = useSyncProblem()
     const publicCount = usePublicCount()
@@ -466,6 +489,7 @@ export default function NotesScreen() {
             </View>
             <TextInput style={styles.input} value={search.text} onChangeText={search.changeSearch} placeholder="Search titles" testID="search-box" />
             <SearchResults hits={search.hits} />
+            <SearchRefusal message={search.refusal} />
             <ErrorLine isVisible={hasError} message={error} />
             <SyncProblem message={syncProblem} />
             <SyncProblem message={countProblem} />

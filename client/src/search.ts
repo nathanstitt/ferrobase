@@ -1,7 +1,7 @@
 // A live full-text search as a read-only TanStack DB collection (1d spec sections 8, 10 and 11).
 //
 // It depends on the facts of TanStack DB that `aggregate.ts` lists (a collection with no write handler is read-only;
-// `markReady`, `fail` and `reportError`; one synced commit is one batch for a subscriber), and on fact N4 (Task 5,
+// `markReady`, `fail`, `reportError` and `reportHealthy` (`collection.ts`, answer 2); one synced commit is one batch for a subscriber), and on fact N4 (Task 5,
 // tests/search-facts.test.ts): the options carry `utils` with their type, `utils` reaches the running sync, and a sync can
 // replace every row in one transaction after ready.
 
@@ -87,8 +87,9 @@ export interface SearchUtils extends UtilsRecord {
     /**
      * Searches for another text: the rows of the old text stay until the rows of the new one replace them, in one
      * transaction. The promise resolves when the rows of the newest text are in the store; it rejects when the server
-     * refuses the text (the rows of the old text stay). Throws `invalid_search` at once for a text that the server would
-     * refuse (more than 256 bytes, a NUL).
+     * refuses the newest text (the rows of the old text stay). A call that a later call replaced settles with the later
+     * one: it resolves or rejects as the newest text does. Throws `invalid_search` at once for a text that the server
+     * would refuse (more than 256 bytes, a NUL).
      */
     search: (text: string) => Promise<void>
     /** The terms that the server ignored in the text of the rows in the store (the snapshot's `ignored`, spec 8.2); empty when none. */
@@ -196,8 +197,9 @@ interface Running {
  * the text with no empty state in between; `utils.ignored()` gives the terms that the server ignored.
  *
  * A refusal of the first `sub` makes the status `error`. An error of the live search after the first ready goes to
- * `health.failureReason`, and the rows stay. `too_many_rows` with the limit `search` comes on the same paths: only another
- * text cures it, so the adapter never sends the same `sub` again.
+ * `health.failureReason`, and the rows stay; it clears when the rows of another text replace them (or a text with no
+ * term empties the collection), and a later error replaces it. `too_many_rows` with the limit `search` comes on the same
+ * paths: the adapter never sends the same `sub` again, as only another text can pass the budget.
  *
  * Throws `invalid_search` for options that the server would refuse (see the checks of spec section 15), before anything
  * is sent, and `unsupported_expression` or `invalid_expression` for a `where` that cannot be sent.
@@ -282,11 +284,13 @@ export function ferrobaseSearch<C extends CollectionHandle, const S extends Sear
         utils,
         sync: {
             rowUpdateMode: 'full',
-            sync: ({ begin, write, commit, markReady, reportError, fail }) => {
+            sync: ({ begin, write, commit, markReady, reportError, reportHealthy, fail }) => {
                 // The rows that this sync wrote to the store, by id.
                 let held = new Map<string, Row>()
                 let isReady = false
                 let failed = false
+                // The error in `health.failureReason`: the end of the live search of the shown text. One at a time.
+                let reported: FerrobaseError | null = null
                 // The subscription whose rows are shown, and the newest one that waits for its first snapshot (the
                 // first text is pending until its snapshot).
                 let current: Asked | null = null
@@ -327,6 +331,16 @@ export function ferrobaseSearch<C extends CollectionHandle, const S extends Sear
                     }
                 }
 
+                // The shown rows are current again (the rows of a new text, or no search): the problem of the old
+                // text is over.
+                function healthy() {
+                    if (reported !== null) {
+                        const over = reported
+                        reported = null
+                        reportHealthy(over)
+                    }
+                }
+
                 // Ends the subscription of `asked` on the connection (`unsub`), once.
                 function end(asked: Asked | null) {
                     const ending = asked?.end
@@ -363,7 +377,10 @@ export function ferrobaseSearch<C extends CollectionHandle, const S extends Sear
                     if (asked === current) {
                         current = null
                         if (isReady) {
-                            // The server ended the live search: the rows stay (stale), and the health shows why.
+                            // The server ended the live search: the rows stay (stale), and the health shows why until
+                            // the rows of another text replace them.
+                            healthy()
+                            reported = error
                             reportError(error)
                         } else if (!failed) {
                             failed = true
@@ -392,6 +409,7 @@ export function ferrobaseSearch<C extends CollectionHandle, const S extends Sear
                                 pending = null
                                 end(old)
                                 ready()
+                                healthy()
                                 settle(asked)
                             } else if (live()) {
                                 // After a reconnect: the snapshot replaces the rows by a diff.
@@ -458,6 +476,7 @@ export function ferrobaseSearch<C extends CollectionHandle, const S extends Sear
                         ignored = []
                         shownText = text
                         ready()
+                        healthy()
                         if (replaced) {
                             settle(replaced)
                         }

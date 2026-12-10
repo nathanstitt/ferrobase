@@ -98,8 +98,8 @@
     "example/app/index.tsx": {
         "reason": "In a compiled function with no memo cache (the compiler only moves its callbacks out), the crate keeps the return type annotation and Babel removes it; the type has no effect at run time. Not a version gap.",
         "text": {
-            "rust": [2, 12, 21, 6, 4, 5, 46, 3, 6, 4, 4, 13, 3, 2, 2, 2, 3, 2, 72],
-            "babel": [2, 12, 21, 6, 4, 5, 46, 3, 6, 4, 4, 13, 3, 2, 2, 2, 3, 2, 72],
+            "rust": [2, 12, 21, 5, 2, 4, 5, 46, 3, 6, 4, 4, 13, 3, 2, 2, 2, 3, 2, 75],
+            "babel": [2, 12, 21, 5, 2, 4, 5, 46, 3, 6, 4, 4, 13, 3, 2, 2, 2, 3, 2, 75],
             "lines": [
                 "rust: function useSyncProblem(): string {",
                 "babel: function useSyncProblem() {",
@@ -108,7 +108,7 @@
                 "rust: function useCountProblem(): string {",
                 "babel: function useCountProblem() {"
             ],
-            "rust_hash": "a81906fd101026d0"
+            "rust_hash": "0c1765024d2a47c6"
         }
     },
     "crates/ferrobase-react-compiler/tests/corpus/custom-hook.ts": {

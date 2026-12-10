@@ -194,6 +194,19 @@ describe('ferrobaseSearch on a fake socket', () => {
         expect(batches.some((batch) => batch.changes.some((change) => change.key === testId('d1')))).toBe(false)
     })
 
+    it('an_earlier_call_rejects_when_the_newest_text_is_refused', async () => {
+        const { socket, collection, preloaded } = await searching('fox')
+        answer(socket(0), 0, [hit('n1')])
+        await preloaded
+        const first = collection.utils.search('dog')
+        const second = collection.utils.search('cat')
+        socket(0).receive({ t: 'error', code: 'storage', message: 'the disk failed', id: subs(socket(0))[2]?.id })
+        const isStorage = (error: unknown) => error instanceof FerrobaseError && error.code === 'storage'
+        await expect(first).rejects.toSatisfy(isStorage)
+        await expect(second).rejects.toSatisfy(isStorage)
+        expect(shown(collection.toArray)).toEqual([hit('n1')])
+    })
+
     it('utils_ignored_gives_the_ignored_terms_of_the_shown_rows', async () => {
         const { socket, collection, preloaded } = await searching('fox zz')
         expect(collection.utils.ignored()).toEqual([])
@@ -254,6 +267,26 @@ describe('ferrobaseSearch on a fake socket', () => {
         // The cause is the server's error, with its limit.
         expect(collection.health.failureReason?.errors[0]?.cause).toMatchObject({ code: 'too_many_rows', limit: 'search' })
         expect(shown(collection.toArray)).toEqual([hit('n1')])
+    })
+
+    it('the_health_recovers_at_the_next_good_snapshot_and_a_second_refusal_does_not_stack', async () => {
+        const overBudget = { t: 'error', code: 'too_many_rows', message: 'the search reads too many rows; narrow the search', limit: 'search' }
+        const { socket, collection, preloaded } = await searching('fox')
+        answer(socket(0), 0, [hit('n1')])
+        await preloaded
+        socket(0).receive({ ...overBudget, id: subs(socket(0))[0]?.id })
+        expect(collection.health.failureReason).toMatchObject({ code: 'too_many_rows' })
+        const done = collection.utils.search('fox quick')
+        answer(socket(0), 1, [hit('n2', 'the quick fox')])
+        await done
+        expect(collection.health.failureReason).toBeNull()
+        // Another error of the new text is the one failure; the old one does not come back.
+        socket(0).receive({ t: 'error', code: 'storage', message: 'the disk failed', id: subs(socket(0))[1]?.id })
+        expect(collection.health.failureReason?.errors.map((failure) => (failure.cause as FerrobaseError).code)).toEqual(['storage'])
+        // A text with no term also ends the problem: no search runs.
+        await collection.utils.search('')
+        expect(collection.health.failureReason).toBeNull()
+        expect(collection.status).toBe('ready')
     })
 
     it('a_search_over_the_budget_rejects_with_too_many_rows_and_is_not_sent_again', async () => {

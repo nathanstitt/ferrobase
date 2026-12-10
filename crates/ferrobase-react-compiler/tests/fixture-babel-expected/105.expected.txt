@@ -1,7 +1,7 @@
 import { c as _c } from "react/compiler-runtime";
 import { newId } from '@ferrobase/client';
 import { eq, useLiveQuery } from '@tanstack/react-db';
-import { useMemo, useState, useSyncExternalStore } from 'react';
+import { useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
 import { createSettle, type Settleable } from '../lib/settle';
 import { authorsCollection, type Note, notesCollection, notesSearchCollection, publicCountCollection, userId, usersCollection } from '../lib/db';
@@ -216,7 +216,6 @@ function useNotes() {
       setIsPrivate,
       error,
       hasError,
-      setError,
       addNote,
       deleteNote,
       togglePrivate,
@@ -241,7 +240,8 @@ function useNotes() {
 }
 
 // The search box: each change of the text asks the live search for the new text. A refused text (for example one longer
-// than 256 bytes, or a word in too many notes) shows on the page's error line; the list keeps the rows of the last text.
+// than 256 bytes, or a word in too many notes) shows on the search's error line; the list keeps the rows of the last
+// text. Only the answer of the newest text sets the line, so the next good text clears it.
 function _temp8(query) {
   return query.from({
     note: notesCollection.fetchRelations("author")
@@ -272,37 +272,49 @@ function _temp5(t0) {
   } = t0;
   return eq(note.author, author_0.id);
 }
-function useSearch(showError) {
-  const $ = _c(6);
+function useSearch() {
+  const $ = _c(5);
   const [text, setText] = useState("");
+  const [refusal, setRefusal] = useState("");
+  const newest = useRef(0);
   const {
     data: hits
   } = useLiveQuery(_temp9);
   let t0;
-  if ($[0] !== showError) {
+  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
     t0 = function changeSearch(next) {
       setText(next);
-      Promise.resolve(next).then(_temp0).catch(refusal => showError(messageOf(refusal)));
+      newest.current = newest.current + 1;
+      const call = newest.current;
+      Promise.resolve(next).then(_temp0).then(() => {
+        if (call === newest.current) {
+          setRefusal("");
+        }
+      }, refused => {
+        if (call === newest.current) {
+          setRefusal(messageOf(refused));
+        }
+      });
     };
-    $[0] = showError;
-    $[1] = t0;
+    $[0] = t0;
   } else {
-    t0 = $[1];
+    t0 = $[0];
   }
   const changeSearch = t0;
   let t1;
-  if ($[2] !== changeSearch || $[3] !== hits || $[4] !== text) {
+  if ($[1] !== hits || $[2] !== refusal || $[3] !== text) {
     t1 = {
       text,
       hits,
+      refusal,
       changeSearch
     };
-    $[2] = changeSearch;
-    $[3] = hits;
-    $[4] = text;
-    $[5] = t1;
+    $[1] = hits;
+    $[2] = refusal;
+    $[3] = text;
+    $[4] = t1;
   } else {
-    t1 = $[5];
+    t1 = $[4];
   }
   return t1;
 }
@@ -313,6 +325,27 @@ function _temp9(query) {
   return query.from({
     hit: notesSearchCollection
   });
+}
+interface SearchRefusalProps {
+  message: string;
+}
+function SearchRefusal(t0) {
+  const $ = _c(2);
+  const {
+    message
+  } = t0;
+  if (message === "") {
+    return null;
+  }
+  let t1;
+  if ($[0] !== message) {
+    t1 = <Text style={styles.error} testID="search-error">{message}</Text>;
+    $[0] = message;
+    $[1] = t1;
+  } else {
+    t1 = $[1];
+  }
+  return t1;
 }
 function messageOf(refusal: unknown): string {
   return refusal instanceof Error ? refusal.message : String(refusal);
@@ -817,7 +850,7 @@ function useSyncProblem() {
 }
 
 // The same for the live search: a search that passes its budget later (`too_many_rows` with the limit `search`) ends,
-// its rows stay, and only another text cures it.
+// its rows stay, and the line clears when the rows of another text come (or the box is empty).
 function _temp14() {
   const cause = notesCollection.health.failureReason?.cause;
   if (cause === undefined) {
@@ -966,7 +999,7 @@ function PublicCount(t0) {
   return t1;
 }
 export default function NotesScreen() {
-  const $ = _c(72);
+  const $ = _c(75);
   const {
     notes,
     isReady,
@@ -978,14 +1011,13 @@ export default function NotesScreen() {
     setIsPrivate,
     error,
     hasError,
-    setError,
     addNote,
     deleteNote,
     togglePrivate,
     toggleSigned,
     renameNote
   } = useNotes();
-  const search = useSearch(setError);
+  const search = useSearch();
   const firstFive = useFirstFive();
   const syncProblem = useSyncProblem();
   const publicCount = usePublicCount();
@@ -1107,84 +1139,93 @@ export default function NotesScreen() {
     t10 = $[41];
   }
   let t11;
-  if ($[42] !== error || $[43] !== hasError) {
-    t11 = <ErrorLine isVisible={hasError} message={error} />;
-    $[42] = error;
-    $[43] = hasError;
-    $[44] = t11;
+  if ($[42] !== search.refusal) {
+    t11 = <SearchRefusal message={search.refusal} />;
+    $[42] = search.refusal;
+    $[43] = t11;
   } else {
-    t11 = $[44];
+    t11 = $[43];
   }
   let t12;
-  if ($[45] !== syncProblem) {
-    t12 = <SyncProblem message={syncProblem} />;
-    $[45] = syncProblem;
+  if ($[44] !== error || $[45] !== hasError) {
+    t12 = <ErrorLine isVisible={hasError} message={error} />;
+    $[44] = error;
+    $[45] = hasError;
     $[46] = t12;
   } else {
     t12 = $[46];
   }
   let t13;
-  if ($[47] !== countProblem) {
-    t13 = <SyncProblem message={countProblem} />;
-    $[47] = countProblem;
+  if ($[47] !== syncProblem) {
+    t13 = <SyncProblem message={syncProblem} />;
+    $[47] = syncProblem;
     $[48] = t13;
   } else {
     t13 = $[48];
   }
   let t14;
-  if ($[49] !== searchProblem) {
-    t14 = <SyncProblem message={searchProblem} />;
-    $[49] = searchProblem;
+  if ($[49] !== countProblem) {
+    t14 = <SyncProblem message={countProblem} />;
+    $[49] = countProblem;
     $[50] = t14;
   } else {
     t14 = $[50];
   }
   let t15;
-  if ($[51] !== firstFive) {
-    t15 = <FirstFive notes={firstFive} />;
-    $[51] = firstFive;
+  if ($[51] !== searchProblem) {
+    t15 = <SyncProblem message={searchProblem} />;
+    $[51] = searchProblem;
     $[52] = t15;
   } else {
     t15 = $[52];
   }
   let t16;
-  if ($[53] !== publicCount.isReady || $[54] !== publicCount.total) {
-    t16 = <PublicCount isVisible={publicCount.isReady} total={publicCount.total} />;
-    $[53] = publicCount.isReady;
-    $[54] = publicCount.total;
-    $[55] = t16;
+  if ($[53] !== firstFive) {
+    t16 = <FirstFive notes={firstFive} />;
+    $[53] = firstFive;
+    $[54] = t16;
   } else {
-    t16 = $[55];
+    t16 = $[54];
   }
   let t17;
-  if ($[56] !== isReady || $[57] !== notes.length) {
-    t17 = <NotesCount isVisible={isReady} count={notes.length} />;
-    $[56] = isReady;
-    $[57] = notes.length;
-    $[58] = t17;
+  if ($[55] !== publicCount.isReady || $[56] !== publicCount.total) {
+    t17 = <PublicCount isVisible={publicCount.isReady} total={publicCount.total} />;
+    $[55] = publicCount.isReady;
+    $[56] = publicCount.total;
+    $[57] = t17;
   } else {
-    t17 = $[58];
+    t17 = $[57];
   }
   let t18;
-  if ($[59] !== rows || $[60] !== t10 || $[61] !== t11 || $[62] !== t12 || $[63] !== t13 || $[64] !== t14 || $[65] !== t15 || $[66] !== t16 || $[67] !== t17 || $[68] !== t2 || $[69] !== t8 || $[70] !== t9) {
-    t18 = <View style={styles.screen}>{t1}{t2}{t8}{t9}{t10}{t11}{t12}{t13}{t14}{t15}{t16}{t17}{rows}</View>;
-    $[59] = rows;
-    $[60] = t10;
-    $[61] = t11;
-    $[62] = t12;
-    $[63] = t13;
-    $[64] = t14;
-    $[65] = t15;
-    $[66] = t16;
-    $[67] = t17;
-    $[68] = t2;
-    $[69] = t8;
-    $[70] = t9;
-    $[71] = t18;
+  if ($[58] !== isReady || $[59] !== notes.length) {
+    t18 = <NotesCount isVisible={isReady} count={notes.length} />;
+    $[58] = isReady;
+    $[59] = notes.length;
+    $[60] = t18;
   } else {
-    t18 = $[71];
+    t18 = $[60];
   }
-  return t18;
+  let t19;
+  if ($[61] !== rows || $[62] !== t10 || $[63] !== t11 || $[64] !== t12 || $[65] !== t13 || $[66] !== t14 || $[67] !== t15 || $[68] !== t16 || $[69] !== t17 || $[70] !== t18 || $[71] !== t2 || $[72] !== t8 || $[73] !== t9) {
+    t19 = <View style={styles.screen}>{t1}{t2}{t8}{t9}{t10}{t11}{t12}{t13}{t14}{t15}{t16}{t17}{t18}{rows}</View>;
+    $[61] = rows;
+    $[62] = t10;
+    $[63] = t11;
+    $[64] = t12;
+    $[65] = t13;
+    $[66] = t14;
+    $[67] = t15;
+    $[68] = t16;
+    $[69] = t17;
+    $[70] = t18;
+    $[71] = t2;
+    $[72] = t8;
+    $[73] = t9;
+    $[74] = t19;
+  } else {
+    t19 = $[74];
+  }
+  return t19;
 }
 const styles = StyleSheet.create({
   screen: {

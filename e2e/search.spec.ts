@@ -92,6 +92,10 @@ test('a_refused_search_text_shows_on_the_page_and_the_rows_stay', async ({ open 
     await expect(hits).toHaveText([`Alice ${word}`])
     // 257 bytes: the client refuses the text before it sends a frame.
     await alice.getByTestId('search-box').fill('x'.repeat(257))
-    await expect(alice.getByTestId('note-error')).toHaveText('invalid search: the search text is longer than 256 bytes')
+    await expect(alice.getByTestId('search-error')).toHaveText('invalid search: the search text is longer than 256 bytes')
+    await expect(hits).toHaveText([`Alice ${word}`])
+    // The next good text clears the line.
+    await alice.getByTestId('search-box').fill(`${word} alice`)
+    await expect(alice.getByTestId('search-error')).toHaveCount(0)
     await expect(hits).toHaveText([`Alice ${word}`])
 })
