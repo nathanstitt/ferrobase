@@ -103,6 +103,18 @@ pub(crate) fn time_limit(seconds: Option<f64>) -> Option<Duration> {
     seconds.filter(|s| *s > 0.0).and_then(|s| Duration::try_from_secs_f64(s).ok())
 }
 
+/// The seconds of a time limit for a message, to the millisecond and with no trailing zeros: the number that the
+/// user gave (`3.744`), not the nearest binary value of `as_secs_f64` (`3.7439999999999998`). `0` for no limit.
+fn seconds_text(limit: Option<Duration>) -> String {
+    let millis = limit.map_or(0, |limit| (limit.as_nanos() + 500_000) / 1_000_000);
+    let (whole, part) = (millis / 1000, millis % 1000);
+    if part == 0 {
+        return whole.to_string();
+    }
+    let fraction = format!("{part:03}");
+    format!("{whole}.{}", fraction.trim_end_matches('0'))
+}
+
 /// The limits of a build command.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Limits {
@@ -300,7 +312,7 @@ pub(crate) async fn run_limited<T: Send + 'static>(
             "time_limit",
             format!(
                 "the build was stopped while {step_name}: it ran longer than the time limit of {} s (--time-limit); the output is as it was",
-                time_limit.map_or(0.0, |l| l.as_secs_f64())
+                seconds_text(time_limit)
             ),
         )),
     })
@@ -400,6 +412,14 @@ pub(crate) fn render_failure(json: bool, failure: &BuildFailure) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_time_limit_in_a_message_is_the_number_that_was_given() {
+        for (given, text) in [(3.744, "3.744"), (5.0, "5"), (0.02, "0.02"), (1.5, "1.5"), (0.001, "0.001")] {
+            assert_eq!(seconds_text(time_limit(Some(given))), text, "{given}");
+        }
+        assert_eq!(seconds_text(None), "0");
+    }
 
     fn failure(count: usize) -> BuildFailure {
         BuildFailure { errors: (0..count).map(|n| Diagnostic::new("c", format!("m{n}")).in_file("a.ts").at(n + 1, 1)).collect() }
