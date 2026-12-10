@@ -2,10 +2,10 @@
 // purges it, a failed store refuses writes, and a connection adopts the entries of one that died, in `n` order over
 // connections (spec decision 33). Fake sockets: each frame of the server is a step of the test.
 
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFailed, vi } from 'vitest'
 import { connect, type QueuedWrite } from '../src/connection.ts'
 import { memoryQueue } from '../src/memory-queue.ts'
-import type { WriteOp } from '../src/protocol.ts'
+import type { FerrobaseError, WriteOp } from '../src/protocol.ts'
 import type { QueueStorage, QueueStore } from '../src/queue-storage.ts'
 import { type FakeSocket, fakeSockets } from './fake-socket.ts'
 import { testId } from './helpers.ts'
@@ -232,6 +232,78 @@ describe('close and sign-out', () => {
         expect(await probe.load()).toEqual({ entries: [], refused: [], limits: null })
         probe.close()
         expect(reports).toEqual([])
+    })
+
+    it('close() reports a store and a storage that fail to close as queue_storage, and the close goes on', async () => {
+        const inner = memoryQueue()
+        const calls: string[] = []
+        const failing: QueueStorage = {
+            async open(scope, owner) {
+                const store = await inner.open(scope, owner)
+                const stub: QueueStore = {
+                    mode: store.mode,
+                    notices: store.notices,
+                    durable: () => store.durable(),
+                    load: () => store.load(),
+                    add: (entry) => store.add(entry),
+                    markSent: (ns, sentUnder) => store.markSent(ns, sentUnder),
+                    markHeld: (n, heldFor) => store.markHeld(n, heldFor),
+                    clearOlder: (n, adopted) => store.clearOlder(n, adopted),
+                    settle: (n, refused) => store.settle(n, refused),
+                    dismiss: (key) => store.dismiss(key),
+                    setLimits: (limits) => store.setLimits(limits),
+                    onAdopted: (listener) => store.onAdopted(listener),
+                    destroy: () => store.destroy(),
+                    close: () => {
+                        calls.push('store.close')
+                        store.close()
+                        throw new Error('the store file is locked')
+                    },
+                }
+                return stub
+            },
+            close: () => {
+                calls.push('storage.close')
+                return Promise.reject(new Error('the disk is gone'))
+            },
+        }
+        const reports: FerrobaseError[] = []
+        let reported: () => void = () => {}
+        const twoReports = new Promise<void>((resolve) => {
+            reported = () => {
+                if (reports.length === 2) resolve()
+            }
+        })
+        const { factory } = fakeSockets()
+        const made = connect({
+            url: URL,
+            userId: USER,
+            webSocketFactory: factory,
+            queue: failing,
+            onProtocolError: (error) => {
+                reports.push(error)
+                reported()
+            },
+        })
+        connections.push(made)
+        const queue = made.queue
+        if (queue === undefined) throw new Error('no queue')
+        const written = made.write(insert('n1'))
+        await untilEntries(queue, 1)
+        made.close()
+        await expect(written).rejects.toMatchObject({ code: 'closed' })
+        expect(made.status()).toBe('closed')
+        // A hang here fails at vitest's time-out with the reports that came.
+        onTestFailed(({ task }) => {
+            const error = task.result?.errors?.[0]
+            if (error !== undefined) error.message = `${error.message} (the test waited for two reports; it got: ${reports.map((each) => each.message).join(' | ') || 'none'})`
+        })
+        await twoReports
+        expect(calls).toEqual(['store.close', 'storage.close'])
+        expect(reports.map((error) => [error.code, error.message])).toEqual([
+            ['queue_storage', 'The offline queue could not close its store: the store file is locked'],
+            ['queue_storage', 'The offline queue could not close its storage: the disk is gone'],
+        ])
     })
 
     it('signOut with no queue closes the connection and resolves', async () => {

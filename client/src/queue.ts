@@ -184,7 +184,7 @@ export interface QueueCore {
      * the scope again to delete it. Rejects when the open or the delete fails.
      */
     signOut(): Promise<void>
-    /** Ends the owner, after the storage operations that wait; resolves then. */
+    /** Ends the owner, after the storage operations that wait; resolves then. A store that fails to close is reported (`queue_storage`); the promise still resolves. */
     close(): Promise<void>
 }
 
@@ -599,9 +599,10 @@ export function createQueue(deps: QueueDeps): QueueCore {
         },
         close() {
             return serial(async () => {
-                store?.close()
+                const closing = store
                 store = null
-            }).catch(() => undefined)
+                closing?.close()
+            }).catch((error) => report(storageError('close its store', error)))
         },
     }
 }

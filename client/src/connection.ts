@@ -2494,11 +2494,12 @@ export function connect(options: ConnectOptions): Connection {
             endQueuedWrites(new FerrobaseError('closed', 'The connection was closed; the write stays in the queue for the next connection'))
             shutDown()
             // After the store closed, the storage object lets go what it keeps open with no store (the SQL adapter: the
-            // index file and its claim of the directory).
+            // index file and its claim of the directory). A failure of either is reported as `queue_storage`, as the
+            // other failures of the storage are; the close of the connection goes on.
             void core
                 ?.close()
                 .then(() => options.queue?.close?.())
-                .catch(() => undefined)
+                .catch((error: unknown) => report(new FerrobaseError('queue_storage', `The offline queue could not close its storage: ${error instanceof Error ? error.message : String(error)}`)))
         }),
 
         signOut() {
