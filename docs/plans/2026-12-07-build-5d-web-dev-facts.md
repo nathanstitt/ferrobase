@@ -133,3 +133,27 @@ Evidence: `crates/ferrobase-build/tests/dev_numbers.rs`, `drop_route_the_cost_of
 | Linux brokkr (121 to 32.9, busy) | 863 (779 to 885) | 359 (347 to 374) | 491 (469 to 555) |
 
 On each machine, a failed first visit costs about the time of a good first visit plus one full build.
+
+## U6: a task transforms and compiles only the changed module
+
+State: Changed. The `transform` hook runs only for the changed module, but it runs two times in each task. Before this task the compiler step counted both runs, so it gave each changed file two times. The step now counts a module that it reads again with the same text one time, and its tally is that of the task.
+
+Evidence:
+- `crates/ferrobase-build/tests/dev_facts.rs:1305`, `u6_a_task_transforms_only_the_changed_module`:
+  - The first build transforms more than 10 modules and no route (the routes are lazy, U3).
+  - The page opens `app/index.tsx`, which imports `lib/u6.ts`.
+  - A change of `lib/u6.ts` gives `transformed == ["lib/u6.ts"]`.
+- `crates/ferrobase-build/tests/dev_facts.rs:1329`, `u6_the_compiler_counts_are_of_the_task`, on a copy of `tests/fixture-react-compiler` with a cache directory:
+  - The first task compiles 0 files, with 0 cache misses: it holds no route.
+  - The page opens `app/memo.tsx`. A change of its text gives `transformed == ["app/memo.tsx"]`, `compiled_files == 1`, `cache_misses == 1`, `cache_hits == 0`, and one new file in the cache.
+  - A second engine on the same cache: the page opens `app/memo.tsx`, and the file goes back to the text of the first visit. That gives `compiled_files == 1`, `cache_hits == 1`, `cache_misses == 0`, and no new cache file.
+- Before the step changed, the second test failed: `compiled_files: 2`, `cache_misses: 2`, and each skipped function of `app/memo.tsx` was listed two times.
+
+Why two runs:
+- With `RebuildStrategy::Always`, a task of the engine is its HMR stage, then the rebuild. Each has its own partial scan of the changed module.
+- `DevWeb` takes the step's report once for each task. Production takes it once for each bundle run, and a run reads each module once.
+- With a cache, the second run reads the entry that the first run wrote. With no cache, the compiler runs two times for each changed file.
+
+The change: `Step::run_marked` keeps, until `finish`, a set of each module id and a hash of its text. The second read of the same text gives the same module and adds nothing to the counts or the lists. Test: `crates/ferrobase-build/src/react_compiler.rs`, `a_file_read_again_with_the_same_text_is_counted_once`. `STEP_VERSION` is now 12, and its hash is recorded.
+
+Consequence: none for the `built` event (spec 5): it keeps `reactCompiler`, with the counts of the task. A lazy compile gives no counts to its caller (noted for Task 12).

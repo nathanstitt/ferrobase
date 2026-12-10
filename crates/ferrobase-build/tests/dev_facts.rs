@@ -1298,3 +1298,76 @@ async fn u2_the_preamble_is_the_first_import_of_the_entry() {
     assert!(call < dom, "the preamble's call at {call}, the registration of react-dom/client at {dom}");
     dev.close().await.unwrap();
 }
+
+/// Fact U6 (spec 22): a task runs the plugin's `transform` hook only for the changed module. The routes are lazy (U3),
+/// so the first build holds no route: a page opens the home page first, and the home page imports the changed file.
+#[tokio::test]
+async fn u6_a_task_transforms_only_the_changed_module() {
+    let app = App::new();
+    let shared = app.write("lib/u6.ts", "export const u6 = 'U6_FIRST'\n");
+    app.write("app/index.tsx", format!("import {{ u6 }} from '../lib/u6'\n{}export const u6Text = u6\n", app.read("app/index.tsx")));
+    let (dev, first) = start(&app).await;
+    output(&first);
+    assert!(first.transformed.len() > 10, "{:#?}", first.transformed);
+    assert!(first.transformed.iter().all(|m| !m.starts_with("app/") && m != "lib/u6.ts"), "{:#?}", first.transformed);
+    visit(&dev, &app, "app/index.tsx", "c1").await;
+    std::fs::write(&shared, "export const u6 = 'U6_SECOND'\n").unwrap();
+    let task = dev.change(&[update(shared)]).await;
+    output(&task);
+    assert_eq!(task.transformed, ["lib/u6.ts"]);
+    dev.close().await.unwrap();
+}
+
+/// The files below `<cache>/react-compiler`.
+fn cache_files(cache: &Path) -> usize {
+    walkdir::WalkDir::new(cache.join("react-compiler")).into_iter().filter_map(Result::ok).filter(|e| e.file_type().is_file()).count()
+}
+
+/// Fact U6 (spec 22): the React Compiler counts of a task are of that task, and the cache works across engines.
+/// The first build holds no route (U3), so it compiles no app file; a page opens `app/memo.tsx` first.
+#[tokio::test]
+async fn u6_the_compiler_counts_are_of_the_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("app");
+    std::fs::create_dir_all(&root).unwrap();
+    copy_app(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixture-react-compiler"), &root);
+    let root = root.canonicalize().unwrap();
+    let cache = dir.path().join("cache");
+    let options = || DevOptions { cache: Some(cache.clone()), ..Default::default() };
+    let memo = root.join("app/memo.tsx");
+    let original = std::fs::read_to_string(&memo).unwrap();
+    let changed = original.replace("compiled report", "compiled report U6");
+    assert_ne!(changed, original);
+    let memo_id = format!("{}/app/memo.tsx?rolldown-lazy=1", root.display());
+
+    let (dev, first) = DevWeb::start(&root, options()).await.unwrap();
+    output(&first);
+    assert_eq!(first.react_compiler.state, "on");
+    assert_eq!((first.react_compiler.compiled_files, first.react_compiler.cache_misses), (0, 0), "{:#?}", first.react_compiler);
+    let lazy = chunk(dev.lazy(&memo_id, "c1").await);
+    dev.delivered(&lazy.file).await;
+    let before = cache_files(&cache);
+    assert!(before >= 1, "the visit compiled app/memo.tsx into the cache");
+    std::fs::write(&memo, &changed).unwrap();
+    let task = dev.change(&[update(memo.clone())]).await;
+    output(&task);
+    assert_eq!(task.transformed, ["app/memo.tsx"]);
+    let report = &task.react_compiler;
+    assert_eq!((report.compiled_files, report.cache_misses, report.cache_hits), (1, 1, 0), "{report:#?}");
+    assert_eq!(cache_files(&cache), before + 1, "the task wrote one cache file");
+    dev.close().await.unwrap();
+
+    // A new engine on the same cache: the file goes back to the text of the first visit, whose result is in the cache.
+    let (dev, first) = DevWeb::start(&root, options()).await.unwrap();
+    output(&first);
+    let lazy = chunk(dev.lazy(&memo_id, "c1").await);
+    dev.delivered(&lazy.file).await;
+    let before = cache_files(&cache);
+    std::fs::write(&memo, &original).unwrap();
+    let task = dev.change(&[update(memo)]).await;
+    output(&task);
+    let report = &task.react_compiler;
+    assert_eq!((report.compiled_files, report.cache_hits, report.cache_misses), (1, 1, 0), "{report:#?}");
+    assert_eq!(cache_files(&cache), before, "a hit writes no cache file");
+    dev.close().await.unwrap();
+}

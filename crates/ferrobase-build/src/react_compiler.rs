@@ -735,9 +735,35 @@ struct Tally {
     skipped: Vec<SkippedFunction>,
     notes: Vec<SkippedFunction>,
     failed: Vec<FailedFile>,
+    /// Each module id and hash of its text that the step counted since the report was last taken.
+    read: std::collections::HashSet<(String, u64)>,
+}
+
+/// A hash of a module's text, to know a text that the step read before in the same report.
+fn text_hash(code: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    code.hash(&mut hasher);
+    hasher.finish()
 }
 
 impl Tally {
+    /// Adds the counts of one module (`found`, which has no `read` of its own).
+    fn merge(&mut self, found: Tally) {
+        let Tally { compiled, unchanged, already_compiled, opted_out, flow, cache_hits, cache_misses, skipped, notes, failed, read: _ } =
+            found;
+        self.compiled += compiled;
+        self.unchanged += unchanged;
+        self.already_compiled += already_compiled;
+        self.opted_out += opted_out;
+        self.flow += flow;
+        self.cache_hits += cache_hits;
+        self.cache_misses += cache_misses;
+        self.skipped.extend(skipped);
+        self.notes.extend(notes);
+        self.failed.extend(failed);
+    }
+
     fn add(&mut self, file: &str, source: &str, insertions: &Insertions, skipped: Vec<Skipped>, notes: Vec<Skipped>, opted_out: usize) {
         self.skipped.extend(skipped.into_iter().map(|s| function(file, source, insertions, s)));
         self.notes.extend(notes.into_iter().map(|s| function(file, source, insertions, s)));
@@ -936,17 +962,29 @@ impl Step {
         if !self.is_source(id) {
             return Ok(None);
         }
+        let mut found = Tally::default();
+        let module = self.read(id, code, insertions, &mut found)?;
+        // The report counts files. A task of the dev engine runs the hook two times on each changed module (its HMR
+        // stage, then the rebuild) before the report is taken: the same text of the same module counts once.
+        let mut tally = self.tally.lock().unwrap_or_else(PoisonError::into_inner);
+        if tally.read.insert((id.to_string(), text_hash(code))) {
+            tally.merge(found);
+        }
+        Ok(module)
+    }
+
+    /// The body of [`Step::run_marked`] for a source module: what it finds goes into `tally`.
+    fn read(&self, id: &str, code: &str, insertions: &Insertions, tally: &mut Tally) -> Result<Option<Module>, BuildError> {
         if has_flow_pragma(code) {
-            self.tally.lock().unwrap_or_else(PoisonError::into_inner).flow += 1;
+            tally.flow += 1;
             return Ok(None);
         }
         let path = split_query(id).0;
         let file = self.name(Path::new(path));
-        let outcome = self.outcome(&file, code);
+        let outcome = self.outcome(&file, code, tally);
         if matches!(outcome, Outcome::Compiled { .. }) {
             self.check_one_react(Path::new(path), &file)?;
         }
-        let mut tally = self.tally.lock().unwrap_or_else(PoisonError::into_inner);
         match outcome {
             Outcome::Compiled { code: compiled, map, skipped, notes, opted_out } => {
                 let map = match map.map(|json| module_map(&json, path, code, &compiled)).transpose() {
@@ -978,13 +1016,12 @@ impl Step {
 
     /// The compiler's outcome for the file `file` (as the compiler names it) with the text `code`: from the cache when
     /// it has the entry, else from the compiler (and then into the cache). See [`cache`] for what an entry holds.
-    fn outcome(&self, file: &str, code: &str) -> Outcome {
+    fn outcome(&self, file: &str, code: &str, tally: &mut Tally) -> Outcome {
         let input = Input { name: file, source: code, map: self.map, options: self.build.options() };
         let compile = || compile_on_own_stack(&self.bounds, &input, &self.watch).unwrap_or_else(|reason| Outcome::Failed { reason });
         let Some(cache) = &self.cache else { return compile() };
         let key = cache::key(&cache::VERSIONS, &self.build.key_text(), file, self.map, code);
         if let Some(outcome) = cache.get(&key).and_then(Entry::outcome) {
-            let mut tally = self.tally.lock().unwrap_or_else(PoisonError::into_inner);
             if cache.is_from_before(&key) {
                 tally.cache_hits += 1;
             } else {
@@ -992,7 +1029,7 @@ impl Step {
             }
             return outcome;
         }
-        self.tally.lock().unwrap_or_else(PoisonError::into_inner).cache_misses += 1;
+        tally.cache_misses += 1;
         cache.compiled(&key);
         match compile_on_own_stack(&self.bounds, &input, &self.watch) {
             // `Entry::new` keeps no outcome outside the safe range (`LIMIT_REASON`): the process writes no entry.
@@ -1011,8 +1048,19 @@ impl Step {
     /// `react_compiler_cache` when the cache could not read or write a file.
     pub(crate) fn finish(&self) -> (ReactCompilerReport, Vec<Diagnostic>) {
         let tally = std::mem::take(&mut *self.tally.lock().unwrap_or_else(PoisonError::into_inner));
-        let Tally { compiled, unchanged, already_compiled, opted_out, flow, cache_hits, cache_misses, mut skipped, mut notes, mut failed } =
-            tally;
+        let Tally {
+            compiled,
+            unchanged,
+            already_compiled,
+            opted_out,
+            flow,
+            cache_hits,
+            cache_misses,
+            mut skipped,
+            mut notes,
+            mut failed,
+            read: _,
+        } = tally;
         skipped.sort();
         notes.sort();
         failed.sort();
@@ -1530,6 +1578,46 @@ export const after = 'AFTER'
         assert!(report.failed[0].reason.starts_with("cannot parse"), "{:?}", report.failed);
         assert_eq!(warnings.len(), 1);
         assert_eq!((warnings[0].code.as_str(), warnings[0].file.as_deref()), ("react_compiler_failed", Some("app/b.tsx")));
+    }
+
+    /// A task of the dev engine runs the hook two times on each changed module (the HMR stage, then the rebuild), and
+    /// the report is of the task: a file that the step reads again with the same text, before `finish`, gives the same
+    /// module and is not counted again (also not as a cache miss). Another text of the same file counts.
+    #[test]
+    fn a_file_read_again_with_the_same_text_is_counted_once() {
+        let dir = app();
+        let root = dir.path().canonicalize().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::at(cache_dir.path().to_path_buf(), "cache".into()));
+        let step = Step::new(&root, true, Build::Web, Some(cache)).unwrap();
+        let a = root.join("app/a.tsx").display().to_string();
+        let text = "export function A() {\n    const r = useRef(0)\n    r.current = 1\n    return <p>{r.current}</p>\n}\n";
+        let files: Vec<(String, &str)> = [
+            ("app/a.tsx", text),
+            ("app/b.tsx", "export const = 1\n"),
+            ("app/d.ts", "export const d = 1\n"),
+            ("app/e.tsx", "// @flow\nexport const e = 1\n"),
+        ]
+        .into_iter()
+        .map(|(name, code)| (root.join(name).display().to_string(), code))
+        .collect();
+        let read = || -> Vec<Option<String>> { files.iter().map(|(id, code)| step.run(id, code).unwrap().map(|m| m.code)).collect() };
+        let first = read();
+        let again = read();
+        assert_eq!(again, first);
+        let (report, warnings) = step.finish();
+        assert_eq!(
+            (report.compiled_files, report.unchanged_files, report.failed_files, report.flow_files, report.skipped_functions),
+            (0, 2, 1, 1, 1),
+            "{report:?}"
+        );
+        assert_eq!((report.cache_hits, report.cache_misses), (0, 3));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        // A new window, and a second text of the same file in it: both texts count.
+        step.run(&a, text).unwrap();
+        step.run(&a, &text.replace("= 1", "= 2")).unwrap();
+        let (report, _) = step.finish();
+        assert_eq!((report.unchanged_files, report.skipped_functions), (2, 2), "{report:?}");
     }
 
     /// The input of `the_compiler_reads_the_source_before_the_typescript_and_jsx_transform` (tests/react_compiler.rs)

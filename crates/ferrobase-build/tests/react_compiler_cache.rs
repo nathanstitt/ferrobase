@@ -429,6 +429,9 @@ const STEP_RECORDED: &[(u32, &str)] = &[
     (10, "2a6227d03ab58a29b18424b4b50d975c5a1d1781b1472655da4893b9346cfe3a"),
     // 11: `is_source` and `source_packages` are free functions, so that the dev footer uses the step's source test.
     (11, "c9d5a15b3fec1364313b44093e874dffc746d0ddee9e3fcfd7aecad2345f85d0"),
+    // 12: the report counts a module that one window reads again with the same text once (a dev task reads each
+    // changed module two times).
+    (12, "f1d053359e9fd014797635dfd734ec3b0038152ae8bc86c3b95e57c5b152b31e"),
 ];
 
 /// SHA-256 over, for each file of [`STEP_FILES`] below `root`, its path and a line end, then the SHA-256 of its bytes

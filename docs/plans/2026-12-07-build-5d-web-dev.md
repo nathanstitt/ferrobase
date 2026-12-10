@@ -331,6 +331,13 @@ The fixture (`e2e/fixture-dev`): `app/_layout.tsx` is the layout of `tests/fixtu
 - [ ] **Step 3: Facts file and spec 22.** If the hook runs for more modules than the changed ones, or the step cannot give its tally for one task: record "Refuted" and **STOP.** The fallback removes `reactCompiler` from the `built` event (spec 5), which is a contract of the product.
 - [ ] **Step 4: Commit.** `git commit -m "Dev: fact U6, a task transforms and compiles only the changed module"`.
 
+**Corrections after Task 6 (as built; later tasks use these):**
+- U6 is Changed, not Refuted: the `built` event keeps `reactCompiler`.
+- The engine runs the hook two times on each changed module in one task (the HMR stage, then the rebuild). `Step::run_marked` counts a module that it reads again with the same text one time until `finish` (`STEP_VERSION` 12).
+- With no cache, the compiler still runs two times for each changed file in a task. The dev session should give the engine a cache directory.
+- The tests open their routes first (U3): the first build holds no route, so it compiles no app file. The changed file of the first test is `lib/u6.ts`, because `lib/shared.tsx` exists in `tests/fixture-routes`.
+- The second engine in the compiler test gets its hit from a change back to the text that the first engine's visit compiled. A lazy visit gives no compiler counts to its caller.
+
 ### Task 7: Fact U9, the source map of a patch and of a lazy chunk
 
 **Files:**
