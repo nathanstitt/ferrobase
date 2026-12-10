@@ -2,7 +2,7 @@
 
 /// What a page gets for a batch, as the `action` of the `built` event and the `result` of the `applied` event.
 /// The order of the variants is the strength: the `built` event has the strongest action that any page got.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Action {
     /// Nothing goes to the page.
