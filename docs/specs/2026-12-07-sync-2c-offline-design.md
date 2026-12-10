@@ -85,15 +85,17 @@ Each fact that the design depends on, and how it is known. "OT" is `@tanstack/of
 | 13 | Browser storage is "best-effort" by default: the browser can delete all data of an origin under storage pressure, the least recently used origin first. `navigator.storage.persist()` asks for storage that only the user deletes. Safari deletes data that a script wrote when the origin had no user interaction in 7 days of browser use. Private browsing deletes the data at its end. A full quota gives `QuotaExceededError`. Quotas are a share of the disk (Chromium 60 %, Firefox the smaller of 10 % and 10 GiB, Safari about 60 %). | Proved (documentation) | MDN `Storage_API/Storage_quotas_and_eviction_criteria` |
 | 14 | An IndexedDB transaction takes `durability: "strict"`: the commit is reported after the data is on the storage medium | Proved (documentation). Whether each browser obeys the hint: NOT PROVED. | MDN `IDBTransaction/durability`, `IDBDatabase/transaction` |
 | 15 | Web Locks: a lock has a name in the origin, one holder for an exclusive lock, a queue of requests, and `ifAvailable`. It needs a secure context (`https`, or `localhost`). | Proved (documentation) | MDN `Web_Locks_API` |
-| 16 | A lock that a page holds is released when the page closes or crashes. A page in the back/forward cache or a frozen background page does not keep another page waiting for ever. | NOT PROVED | Spike S3 |
-| 17 | An object store with `autoIncrement` gives keys that grow over all connections of the database | NOT PROVED | Spike S2 |
-| 18 | `BroadcastChannel` reaches every other page of the origin | NOT PROVED (not read today) | Spike S3 |
-| 19 | `@op-engineering/op-sqlite` builds and runs in a Ferrobase native app (React Native 0.88, the native bundles of part 5b) | NOT PROVED | Spike S4 |
+| 16 | A lock that a page holds is released when the page closes or crashes. A page in the background, also a frozen page, keeps its lock while it lives. **A page in Chromium's back/forward cache keeps its lock**, also with an open WebSocket, IndexedDB connection or BroadcastChannel: a request queued before it left waits; a NEW request is granted at once and Chromium drops the cached page. | Proved in Chromium, Firefox and Playwright's WebKit for close, crash and background; the cache in Chromium only (Firefox and WebKit not reached). Not proved for Safari or Chrome on Android. | Facts file S3.1 to S3.4, S3.3b to S3.3e |
+| 17 | An object store with `autoIncrement` gives keys that grow over all connections of the database, and never gives a key again (also after the browser starts again) | Proved in Chromium, Firefox and Playwright's WebKit | Facts file S2.1, S2.2 |
+| 18 | `BroadcastChannel` reaches every other page of the origin, and not its sender | Proved in Chromium, Firefox and Playwright's WebKit | Facts file S3.7 |
+| 19 | `@op-engineering/op-sqlite` builds and runs in a Ferrobase native app (React Native 0.88, the native bundles of part 5b) | Proved for part 1 (the module stores rows that stay over a stop of the app, WAL, AUTOINCREMENT) on the iOS simulator and the Android emulator, with op-sqlite 18.2.5: the version that One 2.24.0 bundles. The queue itself on a device: Task 19. | Facts file S4.v, S4.0, S4.1 |
 | 20 | React Native has no IndexedDB, no Web Locks and no BroadcastChannel | NOT PROVED (not read). The design uses none of them on native. | — |
 | 21 | The unmerged write path: `ok` with the current number for no net change; `not_found` for a row that the user cannot read; a new database id after a stop that was not clean | The first two: read in the commits. The third: the owner's note. | Section 3 |
 | 22 | Node has a built-in SQLite module (`node:sqlite`) that the SQL adapter's tests can use | Proved for Node 22.23.5 and 25.9.0 (spike S2). Node 22 and 24 print `ExperimentalWarning` one time for each process that loads it; Node 25 prints none. The tests of the SQL adapter run on Node 25 or later, also in CI (decision 32). | Facts file, "Fact 22" |
-| 23 | `indexedDB.databases()` lists the databases of the origin by name, in Chromium, Firefox and WebKit (the purge of another user's store and the format check need the list) | NOT PROVED. If false: one more database that lists the scopes. | Spike S2 |
-| 24 | `navigator.locks.query()` lists the locks that other pages hold, by name | NOT PROVED. If false: a living owner answers the post of a new owner with its own id. | Spike S3 |
+| 23 | `indexedDB.databases()` lists the databases of the origin by name, in Chromium, Firefox and WebKit (the purge of another user's store and the format check need the list) | Proved in Chromium, Firefox and Playwright's WebKit | Facts file S2.5 |
+| 24 | `navigator.locks.query()` lists the locks that other pages hold, by name | Proved in Chromium, Firefox and Playwright's WebKit | Facts file S3.6 |
+| 25 | A queued change shows until its answer, also when the server deleted its row (an update) or holds a row with its id (an insert): the server's row is applied to the synced rows and hidden, with no limit while the entry waits | Proved (DB alone) | Facts file O15, O16 |
+| 26 | The overlays sort by the creation of the app's transactions (`of`), and a restored entry below every live write (`order`); the queue sends in the order of the commits | Proved (DB alone) | Facts file O13, O14 |
 
 ### Spikes: the first task of the plan
 
@@ -136,7 +138,8 @@ That is all. `collection.insert`, `update` and `delete`, a transaction of the ap
 ### What changes with `queue`
 
 - **The transaction of a collection write settles when the entry is stored on the device** (decision 28). `collection.insert(...)`, `update`, `delete`, and a transaction with `writeMutations`, complete after the storage step, online and offline. `transaction.when('settled')` then resolves. It rejects only when the queue does not take the write: `queue_full`, `queue_storage`, `frame_too_large`, or a problem of the ops that the client finds. So a form that waits for `when('settled')` closes at once, also with no connection.
-- **A refusal of the server does not reject that transaction.** It comes through `connection.queue.onRefused` and `refused()`, and the change leaves the screen then. Code that must have the answer of the server for one write calls `connection.queue.answered(transaction)`.
+- **What `when('settled')` means with `queue`** (decision 28, an `Owner` row): in `persistent` mode, "the entry is stored on the device"; in `memory` mode, "the entry is in memory: a reload loses it". It never means "the server has the change".
+- **A refusal of the server never comes through `when('settled')`, `isPersisted` or a `catch` around a collection write.** Such code never runs for a refusal. A refusal comes through `connection.queue.onRefused` and `refused()`, and the change leaves the screen then. Code that must have the answer of the server for one write calls `connection.queue.answered(transaction)`.
 - **The change stays on the screen from the write to the answer**, and the collection takes the data of the server all the time: a snapshot, a change of another user, a new live query (section 9, "How a change stays on the screen"). A row with a change that waits has `$hasPendingWrites === true` (a virtual property of TanStack DB).
 - A write has no wait limit. A direct `connection.write(ops)` keeps its promise: it settles with the answer of the server, however long that takes.
 - `connection.queue` (absent without the option):
@@ -146,16 +149,21 @@ interface WriteQueue {
     /** The same object until something changes: it fits `useSyncExternalStore`. */
     status(): QueueStatus
     subscribe(listener: () => void): () => void
-    /** The writes that the server refused and that the app did not dismiss, oldest first. */
+    /** The writes that the server refused and that the app did not dismiss, oldest first (at most `MAX_REFUSED`). */
     refused(): Promise<RefusedWrite[]>
     onRefused(listener: (refused: RefusedWrite) => void): () => void
+    /** Called for each refused write that the store deleted because the list had more than `MAX_REFUSED` (the oldest goes). */
+    onRefusedDropped(listener: (dropped: RefusedWrite) => void): () => void
     dismiss(key: string): Promise<void>
     /** Removes an entry that is not on the wire now. Its change leaves the screen. */
     discard(key: string): Promise<void>
     /**
      * The answer of the server for the entry of `transaction`: it resolves when the server applied the entry and the
      * stream reached its commit, and it rejects with the code of the refusal (or `discarded`, `signed_out`, `closed`).
-     * It resolves at once for a transaction that made no entry in this queue. The same promise for each call.
+     * It resolves for a transaction whose handler ran in this queue and made no op. It REJECTS with `not_queued` for an
+     * object that this queue does not know: a transaction of another connection, a transaction that is not committed,
+     * a transaction whose own mutation function returned `connection.write(...)`, any other object. The same promise
+     * for each call.
      */
     answered(transaction: object): Promise<void>
     /** Resolves when the queue holds no entry and no change of the queue is on the screen as a change that waits. For tests and for "all changes saved". */
@@ -184,7 +192,8 @@ interface RefusedWrite {
 - `memoryQueue()` is a storage in memory, for tests: `connect({ url, userId, queue: memoryQueue() })`. Its `mode` is `memory`.
 - `discard` of an entry that is on the wire rejects with `discard_refused`. `discard` and `dismiss` of an unknown key resolve.
 - `writeMutations(connection)` is a mutation function for `createTransaction`. It sends the mutations of all Ferrobase collections of the transaction as one batch, and it gives the queue what it needs to keep them on the screen, also after a restart. With `queue` it resolves when the entry is stored, as a collection handler does. A transaction whose own mutation function calls `connection.write(ops)` and returns that promise is queued too, but the queue does not show its change: the transaction persists until the server answers (with the hold of fact 11a for that time), and after a restart its change is not on the screen until the server answers. The README tells an app to use `writeMutations`.
-- `answered` takes the transaction object that `collection.insert`, `update`, `delete` or `createTransaction` returned. After a restart no such object exists: the refused list is the record.
+- `answered` takes the transaction object that `collection.insert`, `update`, `delete` or `createTransaction` returned. After a restart no such object exists: the refused list is the record. An object that the queue does not know rejects with `not_queued` (decision 30, an `Owner` row): a silent resolve would tell the app "saved" for a write that this queue never had.
+- The refused list keeps `MAX_REFUSED` (100) writes. When a refusal makes it longer, the store deletes the oldest in the same transaction, and `onRefusedDropped` tells the app each one that it deleted.
 
 ## 7. The queue
 
@@ -213,7 +222,7 @@ One entry is one `write` frame: one batch, one server transaction, all or nothin
 
 - **One owner.** The entries of one owner reach the server in `n` order, which is creation order. Several can be on the wire. The invariant of 2a holds unchanged: no write is on the wire while an earlier write waits to be sent again.
 - **Across collections.** The order is over all collections: the queue is one list for each connection. An insert into `authors` and a later insert into `notes` that names the author arrive in that order.
-- **Across owners** (two live tabs): no order. Each tab has its own socket, as today. At a cold start one owner takes all entries and sends them in `n` order.
+- **Across owners** (decision 33): the entries of all owners reach the server in `n` order as far as one tab can see them. Before a tab sends an entry, no entry of another owner with a smaller `n` is in the store: each such entry was sent and removed by its owner, or this tab adopted it and sent it first. Each tab has its own socket, as today. At a cold start one owner takes all entries and sends them in `n` order.
 - **A refusal does not stop the queue.** The entries after a refused entry are sent. Each one is decided by the server on its own. An update of a row whose insert was refused gets `not_found`.
 - **An entry is stored before it is sent.** `write` adds the entry with a strict transaction and sends the frame when the add is done. The adds of one owner run in creation order. When the connection is ready, the add stores `sentUnder` with the entry: one storage write for each write.
 
@@ -256,8 +265,17 @@ interface QueueStore {
     /** Resolves with `n` when the entry is on the storage medium. */
     add(entry: NewEntry): Promise<number>
     markSent(ns: number[], sentUnder: number): Promise<void>
-    /** Removes the entry. With `refused`, adds the refusal in the same transaction. */
-    settle(n: number, refused: RefusedWrite | null): Promise<void>
+    /**
+     * The order over owners (section 10, decision 33): resolves when the store holds no entry of another owner with a
+     * number below `n`. It makes a new lock request for each owner of such entries; the entries of an owner whose lock
+     * it gets become this owner's. Resolves with those adopted entries, in `n` order: the connection sends them before `n`.
+     */
+    clearOlder(n: number): Promise<StoredEntry[]>
+    /**
+     * Removes the entry. With `refused`, adds the refusal in the same transaction, and deletes the oldest refused writes
+     * above `MAX_REFUSED`: it resolves with the deleted ones (for `onRefusedDropped`).
+     */
+    settle(n: number, refused: RefusedWrite | null): Promise<RefusedWrite[]>
     dismiss(key: string): Promise<void>
     setLimits(limits: StoredLimits): Promise<void>
     /** Calls `listener` when this owner got the entries of an owner that died. */
@@ -284,7 +302,7 @@ A failed read rejects: it never looks like an empty queue. When the open or the 
 - `sqliteQueue(open)` takes a small driver: open a file, run a statement, run statements in a transaction, delete the file. The documented binding is `@op-engineering/op-sqlite` (spike S4). The same module can serve the local row cache later (fact 12).
 - One file for each scope, in the app's own data directory. Tables `entries` (`n INTEGER PRIMARY KEY AUTOINCREMENT`), `refused`, `meta`. `journal_mode = WAL`, `synchronous = FULL`.
 - The scope text (a URL and a user id) is not a file name. One index file, `ferrobase-queue-v1-index.sqlite`, gives each scope a number, and the file of a scope is `ferrobase-queue-v1-<number>.sqlite`. The purge of another user's store reads the index.
-- One process, one owner: `load` takes every entry. When an app has two connections on one storage object, `load` does not take the entries of the other open connection.
+- One process, one owner: `load` takes every entry. When an app has two connections on one storage object, `load` does not take the entries of the other open connection, and `clearOlder` waits for the older entries of the other open connection (the same rule as the tabs, with "the connection closed" in place of "the lock is granted").
 - The SQL of the adapter runs in the test suite against Node's SQLite through the same driver interface, so its logic is proved without a device.
 
 ### Size
@@ -370,9 +388,10 @@ The rule for a code that the table does not name: `rate_limited` is as 2a; `stor
 - **Adoption.** At `load`, the store asks for the lock of each other owner that has entries, with `ifAvailable`. A lock that it gets belongs to a dead owner. It moves the entries of all dead owners to itself in one transaction and gives them in `n` order. For each living owner it queues a lock request. When the request is granted, that owner died: the store moves its entries and calls `onAdopted`. The connection shows them and sends them.
 - **New owners.** Each owner posts its id on the `BroadcastChannel` `ferrobase-queue:<scope>` when it opens. The others then queue a request for its lock. A new owner reads `navigator.locks.query()` (fact 24) and queues a request for the lock of each living owner, also of one that has no entry yet.
 - **Two tabs that start at the same time:** only one gets the lock of a dead owner. The other waits in the queue of that lock and then finds no entry.
-- There is no leader and no election. No tab waits for another tab to send its write, so a background tab that the browser slows down delays only its own entries.
+- **The order over tabs (decision 33, a `Ruling`).** Before a tab sends an entry `n`, it reads the store for entries of other owners with a number below `n`. While there is one: (1) for each owner of such entries, the tab makes a NEW request for that owner's lock (a request queued earlier does not count: Chromium does not grant a request that was queued before the owner's page went into the back/forward cache, facts S3.3b, S3.3d); (2) when the request is granted, the owner is dead or was dropped from the cache (Chromium drops a cached page at once for a new request: facts S3.3c, S3.3e), and the tab adopts its entries and sends them in `n` order before its own; (3) when the owner lives, the tab waits until those entries leave the store (each owner posts `settled` on the channel after a removal, and the tab reads the store again). Without this rule a tab in the cache with an older unsent update X=1 comes back, or is adopted, after another tab sent a newer X=2; the server then keeps X=1, and the newer edit is lost with no refusal.
+- There is no leader and no election. A tab waits for another tab only for an entry that is older than its own. A background tab that the browser slows down delays its own entries and the newer entries of the other tabs.
 - **What the other tabs see.** A tab does not show the unsent changes of another tab. It gets each change from the server after it is applied, as today.
-- **Why not one leader that sends everything:** it gives one order over all tabs, but every write of every tab then waits for the leader's tab, also when that tab is in the background, and the result must come back over a channel. The cost of the choice made: two tabs that are offline at the same time and edit the same row have no order between them.
+- **Why not one leader that sends everything:** it gives one order over all tabs, but every write of every tab then waits for the leader's tab, also when that tab is in the background, and the result must come back over a channel. The cost of the choice made: a newer write of one tab waits for an older write of another living tab (decision 33).
 - Native: one owner. No lock and no channel.
 
 ## 11. Time and ids
@@ -427,6 +446,7 @@ New codes of the client (no new code of the server):
 | `closed` | The write | `close()` ended the connection before the server answered; the entry stays in the store |
 | `discarded` | The write | The app called `discard` |
 | `discard_refused` | `discard` | The entry is on the wire |
+| `not_queued` | `answered` | The queue does not know the object (decision 30) |
 | `queue_unavailable` | `onProtocolError`, one time | No usable storage: `memory` mode |
 | `queue_format` | `onProtocolError`, one time | A store of another format was deleted, with the count of entries |
 | `queue_purged` | `onProtocolError`, one time | The stores of other users were deleted, with the count of entries |
@@ -471,8 +491,8 @@ A model makes random steps: a write (insert, update, delete on a small set of id
 2. A reload with a queue that is not empty: Alice goes offline, adds two notes, reloads. The notes are on the screen before any socket is open. After the release, Bob sees each one time.
 3. A restart of the browser page: the same with the page closed and a new page in the same browser context.
 4. A lost answer and a reload: the proxy freezes the replies, Alice adds a note, the page reloads, the proxy releases. The new page sends the same key. One row.
-5. A refused replay: Alice edits a note offline; Bob deletes it. After the release, Alice's edit is gone and the app's list of refused writes shows `not_found`.
-6. Two tabs: tab A adds notes offline and closes. Tab B shows them and sends them after the release.
+5. A refused replay: Alice edits a note offline; Bob deletes it. While Alice is offline her list still shows the note with her edit (fact 25); after the release, Alice's edit is gone and the app's list of refused writes shows `not_found`.
+6. Two tabs: tab A adds notes offline and closes. Tab B shows them and sends them after the release. And the order over tabs (decision 33): tab A writes X=1 offline and goes into the back/forward cache (full Chromium with the cache on); tab B writes X=2; after the release the server's X is 2, and the socket log of B has A's key before its own.
 7. Sign-out: the origin has no queue database after it.
 8. A write that waits for its answer: the proxy holds the bytes that Alice's socket sends (her `write` frame does not reach the server; the frames of the server still reach her). Alice edits a note. Bob adds a note. Bob's note shows in Alice's list while her edit is on the screen and the count of unsent changes is 1. The proxy lets the bytes go: Bob sees her edit.
 9. Each test runs with no console error.
@@ -496,7 +516,9 @@ A model makes random steps: a write (insert, update, delete on a small set of id
 
 - An offline update overwrites a newer value of the same field that another user wrote in the meantime. An offline delete removes a row that another user edited. The update holds only the changed fields, so other fields keep their newer values.
 - A cold start with no network shows the queued changes and no synced rows.
-- Two tabs that are offline at the same time have no order between their writes, and one does not show the other's unsent changes.
+- A tab does not show the unsent changes of another tab. A newer write of one tab waits while an older write of another living tab waits (offline, stalled, a slow background tab): decision 33. In a browser whose back/forward cache keeps a page's lock and does not drop the page for a new request (not seen in Chromium; Firefox and Safari not reached), the newer writes wait until the cache drops the page.
+- **A row whose server row is gone, or whose id the server holds, still shows the queued change.** The server deletes a row with a queued update: the row shows with the queued value until the `not_found` answer. A queued insert of an id that the server holds hides the server's row until the `conflict` refusal. There is no limit while the device is offline or the entry is stalled (facts O15, O16; fact 25).
+- An app that commits its transactions in another order than it made them sees, on a row that both change, the value of the transaction made last until the last answer, while the server keeps the value of the one committed last (fact O13).
 - A browser can delete the store (storage pressure, Safari's 7 days, private browsing). The queued writes are then lost with no error.
 - A write that the server answered `ok` and then lost in a stop that was not clean is lost.
 - A change of user deletes the unsent writes of the user before.
@@ -506,7 +528,8 @@ A model makes random steps: a write (insert, update, delete on a small set of id
 - When the server refuses an entry and a later entry on the same row still waits, the row still shows the refused value until the later entry is answered (fact O2).
 - While a collection has an entry that waits, the queue keeps the collection in memory, also when no screen reads it.
 - The overlay uses internals of TanStack DB: the calls that OT uses, and `TransactionScope` and the order fields, which OT does not use. A new version of TanStack DB can change them. Then the facts tests fail, and the pin of the version stays until the queue is changed.
-- With `queue`, `transaction.when('settled')` of a collection write does not tell that the server has the change. `answered(transaction)` tells it.
+- With `queue`, `transaction.when('settled')` of a collection write does not tell that the server has the change: in `persistent` mode it means "stored on the device", in `memory` mode "in memory, lost at a reload". A refusal never comes through `when('settled')` or a `catch`. `answered(transaction)` tells the answer.
+- The refused list keeps 100 writes; an older one is deleted, and `onRefusedDropped` tells it.
 - Without `queue`, a write with no answer holds the data of the server for its collections for at most 60 s (as in 2a).
 
 ## 17. Decisions
@@ -524,7 +547,7 @@ A model makes random steps: a write (insert, update, delete on a small set of id
 | 7 | Store, then send | Store first; send and store at the same time | Store first | One invariant: a write on the wire is in the store | One strict storage write before each frame when online | Ruling |
 | 8 | The key and the payload | A new key for the queue; the write key of 2a, stored with the JSON text of the ops | The write key and the text | The same key and the same hash on every send | None seen | Ruling |
 | 9 | The order number | The wall clock; a counter of the storage | The storage's counter | No clock; an order over tabs at a cold start | Spike S2 fails: a counter record | Ruling |
-| 10 | Tabs | One leader sends all; each tab sends its own and the entries of dead tabs | Each tab its own | No write waits for another tab; no channel for results | No order between two tabs that are offline together | Ruling |
+| 10 | Tabs | One leader sends all; each tab sends its own and the entries of dead tabs | Each tab its own, in the order of decision 33 | No write waits for a newer write of another tab; no channel for results | A newer write waits for an older write of another living tab | Ruling |
 | 11 | The age of an entry | The device's clock with a margin; `ready.time` (protocol 6) | `ready.time` | The server's clock trims the keys; a device clock can jump by days | One field and a protocol version | Owner |
 | 12 | A sent entry past the retention | Send it (possibly twice); drop it as `unknown_outcome` | Drop it | 2a forbids the resend | A change that possibly was applied leaves the screen until the rows come | Ruling |
 | 13 | An entry never sent | An age limit; no limit | No limit | It cannot be applied twice, and it is the user's work | A very old edit is applied late; one constant adds a limit | Ruling |
@@ -542,12 +565,13 @@ A model makes random steps: a write (insert, update, delete on a small set of id
 | 25 | When the entry is removed | At `ok`; when the stream reaches the number | At `ok` | The server has it; a crash before the removal gives the stored answer | None seen | Ruling |
 | 26 | The store's name | A hash of the scope; the server URL and the user id as text | The text | No hash function is necessary on native | The user id is readable in the name | Ruling |
 | 27 | The e2e proxy | Playwright's offline mode; a proxy mode for WebSocket only | The proxy mode | A reload must still load the page | The proxy reads the first bytes of a connection | Ruling |
-| 28 | When the transaction of a collection write settles, with `queue` | At the answer of the server; at the answer or after a short limit; when the entry is stored on the device | When the entry is stored. A refusal of the server comes through `onRefused` and `refused()`. A direct `connection.write(ops)` keeps its promise. | Only this ends the hold of fact 11a after one storage step. A limit keeps the hold for its length and makes `settled` mean two things. | An app that reads the server's refusal from `when('settled')` does not get it; it must call `answered`. This is an API that apps depend on: the owner can veto. | Ruling |
+| 28 | When the transaction of a collection write settles, with `queue` | At the answer of the server; at the answer or after a short limit; when the entry is stored on the device | When the entry is stored. A refusal of the server comes through `onRefused` and `refused()`. A direct `connection.write(ops)` keeps its promise. | Only this ends the hold of fact 11a after one storage step. A limit keeps the hold for its length and makes `settled` mean two things. | An app that reads the server's refusal from `when('settled')` or a `catch` does not get it; it must call `answered` or read `refused()`. In `memory` mode `settled` means "in memory". This is an API that apps depend on. | Owner (was Ruling; the group review asks the owner) |
 | 29 | The path without `queue` | Give it the overlay too; leave it as 2a | As 2a: the transaction persists until the answer, at most 60 s | 2c changes nothing for an app that does not turn the queue on | Such an app keeps the hold of at most 60 s for each write with no answer (fact 11b) | Ruling |
-| 30 | The server's answer for one write of a collection | Only `onRefused` and `refused()`; also `connection.queue.answered(transaction)` | `answered` is part of 2c | A form that must show a refusal of the server needs the answer of its own write | One more function to keep; it holds one promise for each transaction that is alive | Ruling |
+| 30 | The server's answer for one write of a collection | Only `onRefused` and `refused()`; also `connection.queue.answered(transaction)`, which resolves or rejects for an unknown object | `answered` is part of 2c; it REJECTS with `not_queued` for an object that the queue does not know (another connection, a transaction that is not committed, a custom mutation function that returns `connection.write`) | A form that must show a refusal of the server needs the answer of its own write; a resolve for an unknown object tells the app "saved" for a write that this queue never had | One more function and one more code to keep; it holds one promise for each transaction that is alive; a handler that made no op must still register its transaction | Owner (was Ruling; the group review asks the owner) |
 | 31 | The internals of TanStack DB that the overlay uses | Only the calls that OT uses; also `TransactionScope` and the order fields `createdAt` and `sequenceNumber` | Both sets | Without the scope a failed write of the app removes the change of a waiting entry (fact 11c); without the order fields two entries on one row can show in the wrong order (fact O6). Facts tests pin every internal. | A version of TanStack DB that changes them fails the facts tests; the version pin stays until the queue follows. No request to the TanStack project is made without the owner. | Ruling |
 | 32 | The Node version for the tests of the SQL adapter | Node 22 with its `ExperimentalWarning`; a SQLite package for Node; Node 25 or later | Node 25 or later for the client's tests, also in CI | `node:sqlite` prints no warning there; a warning is removed at its source, not hidden | The client's CI job runs on another Node version than the other jobs | Ruling |
-
+| 33 | The order of the entries of two tabs | No order between owners; a tab sends an entry only when no older entry of another owner is in the store (a new lock request adopts the entries of a dead or cached owner) | The order by `n` over owners | Without it a tab in the back/forward cache sends an older update after a newer write of another tab, and the server keeps the older value with no refusal (facts S3.3b to S3.3e; the group review) | A newer write of one tab waits for an older write of another living tab (offline, stalled, slowed in the background); a store read before each send that has older entries of others | Ruling |
+| 34 | The refused list over `MAX_REFUSED` | Delete the oldest with no word; delete it and tell the app | Delete it and call `onRefusedDropped` | The app can keep or show what the list no longer holds | One more listener | Ruling |
 ## 18. Questions for the owner
 
 1. The queue as a module of the client, not through `@tanstack/offline-transactions` (decision 1)? Recommendation: yes; section 19 is the other way.
@@ -557,6 +581,8 @@ A model makes random steps: a write (insert, update, delete on a small set of id
 5. At a new database id the queue replays every entry (decision 14)? Recommendation: yes.
 6. A change of user deletes the store of the user before (decision 18)? Recommendation: yes.
 7. The store is plain text until 1c gives a key (decision 23)? Recommendation: yes.
+8. With `queue`, the transaction of a collection write settles when the entry is stored (in `memory` mode: in memory), and a refusal comes only through `onRefused`, `refused()` and `answered` (decision 28)? Recommendation: yes; it is the only proved design with no hold of the server's data.
+9. `answered(transaction)` is part of 2c, and it rejects with `not_queued` for an object that the queue does not know (decision 30)? Recommendation: yes.
 
 ## 19. If the owner keeps the library
 
@@ -594,3 +620,14 @@ Decisions 24 and 28 to 32 are rulings: the owner can veto each one.
 | 12 | Section 9 | "How a change stays on the screen": the overlay for live and restored entries, its scope, its order, its end, the subscription that the queue holds; the table and the rollback rules name the overlay | Decision 24 |
 | 13 | Sections 14 and 16 | The new tests and the new limits | The overlay |
 | 14 | Section 5, fact 22 | `node:sqlite` is proved; the tests of the SQL adapter run on Node 25 or later | Spike S2; decision 32 |
+
+### Corrections made after the group review of the spikes S1 to S3 (2026-12-09)
+
+| # | Where | Correction | Reason |
+|---|---|---|---|
+| 15 | Sections 7, 8, 10 and 16; decision 33 | The order by `n` over owners; `QueueStore.clearOlder` | The ruling of Task 3 ("a tab in the cache only delays its entries") was wrong: its older update is sent after a newer write of another tab, and the server keeps the older value |
+| 16 | Sections 6, 13 and 16; decisions 28 and 30 | `answered` rejects with `not_queued` for an unknown object; what `when('settled')` means in each mode; a refusal never comes through `when('settled')` or a `catch`; decisions 28 and 30 are `Owner` rows | A silent resolve told "saved" for a write that the queue never had; the meaning of `settled` is an API that apps depend on |
+| 17 | Sections 6, 8 and 16; decision 34 | `onRefusedDropped`; `settle` gives the deleted refused writes | The store deleted refused writes over 100 with no word |
+| 18 | Section 5, facts 16 to 19, 23 to 26 | The results of the spikes | Facts 16, 17, 18, 23, 24 still said NOT PROVED, and the text of fact 16 contradicted spike S3 |
+| 19 | Sections 14 and 16 | A row that the server deleted, or an id that it holds, still shows the queued change until the refusal; the browser test 5 checks the screen during the wait; test 6 checks the order over tabs | Facts O15, O16 |
+| 20 | Section 16 | The order of the overlays is the order in which the app made its transactions, not the order of the commits | Fact O13 |
