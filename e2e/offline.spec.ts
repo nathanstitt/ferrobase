@@ -100,6 +100,34 @@ const titles = (page: Page) =>
 /** The titles of the list that belong to this test (each title of a test holds its id). */
 const ownTitles = async (page: Page) => (await titles(page)).filter((title) => title.includes(test.info().testId))
 
+/**
+ * Waits until the titles of this test on `page` are `want`, in order: the page checks at once and then at each change of
+ * its DOM (a MutationObserver: an event, not a timed poll). A wait that never ends fails at the test's limit in this
+ * named step.
+ */
+async function untilOwnTitles(page: Page, want: string[]): Promise<void> {
+    await test.step(`wait until the titles of this test are ${JSON.stringify(want)}`, () =>
+        page.evaluate(
+            ({ want, id }) =>
+                new Promise<void>((resolve) => {
+                    const read = () =>
+                        Array.from(document.querySelectorAll('[data-testid^="note-row-"] [data-testid^="note-title-"]'), (element) => element.textContent ?? '')
+                            .filter((title) => title.includes(id))
+                    const observer = new MutationObserver(() => check())
+                    const check = () => {
+                        if (JSON.stringify(read()) === JSON.stringify(want)) {
+                            observer.disconnect()
+                            resolve()
+                        }
+                    }
+                    observer.observe(document.body, { subtree: true, childList: true, characterData: true })
+                    check()
+                }),
+            { want, id: test.info().testId }
+        )
+    )
+}
+
 /** A title of this test. */
 const titleOf = (name: string) => `${name} ${test.info().testId}`
 
@@ -149,9 +177,9 @@ test('offline changes show at once and reach the server in order, one time each'
     proxy?.release()
     await expect(alice.page.getByTestId('queue-entries')).toHaveText('0')
     // X is private now: Bob does not read it. A fresh page of Alice reads what the server holds.
-    await expect.poll(() => ownTitles(bob.page)).toEqual([z])
+    await untilOwnTitles(bob.page, [z])
     const fresh = await open(await newContext(browser), direct, 'alice')
-    await expect.poll(() => ownTitles(fresh.page)).toEqual(await ownTitles(alice.page))
+    await untilOwnTitles(fresh.page, await ownTitles(alice.page))
     await expect(toggleOf(fresh.page, x)).toHaveText('Make public')
     const writes = alice.sockets.slice(before).flatMap((socket) => writesOf(socket))
     expect(writes.map((frame) => frame.ops?.[0]?.op)).toEqual(['insert', 'update', 'delete'])
@@ -355,9 +383,9 @@ test.describe('with the back/forward cache of Chromium on', () => {
 
 test('sign-out deletes the queue of the origin', async ({ browser }) => {
     await throughProxy()
-    const alice = await open(await newContext(browser), proxied(), 'alice')
+    const aliceContext = await newContext(browser)
+    const alice = await open(aliceContext, proxied(), 'alice')
     const bob = await open(await newContext(browser), direct, 'bob')
-    const carol = await open(await newContext(browser), direct, 'carol')
     const [gone, marker] = ['gone', 'marker'].map((name) => titleOf(`Offline sign-out ${name}`))
     await goOffline(alice)
     await add(alice.page, gone)
@@ -367,8 +395,11 @@ test('sign-out deletes the queue of the origin', async ({ browser }) => {
     const names = await alice.page.evaluate(async () => (await indexedDB.databases()).map((each) => each.name ?? ''))
     expect(names.filter((name) => name.startsWith('ferrobase-queue-'))).toEqual([])
 
+    // A new page of Alice in the same origin would load and send a queue that the sign-out left, in order: its `gone`
+    // before the marker that it writes. So when Bob has the marker, he would have `gone` too.
     proxy?.release()
-    await add(carol.page, marker)
+    const again = await open(aliceContext, proxied(), 'alice')
+    await add(again.page, marker)
     await expect(rowWithTitle(bob.page, marker)).toBeVisible()
     await expect(rowWithTitle(bob.page, gone)).toHaveCount(0)
 })
