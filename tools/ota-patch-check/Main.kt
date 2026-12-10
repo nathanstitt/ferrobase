@@ -60,6 +60,17 @@ private fun JSONObject.assets(key: String): List<Pair<String, String>> {
     return (0 until raw.length()).map { Pair(raw.getJSONObject(it).text("path"), raw.getJSONObject(it).text("hash")) }
 }
 
+// an asset with "pathJson" in place of "path": the JSON text of the path, read by org.json, the JSON
+// reader of the launcher.
+private fun JSONObject.manifestAssets(key: String): List<Pair<String, String>> {
+    val raw = getJSONArray(key)
+    return (0 until raw.length()).map {
+        val asset = raw.getJSONObject(it)
+        val path = if (asset.has("pathJson")) JSONArray("[${asset.text("pathJson")}]").getString(0) else asset.text("path")
+        Pair(path, asset.text("hash"))
+    }
+}
+
 private fun JSONObject.texts(key: String): List<String> {
     val raw = getJSONArray(key)
     return (0 until raw.length()).map { raw.get(it) as? String ?: fail("$key[] is not a text") }
@@ -84,7 +95,7 @@ fun main(args: Array<String>) {
     for ((name, v) in vectors("manifest")) {
         val verdict =
             FerrobaseOta.manifestVerdict(
-                v.text("id"), v.text("runtimeVersion"), v.text("launchHash"), v.assets("assets"),
+                v.text("id"), v.text("runtimeVersion"), v.text("launchHash"), v.manifestAssets("assets"),
                 v.text("binaryRuntimeVersion")
             )
         check("manifest", name, verdict, v.text("verdict"))

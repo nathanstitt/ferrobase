@@ -77,6 +77,25 @@ func assets(_ value: Any?, _ name: String) -> [(path: String, hash: String)] {
   }
 }
 
+// an asset with "pathJson" in place of "path": the JSON text of the path, read by the JSON reader of
+// the launcher (JSONDecoder). nil when that reader refuses it: the manifest is then unusable.
+func manifestAssets(_ value: Any?, _ name: String) -> [(path: String, hash: String)]? {
+  var out: [(path: String, hash: String)] = []
+  for item in list(value, name) {
+    let asset = object(item, "\(name)[]")
+    let hash = text(asset["hash"], "\(name).hash")
+    if let json = asset["pathJson"] {
+      let source = Data("[\(text(json, "\(name).pathJson"))]".utf8)
+      guard let decoded = try? JSONDecoder().decode([String].self, from: source), decoded.count == 1
+      else { return nil }
+      out.append((path: decoded[0], hash: hash))
+    } else {
+      out.append((path: text(asset["path"], "\(name).path"), hash: hash))
+    }
+  }
+  return out
+}
+
 func show(_ value: String?) -> String { value.map { $0.debugDescription } ?? "nil" }
 
 guard CommandLine.arguments.count == 2 else { fail("usage: ota-patch-check <ota-vectors.json>") }
@@ -115,11 +134,16 @@ for (name, v) in vectors("updateId") {
 }
 
 for (name, v) in vectors("manifest") {
-  let verdict = FerrobaseOta.manifestVerdict(
-    id: text(v["id"], name), runtimeVersion: text(v["runtimeVersion"], name),
-    launchHash: text(v["launchHash"], name), assets: assets(v["assets"], name),
-    binaryRuntimeVersion: text(v["binaryRuntimeVersion"], name))
-  check("manifest", name, verdict, text(v["verdict"], name))
+  let verdict =
+    manifestAssets(v["assets"], name).map {
+      FerrobaseOta.manifestVerdict(
+        id: text(v["id"], name), runtimeVersion: text(v["runtimeVersion"], name),
+        launchHash: text(v["launchHash"], name), assets: $0,
+        binaryRuntimeVersion: text(v["binaryRuntimeVersion"], name))
+    } ?? "unusable"
+  // "swiftVerdict": the verdict of this platform when it differs (its JSON reader refuses the text).
+  let expected = v["swiftVerdict"].map { text($0, name) } ?? text(v["verdict"], name)
+  check("manifest", name, verdict, expected)
   check(
     "manifest", "\(name) check", FerrobaseOta.manifestErrorCode(verdict: verdict, call: "check"),
     optionalText(v["checkCode"], name))

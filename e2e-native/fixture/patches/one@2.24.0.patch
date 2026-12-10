@@ -1,8 +1,8 @@
 diff --git a/android/src/main/java/com/margelo/nitro/one/OneUpdatesLauncher.kt b/android/src/main/java/com/margelo/nitro/one/OneUpdatesLauncher.kt
-index d8d212001da3bef44defb4bedefe278c713385ad..2fab0bc1c03764713c16616cced1c2ede7ea485f 100644
+index d8d212001da3bef44defb4bedefe278c713385ad..059dc44371d5a4e9a58a5276c27ae340641fe295 100644
 --- a/android/src/main/java/com/margelo/nitro/one/OneUpdatesLauncher.kt
 +++ b/android/src/main/java/com/margelo/nitro/one/OneUpdatesLauncher.kt
-@@ -24,6 +24,300 @@ import kotlin.concurrent.thread
+@@ -24,6 +24,316 @@ import kotlin.concurrent.thread
  import org.json.JSONArray
  import org.json.JSONObject
  
@@ -45,7 +45,23 @@ index d8d212001da3bef44defb4bedefe278c713385ad..2fab0bc1c03764713c16616cced1c2ed
 +    private fun hex(value: Int, digits: Int): String =
 +        Integer.toHexString(value).padStart(digits, '0')
 +
-+    fun hasControlCharacter(text: String): Boolean = text.any { it.code < 0x20 || it.code == 0x7f }
++    // a control character, or a UTF-16 surrogate that is not one half of a pair. org.json reads
++    // "\ud800x" as a lone surrogate, which UTF-8 encodes as "?": the id would then be the id of "?x".
++    // (A Swift String cannot hold a lone surrogate: JSONDecoder refuses the text.)
++    fun hasControlCharacter(text: String): Boolean {
++        var index = 0
++        while (index < text.length) {
++            val unit = text[index]
++            if (unit.code < 0x20 || unit.code == 0x7f) return true
++            if (unit.isHighSurrogate() && index + 1 < text.length && text[index + 1].isLowSurrogate()) {
++                index += 2
++                continue
++            }
++            if (unit.isSurrogate()) return true
++            index += 1
++        }
++        return false
++    }
 +
 +    // 43 characters of the base64url alphabet: the SHA-256 of a file with no padding.
 +    fun isAssetHash(text: String): Boolean =
@@ -303,7 +319,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..2fab0bc1c03764713c16616cced1c2ed
  // launch selection, download, rollback, and reaping for One.Updates. the
  // prebuild patch builds the app's ReactHost on OneUpdatesReactHostDelegate,
  // whose jsBundleLoader asks this launcher on every access, before React
-@@ -35,7 +329,7 @@ import org.json.JSONObject
+@@ -35,7 +345,7 @@ import org.json.JSONObject
  //   one-updates/state.json          every downloaded update plus launching
  //   one-updates/<id>/main.jsbundle  the hermes bundle react native loads
  //   one-updates/<id>/<path>         each asset where the resolver looks
@@ -312,7 +328,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..2fab0bc1c03764713c16616cced1c2ed
  object OneUpdatesLauncher {
      const val BUNDLE_FILE_NAME = "main.jsbundle"
      private const val EMBEDDED_MANIFEST_NAME = "one-updates-embedded.json"
-@@ -72,7 +366,9 @@ object OneUpdatesLauncher {
+@@ -72,7 +382,9 @@ object OneUpdatesLauncher {
          val createdAtMillis: Long,
          val runtimeVersion: String,
          val launchAsset: ManifestAsset,
@@ -323,7 +339,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..2fab0bc1c03764713c16616cced1c2ed
      )
  
      data class Embedded(
-@@ -94,7 +390,12 @@ object OneUpdatesLauncher {
+@@ -94,7 +406,12 @@ object OneUpdatesLauncher {
  
      private data class LauncherState(
          val updates: MutableMap<String, StoredUpdate>,
@@ -337,7 +353,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..2fab0bc1c03764713c16616cced1c2ed
      )
  
      // MARK: - config and paths
-@@ -111,7 +412,14 @@ object OneUpdatesLauncher {
+@@ -111,7 +428,14 @@ object OneUpdatesLauncher {
          return info.metaData?.getString(name)?.takeIf { it.isNotEmpty() }
      }
  
@@ -353,7 +369,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..2fab0bc1c03764713c16616cced1c2ed
  
      fun runtimeVersion(): String? = metaData(RUNTIME_VERSION_META_DATA)
  
-@@ -119,7 +427,9 @@ object OneUpdatesLauncher {
+@@ -119,7 +443,9 @@ object OneUpdatesLauncher {
          // build type, not the debuggable flag: a debuggable release build
          // still takes updates, which is how the suite reaches its files.
          if (ReactBuildConfig.DEBUG) return false
@@ -364,7 +380,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..2fab0bc1c03764713c16616cced1c2ed
      }
  
      fun directory(): File = File(context().filesDir, DIRECTORY_NAME)
-@@ -132,7 +442,8 @@ object OneUpdatesLauncher {
+@@ -132,7 +458,8 @@ object OneUpdatesLauncher {
          val base = updatesUrl() ?: return null
          val version = runtimeVersion() ?: return null
          val root = if (base.endsWith("/")) base.dropLast(1) else base
@@ -374,7 +390,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..2fab0bc1c03764713c16616cced1c2ed
      }
  
      // MARK: - install
-@@ -263,7 +574,10 @@ object OneUpdatesLauncher {
+@@ -263,7 +590,10 @@ object OneUpdatesLauncher {
              val launching =
                  if (json.isNull("launching")) null
                  else json.optString("launching", "").takeIf { it.isNotEmpty() }
@@ -386,7 +402,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..2fab0bc1c03764713c16616cced1c2ed
          } catch (_: Exception) {
              LauncherState(mutableMapOf(), null)
          }
-@@ -286,6 +600,13 @@ object OneUpdatesLauncher {
+@@ -286,6 +616,13 @@ object OneUpdatesLauncher {
          val launching = state.launching
          if (launching != null) json.put("launching", launching)
          else json.put("launching", JSONObject.NULL)
@@ -400,7 +416,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..2fab0bc1c03764713c16616cced1c2ed
          directory().mkdirs()
          writeAtomically(stateFile(), json.toString().toByteArray())
      }
-@@ -327,14 +648,24 @@ object OneUpdatesLauncher {
+@@ -327,14 +664,24 @@ object OneUpdatesLauncher {
              for (index in 0 until raw.length()) assets.add(asset(raw.getJSONObject(index)))
              val id = root.getString("id")
              root.getJSONObject("metadata")
@@ -429,7 +445,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..2fab0bc1c03764713c16616cced1c2ed
              )
          } catch (_: Exception) {
              null
-@@ -346,9 +677,6 @@ object OneUpdatesLauncher {
+@@ -346,9 +693,6 @@ object OneUpdatesLauncher {
      private fun isPlainName(name: String) =
          name.isNotEmpty() && !name.startsWith(".") && !name.contains('/')
  
@@ -439,7 +455,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..2fab0bc1c03764713c16616cced1c2ed
      // the bundle re-hashes and every asset exists, like selection checks.
      private fun updateIsComplete(id: String, manifest: Manifest): Boolean {
          val dir = updateDirectory(id)
-@@ -368,6 +696,16 @@ object OneUpdatesLauncher {
+@@ -368,6 +712,16 @@ object OneUpdatesLauncher {
          return embedded().createdAtMillis
      }
  
@@ -456,7 +472,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..2fab0bc1c03764713c16616cced1c2ed
      // MARK: - selection
  
      // picks the bundle before React Native starts and records launching for a
-@@ -397,6 +735,13 @@ object OneUpdatesLauncher {
+@@ -397,6 +751,13 @@ object OneUpdatesLauncher {
                      val entry = state.updates[launching]
                      if (entry != null && entry.successes == 0) {
                          state.updates[launching] = entry.copy(failed = true)
@@ -470,7 +486,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..2fab0bc1c03764713c16616cced1c2ed
                      }
                      state.launching = null
                      dirty = true
-@@ -404,9 +749,8 @@ object OneUpdatesLauncher {
+@@ -404,9 +765,8 @@ object OneUpdatesLauncher {
              }
  
              for ((id, entry) in state.updates.toMap()) {
@@ -482,7 +498,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..2fab0bc1c03764713c16616cced1c2ed
                      updateDirectory(id).deleteRecursively()
                      state.updates.remove(id)
                      dirty = true
-@@ -415,11 +759,7 @@ object OneUpdatesLauncher {
+@@ -415,11 +775,7 @@ object OneUpdatesLauncher {
  
              val skip = skipOnce
              skipOnce = null
@@ -495,7 +511,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..2fab0bc1c03764713c16616cced1c2ed
              for ((id, entry) in state.updates) {
                  if (id == skip) continue
                  if (entry.failed && entry.successes == 0) continue
-@@ -434,14 +774,10 @@ object OneUpdatesLauncher {
+@@ -434,14 +790,10 @@ object OneUpdatesLauncher {
                      dirty = true
                      continue
                  }
@@ -513,7 +529,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..2fab0bc1c03764713c16616cced1c2ed
  
              launchProven = false
              if (winner != null) {
-@@ -506,6 +842,10 @@ object OneUpdatesLauncher {
+@@ -506,6 +858,10 @@ object OneUpdatesLauncher {
                      "update $launching failed before first render, rolling back: ${error.message}"
                  )
                  val entry = state.updates[launching]
@@ -524,7 +540,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..2fab0bc1c03764713c16616cced1c2ed
                  if (entry != null) state.updates[launching] = entry.copy(failed = true)
                  state.launching = null
                  saveState(state)
-@@ -550,42 +890,13 @@ object OneUpdatesLauncher {
+@@ -550,42 +906,13 @@ object OneUpdatesLauncher {
  
      // MARK: - reaper
  
@@ -571,7 +587,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..2fab0bc1c03764713c16616cced1c2ed
          for (id in state.updates.keys.toList()) {
              if (id !in keep) {
                  updateDirectory(id).deleteRecursively()
-@@ -722,6 +1033,25 @@ object OneUpdatesLauncher {
+@@ -722,6 +1049,25 @@ object OneUpdatesLauncher {
          data object NotFound : FetchResult
  
          data object Failed : FetchResult
@@ -597,7 +613,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..2fab0bc1c03764713c16616cced1c2ed
      }
  
      private fun openConnection(url: URL): HttpURLConnection? {
-@@ -737,20 +1067,23 @@ object OneUpdatesLauncher {
+@@ -737,20 +1083,23 @@ object OneUpdatesLauncher {
          return try {
              val connection = openConnection(url) ?: return FetchResult.Failed
              connection.connect()
@@ -627,7 +643,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..2fab0bc1c03764713c16616cced1c2ed
              }
          } catch (_: Exception) {
              FetchResult.Failed
-@@ -788,48 +1121,128 @@ object OneUpdatesLauncher {
+@@ -788,48 +1137,128 @@ object OneUpdatesLauncher {
  
      // MARK: - check and fetch
  
@@ -788,7 +804,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..2fab0bc1c03764713c16616cced1c2ed
              }
          }
          return promise
-@@ -839,51 +1252,83 @@ object OneUpdatesLauncher {
+@@ -839,51 +1268,83 @@ object OneUpdatesLauncher {
          val promise = Promise<OneUpdatesFetchResult>()
          val url = if (isEnabled()) manifestUrl() else null
          if (url == null) {
@@ -907,7 +923,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..2fab0bc1c03764713c16616cced1c2ed
      // downloads every file into a temp directory, hard-linking bytes already
      // on disk, verifies every hash, then renames into place and records the
      // update atomically. any failure stages nothing.
-@@ -911,14 +1356,25 @@ object OneUpdatesLauncher {
+@@ -911,14 +1372,25 @@ object OneUpdatesLauncher {
              }
          }
  
@@ -937,7 +953,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..2fab0bc1c03764713c16616cced1c2ed
              if (source != null) {
                  try {
                      destination.parentFile?.mkdirs()
-@@ -961,7 +1417,7 @@ object OneUpdatesLauncher {
+@@ -961,7 +1433,7 @@ object OneUpdatesLauncher {
                          return
                      }
                  }
@@ -946,7 +962,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..2fab0bc1c03764713c16616cced1c2ed
                      tmp.deleteRecursively()
                      promise.reject(
                          OneNativeError(
-@@ -971,8 +1427,22 @@ object OneUpdatesLauncher {
+@@ -971,8 +1443,22 @@ object OneUpdatesLauncher {
                  }
              }
          }
@@ -969,7 +985,7 @@ index d8d212001da3bef44defb4bedefe278c713385ad..2fab0bc1c03764713c16616cced1c2ed
              // verify every hash once more over the staged tree, then rename
              // into place and record the update. no partial state survives a
              // failure.
-@@ -1009,6 +1479,10 @@ object OneUpdatesLauncher {
+@@ -1009,6 +1495,10 @@ object OneUpdatesLauncher {
                          failed = false,
                          manifestJson = manifestJson
                      )
