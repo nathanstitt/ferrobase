@@ -1,7 +1,7 @@
 # Data core, part 1c: auth: design
 
 Date: 2026-12-10
-Status: draft for review. The owner made each decision on 2026-12-10 (`.superpowers/sdd/1c-decisions/decisions.md`, D1 to D30 of `docs/plans/2026-12-10-auth-1c-decisions-research.md`). This spec applies them. Section 30 lists the points that the decisions leave open.
+Status: draft for review. The owner made each decision on 2026-12-10 (`.superpowers/sdd/1c-decisions/decisions.md`, D1 to D30 of `docs/plans/2026-12-10-auth-1c-decisions-research.md`). This spec applies them. The owner answered the questions of the first draft on the same day; section 30 records the answers and two new questions.
 Parent: `docs/specs/2026-11-30-ferrobase-design.md`, section 4 ("Auth"). Builds on part 1a, part 1b (`docs/specs/2026-12-01-data-core-1b-rules-design.md`) and part 2a (`docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md`).
 
 A mark such as "(D7)" names the decision that a statement comes from.
@@ -52,12 +52,13 @@ Part 1c builds APIs only: HTTP routes below `/api/auth/`, CLI commands and serve
 
 ## 4. Deployment inputs
 
-- `serve` requires `--public-url <url>`: the origin that users type, with no path (D2). Mail links, the cookie rule, the token claim `iss` and the provider redirect URI use it. A start without it fails and names the flag.
+- `serve` requires the public URL (`--public-url <url>`, or `FERROBASE_HTTP_PUBLIC_URL`): the origin that users type, with no path (D2). Mail links, the cookie rule, the token claim `iss` and the provider redirect URI use it. A start without it fails and names the flag.
 - `--trusted-proxy <CIDR>` can be given more than one time. The default is none. The client address is the peer address of the socket. When the peer is in a trusted range, the server reads `X-Forwarded-For` from right to left and takes the first address that is not in a trusted range (D2).
 - For limits, an IPv4 address counts as itself and an IPv6 address counts as its /64 prefix (D17). For storage, the server cuts an address to /24 (IPv4) or /48 (IPv6) (D8).
 - The refresh cookie exists only when the public URL is `https`, or its host is `localhost`, `127.0.0.1` or `[::1]` (D2, D9). On another plain HTTP origin, a browser sign-in is refused with `insecure_transport`. Web development on a LAN address needs dev TLS.
 - `--insecure-dev-auth` and `--dev-user` are removed. `crates/ferrobase/src/dev_users.rs` is removed (D10).
 - New crate: `crates/ferrobase-auth`. It holds the secrets, the password code, the token code, the flows, the `Mailer` interface and the axum router of `/api/auth`. `ferrobase-sync` gets a small trait `Authenticator` (a token in, an identity out) and three hub functions (section 9), so that it does not depend on the auth tables.
+- While it runs, the server listens on a control socket in the data directory, for the CLI (section 26).
 
 ## 5. Data model
 
@@ -95,7 +96,7 @@ A hand-written core migration (`0005_auth_tables.sql`) makes these tables. Each 
 | `_pending` | `hash` (blob), `user` (cascade), `purpose` (`mfa_verify`, `mfa_enrol`), `method`, `tries`, `secret` (blob, null: the TOTP secret of an enrolment that is not complete), `created_at`, `expires_at` | PK `hash`; index `user`; index `expires_at` |
 | `_otp` | `id` (22 characters), `user` (cascade), `code_mac` (blob), `tries`, `expires_at` | PK `id`; unique `user`; index `expires_at` |
 | `_totp` | `user` (cascade), `secret` (blob, encrypted), `last_step`, `confirmed_at` | PK `user` |
-| `_recovery_codes` | `user` (cascade), `code_mac` (blob), `used_at` (null) | PK `(user, code_mac)` |
+| `_recovery_codes` | `user` (cascade), `idx` (0 to 9), `hash` (Argon2id PHC text), `used_at` (null) | PK `(user, idx)` |
 | `_api_tokens` | `id` (12 characters), `user` (cascade), `kind` (`personal`), `name`, `hash` (blob), `scopes` (text: names with a space between), `created_at`, `expires_at` (null), `last_used_at` (null), `revoked_at` (null) | PK `id`; index `user` |
 | `_signing_keys` | `kid` (8 characters), `public` (blob), `secret` (blob, encrypted, null after the key is retired), `created_at`, `retired_at` (null) | PK `kid` |
 | `_oauth_providers` | `id` (a slug, `[a-z][a-z0-9_]{0,31}`), `kind` (`oidc` or `github`), `name`, `issuer`, `client_id`, `client_secret` (blob, encrypted), `apple` (JSON, null: team id, key id), `scopes`, `enabled`, `updated_at` | PK `id` |
@@ -106,7 +107,7 @@ A hand-written core migration (`0005_auth_tables.sql`) makes these tables. Each 
 | `_settings` | `key`, `value` (JSON), `updated_at`, `updated_by` | PK `key` |
 
 - `_sessions.user` and `_auth_events.user` have no foreign key. The session rows of a deleted user stay as ended rows, so the ended-session set is correct after a restart (section 9.4), and the events stay as history.
-- Each hash column holds SHA-256 of the full token text. Each `_mac` column holds HMAC-SHA-256 with the code key (section 10).
+- Each hash column holds SHA-256 of the full token text. The `code_mac` column of `_otp` holds HMAC-SHA-256 with the code key (section 10).
 
 ### 5.3 Sign-in names
 
@@ -127,11 +128,12 @@ Part 2a left this to 1c (its section 14). `Database::system_write(ops, also)` ru
 
 ## 6. Who manages users
 
-- A superuser can do each user operation on each user (D3).
+- A superuser can do each user operation on each user (D3). This includes another superuser: a superuser can demote, disable or delete another superuser, and can take the flag away.
+- **The guard:** the last superuser who is not disabled cannot lose the flag, cannot be disabled and cannot be deleted (`last_superuser`). The check is in the transaction of the write, on each path: a route, the control socket and the CLI. Without it, nobody is left to recover the server.
 - An app setting, `auth.roles`, lists the roles of the app from the highest to the lowest. `auth.managerRoles` names the roles that manage users. The default of each is such that only a superuser manages users.
-- A manager who is not a superuser can act on a target only when the target is not a superuser and the target's role is at or below the manager's role in `auth.roles`. The manager can give only a role at or below the own role. A role that is not in `auth.roles` is below each listed role. (This order is question 1.)
-- For TinyCld: `roles: ["owner", "admin", "member", "guest"]`, `managerRoles: ["owner", "admin"]`, `firstRole: "owner"`. An admin cannot change an owner and cannot make an owner.
-- Only a superuser changes the flag `superuser`, with step-up. The last superuser who is not disabled cannot lose the flag, cannot be disabled and cannot be deleted (`last_superuser`).
+- A manager who is not a superuser can act on a target only when the target is not a superuser and the target's role is strictly below the manager's role in `auth.roles`. The manager can give only a role strictly below the own role. A role that is not in `auth.roles` is below each listed role; a manager whose role is not in the list can act on nobody.
+- For TinyCld: `roles: ["owner", "admin", "member", "guest"]`, `managerRoles: ["owner", "admin"]`, `firstRole: "owner"`. An admin can change a member and a guest, and cannot change an admin or an owner. An owner can change an admin, and cannot change or make an owner: that needs a superuser.
+- Only a superuser changes the flag `superuser`, with step-up.
 - No user changes the own role, the own `disabled` or the own `superuser` through a route.
 - An API token can call the admin routes only with the scope `admin` (section 22).
 
@@ -188,7 +190,7 @@ ended (the row stays 30 days, then the trim deletes it)
 - A refresh checks the user: a disabled or deleted user gets `user_disabled` or `invalid_refresh`, and the session ends (N12).
 - A refresh does not change `proved_at` and `mfa_at`.
 - The client makes one refresh at a time (section 25).
-- **Trim.** A task of the auth crate runs each hour, also when the server has no writes. It ends the sessions that passed a limit. It deletes: session rows 30 days after `ended_at` (`auth.sessionKeepDays`); expired rows of `_auth_tokens`, `_pending`, `_otp` and `_oauth_flows`; API tokens 30 days after they expired or were revoked; retired signing keys; events and impersonation marks older than `auth.eventKeepDays`.
+- **Trim.** A task of the auth crate runs each hour, also when the server has no writes. It ends the sessions that passed a limit. It deletes: session rows 30 days after `ended_at` (`auth.sessionKeepDays`); expired rows of `_auth_tokens`, `_pending`, `_otp` and `_oauth_flows`; API tokens 30 days after they expired or were revoked; retired signing keys; events and impersonation marks older than `auth.eventKeepDays` (365 days).
 
 ## 9. The WebSocket protocol
 
@@ -264,7 +266,7 @@ The server sends the `error` frame with the code before the close frame of 4002 
 
 **The master key (D13).** 32 random bytes, outside the database:
 
-1. the env variable `FERROBASE_SECRET_KEY` (base64url of 32 bytes), when it is set;
+1. the variable `FERROBASE_SECRET_KEY` (base64url of 32 bytes), from the process env or from the `.env` file (section 24), when it is set;
 2. else the file `<data>/secret.key`. The server makes it at the first start, with mode 0600. A start fails when the file's mode lets another user read it.
 
 `_meta('auth_key_check')` holds an HMAC of a fixed text with the master key. A start with another key fails with a message that names `ferrobase auth reset-secrets`. A database with no auth rows accepts each key.
@@ -276,7 +278,7 @@ The server sends the `error` frame with the code before the close frame of 4002 
 | `ferrobase/1/wrap/signing-key` | Encrypts the secret part of each signing key |
 | `ferrobase/1/wrap/totp` | Encrypts TOTP secrets |
 | `ferrobase/1/wrap/oauth` | Encrypts provider client secrets and the PKCE verifier of a flow |
-| `ferrobase/1/mac/code` | The keyed hash of OTP codes and recovery codes |
+| `ferrobase/1/mac/code` | The keyed hash of OTP codes |
 | `ferrobase/1/mac/throttle` | The keyed hash of names in the throttle maps and in log lines |
 | `ferrobase/1/sign/file-url` | Reserved for part 1e |
 
@@ -287,7 +289,7 @@ Encryption at rest is XChaCha20-Poly1305 with a random nonce of 24 bytes. The ta
 **Rotation.**
 
 - `ferrobase auth rotate-key` adds a signing key. The old key is retired: its secret part is set to null at once, and its public part verifies for 60 minutes more (the longest life of an access token, that of impersonation). Then the trim deletes the row. Sessions stay, because a refresh token is opaque. The command works while a server runs.
-- `ferrobase auth rotate-master-key` makes a new master key, encrypts each wrapped value again in one transaction, and writes the new key file (or prints the new env value). It needs the data-directory lock, so the server must be stopped.
+- `ferrobase auth rotate-master-key` makes a new master key, encrypts each wrapped value again in one transaction, and writes the new key file (or prints the new env value). It needs the data-directory lock, so the server must be stopped. It changes no user and no setting, and it is rare.
 - `ferrobase auth reset-secrets --yes` is for a lost master key: a new master key and a new signing key; each TOTP enrolment, each recovery code and each provider secret is deleted; each session ends. Users sign in again with the password, and enrol again.
 - Backups (part 1e) must leave `secret.key` out by default, and the restore command must say what a restore with no key loses (D13).
 - The master key, sub-keys, passwords and TOTP secrets are in `zeroize` types and never in a log line.
@@ -328,7 +330,7 @@ X-Frame-Options: DENY
 Referrer-Policy: no-referrer
 ```
 
-- The app setting `csp` adds sources to a directive (for example `{"img-src": ["https://images.example.com"]}`). It cannot add `'unsafe-inline'` or `'unsafe-eval'` to `script-src`, and it cannot change `frame-ancestors`, `object-src` or `base-uri`.
+- The app setting `http.csp` adds sources to a directive (for example `{"img-src": ["https://images.example.com"]}`). It cannot add `'unsafe-inline'` or `'unsafe-eval'` to `script-src`, and it cannot change `frame-ancestors`, `object-src` or `base-uri`.
 - This is the main defence for the risk that D9 leaves: a script on the page can use the session while the page is open.
 - The plan's first task must check that the output of `ferrobase build` (part 5a) has no inline script. If it has one, the build must give it a hash for the policy.
 
@@ -472,7 +474,7 @@ There are 53 routes.
 
 - **Hash (D15).** Argon2id, version 0x13: 19 MiB of memory (`m=19456`), 2 iterations, 1 lane, a salt of 16 random bytes, an output of 32 bytes. The stored value is the PHC text. The three parameters are settings. OWASP's Password Storage Cheat Sheet names this set as one of its minimum sets.
 - **Before the hash,** the server makes the password NFKC. It does not change the case and removes nothing.
-- **A semaphore** lets 2 hashes run at a time (`auth.hashConcurrency`), on blocking threads. At most 32 requests wait for it. The next request gets 503 `busy` with `retryAfter: 2`. So sign-in uses at most 38 MiB at the defaults. The smallest server has 512 MiB as the goal, and up to 1 GB is acceptable (Q8).
+- **A semaphore** lets 2 hashes run at a time (`auth.hashConcurrency`), on blocking threads. At most 32 requests wait for it. The next request gets 503 `busy` with `retryAfter: 2`. A recovery code uses the same hash and the same queue (section 18). So hashing uses at most 38 MiB at the defaults. The smallest server has 512 MiB as the goal, and up to 1 GB is acceptable (Q8).
 - **Rehash.** After a correct password, when the parameters of the stored text are not the current settings, the server hashes the password again and stores it.
 - **Rules.** At least 12 characters (`auth.passwordMinLength`; a value below 8 is refused at start). At most 256 bytes. No composition rule and no forced rotation. A password is refused when its lower case is in the embedded list of about 10 000 common passwords, or equals the user's email, username or name. The server calls no external service.
 - **No pepper.** The master key is not necessary for a sign-in with a password.
@@ -549,7 +551,7 @@ pub trait Mailer: Send + Sync { fn send(&self, mail: Mail) -> Result<(), MailErr
 
 - R13 makes a token only for a user who exists, is not disabled, and has accepted the invite.
 - R14 sets the password. It ends each session of the user and each pending step. It keeps the TOTP enrolment, the recovery codes and the API tokens. It does not sign the user in. The user gets a notice mail.
-- A manager can make a reset link for a user at or below the own role (R45), with step-up. A superuser target needs a superuser actor. The event `password.reset_link` records the actor. `sendTo` sends the mail to another address than the user's.
+- A manager can make a reset link for a user below the own role (section 6) (R45), with step-up. A superuser target needs a superuser actor. The event `password.reset_link` records the actor. `sendTo` sends the mail to another address than the user's.
 
 **Email verification (R15, R16).** R15 sends a token to the user's address. R16 sets `email_verified`. Sign-in does not require a verified address. See question 5 for the state after an invite.
 
@@ -581,7 +583,7 @@ pub trait Mailer: Send + Sync { fn send(&self, mail: Mail) -> Result<(), MailErr
 
 ### 16.3 The CLI path (D20)
 
-`ferrobase auth create-user --superuser` makes the first owner with no setup token (section 26). It reads the password from stdin, never from an argument. It is also the recovery path when the only superuser lost the password and the second factor (with `set-password` and `reset-mfa`).
+`ferrobase auth create-user --superuser` makes the first owner with no setup token (section 26), also while the server runs. It reads the password from stdin, never from an argument. It is also the recovery path when the only superuser lost the password and the second factor (with `set-password` and `reset-mfa`).
 
 ## 17. Email OTP (D21)
 
@@ -600,7 +602,9 @@ pub trait Mailer: Send + Sync { fn send(&self, mail: Mail) -> Result<(), MailErr
 - **The window.** The server accepts the code of the current step, of one step before and of one step after.
 - **One use.** `_totp.last_step` holds the step of the last accepted code. A code whose step is at or below it is refused. The update of `last_step` and the check are one statement on the writer, so two requests with one code cannot both pass.
 - **Enrolment.** R25 makes a secret and keeps it in the pending row, or in a `_totp` row with `confirmed_at` null. R26 with one correct code completes the enrolment and gives the recovery codes. A user has one enrolment. R25 for a user with a complete enrolment is `already_enrolled`.
-- **Recovery codes.** 10 codes of 10 characters of Crockford base 32 (50 bits), shown one time, as `XXXXX-XXXXX`. Each is stored as HMAC-SHA-256 with the code key over the user id and the code (see question 3). A code works one time, in the place of a TOTP code. R28 makes a new set and deletes the old one.
+- **Recovery codes.** 10 codes. Each has an index digit (0 to 9) and 10 random characters of Crockford base 32 (50 bits). It is shown one time, as `N-XXXXX-XXXXX`. A code works one time, in the place of a TOTP code. R28 makes a new set and deletes the old one.
+- **Storage of a recovery code (the owner's answer; ASVS 6.5.2).** Each code is stored as an Argon2id hash of its 10 characters, with its own salt of 16 bytes and the parameters of section 13. The index is stored in clear and is not secret: it selects the one row to check, so a check runs one hash and not ten. An index with no row, and a used row, run the dummy hash, so the time and the answer are the same. A check goes through the hash queue. The input is made upper case, and `-` and spaces are removed.
+- Making a set runs 10 hashes through the queue (about 0.3 s at the defaults). It happens at an enrolment and at R28 only.
 - Each use of a recovery code writes the event `mfa.recovery_used` and sends a notice mail to the user.
 - A completed enrolment in a live session sets that session's `mfa_at`. The session's sockets close with 4004, because `session.mfa` changed (section 22a).
 
@@ -634,8 +638,8 @@ pub trait Mailer: Send + Sync { fn send(&self, mail: Mail) -> Result<(), MailErr
 
 ### 19.4 A lost second factor
 
-- A manager removes the enrolment of a user at or below the own role with R46, with step-up. The TOTP row and the recovery codes are deleted, each session of the target ends, the event `mfa.reset` records the actor, and the target gets a notice mail. The target enrols again at the next sign-in when the policy requires it.
-- R46 refuses a superuser target, also for a superuser actor. `ferrobase auth reset-mfa --user` is the only path for a superuser (D23).
+- A manager removes the enrolment of a user below the own role (section 6) with R46, with step-up. The TOTP row and the recovery codes are deleted, each session of the target ends, the event `mfa.reset` records the actor, and the target gets a notice mail. The target enrols again at the next sign-in when the policy requires it.
+- R46 refuses a superuser target, also for a superuser actor. `ferrobase auth reset-mfa --user` is the only path for a superuser (D23; see new question 1 of section 30).
 - There is no "trust this device".
 
 ## 20. Provider sign-in: OIDC and GitHub (D24, D25)
@@ -644,7 +648,8 @@ This is the last stage of 1c.
 
 ### 20.1 Providers
 
-- A provider is a row of `_oauth_providers`. A superuser sets it with R52 or with `ferrobase auth provider set`. The client secret is encrypted at rest.
+- A provider is a row of `_oauth_providers`. A superuser sets it with R52 or with `ferrobase auth provider set`.
+- The client secret has two sources. (1) The variable `FERROBASE_AUTH_PROVIDER_<ID>_CLIENT_SECRET`, from the process env or the `.env` file: it wins, and it is not stored. (2) The body of R52, or stdin or `--client-secret-file` of the CLI: it is stored encrypted at rest (D13). A client secret never comes from `package.json` and never from a command-line argument.
 - **`oidc`:** one generic client with discovery, for each provider that has an issuer URL. The first providers are Google (`https://accounts.google.com`), Microsoft and Apple (`https://appleid.apple.com`).
 - **Microsoft:** the issuer must name one tenant: `https://login.microsoftonline.com/<tenant id>/v2.0`. The `common` endpoints give an issuer with a placeholder, which the exact check refuses.
 - **Apple:** the client secret is a JWT that the server signs with ES256 from the team's key (the row's `apple` field holds the team id and the key id; the key is the encrypted secret). The secret lives 1 hour. The scope is `openid` only, so Apple sends the code in the query and not in a cross-site POST.
@@ -737,7 +742,8 @@ app ──R37 {code, clientVerifier}──► server: Session | Pending | {ident
 - The log never holds a token, a code, a password, a secret or a full unknown sign-in name. A failed sign-in for an unknown name is a log line only, with the keyed hash of the name.
 - A failed sign-in for a known user is a row, but at most 10 in 15 minutes for a user (the account limit of class A), so an attacker cannot make the writer busy.
 - A user reads the own events (R11). A superuser reads all (R48). The row keeps the cut IP and the user agent.
-- Rows are kept 400 days (`auth.eventKeepDays`; see question 2).
+- Rows are kept 1 year: 365 days (`auth.eventKeepDays`; the owner's answer).
+- A change through the control socket or by the CLI has the actor `cli`, and its detail holds the uid of the caller.
 
 | Event | When | Detail |
 |---|---|---|
@@ -756,7 +762,7 @@ app ──R37 {code, clientVerifier}──► server: Session | Pending | {ident
 | `mfa.reset` | R46, `reset-mfa` | The actor |
 | `mfa.recovery_used` | A recovery code is accepted | Codes left |
 | `mfa.recovery_regenerated` | R28 | |
-| `mfa.required_changed` | R50 | The new value |
+| `mfa.required_changed` | R50, `auth settings set` | The new value; the actor |
 | `invite.created`, `invite.revoked`, `invite.accepted` | R40, R41, R42, R20, R37 | The actor; the role |
 | `user.role_changed`, `user.disabled`, `user.enabled`, `user.superuser_changed`, `user.deleted`, `user.renamed` | R43, R44, R7, the CLI | The actor; the old and the new value |
 | `api_token.created`, `api_token.revoked` | R30, R31, R32, R5 | The token id, the name, the scopes |
@@ -770,62 +776,83 @@ app ──R37 {code, clientVerifier}──► server: Session | Pending | {ident
 
 ## 24. Settings
 
-Three places hold settings (see question 6):
+### 24.1 Sources and their order
 
-- **flag:** an argument or an env variable of `serve`;
-- **app:** the key `"ferrobase": {"auth": {…}}` of the app's `package.json` (the place of `reactCompiler` and `nativeAppName`). `serve` reads it at start; a wrong value stops the start with a message that names the key;
-- **org:** a row of `_settings`, changed by a superuser while the server runs.
+A start-time setting comes from the first source that has it (the owner's answer):
+
+1. a command-line flag of `serve`: a named flag (`--public-url`, `--trusted-proxy`, `--env-file`), or `--set <key>=<value>` for each other key (`--set auth.otp.enabled=true`; it can repeat);
+2. the process env;
+3. the `.env` file;
+4. the key `"ferrobase": {"auth": {…}}` of the app's `package.json` (the place of `reactCompiler` and `nativeAppName`), and `"ferrobase": {"http": {"csp": {…}}}`;
+5. the default.
+
+- **Env names** have the form `FERROBASE_<SECTION>_<KEY>`: the parts of the key in upper case with `_` between, and `_` before each capital of a camel-case part. `auth.passwordMinLength` is `FERROBASE_AUTH_PASSWORD_MIN_LENGTH`; `auth.argon2.memoryKiB` is `FERROBASE_AUTH_ARGON2_MEMORY_KIB`; `http.publicUrl` is `FERROBASE_HTTP_PUBLIC_URL`. A list is values with `,` between. `http.csp` is JSON text. The master key keeps the name of D13, `FERROBASE_SECRET_KEY`.
+- **Secrets** are the master key and each provider client secret. A secret comes only from the process env, the `.env` file, or a file (`<data>/secret.key`; stdin or `--client-secret-file` of the CLI; the body of R52). `package.json` and `--set` refuse a secret: the start fails and names the key. A deployment value (`http.publicUrl`, `http.trustedProxy`) is not read from `package.json`.
+- **The `.env` file.** The server reads `--env-file <path>`, or else `<data>/.env` when it exists. It reads no `.env` of the app directory and none of the working directory: the build reads the app directory, and a file there can get into a bundle. The start fails when the file is inside the app directory or the prebuilt directory, or when its mode lets another user read it. The file is never served: it is outside the static site, and the static site answers 404 for each path with a part that starts with `.` (except `.well-known/`).
+- The format of `.env`: lines of `NAME=value`; `#` starts a comment line; a value can be in `"` or `'`; there is no expansion of `$`. The server reads only names that start with `FERROBASE_`, and does not put them into the process env.
+- A wrong value, an unknown key and an unknown `FERROBASE_AUTH_*` or `FERROBASE_HTTP_*` name stop the start, with a message that names the source and the key.
+- A start-time setting changes with a restart. The zero-downtime restart of the design is the way for production.
+
+### 24.2 Org settings
+
+An org setting is a row of `_settings`. It is not in the order above. A superuser changes it while the server runs, with R50 or with `ferrobase auth settings set` through the control socket (section 26). The change has effect at once and writes an event.
+
+### 24.3 The table
+
+"Place" is `start` (the order of 24.1), `start, no package.json` (a deployment value), `env or .env only` (a secret), `flag only` or `org`.
 
 | # | Setting | Place | Default | Notes |
 |---|---|---|---|---|
-| 1 | `--public-url` | flag | none: required | Section 4 |
-| 2 | `--trusted-proxy` | flag | none | CIDR; can repeat |
-| 3 | `FERROBASE_SECRET_KEY` | flag (env) | the file `<data>/secret.key` | Section 10 |
-| 4 | `auth.signInWith` | app | `email` | `email` or `username` |
-| 5 | `auth.roles` | app | `["member"]` | Highest first |
-| 6 | `auth.managerRoles` | app | `[]` | Only a superuser manages users |
-| 7 | `auth.firstRole` | app | the first of `auth.roles` | The role of the first superuser |
-| 8 | `auth.apiTokenPrefix` | app | `fb_pat` | TinyCld: `tc_pat` |
-| 9 | `auth.issuerName` | app | the host of the public URL | The TOTP issuer and the mail texts |
-| 10 | `auth.urls.reset` | app | none | Template with `{token}` after `#` |
-| 11 | `auth.urls.verify` | app | none | |
-| 12 | `auth.urls.emailChange` | app | none | |
-| 13 | `auth.urls.invite` | app | none | |
-| 14 | `auth.urls.setup` | app | none: the bare token is printed | |
-| 15 | `auth.urls.oauthReturn` | app | none: a web provider flow is `not_configured` | |
-| 16 | `auth.urls.oauthReturnNative` | app | none: a native provider flow is `not_configured` | A private-use scheme with a period |
-| 17 | `auth.accessTokenSeconds` | app | 600 | 60 to 3600 |
-| 18 | `auth.refreshGraceSeconds` | app | 30 | 0 to 120 |
-| 19 | `auth.sessionIdleDays` | app | 30 | |
-| 20 | `auth.sessionMaxDays` | app | 180 | |
-| 21 | `auth.sessionKeepDays` | app | 30 | Ended rows |
-| 22 | `auth.eventKeepDays` | app | 400 | Question 2 |
-| 23 | `auth.passwordMinLength` | app | 12 | Never below 8 |
-| 24 | `auth.argon2.memoryKiB` | app | 19456 | At least 19456 |
-| 25 | `auth.argon2.iterations` | app | 2 | At least 2 |
-| 26 | `auth.argon2.lanes` | app | 1 | |
-| 27 | `auth.hashConcurrency` | app | 2 | 1 to 16 |
-| 28 | `auth.throttle.accountFailures` | app | 10 | In `windowMinutes` |
-| 29 | `auth.throttle.addressFailures` | app | 30 | In `windowMinutes` |
-| 30 | `auth.throttle.windowMinutes` | app | 15 | |
-| 31 | `auth.throttle.mailsPerHour` | app | 3 | For one address |
-| 32 | `auth.resetMinutes` | app | 30 | |
-| 33 | `auth.verifyHours` | app | 24 | |
-| 34 | `auth.emailChangeMinutes` | app | 30 | |
-| 35 | `auth.inviteDays` | app | 7 | |
-| 36 | `auth.otp.enabled` | app | false | |
-| 37 | `auth.otp.minutes` | app | 10 | At most 10 |
-| 38 | `auth.mfa.verifyMinutes` | app | 5 | The pending step |
-| 39 | `auth.mfa.enrolMinutes` | app | 15 | The pending step |
-| 40 | `auth.stepUpMinutes` | app | 10 | |
-| 41 | `auth.impersonation.minutes` | app | 60 | At most 60 |
-| 42 | `auth.impersonation.notice` | app | true | A mail to the target |
-| 43 | `auth.apiTokens.defaultDays` | app | 90 | |
-| 44 | `auth.apiTokens.maxPerUser` | app | 50 | |
-| 45 | `csp` | app | the policy of section 11.2 | Added sources for each directive |
-| 46 | `requireMfa` | org | false | R50 |
+| 1 | `http.publicUrl` (`--public-url`) | start, no package.json | none: required | Section 4 |
+| 2 | `http.trustedProxy` (`--trusted-proxy`) | start, no package.json | none | CIDR; can repeat |
+| 3 | `FERROBASE_SECRET_KEY` | env or .env only | the file `<data>/secret.key` | Section 10. A secret |
+| 4 | `auth.signInWith` | start | `email` | `email` or `username` |
+| 5 | `auth.roles` | start | `["member"]` | Highest first |
+| 6 | `auth.managerRoles` | start | `[]` | Only a superuser manages users |
+| 7 | `auth.firstRole` | start | the first of `auth.roles` | The role of the first superuser |
+| 8 | `auth.apiTokenPrefix` | start | `fb_pat` | TinyCld: `tc_pat` |
+| 9 | `auth.issuerName` | start | the host of the public URL | The TOTP issuer and the mail texts |
+| 10 | `auth.urls.reset` | start | none | Template with `{token}` after `#` |
+| 11 | `auth.urls.verify` | start | none | |
+| 12 | `auth.urls.emailChange` | start | none | |
+| 13 | `auth.urls.invite` | start | none | |
+| 14 | `auth.urls.setup` | start | none: the bare token is printed | |
+| 15 | `auth.urls.oauthReturn` | start | none: a web provider flow is `not_configured` | |
+| 16 | `auth.urls.oauthReturnNative` | start | none: a native provider flow is `not_configured` | A private-use scheme with a period |
+| 17 | `auth.accessTokenSeconds` | start | 600 | 60 to 3600 |
+| 18 | `auth.refreshGraceSeconds` | start | 30 | 0 to 120 |
+| 19 | `auth.sessionIdleDays` | start | 30 | |
+| 20 | `auth.sessionMaxDays` | start | 180 | |
+| 21 | `auth.sessionKeepDays` | start | 30 | Ended rows |
+| 22 | `auth.eventKeepDays` | start | 365 | 1 year |
+| 23 | `auth.passwordMinLength` | start | 12 | Never below 8 |
+| 24 | `auth.argon2.memoryKiB` | start | 19456 | At least 19456 |
+| 25 | `auth.argon2.iterations` | start | 2 | At least 2 |
+| 26 | `auth.argon2.lanes` | start | 1 | |
+| 27 | `auth.hashConcurrency` | start | 2 | 1 to 16 |
+| 28 | `auth.throttle.accountFailures` | start | 10 | In `windowMinutes` |
+| 29 | `auth.throttle.addressFailures` | start | 30 | In `windowMinutes` |
+| 30 | `auth.throttle.windowMinutes` | start | 15 | |
+| 31 | `auth.throttle.mailsPerHour` | start | 3 | For one address |
+| 32 | `auth.resetMinutes` | start | 30 | |
+| 33 | `auth.verifyHours` | start | 24 | |
+| 34 | `auth.emailChangeMinutes` | start | 30 | |
+| 35 | `auth.inviteDays` | start | 7 | |
+| 36 | `auth.otp.enabled` | start | false | |
+| 37 | `auth.otp.minutes` | start | 10 | At most 10 |
+| 38 | `auth.mfa.verifyMinutes` | start | 5 | The pending step |
+| 39 | `auth.mfa.enrolMinutes` | start | 15 | The pending step |
+| 40 | `auth.stepUpMinutes` | start | 10 | |
+| 41 | `auth.impersonation.minutes` | start | 60 | At most 60 |
+| 42 | `auth.impersonation.notice` | start | true | A mail to the target |
+| 43 | `auth.apiTokens.defaultDays` | start | 90 | |
+| 44 | `auth.apiTokens.maxPerUser` | start | 50 | |
+| 45 | `http.csp` | start | the policy of section 11.2 | Added sources for each directive |
+| 46 | `requireMfa` | org | false | R50, `auth settings set` |
+| 47 | `--env-file` | flag only | `<data>/.env` | Section 24.1 |
+| 48 | `FERROBASE_AUTH_PROVIDER_<ID>_CLIENT_SECRET` | env or .env only | none: the stored secret | Section 20.1. A secret |
 
-There are 46 settings. Fixed values, not settings: 6 digits and 5 tries for a code; the TOTP parameters; 10 recovery codes; the setup lock (5 tries, 10 minutes); the 5-minute and 1-hour write intervals of `last_used_at`; the provider flow's 10 minutes and 60 seconds; the class T and class G limits.
+There are 48 settings. Fixed values, not settings: 6 digits and 5 tries for a code; the TOTP parameters; 10 recovery codes; the setup lock (5 tries, 10 minutes); the 5-minute and 1-hour write intervals of `last_used_at`; the provider flow's 10 minutes and 60 seconds; the class T and class G limits.
 
 ## 25. Client API changes
 
@@ -853,26 +880,76 @@ const connection = connect({ url, auth })                              // `userI
 - **Errors.** `unknown_user` is removed from the client. New permanent stops: none; `invalid_token` two times in sequence and 4003 give `signedOut`, which is a state, not an error.
 - **The example app** gets a sign-in page and an invite-accept page of its own (app code), in the place of `?user=`. `e2e/start-server.sh` makes its users with `ferrobase auth create-user` before `serve`.
 
-## 26. CLI commands
+## 26. CLI commands and the control socket
 
-Each command takes `--data <dir>` and `--json`, and never prompts. A secret comes from stdin, never from an argument. "Offline" means that the command takes the data-directory lock and is refused while a server holds the directory (as `data new-id`); see question 7.
+### 26.1 The rule
+
+Production cannot stop to change a user or a setting (the owner's answer). So each CLI command that changes state works while the server runs:
+
+- **A server runs:** the command sends its request to the server through the control socket. The server makes the change through its normal path: the system write on the writer (change capture, `_seq`, subscribers), the hub (sockets close as section 29a says), the ended-session set, and the audit event, with the actor `cli`.
+- **No server runs:** the command takes the data-directory lock, opens the database itself, and calls the same functions of `ferrobase-auth` with the actor `cli`. The next start reads the result.
+- The CLI decides in this order. It connects to `<data>/control.sock`. If that works, it uses the socket. If there is no socket file or nothing listens, it takes the lock and works directly. If the lock is held and the socket does not answer, it fails with `server_unreachable` and writes nothing: it never writes beside a server.
+- **Authority.** Access to the data directory is the authority. There is no sign-in, no token and no step-up, so the path also works for recovery when no superuser can sign in. This is not a new power: a person who can write the data directory can already change the database and read the key file.
+
+### 26.2 The control socket
+
+- A Unix domain socket, `<data>/control.sock`, with mode 0600. The server makes it after it holds the data-directory lock and before the HTTP listener opens. It removes a socket file of an earlier process first (the lock proves that no other server uses it), and removes its own at a clean exit.
+- The server also reads the uid of the peer (`peer_cred`). A peer that is not the server's own uid or root gets `forbidden`.
+- **One request for each connection.** The client sends one line of JSON, at most 64 KiB, that ends with a line feed. The server sends one line of JSON and closes. A request that is not complete after 10 s is closed (`timeout`). At most 8 connections are served at a time; the next one waits.
+
+```json
+{"v":1,"op":"user.disable","args":{"user":"01JEXAMPLE0000000000000001"}}
+{"ok":true,"result":{"user":{"id":"01JEXAMPLE0000000000000001","disabled":true},"sessionsEnded":2}}
+{"v":1,"op":"settings.set","args":{"key":"requireMfa","value":true}}
+{"ok":false,"error":{"code":"last_superuser","message":"the last superuser cannot be disabled"}}
+```
+
+| Op | Args | Result |
+|---|---|---|
+| `ping` | | `{version, protocol, pid}` |
+| `user.create` | `{id?, email, name?, username?, role, superuser?}` and one of `password`, `passwordHash`, `invite: true` | `{user, created, invite?}` |
+| `user.set_password` | `{user, password}` | `{sessionsEnded}` |
+| `user.set_role` | `{user, role}` | `{user}` |
+| `user.set_superuser` | `{user, on}` | `{user}` |
+| `user.disable`, `user.enable` | `{user}` | `{user, sessionsEnded}` |
+| `user.delete` | `{user}` | `{}` |
+| `user.reset_mfa` | `{user}` | `{sessionsEnded}` |
+| `user.end_sessions` | `{user}` | `{sessionsEnded}` |
+| `session.token` | `{user, refresh?}` | `{accessToken, expiresAt, refreshToken?}` |
+| `key.rotate` | | `{kid}` |
+| `provider.set` | `{id, kind, name?, issuer?, clientId, clientSecret?, apple?, scopes?, enabled?}` | The provider, with no secret |
+| `provider.remove` | `{id}` | `{}` |
+| `provider.list` | | `{providers}` |
+| `settings.get` | | `{requireMfa}` |
+| `settings.set` | `{key, value}` | `{key, value}` |
+| `events.list` | `{user?, event?, since?, limit?}` | `{events}` |
+
+- `user` is an id or an email. The checks of the routes apply, except the check of the actor: the password rules, the name rules, `conflict`, `invalid_role`, and the last-superuser guard.
+- **Errors.** The socket's own codes: `invalid_request` (not one line of JSON, a missing field), `unsupported_version` (`v` is not 1), `unknown_op`, `too_large`, `timeout`, `forbidden` (the uid of the peer). An op answers the codes of section 11.3 that fit it (`not_found`, `conflict`, `weak_password`, `invalid_email`, `invalid_username`, `invalid_role`, `last_superuser`, `busy`, `provider_error`, `storage`). The CLI has one more, which it makes itself: `server_unreachable`.
+- A request can hold a password or a client secret. The server never logs a request line. The audit event holds the op and no secret.
+- `rotate-master-key` and `reset-secrets` are not ops: they need a stopped server (section 10).
+
+### 26.3 The commands
+
+Each command takes `--data <dir>` and `--json`, and never prompts. A secret comes from stdin or a file, never from an argument. The exit code is 0 for success and 1 for an error; with `--json` the error is the JSON of the socket. "Both" means: through the socket when a server runs, else directly (26.1).
 
 | Command | Does | Mode |
 |---|---|---|
-| `ferrobase auth create-user --email <a> --role <r> [--id <ulid>] [--name <n>] [--username <u>] [--superuser] (--password-stdin \| --password-hash-stdin \| --invite)` | Makes a user. `--password-hash-stdin` takes an Argon2id PHC text. `--invite` prints an invite token and link. It is idempotent: a user with this email and the same values is success; other values are an error with no change (N7) | Offline |
-| `ferrobase auth set-password --user <id or email> --password-stdin` | Sets the password and ends the user's sessions | Offline |
-| `ferrobase auth set-role --user <u> --role <r>`; `set-superuser --user <u> (--on \| --off)`; `disable --user <u>`; `enable --user <u>`; `delete-user --user <u>` | The user operations of R43 and R44, with the actor `cli` | Offline |
-| `ferrobase auth reset-mfa --user <u>` | Deletes the TOTP enrolment and the recovery codes, also of a superuser; ends the sessions | Offline |
-| `ferrobase auth end-sessions --user <u>` | Ends each session of the user | Offline |
-| `ferrobase auth token --user <id or email> [--refresh]` | Makes a session with the method `cli` and prints an access token (and a refresh token with `--refresh`), for tests and scripts. It writes the event `token.cli` | Works beside a server |
-| `ferrobase auth rotate-key` | Section 10 | Works beside a server |
-| `ferrobase auth rotate-master-key [--to-env]` | Section 10 | Offline |
-| `ferrobase auth reset-secrets --yes` | Section 10 | Offline |
-| `ferrobase auth provider set <id> --kind <oidc\|github> [--issuer <url>] --client-id <id> --client-secret-stdin [--name <n>] [--scopes <s>]`; `provider remove <id>`; `provider list` | The provider rows of R51 to R53 | Works beside a server (the server reads providers for each flow) |
-| `ferrobase auth events [--user <u>] [--event <e>] [--since <time>] [--limit <n>]` | Reads `_auth_events` | Works beside a server |
-| `ferrobase serve` | New: `--public-url`, `--trusted-proxy`. Removed: `--insecure-dev-auth`, `--dev-user` | |
+| `ferrobase auth create-user --email <a> --role <r> [--id <ulid>] [--name <n>] [--username <u>] [--superuser] (--password-stdin \| --password-hash-stdin \| --invite)` | Makes a user. `--password-hash-stdin` takes an Argon2id PHC text. `--invite` prints an invite token and link. It is idempotent: a user with this email and the same values is success; other values are an error with no change (N7) | Both |
+| `ferrobase auth set-password --user <id or email> --password-stdin` | Sets the password and ends the user's sessions | Both |
+| `ferrobase auth set-role --user <u> --role <r>`; `set-superuser --user <u> (--on \| --off)`; `disable --user <u>`; `enable --user <u>`; `delete-user --user <u>` | The user operations of R43 and R44, with the actor `cli` | Both |
+| `ferrobase auth reset-mfa --user <u>` | Deletes the TOTP enrolment and the recovery codes, also of a superuser; ends the sessions | Both |
+| `ferrobase auth end-sessions --user <u>` | Ends each session of the user | Both |
+| `ferrobase auth token --user <id or email> [--refresh]` | Makes a session with the method `cli` and prints an access token (and a refresh token with `--refresh`), for tests and scripts. It writes the event `token.cli` | Both |
+| `ferrobase auth rotate-key` | Section 10 | Both |
+| `ferrobase auth rotate-master-key [--to-env]` | Section 10 | Stopped server only |
+| `ferrobase auth reset-secrets --yes` | Section 10 | Stopped server only |
+| `ferrobase auth provider set <id> --kind <oidc\|github> [--issuer <url>] --client-id <id> (--client-secret-stdin \| --client-secret-file <path>) [--name <n>] [--scopes <s>]`; `provider remove <id>`; `provider list` | The provider rows of R51 to R53 | Both |
+| `ferrobase auth settings get`; `settings set <key> <value>` | The org settings of section 24.2 | Both |
+| `ferrobase auth events [--user <u>] [--event <e>] [--since <time>] [--limit <n>]` | Reads `_auth_events` | Both |
+| `ferrobase serve` | New: `--public-url`, `--trusted-proxy`, `--env-file`, `--set`. Removed: `--insecure-dev-auth`, `--dev-user` | |
 
-The offline commands make their `users` changes with the system write, so `_seq` and the tombstones are correct for the next start.
+On the direct path, the commands make their `users` changes with the system write, so `_seq` and the tombstones are correct for the next start.
 
 ## 27. Crates
 
@@ -962,6 +1039,7 @@ One test for each row of the table in section 29a. Each test holds an open, subs
 | The window is ±1 step | `totp_window`: with a test clock, the codes of steps −1, 0 and +1 pass, and −2 and +2 fail; the RFC 6238 test vectors pass | The window is wider |
 | 5 wrong codes end the step | `pending_tries`: the 5th wrong code ends the step; the correct code then fails | A code can be guessed without a limit |
 | A recovery code works one time | `recovery_one_use`: a second use fails; the event and the notice exist; R28 ends the old set | A code is not marked |
+| A recovery code is stored with a password hash, and a check hashes one code | `recovery_storage`: each `hash` is an Argon2id PHC text with its own salt; the database file holds no code text. `recovery_hashes_one_code`: the counter of the hash function reads 1 for a correct code, a wrong code, an index with no row and a used code; the answers for the last three are byte-equal | A check costs 10 hashes, or the answer shows which index exists |
 | The policy cannot be removed | `require_mfa`: with the setting on, a user with no enrolment gets `mfa_enrol`; R27 is `mfa_required`; R46 on a superuser is `forbidden` | The org rule has a hole |
 | Step-up is checked | `step_up_each_route`: each `step` route, with a proof of 11 minutes, is `reauth_required`; a refresh does not renew the proof; R8 with the password and no TOTP code, for a user with TOTP, fails | A sensitive route works with an old proof |
 
@@ -994,8 +1072,9 @@ One test for each row of the table in section 29a. Each test holds an open, subs
 |---|---|---|
 | No client writes `users` | `users_not_writable`: a `write` to `users` (each field, `superuser` and `role` first) is `rule_denied` for a member, a manager and a superuser | A rule opens the table |
 | Private fields are private | `users_field_rules`: a member's snapshot of another user has `id` and `name` only; a manager's has all; a filter on `email` by a member matches as null | A field read rule is wrong |
-| A manager stays below the own role | `manager_order`: with TinyCld's settings, an admin cannot change, disable, delete, reset or invite an owner, cannot give `owner`, and cannot set `superuser`; nobody changes the own role | Privilege can rise |
-| The last superuser stays | `last_superuser` | The org can lock itself out |
+| A manager acts strictly below the own role | `manager_strictly_below`: with TinyCld's settings, for each pair of roles and each of R40 to R47: an admin can act on a member and a guest, and gets `forbidden` for an admin and an owner; an owner can act on an admin, and gets `forbidden` for an owner; no manager gives the own role or a higher one; no manager sets `superuser` or acts on a superuser; nobody changes the own role | Privilege can rise, or move sideways |
+| A superuser can do each operation | `superuser_over_superuser`: with two superusers, one demotes the other (R43 `superuser: false`), disables the other and deletes the other; each works, the sockets of the target close as section 29a says, and each has an event | A superuser cannot remove a bad superuser |
+| The last superuser stays | `last_superuser_guard`: with one enabled superuser, R43 `superuser: false`, R43 `disabled: true`, R44, and the same three through the control socket and through the CLI with no server: each is `last_superuser` and changes nothing. A disabled second superuser does not count. Two requests at once that each remove one of two superusers: exactly one passes | The org can lock itself out |
 | Mail tokens work one time and expire | `mail_token_one_use`, `mail_token_expiry`, `mail_token_replaced` for each kind | A link works two times |
 | A reset keeps MFA and ends sessions | `reset_effects` | A reset is a way around MFA |
 | The setup route closes | `setup_once`: two requests at once make one superuser; then `not_found`; 5 wrong tokens lock for 10 minutes; the token is not in the log output | A second person takes the server |
@@ -1006,6 +1085,23 @@ One test for each row of the table in section 29a. Each test holds an open, subs
 | Key rotation keeps sessions | `rotate_key`: a token of the old key works for its life; new tokens have the new `kid`; a refresh works | A rotation signs users out |
 | Rule values match in SQL and in memory | The differential test of part 1b gets `session.mfa` and `session.kind` | The two evaluators disagree |
 
+### The control socket and the settings sources
+
+| Property | Test | It fails when |
+|---|---|---|
+| A change through the socket goes through the normal path | `control_disable_closes_sockets_and_audits`: a user holds an open, subscribed socket and an access token. `ferrobase auth disable --user` runs beside the server. Then: the socket closes with 4003; an HTTP call with the token is `session_ended`; the change of `users.disabled` reaches another subscriber as a `change` frame of a new commit; `_auth_events` has `user.disabled` with the actor `cli` | The CLI writes the database beside the server |
+| The same for a role and a session | `control_role_change_reconnects` (4004, then a snapshot with the new role); `control_end_sessions`; `control_reset_mfa` | One op forgets the hub |
+| A setting changes live | `control_settings_set`: `auth settings set requireMfa true` beside the server; the next sign-in of a user with no enrolment answers `mfa_enrol`; the event `mfa.required_changed` has the actor `cli` | The server reads the setting only at start |
+| Only the owner of the data directory can call | `control_socket_file`: the file is in the data directory with mode 0600; a start replaces a file of an earlier process; a clean exit removes it. `control_peer_uid`: the check function refuses another uid and accepts the own uid and root | Another local user changes users |
+| A bad request changes nothing | `control_bad_requests`: no JSON, two lines, an unknown op, `v: 2`, a line of 65 KiB, and a request that never ends (with a test clock): each gets its code or a close, and no row changes | The parser trusts its input |
+| With no server, the CLI works directly | `cli_without_server`: `create-user`, `disable` and `settings set` with no server; the rows have `_seq` and tombstones as a system write gives; the events have the actor `cli`; a server that starts then serves the result | Recovery needs a server |
+| The CLI never writes beside a server | `cli_lock_held_no_socket`: a process holds the lock and has no socket; the command exits 1 with `server_unreachable`, and the database file is unchanged | Two writers |
+| No secret in a log | `control_no_secret_in_logs`: `set-password` and `provider set` through the socket; the log has no password and no client secret | A request line is logged |
+| The order of the sources | `settings_precedence`: one key set in each of the five sources; the test removes the sources one at a time from the top and reads the value in force each time | A lower source wins |
+| Env names | `settings_env_names`: the name of each key of the table of section 24.3 is made by the rule; an unknown `FERROBASE_AUTH_*` name stops the start | A typing error is ignored |
+| A secret is never in `package.json` | `secrets_not_in_package_json`: `package.json` with a `secretKey` or a provider `clientSecret`, and `--set` with one: the start fails and names the key | A secret is in the repository and the bundle |
+| `.env` is not served and not bundled | `env_file_rules`: a `.env` inside the app directory or the prebuilt directory stops the start; a mode of 0644 stops the start; `GET /.env` and `GET /x/.env` are 404, not the SPA fallback; a build of an app with a `.env` in its directory has no value of the file in its output; only `FERROBASE_` names are read, and the process env does not change | A secret reaches a browser |
+
 ## 29. Checks of the research's numbers
 
 The research quotes numbers from memory. Each was checked against the source on 2026-12-10.
@@ -1015,7 +1111,7 @@ The research quotes numbers from memory. Each was checked against the source on 
 | 1 | OWASP Password Storage Cheat Sheet | Argon2id at least 19 MiB, 2 iterations, 1 lane; or 46 MiB, 1 iteration | The same: `m=19456, t=2, p=1` and `m=47104, t=1, p=1` (and three sets with less memory) | Correct. No change |
 | 2 | OWASP ASVS 5.0, 6.2.1 and 6.2.9 | At least 8 characters; 15 with no second factor (it gives this to NIST); at least 64 allowed | 8 at least, and 15 "strongly recommended" for each case; 64 at least | Correct. The default of 12 is above the minimum and below the recommendation |
 | 3 | OWASP ASVS 5.0, 6.5.5 and 6.5.4 | A code out of band lives at most 10 minutes | 10 minutes at most; and at least 20 bits (6 digits are sufficient) | Correct. `auth.otp.minutes` cannot go above 10 |
-| 4 | OWASP ASVS 5.0, 6.5.2 | Recovery codes "stored hashed" | A lookup secret with less than 112 bits must be stored with a password hash and a salt. A plain hash is correct only from 112 bits | **Correction.** 50-bit codes with a plain hash would not conform. This spec uses a keyed hash; see question 3 |
+| 4 | OWASP ASVS 5.0, 6.5.2 | Recovery codes "stored hashed" | A lookup secret with less than 112 bits must be stored with a password hash and a salt. A plain hash is correct only from 112 bits | **Correction.** 50-bit codes with a plain hash would not conform. The owner's answer: each code is stored as an Argon2id hash with its own salt, and a clear index digit selects the one row, so a check runs one hash (section 18). This conforms to 6.5.2 |
 | 5 | RFC 6238, sections 5.2 and 6 | "A window of one step before and after" | 5.2 recommends "at most one time step" for the network delay, which is one step back. Section 6 permits a drift limit forward and backward and names no number | **Correction.** ±1 is Ferrobase's choice (D22), not the RFC's number. ASVS 6.5.5 gives a TOTP code a life of 30 s at most; with ±1 a code can pass up to 60 s after its step |
 | 6 | RFC 6238, sections 4.1, 5.1, 5.2 | SHA-1, 30 s, 160 bits, one use | SHA-1 is the default; 30 s is recommended; the key should have the length of the HMAC output (160 bits); a second use "MUST NOT" be accepted | Correct |
 | 7 | RFC 9700, section 2.1.1 | "PKCE for each client" | PKCE is a MUST for a public client and RECOMMENDED for a confidential client; S256 is the only method that does not show the verifier | **Correction.** Ferrobase is a confidential client of each provider and uses PKCE in each flow, so the design does not change |
@@ -1040,9 +1136,9 @@ Two more facts, not numbers of those sources:
 | Password reset (R14) | Each session of the user | 4003 | All end | Stay | MFA stays; no sign-in; a notice mail |
 | Refresh-token reuse | That session | 4003 | | | The event `session.reuse` |
 | The idle or absolute limit | That session | 4003 at the next trim (at most 1 hour late); a refresh is refused at once | | | |
-| User disabled (R43, CLI) | Each session of the user, also impersonation on and by the user | 4003, also the sockets of API tokens | All end | Refused while disabled (the row check); not deleted | A refresh is refused |
-| User deleted (R44, CLI) | All end; the rows stay as ended | 4003 | Deleted | Deleted | The foreign keys of the app decide its rows |
-| Role change (R43, CLI) | Stay | 4004: the client connects again; the new `hello` reads the new role; each subscription takes a snapshot | | Their sockets also get 4004 | |
+| User disabled (R43, the control socket, the CLI) | Each session of the user, also impersonation on and by the user | 4003, also the sockets of API tokens | All end | Refused while disabled (the row check); not deleted | A refresh is refused |
+| User deleted (R44, the control socket, the CLI) | All end; the rows stay as ended | 4003 | Deleted | Deleted | The foreign keys of the app decide its rows |
+| Role change (R43, the control socket, the CLI) | Stay | 4004: the client connects again; the new `hello` reads the new role; each subscription takes a snapshot | | Their sockets also get 4004 | |
 | `superuser` removed | Stay; each impersonation session that the user started ends | 4003 for the impersonation sockets | | `admin` tokens are refused | |
 | MFA reset by a manager (R46) or the CLI | Each session of the user | 4003 | All end | Stay | A notice mail |
 | MFA enabled or disabled by the user (R26, R27) | Stay; `mfa_at` of the acting session changes | 4004 for that session | | | |
@@ -1071,9 +1167,34 @@ An HTTP request with the access token of an ended session is refused at once thr
 - **The inline-script check** of section 11.2 can show that the 5a build needs a change for the CSP.
 - **Each test of 2a and 2b** that sends `userId` changes. The test support gets one helper that makes a user and a token, so the change is mechanical, but it is large.
 - **A new store binary** is necessary for each native app, because the native module set changes.
+- **The control socket** gives each power over users to a process that can open it. The mode 0600, the directory and the uid check are the only guards. A deployment that gives the data directory to a group gives away the server.
+- **The `.env` file** holds secrets in clear. The mode check and the place outside the app directory are the guards. A backup of the data directory holds it, as it holds `secret.key`.
+- **A new set of recovery codes** runs 10 hashes in the queue, and sign-ins wait behind it for about 0.3 s.
 - **Memory.** Two hashes use 38 MiB. The provider stage adds a TLS client. The plan measures the server at rest and under a sign-in burst against the 512 MiB goal.
 
 ## 30. Questions for the owner
+
+### 30.1 The answers of the owner (2026-12-10)
+
+| # | Question | Answer | Where |
+|---|---|---|---|
+| 1 | The order of roles for managers | A manager acts on, and gives, only roles strictly below the own role. A superuser can do each operation, also on another superuser. The last superuser cannot be removed, demoted or disabled | Section 6 |
+| 2 | How long auth events are kept | 1 year (365 days) | Sections 23 and 24 |
+| 3 | Recovery codes and ASVS 6.5.2 | Argon2id for each code, with a short index prefix, so that a check hashes one code | Sections 18 and 29 |
+| 4 | Second-factor state that does not come from TOTP | Accepted: no "does its own MFA" mark for a provider; `session.mfa` of an impersonation session is false | Sections 20.2 and 21 |
+| 5 | Does an invite prove the address? | Accepted: `email_verified` at accept only when the invite was mailed to the user's own address | Section 16.1 |
+| 6 | The place of app settings | A flag, then the process env, then a `.env` file, then `package.json`, then the default. Env names `FERROBASE_<SECTION>_<KEY>`. Secrets only from env, `.env` or a file | Section 24 |
+| 7 | CLI commands while the server runs | The CLI talks to the running server through a control socket in the data directory. With no server it opens the database | Section 26 |
+| 8 | The superuser and the rules | Accepted: on the sync socket a superuser is under the rules; the bypass waits for sub-project 7 | Section 2 |
+
+### 30.2 New questions
+
+1. **A superuser's MFA reset of another superuser.** D23 says that the CLI is the only path to reset the MFA of a superuser. Answer 1 says that a superuser can do each operation on another superuser. This spec keeps D23 for this one operation: R46 refuses a superuser target, and `ferrobase auth reset-mfa` does it (now also while the server runs). Recommendation: keep D23. A stolen superuser session then cannot remove the second factor of the other superusers.
+2. **The master key while the server runs.** `rotate-master-key` and `reset-secrets` need a stopped server. They change no user and no setting, and they are rare. Recommendation: accept for 1c.
+
+### 30.3 The questions of the first draft
+
+This text is the record of what the owner answered. Where an answer of 30.1 differs from a recommendation below, the answer and the sections above are in force.
 
 1. **The order of roles for managers.** D3 says "admin cannot change owner", but a role is free text with no order. This spec adds `auth.roles` (highest first) and the rule "a manager acts only on a user at or below the own role, and gives only a role at or below the own role". With it an admin can change another admin. Recommendation: accept this rule. The other option is "strictly below", where an owner cannot change another owner without a superuser.
 2. **How long are auth events kept?** The round 3 decision (with D8) says "auth audit 1 year". D29, option A, accepted in round 5, says 400 days. This spec uses 400 days as the default of `auth.eventKeepDays`. Recommendation: 400 days, so that a review after one year still finds the whole year.
@@ -1090,13 +1211,13 @@ Each stage ends with a server that builds, passes its tests and has no half-open
 
 | # | Stage | Contents |
 |---|---|---|
-| 1 | Base | The crate `ferrobase-auth`. The master key, the sub-keys, encryption at rest, signing keys, `rotate-key`. The system write. The migrations for the `users` columns and the private tables; `defineCore`. `--public-url`, `--trusted-proxy`, the client address. The router of `/api/auth` with the error form, the CSRF checks and class G. The CSP headers, with the inline-script check. `_settings` and the app settings reader |
-| 2 | Passwords and sessions | Argon2id with the queue and the rules. Sign-in names. Sessions, the access token, the refresh token with rotation, grace and reuse. R1 to R11; step-up with the password (R8, section 19.3). Classes A and T. The audit table and its events. The trim task. `auth create-user`, `set-password`, `token` and the other offline user commands |
+| 1 | Base | The crate `ferrobase-auth`. The master key, the sub-keys, encryption at rest, signing keys, `rotate-key`. The system write. The migrations for the `users` columns and the private tables; `defineCore`. `--public-url`, `--trusted-proxy`, the client address. The router of `/api/auth` with the error form, the CSRF checks and class G. The CSP headers, with the inline-script check. The settings reader with its five sources, the `.env` rules, and `_settings` |
+| 2 | Passwords and sessions | Argon2id with the queue and the rules. Sign-in names. Sessions, the access token, the refresh token with rotation, grace and reuse. R1 to R11; step-up with the password (R8, section 19.3). Classes A and T. The audit table and its events. The trim task. The control socket, and the CLI commands for users, sessions and events on both paths (section 26) |
 | 3 | The protocol | The next protocol version: `hello.token`, `ready.user` and `ready.auth`, the `token` frame, the close codes 4002 to 4004. The `Authenticator` trait. The hub's index and its three functions, the reaction to `users` commits, the ended-session set. `--insecure-dev-auth` and `--dev-user` are removed. Each Rust test and each script moves to tokens |
 | 4 | The client | `@ferrobase/client/auth`: the token source, the state, refresh, `auth.fetch`, the web path and the native path with `expo-secure-store`. The example app's sign-in page. The client tests and the browser tests move to tokens. The revocation tests |
 | 5 | Managers, invites, setup | Section 6 with `auth.roles`. R39 to R44 and R47. Invites (R19, R20). First-run setup (R21) and the setup token. `create-user --superuser` and `--invite` |
 | 6 | Mail flows | The `Mailer` and the capture mailer. URL templates. Reset, verification and email change (R12 to R18, R45). Class M. The notices |
-| 7 | TOTP and the MFA policy | TOTP, recovery codes, the pending step, R24 to R28. `requireMfa`, R49 and R50. Step-up with the second factor. R46 and `reset-mfa` |
+| 7 | TOTP and the MFA policy | TOTP, recovery codes, the pending step, R24 to R28. `requireMfa`, R49 and R50, `auth settings`. Step-up with the second factor. R46 and `reset-mfa` |
 | 8 | Email OTP | R22 and R23, and OTP as a proof in R8 |
 | 9 | API tokens | The table, the prefix setting, R29 to R32, the scopes on the socket and on the routes |
 | 10 | Rule values and impersonation | `session.mfa` and `session.kind` (`formatVersion` 5, the fingerprint, the differential tests). Impersonation (R33), its limits and its records |
