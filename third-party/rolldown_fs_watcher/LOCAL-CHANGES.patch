@@ -1,0 +1,35 @@
+diff -ruN a/src/event.rs b/src/event.rs
+--- a/src/event.rs	2026-12-10 08:25:16
++++ b/src/event.rs	2026-12-10 08:25:16
+@@ -17,4 +17,12 @@
+ pub trait FsEventHandler: Send + 'static {
+   /// Never called with an empty batch.
+   fn handle_events(&mut self, events: Vec<FsEvent>);
++
++  /// ferrobase patch (lost events): the backend lost events below `paths` (FSEvents `MustScanSubDirs` with
++  /// `UserDropped` or `KernelDropped` in a burst, an inotify queue overflow). No event names the files that changed
++  /// there, so the handler must compare them with what it knows. Upstream drops this event (`event_map.rs`, the last
++  /// arm of `map_notify_event`). The default does nothing, as upstream.
++  fn handle_rescan(&mut self, paths: Vec<PathBuf>) {
++    let _ = paths;
++  }
+ }
+diff -ruN a/src/notify/mod.rs b/src/notify/mod.rs
+--- a/src/notify/mod.rs	2026-12-10 08:25:16
++++ b/src/notify/mod.rs	2026-12-10 08:25:16
+@@ -103,6 +103,15 @@
+   fn deliver(&mut self, notify_events: impl IntoIterator<Item = Event>) {
+     let mut events = Vec::new();
+     for notify_event in notify_events {
++      // ferrobase patch (lost events): a rescan goes to the handler as one call, in order with the events around
++      // it; `map_notify_event` would drop it (its last arm).
++      if notify_event.need_rescan() {
++        if !events.is_empty() {
++          self.handler.handle_events(std::mem::take(&mut events));
++        }
++        self.handler.handle_rescan(notify_event.paths);
++        continue;
++      }
+       event_map::map_notify_event(notify_event, self.filter.as_deref(), &mut events);
+     }
+     if !events.is_empty() {

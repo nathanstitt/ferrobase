@@ -3650,8 +3650,6 @@ dependencies = [
 [[package]]
 name = "rolldown_fs_watcher"
 version = "1.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2a0ef49b11aecdb51916f85b9de3c661a5db86b60326a04c02ddb49a4f3fdc1f"
 dependencies = [
  "globstar",
  "rolldown-notify",

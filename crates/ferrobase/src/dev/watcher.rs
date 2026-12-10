@@ -2,10 +2,11 @@
 //! fact U10) on the app directory and on each linked package directory, with its debounce. Each batch of the library
 //! is one batch of the source; the session merges the batches that wait (Task 15).
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
+    time::SystemTime,
 };
 
 use anyhow::{Context, anyhow, bail};
@@ -72,7 +73,7 @@ impl WatcherSource {
         }
 
         let (sender, batches) = unbounded_channel();
-        let handler = Handler { roots: watched.clone(), sender, tagged: HashMap::new(), files: found.files };
+        let handler = Handler::with_found(watched.clone(), ignored, sender, found.files);
         let config = FsWatcherConfig {
             enabled: true,
             use_debounce: true,
@@ -105,19 +106,63 @@ impl ChangeSource for WatcherSource {
     }
 }
 
+/// What the handler keeps of a file to see a change that no event named (a rescan): its size and its time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+/// The stamp of `path` now; `None` when it cannot be read (it is then compared as such).
+fn stamp(path: &Path) -> Option<Stamp> {
+    std::fs::metadata(path).ok().map(|meta| Stamp { len: meta.len(), modified: meta.modified().ok() })
+}
+
 /// Gives the events of the watcher to the source, with no change below a directory that holds a `CACHEDIR.TAG`.
 struct Handler {
     /// The watched roots, canonical.
     roots: Vec<PathBuf>,
+    /// The directories below the roots that are not watched (`WatchRoots::ignored`), for a rescan.
+    ignored: Vec<PathBuf>,
     sender: UnboundedSender<Vec<FileChange>>,
     /// For each directory that an event was below: whether it holds a `CACHEDIR.TAG`.
     tagged: HashMap<PathBuf, bool>,
-    /// The watched files that exist, as the walk at the start and the events since give them. Ordered, so that the
-    /// files below a directory are one range.
-    files: BTreeSet<PathBuf>,
+    /// The watched files that exist, as the walk at the start and the events since give them, each with its stamp.
+    /// Ordered, so that the files below a directory are one range.
+    files: BTreeMap<PathBuf, Option<Stamp>>,
 }
 
 impl FsEventHandler for Handler {
+    /// The backend lost events (FSEvents in a burst; the patch of `rolldown_fs_watcher`): no event names what changed.
+    /// The roots are walked again and compared with the known files: a new file is a `Create`, a file that is gone a
+    /// `Delete`, a file whose size or time changed an `Update`. One batch, sorted by path.
+    fn handle_rescan(&mut self, _paths: Vec<PathBuf>) {
+        let found = walk(&self.roots, &self.ignored);
+        let now = stamped(found.files);
+        let mut batch: Vec<FileChange> = Vec::new();
+        for (path, now_stamp) in &now {
+            match self.files.get(path) {
+                None => batch.push(FileChange { path: path.clone(), kind: ChangeKind::Create }),
+                Some(known) if known != now_stamp => batch.push(FileChange { path: path.clone(), kind: ChangeKind::Update }),
+                Some(_) => {}
+            }
+        }
+        batch.extend(
+            self.files
+                .keys()
+                .filter(|path| !now.contains_key(*path))
+                .map(|path| FileChange { path: path.clone(), kind: ChangeKind::Delete }),
+        );
+        batch.sort_by(|a, b| a.path.cmp(&b.path));
+        self.files = now;
+        // The answers about tags are made again from the disk.
+        self.tagged.clear();
+        if !batch.is_empty() {
+            // The send fails only when the source was dropped: then no one waits for the batch.
+            let _ = self.sender.send(batch);
+        }
+    }
+
     fn handle_events(&mut self, events: Vec<FsEvent>) {
         // A tag that comes or goes changes the answer for its directory. The patterns of the watcher hold only the
         // tagged directories of the start; a later tag is found here.
@@ -141,7 +186,24 @@ impl FsEventHandler for Handler {
     }
 }
 
+/// Each of `files` with its stamp now.
+fn stamped(files: BTreeSet<PathBuf>) -> BTreeMap<PathBuf, Option<Stamp>> {
+    files.into_iter().map(|file| (stamp(&file), file)).map(|(now, file)| (file, now)).collect()
+}
+
 impl Handler {
+    /// A handler for `roots` (canonical) without `ignored`, which knows the files that a walk finds now.
+    #[cfg(test)]
+    fn new(roots: Vec<PathBuf>, ignored: Vec<PathBuf>, sender: UnboundedSender<Vec<FileChange>>) -> Self {
+        let found = walk(&roots, &ignored);
+        Self::with_found(roots, ignored, sender, found.files)
+    }
+
+    /// A handler that knows `files` (the walk at the start).
+    fn with_found(roots: Vec<PathBuf>, ignored: Vec<PathBuf>, sender: UnboundedSender<Vec<FileChange>>, files: BTreeSet<PathBuf>) -> Self {
+        Self { roots, ignored, sender, tagged: HashMap::new(), files: stamped(files) }
+    }
+
     /// Whether a directory between `path` and its root (the root not included) holds a `CACHEDIR.TAG`.
     fn is_below_a_tag(&mut self, path: &Path) -> bool {
         let Some(root) = self.roots.iter().filter(|root| path.starts_with(root)).max_by_key(|root| root.as_os_str().len()) else {
@@ -165,20 +227,28 @@ impl Handler {
     /// a new route file, not for a saved one.
     fn kind(&mut self, event: &FsEvent) -> ChangeKind {
         match event.kind {
-            WatcherChangeKind::Create if self.files.contains(&event.path) => ChangeKind::Update,
+            WatcherChangeKind::Create if self.files.contains_key(&event.path) => {
+                self.files.insert(event.path.clone(), stamp(&event.path));
+                ChangeKind::Update
+            }
             WatcherChangeKind::Create => {
-                self.files.insert(event.path.clone());
+                self.files.insert(event.path.clone(), stamp(&event.path));
                 ChangeKind::Create
             }
             WatcherChangeKind::Update => {
-                self.files.insert(event.path.clone());
+                self.files.insert(event.path.clone(), stamp(&event.path));
                 ChangeKind::Update
             }
             WatcherChangeKind::Delete => {
                 // A directory that goes (a delete or a rename) gives one `Delete` of the directory only, on both
                 // systems: every file below it goes with it, so that a new file at one of their paths is a `Create`.
-                let below: Vec<PathBuf> =
-                    self.files.range(event.path.clone()..).take_while(|file| file.starts_with(&event.path)).cloned().collect();
+                let below: Vec<PathBuf> = self
+                    .files
+                    .range(event.path.clone()..)
+                    .map(|(file, _)| file)
+                    .take_while(|file| file.starts_with(&event.path))
+                    .cloned()
+                    .collect();
                 for file in below {
                     self.files.remove(&file);
                 }
@@ -258,5 +328,47 @@ mod tests {
     #[test]
     fn a_glob_literal_escapes_the_glob_syntax() {
         assert_eq!(glob_literal(Path::new("/a/[b]/c*{d}!")), "/a/\\[b\\]/c\\*\\{d\\}\\!");
+    }
+
+    /// The rescan path (the patch of `rolldown_fs_watcher`): the backend lost events (FSEvents in a burst) and says so
+    /// with one rescan. The handler walks the roots and gives each difference with the files that it knows: a new file
+    /// is a `Create`, a file that is gone a `Delete`, a file whose size or time changed an `Update`. Nothing below
+    /// `node_modules`, an ignored directory or a tagged directory. A second rescan with no change gives no batch.
+    #[test]
+    fn a_rescan_gives_each_difference_with_the_known_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |relative: &str, text: &str| {
+            let path = root.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let a = write("a.ts", "1");
+        let b = write("lib/b.ts", "1");
+        write("cache/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55");
+        write("data/d.db", "1");
+        let (sender, mut batches) = unbounded_channel();
+        let mut handler = Handler::new(vec![root.clone()], vec![root.join("data")], sender);
+        // Changes that no event named.
+        write("a.ts", "a longer text");
+        std::fs::remove_file(&b).unwrap();
+        let c = write("new/c.ts", "1");
+        write("node_modules/m/index.js", "1");
+        write("cache/x", "1");
+        write("data/e.db", "1");
+        handler.handle_rescan(vec![root.clone()]);
+        let mut batch = batches.try_recv().expect("a rescan with differences gives one batch");
+        batch.sort_by(|x, y| x.path.cmp(&y.path));
+        assert_eq!(
+            batch,
+            vec![
+                FileChange { path: a, kind: ChangeKind::Update },
+                FileChange { path: b, kind: ChangeKind::Delete },
+                FileChange { path: c, kind: ChangeKind::Create },
+            ]
+        );
+        handler.handle_rescan(vec![root]);
+        assert!(batches.try_recv().is_err(), "no change since the last rescan: no batch");
     }
 }

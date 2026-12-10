@@ -11,6 +11,10 @@ exclude = ["spike", "vendor", "third-party"]
 # Remove the entry, and the copy, when a release of `rolldown_fs_watcher` uses a `rolldown-notify` with the fix.
 [patch.crates-io]
 rolldown-notify = { path = "third-party/rolldown-notify" }
+# A rescan (events that the backend lost) goes to the handler of `ferrobase dev`'s watcher, which compares the files
+# with what it knows (third-party/rolldown_fs_watcher/PATCHED.md). Remove it, and the copy, when a release of
+# `rolldown_fs_watcher` gives a rescan to its handler.
+rolldown_fs_watcher = { path = "third-party/rolldown_fs_watcher" }
 
 [workspace.package]
 version = "0.0.1"

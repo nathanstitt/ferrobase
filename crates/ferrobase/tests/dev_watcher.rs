@@ -3,6 +3,7 @@
 //! a batch that names the file; a write under `node_modules`, under a tagged directory or under an ignored directory
 //! gives no change. Each test waits for the batch that names a file (an event), never for a time. The watcher is a real
 //! file-system watcher: these tests run on Linux (inotify) and macOS (FSEvents).
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use ferrobase::dev::change::{ChangeKind, ChangeSource, FileChange};
@@ -131,16 +132,18 @@ async fn a_file_in_a_new_directory_names_the_file() {
     assert!(has(&changes, &x, ChangeKind::Create), "{changes:#?}");
 }
 
-/// The race of `rolldown-notify` 11.0.1 on Linux (the patch in `vendor/rolldown-notify`): the inotify thread gives
-/// the event of a new directory to the handler and adds the watch of the directory only after it read every event
-/// that waits. The handler walks the new directory when it maps the event; a file written after that walk and before
-/// the watch gave no event at all. Many new directories, made by several threads at once, make the window wide: the
-/// inotify thread reads their events for as long as they come, and adds no watch until then. Then each thread writes
-/// one file in each of its directories. Then a last file in the root: the watcher gives events in time order, so
-/// when it is named, each file written before it was named or was missed.
+/// A burst of new directories and files, which two defects of the libraries lost (the patches in `third-party/`):
+/// - Linux: the race of `rolldown-notify` 11.0.1: the inotify thread gives the event of a new directory to the handler
+///   and adds the watch of the directory only after it read every event that waits. The handler walks the new
+///   directory when it maps the event; a file written after that walk and before the watch gave no event at all.
+/// - macOS: FSEvents drops events in such a burst and says so with one "rescan" event, which `rolldown_fs_watcher`
+///   1.3.2 dropped. The rescan comes some 200 to 500 ms after the burst, later than the events of files written after
+///   the burst, so the test waits for each file, not for a last file.
 ///
-/// Without the patch, one round of 4000 files missed files in 3 of 10 runs on Linux (10 to 177 files), so the test
-/// runs `ROUNDS` rounds and counts the files that each missed.
+/// Many new directories, made by several threads at once, make the window wide. Then each thread writes one file in
+/// each of its directories. Each file must be named; the wait ends at the hang guard, and the files that no change
+/// named are then the missed ones. Without the inotify patch, one round of 4000 files missed files in 3 of 10 runs
+/// on Linux (10 to 177 files), so the test runs `ROUNDS` rounds.
 #[tokio::test]
 async fn a_file_in_each_of_many_new_directories_is_named() {
     const ROUNDS: usize = 8;
@@ -176,9 +179,20 @@ async fn missed_files_of_new_directories() -> Vec<PathBuf> {
         std::fs::write(&path, "export const x = 1\n").unwrap();
         path
     });
-    let last = dir.write("last.txt", "end");
-    let changes = batch_with(&mut source, &last).await;
-    files.into_iter().filter(|file| !changes.iter().any(|change| change.path == *file)).collect()
+    let mut waiting: BTreeSet<PathBuf> = files.into_iter().collect();
+    // Each change names a file; the round ends when each file was named. A file that is never named is a hang, which
+    // the guard ends: the files that wait then are the missed ones.
+    let _ = tokio::time::timeout(HANG_GUARD, async {
+        while !waiting.is_empty() {
+            for batch in source.next().await.expect("the watcher ended") {
+                for change in batch {
+                    waiting.remove(&change.path);
+                }
+            }
+        }
+    })
+    .await;
+    waiting.into_iter().collect()
 }
 
 #[tokio::test]
