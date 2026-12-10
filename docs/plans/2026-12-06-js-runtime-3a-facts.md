@@ -855,3 +855,33 @@ What the numbers say for the defaults (the owner decides):
   its heap.
 - **The limit.** A real app bundle is not measured: plan 2, Task 8 runs the example again with the example app's
   server code and adds its numbers here.
+
+### 14.1 The cost of a call through the pool (Task 12C fix round 1, 2026-12-10)
+
+The numbers above are the engine alone (`begin` to `Ended` on a `RuntimeThread`). The review of Task 12C measured a
+call through the pool (`Pool::place` and `Place::run`) on an idle runtime at 124 µs median against 66 µs for the
+engine alone (Linux, the example's `ok` job): each call had a bridge OS thread that moved the std events of the
+engine to the tokio channel of `Place::run`, and with 4 shared threads of 128 places, 512 waiting calls made 522 OS
+threads. The fix round removed the bridge (the engine sends to the tokio channel itself, `EventSink::Tokio`). With 512
+calls that wait, the OS threads of the process are now the count before them (`tests/shared_threads.rs`: 11 and 11
+on Linux and on macOS; 11 and 523 on macOS before the fix).
+
+`call_load` now also measures `place_*`: the time from `Pool::place` to the result of `Place::run`, one call after
+the other on a current-thread tokio runtime, with a pool of one write runtime and one shared thread of one place. Linux
+only (brokkr, as above), release build, 20 runs for each bundle, 10,000 calls each; the median of the 20 runs with the
+lowest and the highest. The load average of the last minute at the start of the runs: median 30 (from 16 to 127) for
+the example bundle, 36 (from 9 to 140) for the npm bundle, 24 (from 9 to 185) for the made module: other work ran on
+the machine, mostly the 99th percentiles are noisy. The engine columns of the same runs are beside them.
+
+| Number, µs | Example, engine | Example, pool | Npm, engine | Npm, pool | Made, engine | Made, pool |
+|---|---|---|---|---|---|---|
+| A call with a new runtime, median | 1,960 (1,949–1,985) | 1,973 (1,960–2,008) | 2,167 (2,138–2,189) | 2,186 (2,162–2,222) | 18,149 (17,884–18,600) | 18,191 (17,820–18,970) |
+| A call with a new runtime, 99th percentile | 3,216 (2,393–5,748) | 3,229 (2,517–5,519) | 3,550 (2,214–4,721) | 3,632 (2,258–4,517) | 24,660 (22,139–27,764) | 23,759 (20,848–31,369) |
+| A call on the idle runtime, median | 68 (55–73) | 78 (67–88) | 67 (55–74) | 75 (65–86) | 135 (124–143) | 148 (132–162) |
+| A call on the idle runtime, 99th percentile | 104 (74–130) | 116 (91–227) | 121 (83–195) | 131 (83–473) | 209 (141–524) | 264 (172–397) |
+
+The engine numbers agree with the table of section 14 (1,964 / 66 µs there for the example bundle, 1,960 / 68 µs
+here; the made module 18,112 / 139 µs there, 18,149 / 135 µs here). The pool adds 8 to 13 µs to the median of a call on the
+idle runtime (78 against 68 µs for the example bundle; the review's 124 µs with the bridge) and 13 to 42 µs to the
+median of a call with a new runtime (inside the spread of the runs). The memory numbers of the same runs equal those of section 14
+within 1 %.

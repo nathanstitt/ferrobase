@@ -195,7 +195,7 @@ struct TestRequests {
     opened: HashSet<String>,
     /// The requests `wait:<name>` that wait for their gate: the name, the thread, the call and the request.
     pending: Vec<(String, Arc<SharedThread>, u64, u64)>,
-    /// True when the test steps the wait of a restart helper between two loads (`Pacer::Manual`).
+    /// True when the test steps the wait of a restart helper between two loads (`Pool::pace_restarts_for_tests`).
     paced: bool,
     /// The steps that the test gave and that no helper took yet.
     steps: usize,
