@@ -755,8 +755,9 @@ fn root_build_files_of_a_package_are_inputs_of_their_platform() {
         ("CMakeLists.txt", true, true),
         ("flags.cmake", true, true),
         ("schema.json", true, true),
-        ("tsconfig.json", false, false),
-        ("tsconfig.build.json", false, false),
+        // Not on the deny list: when in doubt, a file is an input.
+        ("tsconfig.json", true, true),
+        ("tsconfig.build.json", true, true),
         ("README.md", false, false),
     ] {
         write(&pkg, file, "x\n");
@@ -818,10 +819,9 @@ fn a_hand_edit_in_each_native_directory_changes_its_platforms() {
         ("ios/Extra.m", true, false),
         // react-native-worklets, react-native-reanimated, react-native-gesture-handler.
         ("apple/worklets/Extra.mm", true, false),
-        // react-native.
+        // React Native's own `React/`, `ReactApple/` and `Libraries/`: see
+        // `react_native_directories_are_ios_directories_only_in_react_native`.
         ("React/Base/Extra.mm", true, false),
-        ("ReactApple/Extra.mm", true, false),
-        ("Libraries/Image/Extra.mm", true, false),
         ("android/src/main/Extra.kt", false, true),
         ("ReactAndroid/src/main/Extra.java", false, true),
         ("cpp/extra.cpp", true, true),
@@ -875,6 +875,7 @@ fn a_codegen_directory_that_is_not_in_the_package_is_an_error() {
         // The case of each name must match the disk (macOS would open it).
         ("src/Specs", "src/Specs, which does not exist"),
         ("../outside", "is not a path in the package"),
+        ("src/../../outside", "is not a path in the package"),
         ("/abs", "is not a path in the package"),
         ("", "is not a path in the package"),
     ] {
@@ -885,6 +886,27 @@ fn a_codegen_directory_that_is_not_in_the_package_is_an_error() {
     set_codegen(&app, Some(serde_json::json!({ "jsSrcsDir": 7 })));
     let error = fingerprint(&app, Platform::Android, BYTECODE_VERSION).unwrap_err();
     assert!(error.to_string().contains("codegenConfig.jsSrcsDir"), "{error}");
+}
+
+/// The parts of `jsSrcsDir` are normalized as codegen reads the path: `.` (the package root), `./`, `src/./specs`
+/// and `src//specs` name the specs too.
+#[test]
+fn the_codegen_directory_is_read_with_normalized_parts() {
+    for (dir, spec) in [
+        (".", "NativeRoot.ts"),
+        ("./", "NativeRoot.ts"),
+        ("src/./specs", "src/specs/NativeA.ts"),
+        ("src//specs", "src/specs/NativeA.ts"),
+        ("src/specs", "src/specs/NativeA.ts"),
+        ("src/../src/specs", "src/specs/NativeA.ts"),
+    ] {
+        let work = tempfile::tempdir().unwrap();
+        let app = app(&work.path().join("app"));
+        write(&app.join("node_modules/pkg-a"), "src/specs/NativeA.ts", "export interface Spec {}\n");
+        write(&app.join("node_modules/pkg-a"), "NativeRoot.ts", "export interface Spec {}\n");
+        set_codegen(&app, Some(serde_json::json!({ "name": "A", "type": "modules", "jsSrcsDir": dir })));
+        assert_eq!(hand_edit(&app, spec), (true, true), "{dir:?}: {spec}");
+    }
 }
 
 /// Build files at any depth of a package: CocoaPods loads `scripts/*.rb` (`require_relative` in the podspecs of
@@ -1154,10 +1176,12 @@ fn editor_and_ide_files_are_not_inputs() {
     }
 }
 
-/// A file with a native or build extension is an input wherever it is in a native package (a directory such as
-/// MMKV's `Core/`); a JavaScript file is not (React Native's `Libraries/` holds both).
+/// Every file of a native package is an input wherever it is, unless the deny list names it: JavaScript and
+/// TypeScript sources and their maps (not codegen specs), `package.json`, Markdown and licence text. A file of an
+/// iOS-only or Android-only kind is an input of that platform only; any other file outside a platform directory is
+/// an input of both.
 #[test]
-fn a_native_file_anywhere_in_a_package_is_an_input_and_javascript_is_not() {
+fn every_file_of_a_native_package_is_an_input_unless_the_deny_list_names_it() {
     let work = tempfile::tempdir().unwrap();
     let app = app(&work.path().join("app"));
     for (file, ios, android) in [
@@ -1174,13 +1198,100 @@ fn a_native_file_anywhere_in_a_package_is_an_input_and_javascript_is_not() {
         ("Podfile", true, false),
         ("java/Thing.kt", false, true),
         ("java/Thing.java", false, true),
+        // A file that a build script reads by name (react-native-worklets' `staticFlags.json`).
+        ("src/featureFlags/staticFlags.json", true, true),
+        ("docs/notes.json", true, true),
+        ("docs/notes.properties", true, true),
         ("Libraries/Image/Image.ios.js", false, false),
         ("Libraries/Image/Image.d.ts", false, false),
-        ("docs/notes.json", false, false),
-        ("docs/notes.properties", false, false),
+        ("lib/index.mjs", false, false),
+        ("lib/index.cjs", false, false),
+        ("lib/index.jsx", false, false),
+        ("lib/index.tsx", false, false),
+        ("lib/index.js.map", false, false),
+        ("lib/index.js.flow", false, false),
+        ("lib/module/package.json", false, false),
         ("README.md", false, false),
+        ("docs/guide.markdown", false, false),
+        ("LICENSE", false, false),
+        ("LICENSE.txt", false, false),
+        ("LICENCE.md", false, false),
+        ("COPYING", false, false),
     ] {
         assert_eq!(added(&app, file), (ios, android), "{file}: (iOS changes, Android changes)");
+    }
+}
+
+/// The review of the fingerprint round (probe `probe_files`): native inputs that a list of extensions missed. Each
+/// is an input of the platforms that build it; build output, JavaScript and editor copies are not.
+#[test]
+fn native_inputs_of_each_kind_are_inputs_of_their_platforms() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let mut wrong = vec![];
+    for (file, want) in [
+        ("android/src/main/AndroidManifest.xml", (false, true)),
+        ("android/src/main/res/values/strings.xml", (false, true)),
+        ("android/src/main/res/xml/file_paths.xml", (false, true)),
+        ("android/proguard-rules.pro", (false, true)),
+        ("android/consumer-rules.pro", (false, true)),
+        ("android/libs/x.aar", (false, true)),
+        ("android/libs/x.jar", (false, true)),
+        ("android/src/main/jniLibs/arm64-v8a/libx.so", (false, true)),
+        ("android/src/main/aidl/x/I.aidl", (false, true)),
+        ("ios/PrivacyInfo.xcprivacy", (true, false)),
+        ("ios/Info.plist", (true, false)),
+        ("ios/X.xcframework/ios-arm64/X.framework/X", (true, false)),
+        ("ios/libx.a", (true, false)),
+        ("ios/View.xib", (true, false)),
+        ("ios/module.modulemap", (true, false)),
+        ("ios/Shaders.metal", (true, false)),
+        ("ios/X.xcodeproj/project.pbxproj", (true, false)),
+        ("cpp/x.hh", (true, true)),
+        ("cpp/x.hxx", (true, true)),
+        ("cpp/x.inl", (true, true)),
+        ("cpp/x.ipp", (true, true)),
+        ("cpp/x.cxx", (true, true)),
+        ("cpp/x.S", (true, true)),
+        ("cpp/x.inc", (true, true)),
+        ("cpp/x.CPP", (true, true)),
+        ("Libraries/shared.cpp", (true, true)),
+        ("React/shared.cpp", (true, true)),
+        ("Libraries/Foo.js", (false, false)),
+        ("ReactAndroid/hermes-engine/build/gen/x.cpp", (false, false)),
+        ("android/app/build/generated/x.java", (false, false)),
+        ("ios/DerivedData/x.o", (false, false)),
+        ("DerivedData/x.o", (false, false)),
+        ("ios/A.m.orig", (false, false)),
+        ("ios/A.m.bak", (false, false)),
+        ("ios/A.m.rej", (false, false)),
+        ("android/.idea/x.xml", (false, false)),
+        ("expo-module.config.json", (true, true)),
+    ] {
+        let got = added(&app, file);
+        if got != want {
+            wrong.push(format!("{file}: got {got:?}, want {want:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `Libraries/`, `React/` and `ReactApple/` are iOS directories in React Native itself only: in another package such
+/// a directory holds code of both platforms.
+#[test]
+fn react_native_directories_are_ios_directories_only_in_react_native() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    write(&app.join("node_modules/react-native"), "android/build.gradle", "// gradle\n");
+    let rn = app.join("node_modules/react-native");
+    for file in ["Libraries/Image/Extra.mm", "React/Base/Extra.cpp", "ReactApple/Extra.cpp"] {
+        let before = both(&app);
+        write(&rn, file, "// added\n");
+        let after = both(&app);
+        assert_eq!((after.0.value != before.0.value, after.1.value != before.1.value), (true, false), "{file}");
+    }
+    for file in ["Libraries/Extra.cpp", "React/Extra.cpp", "ReactApple/Extra.cpp"] {
+        assert_eq!(added(&app, file), (true, true), "pkg-a {file}");
     }
 }
 
@@ -1215,9 +1326,104 @@ fn a_symlink_out_of_the_workspace_or_a_loop_is_an_error() {
     assert_eq!(error.code(), "fingerprint", "{error}");
     assert!(error.to_string().contains("outside the workspace"), "{error}");
     std::fs::remove_file(&link).unwrap();
-    std::os::unix::fs::symlink("..", app.join("node_modules/pkg-a/ios/loop")).unwrap();
+    // A loop through directories outside the package: the walk enters `shared/` again by `shared/back`.
+    write(&app, "shared/Extra.mm", "// extra\n");
+    std::os::unix::fs::symlink(app.join("shared"), app.join("shared/back")).unwrap();
+    std::os::unix::fs::symlink(app.join("shared"), app.join("node_modules/pkg-a/ios/shared")).unwrap();
     let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
     assert!(error.to_string().contains("symlink loop"), "{error}");
+}
+
+/// The link probes of the review: a dangling link is an error only where its file would be an input; a link to a
+/// directory of the same package is one input under the link's path (its files are hashed once, under their own
+/// paths), so a loop or a fan of links in a package costs nothing; a link out of the workspace is no error where
+/// no input is read.
+#[test]
+fn symlinks_in_a_package_are_read_once_and_a_dangling_input_is_an_error() {
+    use std::os::unix::fs::symlink;
+    let pkg = |app: &Path| app.join("node_modules/pkg-a");
+    let files = |app: &Path| {
+        let (ios, android) = both(app);
+        let count = |found: &Fingerprint| found.packages.iter().find(|p| p.name == "pkg-a").map(|p| p.native_files);
+        (count(&ios), count(&android), ios.value, android.value)
+    };
+
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let base = files(&app);
+    symlink("nope.m", pkg(&app).join("ios/Gone.m")).unwrap();
+    let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+    assert!(error.to_string().contains("ios/Gone.m") && error.to_string().contains("does not exist"), "{error}");
+    std::fs::remove_file(pkg(&app).join("ios/Gone.m")).unwrap();
+
+    std::fs::create_dir_all(pkg(&app).join("docs")).unwrap();
+    symlink("nope", pkg(&app).join("docs/x.md")).unwrap();
+    write(work.path(), "out/readme.md", "x");
+    symlink(work.path().join("out/readme.md"), pkg(&app).join("docs/y.md")).unwrap();
+    assert_eq!(files(&app), base, "a link that is no input is not read");
+
+    // A link to a directory of the package: one input more (the link), no file twice.
+    symlink("cpp", pkg(&app).join("cpp2")).unwrap();
+    let linked = files(&app);
+    assert_eq!((linked.0, linked.1), (base.0, base.1), "the files of cpp/ are hashed once");
+    assert_ne!((&linked.2, &linked.3), (&base.2, &base.3), "the link is an input");
+    // Links back to the root, between two directories, and a fan that doubles at each level.
+    symlink(".", pkg(&app).join("ios/self")).unwrap();
+    std::fs::create_dir_all(pkg(&app).join("A")).unwrap();
+    std::fs::create_dir_all(pkg(&app).join("B")).unwrap();
+    symlink("../B", pkg(&app).join("A/b")).unwrap();
+    symlink("../A", pkg(&app).join("B/a")).unwrap();
+    write(&pkg(&app), "d0/x.cpp", "x");
+    for i in 1..=24 {
+        std::fs::create_dir_all(pkg(&app).join(format!("d{i}"))).unwrap();
+        symlink(format!("../d{}", i - 1), pkg(&app).join(format!("d{i}/a"))).unwrap();
+        symlink(format!("../d{}", i - 1), pkg(&app).join(format!("d{i}/b"))).unwrap();
+    }
+    let fanned = files(&app);
+    assert_eq!(fanned.0.map(|n| n - 1), base.0, "only d0/x.cpp is a new file: {fanned:?}");
+}
+
+/// A package outside the workspace (the pnpm store of another directory, a `link:` dependency) may have links into
+/// its own tree.
+#[test]
+fn a_package_outside_the_workspace_may_link_inside_itself() {
+    use std::os::unix::fs::symlink;
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    write(&app, "pnpm-workspace.yaml", "packages: []\n");
+    let pkg = app.join("node_modules/pkg-a");
+    let real = work.path().join("store/pkg-a");
+    std::fs::create_dir_all(work.path().join("store")).unwrap();
+    std::fs::rename(&pkg, &real).unwrap();
+    symlink(&real, &pkg).unwrap();
+    let before = both(&app);
+    symlink("A.m", real.join("ios/L.m")).unwrap();
+    let after = both(&app);
+    assert_ne!(after.0.value, before.0.value);
+    // A link out of that package and out of the workspace is still an error.
+    write(work.path(), "elsewhere/Secret.mm", "// secret\n");
+    symlink(work.path().join("elsewhere/Secret.mm"), real.join("ios/Secret.mm")).unwrap();
+    let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+    assert!(error.to_string().contains("outside the workspace"), "{error}");
+}
+
+/// A package deeper than the limit, or with more files than the limit, is an error that says so.
+#[test]
+fn a_package_past_the_depth_or_file_limit_is_an_error() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let deep: String = (0..ferrobase_build::FINGERPRINT_MAX_DEPTH).map(|i| format!("d{i}/")).collect();
+    write(&app.join("node_modules/pkg-a"), &format!("{deep}x.cpp"), "x");
+    let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+    assert!(error.to_string().contains("deeper than"), "{error}");
+    std::fs::remove_dir_all(app.join("node_modules/pkg-a/d0")).unwrap();
+    let many = app.join("node_modules/pkg-a/many");
+    std::fs::create_dir_all(&many).unwrap();
+    for i in 0..=ferrobase_build::FINGERPRINT_MAX_FILES {
+        std::fs::write(many.join(format!("f{i}.cpp")), "").unwrap();
+    }
+    let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+    assert!(error.to_string().contains("more than"), "{error}");
 }
 
 /// The whole `codegenConfig` object of a package is an input of both platforms (codegen reads its name, type and
