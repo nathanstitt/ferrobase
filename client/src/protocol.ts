@@ -11,8 +11,9 @@ import type { Condition } from './wire.ts'
  * `keyed` answer, the `n` of an error that answers a `keys`), puts `expanded` on `delta`, `change` and `keyed`,
  * and removes `cap` and the `path` of `change` (2b spec section 8). Version 5 reads a `where` with three
  * values: a comparison with a field that is null is unknown, and `_is_null` is the only test for null.
+ * Version 6 adds `ready.time`, the server's clock in milliseconds.
  */
-export const PROTOCOL_VERSION = 5
+export const PROTOCOL_VERSION = 6
 
 export type Scalar = string | number | boolean | null
 /** The value of a `json` field: any value that JSON can carry. */
@@ -182,7 +183,17 @@ export interface WireLimits {
 }
 
 export type ServerMessage =
-    | { t: 'ready'; protocol: number; seq: number; schemaVersion: string; session: string; resumed: boolean; limits: WireLimits }
+    | {
+          t: 'ready'
+          protocol: number
+          seq: number
+          schemaVersion: string
+          session: string
+          resumed: boolean
+          /** The server's clock in ms since the Unix epoch, read after `seq`: the queue measures the age of a write key with it. */
+          time: number
+          limits: WireLimits
+      }
     /** The answer to `ping`. */
     | { t: 'pong' }
     /**
@@ -468,6 +479,8 @@ export function parseServerMessage(text: string): ServerMessage | null {
                 typeof json.schemaVersion === 'string' &&
                 typeof json.session === 'string' &&
                 typeof json.resumed === 'boolean' &&
+                typeof json.time === 'number' &&
+                Number.isFinite(json.time) &&
                 limits
                 ? {
                       t: 'ready',
@@ -476,6 +489,7 @@ export function parseServerMessage(text: string): ServerMessage | null {
                       schemaVersion: json.schemaVersion,
                       session: json.session,
                       resumed: json.resumed,
+                      time: json.time,
                       limits,
                   }
                 : null

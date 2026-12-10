@@ -202,11 +202,12 @@ interface Outcome {
     steps: string[]
 }
 
-// Fields that differ between two runs of one history: random keys, the session, the server's settings.
 // One task of the event loop: what the client does with a frame that it got runs before the next one.
 const macrotaskOf = () => new Promise<void>((resolve) => setImmediate(resolve))
 
-const RUN_FIELDS = new Set(['key', 'session', 'resume', 'schemaVersion', 'limits'])
+// Fields that differ between two runs of one history: random keys, the session, the server's settings, and the
+// server's clock (`ready.time`). No row of this schema has a field with one of these names.
+const RUN_FIELDS = new Set(['key', 'session', 'resume', 'schemaVersion', 'limits', 'time'])
 
 /**
  * The frames of a history in a form that two runs of the same seed share: the ids are their names without the run's

@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { compileFilter, type Connection, connect, ferrobaseAggregate, ferrobaseCollection, type RowRefs } from '../src/index.ts'
 import { checkWriteOps, type Expr, FerrobaseError, parseServerMessage, PROTOCOL_VERSION, type WriteOp } from '../src/protocol.ts'
 import { bool, collection, defineSchema, and as ruleAnd, eq as ruleEq, isNull as ruleIsNull, lt as ruleLt, not as ruleNot, or as ruleOr, inList, type RuleExpr, text } from '../src/schema.ts'
-import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
+import { type FakeSocket, fakeSockets, READY_TIME, ready } from './fake-socket.ts'
 import { testId } from './helpers.ts'
 
 function insert(row: Record<string, unknown>): WriteOp[] {
@@ -106,14 +106,14 @@ describe('parseServerMessage', () => {
         ratePerSecond: 50,
         rateBurst: 200,
     }
-    const fullReady = { t: 'ready', protocol: 1, seq: 57, schemaVersion: 'a'.repeat(32), session: 'b'.repeat(32), resumed: true, limits }
+    const fullReady = { t: 'ready', protocol: 1, seq: 57, schemaVersion: 'a'.repeat(32), session: 'b'.repeat(32), resumed: true, time: READY_TIME, limits }
 
     it('reads a ready with every field', () => {
         expect(parseServerMessage(JSON.stringify(fullReady))).toEqual(fullReady)
     })
 
     it('refuses a ready that lacks a field or has a field of the wrong type', () => {
-        for (const key of ['protocol', 'seq', 'schemaVersion', 'session', 'resumed', 'limits']) {
+        for (const key of ['protocol', 'seq', 'schemaVersion', 'session', 'resumed', 'time', 'limits']) {
             const { [key]: _removed, ...without } = fullReady as Record<string, unknown>
             expect(parseServerMessage(JSON.stringify(without)), key).toBeNull()
         }
@@ -188,11 +188,26 @@ describe('parseServerMessage', () => {
     })
 })
 
+describe('ready (protocol 6)', () => {
+    it('a ready with no time is not valid', () => {
+        // JSON.stringify leaves out a key whose value is undefined.
+        expect(parseServerMessage(JSON.stringify({ ...ready(), time: undefined }))).toBeNull()
+    })
+
+    it('a ready with a time that is not a number is not valid', () => {
+        expect(parseServerMessage(JSON.stringify({ ...ready(), time: 'x' }))).toBeNull()
+    })
+
+    it('a ready with a time is valid and keeps it', () => {
+        expect(parseServerMessage(JSON.stringify(ready()))).toMatchObject({ t: 'ready', time: READY_TIME })
+    })
+})
+
 describe('aggregate frames (protocol 2)', () => {
     const group = { key: [testId('alice')], values: { notes: 3, last: 'c', none: null, flag: true } }
 
-    it('speaks protocol 5', () => {
-        expect(PROTOCOL_VERSION).toBe(5)
+    it('speaks protocol 6', () => {
+        expect(PROTOCOL_VERSION).toBe(6)
     })
 
     it('reads an aggSnapshot and an aggChange, with a key of any scalar kind and an empty key', () => {
@@ -361,11 +376,11 @@ describe('the filter of each frame that leaves the client', () => {
 
     const flush = () => vi.advanceTimersByTimeAsync(0)
 
-    it('hello sends protocol 5', async () => {
+    it('hello sends protocol 6', async () => {
         const { socket } = openFake()
         socket(0).fireOpen()
         await flush()
-        expect(socket(0).frames()[0]).toMatchObject({ t: 'hello', protocol: 5 })
+        expect(socket(0).frames()[0]).toMatchObject({ t: 'hello', protocol: 6 })
     })
 
     it('a live query sends its where in the JSON form: _and, _eq and _is_null', async () => {

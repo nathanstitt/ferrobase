@@ -448,6 +448,8 @@ export function connect(options: ConnectOptions): Connection {
     // came from a frame of this socket (2b spec section 12).
     let readySeq = 0
     let socketSeq = 0
+    // The server's clock in the `ready` of the current socket (ms): the write queue judges the age of an entry with it.
+    let readyTime = 0
 
     function newId(prefix: string): string {
         return `${prefix}${nextId++}`
@@ -1219,6 +1221,7 @@ export function connect(options: ConnectOptions): Connection {
                 lastSession = message.session
                 resumed = message.resumed
                 readySeq = message.seq
+                readyTime = message.time
                 socketSeq = message.seq
                 reportRefusal()
                 isReady = true

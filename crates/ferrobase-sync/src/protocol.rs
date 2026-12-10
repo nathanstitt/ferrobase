@@ -8,13 +8,15 @@ use serde::{Deserialize, Serialize};
 /// subscriptions (a `sub` with `keys`, the `keys` message and its `keyed` answer), and a `sub` must have
 /// exactly one of `where` and `keys`. Version 5 reads a filter with three values: a comparison with a
 /// field that is null is unknown, `_is_null` is the only test for null, and a null literal is refused.
-pub const PROTOCOL_VERSION: u32 = 5;
+/// Version 6 adds `ready.time` (part 2c). Part 3a adds the `field` and the `reason` of an error to version 6
+/// and does not change the number: no release speaks 6 yet.
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// The lowest protocol version that this server still serves. A `hello` below it, or above
 /// `PROTOCOL_VERSION`, gets `unsupported_protocol`. Versions 1 and 2 spelled a filter in the old form,
 /// which this server does not read; in version 3 a `sub` could leave out `where`. Version 4 used two
-/// values for null.
-pub const MIN_PROTOCOL_VERSION: u32 = 5;
+/// values for null. A client of version 5 cannot read `ready.time`, which its write queue needs.
+pub const MIN_PROTOCOL_VERSION: u32 = 6;
 
 /// A frame from a client. A key that a message does not have makes the frame fail to parse (`invalid_message`):
 /// a misspelt key must not pass as a missing one.
@@ -558,6 +560,8 @@ pub enum ServerMessage {
         session: String,
         /// True when the `hello`'s `resume` equals `session`.
         resumed: bool,
+        /// The server's clock in milliseconds since the Unix epoch, read after `seq`. A client measures the age of a write key with it.
+        time: i64,
         /// The limits of this server that a client can use.
         limits: WireLimits,
     },
@@ -769,8 +773,8 @@ mod tests {
     #[test]
     fn client_messages_parse_from_the_documented_json() {
         let alice = test_id("alice");
-        let hello: ClientMessage = serde_json::from_str(&format!(r#"{{"t":"hello","protocol":5,"userId":"{alice}"}}"#)).unwrap();
-        assert!(matches!(hello, ClientMessage::Hello { protocol: 5, user_id, .. } if user_id == alice.as_str()));
+        let hello: ClientMessage = serde_json::from_str(&format!(r#"{{"t":"hello","protocol":6,"userId":"{alice}"}}"#)).unwrap();
+        assert!(matches!(hello, ClientMessage::Hello { protocol: 6, user_id, .. } if user_id == alice.as_str()));
         let sub: ClientMessage = serde_json::from_str(r#"{"t":"sub","id":"s1","collection":"notes/notes","where":null}"#).unwrap();
         assert!(matches!(sub, ClientMessage::Sub { r#where: Some(None), keys: None, order_by: None, limit: None, until: None, .. }));
         let ordered: ClientMessage = serde_json::from_str(

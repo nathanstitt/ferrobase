@@ -787,7 +787,7 @@ When the socket closes, the client connects again with a back-off: 250 ms, 500 m
 
 An aggregate is a live count, sum, average, minimum or maximum of one collection. The server computes it in SQL and sends a small collection: one row for each group. Use it for a number that a list cannot give, such as the count of all public notes when the list holds only some of them.
 
-This client and server speak protocol 5 (see "Sync protocol").
+This client and server speak protocol 6 (see "Sync protocol").
 
 ```ts
 import { connect, ferrobaseAggregate } from '@ferrobase/client'
@@ -1031,7 +1031,7 @@ Limits that an app can see:
 
 The client and the server speak JSON frames on one WebSocket at `/ws`. The full protocol is in [spec 2a, section 5](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md#5-wire-protocol). Spec 2a shows `where` in the old form; [spec 2b revised, section 5](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#5-the-format) gives the form of version 3.
 
-The protocol version is 5. Version 3 writes each `where` in the JSON form of "Filters and rules as JSON", and has `expand` in `sub`. Version 4 adds key subscriptions (a `sub` with `keys`, the `keys` message and its `keyed` answer, [spec 2b revised, sections 8 and 9](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#8-wire-protocol-version-4)), and a `sub` has exactly one of `where` and `keys`. In version 4 `expand` is a prefetch: `delta`, `keyed` and `change` can carry `expanded`, the frame `cap` and the field `change.path` are gone, and the client keeps related rows live (see "Related rows"). Version 5 reads each `where` with three values: a comparison with a field that is null is unknown, and `_is_null` is the only test for null (see "Rules and null"). The server refuses a `hello` with protocol 1, 2, 3 or 4: it sends `unsupported_protocol` ("this server speaks protocol 5 to 5; the client sent protocol 4") and closes the socket with 4001. Upgrade the server and the clients together.
+The protocol version is 6. Version 3 writes each `where` in the JSON form of "Filters and rules as JSON", and has `expand` in `sub`. Version 4 adds key subscriptions (a `sub` with `keys`, the `keys` message and its `keyed` answer, [spec 2b revised, sections 8 and 9](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md#8-wire-protocol-version-4)), and a `sub` has exactly one of `where` and `keys`. In version 4 `expand` is a prefetch: `delta`, `keyed` and `change` can carry `expanded`, the frame `cap` and the field `change.path` are gone, and the client keeps related rows live (see "Related rows"). Version 5 reads each `where` with three values: a comparison with a field that is null is unknown, and `_is_null` is the only test for null (see "Rules and null"). Version 6 adds `ready.time`, the server's clock in milliseconds. The server refuses a `hello` with protocol 1 to 5: it sends `unsupported_protocol` ("this server speaks protocol 6 to 6; the client sent protocol 5") and closes the socket with 4001. Upgrade the server and the clients together.
 
 Upgrade notes for a wrapper of a client `Connection`:
 
@@ -1042,7 +1042,7 @@ The compiled schema has `formatVersion` 4. Format 4 reads a rule with three valu
 
 | Client to server | What it does |
 |---|---|
-| `hello` | Starts the connection: `protocol` (4), `userId`, and `resume` (the session of an earlier `ready`) |
+| `hello` | Starts the connection: `protocol` (6), `userId`, and `resume` (the session of an earlier `ready`) |
 | `sub` | Subscribes: `id`, `collection`, `where` (a condition, or `null`) or `keys` (`field` and `values`: the rows whose field is one of the values); for a window `orderBy` and `limit` or `until`; `since` (after a reconnect, or for values that a prefetch brought); `expand`, the paths of the related rows to prefetch |
 | `keys` | Changes the set of a key subscription: `sub`, `n` (larger for each `keys`), `add` and `remove` (values), `since` (for `add`) |
 | `unsub` | Ends a subscription or an aggregate |
@@ -1052,7 +1052,7 @@ The compiled schema has `formatVersion` 4. Format 4 reads a rule with three valu
 
 | Server to client | What it says |
 |---|---|
-| `ready` | `protocol`, `seq`, `schemaVersion`, `session`, `resumed`, `limits` |
+| `ready` | `protocol`, `seq`, `schemaVersion`, `session`, `resumed`, `time` (the server's clock in milliseconds, read after `seq`), `limits` |
 | `snapshot` | The rows of a subscription at `seq`; `until` for a window with an end; for a `sub` with `expand`, `expanded` (the prefetch): for each path, its collection, its rows and (for a back-relation) the parents whose children it does not hold all (`capped`) |
 | `delta` | What changed after `since`: `rows` and `deletes`; `expanded` for a `sub` with `expand` |
 | `keyed` | The answer to a `keys` with `add`: `sub`, `n`, `seq`, the new `values`, their `rows`, `full`, `deletes` when it is a delta, and `expanded` |
