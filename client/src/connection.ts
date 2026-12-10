@@ -192,7 +192,8 @@ export interface Connection {
     /**
      * Subscribes to the rows of a collection that `query` selects; the result ends the subscription. On a connection
      * that is closed for good (`close()`, or a refusal of the server) it fails at once: `onError` gets the error
-     * (`offline` after `close()`), and nothing is sent. The same holds for `aggregate`.
+     * (`offline` after `close()`), and nothing is sent. A subscription that waits for its first answer when the app
+     * calls `close()` or `signOut()` gets `closed`. The same holds for `aggregate` and `subscribeKeys`.
      */
     subscribe(collection: string, query: SubscriptionQuery, handlers: SubscriptionHandlers): () => void
     /**
@@ -2525,9 +2526,10 @@ export function connect(options: ConnectOptions): Connection {
         stopped = true
         stopKeepalive()
         // A subscription or an aggregate that has no answer yet, and every key subscription, can never be answered
-        // now: they end with `offline`, so that their loads do not wait for ever. A subscription or an aggregate
-        // that has its snapshot keeps its rows and gets no error.
-        const offline = new FerrobaseError('offline', 'The connection is closed')
+        // now: they end with `closed` (the app ended them; `offline` is for a call after the close), so that their
+        // loads do not wait for ever. The adapters end such a load with no rows and no error. A subscription or an
+        // aggregate that has its snapshot keeps its rows and gets no error.
+        const ended = new FerrobaseError('closed', 'The connection was closed before the server answered')
         for (const [id, sub] of [...subs]) {
             if (sub.established) {
                 continue
@@ -2539,7 +2541,7 @@ export function connect(options: ConnectOptions): Connection {
             }
             const onError = sub.handlers.onError
             if (onError) {
-                callHandler(() => onError(offline))
+                callHandler(() => onError(ended))
             }
         }
         for (const [id, agg] of [...aggs]) {
@@ -2553,10 +2555,10 @@ export function connect(options: ConnectOptions): Connection {
             }
             const onError = agg.handlers.onError
             if (onError) {
-                callHandler(() => onError(offline))
+                callHandler(() => onError(ended))
             }
         }
-        keys.fail(offline)
+        keys.fail(ended)
         for (const listener of [...closeListeners]) {
             callHandler(listener)
         }

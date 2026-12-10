@@ -1415,6 +1415,12 @@ export function adapterConfig<C extends CollectionHandle>(
                         },
                         onError: (error) => {
                             filing.recovered(subset)
+                            if (!subset.established && error.code === 'closed') {
+                                // The app closed the connection: the load ends with no rows and no error. A rejected
+                                // first load fails its live queries, and TanStack DB logs each one as an error.
+                                end(subset)
+                                return
+                            }
                             if (!subset.established) {
                                 // A refusal of the first `sub`: the load rejects, and there are no rows.
                                 // The rejection comes first, so that `end` cannot resolve the load.

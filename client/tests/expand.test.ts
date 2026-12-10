@@ -17,7 +17,7 @@ import type { Condition } from '../src/wire.ts'
 import { coreSchema } from '../src/schema.ts'
 import { type FakeSocket, fakeSockets, ready } from './fake-socket.ts'
 import schema from './fixtures/expand/schema.ts'
-import { mounted, nameOf, testId, untilChanged, waitFor } from './helpers.ts'
+import { mounted, nameOf, stderrLines, testId, untilChanged, waitFor } from './helpers.ts'
 import { FrameGate } from './frame-gate.ts'
 import { Gate } from './sockets.ts'
 import { startServer, type TestServer } from './server.ts'
@@ -1154,8 +1154,9 @@ describe('expand on a fake socket', () => {
             expect(reported).toEqual([])
         })
 
-        it('close() rejects a plain load that waits for its first snapshot with offline (final review I4); a subscription that has its snapshot gets no error', async () => {
+        it('close() ends a plain load that waits for its first snapshot with no rows and no error (final review I4: it does not wait for ever); a subscription that has its snapshot keeps its rows', async () => {
             const s = setup()
+            const written = stderrLines()
             const answered = createLiveQueryCollection((q) => q.from({ note: s.notes }))
             await liveOf(s, answered, (frame) => ({ t: 'snapshot', sub: frame.id, seq: 3, rows: [note(testId('n1'), testId('a1'))] }))
             const waiting = createLiveQueryCollection((q) => q.from({ author: s.authors }))
@@ -1165,12 +1166,33 @@ describe('expand on a fake socket', () => {
             )
             await nextSub(s, (frame) => frame.collection === AUTHORS)
             s.connection.close()
-            expect(await loaded).toBe('offline')
+            expect(await loaded).toBe('resolved')
+            expect({ status: waiting.status, size: waiting.size }).toEqual({ status: 'ready', size: 0 })
             expect(s.notes.has(testId('n1'))).toBe(true)
             expect(s.reported).toEqual([])
+            expect(written()).toEqual([])
         })
 
-        it('close() inside a store commit (a change callback of TanStack DB) runs no filing pass and makes no store write there: the waiting load rejects in a later microtask (fix pass 2, F6)', async () => {
+        it('a close with mounted live queries that wait (a plain load, and the key set of a join) writes nothing to stderr', async () => {
+            const s = setup()
+            const written = stderrLines()
+            const plain = mounted(createLiveQueryCollection((q) => q.from({ comment: s.comments })))
+            await nextSub(s, (frame) => frame.collection === COMMENTS)
+            const joined = mounted(
+                createLiveQueryCollection((q) => q.from({ note: s.notes }).join({ author: s.authors }, ({ note, author }) => eq(note.author, author.id), 'left'))
+            )
+            const sub = await nextSub(s, (frame) => frame.collection === NOTES)
+            s.socket().receive({ t: 'snapshot', sub: sub.id, seq: 3, rows: [note(testId('n1'), testId('a1'))] })
+            await nextSub(s, (frame) => frame.collection === AUTHORS && frame.keys !== undefined)
+            const settled = Promise.allSettled([plain.preload(), joined.preload()])
+            s.connection.close()
+            expect((await settled).map((each) => each.status)).toEqual(['fulfilled', 'fulfilled'])
+            expect([plain.status, joined.status]).toEqual(['ready', 'ready'])
+            expect(s.reported).toEqual([])
+            expect(written()).toEqual([])
+        })
+
+        it('close() inside a store commit (a change callback of TanStack DB) runs no filing pass and makes no store write there: the waiting load ends in a later microtask (fix pass 2, F6)', async () => {
             const s = setup()
             const answered = createLiveQueryCollection((q) => q.from({ note: s.notes }))
             const { sub } = await liveOf(s, answered, (frame) => ({ t: 'snapshot', sub: frame.id, seq: 3, rows: [note(testId('n1'), testId('a1'))] }))
@@ -1217,16 +1239,17 @@ describe('expand on a fake socket', () => {
             s.socket().receive({ t: 'commit', seq: 4 })
             await loaded
             watch.unsubscribe()
-            expect({ nested, atClose, outcome }).toEqual({ nested: [], atClose: 'pending', outcome: 'offline' })
+            expect({ nested, atClose, outcome }).toEqual({ nested: [], atClose: 'pending', outcome: 'resolved' })
         })
 
-        it('close() ends the key sets: a load that waits rejects with offline', async () => {
+        it('close() ends the key sets: a load that waits ends with no rows and no error', async () => {
             const s = setup()
             s.authors.startSyncImmediate()
             const load = registryOf(s.connection).filing.load({ address: AUTHORS, field: 'id', paths: [] }, [testId('a1')])
             await tick()
             s.connection.close()
-            await expect(load.ready).rejects.toMatchObject({ code: 'offline' })
+            await expect(load.ready).resolves.toBeUndefined()
+            expect(s.authors.size).toBe(0)
             load.release()
         })
     })
