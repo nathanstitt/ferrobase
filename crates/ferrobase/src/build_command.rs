@@ -423,7 +423,7 @@ async fn steps(args: BuildArgs, step: Step, cancel: Cancel, watch: CompileWatch)
     set_step(&step, "building the server code");
     tracing::info!("building the server code");
     // The bundle is built and loaded to check it; `serve` builds its own, so it is not written.
-    crate::build_server(&app).await.map_err(|e| failure_of(&e, "server_code_invalid"))?;
+    crate::backend::build_server(&app, &mut std::collections::BTreeSet::new()).await.map_err(|e| failure_of(&e, "server_code_invalid"))?;
     set_step(&step, "building the web app");
     tracing::info!("building the web app");
     let options = BuildOptions {

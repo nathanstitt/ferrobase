@@ -4,6 +4,7 @@
 //! reverse migrations and print schemas. [`dev`] holds the parts of `ferrobase dev` (now: its change source).
 //! The binary parses the arguments, sets up the log and turns an error into the exit code.
 mod app;
+mod backend;
 pub mod build_command;
 pub mod build_native_command;
 pub mod core_package;
@@ -30,20 +31,12 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use app::App;
+use backend::{BackendInputs, StartFailure};
 use dev_users::DevUser;
 use ferrobase_build::{BuildOptions, SourceMaps};
-use ferrobase_data::{CollectionName, Database, Options, User, UserId};
-use ferrobase_js::HookRuntime;
-use ferrobase_migrate::{PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, up};
-use ferrobase_sync::{
-    limits::{AllowedOrigin, HubConfig, Limits},
-    server::Hub,
-};
+use ferrobase_sync::limits::{AllowedOrigin, Limits};
 pub use schema::load_schema;
 use static_files::StaticSite;
-
-const HOOK_TIME_LIMIT: Duration = Duration::from_millis(100);
 
 /// How long the database keeps tombstones and write keys (`--tombstone-retention-days`,
 /// `--write-key-retention-days`).
@@ -166,62 +159,6 @@ pub(crate) fn lock_data_dir(data: &Path) -> anyhow::Result<std::fs::File> {
     }
 }
 
-/// Builds the server bundle and loads it once, so that an import, a throw at load, a wrong export
-/// shape or hooks for a collection that the package's schema does not declare fail here. The writer
-/// thread could not report a bundle that fails to load.
-async fn build_server(app: &App) -> anyhow::Result<String> {
-    // The messages name no path of the machine: the files of the app are named relative to it.
-    let bundle = ferrobase_build::build_server_bundle(&app.dir).await.context("the server code failed to build")?;
-    let runtime = HookRuntime::new(&bundle, HOOK_TIME_LIMIT).context("the server code failed to load")?;
-    let hooked = runtime.hooked_collections().context("the server code failed to load")?;
-    check_hooked_collections(app, &hooked)?;
-    Ok(bundle)
-}
-
-/// Every collection with hooks, by its address `<package>/<collection>`, must be in the schema: a
-/// hook for a collection that does not exist would never run, and a write it was meant to check would pass.
-fn check_hooked_collections(app: &App, hooked: &[String]) -> anyhow::Result<()> {
-    for address in hooked {
-        let known = CollectionName::parse(address).is_ok_and(|name| app.schema.collections.contains_key(&name));
-        if !known {
-            let (package, collection) = address.split_once('/').unwrap_or(("", address));
-            bail!(
-                "packages/{package}/server.ts defines hooks for the collection \"{collection}\", which packages/{package}/schema.ts does not declare"
-            );
-        }
-    }
-    Ok(())
-}
-
-/// The migrations of core and of each package of the app.
-fn migrations_of(app: &App) -> anyhow::Result<Vec<PackageMigrations>> {
-    let mut all = vec![core_package::migrations()];
-    for package in &app.packages {
-        all.push(
-            PackageMigrations::from_dir(package.name.clone(), &package.dir.join("migrations"))
-                .with_context(|| format!("cannot read the migrations of package \"{}\"", package.name))?,
-        );
-    }
-    Ok(all)
-}
-
-/// The message of a start-up shape check that failed: each difference on its own line, then for each
-/// package with a difference the command that writes its migration. A difference in a core table
-/// means that the binary and the data directory do not match: core migrations are embedded.
-fn mismatch_message(mismatch: &ShapeMismatch, db_dir: &Path) -> String {
-    let mut text = format!("the database in {}: {mismatch}", db_dir.display());
-    for package in mismatch.packages() {
-        if package.is_core() {
-            text.push_str(
-                "\nthe core tables do not match this ferrobase binary: the data directory was made or changed by another version of ferrobase, or by hand",
-            );
-        } else {
-            text.push_str(&format!("\nrun: ferrobase migrate generate --package {package} --name <name>"));
-        }
-    }
-    text
-}
-
 /// Verifies the web output in `dir` against its `build.json` and loads its files for serving. Returns the
 /// files and the build id.
 async fn load_web(dir: &Path) -> anyhow::Result<(Arc<StaticSite>, String)> {
@@ -234,13 +171,6 @@ async fn load_web(dir: &Path) -> anyhow::Result<(Arc<StaticSite>, String)> {
     })
     .await
     .context("the web files were not loaded")?
-}
-
-/// The rows of the migration ledger as (package, file name, checksum), in order of package and file name.
-fn read_ledger(conn: &mut rusqlite::Connection) -> rusqlite::Result<Vec<(String, String, String)>> {
-    conn.prepare("SELECT package, name, checksum FROM _migrations ORDER BY package, name")?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-        .collect()
 }
 
 /// Builds the app of `app_dir`, opens and migrates its database in `data`, and serves it on
@@ -284,7 +214,6 @@ pub async fn serve(
     prebuilt: Option<&Path>,
     settings: Settings,
 ) -> anyhow::Result<()> {
-    let Settings { retention, sync } = settings;
     // First, before anything reads or writes the data directory; held until the process ends.
     let _lock = lock_data_dir(data)?;
     tracing::info!(data = %data.display(), "data directory locked");
@@ -293,9 +222,7 @@ pub async fn serve(
         Some(dir) => Some(load_web(dir).await?),
         None => None,
     };
-    let app = App::load(app_dir).await?;
-    let bundle = build_server(&app).await?;
-    let migrations = migrations_of(&app)?;
+    let inputs = BackendInputs::load(app_dir).await?;
     let (site, build_id, source) = match (prebuilt_web, prebuilt) {
         (Some((site, build_id)), Some(dir)) => (site, build_id, format!("prebuilt {}", dir.display())),
         _ => {
@@ -303,7 +230,7 @@ pub async fn serve(
             // the web build reads and writes `cache`: the database is in `db`.
             let web = data.join("web");
             let maps = if source_maps { SourceMaps::Served } else { SourceMaps::None };
-            build_web(&app.dir, &web, false, maps, data.join("cache")).await?;
+            build_web(&inputs.app.dir, &web, false, maps, data.join("cache")).await?;
             let (site, build_id) = load_web(&web).await?;
             (site, build_id, "built now".to_string())
         }
@@ -316,79 +243,16 @@ pub async fn serve(
         "web files ready"
     );
 
-    let limits = Limits {
-        max_connections: sync.max_connections,
-        max_connections_per_user: sync.max_connections_per_user,
-        max_closing_sockets: sync.max_closing_sockets,
-        ping_interval: sync.ping_interval,
-        idle_timeout: sync.idle_timeout,
-        aggregate_interval: sync.aggregate_interval,
-        ..Limits::default()
-    };
-    let hub = Hub::with_config(HubConfig { limits, allowed_origins: sync.allowed_origins, write_key_retention: retention.write_keys });
-    let (hooks, load_failure) = hooks::factory(bundle, HOOK_TIME_LIMIT);
-    let options = Options {
-        hooks,
-        on_commit: hub.on_commit(),
-        tombstone_retention: retention.tombstones,
-        write_key_retention: retention.write_keys,
-        ..Options::default()
-    };
-    let db_dir = data.join("db");
-    std::fs::create_dir_all(&db_dir).with_context(|| format!("cannot create {}", db_dir.display()))?;
-    let database = Database::open(&db_dir, app.schema.clone(), options)
-        .with_context(|| format!("cannot open the database in {}", db_dir.display()))?;
-    // `open` returns before the writer thread runs the hooks factory; the writer answers this empty
-    // batch only after the factory has run, so the failure slot is final after it. An empty batch
-    // checks no rule, so its user has no id and no role.
-    database
-        .write(&User { id: UserId::default(), role: String::new() }, Vec::new())
-        .map_err(|e| anyhow::anyhow!("the database writer is not ready: {e}"))?;
-    if let Some(message) = load_failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
-        bail!("the server code of {} failed to load: {message}", app.dir.display());
-    }
-    tracing::info!(db = %db_dir.display(), "database open");
-
-    // No client is connected yet: `with_writer` runs these with change capture off.
-    database
-        .with_writer(move |conn| up(conn, &migrations))
-        .context("the migrations did not run")?
-        .with_context(|| format!("the migrations of the database in {} failed", db_dir.display()))?;
-    let schema = app.schema.clone();
-    match database.with_writer(move |conn| check_shape(conn, &schema)).context("the tables were not checked")? {
-        Ok(()) => tracing::info!(collections = app.schema.collections.len(), "tables match the schema"),
-        Err(ShapeCheckError::Mismatch(mismatch)) => bail!("{}", mismatch_message(&mismatch, &db_dir)),
-        Err(error) => {
-            return Err(anyhow::Error::new(error).context(format!("cannot check the tables of the database in {}", db_dir.display())));
-        }
-    }
-    if !dev_users.is_empty() {
-        let users = dev_users.to_vec();
-        let applied = database
-            .with_writer(move |conn| dev_users::apply(conn, &users))
-            .context("the dev users were not added")?
-            .context("cannot add the dev users")?;
-        // Counts only: an id or a role is a value of a row.
-        tracing::info!(given = dev_users.len(), added = applied.added, roles_changed = applied.changed, "dev users");
-        // These rows have no `_seq` (the writes bypass the write batch): `with_writer` raised the horizon itself.
-    }
-
-    // After the migrations and the dev users: the version covers the ledger as it is when clients connect.
-    let ledger =
-        database.with_writer(read_ledger).context("the migration ledger was not read")?.context("cannot read the migration ledger")?;
-    let version = schema_version::schema_version(&app.compiled, &ledger);
-    tracing::info!(schema_version = %version, "schema version");
-    let seq = database.seq().map_err(|e| anyhow::anyhow!("cannot read the sequence number: {e}"))?;
-    hub.attach(Arc::new(database), version);
+    let backend = backend::start_backend(&inputs, data, dev_users, &settings).map_err(StartFailure::into_error)?;
 
     let listener =
         tokio::net::TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("cannot listen on 127.0.0.1:{port}"))?;
     let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
     tracing::info!(%url, "listening");
-    let ready = serde_json::json!({"event": "ready", "url": url, "seq": seq, "buildId": build_id});
+    let ready = serde_json::json!({"event": "ready", "url": url, "seq": backend.seq, "buildId": build_id});
     print!("{}", build_command::json_line(&ready));
     std::io::stdout().flush()?;
-    axum::serve(ferrobase_sync::server::listener(listener), http::app_router(hub, site)).await?;
+    axum::serve(ferrobase_sync::server::listener(listener), http::app_router(backend.hub, site)).await?;
     Ok(())
 }
 

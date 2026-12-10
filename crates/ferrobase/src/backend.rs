@@ -1,0 +1,452 @@
+//! The backend of an app as one value (spec 15): the compiled schemas, the server bundle, the `Database`, the `Hub` and
+//! the schema version. `serve` and `dev` make it with the same function, and `dev` stops it and starts a new one in the
+//! process.
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::{Context, bail};
+use ferrobase_data::{CollectionName, Database, Options, User, UserId};
+use ferrobase_js::HookRuntime;
+use ferrobase_migrate::{PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, up};
+use ferrobase_sync::{
+    limits::{HubConfig, Limits},
+    server::{CLOSE_SERVICE_RESTART, Hub},
+};
+
+use crate::{Settings, app::App, core_package, dev_users, dev_users::DevUser, hooks, schema_version};
+
+/// The time that one hook may run.
+pub(crate) const HOOK_TIME_LIMIT: Duration = Duration::from_millis(100);
+
+/// What a backend is made from: all that can fail with no database.
+pub(crate) struct BackendInputs {
+    /// The app: its packages and the merged schema.
+    pub app: App,
+    /// The server bundle, which loaded once in a scratch runtime.
+    pub bundle: String,
+    /// The migrations of core and of each package.
+    pub migrations: Vec<PackageMigrations>,
+    /// Each file that the schema bundles and the server bundle read, canonical (with the paths that a missing
+    /// relative import would have read).
+    #[cfg_attr(not(test), expect(dead_code, reason = "the dev session reads it (Tasks 23 and 24)"))]
+    pub read: BTreeSet<PathBuf>,
+}
+
+impl BackendInputs {
+    /// Evaluates the schemas, builds the server bundle and loads it once in a scratch runtime, and reads the migration
+    /// files.
+    ///
+    /// # Errors
+    ///
+    /// The errors of `serve` before it opens the database: an app that does not load, server code that does not
+    /// build or load, migrations that cannot be read.
+    pub(crate) async fn load(app_dir: &Path) -> anyhow::Result<BackendInputs> {
+        BackendInputs::load_reading(app_dir, &mut BTreeSet::new()).await
+    }
+
+    /// As [`BackendInputs::load`]; `read` gets each file that the bundles read, also when the load fails (the dev
+    /// session watches them, so that their fix loads the backend again).
+    ///
+    /// # Errors
+    ///
+    /// As [`BackendInputs::load`].
+    pub(crate) async fn load_reading(app_dir: &Path, read: &mut BTreeSet<PathBuf>) -> anyhow::Result<BackendInputs> {
+        let app = App::load_with_files(app_dir, read).await?;
+        let bundle = build_server(&app, read).await?;
+        let migrations = migrations_of(&app)?;
+        Ok(BackendInputs { app, bundle, migrations, read: read.clone() })
+    }
+
+    /// True when the compiled schemas, the server bundle and the list of migration files (package, name, text) are
+    /// equal.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the backend procedure of the dev session uses it (Task 24)"))]
+    pub(crate) fn same_as(&self, other: &BackendInputs) -> bool {
+        self.app.compiled == other.app.compiled
+            && self.bundle == other.bundle
+            && migration_files(&self.migrations) == migration_files(&other.migrations)
+    }
+}
+
+/// Each migration file as (package, name, bytes), sorted.
+#[cfg_attr(not(test), expect(dead_code, reason = "`same_as` uses it (Task 24)"))]
+fn migration_files(migrations: &[PackageMigrations]) -> Vec<(String, &str, &[u8])> {
+    let mut files: Vec<(String, &str, &[u8])> = migrations
+        .iter()
+        .flat_map(|package| package.files.iter().map(|file| (package.package.to_string(), file.name.as_str(), file.bytes.as_slice())))
+        .collect();
+    files.sort_unstable();
+    files
+}
+
+/// A backend that runs: the hub has the database.
+pub(crate) struct Backend {
+    /// The sync hub, attached to the database.
+    pub hub: Arc<Hub>,
+    /// The database.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the backend procedure of the dev session uses it (Task 24)"))]
+    pub database: Arc<Database>,
+    /// The schema version that the hub gives its clients.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the dev session reports it (Tasks 23 and 24)"))]
+    pub schema_version: String,
+    /// The `seq` of the database when the backend started.
+    pub seq: u64,
+}
+
+impl Backend {
+    /// Closes each sync socket with 1012 and stops the database (its writer thread and its readers), so that the same
+    /// data directory can open again in the process.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the backend procedure of the dev session uses it (Task 24)"))]
+    pub(crate) async fn stop(self) {
+        self.hub.close_all(CLOSE_SERVICE_RESTART, "the server restarts").await;
+        let database = self.database;
+        // `shutdown` waits for the writer thread and for each read that runs: not on an async worker thread.
+        if tokio::task::spawn_blocking(move || database.shutdown()).await.is_err() {
+            tracing::error!("the database did not stop: its thread panicked");
+        }
+    }
+}
+
+/// Why a backend did not start, by what the database is now.
+pub(crate) enum StartFailure {
+    /// Before the migrations were committed: the database is as it was.
+    Unchanged(anyhow::Error),
+    /// After the migrations were committed, the tables do not match the schemas. The text has each difference and the
+    /// command.
+    Shape(String),
+    /// After the migrations were committed, another step failed.
+    After(anyhow::Error),
+}
+
+impl StartFailure {
+    /// The error of `serve`.
+    pub(crate) fn into_error(self) -> anyhow::Error {
+        match self {
+            StartFailure::Unchanged(error) | StartFailure::After(error) => error,
+            StartFailure::Shape(text) => anyhow::anyhow!("{text}"),
+        }
+    }
+}
+
+/// The start sequence of `serve` with no web build and no listener: open, load the hooks, migrate, compare, add the
+/// dev users, attach. A database that opened is stopped again when a later step fails, so that a next start in the
+/// process can open it.
+///
+/// # Errors
+///
+/// [`StartFailure`], by what the database is now.
+pub(crate) fn start_backend(
+    inputs: &BackendInputs,
+    data: &Path,
+    dev_users: &[DevUser],
+    settings: &Settings,
+) -> Result<Backend, StartFailure> {
+    let Settings { retention, sync } = settings;
+    let limits = Limits {
+        max_connections: sync.max_connections,
+        max_connections_per_user: sync.max_connections_per_user,
+        max_closing_sockets: sync.max_closing_sockets,
+        ping_interval: sync.ping_interval,
+        idle_timeout: sync.idle_timeout,
+        aggregate_interval: sync.aggregate_interval,
+        ..Limits::default()
+    };
+    let hub =
+        Hub::with_config(HubConfig { limits, allowed_origins: sync.allowed_origins.clone(), write_key_retention: retention.write_keys });
+    let (hooks, load_failure) = hooks::factory(inputs.bundle.clone(), HOOK_TIME_LIMIT);
+    let options = Options {
+        hooks,
+        on_commit: hub.on_commit(),
+        tombstone_retention: retention.tombstones,
+        write_key_retention: retention.write_keys,
+        ..Options::default()
+    };
+    let db_dir = data.join("db");
+    std::fs::create_dir_all(&db_dir).with_context(|| format!("cannot create {}", db_dir.display())).map_err(StartFailure::Unchanged)?;
+    let database = Database::open(&db_dir, inputs.app.schema.clone(), options)
+        .with_context(|| format!("cannot open the database in {}", db_dir.display()))
+        .map_err(StartFailure::Unchanged)?;
+    let started = (|| {
+        // `open` returns before the writer thread runs the hooks factory; the writer answers this empty batch only
+        // after the factory has run, so the failure slot is final after it. An empty batch checks no rule, so its user
+        // has no id and no role.
+        database
+            .write(&User { id: UserId::default(), role: String::new() }, Vec::new())
+            .map_err(|e| StartFailure::Unchanged(anyhow::anyhow!("the database writer is not ready: {e}")))?;
+        if let Some(message) = load_failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take() {
+            return Err(StartFailure::Unchanged(anyhow::anyhow!(
+                "the server code of {} failed to load: {message}",
+                inputs.app.dir.display()
+            )));
+        }
+        tracing::info!(db = %db_dir.display(), "database open");
+        after_open(inputs, &database, &db_dir, dev_users)
+    })();
+    match started {
+        Ok((schema_version, seq)) => {
+            let database = Arc::new(database);
+            hub.attach(database.clone(), schema_version.clone());
+            Ok(Backend { hub, database, schema_version, seq })
+        }
+        Err(failure) => {
+            database.shutdown();
+            Err(failure)
+        }
+    }
+}
+
+/// The steps of [`start_backend`] after the hooks loaded: migrate, compare, add the dev users, read the schema version
+/// and the `seq`.
+fn after_open(inputs: &BackendInputs, database: &Database, db_dir: &Path, dev_users: &[DevUser]) -> Result<(String, u64), StartFailure> {
+    let app = &inputs.app;
+    // No client is connected yet: `with_writer` runs these with change capture off. The migrations run in one
+    // transaction: a failure leaves the database as it was.
+    let migrations = inputs.migrations.clone();
+    database
+        .with_writer(move |conn| up(conn, &migrations))
+        .context("the migrations did not run")
+        .map_err(StartFailure::Unchanged)?
+        .with_context(|| format!("the migrations of the database in {} failed", db_dir.display()))
+        .map_err(StartFailure::Unchanged)?;
+    let schema = app.schema.clone();
+    match database
+        .with_writer(move |conn| check_shape(conn, &schema))
+        .context("the tables were not checked")
+        .map_err(StartFailure::After)?
+    {
+        Ok(()) => tracing::info!(collections = app.schema.collections.len(), "tables match the schema"),
+        Err(ShapeCheckError::Mismatch(mismatch)) => return Err(StartFailure::Shape(mismatch_message(&mismatch, db_dir))),
+        Err(error) => {
+            return Err(StartFailure::After(
+                anyhow::Error::new(error).context(format!("cannot check the tables of the database in {}", db_dir.display())),
+            ));
+        }
+    }
+    if !dev_users.is_empty() {
+        let users = dev_users.to_vec();
+        let applied = database
+            .with_writer(move |conn| dev_users::apply(conn, &users))
+            .context("the dev users were not added")
+            .map_err(StartFailure::After)?
+            .context("cannot add the dev users")
+            .map_err(StartFailure::After)?;
+        // Counts only: an id or a role is a value of a row.
+        tracing::info!(given = dev_users.len(), added = applied.added, roles_changed = applied.changed, "dev users");
+        // These rows have no `_seq` (the writes bypass the write batch): `with_writer` raised the horizon itself.
+    }
+
+    // After the migrations and the dev users: the version covers the ledger as it is when clients connect.
+    let ledger = database
+        .with_writer(read_ledger)
+        .context("the migration ledger was not read")
+        .map_err(StartFailure::After)?
+        .context("cannot read the migration ledger")
+        .map_err(StartFailure::After)?;
+    let version = schema_version::schema_version(&app.compiled, &ledger);
+    tracing::info!(schema_version = %version, "schema version");
+    let seq = database.seq().map_err(|e| StartFailure::After(anyhow::anyhow!("cannot read the sequence number: {e}")))?;
+    Ok((version, seq))
+}
+
+/// Builds the server bundle and loads it once, so that an import, a throw at load, a wrong export
+/// shape or hooks for a collection that the package's schema does not declare fail here. The writer
+/// thread could not report a bundle that fails to load. `read` gets the files that the bundle read, also when it fails.
+pub(crate) async fn build_server(app: &App, read: &mut BTreeSet<PathBuf>) -> anyhow::Result<String> {
+    // The messages name no path of the machine: the files of the app are named relative to it.
+    let (bundle, files) = ferrobase_build::build_server_bundle_with_files(&app.dir).await;
+    read.extend(files);
+    let bundle = bundle.context("the server code failed to build")?;
+    let runtime = HookRuntime::new(&bundle, HOOK_TIME_LIMIT).context("the server code failed to load")?;
+    let hooked = runtime.hooked_collections().context("the server code failed to load")?;
+    check_hooked_collections(app, &hooked)?;
+    Ok(bundle)
+}
+
+/// Every collection with hooks, by its address `<package>/<collection>`, must be in the schema: a
+/// hook for a collection that does not exist would never run, and a write it was meant to check would pass.
+fn check_hooked_collections(app: &App, hooked: &[String]) -> anyhow::Result<()> {
+    for address in hooked {
+        let known = CollectionName::parse(address).is_ok_and(|name| app.schema.collections.contains_key(&name));
+        if !known {
+            let (package, collection) = address.split_once('/').unwrap_or(("", address));
+            bail!(
+                "packages/{package}/server.ts defines hooks for the collection \"{collection}\", which packages/{package}/schema.ts does not declare"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The migrations of core and of each package of the app.
+fn migrations_of(app: &App) -> anyhow::Result<Vec<PackageMigrations>> {
+    let mut all = vec![core_package::migrations()];
+    for package in &app.packages {
+        all.push(
+            PackageMigrations::from_dir(package.name.clone(), &package.dir.join("migrations"))
+                .with_context(|| format!("cannot read the migrations of package \"{}\"", package.name))?,
+        );
+    }
+    Ok(all)
+}
+
+/// The message of a start-up shape check that failed: each difference on its own line, then for each
+/// package with a difference the command that writes its migration. A difference in a core table
+/// means that the binary and the data directory do not match: core migrations are embedded.
+fn mismatch_message(mismatch: &ShapeMismatch, db_dir: &Path) -> String {
+    let mut text = format!("the database in {}: {mismatch}", db_dir.display());
+    for package in mismatch.packages() {
+        if package.is_core() {
+            text.push_str(
+                "\nthe core tables do not match this ferrobase binary: the data directory was made or changed by another version of ferrobase, or by hand",
+            );
+        } else {
+            text.push_str(&format!("\nrun: ferrobase migrate generate --package {package} --name <name>"));
+        }
+    }
+    text
+}
+
+/// The rows of the migration ledger as (package, file name, checksum), in order of package and file name.
+fn read_ledger(conn: &mut rusqlite::Connection) -> rusqlite::Result<Vec<(String, String, String)>> {
+    conn.prepare("SELECT package, name, checksum FROM _migrations ORDER BY package, name")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use ferrobase_data::{CollectionName, Op, User, UserId, Value, test_id};
+
+    use super::*;
+    use crate::dev_users::DevUser;
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy_dir(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    /// A copy of the example app's packages, with a link to its `node_modules` (the schema builder).
+    fn example_app() -> (tempfile::TempDir, PathBuf) {
+        let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example").canonicalize().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().canonicalize().unwrap().join("app");
+        copy_dir(&example.join("packages"), &app.join("packages"));
+        std::os::unix::fs::symlink(example.join("node_modules"), app.join("node_modules")).unwrap();
+        (dir, app)
+    }
+
+    fn replace(file: &Path, from: &str, to: &str) {
+        let text = std::fs::read_to_string(file).unwrap();
+        assert!(text.contains(from), "{} has no {from:?}", file.display());
+        std::fs::write(file, text.replace(from, to)).unwrap();
+    }
+
+    fn user() -> DevUser {
+        DevUser::parse(&test_id("u1")).unwrap()
+    }
+
+    fn started(inputs: &BackendInputs, data: &Path) -> Backend {
+        match start_backend(inputs, data, &[user()], &crate::Settings::default()) {
+            Ok(backend) => backend,
+            Err(failure) => panic!("the backend did not start: {:#}", failure.into_error()),
+        }
+    }
+
+    #[tokio::test]
+    async fn equal_inputs_are_the_same_and_each_part_makes_them_differ() {
+        let (_dir, app) = example_app();
+        let notes = app.join("packages/notes");
+        let base = BackendInputs::load(&app).await.unwrap();
+        assert!(base.same_as(&BackendInputs::load(&app).await.unwrap()));
+        assert!(base.read.contains(&notes.join("schema.ts")) && base.read.contains(&notes.join("server.ts")), "{:#?}", base.read);
+
+        replace(&notes.join("server.ts"), "A note needs a title", "A note needs a name");
+        assert!(!base.same_as(&BackendInputs::load(&app).await.unwrap()), "a changed hook text");
+        replace(&notes.join("server.ts"), "A note needs a name", "A note needs a title");
+        assert!(base.same_as(&BackendInputs::load(&app).await.unwrap()));
+
+        replace(&notes.join("schema.ts"), "eq(user.role, 'admin')", "eq(user.role, 'owner')");
+        assert!(!base.same_as(&BackendInputs::load(&app).await.unwrap()), "a changed rule");
+        replace(&notes.join("schema.ts"), "eq(user.role, 'owner')", "eq(user.role, 'admin')");
+        assert!(base.same_as(&BackendInputs::load(&app).await.unwrap()));
+
+        std::fs::write(notes.join("migrations/0099_x.sql"), "SELECT 1;\n").unwrap();
+        assert!(!base.same_as(&BackendInputs::load(&app).await.unwrap()), "a new migration file");
+    }
+
+    #[tokio::test]
+    async fn a_backend_starts_stops_and_starts_again_on_the_same_data() {
+        let (_dir, app) = example_app();
+        let data = tempfile::tempdir().unwrap();
+        let inputs = BackendInputs::load(&app).await.unwrap();
+        let first = started(&inputs, data.path());
+        let author = [
+            ("id".to_string(), Value::Text(test_id("a1"))),
+            ("name".to_string(), Value::Text("Ann".into())),
+            ("user".to_string(), Value::Text(test_id("u1"))),
+        ]
+        .into_iter()
+        .collect();
+        let writer = User { id: UserId::from(test_id("u1").as_str()), role: String::new() };
+        let collection = CollectionName::parse("notes/authors").unwrap();
+        first.database.write(&writer, vec![Op::Insert { collection, row: author }]).unwrap();
+        let seq = first.database.seq().unwrap();
+        assert!(seq > first.seq, "the write gave a new seq");
+        let version = first.schema_version.clone();
+        first.stop().await;
+        let second = started(&inputs, data.path());
+        assert_eq!((second.seq, second.schema_version.as_str()), (seq, version.as_str()));
+        second.stop().await;
+    }
+
+    #[tokio::test]
+    async fn a_migration_that_fails_is_unchanged() {
+        let (_dir, app) = example_app();
+        let data = tempfile::tempdir().unwrap();
+        let file = app.join("packages/notes/migrations/0099_x.sql");
+        std::fs::write(&file, "CREATE TABL x (id TEXT);\n").unwrap();
+        let inputs = BackendInputs::load(&app).await.unwrap();
+        match start_backend(&inputs, data.path(), &[user()], &crate::Settings::default()) {
+            Err(StartFailure::Unchanged(error)) => assert!(format!("{error:#}").contains("0099_x.sql"), "{error:#}"),
+            Err(other) => panic!("not Unchanged: {:#}", other.into_error()),
+            Ok(_) => panic!("a migration that fails started a backend"),
+        }
+        std::fs::remove_file(&file).unwrap();
+        let backend = started(&BackendInputs::load(&app).await.unwrap(), data.path());
+        backend.stop().await;
+    }
+
+    #[tokio::test]
+    async fn tables_that_do_not_match_are_shape_with_the_command() {
+        let (_dir, app) = example_app();
+        let data = tempfile::tempdir().unwrap();
+        started(&BackendInputs::load(&app).await.unwrap(), data.path()).stop().await;
+        replace(
+            &app.join("packages/notes/schema.ts"),
+            "private: bool({ required: true }),",
+            "private: bool({ required: true }),\n            tag: text(),",
+        );
+        let inputs = BackendInputs::load(&app).await.unwrap();
+        match start_backend(&inputs, data.path(), &[user()], &crate::Settings::default()) {
+            Err(StartFailure::Shape(text)) => {
+                assert!(text.contains("ferrobase migrate generate --package notes --name <name>"), "{text}");
+                assert!(text.contains("tag"), "{text}");
+            }
+            Err(other) => panic!("not Shape: {:#}", other.into_error()),
+            Ok(_) => panic!("tables that do not match started a backend"),
+        }
+    }
+}
