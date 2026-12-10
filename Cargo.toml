@@ -3,7 +3,14 @@ resolver = "2"
 members = ["crates/*"]
 # vendor/ holds a copy of a crate of another project, with that project's workspace (vendor/Cargo.toml). A path
 # dependency in this directory would else be a member of this workspace, with its lints and checks.
-exclude = ["spike", "vendor"]
+# third-party/ holds a crates.io package with a local fix, which `[patch.crates-io]` uses in place of the package
+# (third-party/rolldown-notify/PATCHED.md). It is not a member either: it keeps its own manifest and lints.
+exclude = ["spike", "vendor", "third-party"]
+
+# The fix of a race in the inotify watcher of `rolldown-notify` 11.0.1 (third-party/rolldown-notify/PATCHED.md).
+# Remove the entry, and the copy, when a release of `rolldown_fs_watcher` uses a `rolldown-notify` with the fix.
+[patch.crates-io]
+rolldown-notify = { path = "third-party/rolldown-notify" }
 
 [workspace.package]
 version = "0.0.1"

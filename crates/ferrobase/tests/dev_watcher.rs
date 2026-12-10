@@ -131,6 +131,56 @@ async fn a_file_in_a_new_directory_names_the_file() {
     assert!(has(&changes, &x, ChangeKind::Create), "{changes:#?}");
 }
 
+/// The race of `rolldown-notify` 11.0.1 on Linux (the patch in `vendor/rolldown-notify`): the inotify thread gives
+/// the event of a new directory to the handler and adds the watch of the directory only after it read every event
+/// that waits. The handler walks the new directory when it maps the event; a file written after that walk and before
+/// the watch gave no event at all. Many new directories, made by several threads at once, make the window wide: the
+/// inotify thread reads their events for as long as they come, and adds no watch until then. Then each thread writes
+/// one file in each of its directories. Then a last file in the root: the watcher gives events in time order, so
+/// when it is named, each file written before it was named or was missed.
+///
+/// Without the patch, one round of 4000 files missed files in 3 of 10 runs on Linux (10 to 177 files), so the test
+/// runs `ROUNDS` rounds and counts the files that each missed.
+#[tokio::test]
+async fn a_file_in_each_of_many_new_directories_is_named() {
+    const ROUNDS: usize = 8;
+    let mut missed = Vec::new();
+    for _ in 0..ROUNDS {
+        missed.extend(missed_files_of_new_directories().await);
+    }
+    assert!(missed.is_empty(), "the watcher missed {} files in {ROUNDS} rounds, the first: {:?}", missed.len(), missed.first());
+}
+
+/// One round of `a_file_in_each_of_many_new_directories_is_named`: the files that no change named.
+async fn missed_files_of_new_directories() -> Vec<PathBuf> {
+    const THREADS: usize = 8;
+    const DIRECTORIES: usize = 500;
+    let dir = Dir::new();
+    let mut source = WatcherSource::start(&dir.roots(), false).unwrap();
+    let in_threads = |make: fn(&Path, usize, usize) -> PathBuf| -> Vec<PathBuf> {
+        let threads: Vec<_> = (0..THREADS)
+            .map(|thread| {
+                let root = dir.root.clone();
+                std::thread::spawn(move || (0..DIRECTORIES).map(|i| make(&root, thread, i)).collect::<Vec<_>>())
+            })
+            .collect();
+        threads.into_iter().flat_map(|thread| thread.join().unwrap()).collect()
+    };
+    in_threads(|root, thread, i| {
+        let path = root.join(format!("t{thread}d{i}"));
+        std::fs::create_dir(&path).unwrap();
+        path
+    });
+    let files = in_threads(|root, thread, i| {
+        let path = root.join(format!("t{thread}d{i}/x.ts"));
+        std::fs::write(&path, "export const x = 1\n").unwrap();
+        path
+    });
+    let last = dir.write("last.txt", "end");
+    let changes = batch_with(&mut source, &last).await;
+    files.into_iter().filter(|file| !changes.iter().any(|change| change.path == *file)).collect()
+}
+
 #[tokio::test]
 async fn a_write_under_node_modules_gives_no_batch() {
     let dir = Dir::new();

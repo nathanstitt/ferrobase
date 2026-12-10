@@ -263,6 +263,10 @@ The rename of an imported module (review of Task 1, inputs i3, i8 and i9): the w
 
 Consequence: none for the fallback (D5): the product uses `rolldown_fs_watcher`. A batch that deletes a module costs one full build of the app.
 
+A race of `rolldown-notify` 11.0.1 on Linux (found when `a_file_in_a_new_directory_names_the_file` hung once; confirmed by the review of Task 12): `src/inotify.rs`, `handle_inotify`, gives the event of a new directory (`CREATE` or `MOVED_TO` with `ISDIR`) to the handler at once (:530) and adds its watch only after it read every event that waits (:578). The handler of `rolldown_fs_watcher` walks the new directory when its debounce maps the event (`event_map.rs`, `push_files_below`). A file written after that walk and before the watch gives no event at all. Measured with `a_file_in_each_of_many_new_directories_is_named` (8 threads make 500 directories each, then write one file in each; 8 rounds), debug build on the Linux machine: without the fix, 3 of 3 runs missed files (337, 63 and 141 of 32,000: 0.56 %); one round alone missed files in 3 of 10 runs. With the fix, 0 of 160,000 files in 5 runs. A scratch program in a release build with one directory and its file at once (and with up to 240 busy threads) missed 0 of more than 90,000: the window needs the inotify thread to be busy for longer than the debounce.
+
+The fix: a copy of the package with one change (`third-party/rolldown-notify`, `[patch.crates-io]`; `PATCHED.md` and `LOCAL-CHANGES.patch` there): the watch of a new directory is added at once, before its event goes to the handler; the deferred list stays for files. The copy is removed when an upstream release of `rolldown-notify` (through `rolldown_fs_watcher`) has the fix.
+
 ## U7: the backend starts again in the process
 
 State: Proved on Linux and macOS. A restart of the backend in the process works while sync clients are connected:

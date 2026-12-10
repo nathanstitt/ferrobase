@@ -1,0 +1,114 @@
+diff -ruN a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml	2026-12-10 07:38:31
++++ b/Cargo.toml	2026-12-10 07:38:31
+@@ -159,6 +159,11 @@
+     "Win32_System_IO",
+ ]
+ 
++# ferrobase: Cargo caps the lints of a crates.io dependency, not of a path dependency, and the workspace denies
++# warnings. This table does for the copy what Cargo does for the package (third-party/rolldown-notify/PATCHED.md).
++[lints.rust]
++warnings = "allow"
++
+ [lints.clippy]
+ allow_attributes = "deny"
+ case_sensitive_file_extension_comparisons = "allow"
+diff -ruN a/src/inotify.rs b/src/inotify.rs
+--- a/src/inotify.rs	2026-12-10 07:38:31
++++ b/src/inotify.rs	2026-12-10 07:38:31
+@@ -277,10 +277,13 @@
+         let mut remove_watches = Vec::new();
+         let mut remove_watches_no_syscall = Vec::new();
+ 
+-        if let Some(ref mut inotify) = self.inotify {
++        // ferrobase patch (race of a new directory): `self.inotify` is borrowed for each read only, so that the loop
++        // can add the watch of a new directory (`&mut self`) before its event goes to the handler.
++        if self.inotify.is_some() {
+             let mut buffer = [0; 1024];
+             // Read all buffers available.
+             loop {
++                let Some(inotify) = self.inotify.as_mut() else { break };
+                 match inotify.read_events(&mut buffer) {
+                     Ok(events) => {
+                         let mut num_events = 0;
+@@ -372,16 +375,20 @@
+                                     }
+                                 }
+ 
+-                                let is_file_without_hardlinks = !event
+-                                    .mask
+-                                    .contains(EventMask::ISDIR)
++                                let is_dir = event.mask.contains(EventMask::ISDIR);
++                                let is_file_without_hardlinks = !is_dir
+                                     && metadata(&path).is_ok_and(|m| m.is_file_without_hardlinks());
+-                                add_watch_by_event(
+-                                    &path,
+-                                    is_file_without_hardlinks,
+-                                    &self.watches,
+-                                    &mut add_watches,
+-                                );
++                                if is_dir {
++                                    // ferrobase patch (race of a new directory): see the CREATE branch.
++                                    self.watch_new_directory(&path);
++                                } else {
++                                    add_watch_by_event(
++                                        &path,
++                                        is_file_without_hardlinks,
++                                        &self.watches,
++                                        &mut add_watches,
++                                    );
++                                }
+                             }
+                             if event.mask.contains(EventMask::MOVE_SELF) {
+                                 remove_watch_by_event(
+@@ -415,12 +422,21 @@
+                                 }
+                                 let is_file_without_hardlinks = !is_dir
+                                     && metadata(&path).is_ok_and(|m| m.is_file_without_hardlinks());
+-                                add_watch_by_event(
+-                                    &path,
+-                                    is_file_without_hardlinks,
+-                                    &self.watches,
+-                                    &mut add_watches,
+-                                );
++                                if is_dir {
++                                    // ferrobase patch (race of a new directory): the watch of a new directory is
++                                    // added now, before its event goes to the handler. Upstream adds it after the
++                                    // loop has read every event that waits; the handler can walk the directory
++                                    // before that, and a file written between the walk and the watch gives no
++                                    // event at all.
++                                    self.watch_new_directory(&path);
++                                } else {
++                                    add_watch_by_event(
++                                        &path,
++                                        is_file_without_hardlinks,
++                                        &self.watches,
++                                        &mut add_watches,
++                                    );
++                                }
+                             }
+                             if event.mask.contains(EventMask::DELETE) {
+                                 if Self::is_watched_path(&self.watches, &path) {
+@@ -590,6 +606,22 @@
+                     // will return us only the same error.
+                     break;
+                 }
++            }
++        }
++    }
++
++    /// ferrobase patch (race of a new directory): adds the watch of the new directory `path` (created or moved in)
++    /// at once, as the list of `handle_inotify` would add it after the loop. A failure is handled as there: the limit
++    /// of watches goes to the handler.
++    fn watch_new_directory(&mut self, path: &PathBuf) {
++        let mut now = Vec::new();
++        add_watch_by_event(path, false, &self.watches, &mut now);
++        for (path, is_recursive, is_file_without_hardlinks) in now {
++            if let Err(add_watch_error) =
++                self.add_maybe_recursive_watch(path, is_recursive, is_file_without_hardlinks, false)
++                && let ErrorKind::MaxFilesWatch = add_watch_error.kind
++            {
++                self.event_handler.handle_event(Err(add_watch_error));
+             }
+         }
+     }
