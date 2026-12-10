@@ -956,6 +956,7 @@ dependencies = [
  "rolldown_utils",
  "rquickjs",
  "rusqlite",
+ "serde",
  "serde_json",
  "sha2",
  "tempfile",
