@@ -25,6 +25,9 @@ use crate::{Class, Place};
 /// One MiB.
 const MIB: usize = 1024 * 1024;
 
+/// The longest wait of `Pool::wait_for_counts` and `Pool::wait_for_request_for_tests`: a hang guard of the tests.
+pub const WAIT_GUARD: Duration = Duration::from_secs(60);
+
 /// The settings of a pool (spec section 13).
 #[derive(Debug, Clone)]
 pub struct PoolSettings {
@@ -377,9 +380,14 @@ impl Pool {
     }
 
     /// Blocks until a shared call made the request `text`.
+    ///
+    /// # Panics
+    ///
+    /// No call made it in [`WAIT_GUARD`].
     #[cfg(feature = "test-support")]
     pub fn wait_for_request_for_tests(&self, text: &str) {
-        self.shared.changes.wait_until(|| self.shared.threads.seen().iter().any(|seen| seen == text));
+        let reached = self.shared.changes.wait_until(|| self.shared.threads.seen().iter().any(|seen| seen == text), WAIT_GUARD);
+        assert!(reached, "wait_for_request_for_tests: no shared call made the request {text} in {WAIT_GUARD:?}");
     }
 
     /// The gate `name` of `__test.block(name)` on the shared thread of the slot `slot`.
@@ -481,8 +489,13 @@ impl Pool {
 
     /// Blocks until `done` is true for the counts. It waits on the condition variable of the pool, which each change
     /// of the queue and of the shared threads wakes. For tests.
+    ///
+    /// # Panics
+    ///
+    /// The counts did not come in [`WAIT_GUARD`] (a hang guard: no passing test reaches it).
     pub fn wait_for_counts(&self, done: impl Fn(&PoolCounts) -> bool) {
-        self.shared.changes.wait_until(|| done(&self.counts()));
+        let reached = self.shared.changes.wait_until(|| done(&self.counts()), WAIT_GUARD);
+        assert!(reached, "wait_for_counts: the counts did not come in {WAIT_GUARD:?}; now {:?}", self.counts());
     }
 
     /// Makes the thread of the write runtime `slot` end by a panic in a native function, and waits for the end of

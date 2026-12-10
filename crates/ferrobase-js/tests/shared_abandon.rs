@@ -15,6 +15,7 @@ mod native_rows;
 
 use std::time::Duration;
 
+use ferrobase_data::HookSession;
 use ferrobase_js::{CallError, PoolSettings};
 use support::{collect_events, in_child, job_result, pool_with, run_child, seen, shared_settings, spawn_job, tokio_runtime};
 
@@ -63,6 +64,56 @@ fn a_native_loop_on_a_shared_thread_abandons_the_thread_and_answers_each_call() 
     let report = format!("status {:?}\n{}\n{}", child.status, child.stdout, child.stderr);
     assert!(child.status.success(), "{report}");
     for line in ["B abandoned", "A recreated thread_abandoned", "C done", "abandoned 1", "one runtime_thread_abandoned"] {
+        assert!(child.printed(line), "no line {line:?}: {report}");
+    }
+}
+
+const RELOAD: &str = "a_native_loop_in_the_reload_of_a_write_runtime_abandons_its_thread";
+
+/// Task 12 fix round 1, finding 5: a write runtime that is made again loads the bundle, and `running()` shows that
+/// load, so the watchdog sees a native loop in it. The bundle runs a native loop at its load while a flag of the test is
+/// set; a hook that times out makes the runtime again, and that load is stuck.
+#[test]
+fn a_native_loop_in_the_reload_of_a_write_runtime_abandons_its_thread() {
+    let row = native_rows::NOT_QUICK.iter().find(|(_, class)| *class == "abandoned").map(|(row, _)| *row);
+    let Some(row) = row else { panic!("the table of native loops has no abandoned row") };
+    if in_child(RELOAD) {
+        let Some(loop_code) = native_rows::code_of(row) else { panic!("no code for the row {row}") };
+        let settings = PoolSettings {
+            runtime: ferrobase_js::RuntimeSettings { load_limit: Duration::from_millis(100), ..ferrobase_js::RuntimeSettings::default() },
+            ..support::pool_settings(1)
+        };
+        let pool = pool_with(
+            &format!(
+                "if (__test.flag('reload-native-loop')) {{\n{loop_code}\n}}\n\
+                 hooks.guard('notes/notes', 'create', () => {{}})\n\
+                 hooks.guard('notes/notes', 'update', () => {{ for (;;) {{}} }})\n"
+            ),
+            settings,
+        );
+        pool.set_flag_for_tests("reload-native-loop", true);
+        let mut lease = pool.lease().unwrap_or_else(|_| panic!("no write runtime"));
+        let mut update = support::guard_at(1, support::note("n", "x"));
+        update.operation = Some(ferrobase_data::Operation::Update);
+        let timed_out = lease.call(update, &mut support::MemoryTx::default(), std::time::Instant::now() + Duration::from_millis(30));
+        if timed_out == Err(ferrobase_data::HookError::Timeout) {
+            println!("hook timed out");
+        }
+        support::wait_for(&pool, |counts| counts.abandoned == 1);
+        println!("abandoned {}", pool.counts().abandoned);
+        pool.set_flag_for_tests("reload-native-loop", false);
+        drop(lease);
+        let mut next = pool.lease().unwrap_or_else(|_| panic!("no write runtime after the abandonment"));
+        let guard = support::guard_at(0, support::note("n", "x"));
+        if next.call(guard, &mut support::MemoryTx::default(), support::far()) == Ok(ferrobase_data::HookReply::Done) {
+            println!("next lease done");
+        }
+        return;
+    }
+    let child = run_child(support::CHILD_CASE, RELOAD);
+    let report = format!("status {:?}\n{}\n{}", child.status, child.stdout, child.stderr);
+    assert!(child.status.success(), "{report}");
+    for line in ["hook timed out", "abandoned 1", "next lease done"] {
         assert!(child.printed(line), "no line {line:?}: {report}");
     }
 }

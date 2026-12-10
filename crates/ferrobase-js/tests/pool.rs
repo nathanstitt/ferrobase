@@ -251,3 +251,31 @@ fn the_table_of_a_lease_is_the_table_of_the_pool() {
     assert_eq!(session.table(), &pool.registrations().hooks);
     assert_eq!(session.table().guard.values().map(Vec::len).sum::<usize>(), 2);
 }
+
+/// A transaction server that panics: the writer catches a panic of the session ("a panic fails only its batch").
+struct Panics;
+
+impl ferrobase_data::TxServer for Panics {
+    fn serve(&mut self, _request: TxRequest, _session: &mut dyn HookSession) -> ferrobase_data::TxReply {
+        panic!("the transaction server of the test panics")
+    }
+}
+
+/// Task 12 fix round 1, finding 1: a panic that unwinds through `Lease::call` cuts the call, so the call does not
+/// hold its write runtime for good; the next lease of the slot works, and the runtime is made again.
+#[test]
+fn a_panic_that_unwinds_through_a_call_cuts_the_call() {
+    let pool = pool_with(
+        "hooks.guard('notes/notes', 'create', () => {})\nhooks.before('notes/notes', 'create', async () => { await __test.wait('x') })\n",
+        pool_settings(1),
+    );
+    let mut session = lease(&pool);
+    let call = support::before_at(1, note("n", "a"));
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| session.call(call, &mut Panics, far())));
+    assert!(caught.is_err(), "the panic of the server did not unwind through the call");
+    drop(session);
+    // The deadline is the hang guard: a runtime that the call still holds makes this call end at it.
+    let next = lease(&pool).call(guard_at(0, note("m", "b")), &mut MemoryTx::default(), Instant::now() + support::HANG_GUARD);
+    assert_eq!(next, Ok(ferrobase_data::HookReply::Done), "the next lease of the slot did not get its runtime");
+    assert_eq!(pool.counts().write_recreations, 1, "the cut call did not make its runtime again");
+}

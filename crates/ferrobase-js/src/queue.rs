@@ -98,16 +98,22 @@ impl Changes {
         self.changed.notify_all();
     }
 
-    /// Blocks until `done` gives true. `done` reads the state of the pool; it runs with no lock of this value.
-    pub(crate) fn wait_until(&self, done: impl Fn() -> bool) {
+    /// Blocks until `done` gives true, at most `guard`: false when the guard ended the wait. `done` reads the state of
+    /// the pool; it runs with no lock of this value.
+    pub(crate) fn wait_until(&self, done: impl Fn() -> bool, guard: Duration) -> bool {
+        let end = Instant::now().checked_add(guard);
         loop {
             let seen = *self.generation.lock().unwrap_or_else(PoisonError::into_inner);
             if done() {
-                return;
+                return true;
             }
             let mut generation = self.generation.lock().unwrap_or_else(PoisonError::into_inner);
             while *generation == seen {
-                generation = self.changed.wait(generation).unwrap_or_else(PoisonError::into_inner);
+                let rest = end.map_or(guard, |end| end.saturating_duration_since(Instant::now()));
+                if rest.is_zero() {
+                    return false;
+                }
+                generation = self.changed.wait_timeout(generation, rest).unwrap_or_else(PoisonError::into_inner).0;
             }
         }
     }

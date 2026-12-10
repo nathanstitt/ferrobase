@@ -38,6 +38,10 @@ const MODULE: &str = "ferrobase:server";
 /// The JS half of `ferrobase:server`.
 const SERVER_MODULE: &str = include_str!("server_module.js");
 
+/// The call id that `RuntimeThread::running` gives while a write runtime that is made again loads the bundle. The pool
+/// gives its calls ids from 1.
+pub(crate) const LOAD_CALL: u64 = 0;
+
 /// The message of a load whose entry module waits for a promise that nothing can resolve (spec 7.2).
 const NEVER_RESOLVES: &str = "the entry module awaits a promise that nothing resolves";
 
@@ -659,6 +663,12 @@ impl Engine {
             self.control.end(id, end);
             return Flow::Go;
         }
+        // A top-level call starts with no out-of-memory rejection of an earlier call of the runtime.
+        if begun.parent.is_none()
+            && let Some(unit) = &self.write
+        {
+            unit.state.reset_rejections();
+        }
         let action = Action::Enter { target: begun.target, input: begun.input.clone() };
         self.calls.insert(id, Call { begun, unit: None, promise: None, budget: Budget::default(), job_error: None });
         self.turn(id, action).await
@@ -669,6 +679,9 @@ impl Engine {
         self.control.send(id, CallEvent::Started);
         let action = Action::Enter { target: begun.target, input: begun.input.clone() };
         let idle = self.idle.pop();
+        if let Some(unit) = &idle {
+            unit.state.reset_rejections();
+        }
         self.calls.insert(id, Call { begun, unit: None, promise: None, budget: Budget::default(), job_error: None });
         let unit = match idle {
             Some(unit) => unit,
@@ -744,7 +757,12 @@ impl Engine {
             .await
             .map_err(|error| CallEnd::LoadFailed(error.to_string()))?;
         self.control.loads.fetch_add(1, Ordering::SeqCst);
+        // The load runs bundle JS: `running()` shows it (call 0, the load) with the end of the load limit, so that the
+        // watchdog sees a native loop in it.
+        let end = self.start.timer.now().checked_add(self.start.settings.load_limit);
+        self.control.set_running(end.map(|end| (LOAD_CALL, end)));
         let loaded = unit.load(&self.start.code, self.start.settings.load_limit, self.start.timer.as_ref(), None).await;
+        self.control.set_running(None);
         unit.take_fired();
         let failed = match loaded {
             Ok(raw) if TableKey::of(&raw) == self.table => {
@@ -857,19 +875,8 @@ impl Engine {
                 Fired::Load => TimeoutOf::Load,
                 Fired::Call | Fired::Cut => TimeoutOf::Call,
             };
-            let flow = self.finish(id, CallEnd::Timeout(of)).await;
-            if flow == Flow::Stop || self.start.kind != RuntimeKind::Write {
-                return flow;
-            }
-            // The nested calls first, then their parents: the last call to end makes the runtime again.
-            let mut others: Vec<u64> = self.calls.keys().copied().collect();
-            others.sort_unstable_by(|left, right| right.cmp(left));
-            for other in others {
-                if self.finish(other, CallEnd::Timeout(TimeoutOf::Call)).await == Flow::Stop {
-                    return Flow::Stop;
-                }
-            }
-            return Flow::Go;
+            // On a write runtime this ends each other call of the runtime too (`finish`).
+            return self.finish(id, CallEnd::Timeout(of)).await;
         }
         if let Some(end) = ran.failed {
             return self.finish(id, end).await;
@@ -896,18 +903,39 @@ impl Engine {
             None => Judged::Pending,
         };
         let floating = |end: CallEnd| if open { CallEnd::Floating(Box::new(end)) } else { end };
-        match (call.job_error.clone(), judged) {
+        let end = match (call.job_error.clone(), judged) {
             (Some(error), Judged::Pending) => Some(error),
             (Some(error), Judged::Settled(_)) => Some(floating(error)),
             (None, Judged::Pending) => (!open).then_some(CallEnd::NeverEnds),
             (None, Judged::Settled(end)) => Some(floating(end)),
+        };
+        // An out-of-memory error that rejected a promise that nothing handles (a promise reaction at the limit) ends
+        // the call as out of memory. A call that caught the `null` form itself handled it, and keeps its own end.
+        end.map(|end| if unit.state.out_of_memory_unhandled() { CallEnd::OutOfMemory } else { end })
+    }
+
+    /// Ends the call `id` with `end` (`finish_one`). On a write runtime, an end that makes the runtime again (a
+    /// time-out, also a cut; out of memory; a call that can never end; work left behind) ends each other call of the
+    /// runtime too, the nested calls first, with `Timeout(Call)`: the JS that the call left (a job, or a reaction on a
+    /// promise of module state) would run in the turn of another call of the runtime, filed under that call. The last
+    /// end makes the runtime again before any JS runs on it (spec 7.3).
+    async fn finish(&mut self, id: u64, end: CallEnd) -> Flow {
+        let ends_all = self.start.kind == RuntimeKind::Write && recreation_reason(&end).is_some() && self.calls.contains_key(&id);
+        let flow = self.finish_one(id, end).await;
+        if ends_all {
+            let mut others: Vec<u64> = self.calls.keys().copied().collect();
+            others.sort_unstable_by(|left, right| right.cmp(left));
+            for other in others {
+                self.finish_one(other, CallEnd::Timeout(TimeoutOf::Call)).await;
+            }
         }
+        flow
     }
 
     /// Ends the call `id` with `end`: its open requests are dropped, so no JS of it runs again; its runtime goes
     /// through the rule of the drop (or to the idle list after a clean end); a write runtime is made again when the
     /// end needs it and the runtime has no other call. Then `Ended` goes to the caller.
-    async fn finish(&mut self, id: u64, end: CallEnd) -> Flow {
+    async fn finish_one(&mut self, id: u64, end: CallEnd) -> Flow {
         let Some(mut call) = self.calls.remove(&id) else {
             return Flow::Go;
         };

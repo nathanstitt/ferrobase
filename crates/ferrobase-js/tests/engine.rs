@@ -349,7 +349,9 @@ fn a_nested_call_on_a_write_runtime_runs_while_its_parent_waits() {
     assert_eq!(driver.run(2), CallEnd::Done { result: "null".to_string(), record: Some("{\"id\":\"r\",\"title\":\"b\"}".to_string()) });
     thread.answer(1, request, "null".to_string()).unwrap();
     assert_eq!(driver.ended(1), CallEnd::Done { result: "null".to_string(), record: Some("{\"id\":\"r\"}".to_string()) });
-    // A cut of the nested call while its parent waits.
+    // A cut of the nested call while its parent waits ends the parent too, and the runtime is made again (Task 12
+    // fix round 1, a ruling of spec 7.3): the lost wake-up of facts section 7, item 9, cannot occur, as the parent
+    // does not wait.
     driver.begin_with(&thread, 3, None, hook(0), input, far);
     driver.started(3);
     let (request, _) = driver.request(3);
@@ -358,8 +360,57 @@ fn a_nested_call_on_a_write_runtime_runs_while_its_parent_waits() {
     driver.request(4);
     thread.cut(4).unwrap();
     assert_eq!(driver.ended(4), timeout(TimeoutOf::Call));
-    thread.answer(3, request, "null".to_string()).unwrap();
-    assert!(matches!(driver.ended(3), CallEnd::Done { .. }));
+    assert_eq!(driver.ended(3), timeout(TimeoutOf::Call));
+    assert!(thread.answer(3, request, "null".to_string()).is_ok());
+    driver.gone(3);
+    assert_eq!(thread.recreations(), 1);
+}
+
+/// Task 12 fix round 1, finding 2. On a write runtime a nested call that waits can hang a reaction on a promise of
+/// module state; when the nested call is cut (or can never end), that reaction would run later in its parent's turn,
+/// filed under the parent. The engine ends each call of the runtime and makes it again (spec 7.3).
+#[test]
+fn a_nested_call_that_is_cut_or_never_ends_ends_its_parent() {
+    let body = code(
+        "let open\n\
+         hooks.before('notes/notes', 'create', async () => { globalThis.gate = new Promise((r) => { open = r }); await __test.wait('a1'); open(); await __test.wait('a2') })\n\
+         jobs.define('cut', async () => { globalThis.gate.then(() => __test.wait('late of b')); await __test.wait('b') })\n\
+         jobs.define('never', async () => { await globalThis.gate; await __test.wait('late of b') })\n",
+    );
+    for (index, cut) in [(1, true), (2, false)] {
+        let timer = TestTimer::new();
+        let thread = start(&body, RuntimeKind::Write, timer.clone());
+        let mut driver = Driver::new(timer.clone());
+        let far = driver.far();
+        driver.begin_with(&thread, 1, None, CallTarget::Hook { kind: HookKind::Before, index: 0 }, "{\"record\":{}}", far);
+        driver.started(1);
+        let (a1, _) = driver.request(1);
+        driver.begin_with(&thread, 2, Some(1), job(index), "{}", far);
+        driver.started(2);
+        if cut {
+            assert_eq!(driver.request(2).1, "wait:b");
+            thread.cut(2).unwrap();
+            assert_eq!(driver.ended(2), timeout(TimeoutOf::Call));
+        } else {
+            assert_eq!(driver.ended(2), CallEnd::NeverEnds);
+        }
+        assert_eq!(driver.next(1), Some(CallEvent::Ended(timeout(TimeoutOf::Call))), "cut {cut}: the parent did not end");
+        assert!(thread.answer(1, a1, "null".to_string()).is_ok());
+        driver.gone(1);
+        assert_eq!(thread.recreations(), 1, "cut {cut}");
+    }
+}
+
+/// Task 12 fix round 1, finding 4. An out-of-memory error in a promise reaction rejects a promise that nothing
+/// handles; the call ends `OutOfMemory`, not with its own result.
+#[test]
+fn an_out_of_memory_error_in_a_promise_reaction_ends_the_call() {
+    let body = code("jobs.define('chain', () => { const again = () => Promise.resolve().then(again); again(); return 1 })\n");
+    let timer = TestTimer::new();
+    let thread = start(&body, shared(), timer.clone());
+    let mut driver = Driver::new(timer);
+    driver.begin(&thread, 1, job(0));
+    assert_eq!(driver.run(1), CallEnd::OutOfMemory);
 }
 
 #[test]

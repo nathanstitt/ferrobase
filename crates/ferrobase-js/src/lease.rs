@@ -112,8 +112,18 @@ impl HookSession for Lease {
             return Err(HookError::Failed("the runtime thread of the session ended".to_string()));
         }
         self.active.push(id);
-        let waited = self.run(id, &events, tx, deadline);
+        // A panic of the transaction server (the writer catches it: it fails only its batch) must not leave the call
+        // waiting in the engine with its runtime: the engine reads no deadline of a call that waits. So an unwind
+        // cuts the call, and the lease forgets it, before the panic goes on.
+        let waited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run(id, &events, tx, deadline)));
         self.active.pop();
+        let waited = match waited {
+            Ok(waited) => waited,
+            Err(panic) => {
+                let _ = self.on_thread(|thread| thread.cut(id));
+                std::panic::resume_unwind(panic);
+            }
+        };
         match waited {
             Waited::Ended(end) => {
                 if matches!(end, CallEnd::Recreated(_)) {

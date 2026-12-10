@@ -844,11 +844,19 @@ impl State {
         }
     }
 
-    /// Sets the counts of the rejection tracker back, for a new load.
+    /// Sets the counts of the rejection tracker back, for a new load or a new top-level call.
     pub(crate) fn reset_rejections(&self) {
         self.unhandled.set(0);
         *self.rejection.borrow_mut() = None;
         self.out_of_memory.set(false);
+    }
+
+    /// True when, since the last reset, the out-of-memory error rejected a promise that had no handler at that moment
+    /// (a promise reaction at the limit). A later adoption of the promise does not clear it: the limit was reached in
+    /// work of the call that did not catch it. A call that catches the `null` form itself (a `try`/`catch`, or a
+    /// handler that it attached before the rejection) does not set it.
+    pub(crate) fn out_of_memory_unhandled(&self) -> bool {
+        self.out_of_memory.get()
     }
 
     /// The id of a new request of the call that runs now, and the call; an error when no call runs.
