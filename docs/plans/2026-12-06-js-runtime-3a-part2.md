@@ -78,6 +78,7 @@ The owner chose the hybrid with a runtime for each call on the shared threads on
 |---|---|---|
 | 1 | `crates/ferrobase-js/src/after.rs`; `crates/ferrobase-js/tests/after.rs` | `crates/ferrobase-js/src/{pool.rs,queue.rs,shared.rs,server_module.js,lib.rs}`; `crates/ferrobase/src/lib.rs` (the listener); `crates/ferrobase-sync/src/test_support.rs` |
 | 2 | `crates/ferrobase-data/src/jobs.rs`; `crates/ferrobase-data/tests/jobs_table.rs` | `crates/ferrobase-data/src/{database.rs,session.rs,tx.rs,raw_sql.rs,lib.rs}`; `crates/ferrobase-data/tests/{transaction.rs,raw_sql.rs}`; `crates/ferrobase-js/src/{primitives.rs,lease.rs,server_module.js}`; `crates/ferrobase-js/tests/primitives.rs` |
+| 2B | `crates/ferrobase-js/tests/job_keys.rs` | `crates/ferrobase-data/src/{database.rs,tx.rs,write_key.rs,session.rs}`; `crates/ferrobase-js/src/{primitives.rs,shared.rs,pool.rs,server_module.js}`; `client/src/server.d.ts`; the spec (10.4, 11.4) |
 | 3 | `crates/ferrobase-js/src/jobs.rs`; `crates/ferrobase-js/tests/jobs.rs` | `crates/ferrobase-data/src/{database.rs,jobs.rs}` (the claim, the clock, the trim); `crates/ferrobase-sync/src/test_support.rs` (`TestClock`); `crates/ferrobase/src/lib.rs` |
 | 4 | `crates/ferrobase-testlog/{Cargo.toml,src/lib.rs}`; `crates/ferrobase-js/src/trace.rs`; `crates/ferrobase-js/tests/logging.rs`; `crates/ferrobase-sync/tests/logging.rs` | `Cargo.toml` (the member); `crates/ferrobase-js/src/{call.rs,engine.rs,lease.rs,shared.rs,after.rs,jobs.rs,server_module.js}`; the `tests/support` collectors of plan 1 |
 | 5 | `crates/ferrobase-js/src/stack.rs`; `crates/ferrobase/tests/stack_traces.rs`, `crates/ferrobase/tests/fixtures/stack/` | `crates/ferrobase-js/{Cargo.toml,src/pool.rs,src/table.rs,src/jobs.rs,src/error.rs}` |
@@ -94,6 +95,7 @@ The owner chose the hybrid with a runtime for each call on the shared threads on
 |---|---|---|
 | `Pool::after_listener(self: &Arc<Self>) -> impl Fn(Arc<Commit>) + Send`, `Pool::settled()`, `AfterRun` | Task 1 | 3, 4, 7, 8, 9, 10 |
 | `NewJob`, `ClaimedJob`, `JobEnd`, `TxRequest::Enqueue`, `TxReply::Enqueued(String)`, `Database::{enqueue_job, claim_job, end_job, recover_jobs, next_job_at}`, `MAX_JOB_PAYLOAD` | Task 2 (enqueue), Task 3 (the rest) | 3, 5, 10 |
+| `JobWriteKey`, `Database::write_job_unless_gone`, `TopCall::job`, `Pool::run_job_for_tests` | Task 2B | 3, 10 |
 | `Clock::sleep_until`, `TestClock::advance` | Task 3 | 10 |
 | `Jobs`, `Jobs::start`, `Jobs::idle()`, `JobSettings` | Task 3 | 6, 7, 8, 9, 10 |
 | `ferrobase_testlog::{capture, Captured, Event}` | Task 4 | 5, 6, 7, 9, 10 |
@@ -121,6 +123,7 @@ A task that finds an earlier interface wrong stops and reports. It does not chan
 | 9.4 (`after`) | 1 |
 | 11.1, 11.2 (the table, enqueue) | 2 |
 | 11.3, 11.4, 11.5, 11.6 (the runner, retries, the stop, `Jobs::idle`) | 3; the swap of 11.5 in 7 |
+| 8.9, 11.4 (a job is at-least-once; the write keys of a job run) | 2B |
 | 12.2 items 1 to 6, 8 (the log API, spans, the request id, threads, levels, tests) | 4 |
 | 12.2 item 7 (JSON output) | 6 |
 | 12.3 (stack traces) | 5 |
@@ -297,6 +300,65 @@ fn a_payload_that_is_not_json_throws_before_a_row_is_written() {
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run** `CARGO_HOME=$HOME/code/vendor/cargo CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo test -p ferrobase-data -p ferrobase-js --features ferrobase-js/test-support` — Expected: all pass. Apply the mutation of `a_transaction_that_only_enqueues_commits_its_job` one time; see the test fail; revert.
 - [ ] **Step 5: fmt, clippy, commit** `data, js: the jobs table and jobs.enqueue`.
+
+### Task 2B: Job write keys
+
+**Owner decision, 2026-12-10.** A job is at-least-once (spec 8.9, 11.4): a step that ends at its limit after a write committed runs again. A write key for each write of a job run makes a run again get the stored answer of each write that already committed, so that write does nothing.
+
+**Files:**
+- Create: `crates/ferrobase-js/tests/job_keys.rs`
+- Modify: `crates/ferrobase-data/src/{database.rs,tx.rs,write_key.rs,session.rs}`; `crates/ferrobase-js/src/{primitives.rs,shared.rs,pool.rs,server_module.js}`; `client/src/server.d.ts` (the `key` option); `docs/specs/2026-12-06-js-runtime-3-design.md` (sections 10.4 and 11.4)
+
+**Interfaces:**
+- Consumes: `Database::write_unless_gone` and `WriteClaim` (plan 1, the Task 14 fixes); `Database::transaction`, `TxRequest::Commit`; `begin_batch` (the key lookup), `store_refusal_for`, the `_writes` table and its trim; `WriteKey::parse`; `Place::attempt`, `Outside`, `CallScope` (plan 1, Tasks 12C and 13); the job id of Task 2 (`_jobs.id`).
+- Produces:
+
+```rust
+// ferrobase-data
+/// The key of one write of a job run: the job id and the write's order number in the run, or a key that the job gave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobWriteKey { Order { job: String, number: u32 }, Own { job: String, key: WriteKey } }
+impl JobWriteKey {
+    /// The text that `_writes.key` stores: `j<job id>-<number>` or `j<job id>-k-<key>`; the user column is the empty
+    /// text, which no user id can be. At most 64 + 30 bytes: `_writes.key` takes it as it takes a client key.
+    pub fn stored(&self) -> String;
+}
+impl Database {
+    /// `write_unless_gone` with the key of a job write: the stored answer of the key, or the write and its key.
+    pub fn write_job_unless_gone(&self, authority: &Authority, origin: Origin, key: JobWriteKey, ops: Vec<Op>,
+        session: Option<Box<dyn HookSession>>, claim: Arc<WriteClaim>) -> Result<Written, WriteError>;
+}
+// TxRequest::Commit gets the field `key: Option<JobWriteKey>`: the lookup is at the commit (the ops of a transaction
+// are known only then); a stored key rolls the transaction back and answers `Committed(stored seq)`.
+// ferrobase-js
+// TopCall gets `job: Option<String>` (the job id; Task 3's runner sets it). The attempt keeps the order number of the run.
+impl Pool { #[cfg(feature = "test-support")] pub async fn run_job_for_tests(self: &Arc<Self>, job: &str, name: &str, input: &str) -> Result<String, CallError>; }
+```
+
+**Rules:**
+- **What is one write.** A record write outside a transaction (`db.create`, `db.update`, `db.delete`, `db.batch`, and the same of `db.as(user)`) is one write. A `db.transaction` is one write: its key is looked up at its commit. A write that a hook makes is part of the write of its hook, and has no key of its own. A raw write of `db.sql` outside a transaction has no key: the spec says that the job must make it safe to run again. A write of a job's own `after` hook is not part of the run.
+- **The order number.** The attempt of a call with a job id counts its writes from 0, in the order in which their requests come. A write with its own key does not take a number, so a write that only some runs make does not move the numbers of the others. A new attempt of the same call (a thread that ended before the call started, plan 1's `Attempt::NotStarted`) counts from 0 again.
+- **A stored answer.** A key with a stored sequence number gives `Written { records: [] }` from the writer (as a client replay, plan 1 Task 14). The primitive then reads the records of the ops again with full authority (a delete gives `null`), so `db.create` returns the stored record. No guard, no hook and no commit runs for it. A key whose stored refusal is `rejected` throws the same rejection.
+- **Another payload.** The key with another payload hash is `key_reused`, thrown in the job, with the message "this run of the job made another write at this place: a run must make its writes in the same order; give a write whose values depend on the time or on chance its own key". The job fails and retries by its rule (spec 11.4).
+- **The job's own key.** `{ key }` in the last argument of a write (`db.create(address, record, { key })`, `db.update(address, id, set, { key })`, `db.delete(address, id, { key })`, `db.batch(ops, { key })`, `db.transaction(fn, { key })`). The text passes `WriteKey::parse`, else a `TypeError` that names `key`. Outside a job (a hook, an `after` run), `key` is a `TypeError`: only a job run has keys.
+- **The retention.** `_writes` keeps a key for `DEFAULT_WRITE_KEY_RETENTION`. A job retries after 1 h at most (spec 11.4), so the retention covers a run again of each attempt. The trim is the trim of client keys.
+- **The spec.** Section 11.4 gets the rule: each write of a job run has a key from the job id and its order number; a run must make its writes in the same order; a write whose meaning depends on the time or on chance needs its own key. Section 10.4 ("Server code has no write key") gets the exception of a job run.
+
+- [ ] **Step 1: Write the failing tests** in `crates/ferrobase-js/tests/job_keys.rs` (the helpers of `tests/primitives.rs`: `server_with`, `tokio_runtime`, `seen`, `within_guard`; the job runs through `Pool::run_job_for_tests` with a fixed job id):
+  - K1 `a_run_again_gets_the_stored_answers_and_writes_nothing`: a job writes notes n1 and n2 (two `db.create`), then throws when the payload says so. Run 1 with `fail: true` throws after the two writes; the table has n1 and n2 and `seq` is S + 2. Run 2 of the same job id with `fail: false`: its two `db.create` return the stored records (their titles), `seq` is still S + 2, and the `before` hook of notes (it counts its calls in a `notes/authors` row of each call) ran 2 times in all, not 4. Mutation: the order number starts at 1 in the second run → `key_reused` in run 2.
+  - K2 `the_order_number_counts_only_writes`: a job that reads, writes, reads, writes: the stored keys are `j<id>-0` and `j<id>-1` (read with `with_writer` from `_writes`, user column empty).
+  - K3 `another_write_at_a_place_is_key_reused`: run 1 creates n1 with title `a`; run 2 creates n1 with title `b` at the same place → the job throws `key_reused` with the message of the rule; the row keeps `a`.
+  - K4 `an_own_key_takes_no_number`: run 1 makes an own-key write `{ key: 'chance-write-0001' }` and then a write of n3; run 2 skips the own-key write and makes the write of n3: run 2 gets the stored answer of n3 (no `key_reused`), and `seq` did not change.
+  - K5 `a_transaction_is_one_write_keyed_at_its_commit`: a job whose `db.transaction` writes n4 and enqueues a job; run 2 of the same id: the callback runs, the commit answers the stored `seq`, the table has one n4 and `_jobs` has one row from the enqueue.
+  - K6 `a_key_outside_a_job_is_a_type_error`: `{ key }` in a `before` hook and in a plain `Pool::run_for_tests` call (no job id) → `TypeError` that names `key`; a key of 15 bytes and one with `:` → `TypeError`.
+  - K7 `a_write_that_the_writer_did_not_begin_takes_its_number_and_stores_no_key`: with the gate of plan 1's `the_write_of_a_call_that_ended_while_it_waited_is_not_stored`: the call ends before the writer reaches write 0; `_writes` has no key of the job; run 2 makes write 0 and commits it one time.
+  - K8 `a_rejected_write_of_a_job_gives_the_same_rejection_in_a_run_again`: a guard of `db.as(user)` rejects write 0 in run 1; the job catches it and returns; run 2: the same rejection, and the guard did not run again (its marks).
+- [ ] **Step 2: Run** `CARGO_HOME=$HOME/code/vendor/cargo CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo test -p ferrobase-js --features test-support --test job_keys` — Expected: a compile error (`run_job_for_tests` does not exist).
+- [ ] **Step 3: Implement.** `JobWriteKey` and `write_job_unless_gone` (the key lookup of `begin_batch` with the empty user); the `key` field of `TxRequest::Commit` and its lookup in `serve_transaction` before `finish_batch`; `TopCall::job`; the order number in `Place::attempt`, passed to `Outside`; the `key` option in `server_module.js` and its checks; the read again of a stored answer in `primitives.rs`; the spec text.
+- [ ] **Step 4: Run** `CARGO_HOME=$HOME/code/vendor/cargo CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_PROFILE_TEST_DEBUG=line-tables-only cargo test -p ferrobase-data -p ferrobase-js --features ferrobase-js/test-support`, and in `client/` `pnpm exec tsc --noEmit` — Expected: all pass. Apply the mutation of K1 one time; see the test fail; revert.
+- [ ] **Step 5: fmt, clippy, commit** `data, js: each write of a job run has a write key`.
+
+Task 3's runner sets `TopCall::job` to the id of the claimed job; its test R-series uses the real runner where K1 to K8 use `run_job_for_tests`.
 
 ### Task 3: The job runner
 

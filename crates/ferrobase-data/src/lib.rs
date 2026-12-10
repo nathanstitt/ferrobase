@@ -34,7 +34,7 @@ pub use authority::{Authority, CheckOperation};
 pub use database::{
     Change, Clock, Commit, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WAL_CEILING, DEFAULT_WRITE_KEY_RETENTION, Database, DatabaseIdError, Delta,
     Durability, HookTimer, MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, OldRow, Op, OpenError, Options, QueryError, RequestFault, Resume,
-    ResumeRefusal, Snapshot, SystemClock, SystemTimer, TRIM_INTERVAL, TrimReport, WriteError, WriterError, replace_database_id,
+    ResumeRefusal, Snapshot, SystemClock, SystemTimer, TRIM_INTERVAL, TrimReport, WriteClaim, WriteError, WriterError, replace_database_id,
 };
 pub use expand::{
     ExpandError, ExpandLimits, ExpandNode, ExpandPlan, ExpandedSnapshot, Link, MAX_BACK_RELATION_ROWS, MAX_EXPAND_DEPTH,

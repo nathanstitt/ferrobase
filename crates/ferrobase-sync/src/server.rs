@@ -557,19 +557,22 @@ impl Hub {
         }
     }
 
-    /// Takes every free permit of the change-feed queries and holds them until the guard is dropped: when
-    /// no feed query runs, no feed query starts meanwhile. A test hook, to saturate the feed deterministically.
+    /// Takes every permit of the change-feed queries and holds them until the guard is dropped: it waits for each feed
+    /// query that runs to give its permit back, so that no feed query starts while the guard lives. A test hook, to
+    /// saturate the feed deterministically. (Taking only the free permits let a query that still ran give its permit
+    /// back after the hold, and a later commit then ran a feed query under the hold.)
     #[cfg(feature = "test-support")]
     pub async fn hold_feed_permits(&self) -> tokio::sync::OwnedSemaphorePermit {
-        let all = u32::try_from(self.feed_permits.available_permits()).expect("the permit count fits u32");
+        let all = u32::try_from(self.limits.feed_queries).expect("the permit count fits u32");
         self.feed_permits.clone().acquire_many_owned(all).await.expect("the hub never closes its semaphore")
     }
 
-    /// Takes every free permit of the re-runs of live aggregates and holds them until the guard is dropped: no
-    /// re-run starts its query meanwhile. A test hook, to make the re-runs wait deterministically.
+    /// Takes every permit of the re-runs of live aggregates and holds them until the guard is dropped: it waits for each
+    /// re-run that runs to give its permit back, and no re-run starts its query meanwhile. A test hook, to make the
+    /// re-runs wait deterministically.
     #[cfg(feature = "test-support")]
     pub async fn hold_aggregate_permits(&self) -> tokio::sync::OwnedSemaphorePermit {
-        let all = u32::try_from(self.aggregate_permits.available_permits()).expect("the permit count fits u32");
+        let all = u32::try_from(self.limits.aggregate_queries).expect("the permit count fits u32");
         self.aggregate_permits.clone().acquire_many_owned(all).await.expect("the hub never closes its semaphore")
     }
 
@@ -1407,6 +1410,28 @@ fn write_batch(
     }
     let origin = Origin { request_id, caller: Some(user.clone()), depth: 0 };
     database.write_keyed_with(&Authority::User(user.clone()), origin, Some(key), ops, session)
+}
+
+/// The message that a client gets for a write that failed on the server (`storage`, `server_error`): a fixed text for
+/// each code, so that no SQL text, file path or panic text reaches a client (spec 14.2).
+const STORAGE_MESSAGE: &str = "the server could not store this write";
+const SERVER_ERROR_MESSAGE: &str = "the server could not do this write";
+
+/// The error body of a failed write for the client. A `storage` or `server_error` failure gets the fixed message of its
+/// code, and its detail goes to the log as one `error` event with the code and the request id. The other codes are
+/// refusals whose messages are written for the client.
+fn write_failure_body(failure: &WriteError, request_id: &str) -> ErrorBody {
+    let message = match failure {
+        WriteError::Storage(detail) => Some((STORAGE_MESSAGE, detail.as_str())),
+        WriteError::ServerError(detail) => Some((SERVER_ERROR_MESSAGE, detail.as_str())),
+        _ => None,
+    };
+    let Some((message, detail)) = message else {
+        tracing::debug!(code = failure.code(), "refused");
+        return ErrorBody::of(failure);
+    };
+    tracing::error!(code = failure.code(), request_id, detail, "a write failed on the server");
+    ErrorBody { code: failure.code().to_string(), message: message.to_string(), field: None, reason: failure.reason().map(str::to_string) }
 }
 
 /// A failed read before the write: a read that the writer stopped is `server_busy`, which is not stored (spec 8.10).
@@ -2420,6 +2445,7 @@ impl Connection {
         let request_id = request_id();
         Span::current().record("request_id", request_id.as_str());
         let code = self.hub.server_code();
+        let logged_id = request_id.clone();
         let result = blocking(move || write_batch(&database, &*code, &user, &key, ops, request_id)).await;
         let failure = match result {
             Ok(Ok(written)) => {
@@ -2427,12 +2453,11 @@ impl Connection {
                 return vec![ServerMessage::WriteResult { id, ok: true, seq: Some(written.seq), error: None }];
             }
             Ok(Err(failure)) => failure,
-            Err(failure) => WriteError::Storage(failure.to_string()),
+            // A panic of the write's task: its text stays in the log.
+            Err(failure) => WriteError::ServerError(format!("the task of the write failed: {failure}")),
         };
-        // The full error of a server error is the `error` event of the hook or the guard (`hook_failed`, in this span,
-        // with the request id); the client gets the fixed text (spec section 14.2).
-        record_failure(failure.code(), &failure.to_string());
-        vec![ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(ErrorBody::of(&failure)) }]
+        Span::current().record("code", failure.code());
+        vec![ServerMessage::WriteResult { id, ok: false, seq: None, error: Some(write_failure_body(&failure, &logged_id)) }]
     }
 
     /// The changes of the commit for each subscription, then the `commit` marker. A queried

@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use ferrobase_data::{
     Authority, CheckOperation, CollectionName, Database, DbError, HookSession, Op, OrderTerm, Origin, Row, RowId, ServerCode, SqlValue,
-    TxHandle, TxReply, TxRequest, User, Value as RowValue, condition_from_str,
+    TxHandle, TxReply, TxRequest, User, Value as RowValue, WriteClaim, condition_from_str,
 };
 use serde_json::{Map, Value, json};
 
@@ -50,6 +50,9 @@ pub(crate) struct Outside {
     pub(crate) origin: Origin,
     /// The end of the call, on the clock of the pool's timer.
     pub(crate) ends: Instant,
+    /// The claim of a record write of this request (`Database::write_unless_gone`): the end of the call gives it up,
+    /// and waits for the write's answer when the writer began the write first.
+    pub(crate) claim: Arc<WriteClaim>,
 }
 
 /// True when `text` is a request of the database primitive (a JSON object), not a request of `__test`.
@@ -390,6 +393,16 @@ impl Drop for Gone {
     }
 }
 
+/// The claim of a record write, which its drop gives up: the future that holds it (the request of a call) ended or was
+/// dropped. A claim that the writer took stays taken.
+struct GiveUpOnDrop(Arc<WriteClaim>);
+
+impl Drop for GiveUpOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.give_up();
+    }
+}
+
 /// `db.transaction` (spec 8.5, the lock order of spec 8.2): the server session first, on the blocking pool; then the
 /// command to the writer, whose "begun" the caller awaits. When the call ends first (its future is dropped), the
 /// blocking task drops the handle as soon as the writer gives it, and the writer rolls the transaction back.
@@ -451,12 +464,14 @@ async fn outside_request(outside: &Outside, request: TxRequest) -> TxReply {
         }
         TxRequest::Write { authority, ops } => {
             let (pool, origin, ends) = (outside.pool.clone(), outside.origin.clone(), outside.ends);
-            // When the call ends first (its limit), this future is dropped and the flag is set: the blocking task then
-            // writes nothing, and a write that waits for the writer does not run (`Database::write_unless_gone`).
-            let gone = Gone::new();
-            let flag = gone.0.clone();
-            let written = blocking(move || write(&pool, &database, &authority, origin, ops, ends, &flag)).await;
-            drop(gone);
+            // At the limit of the call, the call gives the claim up: before the writer begins the write, the blocking
+            // task then writes nothing, and a write that waits for the writer does not run; after it, the end of the
+            // call waits for this future (`Place::attempt`). When this future is dropped another way, the drop gives the
+            // claim up.
+            let claim = GiveUpOnDrop(outside.claim.clone());
+            let held = claim.0.clone();
+            let written = blocking(move || write(&pool, &database, &authority, origin, ops, ends, &held)).await;
+            drop(claim);
             written
         }
         TxRequest::Commit | TxRequest::Rollback => Err(error("transaction_closed", "the transaction has ended")),
@@ -465,8 +480,8 @@ async fn outside_request(outside: &Outside, request: TxRequest) -> TxReply {
 }
 
 /// A record write of a call outside a transaction (spec 8.4): a server session when a hook can run; with it and a
-/// user, the guards; then the write. When `gone` is set (the call ended), nothing is written: before the session, before
-/// the write, and in the writer's queue.
+/// user, the guards; then the write. When the call gave `claim` up (it ended), nothing is written: before the session,
+/// before the write, and in the writer's queue.
 fn write(
     pool: &Arc<Pool>,
     database: &Database,
@@ -474,10 +489,10 @@ fn write(
     origin: Origin,
     ops: Vec<Op>,
     ends: Instant,
-    gone: &Arc<AtomicBool>,
+    claim: &Arc<WriteClaim>,
 ) -> Result<TxReply, DbError> {
     let ended = || error("hook_timeout", "the call ended before its write ran");
-    if gone.load(Ordering::SeqCst) {
+    if claim.is_gone() {
         return Err(ended());
     }
     let mut session = pool.server_session(SessionFor::Write(&ops), ends).map_err(|_| busy("write"))?;
@@ -500,13 +515,13 @@ fn write(
             ops.iter().zip(stored).map(|(op, row)| if matches!(op, Op::Insert { .. }) { None } else { row }).collect();
         pool.guard(lease, user, &ops, &old).map_err(|cause| DbError::from(&cause))?;
     }
-    if gone.load(Ordering::SeqCst) {
+    if claim.is_gone() {
         // The session ends here, with this function.
         return Err(ended());
     }
     let session = session.map(|lease| -> Box<dyn HookSession> { Box::new(lease) });
     database
-        .write_unless_gone(authority, origin, ops, session, gone.clone())
+        .write_unless_gone(authority, origin, ops, session, claim.clone())
         .map(|written| TxReply::Written(written.records))
         .map_err(|cause| DbError::from(&cause))
 }

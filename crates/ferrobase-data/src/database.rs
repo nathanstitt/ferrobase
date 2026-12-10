@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{self, Sender},
     },
     thread::JoinHandle,
@@ -2107,10 +2107,52 @@ pub(crate) struct WriteCommand {
     /// The session of the batch; it ends (and its runtime is free) when the batch ends.
     session: Option<Box<dyn HookSession>>,
     records: bool,
-    /// Set when the caller has gone (`Database::write_unless_gone`): the writer does not run the write.
-    gone: Option<Arc<AtomicBool>>,
+    /// The claim of a caller that can end (`Database::write_unless_gone`): the writer runs the write only when it takes
+    /// the claim before the caller gives it up.
+    claim: Option<Arc<WriteClaim>>,
     span: tracing::Span,
     reply: Sender<Result<Written, WriteError>>,
+}
+
+/// Who comes first for a write of server code (`Database::write_unless_gone`): the writer, which begins the write, or
+/// the end of the call that waits for it (spec 8.9). Each side takes the claim one time; the first one wins.
+/// - The end comes first (`give_up` is true): the write does not run, and its session ends in the writer.
+/// - The writer comes first: the write runs to its answer, and the end of the call waits for that answer. The hook
+///   limits bound the wait. So no write commits after the end of its call.
+#[derive(Debug, Default)]
+pub struct WriteClaim(AtomicU8);
+
+/// The states of a [`WriteClaim`].
+const CLAIM_WAITING: u8 = 0;
+const CLAIM_BEGUN: u8 = 1;
+const CLAIM_GONE: u8 = 2;
+
+impl WriteClaim {
+    /// A claim that neither side took.
+    #[must_use]
+    pub fn new() -> Arc<WriteClaim> {
+        Arc::new(WriteClaim(AtomicU8::new(CLAIM_WAITING)))
+    }
+
+    /// The end of the call: true when the write will not run (the writer had not begun it); false when the writer began
+    /// it, so that the end must wait for its answer.
+    pub fn give_up(&self) -> bool {
+        match self.0.compare_exchange(CLAIM_WAITING, CLAIM_GONE, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => true,
+            Err(state) => state == CLAIM_GONE,
+        }
+    }
+
+    /// True when the caller gave the claim up: the write must not run.
+    #[must_use]
+    pub fn is_gone(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == CLAIM_GONE
+    }
+
+    /// The writer: true when it may run the write (the caller had not given it up).
+    fn begin(&self) -> bool {
+        self.0.compare_exchange(CLAIM_WAITING, CLAIM_BEGUN, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    }
 }
 
 /// Each command carries the caller's span, so that the writer thread's events keep the caller's context.
@@ -2153,6 +2195,10 @@ pub(crate) enum WriterCommand {
 pub(crate) struct Reads {
     next: u64,
     running: BTreeMap<u64, RunningRead>,
+    /// The next reads of a test, in order: `true` is a read that a stop round stops before its first statement
+    /// (`Database::script_reads_for_tests`).
+    #[cfg(any(test, feature = "test-support"))]
+    script: std::collections::VecDeque<bool>,
 }
 
 struct RunningRead {
@@ -2468,9 +2514,9 @@ fn writer_loop(
                 let _ = write.reply.send(read_seq(&conn).map(|seq| Written { seq, records: Vec::new() }).map_err(write_storage));
             }
             WriterCommand::Write(write) => {
-                let WriteCommand { authority, origin, ops, key, mut session, records, gone, span, reply } = *write;
+                let WriteCommand { authority, origin, ops, key, mut session, records, claim, span, reply } = *write;
                 let _entered = span.enter();
-                if gone.as_ref().is_some_and(|gone| gone.load(Ordering::SeqCst)) {
+                if claim.as_ref().is_some_and(|claim| !claim.begin()) {
                     // The caller ended while the write waited: it does not run, and its session ends here.
                     drop(session);
                     tracing::debug!(request_id = %origin.request_id, "the caller of a write ended before the writer reached it; the write does not run");
@@ -3359,6 +3405,16 @@ impl Database {
         }
     }
 
+    /// Sets the next reads on reader connections, in order: a read whose entry is `true` gives [`QueryError::Stopped`],
+    /// as a read that a stop round stopped (spec 8.10), and runs no statement; a read whose entry is `false`, and each
+    /// read after the script, runs. A step of a test that needs a read stopped at a known place.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn script_reads_for_tests(&self, script: &[bool]) {
+        if let Ok(mut reads) = self.reads.lock() {
+            reads.script = script.iter().copied().collect();
+        }
+    }
+
     /// Runs `work` as a read on a reader connection, as each read of the database runs; the error of `work` becomes a
     /// [`QueryError`] as the errors of the database's own reads do.
     ///
@@ -3444,6 +3500,10 @@ impl Database {
         &self,
         work: impl FnOnce(&Connection, &Arc<AtomicBool>) -> Result<T, QueryError>,
     ) -> Result<T, QueryError> {
+        #[cfg(any(test, feature = "test-support"))]
+        if self.reads.lock().map_err(storage)?.script.pop_front() == Some(true) {
+            return Err(QueryError::Stopped);
+        }
         let pooled = self.readers.lock().map_err(storage)?.pop();
         let conn = match pooled {
             Some(conn) => conn,
@@ -4293,10 +4353,11 @@ impl Database {
     }
 
     /// A record write of server code outside a transaction (spec section 8.4), as [`Database::write_keyed_with`] with
-    /// no key, for a caller that can end while its write waits in the writer's queue: when `gone` is set before the
-    /// writer reaches the command, the write does not run (no hook, no row, no commit) and the session ends there. A
-    /// job whose call ended at its limit runs again later (spec section 8.9), so a write that ran after the end would
-    /// be stored two times. The answer is then `server_error`; the caller has gone and does not read it.
+    /// no key, for a caller that can end while its write waits in the writer's queue. When the caller gives `claim` up
+    /// before the writer reaches the command, the write does not run (no hook, no row, no commit) and the session ends
+    /// there; the answer is then `server_error`, which the caller that has gone does not read. When the writer reaches
+    /// it first, the write runs, and the caller's end waits for its answer (`WriteClaim`). A job whose call ended at its
+    /// limit runs again later (spec section 8.9), so a write that committed after the end would be stored two times.
     ///
     /// # Errors
     ///
@@ -4307,7 +4368,7 @@ impl Database {
         origin: Origin,
         ops: Vec<Op>,
         session: Option<Box<dyn HookSession>>,
-        gone: Arc<AtomicBool>,
+        claim: Arc<WriteClaim>,
     ) -> Result<Written, WriteError> {
         let authority = authority.clone();
         let answer = self.enqueue(|reply| WriteCommand {
@@ -4317,7 +4378,7 @@ impl Database {
             key: None,
             session,
             records: true,
-            gone: Some(gone),
+            claim: Some(claim),
             span: tracing::Span::current(),
             reply,
         })?;
@@ -4342,7 +4403,7 @@ impl Database {
             key,
             session,
             records,
-            gone: None,
+            claim: None,
             span: tracing::Span::current(),
             reply,
         })

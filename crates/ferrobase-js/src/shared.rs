@@ -12,7 +12,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use ferrobase_data::Origin;
+use ferrobase_data::{Origin, WriteClaim};
 
 use crate::pool::{Shared, same_table};
 use crate::primitives::{CallScope, Outside, is_primitive, serve_outside};
@@ -801,10 +801,20 @@ impl Place {
                     Some(CallEvent::Started) => started = true,
                     Some(CallEvent::Request { request, text }) if is_primitive(&text) => {
                         // The limit of the call also ends a request that waits (for a write runtime, the writer or a
-                        // read).
+                        // read). A record write that the writer has begun is the exception: no write commits after the
+                        // end of its call (spec 8.9), so the end waits for its answer; the hook limits bound the wait.
+                        let claim = WriteClaim::new();
+                        let primitive = self.primitive(&mut scope, call, deadline, &text, claim.clone());
+                        let mut primitive = std::pin::pin!(primitive);
                         let answer = tokio::select! {
-                            answer = self.primitive(&mut scope, call, deadline, &text) => answer,
+                            answer = primitive.as_mut() => answer,
                             () = limit.as_mut() => {
+                                if !claim.give_up() {
+                                    #[cfg(feature = "test-support")]
+                                    shared.threads.note_for_tests("call_end:waits_for_write", &shared.changes);
+                                    tracing::debug!(call = id, "the end of a call waits for the answer of a write that the writer began");
+                                    let _ = primitive.as_mut().await;
+                                }
                                 guard.armed = false;
                                 if let Some(runtime) = self.thread.runtime().as_ref() {
                                     let _ = runtime.cut(id);
@@ -849,7 +859,7 @@ impl Place {
     }
 
     /// Serves one request of the database primitive of `call`, which ends at `ends` on the clock of the pool's timer.
-    async fn primitive(&self, scope: &mut CallScope, call: &TopCall, ends: Instant, text: &str) -> String {
+    async fn primitive(&self, scope: &mut CallScope, call: &TopCall, ends: Instant, text: &str, claim: Arc<WriteClaim>) -> String {
         let Some(pool) = self.shared.pool.get().and_then(Weak::upgrade) else {
             return crate::primitives::error_text(&ferrobase_data::DbError {
                 code: "unavailable_here",
@@ -862,7 +872,7 @@ impl Place {
             Ok(database) => database,
             Err(answer) => return answer,
         };
-        let outside = Outside { database, pool, origin: call.origin.clone(), ends };
+        let outside = Outside { database, pool, origin: call.origin.clone(), ends, claim };
         serve_outside(scope, &outside, text).await
     }
 
@@ -1016,6 +1026,12 @@ impl Threads {
     pub(crate) fn end_limits(&self) {
         self.state().tests.limits_ended += 1;
         self.limits.notify_waiters();
+    }
+
+    /// Records `text` with the requests of the calls: a step of the pool that a test waits for.
+    pub(crate) fn note_for_tests(&self, text: &str, changes: &crate::queue::Changes) {
+        self.state().tests.seen.push(text.to_string());
+        changes.bump();
     }
 
     /// The text of each request of the calls so far.

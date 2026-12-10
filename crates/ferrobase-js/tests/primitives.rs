@@ -1023,6 +1023,42 @@ jobs.define('j', async () => {{ await db.create('notes/notes', {{ id: '{n9}', ow
     assert_eq!(server.title("n9"), None);
 }
 
+/// Task 14 fixes, item 1 (the review's probe 2): no write commits after the end of its call. The writer has begun the
+/// job's `create` (its `before` hook waits at a gate) when the limit of the call ends: the end of the call waits for the
+/// writer's answer (the hook limits bound that wait), and `Timeout(Call)` comes after it. So when the job's result
+/// arrives, the row is already stored. Mutation: the end of the call does not wait for a begun write → the request
+/// `call_end:waits_for_write` never comes (hang guard), and the job ends while the gate is closed.
+#[test]
+fn the_end_of_a_call_waits_for_a_write_that_the_writer_has_begun() {
+    let (n9, owner) = (test_id("n9"), test_id("alice"));
+    let settings = PoolSettings { call_limit: Duration::from_millis(500), ..settings() };
+    let long =
+        ferrobase_data::HookLimits { record: Duration::from_secs(3600), transaction: Duration::from_secs(3600), ..Default::default() };
+    let options = Options { hook_limits: long, ..options() };
+    let server = server_with(
+        &format!(
+            "hooks.before('notes/notes', 'create', async ({{ record }}) => {{ if (record.title === 'late') await __test.wait('w') }})
+jobs.define('j', async () => {{ await db.create('notes/notes', {{ id: '{n9}', owner: '{owner}', private: false, title: 'late' }}); return 'ok' }})
+"
+        ),
+        settings,
+        options,
+    );
+    server.pool.gate_hooks_for_tests("w");
+    server.pool.hold_limits_for_tests();
+    let runtime = tokio_runtime();
+    let job = server.job(&runtime, "j", "null");
+    seen(&server.pool, "wait:w");
+    server.pool.end_limits_for_tests();
+    seen(&server.pool, "call_end:waits_for_write");
+    assert!(job.try_recv().is_err(), "the call ended while the writer ran its write");
+    assert_eq!(server.title("n9"), None);
+    server.pool.open_for_tests("w");
+    assert_eq!(within_guard(&job, "the end of the job"), Err(CallError::Timeout(TimeoutOf::Call)));
+    assert_eq!(server.title("n9"), Some(text("late")), "the write that the writer began is stored before the call's end");
+    wait_for(&server.pool, |counts| counts.server_sessions == 0);
+}
+
 /// F3: the check of the template of `db.sql` is not the guarantee: a forged array passes it, and the authorizer still
 /// refuses a statement that server code may not run.
 #[test]

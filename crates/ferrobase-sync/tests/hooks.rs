@@ -440,6 +440,92 @@ fn the_thin_slices_hook_path_is_gone() {
     assert!(found.is_empty(), "the old hook path is still named:\n{}", found.join("\n"));
 }
 
+// ---- Task 14 fixes, item 3: no SQL text and no panic text reach the client ----
+
+/// Server code whose first step panics: the panic text must stay in the server's log.
+struct Panicking;
+
+impl ferrobase_data::ServerCode for Panicking {
+    fn session(&self, _ops: &[ferrobase_data::Op]) -> Result<Option<Box<dyn ferrobase_data::HookSession>>, ferrobase_data::Busy> {
+        panic!("secret panic text of the server");
+    }
+
+    fn guard(
+        &self,
+        _session: &mut dyn ferrobase_data::HookSession,
+        _user: &User,
+        _ops: &[ferrobase_data::Op],
+        _old: &[Option<ferrobase_data::Row>],
+    ) -> Result<(), ferrobase_data::WriteError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_storage_failure_and_a_panic_send_a_fixed_message_and_log_the_detail_with_the_request_id() {
+    events::start();
+    let server = start(SCHEMA).await;
+    // The table of `notes/authors` is gone: the insert fails in SQLite, with the table's name in SQLite's text.
+    server.database.with_writer(|conn| conn.execute_batch("DROP TABLE notes_authors")).unwrap().unwrap();
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    let stored = alice.write("w1", author("a1")).await;
+    assert_eq!(stored["error"]["code"], "storage", "{stored}");
+    assert_eq!(stored["error"]["message"], "the server could not store this write", "{stored}");
+    let logged = events::with_field("code", "storage");
+    assert!(
+        logged.iter().any(|event| event.fields.get("request_id").is_some_and(|id| !id.is_empty())
+            && event.fields.values().any(|value| value.contains("notes_authors"))),
+        "no storage event with the request id and the detail: {logged:?}"
+    );
+    let panicking = ferrobase_sync::test_support::start_with_server_code(SCHEMA, Arc::new(Panicking)).await;
+    let mut bob = Client::connect(panicking.port, &test_id("bob")).await;
+    let failed = bob.write("w2", insert("n1", "x", "bob")).await;
+    assert_eq!(failed["error"]["code"], "server_error", "{failed}");
+    assert_eq!(failed["error"]["message"], "the server could not do this write", "{failed}");
+    let logged = events::with_field("code", "server_error");
+    assert!(
+        logged.iter().any(|event| event.fields.get("request_id").is_some_and(|id| !id.is_empty())
+            && event.fields.values().any(|value| value.contains("secret panic text"))),
+        "no server_error event with the panic text: {logged:?}"
+    );
+}
+
+// ---- Task 14 fixes, item 4: a stopped read before the guards is `server_busy`, and it is not stored ----
+
+const MARKING_GUARD: &str = r"
+import { hooks } from 'ferrobase:server'
+hooks.guard('notes/notes', 'create', ({ values }) => { __test.mark('guard-' + values.title) })
+";
+
+/// The reads of a keyed write with a session are, in order: the stored answer of the key, then the stored rows of the
+/// ops for the guards. `script` stops one of them; the write gets `server_busy` before its guard, nothing is stored
+/// with its key, and the same key then runs and commits.
+async fn a_stopped_read_is_server_busy(script: &[bool], title: &'static str, mark: &'static str) {
+    let (server, pool) = start_with_pool(SCHEMA, MARKING_GUARD, settings(1)).await;
+    let mut alice = Client::connect(server.port, &test_id("alice")).await;
+    let key = fresh_key();
+    server.database.script_reads_for_tests(script);
+    alice.send(json!({"t": "write", "id": "a", "key": key, "ops": insert("n1", title, "alice")})).await;
+    let busy = result_of(&mut alice, "a").await;
+    assert_eq!(busy["error"]["code"], "server_busy", "{busy}");
+    assert_eq!(marks(&pool, mark), 0, "the guard ran after a stopped read");
+    assert_eq!(stored_with_code(&server, "server_busy"), 0);
+    alice.send(json!({"t": "write", "id": "b", "key": key, "ops": insert("n1", title, "alice")})).await;
+    let written = result_of(&mut alice, "b").await;
+    assert_eq!(written["ok"], true, "{written}");
+    assert_eq!(marks(&pool, mark), 1);
+}
+
+#[tokio::test]
+async fn a_stopped_read_of_the_stored_answer_is_server_busy_and_not_stored() {
+    a_stopped_read_is_server_busy(&[true], "answer", "mark:guard-answer").await;
+}
+
+#[tokio::test]
+async fn a_stopped_read_of_the_stored_rows_is_server_busy_and_not_stored() {
+    a_stopped_read_is_server_busy(&[false, true], "rows", "mark:guard-rows").await;
+}
+
 // ---- Task 14 fixes, item 2: the review's probes 1 and 4 as tests ----
 //
 // A repeat of a key that arrives while the first attempt is in the writer runs the guards again (spec 14.2: a guard

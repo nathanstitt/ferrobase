@@ -704,6 +704,25 @@ async fn commits_after_a_full_query_that_read_their_state_are_skipped() {
     assert_holds(&server, &held, "s", &bob(), NOTES, &Value::Null);
 }
 
+/// The hold of the feed permits takes every permit, also one that is in use: a second hold waits for the first. Taking
+/// only the free permits made a hold that holds nothing while a feed query ran (`keys_property.rs`, the mode with no free
+/// feed permit: a change with `expanded` came while the test held the permits). The same for the aggregate permits.
+#[tokio::test]
+async fn a_hold_of_the_permits_takes_each_permit_also_one_in_use() {
+    let server = serve().await;
+    let first = server.hub.hold_feed_permits().await;
+    let mut second = Box::pin(server.hub.hold_feed_permits());
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(second.as_mut().poll(&mut context).is_pending(), "a second hold of the feed permits took none");
+    drop(first);
+    drop(tokio::time::timeout(HANG_GUARD, second).await.expect("the second hold of the feed permits after the first"));
+    let first = server.hub.hold_aggregate_permits().await;
+    let mut second = Box::pin(server.hub.hold_aggregate_permits());
+    assert!(second.as_mut().poll(&mut context).is_pending(), "a second hold of the aggregate permits took none");
+    drop(first);
+    drop(tokio::time::timeout(HANG_GUARD, second).await.expect("the second hold of the aggregate permits after the first"));
+}
+
 /// A commit whose feed query waits for a permit does not stop its connection from reading (spec section 15,
 /// rule 1): a `ping` gets its `pong` while the commit waits, the frames of the client wait behind the commit,
 /// and the commit's frames come once a permit is free.

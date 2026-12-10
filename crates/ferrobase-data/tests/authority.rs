@@ -388,6 +388,7 @@ const ENTRIES: &[(&str, Bound)] = &[
     ("database::Database::schema", Bound::NoRows),
     ("database::Database::close", Bound::NoRows),
     ("database::Database::stop_unclean_for_tests", Bound::NoRows),
+    ("database::Database::script_reads_for_tests", Bound::NoRows),
     (
         "database::Database::read_for_tests",
         Bound::Unruled("test support only (feature `test-support`): a raw read on a reader connection, as each read runs"),
