@@ -225,6 +225,28 @@ async fn a_file_at_the_old_path_of_a_renamed_directory_is_created() {
     assert!(kinds(&changes, &moved).iter().all(|kind| *kind == ChangeKind::Update), "{changes:#?}");
 }
 
+/// A directory that comes into the root from outside (a rename, as `git checkout` or an unpacked archive gives it) has
+/// files that no watch saw made: the system gives one event, of the directory. Each of its files is a `Create`, and
+/// a file below `node_modules` is not named.
+#[tokio::test]
+async fn the_files_of_a_directory_moved_into_the_root_are_created() {
+    let dir = Dir::new();
+    let outside = Dir::new();
+    let x = outside.write("pkg/deep/x.ts", "1");
+    let y = outside.write("pkg/y.ts", "2");
+    outside.write("pkg/node_modules/m/index.js", "3");
+    let mut source = WatcherSource::start(&dir.roots(), false).unwrap();
+    std::fs::rename(outside.root.join("pkg"), dir.root.join("pkg")).unwrap();
+    let (x, y) = (dir.root.join(x.strip_prefix(&outside.root).unwrap()), dir.root.join(y.strip_prefix(&outside.root).unwrap()));
+    let changes = batch_with_all(&mut source, &[x.clone(), y.clone()]).await;
+    assert_eq!(kinds(&changes, &x).first(), Some(&ChangeKind::Create), "{changes:#?}");
+    assert_eq!(kinds(&changes, &y).first(), Some(&ChangeKind::Create), "{changes:#?}");
+    assert!(!changes.iter().any(|change| change.path.components().any(|c| c.as_os_str() == "node_modules")), "{changes:#?}");
+    std::fs::write(&x, "the second text").unwrap();
+    let changes = batch_with(&mut source, &x).await;
+    assert!(kinds(&changes, &x).iter().all(|kind| *kind == ChangeKind::Update), "{changes:#?}");
+}
+
 /// A file moved to another directory: a `Delete` of the old path and a `Create` of the new one.
 #[tokio::test]
 async fn a_rename_across_directories_is_a_delete_and_a_create() {
@@ -317,8 +339,11 @@ async fn a_root_that_cannot_be_watched_is_an_error() {
     assert_eq!(error.to_string(), format!("the file watcher cannot watch {}", below.display()));
 }
 
-/// A root that the process cannot read (mode 000): inotify cannot watch it, so `start` fails on Linux. FSEvents
-/// watches a path, not a directory that it opens, so `start` succeeds on macOS (spec 7).
+/// A root with mode 000: inotify cannot watch a directory that the process cannot read, so `start` fails on Linux.
+/// FSEvents watches a path, not a directory that it opens, so `start` succeeds on macOS (spec 7).
+///
+/// The expected result comes from the process's own access to the directory, not from the user that the test thinks
+/// it runs as: a process of root reads a directory of mode 000, so inotify watches it and `start` succeeds.
 #[tokio::test]
 async fn a_root_that_cannot_be_read_fails_on_linux_and_starts_on_macos() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -327,10 +352,11 @@ async fn a_root_that_cannot_be_read_fails_on_linux_and_starts_on_macos() {
     let locked = other.root.join("locked");
     std::fs::create_dir_all(&locked).unwrap();
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = std::fs::read_dir(&locked).is_ok();
     let roots = WatchRoots { linked: vec![locked.clone()], ..dir.roots() };
     let started = WatcherSource::start(&roots, false);
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
-    if cfg!(target_os = "macos") {
+    if cfg!(target_os = "macos") || readable {
         assert!(started.is_ok(), "{:?}", started.err());
     } else {
         let error = started.err().expect("inotify cannot watch a directory that it cannot read");
