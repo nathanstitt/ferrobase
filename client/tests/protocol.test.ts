@@ -198,6 +198,13 @@ describe('ready (protocol 6)', () => {
         expect(parseServerMessage(JSON.stringify({ ...ready(), time: 'x' }))).toBeNull()
     })
 
+    it('a ready with a time that is not finite is not valid', () => {
+        // JSON.parse reads 1e400 as Infinity: a number, but no time.
+        const text = JSON.stringify(ready()).replace(`"time":${READY_TIME}`, '"time":1e400')
+        expect(text).toContain('"time":1e400')
+        expect(parseServerMessage(text)).toBeNull()
+    })
+
     it('a ready with a time is valid and keeps it', () => {
         expect(parseServerMessage(JSON.stringify(ready()))).toMatchObject({ t: 'ready', time: READY_TIME })
     })

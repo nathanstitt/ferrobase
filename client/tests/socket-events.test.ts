@@ -162,7 +162,7 @@ describe('connection events on a fake socket', () => {
         expect(reports).toHaveLength(1)
     })
 
-    it('hello carries protocol 5 and no resume on the first socket, and the session of the last ready after a reconnect', () => {
+    it('hello carries protocol 6 and no resume on the first socket, and the session of the last ready after a reconnect', () => {
         vi.useFakeTimers()
         const { sockets } = openFake()
         const old = first(sockets)

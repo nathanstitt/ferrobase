@@ -1,0 +1,95 @@
+// The storage interface of the offline write queue (sync 2c spec, section 8). The adapters: memory-queue.ts (tests and a
+// platform with no storage), sqlite-queue.ts (native), idb-queue.ts (web). This module imports nothing from npm: the
+// browser bundle of the storage tests reads it with no `node_modules`.
+
+import type { WriteOp } from './protocol.ts'
+
+/** The version of the stored format. It is in the name of each store. */
+export const QUEUE_FORMAT = 1
+
+/** The store keeps at most this many refused writes; `settle` deletes the oldest above it. */
+export const MAX_REFUSED = 100
+
+export interface QueueScope {
+    server: string
+    user: string
+}
+
+/** One mutation of a TanStack DB transaction, as an entry keeps it to show the change again. */
+export interface StoredMutation {
+    /** The collection's address on the wire. */
+    collection: string
+    type: 'insert' | 'update' | 'delete'
+    key: string
+    modified: Record<string, unknown>
+    original: Record<string, unknown>
+    changes: Record<string, unknown>
+}
+
+export interface NewEntry {
+    key: string
+    /** The JSON text of the `ops` of the frame. */
+    ops: string
+    /** The JSON text of a `StoredMutation[]`. */
+    mutations: string
+    createdAt: number
+    sentUnder: number | null
+    bytes: number
+}
+
+export interface StoredEntry extends NewEntry {
+    n: number
+    owner: string
+}
+
+export interface StoredLimits {
+    maxFrameBytes: number
+    writeKeyRetentionSeconds: number
+}
+
+export interface RefusedWrite {
+    key: string
+    ops: WriteOp[]
+    code: string
+    message: string
+    createdAt: number
+    refusedAt: number
+}
+
+export interface QueueNotice {
+    code: 'queue_unavailable' | 'queue_format' | 'queue_purged'
+    entries: number
+}
+
+export interface QueueStorage {
+    /** Opens the store of one server and one user for `owner`. Deletes the stores of other users of that server that no open owner holds. */
+    open(scope: QueueScope, owner: string): Promise<QueueStore>
+}
+
+export interface QueueStore {
+    readonly mode: 'persistent' | 'memory'
+    /** What the open found: a store of another format or of another user that it deleted (only with entries), or no usable storage. */
+    readonly notices: readonly QueueNotice[]
+    /** False when the platform can delete the store under storage pressure; null when unknown. */
+    durable(): Promise<boolean | null>
+    load(): Promise<{ entries: StoredEntry[]; refused: RefusedWrite[]; limits: StoredLimits | null }>
+    add(entry: NewEntry): Promise<number>
+    markSent(ns: number[], sentUnder: number): Promise<void>
+    /**
+     * The order over owners (spec decision 33, corrections 21 to 23). Resolves when the scope holds no entry of a LIVING
+     * other owner with a number below `n`. For each other owner of such entries that is not living (web: a NEW Web Lock
+     * request for its lock is granted; memory and SQL: its store is not open, or it closes while this call waits), all
+     * entries of that owner become this owner's AT ONCE: the ones below `n` go to `adopted` (in `n` order) at that moment,
+     * before the call waits for any living owner; the ones at or above `n` go to the `onAdopted` listeners (in `n` order).
+     * It also resolves when the older entries of a living owner leave the scope (their owner settled them). When this
+     * store closes, a waiting call rejects with an `Error`.
+     */
+    clearOlder(n: number, adopted: (entries: StoredEntry[]) => void): Promise<void>
+    /** Resolves with the refused writes that it deleted above `MAX_REFUSED`, oldest first (empty when none). */
+    settle(n: number, refused: RefusedWrite | null): Promise<RefusedWrite[]>
+    dismiss(key: string): Promise<void>
+    setLimits(limits: StoredLimits): Promise<void>
+    onAdopted(listener: (entries: StoredEntry[]) => void): () => void
+    destroy(): Promise<void>
+    close(): void
+}
