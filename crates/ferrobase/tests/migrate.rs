@@ -5,7 +5,7 @@ mod common;
 
 use std::path::Path;
 
-use common::{EXAMPLE, example_copy, ferrobase, start_app};
+use common::{EXAMPLE, example_copy, exit_output, ferrobase, start_app};
 use ferrobase_sync::test_support::{Client, test_id};
 use serde_json::{Value, json};
 
@@ -621,7 +621,7 @@ async fn a_new_field_from_the_schema_to_a_running_server_and_back() {
 
     // Without its migration file, the schema and the tables differ: serve refuses and says so.
     std::fs::remove_file(app.path().join(MIGRATIONS).join("0005_add_pinned.sql")).unwrap();
-    let refused = common::serve_command(app.path(), data.path()).output().unwrap();
+    let refused = exit_output(&mut common::serve_command(app.path(), data.path()));
     assert_eq!(refused.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(stderr.contains("do not match the schema") && stderr.contains("notes_notes has no column pinned"), "{stderr}");
@@ -639,7 +639,7 @@ fn a_web_build_error_stops_serve_before_a_pending_migration_runs() {
     let index = app.path().join("app/index.tsx");
     std::fs::write(&index, format!("{}\nconst = ;\n", std::fs::read_to_string(&index).unwrap())).unwrap();
 
-    let refused = common::serve_command(app.path(), data.path()).output().unwrap();
+    let refused = exit_output(&mut common::serve_command(app.path(), data.path()));
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert_eq!(refused.status.code(), Some(1), "{stderr}");
     assert!(stderr.lines().any(|l| l.starts_with("error: ") && l.contains("index.tsx")), "{stderr}");
@@ -706,7 +706,7 @@ async fn an_int_that_becomes_a_date_is_a_cast_and_a_value_outside_the_date_range
     generate(app.path(), &["--name", "n_date", "--allow-cast", "notes.n"]).assert_code(0);
 
     // 9 * 10^15 is an int and not a date: the CHECK of the date column refuses it, and the whole start rolls back.
-    let refused = common::serve_command(app.path(), data.path()).output().unwrap();
+    let refused = exit_output(&mut common::serve_command(app.path(), data.path()));
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert_eq!(refused.status.code(), Some(1), "{stderr}");
     assert!(

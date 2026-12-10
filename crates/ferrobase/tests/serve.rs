@@ -8,7 +8,7 @@ use std::{
 };
 
 use common::dev_users;
-use common::{EXAMPLE, Server, copy_dir, example_copy, ferrobase, serve_command, start_app, start_app_with};
+use common::{EXAMPLE, Server, copy_dir, example_copy, exit_output, ferrobase, serve_command, start_app, start_app_with};
 use ferrobase_sync::test_support::{Client, test_id};
 use serde_json::json;
 
@@ -35,7 +35,7 @@ fn serve_gives_the_spa_for_a_route_and_404_for_a_missing_file() {
 
 #[test]
 fn serve_refuses_to_start_without_the_insecure_flag() {
-    let output = ferrobase(&["serve", "--app", EXAMPLE, "--data", "/tmp/unused", "--port", "0"]).output().unwrap();
+    let output = exit_output(&mut ferrobase(&["serve", "--app", EXAMPLE, "--data", "/tmp/unused", "--port", "0"]));
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--insecure-dev-auth"));
 }
@@ -62,7 +62,7 @@ fn build_accepts_a_relative_app_path() {
 }
 
 fn fails_with(args: &[&str], needle: &str) {
-    let output = ferrobase(args).output().unwrap();
+    let output = exit_output(&mut ferrobase(args));
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.lines().any(|l| l.starts_with("error: ") && l.contains(needle)), "{stderr}");
@@ -101,19 +101,19 @@ fn rename_tables(package: &Path, from: &str, to: &str) {
 fn serve_fails(app: &Path, port: u16, needles: &[&str]) {
     let data = tempfile::tempdir().unwrap();
     let port = port.to_string();
-    let output = ferrobase(&[
-        "serve",
-        "--app",
-        app.to_str().unwrap(),
-        "--data",
-        data.path().to_str().unwrap(),
-        "--port",
-        &port,
-        "--insecure-dev-auth",
-    ])
-    .args(dev_users())
-    .output()
-    .unwrap();
+    let output = exit_output(
+        ferrobase(&[
+            "serve",
+            "--app",
+            app.to_str().unwrap(),
+            "--data",
+            data.path().to_str().unwrap(),
+            "--port",
+            &port,
+            "--insecure-dev-auth",
+        ])
+        .args(dev_users()),
+    );
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     for needle in needles {
@@ -128,7 +128,7 @@ fn serve_names_the_package_and_file_of_a_migration_with_a_sql_error_and_applies_
     let bad = "-- ferrobase migration, format 1\n-- up\nINSERT INTO no_such_table VALUES (1);\n";
     std::fs::write(app.path().join("packages/notes/migrations/0005_bad.sql"), bad).unwrap();
     let data = tempfile::tempdir().unwrap();
-    let output = serve_command(app.path(), data.path()).output().unwrap();
+    let output = exit_output(&mut serve_command(app.path(), data.path()));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(output.stdout.is_empty(), "no ready line");
@@ -166,11 +166,24 @@ fn serve_names_a_migration_file_with_a_bad_name() {
 /// A shape mismatch prints each difference on its own line and the command to run for the package.
 fn mismatch_stderr(app: &Path) -> String {
     let data = tempfile::tempdir().unwrap();
-    let output = serve_command(app, data.path()).output().unwrap();
+    let output = exit_output(&mut serve_command(app, data.path()));
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
     stderr
+}
+
+/// A server that starts where a test expects a refusal fails the test with a named line and does not make it
+/// wait: `exit_output` stops the server, so a second server can then take the same data directory.
+#[test]
+fn a_server_that_starts_fails_a_refusal_test_and_is_stopped() {
+    let data = tempfile::tempdir().unwrap();
+    let failure = std::panic::catch_unwind(|| exit_output(&mut serve_command(Path::new(EXAMPLE), data.path())))
+        .expect_err("a server that starts must fail exit_output");
+    let message = failure.downcast_ref::<String>().map_or("", String::as_str);
+    assert!(message.starts_with("the server started (ready line {"), "{message}");
+    assert!(message.contains("the test expects it to stop with no server"), "{message}");
+    drop(start_on(data.path()));
 }
 
 #[test]
@@ -219,7 +232,7 @@ fn a_table_of_a_package_that_is_gone_is_named_with_its_package() {
     let data = tempfile::tempdir().unwrap();
     drop(start_app(app.path(), data.path()));
     std::fs::remove_dir_all(&journal).unwrap();
-    let output = serve_command(app.path(), data.path()).output().unwrap();
+    let output = exit_output(&mut serve_command(app.path(), data.path()));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
     assert!(
@@ -234,20 +247,19 @@ fn a_table_of_a_package_that_is_gone_is_named_with_its_package() {
 
 #[test]
 fn dev_user_without_the_insecure_flag_is_an_argument_error() {
-    let output =
-        ferrobase(&["serve", "--app", EXAMPLE, "--data", "/tmp/unused", "--port", "0", "--dev-user", &test_id("alice")]).output().unwrap();
+    let base = ["serve", "--app", EXAMPLE, "--data", "/tmp/unused", "--port", "0"];
+    let alice = test_id("alice");
+    let output = exit_output(&mut ferrobase(&[&base[..], &["--dev-user", &alice]].concat()));
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("--dev-user needs --insecure-dev-auth"), "{stderr}");
-    let output = ferrobase(&["serve", "--app", EXAMPLE, "--data", "/tmp/unused", "--port", "0", "--insecure-dev-auth", "--dev-user", ""])
-        .output()
-        .unwrap();
+    let output = exit_output(&mut ferrobase(&[&base[..], &["--insecure-dev-auth", "--dev-user", ""]].concat()));
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("a user id cannot be empty"));
 }
 
 #[tokio::test]
-async fn dev_users_are_added_once_and_a_hello_by_a_user_that_is_not_in_users_is_refused() {
+async fn dev_users_are_added_once_and_a_hello_by_a_user_that_is_not_in_users_is_exit_output() {
     let data = tempfile::tempdir().unwrap();
     let server = start_on(data.path());
     let mut alice = Client::connect(server.port(), &test_id("alice")).await;
@@ -350,7 +362,7 @@ fn a_dev_user_with_a_bad_role_or_two_roles_for_one_id_is_an_argument_error() {
             "--insecure-dev-auth",
         ];
         args.extend_from_slice(more);
-        let output = ferrobase(&args).output().unwrap();
+        let output = exit_output(&mut ferrobase(&args));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(2), "{more:?}: {stderr}");
         assert!(stderr.contains("--dev-user") && stderr.contains(needle), "{more:?}: {stderr}");
@@ -485,7 +497,7 @@ fn a_retention_of_0_days_is_a_usage_error_and_1_day_starts() {
     let data = tempfile::tempdir().unwrap();
     for flag in ["--tombstone-retention-days", "--write-key-retention-days"] {
         for bad in ["0", "-1", "x"] {
-            let output = serve_command(Path::new(EXAMPLE), data.path()).arg(format!("{flag}={bad}")).output().unwrap();
+            let output = exit_output(serve_command(Path::new(EXAMPLE), data.path()).arg(format!("{flag}={bad}")));
             let stderr = String::from_utf8_lossy(&output.stderr);
             assert_eq!(output.status.code(), Some(2), "{flag} {bad}: {stderr}");
             assert!(stderr.contains(flag) && !stderr.contains("unexpected argument"), "{flag} {bad}: {stderr}");
@@ -499,7 +511,7 @@ fn a_negative_or_text_aggregate_interval_is_a_usage_error() {
     let data = tempfile::tempdir().unwrap();
     let flag = "--aggregate-interval-ms";
     for bad in ["-1", "x", "0.5"] {
-        let output = serve_command(Path::new(EXAMPLE), data.path()).arg(format!("{flag}={bad}")).output().unwrap();
+        let output = exit_output(serve_command(Path::new(EXAMPLE), data.path()).arg(format!("{flag}={bad}")));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(2), "{bad}: {stderr}");
         assert!(stderr.contains(flag) && !stderr.contains("unexpected argument"), "{bad}: {stderr}");
@@ -582,18 +594,10 @@ fn printed_once(stderr: &str, needles: &[&str]) {
 /// `serve` and `build` of `app` both fail and name each needle once, and `serve` prints no ready line.
 fn serve_and_build_fail(app: &Path, needles: &[&str]) {
     let data = tempfile::tempdir().unwrap();
-    let mut serve = serve_command(app, data.path()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    // A server that starts prints its ready line and keeps running; one that fails ends its output.
-    let mut line = String::new();
-    BufReader::new(serve.stdout.take().unwrap()).read_line(&mut line).unwrap();
-    if !line.is_empty() {
-        let _ = serve.kill();
-        let _ = serve.wait();
-        panic!("the server started: {line}");
-    }
-    let output = serve.wait_with_output().unwrap();
+    let output = exit_output(&mut serve_command(app, data.path()));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
     printed_once(&stderr, needles);
 
     let out = tempfile::tempdir().unwrap();
@@ -757,17 +761,9 @@ async fn a_hook_runs_only_for_the_collection_of_its_own_package() {
 #[tokio::test]
 async fn a_second_server_on_the_same_data_directory_refuses_to_start() {
     let (first, data) = start();
-    let mut second = serve_command(Path::new(EXAMPLE), data.path()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-    // A second server that starts prints its ready line and keeps running; one that refuses ends its output.
-    let mut line = String::new();
-    BufReader::new(second.stdout.take().unwrap()).read_line(&mut line).unwrap();
-    if !line.is_empty() {
-        let _ = second.kill();
-        let _ = second.wait();
-        panic!("the second server started: {line}");
-    }
-    let output = second.wait_with_output().unwrap();
+    let output = exit_output(&mut serve_command(Path::new(EXAMPLE), data.path()));
     assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "no ready line: {}", String::from_utf8_lossy(&output.stdout));
     let stderr = String::from_utf8_lossy(&output.stderr);
     let data_dir = data.path().to_str().unwrap();
     assert!(stderr.lines().any(|l| l.starts_with("error: ") && l.contains(data_dir) && l.contains("another ferrobase server")), "{stderr}");
@@ -858,11 +854,11 @@ fn serve_escapes_the_control_and_format_characters_of_a_build_error() {
     let page = format!("import missingFile from './no\u{1b}[31m\u{202e}-file'\n{index}\nexport const probe = missingFile\n");
     std::fs::write(app.path().join("app/index.tsx"), page).unwrap();
     let data = tempfile::tempdir().unwrap();
-    let output = ferrobase(&["serve", "--app", app.path().to_str().unwrap(), "--data", data.path().to_str().unwrap(), "--port", "0"])
-        .arg("--insecure-dev-auth")
-        .args(dev_users())
-        .output()
-        .unwrap();
+    let output = exit_output(
+        ferrobase(&["serve", "--app", app.path().to_str().unwrap(), "--data", data.path().to_str().unwrap(), "--port", "0"])
+            .arg("--insecure-dev-auth")
+            .args(dev_users()),
+    );
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(
@@ -1016,7 +1012,7 @@ fn serve_starts_with_no_cache_when_a_file_is_at_the_cache_place() {
 /// cache, so nothing is written into the app. (A data directory inside a source directory of the app, as `public/`
 /// or `node_modules/`, is refused for the web output `<data>/web` before the cache, as before the cache existed.)
 #[test]
-fn serve_starts_with_no_cache_when_the_cache_place_is_refused() {
+fn serve_starts_with_no_cache_when_the_cache_place_is_exit_output() {
     let data = tempfile::tempdir().unwrap();
     let app = data.path().join("cache");
     compiler_app_in(&app);
@@ -1108,7 +1104,7 @@ fn a_bad_limit_or_origin_is_a_usage_error() {
             "--insecure-dev-auth",
         ];
         args.extend_from_slice(more);
-        let output = ferrobase(&args).output().unwrap();
+        let output = exit_output(&mut ferrobase(&args));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(2), "{more:?}: {stderr}");
         assert!(stderr.contains(needle), "{more:?}: {stderr}");

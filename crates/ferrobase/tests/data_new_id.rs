@@ -3,7 +3,7 @@ mod common;
 
 use std::path::Path;
 
-use common::{example_copy, ferrobase, start_app};
+use common::{example_copy, exit_output, ferrobase, start_app};
 use ferrobase_sync::test_support::{Client, test_id};
 use serde_json::{Value, json};
 
@@ -33,7 +33,7 @@ async fn after_new_id_no_client_resumes_and_the_old_id_is_printed() {
         let first = session_of(server.port(), None).await;
         assert!(!first.1);
         // While the server runs, the command is refused and changes nothing.
-        let refused = ferrobase(&["data", "new-id", "--data", text(data.path())]).output().unwrap();
+        let refused = exit_output(&mut ferrobase(&["data", "new-id", "--data", text(data.path())]));
         assert_eq!(refused.status.code(), Some(1));
         let stderr = String::from_utf8_lossy(&refused.stderr);
         assert!(stderr.contains("another ferrobase server") && stderr.contains(text(data.path())), "{stderr}");
