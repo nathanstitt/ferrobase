@@ -1317,6 +1317,26 @@
             ]
         }
     ],
+    "e2e-native/fixture/app/queue.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                63,
+                1
+            ],
+            "name": "useQueuePage",
+            "memoSlots": 6
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                164,
+                16
+            ],
+            "name": "QueueScreen",
+            "memoSlots": 15
+        }
+    ],
     "e2e-native/fixture/app/second.tsx": [
         {
             "kind": "compiled",
@@ -1675,6 +1695,8 @@
         }
     ],
     "example/lib/db.ts": [],
+    "example/lib/queue-storage.native.ts": [],
+    "example/lib/queue-storage.web.ts": [],
     "example/lib/render-log.ts": [],
     "example/lib/settle.ts": [],
     "example/lib/users.ts": []

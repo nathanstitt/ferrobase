@@ -1,7 +1,8 @@
-import { connect, createFerrobaseCollection, ferrobaseAggregate, type FerrobaseRow, indexedDbQueue } from '@ferrobase/client'
+import { connect, createFerrobaseCollection, ferrobaseAggregate, type FerrobaseRow } from '@ferrobase/client'
 import { createCollection } from '@tanstack/react-db'
 import { coreSchema, eq } from '@ferrobase/client/schema'
 import schema from '../packages/notes/schema'
+import { queueStorage } from './queue-storage'
 import { USERS, userIdOf } from './users'
 
 /** A note as the app reads it; the type comes from `packages/notes/schema.ts`. */
@@ -21,10 +22,11 @@ export const userId = user === null ? USERS[0].id : userIdOf(user)
 const scheme = location?.protocol === 'https:' ? 'wss' : 'ws'
 const wsUrl = `${scheme}://${location?.host ?? '127.0.0.1:4200'}/ws`
 
-// The offline write queue: each write is stored in IndexedDB before it is sent, stays on the screen until the server
-// answers, and survives a reload. With the queue, a write's transaction settles when the write is stored; a refusal of
-// the server comes through `connection.queue.onRefused` and `refused()` (the page shows them).
-export const connection = connect({ url: wsUrl, userId, queue: indexedDbQueue() })
+// The offline write queue: each write is stored on the device before it is sent (IndexedDB on the web, SQLite on
+// native: `./queue-storage`), stays on the screen until the server answers, and survives a reload and a restart. With
+// the queue, a write's transaction settles when the write is stored; a refusal of the server comes through
+// `connection.queue.onRefused` and `refused()` (the page shows them).
+export const connection = connect({ url: wsUrl, userId, queue: queueStorage })
 
 // `connection.queue` is set: `connect` got a `queue`.
 const madeQueue = connection.queue

@@ -1,135 +1,62 @@
 import { c as _c } from "react/compiler-runtime";
-// Spike S4, part 1 (docs/plans/2026-12-07-sync-2c-offline.md, Task 4): op-sqlite in the native fixture. The page uses
-// the package directly. At the start it opens the file, sets WAL and synchronous FULL, makes the table, and logs the
-// rows that are in the file. The flow sqlite.yaml starts with no app data; sqlite-again.yaml stops the app and starts
-// it again, so the start line of the second flow shows the rows that the first one stored.
-// Each tap adds a row and deletes the rows before it, in one transaction: AUTOINCREMENT must never give a number again.
-import { type DB, open } from '@op-engineering/op-sqlite';
-import { useEffect, useRef, useState } from 'react';
-import { Pressable, Text, View } from 'react-native';
-import { log } from '../lib/app-log';
-const FILE = 'ferrobase-probe.sqlite';
-async function start(db: DB) {
-  const wal = await db.execute('PRAGMA journal_mode = WAL');
-  await db.execute('PRAGMA synchronous = FULL');
-  await db.execute('CREATE TABLE IF NOT EXISTS entries (n INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL)');
-  const {
-    rows
-  } = await db.execute('SELECT n, key FROM entries ORDER BY n');
-  const last = rows.length > 0 ? rows[rows.length - 1].n : 0;
-  log(`sqlite rows=${rows.length} last=${String(last)} journal=${String(wal.rows[0]?.journal_mode)}`);
-}
-async function add(db: DB) {
-  let added = 0;
-  await db.transaction(async tx => {
-    const insert = await tx.execute('INSERT INTO entries (key) VALUES (?)', [`key-${Date.now()}`]);
-    if (insert.insertId === undefined) throw new Error('the insert gave no insertId');
-    added = insert.insertId;
-    await tx.execute('DELETE FROM entries WHERE n < ?', [added]);
-  });
-  log(`sqlite added n=${added}`);
-  return added;
-}
-export default function SqliteScreen() {
-  const $ = _c(15);
-  const db = useRef(null);
-  const [ready, setReady] = useState(false);
-  const [last, setLast] = useState("");
+import { useEffect } from 'react';
+import { View } from 'react-native';
+import Animated, { useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated';
+export default function Second() {
+  const $ = _c(7);
+  const width = useSharedValue(40);
   let t0;
   let t1;
-  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
+  if ($[0] !== width) {
     t0 = () => {
-      const opened = open({
-        name: FILE
+      width.value = withTiming(200, {
+        duration: 600
       });
-      db.current = opened;
-      start(opened).then(() => setReady(true), _temp);
-      return () => {
-        db.current = null;
-        opened.close();
-      };
     };
-    t1 = [];
-    $[0] = t0;
-    $[1] = t1;
+    t1 = [width];
+    $[0] = width;
+    $[1] = t0;
+    $[2] = t1;
   } else {
-    t0 = $[0];
-    t1 = $[1];
+    t0 = $[1];
+    t1 = $[2];
   }
   useEffect(t0, t1);
-  let t2;
-  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = () => {
-      if (db.current === null) {
-        return;
-      }
-      add(db.current).then(n => setLast(`n:${n}`), _temp2);
+  const style = useAnimatedStyle(() => {
+    "worklet";
+
+    return {
+      width: width.value
     };
-    $[2] = t2;
-  } else {
-    t2 = $[2];
-  }
-  const press = t2;
-  const status = ready ? "sqlite ready" : "sqlite opening";
-  let t3;
+  });
+  let t2;
   if ($[3] === Symbol.for("react.memo_cache_sentinel")) {
-    t3 = {
+    t2 = {
       flex: 1,
       alignItems: "center",
-      justifyContent: "center",
-      gap: 12
+      justifyContent: "center"
     };
-    $[3] = t3;
+    $[3] = t2;
   } else {
-    t3 = $[3];
+    t2 = $[3];
+  }
+  let t3;
+  if ($[4] === Symbol.for("react.memo_cache_sentinel")) {
+    t3 = {
+      height: 40,
+      backgroundColor: "teal"
+    };
+    $[4] = t3;
+  } else {
+    t3 = $[4];
   }
   let t4;
-  if ($[4] !== status) {
-    t4 = <Text testID="sqlite-status">{status}</Text>;
-    $[4] = status;
-    $[5] = t4;
+  if ($[5] !== style) {
+    t4 = <View style={t2}><Animated.View testID="second-box" style={[t3, style]} /></View>;
+    $[5] = style;
+    $[6] = t4;
   } else {
-    t4 = $[5];
+    t4 = $[6];
   }
-  const t5 = !ready;
-  let t6;
-  if ($[6] === Symbol.for("react.memo_cache_sentinel")) {
-    t6 = <Text>Add a row</Text>;
-    $[6] = t6;
-  } else {
-    t6 = $[6];
-  }
-  let t7;
-  if ($[7] !== t5) {
-    t7 = <Pressable testID="sqlite-add" role="button" disabled={t5} onPress={press}>{t6}</Pressable>;
-    $[7] = t5;
-    $[8] = t7;
-  } else {
-    t7 = $[8];
-  }
-  let t8;
-  if ($[9] !== last) {
-    t8 = <Text testID="sqlite-last">{last}</Text>;
-    $[9] = last;
-    $[10] = t8;
-  } else {
-    t8 = $[10];
-  }
-  let t9;
-  if ($[11] !== t4 || $[12] !== t7 || $[13] !== t8) {
-    t9 = <View style={t3}>{t4}{t7}{t8}</View>;
-    $[11] = t4;
-    $[12] = t7;
-    $[13] = t8;
-    $[14] = t9;
-  } else {
-    t9 = $[14];
-  }
-  return t9;
-}
-function _temp2(error_0) {
-  return log(`sqlite error add ${String(error_0)}`);
-}
-function _temp(error) {
-  return log(`sqlite error start ${String(error)}`);
+  return t4;
 }

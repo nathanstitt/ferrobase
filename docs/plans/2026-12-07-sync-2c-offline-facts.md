@@ -252,3 +252,29 @@ cd /Users/nas/code/ferrobase-2c && (cd e2e-native/fixture && pnpm install --froz
 ```
 
 The fact is proved when the last line is `ios: 26 checks ok, 0 failed` and `e2e-native/out/run-ios/result.txt` shows the steps `sqlite` and `sqlite-again` with each check ok (8 checks before the device, 7 for each step, 3 of the whole log, 1 that steps ran).
+
+## Spike S4, part 2: the queue on a device (Task 19)
+
+Files: `e2e-native/fixture/app/queue.tsx` (the page), `e2e-native/maestro/queue-write.yaml` and `queue-read.yaml` (the flows), the flow `queue` of `e2e-native/run.sh` (the steps `queue-write` and `queue-read`, and the runner's server between them).
+
+The page makes `connect({ url, userId: '0616C696365000000000000000', queue })` with `queue` = `sqliteQueue(open)` of `@ferrobase/client/sqlite-queue` on op-sqlite 18.2.5, wrapped only to count the `add` calls of the SQLite store that resolved (`stored:<n>`, the log line `queue stored=<n>`). `url` is `FERROBASE_PUBLIC_E2E_SERVER`, which the runner gives to `build-native` as it gives the nonce: `ws://127.0.0.1:<port>/ws` on iOS, `ws://10.0.2.2:<port>/ws` on Android, with a port that was free at the start of the run. The rows come from a plain `connection.subscribe` of `notes/notes` (no TanStack DB collection). The status shows and logs only after the queue loaded its store (`refused()` resolved): before that the status is the empty start state, which a flow must not read as the state after the answers.
+
+- `queue-write`: no server. `launchApp` with `clearState`, two taps of `queue-add`, `entries:2 mode:persistent` and `stored:2` on the screen, the mark, then `stopApp`. Checks: `queue entries=2 mode=persistent socket=(connecting|closed)`, `queue stored=2`, no `queue rows=`, no `queue error`.
+- The runner starts `target/release/ferrobase serve --app example --data <new temporary directory> --port <port> --insecure-dev-auth --dev-user 0616C696365000000000000000` and waits for its `ready` line on stdout (one runner check).
+- `queue-read`: `launchApp` with the app's data, `entries:0 mode:persistent` and `rows:2` on the screen, the mark. Checks: the first line after the load `queue entries=2 mode=persistent socket=(connecting|open)` (the two writes came from the store), `queue entries=0 mode=persistent socket=open`, `queue rows=2`, `queue titles=native 1,native 2`, no `queue error`. The runner stops the server after the step and in its exit trap.
+
+| Id | Fact | Result | Evidence | Consequence |
+|---|---|---|---|---|
+| S4.2 (fact 19, part 2) | The offline queue stores two writes with `sqliteQueue(open)` in the release binary of the fixture with no server; after a stop of the app and a start with a server, the queue loads the two entries from SQLite, sends them, and the server applies each one time (`rows=2`, titles `native 1,native 2`, `entries=0`). | **Proved on iOS** (2026-12-10). **Android: storage proved, the send NOT proved**: the socket never opens (see below). | iOS: simulator iPhone 17 Pro Max, iOS 26.5, `run.sh ios queue`: `ios: 32 checks ok, 0 failed`; the whole runner `ios: 245 checks ok, 0 failed` (28 steps, 244 checks). Binaries of `build-binaries.sh` at 5c8f336 (fingerprints unchanged: iOS `02a9401111a4cc9d666a`, Android `125e60240ebabdb19c40`; the new dependencies have no native code). Red first: the flow and the checks with no page: `ios: 22 checks ok, 10 failed` (`queue-add` not found). Android, emulator Medium_Phone: `queue-write` all ok (`queue entries=2 mode=persistent socket=closed`, `queue stored=2`); `queue-read` logged `queue entries=2 mode=persistent socket=connecting` and then `queue socket closed 1006 CLEARTEXT communication to 10.0.2.2 not permitted by network security policy` at each attempt: `android: 27 checks ok, 5 failed`. | The example uses `sqliteQueue(open)` on native (`example/lib/queue-storage.native.ts`; `queue-storage.web.ts` keeps `indexedDbQueue()`). Android needs a decision, below. |
+
+**Android: the cause.** The release APK of the fixture has `android:usesCleartextTraffic=false` (`aapt2 dump xmltree` of `bin/fixture-release.apk`): React Native's Gradle plugin sets the placeholder to `false` for the release build type (`AgpConfiguratorUtils.kt`), and One's prebuild has no option for it. OkHttp refuses `ws://` to any host. This is the open decision of part 5c ("the Android network config by build type"). It is not a defect of the queue, the adapter or op-sqlite. A fix needs a new APK: for example a network security config that permits cleartext only to `10.0.2.2`, listed in `ferrobase.nativeFiles.android` (a fingerprint input) and put into the generated project by `build-binaries.sh` after the prebuild. The alternative is a TLS server, which the emulator must trust. Not done in Task 19: it is a change of the native binary and of the open decision.
+
+Not proved here: a stop of the whole device; Android's send and answer (above); a write that the server refuses on a device.
+
+The command (macOS; for Android put `ANDROID_HOME=<Android SDK>` in front of both scripts and use `android`; the flow serves `example/`, so `example/node_modules` must be installed):
+
+```bash
+cd /Users/nas/code/ferrobase-2c && (cd e2e-native/fixture && pnpm install --frozen-lockfile) && e2e-native/build-binaries.sh ios && JAVA_HOME=<JDK 17> e2e-native/run.sh ios queue
+```
+
+The fact is proved when the last line is `ios: 32 checks ok, 0 failed` and `e2e-native/out/run-ios/result.txt` shows the steps `queue-write` and `queue-read` with each check ok (8 checks before the device, 9 for `queue-write`, 1 for the server, 10 for `queue-read`, 3 of the whole log, 1 that steps ran).
