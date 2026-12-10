@@ -1033,6 +1033,112 @@ index d8d212001da3bef44defb4bedefe278c713385ad..98ad5d5b69d885f14c5d21824a61dd92
                  saveState(state)
              } catch (_: Exception) {
                  tmp.deleteRecursively()
+diff --git a/dist/cjs/cli/iosLinkSetAnalysis.cjs b/dist/cjs/cli/iosLinkSetAnalysis.cjs
+index 5ca81205ff59abb4d4ecef8432bf3a31c1e5252c..19a30f6e015bc0f9e9b4a3a8ff9d85d22f1721ba 100644
+--- a/dist/cjs/cli/iosLinkSetAnalysis.cjs
++++ b/dist/cjs/cli/iosLinkSetAnalysis.cjs
+@@ -177,7 +177,11 @@ function analyzeModule(code, filename, keys, usage) {
+ 			}
+ 		} else if ((node.type === "ExportNamedDeclaration" || node.type === "ExportAllDeclaration") && node.source && importedOne(node)) {
+ 			if (node.type === "ExportAllDeclaration") usage.all = true;
+-			else for (const specifier of node.specifiers) usage.names.add(specifier.local.name ?? String(specifier.local.value));
++			else for (const specifier of node.specifiers) {
++				const local = specifier.local.name ?? String(specifier.local.value);
++				if ((local === "One" || local === "default") && node.exportKind !== "type" && specifier.exportKind !== "type") usage.all = true;
++				usage.names.add(local);
++			}
+ 		} else if (node.type === "VariableDeclarator" && node.init) sites.push(node);
+ 		else if (node.type === "AssignmentExpression" && node.operator === "=") sites.push(node);
+ 	};
+@@ -201,8 +205,19 @@ function analyzeModule(code, filename, keys, usage) {
+ 		}
+ 	}
+ 	const safeParent = (node, parent, key) => !parent || parent.type === "ParenthesizedExpression" || parent.type === "ChainExpression" || parent.type === "TSAsExpression" || parent.type === "TSSatisfiesExpression" || parent.type === "TSNonNullExpression" || parent.type === "TSTypeAssertion" || parent.type === "AwaitExpression" || parent.type === "MemberExpression" && key === "object" || parent.type === "VariableDeclarator" && key === "init" || parent.type === "AssignmentExpression" && key === "right" && parent.operator === "=" && unwrap(parent.left).type === "Identifier" || parent.type === "ExpressionStatement" && key === "expression";
++	const handsOn = new Set([
++		"MemberExpression",
++		"ChainExpression",
++		"ParenthesizedExpression",
++		"TSAsExpression",
++		"TSSatisfiesExpression",
++		"TSNonNullExpression",
++		"TSTypeAssertion",
++		"AwaitExpression"
++	]);
+ 	const visit = (node, parent, key) => {
+ 		if (node.type.startsWith("TS") && !valueTs.has(node.type)) return;
++		if (handsOn.has(node.type) && heldBy(node) && !safeParent(node, parent, key)) usage.all = true;
+ 		switch (node.type) {
+ 			case "ImportDeclaration": return;
+ 			case "ExportNamedDeclaration":
+@@ -266,6 +281,7 @@ function analyzeModule(code, filename, keys, usage) {
+ 			case "PropertyDefinition":
+ 			case "MethodDefinition":
+ 			case "TSAbstractPropertyDefinition": {
++				for (const decorator of node.decorators ?? []) visit(decorator, node, "decorators");
+ 				if (!node.computed) {
+ 					const name = node.key.type === "Identifier" ? node.key.name : node.key.type === "Literal" ? String(node.key.value) : void 0;
+ 					if (name !== void 0 && keys.has(name)) usage.keys.add(name);
+@@ -281,6 +297,7 @@ function analyzeModule(code, filename, keys, usage) {
+ 				break;
+ 			case "Identifier":
+ 				if (bindings.has(node.name) && !safeParent(node, parent, key)) usage.all = true;
++				for (const decorator of node.decorators ?? []) visit(decorator, node, "decorators");
+ 				return;
+ 			case "ImportExpression":
+ 				if (importedOne(node) && !(parent?.type === "AwaitExpression")) usage.all = true;
+diff --git a/dist/esm/cli/iosLinkSetAnalysis.mjs b/dist/esm/cli/iosLinkSetAnalysis.mjs
+index 95198c5d345e607d78b657d29940569b6ef796ae..4e7bef4fc885ae0e09caedebc90d8340f36bec23 100644
+--- a/dist/esm/cli/iosLinkSetAnalysis.mjs
++++ b/dist/esm/cli/iosLinkSetAnalysis.mjs
+@@ -148,7 +148,11 @@ function analyzeModule(code, filename, keys, usage) {
+ 			}
+ 		} else if ((node.type === "ExportNamedDeclaration" || node.type === "ExportAllDeclaration") && node.source && importedOne(node)) {
+ 			if (node.type === "ExportAllDeclaration") usage.all = true;
+-			else for (const specifier of node.specifiers) usage.names.add(specifier.local.name ?? String(specifier.local.value));
++			else for (const specifier of node.specifiers) {
++				const local = specifier.local.name ?? String(specifier.local.value);
++				if ((local === "One" || local === "default") && node.exportKind !== "type" && specifier.exportKind !== "type") usage.all = true;
++				usage.names.add(local);
++			}
+ 		} else if (node.type === "VariableDeclarator" && node.init) sites.push(node);
+ 		else if (node.type === "AssignmentExpression" && node.operator === "=") sites.push(node);
+ 	};
+@@ -172,8 +176,19 @@ function analyzeModule(code, filename, keys, usage) {
+ 		}
+ 	}
+ 	const safeParent = (node, parent, key) => !parent || parent.type === "ParenthesizedExpression" || parent.type === "ChainExpression" || parent.type === "TSAsExpression" || parent.type === "TSSatisfiesExpression" || parent.type === "TSNonNullExpression" || parent.type === "TSTypeAssertion" || parent.type === "AwaitExpression" || parent.type === "MemberExpression" && key === "object" || parent.type === "VariableDeclarator" && key === "init" || parent.type === "AssignmentExpression" && key === "right" && parent.operator === "=" && unwrap(parent.left).type === "Identifier" || parent.type === "ExpressionStatement" && key === "expression";
++	const handsOn = new Set([
++		"MemberExpression",
++		"ChainExpression",
++		"ParenthesizedExpression",
++		"TSAsExpression",
++		"TSSatisfiesExpression",
++		"TSNonNullExpression",
++		"TSTypeAssertion",
++		"AwaitExpression"
++	]);
+ 	const visit = (node, parent, key) => {
+ 		if (node.type.startsWith("TS") && !valueTs.has(node.type)) return;
++		if (handsOn.has(node.type) && heldBy(node) && !safeParent(node, parent, key)) usage.all = true;
+ 		switch (node.type) {
+ 			case "ImportDeclaration": return;
+ 			case "ExportNamedDeclaration":
+@@ -237,6 +252,7 @@ function analyzeModule(code, filename, keys, usage) {
+ 			case "PropertyDefinition":
+ 			case "MethodDefinition":
+ 			case "TSAbstractPropertyDefinition": {
++				for (const decorator of node.decorators ?? []) visit(decorator, node, "decorators");
+ 				if (!node.computed) {
+ 					const name = node.key.type === "Identifier" ? node.key.name : node.key.type === "Literal" ? String(node.key.value) : void 0;
+ 					if (name !== void 0 && keys.has(name)) usage.keys.add(name);
+@@ -252,6 +268,7 @@ function analyzeModule(code, filename, keys, usage) {
+ 				break;
+ 			case "Identifier":
+ 				if (bindings.has(node.name) && !safeParent(node, parent, key)) usage.all = true;
++				for (const decorator of node.decorators ?? []) visit(decorator, node, "decorators");
+ 				return;
+ 			case "ImportExpression":
+ 				if (importedOne(node) && !(parent?.type === "AwaitExpression")) usage.all = true;
 diff --git a/ios/Nitro/OneUpdatesLauncher.swift b/ios/Nitro/OneUpdatesLauncher.swift
 index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..37686c82d8ca93b66cf896e10a1b412bbb52a574 100644
 --- a/ios/Nitro/OneUpdatesLauncher.swift
@@ -2012,3 +2118,65 @@ index bd352bdb6c349b8318ee38f431a542f2dabc6d5f..37686c82d8ca93b66cf896e10a1b412b
        saveState(state)
      } catch {
        try? FileManager.default.removeItem(at: tmp)
+diff --git a/src/cli/iosLinkSetAnalysis.ts b/src/cli/iosLinkSetAnalysis.ts
+index 4097c2cc8ae002caf46dae64dee93a2c7a63d161..f4e565b8ed83045f8704032cd16d1a0bec8431db 100644
+--- a/src/cli/iosLinkSetAnalysis.ts
++++ b/src/cli/iosLinkSetAnalysis.ts
+@@ -224,7 +224,14 @@ export function analyzeModule(
+       importedOne(node)
+     ) {
+       if (node.type === 'ExportAllDeclaration') usage.all = true
+-      else for (const specifier of node.specifiers) usage.names.add(specifier.local.name ?? String(specifier.local.value))
++      else
++        for (const specifier of node.specifiers) {
++          const local = specifier.local.name ?? String(specifier.local.value)
++          // ferrobase: `export { One } from 'one'` (or its default) hands the namespace to whoever imports this module
++          if ((local === 'One' || local === 'default') && node.exportKind !== 'type' && specifier.exportKind !== 'type')
++            usage.all = true
++          usage.names.add(local)
++        }
+     } else if (node.type === 'VariableDeclarator' && node.init) sites.push(node)
+     else if (node.type === 'AssignmentExpression' && node.operator === '=') sites.push(node)
+   }
+@@ -265,8 +272,23 @@ export function analyzeModule(
+     (parent.type === 'AssignmentExpression' && key === 'right' && parent.operator === '=' && unwrap(parent.left).type === 'Identifier') ||
+     (parent.type === 'ExpressionStatement' && key === 'expression')
+ 
++  // ferrobase: the nodes that give the namespace of what they hold
++  const handsOn = new Set([
++    'MemberExpression',
++    'ChainExpression',
++    'ParenthesizedExpression',
++    'TSAsExpression',
++    'TSSatisfiesExpression',
++    'TSNonNullExpression',
++    'TSTypeAssertion',
++    'AwaitExpression',
++  ])
++
+   const visit = (node: Node, parent: Node | undefined, key: string) => {
+     if (node.type.startsWith('TS') && !valueTs.has(node.type)) return
++    // ferrobase: a namespace that a member, a wrapper or `await` gives, in a place that neither reads it nor makes an
++    // alias of it, is handed elsewhere (`use(One.iOS)`, `{ ...One.iOS }`), as an identifier or a call is below
++    if (handsOn.has(node.type) && heldBy(node) && !safeParent(node, parent, key)) usage.all = true
+     switch (node.type) {
+       case 'ImportDeclaration':
+         return
+@@ -335,6 +357,8 @@ export function analyzeModule(
+       case 'PropertyDefinition':
+       case 'MethodDefinition':
+       case 'TSAbstractPropertyDefinition': {
++        // ferrobase: a decorator of a class member is read (`@One.Camera() m() {}`)
++        for (const decorator of node.decorators ?? []) visit(decorator, node, 'decorators')
+         if (!node.computed) {
+           const name = node.key.type === 'Identifier' ? node.key.name : node.key.type === 'Literal' ? String(node.key.value) : undefined
+           if (name !== undefined && keys.has(name)) usage.keys.add(name)
+@@ -351,6 +375,8 @@ export function analyzeModule(
+       case 'Identifier':
+         // a use that is neither a read nor an alias hands the namespace elsewhere
+         if (bindings.has(node.name) && !safeParent(node, parent, key)) usage.all = true
++        // ferrobase: the decorators of a plain parameter are on its identifier, and are read
++        for (const decorator of node.decorators ?? []) visit(decorator, node, 'decorators')
+         return
+       case 'ImportExpression':
+         if (importedOne(node) && !(parent?.type === 'AwaitExpression')) usage.all = true

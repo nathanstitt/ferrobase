@@ -2,8 +2,9 @@
 # The host proof of the launcher patch of One (design 5c, section 10), on macOS with Xcode, a JDK, the
 # Kotlin compiler of a Gradle distribution, org.json and an Android SDK platform.
 #
-# 1. The installed launcher files of e2e-native/fixture are the patched files of the lock
-#    (crates/ferrobase/src/ota/one-ota-patch.lock), with the marker line and one pair of pure markers.
+# 1. The installed files of the patch in e2e-native/fixture (the two launcher files and the three files of One's
+#    iOS link-set analysis, change 11) are the patched files of the lock (crates/ferrobase/src/ota/one-ota-patch.lock);
+#    each launcher file has the marker line and one pair of pure markers.
 # 2. Swift: `swiftc -parse` of the whole file; a type check of the whole file against the stubs in
 #    tools/ota-patch-check/stubs (Nitro, React, the generated types), with warnings as errors; the pure
 #    block with tools/ota-patch-check/main.swift gives each value of ota-vectors.json.
@@ -77,12 +78,20 @@ cmp -s "$patch_file" "$root/e2e-native/fixture/patches/one@2.24.0.patch" ||
 version=$(sed -n 's/^one //p' "$lock" | head -n 1)
 installed=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["version"])' "$one/package.json")
 [ "$installed" = "$version" ] || fail "the installed one is $installed, the lock is for $version"
-[ "$(awk 'NR > 1' "$lock" | wc -l | tr -d ' ')" = 2 ] || fail "$lock must list two files"
+[ "$(awk 'NR > 1' "$lock" | wc -l | tr -d ' ')" = 5 ] || fail "$lock must list five files"
 for path in "$swift_path" "$kotlin_path"; do
     file="$one/$path"
     [ "$(count_lines "$file" "$marker")" = 1 ] || fail "$file has no line \"$marker\""
     [ "$(count_lines "$file" "$begin")" = 1 ] || fail "$file must have one line \"$begin\""
     [ "$(count_lines "$file" "$end")" = 1 ] || fail "$file must have one line \"$end\""
+done
+# Each file of the patch is a file of the lock, and each file of the lock is installed patched.
+patched_paths=$(sed -n 's,^diff --git a/\([^ ]*\) b/.*,\1,p' "$patch_file" | sort)
+lock_paths=$(awk -F '\t' 'NR > 1 { print $1 }' "$lock" | sort)
+[ "$patched_paths" = "$lock_paths" ] || fail "the files of $patch_file are not the files of $lock"
+for path in $lock_paths; do
+    file="$one/$path"
+    [ -f "$file" ] || fail "$file is absent: run pnpm install --frozen-lockfile in e2e-native/fixture"
     want=$(lock_field "$path" 3)
     [ -n "$want" ] || fail "$lock has no line for $path"
     [ "$(sha "$file")" = "$want" ] ||
@@ -172,11 +181,12 @@ java -cp "$work/kotlin-vectors:$stdlib:$org_json" com.margelo.nitro.one.MainKt "
 
 # The published files: the patched files with the patch taken out again, which must give the lock's hashes.
 published="$work/published"
-mkdir -p "$published/ios/Nitro" "$published/$kotlin_dir"
-cp "$swift_file" "$published/$swift_path"
-cp "$kotlin_file" "$published/$kotlin_path"
+for path in $lock_paths; do
+    mkdir -p "$published/$(dirname "$path")"
+    cp "$one/$path" "$published/$path"
+done
 patch -R -p1 -s -d "$published" < "$patch_file" || fail "the patch does not come out of the installed files"
-for path in "$swift_path" "$kotlin_path"; do
+for path in $lock_paths; do
     [ "$(sha "$published/$path")" = "$(lock_field "$path" 2)" ] ||
         fail "$path without the patch is not the published file of the lock"
 done
@@ -200,7 +210,7 @@ install_with_patch() {
 }
 
 install_with_patch "$published" published || { cat "$work/install-published.log" >&2; fail "pnpm did not apply the patch to the published files"; }
-for path in "$swift_path" "$kotlin_path"; do
+for path in $lock_paths; do
     [ "$(sha "$work/project-published/node_modules/one/$path")" = "$(lock_field "$path" 3)" ] ||
         fail "pnpm's patch of the published $path is not the patched file of the lock"
 done
@@ -211,8 +221,11 @@ grep -q 'error applying hunk' "$work/install-changed.log" ||
     { cat "$work/install-changed.log" >&2; fail "the failed install did not name the hunk"; }
 installed_dir=$(find "$work/project-changed/node_modules/.pnpm" -type d -path '*/node_modules/one' | head -n 1)
 [ -n "$installed_dir" ] || fail "the failed install left no package to compare"
-[ "$(sha "$installed_dir/$swift_path")" = "$(sha "$published/$swift_path")" ] ||
-    fail "the failed install changed $swift_path: the patch applied in part"
+for path in $lock_paths; do
+    [ "$path" = "$kotlin_path" ] && continue
+    [ "$(sha "$installed_dir/$path")" = "$(sha "$published/$path")" ] ||
+        fail "the failed install changed $path: the patch applied in part"
+done
 [ "$(sha "$installed_dir/$kotlin_path")" = "$(sha "$changed/$kotlin_path")" ] ||
     fail "the failed install changed $kotlin_path: the patch applied in part"
 echo "pnpm: the patch applies whole, and not at all when one hunk does not fit"

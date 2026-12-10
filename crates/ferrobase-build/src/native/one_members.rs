@@ -1174,8 +1174,16 @@ impl<'a> Visit<'a> for Rewrite<'_, '_, '_> {
 
     fn visit_ts_type(&mut self, _it: &TSType<'a>) {}
 
+    // ESTree gives a plain parameter its decorators on the identifier, which One's walk does not read; a parameter
+    // property, a default value and a pattern have their decorators on a node that One walks.
     fn visit_formal_parameter(&mut self, it: &FormalParameter<'a>) {
-        walk::walk_formal_parameter(self, it);
+        if reads_parameter_decorators(it) {
+            self.visit_decorators(&it.decorators);
+        }
+        self.visit_binding_pattern(&it.pattern);
+        if let Some(initializer) = &it.initializer {
+            self.visit_expression(initializer);
+        }
     }
 
     fn visit_formal_parameter_rest(&mut self, it: &FormalParameterRest<'a>) {
@@ -1191,6 +1199,14 @@ impl Rewrite<'_, '_, '_> {
             self.app.chain(&chain, true);
         }
     }
+}
+
+/// Whether One's walk reads the decorators of a parameter: ESTree puts those of a plain parameter (an identifier with
+/// no default value, not a parameter property) on the identifier, which One does not walk.
+fn reads_parameter_decorators(it: &FormalParameter<'_>) -> bool {
+    let property = it.accessibility.is_some() || it.readonly || it.r#override;
+    let plain = matches!(it.pattern, BindingPattern::BindingIdentifier(_)) && it.initializer.is_none();
+    property || !plain
 }
 
 /// The chain of a static member read, from its root out.
@@ -1280,6 +1296,20 @@ impl<'a> Visit<'a> for Count<'_> {
     fn visit_function(&mut self, it: &Function<'a>, flags: ScopeFlags) {
         if it.r#type != FunctionType::TSDeclareFunction {
             walk::walk_function(self, it, flags);
+        }
+    }
+
+    // The decorators that One's walk does not read are not counted either (see `Rewrite::visit_formal_parameter`).
+    fn visit_formal_parameter(&mut self, it: &FormalParameter<'a>) {
+        if reads_parameter_decorators(it) {
+            self.visit_decorators(&it.decorators);
+        }
+        self.visit_binding_pattern(&it.pattern);
+        if let Some(type_annotation) = &it.type_annotation {
+            self.visit_ts_type_annotation(type_annotation);
+        }
+        if let Some(initializer) = &it.initializer {
+            self.visit_expression(initializer);
         }
     }
 

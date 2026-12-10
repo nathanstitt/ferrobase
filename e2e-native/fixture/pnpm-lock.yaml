@@ -8,7 +8,7 @@ overrides:
   rolldown: 1.3.3
 
 patchedDependencies:
-  one@2.24.0: 0b1fb713392bcc7da5bbbd367836148d17ba7db0652ffc809a3840f93626e063
+  one@2.24.0: 2f69af278949738f2e002c6cec54f328890e81e08313414a9fe434f0fb7327ee
 
 importers:
 
@@ -25,7 +25,7 @@ importers:
         version: 4.18.1
       one:
         specifier: 2.24.0
-        version: 2.24.0(patch_hash=0b1fb713392bcc7da5bbbd367836148d17ba7db0652ffc809a3840f93626e063)(02b8bb3e5822733080675bb993b2ff1d)
+        version: 2.24.0(patch_hash=2f69af278949738f2e002c6cec54f328890e81e08313414a9fe434f0fb7327ee)(02b8bb3e5822733080675bb993b2ff1d)
       react:
         specifier: 19.3.0
         version: 19.3.0
@@ -7943,7 +7943,7 @@ snapshots:
     dependencies:
       wrappy: 1.0.2
 
-  one@2.24.0(patch_hash=0b1fb713392bcc7da5bbbd367836148d17ba7db0652ffc809a3840f93626e063)(02b8bb3e5822733080675bb993b2ff1d):
+  one@2.24.0(patch_hash=2f69af278949738f2e002c6cec54f328890e81e08313414a9fe434f0fb7327ee)(02b8bb3e5822733080675bb993b2ff1d):
     dependencies:
       '@azure/core-asynciterator-polyfill': 1.0.2
       '@bacons/text-decoder': 0.0.0(react-native@0.88.0(@babel/core@7.29.16(supports-color@10.2.2))(@react-native-community/cli@20.2.0(supports-color@10.2.2)(typescript@5.9.3))(@react-native/metro-config@0.88.0(@babel/core@7.29.16(supports-color@10.2.2))(supports-color@10.2.2))(@types/react@19.3.3)(react@19.3.0)(supports-color@10.2.2))

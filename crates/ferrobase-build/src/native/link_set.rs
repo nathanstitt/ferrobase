@@ -41,11 +41,11 @@ use oxc::{
             ImportExpression, ImportMeta, JSXAttribute, JSXAttributeName, JSXClosingElement, JSXElementName, JSXIdentifier,
             JSXMemberExpression, JSXMemberExpressionObject, JSXNamespacedName, JSXOpeningElement, LabelIdentifier, MemberExpression,
             MethodDefinition, MethodDefinitionType, ModuleExportName, NewTarget, ObjectProperty, ParenthesizedExpression,
-            PrivateFieldExpression, PropertyDefinition, PropertyDefinitionType, PropertyKey, StaticMemberExpression, StringLiteral,
-            TSAsExpression, TSClassImplements, TSExternalModuleReference, TSGlobalDeclaration, TSIndexSignature, TSInterfaceDeclaration,
-            TSNamespaceExportDeclaration, TSNonNullExpression, TSQualifiedName, TSSatisfiesExpression, TSThisParameter, TSType,
-            TSTypeAliasDeclaration, TSTypeAnnotation, TSTypeAssertion, TSTypeParameterDeclaration, TSTypeParameterInstantiation,
-            TemplateLiteral, VariableDeclarator,
+            PrivateFieldExpression, PropertyDefinition, PropertyDefinitionType, PropertyKey, SimpleAssignmentTarget,
+            StaticMemberExpression, StringLiteral, TSAsExpression, TSClassImplements, TSExternalModuleReference, TSGlobalDeclaration,
+            TSIndexSignature, TSInterfaceDeclaration, TSNamespaceExportDeclaration, TSNonNullExpression, TSQualifiedName,
+            TSSatisfiesExpression, TSThisParameter, TSType, TSTypeAliasDeclaration, TSTypeAnnotation, TSTypeAssertion,
+            TSTypeParameterDeclaration, TSTypeParameterInstantiation, TemplateLiteral, VariableDeclarator,
         },
     },
     ast_visit::{Visit, walk},
@@ -792,8 +792,18 @@ impl Analysis<'_, '_> {
             }
         }
         for export in &found.named {
-            if one_source(&literal_text(&export.source)) {
-                self.usage.names.extend(export.specifiers.iter().map(|s| export_name(&s.local)));
+            if !one_source(&literal_text(&export.source)) {
+                continue;
+            }
+            for specifier in &export.specifiers {
+                let local = export_name(&specifier.local);
+                // The patch of One: `export { One } from 'one'` (or its default) hands the namespace to whoever imports
+                // this module.
+                let value = !export.export_kind.is_type() && !specifier.export_kind.is_type();
+                if value && (local == "One" || local == "default") {
+                    self.all();
+                }
+                self.usage.names.insert(local);
             }
         }
         if found.stars.iter().any(|export| one_source(&literal_text(&export.source))) {
@@ -947,12 +957,31 @@ impl<'a> Analysis<'_, '_> {
         }
     }
 
+    /// An expression in a place: `parent` is [`Parent::Other`] for each place that the generic walk reaches.
     fn expression(&mut self, expression: &Expression<'a>, parent: Parent) {
+        // The patch of One: a namespace that a member, a wrapper or `await` gives, in a place that neither reads it nor
+        // makes an alias of it, is handed elsewhere (`use(One.iOS)`, `{ ...One.iOS }`), as an identifier or a call is.
+        let hands_on = matches!(
+            expression,
+            Expression::StaticMemberExpression(_)
+                | Expression::ComputedMemberExpression(_)
+                | Expression::PrivateFieldExpression(_)
+                | Expression::ChainExpression(_)
+                | Expression::ParenthesizedExpression(_)
+                | Expression::TSAsExpression(_)
+                | Expression::TSSatisfiesExpression(_)
+                | Expression::TSNonNullExpression(_)
+                | Expression::TSTypeAssertion(_)
+                | Expression::AwaitExpression(_)
+        );
+        if hands_on && parent == Parent::Other && held_by(&self.bindings, expression).is_some() {
+            self.all();
+        }
         match expression {
             Expression::Identifier(id) => self.identifier(&id.name, parent),
             Expression::CallExpression(call) => self.call(call, parent),
             Expression::ImportExpression(import) => self.import(import, parent),
-            other => self.visit_expression(other),
+            other => walk::walk_expression(self, other),
         }
     }
 
@@ -1079,6 +1108,29 @@ fn target_is_identifier(target: &AssignmentTarget<'_>) -> bool {
 }
 
 impl<'a> Visit<'a> for Analysis<'_, '_> {
+    // Each expression that the generic walk reaches stands in a place that is not safe (One's `safeParent`); a safe place
+    // calls `expression` with its own parent.
+    fn visit_expression(&mut self, it: &Expression<'a>) {
+        self.expression(it, Parent::Other);
+    }
+
+    // A member that is the target of an update or of a `for … in`/`of` hands the namespace on (One: its parent is not
+    // safe). The target of an assignment is read by `pattern_target`, as One reads it.
+    // A TypeScript wrapper there (`(One as any)++`) hands on what it holds in the same way.
+    fn visit_simple_assignment_target(&mut self, it: &SimpleAssignmentTarget<'a>) {
+        let held = match it {
+            SimpleAssignmentTarget::TSAsExpression(e) => held_by(&self.bindings, &e.expression),
+            SimpleAssignmentTarget::TSSatisfiesExpression(e) => held_by(&self.bindings, &e.expression),
+            SimpleAssignmentTarget::TSNonNullExpression(e) => held_by(&self.bindings, &e.expression),
+            SimpleAssignmentTarget::TSTypeAssertion(e) => held_by(&self.bindings, &e.expression),
+            other => other.as_member_expression().and_then(|member| held_by_member(&self.bindings, member)),
+        };
+        if held.is_some() {
+            self.all();
+        }
+        walk::walk_simple_assignment_target(self, it);
+    }
+
     // Imports and re-exports were read by the first pass.
     fn visit_import_declaration(&mut self, _it: &ImportDeclaration<'a>) {}
 
@@ -1277,11 +1329,13 @@ impl<'a> Visit<'a> for Analysis<'_, '_> {
         self.visit_assignment_target_maybe_default(&it.binding);
     }
 
-    // A decorator of a class member is not read (One's property case visits the key and the value only).
+    // The patch of One: a decorator of a class member is read (One's property case visits it, then the key and the
+    // value).
     fn visit_method_definition(&mut self, it: &MethodDefinition<'a>) {
         if it.r#type == MethodDefinitionType::TSAbstractMethodDefinition {
             return;
         }
+        self.visit_decorators(&it.decorators);
         self.property_key(&it.key, it.computed);
         self.visit_function(&it.value, ScopeFlags::Function);
     }
@@ -1290,6 +1344,7 @@ impl<'a> Visit<'a> for Analysis<'_, '_> {
         if it.r#type == PropertyDefinitionType::TSAbstractPropertyDefinition {
             return;
         }
+        self.visit_decorators(&it.decorators);
         self.property_key(&it.key, it.computed);
         if let Some(value) = &it.value {
             self.visit_expression(value);
@@ -1316,14 +1371,10 @@ impl<'a> Visit<'a> for Analysis<'_, '_> {
         walk::walk_function(self, it, flags);
     }
 
-    // ESTree gives a plain parameter its decorators on the identifier, which One does not walk; a parameter property, a
-    // default value and a pattern have their decorators on a node that One walks.
+    // ESTree gives a plain parameter its decorators on the identifier; the patch of One reads them there. A parameter
+    // property, a default value and a pattern have their decorators on a node that One walks.
     fn visit_formal_parameter(&mut self, it: &FormalParameter<'a>) {
-        let property = it.accessibility.is_some() || it.readonly || it.r#override;
-        let plain = matches!(it.pattern, BindingPattern::BindingIdentifier(_)) && it.initializer.is_none();
-        if property || !plain {
-            self.visit_decorators(&it.decorators);
-        }
+        self.visit_decorators(&it.decorators);
         self.visit_binding_pattern(&it.pattern);
         if let Some(initializer) = &it.initializer {
             self.visit_expression(initializer);
