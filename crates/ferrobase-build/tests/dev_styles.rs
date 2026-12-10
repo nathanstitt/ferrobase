@@ -1,0 +1,245 @@
+//! The stylesheet of dev mode (`docs/specs/2026-12-07-build-5d-web-dev-design.md`, section 9): `DevStyles` builds
+//! the one stylesheet of the CSS files that the code imports, not minified and with its map, and does no work when the
+//! digest of its inputs did not change.
+use std::path::{Path, PathBuf};
+
+use ferrobase_build::BuildError;
+use ferrobase_build::dev::{DevStyles, DevStylesheet, StyleStep};
+
+fn manifest_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
+}
+
+fn uniwind_fixture() -> PathBuf {
+    let dir = manifest_dir().join("tests/fixture-uniwind");
+    assert!(dir.join("node_modules/uniwind").is_dir(), "{} has no node_modules: run `pnpm install --frozen-lockfile` in it", dir.display());
+    dir
+}
+
+/// Copies `from` to `to`, without any `node_modules` directory.
+fn copy_tree(from: &Path, to: &Path) {
+    for entry in walkdir::WalkDir::new(from).into_iter().filter_entry(|e| e.file_name() != "node_modules") {
+        let entry = entry.unwrap();
+        let target = to.join(entry.path().strip_prefix(from).unwrap());
+        if entry.file_type().is_dir() {
+            std::fs::create_dir_all(&target).unwrap();
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+/// A copy of a fixture in a temporary directory, by its canonical path.
+struct App {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl App {
+    /// A copy of `tests/fixture-dev-styles` (plain Tailwind) with a link to the Tailwind of the uniwind fixture.
+    fn plain() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        copy_tree(&manifest_dir().join("tests/fixture-dev-styles"), dir.path());
+        std::fs::create_dir_all(dir.path().join("node_modules")).unwrap();
+        std::os::unix::fs::symlink(uniwind_fixture().join("node_modules/tailwindcss"), dir.path().join("node_modules/tailwindcss"))
+            .unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        Self { _dir: dir, root }
+    }
+
+    /// A copy of `tests/fixture-uniwind` with its own `node_modules`: a copy of uniwind (its build code reads its own
+    /// files, which must be inside the app, as in `tests/tailwind.rs`), and a link to each other package.
+    fn uniwind() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        copy_tree(&uniwind_fixture(), dir.path());
+        let modules = dir.path().join("node_modules");
+        std::fs::create_dir_all(&modules).unwrap();
+        for entry in std::fs::read_dir(uniwind_fixture().join("node_modules")).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_name() == "uniwind" {
+                copy_tree(&entry.path(), &modules.join("uniwind"));
+            } else {
+                std::os::unix::fs::symlink(entry.path(), modules.join(entry.file_name())).unwrap();
+            }
+        }
+        let root = dir.path().canonicalize().unwrap();
+        Self { _dir: dir, root }
+    }
+
+    fn write(&self, relative: &str, text: &str) -> PathBuf {
+        let path = self.root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    fn read(&self, relative: &str) -> String {
+        std::fs::read_to_string(self.root.join(relative)).unwrap()
+    }
+
+    /// The CSS files of the plain fixture, in the import order of `app/_layout.tsx`.
+    fn css_files(&self) -> Vec<PathBuf> {
+        vec![self.root.join("global.css"), self.root.join("app/a.css")]
+    }
+}
+
+fn changed(step: Result<StyleStep, BuildError>) -> DevStylesheet {
+    match step {
+        Ok(StyleStep::Changed(Some(sheet))) => sheet,
+        Ok(StyleStep::Changed(None)) => panic!("no stylesheet"),
+        Ok(StyleStep::Unchanged) => panic!("unchanged; a change was expected"),
+        Err(error) => panic!("the step failed: {error}"),
+    }
+}
+
+fn unchanged(step: Result<StyleStep, BuildError>) {
+    match step {
+        Ok(StyleStep::Unchanged) => {}
+        Ok(StyleStep::Changed(_)) => panic!("changed; no change was expected"),
+        Err(error) => panic!("the step failed: {error}"),
+    }
+}
+
+fn code(sheet: &DevStylesheet) -> String {
+    String::from_utf8(sheet.code.clone()).unwrap()
+}
+
+#[tokio::test]
+async fn the_first_run_gives_a_named_stylesheet_that_is_not_minified() {
+    let app = App::plain();
+    let sheet = changed(DevStyles::default().run(&app.root, &app.css_files()).await);
+    let hash = sheet.name.strip_prefix("app-").and_then(|rest| rest.strip_suffix(".css")).unwrap_or_else(|| panic!("{}", sheet.name));
+    assert_eq!(hash.len(), 16, "{}", sheet.name);
+    assert!(hash.chars().all(|c| c.is_ascii_hexdigit()), "{}", sheet.name);
+    let text = code(&sheet);
+    assert!(text.contains(".a {\n"), "not minified, with the rule of the fixture:\n{text}");
+    assert!(text.contains("red"), "{text}");
+    assert!(text.contains(".text-center"), "the class of app/index.tsx:\n{text}");
+    let (map_name, map) = sheet.map.as_ref().expect("a map");
+    assert_eq!(map_name, &format!("{}.map", sheet.name));
+    assert!(String::from_utf8_lossy(map).contains("app/a.css"));
+    assert!(text.trim_end().ends_with(&format!("/*# sourceMappingURL={map_name} */")), "{text}");
+    assert_eq!(sheet.scan_dirs, vec![app.root.join("app"), app.root.join("lib")]);
+    assert!(sheet.read.contains(&app.root.join("app/a.css")), "{:?}", sheet.read);
+}
+
+#[tokio::test]
+async fn equal_inputs_give_unchanged() {
+    let app = App::plain();
+    let mut styles = DevStyles::default();
+    changed(styles.run(&app.root, &app.css_files()).await);
+    unchanged(styles.run(&app.root, &app.css_files()).await);
+}
+
+#[tokio::test]
+async fn a_changed_rule_gives_a_new_name() {
+    let app = App::plain();
+    let mut styles = DevStyles::default();
+    let first = changed(styles.run(&app.root, &app.css_files()).await);
+    // A color that Lightning CSS prints as written (it prints `blue` as `#00f`).
+    app.write("app/a.css", &app.read("app/a.css").replace("red", "#123457"));
+    let second = changed(styles.run(&app.root, &app.css_files()).await);
+    assert_ne!(first.name, second.name);
+    assert!(code(&second).contains("#123457"), "{}", code(&second));
+}
+
+#[tokio::test]
+async fn a_new_class_in_a_component_gives_the_rule() {
+    let app = App::plain();
+    let mut styles = DevStyles::default();
+    changed(styles.run(&app.root, &app.css_files()).await);
+    app.write("app/x.tsx", "export const X = () => <div class=\"mt-[13px]\" />\n");
+    let sheet = changed(styles.run(&app.root, &app.css_files()).await);
+    assert!(code(&sheet).contains("13px"), "{}", code(&sheet));
+    // Other text with the same classes: no work.
+    app.write("app/x.tsx", "// Other text.\nexport const X = () => <div class=\"mt-[13px]\" />\n");
+    unchanged(styles.run(&app.root, &app.css_files()).await);
+}
+
+#[tokio::test]
+async fn an_import_target_is_an_input() {
+    let app = App::plain();
+    app.write("app/part.css", ".p {\n    color: green;\n}\n");
+    app.write("app/a.css", &format!("@import \"./part.css\";\n{}", app.read("app/a.css")));
+    let mut styles = DevStyles::default();
+    let sheet = changed(styles.run(&app.root, &app.css_files()).await);
+    assert!(sheet.read.contains(&app.root.join("app/part.css")), "{:?}", sheet.read);
+    app.write("app/part.css", ".p {\n    color: purple;\n}\n");
+    let sheet = changed(styles.run(&app.root, &app.css_files()).await);
+    assert!(code(&sheet).contains("purple"), "{}", code(&sheet));
+}
+
+#[tokio::test]
+async fn a_css_error_then_its_fix() {
+    let app = App::plain();
+    let mut styles = DevStyles::default();
+    let good = changed(styles.run(&app.root, &app.css_files()).await);
+    app.write("app/a.css", ".a { color: }}\n");
+    let error = styles.run(&app.root, &app.css_files()).await.expect_err("a CSS error");
+    // Lightning CSS names the place where the input ended: the line after the broken rule.
+    assert!(matches!(&error, BuildError::Css { file, line: 2, .. } if file == "app/a.css"), "{error:?}");
+    app.write("app/a.css", ".a {\n    color: orange;\n}\n");
+    let fixed = changed(styles.run(&app.root, &app.css_files()).await);
+    assert_ne!(fixed.name, good.name);
+    app.write("app/a.css", ".a { color: }}\n");
+    assert!(styles.run(&app.root, &app.css_files()).await.is_err());
+    // The bytes from before the error: the last good stylesheet is the right one.
+    app.write("app/a.css", ".a {\n    color: orange;\n}\n");
+    unchanged(styles.run(&app.root, &app.css_files()).await);
+}
+
+#[tokio::test]
+async fn no_css_file_gives_changed_none_once() {
+    let app = App::plain();
+    let mut styles = DevStyles::default();
+    assert!(matches!(styles.run(&app.root, &[]).await, Ok(StyleStep::Changed(None))));
+    unchanged(styles.run(&app.root, &[]).await);
+}
+
+#[tokio::test]
+async fn a_missing_url_target_is_an_error() {
+    let app = App::plain();
+    app.write("app/a.css", ".a {\n    background: url(./nope.png);\n}\n");
+    let error = DevStyles::default().run(&app.root, &app.css_files()).await.expect_err("an error");
+    assert!(matches!(&error, BuildError::Css { file, .. } if file == "app/a.css"), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_url_asset_is_in_the_stylesheet() {
+    let app = App::plain();
+    std::fs::write(app.root.join("app/bg.png"), [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]).unwrap();
+    app.write("app/a.css", ".a {\n    background: url(./bg.png);\n}\n");
+    let sheet = changed(DevStyles::default().run(&app.root, &app.css_files()).await);
+    let names: Vec<&String> = sheet.assets.keys().collect();
+    assert!(names.iter().any(|name| name.starts_with("assets/bg-")), "{names:?}");
+}
+
+#[tokio::test]
+async fn a_uniwind_entry_runs_the_adapter_again_only_for_a_css_change() {
+    let app = App::uniwind();
+    let entry = app.root.join("global.css");
+    let mut styles = DevStyles::default();
+    let sheet = changed(styles.run(&app.root, std::slice::from_ref(&entry)).await);
+    let expected = ferrobase_build::tailwind_entry_css(&app.root, &entry, false).await.unwrap();
+    assert_eq!(sheet.warnings.iter().map(|w| w.message.clone()).collect::<Vec<_>>(), expected.warnings);
+    unchanged(styles.run(&app.root, std::slice::from_ref(&entry)).await);
+
+    app.write("global.css", &app.read("global.css").replace("--color-brand: #2563eb;", "--color-brand: #123456;"));
+    let sheet = changed(styles.run(&app.root, std::slice::from_ref(&entry)).await);
+    assert!(code(&sheet).contains("#123456"), "the new value of the theme variable");
+
+    app.write("app/dev.tsx", "export const D = () => <div className=\"mt-[17px]\" />\n");
+    let sheet = changed(styles.run(&app.root, std::slice::from_ref(&entry)).await);
+    assert!(code(&sheet).contains("17px"), "the rule of the new class");
+    unchanged(styles.run(&app.root, std::slice::from_ref(&entry)).await);
+}
+
+/// The session runs the step in a task of its own (Task 23), so the future of `run` must be `Send`.
+#[tokio::test]
+async fn a_run_can_run_in_a_task() {
+    let app = App::plain();
+    let files = app.css_files();
+    let root = app.root.clone();
+    let sheet = tokio::spawn(async move { DevStyles::default().run(&root, &files).await }).await.unwrap();
+    changed(sheet);
+}

@@ -329,21 +329,66 @@ pub(crate) fn compile_entry(
     marks: Option<&crate::css::UrlMarks>,
     settings: &TailwindSettings,
 ) -> Result<String, BuildError> {
+    Ok(scan_entry(app, entry, overlay, marks, settings)?.build())
+}
+
+/// The class candidates of a Tailwind entry (sorted, each once), the files that its compile read, and the
+/// directories of its class scan: the part of [`compile_entry`] before Tailwind makes the CSS. Dev mode compares the
+/// candidates and the files with those of its last stylesheet, and builds only when they differ.
+pub(crate) struct EntryScan {
+    /// The class candidates of the scan, sorted, each once.
+    pub(crate) candidates: Vec<String>,
+    /// The stylesheets that the compile read (`@import` targets, also files in memory), in order.
+    pub(crate) read: Vec<PathBuf>,
+    /// The base directories of the scan sources that are not negated, sorted, each once.
+    pub(crate) scan_dirs: Vec<PathBuf>,
+    compiler: tailwind::Compiler,
+}
+
+impl EntryScan {
+    /// The CSS of the entry for its candidates, as [`compile_entry`] gives it.
+    pub(crate) fn build(mut self) -> String {
+        self.compiler.build(&self.candidates)
+    }
+}
+
+/// The scan of the Tailwind entry `entry`; see [`compile_entry`].
+///
+/// # Errors
+///
+/// As [`compile_entry`].
+pub(crate) fn scan_entry(
+    app: &Path,
+    entry: &Path,
+    overlay: &BTreeMap<PathBuf, String>,
+    marks: Option<&crate::css::UrlMarks>,
+    settings: &TailwindSettings,
+) -> Result<EntryScan, BuildError> {
     let file = display(app, entry);
     let fail = |reason: String| BuildError::Tailwind { file: file.clone(), reason };
     let css = std::fs::read_to_string(entry).map_err(io("read", entry))?;
     crate::css::check_no_marks(&css).map_err(fail)?;
     let stylesheets = Stylesheets::new(app, overlay, marks, settings.version);
-    let mut compiler = stylesheets.compile(&css, entry.parent().unwrap_or(app)).map_err(fail)?;
+    let compiler = stylesheets.compile(&css, entry.parent().unwrap_or(app)).map_err(fail)?;
     if compiler.features & tailwind::FEATURES_JS_PLUGIN_COMPAT != 0 {
         return Err(fail("@plugin and @config are not supported in this version: they run JavaScript of a package".into()));
     }
     let sources = scan_sources(app, entry, &compiler, settings.sources, &file)?;
+    let mut scan_dirs: Vec<PathBuf> = sources
+        .iter()
+        .filter(|source| !source.negated)
+        .map(|source| {
+            let base = Path::new(&source.base);
+            base.canonicalize().unwrap_or_else(|_| base.to_path_buf())
+        })
+        .collect();
+    scan_dirs.sort();
+    scan_dirs.dedup();
     check_scanner_environment(std::env::var("DEBUG").ok().as_deref(), &file)?;
     let mut candidates = tailwindcss_oxide::Scanner::new(sources).scan();
     candidates.sort();
     candidates.dedup();
-    Ok(compiler.build(&candidates))
+    Ok(EntryScan { candidates, read: stylesheets.files(), scan_dirs, compiler })
 }
 
 const fn version(major: u32, minor: u32) -> Option<u32> {

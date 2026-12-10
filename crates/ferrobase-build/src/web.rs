@@ -1477,35 +1477,57 @@ async fn tailwind_styles(
     minify: bool,
     marks: &css::UrlMarks,
 ) -> Result<(BTreeMap<PathBuf, String>, Vec<String>), BuildError> {
+    let entries = tailwind_entries(app, css_files, uniwind)?;
+    let mut compiled = BTreeMap::new();
+    let mut warnings = Vec::new();
+    if let (Some(adapter), Some(entry)) = (uniwind, entries.uniwind) {
+        let started = std::time::Instant::now();
+        let css = adapter.web_css(app, &entry, minify, marks).await?;
+        let file = display(app, &entry);
+        tracing::debug!(file, ms = started.elapsed().as_millis(), "uniwind and Tailwind");
+        warnings.extend(css.warnings);
+        compiled.insert(entry, css.css);
+    }
+    if !entries.plain.is_empty() {
+        check_version(app, "tailwindcss", TAILWIND_VERSION)?;
+    }
+    for entry in entries.plain {
+        let css = tailwind::plain_css(app, &entry, minify, marks)?;
+        compiled.insert(entry, css);
+    }
+    Ok((compiled, warnings))
+}
+
+/// The Tailwind entries among the CSS files of a build.
+pub(crate) struct TailwindEntries {
+    /// uniwind's CSS entry, when the app lists uniwind.
+    pub(crate) uniwind: Option<PathBuf>,
+    /// Each other file with `@import "tailwindcss"`, in import order.
+    pub(crate) plain: Vec<PathBuf>,
+}
+
+/// The Tailwind entries among `css_files` (canonical, in import order), by the rules of [`tailwind_styles`]: the
+/// file with `@import "uniwind"` (see [`uniwind_entry`]), and each other file with `@import "tailwindcss"`.
+///
+/// The caller checks the version of `tailwindcss` (`check_version`) when there is a plain entry.
+///
+/// # Errors
+///
+/// As [`uniwind_entry`].
+pub(crate) fn tailwind_entries(app: &Path, css_files: &[PathBuf], uniwind: Option<&Uniwind>) -> Result<TailwindEntries, BuildError> {
     let mut uniwind_entries = Vec::new();
-    let mut plain_entries = Vec::new();
+    let mut plain = Vec::new();
     for file in css_files {
         // A file that cannot be read is the CSS step's error, with its message.
         let Ok(text) = std::fs::read_to_string(file) else { continue };
         if tailwind::imports_package(&text, "uniwind") {
             uniwind_entries.push(file.clone());
         } else if tailwind::imports_package(&text, "tailwindcss") {
-            plain_entries.push(file.clone());
+            plain.push(file.clone());
         }
     }
-    let mut compiled = BTreeMap::new();
-    let mut warnings = Vec::new();
-    if let (Some(adapter), Some(entry)) = (uniwind, uniwind_entry(app, uniwind.is_some(), &uniwind_entries)?) {
-        let started = std::time::Instant::now();
-        let css = adapter.web_css(app, entry, minify, marks).await?;
-        let file = display(app, entry);
-        tracing::debug!(file, ms = started.elapsed().as_millis(), "uniwind and Tailwind");
-        warnings.extend(css.warnings);
-        compiled.insert(entry.clone(), css.css);
-    }
-    if !plain_entries.is_empty() {
-        check_version(app, "tailwindcss", TAILWIND_VERSION)?;
-    }
-    for entry in plain_entries {
-        let css = tailwind::plain_css(app, &entry, minify, marks)?;
-        compiled.insert(entry, css);
-    }
-    Ok((compiled, warnings))
+    let uniwind = uniwind_entry(app, uniwind.is_some(), &uniwind_entries)?.cloned();
+    Ok(TailwindEntries { uniwind, plain })
 }
 
 /// Whether the CSS file `file` is a uniwind CSS entry: it has `@import "uniwind"`. A file that cannot be read is not.

@@ -326,6 +326,9 @@ fn error_at(app: &Path, file: &str, line: usize, column: usize, message: impl In
 pub(crate) struct Stylesheet {
     pub(crate) code: String,
     pub(crate) map: Option<String>,
+    /// Each file of the bundle (the files given and their `@import` targets), canonical when it can be, in the
+    /// order of the bundle.
+    pub(crate) read: Vec<PathBuf>,
 }
 
 /// Replaces each occurrence of `from` in `code` with `to`, and shifts the columns of the map after it on
@@ -474,7 +477,14 @@ pub(crate) fn bundle_css(
         Some(mut map) => Some(source_map_json(app, &provider, &sheet.sources, &mut map)?),
         None => None,
     };
-    Ok(Some(Stylesheet { code, map }))
+    let read = sheet
+        .sources
+        .iter()
+        .map(PathBuf::from)
+        .filter(|source| *source != provider.entry_path)
+        .map(|source| source.canonicalize().unwrap_or(source))
+        .collect();
+    Ok(Some(Stylesheet { code, map, read }))
 }
 
 /// The source map as JSON text: the printer's mappings, the files named as the app names them (relative to

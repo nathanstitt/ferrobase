@@ -684,6 +684,14 @@ The digest is a SHA-256 (with `output::put` for each field) over: the uniwind op
 - [ ] **Step 4: Run.** `$BURI cargo test -p ferrobase-build`. Expected: all pass (the Tailwind and uniwind expected-file tests too: the split changed no output).
 - [ ] **Step 5: All checks, then commit.** `git commit -m "Build: the stylesheet of dev mode, with a digest of its inputs"`.
 
+**Corrections after Task 13 (as built; later tasks use these):**
+- `tests/tailwind.rs` has no plain Tailwind fixture directory (it makes one in code, `small_app`). `tests/fixture-dev-styles/` is a new small app in that form: `global.css` (`@import 'tailwindcss'`), `app/a.css` (`.a { color: red }`), a class in `app/index.tsx` and in `lib/a.ts`; the test links `tailwindcss` from `tests/fixture-uniwind/node_modules`. The `.a` rule is in a plain CSS file, so its errors are the CSS step's (`BuildError::Css`), not Tailwind's.
+- The uniwind test copies uniwind into the app's `node_modules` (its build code reads its own files, which must be inside the app, as in `tests/tailwind.rs`) and links each other package.
+- `web::tailwind_entries` gives the Tailwind entries of a list of CSS files (the rule of `tailwind_styles`, which uses it); `tailwind_styles` stays private. `Uniwind::web_css` is `web_scan` then `web_finish`; `UniwindRun::tailwind` is `scan(..).build()`. `css::Stylesheet::read` gives the files of the bundle.
+- The digest that a good run keeps is made from the files that the run read (the CSS step's and the scans'), and a run compares the digest of the last run's files and its own scans' files: so equal inputs give `Unchanged` from the second run on, also when the CSS step read a file that no scan read.
+- Lightning CSS gives the place of an error as it finds it: `.a { color: }}` is "Unexpected end of input" at line 2. A changed color must be one that Lightning CSS prints as written (`blue` prints as `#00f`).
+- The future of `DevStyles::run` is `Send` (a test runs it in `tokio::spawn`).
+
 ### Task 14: The dev HTML, the runtime of stage 1, and the type check of the dev client
 
 **Files:**

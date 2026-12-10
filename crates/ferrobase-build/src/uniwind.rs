@@ -247,9 +247,41 @@ impl Uniwind {
         minify: bool,
         marks: &crate::css::UrlMarks,
     ) -> Result<UniwindCss, BuildError> {
+        let (scan, run) = self.web_scan(app, entry, marks).await?;
+        Self::web_finish(app, entry, &run, scan, minify)
+    }
+
+    /// The first part of [`Self::web_css`]: uniwind's run with its artifact, and the Tailwind scan of `entry` in it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::web_css`].
+    pub(crate) async fn web_scan(
+        &self,
+        app: &Path,
+        entry: &Path,
+        marks: &crate::css::UrlMarks,
+    ) -> Result<(tailwind::EntryScan, UniwindRun), BuildError> {
         let run = UniwindRun::start(self, app, WEB_ENTRY, TailwindSettings::web(), CssAstForm::Crate).await?;
         run.artifact(entry, None)?;
-        let compiled = run.tailwind(entry, Some(marks))?;
+        let scan = run.scan(entry, Some(marks))?;
+        Ok((scan, run))
+    }
+
+    /// The rest of [`Self::web_css`] for the scan of [`Self::web_scan`]: Tailwind's CSS, `optimize`, and uniwind's
+    /// CSS visitor in the same run.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::web_css`].
+    pub(crate) fn web_finish(
+        app: &Path,
+        entry: &Path,
+        run: &UniwindRun,
+        scan: tailwind::EntryScan,
+        minify: bool,
+    ) -> Result<UniwindCss, BuildError> {
+        let compiled = scan.build();
         let fail = |reason: String| BuildError::Tailwind { file: display(app, entry), reason };
         let optimized = tailwind::optimize(&compiled, minify).map_err(fail)?;
 
@@ -370,8 +402,17 @@ impl UniwindRun {
     ///
     /// As `tailwind::compile_entry`.
     pub(crate) fn tailwind(&self, entry: &Path, marks: Option<&crate::css::UrlMarks>) -> Result<String, BuildError> {
+        Ok(self.scan(entry, marks)?.build())
+    }
+
+    /// The Tailwind scan of `entry` in the run (see [`Self::tailwind`]), before Tailwind makes the CSS.
+    ///
+    /// # Errors
+    ///
+    /// As `tailwind::compile_entry`.
+    pub(crate) fn scan(&self, entry: &Path, marks: Option<&crate::css::UrlMarks>) -> Result<tailwind::EntryScan, BuildError> {
         let overlay = self.host.written.borrow().clone();
-        tailwind::compile_entry(&self.host.app, entry, &overlay, marks, &self.settings)
+        tailwind::scan_entry(&self.host.app, entry, &overlay, marks, &self.settings)
     }
 
     /// Calls the global function `function` of the entry script with one string, for its string result.
