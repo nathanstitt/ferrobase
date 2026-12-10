@@ -410,8 +410,10 @@ JAVA_HOME=<JDK 17> ANDROID_HOME=<Android SDK> e2e-native/run.sh android
 - `run.sh` stops and names `build-binaries.sh` when the binary is missing or stale: when its runtime version is not the current fingerprint, or (Android) when an asset of the build is not a resource of the APK. A change of JavaScript only needs no new binary.
 - Maestro runs the flows. It needs a JDK 17 in `JAVA_HOME`.
 - The header comments of the two scripts give the tools, the environment variables and each step.
+- The flow `sqlite` proves op-sqlite in the binary: rows that stay over a stop of the app. The flow `queue` proves the offline queue on SQLite: two writes with no server, a stop of the app, then a start with a server (`ferrobase serve` of `example/`), which applies each write one time. It needs `example/node_modules`. The runner's relay (`e2e-native/lib/relay.py`) holds the server's address for the whole run, so the build can inline it.
+- The Android binary of the fixture permits cleartext traffic only to `10.0.2.2` and `localhost` (`e2e-native/fixture/e2e-network/network_security_config.xml`), for that local `ws://` server. This is for the fixture only: a product app uses `wss://` and must not copy the file.
 
-Result: a whole run is 24 steps and 210 checks. The flow `memo` runs the React Compiler lab page two times: in the bundle with the compiler on, and in a second bundle with `--no-react-compiler`. The flow `worklet` runs Reanimated worklets with no hand-written directive in compiled components. The run of 21 steps and 180 checks (before React Compiler) passed two times on each platform; the run of 24 steps passed one time on each platform (iPhone 17 Pro Max simulator, iOS 26.5; Android emulator `Medium_Phone`). Not proved:
+Result: a whole run is 28 steps and 244 checks (with the flows `sqlite` and `queue`). The run of 24 steps was 210 checks. The flow `memo` runs the React Compiler lab page two times: in the bundle with the compiler on, and in a second bundle with `--no-react-compiler`. The flow `worklet` runs Reanimated worklets with no hand-written directive in compiled components. The run of 21 steps and 180 checks (before React Compiler) passed two times on each platform; the run of 24 steps passed one time on each platform (iPhone 17 Pro Max simulator, iOS 26.5; Android emulator `Medium_Phone`). Not proved:
 
 - a real phone;
 - react-native-maps (not in the fixture);
@@ -781,7 +783,170 @@ When the socket closes, the client connects again with a back-off: 250 ms, 500 m
 - The server gives each connection a session (`ready.session`). The client sends it back in its next `hello`. `ready.resumed` is true when the session is the same: the same data directory, the same schema, the same user and the same role.
 - When `resumed` is true, the client sends for each subscription the number of the last commit that it applied. The server answers with a `delta`: the rows that changed after that number, and the ids of the rows that left. The client applies it with no flash of an empty list.
 - The server sends a full snapshot in place of a delta when `resumed` is false, when the client was away longer than the tombstone retention (7 days by default), for a collection whose read rule has `exists`, and when the delta has more than 10 000 entries. A subscription with `expand` and a key subscription of related rows resume with a delta too, except a key subscription of a collection whose read rule has `exists`: it gets a snapshot, as above (see "Related rows").
-- A write that the app makes while the client is away, or a write whose answer the socket lost, waits up to 60 s for the reconnect. The client then sends it again with the same write key, and the server applies it once. After 60 s the write rejects: `unknown_outcome` when the client sent it at least once, `offline` when it never sent it.
+- Without the offline queue (see "Offline writes"): a write that the app makes while the client is away, or a write whose answer the socket lost, waits up to 60 s for the reconnect. The client then sends it again with the same write key, and the server applies it once. After 60 s the write rejects: `unknown_outcome` when the client sent it at least once, `offline` when it never sent it. With the queue, a write has no wait limit.
+
+## Offline writes
+
+With the option `queue`, the client stores each write on the device before it sends it. The change stays on the screen, also after a reload of the page or a restart of the app. When the connection comes back, the client sends the stored writes in order, each with its write key, and the server applies each one time. A write that the server refuses leaves the screen, and the app learns why. Design: [part 2c](docs/specs/2026-12-07-sync-2c-offline-design.md).
+
+### Turn it on
+
+Web (IndexedDB):
+
+```ts
+import { connect, indexedDbQueue } from '@ferrobase/client'
+
+export const connection = connect({ url, userId, queue: indexedDbQueue() })
+```
+
+Native (SQLite through op-sqlite):
+
+```ts
+import { sqliteQueue } from '@ferrobase/client/sqlite-queue'
+import { open } from '@op-engineering/op-sqlite'
+
+export const connection = connect({ url, userId, queue: sqliteQueue(open) })
+```
+
+- Use `@op-engineering/op-sqlite` 18.2.5, the version that One 2.24.0 bundles. One autolinks it into every native app, so the JavaScript of the app and the native code of the binary must be the same version. Another version gives a second copy in `node_modules`, and the app then runs JavaScript of another version than the binary's native code.
+- A process has one SQLite queue storage for one location: a second `sqliteQueue` object on the same files is refused.
+- The example app picks the storage by platform: `example/lib/queue-storage.web.ts` and `example/lib/queue-storage.native.ts`.
+- Tests: `memoryQueue()` stores in memory (`mode: 'memory'`). `sqlQueue(driver)` takes any SQLite binding through a small driver.
+- With no usable storage (no IndexedDB or no Web Locks: private mode in some browsers, a page that is not a secure context), the queue runs in `memory` mode and reports `queue_unavailable` one time. The writes then are lost at a reload.
+
+### What changes for a write
+
+- **A collection write settles when it is stored on the device.** The transaction of `collection.insert`, `update` and `delete` (and of `createTransaction` with `writeMutations`) completes after the storage step, online and offline. So a form that waits for `transaction.when('settled')` closes at once, also with no connection. In `memory` mode, "settled" means "in memory": a reload loses it. It never means "the server has the change".
+- **A refusal of the server does not reject the transaction.** It never comes through `when('settled')`, `isPersisted` or a `catch` around a collection write. It comes through `connection.queue.onRefused` and `refused()`, and the change leaves the screen then. The transaction rejects only when the queue does not take the write: `queue_full`, `queue_storage`, `frame_too_large`, or a problem of the ops.
+- **The answer of one write:** `connection.queue.answered(transaction)` (below).
+- **A direct `connection.write(ops)`** keeps its promise: it settles with the answer of the server, however long that takes.
+- **No wait limit.** A write waits until the server answers it.
+- **The lists take the data of the server while a change waits:** a snapshot, a change of another user, a new live query. The change of the queue stays on top of the server's rows until its answer.
+- A row with a change that waits has `$hasPendingWrites === true` (a virtual property of TanStack DB).
+- The change shows again after a restart only in a collection made with `createFerrobaseCollection` (it registers the collection with the connection).
+
+### Without a queue
+
+Nothing changes from part 2a. A write with no answer waits at most 60 s (`MAX_WRITE_WAIT_MS`). Its transaction persists until the answer, and for that time its collections take no data from the server.
+
+### `connection.queue`
+
+`connection.queue` is undefined when `connect` got no `queue`.
+
+```ts
+const queue = connection.queue
+if (queue === undefined) throw new Error('no offline queue')
+
+// The count of unsent writes, the mode, `stalled` and `durable`. The same object until something changes.
+const status = useSyncExternalStore(queue.subscribe, queue.status)
+
+// The writes that the server refused and that the app did not dismiss, oldest first (at most 100).
+const list = await queue.refused()
+
+// Each refusal as it comes. Also read `refused()` at the start: a refusal can come while no screen listens.
+const stop = queue.onRefused((write) => show(`${write.code}: ${write.message}`))
+
+// The user saw the refusal.
+await queue.dismiss(write.key)
+
+// Remove a write that has no answer and is not on the wire (for example a stalled one). Its change leaves the screen.
+await queue.discard(status.stalled.key)
+
+// The answer of the server for one collection write: resolves when the server applied it, rejects with the code.
+const transaction = notes.insert(note)
+await queue.answered(transaction)
+
+// No write waits and no change of the queue is on the screen: "all changes saved", and tests.
+await queue.whenIdle()
+```
+
+- `status().stalled` is set when the first write gets a transient answer (`storage`, `hook_timeout`, `rate_limited`) 3 times in a row. The app can show "not saved yet" and offer `discard`.
+- `status().durable` is false when the browser can delete the store under storage pressure, and null when it is not known.
+- `answered` rejects with `not_queued` for an object that the queue does not know: a transaction of another connection, a transaction that is not committed, or one whose own mutation function returned `connection.write(...)`. After a restart no transaction object exists: `refused()` is the record.
+- `onRefusedDropped(listener)` tells each refused write that the list deleted because it held more than 100 (the oldest goes).
+- `discard` of a write that is on the wire rejects with `discard_refused`. `discard` and `dismiss` of an unknown key resolve.
+
+### Transactions over collections: `writeMutations`
+
+```ts
+import { writeMutations } from '@ferrobase/client'
+import { createTransaction } from '@tanstack/db'
+
+const transaction = createTransaction({ mutationFn: writeMutations(connection) })
+transaction.mutate(() => {
+    authors.insert(author)
+    notes.insert({ ...note, author: author.id })
+})
+```
+
+The mutations of all collections go as one batch: the server applies all or none. With a queue, `writeMutations` resolves when the entry is stored, and the queue keeps the change on the screen, also after a restart.
+
+Do not use a mutation function that returns `connection.write(ops)` with a queue. The write is queued, but the queue does not show its change: the transaction persists until the server answers, and its collections take no data from the server for that time. After a restart, the change is not on the screen until the answer.
+
+### Sign-out and a change of user
+
+- `await connection.signOut()` closes the connection and deletes the store of this user: the unsent writes, the refused writes and the stored limits. Each write with no answer rejects with `signed_out`. Read `connection.queue.status().entries` first, and ask the user when it is not 0. `signOut()` after `close()` deletes the store too.
+- `connection.close()` keeps the store. The same user gets the writes at the next `connect`. Each write with no answer rejects with `closed`.
+- A store belongs to one server and one user. A `connect` for another user deletes the stores of the other users of that server (`queue_purged`, with the count of writes), except a store that a live connection holds (another account in another tab).
+
+### The answers of the server
+
+| Answer | The write | The screen |
+|---|---|---|
+| `ok` | Leaves the queue | The change stays; the server's row takes its place when the stream reaches the commit |
+| `rule_denied`, `invalid_row`, `hook_rejected`, `not_found`, `conflict`, `unknown_collection`, `key_reused`, `frame_too_large` | Leaves the queue, goes to `refused()`; never sent again | The change leaves the screen; `onRefused` |
+| `storage`, `hook_timeout` | Stays; sent again after 1, 2, 5, 10, 30, then every 60 s; the later writes wait | The change stays; `stalled` after 3 attempts |
+| `rate_limited` | Stays; sent again after 1 s, doubled for each such answer in a row, at most 30 s | The change stays; `stalled` after 3 in a row |
+| A transient answer, and a later write of the same connection was applied or its outcome is unknown | Refused with the code of its wait (overtaken); never sent again, because the server would apply it after the later write | As a refusal |
+| No answer (the socket closed) | Stays; sent again after the next `ready`, with the same key | The change stays |
+| No answer, and the server's write key retention is over | Refused with `unknown_outcome`: a resend could apply it twice | The change leaves the screen |
+
+A write that was never sent has no age limit: it cannot be applied twice. The age of a sent write is measured with the server's clock (`ready.time`, protocol 6), not the device's.
+
+### Error codes of the queue
+
+| Code | Given to | Meaning |
+|---|---|---|
+| `queue_full` | The write | The queue holds 10 000 writes or 64 MiB |
+| `queue_storage` | The write; `onProtocolError` one time | The storage refused the write (a full quota, a failed transaction), or the open, the load, a removal or a close of the store failed. The stored writes stay for the next start |
+| `signed_out` | The write | `signOut` ended it before the answer |
+| `closed` | The write; a load that waits at `close()` | `close()` ended it before the answer. The stored write stays. A subscription that waits for its first answer at `close()` ends with no rows and no error; a call after `close()` gets `offline` |
+| `discarded` | The write | The app called `discard` |
+| `discard_refused` | `discard` | The write is on the wire |
+| `not_queued` | `answered` | The queue does not know the object |
+| `queue_unavailable` | `onProtocolError` one time | No usable storage: `memory` mode |
+| `queue_format` | `onProtocolError` one time | A store of another format was deleted, with the count of writes |
+| `queue_purged` | `onProtocolError` one time | The stores of other users were deleted, with the count of writes |
+| `unknown_outcome` | The write | A write that was sent, got no answer, and is older than the server's write key retention |
+
+"The write" is the promise of a direct `connection.write` and `queue.answered(transaction)`. With a queue, `offline` is not given to a write.
+
+### Tabs
+
+Each tab stores its writes in the shared store and sends them on its own socket. A tab does not show the unsent changes of another tab: it gets them from the server after they are applied. The writes of all tabs reach the server in the order in which they were stored: a newer write of one tab waits while an older write of another living tab waits (offline, stalled, or slow in the background). The writes of a tab that closed or crashed go out from the next tab of the origin. In Chromium a tab in the back/forward cache keeps its writes; when another tab must send after them, Chromium drops the cached tab and the other tab sends them.
+
+### `navigator.storage.persist()`
+
+A browser can delete the store under storage pressure, Safari after 7 days with no use of the site, and private browsing at its end. The queued writes are then lost with no error. When `status().durable` is false, an app can call `navigator.storage.persist()`. Call it from a gesture of the user (a button): Firefox asks the user. The client never calls it.
+
+### Known limits
+
+- An offline update overwrites a newer value of the same field that another user wrote meanwhile. An offline delete removes a row that another user edited.
+- A cold start with no network shows the queued changes and no synced rows.
+- A tab does not show the unsent changes of another tab.
+- A row that the server deleted, or an id that the server holds, still shows the queued change until the refusal (`not_found`, `conflict`), with no limit while the device is offline.
+- While a write waits, its row shows the whole row as the user left it: another user's change to another field shows after the answer.
+- An app that commits its transactions in another order than it made them sees the value of the transaction made last until the first answer.
+- The browser can delete the store (above). A power loss can lose the last writes where the storage does not obey strict durability.
+- A write that the server answered `ok` and then lost in a stop that was not clean is lost.
+- A change of user deletes the unsent writes of the user before.
+- The store is plain text on the device.
+- **Order after a crash with two writes on the wire.** Writes w1 and w2 are both on the wire, and the app stops before any answer is stored. After the restart the client sends w1, then w2. If the server had held w1 back and applied w2, it now applies w1 after w2. Only an order check by the server can close this (a later protocol change).
+- **The same, when the transient answer of w1 came** and the app stopped before the queue stored that w1 waits (the mark `heldFor`).
+- **The same, when the store fails:** the mark of w1 cannot be stored, the refusal of w1 cannot be stored either, and the app stops. The restart sends w1, then w2. The app got `queue_storage`.
+- A write whose frame did not leave when the socket closed, and whose clear of the sent mark could not be stored, counts as sent after a restart: past the retention it ends as `unknown_outcome`.
+- The overlay that keeps a change on the screen uses internals of TanStack DB 1.0.0-rc.1.6 (facts tests pin them). A new version of TanStack DB can break them; the version pin stays until the queue follows.
+- While a collection has a write that waits, the queue keeps the collection in memory.
 
 ## Aggregates
 
@@ -1095,11 +1260,24 @@ Flags of `serve`:
 
 - `--max-connections <n>` and `--max-connections-per-user <n>`: the connection limits above.
 - `--max-closing-sockets <n>` (1024 by default, at least 1): the closing budget above.
-- `--allow-origin <origin>`: lets web pages of this origin open the socket, in addition to `localhost`, `127.0.0.1` and `[::1]` on any port. An origin is a scheme, a host and an optional port, such as `https://app.example.com`. Give it once for each origin. A request with no `Origin` header (a native app, a script) is always let in.
+- `--allow-origin <origin>`: lets web pages of this origin open the socket, in addition to `localhost`, `127.0.0.1` and `[::1]` on any port. An origin is a scheme, a host and an optional port, such as `https://app.example.com`. Give it once for each origin. A request with no `Origin` header (a script) is always let in. React Native on Android sends the endpoint's own origin (`https://<host>` for `wss://<host>/ws`; seen on the emulator, and in React Native's `WebSocketModule.kt`), so a server that Android apps reach by another host than `localhost` needs `--allow-origin` with that origin. Whether iOS sends one is not checked.
 - `--tombstone-retention-days <n>` (7 by default, at least 1): how long the server keeps the record of a deleted row. A client that was away longer gets snapshots.
 - `--write-key-retention-days <n>` (7 by default, at least 1): how long the server keeps a write key. A write sent again after this time runs again.
 
 The server has no limit for each client address. Put that limit in the reverse proxy in front of the server.
+
+The offline queue's limits and constants (exported by `@ferrobase/client`; see "Offline writes"):
+
+| Constant | Value |
+|---|---|
+| `MAX_QUEUE_ENTRIES`, `MAX_QUEUE_BYTES` | 10 000 writes, 64 MiB; past either, `queue_full` |
+| `MAX_REFUSED` | 100 refused writes; the oldest goes (`onRefusedDropped`) |
+| `TRANSIENT_RETRY_DELAYS_MS` | 1000, 2000, 5000, 10 000, 30 000, then 60 000 |
+| `RATE_RETRY_MAX_MS` | 30 000: the longest wait after `rate_limited` answers in a row (from 1000, doubled) |
+| `STALLED_AFTER` | 3 attempts in a row: then `status().stalled` |
+| `EXPIRY_MARGIN_MS` | 3 600 000: a sent write is sent again only when `ready.time` is this much before the end of its key's retention |
+| `QUEUE_FORMAT` | 1: the version of the stored format, in the store's name |
+| `MAX_WRITE_WAIT_MS` | 60 000, only without a queue |
 
 `serve` has no flag for React Compiler. It reads the key `"ferrobase": { "reactCompiler": false }` of `package.json`. When `serve` builds the web app (not with `--prebuilt`), it writes the output to `<data>/web` and keeps the React Compiler cache in `<data>/cache`. The next start reads the cache. The log has one line `react compiler` at the level `info` with `state`, `compiled_files`, `skipped_functions`, `failed_files`, `cache_hits` and `cache_misses`. Each warning of the build is one line at the level `warn`. Only the web build reads `<data>/cache`: the database is in `<data>/db`. You can delete `<data>/cache` while the server is stopped; the next start compiles each file again. The cache directory is trusted input, as for `build`: keep the data directory private. When the build refuses `<data>/cache` (`cache_dir_invalid`: for example, a file has that name, or the app directory is `<data>/cache`), the server starts all the same: the log has one line at the level `warn` with `code=cache_dir_invalid` and the reason, and the build runs with no cache.
 
@@ -1125,6 +1303,8 @@ notes.on('health:change', () => {/* read health again */})
 ```
 
 Do not read `collection.status` for a sync problem: it stays `ready` after the first load. The example app shows the problem in the element `sync-problem` (`example/app/index.tsx`).
+
+With the offline queue, a problem of the store (`queue_storage`, `queue_unavailable`, `queue_format`, `queue_purged`) goes to `onProtocolError` one time, and a refusal of the server goes to `connection.queue.onRefused` and `refused()`, not to the collection's health (see "Offline writes", "Error codes of the queue"). A load that waits for its first answer when the app calls `close()` or `signOut()` ends with no rows and no error (code `closed`), so a mounted live query logs nothing; a load after the close fails with `offline`.
 
 ## Checks
 
@@ -1158,8 +1338,11 @@ crates/
     ferrobase-build/          # web SPA build, native bundle, fingerprint, server-code bundle and schema bundle
     ferrobase/                # the binary: CLI, HTTP server, start-up
 client/                       # @ferrobase/client (TypeScript)
+    src/queue.ts              # the offline write queue; storages: memory-queue.ts, idb-queue.ts, sql-storage.ts
+    src/sqlite-queue.ts       # the entry @ferrobase/client/sqlite-queue (sqliteQueue, sqlQueue)
 example/                      # the example One app
     lib/db.ts                 # the notes collection and the own users row, typed from the schemas
+    lib/queue-storage.*.ts    # the queue's storage: IndexedDB on the web, SQLite on native
     packages/notes/           # schema.ts, migrations/, server.ts
 e2e/                          # Playwright tests against the binary
 e2e-native/                   # native e2e: fixture app, binary build script, runner, Maestro flows
@@ -1176,4 +1359,5 @@ spike/                        # the earlier spike and its answers
 - [Sync part 2a: protocol version, ordered queries, reconnect, idempotent writes and limits](docs/specs/2026-12-02-sync-2a-queries-reconnect-design.md)
 - [Sync part 2b: aggregates and expand](docs/specs/2026-12-03-sync-2b-expand-aggregates-design.md)
 - [Sync part 2b revised: ids, filter spelling, key subscriptions and expand as a prefetch](docs/specs/2026-12-04-sync-2b-keys-and-filter-spelling-design.md)
+- [Sync part 2c: offline write queue and local persistence](docs/specs/2026-12-07-sync-2c-offline-design.md), with its [facts](docs/plans/2026-12-07-sync-2c-offline-facts.md)
 - [Spike summary](spike/answers/SUMMARY.md)
