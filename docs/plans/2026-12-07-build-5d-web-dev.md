@@ -612,6 +612,15 @@ A patch code and a lazy chunk code end with the statement `__rolldown_runtime__.
 - [ ] **Step 4: Run.** `$BURI cargo test -p ferrobase-build --test dev_engine --test dev_facts`. Expected: all pass.
 - [ ] **Step 5: All checks, then commit.** `git commit -m "Build: DevWeb, one engine with its tasks, clients and lazy compiles"`.
 
+**Corrections after Task 12 (as built; later tasks use these):**
+- **`page_change`** is the strongest update of all the clients of the task (each page and the observer): a reload (its reason), then a patch (`Code`), else `Reload("full build")` after a full build that built with no update of the observer, else `None`. This is the ruling of Task 2 for Task 12 (the pages' own updates count), with the observer for the case of no page (spec 10). The observer holds the modules of the first build only, never a route, so with no page a change of a route module gives `None` (the cost that the ruling accepted). The test `with_no_page_the_task_says_what_a_page_would_get` changes a module of the first build (`react-refresh/runtime.js`, in a copy of the package, with Fast Refresh on) and asserts that a change of the home page with no page gives `None`. A change that gives the same output (a comment only) gives no patch to any client.
+- `register_client(OBSERVER)` and `remove_client(OBSERVER)` do nothing; `lazy(_, OBSERVER)` is `LazyError::Unknown`. The observer's patch is reported as delivered in the task, so its next patch carries only what changed (test hook `observer_patch_modules`, feature `test-support`).
+- `ClientUpdate::client()` gives the client id of an update.
+- **A batch that deletes a module of the engine's graph** (also an editor rename or a `git checkout`: a delete and a create) runs the task, keeps the updates of its HMR stage, drops the result of its build, and runs one full build. The build after the HMR stage scans each changed file as an entry, and a deleted file has none ("Cannot resolve entry module"). The test of Task 9 now passes and is in `tests/dev_facts.rs`; `tests/dev_rename.rs`, its `[[test]]` table and its CI step are gone.
+- `a_module_deleted_under_an_importer_fails_and_its_restore_builds` deletes `lib/shared.tsx` (the fixture has no `lib/shared.ts`), which `app/notes/index.tsx` imports; the error is at `app/notes/index.tsx`.
+- **The asset sink keeps only the assets of the modules of the current graph** (correction after Task 8): the plugin's import of an asset records its module (`AssetSink::emit_module`), and `DevWeb` drops each file whose modules no module imports any more (`keep_live`) before it makes the output. A file that the CSS step or a stylesheet asked for stays (Task 13 decides on those).
+- The counters and the test hooks of `DevWeb` (`lazy_waits`, `builds_ended`, `lazy_compile_ended`, `importer_parses`, `importers_of`, `observer_patch_modules`) exist only with the feature `test-support`. `DevWeb` and the module `dev` are no longer hidden.
+
 ### Task 13: The stylesheet of dev mode
 
 **Files:**

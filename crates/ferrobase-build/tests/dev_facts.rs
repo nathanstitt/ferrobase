@@ -1836,3 +1836,120 @@ async fn u9_the_config_module_of_uniwind_keeps_its_mappings() {
     let found = mapped_sources_of(&app.canonicalize().unwrap()).await;
     assert!(found.iter().any(|source| source.ends_with("uniwind/dist/module/core/config/config.js")), "{found:#?}");
 }
+
+// A rename of an imported module (review of Task 1; the test of Task 9, made to pass by Task 12): one batch of a
+// delete and a create, as the file watcher gives an editor rename or a `git checkout`. The dev build gives what
+// `ferrobase build` gives.
+
+/// The diagnostics of one build: each error, of any code (empty when it builds), and the warnings with the code
+/// `missing_export` or `import_is_undefined`; each list sorted.
+type Diagnostics = (Vec<Diagnostic>, Vec<Diagnostic>);
+
+fn sorted(mut found: Vec<Diagnostic>) -> Vec<Diagnostic> {
+    found.sort_by(|a, b| (&a.file, a.line, a.column, &a.code, &a.message).cmp(&(&b.file, b.line, b.column, &b.code, &b.message)));
+    found
+}
+
+/// The diagnostics of `ferrobase build` for `app`: each error of any code.
+async fn production_of_all(app: &App) -> Diagnostics {
+    let out = tempfile::tempdir().unwrap();
+    let options = ferrobase_build::BuildOptions { minify: false, ..Default::default() };
+    match ferrobase_build::build_web_with_report(&app.root, &out.path().join("web"), &options).await {
+        Ok(built) => (Vec::new(), of_exports(&built.warnings)),
+        Err(failed) => (sorted(failed.error.diagnostics()), of_exports(&failed.warnings)),
+    }
+}
+
+/// The diagnostics of a task of the dev build.
+fn development_of_task(task: &Task) -> Diagnostics {
+    (task.build.as_ref().err().map_or_else(Vec::new, |errors| sorted(errors.clone())), of_exports(&task.warnings))
+}
+
+/// The missing export of `nope` at `lib/x.ts:1:10` that `ferrobase build` gives when `lib/y.tsx` lacks it.
+fn nope_not_in_y_tsx() -> Diagnostic {
+    Diagnostic {
+        code: "missing_export".into(),
+        message: "\"nope\" is not exported by \"lib/y.tsx\", imported by \"lib/x.ts\".".into(),
+        file: Some("lib/x.ts".into()),
+        line: Some(1),
+        column: Some(10),
+    }
+}
+
+/// One step of a case: it changes the files and gives the batch of the watcher.
+type RenameStep = fn(&App) -> Vec<FileChange>;
+
+/// An editor rename or a git checkout of `lib/y.ts` to `lib/y.tsx` with the text `y_tsx`: one batch of a delete and a
+/// create.
+fn rename_y(app: &App, y_tsx: &str) -> Vec<FileChange> {
+    let old = app.root.join("lib/y.ts");
+    std::fs::remove_file(&old).unwrap();
+    vec![FileChange { path: old, kind: ChangeKind::Delete }, create(app.write("lib/y.tsx", y_tsx))]
+}
+
+/// A change of the root layout, which does not touch the modules of the rename. Each call adds one `_` to the marker
+/// of the layout, so each call gives other text.
+fn touch_layout(app: &App) -> Vec<FileChange> {
+    let text = app.read("app/_layout.tsx").replace("MARKER_ROOT_LAYOUT", "MARKER_ROOT_LAYOUT_");
+    vec![update(app.write("app/_layout.tsx", text))]
+}
+
+fn touch_importer(app: &App) -> Vec<FileChange> {
+    vec![update(app.write("lib/x.ts", "import { nope } from './y'\nexport const x = nope + 1\n"))]
+}
+
+/// Starts on `lib/y.ts` with `yes` and `nope`, `lib/x.ts` that imports `nope` from `./y`, and a home page that imports
+/// `x`; a page opens the home page; then each step is one task. After each task, `ferrobase build` of the files as
+/// they are then must give `expected` (so that a pass cannot come from two builds that both did nothing), and the
+/// task must give the same. Returns each difference, by the name of the case and the number of the step.
+async fn rename_differences(case: &str, steps: &[RenameStep], expected: &[Diagnostics]) -> Vec<String> {
+    let app = App::new();
+    app.write("lib/y.ts", "export const yes = 1\nexport const nope = 2\n");
+    app.write("lib/x.ts", "import { nope } from './y'\nexport const x = nope\n");
+    app.write("app/index.tsx", format!("import {{ x }} from '../lib/x'\n{}export const imported = [x]\n", app.read("app/index.tsx")));
+    let (dev, first) = start(&app).await;
+    assert!(first.build.is_ok(), "{case}: the first build failed: {:#?}", first.build);
+    dev.register_client("c1").await;
+    visit(&dev, &app, "app/index.tsx", "c1").await;
+    let mut found = Vec::new();
+    for (number, (step, expected)) in steps.iter().zip(expected).enumerate() {
+        let task = dev.change(&step(&app)).await;
+        let production = production_of_all(&app).await;
+        assert_eq!(&production, expected, "{case}: production after step {}", number + 1);
+        let development = development_of_task(&task);
+        if development != production {
+            found.push(format!("{case}, step {}:\n  dev mode:   {development:?}\n  production: {production:?}", number + 1));
+        }
+    }
+    dev.close().await.unwrap();
+    found
+}
+
+/// Review of Task 1, inputs i3, i8 and i9. Each case runs, and the test gives every difference.
+#[tokio::test]
+async fn a_rename_of_an_imported_module_is_as_production() {
+    let broken = (vec![nope_not_in_y_tsx()], Vec::new());
+    let builds: Diagnostics = (Vec::new(), Vec::new());
+    let mut found = Vec::new();
+    // i3: the new module lacks `nope`.
+    found.extend(rename_differences("i3", &[|app| rename_y(app, "export const yes = 1\n")], std::slice::from_ref(&broken)).await);
+    // i8: the new module has `nope`; then a change of the layout; then a change of the importer.
+    found.extend(
+        rename_differences(
+            "i8",
+            &[|app| rename_y(app, "export const yes = 1\nexport const nope = 2\n"), touch_layout, touch_importer],
+            &[builds.clone(), builds.clone(), builds],
+        )
+        .await,
+    );
+    // i9: the rename of i3; then two changes of the layout.
+    found.extend(
+        rename_differences(
+            "i9",
+            &[|app| rename_y(app, "export const yes = 1\n"), touch_layout, touch_layout],
+            &[broken.clone(), broken.clone(), broken],
+        )
+        .await,
+    );
+    assert!(found.is_empty(), "dev mode differs from production:\n{}", found.join("\n"));
+}

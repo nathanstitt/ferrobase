@@ -75,13 +75,6 @@ jobs:
               if: matrix.part == 'rest'
               env:
                   CARGO_BUILD_WARNINGS: deny
-            # The red test of Task 12 of part 5d (`ferrobase-build`, `dev_rename`) has `test = false`, so `--all-targets`
-            # does not build it and `cargo test` does not run it. This step keeps it compiled and checked; it does not run
-            # it (it fails until Task 12). Task 12 removes the step with the target.
-            - run: cargo clippy -p ferrobase-build --test dev_rename
-              if: matrix.part == 'rest'
-              env:
-                  CARGO_BUILD_WARNINGS: deny
             - uses: pnpm/action-setup@v4
               if: matrix.part != 'sync'
               with:

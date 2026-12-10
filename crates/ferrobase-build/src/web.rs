@@ -538,7 +538,7 @@ impl Plugin for OneEntryPlugin {
                     ..Default::default()
                 }));
             }
-            let name = self.assets.emit(Path::new(file))?;
+            let name = self.assets.emit_module(Path::new(file))?;
             let url = json_string(&format!("/assets/{name}"));
             return Ok(Some(HookLoadOutput {
                 code: format!("export default {url}").into(),

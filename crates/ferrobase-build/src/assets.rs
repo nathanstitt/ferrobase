@@ -65,22 +65,70 @@ enum Target {
     Memory(Mutex<BTreeMap<String, Vec<u8>>>),
 }
 
+/// Who asked a memory sink for its files: a module of code (by its file), or another step (the CSS step, a
+/// stylesheet of the build).
+#[derive(Debug, Default)]
+struct Owners {
+    /// The name that each module file got.
+    modules: BTreeMap<String, String>,
+    /// The names that another step asked for.
+    other: BTreeSet<String>,
+}
+
 /// The assets that one build wrote to `<out>/assets`, or kept in memory. Shared by the plugin (imports from code)
 /// and the CSS step (`url()`); a file is written once whoever asks for it.
 #[derive(Debug)]
 pub(crate) struct AssetSink {
     target: Target,
     written: Mutex<BTreeSet<String>>,
+    /// For a memory sink only: a dev session runs for hours, so its sink drops the assets of the modules that left
+    /// the graph (`keep_live`).
+    owners: Mutex<Owners>,
 }
 
 impl AssetSink {
     pub(crate) fn new(out: &Path) -> Self {
-        Self { target: Target::Dir(out.to_path_buf()), written: Mutex::new(BTreeSet::new()) }
+        Self { target: Target::Dir(out.to_path_buf()), written: Mutex::new(BTreeSet::new()), owners: Mutex::default() }
     }
 
     /// A sink that keeps its files in memory.
     pub(crate) fn memory() -> Self {
-        Self { target: Target::Memory(Mutex::new(BTreeMap::new())), written: Mutex::new(BTreeSet::new()) }
+        Self { target: Target::Memory(Mutex::new(BTreeMap::new())), written: Mutex::new(BTreeSet::new()), owners: Mutex::default() }
+    }
+
+    /// Copies the file of the module `file` (an import of code) to `assets/` under its hashed name and returns that
+    /// name. A memory sink records the module, for `keep_live`.
+    pub(crate) fn emit_module(&self, file: &Path) -> Result<String, BuildError> {
+        let (stem, ext, bytes) = read_asset(file)?;
+        let name = asset_file_name(&stem, &ext, &bytes);
+        self.put(&name, &bytes)?;
+        if matches!(self.target, Target::Memory(_)) {
+            self.owners.lock().unwrap_or_else(PoisonError::into_inner).modules.insert(file.to_string_lossy().into_owned(), name.clone());
+        }
+        Ok(name)
+    }
+
+    /// For a memory sink: drops each file that only modules asked for of which none is `live` now (a module that no
+    /// module imports any more), and forgets those modules. A file that another step asked for stays.
+    pub(crate) fn keep_live(&self, live: impl Fn(&str) -> bool) {
+        let Target::Memory(files) = &self.target else {
+            return;
+        };
+        let mut owners = self.owners.lock().unwrap_or_else(PoisonError::into_inner);
+        let dead: Vec<String> = owners.modules.keys().filter(|module| !live(module)).cloned().collect();
+        if dead.is_empty() {
+            return;
+        }
+        let names: BTreeSet<String> = dead.iter().filter_map(|module| owners.modules.remove(module)).collect();
+        let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut files = files.lock().unwrap_or_else(PoisonError::into_inner);
+        for name in names {
+            if owners.other.contains(&name) || owners.modules.values().any(|kept| *kept == name) {
+                continue;
+            }
+            written.remove(&name);
+            files.remove(&format!("assets/{name}"));
+        }
     }
 
     /// The files of a memory sink, by `assets/<name>`; none for a sink that writes to a directory.
@@ -105,10 +153,8 @@ impl AssetSink {
 
     /// Copies `file` to `assets/` under its hashed name and returns that name.
     pub(crate) fn emit(&self, file: &Path) -> Result<String, BuildError> {
-        let bytes = std::fs::read(file).map_err(io("read", file))?;
-        let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("asset");
-        let ext = extension(&file.to_string_lossy());
-        self.emit_bytes(stem, &ext, &bytes)
+        let (stem, ext, bytes) = read_asset(file)?;
+        self.emit_bytes(&stem, &ext, &bytes)
     }
 
     /// Writes `bytes` to `assets/<stem>-<hash>.<ext>` and returns that name.
@@ -118,8 +164,18 @@ impl AssetSink {
         Ok(name)
     }
 
-    /// Writes `bytes` to `assets/<name>` (a name that the caller made) and returns the name.
+    /// Writes `bytes` to `assets/<name>` (a name that the caller made) and returns the name. A memory sink keeps the
+    /// file (`keep_live` does not drop it).
     pub(crate) fn emit_named(&self, name: &str, bytes: &[u8]) -> Result<String, BuildError> {
+        self.put(name, bytes)?;
+        if matches!(self.target, Target::Memory(_)) {
+            self.owners.lock().unwrap_or_else(PoisonError::into_inner).other.insert(name.to_string());
+        }
+        Ok(name.to_string())
+    }
+
+    /// Writes `bytes` to `assets/<name>` once.
+    fn put(&self, name: &str, bytes: &[u8]) -> Result<(), BuildError> {
         let name = name.to_string();
         // A poisoned set holds plain names, so it is still usable. The lock is held over the write so
         // that two files with one name (the same bytes) never write at the same time.
@@ -136,10 +192,17 @@ impl AssetSink {
                     files.lock().unwrap_or_else(PoisonError::into_inner).insert(format!("assets/{name}"), bytes.to_vec());
                 }
             }
-            written.insert(name.clone());
+            written.insert(name);
         }
-        Ok(name)
+        Ok(())
     }
+}
+
+/// The name stem, the extension and the bytes of the asset `file`.
+fn read_asset(file: &Path) -> Result<(String, String, Vec<u8>), BuildError> {
+    let bytes = std::fs::read(file).map_err(io("read", file))?;
+    let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("asset").to_string();
+    Ok((stem, extension(&file.to_string_lossy()), bytes))
 }
 
 #[cfg(test)]

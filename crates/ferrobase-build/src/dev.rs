@@ -77,13 +77,37 @@ pub struct DevOptions {
     pub watch: CompileWatch,
 }
 
+/// The client id of the observer. `Task::updates` never has it, and no page can use it.
+///
+/// The engine makes an update only for a registered client, so with no page connected a task would not say what a
+/// page gets (spec 10). The engine always has this client, which is no page.
+pub const OBSERVER: &str = "ferrobase-observer";
+
+/// What a page would get from this task: the strongest update of the clients of the task (each page and the
+/// observer client, which the engine always has).
+///
+/// The observer holds the modules of the first build only, never a route (the routes are lazy, and it asks for none).
+/// So with no page connected, a change of a route module gives `None` (the ruling of Task 2 for Task 12: no route is
+/// compiled at the start); with a page, the page's own update counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PageChange {
+    /// No page runs other code.
+    None,
+    /// A page gets a patch.
+    Code,
+    /// A page loads again, for this reason.
+    Reload(String),
+}
+
 /// What one task of the engine gave.
 #[derive(Debug)]
 pub struct Task {
     /// The output of the whole app, or the errors of the task.
     pub build: Result<DevOutput, Vec<Diagnostic>>,
-    /// One update for each registered client, in the order of the client ids.
+    /// One update for each registered client, in the order of the client ids. Never one for [`OBSERVER`].
     pub updates: Vec<ClientUpdate>,
+    /// What a page would get from this task.
+    pub page_change: PageChange,
     /// The warnings of the task.
     pub warnings: Vec<Diagnostic>,
     /// The counts of the modules that this task compiled.
@@ -132,7 +156,8 @@ pub enum ClientUpdate {
 pub struct Patch {
     /// The file name of the patch.
     pub file: String,
-    /// The code: `registerGraph` and `registerFactory` calls.
+    /// The code: `registerGraph` and `registerFactory` calls, then the statement that reports the patch as run
+    /// (`__rolldown_runtime__.payloadDelivered("<file>");`, fact R10), before the comment of the map.
     pub code: String,
     /// The source map of the patch.
     pub map: Option<String>,
@@ -149,7 +174,8 @@ pub struct Patch {
 pub struct LazyChunk {
     /// The file name of the chunk (`lazy_compile_<n>.js`).
     pub file: String,
-    /// The code: `registerGraph` and `registerFactory` calls.
+    /// The code: `registerGraph` and `registerFactory` calls, then the statement that reports the chunk as run (as
+    /// in [`Patch::code`]).
     pub code: String,
     /// The source map of the chunk.
     pub map: Option<String>,
@@ -205,7 +231,6 @@ struct Pending {
 /// because the future of its call was dropped (a page that went away), leaves those tasks running on a graph that the
 /// next build changes, and the engine panics or hangs. So a dropped call never stops a build; its results go to no
 /// caller.
-#[doc(hidden)]
 pub struct DevWeb {
     core: Arc<Core>,
 }
@@ -214,6 +239,8 @@ pub struct DevWeb {
 struct Core {
     engine: DevEngine,
     app: PathBuf,
+    /// The option of the start.
+    fast_refresh: bool,
     state: PluginState,
     /// The React Compiler step, or the state of its report when the setting is off.
     step: Result<Arc<Step>, &'static str>,
@@ -228,6 +255,7 @@ struct Core {
     /// The count of the `lazy` calls that waited for the engine's rebuild (for a test of ruling (b) of Task 2).
     waits: std::sync::atomic::AtomicUsize,
     /// The count of the builds of the engine that ended: each call of its output callback (for the same test).
+    #[cfg(feature = "test-support")]
     builds: Arc<std::sync::atomic::AtomicUsize>,
     /// Raised by each `change` and `full_build`: the source can differ from that of an earlier visit.
     generation: std::sync::atomic::AtomicU64,
@@ -245,6 +273,9 @@ struct Core {
     /// Held for writing by a test: a `lazy` call then waits before it records the route (`DevWeb::hold_lazy_ends`).
     #[cfg(feature = "test-support")]
     lazy_gate: Arc<tokio::sync::RwLock<()>>,
+    /// The count of the modules that the last patch of the observer carried (for a test of its record of modules).
+    #[cfg(feature = "test-support")]
+    observer_factories: std::sync::atomic::AtomicUsize,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -306,10 +337,11 @@ impl DevWeb {
     ///
     /// # Errors
     ///
-    /// `LazyError::Unknown` for an id that `lazy_ids` does not hold; `LazyError::Failed` with the errors of the
-    /// compile (the plugin's first, as in a task) or of the build that follows it.
+    /// `LazyError::Unknown` for an id that `lazy_ids` does not hold, and for the client [`OBSERVER`];
+    /// `LazyError::Failed` with the errors of the compile (the plugin's first, as in a task) or of the build that
+    /// follows it.
     pub async fn lazy(&self, id: &str, client: &str) -> Result<LazyChunk, LazyError> {
-        if !self.lazy_ids().iter().any(|known| known == id) {
+        if client == OBSERVER || !self.lazy_ids().iter().any(|known| known == id) {
             return Err(LazyError::Unknown);
         }
         let core = self.core.clone();
@@ -323,16 +355,26 @@ impl DevWeb {
         self.core.lazy_ids()
     }
 
-    /// Tells the engine that a page ran the patch or the lazy chunk `file`: its modules are then the page's, and a
-    /// later patch for the page carries them when they change.
+    /// The page reports that the patch or lazy chunk `file` ran: its modules are then the page's, and a later patch
+    /// for the page carries them when they change. A name that the engine did not make does nothing.
     pub async fn delivered(&self, file: &str) {
         self.core.engine.notify_payload_delivered(file).await;
     }
 
-    /// Registers the client `client`: the HMR stage of each later task gives it one update.
+    /// Registers the client `client`: the HMR stage of each later task gives it one update. [`OBSERVER`] is always
+    /// registered; a call with it does nothing.
     pub async fn register_client(&self, client: &str) {
+        if client == OBSERVER {
+            return;
+        }
         self.core.engine.register_client(client.to_string()).await;
         lock(&self.core.held).entry(client.to_string()).or_default();
+    }
+
+    /// Whether the build prepares React Fast Refresh (the option of the start).
+    #[must_use]
+    pub fn fast_refresh(&self) -> bool {
+        self.core.fast_refresh
     }
 
     /// Makes each `lazy` call wait, after its compile and its build, before it records the route for its client, until
@@ -344,21 +386,32 @@ impl DevWeb {
 
     /// Removes the client `client` (a page that closed; a reload is a new client): it gets no more updates, the engine
     /// drops its payloads that wait, and it holds no route any more. A route that no other page holds then leaves
-    /// the build at its next failure, as a route that no page ever held.
+    /// the build at its next failure, as a route that no page ever held. [`OBSERVER`] is never removed; a call with it
+    /// does nothing.
     pub async fn remove_client(&self, client: &str) {
+        if client == OBSERVER {
+            return;
+        }
         self.core.engine.remove_client(client).await;
         lock(&self.core.held).remove(client);
     }
 
+    /// The count of the modules that the last patch of [`OBSERVER`] carried (for a test).
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn observer_patch_modules(&self) -> usize {
+        self.core.observer_factories.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// The count of the `lazy` calls that waited for the rebuild after their compile (for a test).
-    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
     #[must_use]
     pub fn lazy_waits(&self) -> usize {
         self.core.waits.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The count of the builds of the engine that ended (for a test).
-    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
     #[must_use]
     pub fn builds_ended(&self) -> usize {
         self.core.builds.load(std::sync::atomic::Ordering::SeqCst)
@@ -366,20 +419,20 @@ impl DevWeb {
 
     /// Waits until a lazy compile ended, also of a call whose future is dropped later (for a test). A compile that
     /// ended before the wait began counts.
-    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
     pub async fn lazy_compile_ended(&self) {
         self.core.compiled.notified().await;
     }
 
     /// The count of the parses of the importer search since the start (for the measurement test).
-    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
     #[must_use]
     pub fn importer_parses(&self) -> usize {
         lock(&self.core.exports).parses
     }
 
     /// The count of the importers of the module `file` in the engine's graph (for the measurement test).
-    #[doc(hidden)]
+    #[cfg(feature = "test-support")]
     #[must_use]
     pub fn importers_of(&self, file: &Path) -> usize {
         self.core.engine.get_module_info(&file.to_string_lossy()).map_or(0, |info| info.importers.len())
@@ -450,6 +503,7 @@ impl Core {
         let defines = client_defines(ClientTarget::Web, &app_name(&app), &public, EnvMode::Development);
         let bundler_options = web::options(&inputs, true, Arc::default(), defines);
         let pending = Arc::new(Mutex::new(Pending::default()));
+        #[cfg(feature = "test-support")]
         let builds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let engine = DevEngine::new(
             BundlerConfig::new(bundler_options, vec![Arc::new(Pluginable::new(plugin))]),
@@ -463,8 +517,10 @@ impl Core {
                 })),
                 on_output: Some(Arc::new({
                     let pending = pending.clone();
+                    #[cfg(feature = "test-support")]
                     let builds = builds.clone();
                     move |result| {
+                        #[cfg(feature = "test-support")]
                         builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         let mut pending = lock(&pending);
                         // A task gives one output; an error is kept over a later output of the same task.
@@ -490,6 +546,7 @@ impl Core {
         let dev = Core {
             engine,
             app,
+            fast_refresh: options.fast_refresh,
             state,
             step,
             pending,
@@ -497,6 +554,7 @@ impl Core {
             turn: tokio::sync::Mutex::default(),
             compiled: tokio::sync::Notify::new(),
             waits: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(feature = "test-support")]
             builds,
             generation: std::sync::atomic::AtomicU64::new(0),
             judged: Mutex::default(),
@@ -504,10 +562,14 @@ impl Core {
             held: Mutex::default(),
             #[cfg(feature = "test-support")]
             lazy_gate: Arc::default(),
+            #[cfg(feature = "test-support")]
+            observer_factories: std::sync::atomic::AtomicUsize::new(0),
         };
+        dev.engine.register_client(OBSERVER.to_string()).await;
         dev.engine.run().await.map_err(BuildError::Bundler)?;
         dev.settle(None).await;
-        let mut task = dev.take_task();
+        // The first build: no page holds an earlier output.
+        let mut task = dev.take_task(false).await;
         task.warnings.splice(0..0, scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
         Ok((dev, task))
     }
@@ -528,9 +590,31 @@ impl Core {
         let _turn = self.turn.lock().await;
         self.begin().await;
         self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let deletes_a_module = changes
+            .iter()
+            .any(|change| change.kind == ChangeKind::Delete && self.engine.get_module_info(&change.path.to_string_lossy()).is_some());
         self.engine.ensure_task_with_changed_files(changed).await;
         self.settle(None).await;
-        self.take_task()
+        if !deletes_a_module {
+            return self.take_task(false).await;
+        }
+        // The HMR stage of the task starts the update of a deleted module from its importers, so its updates are
+        // right. The build after it scans each changed file again, as an entry, and a deleted file cannot be resolved
+        // ("Cannot resolve entry module"): its result says nothing about the files (an editor rename or a `git
+        // checkout` is such a batch, review of Task 1). The updates are kept, and one full build reads the graph again
+        // from the entry: an importer of the deleted module then fails as in production, or resolves the module that
+        // took its place, and the deleted module leaves the module table.
+        {
+            let mut pending = lock(&self.pending);
+            pending.output = None;
+            pending.hmr_error = None;
+        }
+        // A closed engine runs nothing; the task then has no output, which is its error.
+        if self.engine.trigger_full_build().is_ok() {
+            let _ = self.engine.wait_for_ongoing_bundle().await;
+        }
+        self.settle(None).await;
+        self.take_task(true).await
     }
 
     /// The start of a turn: what an earlier call left behind is dropped. A call whose future was dropped (a page that
@@ -539,7 +623,7 @@ impl Core {
     async fn begin(&self) {
         // A closed engine has nothing running; the call that follows gives the error.
         let _ = self.engine.wait_for_ongoing_bundle().await;
-        let _ = self.take_task();
+        let _ = self.take_task(false).await;
         self.settle(None).await;
     }
 
@@ -594,7 +678,7 @@ impl Core {
         self.engine.trigger_full_build().map_err(BuildError::Bundler)?;
         self.engine.wait_for_ongoing_bundle().await.map_err(BuildError::Bundler)?;
         self.settle(None).await;
-        let mut task = self.take_task();
+        let mut task = self.take_task(true).await;
         task.warnings.splice(0..0, scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
         Ok(task)
     }
@@ -614,10 +698,11 @@ impl Core {
                 // the same, and its fix reaches the page (`u3_a_route_that_a_page_holds_stays_when_its_compile_fails_for_another_page`).
                 self.settle(Some(id)).await;
                 // The compile ran no task: what the plugin found while it ran belongs to no later task.
-                let _ = self.take_task();
+                let _ = self.take_task(false).await;
                 return Err(LazyError::Failed(errors));
             }
         };
+        let code = with_delivery(&compiled.code, &compiled.filename);
         self.compiled.notify_one();
         let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
         // Ruling (b) of Task 2: a route that a visit judged, with no change since, has the same diagnostics. The call
@@ -631,7 +716,7 @@ impl Core {
             self.hold(client, id).await;
             return Ok(LazyChunk {
                 file: compiled.filename,
-                code: compiled.code,
+                code,
                 map: compiled.sourcemap,
                 map_file: compiled.sourcemap_filename,
                 output,
@@ -643,12 +728,12 @@ impl Core {
         // after a failed compile: else each later build would hold it and fail with its error, and no other route could
         // open.
         if let Err(error) = self.engine.ensure_latest_bundle_output().await {
-            let _ = self.take_task();
+            let _ = self.take_task(false).await;
             self.after_failure(id).await;
             return Err(LazyError::Failed(error.into_vec().iter().map(|d| Diagnostic::from_rolldown(d, &self.app)).collect()));
         }
         self.settle(None).await;
-        let task = self.take_task();
+        let task = self.take_task(false).await;
         if task.build.is_err() {
             self.after_failure(id).await;
         }
@@ -658,7 +743,7 @@ impl Core {
                 self.hold(client, id).await;
                 Ok(LazyChunk {
                     file: compiled.filename,
-                    code: compiled.code,
+                    code,
                     map: compiled.sourcemap,
                     map_file: compiled.sourcemap_filename,
                     output,
@@ -704,7 +789,7 @@ impl Core {
             let _ = self.engine.wait_for_ongoing_bundle().await;
         }
         self.settle(None).await;
-        let _ = self.take_task();
+        let _ = self.take_task(false).await;
     }
 
     /// The body of [`DevWeb::lazy_ids`].
@@ -712,8 +797,28 @@ impl Core {
         lock(&self.state.routes).files.iter().map(|file| format!("{}{LAZY_PROXY_QUERY}", self.app.join(file).display())).collect()
     }
 
+    /// What the last task gave, each part taken, with the observer's update in place of an update in the task: its
+    /// patch is reported as run, so that its record of the modules follows the output. `full_build`: the task was a
+    /// full build (no observer's update and a build then is a reload of each page).
+    async fn take_task(&self, full_build: bool) -> Task {
+        let mut task = self.collect();
+        let (observer, pages): (Vec<ClientUpdate>, Vec<ClientUpdate>) =
+            std::mem::take(&mut task.updates).into_iter().partition(|update| update.client() == OBSERVER);
+        task.updates = pages;
+        task.page_change = page_change(observer.iter().chain(&task.updates), observer.is_empty() && full_build && task.build.is_ok());
+        for update in &observer {
+            if let ClientUpdate::Patch { patch, .. } = update {
+                #[cfg(feature = "test-support")]
+                self.observer_factories.store(patch.code.matches("registerFactory(").count(), std::sync::atomic::Ordering::SeqCst);
+                self.engine.notify_payload_delivered(&patch.file).await;
+            }
+        }
+        task
+    }
+
     /// What the last task gave: the callbacks' results, the plugin's findings and the React Compiler tally, each taken.
-    fn take_task(&self) -> Task {
+    /// Its `page_change` is `None`; `take_task` sets it.
+    fn collect(&self) -> Task {
         let pending = std::mem::take(&mut *lock(&self.pending));
         let app = self.app.as_path();
         let (react_compiler, mut warnings) = match &self.step {
@@ -738,7 +843,14 @@ impl Core {
                     rolldown_warnings.into_iter().partition(|w| w.kind().to_string() == "SHIMMED_EXPORT");
                 let explained = self.explain(&shims);
                 if let Some(error) = plugin_error {
-                    return Task { build: Err(error.diagnostics()), updates, warnings, react_compiler, transformed };
+                    return Task {
+                        build: Err(error.diagnostics()),
+                        updates,
+                        page_change: PageChange::None,
+                        warnings,
+                        react_compiler,
+                        transformed,
+                    };
                 }
                 // `ferrobase build` runs with no shims first. A missing export fails that run: when the importer of one
                 // is app code, the build stops with every missing export as an error and none of the run's warnings;
@@ -759,7 +871,14 @@ impl Core {
                     errors.extend(missing.iter().map(|d| Diagnostic::from_rolldown(d, app)));
                     errors.extend(explained.unexplained);
                     errors.extend(library_shims);
-                    return Task { build: Err(dedup(errors)), updates, warnings, react_compiler, transformed };
+                    return Task {
+                        build: Err(dedup(errors)),
+                        updates,
+                        page_change: PageChange::None,
+                        warnings,
+                        react_compiler,
+                        transformed,
+                    };
                 }
                 let first_run_failed = !missing.is_empty() || !library_shims.is_empty();
                 warnings.extend(missing.iter().map(|d| Diagnostic::from_rolldown(d, app)));
@@ -774,25 +893,32 @@ impl Core {
                 }
                 warnings.extend(env_report.warnings(ClientTarget::Web));
                 if !errors.is_empty() {
-                    return Task { build: Err(dedup(errors)), updates, warnings, react_compiler, transformed };
+                    return Task {
+                        build: Err(dedup(errors)),
+                        updates,
+                        page_change: PageChange::None,
+                        warnings,
+                        react_compiler,
+                        transformed,
+                    };
                 }
                 let output = self.output(&assets);
                 *lock(&self.current) = Some((output.clone(), warnings.clone()));
-                Task { build: Ok(output), updates, warnings, react_compiler, transformed }
+                Task { build: Ok(output), updates, page_change: PageChange::None, warnings, react_compiler, transformed }
             }
             Some(Err(error)) => {
                 let build = match plugin_error {
                     Some(error) => error.diagnostics(),
                     None => dedup(error.into_vec().iter().map(|d| Diagnostic::from_rolldown(d, app)).collect()),
                 };
-                Task { build: Err(build), updates, warnings, react_compiler, transformed }
+                Task { build: Err(build), updates, page_change: PageChange::None, warnings, react_compiler, transformed }
             }
             None => {
                 let error = pending.hmr_error.map_or_else(
                     || vec![Diagnostic::new("dev_engine", "the dev engine ended the task with no output")],
                     |error| dedup(error.into_vec().iter().map(|d| Diagnostic::from_rolldown(d, app)).collect()),
                 );
-                Task { build: Err(error), updates, warnings, react_compiler, transformed }
+                Task { build: Err(error), updates, page_change: PageChange::None, warnings, react_compiler, transformed }
             }
         }
     }
@@ -807,8 +933,10 @@ impl Core {
         exports::explain(&shims, &graph, &self.app, &mut lock(&self.exports))
     }
 
-    /// The files of `assets` and of the asset sink, by `assets/<name>`.
+    /// The files of `assets` and of the asset sink, by `assets/<name>`. The sink first drops the assets of the modules
+    /// that no module imports any more (fact U8: else it keeps one file for each asset that a task ever added).
     fn output(&self, assets: &[Output]) -> DevOutput {
+        self.state.assets.keep_live(|module| self.engine.get_module_info(module).is_some_and(|info| !info.importers.is_empty()));
         let mut files = self.state.assets.files();
         for output in assets {
             match output {
@@ -880,8 +1008,8 @@ fn client_update(update: ClientHmrUpdate) -> ClientUpdate {
         HmrUpdate::Patch(patch) => ClientUpdate::Patch {
             client,
             patch: Patch {
+                code: with_delivery(&patch.code, &patch.filename),
                 file: patch.filename,
-                code: patch.code,
                 map: patch.sourcemap,
                 map_file: patch.sourcemap_filename,
                 seq: patch.seq,
@@ -893,7 +1021,80 @@ fn client_update(update: ClientHmrUpdate) -> ClientUpdate {
     }
 }
 
+impl ClientUpdate {
+    /// The client id of the update.
+    #[must_use]
+    pub fn client(&self) -> &str {
+        match self {
+            ClientUpdate::Patch { client, .. } | ClientUpdate::FullReload { client, .. } | ClientUpdate::Noop { client } => client,
+        }
+    }
+}
+
+/// The strongest of `updates`: a reload (the reason of the first), then a patch; else a reload "full build" when
+/// `reload_for_full_build`; else nothing.
+fn page_change<'a>(updates: impl Iterator<Item = &'a ClientUpdate> + Clone, reload_for_full_build: bool) -> PageChange {
+    if let Some(reason) = updates.clone().find_map(|update| match update {
+        ClientUpdate::FullReload { reason, .. } => Some(reason),
+        _ => None,
+    }) {
+        return PageChange::Reload(reason.clone());
+    }
+    if updates.clone().any(|update| matches!(update, ClientUpdate::Patch { .. })) {
+        return PageChange::Code;
+    }
+    if reload_for_full_build {
+        return PageChange::Reload("full build".to_string());
+    }
+    PageChange::None
+}
+
+/// `code` with the statement that reports the payload `file` as run (`__rolldown_runtime__.payloadDelivered`, fact
+/// R10) on its own line: before the comment of the map when the code has one, else at the end. The comment stays the
+/// last line, so the map still applies, and no line before the statement moves.
+fn with_delivery(code: &str, file: &str) -> String {
+    let statement = format!("__rolldown_runtime__.payloadDelivered({});\n", serde_json::Value::String(file.to_string()));
+    let body = code.trim_end_matches('\n');
+    let (before, comment) = match body.rfind('\n') {
+        Some(at) if body[at + 1..].starts_with("//# sourceMappingURL=") => (&body[..=at], &body[at + 1..]),
+        None if body.starts_with("//# sourceMappingURL=") => ("", body),
+        _ => return format!("{body}\n{statement}"),
+    };
+    format!("{before}{statement}{comment}\n")
+}
+
 /// The canonical form of a path, or the path as it is when it cannot be made canonical.
 fn canonical(path: &str) -> PathBuf {
     Path::new(path).canonicalize().unwrap_or_else(|_| PathBuf::from(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_delivery_statement_is_before_the_map_comment_or_at_the_end() {
+        let statement = "__rolldown_runtime__.payloadDelivered(\"hmr_patch_1.js\");";
+        assert_eq!(
+            with_delivery("a();\n//# sourceMappingURL=hmr_patch_1.js.map\n", "hmr_patch_1.js"),
+            format!("a();\n{statement}\n//# sourceMappingURL=hmr_patch_1.js.map\n")
+        );
+        assert_eq!(with_delivery("a();\nb();", "hmr_patch_1.js"), format!("a();\nb();\n{statement}\n"));
+        assert_eq!(with_delivery("//# sourceMappingURL=x.map", "hmr_patch_1.js"), format!("{statement}\n//# sourceMappingURL=x.map\n"));
+        // A name with a quote stays one string of JavaScript.
+        assert!(with_delivery("a();", "a\"b.js").ends_with("payloadDelivered(\"a\\\"b.js\");\n"));
+    }
+
+    #[test]
+    fn the_page_change_is_the_strongest_update() {
+        let patch = Patch { file: "p.js".into(), code: String::new(), map: None, map_file: None, seq: 1, changed_ids: Vec::new() };
+        let noop = ClientUpdate::Noop { client: "a".into() };
+        let code = ClientUpdate::Patch { client: "b".into(), patch };
+        let reload = ClientUpdate::FullReload { client: "c".into(), reason: "tsconfig change".into() };
+        assert_eq!(page_change([&noop].into_iter(), false), PageChange::None);
+        assert_eq!(page_change([&noop, &code].into_iter(), false), PageChange::Code);
+        assert_eq!(page_change([&code, &reload, &noop].into_iter(), true), PageChange::Reload("tsconfig change".into()));
+        assert_eq!(page_change(std::iter::empty(), true), PageChange::Reload("full build".into()));
+        assert_eq!(page_change(std::iter::empty(), false), PageChange::None);
+    }
 }

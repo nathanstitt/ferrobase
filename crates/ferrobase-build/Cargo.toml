@@ -72,13 +72,5 @@ oxc = { workspace = true, features = ["semantic", "transformer", "codegen"] }
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 ferrobase-js = { path = "../ferrobase-js" }
 
-# The red test of Task 12 of part 5d (a rename of an imported module in dev mode). It fails until Task 12 fixes
-# `DevWeb`, so `cargo test` does not build or run it; run it with `cargo test -p ferrobase-build --test dev_rename`.
-# Task 12 moves the test into `tests/dev_facts.rs` and removes this table.
-[[test]]
-name = "dev_rename"
-path = "tests/dev_rename.rs"
-test = false
-
 [lints]
 workspace = true
