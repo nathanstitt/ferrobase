@@ -134,6 +134,31 @@ fn the_match_text_of_each_row_of_the_spec_table() {
     assert_eq!(match_text(&words, &excluded_prefix), r#"(("fo") NOT ("bar"))"#);
 }
 
+/// FTS5 puts the `*` of a piece on its last token: `"!a"*` is `a*`, which reads every word that starts with
+/// `a`. So the minimum prefix length counts the letters and digits of the last token, not the piece.
+#[test]
+fn a_prefix_needs_a_last_token_of_two_letters_or_digits() {
+    let words = index(Analyzer::Words, true);
+    let english = index(Analyzer::English, true);
+    let trigram = index(Analyzer::Trigram, false);
+    let rows = [
+        ("!a", r#"("!a")"#),
+        ("a.b", r#"("a.b")"#),
+        ("ab.c", r#"("ab.c")"#),
+        ("a.bc", r#"("a.bc"*)"#),
+        ("fo!", r#"("fo!"*)"#),
+        ("!!", r#"("!!")"#),
+    ];
+    for (text, expected) in rows {
+        assert_eq!(match_text(&words, &query(text, true, None)), expected, "{text:?}");
+        assert_eq!(match_text(&english, &query(text, true, None)), expected, "{text:?}");
+    }
+    // A trigram piece is a substring already: no `*`, whatever its last token.
+    for text in ["!a", "a.bc", "abc"] {
+        assert_eq!(match_text(&trigram, &query(text, true, None)), format!("(\"{text}\")"), "{text:?}");
+    }
+}
+
 #[test]
 fn the_condition_and_the_snippet_are_the_text_of_the_spec() {
     let words = index(Analyzer::Words, true);

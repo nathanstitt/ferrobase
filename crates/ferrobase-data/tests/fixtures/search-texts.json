@@ -38,6 +38,12 @@
     { "text": "\"quick fo\"", "prefix": true, "terms": [{ "text": "quick fo", "prefix": false }], "excluded": [], "hasTerm": true },
     { "text": "\"quick fo", "prefix": true, "terms": [{ "text": "quick fo", "prefix": true }], "excluded": [], "hasTerm": true },
     { "text": "quick -fo", "prefix": true, "terms": [{ "text": "quick", "prefix": false }], "excluded": ["fo"], "hasTerm": true },
+    { "text": "!a", "prefix": true, "terms": [{ "text": "!a", "prefix": false }], "excluded": [], "hasTerm": true },
+    { "text": "a.b", "prefix": true, "terms": [{ "text": "a.b", "prefix": false }], "excluded": [], "hasTerm": true },
+    { "text": "ab.c", "prefix": true, "terms": [{ "text": "ab.c", "prefix": false }], "excluded": [], "hasTerm": true },
+    { "text": "a.bc", "prefix": true, "terms": [{ "text": "a.bc", "prefix": true }], "excluded": [], "hasTerm": true },
+    { "text": "fo!", "prefix": true, "terms": [{ "text": "fo!", "prefix": true }], "excluded": [], "hasTerm": true },
+    { "text": "!!", "prefix": true, "terms": [{ "text": "!!", "prefix": false }], "excluded": [], "hasTerm": true },
     {
         "text": "a\tb\nc　d",
         "prefix": false,

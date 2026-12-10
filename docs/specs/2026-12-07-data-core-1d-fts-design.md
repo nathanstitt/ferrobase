@@ -263,7 +263,7 @@ The server reads the text. Every text is valid: no text is a syntax error.
 1. The text is cut at white space into pieces. A double quote starts a quoted piece that ends at the next double quote, or at the end of the text; it can hold white space.
 2. A piece that starts with `-` and has more characters is an **excluded term** (without the `-`). A `-` before a quoted piece excludes the quoted piece.
 3. Each other piece is a **term**.
-4. With `prefix: true`, the last piece is a **prefix term** when it is not excluded, the text does not end with white space or a double quote, and the piece has at least `MIN_PREFIX_CHARS` (2) characters.
+4. With `prefix: true`, the last piece is a **prefix term** when it is not excluded, the text does not end with white space or a double quote, and the last token of the piece has at least `MIN_PREFIX_CHARS` (2) letters or digits. A token is a run of letters and digits. The engine puts the `*` on the last token of the piece, so `!a` and `a.b` are not prefix terms (each would read every word that starts with one character), and `a.bc` and `fo!` are.
 5. More than `MAX_SEARCH_TERMS` (16) pieces is `invalid_search`.
 
 A row matches when it holds every term and no excluded term, in the searched fields. A term of more than one word (`"brown fox"`, `foo-bar`) matches the words side by side in that order. A term with no letter or digit (`!!!`) is ignored (F15). A text with no term that has a letter or digit matches no row. This includes the empty text and a text of excluded terms only.

@@ -347,9 +347,16 @@ pub fn read_text(text: &str, prefix: bool) -> Result<SearchQuery, SearchError> {
         && !last_is_excluded
         && let Some(last) = query.terms.last_mut()
     {
-        last.prefix = last.text.chars().count() >= MIN_PREFIX_CHARS;
+        last.prefix = last_token_chars(&last.text) >= MIN_PREFIX_CHARS;
     }
     Ok(query)
+}
+
+/// The number of letters and digits in the last token of a piece: the engine puts the `*` of a prefix on the
+/// last token that the analyzer makes (`"!a"*` reads as `a*`). A token is a run of letters and digits; the
+/// characters after the last token are skipped.
+fn last_token_chars(piece: &str) -> usize {
+    piece.chars().rev().skip_while(|c| !c.is_alphanumeric()).take_while(|c| c.is_alphanumeric()).count()
 }
 
 /// The pragmas of each connection that writes rows: an `INSERT OR REPLACE` that removes a row then runs the delete trigger.
