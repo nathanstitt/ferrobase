@@ -273,7 +273,7 @@ fn dev_user_without_the_insecure_flag_is_an_argument_error() {
 }
 
 #[tokio::test]
-async fn dev_users_are_added_once_and_a_hello_by_a_user_that_is_not_in_users_is_exit_output() {
+async fn dev_users_are_added_once_and_a_hello_by_a_user_that_is_not_in_users_is_refused() {
     let data = tempfile::tempdir().unwrap();
     let server = start_on(data.path());
     let mut alice = Client::connect(server.port(), &test_id("alice")).await;
@@ -1026,7 +1026,7 @@ fn serve_starts_with_no_cache_when_a_file_is_at_the_cache_place() {
 /// cache, so nothing is written into the app. (A data directory inside a source directory of the app, as `public/`
 /// or `node_modules/`, is refused for the web output `<data>/web` before the cache, as before the cache existed.)
 #[test]
-fn serve_starts_with_no_cache_when_the_cache_place_is_exit_output() {
+fn serve_starts_with_no_cache_when_the_cache_place_is_refused() {
     let data = tempfile::tempdir().unwrap();
     let app = data.path().join("cache");
     compiler_app_in(&app);
