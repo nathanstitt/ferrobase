@@ -220,6 +220,10 @@ struct Core {
     /// The output and the warnings of the last build of the engine that built (`take_task`). A repeat visit gives
     /// these: a first visit of another route since its own first visit can have added files and stylesheets.
     current: Mutex<Option<(DevOutput, Vec<Diagnostic>)>>,
+    /// The proxy ids of the routes that a visit gave to a page (a chunk with no error). A page can hold such a route,
+    /// so a later failure of it never takes it out of the build: the error stays an error for the pages that hold it,
+    /// and its fix reaches them as a patch.
+    held: Mutex<std::collections::HashSet<String>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -438,6 +442,7 @@ impl Core {
             generation: std::sync::atomic::AtomicU64::new(0),
             judged: Mutex::default(),
             current: Mutex::default(),
+            held: Mutex::default(),
         };
         dev.engine.run().await.map_err(BuildError::Bundler)?;
         dev.settle(None).await;
@@ -544,6 +549,8 @@ impl Core {
                     Some(error) => error.diagnostics(),
                     None => dedup(error.into_vec().iter().map(|d| Diagnostic::from_rolldown(d, &self.app)).collect()),
                 };
+                // The proxy is marked as not asked for (see `settle`). A route that a page holds stays in the graph all
+                // the same, and its fix reaches the page (`u3_a_route_that_a_page_holds_stays_when_its_compile_fails_for_another_page`).
                 self.settle(Some(id)).await;
                 // The compile ran no task: what the plugin found while it ran belongs to no later task.
                 let _ = self.take_task();
@@ -559,6 +566,7 @@ impl Core {
         let judged = lock(&self.judged).get(id) == Some(&generation);
         let current = if judged { lock(&self.current).clone() } else { None };
         if let Some((output, warnings)) = current {
+            lock(&self.held).insert(id.to_string());
             return Ok(LazyChunk {
                 file: compiled.filename,
                 code: compiled.code,
@@ -569,22 +577,23 @@ impl Core {
             });
         }
         self.waits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        // When the build with the route fails, the route leaves the build again (`drop_route`), as after a failed
-        // compile: else each later build would hold it and fail with its error, and no other route could open. No page
-        // holds it: the page that asked gets no chunk.
+        // When the build with the route fails, a route that no page holds leaves the build again (`after_failure`), as
+        // after a failed compile: else each later build would hold it and fail with its error, and no other route could
+        // open.
         if let Err(error) = self.engine.ensure_latest_bundle_output().await {
             let _ = self.take_task();
-            self.drop_route(id).await;
+            self.after_failure(id).await;
             return Err(LazyError::Failed(error.into_vec().iter().map(|d| Diagnostic::from_rolldown(d, &self.app)).collect()));
         }
         self.settle(None).await;
         let task = self.take_task();
         if task.build.is_err() {
-            self.drop_route(id).await;
+            self.after_failure(id).await;
         }
         match task.build {
             Ok(output) => {
                 lock(&self.judged).insert(id.to_string(), generation);
+                lock(&self.held).insert(id.to_string());
                 Ok(LazyChunk {
                     file: compiled.filename,
                     code: compiled.code,
@@ -595,6 +604,16 @@ impl Core {
                 })
             }
             Err(errors) => Err(LazyError::Failed(errors)),
+        }
+    }
+
+    /// After the build with the route of the proxy `id` failed: a route that a page holds stays in the build (its error
+    /// is the error of the pages that hold it, and its fix reaches them as a patch); any other route leaves it.
+    async fn after_failure(&self, id: &str) {
+        if lock(&self.held).contains(id) {
+            self.settle(None).await;
+        } else {
+            self.drop_route(id).await;
         }
     }
 

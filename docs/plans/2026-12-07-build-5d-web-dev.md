@@ -338,6 +338,15 @@ The fixture (`e2e/fixture-dev`): `app/_layout.tsx` is the layout of `tests/fixtu
 - The tests open their routes first (U3): the first build holds no route, so it compiles no app file. The changed file of the first test is `lib/u6.ts`, because `lib/shared.tsx` exists in `tests/fixture-routes`.
 - The second engine in the compiler test gets its hit from a change back to the text that the first engine's visit compiled. A lazy visit gives no compiler counts to its caller.
 
+**Corrections after fix round 4 (as built; later tasks use these):**
+- A route that a visit gave to a page (`Core::held`) never leaves the build. When its build fails for another page, or for the same page asking again, the error stays an error for the pages that hold it, and its fix reaches them as a patch. Only a route that no page holds is taken out (`Core::drop_route`).
+- After a failed compile, the proxy is still marked as not asked for. That takes no route out of the graph, so a held route stays there too. A test guards it.
+- The Rust test of U2 checks that the preamble's call is a plain top-level statement before the registration of `react-dom/client`. It pins the text and the order. The browser test proves what runs.
+- For Tasks 12 and 22: `dev_spike.rs` runs `change` in its watch-loop task, so a panic in a build ends that loop with no message, and the server stops building. The dev session must not do this:
+  - it restarts the loop, or reports a dead loop as an error event and stops;
+  - a test injects a panic in the middle of a build (a plugin hook that panics once) and shows the engine's state after it: the next batch builds, or the session reports the failure.
+  - `DevWeb` resumes a task's panic in its caller (fix round 3), so the session's loop sees the panic.
+
 ### Task 7: Fact U9, the source map of a patch and of a lazy chunk
 
 **Files:**

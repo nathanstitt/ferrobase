@@ -1055,6 +1055,72 @@ async fn u3_a_held_route_with_an_error_then_its_fix_gives_a_patch() {
     dev.close().await.unwrap();
 }
 
+/// Fix round 4, item 1: the page `c1` holds the note page; a change breaks `lib/z.ts`, which the note page imports;
+/// then the page `asker` asks for the note page and gets the error. The route stays in the build, because a page holds
+/// it: the fix reaches `c1` as a patch.
+async fn a_held_route_that_fails_for_a_page_stays(asker: &str) {
+    let app = App::new();
+    app.write("lib/z.ts", "export const yes = 1\n");
+    let note = "app/notes/[id].tsx";
+    app.write(note, format!("import {{ yes }} from '../../lib/z'\nexport const zz = yes\n{}", app.read(note)));
+    let (dev, _) = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, note, "c1").await;
+    let z = app.write("lib/z.ts", "export const no = 1\n");
+    errors(&dev.change(&[update(z.clone())]).await);
+    dev.register_client(asker).await;
+    let failed = failed(dev.lazy(&id_of(&app, note), asker).await);
+    assert!(failed.iter().any(|e| e.code == "missing_export"), "{failed:#?}");
+    app.write("lib/z.ts", "export const yes = 'U3_HELD_FIXED'\n");
+    let task = dev.change(&[update(z)]).await;
+    output(&task);
+    assert!(
+        task.updates
+            .iter()
+            .any(|u| matches!(u, ClientUpdate::Patch { client, patch } if client == "c1" && patch.code.contains("U3_HELD_FIXED"))),
+        "{:#?}",
+        task.updates
+    );
+    dev.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn u3_a_route_that_a_page_holds_stays_when_another_page_fails_on_it() {
+    a_held_route_that_fails_for_a_page_stays("c2").await;
+}
+
+#[tokio::test]
+async fn u3_a_route_that_a_page_holds_stays_when_the_same_page_asks_again() {
+    a_held_route_that_fails_for_a_page_stays("c1").await;
+}
+
+/// Fix round 4, item 1, when the compile itself fails: a syntax error in the note page, which `c1` holds; `c2` asks
+/// for it and gets the error; the fix reaches `c1` as a patch. (This path marks the proxy as not asked for, which
+/// takes no route out of the graph, so it passed before the fix too: it guards the rule on this path.)
+#[tokio::test]
+async fn u3_a_route_that_a_page_holds_stays_when_its_compile_fails_for_another_page() {
+    let app = App::new();
+    let note = "app/notes/[id].tsx";
+    let (dev, _) = start(&app).await;
+    dev.register_client("c1").await;
+    visit(&dev, &app, note, "c1").await;
+    let file = app.write(note, format!("{}\nexport const broken = (\n", original(note)));
+    errors(&dev.change(&[update(file.clone())]).await);
+    dev.register_client("c2").await;
+    failed(dev.lazy(&id_of(&app, note), "c2").await);
+    app.write(note, original(note).replace("MARKER_NOTE_PAGE", "U3_HELD_SYNTAX_FIXED"));
+    let task = dev.change(&[update(file)]).await;
+    output(&task);
+    assert!(
+        task.updates
+            .iter()
+            .any(|u| matches!(u, ClientUpdate::Patch { client, patch } if client == "c1" && patch.code.contains("U3_HELD_SYNTAX_FIXED"))),
+        "{:#?}",
+        task.updates
+    );
+    dev.close().await.unwrap();
+}
+
 // Fix round 2. A failed task loads a module that our `load` hook never sees (a lazy proxy, a `data:` module, a helper
 // of Oxc's runtime); the fix of the task loads it again as a new module. In the debug profile Rolldown checks that no
 // load is marked complete twice.
@@ -1296,6 +1362,15 @@ async fn u2_the_preamble_is_the_first_import_of_the_entry() {
     let call = entry.find(PREAMBLE_CALL).expect("the entry has the preamble");
     assert!(hook < dom, "injectIntoGlobalHook at {hook}, the registration of react-dom/client at {dom}");
     assert!(call < dom, "the preamble's call at {call}, the registration of react-dom/client at {dom}");
+    // The call is a statement of its own at the top level of the module (no indent, no condition before it): it runs
+    // when the preamble runs. This pins the text and the order only; the browser test `u2 the hook exists before
+    // react-dom starts` proves what runs.
+    let line = entry.lines().find(|line| line.contains(PREAMBLE_CALL)).unwrap_or_default();
+    let receiver = line.strip_suffix(PREAMBLE_CALL).unwrap_or("-");
+    assert!(
+        !receiver.is_empty() && receiver.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$'),
+        "the preamble's call is not a plain top-level statement: {line:?}"
+    );
     dev.close().await.unwrap();
 }
 
