@@ -2,7 +2,7 @@
 //! fact U10) on the app directory and on each linked package directory, with its debounce. Each batch of the library
 //! is one batch of the source; the session merges the batches that wait (Task 15).
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap},
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
@@ -112,8 +112,9 @@ struct Handler {
     sender: UnboundedSender<Vec<FileChange>>,
     /// For each directory that an event was below: whether it holds a `CACHEDIR.TAG`.
     tagged: HashMap<PathBuf, bool>,
-    /// The watched files that exist, as the walk at the start and the events since give them.
-    files: HashSet<PathBuf>,
+    /// The watched files that exist, as the walk at the start and the events since give them. Ordered, so that the
+    /// files below a directory are one range.
+    files: BTreeSet<PathBuf>,
 }
 
 impl FsEventHandler for Handler {
@@ -174,7 +175,15 @@ impl Handler {
                 ChangeKind::Update
             }
             WatcherChangeKind::Delete => {
-                self.files.remove(&event.path);
+                // A directory that goes (a delete or a rename) gives one `Delete` of the directory only, on both
+                // systems: every file below it goes with it, so that a new file at one of their paths is a `Create`.
+                let below: Vec<PathBuf> =
+                    self.files.range(event.path.clone()..).take_while(|file| file.starts_with(&event.path)).cloned().collect();
+                for file in below {
+                    self.files.remove(&file);
+                }
+                // A directory made again at the same path has no tag until one is written.
+                self.tagged.retain(|dir, _| !dir.starts_with(&event.path));
                 ChangeKind::Delete
             }
         }
@@ -186,13 +195,13 @@ struct Found {
     /// The directories below the roots that hold a `CACHEDIR.TAG`.
     tagged: Vec<PathBuf>,
     /// The files that are watched.
-    files: HashSet<PathBuf>,
+    files: BTreeSet<PathBuf>,
 }
 
 /// Walks `roots`. The walk does not enter a directory that is never watched or that `ignored` holds.
 fn walk(roots: &[PathBuf], ignored: &[PathBuf]) -> Found {
     let mut tagged = Vec::new();
-    let mut files = HashSet::new();
+    let mut files = BTreeSet::new();
     for root in roots {
         let walk = walkdir::WalkDir::new(root).into_iter().filter_entry(|entry| {
             entry.depth() == 0

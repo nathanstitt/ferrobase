@@ -5,7 +5,7 @@
 use ferrobase_data::{Hooks, HooksFactory, NoHooks, User, WriteError};
 use ferrobase_sync::{
     server::CLOSE_SERVICE_RESTART,
-    test_support::{Client, TestServer, start, test_id},
+    test_support::{Client, Held, TestServer, start, test_id},
 };
 use serde_json::{Value, json};
 
@@ -122,4 +122,64 @@ async fn a_socket_that_upgrades_during_close_all_is_closed_too() {
     drop(ends);
     closing.await.unwrap();
     assert_eq!(client.read_close().await, Some((CLOSE_SERVICE_RESTART, "backend_restart".into())));
+}
+
+fn rename(id: &str, title: &str) -> Value {
+    json!([{"op": "update", "collection": NOTES, "id": test_id(id), "set": {"title": title}}])
+}
+
+/// Applies the frames of `client` to `held` until the `commit` frame of `seq`.
+async fn read_until_commit(client: &mut Client, held: &mut Held, seq: u64) {
+    loop {
+        let frame = client.next().await;
+        held.apply(&frame);
+        if frame["t"] == "commit" && frame["seq"].as_u64() >= Some(seq) {
+            return;
+        }
+    }
+}
+
+/// Group 4 fixes, item 5: several writes before the restart (the client gets them live), and writes between
+/// `close_all` and `shutdown` (the client gets them from its delta). After the resume the client holds the rows of the
+/// database: no change is lost, and none comes twice (`Held` refuses an insert of a row that it holds and an update
+/// back in time, and counts an update or a delete of a row that it does not hold). The old database holds no
+/// connection after the restart (item 4).
+#[tokio::test]
+async fn a_resume_after_writes_before_and_during_the_restart_loses_and_repeats_no_change() {
+    let mut server = start(SCHEMA, no_hooks()).await;
+    server.write_as(&alice(), note("n1", "one")).unwrap();
+    let (mut client, ready) = Client::connect_resuming(server.port, &test_id("alice"), None).await;
+    let session = ready["session"].as_str().unwrap().to_string();
+    let mut held = Held::default();
+    client.send(json!({"t": "sub", "id": "s", "collection": NOTES, "where": null})).await;
+    let snapshot = answer(&mut client).await;
+    held.apply(&snapshot);
+
+    server.write_as(&alice(), note("n2", "two")).unwrap();
+    server.write_as(&alice(), rename("n1", "one again")).unwrap();
+    let last = server.write_as(&alice(), note("n3", "three")).unwrap();
+    read_until_commit(&mut client, &mut held, last).await;
+
+    server.hub.close_all(CLOSE_SERVICE_RESTART, "backend_restart").await;
+    assert_eq!(client.read_close().await, Some((CLOSE_SERVICE_RESTART, "backend_restart".into())));
+    // The writer still runs until `shutdown`: these commits reach no client live.
+    server.write_as(&alice(), rename("n2", "two again")).unwrap();
+    server.write_as(&alice(), note("n4", "four")).unwrap();
+    let old = server.database.clone();
+    server.restart_in_process().await;
+    assert_eq!(old.open_connections(), 0, "the old database holds no connection after the restart");
+
+    held.reconnect();
+    let (mut client, ready) = Client::connect_resuming(server.port, &test_id("alice"), Some(&session)).await;
+    assert_eq!(ready["resumed"], true, "{ready}");
+    let since = held.applied("s").expect("the client applied the subscription");
+    client.send(json!({"t": "sub", "id": "s", "collection": NOTES, "where": null, "since": since})).await;
+    let delta = answer(&mut client).await;
+    assert_eq!(delta["t"], "delta", "{delta}");
+    held.apply(&delta);
+    let last = server.write_as(&alice(), note("n5", "five")).unwrap();
+    read_until_commit(&mut client, &mut held, last).await;
+
+    assert_eq!(held.subs["s"], server.rows_of(&alice(), NOTES, &Value::Null).unwrap());
+    assert_eq!((held.unknown_updates, held.unknown_deletes), (0, 0));
 }

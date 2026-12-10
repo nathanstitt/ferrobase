@@ -146,6 +146,8 @@ Three seams let a test wait on an event and never on a time:
 - The app directory with everything below it, and the real directory of each package of `<app>/packages` that is a link to a place outside the app.
 - Not watched: `node_modules`, `.git`, each directory that has a `CACHEDIR.TAG`, and the data directory when it is inside the app.
 - The library is `rolldown_fs_watcher` (fact R14): it is already part of the build through `rolldown_dev`, and it maps the events of the operating system to three kinds for files only. A rename is a delete and a create.
+- A directory that goes (a delete or a rename) gives one `delete` of the directory only, on Linux and on macOS, not one for each file below it. The change source forgets the files below it, so that a new file at one of their paths is a `create`; the merge of the batches (Task 15) treats the `delete` of a directory as a `delete` of each file below it.
+- A root that the process cannot read (mode 000): on Linux (inotify) the watcher cannot watch it, and the start fails with "the file watcher cannot watch <path>". On macOS (FSEvents watches a path, and opens no directory) the start succeeds, and the root gives events. The tests of the watcher state both (`a_root_that_cannot_be_read_fails_on_linux_and_starts_on_macos`).
 
 ### What an event becomes
 

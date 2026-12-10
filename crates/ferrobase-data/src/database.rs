@@ -1402,7 +1402,8 @@ enum WriterCommand {
 /// A SQLite database: one writer thread for all writes, a small pool of reader connections for queries
 /// (it opens more readers under load, and keeps at most `MAX_IDLE_READERS` idle).
 ///
-/// [`Database::shutdown`], and the drop, stop the writer thread after the commands that are queued.
+/// [`Database::shutdown`], and the drop, stop the writer thread after the commands that are queued, wait for the
+/// queries that hold a reader, and close every reader.
 pub struct Database {
     dir: PathBuf,
     schema: Arc<Schema>,
@@ -1410,6 +1411,42 @@ pub struct Database {
     /// Taken by the first `shutdown`.
     writer_thread: Mutex<Option<JoinHandle<()>>>,
     readers: Mutex<Vec<Connection>>,
+    /// The readers that a query holds now, and whether `shutdown` has begun; `use_changed` wakes `shutdown` when the
+    /// count goes down (and a test when `shutdown` begins).
+    use_state: Mutex<ReaderUse>,
+    use_changed: std::sync::Condvar,
+}
+
+/// See `Database::use_state`.
+#[derive(Default)]
+struct ReaderUse {
+    in_use: usize,
+    closing: bool,
+}
+
+/// One reader that a query holds, counted in `Database::use_state` on every way out (also a panic of the query).
+struct ReaderInUse<'a> {
+    database: &'a Database,
+}
+
+impl<'a> ReaderInUse<'a> {
+    fn take(database: &'a Database) -> Self {
+        database.lock_use().in_use += 1;
+        ReaderInUse { database }
+    }
+}
+
+impl Drop for ReaderInUse<'_> {
+    fn drop(&mut self) {
+        let mut state = self.database.lock_use();
+        state.in_use -= 1;
+        self.database.use_changed.notify_all();
+    }
+}
+
+/// The value of `mutex`; a value that a panic left is still whole here (a handle, a list of connections).
+fn lock_or_inner<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn db_path(dir: &Path) -> PathBuf {
@@ -2226,6 +2263,8 @@ impl Database {
             writer,
             writer_thread: Mutex::new(Some(writer_thread)),
             readers: Mutex::new(readers),
+            use_state: Mutex::default(),
+            use_changed: std::sync::Condvar::new(),
         })
     }
 
@@ -2256,7 +2295,10 @@ impl Database {
 
     /// Takes a reader from the pool, or opens one more when all are in use. Afterwards the pool keeps the
     /// reader, unless it holds `MAX_IDLE_READERS` already: then the reader closes.
+    ///
+    /// After `shutdown` began, a read still works, on a connection that closes when the read ends.
     fn with_reader<T>(&self, work: impl FnOnce(&Connection) -> Result<T, QueryError>) -> Result<T, QueryError> {
+        let _in_use = ReaderInUse::take(self);
         let pooled = self.readers.lock().map_err(storage)?.pop();
         let conn = match pooled {
             Some(conn) => conn,
@@ -2271,7 +2313,7 @@ impl Database {
             Ok(out)
         })();
         // A connection that failed to end its transaction is not safe to reuse.
-        if !conn.is_autocommit() {
+        if !conn.is_autocommit() || self.lock_use().closing {
             return result;
         }
         let mut readers = self.readers.lock().map_err(storage)?;
@@ -2281,6 +2323,26 @@ impl Database {
         }
         drop(readers);
         result
+    }
+
+    fn lock_use(&self) -> std::sync::MutexGuard<'_, ReaderUse> {
+        // Two counters with no invariant that a panic can break half way.
+        self.use_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The connections of the database that are open now: the writer's (while its thread runs), the readers of the
+    /// pool and the readers that a query holds. 0 after `shutdown`, when no read runs.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn open_connections(&self) -> usize {
+        let writer = lock_or_inner(&self.writer_thread).as_ref().map_or(0, |thread| usize::from(!thread.is_finished()));
+        writer + lock_or_inner(&self.readers).len() + self.lock_use().in_use
+    }
+
+    /// Waits until `shutdown` has begun (for a test).
+    #[cfg(test)]
+    fn wait_until_closing(&self) {
+        let state = self.lock_use();
+        let _state = self.use_changed.wait_while(state, |state| !state.closing).unwrap_or_else(std::sync::PoisonError::into_inner);
     }
 
     /// The collection's definition, or `UnknownCollection`.
@@ -3137,20 +3199,31 @@ impl Database {
         answer.recv().map_err(|_| WriterError::Stopped)?
     }
 
-    /// Stops the writer thread after the commands that are queued, and waits for its end. After it each write
-    /// gives its "stopped" error ([`WriteError::Storage`], [`WriterError::Stopped`]); a read still works. The drop
-    /// does the same. A second call does nothing.
+    /// Stops the writer thread after the commands that are queued, and waits for its end; then waits for the queries
+    /// that hold a reader, and closes every reader. After it each write gives its "stopped" error
+    /// ([`WriteError::Storage`], [`WriterError::Stopped`]); a read still works, on a connection that closes when the
+    /// read ends. The drop does the same. A second call does only the wait for the readers.
     ///
     /// A process that opens the same data directory again (a restart of the backend in the process) calls it
-    /// first, so that no commit of the old writer comes after the new one has started.
+    /// first, so that no commit of the old writer comes after the new one has started, and no connection of the old
+    /// database stays open. Do not call it inside a read of the same database: it waits for that read.
     pub fn shutdown(&self) {
-        // The handle has no invariant that a panic can break half way.
-        let handle = self.writer_thread.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        let Some(handle) = handle else { return };
-        // A writer that stopped by itself has dropped its receiver: nothing is left to stop.
-        let _ = self.writer.send(WriterCommand::Shutdown);
-        // A writer thread that panicked has ended too, which is all that the call waits for.
-        let _ = handle.join();
+        let handle = lock_or_inner(&self.writer_thread).take();
+        if let Some(handle) = handle {
+            // A writer that stopped by itself has dropped its receiver: nothing is left to stop.
+            let _ = self.writer.send(WriterCommand::Shutdown);
+            // A writer thread that panicked has ended too, which is all that the call waits for.
+            let _ = handle.join();
+        }
+        // A query that holds a reader (a task of the server whose socket has closed can still run one) ends first;
+        // its reader then closes (a reader that a query gives back from now on is not kept), and so does each reader of
+        // the pool. No connection of this database stays open, so the same directory can open again in the process
+        // with no old handle.
+        let mut state = self.lock_use();
+        state.closing = true;
+        self.use_changed.notify_all();
+        drop(self.use_changed.wait_while(state, |state| state.in_use > 0).unwrap_or_else(std::sync::PoisonError::into_inner));
+        lock_or_inner(&self.readers).clear();
     }
 }
 
@@ -3220,6 +3293,44 @@ mod tests {
         let idle = db.readers.lock().unwrap().len();
         assert!((1..=MAX_IDLE_READERS).contains(&idle), "{idle} idle readers");
         assert_eq!(db.seq().unwrap(), 0, "a kept reader still works");
+    }
+
+    /// Group 4 fixes, item 4: `shutdown` waits for a query that holds a reader, then closes every connection. A read
+    /// after it still works, on a connection that closes when the read ends.
+    #[test]
+    fn shutdown_waits_for_a_reader_in_use_and_leaves_no_connection_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":4,"collections":{}}"#).unwrap();
+        let db = Database::open(dir.path(), schema, Options::default()).unwrap();
+        assert!(db.open_connections() >= 2, "the writer and the readers of the pool are open");
+        let order = Mutex::new(Vec::new());
+        let (started, has_started) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let (db, order) = (&db, &order);
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                db.with_reader(|conn| {
+                    started.send(()).unwrap();
+                    released.recv().unwrap();
+                    order.lock().unwrap().push("the query ended");
+                    read_seq(conn)
+                })
+                .unwrap();
+            });
+            has_started.recv().unwrap();
+            scope.spawn(|| {
+                db.shutdown();
+                assert_eq!(db.lock_use().in_use, 0, "shutdown returned while a query held a reader");
+                order.lock().unwrap().push("shutdown returned");
+            });
+            // An event, not a time: `shutdown` has stopped the writer and waits for the reader.
+            db.wait_until_closing();
+            release.send(()).unwrap();
+        });
+        assert_eq!(*order.lock().unwrap(), ["the query ended", "shutdown returned"]);
+        assert_eq!(db.open_connections(), 0);
+        assert_eq!(db.seq().unwrap(), 0, "a read after shutdown works");
+        assert_eq!(db.open_connections(), 0, "the connection of a read after shutdown closes with the read");
     }
 
     /// The constraints of the table are a backstop behind the checks of the write path: their

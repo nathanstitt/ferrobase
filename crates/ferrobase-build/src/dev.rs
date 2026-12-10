@@ -236,11 +236,15 @@ struct Core {
     /// The output and the warnings of the last build of the engine that built (`take_task`). A repeat visit gives
     /// these: a first visit of another route since its own first visit can have added files and stylesheets.
     current: Mutex<Option<(DevOutput, Vec<Diagnostic>)>>,
-    /// For each client, the proxy ids of the routes that a visit gave to it (a chunk with no error). While a page holds
-    /// such a route, a later failure of it never takes it out of the build: the error stays an error for the pages that
-    /// hold it, and its fix reaches them as a patch. A page that goes (`remove_client`; a reload is a new client) holds
-    /// nothing any more.
+    /// For each registered client, the proxy ids of the routes that a visit gave to it (a chunk with no error). While a
+    /// page holds such a route, a later failure of it never takes it out of the build: the error stays an error for the
+    /// pages that hold it, and its fix reaches them as a patch. A client has an entry from `register_client` to
+    /// `remove_client` (a page that goes; a reload is a new client): a visit of a client with no entry holds nothing,
+    /// because nothing would ever remove the hold.
     held: Mutex<HashMap<String, HashSet<String>>>,
+    /// Held for writing by a test: a `lazy` call then waits before it records the route (`DevWeb::hold_lazy_ends`).
+    #[cfg(feature = "test-support")]
+    lazy_gate: Arc<tokio::sync::RwLock<()>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -328,6 +332,14 @@ impl DevWeb {
     /// Registers the client `client`: the HMR stage of each later task gives it one update.
     pub async fn register_client(&self, client: &str) {
         self.core.engine.register_client(client.to_string()).await;
+        lock(&self.core.held).entry(client.to_string()).or_default();
+    }
+
+    /// Makes each `lazy` call wait, after its compile and its build, before it records the route for its client, until
+    /// the guard is dropped. A test hook, for a client that goes while its call runs.
+    #[cfg(feature = "test-support")]
+    pub async fn hold_lazy_ends(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+        self.core.lazy_gate.clone().write_owned().await
     }
 
     /// Removes the client `client` (a page that closed; a reload is a new client): it gets no more updates, the engine
@@ -490,6 +502,8 @@ impl Core {
             judged: Mutex::default(),
             current: Mutex::default(),
             held: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            lazy_gate: Arc::default(),
         };
         dev.engine.run().await.map_err(BuildError::Bundler)?;
         dev.settle(None).await;
@@ -614,7 +628,7 @@ impl Core {
         let current = if judged { lock(&self.current).clone() } else { None };
         if let Some((output, warnings)) = current {
             // Another page than the one of the first visit can ask: this page holds the route now too.
-            self.hold(client, id);
+            self.hold(client, id).await;
             return Ok(LazyChunk {
                 file: compiled.filename,
                 code: compiled.code,
@@ -641,7 +655,7 @@ impl Core {
         match task.build {
             Ok(output) => {
                 lock(&self.judged).insert(id.to_string(), generation);
-                self.hold(client, id);
+                self.hold(client, id).await;
                 Ok(LazyChunk {
                     file: compiled.filename,
                     code: compiled.code,
@@ -667,8 +681,14 @@ impl Core {
     }
 
     /// The page `client` holds the route of the proxy `id`: a visit gave it the route.
-    fn hold(&self, client: &str, id: &str) {
-        lock(&self.held).entry(client.to_string()).or_default().insert(id.to_string());
+    /// For a registered client only: the check and the insert are under the lock that `remove_client` takes, so a
+    /// client that goes while its call runs holds nothing after it.
+    async fn hold(&self, client: &str, id: &str) {
+        #[cfg(feature = "test-support")]
+        let _gate = self.lazy_gate.read().await;
+        if let Some(routes) = lock(&self.held).get_mut(client) {
+            routes.insert(id.to_string());
+        }
     }
 
     /// Takes the route of the proxy `id` out of the build again, after the build with it failed. The failure can be a

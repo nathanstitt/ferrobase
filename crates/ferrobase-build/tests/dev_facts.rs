@@ -1176,6 +1176,45 @@ async fn u3_a_reload_is_a_new_page_and_the_old_one_removed() {
     dev.close().await.unwrap();
 }
 
+/// Group 4 fixes, item 3: a page that is not registered holds no route, so a lazy compile for it adds no hold that
+/// nothing would remove.
+#[tokio::test]
+async fn u3_a_lazy_compile_for_a_client_that_is_not_registered_holds_nothing() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    visit(&dev, &app, "app/index.tsx", "never-registered").await;
+    assert_eq!(dev.kept().held_routes, 0);
+    dev.register_client("c1").await;
+    dev.remove_client("c1").await;
+    visit(&dev, &app, "app/index.tsx", "c1").await;
+    assert_eq!(dev.kept().held_routes, 0, "a removed client holds nothing");
+    dev.close().await.unwrap();
+}
+
+/// Group 4 fixes, item 3, the other order: the page goes while its lazy compile runs. The test holds the call before
+/// it records the route, removes the client, and then lets the call end: the route is not held.
+#[tokio::test]
+async fn u3_a_client_removed_while_its_lazy_compile_runs_holds_nothing() {
+    let app = App::new();
+    let (dev, _) = start(&app).await;
+    let dev = std::sync::Arc::new(dev);
+    dev.register_client("c1").await;
+    let gate = dev.hold_lazy_ends().await;
+    let id = id_of(&app, "app/index.tsx");
+    let call = tokio::spawn({
+        let dev = dev.clone();
+        async move { dev.lazy(&id, "c1").await }
+    });
+    // An event: the compile ended; the call goes on, and waits at the gate before it records the route.
+    dev.lazy_compile_ended().await;
+    dev.remove_client("c1").await;
+    drop(gate);
+    chunk(call.await.unwrap());
+    assert_eq!(dev.kept().held_routes, 0);
+    let Ok(dev) = std::sync::Arc::try_unwrap(dev) else { panic!("the call ended, so it holds no clone") };
+    dev.close().await.unwrap();
+}
+
 /// The module ids of the factories of a patch, sorted: the first argument of each `registerFactory(`.
 fn factory_ids(code: &str) -> Vec<String> {
     let mut ids: Vec<String> = code

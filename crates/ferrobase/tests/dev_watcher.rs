@@ -42,9 +42,19 @@ impl Dir {
 /// When no batch names `path` within `HANG_GUARD` (a hang: the watcher never reported the file), or when the source
 /// ended.
 async fn batch_with(source: &mut WatcherSource, path: &Path) -> Vec<FileChange> {
+    batch_with_all(source, &[path.to_path_buf()]).await
+}
+
+/// Takes batches from `source` until each of `paths` was named, and returns every change seen until then.
+///
+/// # Panics
+///
+/// As `batch_with`.
+async fn batch_with_all(source: &mut WatcherSource, paths: &[PathBuf]) -> Vec<FileChange> {
     let mut seen: Vec<FileChange> = Vec::new();
+    let all_named = |seen: &[FileChange]| paths.iter().all(|path| seen.iter().any(|change| change.path == *path));
     let waited = tokio::time::timeout(HANG_GUARD, async {
-        while !seen.iter().any(|change| change.path == path) {
+        while !all_named(&seen) {
             let waiting = source.next().await.expect("the watcher ended");
             assert!(!waiting.is_empty(), "the source gave no batch");
             for batch in waiting {
@@ -54,8 +64,12 @@ async fn batch_with(source: &mut WatcherSource, path: &Path) -> Vec<FileChange> 
         }
     })
     .await;
-    assert!(waited.is_ok(), "hang guard: the watcher gave no batch that names {}; it gave {seen:#?}", path.display());
+    assert!(waited.is_ok(), "hang guard: the watcher gave no batch that names each of {paths:#?}; it gave {seen:#?}");
     seen
+}
+
+fn kinds(changes: &[FileChange], path: &Path) -> Vec<ChangeKind> {
+    changes.iter().filter(|change| change.path == path).map(|change| change.kind).collect()
 }
 
 fn has(changes: &[FileChange], path: &Path, kind: ChangeKind) -> bool {
@@ -172,4 +186,154 @@ async fn a_linked_directory_is_watched() {
     let schema = other.write("schema.ts", "export const schema = 1\n");
     let changes = batch_with(&mut source, &schema).await;
     assert!(has(&changes, &schema, ChangeKind::Create), "{changes:#?}");
+}
+
+// Group 4 fixes: the cases of the review of Tasks 9 and 10.
+
+/// A directory that is deleted gives one `Delete` of the directory only (on both systems). A file made later at the
+/// path of one of its files is a new file: `Create`, as the Routes class of spec 7 needs for a new route file.
+#[tokio::test]
+async fn a_file_at_the_path_of_a_deleted_directory_is_created() {
+    let dir = Dir::new();
+    let x = dir.write("lib/x.ts", "1");
+    let mut source = WatcherSource::start(&dir.roots(), false).unwrap();
+    std::fs::remove_dir_all(dir.root.join("lib")).unwrap();
+    let lib = dir.root.join("lib");
+    let changes = batch_with(&mut source, &lib).await;
+    assert!(has(&changes, &lib, ChangeKind::Delete), "{changes:#?}");
+    dir.write("lib/x.ts", "a new file");
+    let changes = batch_with(&mut source, &x).await;
+    assert_eq!(kinds(&changes, &x).first(), Some(&ChangeKind::Create), "{changes:#?}");
+}
+
+/// The same for a directory that is renamed: a new file at an old path is `Create`, and the moved file is `Create`
+/// at its new path, then `Update` when it is written again.
+#[tokio::test]
+async fn a_file_at_the_old_path_of_a_renamed_directory_is_created() {
+    let dir = Dir::new();
+    let x = dir.write("lib/x.ts", "1");
+    let mut source = WatcherSource::start(&dir.roots(), false).unwrap();
+    std::fs::rename(dir.root.join("lib"), dir.root.join("lib2")).unwrap();
+    let moved = dir.root.join("lib2/x.ts");
+    let changes = batch_with(&mut source, &moved).await;
+    assert_eq!(kinds(&changes, &moved).first(), Some(&ChangeKind::Create), "{changes:#?}");
+    dir.write("lib/x.ts", "a new file");
+    let changes = batch_with(&mut source, &x).await;
+    assert_eq!(kinds(&changes, &x).first(), Some(&ChangeKind::Create), "{changes:#?}");
+    dir.write("lib2/x.ts", "the second text");
+    let changes = batch_with(&mut source, &moved).await;
+    assert!(kinds(&changes, &moved).iter().all(|kind| *kind == ChangeKind::Update), "{changes:#?}");
+}
+
+/// A file moved to another directory: a `Delete` of the old path and a `Create` of the new one.
+#[tokio::test]
+async fn a_rename_across_directories_is_a_delete_and_a_create() {
+    let dir = Dir::new();
+    let from = dir.write("a/x.ts", "1");
+    std::fs::create_dir_all(dir.root.join("b")).unwrap();
+    let mut source = WatcherSource::start(&dir.roots(), false).unwrap();
+    let to = dir.root.join("b/x.ts");
+    std::fs::rename(&from, &to).unwrap();
+    let changes = batch_with_all(&mut source, &[from.clone(), to.clone()]).await;
+    assert!(kinds(&changes, &from).iter().all(|kind| *kind == ChangeKind::Delete), "{changes:#?}");
+    assert_eq!(kinds(&changes, &to).first(), Some(&ChangeKind::Create), "{changes:#?}");
+}
+
+/// A new symbolic link is named; a write through it names the file that it points to.
+#[tokio::test]
+async fn a_symlink_is_named_and_a_write_through_it_names_its_target() {
+    let dir = Dir::new();
+    let target = dir.write("t.ts", "1");
+    let mut source = WatcherSource::start(&dir.roots(), false).unwrap();
+    let link = dir.root.join("link.ts");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let changes = batch_with(&mut source, &link).await;
+    assert_eq!(kinds(&changes, &link).first(), Some(&ChangeKind::Create), "{changes:#?}");
+    std::fs::write(&link, "through the link").unwrap();
+    let changes = batch_with(&mut source, &target).await;
+    assert!(has(&changes, &target, ChangeKind::Update), "{changes:#?}");
+}
+
+/// A file that is written in many small writes is named, first as `Create`, and never as `Delete`.
+#[tokio::test]
+async fn many_small_writes_of_a_new_file_name_it() {
+    use std::io::Write as _;
+    let dir = Dir::new();
+    let mut source = WatcherSource::start(&dir.roots(), false).unwrap();
+    let path = dir.root.join("big.ts");
+    let mut file = std::fs::File::create(&path).unwrap();
+    for i in 0..2000 {
+        writeln!(file, "export const v{i} = {i}").unwrap();
+        file.flush().unwrap();
+    }
+    drop(file);
+    let changes = batch_with(&mut source, &path).await;
+    let found = kinds(&changes, &path);
+    assert_eq!(found.first(), Some(&ChangeKind::Create), "{changes:#?}");
+    assert!(!found.contains(&ChangeKind::Delete), "{changes:#?}");
+}
+
+/// A burst of saves (50 files, three times each) names each file, and none of them as `Create`.
+#[tokio::test]
+async fn a_burst_of_saves_names_each_file_as_an_update() {
+    let dir = Dir::new();
+    let files: Vec<PathBuf> = (0..50).map(|i| dir.write(&format!("s/f{i}.ts"), "0")).collect();
+    let mut source = WatcherSource::start(&dir.roots(), false).unwrap();
+    for round in 0..3 {
+        for (i, file) in files.iter().enumerate() {
+            std::fs::write(file, format!("round {round} {i}")).unwrap();
+        }
+    }
+    let changes = batch_with_all(&mut source, &files).await;
+    assert!(changes.iter().all(|change| change.kind == ChangeKind::Update), "{changes:#?}");
+}
+
+#[tokio::test]
+async fn a_write_under_git_gives_no_batch() {
+    let dir = Dir::new();
+    std::fs::create_dir_all(dir.root.join(".git/objects")).unwrap();
+    let mut source = WatcherSource::start(&dir.roots(), false).unwrap();
+    dir.write(".git/index", "x");
+    dir.write(".git/objects/ab", "x");
+    dir.write("sub/.git/HEAD", "x");
+    let after = dir.write("after.txt", "after");
+    let changes = batch_with(&mut source, &after).await;
+    assert!(changes.iter().all(|change| !change.path.components().any(|c| c.as_os_str() == ".git")), "{changes:#?}");
+}
+
+/// A linked directory that does not exist, or that is under `node_modules` (the library does not watch it, and says
+/// nothing), is an error of `start`.
+#[tokio::test]
+async fn a_root_that_cannot_be_watched_is_an_error() {
+    let dir = Dir::new();
+    let other = Dir::new();
+    let missing = WatchRoots { linked: vec![other.root.join("missing")], ..dir.roots() };
+    let error = WatcherSource::start(&missing, false).err().expect("a missing linked directory is an error");
+    assert!(error.to_string().contains("missing"), "{error}");
+    let below = other.root.join("node_modules/pkg");
+    std::fs::create_dir_all(&below).unwrap();
+    let ignored = WatchRoots { linked: vec![below.clone()], ..dir.roots() };
+    let error = WatcherSource::start(&ignored, false).err().expect("a linked directory under node_modules is an error");
+    assert_eq!(error.to_string(), format!("the file watcher cannot watch {}", below.display()));
+}
+
+/// A root that the process cannot read (mode 000): inotify cannot watch it, so `start` fails on Linux. FSEvents
+/// watches a path, not a directory that it opens, so `start` succeeds on macOS (spec 7).
+#[tokio::test]
+async fn a_root_that_cannot_be_read_fails_on_linux_and_starts_on_macos() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = Dir::new();
+    let other = Dir::new();
+    let locked = other.root.join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let roots = WatchRoots { linked: vec![locked.clone()], ..dir.roots() };
+    let started = WatcherSource::start(&roots, false);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if cfg!(target_os = "macos") {
+        assert!(started.is_ok(), "{:?}", started.err());
+    } else {
+        let error = started.err().expect("inotify cannot watch a directory that it cannot read");
+        assert_eq!(error.to_string(), format!("the file watcher cannot watch {}", locked.display()));
+    }
 }

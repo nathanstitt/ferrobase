@@ -553,12 +553,28 @@ pub(crate) enum Build { Web, Native, /** The web build of dev mode: the options 
 - `web::Mode` has `env_mode()` and `compiler_build()`: `Mode::Dev` gives `EnvMode::Development` and `Build::WebDev`. `dev::development_defines` is gone; `DevWeb::start` calls `client_defines(…, EnvMode::Development)`. Every form of `NODE_ENV` (`process.env`, `globalThis.process.env`, `global.process.env`, `import.meta.env`) follows the mode.
 - `STEP_VERSION` is 13. The recorded build id of `fixture-routes` did not change.
 
+**Corrections after the group review of Tasks 9 and 10 (the fix round "Group 4 fixes"; later tasks use these):**
+- **Watcher:** a directory that goes (a delete, or a rename) gives one `Delete` of the directory only, on both systems. The handler now forgets every known file below it, so that a new file at one of their paths is a `Create`. The tests of the review's cases are in `crates/ferrobase/tests/dev_watcher.rs` (18 tests):
+  - a deleted directory, and a renamed one;
+  - a rename across directories;
+  - a symlink;
+  - many small writes;
+  - a burst of saves;
+  - `.git`;
+  - a root that cannot be watched (missing, or under `node_modules`);
+  - a root with mode 000: an error on Linux; a start on macOS, which spec 7 now states.
+- **Task 15 (required):** the merge must expand the `Delete` of a directory to each path below it that the session knows (the modules of the engine, the files of the classes). Otherwise the engine keeps modules of a directory that is gone. Test: `rm -rf lib`, then the batch, gives a delete of each module under `lib`.
+- **`DevWeb` holds a route only for a registered client.** `register_client` adds the client's entry, and `remove_client` removes it. A `lazy` call for a client that is not registered, or that went while the call ran, holds nothing. The test hook `hold_lazy_ends` (feature `test-support`) makes the race of the second case deterministic. Task 22 calls `register_client` before the first `lazy` of a page and `remove_client` when its socket closes.
+- **`Database::shutdown`** stops the writer. Then it waits for each query that holds a reader, and closes every reader. A read after it still works, on a connection that closes with the read. `Database::open_connections()` (with `test-support`) is 0 after a restart in the process.
+- **Tasks 20 and 23 (and part 3a):** when part 3a's mark of a clean stop merges, `Database::shutdown` must write it. A restart in the process is a clean stop of the old database.
+- **`dev_rename`** keeps `test = false`, and CI's part `rest` now also runs `cargo clippy -p ferrobase-build --test dev_rename`. So the red test stays compiled and checked, and runs only on request. Task 12 removes that step with the target.
+
 ### Task 12: `DevWeb`, the engine of the product
 
 **Files:**
 - Modify: `crates/ferrobase-build/src/dev.rs`, `crates/ferrobase-build/src/lib.rs` (remove `#[doc(hidden)]`; export `dev`)
 - Create: `crates/ferrobase-build/tests/dev_engine.rs`
-- **Red test from Task 9 (first):** `crates/ferrobase-build/tests/dev_rename.rs`, `a_rename_of_an_imported_module_is_as_production`. It is kept out of `cargo test` by `test = false` in `crates/ferrobase-build/Cargo.toml`. Make it pass with `cargo test -p ferrobase-build --test dev_rename`, then move it into `tests/dev_facts.rs` and delete the file and its `[[test]]` table (see "Corrections after Task 9").
+- **Red test from Task 9 (first):** `crates/ferrobase-build/tests/dev_rename.rs`, `a_rename_of_an_imported_module_is_as_production`. It is kept out of `cargo test` by `test = false` in `crates/ferrobase-build/Cargo.toml`. Make it pass with `cargo test -p ferrobase-build --test dev_rename`, then move it into `tests/dev_facts.rs` and delete the file, its `[[test]]` table and the step `cargo clippy -p ferrobase-build --test dev_rename` of `.github/workflows/ci.yml` (see "Corrections after Task 9" and the Group 4 fixes).
 
 **Interfaces:**
 - Consumes: Tasks 1, 2, 11; `DevEngine::remove_client(&self, client_id: &str)` (`dev_engine.rs:328`), `notify_payload_delivered(&self, filename: &str)` (:342).
