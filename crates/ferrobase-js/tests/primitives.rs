@@ -1025,7 +1025,12 @@ fn the_end_of_a_call_rolls_back_its_open_transaction_and_the_writer_goes_on() {
     let before = transaction_timeouts();
     // (a) The memory limit of the call.
     let memory = server(&ending_jobs());
-    assert_eq!(memory.run("oom", "null"), Err(CallError::OutOfMemory));
+    // The end kind is the heap at the failure (facts 13.5, "A job that runs out of memory inside `db.transaction`"):
+    // the wrapper of `db.transaction` catches the `null` form and awaits its rollback, and that await can fail to
+    // allocate, so the call ends `NeverEnds`; the `InternalError` form ends it `OutOfMemory`. This test proves the
+    // rollback and the writer going on with either end.
+    let ended = memory.run("oom", "null");
+    assert!(matches!(ended, Err(CallError::OutOfMemory | CallError::NeverEnds)), "{ended:?}");
     memory.write(&alice(), vec![insert(note("n2", "alice", false, "n2"))]).unwrap();
     assert!(memory.get(&notes(), "n1").is_none());
     // (b) The end of the thread.
