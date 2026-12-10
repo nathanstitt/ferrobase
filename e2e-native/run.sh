@@ -6,8 +6,9 @@
 #   JAVA_HOME=<JDK 17> e2e-native/run.sh ios
 #   JAVA_HOME=<JDK 17> ANDROID_HOME=<Android SDK> e2e-native/run.sh android
 #   e2e-native/run.sh ios smoke gesture        only these flows (names below)
-# Flows: smoke native-views gesture styled assets depfix memo worklet location deep-link q6 (q6 = the 13 uniwind
-# steps; memo = the React Compiler lab page with the compiler on, then with the compiler off).
+# Flows: smoke native-views gesture styled assets depfix memo worklet location deep-link q6 sqlite (q6 = the 13
+# uniwind steps; memo = the React Compiler lab page with the compiler on, then with the compiler off; sqlite = two
+# steps of op-sqlite, the second after a stop of the app).
 # Needs: Maestro (on PATH or in ~/.maestro/bin), python3, cargo (the caller's CARGO_HOME), the fixture's
 # node_modules (`pnpm install --frozen-lockfile` in e2e-native/fixture), and the release binary of
 # e2e-native/build-binaries.sh <platform>. Device: lib/ios.sh and lib/android.sh (environment variables there).
@@ -83,6 +84,7 @@ source "$HERE/lib/record.sh"
 expected_checks() {
     case "$1" in
         smoke | native-views | gesture | deep-link | q6-dark | q6-portrait) echo 5 ;;
+        sqlite | sqlite-again) echo 6 ;;
         styled | depfix | location-ios | location-android | q6-system-light | q6-ocean-system-dark | q6-ocean-system-light \
             | q6-system | q6-hold | q6-disabled) echo 4 ;;
         assets | q6-system-dark) echo 10 ;;
@@ -93,11 +95,11 @@ expected_checks() {
         *) echo 0 ;;
     esac
 }
-ALL_FLOWS=(smoke native-views gesture styled assets depfix memo worklet location deep-link q6)
-EXPECTED_STEPS_ALL=24
+ALL_FLOWS=(smoke native-views gesture styled assets depfix memo worklet location deep-link q6 sqlite)
+EXPECTED_STEPS_ALL=26
 # 8 checks before the device (bytecode, native.json, warnings, React Compiler on, the build with the compiler off,
-# binary record, the copy, the copy with the compiler off), 198 of the 24 steps, 3 of the whole log, 1 that steps ran.
-EXPECTED_CHECKS_ALL=210
+# binary record, the copy, the copy with the compiler off), 212 of the 26 steps, 3 of the whole log, 1 that steps ran.
+EXPECTED_CHECKS_ALL=224
 
 rm -rf "$RUN"
 mkdir -p "$RUN/steps"
@@ -161,27 +163,37 @@ PY
 read -r BUNDLE_ID BYTECODE MANIFEST_ID MANIFEST_RV <<< "$(head -1 <<< "$BUILD_FACTS")"
 WARNINGS=$(grep '^warning ' <<< "$BUILD_FACTS" | cut -d' ' -f2- | sort || true)
 echo "fingerprint $RV, bundle id $BUNDLE_ID, bytecode $BYTECODE, nonce $NONCE"
-[ "$BYTECODE" = 99 ] && record ok "build-native: bytecode 99" || record FAIL "build-native: bytecode $BYTECODE (want 99)"
-[ "$MANIFEST_ID" = "$BUNDLE_ID" ] && [ "$MANIFEST_RV" = "$RV" ] \
-    && record ok "native.json: bundle id $MANIFEST_ID and fingerprint $MANIFEST_RV" \
-    || record FAIL "native.json: bundle id $MANIFEST_ID / fingerprint $MANIFEST_RV (want $BUNDLE_ID / $RV)"
-[ "$WARNINGS" = "$(sort <<< "$EXPECTED_WARNINGS")" ] \
-    && record ok "build-native: only the expected warnings ($(tr '\n' ';' <<< "$WARNINGS"))" \
-    || record FAIL "build-native warnings: '$(tr '\n' ';' <<< "$WARNINGS")' (want '$(tr '\n' ';' <<< "$EXPECTED_WARNINGS")'; see $RUN/build.err)"
+if [ "$BYTECODE" = 99 ]; then
+    record ok "build-native: bytecode 99"
+else
+    record FAIL "build-native: bytecode $BYTECODE (want 99)"
+fi
+if [ "$MANIFEST_ID" = "$BUNDLE_ID" ] && [ "$MANIFEST_RV" = "$RV" ]; then
+    record ok "native.json: bundle id $MANIFEST_ID and fingerprint $MANIFEST_RV"
+else
+    record FAIL "native.json: bundle id $MANIFEST_ID / fingerprint $MANIFEST_RV (want $BUNDLE_ID / $RV)"
+fi
+if [ "$WARNINGS" = "$(sort <<< "$EXPECTED_WARNINGS")" ]; then
+    record ok "build-native: only the expected warnings ($(tr '\n' ';' <<< "$WARNINGS"))"
+else
+    record FAIL "build-native warnings: '$(tr '\n' ';' <<< "$WARNINGS")' (want '$(tr '\n' ';' <<< "$EXPECTED_WARNINGS")'; see $RUN/build.err)"
+fi
 # The second bundle, for the step memo-off: the same sources, nonce and fingerprint, with React Compiler off.
 "${BUILD_ENV[@]}" "$FB" build-native --app "$FIXTURE" --platform "$PLATFORM" --out "$RUN/bundle-off" \
     --fingerprint "$RV" --no-react-compiler --json > "$RUN/build-off.json" 2> "$RUN/build-off.err" \
     || fail_setup "ferrobase build-native --no-react-compiler failed: $(grep -E '^error' "$RUN/build-off.err" | head -5)"
 # Two lines: the result of the check of each build's React Compiler report (`ok <text>` or `FAIL <text>`), then the
-# bundle id of the build with the compiler off. With the compiler on, the compiler skips exactly three functions:
-# Violator of the lab page (it breaks a rule of React on purpose), Home (a dynamic import) and Q6 (a ref in render).
-# So the components of app/worklet.tsx and the other parents of the lab page are compiled.
+# bundle id of the build with the compiler off. With the compiler on, the compiler skips exactly five functions:
+# Violator of the lab page (it breaks a rule of React on purpose), Home (a dynamic import), Q6 (a ref in render),
+# and Depfix and LocationScreen (each uses a catch parameter: the build's catch rule, README "Known limits").
+# So the components of app/worklet.tsx, app/sqlite.tsx and the other parents of the lab page are compiled.
 COMPILER_FACTS=$(python3 -I - "$RUN/build.json" "$RUN/build-off.json" <<'PY'
 import json, sys
 on, off = (json.load(open(path)) for path in sys.argv[1:])
 report, off_report = on['reactCompiler'], off['reactCompiler']
 skipped = sorted((s['file'], s.get('name')) for s in report['skipped'])
-want = [('app/index.tsx', 'Home'), ('app/memo.tsx', 'Violator'), ('app/q6.tsx', 'Q6')]
+want = [('app/depfix.tsx', 'Depfix'), ('app/index.tsx', 'Home'), ('app/location.tsx', 'LocationScreen'),
+        ('app/memo.tsx', 'Violator'), ('app/q6.tsx', 'Q6')]
 if report['state'] == 'on' and report['compiledFiles'] > 0 and report['failedFiles'] == 0 and skipped == want:
     print(f"ok build-native: React Compiler on, {report['compiledFiles']} files, skipped {skipped}")
 else:
@@ -441,6 +453,14 @@ memo_steps() {
     fi
 }
 
+# Spike S4, part 1 (docs/plans/2026-12-07-sync-2c-offline.md, Task 4): op-sqlite stores rows that stay over a stop of
+# the app. The first step starts with no app data; the second stops the app and starts it with its data.
+sqlite_steps() {
+    step sqlite sqlite 1 -- 'line:^\[fixture\] sqlite rows=0 last=0 journal=wal$' 'line:^\[fixture\] sqlite added n=2$'
+    step sqlite-again sqlite-again 1 -- 'line:^\[fixture\] sqlite rows=1 last=2 journal=wal$' \
+        'line:^\[fixture\] sqlite added n=3$'
+}
+
 run_flow() {
     case "$1" in
         smoke) step smoke smoke 1 -- 'line:^\[fixture\] env FIXTURE_NOT_SET=undefined$' ;;
@@ -455,7 +475,8 @@ run_flow() {
         location) step "location-$PLATFORM" "location-$PLATFORM" 1 -- ;;
         deep-link) step deep-link deep-link 1 -- 'noline:^\[fixture-gesture\] err' ;;
         q6) q6_steps ;;
-        *) record FAIL "unknown flow '$1' (smoke native-views gesture styled assets depfix memo worklet location deep-link q6)" ;;
+        sqlite) sqlite_steps ;;
+        *) record FAIL "unknown flow '$1' (${ALL_FLOWS[*]})" ;;
     esac
 }
 
@@ -472,12 +493,14 @@ echo "== the whole log"
 for log in ${STEP_LOGS[@]+"${STEP_LOGS[@]}"}; do cat "$log" >> "$RUN/steps/all.log"; done
 check_lines all "$RUN/steps/all.log" "noline:$ERRORS" "count:$LAUNCHES:^\\[fixture\\] start " \
     "every:^\\[fixture\\] start ::$ANY_START_LINE"
-[ "$STEPS_RUN" -gt 0 ] && record ok "$STEPS_RUN steps ran" || record FAIL "no step ran"
+if [ "$STEPS_RUN" -gt 0 ]; then record ok "$STEPS_RUN steps ran"; else record FAIL "no step ran"; fi
 if [ "${FLOWS[*]}" = "${ALL_FLOWS[*]}" ]; then
     CHECKS=$(grep -c '^  \(ok\|FAIL\)' "$RESULT" || true)
-    [ "$STEPS_RUN" = "$EXPECTED_STEPS_ALL" ] && [ "$CHECKS" = "$EXPECTED_CHECKS_ALL" ] \
-        && record ok "a whole run: $STEPS_RUN steps and $CHECKS checks" \
-        || record FAIL "a whole run: $STEPS_RUN steps and $CHECKS checks, want $EXPECTED_STEPS_ALL steps and $EXPECTED_CHECKS_ALL checks"
+    if [ "$STEPS_RUN" = "$EXPECTED_STEPS_ALL" ] && [ "$CHECKS" = "$EXPECTED_CHECKS_ALL" ]; then
+        record ok "a whole run: $STEPS_RUN steps and $CHECKS checks"
+    else
+        record FAIL "a whole run: $STEPS_RUN steps and $CHECKS checks, want $EXPECTED_STEPS_ALL steps and $EXPECTED_CHECKS_ALL checks"
+    fi
 fi
 
 OK=$(grep -c '^  ok' "$RESULT" || true)

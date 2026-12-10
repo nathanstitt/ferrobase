@@ -190,3 +190,45 @@ Task 9, test `a page that comes back from the back/forward cache`: no engine res
 - A `goBack()` to a page that the cache restores has no `load` event, so `page.goBack()` with the default `waitUntil: 'load'` does not end. The tests use `waitUntil: 'commit'`, then wait for the `pageshow` console message of the entry (`pageshow <persisted> <document id>`), told apart from the message of the page before by the document id.
 - A helper that is an `async` function must not return the promise of a queued request itself: the `await` of the helper then waits for the grant. `waitBehind` returns it in an object.
 - A test that crashes a page waits for the page's `crash` event. In Chromium `chrome://crash`, in Firefox `about:crashcontent`; in WebKit the test ends the page's web process (Linux only).
+
+## Spike S4, part 1: `op-sqlite` in the native fixture (Task 4)
+
+Files: `e2e-native/fixture/app/sqlite.tsx` (the page), `e2e-native/maestro/sqlite.yaml` and `sqlite-again.yaml` (the flows), the flow `sqlite` of `e2e-native/run.sh` (the steps `sqlite` and `sqlite-again`).
+
+### The version: the one that One bundles
+
+**One 2.24.0 already has `@op-engineering/op-sqlite` 18.2.5** (an exact dependency of One, and an entry of `bundledNativePackages` in One's `react-native-config.cjs`). So each native app of One autolinks op-sqlite 18.2.5, also an app that does not import it. The fingerprint of the fixture had the line `native @op-engineering/op-sqlite 18.2.5 <hash>` before this task (`ferrobase fingerprint --json`). The plan's range `^15.2.5` (spec fact 12: the range of TanStack's React Native persistence package) gave a second copy, 15.2.14, at the root of `node_modules`: the app would import the JavaScript of 15.2.14, and the binary would have the native code of 18.2.5 (One's entry wins in the linking). So the fixture depends on `@op-engineering/op-sqlite` `18.2.5` (exact, the version of One). Then `node_modules` has one copy.
+
+| Id | Fact | Result | Evidence | Consequence |
+|---|---|---|---|---|
+| S4.v | The fingerprint does not change when the app adds the dependency on op-sqlite 18.2.5: iOS `02a9401111a4cc9d666a` and Android `125e60240ebabdb19c40` at the commit before (7c37b4f) and after. The native code is already in the binary. A binary that `build-binaries.sh` made before this task can run the page. | Proved | `ferrobase fingerprint --app e2e-native/fixture --platform <p>` on a copy of the fixture at 7c37b4f and on the fixture of this task (release binary of the same source) | No new binary is needed for this dependency. An app of Ferrobase on One must use the op-sqlite version of its One, else the JavaScript and the native code of op-sqlite differ. Task 8 and the README (Task 20) say so. |
+
+### S4.0: the call form (from the type file of op-sqlite 18.2.5)
+
+Source: `node_modules/@op-engineering/op-sqlite/lib/typescript/src/` (`package.json` `types`: `./lib/typescript/src/index.d.ts`, which exports `./functions` and the types of `./types`). The JavaScript is `src/functions.ts`. Task 8 writes `sqliteQueue(open)` from this row.
+
+| Name | Exact type | Notes from the source |
+|---|---|---|
+| `open` | `(params: OpenOptions) => DB`, with `interface OpenOptions { name: string; location?: string; encryptionKey?: string; failOnCreate?: boolean; readOnly?: boolean }` | Synchronous. Opens or makes the file `name` in the default directory of the platform (`location` is a directory prefix; `':memory:'` gives a memory database). The first import of the package installs the JSI module and throws when the native module is not there ("Base module not found"). |
+| `Scalar` | `string \| number \| boolean \| null \| ArrayBuffer \| ArrayBufferView` | The type of a bound parameter and of a column value. |
+| `DB.execute` | `(query: string, params?: Scalar[]) => Promise<QueryResult>` | Parameters bind to `?`. It does not wait for a transaction of `db.transaction` that runs (only transactions wait for each other): a statement outside the transaction can run inside it. |
+| `QueryResult` | `{ insertId?: number; rowsAffected: number; res?: any[]; rows: Array<Record<string, Scalar>>; rawRows?: Scalar[][]; columnNames?: string[]; metadata?: ColumnMetadata[] }` | `rows` is always set (the wrapper builds it from `rawRows`). `insertId` is optional in the type: the adapter checks it. A `PRAGMA journal_mode = WAL` gives `rows[0].journal_mode`. |
+| `DB.transaction` | `(fn: (tx: Transaction) => Promise<void>) => Promise<void>`, with `type Transaction = { execute: (query: string, params?: Scalar[]) => Promise<QueryResult>; commit: () => QueryResult; rollback: () => QueryResult }` | `BEGIN TRANSACTION`, then `fn`, then `COMMIT` when `fn` resolves and did not call `commit` or `rollback`; `ROLLBACK` and a reject with the error of `fn` when `fn` throws. The transactions of one `DB` run one after the other (a queue in JavaScript). `commit` and `rollback` are synchronous in 18 (in 15, `commit` gave a promise). |
+| `DB.close` | `() => void` | Also `closeAsync: () => Promise<void>` (it calls `close`). |
+| `DB.delete` | `() => void` | Closes and deletes the file of this `DB`. In 15 it had a parameter `location?: string`; in 18 it has none. To delete the file of another scope, the adapter opens it and calls `delete()`. |
+
+### S4.1: rows stay over a stop of the app (device)
+
+The page opens `ferrobase-probe.sqlite`, sets `journal_mode = WAL` and `synchronous = FULL`, makes the table `entries (n INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL)`, and logs `sqlite rows=<count> last=<n> journal=<mode>`. A tap inserts a row and deletes the rows before it in one `db.transaction`, and logs `sqlite added n=<insertId>`. The step `sqlite` starts with no app data (`clearState`) and taps two times; the step `sqlite-again` stops the app's process (`stopApp`), starts it with its data, and taps one time.
+
+| Id | Fact | Result | Evidence | Consequence |
+|---|---|---|---|---|
+| S4.1 (fact 19, part 1) | op-sqlite 18.2.5 opens a file in the release binary of the fixture (React Native 0.88, the bundle of `ferrobase build-native`), takes WAL, keeps the rows of a committed transaction over a stop of the app's process, and AUTOINCREMENT does not give a number again (`rows=1 last=2`, then `n=3`). | Not run: needs a device | The command below | If false: the spec's fallback for S4 (an AsyncStorage adapter), in a plan change that the owner approves. |
+
+The command (macOS; for Android put `ANDROID_HOME=<Android SDK>` in front of both scripts and use `android`):
+
+```bash
+cd /Users/nas/code/ferrobase-2c && (cd e2e-native/fixture && pnpm install --frozen-lockfile) && e2e-native/build-binaries.sh ios && JAVA_HOME=<JDK 17> e2e-native/run.sh ios sqlite
+```
+
+The fact is proved when the last line is `ios: 16 checks ok, 0 failed` and `e2e-native/out/run-ios/result.txt` shows the steps `sqlite` and `sqlite-again` with each check ok (8 checks before the device, 7 for each step, 3 of the whole log, 1 that steps ran).
