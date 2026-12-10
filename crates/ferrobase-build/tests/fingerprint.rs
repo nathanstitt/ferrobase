@@ -253,12 +253,25 @@ fn build_directories_are_not_inputs() {
         "android/src/A.kt.vxrn.original",
         "ios/build/out.txt",
         "cpp/build/a.o",
-        "nitrogen/generated/build/x",
+        "build/x.o",
+        "ReactAndroid/build/x.o",
+        "apple/build/x.o",
+        "android/src/main/node_modules/x/index.js",
     ] {
         write(&app.join("node_modules/pkg-a"), name, "build output\n");
     }
     let after = both(&app);
     assert_eq!(after, before);
+    // A source directory named `build` below that level is no build output (React Native's
+    // `ReactAndroid/src/main/java/com/facebook/react/common/build/`): a hand edit in it is an input.
+    for (file, ios, android) in [
+        ("ReactAndroid/src/main/java/com/facebook/react/common/build/ReactBuildConfig.kt", false, true),
+        ("android/src/main/java/com/x/build/Util.kt", false, true),
+        ("nitrogen/generated/build/x.hpp", true, true),
+        ("cpp/core/build/x.cpp", true, true),
+    ] {
+        assert_eq!(hand_edit(&app, file), (ios, android), "{file}: (iOS changes, Android changes)");
+    }
     // A file in a hashed directory that is not build output is an input.
     write(&app.join("node_modules/pkg-a"), "nitrogen/generated/Spec.kt", "// spec\n");
     let (ios, android) = both(&app);
@@ -819,6 +832,59 @@ fn a_hand_edit_in_each_native_directory_changes_its_platforms() {
     ] {
         assert_eq!(hand_edit(&app, file), (ios, android), "{file}: (iOS changes, Android changes)");
     }
+}
+
+/// Writes pkg-a's `package.json` with this `codegenConfig` (`None`: without one).
+fn set_codegen(app: &Path, config: Option<serde_json::Value>) {
+    let mut json = serde_json::json!({ "name": "pkg-a", "version": "1.0.0" });
+    if let Some(config) = config {
+        json["codegenConfig"] = config;
+    }
+    write(&app.join("node_modules/pkg-a"), "package.json", &serde_json::to_string(&json).unwrap());
+}
+
+/// React Native's codegen writes native code (iOS and Android) from the specs below `codegenConfig.jsSrcsDir`:
+/// a hand edit of a spec changes both values; a file outside that directory does not.
+#[test]
+fn the_codegen_specs_of_a_package_are_inputs_of_both_platforms() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    write(&app.join("node_modules/pkg-a"), "src/specs/NativeA.ts", "export interface Spec {}\n");
+    let without = both(&app);
+    set_codegen(&app, Some(serde_json::json!({ "name": "ASpec", "type": "modules", "jsSrcsDir": "./src/specs" })));
+    let with = both(&app);
+    assert_ne!(with.0.value, without.0.value);
+    assert_ne!(with.1.value, without.1.value);
+    let a = with.0.packages.iter().find(|p| p.name == "pkg-a").unwrap();
+    // The podspec, ios/A.m, cpp/a.cpp, and the spec.
+    assert_eq!(a.native_files, 4, "{:?}", with.0.packages);
+    for (file, ios, android) in
+        [("src/specs/NativeA.ts", true, true), ("src/specs/sub/NativeB.ts", true, true), ("src/other.ts", false, false)]
+    {
+        assert_eq!(hand_edit(&app, file), (ios, android), "{file}: (iOS changes, Android changes)");
+    }
+}
+
+#[test]
+fn a_codegen_directory_that_is_not_in_the_package_is_an_error() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    write(&app.join("node_modules/pkg-a"), "src/specs/NativeA.ts", "export interface Spec {}\n");
+    for (dir, wanted) in [
+        ("src/missing", "src/missing, which does not exist"),
+        // The case of each name must match the disk (macOS would open it).
+        ("src/Specs", "src/Specs, which does not exist"),
+        ("../outside", "is not a path in the package"),
+        ("/abs", "is not a path in the package"),
+        ("", "is not a path in the package"),
+    ] {
+        set_codegen(&app, Some(serde_json::json!({ "jsSrcsDir": dir })));
+        let error = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap_err();
+        assert!(error.to_string().contains(wanted), "{dir:?}: {error}");
+    }
+    set_codegen(&app, Some(serde_json::json!({ "jsSrcsDir": 7 })));
+    let error = fingerprint(&app, Platform::Android, BYTECODE_VERSION).unwrap_err();
+    assert!(error.to_string().contains("codegenConfig.jsSrcsDir"), "{error}");
 }
 
 /// Build files at any depth of a package: CocoaPods loads `scripts/*.rb` (`require_relative` in the podspecs of
