@@ -1145,9 +1145,10 @@ export class Filing {
         set.sub = null
         if (error.code === 'closed') {
             // The app closed the connection: a load that waits ends with no rows and no error (a rejected load fails
-            // its live queries, and TanStack DB logs each one), and the collection's health does not change. The set
-            // keeps the code, so that a load after the close fails at once and does not wait for ever.
-            set.failure = error
+            // its live queries, and TanStack DB logs each one), and the collection's health does not change. A load
+            // after the close fails at once with `offline`, as every other call of a closed connection does, and does
+            // not wait for ever; `closed` is only for the loads that waited at the close.
+            set.failure = new FerrobaseError('offline', 'The connection is closed')
             for (const waiter of [...set.waiters]) {
                 waiter.resolve(Promise.resolve())
             }

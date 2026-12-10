@@ -1252,6 +1252,22 @@ describe('expand on a fake socket', () => {
             expect(s.authors.size).toBe(0)
             load.release()
         })
+
+        // `closed` is for a load that waited at the close; a call after the close gets `offline`, as every other call
+        // of a closed connection does (the review of Tasks 17 and 18).
+        it('a key-set load after close() fails at once with offline, not closed', async () => {
+            const s = setup()
+            s.authors.startSyncImmediate()
+            const first = registryOf(s.connection).filing.load({ address: AUTHORS, field: 'id', paths: [] }, [testId('a1')])
+            await tick()
+            s.connection.close()
+            await first.ready
+            // The first load still holds the set: the later load reads the set's code.
+            const later = registryOf(s.connection).filing.load({ address: AUTHORS, field: 'id', paths: [] }, [testId('a2')])
+            await expect(later.ready).rejects.toMatchObject({ code: 'offline' })
+            later.release()
+            first.release()
+        })
     })
 
     describe('the end of a recovery (fix round 3)', () => {
