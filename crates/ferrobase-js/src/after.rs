@@ -276,8 +276,32 @@ pub(crate) async fn dispatch(shared: Arc<Shared>) {
             continue;
         };
         shared.changes.bump();
-        tokio::spawn(run_one(shared.clone(), place, run));
+        // The guard is made here and moved into the task: a task that is dropped before its first poll (the drop of
+        // this runtime) still counts the end of its run and logs it as lost.
+        let running = Running::of(&shared, &run);
+        tokio::spawn(run_one(place, run, running));
     }
+}
+
+/// What `dispatch` does for one run, for a test: a run of the label collection `label` (no hook runs) is put in the
+/// backlog and taken, a place is taken, the future of the task is made, and then dropped before its first poll (as the
+/// drop of the runtime of the dispatcher drops a task that never ran). `false` when the pool ended.
+#[cfg(feature = "test-support")]
+pub(crate) async fn drop_a_run_unpolled_for_tests(shared: &Arc<Shared>, label: CollectionName) -> bool {
+    let origin = Origin { request_id: "unpolled".to_string(), caller: None, depth: 1, chain: Vec::new() };
+    let run =
+        AfterRun { index: 0, collection: label, operation: Operation::Create, record: Row::new(), old: None, seq: 0, user: None, origin };
+    {
+        let mut state = shared.after.state();
+        state.queue.push_back(run);
+        shared.after.publish(&state);
+    }
+    let Some(place) = shared::place(shared, Class::After).await else { return false };
+    let Some(run) = shared.after.take() else { return false };
+    let running = Running::of(shared, &run);
+    let task = run_one(place, run, running);
+    drop(task);
+    true
 }
 
 /// Counts a running run until its drop. A run whose future is dropped before its end (the drop of the pool) is lost.
@@ -287,6 +311,13 @@ struct Running {
     operation: Operation,
     seq: u64,
     ended: bool,
+}
+
+impl Running {
+    /// The guard of `run`, which `take` counted as running.
+    fn of(shared: &Arc<Shared>, run: &AfterRun) -> Running {
+        Running { shared: shared.clone(), collection: run.collection.clone(), operation: run.operation, seq: run.seq, ended: false }
+    }
 }
 
 impl Drop for Running {
@@ -300,10 +331,9 @@ impl Drop for Running {
     }
 }
 
-/// Runs one `after` hook on its place and logs its end.
-async fn run_one(shared: Arc<Shared>, place: Place, run: AfterRun) {
-    let mut running =
-        Running { shared: shared.clone(), collection: run.collection.clone(), operation: run.operation, seq: run.seq, ended: false };
+/// Runs one `after` hook on its place and logs its end. `running` is the guard of the run, made before the task.
+async fn run_one(place: Place, run: AfterRun, mut running: Running) {
+    let shared = running.shared.clone();
     let result = match input_text(&run) {
         Ok(input) => {
             let call = TopCall {

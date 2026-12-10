@@ -521,6 +521,14 @@ impl Pool {
         self.shared.threads.set_hold_requeue(on);
     }
 
+    /// What the dispatcher of the `after` runs does for one run, and then the drop of the task before its first poll: the
+    /// run of the label collection `label` must be lost with its event and leave the counts (Task 1 review, item 2).
+    /// `false` when the pool ended.
+    #[cfg(feature = "test-support")]
+    pub async fn drop_an_after_run_unpolled_for_tests(&self, label: ferrobase_data::CollectionName) -> bool {
+        after::drop_a_run_unpolled_for_tests(&self.shared, label).await
+    }
+
     /// Sets or clears a hold of the attempts of the shared calls before they handle the end of their thread (the events
     /// of the call closed): a step of a test that forces the order of a thread end and the restart of its slot.
     #[cfg(feature = "test-support")]

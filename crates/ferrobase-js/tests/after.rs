@@ -433,6 +433,21 @@ hooks.after('notes/authors', 'create', async ({{ user }}) => {{
     assert!(titles.contains(&text("nested:null")), "{titles:?}");
 }
 
+/// Task 1 review, item 2 (spec 7.5): a run whose task is dropped before its first poll is lost with its event, and the
+/// counts and `settled()` see its end. The test hook does what the dispatcher does and drops the task unpolled (a test
+/// cannot force the drop of the dispatcher's runtime at that moment). Mutation: the guard of a run made inside its task
+/// (the old place) → no event, `after_running` stays 1, and `settle` fails at its hang guard.
+#[tokio::test]
+async fn a_run_whose_task_never_ran_is_lost_with_its_event() {
+    let server = server(SCHEMA, BUNDLE);
+    assert!(server.pool.drop_an_after_run_unpolled_for_tests(comments()).await, "the pool ended");
+    let lost = server.events("after_hook_lost");
+    assert_eq!(lost.len(), 1, "{lost:?}");
+    assert_eq!((field(&lost[0], "collection"), field(&lost[0], "reason")), ("notes/comments".to_string(), "stopped".to_string()));
+    assert_eq!(server.pool.counts().after_running, 0);
+    settle(&server.pool).await;
+}
+
 /// Races, item 6: the chain of `after_hook_depth` is exact also when a request branches at one depth. One commit has a
 /// note and an author; the `after` hook of each writes a note, so two chains of one request run at depth 1, and each goes
 /// on through notes to the depth limit (2). Each commit at the limit logs the chain of its own branch. Mutation: the
