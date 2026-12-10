@@ -128,35 +128,90 @@ export function refuseShown(transaction: Transaction): void {
     end(transaction)
 }
 
+/** A stored mutation (with its address) and the collection that shows it. */
+export interface PlacedMutation {
+    stored: StoredMutation
+    collection: MutationCollection
+}
+
+/** An overlay of the queue that lives, with what moves it to a new collection: its mutations, place and end. */
+export interface TrackedOverlay {
+    overlay: Transaction
+    placed: PlacedMutation[]
+    readonly place: OverlayPlace
+}
+
+// The overlays of each connection that live (live writes and restored writes): a new registration of an address moves
+// them (`moveShown`).
+const trackedOf = new WeakMap<QueueLink, Set<TrackedOverlay>>()
+
+/**
+ * `showQueued` of stored mutations, ended as `settled` settles (a resolve drops it, a reject refuses it), and tracked until then, so that a collection that
+ * registers again (a module hot reload) gets the overlay (`moveShown`). The result's `overlay` is the current one.
+ */
+export function showTracked(link: QueueLink, placed: PlacedMutation[], place: OverlayPlace, settled: Promise<void>): TrackedOverlay {
+    const tracked: TrackedOverlay = { overlay: showQueued(link, shownOf(placed), place), placed, place }
+    const set = trackedOf.get(link) ?? new Set<TrackedOverlay>()
+    trackedOf.set(link, set)
+    set.add(tracked)
+    settled.then(
+        () => {
+            set.delete(tracked)
+            dropShown(tracked.overlay)
+        },
+        () => {
+            set.delete(tracked)
+            refuseShown(tracked.overlay)
+        }
+    )
+    return tracked
+}
+
+function shownOf(placed: readonly PlacedMutation[]): ShownMutation[] {
+    return placed.map(({ stored, collection }) => ({
+        type: stored.type,
+        key: stored.key,
+        modified: stored.modified,
+        original: stored.original,
+        changes: stored.changes,
+        collection,
+    }))
+}
+
+/**
+ * A new collection of `address` (a module hot reload made it again): each live overlay with a mutation of that address
+ * on another collection leaves its collections (a secondary rollback, which touches nothing else) and shows again, at
+ * the same place, with the new collection for that address.
+ */
+export function moveShown(link: QueueLink, address: string, collection: MutationCollection): void {
+    for (const tracked of trackedOf.get(link) ?? []) {
+        if (!tracked.placed.some((each) => each.stored.collection === address && each.collection !== collection)) continue
+        refuseShown(tracked.overlay)
+        tracked.placed = tracked.placed.map((each) => (each.stored.collection === address ? { ...each, collection } : each))
+        tracked.overlay = showQueued(link, shownOf(tracked.placed), tracked.place)
+    }
+}
+
 /**
  * Shows each restored write of the connection on the registered collections, now and when a collection registers later
  * (spec section 9, "Start", step 3). One overlay for each write and collection, at the place `order` of the write's
  * number; it ends as the write's `settled` does. A write with no mutation shows nothing. When an address registers again
- * (a module hot reload made its collection again), the overlays of that address leave the old collection and show on
- * the new one.
+ * (a module hot reload made its collection again), the overlays of that address (also those of live writes) leave the
+ * old collection and show on the new one.
  */
 export function createRestorer(link: QueueLink, target: (address: string) => MutationCollection | undefined): { registered(address: string): void; stop(): void } {
     // The writes seen: a write is in `list()` and comes from `subscribe` when it was announced after the restorer started.
     const seen = new WeakSet<RestoredWrite>()
     // The mutations of each address with no registered collection yet, with their write.
     const waiting = new Map<string, Map<RestoredWrite, StoredMutation[]>>()
-    // The overlays that live, by address: their write, mutations and collection, so that a new registration moves them.
-    const shown = new Map<string, Map<RestoredWrite, { mutations: StoredMutation[]; overlay: Transaction; collection: MutationCollection }>>()
 
-    function show(write: RestoredWrite, address: string, mutations: StoredMutation[], collection: MutationCollection) {
-        const overlay = showQueued(
+    function show(write: RestoredWrite, mutations: StoredMutation[], collection: MutationCollection) {
+        showTracked(
             link,
-            mutations.map((mutation) => ({ ...mutation, collection })),
-            { order: write.n }
+            mutations.map((stored) => ({ stored, collection })),
+            { order: write.n },
+            write.settled
         )
-        endWith(overlay, write.settled)
-        const live = shown.get(address) ?? new Map()
-        live.set(write, { mutations, overlay, collection })
-        shown.set(address, live)
-        const forget = () => {
-            if (live.get(write)?.overlay === overlay) live.delete(write)
-        }
-        write.settled.then(forget, forget)
     }
 
     function restore(write: RestoredWrite) {
@@ -171,7 +226,7 @@ export function createRestorer(link: QueueLink, target: (address: string) => Mut
         for (const [address, mutations] of byAddress) {
             const collection = target(address)
             if (collection !== undefined) {
-                show(write, address, mutations, collection)
+                show(write, mutations, collection)
                 continue
             }
             const writes = waiting.get(address) ?? new Map<RestoredWrite, StoredMutation[]>()
@@ -194,31 +249,17 @@ export function createRestorer(link: QueueLink, target: (address: string) => Mut
             if (collection === undefined) {
                 return
             }
-            // A new collection of an address that showed overlays: each leaves the old collection (a secondary rollback,
-            // which touches nothing else) and shows on the new one.
-            for (const [write, live] of [...(shown.get(address) ?? new Map())]) {
-                if (live.collection === collection) continue
-                refuseShown(live.overlay)
-                show(write, address, live.mutations, collection)
-            }
+            moveShown(link, address, collection)
             const writes = waiting.get(address)
             if (writes === undefined) {
                 return
             }
             waiting.delete(address)
-            for (const [write, mutations] of writes) show(write, address, mutations, collection)
+            for (const [write, mutations] of writes) show(write, mutations, collection)
         },
         stop() {
             unsubscribe()
             waiting.clear()
         },
     }
-}
-
-/** Ends the overlay as `answered` settles: a resolve drops it, a reject refuses it. */
-export function endWith(transaction: Transaction, answered: Promise<void>): void {
-    answered.then(
-        () => dropShown(transaction),
-        () => refuseShown(transaction)
-    )
 }

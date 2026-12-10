@@ -71,6 +71,8 @@ export class FrameGate {
     transform: ((frame: Record<string, unknown>, socket: number) => Record<string, unknown> | Record<string, unknown>[] | null) | null = null
     /** The frames that reached the client, in order, after `transform`. */
     readonly delivered: HeldFrame[] = []
+    // The highest commit number in a frame of the server through this gate (a guard of `inject`).
+    private highestSeq = 0
     /** The frames that the client sent, in order, with the index of their socket. */
     readonly sent: HeldFrame[] = []
     /** The frames of `sent` and of `delivered` in one list, in the order in which they went. */
@@ -398,12 +400,24 @@ export class FrameGate {
     /**
      * Gives the client of the current socket a frame that the server never sent (for example the answer of a write that
      * waits on the uplink, which the server never got). It goes as a frame of the server does: at once through `pass`
-     * when no frame of that socket waits, else behind the frames that wait. Fails with no open socket.
+     * when no frame of that socket waits, else behind the frames that wait. Fails with no open socket. It refuses a
+     * `writeResult` that the server could not send: one for an id that is not the first write that waits on the uplink
+     * (the server answers in order, and it never got that write), or one with a `seq` above every number that the server
+     * gave through this gate (a commit that it never made).
      */
     inject(frame: Record<string, unknown>): void {
         const socket = this.sockets.at(-1)
         if (socket === undefined || socket.dropped || socket.serverClosed) {
             throw new Error('the gate has no open socket to give a frame to')
+        }
+        if (frame.t === 'writeResult') {
+            const first = socket.uplink.map(parse).find((each) => each.t === 'write')
+            if (first === undefined || first.id !== frame.id) {
+                throw new Error(`inject: ${String(frame.id)} is not the first write that waits on the uplink`)
+            }
+            if (typeof frame.seq === 'number' && frame.seq > this.highestSeq) {
+                throw new Error(`inject: the server never committed seq ${frame.seq} (its highest is ${this.highestSeq})`)
+            }
         }
         const held: HeldFrame = { socket: socket.index, frame }
         if (!this.waits(socket) && this.options.pass?.(held.frame, held.socket)) {
@@ -416,6 +430,9 @@ export class FrameGate {
     /** Called by a socket for each frame of the server. */
     arrive(socket: GatedSocket, data: unknown): void {
         const frame = parse(data)
+        if (typeof frame.seq === 'number') {
+            this.highestSeq = Math.max(this.highestSeq, frame.seq)
+        }
         // The answer of a barrier of `drain`: a snapshot (`sub`) or an error (`id`).
         const drainId = frame.t === 'error' ? frame.id : frame.sub
         const drain = typeof drainId === 'string' ? this.drains.get(drainId) : undefined

@@ -134,10 +134,13 @@ function watchAbove(failing: QueueStorage) {
     const state = { calls: 0, inFlight: 0 }
     const attempts: string[] = []
     const settled: boolean[] = []
+    // The name of each call, in order.
+    const names: string[] = []
     const callWaiters: { count: number; resolve: () => void }[] = []
     const addWaiters: { index: number; resolve: () => void }[] = []
-    function called(): void {
+    function called(name: string): void {
         state.calls += 1
+        names.push(name)
         for (const waiter of [...callWaiters]) {
             if (state.calls >= waiter.count) {
                 callWaiters.splice(callWaiters.indexOf(waiter), 1)
@@ -145,20 +148,20 @@ function watchAbove(failing: QueueStorage) {
             }
         }
     }
-    function counted<A extends unknown[], R>(call: (...args: A) => R): (...args: A) => R {
+    function counted<A extends unknown[], R>(name: string, call: (...args: A) => R): (...args: A) => R {
         return (...args) => {
-            called()
+            called(name)
             return call(...args)
         }
     }
     const storage: QueueStorage = {
         async open(scope, owner) {
-            called()
+            called('open')
             const store = await failing.open(scope, owner)
             return wrapStore(store, {
-                load: counted(() => store.load()),
+                load: counted('load', () => store.load()),
                 add: (entry: NewEntry) => {
-                    called()
+                    called('add')
                     const index = attempts.length
                     attempts.push(entry.ops)
                     settled.push(false)
@@ -177,13 +180,13 @@ function watchAbove(failing: QueueStorage) {
                     adding.then(done, done)
                     return adding
                 },
-                markSent: counted((ns: number[], sentUnder: number) => store.markSent(ns, sentUnder)),
-                markHeld: counted((n: number, heldFor: string | null) => store.markHeld(n, heldFor)),
-                clearOlder: counted((n: number, adopted: (entries: StoredEntry[]) => void) => store.clearOlder(n, adopted)),
-                settle: counted((n: number, refused: Parameters<QueueStore['settle']>[1]) => store.settle(n, refused)),
-                dismiss: counted((key: string) => store.dismiss(key)),
-                setLimits: counted((limits: Parameters<QueueStore['setLimits']>[0]) => store.setLimits(limits)),
-                destroy: counted(() => store.destroy()),
+                markSent: counted('markSent', (ns: number[], sentUnder: number) => store.markSent(ns, sentUnder)),
+                markHeld: counted('markHeld', (n: number, heldFor: string | null) => store.markHeld(n, heldFor)),
+                clearOlder: counted('clearOlder', (n: number, adopted: (entries: StoredEntry[]) => void) => store.clearOlder(n, adopted)),
+                settle: counted('settle', (n: number, refused: Parameters<QueueStore['settle']>[1]) => store.settle(n, refused)),
+                dismiss: counted('dismiss', (key: string) => store.dismiss(key)),
+                setLimits: counted('setLimits', (limits: Parameters<QueueStore['setLimits']>[0]) => store.setLimits(limits)),
+                destroy: counted('destroy', () => store.destroy()),
             })
         },
         close: () => failing.close(),
@@ -192,6 +195,7 @@ function watchAbove(failing: QueueStorage) {
         storage,
         state,
         attempts,
+        names,
         untilCalls(count: number): Promise<void> {
             if (state.calls >= count) return Promise.resolve()
             return new Promise((resolve) => callWaiters.push({ count, resolve }))
@@ -210,7 +214,7 @@ interface NotesLike {
     delete(id: string): Settling
     get(id: string): { title?: unknown; $hasPendingWrites?: boolean } | undefined
     has(id: string): boolean
-    readonly base: { has(id: string): boolean }
+    readonly base: { has(id: string): boolean; get(id: string): { title?: unknown } | undefined }
     readonly _state: { pendingSyncedTransactions: readonly { committed: boolean }[] }
     subscribeChanges(callback: () => void, options: { includeInitialState: boolean }): { unsubscribe(): void }
 }
@@ -315,6 +319,15 @@ function waitOps(mutations: readonly { type: string; key: unknown; modified: obj
 
 const sorted = (list: readonly string[]) => [...list].sort()
 
+/** The name of the first storage call of `incarnation` from call `from` on whose name is in `names`. Waits for calls only. */
+async function nextCallOf(incarnation: Incarnation, from: number, names: readonly string[]): Promise<string> {
+    for (let index = from; ; index += 1) {
+        await incarnation.watch.untilCalls(index + 1)
+        const name = incarnation.watch.names[index] ?? ''
+        if (names.includes(name)) return name
+    }
+}
+
 interface Counts {
     refusals: number
     lostAnswers: number
@@ -325,9 +338,11 @@ interface Counts {
     overtakenByClose: number
     overtakenByRestart: number
     agedReadies: number
+    // Transient steps whose client died while the mark waited, after a socket close (`atMark`).
+    diedAtMark: number
 }
 
-const noCounts = (): Counts => ({ refusals: 0, lostAnswers: 0, clientRestarts: 0, newIdRestarts: 0, checksWithEntries: 0, overtakenByClose: 0, overtakenByRestart: 0, agedReadies: 0 })
+const noCounts = (): Counts => ({ refusals: 0, lostAnswers: 0, clientRestarts: 0, newIdRestarts: 0, checksWithEntries: 0, overtakenByClose: 0, overtakenByRestart: 0, agedReadies: 0, diedAtMark: 0 })
 
 const totals: Counts = noCounts()
 
@@ -370,6 +385,8 @@ describe('the property of the offline queue against the real server', () => {
 
     async function run(seed: number, options: RunOptions = {}): Promise<Counts> {
         const pick = random(seed)
+        // A second stream, for a choice that a later change added (the choices of `pick` stay those of the seed).
+        const side = random(seed ^ 0x5bd1e995)
         const design = options.design ?? 'queue'
         const counts = noCounts()
         const steps: string[] = []
@@ -485,13 +502,16 @@ describe('the property of the offline queue against the real server', () => {
 
         /** One write through the collection, or null when the collection refuses the call (a key it does not hold). */
         // With `titled`: an insert or an update of the client's own pool, so that its ops text is unique (it has a new title).
-        function write(client: Client, titled = false): { settling: Settling; index: number } | null {
+        // With `own`: the same, but it draws the numbers of a write with no `titled` (so the later choices of the seed stay),
+        // at the id `own.id` when it is given.
+        function write(client: Client, titled = false, own?: { id?: string }): { settling: Settling; index: number; id: string } | null {
             const incarnation = client.current
-            const foreign = !titled && pick() < 1 / 6
+            const foreign = !titled && pick() < 1 / 6 && own === undefined
             const pool = foreign ? other(client).pool : client.pool
-            const id = pool[Math.floor(pick() * POOL)] ?? pool[0] ?? ''
+            const drawn = pool[Math.floor(pick() * POOL)] ?? pool[0] ?? ''
+            const id = own?.id ?? drawn
             const title = `t${seed}-${titles++}`
-            const remove = !titled && pick() < 0.35
+            const remove = !titled && pick() < 0.35 && own === undefined
             const has = incarnation.notes.has(id)
             if (!has && foreign) {
                 steps.push(`${client.user}: no write (a row of ${other(client).user} that the collection does not hold)`)
@@ -512,7 +532,7 @@ describe('the property of the offline queue against the real server', () => {
             }
             const index = incarnation.made
             incarnation.made += 1
-            return { settling, index }
+            return { settling, index, id }
         }
 
         // Waits until a write is stored: its transaction settles then (spec decision 28); in the first design it persists
@@ -535,11 +555,18 @@ describe('the property of the offline queue against the real server', () => {
          * and gives the client a `storage` answer for the first (`inject`). The held-back write must end as overtaken
          * (`heldFor`); the later write goes out again. A third write made behind the held-back one is not marked, so an
          * aged `ready` (seeded) does not refuse it, while it refuses the later write, which went on the wire.
+         *
+         * The first storage step after the answer must be the mark of the held-back write (a defect that stores no mark fails
+         * an assertion, not a time-out). In one step of four (`atMark`) the mark waits, the socket closes, and the client dies
+         * while the mark still waits: the later write updates the row of the first, and the next socket must not carry it
+         * before the mark is stored (if it did, the server would apply it before the first, which the restart sends again).
          */
         async function transientStep(client: Client): Promise<void> {
             // Drawn first, always: the count of picks of a step must not depend on the state (see `replay` in the header).
             const aged = pick() < 0.5
             const dies = pick() >= 0.5
+            // From a second stream, so that the numbers of the first stay those of the seed.
+            const atMark = side() < 0.25
             if (!client.passing) {
                 steps.push(`${client.user}: no transient step (the gate holds)`)
                 return
@@ -550,8 +577,8 @@ describe('the property of the offline queue against the real server', () => {
             client.lose = false
             const from = incarnation.gate.sent.length
             const first = write(client, true)
-            const second = write(client)
             if (first === null) throw new Error('a titled write is always made')
+            const second = atMark ? write(client, false, { id: first.id }) : write(client)
             const count = second === null ? 1 : 2
             for (const each of [first, second]) {
                 if (each !== null) await stored(client, each, ' (transient)')
@@ -565,7 +592,10 @@ describe('the property of the offline queue against the real server', () => {
             const held = frames[0]
             if (held === undefined) throw new Error('no write frame')
             const marksBefore = incarnation.faults.log.filter((name) => name === 'markHeld').length
-            incarnation.gate.inject({ t: 'writeResult', id: held.frame.id, ok: false, error: { code: 'storage', message: 'given by the test: the server did not run the batch' } })
+            const callsBefore = incarnation.watch.state.calls
+            if (atMark && second !== null) incarnation.faults.held.add('markHeld')
+            const answer = { t: 'writeResult', id: held.frame.id, ok: false, error: { code: 'storage', message: 'given by the test: the server did not run the batch' } }
+            incarnation.gate.inject(answer)
             if (second === null) {
                 // No later write on the wire: the held-back write goes out again on the next socket (the uplink is lost).
                 steps.push(`${client.user}: transient answer with no later write; cut`)
@@ -573,8 +603,35 @@ describe('the property of the offline queue against the real server', () => {
                 incarnation.gate.drop()
                 return
             }
-            const third = write(client)
-            if (third !== null) await stored(client, third, ' behind a held-back one')
+            // The client handled the answer before the third write is made: its mark is the first storage step in the queue.
+            expect(incarnation.gate.delivered.at(-1)?.frame, `the transient answer reached ${client.user} at once`).toEqual(answer)
+            // When the step dies, the third write is one of the client's own rows, so that its add is always a later storage step.
+            const third = dies || atMark ? write(client, false, {}) : write(client)
+            if (dies || atMark) {
+                const markOrAdd = await at(`the mark or the third add of ${client.user}`, nextCallOf(incarnation, callsBefore, ['markHeld', 'add']))
+                expect(markOrAdd, `the first storage step of ${client.user} after a transient answer with a later write on the wire is the mark of the held-back write`).toBe('markHeld')
+            } else if (third !== null) {
+                await stored(client, third, ' behind a held-back one')
+            }
+            if (atMark) {
+                steps.push(`${client.user}: transient answer, a later write of the same row on the wire; cut while the mark waits, and the client dies`)
+                incarnation.gateOptions.holdWrites = false
+                const sentBefore = incarnation.gate.sent.length
+                incarnation.gate.drop()
+                // The `ready` of the next socket sends the subscriptions, and in the same call, the writes that can go.
+                await at(`the sub of ${client.user} on the next socket`, incarnation.gate.nextSent((frame) => frame.t === 'sub', sentBefore))
+                // The server handled every frame of the client on that socket (a later write that went out is applied).
+                await at(`the barrier of ${client.user}`, incarnation.gate.drain('notes/notes', { title: { _eq: '-barrier-' } }))
+                incarnation.faults.kill()
+                incarnation.dead = true
+                incarnation.connection.close()
+                client.passing = true
+                client.lostSeq = null
+                client.current = incarnate(client)
+                counts.diedAtMark += 1
+                counts.clientRestarts += 1
+                return
+            }
             const firstText = incarnation.watch.attempts[first.index] ?? ''
             const secondText = incarnation.watch.attempts[second.index] ?? ''
             client.forced.push(firstText)
@@ -609,13 +666,11 @@ describe('the property of the offline queue against the real server', () => {
             incarnation.faults.stopAt(k, mode)
             steps.push(`${client.user}: restart at storage step ${k} (${mode})`)
             const made = write(client)
-            // The stop fires, or the write's add ended first (the steps after it, in memory, are microtasks: they run in the
-            // turns below); with no stop then, the process dies at once (`kill`).
+            // The stop fires, or the write's add ended first: then the process dies at once (`kill`), right after the add.
             await at(
                 `the stop of ${client.user}`,
                 Promise.race([made === null ? Promise.resolve() : incarnation.watch.untilAddSettled(made.index), incarnation.watch.untilCalls(base + k)])
             )
-            for (let turn = 0; turn < 20; turn += 1) await Promise.resolve()
             if (incarnation.watch.state.calls < base + k) {
                 steps.push(`${client.user}: the step count ended: kill`)
                 incarnation.faults.kill()
@@ -732,12 +787,14 @@ describe('the property of the offline queue against the real server', () => {
                 expect(sorted([...okText.values()]), `check 2: the keys with an ok of ${client.user} are its accepted entries, each one time`).toEqual(sorted(model.accepted))
                 // 3. The client's collection equals the new client's read, with no optimistic state.
                 const notes = client.current.notes
-                const shows = () => allIds.every((id) => (notes.get(id)?.title ?? null) === (serverRows.get(id) ?? null))
-                // The stream may still bring the last changes of the other user.
-                await at(`the rows of ${client.user} equal the server's`, untilChanged([notes], shows))
+                // The stream may still bring the last changes of the other user. The wait is for the synced rows (the shown
+                // ones with no optimistic state), so that an overlay that never ends fails the assertions below, not a time-out.
+                const synced = () => allIds.every((id) => (notes.base.get(id)?.title ?? null) === (serverRows.get(id) ?? null))
+                await at(`the synced rows of ${client.user} equal the server's`, untilChanged([notes], synced))
                 for (const id of allIds) {
                     expect(notes.get(id)?.$hasPendingWrites ?? false, `check 3: ${id} of ${client.user} has no pending write`).toBe(false)
                     expect(notes.has(id), `check 3: ${id} of ${client.user}: shown equals synced`).toBe(notes.base.has(id))
+                    expect(notes.get(id)?.title ?? null, `check 3: the title of ${id} that ${client.user} shows is the server's`).toBe(serverRows.get(id) ?? null)
                 }
                 // 4. The store holds no entry.
                 const probe = await client.inner.open({ server: server.wsUrl, user: testId(client.user) }, `probe-${seed}`)
@@ -766,6 +823,7 @@ describe('the property of the offline queue against the real server', () => {
             totals.overtakenByClose += counts.overtakenByClose
             totals.overtakenByRestart += counts.overtakenByRestart
             totals.agedReadies += counts.agedReadies
+            totals.diedAtMark += counts.diedAtMark
         })
     }
 
@@ -789,9 +847,10 @@ describe('the property of the offline queue against the real server', () => {
         expect(totals.checksWithEntries).toBeGreaterThan(0)
     })
 
-    it('the runs made held-back writes that ended as overtaken over a close and over a restart, and aged readies', () => {
+    it('the runs made held-back writes that ended as overtaken over a close and over a restart, aged readies, and deaths while a mark waited', () => {
         expect(totals.overtakenByClose).toBeGreaterThan(0)
         expect(totals.overtakenByRestart).toBeGreaterThan(0)
         expect(totals.agedReadies).toBeGreaterThan(0)
+        expect(totals.diedAtMark).toBeGreaterThan(0)
     })
 })

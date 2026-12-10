@@ -8,7 +8,7 @@ import { createLiveQueryCollection, createTransaction, eq, type Transaction } fr
 import { afterEach, beforeEach, describe, expect, it, onTestFailed, vi } from 'vitest'
 import schema from '../../example/packages/notes/schema.ts'
 import { writeMutations } from '../src/collection.ts'
-import { type Connection, connect, createFerrobaseCollection, type Row } from '../src/index.ts'
+import { type Connection, connect, createFerrobaseCollection, newWriteKey, type Row } from '../src/index.ts'
 import { memoryQueue } from '../src/memory-queue.ts'
 import { MAX_QUEUE_BYTES, transientDelay, type WriteQueue } from '../src/queue.ts'
 import type { QueueStorage, QueueStore } from '../src/queue-storage.ts'
@@ -638,6 +638,62 @@ describe('the overlay of a queued write', () => {
         changeOf(socket, 'insert', a, 5)
         await at('answered', opened.queue.answered(transaction))
         expect(rowIn(query, a.id)).toMatchObject({ _version: 1, $hasPendingWrites: false })
+    })
+
+    it('a restored update shows from the first value, also when the load of the store ends after the first snapshot: no flash of the value of the server', async () => {
+        const inner = memoryQueue()
+        const server = noteRow('note1', 'alice', 'server')
+        await seed(inner, 'dead', [
+            {
+                key: newWriteKey(),
+                ops: JSON.stringify([{ op: 'update', collection: 'notes/notes', id: server.id, set: { title: 'queued' } }]),
+                mutations: JSON.stringify([{ collection: 'notes/notes', type: 'update', key: server.id, modified: { ...server, title: 'queued' }, original: server, changes: { title: 'queued' } }]),
+                createdAt: 1,
+                sentUnder: null,
+                bytes: 10,
+            },
+        ])
+        // The load waits in a fault tool below the one of `openedWithNotes` (the connection loads at `connect`).
+        const { storage: slow, faults: slowFaults } = faulty(inner)
+        slowFaults.held.add('load')
+        const opened = openedWithNotes(slow, { open: false })
+        const query = allNotes(opened)
+        const seen = titlesOf(query, server.id)
+        await at('the held load', slowFaults.untilHeld('load'))
+        const socket = socketAt(opened.sockets, 0)
+        socket.fireOpen()
+        socket.receive(ready())
+        // No `sub` goes before the load ended: the snapshot cannot come before the restored overlay.
+        expect(await pending(socket.sentFrame((frame) => frame.t === 'sub'))).toBe(true)
+        slowFaults.held.delete('load')
+        slowFaults.release()
+        const sub = await at('the sub after the load', socket.sentFrame((frame) => frame.t === 'sub'))
+        socket.receive({ t: 'snapshot', sub: sub.id, rows: [server], seq: 1, expanded: [] })
+        await at('the row', untilChanged([query], () => rowIn(query, server.id)?.title === 'queued' && opened.notes.base.has(server.id)))
+        expect(seen).toEqual(['queued'])
+    })
+
+    it('a hot reload that registers the collection again moves the live overlays of the queue to the new collection', async () => {
+        const opened = openedWithNotes(memoryQueue(), { open: false })
+        const old = allNotes(opened)
+        const a = noteRow('a', 'alice')
+        await at('the store of the write', opened.notes.insert(insertOf(a)).when('settled'))
+        expect(rowIn(old, a.id)).toBeDefined()
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+        const again = createFerrobaseCollection({ connection: opened.connection, package: 'notes', collection: schema.notes })
+        warn.mockRestore()
+        const query = mounted(createLiveQueryCollection((q) => q.from({ note: again })))
+        await at('the live row on the new collection', untilChanged([query], () => rowIn(query, a.id) !== undefined))
+        expect(rowIn(query, a.id)).toMatchObject({ $hasPendingWrites: true })
+        await at('the live row leaves the old collection', untilChanged([old], () => rowIn(old, a.id) === undefined))
+        const socket = socketAt(opened.sockets, 0)
+        socket.fireOpen()
+        await snapshotOf(socket, [])
+        // The answer ends the overlay on the new collection, and no overlay is left.
+        ok(socket, await writeFrame(socket, 0), 2)
+        socket.receive({ t: 'commit', seq: 2 })
+        await idle(opened.queue)
+        await at('the overlay ends', untilChanged([query], () => rowIn(query, a.id) === undefined))
     })
 
     it('a hot reload that registers the collection again moves the restored overlays to the new collection', async () => {

@@ -7,7 +7,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { RECONNECT_DELAYS_MS } from '../src/connection.ts'
 import { memoryQueue } from '../src/memory-queue.ts'
-import { READY_TIME, type FakeSocket } from './fake-socket.ts'
+import { LIMITS, READY_TIME, type FakeSocket } from './fake-socket.ts'
 import { faulty } from './faulty-storage.ts'
 import { closeConnections, insert, newEntry, online, opened, pending, SCOPE, stored, untilEntries, withKey, writeFrames } from './queue-kit.ts'
 
@@ -352,4 +352,91 @@ describe('the follow-up of the group review of Tasks 11 to 14', () => {
     })
 })
 
+describe('the fixes of the group review of Tasks 15 and 16 (its probes R1 to R5)', () => {
+    it('an entry whose frame waits for a token of the rate is not marked; a close and a ready past the key retention do not refuse it, and it goes out', async () => {
+        const h = opened(memoryQueue())
+        await h.faults.untilDone('load', 1)
+        // A bucket of floor(2 × 0.8) = 1 token, which the hello took: no write frame can leave on this socket now.
+        const socket = online(h.sockets[0], READY_TIME, { ...LIMITS, ratePerSecond: 1, rateBurst: 2 })
+        await h.faults.untilDone('setLimits', 1)
+        const w1 = h.link.write(insert('n1'))
+        await w1.stored
+        await h.watch.untilCalled('clearOlder', 1)
+        expect(await pending(socket.sentFrame(withKey(w1.key)))).toBe(true)
+        expect(h.watch.marked).toEqual([])
+        socket.fireClose(1006)
+        vi.advanceTimersByTime(RECONNECT_MS)
+        const next = online(h.sockets[1], READY_TIME + 8 * DAY)
+        await next.sentFrame(withKey(w1.key))
+        expect(await h.queue.refused()).toEqual([])
+        // It is marked when its frame leaves, under the ready of that socket.
+        expect(h.watch.marked.map((each) => each.sentUnder)).toEqual([READY_TIME + 8 * DAY])
+    })
+
+    it('a crash before the overtaken refusal of the held-back write is stored (after the ok of the later write): the restart does not send it', async () => {
+        const inner = memoryQueue()
+        const first = await twoOnTheWire(inner)
+        refuse(first.socket, first.f1, 'storage')
+        await first.faults.untilDone('markHeld', 1)
+        first.faults.stopAt(1, 'before')
+        first.socket.receive({ t: 'writeResult', id: first.f2.id, ok: true, seq: 5 })
+        await first.watch.untilCalled('settle', 1)
+        const second = opened(inner)
+        await second.faults.untilDone('load', 1)
+        const socket = online(second.sockets[0])
+        await socket.sentFrame(withKey(first.w2.key))
+        expect(keysOn(socket)).not.toContain(first.w1.key)
+        expect((await second.queue.refused()).map((write) => write.key)).toEqual([first.w1.key])
+    })
+
+    it('a crash after the mark of the held-back write is cleared (the later write was refused), before its frame: the restart sends it one time', async () => {
+        const inner = memoryQueue()
+        const first = await twoOnTheWire(inner)
+        refuse(first.socket, first.f1, 'storage')
+        await first.faults.untilDone('markHeld', 1)
+        refuse(first.socket, first.f2, 'rule_denied')
+        await first.faults.untilDone('markHeld', 2)
+        first.faults.kill()
+        const second = opened(inner)
+        await second.faults.untilDone('load', 1)
+        const socket = online(second.sockets[0])
+        await socket.sentFrame(withKey(first.w1.key))
+        expect(keysOn(socket)).toEqual([first.w1.key])
+    })
+
+    it('a close while the mark of a held-back write waits, then a new write on the next socket: no frame goes before the overtaken refusal is stored', async () => {
+        const first = await twoOnTheWire()
+        first.faults.held.add('markHeld')
+        refuse(first.socket, first.f1, 'storage')
+        await first.faults.untilHeld('markHeld')
+        first.socket.fireClose(1006)
+        vi.advanceTimersByTime(RECONNECT_MS)
+        const next = online(first.sockets[1])
+        // w3's add waits in the store's chain behind the held mark; w2 is stored and could go at once.
+        const w3 = first.link.write(insert('n3'))
+        expect(await pending(next.sentFrame(isWriteFrame))).toBe(true)
+        first.faults.held.delete('markHeld')
+        first.faults.release()
+        await next.sentFrame(withKey(w3.key))
+        expect(keysOn(next)).toEqual([first.w2.key, w3.key])
+    })
+
+    it('a failed mark of a held-back write ends it as overtaken at once, so a crash and a restart do not send it before the later write', async () => {
+        const inner = memoryQueue()
+        const first = await twoOnTheWire(inner)
+        first.faults.failing.add('markHeld')
+        refuse(first.socket, first.f1, 'storage')
+        await first.untilReported('queue_storage')
+        await expect(first.w1.answered).rejects.toMatchObject({ code: 'storage' })
+        first.faults.kill()
+        const second = opened(inner)
+        await second.faults.untilDone('load', 1)
+        const socket = online(second.sockets[0])
+        await socket.sentFrame(withKey(first.w2.key))
+        expect(keysOn(socket)).toEqual([first.w2.key])
+        expect((await second.queue.refused()).map((write) => write.key)).toEqual([first.w1.key])
+    })
+})
+
+const DAY = 86_400_000
 const isWriteFrame = (frame: Record<string, unknown>) => frame.t === 'write'

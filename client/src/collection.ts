@@ -96,7 +96,7 @@ import { constantOf, foldComparison, foldList } from './fold.ts'
 import { checkWriteOps, type ExpandedNode, type Expr, FerrobaseError, type OrderTerm, type Row, type Scalar, type WriteOp } from './protocol.ts'
 import type { StoredMutation } from './queue-storage.ts'
 import { registryOf } from './registry.ts'
-import { endWith, type MutationCollection, refuseShown, type ShownMutation, showQueued } from './restore.ts'
+import { type MutationCollection, type PlacedMutation, refuseShown, showTracked } from './restore.ts'
 import type { CollectionHandle, CompiledCollection, CompiledField, ExpandPath, InferInsert, InferRow } from './schema.ts'
 import { type CollectionWrite, SubsetRows } from './subset-rows.ts'
 
@@ -592,17 +592,23 @@ function queueWrite(link: QueueLink, transaction: HandledTransaction, ops: Write
         return Promise.resolve()
     }
     const mutations: StoredMutation[] = []
-    const shown: ShownMutation[] = []
+    const placed: PlacedMutation[] = []
     for (const mutation of transaction.mutations) {
         const kept = storedMutation(addressOf(mutation), mutation)
         mutations.push(kept)
-        shown.push({ ...kept, collection: mutation.collection })
+        placed.push({ stored: kept, collection: mutation.collection })
     }
-    const overlay = showQueued(link, shown, { of: transaction })
+    // The overlay shows before the write goes to the queue, so its end follows `answered` through this promise. It is
+    // tracked, so that a collection that registers again (a module hot reload) gets it (`moveShown`).
+    let follow: (answered: Promise<void>) => void = () => undefined
+    const settled = new Promise<void>((resolve) => {
+        follow = resolve
+    })
+    const tracked = showTracked(link, placed, { of: transaction }, settled)
     const write = link.write(ops, { jsonFields, mutations })
+    follow(write.answered)
     link.track(transaction, write.answered)
-    write.stored.catch(() => refuseShown(overlay))
-    endWith(overlay, write.answered)
+    write.stored.catch(() => refuseShown(tracked.overlay))
     return write.stored
 }
 

@@ -365,6 +365,9 @@ interface PendingWrite {
     // A `discard` of the write waits for its storage step: the write does not go out (a frame in the send queue is
     // dropped), and the writes behind it wait.
     withheld: boolean
+    // This process stored its `sentUnder`, and its socket closed before the frame left (`markLeaving`): the age rule
+    // does not refuse it, because its key never reached the server. Cleared when its frame leaves.
+    markedUnsent: boolean
     // Null for a write with a queue entry: the entry's stored text is the ops of each send.
     ops: WriteOp[] | null
     // The queue entry of the write; null with no queue.
@@ -660,7 +663,8 @@ export function connect(options: ConnectOptions): Connection {
             const frame = outbox[index] as QueuedFrame
             // While a storage step of the overtaken rule runs (a mark, the refusal of an overtaken write), no write frame
             // goes out: a crash must never find a later write on the wire with the earlier one unmarked in the store.
-            if (frame.write !== undefined && (frame.write.order > blockedAfter || orderSteps > 0)) {
+            // While the marks of a batch are stored, the later write frames wait behind it.
+            if (frame.write !== undefined && (frame.write.order > blockedAfter || orderSteps > 0 || marking === epoch)) {
                 index += 1
                 continue
             }
@@ -672,6 +676,10 @@ export function connect(options: ConnectOptions): Connection {
                     scheduleOutbox(bucket)
                     return
                 }
+            }
+            if (frame.write?.entry?.sentUnder === null) {
+                markLeaving(ws, index)
+                continue
             }
             outbox.splice(index, 1)
             const text = frame.prepare()
@@ -844,6 +852,7 @@ export function connect(options: ConnectOptions): Connection {
             }
             write.resent = write.firstSentAt !== null
             write.firstSentAt ??= now()
+            write.markedUnsent = false
             unanswered.set(wireId, { write })
             return text
         }
@@ -867,7 +876,16 @@ export function connect(options: ConnectOptions): Connection {
         if (write.entry !== null && core !== null && laterOnWire(write)) {
             // The later write can be applied before this one goes out again: the entry keeps the mark for a restart.
             write.behind = true
-            orderStep(core.markHeld(write.entry, code)).catch(() => undefined)
+            // A mark that cannot be stored: the write ends as overtaken now (its refusal is a step of the rule too), as a
+            // failed clear does; else a crash would leave it in the store with no mark, and a restart would send it before
+            // the later write (spec correction 28).
+            orderStep(core.markHeld(write.entry, code)).catch(() => {
+                const wireId = [...writes].find(([, each]) => each === write)?.[0]
+                if (wireId !== undefined) {
+                    write.behind = false
+                    refuseQueued(wireId, write, code, OVERTAKEN_UNKNOWN, true)
+                }
+            })
         }
         const due = () => {
             if (write.heldBack) {
@@ -973,7 +991,7 @@ export function connect(options: ConnectOptions): Connection {
     function refuseExpired(retentionSeconds: number) {
         for (const [wireId, write] of [...writes]) {
             const sentUnder = write.entry?.sentUnder ?? null
-            if (!write.stored || write.seq !== null || write.sentOn === epoch || sentUnder === null || !isExpired(sentUnder, readyTime, retentionSeconds)) {
+            if (!write.stored || write.seq !== null || write.sentOn === epoch || write.markedUnsent || sentUnder === null || !isExpired(sentUnder, readyTime, retentionSeconds)) {
                 continue
             }
             refuseQueued(wireId, write, 'unknown_outcome', 'The server no longer keeps the key of this write; the write was sent before and may or may not be stored')
@@ -1006,6 +1024,7 @@ export function connect(options: ConnectOptions): Connection {
             behind: false,
             unmarking: false,
             withheld: false,
+            markedUnsent: false,
             ops,
             entry,
             stored: entry === null,
@@ -1123,27 +1142,67 @@ export function connect(options: ConnectOptions): Connection {
     }
 
     // Stores `sentUnder` for the entries that go out for the first time, in one storage step, before their frames.
-    function markBatch(batch: PendingWrite[]) {
+    // `sentUnder` is stored when an entry's frame leaves for the socket, and before it (spec sections 9 and 11; the group
+    // review of Tasks 15 and 16, probe R1). The batch is the write frames at `index` of the send queue, in a row, that can
+    // leave now: as many as the bucket has tokens for. Their tokens are taken now, the marks of the unmarked ones are
+    // stored in ONE step, and then the frames go, in the tick of the end of that step. A frame that waits for a token or
+    // for an order step is not marked. If the socket closes during the step, the frames did not leave: each write keeps
+    // `markedUnsent`, and the age rule of this process does not refuse it.
+    function markLeaving(ws: WebSocket, index: number) {
         if (core === null) {
             return
         }
+        let room = bucket === null ? Number.POSITIVE_INFINITY : Math.floor(bucket.tokens)
+        let end = index
+        while (end < outbox.length && room > 0 && outbox[end]?.write !== undefined) {
+            end += 1
+            room -= 1
+        }
+        const batch = outbox.splice(index, end - index)
+        if (bucket !== null) {
+            bucket.tokens -= batch.length
+        }
+        const entries = batch.flatMap((frame) => (frame.write?.entry?.sentUnder === null ? [frame.write.entry] : []))
         const at = epoch
         marking = at
-        const entries = batch.flatMap((write) => (write.entry === null ? [] : [write.entry]))
+        const leave = () => {
+            for (const frame of batch) {
+                const text = frame.prepare()
+                if (text !== null) {
+                    ws.send(text)
+                }
+            }
+        }
+        const stay = () => {
+            // The frames did not leave: a later drain puts them in the send queue again.
+            for (const frame of batch) {
+                if (frame.write !== undefined) {
+                    frame.write.sentOn = 0
+                }
+            }
+        }
         core.markSent(entries, readyTime).then(
             () => {
                 if (marking === at) {
                     marking = null
                 }
-                if (epoch === at) {
-                    drain()
+                if (epoch === at && socket === ws && isReady) {
+                    leave()
+                } else {
+                    for (const frame of batch) {
+                        if (frame.write !== undefined) frame.write.markedUnsent = true
+                    }
+                    stay()
                 }
+                flushOutbox()
+                drain()
             },
             () => {
-                // Reported by the core. The writes keep a null `sentUnder`: the next drain marks them again.
+                // Reported by the core. The writes keep a null `sentUnder`: the next drain sends and marks them again.
                 if (marking === at) {
                     marking = null
                 }
+                stay()
             }
         )
     }
@@ -1185,13 +1244,36 @@ export function connect(options: ConnectOptions): Connection {
                 going.push([wireId, write])
             }
         }
-        const batch = going.flatMap(([, write]) => (write.entry?.sentUnder === null ? [write] : []))
-        if (batch.length > 0) {
-            markBatch(batch)
-            return
-        }
+        // The send queue marks each entry when its frame leaves (`markLeaving`).
         for (const [wireId, write] of going) {
             sendWrite(wireId, write)
+        }
+    }
+
+    // The subscriptions, key subscriptions and aggregates of a ready socket go out. With a queue, only after the load of
+    // the store: the restored overlays must be on the screen before a snapshot can show a row (no flash of the server's
+    // value; the group review of Tasks 15 and 16, probe R6). `ready` calls it when the load ended, else the load does.
+    function sendSubscriptions() {
+        // A subscription with `expand` goes first (2b spec section 12): the related rows of its answer
+        // come before the key subscriptions of the same rows ask for them.
+        for (const expanding of [true, false]) {
+            for (const sub of [...subs.values()]) {
+                if ((sub.query.expand !== undefined && sub.query.expand.length > 0) !== expanding) {
+                    continue
+                }
+                // Another session (database, schema, user or role): the old numbers mean nothing
+                // here, also on a later socket that resumes this new session.
+                if (!resumed) {
+                    sub.appliedSeq = null
+                }
+                sendSub(sub)
+            }
+            keys.ready(expanding)
+        }
+        // An aggregate has no number to resume from, resumed or not: it is asked for again, and the
+        // answer replaces its groups.
+        for (const agg of aggs.values()) {
+            sendAgg(agg)
         }
     }
 
@@ -1428,8 +1510,9 @@ export function connect(options: ConnectOptions): Connection {
         newId,
         afterRateRetry,
         socket: {
+            // With a queue, the key subscriptions also wait for the load of the store (`sendSubscriptions`).
             get isReady() {
-                return isReady
+                return isReady && loaded
             },
             get resumed() {
                 return resumed
@@ -1879,29 +1962,11 @@ export function connect(options: ConnectOptions): Connection {
                 state = 'open'
                 attempt = 0
                 reportedTooManyConnections = false
-                // A subscription with `expand` goes first (2b spec section 12): the related rows of its answer
-                // come before the key subscriptions of the same rows ask for them.
-                for (const expanding of [true, false]) {
-                    for (const sub of [...subs.values()]) {
-                        if ((sub.query.expand !== undefined && sub.query.expand.length > 0) !== expanding) {
-                            continue
-                        }
-                        // Another session (database, schema, user or role): the old numbers mean nothing
-                        // here, also on a later socket that resumes this new session.
-                        if (!resumed) {
-                            sub.appliedSeq = null
-                        }
-                        sendSub(sub)
-                    }
-                    keys.ready(expanding)
+                if (loaded) {
+                    sendSubscriptions()
                 }
                 for (const listener of [...readyListeners]) {
                     callHandler(() => listener(resumed))
-                }
-                // An aggregate has no number to resume from, resumed or not: it is asked for again, and the
-                // answer replaces its groups.
-                for (const agg of aggs.values()) {
-                    sendAgg(agg)
                 }
                 // Every write without an answer goes out again, with its key, in the order that the
                 // caller made them: a repeat before a write that was made while the socket was down.
@@ -2272,6 +2337,10 @@ export function connect(options: ConnectOptions): Connection {
             for (const pending of beforeLoad.splice(0)) {
                 pending.run()
             }
+            // A `ready` that came during the load sent no subscription: they go now, before the writes.
+            if (isReady) {
+                sendSubscriptions()
+            }
             drain()
         })
     }
@@ -2306,7 +2375,8 @@ export function connect(options: ConnectOptions): Connection {
             const key = nextId++
             const sub: Subscription = { collection, query, where: written.where, end: null, handlers, wireId: null, established: false, appliedSeq: null, answered: false }
             subs.set(key, sub)
-            if (isReady) {
+            // With a queue, a `sub` waits for the load of the store (`sendSubscriptions`).
+            if (isReady && loaded) {
                 sendSub(sub)
             }
             return entered(() => {
@@ -2350,7 +2420,7 @@ export function connect(options: ConnectOptions): Connection {
             const key = nextId++
             const agg: LiveAggregate = { collection, query, where: written.where, handlers, wireId: null, established: false, answered: false }
             aggs.set(key, agg)
-            if (isReady) {
+            if (isReady && loaded) {
                 sendAgg(agg)
             }
             return entered(() => {
