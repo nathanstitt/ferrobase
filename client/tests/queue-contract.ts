@@ -101,6 +101,15 @@ function clearOlder(store: QueueStore, n: number) {
     }
 }
 
+/** The call rejects with the error of a closed store. */
+async function rejectsClosed(call: () => Promise<unknown>, message: string): Promise<void> {
+    const outcome = await call().then(
+        () => 'resolved',
+        (error: unknown) => (error instanceof Error ? error.message : 'not an Error')
+    )
+    same(outcome, 'the queue store is closed', message)
+}
+
 async function rejects(call: () => Promise<unknown>, message: string): Promise<void> {
     const outcome = await call().then(
         () => 'resolved',
@@ -574,6 +583,31 @@ export const CONTRACT: readonly ContractCase[] = [
             same(ownersOf(later), ['b'], 'it is the entry of B')
             same(keysOf((await b.load()).entries), ['d1', 'b2', 'd3'], 'B holds the three entries in number order')
             b.close()
+        },
+    },
+    {
+        name: 'destroy by one store closes every other open store of the scope: its calls and its waiting clearOlder reject with the closed error',
+        async run(t) {
+            const scope = { server: t.server(), user: ALICE }
+            const other = { server: scope.server, user: BOB }
+            const a = await t.storage().open(scope, 'a')
+            const b = await t.storage().open(scope, 'b')
+            const bob = await t.storage().open(other, 'c')
+            await a.add(entry('a1'))
+            const b2 = await b.add(entry('b2'))
+            await bob.add(entry('c1'))
+            const waiting = track(b.clearOlder(b2, () => undefined))
+            await a.destroy()
+            await rejectsClosed(() => waiting.promise, 'the waiting clearOlder of the other store')
+            await rejectsClosed(() => b.add(entry('b3')), 'add of the other store')
+            await rejectsClosed(() => b.load(), 'load of the other store')
+            await rejectsClosed(() => b.settle(b2, null), 'settle of the other store')
+            b.close()
+            same(keysOf((await bob.load()).entries), ['c1'], 'a store of another scope stays open')
+            const c = await t.storage().open(scope, 'd')
+            same(await c.load(), { entries: [], refused: [], limits: null }, 'a new open after destroy')
+            c.close()
+            bob.close()
         },
     },
 ]

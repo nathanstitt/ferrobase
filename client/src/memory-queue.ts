@@ -191,6 +191,11 @@ class MemoryStore implements QueueStore {
     async destroy(): Promise<void> {
         this.guard()
         const { scope } = this
+        // A sign-out ends the user's queue everywhere: every other open store of the scope closes too (one meaning in
+        // the three storages).
+        for (const other of [...scope.open.values()]) {
+            if (other !== this) other.end()
+        }
         scope.entries.clear()
         scope.refused = []
         scope.limits = null
