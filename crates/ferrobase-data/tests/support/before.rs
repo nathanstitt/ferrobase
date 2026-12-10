@@ -75,7 +75,7 @@ pub fn write_with(
     ops: Vec<Op>,
     session: Box<dyn HookSession>,
 ) -> Result<u64, WriteError> {
-    let origin = Origin { request_id: String::new(), caller: Some(user.clone()), depth: 0 };
+    let origin = Origin { request_id: String::new(), caller: Some(user.clone()), depth: 0, chain: Vec::new() };
     db.write_keyed_with(&Authority::User(user.clone()), origin, key, ops, Some(session)).map(|written| written.seq)
 }
 

@@ -150,7 +150,7 @@ impl Server {
             let old = vec![None; ops.len()];
             self.pool.guard(session.as_mut(), user, &ops, &old)?;
         }
-        let origin = Origin { request_id: "after-test".to_string(), caller: Some(user.clone()), depth: 0 };
+        let origin = Origin { request_id: "after-test".to_string(), caller: Some(user.clone()), depth: 0, chain: Vec::new() };
         self.db.write_keyed_with(&Authority::User(user.clone()), origin, None, ops, session)
     }
 
@@ -355,7 +355,7 @@ hooks.after('notes/comments', 'delete', async ({ record }) => {
             .into(),
     };
     server.write(&alice(), vec![insert_note("n1", "a", "alice"), comment]).unwrap();
-    let origin = Origin { request_id: "raw".to_string(), caller: None, depth: 0 };
+    let origin = Origin { request_id: "raw".to_string(), caller: None, depth: 0, chain: Vec::new() };
     let raw = server.db.sql(
         origin,
         "UPDATE notes_notes SET title = ? WHERE id = ?",
@@ -397,6 +397,35 @@ hooks.after('notes/notes', 'create', ({ record }) => db.create('notes/notes', { 
     assert!(server.events("after_hook_failed").is_empty(), "{:?}", server.events("after_hook_failed"));
     let counts = server.pool.counts();
     assert_eq!((counts.after_running, counts.after_queued), (0, 0));
+}
+
+/// Races, item 6: the chain of `after_hook_depth` is exact also when a request branches at one depth. One commit has a
+/// note and an author; the `after` hook of each writes a note, so two chains of one request run at depth 1, and each goes
+/// on through notes to the depth limit (2). Each commit at the limit logs the chain of its own branch. Mutation: the
+/// run's origin does not carry the chain (an empty chain) → the chains name `notes/notes` only.
+#[tokio::test]
+async fn the_chain_of_the_depth_event_is_exact_when_a_request_branches() {
+    let limits = HookLimits { depth: 2, ..HookLimits::default() };
+    let owner = test_id("alice");
+    let server = server_with(
+        SCHEMA,
+        &format!(
+            "import {{ hooks, db }} from 'ferrobase:server'
+hooks.after('notes/notes', 'create', ({{ record }}) => db.create('notes/notes', {{ title: 'from a note', owner: record.owner }}))
+hooks.after('notes/authors', 'create', () => db.create('notes/notes', {{ title: 'from an author', owner: '{owner}' }}))
+"
+        ),
+        settings(),
+        limits,
+    );
+    let author =
+        Op::Insert { collection: authors(), row: [("id".to_string(), text(&test_id("a1"))), ("name".to_string(), text("ann"))].into() };
+    server.write(&alice(), vec![insert_note("n1", "first", "alice"), author]).unwrap();
+    settle(&server.pool).await;
+    assert_eq!(server.count(&notes()), 5, "n1, and two notes on each branch");
+    let mut chains: Vec<String> = server.events("after_hook_depth").iter().map(|event| field(event, "chain")).collect();
+    chains.sort();
+    assert_eq!(chains, ["notes/authors > notes/notes > notes/notes", "notes/notes > notes/notes > notes/notes"]);
 }
 
 #[tokio::test]

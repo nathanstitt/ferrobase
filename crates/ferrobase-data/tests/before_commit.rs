@@ -149,7 +149,7 @@ fn open_timed(limits: HookLimits) -> (Fx, Arc<TestTimer>) {
 }
 
 fn origin(request_id: &str) -> Origin {
-    Origin { request_id: request_id.into(), caller: Some(alice()), depth: 0 }
+    Origin { request_id: request_id.into(), caller: Some(alice()), depth: 0, chain: Vec::new() }
 }
 
 /// A client write of alice with a session.
@@ -949,8 +949,8 @@ fn a_commit_carries_its_origin() {
     let commits = fx.commits.lock().unwrap().clone();
     assert_eq!(commits.len(), 3);
     assert_eq!(commits[1].origin, origin("origin-1"));
-    assert_eq!(commits[2].origin, Origin { request_id: String::new(), caller: Some(alice()), depth: 0 });
-    assert_eq!(commits[0].origin, Origin { request_id: String::new(), caller: None, depth: 0 });
+    assert_eq!(commits[2].origin, Origin { request_id: String::new(), caller: Some(alice()), depth: 0, chain: Vec::new() });
+    assert_eq!(commits[0].origin, Origin { request_id: String::new(), caller: None, depth: 0, chain: Vec::new() });
     assert!(commits.iter().flat_map(|commit| &commit.changes).all(|change| change.by_record));
 }
 

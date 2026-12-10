@@ -27,6 +27,10 @@ pub struct Origin {
     pub caller: Option<User>,
     /// 0 for a client write and a job; the depth of the hook plus 1 for a write that a hook makes.
     pub depth: u8,
+    /// The collection of each commit of the chain of `after` hooks that led to this write, from the first; empty for a
+    /// client write and a job. An `after` run has the chain of the commit that fired it plus the collection of its
+    /// change, and its writes carry it, so the log of `after_hook_depth` names the exact chain (plan 2, E7).
+    pub chain: Vec<crate::names::CollectionName>,
 }
 
 /// The operation of a record write, as a hook registration names it.

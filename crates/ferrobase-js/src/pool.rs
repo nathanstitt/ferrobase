@@ -394,7 +394,7 @@ impl Pool {
         let call = TopCall {
             target: crate::CallTarget::Job { index },
             input: format!("{{\"payload\":{input},\"job\":{{\"id\":\"test\",\"name\":{name},\"attempt\":1}}}}"),
-            origin: ferrobase_data::Origin { request_id: "test".to_string(), caller: None, depth: 0 },
+            origin: ferrobase_data::Origin { request_id: "test".to_string(), caller: None, depth: 0, chain: Vec::new() },
             limit: self.call_limit,
         };
         match self.place(Class::Job).await {
@@ -815,7 +815,7 @@ impl Pool {
             (None, call_end) => call_end,
         };
         let mut reader = Reader { database: self.database(), user };
-        let origin = Origin { request_id: String::new(), caller: Some(user.clone()), depth: 0 };
+        let origin = Origin { request_id: String::new(), caller: Some(user.clone()), depth: 0, chain: Vec::new() };
         for (place, op) in ops.iter().enumerate() {
             let collection = collection_of(op);
             let operation = Operation::of(op);

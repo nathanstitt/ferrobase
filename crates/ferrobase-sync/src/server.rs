@@ -1408,7 +1408,7 @@ fn write_batch(
             return database.store_refusal_for(user, key, &ops, &refusal);
         }
     }
-    let origin = Origin { request_id, caller: Some(user.clone()), depth: 0 };
+    let origin = Origin { request_id, caller: Some(user.clone()), depth: 0, chain: Vec::new() };
     database.write_keyed_with(&Authority::User(user.clone()), origin, Some(key), ops, session)
 }
 

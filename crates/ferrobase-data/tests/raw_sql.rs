@@ -108,7 +108,7 @@ fn id(short: &str) -> RowId {
 }
 
 fn origin() -> Origin {
-    Origin { request_id: "raw".into(), caller: None, depth: 0 }
+    Origin { request_id: "raw".into(), caller: None, depth: 0, chain: Vec::new() }
 }
 
 fn alice() -> User {

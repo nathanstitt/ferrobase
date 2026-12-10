@@ -12,7 +12,7 @@
 //!
 //! An `after` hook starts a new hook chain (plan 2, E7): its writes are at the depth of the commit that fired it plus
 //! 1, and a commit at or above the hook depth limit fires no run and logs `after_hook_depth` with the chain.
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -37,15 +37,9 @@ pub(crate) struct AfterRun {
     pub old: Option<Row>,
     /// The sequence number of the commit.
     pub seq: u64,
-    /// The origin of the run: the commit's, one level deeper.
+    /// The origin of the run: the commit's, one level deeper, with the collection of the change added to its chain.
     pub origin: Origin,
-    /// The collection of each commit of the chain that led to this run, from the first: for the log only.
-    pub chain: Vec<CollectionName>,
 }
-
-/// The key of the chain of a run: the request id and the depth of its origin. The commits of a run's writes have this
-/// origin, so the listener finds the chain that led to them.
-type ChainKey = (String, u8);
 
 /// The state of the backlog, behind its lock.
 struct State {
@@ -53,8 +47,6 @@ struct State {
     queue: VecDeque<AfterRun>,
     /// The runs that hold a place.
     running: usize,
-    /// The chain of each running run, with the number of running runs of that key.
-    chains: HashMap<ChainKey, (Vec<CollectionName>, usize)>,
     /// True after the drop of the pool.
     closed: bool,
 }
@@ -75,7 +67,7 @@ pub(crate) struct Backlog {
 impl Backlog {
     pub(crate) fn new(limit: usize, call_limit: Duration) -> Backlog {
         Backlog {
-            state: Mutex::new(State { queue: VecDeque::new(), running: 0, chains: HashMap::new(), closed: false }),
+            state: Mutex::new(State { queue: VecDeque::new(), running: 0, closed: false }),
             ready: tokio::sync::Notify::new(),
             open: tokio::sync::watch::Sender::new(0),
             limit,
@@ -120,28 +112,19 @@ impl Backlog {
         lost
     }
 
-    /// The first run of the backlog, now counted as running, with its chain.
+    /// The first run of the backlog, now counted as running.
     fn take(&self) -> Option<AfterRun> {
         let mut state = self.state();
         let run = state.queue.pop_front()?;
         state.running += 1;
-        let key = (run.origin.request_id.clone(), run.origin.depth);
-        state.chains.entry(key).or_insert_with(|| (run.chain.clone(), 0)).1 += 1;
         self.publish(&state);
         Some(run)
     }
 
     /// The end of a run that `take` gave.
-    fn end(&self, origin: &Origin) {
+    fn end(&self) {
         let mut state = self.state();
         state.running = state.running.saturating_sub(1);
-        let key = (origin.request_id.clone(), origin.depth);
-        if let Some(entry) = state.chains.get_mut(&key) {
-            entry.1 = entry.1.saturating_sub(1);
-            if entry.1 == 0 {
-                state.chains.remove(&key);
-            }
-        }
         self.publish(&state);
     }
 }
@@ -174,8 +157,6 @@ pub(crate) fn listen(shared: &Shared, hooks: &HookTable, depth_limit: u8, commit
     }
     let backlog = &shared.after;
     let origin = &commit.origin;
-    let prefix = backlog.state().chains.get(&(origin.request_id.clone(), origin.depth)).map(|(chain, _)| chain.clone()).unwrap_or_default();
-    let run_origin = Origin { depth: origin.depth.saturating_add(1), ..origin.clone() };
     let mut runs = Vec::new();
     for change in commit.changes.iter().filter(|change| change.by_record) {
         let Some((operation, record, old)) = parts(&change.old, change.new.as_ref()) else {
@@ -185,8 +166,11 @@ pub(crate) fn listen(shared: &Shared, hooks: &HookTable, depth_limit: u8, commit
             continue;
         };
         let Some(indexes) = hooks.after.get(&(change.collection.clone(), operation)) else { continue };
-        let mut chain = prefix.clone();
+        // The chain of the run: the chain of the commit, and the collection of this change. The writes of the run carry
+        // it in their origin, so a later commit of the chain names it exactly.
+        let mut chain = origin.chain.clone();
         chain.push(change.collection.clone());
+        let run_origin = Origin { depth: origin.depth.saturating_add(1), chain, ..origin.clone() };
         for &index in indexes {
             runs.push(AfterRun {
                 index,
@@ -196,7 +180,6 @@ pub(crate) fn listen(shared: &Shared, hooks: &HookTable, depth_limit: u8, commit
                 old: old.clone(),
                 seq: commit.seq,
                 origin: run_origin.clone(),
-                chain: chain.clone(),
             });
         }
     }
@@ -208,7 +191,7 @@ pub(crate) fn listen(shared: &Shared, hooks: &HookTable, depth_limit: u8, commit
             seq = commit.seq,
             depth = origin.depth,
             limit = depth_limit,
-            chain = %chain_text(&first.chain),
+            chain = %chain_text(&first.origin.chain),
             runs = runs.len(),
             "after_hook_depth: a commit at the hook depth limit fires no after hook"
         );
@@ -291,7 +274,6 @@ pub(crate) async fn dispatch(shared: Arc<Shared>) {
 /// Counts a running run until its drop. A run whose future is dropped before its end (the drop of the pool) is lost.
 struct Running {
     shared: Arc<Shared>,
-    origin: Origin,
     collection: CollectionName,
     operation: Operation,
     seq: u64,
@@ -304,21 +286,15 @@ impl Drop for Running {
             let _dispatch = tracing::dispatcher::set_default(&self.shared.dispatch);
             lost(&self.collection, self.operation, self.seq, "stopped");
         }
-        self.shared.after.end(&self.origin);
+        self.shared.after.end();
         self.shared.changes.bump();
     }
 }
 
 /// Runs one `after` hook on its place and logs its end.
 async fn run_one(shared: Arc<Shared>, place: Place, run: AfterRun) {
-    let mut running = Running {
-        shared: shared.clone(),
-        origin: run.origin.clone(),
-        collection: run.collection.clone(),
-        operation: run.operation,
-        seq: run.seq,
-        ended: false,
-    };
+    let mut running =
+        Running { shared: shared.clone(), collection: run.collection.clone(), operation: run.operation, seq: run.seq, ended: false };
     let result = match input_text(&run) {
         Ok(input) => {
             let call = TopCall {

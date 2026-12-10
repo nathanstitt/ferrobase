@@ -112,7 +112,7 @@ impl Driver {
             parent,
             target,
             input: input.to_string(),
-            origin: Origin { request_id: format!("call-{id}"), caller: None, depth: 0 },
+            origin: Origin { request_id: format!("call-{id}"), caller: None, depth: 0, chain: Vec::new() },
             deadline,
             events: events.into(),
         }
@@ -597,7 +597,7 @@ pub fn note(id: &str, title: &str) -> Row {
 
 /// The origin of a client write of alice.
 pub fn origin() -> Origin {
-    Origin { request_id: "pool-test".to_string(), caller: Some(alice()), depth: 0 }
+    Origin { request_id: "pool-test".to_string(), caller: Some(alice()), depth: 0, chain: Vec::new() }
 }
 
 /// A call of the `before` hook `index` of a create of `record` in `notes/notes`.
@@ -719,7 +719,7 @@ pub fn job_call(pool: &Pool, name: &str, limit: Duration) -> TopCall {
     TopCall {
         target: CallTarget::Job { index },
         input: format!("{{\"payload\":null,\"job\":{{\"id\":\"test\",\"name\":\"{name}\",\"attempt\":1}}}}"),
-        origin: Origin { request_id: format!("job-{name}"), caller: None, depth: 0 },
+        origin: Origin { request_id: format!("job-{name}"), caller: None, depth: 0, chain: Vec::new() },
         limit,
     }
 }

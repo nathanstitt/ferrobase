@@ -262,7 +262,7 @@ fn log_row() -> Op {
 }
 
 fn origin() -> Origin {
-    Origin { request_id: "r".into(), caller: None, depth: 0 }
+    Origin { request_id: "r".into(), caller: None, depth: 0, chain: Vec::new() }
 }
 
 /// The paths of a user's write.

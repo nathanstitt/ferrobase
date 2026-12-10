@@ -2091,7 +2091,7 @@ fn store_unchanged(conn: &mut Connection, keyed: &Keyed, seq: u64, at: i64) {
 
 /// The origin of a write with no request id: `Database::write`, `write_as` and `write_keyed`.
 fn plain_origin(caller: Option<&User>) -> Origin {
-    Origin { request_id: String::new(), caller: caller.cloned(), depth: 0 }
+    Origin { request_id: String::new(), caller: caller.cloned(), depth: 0, chain: Vec::new() }
 }
 
 /// A duration in milliseconds, at most `i64::MAX`.

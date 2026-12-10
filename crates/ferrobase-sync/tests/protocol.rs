@@ -973,7 +973,7 @@ async fn a_change_to_another_users_row_does_not_reach_a_subscription_to_users() 
         new: Some(row(id, 2)),
         by_record: true,
     };
-    let origin = || ferrobase_data::Origin { request_id: String::new(), caller: None, depth: 0 };
+    let origin = || ferrobase_data::Origin { request_id: String::new(), caller: None, depth: 0, chain: Vec::new() };
     // No client can change a user, so the commits are given to the hub by hand, as the writer thread does.
     let on_commit = server.hub.on_commit();
     on_commit(Arc::new(Commit { seq: 1, changes: vec![change(&test_id("bob"))], origin: origin() }));

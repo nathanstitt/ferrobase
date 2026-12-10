@@ -442,7 +442,7 @@ mod tests {
                 },
                 Change { collection: other, old: OldRow::Absent, new: Some(titled(&test_id("elsewhere"), "x", 1)), by_record: true },
             ],
-            origin: ferrobase_data::Origin { request_id: String::new(), caller: None, depth: 0 },
+            origin: ferrobase_data::Origin { request_id: String::new(), caller: None, depth: 0, chain: Vec::new() },
         };
         let ids = changed_ids(&commit, &CollectionName::parse("notes/notes").unwrap());
         assert_eq!(ids.iter().map(ToString::to_string).collect::<Vec<_>>(), [test_id("n1"), test_id("gone"), test_id("bad")]);

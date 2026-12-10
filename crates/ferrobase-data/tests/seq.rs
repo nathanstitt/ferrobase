@@ -462,7 +462,7 @@ fn seq_is_never_in_a_snapshot_row_a_change_row_or_a_hook_input() {
     let db = open_with(dir.path(), options);
     let user = alice();
     let write = |ops: Vec<Op>| {
-        let origin = Origin { request_id: String::new(), caller: Some(user.clone()), depth: 0 };
+        let origin = Origin { request_id: String::new(), caller: Some(user.clone()), depth: 0, chain: Vec::new() };
         db.write_keyed_with(&Authority::User(user.clone()), origin, None, ops, Some(RecordingHooks::boxed(&seen))).unwrap();
     };
     write(vec![parent("p1"), tag("t1", "p1")]);

@@ -107,7 +107,7 @@ fn open() -> Fx {
 }
 
 fn origin(request_id: &str) -> Origin {
-    Origin { request_id: request_id.into(), caller: Some(alice()), depth: 0 }
+    Origin { request_id: request_id.into(), caller: Some(alice()), depth: 0, chain: Vec::new() }
 }
 
 fn as_alice() -> Authority {

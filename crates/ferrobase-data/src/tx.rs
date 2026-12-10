@@ -583,7 +583,7 @@ mod tests {
     }
 
     fn origin() -> Origin {
-        Origin { request_id: "unit".into(), caller: None, depth: 0 }
+        Origin { request_id: "unit".into(), caller: None, depth: 0, chain: Vec::new() }
     }
 
     fn begin(db: &Database) -> TxHandle {
