@@ -22,7 +22,10 @@ interface FerrobaseDevShell {
     send(frame: { t: 'delivered'; file: string } | { t: 'applied'; build: number; result: 'refresh' | 'css' | 'none' | 'reload' }): void
     /** Loads a script by its URL (a patch or a lazy chunk). */
     load(url: string): Promise<unknown>
-    /** Reloads the page, except while a build error shows. */
+    /**
+     * Reloads the page, except while a build error shows. A call while `applyJs` runs is held: the shell sends `applied`
+     * with `reload` first, then reloads.
+     */
     reload(reason: string): void
     /** Shows an error of the kind `update`. */
     showError(kind: 'update', errors: FerrobaseDevError[]): void

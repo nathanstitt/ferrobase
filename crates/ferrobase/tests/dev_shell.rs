@@ -166,6 +166,44 @@ fn a_close_for_a_page_that_fell_behind_reloads_and_another_close_connects_again(
     assert_eq!((lost.reloads(), lost.json("timers.length")), (0, json!(1)));
 }
 
+/// Ruling after Task 28: the shell sends `applied` with `reload` before the page goes. The runtime asks for the reload
+/// with `shell.reload` inside `applyJs` (as `src/dev/runtime.js` does); the shell holds it until `applied` is sent.
+#[test]
+fn applied_with_reload_goes_out_before_the_reload() {
+    let page = Page::load("s-1", 1, &json!({}));
+    page.frame(0, &json!({"t": "ready", "build": 1}));
+    page.run(
+        "location.reload = function () { this.reloads += 1; globalThis.sentAtReload = sockets[0].sent.slice(1); };
+         __ferrobase_dev__.applyJs = async () => { __ferrobase_dev__.reload('no boundary'); return 'reload'; };",
+    );
+    let js = json!({"url": "/__ferrobase/dev/payload/1/p.js", "seq": 1, "changedIds": ["a.js"]});
+    page.frame(0, &json!({"t": "update", "build": 2, "js": js}));
+    assert_eq!(page.reloads(), 1);
+    assert_eq!(page.json("sentAtReload"), json!([{"t": "applied", "build": 2, "result": "reload"}]));
+    // With no runtime, the same order.
+    let bare = Page::load("s-1", 1, &json!({}));
+    bare.run("location.reload = function () { this.reloads += 1; globalThis.sentAtReload = sockets[0].sent.slice(1); };");
+    bare.frame(0, &json!({"t": "update", "build": 2, "js": js}));
+    assert_eq!(bare.reloads(), 1);
+    assert_eq!(bare.json("sentAtReload"), json!([{"t": "applied", "build": 2, "result": "reload"}]));
+}
+
+/// A reload that the runtime asks for while an update runs (`invalidate` in an `accept` function) is a reload of that
+/// update, though `applyJs` gives another result: `applied` says `reload`, then the page goes.
+#[test]
+fn a_reload_asked_during_an_update_is_its_result() {
+    let page = Page::load("s-1", 1, &json!({}));
+    page.run(
+        "location.reload = function () { this.reloads += 1; globalThis.sentAtReload = sockets[0].sent.slice(1); };
+         __ferrobase_dev__.applyJs = async () => { __ferrobase_dev__.reload('invalidate a.js'); return 'refresh'; };",
+    );
+    let js = json!({"url": "/__ferrobase/dev/payload/1/p.js", "seq": 1, "changedIds": ["a.js"]});
+    page.frame(0, &json!({"t": "update", "build": 2, "js": js}));
+    assert_eq!(page.reloads(), 1);
+    assert_eq!(page.json("sentAtReload"), json!([{"t": "applied", "build": 2, "result": "reload"}]));
+    assert_eq!(page.json("dispatched"), json!([{"build": 2, "result": "reload"}]));
+}
+
 /// Review of Task 23 (item 6): a `ready` with no error clears the overlay that shows (the error was fixed while the
 /// socket was away).
 #[test]
