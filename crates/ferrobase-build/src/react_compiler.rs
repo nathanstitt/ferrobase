@@ -187,10 +187,12 @@ impl ReactCompilerReport {
 
 impl Build {
     /// The options text of a cache key: the compiler's options ([`options_text`]) and whether the native directive
-    /// pass runs (`worklet-directives=on|off`), for each build.
+    /// pass runs (`worklet-directives=on|off`), for each build. The native dev build adds `build=native-dev`: its
+    /// entries are its own (plan of part 5e, Task 8), while the web dev build shares the entries of the web build.
     pub(crate) fn key_text(self) -> String {
         let directives = if self.worklet_directives() { "on" } else { "off" };
-        format!("{} worklet-directives={directives}", options_text(self.options()))
+        let build = if self == Build::NativeDev { " build=native-dev" } else { "" };
+        format!("{} worklet-directives={directives}{build}", options_text(self.options()))
     }
 }
 
@@ -805,6 +807,8 @@ pub(crate) enum Build {
     Native,
     /// The web build of dev mode: the options of `Web`, so the two builds share the entries of the cache.
     WebDev,
+    /// The native build of dev mode: the options of `Native`, with a key of its own ([`Build::key_text`]).
+    NativeDev,
 }
 
 impl Build {
@@ -818,15 +822,15 @@ impl Build {
     pub(crate) fn options(self) -> Options {
         match self {
             Build::Web | Build::WebDev => Options { jsx_in_js: syntax::JSX_IN_JS, outlining: Outlining::On },
-            Build::Native => Options { jsx_in_js: syntax::JSX_IN_JS, outlining: Outlining::Off },
+            Build::Native | Build::NativeDev => Options { jsx_in_js: syntax::JSX_IN_JS, outlining: Outlining::Off },
         }
     }
 
     /// Whether the build writes a `'worklet'` directive into each function of an auto-worklet position before the
-    /// compiler reads a module that the worklets transform reads after it (`native::compile`): the native build.
+    /// compiler reads a module that the worklets transform reads after it (`native::compile`): the native builds.
     /// The id text names it, because it changes the text that the compiler reads.
     pub(crate) fn worklet_directives(self) -> bool {
-        self == Build::Native
+        matches!(self, Build::Native | Build::NativeDev)
     }
 }
 
@@ -1313,6 +1317,16 @@ export const after = 'AFTER'
         let (line, _) = place(&code, "return c * 2", 0);
         assert_eq!(lookup((line, 1)), None, "the `return` of _temp2");
         assert_eq!(lookup((line + 1, 0)), None, "the `}}` of _temp2");
+    }
+
+    /// The native dev build compiles as the native build does (no outlining, the worklet directives), and has its own
+    /// key: its cache entries are not those of production (plan of part 5e, Task 8).
+    #[test]
+    fn the_native_dev_build_has_the_options_of_the_native_build_and_its_own_key() {
+        assert_eq!(Build::NativeDev.options(), Build::Native.options());
+        assert!(Build::NativeDev.worklet_directives());
+        assert_ne!(Build::NativeDev.key_text(), Build::Native.key_text());
+        assert_ne!(Build::NativeDev.key_text(), Build::Web.key_text());
     }
 
     /// The dev build compiles as the web build does, so the two share the entries of the cache.

@@ -301,7 +301,7 @@ impl Core {
             maps: options.maps,
         };
         let step = match react_compiler {
-            Setting::On => Ok(Arc::new(Step::new(&app, options.maps, Build::Native, cache.clone())?.watched(&options.watch))),
+            Setting::On => Ok(Arc::new(Step::new(&app, options.maps, Build::NativeDev, cache.clone())?.watched(&options.watch))),
             Setting::Off(state) => Err(state),
         };
         let findings = Findings::default();

@@ -77,7 +77,7 @@ pub const PUBLIC_PREFIX: &str = "FERROBASE_PUBLIC_";
 pub(crate) enum EnvMode {
     /// A production build.
     Production,
-    /// The web build of dev mode.
+    /// The web build and the native build of dev mode.
     Development,
 }
 
@@ -822,6 +822,22 @@ mod tests {
             assert_eq!(map["__DEV__"], "false");
             assert!(!map.contains_key("process.env.ONE_DEFAULT_RENDER_MODE"));
             assert!(list.iter().all(|(k, v)| !k.contains("SECRET") && !v.contains("abc")));
+        }
+    }
+
+    /// The one place of `__DEV__` and `NODE_ENV` for a native build: the mode of the define list (spec 8 of part 5e).
+    #[test]
+    fn the_defines_of_a_native_target_by_mode() {
+        let public = PublicEnv::default();
+        for platform in [Platform::Ios, Platform::Android] {
+            for (mode, dev, node_env) in
+                [(EnvMode::Development, "true", "\"development\""), (EnvMode::Production, "false", "\"production\"")]
+            {
+                let map: BTreeMap<_, _> = client_defines(ClientTarget::Native(platform), "app", &public, mode).into_iter().collect();
+                assert_eq!(map["__DEV__"], dev, "{platform:?} {mode:?}");
+                assert_eq!(map["process.env.NODE_ENV"], node_env, "{platform:?} {mode:?}");
+                assert_eq!(map["process.env.ONE_PLATFORM"], format!("\"{}\"", platform.as_str()), "{platform:?} {mode:?}");
+            }
         }
     }
 

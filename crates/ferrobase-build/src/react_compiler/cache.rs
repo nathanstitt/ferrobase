@@ -78,7 +78,7 @@ pub(crate) const CACHE_FORMAT: u32 = 1;
 /// `react_compiler.rs`, this file and `native/worklet_sites.rs`. The test `the_step_version_follows_the_source_of_the_step`
 /// (`tests/react_compiler_cache.rs`) records the hash of these files for each version, and fails when they change and
 /// this number does not.
-pub(crate) const STEP_VERSION: u32 = 13;
+pub(crate) const STEP_VERSION: u32 = 14;
 
 /// The start of the name of a temporary file of a write.
 const TEMP_PREFIX: &str = ".tmp-";
@@ -643,6 +643,10 @@ mod tests {
             "{native}"
         );
         assert_ne!(key(&VERSIONS, &web, "app/a.tsx", false, "x"), key(&VERSIONS, &native, "app/a.tsx", false, "x"));
+        // The native dev build has its own entries.
+        let native_dev = Build::NativeDev.key_text();
+        assert_eq!(native_dev, format!("{native} build=native-dev"));
+        assert_ne!(key(&VERSIONS, &native, "app/a.tsx", false, "x"), key(&VERSIONS, &native_dev, "app/a.tsx", false, "x"));
         // The key holds the true values of this build.
         assert_eq!(VERSIONS.compiler, ferrobase_react_compiler::COMPILER_CRATE);
         assert_eq!(VERSIONS.version, ferrobase_react_compiler::COMPILER_VERSION);

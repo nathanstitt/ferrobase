@@ -10,14 +10,14 @@
 //! N4 (the build half): the native preamble runs before React Native, with one copy of react-refresh.
 #[path = "support/hermes_vm.rs"]
 mod hermes_vm;
+#[path = "support/native_app.rs"]
+mod native_app;
 
 use std::path::{Path, PathBuf};
 
 use ferrobase_build::dev::{ChangeKind, ClientUpdate, FileChange};
-use ferrobase_build::{
-    BuildEnv, CompileWatch, DevNative, NativeDevOptions, NativeDevOutput, NativeTask, Platform, ReactCompiler, lower, lower_mapped,
-    lower_patch,
-};
+use ferrobase_build::{DevNative, NativeDevOptions, NativeDevOutput, NativeTask, Platform, lower, lower_mapped, lower_patch};
+use native_app::{App, fixture, options, repo};
 use rquickjs::CatchResultExt;
 
 const PLATFORMS: [Platform; 2] = [Platform::Ios, Platform::Android];
@@ -44,100 +44,6 @@ const MARKERS: [(&str, &str); 15] = [
     ("app/styled.tsx", "MARKER_STYLED"),
     ("app/worklet.tsx", "MARKER_WORKLET"),
 ];
-
-fn repo() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
-}
-
-fn fixture() -> PathBuf {
-    let fixture = repo().join("e2e-native/fixture");
-    assert!(
-        fixture.join("node_modules").is_dir(),
-        "the native fixture has no node_modules; run `pnpm install --frozen-lockfile` in e2e-native/fixture/"
-    );
-    fixture
-}
-
-/// Makes `to/node_modules` a directory with a link to each package of the fixture's `node_modules`, and a copy of
-/// `uniwind` (with its own `node_modules` as a link): uniwind's build code reads `uniwind/uniwind.css`, and the read
-/// rule grants only a file inside the app.
-fn link_node_modules(fixture: &Path, to: &Path) {
-    let modules = to.join("node_modules");
-    std::fs::create_dir(&modules).unwrap();
-    for entry in std::fs::read_dir(fixture.join("node_modules")).unwrap() {
-        let entry = entry.unwrap();
-        if entry.file_name() != "uniwind" {
-            std::os::unix::fs::symlink(entry.path(), modules.join(entry.file_name())).unwrap();
-        }
-    }
-    let uniwind = fixture.join("node_modules/uniwind");
-    for entry in walkdir::WalkDir::new(&uniwind).into_iter().filter_entry(|entry| entry.path() != uniwind.join("node_modules")) {
-        let entry = entry.unwrap();
-        let target = modules.join("uniwind").join(entry.path().strip_prefix(&uniwind).unwrap());
-        if entry.file_type().is_dir() {
-            std::fs::create_dir_all(&target).unwrap();
-        } else {
-            std::fs::copy(entry.path(), &target).unwrap();
-        }
-    }
-    std::os::unix::fs::symlink(uniwind.join("node_modules"), modules.join("uniwind/node_modules")).unwrap();
-}
-
-/// A copy of the native e2e fixture (no `node_modules`, no native projects) in a temporary directory, by its canonical
-/// path, with the packages of the fixture's `node_modules` (`link_node_modules`).
-struct App {
-    _dir: tempfile::TempDir,
-    root: PathBuf,
-}
-
-impl App {
-    fn new() -> Self {
-        let fixture = fixture();
-        let dir = tempfile::tempdir().unwrap();
-        for entry in walkdir::WalkDir::new(&fixture).into_iter().filter_entry(|entry| {
-            let relative = entry.path().strip_prefix(&fixture).unwrap();
-            !matches!(
-                relative.components().next().map(|c| c.as_os_str().to_string_lossy()).as_deref(),
-                Some("node_modules" | "ios" | "android")
-            )
-        }) {
-            let entry = entry.unwrap();
-            let target = dir.path().join(entry.path().strip_prefix(&fixture).unwrap());
-            if entry.file_type().is_dir() {
-                std::fs::create_dir_all(&target).unwrap();
-            } else {
-                std::fs::copy(entry.path(), &target).unwrap();
-            }
-        }
-        link_node_modules(&fixture, dir.path());
-        let root = dir.path().canonicalize().unwrap();
-        Self { _dir: dir, root }
-    }
-
-    fn write(&self, relative: &str, text: impl AsRef<[u8]>) -> PathBuf {
-        let path = self.root.join(relative);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, text).unwrap();
-        path
-    }
-
-    fn read(&self, relative: &str) -> String {
-        std::fs::read_to_string(self.root.join(relative)).unwrap()
-    }
-}
-
-fn options(platform: Platform) -> NativeDevOptions {
-    NativeDevOptions {
-        platform,
-        env: BuildEnv::new(),
-        fast_refresh: false,
-        react_compiler: ReactCompiler::FromApp,
-        cache: None,
-        maps: false,
-        watch: CompileWatch::default(),
-        engine: 1,
-    }
-}
 
 async fn start(app: &App, platform: Platform) -> (DevNative, NativeTask) {
     DevNative::start(&app.root, options(platform)).await.unwrap()
