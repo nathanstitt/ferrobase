@@ -357,23 +357,12 @@ jobs.define('read', () => typeof globalThis.x + ' ' + typeof [].leak)
 /// the stacks stay unmapped, and one `warn` event names the size. Mutation: the size refuses the bundle again →
 /// `Pool::start` fails with `source_map`.
 ///
-/// The case runs in a child process: the map is larger than the memory limit of a call, and on macOS the allocator can
-/// give a later runtime of this process the large block that the map freed, whose usable size then counts against the
-/// limit of that runtime (`the_memory_limit_of_a_call_ends_only_that_call` reached its limit after this case).
+/// The case runs in the process of the other tests: the memory limit of a call counts the bytes that QuickJS asked for,
+/// so the large block that the map frees changes no limit of a later runtime (the ruling after review 6 of 3a).
 #[test]
 fn a_source_map_over_the_limit_leaves_the_stacks_unmapped_with_one_warn_event() {
-    const NAME: &str = "a_source_map_over_the_limit_leaves_the_stacks_unmapped_with_one_warn_event";
-    if !support::in_child(NAME) {
-        let child = support::run_child(support::CHILD_CASE, NAME);
-        assert!(child.status.success(), "status {:?}\n{}\n{}", child.status, child.stdout, child.stderr);
-        assert!(child.printed("large map: ok"), "{}\n{}", child.stdout, child.stderr);
-        return;
-    }
     let events = collect_events();
-    let code = format!("{POOL_PRELUDE}jobs.define('throws', () => {{ throw new Error('boom') }})\n");
-    let map = format!(r#"{{"version":3,"sources":["a.ts"],"names":[],"mappings":"{}AAAA"}}"#, ";".repeat(ferrobase_js::MAX_MAP_BYTES));
-    let bytes = map.len();
-    let bundle = ferrobase_js::Bundle { code, map: Some(map), build_id: "large-map".to_string() };
+    let (bundle, bytes) = large_map_bundle();
     let pool = match Pool::start_with_timer(bundle, Arc::new(pool_schema()), shared_settings(1, 2), TestTimer::held()) {
         Ok(pool) => pool,
         Err(error) => panic!("a large source map stopped the start: {error}"),
@@ -387,7 +376,36 @@ fn a_source_map_over_the_limit_leaves_the_stacks_unmapped_with_one_warn_event() 
         Err(CallError::Thrown { stack, .. }) => assert!(stack.contains("server/index.js"), "the stack is not the bundle's: {stack}"),
         other => panic!("the job gave {other:?}"),
     }
-    println!("large map: ok");
+}
+
+/// The memory limit of a call is the same on every OS (the ruling after review 6 of 3a): it counts the bytes that
+/// QuickJS asked for, not the usable size that the allocator gives. Before, on macOS a pool with a source map of more
+/// than 16 MiB freed the map, the allocator gave that block again for a smaller request of a later call runtime, and
+/// `malloc_size` of the block counted against the 16 MiB limit: a call that holds a text of 8 MiB ended out of memory.
+/// Mutation: the runtimes use the allocator functions of QuickJS (no `rust-alloc` feature of `rquickjs`) → the job
+/// ends `OutOfMemory` on macOS.
+#[test]
+fn the_memory_limit_of_a_call_counts_the_bytes_that_quickjs_asked_for() {
+    let runtime = tokio_runtime();
+    let (bundle, _) = large_map_bundle();
+    match Pool::start_with_timer(bundle, Arc::new(pool_schema()), shared_settings(1, 2), TestTimer::held()) {
+        Ok(large) => drop(large),
+        Err(error) => panic!("a large source map stopped the start: {error}"),
+    }
+    let pool = pool(
+        "jobs.define('eight', async () => { const held = 'a'.repeat(8 << 20); await __test.wait('a'); return held.length })\n",
+        shared_settings(1, 4),
+    );
+    pool.open_for_tests("a");
+    assert_eq!(runtime.block_on(pool.run_for_tests("eight", "null")), Ok("8388608".to_string()));
+}
+
+/// A bundle whose source map is larger than `MAX_MAP_BYTES`, and the size of the map.
+fn large_map_bundle() -> (ferrobase_js::Bundle, usize) {
+    let code = format!("{POOL_PRELUDE}jobs.define('throws', () => {{ throw new Error('boom') }})\n");
+    let map = format!(r#"{{"version":3,"sources":["a.ts"],"names":[],"mappings":"{}AAAA"}}"#, ";".repeat(ferrobase_js::MAX_MAP_BYTES));
+    let bytes = map.len();
+    (ferrobase_js::Bundle { code, map: Some(map), build_id: "large-map".to_string() }, bytes)
 }
 
 /// Review 6 of 3a, item 6: a thrown message with a lone surrogate keeps its text, with U+FFFD in the place of each
