@@ -145,6 +145,12 @@ pub struct TestSeams {
     /// The timer of the limits of the pool and of the writer, for a test that runs `serve_until` in its own process
     /// and moves the timer. It wins over `held_limits`.
     pub timer: Option<Arc<dyn HookTimer>>,
+    /// `--test-hold-job-ends`: each job run stops after its call ended and its place was given back, before the end
+    /// of its row (`Jobs::hold_ends_for_tests`); the `info` event `job_end_held` says so, and a line on stdin (or its
+    /// end) lets the runs go on.
+    pub hold_job_ends: bool,
+    /// `--test-panic-at-stop`: at the stop signal, the main thread panics, as a defect of the stop would.
+    pub panic_at_stop: bool,
 }
 
 #[cfg(feature = "test-support")]
@@ -155,6 +161,8 @@ impl std::fmt::Debug for TestSeams {
             .field("kill_writer", &self.kill_writer)
             .field("held_limits", &self.held_limits)
             .field("timer", &self.timer.is_some())
+            .field("hold_job_ends", &self.hold_job_ends)
+            .field("panic_at_stop", &self.panic_at_stop)
             .finish()
     }
 }
@@ -415,7 +423,7 @@ where
 {
     let Serve { app_dir, data, port, dev_users, source_maps, prebuilt, settings } = serve;
     #[cfg(feature = "test-support")]
-    let kill_writer = settings.test.kill_writer;
+    let (kill_writer, hold_job_ends, panic_at_stop) = (settings.test.kill_writer, settings.test.hold_job_ends, settings.test.panic_at_stop);
     let Ends { stop, kept, ready } = ends;
     tokio::pin!(stop);
     tokio::pin!(kept);
@@ -458,6 +466,24 @@ where
             killed.kill_writer_for_tests();
         });
     }
+    #[cfg(feature = "test-support")]
+    if hold_job_ends {
+        jobs.hold_ends_for_tests();
+        let held = jobs.held_ends_for_tests(1);
+        tokio::spawn(async move {
+            held.await;
+            tracing::info!(event = "job_end_held", "a job run waits before the end of its row (--test-hold-job-ends)");
+        });
+        let released = Arc::downgrade(&jobs);
+        tokio::spawn(async move {
+            let mut line = String::new();
+            let _ = tokio::io::AsyncBufReadExt::read_line(&mut tokio::io::BufReader::new(tokio::io::stdin()), &mut line).await;
+            if let Some(jobs) = released.upgrade() {
+                jobs.release_ends_for_tests();
+            }
+            tracing::info!(event = "job_ends_released", "the held job runs go on");
+        });
+    }
     let served = axum::serve(ferrobase_sync::server::listener(listener), http::app_router(hub, site)).into_future();
     tokio::pin!(served);
     tokio::pin!(writer_end);
@@ -469,6 +495,8 @@ where
             }
             signal = &mut stop => {
                 tracing::info!(event = "stopping", signal, "a signal stops the server");
+                #[cfg(feature = "test-support")]
+                assert!(!panic_at_stop, "a test panic at the stop (--test-panic-at-stop)");
                 break false;
             }
             () = &mut kept => {

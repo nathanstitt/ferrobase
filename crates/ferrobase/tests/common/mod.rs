@@ -68,16 +68,38 @@ pub fn wait_guarded(child: &mut Child) -> Result<ExitStatus, String> {
             Ok(Ok(status)) => Ok(status),
             Ok(Err(error)) => Err(format!("the wait for the server failed: {error}")),
             Err(_) => {
+                // The stacks of each thread, before the kill: they name the step of the stop that waits.
+                let stacks = thread_stacks(pid);
                 // The waiting thread has not reaped the child, so the pid is still the child's. The kill ends the wait
                 // of that thread, and the scope joins it.
                 #[cfg(unix)]
                 if let Ok(pid) = i32::try_from(pid) {
                     let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::SIGKILL);
                 }
-                Err(format!("the server (pid {pid}) did not end within {HANG_GUARD:?} after its stop; it was killed"))
+                Err(format!("the server (pid {pid}) did not end within {HANG_GUARD:?} after its stop; it was killed\nstacks:\n{stacks}"))
             }
         }
     })
+}
+
+/// The stacks of each thread of the process `pid`: `sample` on macOS; `eu-stack`, else `gdb`, on Linux. The text says
+/// so when no tool ran.
+fn thread_stacks(pid: u32) -> String {
+    let pid = pid.to_string();
+    let tools: Vec<(&str, Vec<&str>)> = if cfg!(target_os = "macos") {
+        vec![("sample", vec![pid.as_str(), "1"])]
+    } else {
+        vec![("eu-stack", vec!["-p", pid.as_str()]), ("gdb", vec!["-batch", "-ex", "thread apply all bt", "-p", pid.as_str()])]
+    };
+    let mut tried = Vec::new();
+    for (tool, args) in tools {
+        match Command::new(tool).args(&args).stdin(Stdio::null()).output() {
+            Ok(output) if output.status.success() => return String::from_utf8_lossy(&output.stdout).into_owned(),
+            Ok(output) => tried.push(format!("{tool}: {}: {}", output.status, String::from_utf8_lossy(&output.stderr))),
+            Err(error) => tried.push(format!("{tool}: {error}")),
+        }
+    }
+    format!("no stacks: {}", tried.join("; "))
 }
 
 /// The no-Node proof runs the binary with a `PATH` that names one empty directory. The server needs no

@@ -204,6 +204,14 @@ enum Command {
         #[cfg(feature = "test-support")]
         #[arg(long, hide = true)]
         test_held_limits: bool,
+        /// A test setting (feature `test-support`): each job run waits before the end of its row, until a line on stdin.
+        #[cfg(feature = "test-support")]
+        #[arg(long, hide = true)]
+        test_hold_job_ends: bool,
+        /// A test setting (feature `test-support`): the main thread panics at the stop signal.
+        #[cfg(feature = "test-support")]
+        #[arg(long, hide = true)]
+        test_panic_at_stop: bool,
     },
     /// Write, check, list and reverse migrations.
     Migrate {
@@ -383,6 +391,10 @@ impl Command {
 /// it. JSON (spec 12.2 item 7): one object for each event, with the current span and the span list, and one object at
 /// the end of each span with its fields. Each span of Ferrobase passes the filter, so that an event has the fields of
 /// its spans also when `RUST_LOG` names only the target of the event.
+///
+/// A write to stderr that fails (a log pipe whose reader ended) loses its line and nothing else: the subscriber's own
+/// report of the failure (`log_internal_errors`) is off, because it is an `eprintln!` into the same broken stderr,
+/// which panics on the thread that logged (the open failure of Task 8: the line of the stop panicked on the main thread).
 fn init_tracing(default: &str, format: ferrobase::LogFormat) {
     use std::io::IsTerminal;
     use tracing_subscriber::layer::SubscriberExt;
@@ -392,6 +404,7 @@ fn init_tracing(default: &str, format: ferrobase::LogFormat) {
     match format {
         ferrobase::LogFormat::Text => tracing_subscriber::fmt()
             .with_writer(std::io::stderr)
+            .log_internal_errors(false)
             .with_ansi(std::io::stderr().is_terminal())
             // The message of server code is a quoted field, never the bare message of a line (`log_format`).
             .fmt_fields(ferrobase::log_format::LogFields)
@@ -408,6 +421,7 @@ fn init_tracing(default: &str, format: ferrobase::LogFormat) {
                 // (`duration_us`, `outcome`), which the span records at its end (review 6 of 3a, item 1).
                 .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
                 .with_writer(std::io::stderr)
+                .log_internal_errors(false)
                 .with_filter(filter.or(spans));
             tracing_subscriber::registry().with(layer).init();
         }
@@ -515,10 +529,16 @@ fn main() -> ExitCode {
         runtime.spawn(ferrobase::ignore_hangups());
     }
     let json = cli.command.json();
-    let result = runtime.block_on(run(cli.command));
+    // A panic of the command (the hook printed it already) must not unwind through the drop of the runtime: that drop
+    // waits with no limit for each blocking task, and `serve` has one (the wait on the end of the writer) that only a
+    // closed database ends. The runtime then ends as after a command, below.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(run(cli.command))));
     // After a limit, a blocking task (a build step) may still run. Dropping the runtime would wait for it; this gives
     // it a short time and then ends the process.
     runtime.shutdown_timeout(std::time::Duration::from_millis(200));
+    let Ok(result) = result else {
+        return ExitCode::FAILURE;
+    };
     match result {
         Ok(outcome) => {
             print!("{}", outcome.stdout);
@@ -593,6 +613,10 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             test_kill_writer,
             #[cfg(feature = "test-support")]
             test_held_limits,
+            #[cfg(feature = "test-support")]
+            test_hold_job_ends,
+            #[cfg(feature = "test-support")]
+            test_panic_at_stop,
         } => {
             if !insecure_dev_auth {
                 bail!(
@@ -624,6 +648,8 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
                     kill_writer: test_kill_writer,
                     held_limits: test_held_limits,
                     timer: None,
+                    hold_job_ends: test_hold_job_ends,
+                    panic_at_stop: test_panic_at_stop,
                 },
             };
             ferrobase::serve(&app, &data, port, &dev_user, source_maps, prebuilt.as_deref(), settings).await.map(done)

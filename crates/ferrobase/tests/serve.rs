@@ -591,6 +591,84 @@ fn a_writer_that_dies_stops_the_server_with_a_failure_status() {
     assert_ne!(database_id(data.path()), before, "the next start gives the database a new id");
 }
 
+/// Task 8 follow-up (the open failure of `the_example_job_runs`): a server whose stderr was closed (a log pipe whose
+/// reader ended) still stops in order at SIGTERM, with success, and removes the mark of an open database. The log line
+/// of the stop cannot be written; that is no reason to fail or to hang.
+/// Red before the fix: the line of the stop panicked on the main thread (`eprintln!` of the subscriber into the closed
+/// pipe), and the drop of the runtime waited for ever for the blocking wait on the writer: `did not end within 60s`.
+/// Mutation: drop `.log_internal_errors(false)` from `init_tracing` → the panic ends the process with a failure status
+/// (`catch_unwind` in `main`), not with success.
+#[cfg(unix)]
+#[test]
+fn a_server_whose_stderr_closed_stops_in_order() {
+    let data = tempfile::tempdir().unwrap();
+    let mut child = serve_command(Path::new(EXAMPLE), data.path())
+        .env("RUST_LOG", "info")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The log is read up to the line before the ready line (a full pipe would hold the start).
+    let mut log = BufReader::new(child.stderr.take().unwrap());
+    let mut kept = String::new();
+    loop {
+        let mut line = String::new();
+        assert_ne!(log.read_line(&mut line).unwrap(), 0, "serve ended before it listened:\n{kept}");
+        kept.push_str(&line);
+        if line.contains("listening") {
+            break;
+        }
+    }
+    let mut ready = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready).unwrap();
+    assert!(ready.contains("\"ready\""), "{ready}\n{kept}");
+    // The reader of the log ends: each later write of the server to stderr fails with a broken pipe.
+    drop(log);
+    sigterm(&child);
+    let status = wait_guarded(&mut child).unwrap_or_else(|message| panic!("{message}"));
+    assert!(status.success(), "SIGTERM ends serve with success also when its stderr is closed: {status:?}");
+    assert!(!open_mark(data.path()), "the stop removed the row `open`");
+}
+
+/// Task 8 follow-up: a panic of the main thread during the stop (here the seam `--test-panic-at-stop`) ends the process
+/// with a failure status. It never leaves the process waiting for ever for the blocking wait on the writer, which only
+/// a closed database ends.
+/// Mutation: `main` runs the command without `catch_unwind` → the panic unwinds through the drop of the tokio runtime,
+/// which waits for that blocking task with no limit: the test fails at the hang guard.
+#[cfg(unix)]
+#[test]
+fn a_panic_at_the_stop_ends_the_process_with_a_failure_status() {
+    let data = tempfile::tempdir().unwrap();
+    let (server, log) = start_logged(Path::new(EXAMPLE), data.path(), &["--test-panic-at-stop"]);
+    let (status, text) = log.stop_with(server, |_| {});
+    assert!(!status.success(), "a panic at the stop ends serve with a failure status: {status:?}\n{text}");
+    assert!(text.contains("a test panic at the stop"), "{text}");
+}
+
+/// Task 8 follow-up (the open failure of `the_example_job_runs`, made deterministic): a job run held at the end of its
+/// run (its call ended, its place given back, its row not yet ended) when SIGTERM comes; the test lets it go on after
+/// the signal. The stop ends in order, with success, and the mark of an open database is gone. The release races with
+/// the stop on purpose (the run ends its row, or the stop cuts it and the next start recovers it, spec 11.5): the stop
+/// ends in both orders. This test passed before the fix: the end of a job run does not hold the stop; the cause of the
+/// failure was the closed stderr (`a_server_whose_stderr_closed_stops_in_order`).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stop_while_a_job_run_ends_is_an_orderly_stop() {
+    let data = tempfile::tempdir().unwrap();
+    let (server, log) = start_logged(Path::new(EXAMPLE), data.path(), &["--test-hold-job-ends"]);
+    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+    assert!(alice.write("a1", author_insert("alice", "Alice")).await["error"].is_null());
+    log.wait_for("the digest of an author").await;
+    log.wait_for("job_end_held").await;
+    drop(alice);
+    let (status, text) = log.stop_with(server, |child| {
+        let mut stdin = child.stdin.take().unwrap();
+        std::io::Write::write_all(&mut stdin, b"release\n").unwrap();
+    });
+    assert!(status.success(), "SIGTERM while a job run ends ends serve with success: {status:?}\n{text}");
+    assert!(!open_mark(data.path()), "the stop removed the row `open`:\n{text}");
+}
+
 /// Whether `_meta` has the row `open`: the mark of a database that is open, or that did not close in order.
 #[cfg(unix)]
 fn open_mark(data: &Path) -> bool {
@@ -1291,42 +1369,105 @@ async fn the_example_guard_refuses_another_users_author() {
 }
 
 /// Spec 16.3: the job of the example runs. A new author row enqueues `note-digest` with a delay of 1 s of real time;
-/// the test waits for the log event of the job on stderr, not for a time. `HANG_GUARD` is a failure path only.
+/// the test waits for the log event of the job on stderr, not for a time. `HANG_GUARD` is a failure path only. The
+/// stderr of the server is kept to its end, and a stop that fails prints it.
 #[tokio::test]
 async fn the_example_job_runs() {
     let data = tempfile::tempdir().unwrap();
-    let mut child = serve_command(Path::new(EXAMPLE), data.path())
+    let (server, log) = start_logged(Path::new(EXAMPLE), data.path(), &[]);
+    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
+    assert!(alice.write("a1", author_insert("alice", "Alice")).await["error"].is_null());
+    let found = log.wait_for("the digest of an author").await;
+    assert!(found.contains(&test_id("alice")), "{found}");
+    drop(alice);
+    log.stop(server);
+}
+
+/// The stderr of a server, read to its end: each line is kept, and a test can wait for a line.
+struct ServerLog {
+    lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    wanted: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<String>>>,
+    reader: std::thread::JoinHandle<()>,
+}
+
+impl ServerLog {
+    /// Waits for the first line that holds `needle` (from the lines not yet waited for).
+    async fn wait_for(&self, needle: &str) -> String {
+        let (needle, wanted, lines) = (needle.to_string(), self.wanted.clone(), self.lines.clone());
+        tokio::task::spawn_blocking(move || {
+            let wanted = wanted.lock().unwrap();
+            loop {
+                match wanted.recv_timeout(ferrobase_sync::test_support::HANG_GUARD) {
+                    Ok(line) if line.contains(&needle) => return line,
+                    Ok(_) => {}
+                    Err(error) => {
+                        // Read before the panic: a lock held through the panic would poison it for the reader.
+                        let text = lines.lock().unwrap().join("\n");
+                        panic!("no line with {needle:?} on stderr ({error}):\n{text}");
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    fn text(&self) -> String {
+        self.lines.lock().unwrap().join("\n")
+    }
+
+    /// Stops `server` with SIGTERM and waits for its end with the hang guard. A stop that fails, or ends with a failure
+    /// status, panics with the whole stderr of the server.
+    #[cfg(unix)]
+    fn stop(self, server: Server) {
+        let (status, text) = self.stop_with(server, |_| {});
+        assert!(status.success(), "SIGTERM ends serve with success: {status:?}\nstderr of the server:\n{text}");
+    }
+
+    /// Sends SIGTERM to `server`, then runs `after_signal` on its child, then waits for its end with the hang guard: the
+    /// status and the whole stderr. A stop that does not end panics with the whole stderr.
+    #[cfg(unix)]
+    fn stop_with(self, mut server: Server, after_signal: impl FnOnce(&mut std::process::Child)) -> (std::process::ExitStatus, String) {
+        sigterm(&server.child);
+        after_signal(&mut server.child);
+        let waited = wait_guarded(&mut server.child);
+        // The child has ended (or was killed): its stderr is closed, and the reader ends.
+        let ServerLog { lines, reader, .. } = self;
+        let _ = reader.join();
+        let text = lines.lock().unwrap().join("\n");
+        match waited {
+            Ok(status) => (status, text),
+            Err(message) => panic!("{message}\nstderr of the server:\n{text}"),
+        }
+    }
+}
+
+/// Starts `serve` of `app` on `data` with `more` arguments and `RUST_LOG=info`, and reads its stderr to its end.
+fn start_logged(app: &Path, data: &Path, more: &[&str]) -> (Server, ServerLog) {
+    let mut child = serve_command(app, data)
+        .args(more)
         .env("RUST_LOG", "info")
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let stderr = BufReader::new(child.stderr.take().unwrap());
-    let (sent, lines) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (sent, wanted) = std::sync::mpsc::channel();
+    let kept = lines.clone();
+    let reader = std::thread::spawn(move || {
         for line in stderr.lines() {
             let Ok(line) = line else { break };
-            if sent.send(line).is_err() {
-                break;
-            }
+            kept.lock().unwrap().push(line.clone());
+            // A test that waits for no more lines has dropped the receiver: the line is still kept.
+            let _ = sent.send(line);
         }
     });
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
-    let ready: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line: {line:?}"));
-    let server = Server { child, url: ready["url"].as_str().unwrap().to_string() };
-    let mut alice = Client::connect(server.port(), &test_id("alice")).await;
-    assert!(alice.write("a1", author_insert("alice", "Alice")).await["error"].is_null());
-    let found = tokio::task::spawn_blocking(move || {
-        loop {
-            match lines.recv_timeout(ferrobase_sync::test_support::HANG_GUARD) {
-                Ok(line) if line.contains("the digest of an author") => return line,
-                Ok(_) => {}
-                Err(error) => panic!("no digest event on stderr: {error}"),
-            }
-        }
-    })
-    .await
-    .unwrap();
-    assert!(found.contains(&test_id("alice")), "{found}");
+    let log = ServerLog { lines, wanted: std::sync::Arc::new(std::sync::Mutex::new(wanted)), reader };
+    let ready: serde_json::Value =
+        serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line: {line:?}\nstderr of the server:\n{}", log.text()));
+    (Server { child, url: ready["url"].as_str().unwrap().to_string() }, log)
 }

@@ -105,10 +105,14 @@ struct Inner {
     /// The hold of the runner after a claim, before it takes the generation of the run (feature `test-support`).
     #[cfg(feature = "test-support")]
     claims: ClaimHold,
+    /// The hold of a run after its call ended and its place was given back, before the end of its row (feature
+    /// `test-support`).
+    #[cfg(feature = "test-support")]
+    ends: ClaimHold,
 }
 
-/// A hold of the runner after each claim (`Jobs::hold_claims_for_tests`): the claims that stopped there, and the
-/// releases that the test gave.
+/// A hold of the runner at one step (after each claim, `Jobs::hold_claims_for_tests`; before the end of the row of each
+/// run, `Jobs::hold_ends_for_tests`): the runs that stopped there, and the releases that the test gave.
 #[cfg(feature = "test-support")]
 #[derive(Default)]
 struct ClaimHold {
@@ -145,6 +149,8 @@ impl Jobs {
             dispatch: tracing::dispatcher::get_default(Clone::clone),
             #[cfg(feature = "test-support")]
             claims: ClaimHold::default(),
+            #[cfg(feature = "test-support")]
+            ends: ClaimHold::default(),
         });
         let runner = handle.spawn(run_loop(inner.clone()).with_subscriber(inner.dispatch.clone())).abort_handle();
         Ok(Arc::new(Jobs { inner, runner }))
@@ -210,6 +216,26 @@ impl Jobs {
     pub fn release_claims_for_tests(&self) {
         self.inner.claims.on.store(false, Ordering::SeqCst);
         self.inner.claims.released.send_modify(|count| *count += 1);
+    }
+
+    /// Makes each run stop after its call ended and its place was given back, before the end of its row, until
+    /// `release_ends_for_tests`.
+    #[cfg(feature = "test-support")]
+    pub fn hold_ends_for_tests(&self) {
+        self.inner.ends.on.store(true, Ordering::SeqCst);
+    }
+
+    /// Resolves when at least `count` runs stopped at the hold of `hold_ends_for_tests`.
+    #[cfg(feature = "test-support")]
+    pub fn held_ends_for_tests(&self, count: u64) -> impl Future<Output = ()> + Send + 'static {
+        self.counted_for_tests(count, |inner| &inner.ends.held)
+    }
+
+    /// Ends the hold of the ends of the runs: each held run goes on, and so does each later one.
+    #[cfg(feature = "test-support")]
+    pub fn release_ends_for_tests(&self) {
+        self.inner.ends.on.store(false, Ordering::SeqCst);
+        self.inner.ends.released.send_modify(|count| *count += 1);
     }
 
     #[cfg(feature = "test-support")]
@@ -366,12 +392,23 @@ impl Inner {
     /// The hold of `Jobs::hold_claims_for_tests` after a claim.
     #[cfg(feature = "test-support")]
     async fn hold_claim(&self) {
-        let mut released = self.claims.released.subscribe();
+        self.hold_at(&self.claims).await;
+    }
+
+    /// The hold of `Jobs::hold_ends_for_tests` before the end of the row of a run.
+    #[cfg(feature = "test-support")]
+    async fn hold_end(&self) {
+        self.hold_at(&self.ends).await;
+    }
+
+    #[cfg(feature = "test-support")]
+    async fn hold_at(&self, hold: &ClaimHold) {
+        let mut released = hold.released.subscribe();
         released.borrow_and_update();
-        if !self.claims.on.load(Ordering::SeqCst) {
+        if !hold.on.load(Ordering::SeqCst) {
             return;
         }
-        self.claims.held.fetch_add(1, Ordering::SeqCst);
+        hold.held.fetch_add(1, Ordering::SeqCst);
         self.bump_state();
         // An error is a sender that has gone: the runner ends anyway.
         let _ = released.changed().await;
@@ -386,6 +423,8 @@ async fn run_job(inner: Arc<Inner>, job: ClaimedJob, place: Place, permit: Owned
     let started = Instant::now();
     let (end, outcome) = run_on_place(&inner, &job, place, request_id).instrument(span.clone()).await;
     record_end(&span, started, outcome);
+    #[cfg(feature = "test-support")]
+    inner.hold_end().await;
     let (database, id) = (inner.database.clone(), job.id.clone());
     let ended = blocking(move || database.end_job(&id, end).map_err(|error| error.to_string())).instrument(span.clone()).await;
     span.in_scope(|| match ended {
