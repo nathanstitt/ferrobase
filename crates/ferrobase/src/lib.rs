@@ -12,6 +12,7 @@ pub mod dev_users;
 pub mod fingerprint_command;
 pub mod hermesc;
 mod http;
+pub mod log_format;
 pub mod memory;
 pub mod migrate;
 mod schema;

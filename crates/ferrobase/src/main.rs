@@ -369,6 +369,8 @@ fn init_tracing(default: &str) {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_ansi(std::io::stderr().is_terminal())
+        // The message of server code is a quoted field, never the bare message of a line (`log_format`).
+        .fmt_fields(ferrobase::log_format::LogFields)
         .with_env_filter(filter)
         .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
         .init();
