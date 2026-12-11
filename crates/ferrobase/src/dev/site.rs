@@ -13,20 +13,20 @@ use std::{
 
 use axum::{
     body::{Body, Bytes},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
 use ferrobase_build::{
     BuildError,
-    dev::{DevOutput, DevStylesheet, dev_index_html, dev_shell_html},
+    dev::{DevOutput, DevStylesheet, PAYLOAD_PATH, dev_index_html, dev_shell_html, payload_url},
     one_artifact_stub, public_files,
 };
 
 use super::{frames::KEPT_PATCHES, guard::protect};
 use crate::static_files::{content_type, is_page_request, lookup_key, not_found, stub_response};
 
-/// The path below which the site serves the kept patches and lazy chunks, by their file names.
-pub const PAYLOAD_PATH: &str = "/__ferrobase/dev/payload/";
+/// The paths of the dev server itself: one of them that is no kept file is 404, never the page.
+const DEV_PATHS: &str = "__ferrobase";
 
 /// The build number of the shell page of a start, before the first good build.
 const FIRST_BUILD: u64 = 1;
@@ -52,8 +52,12 @@ pub struct DevSite {
     style: HashMap<String, File>,
     /// The files of `public/` as the last good read found them, by their path in the output.
     public: HashMap<String, File>,
-    /// The last [`KEPT_PATCHES`] payloads, the oldest first.
-    payloads: VecDeque<Payload>,
+    /// The number of the current engine: the payload URLs of another engine are 404.
+    engine: Option<u64>,
+    /// The last [`KEPT_PATCHES`] patches of the engine, the oldest first.
+    patches: VecDeque<Payload>,
+    /// The lazy chunks of the engine, each kept for the engine's life (a page can load a route at any time).
+    lazy_chunks: Vec<Payload>,
     /// The entry of the last good build; `None` before the first.
     entry: Option<String>,
     /// The `href` of the stylesheet, `/assets/<name>`.
@@ -71,7 +75,9 @@ impl DevSite {
             files: HashMap::new(),
             style: HashMap::new(),
             public: HashMap::new(),
-            payloads: VecDeque::new(),
+            engine: None,
+            patches: VecDeque::new(),
+            lazy_chunks: Vec::new(),
             entry: None,
             stylesheet: None,
             html: Bytes::from(dev_shell_html(session, FIRST_BUILD)),
@@ -129,24 +135,36 @@ impl DevSite {
         Ok(())
     }
 
-    /// Keeps a patch or a lazy chunk (and its map: the file name and the text) for `/__ferrobase/dev/payload/<file>`.
-    /// A name that is kept already is replaced. The oldest goes when there are more than [`KEPT_PATCHES`].
-    pub fn add_payload(&mut self, file: &str, code: &str, map: Option<(&str, &str)>) {
-        self.payloads.retain(|payload| payload.file != file);
-        self.payloads.push_back(Payload {
-            file: file.to_string(),
-            code: Bytes::copy_from_slice(code.as_bytes()),
-            map: map.map(|(name, text)| (name.to_string(), Bytes::copy_from_slice(text.as_bytes()))),
-        });
-        while self.payloads.len() > KEPT_PATCHES {
-            self.payloads.pop_front();
+    /// A new engine (`DevOptions::engine`): the payloads of the old one go, and only the URLs of `engine`
+    /// ([`payload_url`]) are served. A page of the old engine that asks for a patch gets 404 and reloads.
+    pub fn set_engine(&mut self, engine: u64) {
+        self.engine = Some(engine);
+        self.patches.clear();
+        self.lazy_chunks.clear();
+    }
+
+    /// Keeps a patch (and its map: the file name and the text) for its [`payload_url`]. A name that is kept already is
+    /// replaced. The oldest goes when there are more than [`KEPT_PATCHES`]; a page that asks for it reloads.
+    pub fn add_patch(&mut self, file: &str, code: &str, map: Option<(&str, &str)>) {
+        self.patches.retain(|patch| patch.file != file);
+        self.patches.push_back(payload(file, code, map));
+        while self.patches.len() > KEPT_PATCHES {
+            self.patches.pop_front();
         }
     }
 
-    /// GET and HEAD. Each response has `Cache-Control: no-store`, `Cross-Origin-Resource-Policy: same-origin` and
-    /// `X-Content-Type-Options: nosniff`, and none has an `Access-Control-Allow-Origin` header.
-    pub fn respond(&self, method: &Method, path: &str, headers: &HeaderMap) -> Response {
-        let mut response = self.answer(method, path, headers);
+    /// Keeps a lazy chunk (and its map) for its [`payload_url`] until the next engine. A name that is kept already is
+    /// replaced.
+    pub fn add_lazy_chunk(&mut self, file: &str, code: &str, map: Option<(&str, &str)>) {
+        self.lazy_chunks.retain(|chunk| chunk.file != file);
+        self.lazy_chunks.push(payload(file, code, map));
+    }
+
+    /// GET and HEAD of `uri` (its query is not part of the path). Each response has `Cache-Control: no-store`,
+    /// `Cross-Origin-Resource-Policy: same-origin` and `X-Content-Type-Options: nosniff`, and none has an
+    /// `Access-Control-Allow-Origin` header.
+    pub fn respond(&self, method: &Method, uri: &Uri, headers: &HeaderMap) -> Response {
+        let mut response = self.answer(method, uri.path(), headers);
         let out = response.headers_mut();
         out.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         protect(out);
@@ -159,8 +177,8 @@ impl DevSite {
         }
         let head = method == Method::HEAD;
         // A payload that is not kept is 404, never the page: the page then reloads (spec 16).
-        if let Some(rest) = path.strip_prefix(PAYLOAD_PATH) {
-            return self.payload(rest).map_or_else(not_found, |found| send(&found, head));
+        if path.starts_with(PAYLOAD_PATH) {
+            return self.payload(path).map_or_else(not_found, |found| send(&found, head));
         }
         let Some(key) = lookup_key(path) else {
             return not_found();
@@ -174,24 +192,36 @@ impl DevSite {
         if let Some(stub) = one_artifact_stub(path) {
             return stub_response(stub, head);
         }
-        if is_page_request(&key, headers) {
+        let dev_path = key == DEV_PATHS || key.starts_with(&format!("{DEV_PATHS}/"));
+        if !dev_path && is_page_request(&key, headers) {
             return send(&(self.html.clone(), HTML), head);
         }
         not_found()
     }
 
-    /// The kept payload or map whose file name is `name` (one part of a path, percent-encoded as in a URL).
-    fn payload(&self, name: &str) -> Option<File> {
+    /// The kept payload or map whose URL is `path`: the [`payload_url`] of the current engine, with a name of one part
+    /// (percent-encoded as in a URL).
+    fn payload(&self, path: &str) -> Option<File> {
+        let name = path.strip_prefix(&payload_url(self.engine?, ""))?;
         if name.is_empty() || name.ends_with('/') {
             return None;
         }
         let name = lookup_key(&format!("/{name}")).filter(|name| !name.contains('/'))?;
-        self.payloads.iter().find_map(|payload| {
+        self.patches.iter().chain(&self.lazy_chunks).find_map(|payload| {
             if payload.file == name {
                 return Some((payload.code.clone(), content_type(&name)));
             }
             payload.map.as_ref().filter(|(map, _)| *map == name).map(|(_, text)| (text.clone(), content_type(&name)))
         })
+    }
+}
+
+/// A patch or a lazy chunk, with its map (the file name and the text).
+fn payload(file: &str, code: &str, map: Option<(&str, &str)>) -> Payload {
+    Payload {
+        file: file.to_string(),
+        code: Bytes::copy_from_slice(code.as_bytes()),
+        map: map.map(|(name, text)| (name.to_string(), Bytes::copy_from_slice(text.as_bytes()))),
     }
 }
 
@@ -221,8 +251,6 @@ mod tests {
 
     use super::*;
     use crate::dev::frames::KEPT_PATCHES;
-
-    const PAYLOAD: &str = "/__ferrobase/dev/payload/";
 
     fn output(files: &[(&str, &str)]) -> DevOutput {
         DevOutput {
@@ -263,8 +291,17 @@ mod tests {
         headers
     }
 
+    fn uri(path: &str) -> Uri {
+        path.parse().unwrap()
+    }
+
     fn get(site: &DevSite, path: &str) -> Response {
-        site.respond(&Method::GET, path, &html_accept())
+        site.respond(&Method::GET, &uri(path), &html_accept())
+    }
+
+    /// The URL of a payload of the engine `engine`.
+    fn at(engine: u64, file: &str) -> String {
+        payload_url(engine, file)
     }
 
     async fn text(response: Response) -> String {
@@ -335,7 +372,7 @@ mod tests {
             assert_eq!(ok_text(&site, path).await, index, "{path}");
         }
         // A page path with no `Accept` header is a page too (`*/*`).
-        assert_eq!(text(site.respond(&Method::GET, "/notes", &HeaderMap::new())).await, index);
+        assert_eq!(text(site.respond(&Method::GET, &uri("/notes"), &HeaderMap::new())).await, index);
 
         assert_eq!(status(&site, "/assets/nope.js"), StatusCode::NOT_FOUND);
         assert_eq!(status(&site, "/assets/notes"), StatusCode::NOT_FOUND);
@@ -351,11 +388,11 @@ mod tests {
     #[tokio::test]
     async fn a_head_has_the_length_and_no_body() {
         let site = built();
-        let response = site.respond(&Method::HEAD, "/assets/entry.js", &HeaderMap::new());
+        let response = site.respond(&Method::HEAD, &uri("/assets/entry.js"), &HeaderMap::new());
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers().get(header::CONTENT_LENGTH).map(HeaderValue::as_bytes), Some(&b"10"[..]));
         assert_eq!(text(response).await, "");
-        let page = site.respond(&Method::HEAD, "/notes/7", &html_accept());
+        let page = site.respond(&Method::HEAD, &uri("/notes/7"), &html_accept());
         assert_eq!(page.status(), StatusCode::OK);
         assert_eq!(text(page).await, "");
     }
@@ -419,53 +456,175 @@ mod tests {
     #[tokio::test]
     async fn a_payload_and_its_map_are_served_by_name() {
         let mut site = built();
-        site.add_payload("hmr_patch_1.js", "patch code", Some(("hmr_patch_1.js.map", "{\"version\":3}")));
-        site.add_payload("lazy_compile_1.js", "lazy code", None);
-        let patch = get(&site, &format!("{PAYLOAD}hmr_patch_1.js"));
+        site.set_engine(3);
+        site.add_patch("hmr_patch_1.js", "patch code", Some(("hmr_patch_1.js.map", "{\"version\":3}")));
+        site.add_lazy_chunk("lazy_compile_1.js", "lazy code", None);
+        assert_eq!(at(3, "hmr_patch_1.js"), "/__ferrobase/dev/payload/3/hmr_patch_1.js");
+        let patch = get(&site, &at(3, "hmr_patch_1.js"));
         assert_eq!(content_type(&patch), "text/javascript; charset=utf-8");
         assert_eq!(text(patch).await, "patch code");
-        let map = get(&site, &format!("{PAYLOAD}hmr_patch_1.js.map"));
+        let map = get(&site, &at(3, "hmr_patch_1.js.map"));
         assert_eq!(content_type(&map), "application/json; charset=utf-8");
         assert_eq!(text(map).await, "{\"version\":3}");
-        assert_eq!(ok_text(&site, &format!("{PAYLOAD}lazy_compile_1.js")).await, "lazy code");
-        assert_eq!(status(&site, &format!("{PAYLOAD}lazy_compile_1.js.map")), StatusCode::NOT_FOUND);
+        assert_eq!(ok_text(&site, &at(3, "lazy_compile_1.js")).await, "lazy code");
+        assert_eq!(status(&site, &at(3, "lazy_compile_1.js.map")), StatusCode::NOT_FOUND);
         // A payload is not a file of the build, and a file of the build is not a payload.
         assert_eq!(status(&site, "/assets/hmr_patch_1.js"), StatusCode::NOT_FOUND);
-        assert_eq!(status(&site, &format!("{PAYLOAD}entry.js")), StatusCode::NOT_FOUND);
-        // A name that the server does not keep is 404, never the page.
-        assert_eq!(status(&site, &format!("{PAYLOAD}hmr_patch_9")), StatusCode::NOT_FOUND);
-        assert_eq!(status(&site, PAYLOAD), StatusCode::NOT_FOUND);
+        assert_eq!(status(&site, &at(3, "entry.js")), StatusCode::NOT_FOUND);
+        // A name that the server does not keep, or another engine's, is 404, never the page.
+        assert_eq!(status(&site, &at(3, "hmr_patch_9")), StatusCode::NOT_FOUND);
+        assert_eq!(status(&site, &at(2, "hmr_patch_1.js")), StatusCode::NOT_FOUND);
+        assert_eq!(status(&site, "/__ferrobase/dev/payload/hmr_patch_1.js"), StatusCode::NOT_FOUND);
         // A new build keeps the payloads: a page of the build before can still ask for its patch.
         site.set_build(&output(&[("assets/entry.js", "e")]), None, 3);
-        assert_eq!(ok_text(&site, &format!("{PAYLOAD}hmr_patch_1.js")).await, "patch code");
+        assert_eq!(ok_text(&site, &at(3, "hmr_patch_1.js")).await, "patch code");
     }
 
+    /// Review of Task 21 (item 7, ruling): the patches keep their ring of 64; the lazy chunks (and their maps) are kept
+    /// for the engine's life, apart from the ring.
     #[tokio::test]
     async fn the_65th_patch_drops_the_first() {
         let mut site = DevSite::new("s1");
+        site.set_engine(1);
+        site.add_lazy_chunk("lazy_compile_0.js", "lazy", Some(("lazy_compile_0.js.map", "{}")));
         for n in 1..=KEPT_PATCHES + 1 {
             let name = format!("hmr_patch_{n}.js");
-            site.add_payload(&name, &format!("patch {n}"), Some((&format!("{name}.map"), "{}")));
+            site.add_patch(&name, &format!("patch {n}"), Some((&format!("{name}.map"), "{}")));
         }
-        assert_eq!(status(&site, &format!("{PAYLOAD}hmr_patch_1.js")), StatusCode::NOT_FOUND);
-        assert_eq!(status(&site, &format!("{PAYLOAD}hmr_patch_1.js.map")), StatusCode::NOT_FOUND);
-        assert_eq!(ok_text(&site, &format!("{PAYLOAD}hmr_patch_2.js")).await, "patch 2");
-        assert_eq!(ok_text(&site, &format!("{PAYLOAD}hmr_patch_2.js.map")).await, "{}");
-        assert_eq!(ok_text(&site, &format!("{PAYLOAD}hmr_patch_65.js")).await, "patch 65");
+        assert_eq!(status(&site, &at(1, "hmr_patch_1.js")), StatusCode::NOT_FOUND);
+        assert_eq!(status(&site, &at(1, "hmr_patch_1.js.map")), StatusCode::NOT_FOUND);
+        assert_eq!(ok_text(&site, &at(1, "hmr_patch_2.js")).await, "patch 2");
+        assert_eq!(ok_text(&site, &at(1, "hmr_patch_2.js.map")).await, "{}");
+        assert_eq!(ok_text(&site, &at(1, "hmr_patch_65.js")).await, "patch 65");
+        assert_eq!(ok_text(&site, &at(1, "lazy_compile_0.js")).await, "lazy");
+        assert_eq!(ok_text(&site, &at(1, "lazy_compile_0.js.map")).await, "{}");
     }
 
     #[tokio::test]
     async fn a_payload_added_again_by_its_name_replaces_the_old_one() {
         let mut site = DevSite::new("s1");
-        site.add_payload("hmr_patch_1.js", "old", Some(("hmr_patch_1.js.map", "{}")));
+        site.set_engine(1);
+        site.add_patch("hmr_patch_1.js", "old", Some(("hmr_patch_1.js.map", "{}")));
         for n in 2..=KEPT_PATCHES {
-            site.add_payload(&format!("hmr_patch_{n}.js"), "x", None);
+            site.add_patch(&format!("hmr_patch_{n}.js"), "x", None);
         }
-        site.add_payload("hmr_patch_1.js", "new", None);
-        assert_eq!(ok_text(&site, &format!("{PAYLOAD}hmr_patch_1.js")).await, "new");
-        assert_eq!(status(&site, &format!("{PAYLOAD}hmr_patch_1.js.map")), StatusCode::NOT_FOUND);
+        site.add_patch("hmr_patch_1.js", "new", None);
+        assert_eq!(ok_text(&site, &at(1, "hmr_patch_1.js")).await, "new");
+        assert_eq!(status(&site, &at(1, "hmr_patch_1.js.map")), StatusCode::NOT_FOUND);
         // The name is one payload, so 64 names are kept.
-        assert_eq!(ok_text(&site, &format!("{PAYLOAD}hmr_patch_2.js")).await, "x");
+        assert_eq!(ok_text(&site, &at(1, "hmr_patch_2.js")).await, "x");
+    }
+
+    /// Review of Task 21 (item 7, ruling): a new engine clears the payloads of the old one, and the old engine's URLs
+    /// never answer: a new engine's `hmr_patch_1.js` has another URL than the old engine's.
+    #[tokio::test]
+    async fn a_new_engine_clears_the_payloads_of_the_old_one() {
+        let mut site = DevSite::new("s1");
+        site.set_engine(1);
+        site.add_patch("hmr_patch_1.js", "old engine", None);
+        site.add_lazy_chunk("lazy_compile_0.js", "old lazy", None);
+        site.set_engine(2);
+        for url in [at(1, "hmr_patch_1.js"), at(2, "hmr_patch_1.js"), at(1, "lazy_compile_0.js"), at(2, "lazy_compile_0.js")] {
+            assert_eq!(status(&site, &url), StatusCode::NOT_FOUND, "{url}");
+        }
+        site.add_patch("hmr_patch_1.js", "new engine", None);
+        assert_eq!(ok_text(&site, &at(2, "hmr_patch_1.js")).await, "new engine");
+        assert_eq!(status(&site, &at(1, "hmr_patch_1.js")), StatusCode::NOT_FOUND);
+    }
+
+    /// Review of Task 21 (item 5): a dev path that names no kept file is 404, never the page.
+    #[test]
+    fn a_dev_path_that_is_no_file_is_404_never_the_page() {
+        let mut site = built();
+        site.set_engine(3);
+        site.add_patch("hmr_patch_1.js", "p", None);
+        for path in [
+            "/__ferrobase/dev/payload",
+            "/__ferrobase/dev/payload?x",
+            "/__ferrobase/dev/payload/",
+            "/__ferrobase/dev/payload/3",
+            "/__ferrobase/dev/payload/3/",
+            "/__ferrobase/dev/",
+            "/__ferrobase/dev",
+            "/__ferrobase",
+            "/__ferrobase/x",
+            "/__ferrobase/dev/payload/03/hmr_patch_1.js",
+            "/__ferrobase/dev/payload/x/hmr_patch_1.js",
+        ] {
+            assert_eq!(status(&site, path), StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+
+    /// Review of Task 21 (item 6): the query of a URL is not part of the path.
+    #[tokio::test]
+    async fn a_query_is_not_part_of_the_path() {
+        let mut site = built();
+        site.set_engine(3);
+        site.add_patch("hmr_patch_1.js", "patch code", None);
+        assert_eq!(ok_text(&site, "/assets/entry.js?v=1").await, "entry code");
+        assert_eq!(ok_text(&site, &format!("{}?t=2", at(3, "hmr_patch_1.js"))).await, "patch code");
+        let index = ferrobase_build::dev::dev_index_html("assets/entry.js", Some("/assets/app-0123456789abcdef.css"), "s1", 2);
+        assert_eq!(ok_text(&site, "/notes/7?tab=a").await, index);
+        assert_eq!(ok_text(&site, "/?v=1").await, index);
+        assert_eq!(status(&site, "/assets/nope.js?v=1"), StatusCode::NOT_FOUND);
+    }
+
+    /// Review of Task 21 (item 1): a lazy chunk loads from `/__ferrobase/dev/lazy?id=…`, so the comment of its map
+    /// must name the map by an absolute URL. The test makes a real lazy chunk, resolves its map comment against the URL
+    /// that the chunk loads from (as a browser does), and gets the map from the site.
+    #[tokio::test]
+    async fn the_map_of_a_lazy_chunk_is_found_from_the_url_that_the_chunk_loads_from() {
+        let app = routes_app();
+        let root = app.path().canonicalize().unwrap();
+        let options = ferrobase_build::dev::DevOptions { engine: 4, ..Default::default() };
+        let (dev, _) = ferrobase_build::dev::DevWeb::start(&root, options).await.unwrap();
+        let client = "6f9619ff-8b86-4d01-b42d-00cf4fc964ff";
+        dev.register_client(client).await;
+        let id = format!("{}/app/index.tsx?rolldown-lazy=1", root.display());
+        let chunk = dev.lazy(&id, client).await.unwrap();
+        let comment = chunk.code.lines().last().unwrap();
+        let reference = comment.strip_prefix("//# sourceMappingURL=").unwrap_or_else(|| panic!("no map comment: {comment}"));
+        let loaded_from = format!("/__ferrobase/dev/lazy?id={}&client={client}", id.replace('/', "%2F"));
+        let resolved = resolve(&loaded_from, reference);
+        let mut site = DevSite::new("s1");
+        site.set_engine(4);
+        let map = (chunk.map_file.as_deref().unwrap(), chunk.map.as_deref().unwrap());
+        site.add_lazy_chunk(&chunk.file, &chunk.code, Some(map));
+        let response = get(&site, &resolved);
+        assert_eq!(response.status(), StatusCode::OK, "{resolved}, from the comment {comment}");
+        assert!(text(response).await.contains("\"sources\""));
+    }
+
+    /// The path that a browser gets for the reference `reference` on a page or script at the path `base` (RFC 3986:
+    /// an absolute path stays; a relative path replaces the last part of the base's path; the base's query goes).
+    fn resolve(base: &str, reference: &str) -> String {
+        assert!(!reference.contains("://") && !reference.starts_with("//"), "the map has another origin: {reference}");
+        if reference.starts_with('/') {
+            return reference.to_string();
+        }
+        let path = base.split('?').next().unwrap();
+        format!("{}{reference}", &path[..=path.rfind('/').unwrap()])
+    }
+
+    /// A copy of `ferrobase-build`'s `tests/fixture-routes`, with a link to the example app's `node_modules`.
+    fn routes_app() -> tempfile::TempDir {
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").canonicalize().unwrap();
+        let fixture = crates.join("ferrobase-build/tests/fixture-routes");
+        let dir = tempfile::tempdir().unwrap();
+        for entry in walkdir::WalkDir::new(&fixture).into_iter().filter_map(Result::ok) {
+            let relative = entry.path().strip_prefix(&fixture).unwrap();
+            if relative.components().any(|c| c.as_os_str() == "node_modules") {
+                continue;
+            }
+            let target = dir.path().join(relative);
+            if entry.file_type().is_dir() {
+                std::fs::create_dir_all(&target).unwrap();
+            } else {
+                std::fs::copy(entry.path(), &target).unwrap();
+            }
+        }
+        std::os::unix::fs::symlink(crates.join("../example/node_modules"), dir.path().join("node_modules")).unwrap();
+        dir
     }
 
     fn assert_dev_headers(response: &Response, what: &str) {
@@ -482,7 +641,8 @@ mod tests {
     #[test]
     fn each_response_has_no_store_and_nosniff_and_no_cors_header() {
         let mut site = built();
-        site.add_payload("hmr_patch_1.js", "p", Some(("hmr_patch_1.js.map", "{}")));
+        site.set_engine(1);
+        site.add_patch("hmr_patch_1.js", "p", Some(("hmr_patch_1.js.map", "{}")));
         let mut origin = html_accept();
         origin.insert(header::ORIGIN, HeaderValue::from_static("http://localhost:4320"));
         for (method, path) in [
@@ -491,12 +651,12 @@ mod tests {
             (Method::GET, "/"),
             (Method::GET, "/notes/7"),
             (Method::GET, "/assets/notes_42_preload_css.js"),
-            (Method::GET, "/__ferrobase/dev/payload/hmr_patch_1.js"),
-            (Method::GET, "/__ferrobase/dev/payload/hmr_patch_1.js.map"),
+            (Method::GET, "/__ferrobase/dev/payload/1/hmr_patch_1.js"),
+            (Method::GET, "/__ferrobase/dev/payload/1/hmr_patch_1.js.map"),
             (Method::HEAD, "/assets/entry.js"),
             (Method::POST, "/"),
         ] {
-            let response = site.respond(&method, path, &origin);
+            let response = site.respond(&method, &uri(path), &origin);
             assert_dev_headers(&response, &format!("{method} {path}"));
         }
         assert_dev_headers(&get(&DevSite::new("s1"), "/"), "the shell page");
@@ -506,24 +666,26 @@ mod tests {
     fn a_post_is_405() {
         let site = built();
         for method in [Method::POST, Method::PUT, Method::DELETE, Method::OPTIONS] {
-            let response = site.respond(&method, "/", &html_accept());
+            let response = site.respond(&method, &uri("/"), &html_accept());
             assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED, "{method}");
             assert_eq!(response.headers().get(header::ALLOW).map(HeaderValue::as_bytes), Some(&b"GET, HEAD"[..]), "{method}");
         }
-        assert_eq!(site.respond(&Method::POST, "/assets/entry.js", &HeaderMap::new()).status(), StatusCode::METHOD_NOT_ALLOWED);
+        assert_eq!(site.respond(&Method::POST, &uri("/assets/entry.js"), &HeaderMap::new()).status(), StatusCode::METHOD_NOT_ALLOWED);
     }
 
     #[test]
     fn a_path_with_dot_dot_or_a_nul_is_404() {
         let mut site = built();
-        site.add_payload("hmr_patch_1.js", "p", None);
+        site.set_engine(1);
+        site.add_patch("hmr_patch_1.js", "p", None);
         for path in [
             "/assets/..%2f..%2fx",
             "/assets/../assets/entry.js",
-            "/__ferrobase/dev/payload/..%2fentry.js",
-            "/__ferrobase/dev/payload/../payload/hmr_patch_1.js",
-            "/__ferrobase/dev/payload/%2e%2e",
-            "/__ferrobase/dev/payload/x/hmr_patch_1.js",
+            "/__ferrobase/dev/payload/1/..%2fentry.js",
+            "/__ferrobase/dev/payload/1/../1/hmr_patch_1.js",
+            "/__ferrobase/dev/payload/1/%2e%2e",
+            "/__ferrobase/dev/payload/1/x/hmr_patch_1.js",
+            "/__ferrobase/dev/payload/..%2f1/hmr_patch_1.js",
             "/a%00",
             "/notes/%00",
             "/..",

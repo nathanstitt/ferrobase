@@ -84,6 +84,19 @@ pub struct DevOptions {
     pub cache: Option<PathBuf>,
     /// The React Compiler compiles that run now.
     pub watch: CompileWatch,
+    /// The number of this engine in the dev session (a new engine gets a new number). It is in the URL of each payload
+    /// ([`payload_url`]), so a payload of a new engine never answers a page of an old one.
+    pub engine: u64,
+}
+
+/// The path below which the dev server serves the patches and the lazy chunks.
+pub const PAYLOAD_PATH: &str = "/__ferrobase/dev/payload/";
+
+/// The URL of the payload `file` (a patch, a lazy chunk or a map) of the engine `engine`:
+/// `/__ferrobase/dev/payload/<engine>/<file>`.
+#[must_use]
+pub fn payload_url(engine: u64, file: &str) -> String {
+    format!("{PAYLOAD_PATH}{engine}/{file}")
 }
 
 /// The client id of the observer. `Task::updates` never has it, and no page can use it.
@@ -250,6 +263,8 @@ struct Core {
     app: PathBuf,
     /// The option of the start.
     fast_refresh: bool,
+    /// The number of this engine in the session ([`DevOptions::engine`]), for the URLs of its payloads.
+    engine_number: u64,
     state: PluginState,
     /// The React Compiler step, or the state of its report when the setting is off.
     step: Result<Arc<Step>, &'static str>,
@@ -571,6 +586,7 @@ impl Core {
             engine,
             app,
             fast_refresh: options.fast_refresh,
+            engine_number: options.engine,
             state,
             step,
             pending,
@@ -734,7 +750,9 @@ impl Core {
                 return Err(LazyError::Failed(errors));
             }
         };
-        let code = with_delivery(&compiled.code, &compiled.filename);
+        // The chunk loads from `/__ferrobase/dev/lazy?id=…`, where a relative map name would resolve to no payload.
+        let map_url = compiled.sourcemap_filename.as_deref().map(|map| payload_url(self.engine_number, map));
+        let code = with_delivery(&compiled.code, &compiled.filename, map_url.as_deref());
         self.compiled.notify_one();
         let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
         // Ruling (b) of Task 2: a route that a visit judged, with no change since, has the same diagnostics. The call
@@ -1068,7 +1086,8 @@ fn client_update(update: ClientHmrUpdate) -> ClientUpdate {
         HmrUpdate::Patch(patch) => ClientUpdate::Patch {
             client,
             patch: Patch {
-                code: with_delivery(&patch.code, &patch.filename),
+                // A patch loads from its payload URL, beside its map: the relative name of the map resolves to it.
+                code: with_delivery(&patch.code, &patch.filename, None),
                 file: patch.filename,
                 map: patch.sourcemap,
                 map_file: patch.sourcemap_filename,
@@ -1114,16 +1133,21 @@ fn page_change<'a>(updates: impl Iterator<Item = &'a ClientUpdate> + Clone, relo
 
 /// `code` with the statement that reports the payload `file` as run (`__rolldown_runtime__.payloadDelivered`, fact
 /// R10) on its own line: before the comment of the map when the code has one, else at the end. The comment stays the
-/// last line, so the map still applies, and no line before the statement moves.
-fn with_delivery(code: &str, file: &str) -> String {
+/// last line, so the map still applies, and no line before the statement moves. With `map_url`, the comment names the
+/// map by that URL (a lazy chunk, which does not load from the payload path).
+fn with_delivery(code: &str, file: &str, map_url: Option<&str>) -> String {
+    const COMMENT: &str = "//# sourceMappingURL=";
     let statement = format!("__rolldown_runtime__.payloadDelivered({});\n", serde_json::Value::String(file.to_string()));
     let body = code.trim_end_matches('\n');
     let (before, comment) = match body.rfind('\n') {
-        Some(at) if body[at + 1..].starts_with("//# sourceMappingURL=") => (&body[..=at], &body[at + 1..]),
-        None if body.starts_with("//# sourceMappingURL=") => ("", body),
+        Some(at) if body[at + 1..].starts_with(COMMENT) => (&body[..=at], &body[at + 1..]),
+        None if body.starts_with(COMMENT) => ("", body),
         _ => return format!("{body}\n{statement}"),
     };
-    format!("{before}{statement}{comment}\n")
+    match map_url {
+        Some(url) => format!("{before}{statement}{COMMENT}{url}\n"),
+        None => format!("{before}{statement}{comment}\n"),
+    }
 }
 
 /// The canonical form of a path, or the path as it is when it cannot be made canonical.
@@ -1139,13 +1163,30 @@ mod tests {
     fn the_delivery_statement_is_before_the_map_comment_or_at_the_end() {
         let statement = "__rolldown_runtime__.payloadDelivered(\"hmr_patch_1.js\");";
         assert_eq!(
-            with_delivery("a();\n//# sourceMappingURL=hmr_patch_1.js.map\n", "hmr_patch_1.js"),
+            with_delivery("a();\n//# sourceMappingURL=hmr_patch_1.js.map\n", "hmr_patch_1.js", None),
             format!("a();\n{statement}\n//# sourceMappingURL=hmr_patch_1.js.map\n")
         );
-        assert_eq!(with_delivery("a();\nb();", "hmr_patch_1.js"), format!("a();\nb();\n{statement}\n"));
-        assert_eq!(with_delivery("//# sourceMappingURL=x.map", "hmr_patch_1.js"), format!("{statement}\n//# sourceMappingURL=x.map\n"));
+        assert_eq!(with_delivery("a();\nb();", "hmr_patch_1.js", None), format!("a();\nb();\n{statement}\n"));
+        assert_eq!(
+            with_delivery("//# sourceMappingURL=x.map", "hmr_patch_1.js", None),
+            format!("{statement}\n//# sourceMappingURL=x.map\n")
+        );
         // A name with a quote stays one string of JavaScript.
-        assert!(with_delivery("a();", "a\"b.js").ends_with("payloadDelivered(\"a\\\"b.js\");\n"));
+        assert!(with_delivery("a();", "a\"b.js", None).ends_with("payloadDelivered(\"a\\\"b.js\");\n"));
+    }
+
+    /// Review of Task 21 (item 1): a lazy chunk loads from `/__ferrobase/dev/lazy?id=…`, so its comment names the map
+    /// by its absolute payload URL; with no comment, the chunk gets none.
+    #[test]
+    fn the_comment_of_a_lazy_chunk_names_its_map_by_its_payload_url() {
+        let statement = "__rolldown_runtime__.payloadDelivered(\"lazy_compile_0.js\");";
+        let url = payload_url(4, "lazy_compile_0.js.map");
+        assert_eq!(url, "/__ferrobase/dev/payload/4/lazy_compile_0.js.map");
+        assert_eq!(
+            with_delivery("a();\n//# sourceMappingURL=lazy_compile_0.js.map\n", "lazy_compile_0.js", Some(&url)),
+            format!("a();\n{statement}\n//# sourceMappingURL={url}\n")
+        );
+        assert_eq!(with_delivery("a();", "lazy_compile_0.js", Some(&url)), format!("a();\n{statement}\n"));
     }
 
     #[test]

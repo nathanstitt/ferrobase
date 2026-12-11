@@ -865,7 +865,7 @@ impl TestServer {
     pub async fn restart_in_process(&mut self) {
         let reopen = self.reopen.as_ref().expect("restart a server of start, not of serve_again");
         self.hub.close_all(CLOSE_SERVICE_RESTART, "backend_restart").await;
-        self.database.shutdown();
+        self.database.shutdown().expect("the writer thread of the test server panicked");
         let schema_version = self.hub.schema_version.get().cloned().expect("the hub of a test server has a schema version");
         let hub = Hub::with_config(HubConfig { limits: reopen.limits.clone(), ..HubConfig::default() });
         let options = Options {

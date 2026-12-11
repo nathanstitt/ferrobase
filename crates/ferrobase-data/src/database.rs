@@ -629,6 +629,12 @@ pub enum WriterError {
     Storage(#[source] rusqlite::Error),
 }
 
+/// Why [`Database::shutdown`] failed: the writer thread had panicked. A commit that it ran is still on disk; the database
+/// is closed all the same.
+#[derive(Debug, thiserror::Error)]
+#[error("the writer thread of the database panicked")]
+pub struct WriterPanicked;
+
 /// The error and each of its sources, joined with ": ", for an error that keeps its cause as text.
 fn chain_text(error: &dyn std::error::Error) -> String {
     let mut text = error.to_string();
@@ -1393,10 +1399,26 @@ fn raise_horizon(conn: &Connection) -> rusqlite::Result<u64> {
 
 /// Each command carries the caller's span, so that the writer thread's events keep the caller's context.
 enum WriterCommand {
-    Write { user: User, ops: Vec<Op>, key: Option<(WriteKey, PayloadHash)>, span: tracing::Span, reply: Sender<Result<u64, WriteError>> },
-    Run { job: Box<dyn FnOnce(&mut Connection) + Send>, span: tracing::Span, done: Sender<Result<(), WriterError>> },
-    Trim { span: tracing::Span, reply: Sender<Result<TrimReport, WriterError>> },
+    Write {
+        user: User,
+        ops: Vec<Op>,
+        key: Option<(WriteKey, PayloadHash)>,
+        span: tracing::Span,
+        reply: Sender<Result<u64, WriteError>>,
+    },
+    Run {
+        job: Box<dyn FnOnce(&mut Connection) + Send>,
+        span: tracing::Span,
+        done: Sender<Result<(), WriterError>>,
+    },
+    Trim {
+        span: tracing::Span,
+        reply: Sender<Result<TrimReport, WriterError>>,
+    },
     Shutdown,
+    /// A test hook: the writer thread panics ([`Database::panic_writer`]).
+    #[cfg(any(test, feature = "test-support"))]
+    Panic,
 }
 
 /// A SQLite database: one writer thread for all writes, a small pool of reader connections for queries
@@ -1409,7 +1431,7 @@ pub struct Database {
     schema: Arc<Schema>,
     writer: Sender<WriterCommand>,
     /// Taken by the first `shutdown`.
-    writer_thread: Mutex<Option<JoinHandle<()>>>,
+    writer_thread: Mutex<Option<JoinHandle<Result<(), WriterPanicked>>>>,
     readers: Mutex<Vec<Connection>>,
     /// The readers that a query holds now, and whether `shutdown` has begun; `use_changed` wakes `shutdown` when the
     /// count goes down (and a test when `shutdown` begins).
@@ -1670,6 +1692,8 @@ fn writer_loop(
                 let _ = reply.send(trim(&mut conn, now, tombstone_retention, write_key_retention).map_err(WriterError::Storage));
             }
             WriterCommand::Shutdown => break,
+            #[cfg(any(test, feature = "test-support"))]
+            WriterCommand::Panic => panic!("the writer thread panics (a test hook)"),
         }
     }
 }
@@ -2245,12 +2269,15 @@ impl Database {
                         let _ = ready_tx.send(Ok(()));
                         let run = std::panic::catch_unwind(AssertUnwindSafe(|| writer_loop(conn, writer_schema, columns, commands, options)));
                         if let Err(payload) = run {
-                            // The callers see a storage error: their reply channel closes.
+                            // The callers see a storage error: their reply channel closes. `shutdown` reports it.
                             tracing::error!(panic = %panic_message(payload), "the writer thread panicked; the database takes no more writes");
+                            return Err(WriterPanicked);
                         }
+                        Ok(())
                     }
                     Err(error) => {
                         let _ = ready_tx.send(Err(error));
+                        Ok(())
                     }
                 }
             })
@@ -3207,13 +3234,19 @@ impl Database {
     /// A process that opens the same data directory again (a restart of the backend in the process) calls it
     /// first, so that no commit of the old writer comes after the new one has started, and no connection of the old
     /// database stays open. Do not call it inside a read of the same database: it waits for that read.
-    pub fn shutdown(&self) {
+    ///
+    /// # Errors
+    ///
+    /// [`WriterPanicked`] when the writer thread had panicked (the readers are closed all the same). A later call has
+    /// no writer to wait for and gives `Ok`.
+    pub fn shutdown(&self) -> Result<(), WriterPanicked> {
         let handle = lock_or_inner(&self.writer_thread).take();
+        let mut writer = Ok(());
         if let Some(handle) = handle {
             // A writer that stopped by itself has dropped its receiver: nothing is left to stop.
             let _ = self.writer.send(WriterCommand::Shutdown);
-            // A writer thread that panicked has ended too, which is all that the call waits for.
-            let _ = handle.join();
+            // A writer thread that panicked has ended too; the caller gets to know.
+            writer = handle.join().map_err(|_| WriterPanicked).and_then(|ended| ended);
         }
         // A query that holds a reader (a task of the server whose socket has closed can still run one) ends first;
         // its reader then closes (a reader that a query gives back from now on is not kept), and so does each reader of
@@ -3224,12 +3257,20 @@ impl Database {
         self.use_changed.notify_all();
         drop(self.use_changed.wait_while(state, |state| state.in_use > 0).unwrap_or_else(std::sync::PoisonError::into_inner));
         lock_or_inner(&self.readers).clear();
+        writer
+    }
+
+    /// Makes the writer thread panic, outside the guard of a closure. A test hook for a writer thread that panicked.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn panic_writer(&self) {
+        let _ = self.writer.send(WriterCommand::Panic);
     }
 }
 
 impl Drop for Database {
     fn drop(&mut self) {
-        self.shutdown();
+        // The drop has no one to tell about a writer that panicked; `shutdown` is the call that reports it.
+        let _ = self.shutdown();
     }
 }
 
@@ -3295,6 +3336,22 @@ mod tests {
         assert_eq!(db.seq().unwrap(), 0, "a kept reader still works");
     }
 
+    /// Review of Task 21, item 3: a writer thread that panicked makes `shutdown` fail with `WriterPanicked`, so a
+    /// caller can report it. The second call has nothing to wait for.
+    #[test]
+    fn shutdown_reports_a_writer_thread_that_panicked() {
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":4,"collections":{}}"#).unwrap();
+        let db = Database::open(dir.path(), schema, Options::default()).unwrap();
+        db.panic_writer();
+        assert!(matches!(db.shutdown(), Err(WriterPanicked)));
+        assert!(db.shutdown().is_ok(), "the second call");
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Schema::from_compiled(&crate::PackageName::parse("app").unwrap(), r#"{"formatVersion":4,"collections":{}}"#).unwrap();
+        let db = Database::open(dir.path(), schema, Options::default()).unwrap();
+        assert!(db.shutdown().is_ok(), "a writer that did not panic");
+    }
+
     /// Group 4 fixes, item 4: `shutdown` waits for a query that holds a reader, then closes every connection. A read
     /// after it still works, on a connection that closes when the read ends.
     #[test]
@@ -3319,7 +3376,7 @@ mod tests {
             });
             has_started.recv().unwrap();
             scope.spawn(|| {
-                db.shutdown();
+                db.shutdown().unwrap();
                 assert_eq!(db.lock_use().in_use, 0, "shutdown returned while a query held a reader");
                 order.lock().unwrap().push("shutdown returned");
             });

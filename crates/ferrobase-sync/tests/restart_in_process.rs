@@ -96,14 +96,14 @@ async fn after_shutdown_the_same_directory_opens_and_a_client_resumes_with_delta
 async fn a_write_after_shutdown_is_stopped_and_a_read_works() {
     let server = start(SCHEMA, no_hooks()).await;
     let seq = server.write_as(&alice(), note("n1", "one")).unwrap();
-    server.database.shutdown();
+    server.database.shutdown().unwrap();
     match server.write_as(&alice(), note("n2", "two")) {
         Err(WriteError::Storage(message)) => assert!(message.contains("stopped"), "{message}"),
         other => panic!("a write after shutdown must fail as stopped: {other:?}"),
     }
     assert_eq!(server.database.seq().unwrap(), seq);
     // A second call does nothing.
-    server.database.shutdown();
+    server.database.shutdown().unwrap();
 }
 
 #[tokio::test]

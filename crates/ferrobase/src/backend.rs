@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, bail};
-use ferrobase_data::{CollectionName, Database, Options, User, UserId};
+use ferrobase_data::{CollectionName, Database, Options, User, UserId, WriterPanicked};
 use ferrobase_js::HookRuntime;
 use ferrobase_migrate::{PackageMigrations, ShapeCheckError, ShapeMismatch, check_shape, up};
 use ferrobase_sync::{
@@ -109,8 +109,8 @@ pub(crate) enum StopError {
     /// The writer thread or a read of the database did not end in the limit.
     #[error("the database did not stop in {} s: a write or a read still runs", STOP_LIMIT.as_secs())]
     Database,
-    /// The thread that stopped the database panicked.
-    #[error("the database did not stop: its thread panicked")]
+    /// The writer thread of the database, or the thread that stopped it, panicked.
+    #[error("the database did not stop cleanly: a thread of it panicked")]
     Panicked,
 }
 
@@ -121,7 +121,7 @@ impl Backend {
     /// # Errors
     ///
     /// [`StopError`]: the backend did not stop, and its data directory must not open again in the process.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the backend procedure of the dev session uses it (Task 24)"))]
+    #[expect(dead_code, reason = "the backend procedure of the dev session uses it (Task 24); the tests use `stop_until`")]
     pub(crate) async fn stop(self) -> Result<(), StopError> {
         self.stop_until(tokio::time::sleep(STOP_LIMIT)).await
     }
@@ -140,9 +140,35 @@ impl Backend {
         let shutdown = tokio::task::spawn_blocking(move || database.shutdown());
         tokio::select! {
             biased;
-            ended = shutdown => ended.map_err(|_| StopError::Panicked),
+            ended = shutdown => match ended {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(WriterPanicked)) | Err(_) => Err(StopError::Panicked),
+            },
             () = &mut limit => Err(StopError::Database),
         }
+    }
+}
+
+/// What `shutdown_within` waits on: the end of the thread that stops the database.
+type ShutdownEnd = std::sync::mpsc::Receiver<Result<(), WriterPanicked>>;
+
+/// Stops `database` on a thread of its own and waits for it with `wait` ([`STOP_LIMIT`] in the product; a test gives a
+/// wait that it ends): the failure path of [`start_backend`], which is not async. At the limit the thread goes on, with no
+/// one to wait for it.
+fn shutdown_within(
+    database: Arc<Database>,
+    wait: impl FnOnce(&ShutdownEnd) -> Result<Result<(), WriterPanicked>, std::sync::mpsc::RecvTimeoutError>,
+) -> Result<(), StopError> {
+    let (ended, end) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // A send to a wait that gave up at its limit has no one to read it.
+        let _ = ended.send(database.shutdown());
+    });
+    match wait(&end) {
+        Ok(Ok(())) => Ok(()),
+        // The thread ended with no answer only when it panicked.
+        Ok(Err(WriterPanicked)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(StopError::Panicked),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(StopError::Database),
     }
 }
 
@@ -155,6 +181,9 @@ pub(crate) enum StartFailure {
     Shape(String),
     /// After the migrations were committed, another step failed.
     After(anyhow::Error),
+    /// A step failed (the first field), and then the database that opened did not stop: the data directory must not
+    /// open again in the process.
+    NotStopped(Box<StartFailure>, StopError),
 }
 
 impl StartFailure {
@@ -163,6 +192,7 @@ impl StartFailure {
         match self {
             StartFailure::Unchanged(error) | StartFailure::After(error) => error,
             StartFailure::Shape(text) => anyhow::anyhow!("{text}"),
+            StartFailure::NotStopped(failure, stop) => failure.into_error().context(stop.to_string()),
         }
     }
 }
@@ -227,10 +257,10 @@ pub(crate) fn start_backend(
             hub.attach(database.clone(), schema_version.clone());
             Ok(Backend { hub, database, schema_version, seq })
         }
-        Err(failure) => {
-            database.shutdown();
-            Err(failure)
-        }
+        Err(failure) => match shutdown_within(Arc::new(database), |end| end.recv_timeout(STOP_LIMIT)) {
+            Ok(()) => Err(failure),
+            Err(stop) => Err(StartFailure::NotStopped(Box::new(failure), stop)),
+        },
     }
 }
 
@@ -462,7 +492,7 @@ mod tests {
         backend.hub.until("one open sync socket", |hub| hub.open_sockets() == 1).await;
         let database = backend.database.clone();
 
-        backend.stop().await.unwrap();
+        backend.stop_until(std::future::pending()).await.unwrap();
 
         let writer = User { id: UserId::from(test_id("u1").as_str()), role: String::new() };
         let collection = CollectionName::parse("notes/authors").unwrap();
@@ -498,6 +528,64 @@ mod tests {
             Err(error @ StopError::Database) => assert!(error.to_string().contains("did not stop"), "{error}"),
             other => panic!("not StopError::Database: {other:?}"),
         }
+        release.send(()).unwrap();
+        holder.join().unwrap().unwrap();
+    }
+
+    /// Review of Task 21 (item 3): a writer thread that panicked makes the stop fail with `StopError::Panicked`.
+    #[tokio::test]
+    async fn a_stop_after_the_writer_thread_panicked_is_panicked() {
+        let (_dir, app) = example_app();
+        let data = tempfile::tempdir().unwrap();
+        let backend = started(&BackendInputs::load(&app).await.unwrap(), data.path());
+        backend.database.panic_writer();
+        match backend.stop_until(std::future::pending()).await {
+            Err(error @ StopError::Panicked) => assert!(error.to_string().contains("panicked"), "{error}"),
+            other => panic!("not StopError::Panicked: {other:?}"),
+        }
+    }
+
+    /// Review of Task 21 (item 4): the stop of the database on the failure path of `start_backend` has the limit and
+    /// the errors of `stop`: a held write gives `Database` when the test fires the limit, a writer that panicked gives
+    /// `Panicked`, and a database that stops gives `Ok`.
+    #[test]
+    fn the_stop_of_a_failed_start_has_a_limit_and_names_its_failure() {
+        let open = || {
+            let dir = tempfile::tempdir().unwrap();
+            let schema = ferrobase_data::Schema::from_compiled(
+                &ferrobase_data::PackageName::parse("app").unwrap(),
+                r#"{"formatVersion":4,"collections":{}}"#,
+            )
+            .unwrap();
+            (Arc::new(Database::open(dir.path(), schema, Options::default()).unwrap()), dir)
+        };
+        let now = |ended: &std::sync::mpsc::Receiver<_>| ended.recv_timeout(HANG_GUARD);
+
+        let (database, _dir) = open();
+        assert!(shutdown_within(database, now).is_ok());
+
+        let (database, _dir) = open();
+        database.panic_writer();
+        assert!(matches!(shutdown_within(database, now), Err(StopError::Panicked)));
+
+        let (database, _dir) = open();
+        let held = database.clone();
+        let (entered, on_entered) = std::sync::mpsc::channel();
+        let (release, on_release) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            held.with_writer(move |_| {
+                entered.send(()).unwrap();
+                on_release.recv().unwrap();
+            })
+        });
+        on_entered.recv_timeout(HANG_GUARD).expect("the writer did not take the held job");
+        // The limit fires at once: the shutdown waits for the held write.
+        let fired = |ended: &std::sync::mpsc::Receiver<_>| match ended.try_recv() {
+            Ok(result) => Ok(result),
+            Err(std::sync::mpsc::TryRecvError::Empty) => Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(std::sync::mpsc::RecvTimeoutError::Disconnected),
+        };
+        assert!(matches!(shutdown_within(database, fired), Err(StopError::Database)));
         release.send(()).unwrap();
         holder.join().unwrap().unwrap();
     }
@@ -548,7 +636,7 @@ mod tests {
             Ok(_) => panic!("a start with a file in place of the database directory"),
         }
         std::fs::remove_file(data.path().join("db")).unwrap();
-        started(&inputs, data.path()).stop().await.unwrap();
+        started(&inputs, data.path()).stop_until(std::future::pending()).await.unwrap();
         // b1: tables that do not match, then the schema as before.
         let schema = app.join("packages/notes/schema.ts");
         let before = std::fs::read_to_string(&schema).unwrap();
@@ -556,7 +644,7 @@ mod tests {
         let changed = BackendInputs::load(&app).await.unwrap();
         assert!(matches!(start_backend(&changed, data.path(), &[user()], &crate::Settings::default()), Err(StartFailure::Shape(_))));
         std::fs::write(&schema, before).unwrap();
-        started(&BackendInputs::load(&app).await.unwrap(), data.path()).stop().await.unwrap();
+        started(&BackendInputs::load(&app).await.unwrap(), data.path()).stop_until(std::future::pending()).await.unwrap();
     }
 
     #[tokio::test]
@@ -571,10 +659,10 @@ mod tests {
         let seq = first.database.seq().unwrap();
         assert!(seq > first.seq, "the write gave a new seq");
         let version = first.schema_version.clone();
-        first.stop().await.unwrap();
+        first.stop_until(std::future::pending()).await.unwrap();
         let second = started(&inputs, data.path());
         assert_eq!((second.seq, second.schema_version.as_str()), (seq, version.as_str()));
-        second.stop().await.unwrap();
+        second.stop_until(std::future::pending()).await.unwrap();
     }
 
     #[tokio::test]
@@ -591,14 +679,14 @@ mod tests {
         }
         std::fs::remove_file(&file).unwrap();
         let backend = started(&BackendInputs::load(&app).await.unwrap(), data.path());
-        backend.stop().await.unwrap();
+        backend.stop_until(std::future::pending()).await.unwrap();
     }
 
     #[tokio::test]
     async fn tables_that_do_not_match_are_shape_with_the_command() {
         let (_dir, app) = example_app();
         let data = tempfile::tempdir().unwrap();
-        started(&BackendInputs::load(&app).await.unwrap(), data.path()).stop().await.unwrap();
+        started(&BackendInputs::load(&app).await.unwrap(), data.path()).stop_until(std::future::pending()).await.unwrap();
         replace(
             &app.join("packages/notes/schema.ts"),
             "private: bool({ required: true }),",
