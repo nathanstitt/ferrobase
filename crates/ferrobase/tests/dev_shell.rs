@@ -204,6 +204,30 @@ fn a_reload_asked_during_an_update_is_its_result() {
     assert_eq!(page.json("dispatched"), json!([{"build": 2, "result": "reload"}]));
 }
 
+/// Review 29, item 4: an `applyJs` that rejects does not drop the reload that it asked for: `applied` says `reload`, then
+/// the page goes with that reason. With no reload asked, the reason is the rejection.
+#[test]
+fn a_rejected_update_sends_applied_with_reload_and_reloads() {
+    for (body, reason) in [
+        ("__ferrobase_dev__.reload('HELD_REASON'); throw new Error('BOOM');", "HELD_REASON"),
+        ("throw new Error('BOOM');", "BOOM"),
+    ] {
+        let page = Page::load("s-1", 1, &json!({}));
+        page.run(&format!(
+            "globalThis.reasons = [];
+             console.info = (text) => reasons.push(text);
+             location.reload = function () {{ this.reloads += 1; globalThis.sentAtReload = sockets[0].sent.slice(1); }};
+             __ferrobase_dev__.applyJs = async () => {{ {body} }};"
+        ));
+        let js = json!({"url": "/__ferrobase/dev/payload/1/p.js", "seq": 1, "changedIds": ["a.js"]});
+        page.frame(0, &json!({"t": "update", "build": 2, "js": js}));
+        assert_eq!(page.reloads(), 1, "{body}");
+        assert_eq!(page.json("sentAtReload"), json!([{"t": "applied", "build": 2, "result": "reload"}]), "{body}");
+        let reasons = page.json("reasons");
+        assert!(reasons.as_array().unwrap().iter().any(|text| text.as_str().unwrap().contains(reason)), "{body}: {reasons}");
+    }
+}
+
 /// Review of Task 23 (item 6): a `ready` with no error clears the overlay that shows (the error was fixed while the
 /// socket was away).
 #[test]

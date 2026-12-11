@@ -251,8 +251,13 @@
                         heldReload = null;
                         try {
                             result = await apply(frame.js);
-                        } finally {
                             reason = heldReload;
+                        } catch (error) {
+                            // A runtime that failed keeps the reload that it asked for; with none, the failure is the
+                            // reason (review 29): the page must not stay with a half applied update.
+                            const message = error instanceof Error ? error.message : String(error);
+                            reason = heldReload ?? 'the update failed: ' + message;
+                        } finally {
                             heldReload = undefined;
                         }
                     } else {
