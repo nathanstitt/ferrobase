@@ -283,6 +283,9 @@ pub struct Auth {
     /// The held step of the tests in the effect of a user change: after the sockets close, before the write.
     #[cfg(feature = "test-support")]
     user_change_hold: Mutex<Option<HeldStep>>,
+    /// The held step of the tests in an op of a user on another user: after the op's reads, before its write.
+    #[cfg(feature = "test-support")]
+    admin_write_hold: Mutex<Option<HeldStep>>,
     /// Set by a test: the next write of a user change fails.
     #[cfg(feature = "test-support")]
     user_change_failure: std::sync::atomic::AtomicBool,
@@ -354,6 +357,8 @@ impl Auth {
             flush_hold: Mutex::default(),
             #[cfg(feature = "test-support")]
             user_change_hold: Mutex::default(),
+            #[cfg(feature = "test-support")]
+            admin_write_hold: Mutex::default(),
             #[cfg(feature = "test-support")]
             user_change_failure: std::sync::atomic::AtomicBool::new(false),
         });
@@ -509,6 +514,28 @@ impl Auth {
         let (release_tx, release) = std::sync::mpsc::channel();
         *self.user_change_hold.lock().unwrap_or_else(PoisonError::into_inner) = Some(HeldStep { reached, release });
         (reached_rx, release_tx)
+    }
+
+    /// Holds the next op of a user on another user (R40 to R47 and their ops) after its reads and before its write.
+    /// The first value says that the op reached that step; a send on the second releases it.
+    #[cfg(feature = "test-support")]
+    pub fn hold_admin_write(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached, reached_rx) = std::sync::mpsc::channel();
+        let (release_tx, release) = std::sync::mpsc::channel();
+        *self.admin_write_hold.lock().unwrap_or_else(PoisonError::into_inner) = Some(HeldStep { reached, release });
+        (reached_rx, release_tx)
+    }
+
+    /// The step of a test before the write of an op of a user on another user: it waits there when a test holds it.
+    pub(crate) fn admin_write_step(&self) {
+        #[cfg(feature = "test-support")]
+        {
+            // The lock ends before the wait: another op must not wait for it.
+            let step = self.admin_write_hold.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(step) = step {
+                step.wait();
+            }
+        }
     }
 
     /// The held step of a user change, once.

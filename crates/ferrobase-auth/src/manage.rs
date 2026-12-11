@@ -1,7 +1,10 @@
 //! Who manages users (spec 6), and the reads of the admin routes R39 and R48 (spec 12.7). [`allow`] is the one check of
 //! an actor on a target; each op of [`ops`](crate::ops) calls it when the actor is a user, and the admin routes call it
 //! for the actor alone before they read a target.
-use rusqlite::{OptionalExtension as _, params};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use ferrobase_data::WriteError;
+use rusqlite::{Connection, OptionalExtension as _, params};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -86,6 +89,83 @@ pub fn allow(settings: &AuthSettings, actor: &Actor, target: Option<&UserRow>, a
         Act::Change | Act::Delete | Act::EndSessions | Act::ResetPassword | Act::ResetMfa => manager && target_below,
     };
     if passes { Ok(()) } else { Err(forbidden()) }
+}
+
+/// The refusal of a check inside a write transaction: the check gives the writer an error, so that the batch rolls
+/// back, and keeps its auth error here for the caller.
+#[derive(Clone, Default)]
+pub(crate) struct Refusal(Arc<Mutex<Option<AuthError>>>);
+
+impl Refusal {
+    /// Keeps `error` and gives the writer an error that rolls the batch back.
+    pub(crate) fn refuse(&self, error: AuthError) -> WriteError {
+        let message = format!("refused: {}", error.code);
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+        WriteError::Storage(message)
+    }
+
+    /// The error of a write that failed: the kept refusal, else `other` of the write error.
+    pub(crate) fn or(&self, error: WriteError, other: impl FnOnce(WriteError) -> AuthError) -> AuthError {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take().unwrap_or_else(|| other(error))
+    }
+}
+
+/// The actor as it is in `tx` (review 20, item 1): a user actor is read again from its session row, which must not have
+/// ended, and from its user row, which must not be disabled. Another actor stays as it is.
+///
+/// # Errors
+///
+/// `session_ended`, `user_disabled`, `storage`.
+pub(crate) fn actor_in(tx: &Connection, actor: &Actor) -> AuthResult<Actor> {
+    let Actor::User { id, session, .. } = actor else { return Ok(actor.clone()) };
+    let found: Option<(String, bool, bool)> = tx
+        .query_row(
+            "SELECT u.role, u.superuser, u.disabled FROM _sessions s JOIN users u ON u.id = s.user \
+             WHERE s.id = ?1 AND s.user = ?2 AND s.ended_at IS NULL",
+            params![session, id.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(storage)?;
+    match found {
+        None => Err(AuthError::new("session_ended", 401, "the session ended")),
+        Some((_, _, true)) => Err(AuthError::new("user_disabled", 403, "the user is disabled")),
+        Some((role, superuser, false)) => Ok(Actor::User { id: id.clone(), session: session.clone(), superuser, role }),
+    }
+}
+
+/// The target `id` as it is in `tx`.
+///
+/// # Errors
+///
+/// `not_found`, `storage`.
+pub(crate) fn target_in(tx: &Connection, id: &str) -> AuthResult<UserRow> {
+    tx.query_row("SELECT id, role, superuser FROM users WHERE id = ?1", [id], |row| {
+        Ok(UserRow { id: row.get(0)?, role: row.get(1)?, superuser: row.get(2)? })
+    })
+    .optional()
+    .map_err(storage)?
+    .ok_or_else(|| AuthError::new("not_found", 404, "no such user"))
+}
+
+/// The check of an op of `actor` on the user `target` inside the op's write transaction, before its write (review 20,
+/// item 1; the ruling after Task 20): the actor and the target are read again there, so a change of either that
+/// commits between the op's first reads and its write cannot slip through. A user actor must still be a manager or a
+/// superuser ([`Act::Read`]) and pass each act of `acts` on the target. The target must exist; `None` reads none.
+///
+/// # Errors
+///
+/// `session_ended`, `user_disabled`, `forbidden`, `not_found`, `storage`.
+pub(crate) fn check_in(settings: &AuthSettings, tx: &Connection, actor: &Actor, target: Option<&str>, acts: &[Act<'_>]) -> AuthResult<()> {
+    let actor = actor_in(tx, actor)?;
+    let row = target.map(|id| target_in(tx, id)).transpose()?;
+    if matches!(actor, Actor::User { .. }) {
+        allow(settings, &actor, None, Act::Read)?;
+        for act in acts {
+            allow(settings, &actor, row.as_ref(), *act)?;
+        }
+    }
+    Ok(())
 }
 
 /// The most users of one page of R39, and the count when the request names none.

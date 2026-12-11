@@ -1456,7 +1456,7 @@ fn drain_alone(conn: &Connection, auth: Auth<'_>, after: Option<i64>, on_user_ch
 /// A system write's closure, with its value sent away: it runs on the writer thread.
 type AlsoJob = Box<dyn FnOnce(&rusqlite::Transaction<'_>) -> Result<(), WriteError> + Send>;
 
-/// Runs a system write in one transaction (spec 5.4): the ops with no rule, `also`, the stamping pass, the drain of the
+/// Runs a system write in one transaction (spec 5.4): the check `first` (before each op), the ops with no rule, `also`, the stamping pass, the drain of the
 /// changes table, then the commit. The caller sets the auth scope. Returns the number and whether a new number
 /// committed: with no op and no change of a collection row, the current number comes back.
 fn system_batch(
@@ -1464,12 +1464,15 @@ fn system_batch(
     schema: &Schema,
     hooks: &mut dyn Hooks,
     feed: &Feed<'_>,
-    (ops, also, at): (Vec<Op>, AlsoJob, i64),
+    (first, ops, also, at): (Option<AlsoJob>, Vec<Op>, AlsoJob, i64),
     auth: Auth<'_>,
 ) -> Result<(u64, bool, Vec<UserChange>), WriteError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(write_storage)?;
     let seq: i64 = tx.query_row("SELECT value + 1 FROM _meta WHERE key = 'seq'", [], |r| r.get(0)).map_err(write_storage)?;
     let mark = changes_mark(&tx, auth).map_err(write_storage)?;
+    if let Some(first) = first {
+        first(&tx)?;
+    }
     let mut batch = Batch { seq, deleted: Deleted::default() };
     let had_ops = !ops.is_empty();
     for op in ops {
@@ -1570,7 +1573,7 @@ enum WriterCommand {
     Write { user: User, ops: Vec<Op>, key: Option<(WriteKey, PayloadHash)>, span: tracing::Span, reply: Sender<Result<u64, WriteError>> },
     Run { job: Box<dyn FnOnce(&mut Connection) + Send>, span: tracing::Span, done: Sender<Result<(), WriterError>> },
     Trim { span: tracing::Span, reply: Sender<Result<TrimReport, WriterError>> },
-    System { ops: Vec<Op>, also: AlsoJob, span: tracing::Span, reply: Sender<Result<u64, WriteError>> },
+    System { first: Option<AlsoJob>, ops: Vec<Op>, also: AlsoJob, span: tracing::Span, reply: Sender<Result<u64, WriteError>> },
     Guard { guard: AuthGuard, done: Sender<Result<(), WriterError>> },
     Shutdown,
 }
@@ -1868,7 +1871,7 @@ fn writer_loop(
                 last_trim = Some(now);
                 let _ = reply.send(trim(&mut conn, now, tombstone_retention, write_key_retention).map_err(WriterError::Storage));
             }
-            WriterCommand::System { ops, also, span, reply } => {
+            WriterCommand::System { first, ops, also, span, reply } => {
                 let _entered = span.enter();
                 let now = clock.now_ms();
                 capture.clear();
@@ -1877,7 +1880,7 @@ fn writer_loop(
                 let ran = {
                     let _scope = scope.enter();
                     std::panic::catch_unwind(AssertUnwindSafe(|| {
-                        system_batch(&mut conn, &schema, hooks.as_mut(), &feed, (ops, also, now), auth)
+                        system_batch(&mut conn, &schema, hooks.as_mut(), &feed, (first, ops, also, now), auth)
                     }))
                 };
                 // A statement that the scope let pass must not be found again in the cache outside it.
@@ -2568,6 +2571,31 @@ impl Database {
         ops: Vec<Op>,
         also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
     ) -> Result<(u64, T), WriteError> {
+        self.system_write_job(None, ops, also)
+    }
+
+    /// [`Database::system_write`] with the check `first`, which runs in the same transaction before each op: it reads
+    /// the rows as they are before the write, so a check and the write that it allows commit together, and no change
+    /// can come between them (review 20, item 1). An error of `first` rolls the batch back.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Database::system_write`], and the error of `first`.
+    pub fn system_write_checked<T: Send + 'static>(
+        &self,
+        first: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(), WriteError> + Send + 'static,
+        ops: Vec<Op>,
+        also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
+    ) -> Result<(u64, T), WriteError> {
+        self.system_write_job(Some(Box::new(first)), ops, also)
+    }
+
+    fn system_write_job<T: Send + 'static>(
+        &self,
+        first: Option<AlsoJob>,
+        ops: Vec<Op>,
+        also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
+    ) -> Result<(u64, T), WriteError> {
         self.not_on_writer().map_err(|error| WriteError::Storage(error.to_string()))?;
         let (value_tx, value_rx) = mpsc::channel();
         let also: AlsoJob = Box::new(move |tx| {
@@ -2577,7 +2605,7 @@ impl Database {
         });
         let (reply, answer) = mpsc::channel();
         self.writer
-            .send(WriterCommand::System { ops, also, span: tracing::Span::current(), reply })
+            .send(WriterCommand::System { first, ops, also, span: tracing::Span::current(), reply })
             .map_err(|_| WriteError::Storage("the writer thread has stopped".into()))?;
         let seq = answer.recv().map_err(|_| WriteError::Storage("the writer thread stopped during the write".into()))??;
         let value = value_rx.recv().map_err(|_| WriteError::Storage("the system write gave no value".into()))?;

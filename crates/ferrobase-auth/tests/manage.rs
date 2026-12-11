@@ -441,3 +441,111 @@ async fn deleted_user_leftovers() {
     let refresh = auth.http().post("/api/auth/refresh", &json!({"refreshToken": other_signed.refresh_token})).await;
     assert_eq!(refresh.status, 200, "{refresh:?}");
 }
+
+/// An op of a manager on a user, as the admin routes run it.
+type AdminOp = fn(&ferrobase_auth::Auth, &Actor, &str) -> ferrobase_auth::AuthResult<()>;
+
+/// A change by the CLI while the op waits: it takes the target id and the actor id.
+type Change = fn(&ferrobase_auth::Auth, &str, &str) -> ferrobase_auth::AuthResult<()>;
+
+const CLI: Actor = Actor::Cli { uid: 0 };
+
+/// Runs `op` of `actor` on `target` on its own thread and holds it after its reads, before its write; runs `change`
+/// while the op waits; then releases the op. Returns the result of the op.
+async fn race(auth: &TestAuth, actor: &Actor, target: &str, op: AdminOp, change: Change) -> ferrobase_auth::AuthResult<()> {
+    let (reached, release) = auth.auth().hold_admin_write();
+    let acting = {
+        let (service, actor, target) = (auth.auth().clone(), actor.clone(), target.to_string());
+        std::thread::spawn(move || op(&service, &actor, &target))
+    };
+    tokio::task::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("the op reached its write");
+    let Actor::User { id: actor_id, .. } = actor else { panic!("a user actor") };
+    let (service, target, actor_id) = (auth.auth().clone(), target.to_string(), actor_id.to_string());
+    tokio::task::spawn_blocking(move || change(&service, &target, &actor_id)).await.expect("the change ends").expect("the change");
+    release.send(()).expect("the op waits");
+    tokio::task::spawn_blocking(move || acting.join().expect("the op ends")).await.expect("the wait ends")
+}
+
+/// A signed-in admin and its actor, as the routes read it from the session row.
+async fn admin_actor(auth: &TestAuth) -> (TestUser, Signed, Actor) {
+    let admin = auth.make_user("admin").await;
+    let signed = auth.sign_in(&admin).await;
+    let actor = auth.auth().actor_of(&signed.session).expect("a read").expect("the actor");
+    (admin, signed, actor)
+}
+
+fn disabled(auth: &TestAuth, id: &str) -> bool {
+    let id = id.to_string();
+    auth.database()
+        .auth_read(move |conn| conn.query_row("SELECT disabled FROM users WHERE id = ?1", [id], |row| row.get(0)))
+        .expect("a row")
+}
+
+/// Review 20, item 1 (and the ruling after Task 20): each op of a manager checks the actor and the target again inside
+/// its write transaction. A target that was promoted, or an actor that was demoted or disabled, while the op waited
+/// between its reads and its write, is refused, and nothing changes. The positive control: the same op with no change
+/// in between passes.
+#[tokio::test]
+async fn admin_checks_run_inside_the_write() {
+    let auth = TestAuth::start(tinycld()).await;
+    let disable: AdminOp = |auth, actor, id| ferrobase_auth::ops::user_set_disabled(auth, actor, id, true).map(|_| ());
+    let remove: AdminOp = |auth, actor, id| ferrobase_auth::ops::user_delete(auth, actor, id);
+    let end: AdminOp = |auth, actor, id| ferrobase_auth::ops::user_end_sessions(auth, actor, id).map(|_| ());
+    let promote: Change = |auth, target, _| ferrobase_auth::ops::user_set_role(auth, &CLI, target, "owner").map(|_| ());
+    let make_superuser: Change = |auth, target, _| ferrobase_auth::ops::user_set_superuser(auth, &CLI, target, true).map(|_| ());
+    let demote_actor: Change = |auth, _, actor| ferrobase_auth::ops::user_set_role(auth, &CLI, actor, "member").map(|_| ());
+    let disable_actor: Change = |auth, _, actor| ferrobase_auth::ops::user_set_disabled(auth, &CLI, actor, true).map(|_| ());
+    let nothing: Change = |_, _, _| Ok(());
+    let cases: [(&str, AdminOp, Change, Option<&str>); 6] = [
+        ("disable, the target promoted", disable, promote, Some("forbidden")),
+        ("delete, the target made a superuser", remove, make_superuser, Some("forbidden")),
+        ("end sessions, the actor demoted", end, demote_actor, Some("forbidden")),
+        ("disable, the actor disabled", disable, disable_actor, Some("session_ended")),
+        ("disable, no change", disable, nothing, None),
+        ("delete, no change", remove, nothing, None),
+    ];
+    for (what, op, change, refused) in cases {
+        let (_, _, actor) = admin_actor(&auth).await;
+        let member = target(&auth, "member").await;
+        let result = race(&auth, &actor, &member.id, op, change).await;
+        match refused {
+            Some(expected) => {
+                let error = result.expect_err(what);
+                assert_eq!(error.code, expected, "{what}: {error:?}");
+                assert!(exists(&auth, &member.id) && !disabled(&auth, &member.id), "{what}: nothing changed");
+            }
+            None => result.unwrap_or_else(|error| panic!("{what}: {error:?}")),
+        }
+    }
+}
+
+/// Review 20, item 1, through a route: an actor that is demoted while R43 waits before its write gets `forbidden`, and
+/// the name does not change.
+#[tokio::test]
+async fn admin_route_with_an_actor_demoted_mid_request() {
+    let auth = TestAuth::start(tinycld()).await;
+    let (admin, signed, _) = admin_actor(&auth).await;
+    let member = target(&auth, "member").await;
+    let (reached, release) = auth.auth().hold_admin_write();
+    let request = {
+        let (http, id) = (auth.http().with_bearer(&signed.access_token), member.id.clone());
+        tokio::spawn(async move {
+            http.send("PATCH", &format!("/api/auth/admin/users/{id}"), Some("application/json"), body(&json!({"name": "Renamed"}))).await
+        })
+    };
+    tokio::task::spawn_blocking(move || reached.recv()).await.expect("the wait ends").expect("R43 reached its write");
+    let (service, id) = (auth.auth().clone(), admin.id.clone());
+    tokio::task::spawn_blocking(move || ferrobase_auth::ops::user_set_role(&service, &CLI, &id, "member"))
+        .await
+        .expect("the change ends")
+        .expect("a demotion");
+    release.send(()).expect("R43 waits");
+    let reply = request.await.expect("the request ends");
+    assert_eq!((reply.status, code(&reply).as_str()), (403, "forbidden"), "{reply:?}");
+    let id = member.id.clone();
+    let name: String = auth
+        .database()
+        .auth_read(move |conn| conn.query_row("SELECT name FROM users WHERE id = ?1", [id], |row| row.get(0)))
+        .expect("a row");
+    assert_ne!(name, "Renamed");
+}

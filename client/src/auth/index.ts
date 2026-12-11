@@ -90,10 +90,15 @@ export const STORAGE_TIMEOUT_MS = 10_000
 /**
  * `store` with a time limit on each operation: an operation that does not settle in `timeoutMs` fails with `storage`.
  * A late failure of the operation is then dropped (it is no unhandled rejection).
+ *
+ * A write can land after a later write of the same key was asked for: after its time limit, or after a sign-out or a
+ * sign-in wrote the key again (review of Task 20, item 2). Then the value of the latest write is written again, so a
+ * late refresh token never stays after the removal of a sign-out.
  */
 function timedStorage(store: TokenStorage, timeoutMs: number): TokenStorage {
-    const limited = <T>(operation: () => Promise<T>, what: string): Promise<T> => {
-        const work = operation()
+    // The latest write of each key, in the order of the calls.
+    const latest = new Map<string, { value: string | null }>()
+    const limited = <T>(work: Promise<T>, what: string): Promise<T> => {
         let timer: ReturnType<typeof setTimeout> | undefined
         const late = new Promise<never>((_resolve, reject) => {
             timer = setTimeout(() => reject(new FerrobaseError('storage', `The store did not ${what} within ${timeoutMs} ms`)), timeoutMs)
@@ -101,9 +106,22 @@ function timedStorage(store: TokenStorage, timeoutMs: number): TokenStorage {
         work.catch(() => undefined)
         return Promise.race([work, late]).finally(() => clearTimeout(timer))
     }
+    const write = (key: string, value: string | null): Promise<void> => {
+        const mine = { value }
+        latest.set(key, mine)
+        const work = store.set(key, value)
+        work.then(
+            () => {
+                const newest = latest.get(key)
+                if (newest !== undefined && newest !== mine) store.set(key, newest.value).catch(() => undefined)
+            },
+            () => undefined
+        )
+        return work
+    }
     return {
-        get: (key) => limited(() => store.get(key), 'answer a read'),
-        set: (key, value) => limited(() => store.set(key, value), 'answer a write'),
+        get: (key) => limited(store.get(key), 'answer a read'),
+        set: (key, value) => limited(write(key, value), 'answer a write'),
     }
 }
 

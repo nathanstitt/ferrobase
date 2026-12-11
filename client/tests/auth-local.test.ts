@@ -445,6 +445,8 @@ function controlledStorage() {
         failHeld: false,
         // A write of a value never settles.
         hang: false,
+        // Resolves when the held write wrote its value.
+        landed: deferred<void>(),
     }
     return {
         control,
@@ -465,6 +467,9 @@ function controlledStorage() {
                 control.writing.resolve()
                 await hold.promise
                 if (control.failHeld) throw new Error('E_SET_LATE')
+                await inner.set(key, value)
+                control.landed.resolve()
+                return
             }
             return inner.set(key, value)
         },
@@ -614,5 +619,55 @@ describe('the stores of the auth module (review of Task 19)', () => {
         await other.control.writing.promise
         held.resolve()
         await expect(failing).rejects.toThrow('E_SET_LATE')
+    })
+})
+
+/** Runs the callbacks that are queued now and the ones that they queue, a bounded number of rounds. */
+async function settle(): Promise<void> {
+    for (let round = 0; round < 20; round += 1) await Promise.resolve()
+}
+
+describe('a store write that lands late (review of Task 20)', () => {
+    afterEach(() => {
+        vi.useRealTimers()
+    })
+
+    /** A signed-in client whose next write of a refresh token is held, past its time limit. */
+    async function heldRefresh() {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+        const fake = fakeFetch({
+            '/api/auth/sign-in': () => json(answer('A', 's1', Date.now() + 1_000)),
+            '/api/auth/refresh': () => json({ ...answer('A', 's1'), refreshToken: 'fb_rt_s1_2' }),
+        })
+        const storage = controlledStorage()
+        const auth = createAuth({ url: URL, storage, plainStorage: memoryStorage(), fetch: fake.fetcher, storageTimeoutMs: 1_000 })
+        await auth.signIn('a', 'pw')
+        const hold = deferred<void>()
+        storage.control.hold = hold
+        // The token in memory is near its end: the call refreshes, and the write of the new refresh token is held.
+        const token = auth.accessToken().catch(() => null)
+        await storage.control.writing.promise
+        await vi.advanceTimersByTimeAsync(1_000)
+        await token
+        return { auth, storage, hold }
+    }
+
+    it('Q6: a refresh token whose write lands after its time limit and after the sign-out is removed again', async () => {
+        const { auth, storage, hold } = await heldRefresh()
+        const local = await (await auth.signOut()).storage
+        expect(local.stored).toBe(true)
+        expect([...storage.values.values()]).not.toContain('fb_rt_s1_2')
+        hold.resolve()
+        await storage.control.landed.promise
+        await settle()
+        expect([...storage.values.values()]).not.toContain('fb_rt_s1_2')
+    })
+
+    it('Q6, the positive control: with no later write, the late write stays', async () => {
+        const { storage, hold } = await heldRefresh()
+        hold.resolve()
+        await storage.control.landed.promise
+        await settle()
+        expect([...storage.values.values()]).toContain('fb_rt_s1_2')
     })
 })

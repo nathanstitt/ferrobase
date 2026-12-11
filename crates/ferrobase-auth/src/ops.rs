@@ -20,7 +20,7 @@ use crate::{
     AuthError, AuthResult,
     account::{EventView, check_name},
     events::{EventFields, Source, record_in},
-    manage::{Act, allow},
+    manage::{Act, Refusal, allow, check_in},
     names,
     password::UserNames,
     random,
@@ -133,6 +133,35 @@ pub(crate) fn map_guard(error: WriteError) -> AuthError {
         _ if error.to_string().contains("UNIQUE constraint failed") => conflict("the email or the username is in use"),
         _ => storage(error),
     }
+}
+
+/// The check of `act` of `actor` on the user `target` inside a write ([`check_in`], review 20, item 1), for
+/// [`Database::system_write_checked`], and the refusal that keeps its error.
+pub(crate) fn checked(
+    auth: &Auth,
+    actor: &Actor,
+    target: &str,
+    act: Act<'static>,
+) -> (Refusal, impl FnOnce(&Transaction<'_>) -> Result<(), WriteError> + Send + 'static) {
+    let refusal = Refusal::default();
+    let (settings, actor, target, kept) = (auth.settings.clone(), actor.clone(), target.to_string(), refusal.clone());
+    let first = move |tx: &Transaction<'_>| check_in(&settings, tx, &actor, Some(&target), &[act]).map_err(|error| kept.refuse(error));
+    (refusal, first)
+}
+
+/// The acts of an R43 patch: `change` for the name or `disabled`, the role that it gives, and `superuser`.
+fn patch_acts(change: bool, role: Option<&str>, superuser: bool) -> Vec<Act<'_>> {
+    let mut acts = Vec::new();
+    if change {
+        acts.push(Act::Change);
+    }
+    if let Some(role) = role {
+        acts.push(Act::GiveRole(role));
+    }
+    if superuser {
+        acts.push(Act::SetSuperuser);
+    }
+    acts
 }
 
 /// The rule of a role (spec 5.1): `[a-z][a-z0-9_]*`, at most 32 characters.
@@ -273,19 +302,12 @@ impl Auth {
         if let Some(role) = &patch.role {
             check_role(role)?;
         }
+        // The acts of the patch, checked here and again inside the write (review 20, item 1).
+        let given_role = patch.role.clone();
+        let (change, set_superuser) = (patch.name.is_some() || patch.disabled.is_some(), patch.superuser.is_some());
         if matches!(actor, Actor::User { .. }) {
             let target = self.target_row(id)?;
-            let mut acts = Vec::new();
-            if patch.name.is_some() || patch.disabled.is_some() {
-                acts.push(Act::Change);
-            }
-            if let Some(role) = &patch.role {
-                acts.push(Act::GiveRole(role));
-            }
-            if patch.superuser.is_some() {
-                acts.push(Act::SetSuperuser);
-            }
-            for act in acts {
+            for act in patch_acts(change, given_role.as_deref(), set_superuser) {
                 allow(&self.settings, actor, Some(&target), act)?;
             }
         }
@@ -316,10 +338,19 @@ impl Auth {
         if set.is_empty() {
             return Ok((old, 0));
         }
+        self.admin_write_step();
         let (now, actor, target, source) = (self.timer.now_ms(), actor.clone(), id.to_string(), source.clone());
+        let refusal = Refusal::default();
+        let first = {
+            let (settings, actor, target, refusal) = (self.settings.clone(), actor.clone(), target.clone(), refusal.clone());
+            move |tx: &Transaction<'_>| {
+                let acts = patch_acts(change, given_role.as_deref(), set_superuser);
+                check_in(&settings, tx, &actor, Some(&target), &acts).map_err(|error| refusal.refuse(error))
+            }
+        };
         let (_, ended) = self
             .db
-            .system_write(vec![Op::Update { collection: users()?, id: target.clone().into(), set }], move |tx| {
+            .system_write_checked(first, vec![Op::Update { collection: users()?, id: target.clone().into(), set }], move |tx| {
                 let ended = match disable {
                     Some(true) => auth.end_all_in(tx, &ferrobase_data::UserId::from(target.clone()), "disabled", now)?,
                     _ => Vec::new(),
@@ -329,7 +360,7 @@ impl Auth {
                 }
                 Ok(ended)
             })
-            .map_err(map_guard)?;
+            .map_err(|error| refusal.or(error, map_guard))?;
         let count = ended.len();
         self.after_end(ended);
         Ok((self.user_view(id)?, count))
@@ -487,9 +518,11 @@ pub async fn user_set_password(auth: &Auth, actor: &Actor, user: &str, password:
         .blocking(move |auth| {
             let service = auth.arc()?;
             let now = auth.timer.now_ms();
+            auth.admin_write_step();
+            let (refusal, first) = checked(auth, &actor, &id, Act::ResetPassword);
             let (_, ended) = auth
                 .db
-                .system_write(Vec::new(), move |tx| {
+                .system_write_checked(first, Vec::new(), move |tx| {
                     tx.execute(
                         "INSERT INTO _credentials (user, email, username, password, password_at) VALUES (?1, ?2, ?3, ?4, ?5) \
                          ON CONFLICT (user) DO UPDATE SET password = excluded.password, password_at = excluded.password_at",
@@ -499,7 +532,7 @@ pub async fn user_set_password(auth: &Auth, actor: &Actor, user: &str, password:
                     note(tx, "password.set", Some(&id), &actor, now, json!({}))?;
                     Ok(ended)
                 })
-                .map_err(map_guard)?;
+                .map_err(|error| refusal.or(error, map_guard))?;
             Ok(ended)
         })
         .await?;
@@ -556,15 +589,17 @@ pub(crate) fn user_delete_from(auth: &Auth, actor: &Actor, id: &str, source: &So
     auth.permit(actor, id, Act::Delete)?;
     let service = auth.arc()?;
     let email = auth.user_view(id)?.email;
+    auth.admin_write_step();
     let (now, actor, target, source) = (auth.timer.now_ms(), actor.clone(), id.to_string(), source.clone());
+    let (refusal, first) = checked(auth, &actor, &target, Act::Delete);
     let (_, ended) = auth
         .db
-        .system_write(vec![Op::Delete { collection: users()?, id: id.to_string().into() }], move |tx| {
+        .system_write_checked(first, vec![Op::Delete { collection: users()?, id: id.to_string().into() }], move |tx| {
             let ended = service.end_all_in(tx, &ferrobase_data::UserId::from(target.clone()), "deleted", now)?;
             note_from(tx, "user.deleted", Some(&target), &actor, now, json!({"email": email}), &source)?;
             Ok(ended)
         })
-        .map_err(map_guard)?;
+        .map_err(|error| refusal.or(error, map_guard))?;
     auth.after_end(ended);
     Ok(())
 }
@@ -584,15 +619,17 @@ pub fn user_end_sessions(auth: &Auth, actor: &Actor, user: &str) -> AuthResult<u
 pub(crate) fn user_end_sessions_from(auth: &Auth, actor: &Actor, id: &str, source: &Source) -> AuthResult<usize> {
     auth.permit(actor, id, Act::EndSessions)?;
     let service = auth.arc()?;
+    auth.admin_write_step();
     let (now, actor, id, source) = (auth.timer.now_ms(), actor.clone(), id.to_string(), source.clone());
+    let (refusal, first) = checked(auth, &actor, &id, Act::EndSessions);
     let (_, ended) = auth
         .db
-        .system_write(Vec::new(), move |tx| {
+        .system_write_checked(first, Vec::new(), move |tx| {
             let ended = service.end_all_in(tx, &ferrobase_data::UserId::from(id.clone()), "sign_out_all", now)?;
             note_from(tx, "sign_out.all", Some(&id), &actor, now, json!({"apiTokens": false}), &source)?;
             Ok(ended)
         })
-        .map_err(storage)?;
+        .map_err(|error| refusal.or(error, storage))?;
     let count = ended.len();
     auth.after_end(ended);
     Ok(count)
