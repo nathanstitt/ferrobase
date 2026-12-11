@@ -9,6 +9,7 @@ import { createUpdates, type UpdatesDeps } from './updates-core.ts'
 export {
     CHECK_GATE_MS,
     CHECK_INTERVAL_MS,
+    confirmConnect,
     type ConnectOptions,
     type ConnectRequest,
     DEFAULT_CHANNEL,
@@ -69,9 +70,12 @@ const deps: UpdatesDeps = {
     },
     writeFile: (name, text) => One.FileSystem.writeFile(path(name), text),
     bytecodeVersion: hermesBytecodeVersion(),
-    // Review 18, item 4: a monotonic clock. React Native's performance.now() reads the host's steady clock (the time
-    // since boot), so a change of the wall clock does not move it and cannot stop the checks.
+    // Review 18, item 4: a monotonic clock. React Native's performance.now() reads the host's steady clock, so a change
+    // of the wall clock does not move it and cannot stop the checks. Review 19, item 3: on Android that clock does not
+    // count the time while the phone sleeps (uptime), so the core also reads the wall clock: an interval has passed
+    // when either clock moved forward by it, and a wall clock that steps back is ignored.
     now: () => performance.now(),
+    wallNow: () => Date.now(),
     log,
     timer(ms, fire) {
         const handle = setTimeout(fire, ms)

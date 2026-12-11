@@ -332,7 +332,8 @@ type UpdateState =
     | { status: 'offline'; code: string; usable: boolean }
     | { status: 'refused'; reason: 'update_app' | 'no_update' | 'bad_update' | 'server_error'; message: string; httpStatus?: number }
 
-connectUpdates(options: { server: string; channel?: string }): Promise<UpdateState>
+connectUpdates(options: { server: string; channel?: string; allowPunycode?: boolean }): Promise<UpdateState>
+confirmConnect(request: ConnectRequest): ConnectOptions   // after the user agreed to the server of a link
 checkUpdates(): Promise<UpdateState>
 applyUpdate(): Promise<void>          // reload onto a staged update
 disconnectUpdates(): Promise<void>    // deletes the URL file
@@ -361,13 +362,13 @@ The app shell calls `checkUpdates()` before it opens the app's screens:
 - When the app comes to the foreground and the last check is older than `CHECK_INTERVAL_MS` (15 minutes), the module checks again. An `available` update is fetched in the background: the launcher selects it, so it runs at the next cold start. The state is `staged`, and the shell can offer "restart now" (`applyUpdate`). The module never reloads a running app by itself: the user can have work that is not saved.
 - When the sync connection stops with `unsupported_protocol`, the shell calls `checkUpdates()` at once, and reloads when an update was fetched.
 - A failed check is logged with its code and tried again at the next start, or at a foreground at most one time in `RETRY_MS` (60 000; review 18) (spike 2 Q3).
-- The 15 minutes and the 60 seconds are measured on a monotonic clock: the native file gives the host's time since boot (React Native's `performance.now()`), so a change of the wall clock cannot stop the checks (review 18).
+- The 15 minutes and the 60 seconds have passed when the monotonic clock (React Native's `performance.now()`) or the wall clock (`Date.now()`) moved forward by them since the last check (review 19). A change of the wall clock cannot stop the checks (review 18): a wall clock that steps back is ignored. On Android the monotonic clock stops while the phone sleeps; the wall clock covers that time.
 
 ### A change of server
 
 `connectUpdates({server, channel})` writes `<server>/ota/v1/<channel>/hbc-<n>` to the URL file and runs the steps "At start". The caller must delete the session of the old server first (section 18). The channel is a run-time value that the app keeps with the server URL; the default is `production`. A deep link can carry both (`<scheme>:///?server=<url>&channel=<name>`).
 
-**A link never changes the server by itself** (review 18). Anyone can send a link. `parseConnectLink` gives only a pending request (`{kind: 'connect-request', server, channel}`; only the query before a `#` is read). The app must show the server to the user and ask the user to confirm the change; only then does it call `connectUpdates(request)`. The UI is the app's.
+**A link never changes the server by itself** (review 18). Anyone can send a link. `parseConnectLink` gives only a pending request (`{kind: 'connect-request', server, channel}`; only the query before a `#` is read). The app must show the server to the user and ask the user to confirm the change; only then does it call `connectUpdates(confirmConnect(request))`. The UI is the app's. The request is a branded type that only `parseConnectLink` makes, and `connectUpdates` does not take it (a type error, and a `TypeError` at run time): `confirmConnect(request)` gives the options (review 19). A test app can confirm with no UI.
 
 `disconnectUpdates` writes an empty URL file and clears the module's state: the state is `no-server`. At the next cold start the launcher has no URL, so `select()` launches the embedded bundle and clears `selected` and `previous` in its state file (change 10, `FerrobaseOta.launch`). So a disconnect resets the app to the embedded bundle (review 18; ruling after Task 19). The files of the earlier updates are deleted by the next `reap()` after a proven launch. A server that the app connects to later starts from the embedded bundle.
 

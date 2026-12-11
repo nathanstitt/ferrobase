@@ -40,7 +40,8 @@ export function fakeUpdates(start: Partial<FakeStart> = {}) {
     const timers = new Set<() => void>()
     const timerMs: number[] = []
     const foregroundListeners = new Set<() => void>()
-    const clock = { now: start.now ?? 1_000_000 }
+    // `now`: the monotonic clock; `wall`: the wall clock (Date.now()). A test moves each one by itself.
+    const clock = { now: start.now ?? 1_000_000, wall: 1_800_000_000_000 }
 
     onTestFinished(() => {
         if (unscripted.length > 0) throw new Error(`a call with an empty script: ${unscripted.join(', ')}`)
@@ -80,6 +81,7 @@ export function fakeUpdates(start: Partial<FakeStart> = {}) {
         },
         bytecodeVersion: 'bytecodeVersion' in start ? start.bytecodeVersion : 99,
         now: () => clock.now,
+        wallNow: () => clock.wall,
         log: (line) => {
             lines.push(line)
         },

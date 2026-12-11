@@ -4,6 +4,7 @@
 // runner opens the app with such a link for each flow (e2e-native/run.sh); a test app connects with no question to
 // the user, a product app asks first.
 import {
+    confirmConnect,
     connectUpdates,
     parseConnectLink,
     setUpdatesLog,
@@ -33,8 +34,10 @@ async function firstGate(): Promise<UpdateState> {
     const link = parseConnectLink(initial)
     if (link) {
         otaLog(`connect server=${link.server} channel=${link.channel ?? 'default'}`)
-        // The gate below shares the check of connectUpdates; its result is the gate's.
-        connectUpdates(link).catch((error: unknown) => otaLog(`connect error ${errorText(error)}`))
+        // The test app confirms the request with no UI (the runner's link is the test's own). A product app shows the
+        // server to the user and calls confirmConnect only after the user agreed (spec 11). The gate below shares the
+        // check of connectUpdates; its result is the gate's.
+        connectUpdates(confirmConnect(link)).catch((error: unknown) => otaLog(`connect error ${errorText(error)}`))
     }
     return startGate()
 }

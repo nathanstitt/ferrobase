@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest'
 import {
     CHECK_GATE_MS,
     CHECK_INTERVAL_MS,
+    confirmConnect,
     createUpdates,
     DEFAULT_CHANNEL,
     MAX_MESSAGE_LENGTH,
@@ -530,6 +531,9 @@ describe('connectUpdates and disconnectUpdates', () => {
             'https://a.example/ota/v1/x',
             'https://a.example/ota/v1',
             'https://a.example/p/ota/v1/',
+            // Review 19, item 5: the Kelvin sign (U+212A) is `k` after toLowerCase(); the host is tested for ASCII first.
+            'https://Kelvin.example',
+            'https://a.K',
         ]
         for (const server of refused) {
             expect(() => updatesUrl(server, 'production', 99), server).toThrow(UpdatesError)
@@ -837,6 +841,43 @@ describe('at run time', () => {
         expect(fake.calls).toEqual(['check', 'check'])
     })
 
+    // Review 19, item 3: on Android performance.now() stops while the phone sleeps. The interval has passed when the
+    // monotonic clock OR the wall clock moved forward by it; a wall clock that steps back is ignored.
+    it('a_phone_that_slept_checks_when_the_wall_clock_moved_by_the_interval', async () => {
+        const { fake, updates } = await started()
+        fake.clock.wall += CHECK_INTERVAL_MS + 1
+        fake.native.script.check = [{ type: 'none' }]
+        fake.foreground()
+        expect(fake.lines.at(-1)).toBe('foreground check')
+        await updates.checkUpdates()
+        expect(fake.calls).toEqual(['check', 'check'])
+    })
+
+    it('a_wall_clock_that_steps_back_is_ignored', async () => {
+        const { fake } = await started()
+        fake.clock.wall -= 86_400_000
+        fake.clock.now += 1000
+        fake.foreground()
+        expect(fake.lines.at(-1)).toBe('foreground skip lastCheck=1000ms')
+        fake.clock.wall += 86_400_000 + CHECK_INTERVAL_MS
+        fake.foreground()
+        expect(fake.lines.at(-1)).toBe(`foreground skip lastCheck=${CHECK_INTERVAL_MS}ms`)
+    })
+
+    it('a_failed_check_is_tried_again_when_the_wall_clock_moved_by_a_minute', async () => {
+        const { fake, updates } = await started()
+        fake.clock.now += CHECK_INTERVAL_MS + 1
+        fake.native.script.check = [nativeError('E_UPDATES_CHECK', 'no network')]
+        fake.foreground()
+        await updates.checkUpdates()
+        fake.clock.wall += RETRY_MS + 1
+        fake.native.script.check = [{ type: 'none' }]
+        fake.foreground()
+        expect(fake.lines.at(-1)).toBe('foreground check')
+        await updates.checkUpdates()
+        expect(fake.calls).toEqual(['check', 'check', 'check'])
+    })
+
     it('a_refusal_at_run_time_changes_the_state', async () => {
         const { fake, updates } = await started()
         fake.clock.now += CHECK_INTERVAL_MS + 1
@@ -890,11 +931,28 @@ describe('parseConnectLink', () => {
         expect(Object.isFrozen(pending)).toBe(true)
         expect(fake.files.get(URL_FILE)).toBe(URL)
         expect(fake.calls).toEqual([])
-        // The app applies it after the user agrees.
+        // The app applies it after the user agrees: confirmConnect gives the options.
         fake.native.script.check = [{ type: 'none' }]
         const updates = createUpdates(fake.deps)
-        expect(await updates.connectUpdates(pending ?? { server: '' })).toEqual({ status: 'current', updateId: 'running-id' })
+        if (!pending) throw new Error('no pending request')
+        expect(await updates.connectUpdates(confirmConnect(pending))).toEqual({ status: 'current', updateId: 'running-id' })
         expect(fake.files.get(URL_FILE)).toBe('https://b.example/ota/v1/production/hbc-99')
+    })
+
+    // Review 19, item 4: a request is opaque to connectUpdates. Only confirmConnect, which the app calls after it asked
+    // the user, gives the options; connectUpdates refuses the request itself (also at run time, for a cast).
+    it('connect_updates_does_not_take_a_request', async () => {
+        const fake = fakeUpdates()
+        const updates = createUpdates(fake.deps)
+        const pending = parseConnectLink('app:///?server=https%3A%2F%2Fb.example&channel=beta')
+        if (!pending) throw new Error('no pending request')
+        expect(pending.server).toBe('https://b.example')
+        expect(confirmConnect(pending)).toEqual({ server: 'https://b.example', channel: 'beta' })
+        // @ts-expect-error a ConnectRequest is not ConnectOptions
+        const refused = await updates.connectUpdates(pending).catch((e: unknown) => e)
+        expect(refused).toBeInstanceOf(TypeError)
+        expect(fake.files.size).toBe(0)
+        expect(fake.calls).toEqual([])
     })
 
     // Review 18, item 2 (probe P27): the query is read only before a `#`.

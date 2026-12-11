@@ -5,6 +5,7 @@ import type { ConnectOptions, Running, UpdateState } from './updates-core.ts'
 export {
     CHECK_GATE_MS,
     CHECK_INTERVAL_MS,
+    confirmConnect,
     type ConnectOptions,
     type ConnectRequest,
     DEFAULT_CHANNEL,

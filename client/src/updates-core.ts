@@ -40,11 +40,21 @@ export interface UpdatesDeps {
     bytecodeVersion: number | undefined
     /** A monotonic clock in ms (the native file gives the host's time since boot): a change of the wall clock does not move it. */
     now(): number
+    /**
+     * The wall clock in ms (`Date.now()`). The monotonic clock can stop while the phone sleeps (Android), so an interval
+     * has passed when either clock moved forward by it; a wall clock that steps back is ignored (review 19).
+     */
+    wallNow(): number
     log(line: string): void
     /** Calls `fire` one time after `ms`; the result cancels it. */
     timer(ms: number, fire: () => void): () => void
     /** Calls `listener` each time the app comes to the foreground; the result stops it. */
     onForeground(listener: () => void): () => void
+}
+/** A time of the two clocks of UpdatesDeps. */
+interface Stamp {
+    mono: number
+    wall: number
 }
 export interface Running {
     updateId: string
@@ -78,11 +88,15 @@ export interface Updates {
     watchForeground(): () => void
 }
 
-/** The options of connectUpdates; a ConnectRequest of parseConnectLink is one. */
+/**
+ * The options of connectUpdates. A ConnectRequest of parseConnectLink is not one (`kind`): the app gets the options
+ * from confirmConnect, after it asked the user (review 19, item 4).
+ */
 export interface ConnectOptions {
     readonly server: string
     readonly channel?: string
     readonly allowPunycode?: boolean
+    readonly kind?: never
 }
 
 export class UpdatesError extends Error {
@@ -228,7 +242,11 @@ export function updatesUrl(server: string, channel: string, bytecodeVersion: num
     if (!scheme) throw invalidUrl(server, 'it must start with https:// (or http:// to a local server)')
     const rest = server.slice(scheme.length + 3)
     const slash = rest.indexOf('/')
-    const authority = (slash === -1 ? rest : rest.slice(0, slash)).toLowerCase()
+    const rawAuthority = slash === -1 ? rest : rest.slice(0, slash)
+    // Review 19, item 5: ASCII before toLowerCase(), which maps some other characters to ASCII (the Kelvin sign U+212A
+    // gives `k`).
+    if ([...rawAuthority].some((c) => (c.codePointAt(0) ?? 0) > 0x7f)) throw invalidUrl(server, 'the host must have only letters, digits, "." and "-"')
+    const authority = rawAuthority.toLowerCase()
     const path = (slash === -1 ? '' : rest.slice(slash)).replace(/\/+$/, '')
     if (/[?#]/.test(server)) throw invalidUrl(server, 'it must have no query and no fragment')
     if (authority.includes('@')) throw invalidUrl(server, 'it must have no user')
@@ -320,14 +338,24 @@ export function stateOfError(error: unknown, usable: boolean): UpdateState {
     return { status: 'offline', code, usable }
 }
 
+declare const connectRequestBrand: unique symbol
+
 /**
  * A server change that a link asks for (review 18, item 2). The module never applies it by itself: a link can come from
- * anyone. The app shows the server to the user and, after the user agrees, calls `connectUpdates(request)`.
+ * anyone. The app shows `server` (and `channel`) to the user and, after the user agrees, calls
+ * `connectUpdates(confirmConnect(request))`. The type is branded: only parseConnectLink makes one, and connectUpdates
+ * does not take it (review 19, item 4).
  */
 export interface ConnectRequest {
     readonly kind: 'connect-request'
     readonly server: string
     readonly channel?: string
+    readonly [connectRequestBrand]: true
+}
+
+/** The options of connectUpdates for a request that the user confirmed. Call it only after the user agreed. */
+export function confirmConnect(request: ConnectRequest): ConnectOptions {
+    return request.channel === undefined ? { server: request.server } : { server: request.server, channel: request.channel }
 }
 
 /**
@@ -354,8 +382,9 @@ export function parseConnectLink(url: string | null | undefined): ConnectRequest
     const server = params.get('server')
     if (!server) return undefined
     const channel = params.get('channel')
-    const request: ConnectRequest = channel ? { kind: 'connect-request', server, channel } : { kind: 'connect-request', server }
-    return Object.freeze(request)
+    const fields = channel ? { kind: 'connect-request' as const, server, channel } : { kind: 'connect-request' as const, server }
+    // The brand is a type only: the object has no such property.
+    return Object.freeze(fields) as ConnectRequest
 }
 
 /** May the app open its screens? True for `current`, and for `offline` with `usable`. */
@@ -443,9 +472,10 @@ export function createUpdates(deps: UpdatesDeps): Updates {
     // The count of the calls of setState: the gate sets its state only when no other state came while it read files.
     let changes = 0
     // The time at which the last check that did not fail ended; a check at the foreground waits for the interval.
-    let lastChecked: number | undefined
+    let lastChecked: Stamp | undefined
     // The time at which the last failed check ended; a check at the foreground waits RETRY_MS after it.
-    let lastFailed: number | undefined
+    let lastFailed: Stamp | undefined
+    const stamp = (): Stamp => ({ mono: deps.now(), wall: deps.wallNow() })
     const listeners = new Set<(state: UpdateState) => void>()
 
     const readStored = async () => parseStored(await deps.readFile(STATE_FILE))
@@ -472,7 +502,7 @@ export function createUpdates(deps: UpdatesDeps): Updates {
 
     const current = async (url: string): Promise<UpdateState> => {
         await writeStored({ url, updateId: runningId, reloadedFor: null, reloadedFrom: null })
-        lastChecked = deps.now()
+        lastChecked = stamp()
         return setState({ status: 'current', updateId: runningId })
     }
 
@@ -503,7 +533,7 @@ export function createUpdates(deps: UpdatesDeps): Updates {
         const message = errorMessage(error)
         deps.log(`error code=${code} message=${capped(message)}`)
         if (!live()) return last
-        lastFailed = deps.now()
+        lastFailed = stamp()
         if (code === 'E_UPDATES_BAD_UPDATE') {
             const bad = parseBadUpdate(message)
             deps.log(bad ? `bad update id=${capped(bad.id)} reason=${capped(bad.reason)}` : `bad update ${capped(message)}`)
@@ -550,7 +580,7 @@ export function createUpdates(deps: UpdatesDeps): Updates {
             const holds = guard !== null && (guard === id || stored.reloadedFrom === runningId)
             if (holds) afterReload = true
             if (holds || (afterReload && mode.reload)) {
-                lastChecked = deps.now()
+                lastChecked = stamp()
                 if (guard !== null && guard !== id) {
                     // Ruling after Task 18: the guard holds only for its id, so the next start tries this newer release.
                     // This start does not: at most one reload in each start sequence.
@@ -569,7 +599,7 @@ export function createUpdates(deps: UpdatesDeps): Updates {
             const fetchedId = manifestId(result)
             if (fetchedId === undefined) throw badManifest('E_UPDATES_FETCH', 'fetch')
             deps.log(`fetch fetched id=${fetchedId}`)
-            lastChecked = deps.now()
+            lastChecked = stamp()
             // After the gate and at run time the app is open: the update runs at the next start, or at applyUpdate.
             if (!mode.reload) return setState({ status: 'staged', updateId: fetchedId })
             await reloadFor(url, stored, fetchedId)
@@ -646,7 +676,12 @@ export function createUpdates(deps: UpdatesDeps): Updates {
     }
 
     return {
-        async connectUpdates({ server, channel, allowPunycode }) {
+        async connectUpdates(options) {
+            // A request of a link (also through a cast) is not options: the app calls confirmConnect after it asked the user.
+            if ((options as { kind?: unknown }).kind !== undefined) {
+                throw new TypeError('connectUpdates takes the options of confirmConnect(request), not a request of a link')
+            }
+            const { server, channel, allowPunycode } = options
             const url = updatesUrl(server, channel ?? DEFAULT_CHANNEL, deps.bytecodeVersion ?? 0, { allowPunycode })
             newServer()
             const write = deps.writeFile(URL_FILE, url)
@@ -673,9 +708,14 @@ export function createUpdates(deps: UpdatesDeps): Updates {
                     deps.log('foreground skip check-in-flight')
                     return
                 }
-                const now = deps.now()
-                // A time before the last check (a clock that went back) is no reason to wait: the check runs.
-                const since = (time: number | undefined) => (time === undefined || now < time ? undefined : now - time)
+                const now = stamp()
+                // Review 19, item 3: the time since a stamp is the larger of the monotonic and the wall clock's (the
+                // monotonic clock stops while an Android phone sleeps); a wall clock that steps back counts 0. A
+                // monotonic time before the stamp is no reason to wait: the check runs.
+                const since = (time: Stamp | undefined) =>
+                    time === undefined || now.mono < time.mono
+                        ? undefined
+                        : Math.max(now.mono - time.mono, now.wall - time.wall, 0)
                 const sinceCheck = since(lastChecked)
                 if (sinceCheck !== undefined && sinceCheck <= CHECK_INTERVAL_MS) {
                     deps.log(`foreground skip lastCheck=${sinceCheck}ms`)
