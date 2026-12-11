@@ -95,9 +95,28 @@ Consequence: none.
 
 ## N5: the time and the memory of the first native dev build of the app of 300 routes
 
-State: Not proved (Task 6)
-Evidence: none yet. A table: the time of the first build, the resident size, the bytes of the chunk, the time of the lowering step, the time and the bytes of one patch, the resident size of the whole process with three engines after the first builds and after 50 changes (the number of the 4 GB limit), and the time from the bundle request to the first screen of the fixture on each device.
-Consequence: the numbers go to the owner. They decide if decision B6 stays, and if bytecode or lazy routes move in.
+State: Proved (Task 6, 2026-12-11): each number is far below the limits of question 2 (20 s for a first build; 4 GB for the process with three engines).
+Evidence: `crates/ferrobase-build/tests/native_dev_numbers.rs` (`#[ignore]`), `cargo test --release -p ferrobase-build --test native_dev_numbers -- --ignored --nocapture --test-threads 1`. The machine: Apple M4 Pro, 14 cores, 48 GB, macOS. The generated app of 300 routes (seed 1, `support/generate_app.rs`, with the example's `node_modules`), Fast Refresh on, React Compiler from the app. The median of 3 runs. A first build of one run has 333 modules of `app/` in its chunk (each route and layout; no lazy route).
+
+| Number | iOS | Android |
+|---|---|---|
+| First build (`DevNative::start`) | 720 ms | 736 ms |
+| Resident size of the test process after it | 702 MiB | 705 MiB |
+| Chunk (not lowered) | 8,813,104 bytes, 2,199 modules | 8,175,674 bytes, 2,065 modules |
+| Lowering step of the chunk (`lower`) | 384 ms | 359 ms |
+| Lowered text | 11,346,739 bytes | 10,423,019 bytes |
+| One change of `lib/components/c00.tsx` (the task, with the lowering of the patch) | 337 ms | 177 ms |
+| The patch | 282,403 bytes | 282,403 bytes |
+| The lowering step for a text of the patch's size (`lower_patch` of the lowered patch) | 3 ms | 3 ms |
+
+The values are of the last run of the file. The two runs before it gave first builds of 607 to 812 ms, lowering steps of 301 to 308 ms, and changes of 257 to 260 ms: the times move by about 30 %, the sizes do not move.
+
+The process with the web engine and both native engines of the same app (`n5_two_native_engines_and_the_web_engine`): 1,287 MiB after the three first builds, 1,313 MiB after 50 changes of the shared component (each engine ran each change; an earlier run: 1,268 and 1,309 MiB). The limit is 4 GB.
+
+The device number (the small fixture, not the app of 300 routes; the scratch server; one run for each platform): from the `GET /index.bundle` request on the server (the host's clock, the `ms` field of the request line) to the start line of the app (the device's clock, `at=` in the start line), iOS simulator 1,327 ms, Android emulator 3,144 ms (`e2e-native/spike/dev-spike.sh <platform>`, the line `n5 <platform>_request_to_start`). The simulator's clock is the host's; the emulator's is set from the host, so the Android number can be off by the offset of the two clocks.
+
+Decision B6 stays: `Always`, the lowering step at a bundle request.
+Consequence: none. The later options (Hermes bytecode in dev, lazy routes) are not needed for these limits.
 
 ## N6: the source map of a native dev bundle and of a patch gives the right source line
 

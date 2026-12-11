@@ -300,6 +300,15 @@ if server_run home; then
     else
         record FAIL "the device log of the step could not be read: $(tail -1 "$RUN/window.out" 2> /dev/null)"
     fi
+    # Fact N5 (Task 6): the time from the bundle request on the server (the host's clock) to the start line of the app
+    # (the device's clock: the simulator's is the host's; the emulator's is set from the host). A number, not a check.
+    request_ms=$(jq -r 'select((.request // "") | startswith("GET /index.bundle")) | .ms' "$RUN/server-home.jsonl" | head -1)
+    start_ms=$(sed -n 's/^\[fixture\] start .* at=\([0-9]*\) nonce=.*/\1/p' "$RUN/home.log" | head -1)
+    if [ -n "$request_ms" ] && [ -n "$start_ms" ]; then
+        echo "n5 ${PLATFORM}_request_to_start $((start_ms - request_ms)) ms" | tee -a "$RESULT"
+    else
+        echo "n5 ${PLATFORM}_request_to_start: no number (request '$request_ms', start '$start_ms')" | tee -a "$RESULT"
+    fi
     # The watcher: a read for a line that the server never writes ends when the app ends.
     app_stop
     if wait_event '.served == "never"'; then

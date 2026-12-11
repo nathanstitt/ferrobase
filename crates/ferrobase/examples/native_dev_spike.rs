@@ -157,6 +157,8 @@ async fn log_request(request: Request, next: Next) -> Response {
         "origin": text(headers, header::ORIGIN),
         "host": text(headers, header::HOST),
         "userAgent": text(headers, header::USER_AGENT),
+        // The host's clock in ms, for the time from the bundle request to the start line of the app (fact N5).
+        "ms": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis()),
     }));
     next.run(request).await
 }

@@ -366,7 +366,7 @@ PREV_TIME=$(date '+%Y-%m-%d %H:%M:%S')
 runner_log "begin $NONCE" > /dev/null || fail_setup "cannot write the runner's begin marker to the device log"
 
 start_line() { # start_line <bundle id>: the start line of a launch of that bundle (a regex)
-    echo "^\\[fixture\\] start updateId=$1 embedded=true runtimeVersion=$RV hbc=99 nonce=$NONCE\$"
+    echo "^\\[fixture\\] start updateId=$1 embedded=true runtimeVersion=$RV hbc=99 at=[0-9]+ nonce=$NONCE\$"
 }
 # The start line of a step that launches the app: of the installed copy (memo_steps changes it for memo-off).
 START_LINE=$(start_line "$BUNDLE_ID")
