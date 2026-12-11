@@ -6,6 +6,7 @@ pub mod app_ids;
 pub mod change;
 pub mod classify;
 pub mod clients;
+pub mod device;
 pub mod events;
 pub mod frames;
 pub mod guard;

@@ -678,3 +678,59 @@ fn a_host_of_the_emulator_passes_only_with_native_android() {
     let ios = start_dev_command(native_command(&app2, &data2, &["--native", "ios"]));
     assert_eq!(raw(ios.port(), &head(ios.port())).0, 403);
 }
+
+/// The `PATH` directory with a stand-in `adb` and `xcrun`: each prints a fixed output and records its arguments.
+fn device_programs() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let record = dir.path().join("calls");
+    let adb =
+        format!("#!/bin/sh\necho \"adb $*\" >> {}\nprintf 'List of devices attached\\nemulator-5554\\tdevice\\n'\n", record.display());
+    let simctl = r#"{"devices":{"rt":[{"udid":"AAAA-1111","name":"iPhone 17","state":"Booted"}]}}"#;
+    // The `PATH` holds only these two files, so a script can use shell built-ins only.
+    let xcrun = format!("#!/bin/sh\necho \"xcrun $*\" >> {}\nprintf '%s\\n' '{simctl}'\n", record.display());
+    for (name, text) in [("adb", adb), ("xcrun", xcrun)] {
+        std::fs::write(bin.join(name), text).unwrap();
+        std::fs::set_permissions(bin.join(name), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    (dir, bin)
+}
+
+#[test]
+fn dev_device_with_no_app_and_no_data_is_accepted() {
+    let (dir, bin) = device_programs();
+    let mut command = ferrobase(&["dev", "device", "--port", "8081", "--ios-bundle-id", "org.example.app", "--json"]);
+    command.env("PATH", &bin);
+    let output = finished(command);
+    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let json: Value = serde_json::from_str(&stdout).unwrap_or_else(|_| panic!("not one JSON object: {stdout:?}"));
+    let devices = json["devices"].as_array().unwrap_or_else(|| panic!("{json}"));
+    let ids: Vec<_> =
+        devices.iter().map(|d| (d["platform"].as_str().unwrap(), d["id"].as_str().unwrap(), d["ok"].as_bool().unwrap())).collect();
+    assert_eq!(ids, [("android", "emulator-5554", true), ("ios", "AAAA-1111", true)], "{json}");
+    let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+    assert!(calls.contains("adb -s emulator-5554 reverse tcp:8081 tcp:8081"), "{calls}");
+    assert!(calls.contains("xcrun simctl spawn AAAA-1111 defaults write org.example.app RCT_jsLocation localhost:8081"), "{calls}");
+}
+
+#[test]
+fn dev_device_with_a_bad_bundle_id_is_a_usage_error() {
+    let (dir, bin) = device_programs();
+    for bad in ["a b", "$(x)", "-x"] {
+        let mut command = ferrobase(&["dev", "device", &format!("--ios-bundle-id={bad}")]);
+        command.env("PATH", &bin);
+        let output = finished(command);
+        assert_eq!(output.status.code(), Some(2), "{bad:?}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+    assert!(!dir.path().join("calls").exists(), "a program started");
+}
+
+#[test]
+fn dev_with_no_subcommand_still_needs_app_and_data() {
+    let output = finished(ferrobase(&["dev", "--insecure-dev-auth"]));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("--app") && stderr.contains("--data"), "{stderr}");
+}

@@ -217,34 +217,12 @@ enum Command {
     /// sockets close and the database stops): exit 130 or 143. A second signal exits at once with the same code.
     /// Exit 1: a failure at start that is no build error of the app (a locked data directory, a port in use), or a
     /// stop that failed. Exit 2: a usage error.
+    #[command(subcommand_negates_reqs = true, args_conflicts_with_subcommands = true)]
     Dev {
-        /// The app directory.
-        #[arg(long)]
-        app: PathBuf,
-        /// The data directory: the database and the React Compiler cache.
-        #[arg(long)]
-        data: PathBuf,
-        /// The port on 127.0.0.1 (0 is a free port).
-        #[arg(long, default_value_t = 8080)]
-        port: u16,
-        /// Accept an unverified user id from each client (required).
-        #[arg(long)]
-        insecure_dev_auth: bool,
-        /// Add this user to `users` at start when it is missing, as for `serve`. Only with --insecure-dev-auth.
-        #[arg(long = "dev-user", value_name = "ID[:ROLE]", value_parser = DevUser::parse)]
-        dev_user: Vec<DevUser>,
-        /// No React Fast Refresh: a JavaScript change gives a full reload of the page. A style change still gives a
-        /// stylesheet update.
-        #[arg(long)]
-        no_fast_refresh: bool,
-        /// Read the file system at an interval, for a file system that gives no change events.
-        #[arg(long)]
-        watch_poll: bool,
-        /// Experimental: serve a native bundle of this platform (ios or android) to a React Native debug binary, beside
-        /// the web page. Give it once for each platform. A stock binary asks on port 8081: start with `--port 8081`,
-        /// or run `ferrobase dev device` for the running devices.
-        #[arg(long, value_name = "ios|android", value_parser = parse_platform)]
-        native: Vec<ferrobase_build::Platform>,
+        #[command(subcommand)]
+        command: Option<DevCommand>,
+        #[command(flatten)]
+        run: DevRunArgs,
     },
     /// Write, check, list and reverse migrations.
     Migrate {
@@ -260,6 +238,69 @@ enum Command {
     Data {
         #[command(subcommand)]
         command: DataCommand,
+    },
+}
+
+/// The flags of `ferrobase dev` with no subcommand.
+#[derive(clap::Args)]
+struct DevRunArgs {
+    /// The app directory.
+    // `Option` with `required`: the derive reads these fields also when a subcommand is given, and
+    // `subcommand_negates_reqs` lifts the requirement then.
+    #[arg(long, required = true)]
+    app: Option<PathBuf>,
+    /// The data directory: the database and the React Compiler cache.
+    #[arg(long, required = true)]
+    data: Option<PathBuf>,
+    /// The port on 127.0.0.1 (0 is a free port).
+    #[arg(long, default_value_t = 8080)]
+    port: u16,
+    /// Accept an unverified user id from each client (required).
+    #[arg(long)]
+    insecure_dev_auth: bool,
+    /// Add this user to `users` at start when it is missing, as for `serve`. Only with --insecure-dev-auth.
+    #[arg(long = "dev-user", value_name = "ID[:ROLE]", value_parser = DevUser::parse)]
+    dev_user: Vec<DevUser>,
+    /// No React Fast Refresh: a JavaScript change gives a full reload of the page. A style change still gives a
+    /// stylesheet update.
+    #[arg(long)]
+    no_fast_refresh: bool,
+    /// Read the file system at an interval, for a file system that gives no change events.
+    #[arg(long)]
+    watch_poll: bool,
+    /// Experimental: serve a native bundle of this platform (ios or android) to a React Native debug binary, beside
+    /// the web page. Give it once for each platform. A stock binary asks on port 8081: start with `--port 8081`,
+    /// or run `ferrobase dev device` for the running devices.
+    #[arg(long, value_name = "ios|android", value_parser = parse_platform)]
+    native: Vec<ferrobase_build::Platform>,
+}
+
+#[derive(Subcommand)]
+enum DevCommand {
+    /// Set up each running device for the dev server, and end.
+    ///
+    /// For each Android device in the state `device` of `adb devices`: `adb reverse tcp:<port> tcp:<port>`. For each
+    /// booted iOS simulator: `defaults write <bundle id> RCT_jsLocation localhost:<port>`. The bundle id is
+    /// --ios-bundle-id, else the key `ferrobase.iosBundleId` of the `package.json` of --app; with neither, the
+    /// simulators are skipped and the output says why. A program that is not installed (`adb`, `xcrun`) is no error
+    /// for the other platform. Stdout has one line for each device, or with --json one object `{"devices": [...]}`.
+    /// Exit 0: each action passed (also with no device). Exit 1: an action failed. Exit 2: a usage error.
+    Device {
+        /// The app directory, for the key `ferrobase.iosBundleId` of its package.json.
+        #[arg(long)]
+        app: Option<PathBuf>,
+        /// The port of the running dev server.
+        #[arg(long, default_value_t = 8080, value_parser = clap::value_parser!(u16).range(1..))]
+        port: u16,
+        /// Only the devices of this platform (ios or android). Give it once for each platform; the default is both.
+        #[arg(long, value_name = "ios|android", value_parser = parse_platform)]
+        platform: Vec<ferrobase_build::Platform>,
+        /// The bundle id of the iOS app, for RCT_jsLocation.
+        #[arg(long, value_name = "ID", value_parser = parse_bundle_id)]
+        ios_bundle_id: Option<String>,
+        /// Print one JSON object on stdout.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -399,6 +440,7 @@ impl Command {
                 | MigrateCommand::Down { json, .. } => *json,
             },
             Command::Data { command: DataCommand::NewId { json, .. } | DataCommand::Reindex { json, .. } } => *json,
+            Command::Dev { command: Some(DevCommand::Device { json, .. }), .. } => *json,
             _ => false,
         }
     }
@@ -406,16 +448,15 @@ impl Command {
     /// The `--insecure-dev-auth` flag and the `--dev-user` values of `serve` and `dev`.
     fn dev_auth(&self) -> Option<(bool, &[DevUser])> {
         match self {
-            Command::Serve { insecure_dev_auth, dev_user, .. } | Command::Dev { insecure_dev_auth, dev_user, .. } => {
-                Some((*insecure_dev_auth, dev_user))
-            }
+            Command::Serve { insecure_dev_auth, dev_user, .. } => Some((*insecure_dev_auth, dev_user)),
+            Command::Dev { command: None, run } => Some((run.insecure_dev_auth, &run.dev_user)),
             _ => None,
         }
     }
 
     /// The first platform that `--native` names more than once.
     fn repeated_native(&self) -> Option<ferrobase_build::Platform> {
-        let Command::Dev { native, .. } = self else { return None };
+        let Command::Dev { command: None, run: DevRunArgs { native, .. } } = self else { return None };
         native.iter().enumerate().find(|(index, platform)| native[..*index].contains(platform)).map(|(_, platform)| *platform)
     }
 
@@ -423,6 +464,7 @@ impl Command {
     /// print a result and are quiet on success.
     fn default_log_filter(&self) -> &'static str {
         match self {
+            Command::Dev { command: Some(_), .. } => "warn",
             Command::Build { .. } | Command::BuildNative { .. } | Command::Serve { .. } | Command::Dev { .. } => "info,rolldown=warn",
             Command::Migrate { .. } | Command::Schema { .. } | Command::Data { .. } | Command::Fingerprint { .. } => "warn",
         }
@@ -477,6 +519,15 @@ fn parse_origin(text: &str) -> Result<AllowedOrigin, String> {
 /// The value of `--platform`: `ios` or `android`; the error lists the platforms.
 fn parse_platform(text: &str) -> Result<ferrobase_build::Platform, String> {
     text.parse()
+}
+
+/// The value of `--ios-bundle-id`: a bundle id, which goes to `xcrun` as an argument.
+fn parse_bundle_id(text: &str) -> Result<String, String> {
+    if ferrobase::dev::device::is_bundle_id(text) {
+        Ok(text.to_string())
+    } else {
+        Err("a bundle id has 1 to 255 characters of A-Z, a-z, 0-9, . and -, and does not start with -".into())
+    }
 }
 
 /// A number of seconds: a finite number, not negative, that a `Duration` can hold.
@@ -625,10 +676,21 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             let settings = ferrobase::Settings { retention, sync };
             ferrobase::serve(&app, &data, port, &dev_user, source_maps, prebuilt.as_deref(), settings).await.map(done)
         }
-        Command::Dev { app, data, port, insecure_dev_auth, dev_user, no_fast_refresh, watch_poll, native } => {
+        Command::Dev { command: Some(DevCommand::Device { app, port, platform, ios_bundle_id, json }), .. } => {
+            let args = ferrobase::dev::device::DeviceArgs { app, port, platforms: platform, ios_bundle_id, json };
+            let results = ferrobase::dev::device::device(&args, &ferrobase::dev::device::SystemRunner)?;
+            Ok(Outcome {
+                code: ferrobase::dev::device::exit_code(&results),
+                stdout: ferrobase::dev::device::render(&results, json),
+                stderr: String::new(),
+            })
+        }
+        Command::Dev { command: None, run } => {
+            let DevRunArgs { app, data, port, insecure_dev_auth, dev_user, no_fast_refresh, watch_poll, native } = run;
             if !insecure_dev_auth {
                 bail!(NO_AUTHENTICATION);
             }
+            let (Some(app), Some(data)) = (app, data) else { bail!("--app and --data are required") };
             let args = ferrobase::dev::DevArgs {
                 app,
                 data,

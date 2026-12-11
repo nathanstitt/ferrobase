@@ -77,6 +77,19 @@ The `ready` line has an `addresses` list. Each device uses the address of its ki
 
 `ferrobase dev` starts no program. When the port is not 8081, use one of three ways: start with `--port 8081`; build the binary for the port; or, on iOS, run `ferrobase dev device`, which writes `RCT_jsLocation` for each running simulator. The log at start names `ferrobase dev device`.
 
+#### `ferrobase dev device`
+
+```bash
+./target/release/ferrobase dev device --port 8081 --ios-bundle-id org.example.app
+```
+
+`dev device` sets up each running device, and then ends. It needs no `--app`, `--data` or `--insecure-dev-auth`. It is the only dev command that starts a program (`adb` and `xcrun`, with an argument list and no shell).
+
+- Android: for each device that `adb devices` gives in the state `device`, `adb -s <serial> reverse tcp:<port> tcp:<port>`.
+- iOS: for each booted simulator, `xcrun simctl spawn <udid> defaults write <bundle id> RCT_jsLocation localhost:<port>`. The bundle id is `--ios-bundle-id`, else the key `"ferrobase": { "iosBundleId": "…" }` of the `package.json` of `--app`. With neither, the simulators are skipped and the output says why.
+- `--platform <ios|android>` limits the work to one platform. `--port <n>` is the port of the running dev server (8080 by default).
+- Stdout has one line for each device, or with `--json` one object `{"devices": [{"platform", "id", "name", "action", "ok", "message"}]}`. A program that is not installed gives a line with a message and no error for the other platform. Exit 0: each action passed, also with no device. Exit 1: an action failed. Exit 2: a usage error, for example a bundle id with a character outside `A-Z a-z 0-9 . -`.
+
 There is no `--host`, `--prebuilt`, `--source-maps` or `--allow-origin`. Source maps are always on. React Compiler follows the key `"ferrobase": { "reactCompiler": false }` of `package.json`, as `serve` does. The dev server holds the lock of the data directory, as `serve` does. It writes nothing into the app directory: the web output stays in memory.
 
 Exit codes: never 0. SIGINT (Ctrl-C) and SIGTERM stop the server in order: the sockets close (each sync socket with the code 1001, "going away"; a backend restart closes them with 1012), the backend stops, and the database closes cleanly. The stop starts at once: the server takes no new connection, and a build that runs is cancelled. The exit code is then 130 (SIGINT) or 143 (SIGTERM), from the first signal. A second signal during a stop that takes long exits at once with the code of the first signal, after a last attempt (at most 1 s) to close the database. 1: a failure at start that is not a build error of the app (a locked data directory, a port in use), or a stop that did not end. 2: a usage error. A build error of the app does not stop the server.
