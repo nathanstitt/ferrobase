@@ -10,6 +10,10 @@ use crate::error::escape_control;
 /// The largest source map that a pool reads: 16 MiB (the spec names no size; review 5 of 3a, item 5).
 pub const MAX_MAP_BYTES: usize = 16 * 1024 * 1024;
 
+/// The most tokens of a map for each byte of its bundle (review 6 of 3a, item 3): a map with more maps nothing, so that
+/// the tokens that a pool holds stay in proportion to the bundle.
+pub const MAX_TOKENS_PER_BYTE: usize = 4;
+
 /// One token of the map: a place of the bundle and, when it has one, its place in a source.
 #[derive(Debug, Clone, Copy)]
 struct Token {
@@ -49,6 +53,17 @@ impl StackMap {
                 bytes = map.len(),
                 limit = MAX_MAP_BYTES,
                 "source_map_too_large: the source map of the server bundle is larger than the limit; stack traces are not mapped"
+            );
+            return Ok(None);
+        }
+        let parsed = oxc_sourcemap::SourceMap::from_json_string(map).map_err(|error| LoadError::SourceMap(format!("{error:?}")))?;
+        let (tokens, limit) = (parsed.get_tokens().count(), bundle.code.len().saturating_mul(MAX_TOKENS_PER_BYTE));
+        drop(parsed);
+        if tokens > limit {
+            tracing::warn!(
+                tokens,
+                limit,
+                "source_map_too_large: the source map of the server bundle has more tokens than the limit for its bundle; stack traces are not mapped"
             );
             return Ok(None);
         }
@@ -271,6 +286,26 @@ mod tests {
         assert!(matches!(StackMap::parse(&large), Err(LoadError::SourceMap(_))));
         let at_the_cap = format!(r#"{{"version":3,"sources":["a.ts"],"names":[],"mappings":"{}AAAA"}}"#, ";".repeat(MAX_MAP_BYTES - 100));
         assert!(StackMap::parse(&at_the_cap).is_ok());
+    }
+
+    /// Review 6 of 3a, item 3: a map with more than `MAX_TOKENS_PER_BYTE` tokens for each byte of its bundle maps
+    /// nothing, with one `warn` event that names the count, as a map over the size cap does. The twin at the cap is
+    /// read. Mutation: no token cap → the map of 2,000,001 tokens is read.
+    #[test]
+    fn a_map_with_too_many_tokens_for_its_bundle_maps_nothing_with_one_warn_event() {
+        let tokens = |count: usize| {
+            let mappings = vec!["A"; count].join(",");
+            format!(r#"{{"version":3,"sources":["a.ts"],"names":[],"mappings":"{mappings}"}}"#)
+        };
+        let code = "x".repeat(500_000);
+        let over = crate::Bundle { code: code.clone(), map: Some(tokens(2_000_001)), build_id: "b".to_string() };
+        let (logs, read) = ferrobase_testlog::capture(|| StackMap::of_bundle(&over));
+        assert!(matches!(read, Ok(None)), "the map was read: {:?}", read.map(|map| map.map(|map| map.tokens.len())));
+        let warned = logs.events_named("source_map_too_large");
+        assert_eq!(warned.len(), 1, "{:?}", logs.events);
+        assert_eq!(warned[0].field("tokens"), Some("2000001"));
+        let at = crate::Bundle { code, map: Some(tokens(2_000_000)), build_id: "b".to_string() };
+        assert!(matches!(StackMap::of_bundle(&at), Ok(Some(_))));
     }
 
     /// Review 5 of 3a, item 6: a source name of a map with control characters is escaped, and an absolute source (or

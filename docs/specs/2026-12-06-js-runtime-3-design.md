@@ -923,7 +923,7 @@ So Ferrobase is on `tracing` already. The omnidoc Rust port has these convention
 ### 12.3 Stack traces
 
 - An error of server code is logged with its stack. Rust maps each frame of the QuickJS stack through `server/index.js.map` to the TypeScript file, line and column, relative to the app. A frame with no mapping stays as it is.
-- The pool reads the map one time for each generation. A map larger than 16 MiB does not stop the start: the stacks of that generation stay unmapped, and one `warn` event `source_map_too_large` names the size (the ruling after review 5 of 3a). The map reader is the crate that Rolldown already brings (`oxc_sourcemap`), when its lookup is enough; the plan's first task checks that.
+- The pool reads the map one time for each generation. A map larger than 16 MiB does not stop the start: the stacks of that generation stay unmapped, and one `warn` event `source_map_too_large` names the size (the ruling after review 5 of 3a). The same is true for a map with more than 4 tokens for each byte of its bundle; the event names the count (review 6 of 3a, item 3). The map reader is the crate that Rolldown already brings (`oxc_sourcemap`), when its lookup is enough; the plan's first task checks that.
 - The positions of registration errors (section 6.1) and the stored `error` of a job use the same mapping.
 
 ### 12.4 Not in 3a
