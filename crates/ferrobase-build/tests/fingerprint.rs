@@ -1703,11 +1703,7 @@ fn more_name_lookups_are_exact_on_each_file_system() {
 /// other iOS values and each gets its own record.
 #[test]
 fn a_debug_binary_has_its_own_ios_value_and_the_android_value_of_release() {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../e2e-native/fixture");
-    assert!(
-        fixture.join("node_modules/one/package.json").is_file(),
-        "the native fixture has no node_modules; run `pnpm install --frozen-lockfile` in e2e-native/fixture/"
-    );
+    let fixture = ferrobase_build::fixture_lock::native_fixture();
     let release = fingerprint(&fixture, Platform::Ios, BYTECODE_VERSION).unwrap();
     let debug = debug_fingerprint(&fixture, Platform::Ios, BYTECODE_VERSION).unwrap();
     // A debug pod compiles every group (One's `compiledGroups`): its line says so, and only that line differs.
@@ -1737,11 +1733,7 @@ fn a_debug_binary_has_its_own_ios_value_and_the_android_value_of_release() {
 /// build of the same source, so the port finds the set that One found.
 #[tokio::test]
 async fn the_binary_and_its_bundle_have_one_fingerprint() {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../e2e-native/fixture");
-    assert!(
-        fixture.join("node_modules/one/package.json").is_file(),
-        "the native fixture has no node_modules; run `pnpm install --frozen-lockfile` in e2e-native/fixture/"
-    );
+    let fixture = ferrobase_build::fixture_lock::native_fixture();
     let binary = fingerprint(&fixture, Platform::Ios, BYTECODE_VERSION).unwrap();
     let line = binary.inputs.iter().find(|i| i.starts_with("ios-link-set ")).expect("the iOS value has the link set");
     assert_eq!(line, "ios-link-set groups=[\"maps\"] frameworks=[]");
@@ -1769,11 +1761,7 @@ async fn the_binary_and_its_bundle_have_one_fingerprint() {
 /// of a build that is given that value.
 #[tokio::test]
 async fn the_fingerprint_of_the_app_is_computed_after_the_bundle() {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../e2e-native/fixture");
-    assert!(
-        fixture.join("node_modules/one/package.json").is_file(),
-        "the native fixture has no node_modules; run `pnpm install --frozen-lockfile` in e2e-native/fixture/"
-    );
+    let fixture = ferrobase_build::fixture_lock::native_fixture();
     let out = tempfile::tempdir().unwrap();
     let options = |platform, fingerprint| NativeOptions {
         platform,

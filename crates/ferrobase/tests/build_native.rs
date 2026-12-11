@@ -32,18 +32,14 @@ fn app(work: &Path) -> PathBuf {
 }
 
 /// An app in `work/app` with the `package.json` of the native e2e fixture and its `node_modules` (One with the
-/// launcher patch), and no `ios/` files.
-fn patched_app(work: &Path) -> PathBuf {
-    let fixture = repo_root().join("e2e-native/fixture");
-    assert!(
-        fixture.join("node_modules/one/package.json").is_file(),
-        "e2e-native/fixture has no node_modules: run pnpm install --frozen-lockfile in e2e-native/fixture"
-    );
+/// launcher patch), and no `ios/` files. The fixture holds the lock of its `node_modules`: keep it while the app is used.
+fn patched_app(work: &Path) -> (PathBuf, ferrobase_build::fixture_lock::NativeFixture) {
+    let fixture = ferrobase_build::fixture_lock::native_fixture();
     let app = work.join("app");
     std::fs::create_dir_all(&app).unwrap();
     std::fs::copy(fixture.join("package.json"), app.join("package.json")).unwrap();
     std::os::unix::fs::symlink(fixture.join("node_modules").canonicalize().unwrap(), app.join("node_modules")).unwrap();
-    app
+    (app, fixture)
 }
 
 /// `ferrobase build-native --app <app> --out <out>` with more arguments, an empty environment and an empty `PATH`.
@@ -193,7 +189,7 @@ fn ios_fingerprint_is_checked() {
 #[test]
 fn a_debug_configuration_has_its_own_ios_fingerprint() {
     let work = tempfile::tempdir().unwrap();
-    let app = patched_app(work.path());
+    let (app, _fixture) = patched_app(work.path());
     let app_text = app.to_str().unwrap();
     let value = |output: &Output| String::from_utf8(output.stdout.clone()).unwrap().trim().to_string();
     let output = fingerprint(&["--app", app_text, "--platform", "ios", "--configuration", "debug"]);

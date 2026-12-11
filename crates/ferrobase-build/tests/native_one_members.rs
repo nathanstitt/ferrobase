@@ -8,6 +8,7 @@ fn each_member_vector_gives_the_output_of_ones_rewrite() {
     let path = manifest.join("tests/fixture-ota/one-members-vectors.json");
     let vectors: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     // The rewrite writes the import paths normalized, as Node's `resolve` does.
+    let _fixture = ferrobase_build::fixture_lock::native_fixture();
     let one = manifest.join("../..").canonicalize().unwrap().join("e2e-native/fixture/node_modules/one");
     let shared = one.join("dist/esm/one-shared.native.js");
     assert!(shared.is_file(), "the native fixture has no node_modules; run `pnpm install --frozen-lockfile` in e2e-native/fixture/");

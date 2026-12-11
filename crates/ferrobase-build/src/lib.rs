@@ -10,6 +10,8 @@ mod env;
 mod error;
 mod fingerprint;
 #[cfg(feature = "test-support")]
+pub mod fixture_lock;
+#[cfg(feature = "test-support")]
 pub mod module_order;
 mod native;
 mod output;

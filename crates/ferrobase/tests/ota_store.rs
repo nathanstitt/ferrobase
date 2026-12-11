@@ -895,11 +895,7 @@ fn a_record_that_does_not_read_is_ios_link_set_invalid() {
 
 #[test]
 fn a_debug_and_a_release_binary_register_two_records() {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../e2e-native/fixture");
-    assert!(
-        fixture.join("node_modules/one/package.json").is_file(),
-        "the native fixture has no node_modules; run `pnpm install --frozen-lockfile` in e2e-native/fixture/"
-    );
+    let fixture = ferrobase_build::fixture_lock::native_fixture();
     let version = ferrobase_build::BYTECODE_VERSION;
     let release = ferrobase_build::fingerprint(&fixture, Platform::Ios, version).unwrap().value;
     let debug = ferrobase_build::debug_fingerprint(&fixture, Platform::Ios, version).unwrap().value;

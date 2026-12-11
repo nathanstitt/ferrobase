@@ -14,21 +14,16 @@ use std::process::Output;
 use common::{EXAMPLE, ferrobase};
 use ferrobase::ota::patch::{LAUNCHERS, LOCK, MARKER, ONE_VERSION, PATCH, PATCH_FILE};
 use ferrobase_build::IosLinkSet;
+use ferrobase_build::fixture_lock::{NativeFixture, native_fixture};
 use ota_support::{plain_bundle, write_manifest};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 const FINGERPRINT: &str = "5e9a21c0075632d98638";
 
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
-/// The native e2e fixture: its `node_modules/one` has the patch.
-fn fixture() -> PathBuf {
-    let dir = repo_root().join("e2e-native/fixture");
-    installed(&dir);
-    dir
+/// The native e2e fixture: its `node_modules/one` has the patch. It holds the lock of that tree while it lives.
+fn fixture() -> NativeFixture {
+    native_fixture()
 }
 
 /// The example app: its `node_modules/one` is One as published.
@@ -108,12 +103,13 @@ fn stand_in_app(dir: &Path, packages: &[(&str, &str)]) {
 }
 
 /// An app in `dir` with the fixture's `package.json` and its `node_modules` (One with the patch), and no `ios/` files:
-/// the test writes them.
-fn patched_app(dir: &Path) {
+/// the test writes them. The result holds the lock of the fixture's `node_modules`: keep it while the app is used.
+fn patched_app(dir: &Path) -> NativeFixture {
     let fixture = fixture();
     std::fs::create_dir_all(dir).unwrap();
     std::fs::copy(fixture.join("package.json"), dir.join("package.json")).unwrap();
     std::os::unix::fs::symlink(fixture.join("node_modules").canonicalize().unwrap(), dir.join("node_modules")).unwrap();
+    fixture
 }
 
 /// A plain JavaScript bundle of `platform` in `<work>/<label>`.
@@ -378,7 +374,7 @@ fn ota_embed_does_not_warn_for_worklets_0_14() {
 fn ota_embed_writes_the_compiled_record() {
     let work = tempfile::tempdir().unwrap();
     let app = work.path().join("app");
-    patched_app(&app);
+    let _fixture = patched_app(&app);
     pods(&app, &["media", "maps"], Some(&["ARKit", "AVFAudio"]));
     link_set_file(&app, &["media", "maps"], &["AVFAudio", "ARKit"]);
     let dir = ios_bundle(work.path(), "b", &["maps", "media"], &["ARKit", "AVFAudio"]);
@@ -411,7 +407,7 @@ fn ota_embed_writes_the_compiled_record() {
 fn ota_embed_writes_all_for_a_debug_binary() {
     let work = tempfile::tempdir().unwrap();
     let app = work.path().join("app");
-    patched_app(&app);
+    let _fixture = patched_app(&app);
     // No compiled xcconfig and no ios/one-link-set.json: a debug binary compares no file.
     let dir = ios_bundle(work.path(), "b", &["media"], &["ARKit"]);
     let record = work.path().join("record.json");
@@ -425,7 +421,7 @@ fn ota_embed_writes_all_for_a_debug_binary() {
 fn ota_embed_with_no_compiled_xcconfig_is_refused() {
     let work = tempfile::tempdir().unwrap();
     let app = work.path().join("app");
-    patched_app(&app);
+    let _fixture = patched_app(&app);
     link_set_file(&app, &["maps"], &[]);
     let dir = ios_bundle(work.path(), "b", &["maps"], &[]);
     let record = work.path().join("record.json");
@@ -441,7 +437,7 @@ fn ota_embed_with_no_compiled_xcconfig_is_refused() {
 fn ota_embed_refuses_a_link_set_file_that_is_not_the_compiled_set() {
     let work = tempfile::tempdir().unwrap();
     let app = work.path().join("app");
-    patched_app(&app);
+    let _fixture = patched_app(&app);
     pods(&app, &["maps", "media"], None);
     link_set_file(&app, &["maps"], &[]);
     let dir = ios_bundle(work.path(), "b", &["maps", "media"], &[]);
@@ -463,7 +459,7 @@ fn ota_embed_refuses_a_link_set_file_that_is_not_the_compiled_set() {
 fn ota_embed_refuses_a_bundle_that_is_not_the_compiled_set() {
     let work = tempfile::tempdir().unwrap();
     let app = work.path().join("app");
-    patched_app(&app);
+    let _fixture = patched_app(&app);
     pods(&app, &["maps", "media"], None);
     link_set_file(&app, &["maps", "media"], &[]);
     let record = work.path().join("record.json");

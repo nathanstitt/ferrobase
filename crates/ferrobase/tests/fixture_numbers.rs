@@ -34,53 +34,22 @@ fn fixture() -> PathBuf {
     repo_root().join("e2e-native/fixture")
 }
 
-/// The lock of `e2e-native/fixture/node_modules` (the protocol of `e2e-native/lib/fixture-lock.sh`): a directory
-/// that `mkdir` makes, with a file `owner` that holds `<pid> <what>`. A lock of a live process stops the test with
-/// a message that names it; the lock of a process that no longer runs is stale and is taken over. The tests of this
-/// file run in one process: they take the lock one after the other (the in-process mutex), not side by side.
+/// The lock of `e2e-native/fixture/node_modules` (`ferrobase_build::fixture_lock`, the protocol of
+/// `e2e-native/lib/fixture-lock.sh`), and the in-process mutex: the tests of this file run one after the other, not
+/// side by side.
 struct FixtureLock {
-    dir: PathBuf,
+    _fixture: ferrobase_build::fixture_lock::NativeFixture,
     _in_process: MutexGuard<'static, ()>,
 }
 
 static IN_PROCESS: Mutex<()> = Mutex::new(());
 
 impl FixtureLock {
-    const WHAT: &str = "crates/ferrobase/tests/fixture_numbers.rs";
-
     fn take() -> Self {
         // A test that failed while it held the mutex poisons it; the lock directory is released by its drop all the same.
         let in_process = IN_PROCESS.lock().unwrap_or_else(PoisonError::into_inner);
-        let dir =
-            std::env::var_os("FIXTURE_LOCK").map_or_else(|| repo_root().join("e2e-native/out/fixture-node-modules.lock"), PathBuf::from);
-        std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
-        if std::fs::create_dir(&dir).is_err() {
-            let owner = std::fs::read_to_string(dir.join("owner")).unwrap_or_default();
-            let owner = owner.trim();
-            let pid = owner.split(' ').next().unwrap_or_default();
-            let alive = !pid.is_empty()
-                && Command::new("/bin/sh").args(["-c", "kill -0 \"$1\" 2> /dev/null", "sh", pid]).status().unwrap().success();
-            assert!(!alive, "{owner} uses e2e-native/fixture/node_modules now (lock {}): run this test after it ends", dir.display());
-            eprintln!("note: the lock {} of '{owner}' is stale (its process does not run): {} takes it", dir.display(), Self::WHAT);
-            std::fs::remove_dir_all(&dir).unwrap();
-            std::fs::create_dir(&dir).unwrap();
-        }
-        std::fs::write(dir.join("owner"), format!("{} {}\n", std::process::id(), Self::WHAT)).unwrap();
-        Self { dir, _in_process: in_process }
+        Self { _fixture: ferrobase_build::fixture_lock::native_fixture(), _in_process: in_process }
     }
-}
-
-impl Drop for FixtureLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn require_node_modules() {
-    assert!(
-        fixture().join("node_modules").is_dir(),
-        "e2e-native/fixture has no node_modules: run pnpm install --frozen-lockfile in e2e-native/fixture"
-    );
 }
 
 /// Runs the ferrobase binary in a new process with an empty environment and an empty `PATH`; panics on a failure.
@@ -112,7 +81,6 @@ fn fingerprint(platform: &str, empty_path: &Path) -> Value {
 #[ignore = "prints the runtime fingerprints of e2e-native/fixture; needs its node_modules; run with --ignored"]
 fn the_fixture_prints_its_fingerprints() {
     let _lock = FixtureLock::take();
-    require_node_modules();
     let empty_path = tempfile::tempdir().unwrap();
     for platform in PLATFORMS {
         let found = fingerprint(platform, empty_path.path());
@@ -139,7 +107,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
 #[ignore = "builds e2e-native/fixture with Hermes bytecode and prints its hashes; needs its node_modules; run with --ignored"]
 fn the_fixture_prints_its_bytecode_hashes() {
     let _lock = FixtureLock::take();
-    require_node_modules();
     let work = tempfile::tempdir().unwrap();
     let empty_path = tempfile::tempdir().unwrap();
     let app = fixture();

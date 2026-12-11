@@ -1618,7 +1618,8 @@ mod tests {
         scan.module("virtual:x", "export const a = { mapStyle: 1 }");
         assert_eq!(scan.finish(""), IosLinkSet::default());
         // An app module is read; the rewrite of the fixture's One follows `One.iOS.Map` (no escape, so no guard).
-        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../e2e-native/fixture/node_modules/one");
+        let locked = crate::fixture_lock::native_fixture();
+        let fixture = locked.join("node_modules/one");
         let mut app_files = files(one);
         app_files.members = Arc::new(OneMembers::new(&fixture.join("dist/esm/one-shared.native.js")));
         let scan = LinkScan::new(app_files);
@@ -1631,8 +1632,8 @@ mod tests {
     /// group, also when the analysis found it safe.
     #[test]
     fn a_module_that_the_rewrite_cannot_follow_counts_every_group() {
-        let one = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../e2e-native/fixture/node_modules/one");
-        assert!(one.join("dist/esm/one-shared.native.js").is_file(), "run pnpm install --frozen-lockfile in e2e-native/fixture");
+        let fixture = crate::fixture_lock::native_fixture();
+        let one = fixture.join("node_modules/one");
         // `Camera` is a name of the catalog, but not a member of One's object: the rewrite cannot follow the read.
         let code = "import { One } from 'one'\nexport const c = One.Camera\n";
         let catalog = LinkCatalog::parse(CATALOG).unwrap();

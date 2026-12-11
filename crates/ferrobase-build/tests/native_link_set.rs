@@ -32,7 +32,8 @@ fn each_vector_gives_the_result_of_ones_analysis() {
     let cases = vectors["cases"].as_array().unwrap();
     assert!(cases.len() >= 100, "the vectors file has {} cases", cases.len());
     // The guard of the patched plugin: a module whose member rewrite reports an escape counts every group.
-    let shared = repo_root().join("e2e-native/fixture/node_modules/one/dist/esm/one-shared.native.js");
+    let fixture = ferrobase_build::fixture_lock::native_fixture();
+    let shared = fixture.join("node_modules/one/dist/esm/one-shared.native.js");
     assert!(shared.is_file(), "the native fixture has no node_modules; run `pnpm install --frozen-lockfile` in e2e-native/fixture/");
     // The member table of the same rewrite: a static read of a member that One's object resolves is safe.
     let resolves = ferrobase_build::one_members_resolves_for_tests(&shared);

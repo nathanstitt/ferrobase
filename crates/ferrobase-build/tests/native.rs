@@ -414,9 +414,10 @@ async fn web_only_condition_is_not_used() {
     assert!(!code.contains("MARKER_COND_WEB"));
 }
 
-/// The native e2e fixture (`e2e-native/fixture`), with the `node_modules` of a clean install.
-fn fixture() -> PathBuf {
-    let app = repo_root().join("e2e-native/fixture");
+/// The native e2e fixture (`e2e-native/fixture`), with the `node_modules` of a clean install, under the lock of that
+/// tree while it lives.
+fn fixture() -> ferrobase_build::fixture_lock::NativeFixture {
+    let app = ferrobase_build::fixture_lock::native_fixture();
     assert!(
         app.join("node_modules/react-native-gesture-handler/package.json").is_file(),
         "the native fixture has no node_modules; run `pnpm install --frozen-lockfile` in e2e-native/fixture/"
