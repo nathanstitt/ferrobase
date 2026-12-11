@@ -183,13 +183,16 @@ pub(crate) enum StartFailure {
     /// A step failed (the first field), and then the database that opened did not stop: the data directory must not
     /// open again in the process.
     NotStopped(Box<StartFailure>, StopError),
+    /// The thread of the start panicked (the text of the panic): its database can be open and in any state, so the data
+    /// directory must not open again in the process, as after [`StartFailure::NotStopped`].
+    Panicked(anyhow::Error),
 }
 
 impl StartFailure {
     /// The error of `serve`.
     pub(crate) fn into_error(self) -> anyhow::Error {
         match self {
-            StartFailure::Unchanged(error) | StartFailure::After(error) => error,
+            StartFailure::Unchanged(error) | StartFailure::After(error) | StartFailure::Panicked(error) => error,
             StartFailure::Shape(text) => anyhow::anyhow!("{text}"),
             StartFailure::NotStopped(failure, stop) => failure.into_error().context(stop.to_string()),
         }

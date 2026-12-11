@@ -412,6 +412,22 @@ async fn a_start_that_panics_is_failed_with_its_message() {
     assert_eq!(ws_refusal(&h).await, Some(503));
 }
 
+/// Ruling (Task 26): a start whose thread panicked can leave its database open in the process, as a stop that failed
+/// does. So the session opens no backend on the data directory again: each later Server batch gives the same failure.
+#[tokio::test]
+async fn a_start_that_panics_opens_nothing_again() {
+    let mut h = start().await;
+    h.hooks.panic_start();
+    h.send_one(replace(&h, SERVER, HOOK_RETURN, "return { ...row, title: 'NEW:' + title }"));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Failed, "{message:?}");
+    let message = message.unwrap();
+    h.send_one(replace(&h, SERVER, "'NEW:'", "'NEWER:'"));
+    let (state, _, again) = backend(&mut h).await;
+    assert_eq!((state, again.as_deref()), (BackendState::Failed, Some(message.as_str())));
+    assert_eq!(ws_refusal(&h).await, Some(503));
+}
+
 /// Review of Task 24, item 4: the check of the tables (step 3) waits for the writer, and it does not hold the loop: while
 /// it waits for a held write, a lazy request gets its answer. When the write ends, the procedure goes on.
 #[tokio::test]

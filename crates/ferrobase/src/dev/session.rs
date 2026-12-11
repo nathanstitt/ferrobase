@@ -308,8 +308,8 @@ pub struct DevSession {
     /// The error of the backend procedure that the pages show (the kind `backend` or `schema`), until a procedure
     /// clears it.
     backend_error: Option<ErrorBody>,
-    /// The failure of a stop: the old database can still commit, so the session opens no backend on the data directory
-    /// again; each later Server batch gives this failure.
+    /// The failure of a stop, or of a start that panicked: the old database can still be open and commit, so the session
+    /// opens no backend on the data directory again; each later Server batch gives this failure.
     stop_failed: Option<String>,
     /// The `backend` event of the procedure of the batch that runs; it goes out after the batch's `built` or `failed`.
     backend_event: Option<Event>,
@@ -981,8 +981,9 @@ impl DevSession {
                     }
                     // The slot stays `None` (no backend runs); the message has both errors (review of Task 24).
                     Err(again) => {
-                        // A database that opened and did not stop must not open again in the process.
-                        let not_stopped = matches!(again, StartFailure::NotStopped(..));
+                        // A database that opened and did not stop, or a start that panicked, must not open again in the
+                        // process.
+                        let not_stopped = matches!(again, StartFailure::NotStopped(..) | StartFailure::Panicked(..));
                         let both = format!("{message}; the last backend did not start again: {:#}", again.into_error());
                         if not_stopped {
                             self.stop_failed = Some(both.clone());
@@ -997,6 +998,12 @@ impl DevSession {
                 self.stop_failed = Some(message.clone());
                 self.backend_failed_with(message);
             }
+            // A start that panicked can leave its database open (ruling, Task 26): the same rule as a stop that failed.
+            StartFailure::Panicked(error) => {
+                let message = format!("{error:#}");
+                self.stop_failed = Some(message.clone());
+                self.backend_failed_with(message);
+            }
             // Step 6: the migrations were committed, and no backend can start. The next Server batch runs the
             // procedure again with no running backend.
             StartFailure::Shape(text) => self.backend_failed_with(text),
@@ -1005,7 +1012,7 @@ impl DevSession {
         false
     }
 
-    /// `start_backend` with `inputs` on a blocking thread; a blocking task that did not end (a panic) is `After`, with
+    /// `start_backend` with `inputs` on a blocking thread; a blocking task that did not end (a panic) is `Panicked`, with
     /// the text of the panic.
     fn start_with(&self, inputs: Arc<BackendInputs>) -> impl Future<Output = Result<Backend, StartFailure>> + Send + 'static {
         // The future holds no borrow of the session: the loop's future must be `Send`, and the session is not `Sync`.
@@ -1019,9 +1026,10 @@ impl DevSession {
             }
             start_backend(&inputs, &data, &dev_users, &settings)
         });
-        // A thread that panicked can have committed migrations, or left the database in any state: it is not
-        // `Unchanged` (whose answer starts the last inputs again), but a failure after the migrations (review of Task 24).
-        async move { started.await.unwrap_or_else(|error| Err(StartFailure::After(anyhow::anyhow!("{}", start_panic_text(error))))) }
+        // A thread that panicked can have committed migrations, or left the database open and in any state: it is not
+        // `Unchanged` (whose answer starts the last inputs again) (review of Task 24), and the data directory does not
+        // open again in the process (ruling, Task 26).
+        async move { started.await.unwrap_or_else(|error| Err(StartFailure::Panicked(anyhow::anyhow!("{}", start_panic_text(error))))) }
     }
 
     /// Puts `backend` (started with `inputs`) into the slot of the router.
