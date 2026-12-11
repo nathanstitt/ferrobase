@@ -130,6 +130,9 @@ impl State {
         let slot = live.or_else(|| (0..self.slots.len()).find(|&slot| open(slot)))?;
         self.free[slot] = false;
         let generation = self.generations[slot].clone();
+        // The grant holds its generation, under the lock of the queue: a swap that comes after it sees the hold. The
+        // lease (or the caller of a failed restart) ends it with `Shared::release`.
+        crate::pool::Shared::hold(&generation);
         Some(match &self.slots[slot] {
             Some(thread) => Grant::Live { slot, thread: Arc::downgrade(thread), generation },
             None => Grant::Dead { slot, generation },

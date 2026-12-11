@@ -23,7 +23,7 @@ use tracing::Instrument;
 
 use crate::CallTarget;
 use crate::pool::{Generation, Shared};
-use crate::shared::{self, CallError, Class, Place, TopCall};
+use crate::shared::{self, CallError, Class, Place, PlaceWait, TopCall};
 use crate::trace::{Outcome, PACKAGE, record_end};
 
 /// One `after` hook call that waits or runs.
@@ -31,13 +31,10 @@ use crate::trace::{Outcome, PACKAGE, record_end};
 pub(crate) struct AfterRun {
     /// The index of the hook in the registration table of the generation `generation`.
     pub index: usize,
-    /// The generation whose table gave `index`. A run that starts on another generation takes the hooks of that one
-    /// (`Backlog::take`; spec 7.6: a queued call starts on the generation that is current when it starts).
-    pub generation: u64,
-    /// The change of the run: the runs of one change and one collection and operation have the same number.
-    pub change: u64,
-    /// The place of the hook among the `after` hooks of its collection and operation.
-    pub position: usize,
+    /// The generation of the commit (`Commit::generation`, else the current one at the commit). The run keeps it to its
+    /// end: it runs on a thread of this generation, old or current, and never on another one (the ruling after review
+    /// 6 of 3a). While the run waits in the backlog it is a hold on the generation (`Generation::holds`).
+    pub generation: Arc<Generation>,
     /// The collection of the change.
     pub collection: CollectionName,
     /// The operation of the change.
@@ -63,8 +60,6 @@ struct State {
     running: usize,
     /// True after the drop of the pool.
     closed: bool,
-    /// The number of the next change.
-    next_change: u64,
 }
 
 /// The `after` runs of a pool: the bounded backlog and the runs that hold a place.
@@ -83,7 +78,7 @@ pub(crate) struct Backlog {
 impl Backlog {
     pub(crate) fn new(limit: usize, call_limit: Duration) -> Backlog {
         Backlog {
-            state: Mutex::new(State { queue: VecDeque::new(), running: 0, closed: false, next_change: 0 }),
+            state: Mutex::new(State { queue: VecDeque::new(), running: 0, closed: false }),
             ready: tokio::sync::Notify::new(),
             open: tokio::sync::watch::Sender::new(0),
             limit,
@@ -128,31 +123,23 @@ impl Backlog {
         lost
     }
 
-    /// The first run of the backlog for a place of `generation`, now counted as running. When the first run was named by
-    /// the table of another generation, the runs of its change are named again by the `after` hooks of `generation`
-    /// for the same collection and operation, from the place of the first run on: a change whose hooks are gone has no
-    /// run left. `None` when no run is left.
-    fn take(&self, generation: &Generation) -> Option<AfterRun> {
+    /// The generation of the first run of the backlog; `None` when the backlog is empty or closed.
+    fn first_generation(&self) -> Option<Arc<Generation>> {
+        let state = self.state();
+        if state.closed {
+            return None;
+        }
+        state.queue.front().map(|run| run.generation.clone())
+    }
+
+    /// The first run of the backlog, now counted as running when `running`; else it leaves the backlog (it is lost).
+    /// Its hold on its generation is still counted: the caller ends it (`Shared::release`), outside this lock.
+    fn take(&self, running: bool) -> Option<AfterRun> {
         let mut state = self.state();
-        let run = loop {
-            let Some(run) = state.queue.pop_front() else {
-                // The runs that the hooks of `generation` do not name are gone: `settled` learns it.
-                self.publish(&state);
-                return None;
-            };
-            if run.generation == generation.number {
-                break run;
-            }
-            while state.queue.front().is_some_and(|next| next.change == run.change) {
-                state.queue.pop_front();
-            }
-            let key = (run.collection.clone(), run.operation);
-            let indexes = generation.registrations.hooks.after.get(&key).cloned().unwrap_or_default();
-            for (position, index) in indexes.into_iter().enumerate().skip(run.position).rev() {
-                state.queue.push_front(AfterRun { index, position, generation: generation.number, ..run.clone() });
-            }
-        };
-        state.running += 1;
+        let run = state.queue.pop_front()?;
+        if running {
+            state.running += 1;
+        }
         self.publish(&state);
         Some(run)
     }
@@ -187,7 +174,7 @@ fn chain_text(chain: &[CollectionName]) -> String {
 
 /// The listener's work for one commit: one run for each change that a record write made and each `after` hook of its
 /// collection and operation. It never waits: a full backlog drops the run.
-pub(crate) fn listen(shared: &Shared, generation: &Generation, depth_limit: u8, commit: &Commit) {
+pub(crate) fn listen(shared: &Shared, generation: &Arc<Generation>, depth_limit: u8, commit: &Commit) {
     let hooks = &generation.registrations.hooks;
     if hooks.after.is_empty() {
         return;
@@ -195,8 +182,6 @@ pub(crate) fn listen(shared: &Shared, generation: &Generation, depth_limit: u8, 
     let backlog = &shared.after;
     let origin = &commit.origin;
     let mut runs = Vec::new();
-    // The changes of this commit, from 0: the backlog adds its own count when it takes the runs.
-    let mut changes = 0_u64;
     for change in commit.changes.iter().filter(|change| change.by_record) {
         let Some((operation, record, old)) = parts(&change.old, change.new.as_ref()) else {
             if hooks.after.contains_key(&(change.collection.clone(), Operation::Create)) {
@@ -210,12 +195,10 @@ pub(crate) fn listen(shared: &Shared, generation: &Generation, depth_limit: u8, 
         let mut chain = origin.chain.clone();
         chain.push(change.collection.clone());
         let run_origin = Origin { request_id: origin.request_id.clone(), caller: None, depth: origin.depth.saturating_add(1), chain };
-        for (position, &index) in indexes.iter().enumerate() {
+        for &index in indexes {
             runs.push(AfterRun {
                 index,
-                generation: generation.number,
-                change: changes,
-                position,
+                generation: generation.clone(),
                 collection: change.collection.clone(),
                 operation,
                 record: record.clone(),
@@ -225,7 +208,6 @@ pub(crate) fn listen(shared: &Shared, generation: &Generation, depth_limit: u8, 
                 origin: run_origin.clone(),
             });
         }
-        changes += 1;
     }
     let Some(first) = runs.first() else { return };
     if origin.depth >= depth_limit {
@@ -247,13 +229,13 @@ pub(crate) fn listen(shared: &Shared, generation: &Generation, depth_limit: u8, 
         if state.closed {
             return;
         }
-        let base = state.next_change;
-        state.next_change = base.wrapping_add(changes);
-        for mut run in runs {
-            run.change = base.wrapping_add(run.change);
+        for run in runs {
             if state.queue.len() >= backlog.limit {
                 dropped.push(run);
             } else {
+                // A run that waits holds its generation; the caller holds the lock of the current generation, so no
+                // swap ends the threads of this generation before the hold counts.
+                Shared::hold(generation);
                 state.queue.push_back(run);
             }
         }
@@ -313,11 +295,28 @@ pub(crate) async fn dispatch(shared: Arc<Shared>) {
             }
             notified.await;
         }
-        let Some(place) = shared::place(&shared, Class::After).await else { return };
-        let Some(run) = backlog.take(place.generation()) else {
+        // Only this task takes runs out of the backlog (and the close, which ends it): the first run stays the first.
+        let Some(generation) = backlog.first_generation() else { continue };
+        let place = match shared::place_of(&shared, Class::After, generation.number).await {
+            PlaceWait::Place(place) => place,
+            PlaceWait::Closed => return,
+            PlaceWait::Gone => {
+                // Each thread of the generation of the run ended (an old generation is not started again): the run is
+                // lost, as a run whose thread ended.
+                if let Some(run) = backlog.take(false) {
+                    shared.release(&run.generation);
+                    let _dispatch = tracing::dispatcher::set_default(&shared.dispatch);
+                    lost(&run.collection, run.operation, run.seq, "thread_ended");
+                }
+                shared.changes.bump();
+                continue;
+            }
+        };
+        let Some(run) = backlog.take(true) else {
             drop(place);
             continue;
         };
+        shared.release(&run.generation);
         shared.changes.bump();
         // The guard is made here and moved into the task: a task that is dropped before its first poll (the drop of
         // this runtime) still counts the end of its run and logs it as lost.
@@ -335,9 +334,7 @@ pub(crate) async fn drop_a_run_unpolled_for_tests(shared: &Arc<Shared>, label: C
     let Some(place) = shared::place(shared, Class::After).await else { return false };
     let run = AfterRun {
         index: 0,
-        generation: place.generation().number,
-        change: u64::MAX,
-        position: 0,
+        generation: place.generation().clone(),
         collection: label,
         operation: Operation::Create,
         record: Row::new(),
@@ -348,10 +345,12 @@ pub(crate) async fn drop_a_run_unpolled_for_tests(shared: &Arc<Shared>, label: C
     };
     {
         let mut state = shared.after.state();
+        Shared::hold(&run.generation);
         state.queue.push_back(run);
         shared.after.publish(&state);
     }
-    let Some(run) = shared.after.take(place.generation()) else { return false };
+    let Some(run) = shared.after.take(true) else { return false };
+    shared.release(&run.generation);
     let running = Running::of(shared, &run);
     let task = run_one(place, run, running);
     drop(task);

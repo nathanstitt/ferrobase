@@ -131,6 +131,10 @@ pub struct Commit {
     pub changes: Vec<Change>,
     /// Where the write of the commit came from: its request, its caller and the depth of its hook chain.
     pub origin: Origin,
+    /// The generation of the server code whose session served the write (`HookSession::generation`); `None` for a
+    /// write with no session. The `after` hooks of the commit are those of this generation (the ruling after review 6
+    /// of 3a).
+    pub generation: Option<u64>,
 }
 
 /// How long a tombstone is kept by default: 7 days. A client that was away longer takes snapshots.
@@ -2884,9 +2888,17 @@ fn trim_when_due(conn: &mut Connection, last_trim: &mut Option<i64>, now: i64, r
 
 /// Sends the commit `seq` of the capture's changes to `on_commit`. The commit is done: a failing listener must not
 /// turn it into an error.
-fn publish(capture: &Capture, feed: &Feed<'_>, schema: &Schema, on_commit: &(dyn Fn(Arc<Commit>) + Send), seq: u64, origin: &Origin) {
+fn publish(
+    capture: &Capture,
+    feed: &Feed<'_>,
+    schema: &Schema,
+    on_commit: &(dyn Fn(Arc<Commit>) + Send),
+    (seq, generation): (u64, Option<u64>),
+    origin: &Origin,
+) {
     let raw = capture.take();
-    let commit = Arc::new(Commit { seq, changes: to_changes(raw, schema, feed.tables, feed.columns), origin: origin.clone() });
+    let changes = to_changes(raw, schema, feed.tables, feed.columns);
+    let commit = Arc::new(Commit { seq, changes, origin: origin.clone(), generation });
     if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| on_commit(commit))) {
         tracing::error!(seq, panic = %panic_message(payload), "the on_commit callback panicked");
     }
@@ -2977,8 +2989,7 @@ fn writer_loop(
                 let feed = Feed { capture: &capture, tables: &tables, columns: &columns };
                 let run = Run { authority: &authority, origin: &origin, ops, at: now, key: key.as_ref(), records, claim: claim.as_deref() };
                 let result = write_batch(&mut conn, &schema, &feed, tools, run, session.as_deref_mut());
-                // The session ends with its batch, before the answer goes out.
-                drop(session);
+                let generation = session.as_ref().and_then(|session| session.generation());
                 if let Err(problem) = close_open_transaction(&conn, &origin.request_id) {
                     tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a batch; the writer stops");
                     died = true;
@@ -3002,7 +3013,9 @@ fn writer_loop(
                         Ok(Written { seq, records })
                     }
                     Ok((Applied::Committed(seq), records)) => {
-                        publish(&capture, &feed, &schema, &*on_commit, seq, &origin);
+                        // The session lives until the listeners have the commit: its generation is still held when
+                        // the `after` hooks of the commit are queued.
+                        publish(&capture, &feed, &schema, &*on_commit, (seq, generation), &origin);
                         wal.after_commit();
                         Ok(Written { seq, records })
                     }
@@ -3014,6 +3027,8 @@ fn writer_loop(
                         Err(error)
                     }
                 };
+                // The session ends with its batch, before the answer goes out.
+                drop(session);
                 let _ = reply.send(answer);
             }
             WriterCommand::Enqueue { origin, job, claim, span, reply } => {
@@ -3056,7 +3071,7 @@ fn writer_loop(
                 let feed = Feed { capture: &capture, tables: &tables, columns: &columns };
                 let open = Open { origin: &origin, session: session.as_mut(), requests, begun, ended, at: now };
                 let end = serve_transaction(&mut conn, &schema, &feed, tools, open);
-                drop(session);
+                let generation = session.generation();
                 if let Err(problem) = close_open_transaction(&conn, &origin.request_id) {
                     tracing::error!(problem = %problem, "the writer connection keeps a transaction open after a transaction; the writer stops");
                     died = true;
@@ -3065,15 +3080,21 @@ fn writer_loop(
                 match end {
                     Ended::Committed { seq, reply } => {
                         // Published before the answer, as for a batch: the owner sees the commit after `on_commit` ran.
-                        publish(&capture, &feed, &schema, &*on_commit, seq, &origin);
+                        // The session lives until then, as for a batch.
+                        publish(&capture, &feed, &schema, &*on_commit, (seq, generation), &origin);
                         wal.after_commit();
+                        drop(session);
                         let _ = reply.send(TxReply::Committed(seq));
                     }
                     Ended::Unchanged { seq, reply } => {
                         capture.clear();
+                        drop(session);
                         let _ = reply.send(TxReply::Committed(seq));
                     }
-                    Ended::RolledBack => capture.clear(),
+                    Ended::RolledBack => {
+                        capture.clear();
+                        drop(session);
+                    }
                 }
             }
             WriterCommand::Sql(command) => {
@@ -3098,7 +3119,7 @@ fn writer_loop(
                 }
                 let answer = match result {
                     Ok((Some(seq), rows)) => {
-                        publish(&capture, &feed, &schema, &*on_commit, seq, &command.origin);
+                        publish(&capture, &feed, &schema, &*on_commit, (seq, None), &command.origin);
                         wal.after_commit();
                         Ok(rows)
                     }

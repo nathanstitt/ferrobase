@@ -168,6 +168,10 @@ impl HookSession for Lease {
         record_end(&span, started, outcome);
         result
     }
+
+    fn generation(&self) -> Option<u64> {
+        Some(self.generation.number)
+    }
 }
 
 impl Lease {
@@ -319,6 +323,7 @@ impl Drop for Lease {
         let gone = self.shared.queue.give_back(self.slot, self.kind, self.gone);
         // The drop of a thread that ended joins it; it is not done under the lock of the queue.
         drop(gone);
+        self.shared.release(&self.generation);
     }
 }
 

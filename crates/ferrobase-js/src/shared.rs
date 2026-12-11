@@ -179,6 +179,12 @@ impl Slot {
     fn new(thread: RuntimeThread, generation: &Arc<Generation>) -> Slot {
         Slot { thread: Some(Arc::new(SharedThread::new(thread))), calls: 0, restarting: false, generation: generation.clone(), old: false }
     }
+
+    /// True while the generation of the slot has a hold (`Generation::holds`): an old thread of it stays for the `after`
+    /// runs of its generation.
+    fn held(&self) -> bool {
+        self.generation.holds.load(std::sync::atomic::Ordering::SeqCst) > 0
+    }
 }
 
 /// The state of the shared threads, behind its lock.
@@ -356,6 +362,7 @@ impl Threads {
                 }
                 slot.old = true;
                 if slot.calls == 0
+                    && !slot.held()
                     && let Some(thread) = slot.thread.take()
                 {
                     ended.push(thread);
@@ -366,6 +373,22 @@ impl Threads {
         };
         // A restart helper of an old slot that waits before its next load stops.
         self.retry.notify_all();
+        ended.iter().filter_map(|thread| thread.take()).collect()
+    }
+
+    /// The last hold of the old generation `number` ended: each old thread of it with no call is given back for its
+    /// drop.
+    pub(crate) fn end_idle(&self, number: u64) -> Vec<RuntimeThread> {
+        let ended: Vec<Arc<SharedThread>> = {
+            let mut state = self.state();
+            state
+                .slots
+                .iter_mut()
+                .filter(|slot| slot.old && slot.calls == 0 && slot.generation.number == number && !slot.held())
+                .filter_map(|slot| slot.thread.take())
+                .collect()
+        };
+        self.changed.notify_waiters();
         ended.iter().filter_map(|thread| thread.take()).collect()
     }
 
@@ -397,14 +420,19 @@ impl Threads {
         threads.iter().filter_map(|thread| thread.take()).collect()
     }
 
-    /// The slot with a free place and the fewest calls, when the class is under its cap.
-    fn choose(&self, state: &State, class: Class) -> Option<usize> {
+    /// The slot with a free place and the fewest calls, when the class is under its cap: a slot of the generation
+    /// `only` (old or not), or with `None` a slot of the current generation.
+    fn choose(&self, state: &State, class: Class, only: Option<u64>) -> Option<usize> {
         if class == Class::After && state.after >= self.after_calls {
             return None;
         }
         let mut best: Option<(usize, usize)> = None;
         for (index, slot) in state.slots.iter().enumerate() {
-            if slot.old {
+            let wanted = match only {
+                Some(number) => slot.generation.number == number,
+                None => !slot.old,
+            };
+            if !wanted {
                 continue;
             }
             let Some(thread) = &slot.thread else { continue };
@@ -460,7 +488,9 @@ impl Drop for Place {
             let mut ended = None;
             if let Some(slot) = state.slots.get_mut(self.slot) {
                 slot.calls = slot.calls.saturating_sub(1);
-                if slot.old && slot.calls == 0 {
+                // An old thread whose generation has a hold stays for the `after` runs of that generation; the last
+                // hold ends it (`Threads::end_idle`).
+                if slot.old && slot.calls == 0 && !slot.held() {
                     ended = slot.thread.take();
                 }
             }
@@ -546,14 +576,34 @@ enum Attempt {
 
 /// Waits for a place of `class`. `None` when the pool ends.
 pub(crate) async fn place(shared: &Arc<Shared>, class: Class) -> Option<Place> {
-    wait_for_place(shared, class, None).await
+    match wait_for_place(shared, class, None, None).await {
+        PlaceWait::Place(place) => Some(place),
+        PlaceWait::Closed | PlaceWait::Gone => None,
+    }
+}
+
+/// How a wait for a place ended.
+pub(crate) enum PlaceWait {
+    /// The place.
+    Place(Place),
+    /// The pool ended.
+    Closed,
+    /// No thread of the generation that the wait asked for is left, and none starts (an old generation whose threads
+    /// ended).
+    Gone,
+}
+
+/// Waits for a place of `class` on a thread of the generation `generation`, old or current: the place of an `after`
+/// run, which keeps the generation of its commit (the ruling after review 6 of 3a).
+pub(crate) async fn place_of(shared: &Arc<Shared>, class: Class, generation: u64) -> PlaceWait {
+    wait_for_place(shared, class, None, Some(generation)).await
 }
 
 /// Waits for a place of `class` for the caller `waiting`, when it is counted already. A caller at the head of its
 /// class (a call whose thread ended before it started) goes before each other caller of that class; a caller of the
 /// other class does not wait for it. The caller starts a new thread in each slot whose thread ended and whose restart
 /// helper does not run; while callers wait, that helper itself tries again (`restart`).
-async fn wait_for_place<'a>(shared: &'a Arc<Shared>, class: Class, mut waiting: Option<Waiting<'a>>) -> Option<Place> {
+async fn wait_for_place<'a>(shared: &'a Arc<Shared>, class: Class, mut waiting: Option<Waiting<'a>>, only: Option<u64>) -> PlaceWait {
     let threads = &shared.threads;
     let head = waiting.as_ref().is_some_and(|waiting| waiting.head);
     loop {
@@ -563,10 +613,10 @@ async fn wait_for_place<'a>(shared: &'a Arc<Shared>, class: Class, mut waiting: 
         let restarts: Vec<usize> = {
             let mut state = threads.state();
             if state.closed {
-                return None;
+                return PlaceWait::Closed;
             }
             if (head || state.head[class.index()] == 0)
-                && let Some(slot) = threads.choose(&state, class)
+                && let Some(slot) = threads.choose(&state, class, only)
                 && let Some(thread) = state.slots[slot].thread.clone()
             {
                 state.slots[slot].calls += 1;
@@ -580,7 +630,7 @@ async fn wait_for_place<'a>(shared: &'a Arc<Shared>, class: Class, mut waiting: 
                 drop(state);
                 drop(waiting);
                 shared.changes.bump();
-                return Some(Place { shared: shared.clone(), id, slot, class, thread, generation });
+                return PlaceWait::Place(Place { shared: shared.clone(), id, slot, class, thread, generation });
             }
             if waiting.is_none() {
                 waiting = Some(Waiting::count(shared, &mut state, class, false));
@@ -593,6 +643,17 @@ async fn wait_for_place<'a>(shared: &'a Arc<Shared>, class: Class, mut waiting: 
                 .collect();
             for slot in &empty {
                 state.slots[*slot].restarting = true;
+            }
+            // An old generation is never started again: with no thread of it left, the wait is over.
+            if let Some(number) = only
+                && !state.slots.iter().any(|slot| slot.generation.number == number && (slot.thread.is_some() || slot.restarting))
+            {
+                drop(state);
+                drop(waiting);
+                for slot in empty {
+                    restart(shared.clone(), slot, None);
+                }
+                return PlaceWait::Gone;
             }
             empty
         };
@@ -910,16 +971,19 @@ impl Place {
                             Waiting::count(&shared, &mut state, class, true)
                         }
                     };
+                    // An `after` run stays on the generation of its commit (the ruling after review 6 of 3a); a job goes
+                    // to the current generation.
+                    let only = (class == Class::After).then_some(self.generation.number);
                     drop(self);
                     let next = async {
                         #[cfg(feature = "test-support")]
                         shared.threads.hold_requeue(&shared.changes).await;
-                        wait_for_place(&shared, class, Some(waiting)).await
+                        wait_for_place(&shared, class, Some(waiting), only).await
                     };
                     tokio::select! {
                         next = next => match next {
-                            Some(next) => self = next,
-                            None => return Err(CallError::Recreated("thread_ended")),
+                            PlaceWait::Place(next) => self = next,
+                            PlaceWait::Closed | PlaceWait::Gone => return Err(CallError::Recreated("thread_ended")),
                         },
                         () = limit.as_mut() => return Err(CallError::Timeout(TimeoutOf::Call)),
                     }

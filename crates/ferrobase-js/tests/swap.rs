@@ -381,32 +381,107 @@ jobs.define('make', () => {})
     assert_eq!(server.texts("notes/notes", "title"), ["two"]);
 }
 
-/// S8 (spec 7.6: a queued call starts on the generation that is current when it starts): an `after` run that waits in
-/// the backlog at the swap runs the `after` hooks of the new generation, also when the new generation has more of
-/// them. Mutation: `Backlog::take` gives the run with the index of the old table → the old hook's index 1 names the
-/// job `hold` of the new table, and no row is written.
+/// Bundle 2 of the `after` tests: two other `after` hooks.
+const AFTER_TWO: &str = "hooks.after('notes/notes', 'create', async () => { await db.create('notes/results', { name: 'after-two-a' }) })
+jobs.define('hold', () => {})
+jobs.define('boom', () => {})
+hooks.after('notes/notes', 'create', async () => { await db.create('notes/results', { name: 'after-two-b' }) })
+";
+
+/// S8 (the ruling after review 6 of 3a: an `after` run keeps the generation of its commit to its end): the runs that
+/// wait in the backlog at the swap run the `after` hooks of the old generation, on its old thread, which lives until
+/// they end. Red before the ruling (the runs were named again by the table of the new generation): `after-two-a`,
+/// `after-two-b`. Mutation: an old thread ends with its last call although runs of its generation wait (`Place::drop`
+/// and `retire_and_add` do not read the holds) → no row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_after_run_that_waits_at_the_swap_runs_the_after_hooks_of_the_new_generation() {
+async fn after_runs_that_wait_at_the_swap_run_the_after_hooks_of_their_commit() {
     let server = Server::with_places(
         "jobs.define('hold', async () => { await __test.wait('held') })
-hooks.after('notes/notes', 'create', async () => { await db.create('notes/results', { name: 'after-one' }) })
+hooks.after('notes/notes', 'create', async () => { await db.create('notes/results', { name: 'after-one-a' }) })
+hooks.after('notes/notes', 'create', async () => { await db.create('notes/results', { name: 'after-one-b' }) })
 ",
         1,
     );
     server.enqueue("hold");
     seen(&server.pool, "wait:held");
     server.insert_note("n1");
-    server.pool.wait_for_counts(|counts| counts.after_queued == 1);
-    server.swap(
-        "hooks.after('notes/notes', 'create', async () => { await db.create('notes/results', { name: 'after-two-a' }) })
-jobs.define('hold', () => {})
-hooks.after('notes/notes', 'create', async () => { await db.create('notes/results', { name: 'after-two-b' }) })
+    server.pool.wait_for_counts(|counts| counts.after_queued == 2);
+    server.swap(AFTER_TWO, "b2");
+    server.pool.open_for_tests("held");
+    server.settled().await;
+    server.idle().await;
+    assert_eq!(server.texts("notes/results", "name"), ["after-one-a", "after-one-b"]);
+    server.pool.wait_for_counts(|counts| counts.old_shared == 0);
+}
+
+/// S8b: a change with two `after` hooks, the first held in its run at the swap and the second in the backlog: the two
+/// runs of the change run the old hooks, never one old and one new. Red before the ruling: `after-one-a`,
+/// `after-two-b`. Mutation: as S8 → only `after-one-a`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_after_runs_of_one_change_never_mix_two_generations() {
+    let server = Server::with_places(
+        "jobs.define('hold', () => {})
+hooks.after('notes/notes', 'create', async () => { await __test.wait('first'); await db.create('notes/results', { name: 'after-one-a' }) })
+hooks.after('notes/notes', 'create', async () => { await db.create('notes/results', { name: 'after-one-b' }) })
 ",
-        "b2",
+        1,
     );
+    server.insert_note("n1");
+    seen(&server.pool, "wait:first");
+    server.pool.wait_for_counts(|counts| counts.after_running == 1 && counts.after_queued == 1);
+    server.swap(AFTER_TWO, "b2");
+    server.pool.open_for_tests("first");
+    server.settled().await;
+    assert_eq!(server.texts("notes/results", "name"), ["after-one-a", "after-one-b"]);
+    server.pool.wait_for_counts(|counts| counts.old_shared == 0);
+}
+
+/// S8c: a write whose `before` hook runs on a write runtime of the old generation and that commits after the swap fires
+/// the `after` hooks of the old generation (the generation of the commit's session), and the old shared thread waits
+/// for that run. Mutation: the listener takes the current generation, not `Commit::generation` → `after-two-a`,
+/// `after-two-b`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_commit_of_an_old_session_after_the_swap_runs_the_old_after_hooks() {
+    let server = Server::with_places(
+        "jobs.define('make', async () => { await db.create('notes/notes', { title: 'job', owner: 'x' }) })
+hooks.before('notes/notes', 'create', async () => { await __test.wait('write') })
+hooks.after('notes/notes', 'create', async () => { await db.create('notes/results', { name: 'after-one' }) })
+",
+        2,
+    );
+    server.pool.gate_hooks_for_tests("write");
+    server.enqueue("make");
+    seen(&server.pool, "wait:write");
+    server.swap(AFTER_TWO, "b2");
+    server.pool.open_for_tests("write");
+    server.idle().await;
+    server.settled().await;
+    assert_eq!(server.texts("notes/results", "name"), ["after-one"]);
+    server.pool.wait_for_counts(|counts| counts.old_shared == 0 && counts.old_write == 0);
+}
+
+/// S8d: an old thread that ends before the runs of its generation that wait (a panic in a primitive): those runs are
+/// lost, as runs whose thread ended, and never run the new hooks; the pool settles, and a new commit runs the new
+/// hooks. Red before the ruling (the run went to a current thread with the new hooks): `after-two-a`, `after-two-b`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_waiting_after_runs_of_an_old_thread_that_ended_are_lost() {
+    let server = Server::with_places(
+        "jobs.define('boom', async () => { await __test.wait('boom'); __test.panic() })
+hooks.after('notes/notes', 'create', async () => { await db.create('notes/results', { name: 'after-one' }) })
+",
+        1,
+    );
+    server.enqueue("boom");
+    seen(&server.pool, "wait:boom");
+    server.insert_note("n1");
+    server.pool.wait_for_counts(|counts| counts.after_queued == 1);
+    server.swap(AFTER_TWO, "b2");
+    server.pool.open_for_tests("boom");
+    server.settled().await;
+    server.pool.wait_for_counts(|counts| counts.old_shared == 0);
+    assert_eq!(server.texts("notes/results", "name"), Vec::<String>::new());
+    // The twin: a commit after the swap runs the new hooks.
+    server.insert_note("n2");
     server.settled().await;
     assert_eq!(server.texts("notes/results", "name"), ["after-two-a", "after-two-b"]);
-    server.pool.open_for_tests("held");
-    server.idle().await;
-    server.pool.wait_for_counts(|counts| counts.old_shared == 0);
 }

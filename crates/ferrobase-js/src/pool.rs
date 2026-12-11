@@ -4,8 +4,8 @@
 //! runtime of its own, on a place of a thread (`shared.rs`). A watchdog abandons a thread that is stuck in a native loop
 //! (`watchdog.rs`).
 use std::num::NonZero;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use ferrobase_data::{
@@ -187,6 +187,11 @@ pub(crate) struct Generation {
     pub(crate) stacks: Option<Arc<StackMap>>,
     /// The checked table.
     pub(crate) registrations: Arc<Registrations>,
+    /// The holds on the generation: each write lease of it and each of its `after` runs that waits in the backlog. An
+    /// old shared thread of the generation ends only when it has no call and the generation has no hold: a commit of an
+    /// old lease, and a run that waits, run the `after` hooks of their generation on it (the ruling after review 6 of
+    /// 3a).
+    pub(crate) holds: AtomicUsize,
 }
 
 impl Generation {
@@ -221,6 +226,9 @@ pub(crate) struct Shared {
     /// The current generation: each new lease, place and `after` run takes it. Its lock is held while a swap installs
     /// a new generation (the last step of `Pool::swap_then`).
     current: Mutex<Arc<Generation>>,
+    /// Each generation that was loaded, as a weak reference: the listener of the commits finds the generation of a
+    /// commit here (`Commit::generation`). A swap drops the entries of generations that are gone.
+    generations: Mutex<Vec<Weak<Generation>>>,
     /// The limits of a write runtime.
     runtime: RuntimeSettings,
     /// The subscriber of the log of the pool's threads: the one of the thread that started the pool.
@@ -261,6 +269,45 @@ impl Shared {
     /// The current generation.
     pub(crate) fn current(&self) -> Arc<Generation> {
         self.current.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// The lock of the current generation: while it is held no swap installs a new one.
+    pub(crate) fn current_locked(&self) -> MutexGuard<'_, Arc<Generation>> {
+        self.current.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The generation with the number `number`, while something still holds it.
+    pub(crate) fn generation_of(&self, number: u64) -> Option<Arc<Generation>> {
+        let generations = self.generations.lock().unwrap_or_else(PoisonError::into_inner);
+        generations.iter().filter_map(Weak::upgrade).find(|generation| generation.number == number)
+    }
+
+    /// Adds `generation` to the generations that the listener can find, and drops the entries of those that are gone.
+    fn register(&self, generation: &Arc<Generation>) {
+        let mut generations = self.generations.lock().unwrap_or_else(PoisonError::into_inner);
+        generations.retain(|weak| weak.strong_count() > 0);
+        generations.push(Arc::downgrade(generation));
+    }
+
+    /// Counts one hold on `generation` (`Generation::holds`).
+    pub(crate) fn hold(generation: &Generation) {
+        generation.holds.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Ends one hold on `generation`. The last hold of an old generation ends each of its shared threads that has no
+    /// call (on a helper thread).
+    pub(crate) fn release(&self, generation: &Generation) {
+        if generation.holds.fetch_sub(1, Ordering::SeqCst) != 1 {
+            return;
+        }
+        // Read after the count: a swap that makes the generation old after this read sees the count at 0 itself.
+        if self.current().number == generation.number {
+            return;
+        }
+        for thread in self.threads.end_idle(generation.number) {
+            shared::drop_later(self, thread);
+        }
+        self.changes.bump();
     }
 
     /// Starts a new write thread of `generation` for a dead slot. Its table must be the table of the generation.
@@ -349,7 +396,8 @@ fn load(
     }
     let registrations = Arc::new(Registrations::check_mapped(table.clone(), schema, stacks.as_deref())?);
     let shared = threads.split_off(settings.write_runtimes);
-    Ok(Loaded { write: threads, shared, generation: Arc::new(Generation { number, bundle, table, stacks, registrations }) })
+    let generation = Arc::new(Generation { number, bundle, table, stacks, registrations, holds: AtomicUsize::new(0) });
+    Ok(Loaded { write: threads, shared, generation })
 }
 
 /// The server code of an app: its registration table and its runtimes.
@@ -415,6 +463,7 @@ impl Pool {
                 settings.after_calls,
                 shared_start(&settings),
             ),
+            generations: Mutex::new(vec![Arc::downgrade(&generation)]),
             current: Mutex::new(generation),
             runtime: settings.runtime,
             dispatch,
@@ -452,9 +501,14 @@ impl Pool {
         let (shared, depth) = (self.shared.clone(), self.guard_limits.depth);
         move |commit: Arc<Commit>| {
             tracing::dispatcher::with_default(&shared.dispatch, || {
-                // The table of the generation that is current at the commit; a run that starts on a later generation
-                // takes that generation's hooks (`Backlog::take`).
-                after::listen(&shared, &shared.current(), depth, &commit);
+                // The runs keep the generation of the commit to their end (the ruling after review 6 of 3a): the
+                // generation of the session of the write, which the writer holds until this listener returns; with no
+                // session, the current one. The lock of the current generation is held while the runs are queued, so a
+                // swap cannot end the shared threads of their generation before their holds count.
+                let current = shared.current_locked();
+                let generation = commit.generation.and_then(|number| shared.generation_of(number)).unwrap_or_else(|| current.clone());
+                after::listen(&shared, &generation, depth, &commit);
+                drop(current);
             });
         }
     }
@@ -487,6 +541,7 @@ impl Pool {
         for thread in write.iter().chain(&shared_threads) {
             thread.on_turn(shared.watch.clone());
         }
+        shared.register(&generation);
         let (old_write, old_shared) = {
             let mut current = shared.current.lock().unwrap_or_else(PoisonError::into_inner);
             let old_write = shared.queue.retire_and_add(write, &generation);
@@ -878,6 +933,7 @@ impl Pool {
                     Err(thread) => {
                         drop(thread);
                         shared.queue.give_back(slot, kind, false);
+                        shared.release(&generation);
                         return Err(Busy);
                     }
                 },
@@ -888,6 +944,7 @@ impl Pool {
                         "runtime_start_failed: the new thread of a write runtime did not start; the next lease tries again: {error}"
                     );
                     shared.queue.give_back(slot, kind, false);
+                    shared.release(&generation);
                     return Err(Busy);
                 }
             },
