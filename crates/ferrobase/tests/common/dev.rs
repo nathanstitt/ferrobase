@@ -240,6 +240,24 @@ impl SharedNative {
     }
 }
 
+/// Removes each directory of `parent` whose name is the id of a process that is not alive (a copy of an earlier test
+/// process; Review 16, item 6). A directory of a live process, and an entry whose name is no process id, stay.
+pub fn remove_stale_copies(parent: &Path) {
+    for entry in std::fs::read_dir(parent).unwrap().filter_map(Result::ok) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.parse::<u32>().is_err() {
+            continue;
+        }
+        // `kill -0` fails also for a live process of another user ("Operation not permitted"): only "No such process"
+        // is an ended process.
+        let check = std::process::Command::new("kill").args(["-0", &name]).output().unwrap();
+        let ended = !check.status.success() && String::from_utf8_lossy(&check.stderr).contains("No such process");
+        if ended && let Err(error) = std::fs::remove_dir_all(entry.path()) {
+            eprintln!("the stale copy {} was not removed: {error}", entry.path().display());
+        }
+    }
+}
+
 /// The shared iOS session of this test binary ([`SharedNative`]), started by the first test that asks for it. Its copy
 /// of the fixture is in `<temp>/ferrobase-shared-native/<process id>`; a directory there of a process that ended is
 /// removed at the start.
@@ -249,13 +267,7 @@ pub fn shared_ios() -> &'static SharedNative {
         // Not below the repository: the Tailwind scan of the app walks up to the root of its git work tree.
         let parent = std::env::temp_dir().join("ferrobase-shared-native");
         std::fs::create_dir_all(&parent).unwrap();
-        for entry in std::fs::read_dir(&parent).unwrap().filter_map(Result::ok) {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let alive = std::process::Command::new("kill").args(["-0", &name]).stderr(std::process::Stdio::null()).status();
-            if name.parse::<u32>().is_ok() && alive.is_ok_and(|status| !status.success()) {
-                let _ = std::fs::remove_dir_all(entry.path());
-            }
-        }
+        remove_stale_copies(&parent);
         let own = parent.join(std::process::id().to_string());
         let _ = std::fs::remove_dir_all(&own);
         std::fs::create_dir(&own).unwrap();

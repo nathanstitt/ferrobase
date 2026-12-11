@@ -439,6 +439,24 @@ async fn the_refused_paths_are_404_not_the_page() {
     }
 }
 
+/// Review 16, item 6: the copies of the shared session of a process that ended are removed; the copy of a live process
+/// and an entry that is no process id stay.
+#[test]
+fn the_copies_of_ended_processes_are_removed() {
+    let parent = tempfile::tempdir().unwrap();
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let ended = child.id().to_string();
+    child.wait().unwrap();
+    let own = std::process::id().to_string();
+    for name in [ended.as_str(), own.as_str(), "not-a-process"] {
+        std::fs::create_dir_all(parent.path().join(name).join("app")).unwrap();
+    }
+    dev::remove_stale_copies(parent.path());
+    assert!(!parent.path().join(&ended).exists(), "the copy of an ended process stays");
+    assert!(parent.path().join(&own).exists());
+    assert!(parent.path().join("not-a-process").exists());
+}
+
 /// S7: every event line, every frame of a web socket and of a native socket, each web file of the site, each error
 /// answer and the log lines have no secret; only the head line has it.
 #[tokio::test]
@@ -460,7 +478,8 @@ async fn the_secret_is_only_in_the_head_line() {
             }
         }
     }
-    let capture = Capture::start();
+    // Every level, `TRACE` included (Review 16, item 6).
+    let capture = Capture::start_all();
     let mut h = ios().await;
     let mut lines = vec![h.ready.line()];
     let (mut web, web_ready) = h.socket().await;
@@ -507,6 +526,8 @@ async fn the_secret_is_only_in_the_head_line() {
     web.close().await;
     assert!(lines.iter().any(|line| line.contains("\"event\":\"log\"")), "no log event");
     assert!(lines.iter().any(|line| line.contains("\"event\":\"bundle\"")), "no bundle event");
+    let log = capture.text();
+    assert!(log.contains(" DEBUG ") || log.contains(" TRACE "), "the capture has no line below INFO: {log:.300}");
     for (what, texts) in [
         ("an event", lines),
         ("a frame", frames.iter().map(Value::to_string).collect()),
