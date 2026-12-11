@@ -24,8 +24,9 @@ pub enum PublishFrom {
     Id(String),
 }
 
-/// The store of `data`, with its file `generation` reconciled with the index (review of Task 14): each command closes
-/// the window of a change that stopped between its two renames, also a command that only reads or that fails.
+/// The store of `data`, with its file `generation` reconciled with the index (review of Task 14): each command that
+/// changes the store closes the window of a change that stopped between its two renames, also when it fails. `ota
+/// status` reads only (final review, S3).
 fn open(data: &Path) -> Result<Store, OtaError> {
     let store = Store::open(data);
     store.reconcile_generation()?;
@@ -177,10 +178,11 @@ pub fn retire(data: &Path, channel: &Channel, platform: Platform, fingerprint: &
 }
 
 /// `ota status`: the index, as its JSON or as text: one line for each line of the index, and one indented line for each
-/// release, with `*` at the current one.
+/// release, with `*` at the current one. A read command writes and deletes nothing (final review, S3): it does not
+/// reconcile the file `generation`.
 #[must_use]
 pub fn status(data: &Path, json: bool) -> Outcome {
-    let (index, damaged) = match open(data).and_then(|store| store.status()) {
+    let (index, damaged) = match Store::open(data).status() {
         Ok(read) => read,
         Err(error) => return failed(json, &error),
     };

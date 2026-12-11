@@ -837,6 +837,9 @@ impl Store {
             bytecode_version: native.bytecode_version,
             copied,
         };
+        // Final review, S3: a store whose index was lost is not imported into (the release would sweep its updates),
+        // and a new store has its index before its first update.
+        self.ensure_index()?;
         let updates = self.updates_dir(true)?;
         let target = updates.join(&id);
         // A damaged copy of this id (a power loss, a hand edit): the bundle proves the content of the id, so the import
@@ -1036,14 +1039,16 @@ impl Store {
         self.read_index_unlocked(Strict::No)
     }
 
-    /// Takes the shared lock of the store, the lock of the readers; none when the store does not exist (nothing to
-    /// read, and a reader makes no store).
+    /// Takes the shared lock of the store, the lock of the readers; none when the store or its lock file does not exist
+    /// (a reader makes no file: final review, S3). Each change makes the lock file before its first write, so a store
+    /// with no lock file holds nothing that a change can sweep.
     fn lock_shared(&self) -> Result<Option<std::fs::File>, OtaError> {
-        if std::fs::symlink_metadata(&self.root).is_err() {
-            return Ok(None);
-        }
         let path = self.root.join("lock");
-        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(io("open", &path))?;
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io("open", &path)(error)),
+        };
         file.lock_shared().map_err(io("lock", &path))?;
         Ok(Some(file))
     }
@@ -1055,7 +1060,10 @@ impl Store {
         let invalid = |reason: String| OtaError::StoreInvalid { dir: path.clone(), reason };
         let text = match read_index_text(&path) {
             Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((Index::empty(), Vec::new())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.check_missing_index(&path)?;
+                return Ok((Index::empty(), Vec::new()));
+            }
             Err(error) if error.kind() == std::io::ErrorKind::InvalidData => return Err(invalid(error.to_string())),
             Err(error) => return Err(io("read", &path)(error)),
         };
@@ -1070,6 +1078,51 @@ impl Store {
             return Err(invalid(first.reason.clone()));
         }
         Ok((index, damaged))
+    }
+
+    /// Final review, S3: an absent `index.json` is the empty index only in a store that never had a change and holds no
+    /// update. When the file `generation` is above 0 (or does not read), or `updates/` has an entry, the index was lost
+    /// (a deleted file, a backup of part of the store): the store is damaged, so that no change sweeps its updates and
+    /// no read reports it as empty. Each change writes the index before the first update enters `updates/`
+    /// ([`Store::ensure_index`]).
+    fn check_missing_index(&self, path: &Path) -> Result<(), OtaError> {
+        let invalid = |reason: String| OtaError::StoreInvalid { dir: path.to_path_buf(), reason };
+        match self.generation() {
+            Ok(generation) if generation.number > 0 => {
+                return Err(invalid(format!(
+                    "is missing, but the file generation says that the store had {} changes: put index.json back from a backup",
+                    generation.number
+                )));
+            }
+            Ok(_) => {}
+            Err(OtaError::StoreInvalid { reason, .. }) => {
+                return Err(invalid(format!("is missing, and the file generation does not read: it {reason}")));
+            }
+            Err(other) => return Err(other),
+        }
+        let updates = self.root.join("updates");
+        match std::fs::read_dir(&updates) {
+            Ok(mut entries) => match entries.next() {
+                Some(_) => Err(invalid("is missing, but updates/ holds updates: put index.json back from a backup".into())),
+                None => Ok(()),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(io("read", &updates)(error)),
+        }
+    }
+
+    /// Writes the empty index when `index.json` is absent (a store with no change and no update), for a caller that
+    /// holds the lock and puts the first update into `updates/` next (final review, S3).
+    fn ensure_index(&self) -> Result<(), OtaError> {
+        let path = self.root.join(INDEX);
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let (index, _) = self.read_index_unlocked(Strict::No)?;
+                self.write_index(&index)
+            }
+            Err(error) => Err(io("read", &path)(error)),
+        }
     }
 
     /// Each release of the index that does not name an update of the store whose `native.json` has the platform and
@@ -1897,14 +1950,17 @@ mod tests {
         take_synced();
         store.import(&dir, PlainJs::Refuse).unwrap();
         let synced = take_synced();
+        // A file of the copy: below a `tmp-` directory of the store (the first import writes the empty index first,
+        // final review S3).
+        let is_copy = |path: &PathBuf| path.strip_prefix(store.root()).is_ok_and(|below| below.to_string_lossy().starts_with("tmp-"));
         let root = synced.iter().position(|path| path == store.root()).expect("the store directory is synced");
-        let first_copy = synced.iter().position(|path| path.starts_with(store.root()) && path != store.root()).unwrap();
+        let first_copy = synced.iter().position(is_copy).unwrap();
         assert!(root < first_copy, "{synced:?}");
         // The next import makes no directory of the store: no sync of it before the copy.
         let (dir, _) = bundle(work.path(), "second");
         store.import(&dir, PlainJs::Refuse).unwrap();
         let synced = take_synced();
-        let first_copy = synced.iter().position(|path| path.starts_with(store.root()) && path != store.root()).unwrap();
+        let first_copy = synced.iter().position(is_copy).unwrap();
         assert!(!synced[..first_copy].iter().any(|path| path == store.root()), "{synced:?}");
     }
 

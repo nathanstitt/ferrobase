@@ -189,8 +189,9 @@ fn each_error_has_its_code_and_exit_1() {
     fails(&["rollback", "--platform", "android"], "ota_store_invalid");
 }
 
-/// Review of Task 14 (the reconcile): each `ota` command writes the file `generation` again when the index's own
-/// generation is newer (a change that stopped between its two renames), also a command that only reads or that fails.
+/// Review of Task 14 (the reconcile): each `ota` command that changes the store writes the file `generation` again when
+/// the index's own generation is newer (a change that stopped between its two renames), also when it fails. `ota
+/// status` reads only and writes nothing (final review, S3).
 #[test]
 fn each_command_reconciles_a_stale_generation_file() {
     let work = tempfile::tempdir().unwrap();
@@ -203,8 +204,7 @@ fn each_command_reconciles_a_stale_generation_file() {
     let stale = |file: &Path| std::fs::write(file, format!("{} {}\n", index.generation - 1, index.nonce)).unwrap();
     stale(&file);
     status(&data);
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), good, "status");
-    stale(&file);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{} {}\n", index.generation - 1, index.nonce), "status");
     let output = ota(&["rollback", "--data", text(&data), "--platform", "android", "--json"]);
     assert_eq!(output.status.code(), Some(1), "a rollback with no earlier release fails: {}", stderr(&output));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), good, "a failed rollback");
@@ -452,4 +452,93 @@ fn register_replace_with_all_warns() {
         assert_eq!(warned.len(), 1, "{err}");
         assert!(warned[0].contains("WARN") && warned[0].contains(OTHER_FINGERPRINT), "{warned:?}");
     }
+}
+
+/// Each file and directory below `dir` (a link is not followed), with the bytes of each file: a snapshot that shows
+/// any write or deletion.
+fn tree(dir: &Path) -> Vec<(String, Option<Vec<u8>>)> {
+    fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, Option<Vec<u8>>)>) {
+        let Ok(read) = std::fs::read_dir(dir) else { return };
+        for entry in read {
+            let path = entry.unwrap().path();
+            let name = path.strip_prefix(base).unwrap().display().to_string();
+            if std::fs::symlink_metadata(&path).unwrap().is_dir() {
+                out.push((name, None));
+                walk(&path, base, out);
+            } else {
+                out.push((name, Some(std::fs::read(&path).unwrap())));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+/// Final review, S3: a store that had a change (its file `generation` is above 0) and has no `index.json` is a damaged
+/// store, not an empty one. `ota status` says so and writes and deletes nothing; `ota publish` refuses and sweeps
+/// nothing.
+#[test]
+fn a_missing_index_of_a_store_that_had_a_change_is_ota_store_invalid() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    let a = publish(&data, &bundle(work.path(), "a", "android", Some(FINGERPRINT)), &[]);
+    let a_id = a["updateId"].as_str().unwrap().to_string();
+    std::fs::remove_file(data.join("ota/index.json")).unwrap();
+    let before = tree(&data.join("ota"));
+    let output = ota(&["status", "--data", text(&data), "--json"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    assert_eq!(json(&output)["error"]["code"], "ota_store_invalid");
+    assert!(stderr(&output).contains("index.json"), "{}", stderr(&output));
+    let output = ota(&["status", "--data", text(&data)]);
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    assert!(tree(&data.join("ota")) == before, "a read command writes and deletes nothing");
+    let dir = bundle(work.path(), "b", "android", Some(FINGERPRINT));
+    let output = ota(&["publish", "--data", text(&data), "--bundle", text(&dir), "--allow-plain-js", "--json"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    assert_eq!(json(&output)["error"]["code"], "ota_store_invalid");
+    let output = ota(&["publish", "--data", text(&data), "--id", &a_id, "--json"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    assert_eq!(json(&output)["error"]["code"], "ota_store_invalid");
+    assert!(tree(&data.join("ota")) == before, "a publish on a damaged store sweeps nothing");
+}
+
+/// Final review, S3: a store whose `updates/` holds an update and that has no `index.json` is damaged too (the index
+/// is written before the first update enters `updates/`).
+#[test]
+fn a_missing_index_of_a_store_that_holds_updates_is_ota_store_invalid() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    publish(&data, &bundle(work.path(), "a", "android", Some(FINGERPRINT)), &[]);
+    std::fs::remove_file(data.join("ota/index.json")).unwrap();
+    std::fs::remove_file(data.join("ota/generation")).unwrap();
+    let before = tree(&data.join("ota"));
+    let output = ota(&["status", "--data", text(&data), "--json"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    assert_eq!(json(&output)["error"]["code"], "ota_store_invalid");
+    let dir = bundle(work.path(), "b", "android", Some(FINGERPRINT));
+    let output = ota(&["publish", "--data", text(&data), "--bundle", text(&dir), "--allow-plain-js", "--json"]);
+    assert_eq!(json(&output)["error"]["code"], "ota_store_invalid");
+    assert!(tree(&data.join("ota")) == before, "a publish on a damaged store writes nothing");
+    // A new store (no change, no update) is the empty store, and `ota status` makes no store.
+    let fresh = work.path().join("fresh");
+    let output = ota(&["status", "--data", text(&fresh)]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(stdout(&output), "no releases\n");
+    assert!(!fresh.exists());
+}
+
+/// Final review, S3: `ota status` writes nothing, also when the file `generation` is not the pair of the index (a
+/// read command does not reconcile it).
+#[test]
+fn status_does_not_reconcile_the_generation() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    publish(&data, &bundle(work.path(), "a", "android", Some(FINGERPRINT)), &[]);
+    std::fs::write(data.join("ota/generation"), "7 0123456789abcdef\n").unwrap();
+    let before = tree(&data.join("ota"));
+    let output = ota(&["status", "--data", text(&data)]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(tree(&data.join("ota")) == before, "ota status reconciled the generation");
 }
