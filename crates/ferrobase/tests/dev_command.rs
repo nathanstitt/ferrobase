@@ -162,6 +162,62 @@ fn a_broken_app_at_start_gives_ready_with_failed_and_the_shell_page() {
     assert_eq!(errors.len(), 1, "{}", stderr.join("\n"));
 }
 
+/// The last line of stdout of `ferrobase build --json` of `app`, as JSON.
+fn production_build(app: &Path) -> Value {
+    let out = tempfile::tempdir().unwrap();
+    let output = finished(ferrobase(&["build", "--app", app.to_str().unwrap(), "--out", out.path().to_str().unwrap(), "--json"]));
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let line = stdout.lines().last().unwrap_or_else(|| panic!("no stdout: {output:?}"));
+    serde_json::from_str(line).unwrap_or_else(|_| panic!("not a JSON line: {output:?}"))
+}
+
+/// Ruling (Task 26): a route conflict at the start of `ferrobase dev` is refused with `route_conflict`, as production
+/// refuses it: `ready` with `failed`, then `failed` with the code, the file and the message of `ferrobase build`.
+#[test]
+fn a_route_conflict_at_start_is_the_error_of_production() {
+    let (_dir, app, data) = dev_copy();
+    std::fs::write(app.join("app/notes.tsx"), "export default function A() { return null }\n").unwrap();
+    std::fs::create_dir(app.join("app/notes")).unwrap();
+    std::fs::write(app.join("app/notes/index.tsx"), "export default function B() { return null }\n").unwrap();
+    let production = production_build(&app)["error"].clone();
+    assert_eq!(production["code"], "route_conflict", "{production}");
+    let mut server = start_dev(&app, &data, &[]);
+    assert_eq!(server.ready["state"], "failed", "{}", server.ready);
+    let failed = server.next_event();
+    assert_eq!(failed["event"], "failed", "{failed}");
+    let error = &failed["errors"][0];
+    assert_eq!((&error["code"], &error["file"], &error["message"]), (&production["code"], &production["file"], &production["message"]));
+}
+
+/// `app/index.tsx` and `app/(home)/index.tsx` are both the URL `/`. Production builds them with the warning
+/// `route_warning` (One accepts both, and a URL opens one of them), and dev mode does the same: `ready` with `ok`, and
+/// the warning in the log (spec 14: a warning is in the `built` event and in the log), at start and after a batch.
+#[test]
+fn two_pages_of_one_url_at_start_are_the_warning_of_production() {
+    let (_dir, app, data) = dev_copy();
+    std::fs::create_dir(app.join("app/(home)")).unwrap();
+    std::fs::write(app.join("app/(home)/index.tsx"), "export default function Home() {\n    return null\n}\n").unwrap();
+    let production = production_build(&app);
+    assert!(production["error"].is_null(), "{production}");
+    let warning = &production["warnings"][0];
+    assert_eq!(warning["code"], "route_warning", "{production}");
+    let message = warning["message"].as_str().unwrap().to_string();
+    let mut server = start_dev(&app, &data, &[]);
+    assert_eq!(server.ready["state"], "ok", "{}", server.ready);
+    server.wait_stderr(|line| line.contains("route_warning") && line.contains(&message));
+    // A batch with a third page of `/`: its warning is in the `built` event and in the log.
+    std::fs::create_dir(app.join("app/(more)")).unwrap();
+    std::fs::write(app.join("app/(more)/index.tsx"), "export default function More() {\n    return null\n}\n").unwrap();
+    let built = server.next_event();
+    assert_eq!(built["event"], "built", "{built}");
+    let third = built["warnings"]
+        .as_array()
+        .and_then(|warnings| warnings.iter().find_map(|warning| warning["message"].as_str().filter(|text| text.contains("app/(more)/index.tsx"))))
+        .unwrap_or_else(|| panic!("no warning of app/(more)/index.tsx: {built}"))
+        .to_string();
+    server.wait_stderr(|line| line.contains("route_warning") && line.contains(&third));
+}
+
 #[test]
 fn another_host_another_origin_and_a_cross_site_request_get_403() {
     let (_dir, app, data) = dev_copy();

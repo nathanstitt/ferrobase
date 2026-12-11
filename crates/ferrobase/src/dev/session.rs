@@ -393,6 +393,13 @@ fn start_panic_text(error: tokio::task::JoinError) -> String {
     format!("the start of the backend panicked: {text}")
 }
 
+/// One `warning:` line on stderr for each warning of a build (spec 14: a warning is in the log), with its code.
+fn log_warnings(warnings: &[Diagnostic]) {
+    for warning in warnings {
+        tracing::warn!(code = %printable(&warning.code), "warning: {}", printable(&warning.to_string()));
+    }
+}
+
 /// The layout of `app` for the classes: its linked packages, and the files of the last loads.
 fn layout_of(app: &Path) -> anyhow::Result<Layout> {
     let mut layout = Layout { app: app.to_path_buf(), ..Layout::default() };
@@ -742,7 +749,11 @@ impl DevSession {
 
     /// The first engine, its build, `public/` and the stylesheet.
     async fn first_build(&mut self) -> Result<(), Vec<Diagnostic>> {
-        let output = self.new_engine().await?.build?;
+        let task = self.new_engine().await?;
+        // The first build has no `built` event: the log is the only place of its warnings (as `ferrobase build` prints
+        // them).
+        log_warnings(&task.warnings);
+        let output = task.build?;
         self.css_files.clone_from(&output.css_files);
         self.output = Some(output);
         self.read_public()?;
@@ -1293,6 +1304,7 @@ impl DevSession {
         self.drop_away_pages(task, bumped).await;
         let mut warnings = task.map(|task| task.warnings.clone()).unwrap_or_default();
         warnings.extend(self.sheet.iter().filter(|_| css_changed).flat_map(|sheet| sheet.warnings.clone()));
+        log_warnings(&warnings);
         let report = task.map_or_else(ReactCompilerReport::default, |task| task.react_compiler.clone());
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.emit(Event::Built {
