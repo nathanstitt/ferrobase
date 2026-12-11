@@ -237,6 +237,11 @@
             const reload = waitingReload;
             waitingReload = null;
             removeOverlay();
+            // The frame goes with the page: an update or a reload is answered first, so the server hears its result.
+            if (frame.t === 'update' || frame.t === 'reload') {
+                shell.send({ t: 'applied', build: frame.build, result: 'reload' });
+                shell.build = frame.build;
+            }
             reload();
             return;
         }

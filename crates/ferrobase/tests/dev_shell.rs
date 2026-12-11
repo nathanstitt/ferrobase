@@ -253,6 +253,32 @@ fn a_reload_waits_while_a_build_error_covers_the_page() {
     assert_eq!(plain.reloads(), 1);
 }
 
+/// Re-review item 4: the frame that starts a waiting reload is answered as each other frame: an `update` or a `reload`
+/// sends `applied` with `reload` for its build before the page goes. A `ready` or a `clear` has no answer.
+#[test]
+fn the_frame_that_starts_a_waiting_reload_sends_applied_with_reload_first() {
+    let error = json!({"t": "error", "kind": "build", "errors": [{"code": "syntax_error", "message": "x"}]});
+    let js = json!({"url": "/__ferrobase/dev/payload/1/p.js", "seq": 1, "changedIds": ["a.js"]});
+    let waited = json!({"t": "applied", "build": 2, "result": "reload"});
+    let answer = json!({"t": "applied", "build": 3, "result": "reload"});
+    let cases = [
+        (json!({"t": "update", "build": 3, "js": js}), json!([waited, answer])),
+        (json!({"t": "reload", "build": 3, "reason": "another change"}), json!([waited, answer])),
+        (json!({"t": "ready", "build": 2}), json!([waited])),
+        (json!({"t": "clear", "kind": "build"}), json!([waited])),
+    ];
+    for (frame, sent) in cases {
+        let page = Page::load("s-1", 1, &json!({}));
+        page.run("location.reload = function () { this.reloads += 1; globalThis.sentAtReload = sockets[0].sent.slice(1); };");
+        page.frame(0, &json!({"t": "ready", "build": 1}));
+        page.frame(0, &error);
+        page.frame(0, &json!({"t": "reload", "build": 2, "reason": "a change"}));
+        page.frame(0, &frame);
+        assert_eq!(page.reloads(), 1, "{frame}");
+        assert_eq!(page.json("sentAtReload"), sent, "{frame}");
+    }
+}
+
 /// Final review, item 1: the server drops the state of a page whose socket closed with 1001, as the browser closes it
 /// when it puts the page into the back-forward cache. A page restored from that cache loads again; a first show does not.
 #[test]
