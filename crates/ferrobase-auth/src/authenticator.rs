@@ -1,0 +1,146 @@
+//! The authenticator of the sync hub (1c spec section 9; plan Task 13): who a `hello` token is, and a new access token
+//! for the `token` frame. The hub calls both on a blocking thread.
+use std::sync::Arc;
+
+use ferrobase_data::{User, UserId, WriteError};
+use ferrobase_sync::auth::{AuthRefusal, Authenticator, Binding, Identity, SessionKind};
+use rusqlite::OptionalExtension as _;
+
+use crate::{service::Auth, token::verify_access};
+
+/// The [`Authenticator`] of the auth service.
+pub struct AuthAuthenticator(Arc<Auth>);
+
+impl std::fmt::Debug for AuthAuthenticator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("AuthAuthenticator").finish_non_exhaustive()
+    }
+}
+
+impl AuthAuthenticator {
+    /// The authenticator of `auth`.
+    #[must_use]
+    pub fn new(auth: Arc<Auth>) -> AuthAuthenticator {
+        AuthAuthenticator(auth)
+    }
+}
+
+/// What `hello` reads of a session and its user, in one query (spec 9.2).
+struct SessionRow {
+    user: String,
+    kind: String,
+    mfa: bool,
+    ended: bool,
+    expires_at: i64,
+    /// The role and `disabled` of the user; `None` when the user is gone.
+    account: Option<(String, bool)>,
+}
+
+/// The session `id` and its user, with one read.
+fn read_session(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<SessionRow>> {
+    conn.query_row(
+        "SELECT s.user, s.kind, s.mfa_at IS NOT NULL, s.ended_at IS NOT NULL, s.expires_at, u.role, u.disabled \
+         FROM _sessions s LEFT JOIN users u ON u.id = s.user WHERE s.id = ?1",
+        [id],
+        |row| {
+            let role: Option<String> = row.get(5)?;
+            let disabled: Option<bool> = row.get(6)?;
+            Ok(SessionRow {
+                user: row.get(0)?,
+                kind: row.get(1)?,
+                mfa: row.get(2)?,
+                ended: row.get(3)?,
+                expires_at: row.get(4)?,
+                account: role.map(|role| (role, disabled.unwrap_or(true))),
+            })
+        },
+    )
+    .optional()
+}
+
+/// The role of the user of a live session row, or the refusal: the session ended, the user is gone or disabled.
+fn check(row: &SessionRow) -> Result<String, AuthRefusal> {
+    if row.ended {
+        return Err(AuthRefusal::SessionEnded);
+    }
+    match &row.account {
+        // A token of a user that no longer exists names no user (spec 9.3).
+        None => Err(AuthRefusal::InvalidToken),
+        Some((_, true)) => Err(AuthRefusal::UserDisabled),
+        Some((role, false)) => Ok(role.clone()),
+    }
+}
+
+impl Authenticator for AuthAuthenticator {
+    /// Spec 9.2: the access token is verified (spec 7.1; one load of the signing keys for a `kid` that the server does
+    /// not hold), its session must not be in the ended-session set, and then one read gives the session row and the
+    /// user row. The role is the one of now. The use counts for `last_used_at` (plan Correction 18).
+    fn authenticate(&self, token: &str) -> Result<Identity, AuthRefusal> {
+        let auth = &self.0;
+        let now = auth.timer.now_ms();
+        let verify = || verify_access(&auth.keys, token, &auth.issuer, &auth.audience, auth.longest_life_s(), now);
+        let claims = match verify() {
+            Err(AuthRefusal::InvalidToken) => match auth.kid_to_load(token, now) {
+                Some(kid) if auth.load_kid(&kid) => verify(),
+                _ => Err(AuthRefusal::InvalidToken),
+            },
+            other => other,
+        }?;
+        if auth.is_ended(&claims.sid) {
+            return Err(AuthRefusal::SessionEnded);
+        }
+        let sid = claims.sid.clone();
+        let row = auth
+            .db
+            .auth_read(move |conn| read_session(conn, &sid))
+            .map_err(|error| AuthRefusal::Storage(format!("the session cannot be read: {error}")))?;
+        let Some(row) = row else { return Err(AuthRefusal::InvalidToken) };
+        if row.user != claims.sub || row.kind != claims.knd {
+            return Err(AuthRefusal::InvalidToken);
+        }
+        let role = check(&row)?;
+        auth.note_use(&claims.sid, now);
+        let kind = if row.kind == SessionKind::Impersonation.as_str() { SessionKind::Impersonation } else { SessionKind::User };
+        // An impersonation session has no refresh: its socket ends with the session (Task 15 closes it then).
+        let expires_at = (kind == SessionKind::Impersonation).then_some(row.expires_at);
+        Ok(Identity {
+            user: User { id: UserId::from(claims.sub), role },
+            kind,
+            mfa: row.mfa,
+            scopes: None,
+            binding: Binding::Session(claims.sid),
+            expires_at,
+        })
+    }
+
+    /// The `token` frame (spec 9.2, D11): a new access token for a live session of kind `user`. It is signed on the
+    /// writer, in the transaction that raises `tokens_until` (spec 9.4), so an end of the session that commits first
+    /// refuses it, and one that commits after it sees the new `exp`. No refresh token rotates.
+    fn access_token(&self, binding: &Binding) -> Result<(String, i64), AuthRefusal> {
+        let Binding::Session(sid) = binding else { return Err(AuthRefusal::InvalidToken) };
+        let auth = self.0.clone();
+        if auth.is_ended(sid) {
+            return Err(AuthRefusal::SessionEnded);
+        }
+        let now = auth.timer.now_ms();
+        let (service, id) = (auth.clone(), sid.clone());
+        let (_, outcome) = auth
+            .db
+            .system_write(Vec::new(), move |tx| -> Result<Result<(String, i64), AuthRefusal>, WriteError> {
+                let Some(row) = read_session(tx, &id)? else { return Ok(Err(AuthRefusal::InvalidToken)) };
+                if let Err(refusal) = check(&row) {
+                    return Ok(Err(refusal));
+                }
+                if row.kind != SessionKind::User.as_str() {
+                    return Ok(Err(AuthRefusal::InvalidToken));
+                }
+                let (token, expires_at) = service.access_token_of(&row.user, &id, SessionKind::User, now);
+                tx.execute("UPDATE _sessions SET tokens_until = max(tokens_until, ?1) WHERE id = ?2", rusqlite::params![expires_at, id])?;
+                Ok(Ok((token, expires_at)))
+            })
+            .map_err(|error| AuthRefusal::Storage(format!("the session cannot be read or written: {error}")))?;
+        let issued = outcome?;
+        auth.note_use(sid, now);
+        Ok(issued)
+    }
+}

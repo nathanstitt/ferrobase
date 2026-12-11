@@ -250,6 +250,24 @@ fn cli_token_beside_server() {
     assert_eq!(status, 200);
 }
 
+/// Plan Task 13: `serve` checks a `hello` token with its auth service. The access token of `auth token` opens a
+/// socket with the user and the role in `ready`; a token that does not verify is `invalid_token` and closes with 4002.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_server_takes_a_token_in_hello() {
+    let data = tempfile::tempdir().expect("data");
+    let server = start_app(Path::new(EXAMPLE), data.path());
+    let created = create(data.path(), "alice@example.test", "member");
+    let id = created["user"]["id"].as_str().expect("id").to_string();
+    let token = ok(&auth(data.path(), &["token", "--user", "alice@example.test", "--json"], ""));
+    let access = token["accessToken"].as_str().expect("accessToken");
+    let (_client, ready) = ferrobase_sync::test_support::Client::connect_with_token(server.port(), access).await;
+    assert_eq!(ready["user"], json!({"id": id, "role": "member"}), "{ready}");
+    assert_eq!(ready["auth"], json!({"kind": "user", "mfa": false, "scopes": null}), "{ready}");
+    let (mut client, refused) = ferrobase_sync::test_support::Client::hello_with_token(server.port(), "not-a-token").await;
+    assert_eq!(refused["code"], "invalid_token", "{refused}");
+    assert_eq!(client.close_code().await, Some(4002));
+}
+
 /// Spec 26.3 `cli_json_errors`: an error is exit code 1, with `--json` the JSON of the socket on stdout, and without it
 /// a line on stderr.
 #[test]

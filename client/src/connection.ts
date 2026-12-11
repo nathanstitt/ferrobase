@@ -2247,6 +2247,9 @@ export function connect(options: ConnectOptions): Connection {
             case 'pong':
                 // Any frame starts the keepalive time again; a pong has nothing else to say.
                 break
+            case 'token':
+                // The answer to a `token` frame; this connection sends none until its token source (1c Task 16).
+                break
             case 'error':
                 handleError(message)
                 break

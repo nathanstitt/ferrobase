@@ -165,6 +165,10 @@ pub struct HubConfig {
     /// How long the database keeps a write key. The hub only reports it in `ready.limits`: the database
     /// (`ferrobase_data::Options::write_key_retention`) does the trim, so give both the same value.
     pub write_key_retention: Duration,
+    /// True: a `hello` may give `userId` in place of a token, and the hub trusts it (the dev mode, plan decision P8).
+    /// False: such a `hello` is `invalid_message`. The default is true until the tests move to tokens (1c Tasks 14,
+    /// 17 and 18); `serve` runs only with `--insecure-dev-auth` until 1c Task 19 removes the dev mode.
+    pub dev_auth: bool,
 }
 
 impl Default for HubConfig {
@@ -173,6 +177,7 @@ impl Default for HubConfig {
             limits: Limits::default(),
             allowed_origins: Vec::new(),
             write_key_retention: ferrobase_data::DEFAULT_WRITE_KEY_RETENTION,
+            dev_auth: true,
         }
     }
 }

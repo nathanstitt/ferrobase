@@ -17,7 +17,7 @@ use ferrobase_sync::{
     auth::NoSockets,
     limits::{AllowedOrigin, HubConfig},
     server::Hub,
-    test_support::{CORE_SCHEMA, TestClock},
+    test_support::{CORE_SCHEMA, Client, TEST_SCHEMA_VERSION, TestClock},
 };
 use rusqlite::OptionalExtension as _;
 use serde_json::{Value, json};
@@ -303,11 +303,15 @@ impl TestAuth {
                 return Err((error.message, dir));
             }
         };
-        let state = HttpState::new(auth.clone(), hub);
+        // The sync endpoint `/ws` beside the routes, as `serve` has it (plan Task 13): the hub has the database and the
+        // authenticator of the auth service.
+        hub.attach(database.clone(), TEST_SCHEMA_VERSION.to_string());
+        hub.attach_authenticator(Arc::new(crate::authenticator::AuthAuthenticator::new(auth.clone())));
+        let state = HttpState::new(auth.clone(), hub.clone());
         let extra = if with_test_routes { test_routes() } else { axum::Router::new() };
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("a port");
         let address = listener.local_addr().expect("the address");
-        let service = api_with(state, extra).into_make_service_with_connect_info::<SocketAddr>();
+        let service = api_with(state, extra).merge(ferrobase_sync::server::router(hub)).into_make_service_with_connect_info::<SocketAddr>();
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, service)
@@ -510,6 +514,18 @@ impl TestAuth {
             })
             .expect("the credentials")
             .flatten()
+    }
+
+    /// The port of the server: the routes and the sync endpoint `/ws`.
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        self.address.port()
+    }
+
+    /// A sync test client (plan Task 13): it opens `/ws`, sends `hello` with `token`, and gives the client and the first
+    /// answer (`ready`, or a refusal).
+    pub async fn socket(&self, token: &str) -> (Client, Value) {
+        Client::hello_with_token(self.port(), token).await
     }
 
     /// A client of this server with no header of its own.

@@ -8,6 +8,7 @@ compile_error!(
 );
 
 pub mod account;
+pub mod authenticator;
 pub mod control;
 pub mod envfile;
 pub mod error;
@@ -33,5 +34,6 @@ pub mod throttle;
 pub mod token;
 pub mod trim;
 
+pub use authenticator::AuthAuthenticator;
 pub use error::{AuthError, AuthResult};
 pub use service::{Actor, Auth, AuthParts, Caller, ConfigView, Request, SessionAnswer, SignedIn};

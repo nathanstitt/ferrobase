@@ -115,19 +115,47 @@ describe('parseServerMessage', () => {
         ratePerSecond: 50,
         rateBurst: 200,
     }
-    const fullReady = { t: 'ready', protocol: 1, seq: 57, schemaVersion: 'a'.repeat(32), session: 'b'.repeat(32), resumed: true, time: READY_TIME, limits }
+    const user = { id: testId('alice'), role: 'member' }
+    const auth = { kind: 'user', mfa: false, scopes: null }
+    const fullReady = { t: 'ready', protocol: 1, seq: 57, schemaVersion: 'a'.repeat(32), session: 'b'.repeat(32), resumed: true, time: READY_TIME, user, auth, limits }
 
     it('reads a ready with every field', () => {
         expect(parseServerMessage(JSON.stringify(fullReady))).toEqual(fullReady)
+        const token = { ...fullReady, auth: { kind: 'api_token', mfa: false, scopes: ['read', 'write'] } }
+        expect(parseServerMessage(JSON.stringify(token))).toEqual(token)
     })
 
     it('refuses a ready that lacks a field or has a field of the wrong type', () => {
-        for (const key of ['protocol', 'seq', 'schemaVersion', 'session', 'resumed', 'time', 'limits']) {
+        for (const key of ['protocol', 'seq', 'schemaVersion', 'session', 'resumed', 'time', 'user', 'auth', 'limits']) {
             const { [key]: _removed, ...without } = fullReady as Record<string, unknown>
             expect(parseServerMessage(JSON.stringify(without)), key).toBeNull()
         }
         expect(parseServerMessage(JSON.stringify({ ...fullReady, resumed: 'yes' }))).toBeNull()
         expect(parseServerMessage(JSON.stringify({ ...fullReady, session: 1 }))).toBeNull()
+        // 1c spec section 9.2: `user` is {id, role}; `auth` is {kind, mfa, scopes} with a known kind.
+        for (const wrong of [
+            { user: { id: 1, role: 'member' } },
+            { user: { id: testId('alice') } },
+            { auth: { ...auth, kind: 'root' } },
+            { auth: { ...auth, mfa: 'no' } },
+            { auth: { kind: 'user', mfa: false } },
+            { auth: { ...auth, scopes: ['read', 3] } },
+        ]) {
+            expect(parseServerMessage(JSON.stringify({ ...fullReady, ...wrong })), JSON.stringify(wrong)).toBeNull()
+        }
+    })
+
+    it('reads a token frame (1c spec section 9.2), and refuses one that lacks a field', () => {
+        const frame = { t: 'token', id: 't1', token: 'eyJ.a.b', expiresAt: 1_765_400_000_000 }
+        expect(parseServerMessage(JSON.stringify(frame))).toEqual(frame)
+        for (const key of ['id', 'token', 'expiresAt'] as const) {
+            const { [key]: _left, ...without } = frame
+            expect(parseServerMessage(JSON.stringify(without)), key).toBeNull()
+        }
+        const request: ClientMessage = { t: 'token', id: 't1' }
+        const hello: ClientMessage = { t: 'hello', protocol: PROTOCOL_VERSION, token: 'eyJ.a.b' }
+        const codes: ServerErrorCode[] = ['invalid_token', 'token_expired', 'session_ended', 'user_disabled', 'not_allowed', 'insufficient_scope']
+        expect([request.t, hello.t, codes.length]).toEqual(['token', 'hello', 6])
     })
 
     it('reads the optional key limits of a ready (keyValues, keySetBytes, connectionKeyValues), and takes a ready with unknown fields', () => {

@@ -590,7 +590,14 @@ pub async fn serve(
         aggregate_interval: sync.aggregate_interval,
         ..Limits::default()
     };
-    let hub = Hub::with_config(HubConfig { limits, allowed_origins: sync.allowed_origins, write_key_retention: retention.write_keys });
+    // `main` starts `serve` only with `--insecure-dev-auth` until 1c Task 19, so a `hello` may still give `userId`
+    // (plan decision P8); a token works beside it.
+    let hub = Hub::with_config(HubConfig {
+        limits,
+        allowed_origins: sync.allowed_origins,
+        write_key_retention: retention.write_keys,
+        dev_auth: true,
+    });
     let (hooks, load_failure) = hooks::factory(bundle, HOOK_TIME_LIMIT);
     let options = Options {
         hooks,
@@ -666,6 +673,8 @@ pub async fn serve(
         sockets: Arc::new(NoSockets),
     })
     .map_err(|error| anyhow::anyhow!(error.message))?;
+    // Before the listener opens: a `hello` token is checked by the auth service (1c spec section 9).
+    hub.attach_authenticator(Arc::new(ferrobase_auth::AuthAuthenticator::new(auth.clone())));
     // The control socket (spec 26.2), under the lock and before the HTTP listener: the CLI changes users and settings
     // through it while the server runs.
     let control = start_control(auth.clone(), data).await?;

@@ -423,18 +423,24 @@ impl Auth {
     /// 10, item 8), by the clock. A clock that went back starts the waits again. Returns true when the keys now hold
     /// the `kid`.
     async fn reload_for_kid(&self, token: &str, now: i64) -> bool {
-        let Some(kid) = kid_of(token) else { return false };
-        if self.keys.public_key(&kid).is_some() || !self.kid_reload.lock().unwrap_or_else(PoisonError::into_inner).admit(&kid, now) {
-            return false;
-        }
-        let loaded = self
-            .blocking(move |auth| {
-                auth.reload_keys()?;
-                Ok(auth.keys.public_key(&kid).is_some())
-            })
-            .await;
-        match loaded {
-            Ok(found) => found,
+        let Some(kid) = self.kid_to_load(token, now) else { return false };
+        let loaded = self.blocking(move |auth| Ok(auth.load_kid(&kid))).await;
+        loaded.unwrap_or(false)
+    }
+
+    /// The `kid` of `token` when this server does not hold it and the limits of [`Auth::reload_for_kid`] let a load of
+    /// the keys run now.
+    pub(crate) fn kid_to_load(&self, token: &str, now: i64) -> Option<String> {
+        let kid = kid_of(token)?;
+        let admitted =
+            self.keys.public_key(&kid).is_none() && self.kid_reload.lock().unwrap_or_else(PoisonError::into_inner).admit(&kid, now);
+        admitted.then_some(kid)
+    }
+
+    /// Loads the signing keys again (on the caller's thread, which may block), and says whether they now hold `kid`.
+    pub(crate) fn load_kid(&self, kid: &str) -> bool {
+        match self.reload_keys() {
+            Ok(()) => self.keys.public_key(kid).is_some(),
             Err(error) => {
                 tracing::warn!(code = error.code, "the signing keys did not load again for an unknown kid");
                 false

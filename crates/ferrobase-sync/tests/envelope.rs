@@ -1,7 +1,8 @@
 //! The protocol version in `hello`, the session in `ready`, and the refusal of an unsupported version.
 use ferrobase_data::{Database, Hooks, HooksFactory, NoHooks, Options, PackageName, Schema, User, UserId};
 use ferrobase_sync::{
-    protocol::{ClientMessage, Limit, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ServerMessage, Supported, WireLimits},
+    auth::SessionKind,
+    protocol::{ClientMessage, Limit, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ReadyAuth, ReadyUser, ServerMessage, Supported, WireLimits},
     server::{CLOSE_UNSUPPORTED_PROTOCOL, session_fingerprint},
     test_support::{
         CORE_SCHEMA, Client, TEST_SCHEMA_VERSION, TestClock, TestServer, start, start_with_clock, start_with_schema_version, test_id,
@@ -50,11 +51,11 @@ fn hello_parses_from_the_json_of_the_spec() {
     let text = format!(
         r#"{{"t":"hello","protocol":6,"userId":"{alice}","bundleId":null,"schemaVersion":null,"resume":"9f2c41d07a6be3184c55e0a2d7f1b936"}}"#
     );
-    let ClientMessage::Hello { protocol, user_id, bundle_id, schema_version, resume } = serde_json::from_str(&text).unwrap() else {
+    let ClientMessage::Hello { protocol, token, user_id, bundle_id, schema_version, resume } = serde_json::from_str(&text).unwrap() else {
         panic!("not a hello")
     };
     assert_eq!(protocol, 6);
-    assert_eq!(user_id, alice.as_str());
+    assert_eq!((token, user_id), (None, Some(UserId::from(alice.clone()))));
     assert_eq!((bundle_id, schema_version), (None, None));
     assert_eq!(resume.as_deref(), Some("9f2c41d07a6be3184c55e0a2d7f1b936"));
 
@@ -76,7 +77,10 @@ fn a_hello_without_protocol_counts_as_version_0() {
 fn hello_refuses_an_unknown_key_and_a_protocol_that_is_not_an_unsigned_integer() {
     let alice = test_id("alice");
     for text in [
-        format!(r#"{{"t":"hello","protocol":6,"userId":"{alice}","token":"x"}}"#),
+        format!(r#"{{"t":"hello","protocol":6,"userId":"{alice}","other":"x"}}"#),
+        // A key that is there must have its type: null is no token (1c Task 13).
+        r#"{"t":"hello","protocol":6,"token":null}"#.to_string(),
+        r#"{"t":"hello","protocol":6,"token":5}"#.to_string(),
         format!(r#"{{"t":"hello","protocol":"1","userId":"{alice}"}}"#),
         format!(r#"{{"t":"hello","protocol":-1,"userId":"{alice}"}}"#),
         format!(r#"{{"t":"hello","protocol":1.5,"userId":"{alice}"}}"#),
@@ -94,6 +98,8 @@ fn ready_and_the_refusal_serialize_to_the_json_of_the_spec() {
         session: "9f2c41d07a6be3184c55e0a2d7f1b936".into(),
         resumed: true,
         time: 1_765_065_600_000,
+        user: ReadyUser { id: UserId::from("01JEXAMPLE0000000000000001"), role: "member".into() },
+        auth: ReadyAuth { kind: "user", mfa: false, scopes: None },
         limits: WireLimits {
             max_frame_bytes: 1_048_576,
             max_limit: 1000,
@@ -109,7 +115,7 @@ fn ready_and_the_refusal_serialize_to_the_json_of_the_spec() {
     };
     assert_eq!(
         serde_json::to_string(&ready).unwrap(),
-        r#"{"t":"ready","protocol":6,"seq":57,"schemaVersion":"4be1c0d9a2f37e6b18d5c4a09e7f2b61","session":"9f2c41d07a6be3184c55e0a2d7f1b936","resumed":true,"time":1765065600000,"limits":{"maxFrameBytes":1048576,"maxLimit":1000,"maxSnapshotRows":10000,"maxSubscriptions":100,"writeKeyRetentionSeconds":604800,"ratePerSecond":50,"rateBurst":200,"keyValues":10000,"keySetBytes":1048576,"connectionKeyValues":100000}}"#
+        r#"{"t":"ready","protocol":6,"seq":57,"schemaVersion":"4be1c0d9a2f37e6b18d5c4a09e7f2b61","session":"9f2c41d07a6be3184c55e0a2d7f1b936","resumed":true,"time":1765065600000,"user":{"id":"01JEXAMPLE0000000000000001","role":"member"},"auth":{"kind":"user","mfa":false,"scopes":null},"limits":{"maxFrameBytes":1048576,"maxLimit":1000,"maxSnapshotRows":10000,"maxSubscriptions":100,"writeKeyRetentionSeconds":604800,"ratePerSecond":50,"rateBurst":200,"keyValues":10000,"keySetBytes":1048576,"connectionKeyValues":100000}}"#
     );
     assert_eq!(serde_json::to_string(&ServerMessage::Pong).unwrap(), r#"{"t":"pong"}"#);
     let refusal = ServerMessage::Error {
@@ -183,7 +189,9 @@ async fn protocol_6_gets_ready_with_every_field() {
     );
     let mut keys: Vec<&str> = ready.as_object().unwrap().keys().map(String::as_str).collect();
     keys.sort_unstable();
-    assert_eq!(keys, ["limits", "protocol", "resumed", "schemaVersion", "seq", "session", "t", "time"]);
+    assert_eq!(keys, ["auth", "limits", "protocol", "resumed", "schemaVersion", "seq", "session", "t", "time", "user"]);
+    assert_eq!(ready["user"], json!({"id": test_id("alice"), "role": "member"}));
+    assert_eq!(ready["auth"], json!({"kind": "user", "mfa": false, "scopes": null}));
 }
 
 #[tokio::test]
@@ -302,7 +310,7 @@ async fn the_session_is_the_fingerprint_of_the_database_id_the_schema_version_an
     let ready = ready_of(&server, json!({"t": "hello", "protocol": 6, "userId": test_id("alice")})).await;
     assert_eq!(ready["schemaVersion"], "a-schema-version");
     let user = User { id: UserId::from(test_id("alice")), role: "member".into() };
-    let expected = session_fingerprint(server.database.database_id().unwrap(), "a-schema-version", &user);
+    let expected = session_fingerprint(server.database.database_id().unwrap(), "a-schema-version", &user, SessionKind::User, false);
     assert_eq!(ready["session"], expected.as_str());
 }
 
@@ -338,13 +346,16 @@ async fn the_session_differs_when_the_role_of_the_user_changes_between_two_conne
 #[test]
 fn the_fingerprint_differs_with_each_input() {
     let alice = User { id: UserId::from(test_id("alice")), role: "member".into() };
-    let base = session_fingerprint(7, "schema-a", &alice);
+    let print = |database: u64, schema: &str, user: &User| session_fingerprint(database, schema, user, SessionKind::User, false);
+    let base = print(7, "schema-a", &alice);
     assert!(is_hex32(&base));
-    assert_eq!(base, session_fingerprint(7, "schema-a", &alice));
-    assert_ne!(base, session_fingerprint(8, "schema-a", &alice));
-    assert_ne!(base, session_fingerprint(7, "schema-b", &alice));
-    assert_ne!(base, session_fingerprint(7, "schema-a", &User { role: "admin".into(), ..alice.clone() }));
-    assert_ne!(base, session_fingerprint(7, "schema-a", &User { id: UserId::from(test_id("bob")), role: "member".into() }));
+    assert_eq!(base, print(7, "schema-a", &alice));
+    assert_ne!(base, print(8, "schema-a", &alice));
+    assert_ne!(base, print(7, "schema-b", &alice));
+    assert_ne!(base, print(7, "schema-a", &User { role: "admin".into(), ..alice.clone() }));
+    assert_ne!(base, print(7, "schema-a", &User { id: UserId::from(test_id("bob")), role: "member".into() }));
+    assert_ne!(base, session_fingerprint(7, "schema-a", &alice, SessionKind::User, true));
+    assert_ne!(base, session_fingerprint(7, "schema-a", &alice, SessionKind::Impersonation, false));
 }
 
 /// Each field is length-prefixed, so no split of the same bytes between two fields gives the same input.
@@ -352,10 +363,11 @@ fn the_fingerprint_differs_with_each_input() {
 fn a_zero_byte_in_a_field_cannot_move_bytes_between_the_user_id_and_the_role() {
     let one = User { id: UserId::from("a\0b"), role: "c".into() };
     let two = User { id: UserId::from("a"), role: "b\0c".into() };
-    assert_ne!(session_fingerprint(7, "schema-a", &one), session_fingerprint(7, "schema-a", &two));
+    let print = |schema: &str, user: &User| session_fingerprint(7, schema, user, SessionKind::User, false);
+    assert_ne!(print("schema-a", &one), print("schema-a", &two));
     let three = User { id: UserId::from("bc"), role: "d".into() };
     let four = User { id: UserId::from("c"), role: "d".into() };
-    assert_ne!(session_fingerprint(7, "schema-a", &three), session_fingerprint(7, "schema-ab", &four));
+    assert_ne!(print("schema-a", &three), print("schema-ab", &four));
 }
 
 #[tokio::test]

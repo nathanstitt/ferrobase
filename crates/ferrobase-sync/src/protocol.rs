@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 /// - 2c, offline writes: `ready.time`, the server's clock in milliseconds;
 /// - 3a, the JS runtime (not merged yet): the `field` and the `reason` of the error of a failed write, the write
 ///   codes `rejected`, `server_error` and `server_busy`;
-/// - 1c, auth (1c spec section 9, ruling R-a; the messages come with its Task 13): `hello.token`, `ready.user`
-///   and `ready.auth`, the `token` frame, and the close codes 4002 to 4004.
+/// - 1c, auth (1c spec section 9, ruling R-a): `hello.token`, `ready.user` and `ready.auth`, the `token` frame, and
+///   the close codes 4002 to 4004.
 pub const PROTOCOL_VERSION: u32 = 6;
 
 /// The lowest protocol version that this server still serves. A `hello` below it, or above
@@ -38,8 +38,13 @@ pub enum ClientMessage {
         /// serves: the client of the thin slice gets `unsupported_protocol`.
         #[serde(default)]
         protocol: u32,
-        /// The user id. The thin slice trusts it.
-        user_id: UserId,
+        /// The access token or the API token (1c spec section 9.2). A `hello` has exactly one of `token` and `userId`.
+        #[serde(default, deserialize_with = "present")]
+        token: Option<String>,
+        /// The user id of the dev mode: only a hub with `dev_auth` takes it, and trusts it (plan decision P8; it goes
+        /// in 1c Task 19).
+        #[serde(default, deserialize_with = "present")]
+        user_id: Option<UserId>,
         /// The id of the client's bundle. The server only logs it.
         #[serde(default)]
         bundle_id: Option<String>,
@@ -145,6 +150,12 @@ pub enum ClientMessage {
     /// Ends a subscription.
     Unsub {
         /// The subscription's id.
+        id: String,
+    },
+    /// Asks for a new access token of the connection's session (1c spec section 9.2, D11). The server answers with a
+    /// `token` frame, or an `error` with the id. It takes a token of the message rate.
+    Token {
+        /// The client's id for the request.
         id: String,
     },
     /// Writes a batch in one transaction. The server answers with a `writeResult`.
@@ -555,6 +566,26 @@ pub struct ErrorBody {
     pub message: String,
 }
 
+/// The `user` of `ready`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReadyUser {
+    /// The user id.
+    pub id: UserId,
+    /// The role that `hello` read from `users`.
+    pub role: String,
+}
+
+/// The `auth` of `ready`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReadyAuth {
+    /// `user`, `api_token` or `impersonation`.
+    pub kind: &'static str,
+    /// True when the session used a second factor.
+    pub mfa: bool,
+    /// The scopes of an API token (`read`, `write`, `admin`); null for a session.
+    pub scopes: Option<Vec<&'static str>>,
+}
+
 /// A frame from the server.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "t", rename_all = "camelCase")]
@@ -575,8 +606,22 @@ pub enum ServerMessage {
         resumed: bool,
         /// The server's clock in milliseconds since the Unix epoch, read after `seq`. A client measures the age of a write key with it.
         time: i64,
+        /// The user of the connection and the role that `hello` read (1c spec section 9.2).
+        user: ReadyUser,
+        /// The kind of the session, its MFA state and the scopes of an API token (1c spec section 9.2).
+        auth: ReadyAuth,
         /// The limits of this server that a client can use.
         limits: WireLimits,
+    },
+    /// The answer to a `token` frame: a new access token of the connection's session (1c spec section 9.2).
+    #[serde(rename_all = "camelCase")]
+    Token {
+        /// The id of the `token` frame.
+        id: String,
+        /// The access token.
+        token: String,
+        /// When it expires, in milliseconds since the Unix epoch.
+        expires_at: i64,
     },
     /// The answer to `ping`.
     Pong,
@@ -794,7 +839,13 @@ mod tests {
     fn client_messages_parse_from_the_documented_json() {
         let alice = test_id("alice");
         let hello: ClientMessage = serde_json::from_str(&format!(r#"{{"t":"hello","protocol":6,"userId":"{alice}"}}"#)).unwrap();
-        assert!(matches!(hello, ClientMessage::Hello { protocol: 6, user_id, .. } if user_id == alice.as_str()));
+        assert!(
+            matches!(hello, ClientMessage::Hello { protocol: 6, user_id: Some(user_id), token: None, .. } if user_id == alice.as_str())
+        );
+        let hello: ClientMessage = serde_json::from_str(r#"{"t":"hello","protocol":6,"token":"a.b.c"}"#).unwrap();
+        assert!(matches!(hello, ClientMessage::Hello { token: Some(token), user_id: None, .. } if token == "a.b.c"));
+        let token: ClientMessage = serde_json::from_str(r#"{"t":"token","id":"t1"}"#).unwrap();
+        assert!(matches!(token, ClientMessage::Token { id } if id == "t1"));
         let sub: ClientMessage = serde_json::from_str(r#"{"t":"sub","id":"s1","collection":"notes/notes","where":null}"#).unwrap();
         assert!(matches!(sub, ClientMessage::Sub { r#where: Some(None), keys: None, order_by: None, limit: None, until: None, .. }));
         let ordered: ClientMessage = serde_json::from_str(

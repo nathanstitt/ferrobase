@@ -138,7 +138,11 @@ export const LIMITS = {
 /** The server's clock in the `ready` of `ready()` (ms since the Unix epoch). */
 export const READY_TIME = 1_800_000_000_000
 
+/** The `user` and the `auth` of the `ready` of `ready()` (1c spec section 9.2). */
+export const READY_USER = { id: '01JEXAMPLE0000000000000001', role: 'member' }
+export const READY_AUTH = { kind: 'user', mfa: false, scopes: null }
+
 /** A `ready` frame of the client's protocol, with the fields that the client reads. */
 export function ready(seq = 0, session = 'a'.repeat(32), resumed = false, limits: object = LIMITS, time = READY_TIME): object {
-    return { t: 'ready', protocol: PROTOCOL_VERSION, seq, schemaVersion: 'b'.repeat(32), session, resumed, time, limits }
+    return { t: 'ready', protocol: PROTOCOL_VERSION, seq, schemaVersion: 'b'.repeat(32), session, resumed, time, user: READY_USER, auth: READY_AUTH, limits }
 }

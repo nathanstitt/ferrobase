@@ -73,13 +73,14 @@ use tracing::{Instrument, Span, field::Empty};
 
 use crate::{
     aggregates::{LiveAggregate, Rerun, rerun_result},
+    auth::{AuthRefusal, Authenticator, Binding, CLOSE_AUTH, CLOSE_SESSION_ENDED, Identity, Scopes, SessionKind},
     expand::{changed_links, expanded, split},
     keys::{FIELD_NAME_MESSAGE, KeySet, Refused, SetLimits, check_lists, field_name_ok, parse_values},
     limits::{AllowedOrigin, HubConfig, Limits, TokenBucket},
     matching::{change_id, changed_ids, diff, event_for, event_with, fingerprint, id_of},
     protocol::{
-        ClientMessage, ErrorBody, Event, HelloProtocol, KeySpec, Limit, MAX_ID_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
-        ServerMessage, Supported, UntilValue, WireLimits, collection_name, hello_protocol, parse_failure, rate_limited,
+        ClientMessage, ErrorBody, Event, HelloProtocol, KeySpec, Limit, MAX_ID_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, ReadyAuth,
+        ReadyUser, ServerMessage, Supported, UntilValue, WireLimits, collection_name, hello_protocol, parse_failure, rate_limited,
     },
 };
 
@@ -105,21 +106,23 @@ pub const CLOSE_IDLE: u16 = 4000;
 pub const CLOSE_UNKNOWN_USER: u16 = 4002;
 
 /// The text that starts the input of the session fingerprint; a change of the fingerprint's input is a new tag.
-const SESSION_TAG: &[u8] = b"ferrobase-session-1";
+pub const SESSION_TAG: &[u8] = b"ferrobase-session-2";
 
 /// The session fingerprint of `ready`: the first 16 bytes, as 32 lower-case hex characters, of SHA-256 over
-/// the bytes of `"ferrobase-session-1"`, the database id (8 bytes, big endian), then the schema version, the
-/// user id and the user's role, each as its length in bytes (8 bytes, big endian) and then its UTF-8 bytes.
-/// The lengths keep the fields apart: no split of the same bytes between two fields gives the same input.
+/// the bytes of `"ferrobase-session-2"`, the database id (8 bytes, big endian), then the schema version, the
+/// user id, the user's role, the kind of the session (`user`, `api_token` or `impersonation`) and its MFA state (`1`
+/// or `0`), each as its length in bytes (8 bytes, big endian) and then its UTF-8 bytes (1c spec section 9.2). The
+/// lengths keep the fields apart: no split of the same bytes between two fields gives the same input.
 ///
-/// Two connections get the same fingerprint when the database, the schema version, the user id and the
-/// role are the same. It is a hash: it holds no input in clear.
+/// Two connections get the same fingerprint when the database, the schema version, the user id, the role, the kind
+/// and the MFA state are the same. It is a hash: it holds no input in clear.
 #[must_use]
-pub fn session_fingerprint(database_id: u64, schema_version: &str, user: &User) -> String {
+pub fn session_fingerprint(database_id: u64, schema_version: &str, user: &User, kind: SessionKind, mfa: bool) -> String {
     let mut hash = Sha256::new();
     hash.update(SESSION_TAG);
     hash.update(database_id.to_be_bytes());
-    for field in [schema_version, user.id.as_str(), user.role.as_str()] {
+    let mfa = if mfa { "1" } else { "0" };
+    for field in [schema_version, user.id.as_str(), user.role.as_str(), kind.as_str(), mfa] {
         // A usize fits in a u64 on every target that Rust supports.
         hash.update(u64::try_from(field.len()).unwrap_or(u64::MAX).to_be_bytes());
         hash.update(field.as_bytes());
@@ -363,6 +366,11 @@ pub struct Hub {
     /// The closing budget: one permit for each socket that sends its close frame or drains
     /// (`Limits::max_closing_sockets`). A socket that finds none is dropped at once.
     close_places: Arc<Semaphore>,
+    /// Who a `hello` token is (1c spec section 9); set once by `attach_authenticator`. A hub with none refuses each
+    /// token with `storage`.
+    authenticator: OnceLock<Arc<dyn Authenticator>>,
+    /// `HubConfig::dev_auth`: a `hello` may give a trusted `userId`.
+    dev_auth: bool,
 }
 
 /// How many queries of `sub` wait for a permit, run now, and ran at once at most, for tests and diagnostics.
@@ -538,7 +546,7 @@ impl Hub {
     /// When `commit_buffer` is 0, at the first `hello`. When `feed_queries`, `sub_queries` or
     /// `aggregate_queries` is 0, no query of that kind ever runs: give at least 1.
     pub fn with_config(config: HubConfig) -> Arc<Hub> {
-        let HubConfig { limits, allowed_origins, write_key_retention } = config;
+        let HubConfig { limits, allowed_origins, write_key_retention, dev_auth } = config;
         Arc::new(Hub {
             connections: Connections::default(),
             feed_permits: Arc::new(Semaphore::new(limits.feed_queries)),
@@ -553,6 +561,8 @@ impl Hub {
             schema_version: OnceLock::new(),
             counters: Arc::default(),
             slots: Arc::default(),
+            authenticator: OnceLock::new(),
+            dev_auth,
         })
     }
 
@@ -724,6 +734,17 @@ impl Hub {
         assert!(self.database.set(database).is_ok(), "a hub takes one database");
         // `set` of the database succeeded, so this is the first call: the cell is empty.
         let _ = self.schema_version.set(schema_version);
+    }
+
+    /// Gives the hub the authenticator of `hello` tokens and `token` frames (1c spec section 9). The server calls it
+    /// after `Auth::open` and before its listener opens; the auth crate needs the database, which needs the hub's
+    /// `on_commit` first.
+    ///
+    /// # Panics
+    ///
+    /// On a second call: a hub takes one authenticator.
+    pub fn attach_authenticator(&self, authenticator: Arc<dyn Authenticator>) {
+        assert!(self.authenticator.set(authenticator).is_ok(), "a hub takes one authenticator");
     }
 
     /// What the change feed of dependent subscriptions did so far.
@@ -1162,12 +1183,22 @@ pub(crate) struct Ended {
     pub(crate) limit: Option<Limit>,
 }
 
+/// Who a `hello` names: a token, or the trusted user id of the dev mode.
+enum Who {
+    Token(String),
+    Dev(UserId),
+}
+
 /// The state after `hello`.
 pub(crate) struct Session {
     /// The id and role, read from `users` once, at `hello`. The session keeps this role until the
     /// connection ends: a change of the user's role reaches a new connection only. Part 1c
     /// (authentication) closes or refreshes the sessions of a user whose role changes.
     pub(crate) user: User,
+    /// The kind of the session of the `hello` token (`User` for the dev path).
+    pub(crate) kind: SessionKind,
+    /// The session or the API token of the `hello` token; `None` for the dev path, which has no session.
+    pub(crate) binding: Option<Binding>,
     /// The highest commit number that this connection has seen or that `ready` covered.
     pub(crate) last_commit: u64,
     /// The sequence number of `ready`. A `since` at or above it came from a frame of this connection, so it
@@ -1739,6 +1770,7 @@ impl Connection {
         | ClientMessage::Agg { id, .. }
         | ClientMessage::Unsub { id }
         | ClientMessage::Write { id, .. }
+        | ClientMessage::Token { id }
         | ClientMessage::Keys { sub: id, .. } = &message
             && id.len() > MAX_ID_BYTES
         {
@@ -1755,6 +1787,7 @@ impl Connection {
                 | ClientMessage::Agg { id, .. }
                 | ClientMessage::Unsub { id }
                 | ClientMessage::Write { id, .. }
+                | ClientMessage::Token { id }
                 | ClientMessage::Keys { sub: id, .. } => Some(id.clone()),
                 ClientMessage::Hello { .. } | ClientMessage::Ping {} => None,
             };
@@ -1768,7 +1801,7 @@ impl Connection {
             }];
         }
         match message {
-            ClientMessage::Hello { protocol, user_id, bundle_id, schema_version, resume } => {
+            ClientMessage::Hello { protocol, token, user_id, bundle_id, schema_version, resume } => {
                 let span = Span::current();
                 span.record("protocol", protocol);
                 // For the log only; a client's text is cut and cleaned, as a user id is.
@@ -1778,8 +1811,10 @@ impl Connection {
                 if let Some(schema_version) = &schema_version {
                     span.record("client.schema_version", shown(schema_version));
                 }
-                self.hello(protocol, user_id, resume).await
+                self.hello(protocol, token, user_id, resume).await
             }
+            // The token is never logged.
+            ClientMessage::Token { id } => self.token(id).instrument(tracing::debug_span!("token", code = Empty)).await,
             ClientMessage::Sub { id, collection, r#where, keys, order_by, limit, until, since, expand, search } => {
                 // The until value is never logged; only the number of terms and whether there is a limit.
                 // Of `expand`, only the number of paths, then of nodes and of their rows. Of a search, never the
@@ -1876,19 +1911,27 @@ impl Connection {
     /// The protocol version is checked first, before the user: a client that this server cannot serve
     /// learns that, and the server reads nothing for it. Then the user id must be a ULID (`invalid_message`),
     /// before the server looks the user up. The socket closes after each refusal.
-    async fn hello(&mut self, protocol: u32, user_id: UserId, resume: Option<String>) -> Vec<ServerMessage> {
+    async fn hello(&mut self, protocol: u32, token: Option<String>, user_id: Option<UserId>, resume: Option<String>) -> Vec<ServerMessage> {
         if self.session.is_some() {
             return vec![error("invalid_message", "hello was sent already", None)];
         }
         if !(MIN_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&protocol) {
             return self.refuse_protocol(format!("protocol {protocol}"));
         }
-        if !is_ulid(user_id.as_str()) {
-            tracing::debug!(code = "invalid_message", "refused: the user id is no ULID");
-            // No such id names a user, so the client stops, as at `unknown_user`.
-            self.close_with = Some((CLOSE_UNKNOWN_USER, "invalid_message"));
-            return vec![error("invalid_message", "the user id must be a ULID", None)];
-        }
+        // Exactly one of the two; `userId` only on a hub of the dev mode (plan decision P8). The connection stays open
+        // for a right `hello`.
+        let who = match (token, user_id) {
+            (Some(token), None) => Who::Token(token),
+            (None, Some(user_id)) if self.hub.dev_auth => Who::Dev(user_id),
+            (None, Some(_)) => {
+                tracing::debug!(code = "invalid_message", "refused: a userId on a server with no dev mode");
+                return vec![error("invalid_message", "hello takes a token: this server does not take userId", None)];
+            }
+            (Some(_), Some(_)) | (None, None) => {
+                tracing::debug!(code = "invalid_message", "refused: not one of token and userId");
+                return vec![error("invalid_message", "hello has exactly one of token and userId", None)];
+            }
+        };
         let database = match self.database() {
             Ok(database) => database,
             Err(message) => return vec![*message],
@@ -1896,22 +1939,20 @@ impl Connection {
         let Some(schema_version) = self.hub.schema_version.get().cloned() else {
             return vec![error("storage", "the server has no schema version", None)];
         };
-        let user = match find_user(&database, &user_id).await {
-            Ok(Some(user)) => user,
-            Ok(None) => {
-                tracing::debug!(user.id = %user_id, code = "unknown_user", "refused");
-                // The client stops at this error; the socket has nothing more to do.
-                self.close_with = Some((CLOSE_UNKNOWN_USER, "unknown_user"));
-                return vec![error("unknown_user", format!("unknown user \"{}\"", shown(user_id.as_str())), None)];
-            }
-            Err(message) => {
-                tracing::error!(error = %message, "cannot look up the user");
-                return vec![error("storage", message, None)];
-            }
+        // The dev path has no session to bind to.
+        let (user, kind, mfa, scopes, binding) = match who {
+            Who::Token(token) => match self.identity_of(token).await {
+                Ok(Identity { user, kind, mfa, scopes, binding, .. }) => (user, kind, mfa, scopes, Some(binding)),
+                Err(refusal) => return refusal,
+            },
+            Who::Dev(user_id) => match self.dev_user(&database, user_id).await {
+                Ok(user) => (user, SessionKind::User, false, None, None),
+                Err(refusal) => return refusal,
+            },
         };
         let Some(user_slot) = self.hub.admit_user(&user.id) else {
             let max = self.hub.limits.max_connections_per_user;
-            tracing::debug!(user.id = %user_id, max, code = "too_many_connections", "refused");
+            tracing::debug!(user.id = %user.id, max, code = "too_many_connections", "refused");
             self.close_with = Some((CLOSE_TRY_AGAIN, "too_many_connections"));
             return vec![error("too_many_connections", format!("a user holds at most {max} connections"), None)];
         };
@@ -1934,12 +1975,16 @@ impl Connection {
                 return vec![error("storage", failure.to_string(), None)];
             }
         };
-        Span::current().record("user.id", user_id.as_str());
-        let session = session_fingerprint(database_id, &schema_version, &user);
+        Span::current().record("user.id", user.id.as_str());
+        let session = session_fingerprint(database_id, &schema_version, &user, kind, mfa);
         let resumed = resume.as_deref() == Some(session.as_str());
-        tracing::debug!(seq, resumed, "ready");
+        tracing::debug!(seq, resumed, kind = kind.as_str(), mfa, "ready");
+        let ready_user = ReadyUser { id: user.id.clone(), role: user.role.clone() };
+        let auth = ReadyAuth { kind: kind.as_str(), mfa, scopes: scopes.map(Scopes::names) };
         self.session = Some(Session {
             user,
+            kind,
+            binding,
             last_commit: seq,
             ready_seq: seq,
             resumed,
@@ -1953,7 +1998,104 @@ impl Connection {
         self.places.user = Some(user_slot);
         self.new_commits = Some(commits);
         // `ready` names the version of the `hello`: the connection is answered in it.
-        vec![ServerMessage::Ready { protocol, seq, schema_version, session, resumed, time, limits: self.hub.wire_limits() }]
+        vec![ServerMessage::Ready {
+            protocol,
+            seq,
+            schema_version,
+            session,
+            resumed,
+            time,
+            user: ready_user,
+            auth,
+            limits: self.hub.wire_limits(),
+        }]
+    }
+
+    /// The identity of a `hello` token, from the authenticator on a blocking thread (it can read the database). A
+    /// refusal is the `error` frame of spec 9.3, and the close after it: 4002 for `invalid_token` and `token_expired`
+    /// (the client gets a new token), 4003 for `session_ended` and `user_disabled` (the client stops). A `storage`
+    /// failure keeps the socket open.
+    async fn identity_of(&mut self, token: String) -> Result<Identity, Vec<ServerMessage>> {
+        let Some(authenticator) = self.hub.authenticator.get().cloned() else {
+            tracing::error!("a hello token, and the hub has no authenticator");
+            return Err(vec![error("storage", "the server cannot check tokens", None)]);
+        };
+        let refusal = match blocking(move || authenticator.authenticate(&token)).await {
+            Ok(Ok(identity)) => return Ok(identity),
+            Ok(Err(refusal)) => refusal,
+            Err(failure) => AuthRefusal::Storage(failure.to_string()),
+        };
+        Err(self.refuse_auth(&refusal, None))
+    }
+
+    /// The `error` frame of an auth refusal (with `id` for a `token` frame), and its close code (spec 9.3).
+    fn refuse_auth(&mut self, refusal: &AuthRefusal, id: Option<String>) -> Vec<ServerMessage> {
+        let code = refusal.code();
+        let message = match refusal {
+            AuthRefusal::InvalidToken => "the token does not verify, or names no user: get a new token".to_string(),
+            AuthRefusal::TokenExpired => "the access token expired: get a new token".to_string(),
+            AuthRefusal::SessionEnded => "the session ended: sign in again".to_string(),
+            AuthRefusal::UserDisabled => "the user is disabled".to_string(),
+            AuthRefusal::Storage(message) => {
+                tracing::error!(error = %message, "the token cannot be checked");
+                return vec![error("storage", message.clone(), id)];
+            }
+        };
+        tracing::debug!(code, "refused");
+        record_failure(code, &message);
+        self.close_with = match refusal {
+            AuthRefusal::InvalidToken | AuthRefusal::TokenExpired => Some((CLOSE_AUTH, code)),
+            AuthRefusal::SessionEnded | AuthRefusal::UserDisabled => Some((CLOSE_SESSION_ENDED, code)),
+            AuthRefusal::Storage(_) => None,
+        };
+        vec![error(code, message, id)]
+    }
+
+    /// The user of the dev path's `userId` (plan decision P8): a ULID that `users` holds.
+    async fn dev_user(&mut self, database: &Arc<Database>, user_id: UserId) -> Result<User, Vec<ServerMessage>> {
+        if !is_ulid(user_id.as_str()) {
+            tracing::debug!(code = "invalid_message", "refused: the user id is no ULID");
+            // No such id names a user, so the client stops, as at `unknown_user`.
+            self.close_with = Some((CLOSE_UNKNOWN_USER, "invalid_message"));
+            return Err(vec![error("invalid_message", "the user id must be a ULID", None)]);
+        }
+        match find_user(database, &user_id).await {
+            Ok(Some(user)) => Ok(user),
+            Ok(None) => {
+                tracing::debug!(user.id = %user_id, code = "unknown_user", "refused");
+                // The client stops at this error; the socket has nothing more to do.
+                self.close_with = Some((CLOSE_UNKNOWN_USER, "unknown_user"));
+                Err(vec![error("unknown_user", format!("unknown user \"{}\"", shown(user_id.as_str())), None)])
+            }
+            Err(message) => {
+                tracing::error!(error = %message, "cannot look up the user");
+                Err(vec![error("storage", message, None)])
+            }
+        }
+    }
+
+    /// The `token` frame (1c spec section 9.2): a new access token of the connection's session from the
+    /// authenticator. It does not rotate a refresh token. A connection of an API token, of an impersonation session,
+    /// or of the dev path gets `not_allowed`, and stays open. An ended session is `session_ended` and closes with 4003.
+    async fn token(&mut self, id: String) -> Vec<ServerMessage> {
+        let binding = match self.session.as_ref().map(|session| (session.kind, &session.binding)) {
+            Some((SessionKind::User, Some(binding @ Binding::Session(_)))) => binding.clone(),
+            _ => {
+                let message = "this connection cannot get a new access token: only a signed-in session can";
+                tracing::debug!(code = "not_allowed", "refused");
+                record_failure("not_allowed", message);
+                return vec![error("not_allowed", message, Some(id))];
+            }
+        };
+        let Some(authenticator) = self.hub.authenticator.get().cloned() else {
+            return vec![error("storage", "the server cannot make tokens", Some(id))];
+        };
+        let refusal = match blocking(move || authenticator.access_token(&binding)).await {
+            Ok(Ok((token, expires_at))) => return vec![ServerMessage::Token { id, token, expires_at }],
+            Ok(Err(refusal)) => refusal,
+            Err(failure) => AuthRefusal::Storage(failure.to_string()),
+        };
+        self.refuse_auth(&refusal, Some(id))
     }
 
     /// The refusal of a `hello` whose protocol this server does not serve; the socket closes after it

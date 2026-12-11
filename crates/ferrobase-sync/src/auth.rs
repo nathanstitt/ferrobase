@@ -39,6 +39,17 @@ pub struct Scopes {
     pub admin: bool,
 }
 
+impl Scopes {
+    /// The names of the scopes that are on, in the order `read`, `write`, `admin` (the `scopes` of `ready.auth`).
+    #[must_use]
+    pub fn names(self) -> Vec<&'static str> {
+        [(self.read, "read"), (self.write, "write"), (self.admin, "admin")]
+            .into_iter()
+            .filter_map(|(on, name)| on.then_some(name))
+            .collect()
+    }
+}
+
 /// What a connection is bound to: the end of it closes the connection.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Binding {

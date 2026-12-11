@@ -28,11 +28,145 @@ use tokio::{
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_config, tungstenite::Message};
 
 use crate::{
+    auth::{AuthRefusal, Authenticator, Binding, Identity, Scopes, SessionKind},
     limits::{HubConfig, Limits},
     protocol::PROTOCOL_VERSION,
     server::{Hub, router},
     time::Timer,
 };
+
+/// The authenticator of the test server (plan decision P1): the sync crate's tests need no auth crate. The token
+/// `test:<user id>` is that user in a session of kind `user` with no MFA; `test:<user id>:<kind>:<mfa>:<session>`
+/// (`kind` is `user`, `api_token` or `impersonation`; `mfa` is `1` or `0`) sets the session values. The connection is
+/// bound to the token's text (a session id, or an API token id for `api_token`), which a test can end. The role is the
+/// one that `users` holds; a user with no row is `invalid_token`. An API token has the scopes `read` and `write`.
+#[derive(Debug, Default)]
+pub struct TestAuthenticator {
+    database: Mutex<std::sync::Weak<Database>>,
+    state: Mutex<AuthState>,
+}
+
+/// What a test changed in a [`TestAuthenticator`].
+#[derive(Debug, Default)]
+struct AuthState {
+    ended: BTreeSet<String>,
+    disabled: BTreeSet<String>,
+    refusals: BTreeMap<String, AuthRefusal>,
+    issued: Vec<(String, i64)>,
+}
+
+impl TestAuthenticator {
+    /// The token of `user` in a session of kind `user` with no MFA.
+    #[must_use]
+    pub fn token(user: &str) -> String {
+        format!("test:{user}")
+    }
+
+    /// The token of `user` in the session `session` of `kind`, with `mfa`.
+    #[must_use]
+    pub fn token_with(user: &str, kind: SessionKind, mfa: bool, session: &str) -> String {
+        format!("test:{user}:{}:{}:{session}", kind.as_str(), if mfa { "1" } else { "0" })
+    }
+
+    /// Sets the database whose `users` rows give the roles. It holds the database weakly, so a restart can close it.
+    pub fn set_database(&self, database: &Arc<Database>) {
+        *self.database.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(database);
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, AuthState> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// From now on, `token` is refused with `refusal`.
+    pub fn refuse(&self, token: &str, refusal: AuthRefusal) {
+        self.state().refusals.insert(token.to_string(), refusal);
+    }
+
+    /// Ends the session (or the API token) of `token`: `session_ended`.
+    pub fn end_session(&self, token: &str) {
+        self.state().ended.insert(token.to_string());
+    }
+
+    /// Disables `user`: each token of it is `user_disabled`.
+    pub fn disable(&self, user: &str) {
+        self.state().disabled.insert(user.to_string());
+    }
+
+    /// The access tokens that `access_token` gave, in order, with their expiry.
+    #[must_use]
+    pub fn issued(&self) -> Vec<(String, i64)> {
+        self.state().issued.clone()
+    }
+
+    /// The parts of a token: the user, the kind, the MFA state.
+    fn parse(token: &str) -> Option<(&str, SessionKind, bool)> {
+        let mut parts = token.strip_prefix("test:")?.split(':');
+        let user = parts.next()?;
+        let Some(kind) = parts.next() else { return Some((user, SessionKind::User, false)) };
+        let kind = match kind {
+            "user" => SessionKind::User,
+            "api_token" => SessionKind::ApiToken,
+            "impersonation" => SessionKind::Impersonation,
+            _ => return None,
+        };
+        let mfa = match parts.next()? {
+            "1" => true,
+            "0" => false,
+            _ => return None,
+        };
+        let _session = parts.next()?;
+        parts.next().is_none().then_some((user, kind, mfa))
+    }
+
+    /// The role of `user` in `users`, read as `hello`'s old path reads it; `None` with no row.
+    fn role_of(&self, user: &str) -> Result<Option<String>, AuthRefusal> {
+        let database = self.database.lock().unwrap_or_else(std::sync::PoisonError::into_inner).upgrade();
+        let Some(database) = database else { return Err(AuthRefusal::Storage("the test authenticator has no database".into())) };
+        let users = CollectionName::parse("users").map_err(|failure| AuthRefusal::Storage(failure.to_string()))?;
+        let lookup = User { id: user.into(), role: String::new() };
+        let own = Expr::Eq(Box::new(Expr::Field("id".into())), Box::new(Expr::Value(Scalar::Text(user.to_string()))));
+        let snapshot = database.query(&lookup, &users, Some(&own)).map_err(|failure| AuthRefusal::Storage(failure.to_string()))?;
+        Ok(snapshot.rows.into_iter().next().and_then(|mut row| match row.remove("role") {
+            Some(ferrobase_data::Value::Text(role)) => Some(role),
+            _ => None,
+        }))
+    }
+}
+
+impl Authenticator for TestAuthenticator {
+    fn authenticate(&self, token: &str) -> Result<Identity, AuthRefusal> {
+        if let Some(refusal) = self.state().refusals.get(token) {
+            return Err(refusal.clone());
+        }
+        let Some((user, kind, mfa)) = TestAuthenticator::parse(token) else { return Err(AuthRefusal::InvalidToken) };
+        if self.state().ended.contains(token) {
+            return Err(AuthRefusal::SessionEnded);
+        }
+        let Some(role) = self.role_of(user)? else { return Err(AuthRefusal::InvalidToken) };
+        if self.state().disabled.contains(user) {
+            return Err(AuthRefusal::UserDisabled);
+        }
+        let (scopes, binding) = match kind {
+            SessionKind::ApiToken => (Some(Scopes { read: true, write: true, admin: false }), Binding::ApiToken(token.to_string())),
+            SessionKind::User | SessionKind::Impersonation => (None, Binding::Session(token.to_string())),
+        };
+        Ok(Identity { user: User { id: user.into(), role }, kind, mfa, scopes, binding, expires_at: None })
+    }
+
+    fn access_token(&self, binding: &Binding) -> Result<(String, i64), AuthRefusal> {
+        let mut state = self.state();
+        let id = match binding {
+            Binding::Session(id) | Binding::ApiToken(id) => id,
+        };
+        if state.ended.contains(id) {
+            return Err(AuthRefusal::SessionEnded);
+        }
+        let n = state.issued.len();
+        let issued = (format!("{id}#access-{n}"), 1_700_000_600_000 + i64::try_from(n).unwrap_or(0));
+        state.issued.push(issued.clone());
+        Ok(issued)
+    }
+}
 
 /// The longest time that a test waits for an event of the server (a frame, a close, the end of the
 /// connections before a restart) before it fails. It is a guard against a hang only, not an assertion about
@@ -60,6 +194,8 @@ pub struct TestServer {
     pub hub: Arc<Hub>,
     /// The database, to change it outside the protocol (with `Database::with_writer`).
     pub database: Arc<Database>,
+    /// The authenticator of the hub's `hello` tokens.
+    pub authenticator: Arc<TestAuthenticator>,
     /// The task that accepts connections.
     serve: tokio::task::JoinHandle<std::io::Result<()>>,
     /// What `restart` needs to open the database again; none for `serve_again`.
@@ -1059,9 +1195,18 @@ async fn start_with_options(
         .unwrap();
     let database = Arc::new(database);
     hub.attach(database.clone(), schema_version.to_string());
+    let authenticator = authenticate(&hub, &database);
     let (port, serve) = listen(&hub).await;
     let reopen = Some(Reopen { schema_json: schema_json.to_string(), limits: hub.limits.clone(), clock, tombstone_retention });
-    TestServer { port, hub, database, serve, reopen, _dir: dir }
+    TestServer { port, hub, database, authenticator, serve, reopen, _dir: dir }
+}
+
+/// A new [`TestAuthenticator`] on `database`, given to `hub`.
+fn authenticate(hub: &Hub, database: &Arc<Database>) -> Arc<TestAuthenticator> {
+    let authenticator = Arc::new(TestAuthenticator::default());
+    authenticator.set_database(database);
+    hub.attach_authenticator(authenticator.clone());
+    authenticator
 }
 
 impl TestServer {
@@ -1071,8 +1216,10 @@ impl TestServer {
     pub async fn serve_again(&self, schema_version: &str) -> TestServer {
         let hub = Hub::new();
         hub.attach(self.database.clone(), schema_version.to_string());
+        let authenticator = authenticate(&hub, &self.database);
         let (port, serve) = listen(&hub).await;
-        TestServer { port, hub, database: self.database.clone(), serve, reopen: None, _dir: tempfile::tempdir().unwrap() }
+        let database = self.database.clone();
+        TestServer { port, hub, database, authenticator, serve, reopen: None, _dir: tempfile::tempdir().unwrap() }
     }
 
     /// Copies the database to a new file in the server's temporary directory, as a backup that a restore
@@ -1149,8 +1296,9 @@ impl TestServer {
         };
         let database = Arc::new(Database::open(&data, test_schema(&reopen.schema_json), options).unwrap());
         hub.attach(database.clone(), schema_version.to_string());
+        let authenticator = authenticate(&hub, &database);
         let (port, serve) = listen(&hub).await;
-        TestServer { port, hub, database, serve, reopen: Some(reopen), _dir: dir }
+        TestServer { port, hub, database, authenticator, serve, reopen: Some(reopen), _dir: dir }
     }
 }
 
@@ -1218,6 +1366,47 @@ impl Client {
             Err(Error::Http(response)) => Err(response.status().as_u16()),
             Err(other) => panic!("unexpected error {other:?}"),
         }
+    }
+
+    /// Opens the socket with these headers (for example a `Cookie`) and sends nothing.
+    pub async fn connect_raw_with_headers(port: u16, headers: &[(&str, &str)]) -> Client {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = format!("ws://127.0.0.1:{port}/ws").into_client_request().unwrap();
+        for (name, value) in headers {
+            request
+                .headers_mut()
+                .insert(tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(name.as_bytes()).unwrap(), value.parse().unwrap());
+        }
+        let (socket, _) = connect_async_with_config(request, None, true).await.unwrap();
+        Client { socket, backlog: VecDeque::new() }
+    }
+
+    /// Opens the socket, sends `hello` with `token` (1c spec section 9.2), waits for `ready`, and returns the client
+    /// and its `ready`.
+    pub async fn connect_with_token(port: u16, token: &str) -> (Client, Value) {
+        Client::connect_with_token_resuming(port, token, None).await
+    }
+
+    /// As [`Client::connect_with_token`], with `resume` (the `session` of an earlier `ready`, or none).
+    pub async fn connect_with_token_resuming(port: u16, token: &str, resume: Option<&str>) -> (Client, Value) {
+        let mut client = Client::connect_raw(port).await;
+        let mut hello = json!({"t": "hello", "protocol": PROTOCOL_VERSION, "token": token});
+        if let Some(resume) = resume {
+            hello["resume"] = json!(resume);
+        }
+        client.send(hello).await;
+        let ready = client.next().await;
+        assert_eq!(ready["t"], "ready", "{ready}");
+        (client, ready)
+    }
+
+    /// Opens the socket, sends `hello` with `token`, and returns the client and the first answer, whatever it is (a
+    /// `ready` or a refusal).
+    pub async fn hello_with_token(port: u16, token: &str) -> (Client, Value) {
+        let mut client = Client::connect_raw(port).await;
+        client.send(json!({"t": "hello", "protocol": PROTOCOL_VERSION, "token": token})).await;
+        let answer = client.next().await;
+        (client, answer)
     }
 
     /// Opens the socket, sends `hello` and waits for `ready`.
