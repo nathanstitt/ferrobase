@@ -730,7 +730,7 @@ pub(crate) fn run_sql_command(
         // is dropped.
         return Ok((None, rows));
     }
-    let seq = finish_batch(tx, feed, seq, at, None, Some((end, tools.timer.as_ref())), command.claim.as_deref())
+    let seq = finish_batch(tx, feed, seq, at, None, &[], Some((end, tools.timer.as_ref())), command.claim.as_deref())
         .map_err(|error| DbError::from(&error))?;
     Ok((Some(seq), rows))
 }

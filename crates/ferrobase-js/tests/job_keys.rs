@@ -219,6 +219,39 @@ jobs.define('two', async ({{ payload }}) => {{
     assert_eq!(server.count(&authors()), 2, "the before hook ran again");
 }
 
+/// K9: a run again gets the record of each replayed write as it was committed, not as it is stored now: a record that
+/// was changed after the first run has its old values, and a record that was deleted after the first run is still the
+/// answer (not `undefined`). The run again must see what the first run saw (the ruling after Task 2B). Mutation: the
+/// replay reads the records as they are stored now → the answer is `["changed",null]`.
+#[test]
+fn a_run_again_gets_each_record_as_it_was_committed() {
+    let (n1, n2, owner) = (id("n1"), id("n2"), id("alice"));
+    let server = server(&format!(
+        "jobs.define('two', async ({{ payload }}) => {{
+    const a = await db.create('notes/notes', {{ id: '{n1}', owner: '{owner}', private: false, title: 'one' }})
+    const b = await db.create('notes/notes', {{ id: '{n2}', owner: '{owner}', private: false, title: 'two' }})
+    if (payload.fail) throw new Error('the run fails after its writes')
+    return [a === undefined ? null : a.title, b === undefined ? null : b.title]
+}})
+"
+    ));
+    assert!(matches!(server.run("two", "{\"fail\":true}"), Err(CallError::Thrown { .. })));
+    let later = vec![
+        Op::Update {
+            collection: notes(),
+            id: RowId::from(test_id("n1")),
+            set: [("title".to_string(), Value::Text("changed".to_string()))].into(),
+        },
+        Op::Delete { collection: notes(), id: RowId::from(test_id("n2")) },
+    ];
+    server.db.write_as(&Authority::Full, later).unwrap();
+    let after = server.seq();
+    assert_eq!(server.run("two", "{\"fail\":false}"), Ok("[\"one\",\"two\"]".to_string()));
+    assert_eq!(server.seq(), after, "a write of the run again committed");
+    assert_eq!(server.title("n1"), Some(Value::Text("changed".to_string())));
+    assert_eq!(server.count(&notes()), 1);
+}
+
 /// K2: only writes take an order number; a read takes none. The stored keys are the hashes of `j<id>-0` and `j<id>-1`,
 /// with the empty user.
 #[test]

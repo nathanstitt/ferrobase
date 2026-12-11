@@ -472,7 +472,8 @@ pub(crate) fn serve_transaction(
             match u64::try_from(batch.seq - 1) {
                 Ok(seq) => {
                     if let Some(keyed) = keyed {
-                        store_unchanged(conn, &keyed, seq, at);
+                        // The answer of a transaction is its number: it has no records.
+                        store_unchanged(conn, &keyed, seq, &[], at);
                     }
                     Ended::Unchanged { seq, reply }
                 }
@@ -485,7 +486,7 @@ pub(crate) fn serve_transaction(
         }
         // The stamp of the commit stops at the end of `db.transaction`, as each statement of the transaction does.
         (Stop::Commit(reply, claim, keyed), None) => {
-            match finish_batch(tx, feed, batch.seq, at, keyed.as_ref(), Some((end, tools.timer.as_ref())), claim.as_deref()) {
+            match finish_batch(tx, feed, batch.seq, at, keyed.as_ref(), &[], Some((end, tools.timer.as_ref())), claim.as_deref()) {
                 Ok(seq) => {
                     tools.wake_jobs(batch.jobs_added);
                     Ended::Committed { seq, reply }

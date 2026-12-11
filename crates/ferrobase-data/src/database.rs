@@ -1965,13 +1965,25 @@ struct StoredWrite {
     message: Option<String>,
     field: Option<String>,
     reason: Option<String>,
+    /// The JSON array of the records of the answer, for a job key of a record write.
+    records: Option<String>,
 }
 
 fn lookup_key(conn: &Connection, user: &User, key: &WriteKey) -> Result<Option<StoredWrite>, WriteError> {
     conn.query_row(
-        "SELECT hash, seq, code, message, field, reason FROM _writes WHERE user = ?1 AND key = ?2",
+        "SELECT hash, seq, code, message, field, reason, records FROM _writes WHERE user = ?1 AND key = ?2",
         [user.id.as_str(), key.as_str()],
-        |r| Ok(StoredWrite { hash: r.get(0)?, seq: r.get(1)?, code: r.get(2)?, message: r.get(3)?, field: r.get(4)?, reason: r.get(5)? }),
+        |r| {
+            Ok(StoredWrite {
+                hash: r.get(0)?,
+                seq: r.get(1)?,
+                code: r.get(2)?,
+                message: r.get(3)?,
+                field: r.get(4)?,
+                reason: r.get(5)?,
+                records: r.get(6)?,
+            })
+        },
     )
     .optional()
     .map_err(write_storage)
@@ -2033,13 +2045,18 @@ fn write_batch(
 ) -> Result<(Applied, Vec<Row>), WriteError> {
     let Run { authority, origin, ops, at, key, records: wanted, claim } = run;
     let limits = tools.limits;
-    // A job write that committed before (plan 2, Task 2B): its records are read again as they are stored, so that
-    // `db.create` of a run again returns the stored record. The writer is the only writer, so the key that this read
-    // finds is the key that `begin_batch` finds. A client key gives the number only (`begin_batch`).
+    // A job write that committed before (plan 2, Task 2B): the answer is the records as they were at its commit, which
+    // the key stores, so that a run again sees what the first run saw, also when a record changed or went later. The
+    // writer is the only writer, so the key that this read finds is the key that `begin_batch` finds. A client key
+    // gives the number only (`begin_batch`).
     if let Some(keyed) = key.filter(|keyed| keyed.is_job())
-        && let Some(stored) = stored_key(conn, keyed)?
+        && let Some(stored) = lookup_key(conn, &keyed.user, &keyed.key)?
     {
-        return Ok((Applied::Replayed(stored?), stored_records(conn, schema, &ops)?));
+        let records = stored.records.clone();
+        let seq = match replay(stored, &keyed.hash)? {
+            Applied::Replayed(seq) | Applied::Committed(seq) | Applied::Unchanged(seq) => seq,
+        };
+        return Ok((Applied::Replayed(seq), stored_answer_records(records.as_deref())?));
     }
     let (tx, seq) = match begin_batch(conn, key)? {
         Begun::Open(tx, seq) => (tx, seq),
@@ -2091,27 +2108,25 @@ fn write_batch(
         return Ok((Applied::Unchanged(current), records_after_rollback(conn, schema, &records)?));
     }
     // A batch has no limit for its own statements (spec section 8.7): its stamp has no end.
-    let seq = finish_batch(tx, feed, batch.seq, at, key, None, claim)?;
+    let records: Vec<Row> = records.into_iter().map(|(_, record)| record).collect();
+    let seq = finish_batch(tx, feed, batch.seq, at, key, &records, None, claim)?;
     tools.wake_jobs(batch.jobs_added);
-    Ok((Applied::Committed(seq), records.into_iter().map(|(_, record)| record).collect()))
+    Ok((Applied::Committed(seq), records))
 }
 
-/// The record of each insert and update of `ops` as it is stored now, in op order, read with full authority; a row
-/// that is not stored any more is left out.
-fn stored_records(conn: &Connection, schema: &Schema, ops: &[Op]) -> Result<Vec<Row>, WriteError> {
-    let mut stored = Vec::new();
-    for op in ops {
-        let (collection, id) = match op {
-            Op::Insert { collection, row } => (collection, id_text(row)),
-            Op::Update { collection, id, .. } => (collection, id.clone()),
-            Op::Delete { .. } => continue,
-        };
-        let spec = unknown(schema, collection)?;
-        if let Some(row) = read_row(conn, collection, spec, &id)? {
-            stored.push(row);
-        }
-    }
-    Ok(stored)
+/// The text that `_writes.records` stores for the answer `records` of a write with the key `keyed`: the JSON array of
+/// the records for a job key (a run again gets them as they were at the commit); `None` for a client key, which stores
+/// the number only.
+fn answer_records_text(keyed: &Keyed, records: &[Row]) -> Result<Option<String>, serde_json::Error> {
+    if keyed.is_job() { serde_json::to_string(records).map(Some) } else { Ok(None) }
+}
+
+/// The records of a stored job key (`_writes.records`): empty when the key stores none (the key of a transaction).
+fn stored_answer_records(text: Option<&str>) -> Result<Vec<Row>, WriteError> {
+    text.map_or_else(
+        || Ok(Vec::new()),
+        |text| serde_json::from_str(text).map_err(|e| write_storage(format!("the stored records of a write key do not parse: {e}"))),
+    )
 }
 
 /// The records of a batch with no net change, read again after its rollback: each record as it is stored, with its
@@ -2129,15 +2144,17 @@ fn records_after_rollback(conn: &Connection, schema: &Schema, records: &[(Collec
 
 /// Ends a batch whose ops and `beforeCommit` hooks (`run_before_commit`) all passed: `stamp`, the stored sequence
 /// number, the write key (in the same transaction, so that the commit and its key exist together or not at all), and
-/// the commit. `end` is the end of the time of an explicit transaction or of a raw statement: the stamp stops there.
-/// `claim` is the claim of a write of a call: the commit step takes it, and a write that its caller abandoned rolls back
-/// (the drop of `tx`).
+/// the commit. `records` is the answer of the write: a job key stores it, as it is at the commit. `end` is the end of
+/// the time of an explicit transaction or of a raw statement: the stamp stops there. `claim` is the claim of a write of
+/// a call: the commit step takes it, and a write that its caller abandoned rolls back (the drop of `tx`).
+#[expect(clippy::too_many_arguments, reason = "each argument is one part of the commit; a struct would only rename them")]
 pub(crate) fn finish_batch(
     tx: rusqlite::Transaction<'_>,
     feed: &Feed<'_>,
     seq: i64,
     at: i64,
     key: Option<&Keyed>,
+    records: &[Row],
     end: StampEnd<'_>,
     claim: Option<&WriteClaim>,
 ) -> Result<u64, WriteError> {
@@ -2151,10 +2168,12 @@ pub(crate) fn finish_batch(
     if stored != seq {
         return Err(WriteError::Storage(format!("the sequence number moved during the batch: it used {seq}, and stored {stored}")));
     }
-    if let Some(Keyed { user, key, hash }) = key {
+    if let Some(keyed) = key {
+        let Keyed { user, key, hash } = keyed;
+        let answer = answer_records_text(keyed, records).map_err(|e| write_storage(format!("the records of a write key: {e}")))?;
         tx.execute(
-            "INSERT INTO _writes (user, key, hash, seq, at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![user.id.as_str(), key.as_str(), hash.as_slice(), seq, at],
+            "INSERT INTO _writes (user, key, hash, seq, records, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![user.id.as_str(), key.as_str(), hash.as_slice(), seq, answer, at],
         )
         .map_err(write_storage)?;
     }
@@ -2192,20 +2211,22 @@ fn store_refusal(conn: &mut Connection, user: &User, key: &WriteKey, hash: &Payl
 }
 
 /// Stores the answer of a keyed batch with no net change (`Applied::Unchanged`): the key with its payload hash and the
-/// current number `seq`, in its own small transaction after the batch's rollback, as `store_refusal` does. So a resend
+/// current number `seq` (and, for a job key, its answer `records`), in its own small transaction after the batch's
+/// rollback, as `store_refusal` does. So a resend
 /// of the key gets this answer and does not run again, and the key with another payload is `key_reused` (spec 2a
 /// section 9). It writes only `_writes`: no row of a collection, no new number, no stamp, no `Commit` (the capture
 /// skips tables whose name starts with `_`). The writer is one thread, so no command runs between the rollback and
 /// this. A failure is logged and the answer still goes to the caller; a resend then runs the batch again, which has
 /// no net change again unless another write came in between.
-pub(crate) fn store_unchanged(conn: &mut Connection, keyed: &Keyed, seq: u64, at: i64) {
+pub(crate) fn store_unchanged(conn: &mut Connection, keyed: &Keyed, seq: u64, records: &[Row], at: i64) {
     let Keyed { user, key, hash } = keyed;
     let stored = (|| {
         let seq = i64::try_from(seq).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        let answer = answer_records_text(keyed, records).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
-            "INSERT OR IGNORE INTO _writes (user, key, hash, seq, at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![user.id.as_str(), key.as_str(), hash.as_slice(), seq, at],
+            "INSERT OR IGNORE INTO _writes (user, key, hash, seq, records, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![user.id.as_str(), key.as_str(), hash.as_slice(), seq, answer, at],
         )?;
         tx.commit()
     })();
@@ -2536,7 +2557,7 @@ fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
     // `CREATE TABLE IF NOT EXISTS` keeps a table of an older binary as it is. A table of the server whose shape
     // changed is checked first, before any write, so that an old data directory fails at open (and is left as
     // it was) and not at its first delete. A new file has no such table.
-    for (table, column) in [("_tombstones", "version"), ("_writes", "reason")] {
+    for (table, column) in [("_tombstones", "version"), ("_writes", "reason"), ("_writes", "records")] {
         let old: bool = conn
             .query_row(
                 "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)
@@ -2560,10 +2581,11 @@ fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
          ) STRICT, WITHOUT ROWID;
          CREATE INDEX IF NOT EXISTS _tombstones_seq ON _tombstones (collection, seq);
          CREATE INDEX IF NOT EXISTS _tombstones_at ON _tombstones (at);
-         -- `field` and `reason` of a stored refusal give the same answer again (a `rejected` has both).
+         -- `field` and `reason` of a stored refusal give the same answer again (a `rejected` has both). `records`
+         -- is the answer of a job write as it was at its commit (a JSON array): a run again sees what the first run saw.
          CREATE TABLE IF NOT EXISTS _writes (
              user TEXT NOT NULL, key TEXT NOT NULL, hash BLOB NOT NULL,
-             seq INTEGER, code TEXT, message TEXT, field TEXT, reason TEXT, at INTEGER NOT NULL,
+             seq INTEGER, code TEXT, message TEXT, field TEXT, reason TEXT, records TEXT, at INTEGER NOT NULL,
              PRIMARY KEY (user, key)
          ) STRICT, WITHOUT ROWID;
          CREATE INDEX IF NOT EXISTS _writes_at ON _writes (at);
@@ -2787,14 +2809,14 @@ fn writer_loop(
                 }
                 let answer = match result {
                     Ok((Applied::Replayed(seq), records)) => {
-                        // Empty for a client key; the stored records for a job key (`write_batch`).
+                        // Empty for a client key; the records as they were at the commit for a job key (`write_batch`).
                         capture.clear();
                         Ok(Written { seq, records })
                     }
                     Ok((Applied::Unchanged(seq), records)) => {
                         capture.clear();
                         if let Some(keyed) = &key {
-                            store_unchanged(&mut conn, keyed, seq, now);
+                            store_unchanged(&mut conn, keyed, seq, &records, now);
                         }
                         Ok(Written { seq, records })
                     }
@@ -4863,6 +4885,8 @@ impl Database {
                         message: r.get(3)?,
                         field: r.get(4)?,
                         reason: r.get(5)?,
+                        // The answer here is the number only: a job write that replays goes to the writer for its records.
+                        records: None,
                     })
                 },
             )

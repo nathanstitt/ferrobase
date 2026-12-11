@@ -447,8 +447,9 @@ impl ServerCode for NoServerCode {
 pub struct Written {
     /// The sequence number of the commit (for a replayed key: the stored number).
     pub seq: u64,
-    /// The stored record of each insert and update, in op order. Empty for a replayed key (the key stores only the
-    /// number, so a repeat gets the number and no records) and for an empty batch.
+    /// The stored record of each insert and update, in op order. For a replayed job key: the records as they were at
+    /// the commit, which the key stores. Empty for a replayed client key (the key stores only the number, so a repeat
+    /// gets the number and no records) and for an empty batch.
     pub records: Vec<Row>,
 }
 
