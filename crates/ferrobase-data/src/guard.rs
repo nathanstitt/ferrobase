@@ -150,6 +150,11 @@ thread_local! {
 /// The table that holds the counters of `AUTOINCREMENT`.
 const SEQUENCE_TABLE: &str = "sqlite_sequence";
 
+/// True when `names` holds `name` in any ASCII letter case: SQLite takes `"_CREDENTIALS"` as `_credentials`.
+fn any_name(names: &[&str], name: &str) -> bool {
+    names.iter().any(|listed| listed.eq_ignore_ascii_case(name))
+}
+
 /// A refusal of a use of `table`. An empty column (the read of `count(*)`) names the table alone.
 fn denied(table: &str, column: Option<&str>) -> Result<(), Denied> {
     Err(Denied::Table { table: table.to_owned(), column: column.filter(|column| !column.is_empty()).map(str::to_owned) })
@@ -169,28 +174,39 @@ fn denied(table: &str, column: Option<&str>) -> Result<(), Denied> {
 /// - each schema change of `users` or of a private table: alter, rename, drop, and each index or trigger on it (a
 ///   trigger on `users` with any name), and a view with the name of a listed trigger;
 /// - each pragma that is not a read on the lists of this module.
+///
+/// In the scope it lets each action pass for a direct statement (no accessor) and for a listed trigger. A statement of
+/// any other trigger (a trigger of the app that a system write sets off, for example through a foreign key action) is
+/// decided as outside the scope, and it also cannot insert, update or delete a row of `users` (review of Task 7,
+/// item 1).
+///
+/// Each name compare ignores ASCII case, as SQLite's names do (review of Task 7, item 2).
 pub(crate) fn decide(guard: &AuthGuard, in_scope: bool, context: &AuthContext<'_>) -> Result<(), Denied> {
-    if in_scope {
+    let listed = |name: &str| any_name(guard.triggers, name);
+    let listed_trigger = context.accessor.is_some_and(listed);
+    let app_trigger = context.accessor.is_some() && !listed_trigger;
+    if in_scope && !app_trigger {
         return Ok(());
     }
-    let private = |table: &str| guard.private_tables.contains(&table);
-    let guarded = |table: &str| table == USERS_TABLE || private(table);
-    let listed = |name: &str| guard.triggers.contains(&name);
-    let listed_trigger = context.accessor.is_some_and(listed);
+    let users = |table: &str| table.eq_ignore_ascii_case(USERS_TABLE);
+    let private = |table: &str| any_name(guard.private_tables, table);
+    let guarded = |table: &str| users(table) || private(table);
+    let sequence = |table: &str| table.eq_ignore_ascii_case(SEQUENCE_TABLE);
     match context.action {
+        AuthAction::Insert { table_name } | AuthAction::Delete { table_name } | AuthAction::Update { table_name, .. }
+            if in_scope && users(table_name) =>
+        {
+            denied(table_name, None)
+        }
         AuthAction::Update { table_name, column_name }
-            if table_name == USERS_TABLE && (column_name == "id" || guard.users_columns.contains(&column_name)) =>
+            if users(table_name) && (column_name.eq_ignore_ascii_case("id") || any_name(guard.users_columns, column_name)) =>
         {
             denied(table_name, Some(column_name))
         }
-        AuthAction::Insert { table_name } | AuthAction::Delete { table_name } if table_name == SEQUENCE_TABLE => denied(table_name, None),
-        AuthAction::Update { table_name, .. } if table_name == SEQUENCE_TABLE => denied(table_name, None),
+        AuthAction::Insert { table_name } | AuthAction::Delete { table_name } if sequence(table_name) => denied(table_name, None),
+        AuthAction::Update { table_name, .. } if sequence(table_name) => denied(table_name, None),
         AuthAction::Insert { table_name } if private(table_name) => {
-            if listed_trigger && table_name == guard.changes_table {
-                Ok(())
-            } else {
-                denied(table_name, None)
-            }
+            if listed_trigger && table_name.eq_ignore_ascii_case(guard.changes_table) { Ok(()) } else { denied(table_name, None) }
         }
         AuthAction::Read { table_name, column_name } if private(table_name) => {
             if listed_trigger {

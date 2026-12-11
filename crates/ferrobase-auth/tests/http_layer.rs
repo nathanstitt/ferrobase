@@ -384,6 +384,63 @@ fn throttle_map_bound() {
     assert_eq!(throttle.len(LimitClass::A, &address("198.51.100.7")), 0);
 }
 
+/// Review 7, item 5: a request with more than one `Origin`, `Sec-Fetch-Site` or `Content-Type` is 400
+/// `invalid_request`: the checks of spec 11.1 read one value of each.
+#[tokio::test]
+async fn repeated_check_headers_are_refused() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let origin = "https://app.example.test";
+    for (label, client) in [
+        ("two origins", auth.http().with_origin(origin).with_origin("https://evil.test")),
+        ("the same origin twice", auth.http().with_origin(origin).with_origin(origin)),
+        ("two Sec-Fetch-Site", auth.http().with_header("Sec-Fetch-Site", "same-origin").with_header("Sec-Fetch-Site", "cross-site")),
+        ("two Content-Type", auth.http().with_header("Content-Type", "application/json")),
+    ] {
+        for method in ["POST", "GET"] {
+            let reply = client.send(method, ECHO, Some("application/json"), serde_json::to_vec(&echo_body()).expect("json")).await;
+            assert_eq!(reply.status, 400, "{label} {method}: {reply:?}");
+            assert_eq!(error_of(&reply).0, "invalid_request", "{label} {method}");
+        }
+    }
+    // The positive control: one of each passes.
+    let one = auth.http().with_origin(origin).with_header("Sec-Fetch-Site", "same-origin");
+    assert_eq!(one.post(ECHO, &echo_body()).await.status, 200);
+}
+
+fn unknown_name(n: u32) -> ThrottleKey {
+    let mut hash = [0_u8; 32];
+    hash[..4].copy_from_slice(&n.to_be_bytes());
+    ThrottleKey::UnknownName(hash)
+}
+
+/// Review 7, item 4: the failures of unknown names count in their own map, so that junk names never drop the counter
+/// of a known user name. An unknown name has the same limit as a known one.
+#[test]
+fn unknown_names_cannot_drop_a_known_counter() {
+    let clock = TestClock::at(1_700_000_000_000);
+    let throttle = throttle(&clock);
+    let alice = name(1);
+    for _ in 0..10 {
+        throttle.fail(LimitClass::A, &alice);
+    }
+    limited(throttle.check(LimitClass::A, &alice));
+    clock.advance(Duration::from_millis(1));
+    for n in 0..=u32::try_from(MAX_KEYS).expect("fits") {
+        throttle.fail(LimitClass::A, &unknown_name(n));
+    }
+    assert_eq!(throttle.len(LimitClass::A, &unknown_name(0)), MAX_KEYS, "the map of unknown names is full");
+    assert_eq!(throttle.len(LimitClass::A, &alice), 1, "the map of known names holds alice alone");
+    limited(throttle.check(LimitClass::A, &alice));
+    // The positive control: an unknown name is limited after the same count as a known one.
+    let bob = unknown_name(u32::MAX);
+    for _ in 0..9 {
+        throttle.fail(LimitClass::A, &bob);
+    }
+    throttle.check(LimitClass::A, &bob).expect("9 failures pass");
+    throttle.fail(LimitClass::A, &bob);
+    limited(throttle.check(LimitClass::A, &bob));
+}
+
 /// Review Focus 3: odd input gets a code of spec 11.3, never a 500. Each later route task adds its rows.
 #[tokio::test]
 async fn odd_inputs_get_a_code() {

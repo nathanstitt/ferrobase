@@ -6,7 +6,9 @@
 //! than it. When the clock goes back, each counter keeps its newest bucket as "now", so a window never opens early and
 //! nothing panics (Review Focus 4).
 //!
-//! Each map holds at most [`MAX_KEYS`] keys. When a map is full, it drops the key that counted the longest time ago.
+//! Each map holds at most [`MAX_KEYS`] keys. When a map is full, it drops the key that counted the longest time ago. The
+//! failures of names that belong to no user ([`ThrottleKey::UnknownName`]) are in a map of their own, so that a flood
+//! of junk names never drops the counter of a known name.
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, PoisonError},
@@ -51,6 +53,9 @@ pub enum ThrottleKey {
     Address(IpNet),
     /// The keyed hash of the normal form of a name or of a mail address (sub-key `ferrobase/1/mac/throttle`).
     Name([u8; 32]),
+    /// As [`ThrottleKey::Name`], for a name that belongs to no user. These count in their own map, so that a flood of
+    /// junk names can never drop the counter of a known name (review of Task 7, item 4).
+    UnknownName([u8; 32]),
     /// The hash of a pending step.
     Pending([u8; 32]),
     /// The server as a whole (class S).
@@ -63,6 +68,7 @@ impl std::fmt::Debug for ThrottleKey {
         match self {
             ThrottleKey::Address(net) => write!(f, "Address({net})"),
             ThrottleKey::Name(_) => f.write_str("Name(..)"),
+            ThrottleKey::UnknownName(_) => f.write_str("UnknownName(..)"),
             ThrottleKey::Pending(_) => f.write_str("Pending(..)"),
             ThrottleKey::Server => f.write_str("Server"),
         }
@@ -74,6 +80,7 @@ impl std::fmt::Debug for ThrottleKey {
 enum KeyKind {
     Address,
     Name,
+    UnknownName,
     Pending,
     Server,
 }
@@ -83,6 +90,7 @@ impl ThrottleKey {
         match self {
             ThrottleKey::Address(_) => KeyKind::Address,
             ThrottleKey::Name(_) => KeyKind::Name,
+            ThrottleKey::UnknownName(_) => KeyKind::UnknownName,
             ThrottleKey::Pending(_) => KeyKind::Pending,
             ThrottleKey::Server => KeyKind::Server,
         }
@@ -199,6 +207,8 @@ impl Throttle {
         let requests = |limit, window| Rule { limit, window, each_request: true, lock: None };
         let rules: HashMap<(LimitClass, KeyKind), Rule> = [
             ((LimitClass::A, KeyKind::Name), failures(settings.throttle_account_failures, window)),
+            // The same limit for a name of no user, so that the answer does not show whether the name exists.
+            ((LimitClass::A, KeyKind::UnknownName), failures(settings.throttle_account_failures, window)),
             ((LimitClass::A, KeyKind::Address), failures(settings.throttle_address_failures, window)),
             ((LimitClass::M, KeyKind::Name), requests(settings.throttle_mails_per_hour, minutes(60))),
             ((LimitClass::M, KeyKind::Address), requests(30, minutes(15))),

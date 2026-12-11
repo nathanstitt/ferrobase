@@ -1020,6 +1020,9 @@ enum Statement {
 
 /// Maps a constraint failure to the client's code; any other failure is `storage`.
 fn sqlite_error(name: &CollectionName, id: &RowId, statement: Statement, error: rusqlite::Error) -> WriteError {
+    // A refusal of the auth guard (for example of a trigger that the statement sets off) names the table and the
+    // column; this runs on the thread that prepared the statement.
+    let error = crate::guard::explain(error);
     let rusqlite::Error::SqliteFailure(failure, message) = &error else {
         return WriteError::Storage(format!("collection \"{name}\", id \"{id}\": {error}"));
     };

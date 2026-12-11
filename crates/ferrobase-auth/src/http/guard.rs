@@ -11,7 +11,7 @@ use std::{
 use axum::{
     body::{Body, Bytes},
     extract::{ConnectInfo, FromRequest, FromRequestParts, Path, Request, State},
-    http::{HeaderMap, Method, header, request::Parts},
+    http::{HeaderMap, HeaderName, Method, header, request::Parts},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -71,6 +71,13 @@ async fn check(state: &HttpState, mut request: Request) -> AuthResult<Request> {
     let ip = client_address(peer, forwarded.as_deref(), &state.settings.trusted_proxies);
     request.extensions_mut().insert(ClientAddress(ip));
     state.throttle.check(LimitClass::G, &ThrottleKey::Address(limit_key(ip)))?;
+    // The checks read one value of each; a second value could differ from the one that a check read (review of
+    // Task 7, item 5).
+    for name in [header::ORIGIN, HeaderName::from_static("sec-fetch-site"), header::CONTENT_TYPE] {
+        if request.headers().get_all(&name).iter().nth(1).is_some() {
+            return Err(invalid_request(format!("the request has more than one {name} header")));
+        }
+    }
     if request.method() == Method::GET || request.method() == Method::HEAD {
         return Ok(request);
     }

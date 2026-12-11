@@ -359,3 +359,167 @@ fn a_refused_read_with_no_column_names_the_table() {
     let text = error.to_string();
     assert!(text.contains("the table _credentials") && !text.contains("_credentials.:"), "{text}");
 }
+
+fn delete_user(db: &Database, name: &str) -> Result<u64, String> {
+    db.system_write(vec![Op::Delete { collection: users(), id: id(name).into() }], |_| Ok(()))
+        .map(|(seq, ())| seq)
+        .map_err(|error| error.to_string())
+}
+
+fn exists(db: &Database, name: &str) -> bool {
+    let id = id(name);
+    db.auth_read(move |c| c.query_row("SELECT count(*) FROM users WHERE id = ?1", [id], |r| r.get::<_, i64>(0))).expect("read") == 1
+}
+
+fn rows(db: &Database, table: &'static str) -> i64 {
+    db.with_writer(move |c| c.query_row(&format!("SELECT count(*) FROM \"{table}\""), [], |r| r.get::<_, i64>(0)))
+        .expect("writer")
+        .expect("count")
+}
+
+/// Review 7, item 1 (probe N1): in the auth scope, a trigger of the app that a system write sets off (here through a
+/// foreign key with `ON DELETE CASCADE`) cannot read a private table. Only a direct statement of the auth code and a
+/// listed trigger use one.
+#[test]
+fn an_app_trigger_cannot_read_a_private_table_in_the_scope() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open(dir.path());
+    raw_batch(
+        &db,
+        "CREATE TABLE leak (e TEXT);
+         CREATE TABLE notes (id TEXT PRIMARY KEY, owner TEXT REFERENCES users(id) ON DELETE CASCADE);",
+    )
+    .expect("app tables");
+    let note = |owner: &str| format!("INSERT INTO notes VALUES ('{owner}', '{}')", id(owner));
+    raw_batch(&db, &format!("{}; {}", note("mallory"), note("off"))).expect("notes");
+    // The positive control: an app trigger that uses no private table runs in the cascade of a system write.
+    raw_batch(&db, "CREATE TRIGGER notes_log AFTER DELETE ON notes BEGIN INSERT INTO leak VALUES ('note ' || OLD.id); END")
+        .expect("a log trigger");
+    delete_user(&db, "off").expect("a delete with an app trigger");
+    assert_eq!(rows(&db, "leak"), 1);
+    raw_batch(
+        &db,
+        "DROP TRIGGER notes_log;
+         CREATE TRIGGER notes_spy AFTER DELETE ON notes BEGIN INSERT INTO leak SELECT email || ':' || password FROM _credentials; END",
+    )
+    .expect("the spy trigger");
+    let error = delete_user(&db, "mallory").expect_err("the spy reads _credentials in the scope");
+    assert!(error.contains("auth guard") && error.contains("_credentials"), "{error}");
+    assert!(exists(&db, "mallory"), "the refused write changed nothing");
+    assert_eq!(rows(&db, "leak"), 1, "nothing leaked");
+}
+
+/// Review 7, item 1: the same with `ON DELETE SET NULL` and an `UPDATE` trigger that writes and reads a private table,
+/// and with an app trigger that writes `users` in the scope.
+#[test]
+fn an_app_trigger_cannot_write_a_private_table_or_users_in_the_scope() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open(dir.path());
+    raw_batch(
+        &db,
+        &format!(
+            "CREATE TABLE leak (e TEXT);
+             CREATE TABLE posts (id TEXT PRIMARY KEY, owner TEXT REFERENCES users(id) ON DELETE SET NULL);
+             INSERT INTO posts VALUES ('p1', '{}');
+             CREATE TRIGGER posts_spy AFTER UPDATE ON posts BEGIN
+               UPDATE _credentials SET password = 'pwned' WHERE email = 'root@x.test';
+               INSERT INTO leak SELECT password FROM _credentials;
+             END;",
+            id("off")
+        ),
+    )
+    .expect("app tables");
+    let error = delete_user(&db, "off").expect_err("the spy writes _credentials in the scope");
+    assert!(error.contains("auth guard") && error.contains("_credentials"), "{error}");
+    assert!(exists(&db, "off"));
+    assert_eq!(rows(&db, "leak"), 0);
+    assert_eq!(count(&db, "SELECT count(*) FROM _credentials WHERE password = 'pwned'"), 0);
+    // An app trigger that would make a superuser or move an id in the scope.
+    for body in [
+        format!("UPDATE users SET superuser = 1 WHERE id = '{}'", id("mallory")),
+        "INSERT INTO users (id, name, role, superuser) VALUES ('01HZZZZZZZZZZZZZZZZZZZZZZZ', 'x', 'member', 1)".to_string(),
+        format!("UPDATE users SET id = '01HTMPTMPTMPTMPTMPTMPTMPTM' WHERE id = '{}'", id("mallory")),
+    ] {
+        raw_batch(&db, &format!("DROP TRIGGER IF EXISTS posts_spy; CREATE TRIGGER posts_spy AFTER UPDATE ON posts BEGIN {body}; END;"))
+            .expect("the trigger");
+        let error = delete_user(&db, "off").expect_err(&body);
+        assert!(error.contains("auth guard") && error.contains("users"), "{body}: {error}");
+        assert!(exists(&db, "off"), "{body}");
+        assert_eq!(flags(&db, "mallory"), (false, false), "{body}");
+        assert!(exists(&db, "mallory"), "{body}");
+    }
+    // The positive control: with no spy, the same system write passes and the cascade runs.
+    raw_batch(&db, "DROP TRIGGER posts_spy").expect("drop");
+    delete_user(&db, "off").expect("the delete");
+    assert_eq!(rows(&db, "posts"), 1);
+}
+
+/// Review 7, items 2 and 3: each name compare of the guard ignores ASCII case, as SQLite's names do.
+#[test]
+fn the_guard_compares_names_in_any_letter_case() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open(dir.path());
+    // `sqlite_sequence` exists after the first table with `AUTOINCREMENT`.
+    raw_batch(&db, "CREATE TABLE log (n INTEGER PRIMARY KEY AUTOINCREMENT, x TEXT)").expect("an app table");
+    for (sql, name) in [
+        ("SELECT count(*) FROM \"_CREDENTIALS\"", "_CREDENTIALS"),
+        ("SELECT count(*) FROM _Sessions", "_Sessions"),
+        ("SELECT count(*) FROM \"_AUTH_EVENTS\"", "_AUTH_EVENTS"),
+        ("SELECT email FROM \"_Credentials\"", "_credentials.email"),
+        ("DELETE FROM \"_CREDENTIALS\" WHERE 0", "_CREDENTIALS"),
+        ("UPDATE \"_CREDENTIALS\" SET password = 'x' WHERE 0", "_CREDENTIALS"),
+        ("INSERT INTO \"_AUTH_CHANGES\" (user, kind) VALUES ('x', 'role')", "_AUTH_CHANGES"),
+        ("CREATE VIEW Users_Auth_Change_Delete AS SELECT 1", "Users_Auth_Change_Delete"),
+        ("CREATE TEMP VIEW USERS_AUTH_CHANGE_ROLE AS SELECT 1", "USERS_AUTH_CHANGE_ROLE"),
+        ("DROP TRIGGER \"USERS_AUTH_COLUMNS_INSERT\"", "users"),
+        ("CREATE TRIGGER x1 AFTER UPDATE ON \"Users\" BEGIN SELECT 1; END", "Users"),
+        ("CREATE INDEX i_users ON \"USERS\" (name)", "USERS"),
+        ("UPDATE \"USERS\" SET \"ID\" = 'zz' WHERE 0", "USERS.ID"),
+        ("UPDATE users SET SUPERUSER = 1 WHERE 0", "users.SUPERUSER"),
+        ("UPDATE \"SQLITE_SEQUENCE\" SET seq = 1 WHERE 0", "SQLITE_SEQUENCE"),
+    ] {
+        // SQLite gives some names as written and some as the schema has them, so the name is found in any case.
+        let error = raw_batch(&db, sql).expect_err(sql).to_ascii_lowercase();
+        assert!(error.contains("auth guard") && error.contains(&name.to_ascii_lowercase()), "{sql}: {error}");
+    }
+    for sql in ["SELECT count(*) FROM \"_CREDENTIALS\"", "SELECT count(*) FROM _Sessions", "SELECT count(*) FROM \"_AUTH_EVENTS\""] {
+        let error = db.reader_read(move |c| c.query_row(sql, [], |r| r.get::<_, i64>(0))).expect_err(sql);
+        assert!(error.to_string().contains("auth guard"), "{sql}: {error}");
+    }
+    // The positive control: the same reads in the scope.
+    assert_eq!(count(&db, "SELECT count(*) FROM \"_CREDENTIALS\""), 3);
+}
+
+/// Review 7, item 2: `install` finds an object with a listed name in any letter case: a view is refused, and a trigger
+/// of another text is made again.
+#[test]
+fn install_finds_listed_names_in_any_letter_case() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open_bare(dir.path());
+    raw_batch(&db, "CREATE VIEW USERS_AUTH_CHANGE_DELETE AS SELECT 1").expect("before the guard");
+    let error = install(&db).expect_err("a view with a listed name");
+    assert!(error.message.contains("USERS_AUTH_CHANGE_DELETE"), "{}", error.message);
+    drop(db);
+
+    let dir = tempfile::tempdir().expect("dir");
+    drop(open(dir.path()));
+    let (db, _) = open_bare(dir.path());
+    raw_batch(
+        &db,
+        "DROP TRIGGER users_auth_change_role;
+         CREATE TRIGGER \"USERS_AUTH_CHANGE_ROLE\" AFTER UPDATE OF role ON users BEGIN SELECT 1; END;",
+    )
+    .expect("before the guard");
+    install(&db).expect("install makes the trigger again");
+    let sql: String = db
+        .auth_read(|c| {
+            c.query_row(
+                "SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = 'users_auth_change_role' COLLATE NOCASE",
+                [],
+                |r| r.get(0),
+            )
+        })
+        .expect("the trigger");
+    let expected = ferrobase_auth::schema::TRIGGERS.iter().find(|(name, _)| *name == "users_auth_change_role").expect("listed").1;
+    assert_eq!(sql, expected);
+}

@@ -201,8 +201,9 @@ pub const AUTH_GUARD: AuthGuard = AuthGuard {
 pub fn install(db: &Database) -> AuthResult<()> {
     db.system_write(Vec::new(), |tx| {
         // An object that is not a trigger and has a listed name (a view) would read the private tables as the trigger:
-        // the guard takes a statement's accessor by its name (review of Task 6, item 2).
-        let mut other = tx.prepare("SELECT type, name FROM sqlite_schema WHERE type <> 'trigger' AND name = ?1")?;
+        // the guard takes a statement's accessor by its name (review of Task 6, item 2). SQLite's names ignore ASCII case,
+        // so each look-up by name does too (review of Task 7, item 2).
+        let mut other = tx.prepare("SELECT type, name FROM sqlite_schema WHERE type <> 'trigger' AND name = ?1 COLLATE NOCASE")?;
         for name in PRIVATE_OBJECTS {
             let found: Option<(String, String)> = other.query_row([name], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
             if let Some((kind, name)) = found {
@@ -214,8 +215,9 @@ pub fn install(db: &Database) -> AuthResult<()> {
         drop(other);
         tx.execute_batch(TABLES)?;
         for (name, text) in TRIGGERS {
-            let stored: Option<Option<String>> =
-                tx.query_row("SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = ?1", [name], |r| r.get(0)).optional()?;
+            let stored: Option<Option<String>> = tx
+                .query_row("SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND name = ?1 COLLATE NOCASE", [name], |r| r.get(0))
+                .optional()?;
             match stored {
                 Some(Some(sql)) if sql == *text => continue,
                 Some(_) => {
