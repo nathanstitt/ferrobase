@@ -226,13 +226,15 @@
                     await swapStylesheet(frame.css.href);
                     result = 'css';
                 }
+                // With `applyJs`, a result `reload` means that the runtime already asked for the reload (`shell.reload`).
+                const apply = shell.applyJs;
                 if (frame.js) {
-                    result = shell.applyJs ? await shell.applyJs(frame.js) : 'reload';
+                    result = apply ? await apply(frame.js) : 'reload';
                 }
                 shell.build = frame.build;
                 applied(frame.build, result);
-                if (result === 'reload') {
-                    location.reload();
+                if (result === 'reload' && !apply) {
+                    shell.reload('the page has no runtime that applies JavaScript');
                 }
                 return;
             }

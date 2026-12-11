@@ -26,7 +26,10 @@ interface FerrobaseDevShell {
     reload(reason: string): void
     /** Shows an error of the kind `update`. */
     showError(kind: 'update', errors: FerrobaseDevError[]): void
-    /** Stage 2: the runtime gives the shell the function that applies the `js` part of an update. */
+    /**
+     * The runtime gives the shell the function that applies the `js` part of an update (the rules of spec 11). It loads
+     * the patch with `load`. `reload`: the runtime already asked for the reload with `reload`.
+     */
     applyJs?: (js: { url: string; seq: number; changedIds: string[] }) => Promise<'refresh' | 'none' | 'reload'>
 }
 
@@ -75,8 +78,21 @@ declare class DevRuntime {
     createModuleHotContext(moduleId: string): unknown
 }
 
+/** The members of React's refresh runtime (`react-refresh/runtime`) that the dev runtime uses. */
+interface RefreshRuntime {
+    register(type: unknown, id: string): void
+    performReactRefresh(): unknown
+    isLikelyComponentType(type: unknown): boolean
+    createSignatureFunctionForTransform(): unknown
+}
+
 /** The shell of the page. */
 declare var __ferrobase_dev__: FerrobaseDevShell
+/**
+ * Dev mode only: `@ferrobase/client` calls it when it opens a sync connection; the dev runtime sets it, and reloads the
+ * page when an update opened a connection (spec 11, rule 10).
+ */
+declare var __ferrobase_dev_connection__: (() => void) | undefined
 /** The dev runtime of the page: Rolldown's code calls it by this name. */
 declare var __rolldown_runtime__: DevRuntime | undefined
 /** The registration function of the refresh transform. */

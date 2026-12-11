@@ -4,8 +4,8 @@
 // the page only through the shell, `globalThis.__ferrobase_dev__` (the contract in `tools/dev-client/types.d.ts`),
 // which the shell makes before the entry runs. Part 5e gives the runtime another shell.
 //
-// Stage 1: each change of JavaScript reloads the page, so the runtime only registers the modules, gives the hot
-// contexts, asks the shell for lazy chunks and reports each payload that ran. Task 28 adds the rules of spec 11.
+// The runtime registers the modules, gives the hot contexts, asks the shell for lazy chunks, reports each payload that
+// ran, and applies the `js` part of an update by the Fast Refresh rules of spec 11 (`applyJs`, which the shell calls).
 
 // A module of a library can run before the preamble (its chunk is imported by the entry): the refresh transform
 // calls these two globals at its top level, so they must exist. The preamble replaces them (`$RefreshReg$` through
@@ -22,7 +22,8 @@ class FerrobaseHotContext {
     data = {};
 
     /**
-     * One entry for each call of `accept`: its function, or `undefined` for a call with none.
+     * One entry for each call of `accept` in the last run of the module: its function, or `undefined` for a call with
+     * none. A call with other arguments (a list of dependencies) is not supported, and is not recorded.
      * @type {(((exports: unknown) => void) | undefined)[]}
      */
     accepts = [];
@@ -42,9 +43,16 @@ class FerrobaseHotContext {
         this.runtime = runtime;
     }
 
-    /** @param {(exports: unknown) => void} [fn] */
-    accept(fn) {
-        this.accepts.push(fn);
+    /**
+     * The module takes its own updates (spec 11, rule 4). A function gets the exports of the run that replaces this
+     * run.
+     * @param {(exports: unknown) => void} [fn]
+     * @param {unknown[]} rest
+     */
+    accept(fn, ...rest) {
+        if (rest.length === 0 && (fn === undefined || typeof fn === 'function')) {
+            this.accepts.push(fn);
+        }
     }
 
     /** @param {(data: Record<string, unknown>) => void} fn */
@@ -58,10 +66,40 @@ class FerrobaseHotContext {
     }
 
     /**
-     * The dev footer calls this at the end of each module of app and package source (spec 9). Task 28 gives it its
-     * effect (the current module of spec 11).
+     * The dev footer calls this at the end of each module of app and package source (spec 9), after the last statement
+     * of the source and before the `$RefreshReg$` calls of the module (fact F3): the module is the current module.
      */
-    ferrobaseEnd() {}
+    ferrobaseEnd() {
+        this.runtime.currentModule = this.id;
+        this.runtime.ended.add(this.id);
+    }
+}
+
+/**
+ * What one walk gives (spec 11, rules 5 and 6): every module that the walk passed, and of those the boundaries. Or the
+ * reason for a reload.
+ * @typedef {{ updates: string[], boundaries: string[] } | { reload: string }} Plan
+ */
+
+/**
+ * What one module was before an update removed it. A run that throws puts it back (rule 9), so that the next update
+ * finds the same boundaries.
+ * @typedef {{ accepts: (((exports: unknown) => void) | undefined)[], component: boolean }} Before
+ */
+
+/**
+ * What one run gives (rules 7 to 9): the component boundaries whose exports are no longer all components or have
+ * other names (the walk goes on from them, rule 8), or the error of a module that threw.
+ * @typedef {{ walkOn: string[] } | { error: unknown }} Ran
+ */
+
+/**
+ * The text of a value that was thrown.
+ * @param {unknown} error
+ * @returns {string}
+ */
+function thrownMessage(error) {
+    return error instanceof Error ? error.message : String(error);
 }
 
 class FerrobaseDevRuntime extends DevRuntime {
@@ -72,10 +110,47 @@ class FerrobaseDevRuntime extends DevRuntime {
     contexts = new Map();
 
     /**
-     * React's refresh runtime, which the preamble gives. Task 28 uses it.
-     * @type {unknown}
+     * React's refresh runtime, which the preamble gives. `null`: Fast Refresh is off, and no module is a component
+     * module.
+     * @type {RefreshRuntime | null}
      */
     refresh = null;
+
+    /**
+     * The module whose `$RefreshReg$` calls come now (spec 11, "Which module a component belongs to"): set by the dev
+     * footer of the module, cleared by each `registerModule`.
+     * @type {string | null}
+     */
+    currentModule = null;
+
+    /**
+     * The modules whose last run registered a component.
+     * @type {Set<string>}
+     */
+    componentModules = new Set();
+
+    /**
+     * The modules whose dev footer ran during the run of an update: their run came to its end.
+     * @type {Set<string>}
+     */
+    ended = new Set();
+
+    /** The `seq` of the last update of this page (rule 1). */
+    lastSeq = 0;
+
+    /** The sync connections that `@ferrobase/client` opened during the runs of the current update (rule 10). */
+    connectionsOpened = 0;
+
+    /** @param {string} clientId */
+    constructor(clientId) {
+        super(clientId);
+        this.shell.applyJs = (js) => this.applyJs(js);
+        // `@ferrobase/client` calls this when it opens a socket. Only a call during the runs of an update counts:
+        // `applyJs` sets the count to 0 before them.
+        globalThis.__ferrobase_dev_connection__ = () => {
+            this.connectionsOpened += 1;
+        };
+    }
 
     /** The shell of the page, read at each call. */
     get shell() {
@@ -96,9 +171,26 @@ class FerrobaseDevRuntime extends DevRuntime {
     }
 
     /**
+     * Each module calls this before its own statements (fact R9): a new run starts, so it has no current module, no
+     * component and no `accept` call yet.
+     * @param {string} id
+     * @param {{ exports: unknown }} [exportsHolder]
+     * @param {boolean | 0 | 1} [isCommonJs]
+     */
+    registerModule(id, exportsHolder, isCommonJs) {
+        this.currentModule = null;
+        this.componentModules.delete(id);
+        const context = this.contexts.get(id);
+        if (context !== undefined) {
+            context.accepts = [];
+        }
+        super.registerModule(id, exportsHolder, isCommonJs);
+    }
+
+    /**
      * The preamble gives React's refresh runtime (spec 9). `$RefreshReg$` of the refresh transform then reaches
      * `refreshRegister` of this runtime.
-     * @param {unknown} runtime
+     * @param {RefreshRuntime} runtime
      */
     setRefresh(runtime) {
         this.refresh = runtime;
@@ -106,12 +198,18 @@ class FerrobaseDevRuntime extends DevRuntime {
     }
 
     /**
-     * `$RefreshReg$` of the refresh transform, after `setRefresh`. Stage 1 registers no component: each change of
-     * JavaScript reloads the page. Task 28 gives it its effect.
+     * `$RefreshReg$` of the refresh transform: a component of the current module. With no current module (a module
+     * with no dev footer, as a module of `node_modules`) it does nothing.
      * @param {unknown} type
      * @param {string} name
      */
-    refreshRegister(type, name) {}
+    refreshRegister(type, name) {
+        if (this.currentModule === null || this.refresh === null) {
+            return;
+        }
+        this.refresh.register(type, this.currentModule + ' ' + name);
+        this.componentModules.add(this.currentModule);
+    }
 
     /**
      * The dev server answers the lazy path with the modules of `proxyModuleId` that this page does not hold (spec 9,
@@ -129,6 +227,239 @@ class FerrobaseDevRuntime extends DevRuntime {
      */
     payloadDelivered(file) {
         this.shell.send({ t: 'delivered', file });
+    }
+
+    /**
+     * Applies the `js` part of an `update` by rules 1 to 11 of spec 11. The shell calls it through `shell.applyJs`.
+     * `reload`: the runtime asked the shell for the reload. `none`: no module ran (rule 3), or a module threw (rule 9).
+     * @param {{ url: string, seq: number, changedIds: string[] }} js
+     * @returns {Promise<'refresh' | 'none' | 'reload'>}
+     */
+    async applyJs({ url, seq, changedIds }) {
+        if (seq !== this.lastSeq + 1) {
+            return this.reloadFor('the update ' + seq + ' does not follow the update ' + this.lastSeq);
+        }
+        this.lastSeq = seq;
+        try {
+            await this.shell.load(url);
+        } catch (error) {
+            return this.reloadFor('the patch ' + url + ' did not load: ' + thrownMessage(error));
+        }
+        let starts = changedIds.filter((id) => this.isExecuted(id));
+        if (starts.length === 0) {
+            return 'none';
+        }
+        /** The modules that ran in this update. */
+        const done = new Set();
+        /** The component boundaries that ran and that the walk goes on from (rule 8). */
+        let passed = new Set();
+        this.connectionsOpened = 0;
+        for (;;) {
+            const plan = this.walk(starts, done, passed);
+            if ('reload' in plan) {
+                return this.reloadFor(plan.reload);
+            }
+            const missing = plan.updates.find((id) => !this.hasFactory(id));
+            if (missing !== undefined) {
+                return this.reloadFor('the page has no factory for ' + missing);
+            }
+            const ran = this.run(plan);
+            if ('error' in ran) {
+                this.shell.showError('update', [{ code: 'update_threw', message: thrownMessage(ran.error) }]);
+                return 'none';
+            }
+            for (const id of plan.updates) {
+                done.add(id);
+            }
+            if (ran.walkOn.length === 0) {
+                break;
+            }
+            starts = ran.walkOn;
+            passed = new Set(ran.walkOn);
+        }
+        if (this.connectionsOpened > 0) {
+            return this.reloadFor('the update opened a sync connection');
+        }
+        this.refresh?.performReactRefresh();
+        return 'refresh';
+    }
+
+    /**
+     * Asks the shell for a reload.
+     * @param {string} reason
+     * @returns {'reload'}
+     */
+    reloadFor(reason) {
+        this.shell.reload(reason);
+        return 'reload';
+    }
+
+    /**
+     * The walk of rules 4 and 5, up from each module of `starts`. A module of `done` ran in this update with its new
+     * code and imports: the walk stops there. A module of `passed` is no boundary and does not run again (rule 8).
+     * @param {string[]} starts
+     * @param {Set<string>} done
+     * @param {Set<string>} passed
+     * @returns {Plan}
+     */
+    walk(starts, done, passed) {
+        /** @type {Set<string>} */
+        const updates = new Set();
+        /** @type {string[]} */
+        const boundaries = [];
+        /** @type {{ id: string, chain: string[] }[]} */
+        const stack = starts.map((id) => ({ id, chain: [] }));
+        for (let item = stack.pop(); item !== undefined; item = stack.pop()) {
+            const { id, chain } = item;
+            if (!passed.has(id)) {
+                if (done.has(id) || updates.has(id)) {
+                    continue;
+                }
+                updates.add(id);
+                if (this.isBoundary(id)) {
+                    boundaries.push(id);
+                    continue;
+                }
+            }
+            if (this.isEntry(id)) {
+                return { reload: 'the update of ' + id + ' reaches the entry, and no module took it' };
+            }
+            const importers = this.getImporters(id).filter((importer) => this.isExecuted(importer));
+            if (importers.length === 0) {
+                return { reload: 'no module that the page ran took the update of ' + id };
+            }
+            const next = [...chain, id];
+            for (const importer of importers) {
+                if (next.includes(importer)) {
+                    return { reload: 'the update of ' + id + ' reaches a cycle of imports' };
+                }
+                stack.push({ id: importer, chain: next });
+            }
+        }
+        return { updates: [...updates], boundaries };
+    }
+
+    /**
+     * Rule 4: the module called `accept` with no argument or with one function in its last run, or it is a component
+     * module whose exports are all components.
+     * @param {string} id
+     * @returns {boolean}
+     */
+    isBoundary(id) {
+        return this.acceptsItself(id) || this.isComponentBoundary(id);
+    }
+
+    /**
+     * @param {string} id
+     * @returns {boolean}
+     */
+    acceptsItself(id) {
+        return (this.contexts.get(id)?.accepts.length ?? 0) > 0;
+    }
+
+    /**
+     * A component module of its last run, with at least one export, and each export is a component.
+     * @param {string} id
+     * @returns {boolean}
+     */
+    isComponentBoundary(id) {
+        const refresh = this.refresh;
+        if (refresh === null || !this.componentModules.has(id)) {
+            return false;
+        }
+        const exports = this.exportsOf(id);
+        const names = Object.keys(exports);
+        try {
+            return names.length > 0 && names.every((name) => refresh.isLikelyComponentType(exports[name]));
+        } catch {
+            // An export that cannot be read (its module threw before the value was set) is no component.
+            return false;
+        }
+    }
+
+    /**
+     * The exports of a module that ran.
+     * @param {string} id
+     * @returns {Record<string, unknown>}
+     */
+    exportsOf(id) {
+        if (!this.isExecuted(id)) {
+            return {};
+        }
+        const exports = this.loadExports(id);
+        return typeof exports === 'object' && exports !== null ? /** @type {Record<string, unknown>} */ (exports) : {};
+    }
+
+    /**
+     * Rules 7 to 9 for one plan: each module of the update set leaves the module cache (its `dispose` functions run),
+     * then each boundary runs, its imports first, and the `accept` function of its last run gets the new exports.
+     * @param {{ updates: string[], boundaries: string[] }} plan
+     * @returns {Ran}
+     */
+    run(plan) {
+        /** @type {Map<string, Before>} */
+        const before = new Map();
+        /** @type {Map<string, string[]>} */
+        const names = new Map();
+        for (const id of plan.updates) {
+            before.set(id, { accepts: this.contexts.get(id)?.accepts ?? [], component: this.componentModules.has(id) });
+        }
+        for (const id of plan.boundaries) {
+            names.set(id, Object.keys(this.exportsOf(id)));
+        }
+        this.ended.clear();
+        try {
+            for (const id of plan.updates) {
+                const context = this.contexts.get(id);
+                if (context !== undefined) {
+                    const disposers = context.disposers;
+                    context.disposers = [];
+                    for (const dispose of disposers) {
+                        dispose(context.data);
+                    }
+                }
+                this.removeModuleCache(id);
+            }
+            for (const id of plan.boundaries) {
+                this.initModule(id);
+                const exports = this.loadExports(id);
+                for (const accept of before.get(id)?.accepts ?? []) {
+                    accept?.(exports);
+                }
+            }
+        } catch (error) {
+            this.putBack(before);
+            return { error };
+        }
+        const walkOn = plan.boundaries.filter((id) => {
+            if (this.acceptsItself(id) || before.get(id)?.component !== true) {
+                return false;
+            }
+            const now = Object.keys(this.exportsOf(id));
+            const was = names.get(id) ?? [];
+            return !this.isComponentBoundary(id) || now.length !== was.length || now.some((name, i) => name !== was[i]);
+        });
+        return { walkOn };
+    }
+
+    /**
+     * Rule 9: a run threw. Each module whose run did not come to its end gets back what it was, so the next update
+     * finds the same boundaries and runs it again.
+     * @param {Map<string, Before>} before
+     */
+    putBack(before) {
+        for (const [id, was] of before) {
+            if (this.ended.has(id)) {
+                continue;
+            }
+            const context = this.contexts.get(id);
+            if (context !== undefined) {
+                context.accepts = was.accepts;
+            }
+            if (was.component) {
+                this.componentModules.add(id);
+            }
+        }
     }
 }
 

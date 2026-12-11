@@ -3,11 +3,15 @@
 use std::path::{Path, PathBuf};
 
 use ferrobase_build::ReactCompiler;
-use ferrobase_build::dev::{ChangeKind, ClientUpdate, DEV_RUNTIME, DevOptions, DevOutput, DevWeb, FileChange, Task};
+use ferrobase_build::dev::{ChangeKind, ClientUpdate, DEV_RUNTIME, DevOptions, DevOutput, DevWeb, FileChange, Patch, Task};
 use rquickjs::{CatchResultExt, Context, Module, Runtime};
 
 /// The client id of the page in the harness: a UUID, as the shell makes it.
 const CLIENT: &str = "6f1c2b9e-4a7d-4e2f-9b3a-0c5d8e7f1a2b";
+
+/// The modules of the entry of `tests/fixture-dev-plain`, in the order in which they run first.
+const FIRST_RUNS: [&str; 10] =
+    ["leaf.js", "connects.js", "a.js", "b.js", "cycle2.js", "cycle1.js", "hook.js", "Comp.jsx", "Mixed.jsx", "main.js"];
 
 /// A copy of a fixture in a temporary directory, by its canonical path. Its `node_modules` is a link to the example
 /// app's, so the build finds `react-refresh` (Fast Refresh is off with no `react-refresh`, spec 9).
@@ -147,7 +151,7 @@ async fn the_entry_runs_and_each_module_is_registered() {
     assert_eq!(page.json("__rolldown_runtime__.isExecuted('a.js')"), true);
     assert_eq!(page.json("__rolldown_runtime__.clientId"), CLIENT);
     // The modules ran, each one time, in import order.
-    assert_eq!(page.json("globalThis.__runs"), serde_json::json!(["leaf.js", "a.js", "b.js", "cycle2.js", "cycle1.js", "main.js"]));
+    assert_eq!(page.json("globalThis.__runs"), serde_json::json!(FIRST_RUNS));
     // The runtime is the one of the dev client.
     assert_eq!(page.json("__rolldown_runtime__.constructor.name"), "FerrobaseDevRuntime");
 }
@@ -168,7 +172,7 @@ async fn a_patch_reports_its_delivery() {
     assert_eq!(page.json("__ferrobase_dev__.frames"), serde_json::json!([{ "t": "delivered", "file": patch.file }]));
     // The patch registered its factory and ran no module: the walk is the work of stage 2.
     assert_eq!(page.json("__rolldown_runtime__.hasFactory('leaf.js')"), true);
-    assert_eq!(page.json("globalThis.__runs.length"), 6);
+    assert_eq!(page.json("globalThis.__runs.length"), FIRST_RUNS.len());
 }
 
 #[tokio::test]
@@ -201,12 +205,11 @@ async fn a_hot_context_has_the_five_members() {
     // `a.js` called `accept()` one time; the context of an id is one object.
     assert_eq!(page.json(&format!("{context}.accepts.length")), 1);
     assert_eq!(page.json(&format!("{context} === __rolldown_runtime__.createModuleHotContext('a.js')")), true);
-    // `dispose` records its function.
+    // `dispose` records its function (after the one that `a.js` gave).
     assert_eq!(
-        page.json(&format!("(() => {{ const f = () => {{}}; {context}.dispose(f); return {context}.disposers[0] === f }})()")),
+        page.json(&format!("(() => {{ const f = () => {{}}; {context}.dispose(f); return {context}.disposers.length === 2 && {context}.disposers[1] === f }})()")),
         true
     );
-    // `ferrobaseEnd` has no effect in stage 1.
     assert_eq!(page.json(&format!("{context}.ferrobaseEnd() === undefined")), true);
     let shell = "[__ferrobase_dev__.frames, __ferrobase_dev__.loads, __ferrobase_dev__.reloads, __ferrobase_dev__.errors]";
     assert_eq!(page.json(shell), serde_json::json!([[], [], [], []]));
@@ -329,7 +332,399 @@ async fn the_real_preamble_and_react_refresh_run_with_this_runtime() {
 async fn a_build_with_fast_refresh_runs_with_this_runtime() {
     let (_app, _dev, page, entry) = started(true, REFRESH_GLOBALS).await;
     // The dev footer is in each module of the entry (all but `lazy.js`), so each calls `ferrobaseEnd()`.
-    assert_eq!(entry.matches(".ferrobaseEnd();").count(), 6, "{entry}");
-    assert_eq!(page.json("globalThis.__runs.length"), 6);
-    assert_eq!(page.json("[...__rolldown_runtime__.contexts.keys()].sort()").as_array().unwrap().len(), 6);
+    assert_eq!(entry.matches(".ferrobaseEnd();").count(), FIRST_RUNS.len(), "{entry}");
+    assert_eq!(page.json("globalThis.__runs.length"), FIRST_RUNS.len());
+    assert_eq!(page.json("[...__rolldown_runtime__.contexts.keys()].sort()").as_array().unwrap().len(), FIRST_RUNS.len());
+}
+
+// The Fast Refresh rules of spec 11 (Task 28).
+
+/// The prelude of the Fast Refresh tests. The shell's `load` evaluates the code that the test stored under the URL (a
+/// URL with no stored code rejects). A stub refresh runtime goes to the dev runtime when Rolldown's runtime module makes
+/// it, before any module runs, as the preamble does in a page.
+const FAST_PRELUDE: &str = r"
+globalThis.__ferrobase_dev__.patches = {};
+globalThis.__ferrobase_dev__.load = function (url) {
+    this.loads.push(url);
+    const code = this.patches[url];
+    if (code === undefined) return Promise.reject(new Error('no patch at ' + url));
+    (0, eval)(code);
+    return Promise.resolve();
+};
+globalThis.$RefreshSig$ = () => () => {};
+globalThis.__refresh = {
+    registered: [],
+    refreshes: 0,
+    register(t, id) { this.registered.push(id) },
+    performReactRefresh() { this.refreshes++ },
+    isLikelyComponentType: (t) => typeof t === 'function' && /^[A-Z]/.test(t.name),
+    createSignatureFunctionForTransform: () => () => {},
+};
+Object.defineProperty(globalThis, '__rolldown_runtime__', {
+    configurable: true,
+    get() { return globalThis.__runtime },
+    set(runtime) {
+        globalThis.__runtime = runtime;
+        runtime.setRefresh(globalThis.__refresh);
+    },
+});
+";
+
+/// A page with Fast Refresh that ran the entry of the plain fixture.
+async fn fast() -> (App, DevWeb, Page) {
+    let (app, dev, page, _) = started(true, FAST_PRELUDE).await;
+    assert_eq!(page.json("globalThis.__runs"), serde_json::json!(FIRST_RUNS));
+    (app, dev, page)
+}
+
+/// Writes `text` to the file `name` of the app and gives the patch of the page.
+async fn patch(app: &App, dev: &DevWeb, name: &str, text: &str) -> Patch {
+    let path = app.root.join(name);
+    std::fs::write(&path, text).unwrap();
+    let task = dev.change(&[FileChange { path, kind: ChangeKind::Update }]).await;
+    match task.updates.as_slice() {
+        [ClientUpdate::Patch { client, patch }] if client == CLIENT => patch.clone(),
+        other => panic!("the page must get one patch for {name}: {other:#?}"),
+    }
+}
+
+/// The URL of a patch on the dev server.
+fn url(patch: &Patch) -> String {
+    format!("/__ferrobase/dev/payload/{}", patch.file)
+}
+
+impl Page {
+    /// Calls `applyJs` with `url`, `seq` and `changed_ids`, and gives its result.
+    fn apply_js(&self, url: &str, seq: u32, changed_ids: &[String]) -> serde_json::Value {
+        let js = serde_json::json!({ "url": url, "seq": seq, "changedIds": changed_ids });
+        self.wait(&format!("__rolldown_runtime__.applyJs({js}).then((result) => {{ globalThis.__result = result }})"));
+        self.json("globalThis.__result")
+    }
+
+    /// Stores the code of `patch` under its URL and calls `applyJs` for it.
+    fn apply(&self, patch: &Patch) -> serde_json::Value {
+        let code = serde_json::Value::String(patch.code.clone());
+        let at = serde_json::Value::String(url(patch));
+        self.context.with(|ctx| ctx.eval::<(), _>(format!("__ferrobase_dev__.patches[{at}] = {code};")).catch(&ctx).unwrap());
+        self.apply_js(&url(patch), patch.seq, &patch.changed_ids)
+    }
+
+    /// The modules that ran after the first `from` runs.
+    fn runs_after(&self, from: usize) -> serde_json::Value {
+        self.json(&format!("globalThis.__runs.slice({from})"))
+    }
+
+    /// The number of `performReactRefresh` calls.
+    fn refreshes(&self) -> serde_json::Value {
+        self.json("globalThis.__refresh.refreshes")
+    }
+
+    /// Asserts that `result` is a reload that went through the shell one time, with no error: an exception in the walk
+    /// cannot pass as a reload. The reason of the reload has the text `why`.
+    fn assert_reload(&self, result: &serde_json::Value, why: &str) {
+        assert_eq!(result, "reload");
+        let reloads = self.json("__ferrobase_dev__.reloads");
+        assert_eq!(page_len(self, "__ferrobase_dev__.reloads"), 1, "{reloads}");
+        assert!(reloads[0].as_str().unwrap().contains(why), "the reason must have `{why}`: {reloads}");
+        assert_eq!(self.json("__ferrobase_dev__.errors"), serde_json::json!([]));
+    }
+
+    /// Asserts that the page did not reload and showed no error.
+    fn assert_stayed(&self) {
+        assert_eq!(self.json("[__ferrobase_dev__.reloads, __ferrobase_dev__.errors]"), serde_json::json!([[], []]));
+    }
+}
+
+fn page_len(page: &Page, code: &str) -> usize {
+    page.json(&format!("{code}.length")).as_u64().unwrap().try_into().unwrap()
+}
+
+const A_TWO: &str = "import { leaf } from './leaf.js';
+import { connects } from './connects.js';
+
+(globalThis.__runs ??= []).push('a.js');
+(globalThis.__aData ??= []).push(import.meta.hot.data.n ?? null);
+
+export const a = 'a 2' + leaf + connects;
+
+import.meta.hot.dispose((data) => {
+    data.n = (data.n ?? 0) + 1;
+});
+import.meta.hot.accept();
+";
+
+#[tokio::test]
+async fn a_self_accepting_module_runs_again() {
+    let (app, dev, page) = fast().await;
+    let result = page.apply(&patch(&app, &dev, "a.js", A_TWO).await);
+    assert_eq!(result, "refresh");
+    assert_eq!(page.runs_after(FIRST_RUNS.len()), serde_json::json!(["a.js"]));
+    assert_eq!(page.refreshes(), 1);
+    assert_eq!(page.json("__rolldown_runtime__.loadExports('a.js').a"), "a 2leaf 1 connects 1");
+    page.assert_stayed();
+}
+
+#[tokio::test]
+async fn a_component_module_is_a_boundary() {
+    let (app, dev, page) = fast().await;
+    assert_eq!(page.json("__refresh.registered"), serde_json::json!(["Comp.jsx Comp", "Mixed.jsx Mixed"]));
+    let text = COMP_TWO;
+    let result = page.apply(&patch(&app, &dev, "Comp.jsx", text).await);
+    assert_eq!(result, "refresh");
+    assert_eq!(page.runs_after(FIRST_RUNS.len()), serde_json::json!(["Comp.jsx"]));
+    assert_eq!(page.json("__refresh.registered.slice(2)"), serde_json::json!(["Comp.jsx Comp"]));
+    assert_eq!(page.refreshes(), 1);
+    page.assert_stayed();
+}
+
+#[tokio::test]
+async fn a_change_below_a_boundary_runs_the_chain() {
+    let (app, dev, page) = fast().await;
+    let hook = "(globalThis.__runs ??= []).push('hook.js');
+
+export function useLabel() {
+    return 'label 2';
+}
+";
+    assert_eq!(page.apply(&patch(&app, &dev, "hook.js", hook).await), "refresh");
+    assert_eq!(page.runs_after(FIRST_RUNS.len()), serde_json::json!(["hook.js", "Comp.jsx"]));
+    assert_eq!(page.json("__rolldown_runtime__.loadExports('Comp.jsx').Comp()"), "label 2");
+    let leaf = "(globalThis.__runs ??= []).push('leaf.js');
+
+export const leaf = 'leaf 2';
+";
+    assert_eq!(page.apply(&patch(&app, &dev, "leaf.js", leaf).await), "refresh");
+    assert_eq!(page.runs_after(FIRST_RUNS.len() + 2), serde_json::json!(["leaf.js", "a.js"]));
+    assert_eq!(page.refreshes(), 2);
+    page.assert_stayed();
+}
+
+#[tokio::test]
+async fn no_boundary_asks_for_a_reload() {
+    let (app, dev, page) = fast().await;
+    let text = "(globalThis.__runs ??= []).push('Mixed.jsx');
+
+export function Mixed() {
+    return 'mixed 2';
+}
+
+export const LIMIT = 4;
+";
+    let result = page.apply(&patch(&app, &dev, "Mixed.jsx", text).await);
+    page.assert_reload(&result, "the update of main.js reaches the entry");
+    assert_eq!(page.refreshes(), 0);
+    assert_eq!(page.runs_after(FIRST_RUNS.len()), serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn an_import_cycle_asks_for_a_reload() {
+    let (app, dev, page) = fast().await;
+    let text = "import { cycle1 } from './cycle1.js';
+
+(globalThis.__runs ??= []).push('cycle2.js');
+
+export const cycle2 = 'cycle2 2';
+export const both = () => cycle2 + cycle1;
+";
+    let result = page.apply(&patch(&app, &dev, "cycle2.js", text).await);
+    page.assert_reload(&result, "a cycle of imports");
+    assert_eq!(page.runs_after(FIRST_RUNS.len()), serde_json::json!([]));
+}
+
+const COMP_TWO: &str = "import { useLabel } from './hook.js';
+
+(globalThis.__runs ??= []).push('Comp.jsx');
+
+export function Comp() {
+    return useLabel() + ' 2';
+}
+";
+
+#[tokio::test]
+async fn a_missing_factory_asks_for_a_reload() {
+    let (app, dev, page) = fast().await;
+    page.run_script(
+        "const load = __ferrobase_dev__.load;
+         __ferrobase_dev__.load = function (url) {
+             return load.call(this, url).then(() => { __rolldown_runtime__.factories.delete('Comp.jsx') });
+         };",
+    );
+    let result = page.apply(&patch(&app, &dev, "Comp.jsx", COMP_TWO).await);
+    page.assert_reload(&result, "no factory for Comp.jsx");
+    assert_eq!(page.runs_after(FIRST_RUNS.len()), serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn a_seq_gap_asks_for_a_reload() {
+    let (app, dev, page) = fast().await;
+    let first = patch(&app, &dev, "a.js", A_TWO).await;
+    assert_eq!(first.seq, 1);
+    assert_eq!(page.apply(&first), "refresh");
+    let second = patch(&app, &dev, "Comp.jsx", COMP_TWO).await;
+    let loads = page_len(&page, "__ferrobase_dev__.loads");
+    let result = page.apply_js(&url(&second), 3, &second.changed_ids);
+    page.assert_reload(&result, "the update 3 does not follow the update 1");
+    assert_eq!(page_len(&page, "__ferrobase_dev__.loads"), loads, "the patch is not loaded");
+}
+
+#[tokio::test]
+async fn a_patch_that_does_not_load_asks_for_a_reload() {
+    let (app, dev, page) = fast().await;
+    let patch = patch(&app, &dev, "a.js", A_TWO).await;
+    // The code of the patch is not stored: the load rejects.
+    let result = page.apply_js(&url(&patch), patch.seq, &patch.changed_ids);
+    page.assert_reload(&result, "did not load");
+    assert_eq!(page.json("__ferrobase_dev__.loads"), serde_json::json!([url(&patch)]));
+    assert_eq!(page.runs_after(FIRST_RUNS.len()), serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn a_changed_id_that_did_not_run_is_skipped() {
+    let (app, dev, page) = fast().await;
+    // The engine patches only the modules that the page holds: a change of a module that no page asked for gives no
+    // patch. So the server gives the page the lazy chunk of `lazy.js`, and the page did not run it (a lazy request on
+    // its way, or a chunk that did not load).
+    let chunk = dev.lazy("lazy.js?rolldown-lazy=1", CLIENT).await.unwrap();
+    dev.delivered(&chunk.file).await;
+    let text = "(globalThis.__runs ??= []).push('lazy.js');
+
+export const lazy = 'lazy 2';
+";
+    let patch = patch(&app, &dev, "lazy.js", text).await;
+    assert!(patch.changed_ids.iter().any(|id| id == "lazy.js"), "{:?}", patch.changed_ids);
+    assert_eq!(page.apply(&patch), "none");
+    assert_eq!(page.runs_after(FIRST_RUNS.len()), serde_json::json!([]));
+    assert_eq!(page.refreshes(), 0);
+    assert_eq!(page.json("__rolldown_runtime__.lastSeq"), patch.seq);
+    page.assert_stayed();
+}
+
+#[tokio::test]
+async fn dispose_runs_for_each_removed_module_and_data_stays() {
+    let (app, dev, page) = fast().await;
+    assert_eq!(page.json("globalThis.__aData"), serde_json::json!([null]));
+    let leaf = "(globalThis.__runs ??= []).push('leaf.js');
+
+export const leaf = 'leaf 2';
+
+import.meta.hot.dispose((data) => {
+    data.n = (data.n ?? 0) + 1;
+});
+";
+    assert_eq!(page.apply(&patch(&app, &dev, "leaf.js", leaf).await), "refresh");
+    assert_eq!(page.json("__rolldown_runtime__.contexts.get('leaf.js').data.n"), 1);
+    assert_eq!(page.json("__rolldown_runtime__.contexts.get('a.js').data.n"), 1);
+    // The second run of `a.js` read the data that its first run kept.
+    assert_eq!(page.json("globalThis.__aData"), serde_json::json!([null, 1]));
+    page.assert_stayed();
+}
+
+#[tokio::test]
+async fn a_boundary_that_is_no_longer_only_components_walks_on() {
+    let (app, dev, page) = fast().await;
+    let text = "import { useLabel } from './hook.js';
+
+(globalThis.__runs ??= []).push('Comp.jsx');
+
+export function Comp() {
+    return useLabel();
+}
+
+export const X = 1;
+";
+    let result = page.apply(&patch(&app, &dev, "Comp.jsx", text).await);
+    page.assert_reload(&result, "the update of main.js reaches the entry");
+    // `Comp.jsx` ran as a boundary first (rule 7); its new exports sent the walk on (rule 8).
+    assert_eq!(page.runs_after(FIRST_RUNS.len()), serde_json::json!(["Comp.jsx"]));
+    assert_eq!(page.refreshes(), 0);
+}
+
+#[tokio::test]
+async fn a_module_that_throws_shows_an_update_error_and_the_next_update_runs_it() {
+    let (app, dev, page) = fast().await;
+    let throws = "import { leaf } from './leaf.js';
+import { connects } from './connects.js';
+
+(globalThis.__runs ??= []).push('a.js');
+
+throw new Error('A_THROWS');
+";
+    assert_eq!(page.apply(&patch(&app, &dev, "a.js", throws).await), "none");
+    let errors = page.json("__ferrobase_dev__.errors");
+    assert_eq!(page_len(&page, "__ferrobase_dev__.errors"), 1, "{errors}");
+    assert_eq!(errors[0][0], "update", "{errors}");
+    assert_eq!(errors[0][1].as_array().unwrap().len(), 1, "{errors}");
+    assert!(errors[0][1][0]["message"].as_str().unwrap().contains("A_THROWS"), "{errors}");
+    assert_eq!(page.json("__ferrobase_dev__.reloads"), serde_json::json!([]));
+    assert_eq!(page.refreshes(), 0);
+    assert_eq!(page.apply(&patch(&app, &dev, "a.js", A_TWO).await), "refresh");
+    assert_eq!(page.runs_after(FIRST_RUNS.len()), serde_json::json!(["a.js", "a.js"]));
+    assert_eq!(page.json("__rolldown_runtime__.loadExports('a.js').a"), "a 2leaf 1 connects 1");
+    assert_eq!(page.refreshes(), 1);
+}
+
+#[tokio::test]
+async fn a_sync_connection_opened_during_an_update_asks_for_a_reload() {
+    let (app, dev, page) = fast().await;
+    // The call of the first load asked for nothing.
+    assert_eq!(page.json("typeof globalThis.__ferrobase_dev_connection__"), "function");
+    page.assert_stayed();
+    let text = "(globalThis.__runs ??= []).push('connects.js');
+
+globalThis.__ferrobase_dev_connection__?.();
+
+export const connects = ' connects 2';
+";
+    let result = page.apply(&patch(&app, &dev, "connects.js", text).await);
+    page.assert_reload(&result, "the update opened a sync connection");
+    // The modules ran (rule 7), then the connection asked for the reload (rule 10).
+    assert_eq!(page.runs_after(FIRST_RUNS.len()), serde_json::json!(["connects.js", "a.js"]));
+    assert_eq!(page.refreshes(), 0);
+}
+
+#[tokio::test]
+async fn a_module_with_no_footer_registers_no_component() {
+    let (_app, _dev, page) = fast().await;
+    let before = page_len(&page, "__refresh.registered");
+    // The control: a module whose footer ran registers its component.
+    page.run_script(
+        "__rolldown_runtime__.registerModule('y');
+         __rolldown_runtime__.createModuleHotContext('y').ferrobaseEnd();
+         $RefreshReg$(function Lib() {}, 'Lib');",
+    );
+    assert_eq!(page.json(&format!("__refresh.registered.slice({before})")), serde_json::json!(["y Lib"]));
+    assert_eq!(page.json("__rolldown_runtime__.componentModules.has('y')"), true);
+    page.run_script(
+        "__rolldown_runtime__.registerModule('x');
+         $RefreshReg$(function Lib() {}, 'Lib');",
+    );
+    assert_eq!(page_len(&page, "__refresh.registered"), before + 1);
+    assert_eq!(page.json("__rolldown_runtime__.componentModules.has('x')"), false);
+}
+
+#[tokio::test]
+async fn accept_with_a_function_gets_the_new_exports() {
+    let (app, dev, page) = fast().await;
+    let with_function = |value: &str| {
+        format!(
+            "import {{ leaf }} from './leaf.js';
+import {{ connects }} from './connects.js';
+
+(globalThis.__runs ??= []).push('a.js');
+
+export const a = '{value}';
+
+import.meta.hot.accept((exports) => {{
+    (globalThis.__accepted ??= []).push(['{value}', exports.a]);
+}});
+"
+        )
+    };
+    assert_eq!(page.apply(&patch(&app, &dev, "a.js", &with_function("a 2")).await), "refresh");
+    // The run that this update replaced called `accept()` with no function.
+    assert_eq!(page.json("globalThis.__accepted ?? null"), serde_json::Value::Null);
+    assert_eq!(page.apply(&patch(&app, &dev, "a.js", &with_function("a 3")).await), "refresh");
+    // The function of the run that the update replaced gets the exports of the new run.
+    assert_eq!(page.json("globalThis.__accepted"), serde_json::json!([["a 2", "a 3"]]));
+    page.assert_stayed();
 }
