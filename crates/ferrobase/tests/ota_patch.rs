@@ -310,6 +310,81 @@ fn another_patch_of_the_same_one_is_patch_conflict() {
     }
 }
 
+/// Ruling after Task 17: `patchedDependencies` is read with a YAML parser, so each form that pnpm reads is seen: a flow
+/// map (on one line or on more lines), a quoted top-level key, a comment after the key.
+#[test]
+fn another_patch_of_the_same_one_in_each_yaml_form_is_patch_conflict() {
+    for workspace in [
+        "patchedDependencies: { one@2.24.0: patches/mine.patch }\n",
+        "patchedDependencies: {\"one\": \"patches/mine.patch\", other@1.0.0: x.patch}\n",
+        "patchedDependencies: {\n  other@1.0.0: x.patch,\n  'one@2.24.0': patches/mine.patch\n}\n",
+        "\"patchedDependencies\":\n  one@2.24.0: patches/mine.patch\n",
+        "patchedDependencies: # the patches\n    one@2.24.0: patches/mine.patch # ours\n",
+    ] {
+        let work = tempfile::tempdir().unwrap();
+        let app = work.path().join("app");
+        stand_in_app(&app, &[("one", "2.24.0")]);
+        std::fs::write(app.join("pnpm-workspace.yaml"), workspace).unwrap();
+        let output = run(&["ota", "patch", "--app", text(&app), "--json"]);
+        assert_eq!(error_code(&output), "patch_conflict", "{workspace}");
+        let message = json(&output)["error"]["message"].as_str().unwrap().to_string();
+        assert!(message.contains("patches/mine.patch"), "{message}");
+        assert!(!app.join("patches").exists(), "{workspace}: a refused patch wrote a file");
+    }
+}
+
+/// Ruling after Task 17: `pnpm.patchedDependencies` of the root `package.json` (the workspace root, else the app) is
+/// read too: another patch of this One there is `patch_conflict`; the entry of this patch is no conflict.
+#[test]
+fn another_patch_of_the_same_one_in_package_json_is_patch_conflict() {
+    for workspace in [None, Some("packages:\n  - '.'\n")] {
+        for key in ["one@2.24.0", "one"] {
+            let work = tempfile::tempdir().unwrap();
+            let app = work.path().join("app");
+            stand_in_app(&app, &[("one", "2.24.0")]);
+            if let Some(yaml) = workspace {
+                std::fs::write(app.join("pnpm-workspace.yaml"), yaml).unwrap();
+            }
+            let package = serde_json::json!({"name": "stand-in", "pnpm": {"patchedDependencies": {key: "patches/mine.patch"}}});
+            std::fs::write(app.join("package.json"), package.to_string()).unwrap();
+            let output = run(&["ota", "patch", "--app", text(&app), "--json"]);
+            assert_eq!(error_code(&output), "patch_conflict", "{key} {workspace:?}");
+            let message = json(&output)["error"]["message"].as_str().unwrap().to_string();
+            assert!(message.contains("patches/mine.patch") && message.contains("package.json"), "{message}");
+            assert!(!app.join("patches").exists(), "{key}: a refused patch wrote a file");
+
+            let package = serde_json::json!({"name": "stand-in", "pnpm": {"patchedDependencies": {key: PATCH_FILE}}});
+            std::fs::write(app.join("package.json"), package.to_string()).unwrap();
+            let output = run(&["ota", "patch", "--app", text(&app)]);
+            assert_eq!(output.status.code(), Some(0), "{key} {workspace:?}: {}", stderr(&output));
+        }
+    }
+}
+
+/// Ruling after Task 17: a `pnpm-workspace.yaml` that is not YAML, or whose `patchedDependencies` is not a map of
+/// texts, and a root `package.json` that is not JSON, are refused (`workspace_invalid`): the command cannot know if
+/// they have another patch of this One. Nothing is written.
+#[test]
+fn a_workspace_file_that_cannot_be_read_is_workspace_invalid() {
+    for (file, content) in [
+        ("pnpm-workspace.yaml", "patchedDependencies: { one@2.24.0: patches/mine.patch\n"),
+        ("pnpm-workspace.yaml", "patchedDependencies:\n  - one@2.24.0\n"),
+        ("pnpm-workspace.yaml", "patchedDependencies:\n  one@2.24.0: [a, b]\n"),
+        ("package.json", "{\"name\": "),
+        ("package.json", r#"{"pnpm":{"patchedDependencies":["one"]}}"#),
+    ] {
+        let work = tempfile::tempdir().unwrap();
+        let app = work.path().join("app");
+        stand_in_app(&app, &[("one", "2.24.0")]);
+        std::fs::write(app.join(file), content).unwrap();
+        let output = run(&["ota", "patch", "--app", text(&app), "--json"]);
+        assert_eq!(error_code(&output), "workspace_invalid", "{file}: {content}");
+        let message = json(&output)["error"]["message"].as_str().unwrap().to_string();
+        assert!(message.contains(file), "{message}");
+        assert!(!app.join("patches").exists(), "{content}: a refused patch wrote a file");
+    }
+}
+
 /// Review of Task 16, item 6: a read-only patch file of other bytes is not replaced (`io_error`).
 #[test]
 fn a_read_only_patch_file_of_other_bytes_is_io_error() {

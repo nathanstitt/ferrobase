@@ -58,7 +58,7 @@ pub enum PatchError {
         "{workspace} has the patch {existing} for {key} in patchedDependencies, and this patch is {wanted}: pnpm applies one patch for each version. Put the changes of {existing} and of this patch into one file, or remove the entry"
     )]
     Conflict {
-        /// The `pnpm-workspace.yaml` file.
+        /// The `pnpm-workspace.yaml` or `package.json` file of the workspace root.
         workspace: PathBuf,
         /// The key of the entry (`one@2.24.0` or `one`).
         key: String,
@@ -66,6 +66,15 @@ pub enum PatchError {
         existing: String,
         /// The patch file of this command, relative to the workspace root.
         wanted: String,
+    },
+    /// The `pnpm-workspace.yaml` or the `package.json` of the workspace root cannot be read as pnpm reads it, so the
+    /// command cannot know if it has another patch of this One.
+    #[error("{path} cannot be read: {reason}. Correct the file, then run the command again")]
+    Workspace {
+        /// The file.
+        path: PathBuf,
+        /// Why.
+        reason: String,
     },
     /// The `patches` directory of the app is a link to a directory out of the app.
     #[error("{path} is a link to {target}, which is out of the app: the patch is not written there")]
@@ -97,6 +106,7 @@ impl PatchError {
             PatchError::Missing { .. } => "ota_patch_missing",
             PatchError::Package(error) => error.code(),
             PatchError::Conflict { .. } => "patch_conflict",
+            PatchError::Workspace { .. } => "workspace_invalid",
             PatchError::OutsideApp { .. } => "patch_outside_app",
             PatchError::Io { .. } => "io_error",
         }
@@ -131,30 +141,60 @@ fn workspace_root(app: &Path) -> PathBuf {
     app.ancestors().find(|dir| dir.join("pnpm-workspace.yaml").is_file()).unwrap_or(app).to_path_buf()
 }
 
-/// The entries of the block `patchedDependencies:` of a `pnpm-workspace.yaml` (block form, one `key: value` on each
-/// line; quotes and comments removed).
-fn patched_dependencies(text: &str) -> Vec<(String, String)> {
-    let unquote = |text: &str| -> String {
-        let text = text.trim();
-        let quoted = text.len() >= 2 && (text.starts_with('"') && text.ends_with('"') || text.starts_with('\'') && text.ends_with('\''));
-        if quoted { text[1..text.len() - 1].to_string() } else { text.to_string() }
+/// The entries of the top-level `patchedDependencies` of a `pnpm-workspace.yaml`, read with a YAML parser, so that each
+/// form that pnpm reads (block or flow map, quoted keys, comments) is seen. No such key, or a null value: no entries.
+fn workspace_patched_dependencies(text: &str) -> Result<Vec<(String, String)>, String> {
+    use yaml_rust2::Yaml;
+    let documents = yaml_rust2::YamlLoader::load_from_str(text).map_err(|error| format!("it is not YAML: {error}"))?;
+    let map = match documents.into_iter().next() {
+        None | Some(Yaml::Null) => return Ok(vec![]),
+        Some(Yaml::Hash(map)) => map,
+        Some(_) => return Err("its top level is not a map".to_string()),
     };
-    let mut entries = Vec::new();
-    let mut inside = false;
-    for line in text.lines() {
-        let line = line.split_once(" #").map_or(line, |(code, _)| code);
-        if line.trim().is_empty() || line.trim_start().starts_with('#') {
-            continue;
-        }
-        if !line.starts_with([' ', '\t']) {
-            inside = line.trim_end() == "patchedDependencies:";
-            continue;
-        }
-        if let (true, Some((key, value))) = (inside, line.split_once(':')) {
-            entries.push((unquote(key), unquote(value)));
+    let wrong = || "patchedDependencies must map package names to patch files".to_string();
+    match map.get(&Yaml::String("patchedDependencies".to_string())) {
+        None | Some(Yaml::Null) => Ok(vec![]),
+        Some(Yaml::Hash(entries)) => entries
+            .iter()
+            .map(|(key, value)| match (key, value) {
+                (Yaml::String(key), Yaml::String(value)) => Ok((key.clone(), value.clone())),
+                _ => Err(wrong()),
+            })
+            .collect(),
+        Some(_) => Err(wrong()),
+    }
+}
+
+/// The entries of `pnpm.patchedDependencies` of a `package.json`. No such key: no entries.
+fn package_patched_dependencies(text: &str) -> Result<Vec<(String, String)>, String> {
+    let package: serde_json::Value = serde_json::from_str(text).map_err(|error| format!("it is not JSON: {error}"))?;
+    let Some(map) = package.get("pnpm").and_then(|pnpm| pnpm.get("patchedDependencies")) else { return Ok(vec![]) };
+    let wrong = || "pnpm.patchedDependencies must map package names to patch files".to_string();
+    map.as_object().ok_or_else(wrong)?.iter().map(|(key, value)| Ok((key.clone(), value.as_str().ok_or_else(wrong)?.to_string()))).collect()
+}
+
+/// A reader of the `patchedDependencies` entries of one file: (key, patch file), or why the file cannot be read.
+type ReadEntries = fn(&str) -> Result<Vec<(String, String)>, String>;
+
+/// Refuses another patch of this One in the workspace's `patchedDependencies`: of `pnpm-workspace.yaml` and of
+/// `pnpm.patchedDependencies` of `package.json`, both of the workspace root (pnpm reads both there).
+fn check_no_other_patch(root: &Path, entry: &str) -> Result<(), PatchError> {
+    let keys = [format!("one@{ONE_VERSION}"), "one".to_string()];
+    let sources: [(&str, ReadEntries); 2] =
+        [("pnpm-workspace.yaml", workspace_patched_dependencies), ("package.json", package_patched_dependencies)];
+    for (name, read) in sources {
+        let path = root.join(name);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(source) => return Err(PatchError::Io { action: "read", path, source }),
+        };
+        let entries = read(&text).map_err(|reason| PatchError::Workspace { path: path.clone(), reason })?;
+        if let Some((key, existing)) = entries.into_iter().find(|(key, value)| keys.contains(key) && value != entry) {
+            return Err(PatchError::Conflict { workspace: path, key, existing, wanted: entry.to_string() });
         }
     }
-    entries
+    Ok(())
 }
 
 /// Writes `<app>/patches/one@2.24.0.patch` (only when its bytes differ) and gives it with its `patchedDependencies`
@@ -164,7 +204,8 @@ fn patched_dependencies(text: &str) -> Vec<(String, String)> {
 ///
 /// [`PatchError::UnsupportedVersion`] when the installed One is another version; [`PatchError::NotInstalled`] when the
 /// app has no One; [`PatchError::Package`] when One's `package.json` cannot be read; [`PatchError::Conflict`] when the
-/// workspace's `patchedDependencies` names another patch of this One; [`PatchError::OutsideApp`] when `patches` is a
+/// workspace's `patchedDependencies` names another patch of this One; [`PatchError::Workspace`] when the workspace's
+/// `pnpm-workspace.yaml` or `package.json` cannot be read as pnpm reads it; [`PatchError::OutsideApp`] when `patches` is a
 /// link out of the app; [`PatchError::Io`] (also for a read-only patch file of other bytes). Nothing is written on an
 /// error.
 pub fn write_patch(app: &Path) -> Result<Written, PatchError> {
@@ -180,14 +221,7 @@ pub fn write_patch(app: &Path) -> Result<Written, PatchError> {
     let root = workspace_root(&app);
     let relative = app.strip_prefix(&root).unwrap_or(Path::new(""));
     let entry = relative.join(PATCH_FILE).to_string_lossy().replace('\\', "/");
-    let workspace = root.join("pnpm-workspace.yaml");
-    if workspace.is_file() {
-        let text = std::fs::read_to_string(&workspace).map_err(io("read", &workspace))?;
-        let keys = [format!("one@{ONE_VERSION}"), "one".to_string()];
-        if let Some((key, existing)) = patched_dependencies(&text).into_iter().find(|(key, value)| keys.contains(key) && *value != entry) {
-            return Err(PatchError::Conflict { workspace, key, existing, wanted: entry });
-        }
-    }
+    check_no_other_patch(&root, &entry)?;
     let dir = app.join("patches");
     match std::fs::canonicalize(&dir) {
         Ok(target) if !target.starts_with(&app) => return Err(PatchError::OutsideApp { path: dir, target }),
