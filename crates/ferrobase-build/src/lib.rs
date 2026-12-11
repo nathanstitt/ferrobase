@@ -44,7 +44,7 @@ pub use server_bundle::{build_server_bundle, build_server_bundle_with_files};
 pub use web::{EntryCss, WebOutput, build_web, build_web_with_report, one_artifact_stub, tailwind_entry_css};
 
 #[doc(hidden)]
-pub use native::dev::{DevNative, NativeDevOptions, NativeDevOutput, NativeTask, lower};
+pub use native::dev::{DevNative, NativeDevOptions, NativeDevOutput, NativeTask, lower, lower_patch};
 pub use native::{
     BYTECODE_VERSION, Bytecode, HERMES_COMMIT, HERMES_TAG, HermesCompiler, NATIVE_FORMAT_VERSION, NativeManifest, NativeOptions,
     NativeOutput, Platform, build_native, build_native_with_report, bytecode_version, read_native_manifest,

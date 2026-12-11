@@ -151,8 +151,18 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 ///
 /// A [`BuildError::NativeTransform`] with the step `hermes-dev` when `code` does not parse or imports a module.
 pub fn lower(code: &str) -> Result<String, BuildError> {
-    let text = swc::hermes_dev_text(code)?;
+    let text = swc::hermes_dev_text(code, swc::HermesText::Chunk)?;
     Ok(if code.starts_with(notice()) { format!("{}\n{text}", notice()) } else { text })
+}
+
+/// The lowering step for a patch: as [`lower`], with no module scope function (a patch has no prelude) and with
+/// `"use strict";` as its first line.
+///
+/// # Errors
+///
+/// The errors of [`lower`].
+pub fn lower_patch(code: &str) -> Result<String, BuildError> {
+    swc::hermes_dev_text(code, swc::HermesText::Patch)
 }
 
 impl DevNative {
@@ -453,7 +463,7 @@ impl Core {
 fn client_update(update: ClientHmrUpdate) -> Result<ClientUpdate, (String, BuildError)> {
     let client = update.client_id;
     match update.update {
-        HmrUpdate::Patch(patch) => match lower(&patch.code) {
+        HmrUpdate::Patch(patch) => match lower_patch(&patch.code) {
             Ok(code) => Ok(ClientUpdate::Patch {
                 patch: Patch {
                     // The lowering step prints no comment, so the patch has no map comment (stage 3 has the maps).

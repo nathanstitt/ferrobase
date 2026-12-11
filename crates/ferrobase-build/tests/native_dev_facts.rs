@@ -1,17 +1,22 @@
 //! Facts about the native dev build that part 5e depends on (`docs/specs/2026-12-10-native-dev-5e-design.md`, section
 //! 5). An upgrade that changes one of them fails here.
 //!
-//! N2: a Rolldown dev build (`experimental.dev_mode`, `lazy` off, no code splitting, IIFE) of the native entry, with the
-//! native plugin of the product, gives one chunk with each route and the development values; its lowered text
-//! compiles with Hermes; a change gives a lowered patch; `import()` and `React.lazy` of app code are in the one chunk,
-//! and they work at run time in the Hermes VM of the host.
+//! N2 (ESM form, ruling R18): a Rolldown dev build (`experimental.dev_mode`, `lazy` off, no code splitting, ESM, dead
+//! code removed) of the native entry, with the native plugin of the product, gives one chunk with each route and the
+//! development values; its lowered text (the text for Hermes) compiles with Hermes and runs in the Hermes VM of the host,
+//! in strict mode; a change gives a lowered patch; `import()` and `React.lazy` of app code are in the one chunk, and
+//! they work at run time.
+//!
+//! N4 (the build half): the native preamble runs before React Native, with one copy of react-refresh.
 #[path = "support/hermes_vm.rs"]
 mod hermes_vm;
 
 use std::path::{Path, PathBuf};
 
 use ferrobase_build::dev::{ChangeKind, ClientUpdate, FileChange};
-use ferrobase_build::{BuildEnv, CompileWatch, DevNative, NativeDevOptions, NativeDevOutput, NativeTask, Platform, ReactCompiler, lower};
+use ferrobase_build::{
+    BuildEnv, CompileWatch, DevNative, NativeDevOptions, NativeDevOutput, NativeTask, Platform, ReactCompiler, lower, lower_patch,
+};
 use rquickjs::CatchResultExt;
 
 const PLATFORMS: [Platform; 2] = [Platform::Ios, Platform::Android];
@@ -368,13 +373,8 @@ fn plain_app() -> (tempfile::TempDir, PathBuf) {
 
 /// Runs `script` in the Hermes VM and gives what it printed.
 fn run_in_vm(script: &str) -> String {
-    let vm = hermes_vm::hermes_vm().expect("no Hermes VM at target/hermesc/hermes; run tools/build-hermesc.sh");
-    let work = tempfile::tempdir().unwrap();
-    let file = work.path().join("bundle.js");
-    std::fs::write(&file, script).unwrap();
-    let run = std::process::Command::new(&vm).arg(&file).output().unwrap();
-    let stdout = String::from_utf8_lossy(&run.stdout).into_owned();
-    assert!(run.status.success(), "the VM failed: {}\n{stdout}", String::from_utf8_lossy(&run.stderr));
+    let (ok, stdout, stderr) = run_in_vm_raw(script);
+    assert!(ok, "the VM failed: {stderr}\n{stdout}");
     stdout
 }
 
@@ -388,9 +388,67 @@ async fn n2_the_plain_fixture_runs_in_the_hermes_vm() {
         let lowered = lower(&output(platform, &task).chunk).unwrap();
         // The script line after the bundle runs before the jobs of `main`: a module's function is not a global.
         let printed = run_in_vm(&format!("{HEAD_LINE}\n{FETCH}\n{lowered}\nprint('global ' + typeof loopValues);\n"));
-        assert_eq!(printed.trim_end(), "global undefined\n0,1,2 lazy Klass lazy-default", "{platform}");
+        assert_eq!(printed.trim_end(), "global undefined\n0,1,2 lazy Klass lazy-default strict", "{platform}");
         dev.close().await.unwrap();
     }
+}
+
+/// Runs `script` in the Hermes VM and gives its status, stdout and stderr (a script that may throw).
+fn run_in_vm_raw(script: &str) -> (bool, String, String) {
+    let vm = hermes_vm::hermes_vm().expect("no Hermes VM at target/hermesc/hermes; run tools/build-hermesc.sh");
+    let work = tempfile::tempdir().unwrap();
+    let file = work.path().join("bundle.js");
+    std::fs::write(&file, script).unwrap();
+    let run = std::process::Command::new(&vm).arg(&file).output().unwrap();
+    (run.status.success(), String::from_utf8_lossy(&run.stdout).into_owned(), String::from_utf8_lossy(&run.stderr).into_owned())
+}
+
+/// Review 3, item 9: the lowered chunk of the real fixture runs in the Hermes VM of the host: the prelude, the dev
+/// runtime and each module up to React Native's set-up run, and the first error is React Native's own, because the host
+/// VM has no native modules (no `__fbBatchedBridgeConfig`). A syntax error of the text for Hermes, a reference to a
+/// name that the lowering step lost, or a strict-mode error would be another error, before that one.
+#[tokio::test]
+async fn n2_the_fixture_chunk_runs_in_the_hermes_vm_up_to_the_native_modules() {
+    let app = App::new();
+    for platform in PLATFORMS {
+        let (dev, task) = start(&app, platform).await;
+        let lowered = lower(&output(platform, &task).chunk).unwrap();
+        let (ok, stdout, stderr) = run_in_vm_raw(&format!("{HEAD_LINE}\n{FETCH}\n{lowered}\nprint('ran');\n"));
+        let uncaught: Vec<&str> = stderr.lines().filter(|line| line.starts_with("Uncaught ")).collect();
+        assert!(!ok && stdout.is_empty(), "{platform}: the VM ran to the end with no native modules:\n{stdout}");
+        assert_eq!(
+            uncaught,
+            ["Uncaught Invariant Violation: __fbBatchedBridgeConfig is not set, cannot invoke native modules"],
+            "{platform}"
+        );
+        assert!(stderr.contains("at setUpDefaultReactNativeEnvironment ("), "{platform}: not in React Native's set-up");
+        dev.close().await.unwrap();
+    }
+}
+
+/// Review 3, item 2: a lowered patch is strict code in the Hermes VM too (the chunk's modules are in the test above).
+#[test]
+fn n2_a_lowered_patch_is_strict_in_the_hermes_vm() {
+    let patch = lower_patch("export const a = 1;\nglobalThis.patchStrict = (function () { return this === undefined; })();\n").unwrap();
+    let printed = run_in_vm(&format!("(0, eval)({});\nprint('patch strict ' + globalThis.patchStrict);\n", serde_json::Value::from(patch)));
+    assert_eq!(printed.trim_end(), "patch strict true");
+}
+
+/// Review 3, item 9: the one `import()` of the chunk, in Rolldown's `DevRuntime.loadLazyChunk` (which the runtime of the
+/// dev client overrides), runs through the shell's `load` after the lowering step: the stand-in shell fetches the
+/// payload and runs it.
+#[tokio::test]
+async fn n2_the_runtimes_import_runs_through_the_shells_load() {
+    let (_dir, root) = plain_app();
+    let (dev, task) = DevNative::start_plain_for_tests(&root, "index.js", options(Platform::Ios)).await.unwrap();
+    let lowered = lower(&output(Platform::Ios, &task).chunk).unwrap();
+    let call = r"globalThis.__payloads['/@vite/lazy?id=x&clientId=spike'] = 'globalThis.lazyRan = 7;';
+var base = Object.getPrototypeOf(Object.getPrototypeOf(globalThis.__rolldown_runtime__));
+base.loadLazyChunk.call({ clientId: 'spike' }, 'x').then(function () { print('lazy ' + globalThis.lazyRan); }, function (e) { print('failed ' + e); });
+";
+    let printed = run_in_vm(&format!("{HEAD_LINE}\n{FETCH}\n{lowered}\n{call}"));
+    assert!(printed.lines().any(|line| line == "lazy 7"), "{printed}");
+    dev.close().await.unwrap();
 }
 
 // N4 (the build half): the native preamble runs before React Native, with one copy of react-refresh.

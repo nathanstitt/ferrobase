@@ -1,9 +1,9 @@
 // The entry of the plain fixture of fact N2 (tests/native_dev_facts.rs): it runs in the Hermes VM after the lowering
 // step and prints one line with `print`: the values of the loop closures, the value of a dynamic import, the name of a
-// class, and the default export through React.lazy.
+// class, the default export through React.lazy, and whether module code is strict.
 import { lazy } from 'react';
 import Klass from './klass.js';
-import { loopValues } from './loop.js';
+import { loopValues, strictThis } from './loop.js';
 
 async function main() {
     const loops = loopValues().join(',');
@@ -16,7 +16,8 @@ async function main() {
         await thenable;
         lazyDefault = part._init(part._payload);
     }
-    print(loops + ' ' + imported.value + ' ' + Klass.name + ' ' + lazyDefault);
+    const strict = strictThis() ? 'strict' : 'sloppy';
+    print(loops + ' ' + imported.value + ' ' + Klass.name + ' ' + lazyDefault + ' ' + strict);
 }
 
 main().catch((error) => print('error ' + ((error && error.stack) || error)));

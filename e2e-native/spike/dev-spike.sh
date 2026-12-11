@@ -14,8 +14,10 @@
 #  2. the log has no line of ERRORS;
 #  3. the log has `[fixture] dynamic-import <value>` (import() works on the device);
 #  4. the mark line of the step (a positive control: the log of the step was read);
-#  5. the watcher: a read for a line that the server never writes ends with app-ended when the runner ends the app.
-# Then a second run with --fail: Maestro takes a screenshot of the red screen into red.png.
+#  5. the watcher: a read for a line that the server never writes ends with app-ended when the runner ends the app;
+#  6. the binary asked for /status before its bundle.
+# Then a second run with --fail: the binary asked for /status (7), and the Maestro flow asserts the message of the JSON
+# error on the red screen and takes a screenshot of it into red.png.
 # Each read ends on its line, on the end of the app or on the end of the server (lib/wait.sh): no deadline.
 set -euo pipefail
 
@@ -133,6 +135,17 @@ server_run() {
     wait_event ".served == \"$PLATFORM\"" || { record FAIL "$name: no bundle answer ended: $WAIT_FAILURE"; return 1; }
 }
 
+# status_check <name>: the binary asked for /status before its bundle (fact P3), as the server's request lines show.
+status_check() {
+    local first
+    first=$(jq -r 'select(.request) | .request' "$RUN/server-$1.jsonl" | grep -m1 -E '^GET (/status|/index\.bundle)' || true)
+    if [ "$first" = "GET /status" ]; then
+        record ok "$1: the binary asked for /status before its bundle"
+    else
+        record FAIL "$1: no GET /status before the bundle request (first: ${first:-none})"
+    fi
+}
+
 # maestro_flow <name> <MODE> <SHOT>
 maestro_flow() {
     # Maestro writes a screenshot below its test output directory; the runner copies it to <SHOT>.png.
@@ -154,6 +167,7 @@ runner_log "begin-spike $$" > /dev/null || fail_setup "cannot write the begin ma
 
 echo "== the bundle of the dev engine"
 if server_run home; then
+    status_check home
     maestro_flow home home home
     END="e2e-runner end-spike $$"
     runner_log "end-spike $$" > /dev/null
@@ -192,6 +206,8 @@ stream_close
 
 echo "== the red screen (--fail)"
 if server_run red --fail; then
+    status_check red
+    # The flow asserts the message of the JSON error on the red screen.
     maestro_flow red red red
     [ -f "$RUN/red.png" ] || record FAIL "no screenshot red.png"
 fi
@@ -200,5 +216,5 @@ app_stop
 
 echo "$PLATFORM: $PASSED checks ok, $FAILED failed" | tee -a "$RESULT"
 # An explicit exit: else the status would be that of the last command of the EXIT trap.
-if [ "$FAILED" = 0 ] && [ "$PASSED" = 5 ]; then exit 0; fi
+if [ "$FAILED" = 0 ] && [ "$PASSED" = 7 ]; then exit 0; fi
 exit 1

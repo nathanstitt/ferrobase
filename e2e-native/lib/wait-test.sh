@@ -13,7 +13,7 @@ PASSED=0
 FAILED=0
 cleanup() {
     [ -z "${STANDIN_APP:-}" ] || kill "$STANDIN_APP" 2> /dev/null
-    exec 7>&- 2> /dev/null
+    exec 7>&- 5>&- 2> /dev/null
     rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -31,13 +31,19 @@ check() { # check <name> <0 when good>
 # shellcheck source=wait.sh
 source "$HERE/wait.sh" || exit 1
 
-# The stand-in server: it writes each line that the test puts into its input FIFO, and ends at the line `end`.
+# The stand-in server: it writes each line that the test puts into its input FIFO, and ends at the line `end`. At the
+# line `burst` it writes 2 MiB (2048 lines of 1 KiB), then `{"burst":"done"}`.
 mkfifo "$WORK/server-in"
 exec 7<> "$WORK/server-in"
 standin_server() {
     local line
     while IFS= read -r line <&7; do
         [ "$line" != end ] || return 0
+        if [ "$line" = burst ]; then
+            python3 -I -c 'import sys; sys.stdout.write(("{\"fill\":\"" + "x" * 1012 + "\"}\n") * 2048)'
+            printf '%s\n' '{"burst":"done"}'
+            continue
+        fi
         printf '%s\n' "$line"
     done
 }
@@ -61,8 +67,8 @@ check "a line of the failure filter ends the read with 1 ($WAIT_FAILURE)" $?
 
 # 3. kill -9 of the stand-in app ends the read with 1 and app-ended.
 mkfifo "$WORK/app-in"
-exec 8<> "$WORK/app-in"
-python3 -I -c 'import sys; sys.stdin.read()' <&8 &
+exec 5<> "$WORK/app-in"
+python3 -I -c 'import sys; sys.stdin.read()' <&5 &
 STANDIN_APP=$!
 app_pid() { echo "$STANDIN_APP"; }
 app_watch ios
@@ -100,6 +106,29 @@ app_unwatch
 left=$(pgrep -P "$watcher" || true)
 [ -z "$left" ] && ! kill -0 "$watcher" 2> /dev/null
 check "android: a stopped watcher leaves no process (${left:-none})" $?
+! grep -q watcher-ended "$WORK/stream"
+check "android: a stopped watcher writes no watcher-ended line" $?
+
+# 3c. Android: logcat ends (the device went away) with no line of the end of the app: the read ends with 1 and
+# watcher-ended (the review's probe: the read waited for ever).
+adb_device() { echo "logcat started then ended"; return 1; }
+app_watch android
+wait_event '.served == "never"'
+code=$?
+[ "$code" = 1 ] && [ "$(jq -r .runner <<< "$WAIT_FAILURE")" = watcher-ended ] && [ "$(jq -r .pid <<< "$WAIT_FAILURE")" = 4242 ]
+check "android: the end of logcat ends the read with 1 ($WAIT_FAILURE)" $?
+app_unwatch
+
+# 3d. The server's output never blocks it: the stand-in server writes 2 MiB of lines and then `{"burst":"done"}`
+# before any read; the test waits for that line in the server's log file (a kernel event of the file), and only then
+# reads the stream, which has the line.
+say burst
+burst=0
+python3 -I "$HERE/assert-log.py" wait "$WORK/server.jsonl" 0 '^\{"burst":"done"\}$' "$STREAM_SERVER_PID" > /dev/null || burst=$?
+read_code=0
+wait_event '.burst == "done"' || read_code=$?
+[ "$burst" = 0 ] && [ "$read_code" = 0 ]
+check "a server that writes 2 MiB while no read runs is not blocked, and the read gets its last line" $?
 
 # 4. The end of the stand-in server ends the read with 1.
 say end

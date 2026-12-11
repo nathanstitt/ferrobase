@@ -1,15 +1,75 @@
 # shellcheck shell=bash
 # Sourced. One device run at a time on this machine (spec 21). Call it as the first step: device_lock "$@".
-# The first call starts the calling script again as a child of lockf (macOS /usr/bin/lockf), with
-# FERROBASE_DEVICE_LOCKED=1, and exits with the code of the child; in the child it returns 0. The lock ends with the
-# process that holds it, also on kill -9. A held lock: a message on stderr and the code 75 (EX_TEMPFAIL, lockf -t 0); no
-# other script of e2e-native uses 75. The lock file: ${FERROBASE_DEVICE_LOCK_DIR:-$HOME/Library/Caches/ferrobase}/device.lock.
+#
+# The lock is an flock(2) lock on descriptor 8, which the runner's own shell opens on the lock file
+# ${FERROBASE_DEVICE_LOCK_DIR:-$HOME/Library/Caches/ferrobase}/device.lock (lib/device-lock.py takes it). Each child of
+# the runner inherits the descriptor, so the lock is free only when the last process that holds it ended: a kill -9 of
+# the runner leaves no child that runs with no lock.
+#
+# The runner then runs in a process group of its own (a new start of the script with setpgrp, when it is not the leader
+# of its group), and a guard process (FERROBASE_DEVICE_LOCK_GUARD) waits for the end of the runner and then stops the
+# whole group with kill -9: also after a kill -9 of the runner, no server, log reader or Maestro of the run stays. A
+# process that leaves the group (a daemon) keeps the lock until it ends: start a daemon with `8>&-`.
+#
+# A script that a locked runner starts (descriptor 8 inherited) takes the same lock again at once.
+#
+# A held lock: a message on stderr and the code 75 (EX_TEMPFAIL). Only that refusal gives 75 from here; a setup error
+# gives 1.
+DEVICE_LOCK_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 device_lock() {
-    [ "${FERROBASE_DEVICE_LOCKED:-}" = 1 ] && return 0
-    command -v lockf > /dev/null || { echo "error: lockf not found (macOS has it in /usr/bin)" >&2; exit 1; }
     local dir="${FERROBASE_DEVICE_LOCK_DIR:-$HOME/Library/Caches/ferrobase}" code=0
-    mkdir -p "$dir"
-    FERROBASE_DEVICE_LOCKED=1 lockf -k -s -t 0 "$dir/device.lock" "$0" "$@" || code=$?
-    [ "$code" -ne 75 ] || echo "error: another device run holds $dir/device.lock; this run did not start" >&2
-    exit "$code"
+    local file="$dir/device.lock"
+    command -v python3 > /dev/null || { echo "error: python3 not found (the device lock needs it)" >&2; exit 1; }
+    command -v perl > /dev/null || { echo "error: perl not found (the device lock needs it)" >&2; exit 1; }
+    # Descriptor 8 inherited and open on the lock file: a script of a locked runner, or this script after its new
+    # start below. The flock of the same open file is granted again.
+    if [ -e "$file" ]; then
+        python3 -I "$DEVICE_LOCK_LIB/device-lock.py" "$file" 2> /dev/null || code=$?
+        if [ "$code" = 0 ]; then
+            if [ "${FERROBASE_DEVICE_LOCK_LEADER:-}" = "$$" ]; then
+                unset FERROBASE_DEVICE_LOCK_LEADER
+                device_lock_guard
+            fi
+            return 0
+        fi
+    fi
+    mkdir -p "$dir" 2> /dev/null || { echo "error: cannot make the lock directory $dir" >&2; exit 1; }
+    exec 8>> "$file" || { echo "error: cannot open the lock file $file" >&2; exit 1; }
+    code=0
+    python3 -I "$DEVICE_LOCK_LIB/device-lock.py" "$file" || code=$?
+    case "$code" in
+        0) ;;
+        75)
+            exec 8>&-
+            echo "error: another device run holds $file; this run did not start" >&2
+            exit 75
+            ;;
+        *)
+            exec 8>&-
+            echo "error: the device lock $file could not be taken (device-lock.py exited $code)" >&2
+            exit 1
+            ;;
+    esac
+    if [ "$(ps -o pgid= -p $$ | tr -d ' ')" = "$$" ]; then
+        device_lock_guard
+        return 0
+    fi
+    # A new start of the script as the leader of a group of its own, with descriptor 8 (and so the lock) kept.
+    export FERROBASE_DEVICE_LOCK_LEADER=$$
+    exec perl -e 'setpgrp(0, 0) or die "setpgrp: $!\n"; exec { $ARGV[0] } @ARGV or die "exec: $!\n"' "$BASH" "$0" "$@"
+}
+
+# The guard: out of the lock (descriptor 8 closed) and with no open output of the runner, it waits for the end of the
+# runner (a kernel event, lib/wait-pid.py) and then stops the runner's process group, itself included. In the
+# subshell, $$ is the pid of the runner.
+device_lock_guard() {
+    [ "$(ps -o pgid= -p $$ | tr -d ' ')" = "$$" ] \
+        || { echo "error: the device runner is not the leader of its process group" >&2; exit 1; }
+    (
+        exec 8>&- < /dev/null > /dev/null 2>&1
+        python3 -I "$DEVICE_LOCK_LIB/wait-pid.py" "$$"
+        kill -9 -- "-$$"
+    ) &
+    export FERROBASE_DEVICE_LOCK_GUARD=$!
 }

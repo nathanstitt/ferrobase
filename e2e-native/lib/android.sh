@@ -78,6 +78,9 @@ PY
 }
 
 device_start() {
+    # The adb server is a daemon that outlives the run: it starts here, without descriptor 8, so that it does not
+    # keep the device lock (lib/lock.sh). A later adb or Maestro uses that server.
+    "$ADB" start-server 8>&- > /dev/null 2>&1 || fail_setup "adb start-server failed"
     local serial="${FERROBASE_E2E_ANDROID_SERIAL:-}"
     if [ -z "$serial" ]; then
         serial=$("$ADB" devices | awk '$1 ~ /^emulator-/ && $2 == "device" { print $1; exit }')

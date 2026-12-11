@@ -5,3 +5,10 @@ export function loopValues() {
     for (let i = 0; i < 3; i++) fns.push(() => i);
     return fns.map((fn) => fn());
 }
+
+// A module is strict code (ESM): a plain call gives `this` undefined, also after the lowering step.
+export function strictThis() {
+    return (function () {
+        return this === undefined;
+    })();
+}

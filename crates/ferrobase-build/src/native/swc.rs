@@ -15,9 +15,9 @@ use swc_common::{
     sync::Lrc,
 };
 use swc_ecma_ast::{
-    AssignExpr, AssignTarget, CallExpr, Callee, ClassDecl, ClassExpr, Decl, DefaultDecl, EsVersion, Expr, ExprStmt, FnDecl, FnExpr,
-    Function, FunctionBody, Ident, IdentName, MemberExpr, MemberProp, MetaPropExpr, MetaPropKind, ModuleDecl, ModuleItem, NamedExport,
-    ObjectLit, ParenExpr, Pass, Program, Script, SimpleAssignTarget, Stmt,
+    ArrowExpr, AssignExpr, AssignOp, AssignTarget, Bool, CallExpr, Callee, ClassDecl, ClassExpr, Decl, DefaultDecl, EsVersion, Expr,
+    ExprStmt, FnDecl, FnExpr, ForOfStmt, Function, FunctionBody, Ident, IdentName, Lit, MemberExpr, MemberProp, MetaPropExpr, MetaPropKind,
+    ModuleDecl, ModuleItem, NamedExport, ObjectLit, ParenExpr, Pass, Program, Script, SimpleAssignTarget, Stmt, Str,
 };
 use swc_ecma_codegen::{Emitter, text_writer::JsWriter};
 use swc_ecma_parser::{EsSyntax, FlowSyntax, Syntax, TsSyntax, parse_file_as_module, parse_file_as_program};
@@ -494,30 +494,63 @@ const MODULE_SCOPE: &str = "__ferrobase_module_scope__";
 /// The step name of [`hermes_dev_text`].
 const HERMES_DEV: &str = "hermes-dev";
 
+/// The kind of text of [`hermes_dev_text`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HermesText {
+    /// The whole chunk: the prelude, then [`MODULE_SCOPE_MARKER`], then the runtime and the modules.
+    Chunk,
+    /// A patch: the factories of the changed modules, with no prelude and no marker.
+    Patch,
+}
+
+/// The start of the specifier of the one `import()` of Rolldown's dev runtime (`DevRuntime.loadLazyChunk`). The runtime
+/// part of the dev client overrides that method; the text of the base class stays, and Hermes does not parse `import(`.
+const RUNTIME_IMPORT_PREFIX: &str = "/@vite/lazy?id=";
+
 /// The text that Hermes runs, from the ESM text of a native dev chunk or patch (spec 8, ESM form; ruling R18).
 /// Rolldown's dev mode builds only ESM, and Hermes runs a script:
 /// - each `export` statement goes: a declaration stays as a declaration, `export default <expression>` becomes an
 ///   expression statement, and an export list goes;
 /// - `import.meta` becomes `({})` (so `import.meta.hot` is `undefined`);
-/// - a dynamic `import(x)` (Rolldown's runtime has one) becomes `globalThis.__ferrobase_dev__.load(x)`, the loader of the
-///   shell;
-/// - each statement after [`MODULE_SCOPE_MARKER`] runs in a function, so that a declaration of a module is not a
-///   property of the global object (a script-level one can hide a lazy global of React Native). The prelude before the
-///   marker stays at script scope: it sets globals on purpose. A text with no marker (a patch) gets no function;
+/// - the `import()` of Rolldown's dev runtime (its specifier is a template that starts with
+///   [`RUNTIME_IMPORT_PREFIX`]) becomes `globalThis.__ferrobase_dev__.load(x)`, the loader of the shell. Any other
+///   `import()` is an error: the build resolves each `import()` of app code with a plain string into the chunk, so one
+///   that stays has a specifier that the build could not resolve;
+/// - a chunk: each statement after [`MODULE_SCOPE_MARKER`] (the exact statement) runs in a strict function, so that a
+///   declaration of a module is not a property of the global object (a script-level one can hide a lazy global of React
+///   Native), and so that the code runs in strict mode, as ESM does. The prelude before the marker stays at script scope
+///   and not strict: it sets globals on purpose. A chunk with no marker is an error;
+/// - a patch: no function; the text starts with `"use strict";`. A patch with the marker is an error;
+/// - top-level `await` is an error: the function of the module scope is not `async`;
 /// - block scoping is lowered, as [`lower_block_scoping`] does.
 ///
 /// # Errors
 ///
-/// A [`BuildError::NativeTransform`] with the step `hermes-dev` when `code` does not parse, or when it imports or
-/// re-exports a module (one chunk has no other module to import).
-pub(crate) fn hermes_dev_text(code: &str) -> Result<String, BuildError> {
+/// A [`BuildError::NativeTransform`] with the step `hermes-dev` when `code` does not parse, when it imports or
+/// re-exports a module (one chunk has no other module to import), for an `import()` that is not the runtime's, for a
+/// top-level `await`, and for a marker that is missing from a chunk or present in a patch. The error of an `import()`
+/// or of an `await` names its module.
+pub(crate) fn hermes_dev_text(code: &str, kind: HermesText) -> Result<String, BuildError> {
     transform(HERMES_DEV, BUNDLE_NAME, code, Syntax::Es(EsSyntax::default()), Read::Program, false, |_, program| {
         let unresolved = Mark::new();
         let top_level = Mark::new();
         resolver(unresolved, top_level, false).process(program);
         let mut body = script_body(std::mem::replace(program, Program::Script(Script::default())))?;
-        body.visit_mut_with(&mut HermesSyntax { unresolved });
-        let mut body = in_module_scope(body);
+        let mut syntax = HermesSyntax { unresolved, module: None, depth: 0, errors: Vec::new() };
+        body.visit_mut_with(&mut syntax);
+        if let Some(error) = syntax.errors.into_iter().next() {
+            return Err(error);
+        }
+        let mut body = match kind {
+            HermesText::Chunk => in_module_scope(body)?,
+            HermesText::Patch => {
+                if body.iter().any(is_marker) {
+                    return Err(format!("a patch has the statement {MODULE_SCOPE_MARKER} of the end of the prelude"));
+                }
+                body.insert(0, use_strict());
+                body
+            }
+        };
         let mut script = Program::Script(Script { body: std::mem::take(&mut body), ..Script::default() });
         swc_ecma_transforms_compat::es2015::block_scoping(unresolved).process(&mut script);
         hygiene().process(&mut script);
@@ -564,53 +597,150 @@ fn script_body(program: Program) -> Result<Vec<Stmt>, String> {
     Ok(body)
 }
 
-/// `body` with each statement after the marker in `(function() { … })();`, and the marker gone. With no marker, `body`.
-fn in_module_scope(mut body: Vec<Stmt>) -> Vec<Stmt> {
-    let is_marker = |stmt: &Stmt| {
-        let Stmt::Expr(ExprStmt { expr, .. }) = stmt else { return false };
-        let Expr::Assign(AssignExpr { left: AssignTarget::Simple(SimpleAssignTarget::Member(member)), .. }) = &**expr else {
-            return false;
-        };
-        matches!(&*member.obj, Expr::Ident(object) if object.sym == "globalThis")
-            && matches!(&member.prop, MemberProp::Ident(name) if name.sym == MODULE_SCOPE)
+/// Whether `stmt` is exactly [`MODULE_SCOPE_MARKER`]: `globalThis.__ferrobase_module_scope__ = true;`.
+fn is_marker(stmt: &Stmt) -> bool {
+    let Stmt::Expr(ExprStmt { expr, .. }) = stmt else { return false };
+    let Expr::Assign(AssignExpr { op: AssignOp::Assign, left: AssignTarget::Simple(SimpleAssignTarget::Member(member)), right, .. }) =
+        &**expr
+    else {
+        return false;
     };
-    let Some(at) = body.iter().position(is_marker) else { return body };
-    let modules = body.split_off(at + 1);
+    matches!(&*member.obj, Expr::Ident(object) if object.sym == "globalThis")
+        && matches!(&member.prop, MemberProp::Ident(name) if name.sym == MODULE_SCOPE)
+        && matches!(&**right, Expr::Lit(Lit::Bool(Bool { value: true, .. })))
+}
+
+/// The directive `"use strict";`.
+fn use_strict() -> Stmt {
+    let directive = Str { span: DUMMY_SP, value: "use strict".into(), raw: None };
+    Stmt::Expr(ExprStmt { span: DUMMY_SP, expr: Box::new(Expr::Lit(Lit::Str(directive))) })
+}
+
+/// `body` with each statement after the marker in `(function() { "use strict"; … })();`, and the marker gone.
+///
+/// # Errors
+///
+/// A text when `body` has no marker, or more than one.
+fn in_module_scope(mut body: Vec<Stmt>) -> Result<Vec<Stmt>, String> {
+    let Some(at) = body.iter().position(is_marker) else {
+        return Err(format!("the dev chunk has no statement {MODULE_SCOPE_MARKER} at the end of its prelude"));
+    };
+    let mut modules = body.split_off(at + 1);
+    if modules.iter().any(is_marker) {
+        return Err(format!("the dev chunk has the statement {MODULE_SCOPE_MARKER} more than one time"));
+    }
     body.pop();
+    modules.insert(0, use_strict());
     let function = Function { body: Some(FunctionBody { span: DUMMY_SP, stmts: modules }), ..Function::default() };
     let callee = Expr::Paren(ParenExpr { span: DUMMY_SP, expr: Box::new(Expr::Fn(FnExpr { ident: None, function: Box::new(function) })) });
     let call = CallExpr { callee: Callee::Expr(Box::new(callee)), ..CallExpr::default() };
     body.push(Stmt::Expr(ExprStmt { span: DUMMY_SP, expr: Box::new(Expr::Call(call)) }));
-    body
+    Ok(body)
 }
 
-/// The rewrite of `import.meta` and of a dynamic `import()` in [`hermes_dev_text`].
+/// The rewrite of `import.meta` and of the runtime's `import()` in [`hermes_dev_text`], and the checks of the other
+/// `import()` calls and of top-level `await`.
 struct HermesSyntax {
     /// The mark of the names that no scope declares (the global object's).
     unresolved: Mark,
+    /// The module whose code the visit is in: the id of the last `__rolldown_runtime__.createModuleHotContext("<id>")`
+    /// or `registerFactory("<id>", …)` before this place. `None`: the dev runtime, before the first module.
+    module: Option<String>,
+    /// The depth of functions around this place: 0 is the top level of the text.
+    depth: u32,
+    /// The errors, in the order of the text.
+    errors: Vec<String>,
+}
+
+impl HermesSyntax {
+    /// The module of this place, as an error names it.
+    fn module(&self) -> String {
+        self.module.clone().unwrap_or_else(|| "the dev runtime".to_string())
+    }
+
+    fn top_level_await(&mut self) {
+        let module = self.module();
+        self.errors.push(format!(
+            "{module}: top-level await; the native dev text runs the modules in a plain function, and Hermes has no top-level await: move the await into an async function"
+        ));
+    }
+}
+
+/// The module id of a call `__rolldown_runtime__.createModuleHotContext("<id>")` or
+/// `__rolldown_runtime__.registerFactory("<id>", …)`.
+fn module_of_call(call: &CallExpr) -> Option<String> {
+    let Callee::Expr(callee) = &call.callee else { return None };
+    let Expr::Member(MemberExpr { obj, prop: MemberProp::Ident(name), .. }) = &**callee else { return None };
+    let runtime = matches!(&**obj, Expr::Ident(object) if object.sym == "__rolldown_runtime__");
+    if !runtime || !(name.sym == "createModuleHotContext" || name.sym == "registerFactory") {
+        return None;
+    }
+    let first = call.args.first()?;
+    let Expr::Lit(Lit::Str(id)) = &*first.expr else { return None };
+    id.value.as_str().map(String::from)
+}
+
+/// Whether `call` is the `import()` of Rolldown's `DevRuntime.loadLazyChunk`: one argument, a template whose text
+/// starts with [`RUNTIME_IMPORT_PREFIX`].
+fn is_runtime_import(call: &CallExpr) -> bool {
+    let [argument] = call.args.as_slice() else { return false };
+    argument.spread.is_none()
+        && matches!(&*argument.expr, Expr::Tpl(template) if template.quasis.first().is_some_and(|first| first.raw.starts_with(RUNTIME_IMPORT_PREFIX)))
 }
 
 impl VisitMut for HermesSyntax {
     fn visit_mut_expr(&mut self, expr: &mut Expr) {
+        if matches!(expr, Expr::Await(_)) && self.depth == 0 {
+            self.top_level_await();
+        }
         expr.visit_mut_children_with(self);
         if matches!(expr, Expr::MetaProp(MetaPropExpr { kind: MetaPropKind::ImportMeta, .. })) {
             *expr = Expr::Object(ObjectLit { span: DUMMY_SP, props: Vec::new() });
         }
     }
 
-    fn visit_mut_callee(&mut self, callee: &mut Callee) {
-        callee.visit_mut_children_with(self);
-        if matches!(callee, Callee::Import(_)) {
-            let global = Ident::new("globalThis".into(), DUMMY_SP, SyntaxContext::empty().apply_mark(self.unresolved));
-            let member = |obj: Expr, prop: &str| {
-                Expr::Member(MemberExpr {
-                    span: DUMMY_SP,
-                    obj: Box::new(obj),
-                    prop: MemberProp::Ident(IdentName::new(prop.into(), DUMMY_SP)),
-                })
-            };
-            *callee = Callee::Expr(Box::new(member(member(Expr::Ident(global), "__ferrobase_dev__"), "load")));
+    fn visit_mut_for_of_stmt(&mut self, stmt: &mut ForOfStmt) {
+        if stmt.is_await && self.depth == 0 {
+            self.top_level_await();
         }
+        stmt.visit_mut_children_with(self);
+    }
+
+    fn visit_mut_function(&mut self, function: &mut Function) {
+        self.depth += 1;
+        function.visit_mut_children_with(self);
+        self.depth -= 1;
+    }
+
+    fn visit_mut_arrow_expr(&mut self, arrow: &mut ArrowExpr) {
+        self.depth += 1;
+        arrow.visit_mut_children_with(self);
+        self.depth -= 1;
+    }
+
+    fn visit_mut_call_expr(&mut self, call: &mut CallExpr) {
+        if let Some(module) = module_of_call(call) {
+            self.module = Some(module);
+        }
+        if matches!(call.callee, Callee::Import(_)) {
+            if is_runtime_import(call) {
+                let global = Ident::new("globalThis".into(), DUMMY_SP, SyntaxContext::empty().apply_mark(self.unresolved));
+                let member = |obj: Expr, prop: &str| {
+                    Expr::Member(MemberExpr {
+                        span: DUMMY_SP,
+                        obj: Box::new(obj),
+                        prop: MemberProp::Ident(IdentName::new(prop.into(), DUMMY_SP)),
+                    })
+                };
+                call.callee = Callee::Expr(Box::new(member(member(Expr::Ident(global), "__ferrobase_dev__"), "load")));
+            } else {
+                let module = self.module();
+                self.errors.push(format!(
+                    "{module}: a dynamic import() that the build did not resolve into the chunk (its specifier is not a plain string, or names no module); the native dev text has no loader for it: write import('<path>') with a plain string"
+                ));
+            }
+        }
+        call.visit_mut_children_with(self);
     }
 }
 
@@ -665,27 +795,97 @@ mod tests {
 
     /// Spec 8 (ESM form): the text of a dev chunk for Hermes. The statements before the marker stay at script scope;
     /// the rest runs in a function. No `export`, no `import.meta`, no `import()`; block scoping is lowered.
+    /// The `import()` of Rolldown's `DevRuntime.loadLazyChunk`, as the dev chunk has it.
+    const RUNTIME_IMPORT: &str = "class DevRuntime { loadLazyChunk(proxyModuleId) { return import(/* @vite-ignore */ `/@vite/lazy?id=${encodeURIComponent(proxyModuleId)}&clientId=${this.clientId}`); } }\n";
+
     #[test]
     fn the_hermes_text_of_a_dev_chunk() {
         let code = format!(
-            "var kept = 1;\n{MODULE_SCOPE_MARKER}\nexport const hot = import.meta.hot;\nexport default function load() {{ return import(\"/x.js\"); }}\nfor (let i = 0; i < 2; i++) f(() => i);\nexport {{ hot as other }};\n"
+            "var kept = 1;\n{MODULE_SCOPE_MARKER}\n{RUNTIME_IMPORT}export const hot = import.meta.hot;\nexport default function load() {{ return 1; }}\nfor (let i = 0; i < 2; i++) f(() => i);\nexport {{ hot as other }};\n"
         );
-        let out = hermes_dev_text(&code).unwrap();
-        assert!(out.starts_with("var kept = 1;\n(function() {"), "{out}");
+        let out = hermes_dev_text(&code, HermesText::Chunk).unwrap();
+        assert!(out.starts_with("var kept = 1;\n(function() {\n    \"use strict\";\n"), "{out}");
         assert!(out.trim_end().ends_with("})();"), "{out}");
         for gone in ["export", "import.meta", "import(", MODULE_SCOPE_MARKER, "let i"] {
             assert!(!out.contains(gone), "{gone}: {out}");
         }
         assert!(out.contains("var hot = {}.hot;"), "{out}");
         assert!(out.contains("function load()"), "{out}");
-        assert!(out.contains("globalThis.__ferrobase_dev__.load(\"/x.js\")"), "{out}");
-        // A patch has no marker: no function scope, the rest is the same.
-        let patch = hermes_dev_text("export const a = import.meta.hot;\n").unwrap();
+        assert!(out.contains("globalThis.__ferrobase_dev__.load(`/@vite/lazy?id="), "{out}");
+        // A patch has no marker: no function scope, strict mode from its first line, the rest is the same.
+        let patch = hermes_dev_text("export const a = import.meta.hot;\n", HermesText::Patch).unwrap();
+        assert!(patch.starts_with("\"use strict\";\n"), "{patch}");
         assert!(!patch.contains("(function()") && !patch.contains("export"), "{patch}");
         // One chunk imports no module: an import or a re-export with a source is an error.
         for refused in ["import a from \"a\";\n", "export * from \"a\";\n", "export { a } from \"a\";\n"] {
-            let error = hermes_dev_text(refused).unwrap_err();
+            let error = hermes_dev_text(refused, HermesText::Patch).unwrap_err();
             assert_eq!(error.code(), "native_transform", "{refused}");
         }
+    }
+
+    /// Review 3, item 5: only the runtime's own `import()` is rewritten. An `import()` of app code that the build did
+    /// not resolve (a computed specifier) is an error that names the module and the syntax.
+    #[test]
+    fn an_import_that_is_not_the_runtimes_is_refused_with_its_module() {
+        let cases =
+            [("import(name)", HermesText::Chunk), ("import(`./${name}.js`)", HermesText::Chunk), ("import(\"./x.js\")", HermesText::Patch)];
+        for (call, kind) in cases {
+            let prelude = if kind == HermesText::Chunk { format!("{MODULE_SCOPE_MARKER}\n{RUNTIME_IMPORT}") } else { String::new() };
+            let code = format!(
+                "{prelude}__rolldown_runtime__.registerFactory(\"app/a.tsx\", function() {{}});\n__rolldown_runtime__.createModuleHotContext(\"app/b.tsx\");\nfunction load(name) {{ return {call}; }}\n"
+            );
+            let error = hermes_dev_text(&code, kind).unwrap_err().to_string();
+            assert!(error.contains("app/b.tsx") && error.contains("import()"), "{call}: {error}");
+        }
+        // In a factory of a patch: the module of the factory.
+        let code = "__rolldown_runtime__.registerFactory(\"app/c.tsx\", function() { return import(name); });\n";
+        let error = hermes_dev_text(code, HermesText::Patch).unwrap_err().to_string();
+        assert!(error.contains("app/c.tsx"), "{error}");
+    }
+
+    /// Review 3, item 6: top-level await cannot run in the function of the module scope.
+    #[test]
+    fn a_top_level_await_is_refused_with_its_name() {
+        for body in ["await f();", "for await (const x of xs) f(x);"] {
+            let code = format!("{MODULE_SCOPE_MARKER}\n__rolldown_runtime__.createModuleHotContext(\"app/t.tsx\");\n{body}\n");
+            let error = hermes_dev_text(&code, HermesText::Chunk).unwrap_err().to_string();
+            assert!(error.contains("top-level await") && error.contains("app/t.tsx"), "{body}: {error}");
+        }
+        // An await in an async function is not top-level.
+        let code = format!("{MODULE_SCOPE_MARKER}\nasync function g() {{ await f(); }}\nconst h = async () => {{ await f(); }};\n");
+        hermes_dev_text(&code, HermesText::Chunk).unwrap();
+    }
+
+    /// Review 3, item 7: a chunk must have the marker, as its exact statement; a patch must not have it.
+    #[test]
+    fn the_marker_is_the_exact_statement_and_a_chunk_needs_it() {
+        for code in [
+            "var a = 1;\n",
+            "globalThis.__ferrobase_module_scope__ = false;\nvar a = 1;\n",
+            "globalThis.__ferrobase_module_scope__ += true;\n",
+        ] {
+            let error = hermes_dev_text(code, HermesText::Chunk).unwrap_err().to_string();
+            assert!(error.contains("__ferrobase_module_scope__"), "{code}: {error}");
+        }
+        let error = hermes_dev_text(&format!("{MODULE_SCOPE_MARKER}\nvar a = 1;\n"), HermesText::Patch).unwrap_err().to_string();
+        assert!(error.contains("__ferrobase_module_scope__"), "{error}");
+    }
+
+    /// Review 3, item 2: the module scope and a patch run in strict mode, as ESM does.
+    #[test]
+    fn the_module_scope_and_a_patch_are_strict() {
+        let runtime = rquickjs::Runtime::new().unwrap();
+        let context = rquickjs::Context::full(&runtime).unwrap();
+        let chunk = hermes_dev_text(
+            &format!("{MODULE_SCOPE_MARKER}\nglobalThis.chunkStrict = (function () {{ return this === undefined; }})();\n"),
+            HermesText::Chunk,
+        )
+        .unwrap();
+        let patch =
+            hermes_dev_text("globalThis.patchStrict = (function () { return this === undefined; })();\n", HermesText::Patch).unwrap();
+        let result: String = context
+            .with(|ctx| ctx.eval(format!("{chunk}\n(0, eval)({});\n'' + chunkStrict + ' ' + patchStrict", serde_json::Value::from(patch))))
+            .unwrap();
+        assert_eq!(result, "true true");
     }
 }

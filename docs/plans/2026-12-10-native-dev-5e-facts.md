@@ -40,6 +40,12 @@ Evidence of the ESM form:
 - The patch half of the run-time test waits for `applyJs` (Task 5): the base has no 5d Task 28.
 Consequence: none for stage 1. The spec (3, 5, 8, 24, 26: R18) and the plan (Tasks 2, 3, 7, 8, 9, 26) have the ESM form.
 
+Review 3 (2026-12-11), the text for Hermes:
+- The module scope is a strict function, and a patch starts with `"use strict";` (ESM code is strict). The plain fixture in the Hermes VM prints `... lazy-default strict`; `n2_a_lowered_patch_is_strict_in_the_hermes_vm` prints `patch strict true`.
+- Only the runtime's own `import()` is rewritten; another `import()`, a top-level `await`, and a missing or second marker are errors (`native::swc::tests`).
+- `n2_the_fixture_chunk_runs_in_the_hermes_vm_up_to_the_native_modules`: the lowered chunk of the real fixture runs in the host VM, in strict mode, through the prelude, the dev runtime and the modules, up to React Native's set-up; the one uncaught error is `Invariant Violation: __fbBatchedBridgeConfig is not set, cannot invoke native modules` (the host VM has no native modules), at `setUpDefaultReactNativeEnvironment`.
+- `n2_the_runtimes_import_runs_through_the_shells_load`: the rewritten `DevRuntime.loadLazyChunk` runs the payload through the stand-in shell's `load` (`lazy 7`).
+
 Evidence of the refuted IIFE form (2026-12-10):
 - The IIFE form is refused before the first build. All 9 tests of `crates/ferrobase-build/tests/native_dev_facts.rs` fail at `DevNative::start` with `INVALID_OPTION`: `Invalid value "iife" for option "output.format" - "experimental.devMode" only supports the "esm" format. Set "output.format" to "esm" when using dev mode.` The check is `rolldown-1.3.2/src/utils/prepare_build_context.rs:78` (message: `rolldown_error-1.3.2/src/build_diagnostic/events/invalid_option.rs:49`).
 - One does the same: its native dev engine uses `format: 'esm'` (`e2e-native/fixture/node_modules/vxrn/src/utils/createNativeDevEngine.ts:598`; production uses `iife`, `:1521`). Then it post-processes the text for Hermes (`postProcessNativeBundle`, `:826-848`): it removes the `export` statements, replaces `typeof import.meta` with `"object"`, removes `if (import.meta.hot)` lines, and wraps the module scope in a function (`wrapNativeBundleModuleScope`, `:880-905`: "production uses rolldown's iife format; the dev engine needs this wrapper"). It also lowers the class fields of the runtime (`:907-940`) and uses `minify: 'dce-only'` (`:609`).
