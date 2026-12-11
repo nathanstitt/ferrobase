@@ -342,6 +342,9 @@ pub struct DevSession {
     /// The `seq` of the database at the start.
     seq: u64,
     web: Option<DevWeb>,
+    /// The state of React Compiler in the engine (`on`, `off (…)`), from its first task: a `built` event with no task
+    /// gives it.
+    compiler_state: String,
     /// The number of the engine: each `DevWeb::start` adds 1.
     engine: u64,
     external: ExternalIds,
@@ -500,6 +503,7 @@ impl DevSession {
             stop_failed: None,
             backend_event: None,
             web: None,
+            compiler_state: String::new(),
             engine: 0,
             external: ExternalIds::default(),
             start_errors: Vec::new(),
@@ -804,6 +808,7 @@ impl DevSession {
                 }
                 self.web = Some(web);
                 self.start_errors.clear();
+                self.compiler_state.clone_from(&task.react_compiler.state);
                 Ok(task)
             }
             Err(error) => {
@@ -1391,7 +1396,12 @@ impl DevSession {
         let mut warnings = task.map(|task| task.warnings.clone()).unwrap_or_default();
         warnings.extend(self.sheet.iter().filter(|_| css_changed).flat_map(|sheet| sheet.warnings.clone()));
         log_warnings(&warnings);
-        let report = task.map_or_else(ReactCompilerReport::default, |task| task.react_compiler.clone());
+        // A build with no task of the engine (a stylesheet only) compiled nothing: the state of the engine, and no counts
+        // (review 26).
+        let report = task.map_or_else(
+            || ReactCompilerReport { state: self.compiler_state.clone(), ..ReactCompilerReport::default() },
+            |task| task.react_compiler.clone(),
+        );
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.emit(Event::Built {
             build: self.build,

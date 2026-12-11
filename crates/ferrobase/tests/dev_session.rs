@@ -175,6 +175,25 @@ async fn page_with_stylesheet(h: &mut Harness) -> DevSocket {
     socket
 }
 
+/// Review 26, item 5: a `built` event with no task of the engine (the first stylesheet of a lazy compile, a change of a
+/// CSS file) has a documented state of React Compiler (README: `on` or `off (…)`), the state of the engine, and no
+/// counts.
+#[tokio::test]
+async fn a_built_event_with_no_task_has_the_state_of_the_compiler() {
+    let mut h = start().await;
+    let (mut socket, _) = h.socket().await;
+    let (_, events) = h.visit(&mut socket, "app/_layout.tsx").await;
+    let [event] = events.as_slice() else { panic!("one event for the first stylesheet: {events:#?}") };
+    let (_, changed, _, compiler) = built(event.clone());
+    assert_eq!(changed, Vec::<String>::new());
+    assert_eq!(compiler["state"], "on", "{compiler}");
+    assert_eq!(compiler["compiledFiles"], 0, "{compiler}");
+    h.send_one(h.write("global.css", &GLOBAL_CSS.replace("7px", "8px")));
+    let (_, _, action, compiler) = built(h.event().await);
+    assert_eq!(action, Action::Css);
+    assert_eq!(compiler["state"], "on", "{compiler}");
+}
+
 #[tokio::test]
 async fn a_css_change_gives_css_with_a_new_url() {
     let mut h = start().await;
