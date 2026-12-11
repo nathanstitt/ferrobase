@@ -5,9 +5,10 @@
 //! not, the bytecode version of the current update, the manifest bytes and their ETag, and the files of each release of
 //! the line by asset hash. A request part is checked against its pattern and looked up in this map; no part is joined
 //! to a directory. Before each answer the service reads the store's generation (one small file) and loads the index
-//! again only when it changed (the ruling of Task 14): it then verifies each update that it did not hold, and checks
-//! each iOS update against the link-set record of its fingerprint. A load that fails is one `error` line, and the old
-//! map stays until the generation changes again.
+//! again only when it changed (the ruling of Task 14) and is newer than the index's own generation of the loaded index
+//! (review of Task 14): it then verifies each update that it did not hold, and checks each iOS update against the
+//! link-set record of its fingerprint. A load that fails is one `error` line, and the old map stays until the
+//! generation changes again. The start reconciles the file `generation` with the index first.
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -58,7 +59,8 @@ struct LineState {
 /// The loaded index.
 #[derive(Default)]
 struct Loaded {
-    /// The generation that was read before the index was read.
+    /// The index's own generation (review of Task 14): the file `generation` loads the index again only when it is
+    /// newer, so a late file of an index that is loaded already loads nothing.
     generation: u64,
     lines: HashMap<(String, Platform, String), LineState>,
     /// Each (channel, platform) that has a line.
@@ -74,10 +76,10 @@ struct Refused {
 }
 
 /// The state of the loads after the start.
-#[derive(Default)]
 struct Reload {
-    /// The generation whose load failed: it is not loaded again.
-    failed: Option<u64>,
+    /// The number of the file `generation` at the last load (or at the start): a load is tried once for each number,
+    /// so a load that failed is not tried again until the number changes.
+    seen: u64,
     /// The generation file could not be read at the last request (logged once).
     unreadable: bool,
 }
@@ -169,13 +171,15 @@ impl OtaService {
     /// `plain_js_refused` for plain JavaScript without `plain_js`, `ios_link_set_missing`, `ios_group_not_linked`, …).
     pub fn load(data: &Path, plain_js: PlainJs) -> Result<Arc<OtaService>, OtaError> {
         let store = Store::open(data);
-        let generation = store.generation()?;
-        let loaded = build(&store, plain_js, generation, &Loaded::default())?;
+        // Review of Task 14: a server start closes the window of a change that stopped between its two renames.
+        store.reconcile_generation()?;
+        let seen = store.generation()?;
+        let loaded = build(&store, plain_js, &Loaded::default())?;
         Ok(Arc::new(OtaService {
             store,
             plain_js,
             loaded: Mutex::new(Arc::new(loaded)),
-            reload: tokio::sync::Mutex::new(Reload::default()),
+            reload: tokio::sync::Mutex::new(Reload { seen, unreadable: false }),
             refused: Mutex::new(Refused::default()),
         }))
     }
@@ -268,8 +272,8 @@ impl OtaService {
         }
     }
 
-    /// Loads the index again when the store's generation is not the one of the loaded index (and its load did not
-    /// fail before).
+    /// Loads the index again when the file `generation` is a number that the last load did not see, and newer than the
+    /// index's own generation of the loaded index (review of Task 14).
     async fn refresh(&self) {
         let current = || self.loaded.lock().unwrap_or_else(PoisonError::into_inner).generation;
         let mut reload = self.reload.lock().await;
@@ -286,18 +290,21 @@ impl OtaService {
                 return;
             }
         };
-        if generation == current() || reload.failed == Some(generation) {
+        if generation == reload.seen {
+            return;
+        }
+        reload.seen = generation;
+        if generation <= current() {
             return;
         }
         let previous = Arc::clone(&self.loaded.lock().unwrap_or_else(PoisonError::into_inner));
         let store = self.store.clone();
         let plain_js = self.plain_js;
-        let built = tokio::task::spawn_blocking(move || build(&store, plain_js, generation, &previous)).await;
+        let built = tokio::task::spawn_blocking(move || build(&store, plain_js, &previous)).await;
         match built {
             Ok(Ok(loaded)) => {
-                tracing::info!(generation, lines = loaded.lines.len(), "the update store changed: its index is loaded");
+                tracing::info!(generation = loaded.generation, lines = loaded.lines.len(), "the update store changed: its index is loaded");
                 *self.loaded.lock().unwrap_or_else(PoisonError::into_inner) = Arc::new(loaded);
-                reload.failed = None;
             }
             Ok(Err(error)) => {
                 tracing::error!(
@@ -306,11 +313,9 @@ impl OtaService {
                     generation,
                     "the update store changed but does not verify: the server keeps the index that it has"
                 );
-                reload.failed = Some(generation);
             }
             Err(error) => {
                 tracing::error!(%error, generation, "the load of the update store stopped: the server keeps the index that it has");
-                reload.failed = Some(generation);
             }
         }
     }
@@ -366,15 +371,15 @@ fn verify(store: &Store, id: &str, plain_js: PlainJs) -> Result<Arc<Verified>, O
     Ok(Arc::new(Verified { native, manifest: Bytes::from(manifest) }))
 }
 
-/// The loaded index of `store` at `generation`: each update that `previous` did not hold is verified, and each iOS
-/// update is checked against the link-set record of its fingerprint.
-fn build(store: &Store, plain_js: PlainJs, generation: u64, previous: &Loaded) -> Result<Loaded, OtaError> {
+/// The loaded index of `store`, with its own generation: each update that `previous` did not hold is verified, and
+/// each iOS update is checked against the link-set record of its fingerprint.
+fn build(store: &Store, plain_js: PlainJs, previous: &Loaded) -> Result<Loaded, OtaError> {
     // One shared lock over the read of the index and the verification of its updates: no sweep comes between.
-    store.read_index_with(|index| build_from(store, plain_js, generation, previous, &index))
+    store.read_index_with(|index| build_from(store, plain_js, previous, &index))
 }
 
-fn build_from(store: &Store, plain_js: PlainJs, generation: u64, previous: &Loaded, index: &Index) -> Result<Loaded, OtaError> {
-    let mut loaded = Loaded { generation, ..Loaded::default() };
+fn build_from(store: &Store, plain_js: PlainJs, previous: &Loaded, index: &Index) -> Result<Loaded, OtaError> {
+    let mut loaded = Loaded { generation: index.generation, ..Loaded::default() };
     for (channel, platforms) in &index.channels {
         for (platform_name, lines) in platforms {
             // `read_index` checked each key.

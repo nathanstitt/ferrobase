@@ -914,6 +914,32 @@ fn a_call_under_the_lock_repairs_a_stale_generation_file() {
     assert_eq!(store.generation().unwrap_err().code(), "ota_store_invalid");
 }
 
+/// Review of Task 14 (the reconcile): each command and each server start reconciles the file `generation` with the
+/// index. When the index's own `generation` is newer than the file (a change that stopped between its two renames),
+/// the file is written again; a file that does not read is written again too. A file that is not older stays, and a
+/// store that does not exist is not made.
+#[test]
+fn the_reconcile_writes_a_generation_file_that_is_older_than_the_index() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    let store = Store::open(&data);
+    store.reconcile_generation().unwrap();
+    assert!(!data.exists(), "the reconcile makes no store");
+    three_releases(&store, work.path());
+    assert_eq!(store.generation().unwrap(), 3);
+    std::fs::write(store.root().join("generation"), "2\n").unwrap();
+    store.reconcile_generation().unwrap();
+    assert_eq!(std::fs::read_to_string(store.root().join("generation")).unwrap(), "3\n");
+    std::fs::write(store.root().join("generation"), "x").unwrap();
+    store.reconcile_generation().unwrap();
+    assert_eq!(store.generation().unwrap(), 3);
+    // A file that is newer than the index is not the window of a stopped change: it stays.
+    std::fs::write(store.root().join("generation"), "9\n").unwrap();
+    store.reconcile_generation().unwrap();
+    assert_eq!(store.generation().unwrap(), 9);
+    assert_eq!(store.read_index().unwrap().generation, 3);
+}
+
 /// Review of Task 13, finding 4: a rollback of a retired line is `line_retired`, with a fingerprint or without one.
 #[test]
 fn a_rollback_of_a_retired_line_is_line_retired() {

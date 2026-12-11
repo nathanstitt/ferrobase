@@ -22,6 +22,14 @@ pub enum PublishFrom {
     Id(String),
 }
 
+/// The store of `data`, with its file `generation` reconciled with the index (review of Task 14): each command closes
+/// the window of a change that stopped between its two renames, also a command that only reads or that fails.
+fn open(data: &Path) -> Result<Store, OtaError> {
+    let store = Store::open(data);
+    store.reconcile_generation()?;
+    Ok(store)
+}
+
 /// The time of a release: seconds since 1970.
 fn now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs())
@@ -61,7 +69,10 @@ fn released(json: bool, released: &Released, copied: Option<bool>, verb: &str) -
 /// `ota publish`: imports the bundle (or takes an update of the store) and releases it to `channel` (source `publish`).
 #[must_use]
 pub fn publish(data: &Path, from: &PublishFrom, channel: &Channel, plain_js: PlainJs, json: bool) -> Outcome {
-    let store = Store::open(data);
+    let store = match open(data) {
+        Ok(store) => store,
+        Err(error) => return failed(json, &error),
+    };
     let result = match from {
         PublishFrom::Bundle(bundle) => {
             store.import_and_release(bundle, plain_js, channel, Source::Publish, now()).map(|(imported, done)| (done, imported.copied))
@@ -77,7 +88,7 @@ pub fn publish(data: &Path, from: &PublishFrom, channel: &Channel, plain_js: Pla
 /// `ota rollback`: a release rollback (section 8).
 #[must_use]
 pub fn rollback(data: &Path, channel: &Channel, platform: Platform, fingerprint: Option<&str>, to: Option<&str>, json: bool) -> Outcome {
-    match Store::open(data).rollback(channel, platform, fingerprint, to) {
+    match open(data).and_then(|store| store.rollback(channel, platform, fingerprint, to)) {
         Ok(done) => released(json, &done, None, "rolled back to"),
         Err(error) => failed(json, &error),
     }
@@ -86,7 +97,7 @@ pub fn rollback(data: &Path, channel: &Channel, platform: Platform, fingerprint:
 /// `ota retire`: sets `active: false` on a line.
 #[must_use]
 pub fn retire(data: &Path, channel: &Channel, platform: Platform, fingerprint: &str, json: bool) -> Outcome {
-    match Store::open(data).retire(channel, platform, fingerprint) {
+    match open(data).and_then(|store| store.retire(channel, platform, fingerprint)) {
         Ok(()) => {
             let value = json!({"channel": channel.as_str(), "platform": platform.as_str(), "fingerprint": fingerprint, "active": false});
             done(json, &value, &format!("{} {} {fingerprint}: inactive", channel.as_str(), platform.as_str()))
@@ -99,7 +110,7 @@ pub fn retire(data: &Path, channel: &Channel, platform: Platform, fingerprint: &
 /// release, with `*` at the current one.
 #[must_use]
 pub fn status(data: &Path, json: bool) -> Outcome {
-    let (index, damaged) = match Store::open(data).status() {
+    let (index, damaged) = match open(data).and_then(|store| store.status()) {
         Ok(read) => read,
         Err(error) => return failed(json, &error),
     };
@@ -164,8 +175,7 @@ pub fn register(data: &Path, fingerprint: &str, record: &Path, replace: bool, js
             serde_json::from_str::<serde_json::Value>(&text).map_err(|error| invalid(error.to_string()))
         })
         .and_then(|value| LinkedSet::from_json(&value).map_err(OtaError::LinkSet));
-    let store = Store::open(data);
-    let written = read.and_then(|set| {
+    let written = open(data).and_then(|store| Ok((store, read?))).and_then(|(store, set)| {
         let replaced = if replace {
             store.replace_ios_binary(fingerprint, &set)?
         } else {

@@ -189,6 +189,30 @@ fn each_error_has_its_code_and_exit_1() {
     fails(&["rollback", "--platform", "android"], "ota_store_invalid");
 }
 
+/// Review of Task 14 (the reconcile): each `ota` command writes the file `generation` again when the index's own
+/// generation is newer (a change that stopped between its two renames), also a command that only reads or that fails.
+#[test]
+fn each_command_reconciles_a_stale_generation_file() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    publish(&data, &bundle(work.path(), "a", "android", Some(FINGERPRINT)), &[]);
+    let file = data.join("ota/generation");
+    let index_generation = status(&data).generation;
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{index_generation}\n"));
+    let stale = |file: &Path| std::fs::write(file, format!("{}\n", index_generation - 1)).unwrap();
+    stale(&file);
+    status(&data);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{index_generation}\n"), "status");
+    stale(&file);
+    let output = ota(&["rollback", "--data", text(&data), "--platform", "android", "--json"]);
+    assert_eq!(output.status.code(), Some(1), "a rollback with no earlier release fails: {}", stderr(&output));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{index_generation}\n"), "a failed rollback");
+    stale(&file);
+    let output = ota(&["retire", "--data", text(&data), "--platform", "ios", "--fingerprint", FINGERPRINT, "--json"]);
+    assert_eq!(output.status.code(), Some(1), "an unknown line: {}", stderr(&output));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{index_generation}\n"), "a failed retire");
+}
+
 #[test]
 fn a_bad_channel_is_exit_2() {
     let work = tempfile::tempdir().unwrap();

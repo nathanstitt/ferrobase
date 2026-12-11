@@ -1346,6 +1346,26 @@ impl Store {
             .ok_or_else(|| OtaError::StoreInvalid { dir: path.clone(), reason: "is not a number and a line end".into() })
     }
 
+    /// Reconciles the file `generation` with the index, under the lock (each `ota` command and each server start): when
+    /// the index's own generation is newer than the file (a change that stopped between its two renames) or the file
+    /// does not read, the file is written again. A store that does not exist is not made. An index that does not read
+    /// is not reconciled: the command or the server start that comes next reads it and reports it.
+    ///
+    /// # Errors
+    ///
+    /// [`OtaError::Io`] of the lock or of the write.
+    pub fn reconcile_generation(&self) -> Result<(), OtaError> {
+        if std::fs::symlink_metadata(&self.root).is_err() {
+            return Ok(());
+        }
+        let _lock = self.lock()?;
+        match self.read_index_unlocked(Strict::No) {
+            Ok((index, _)) => self.repair_generation(&index),
+            Err(OtaError::StoreInvalid { .. }) => Ok(()),
+            Err(other) => Err(other),
+        }
+    }
+
     /// A change: the index with the next generation, then the file `generation`.
     fn commit(&self, index: &mut Index) -> Result<(), OtaError> {
         index.generation += 1;
@@ -1353,11 +1373,12 @@ impl Store {
         self.write_generation(index.generation)
     }
 
-    /// For a call under the lock that changes nothing: writes the file `generation` again when it is not the generation
-    /// of the index (a change that stopped between its two renames).
+    /// For a call under the lock that changes nothing: writes the file `generation` again when it is older than the
+    /// generation of the index (a change that stopped between its two renames). A newer file is not the window of a
+    /// stopped change, and stays; the next change writes the file with its own number.
     fn repair_generation(&self, index: &Index) -> Result<(), OtaError> {
         match self.generation() {
-            Ok(number) if number == index.generation => Ok(()),
+            Ok(number) if number >= index.generation => Ok(()),
             // A file that does not read is written again too: the index holds the number.
             Ok(_) | Err(OtaError::StoreInvalid { .. }) => self.write_generation(index.generation),
             Err(other) => Err(other),

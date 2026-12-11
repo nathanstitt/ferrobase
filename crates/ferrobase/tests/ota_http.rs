@@ -377,6 +377,70 @@ fn the_index_is_read_again_only_after_a_change() {
     refusal(&get(&server, &manifest_path("android", FP)), 426, "update_app");
 }
 
+/// The index of `data` with its own `generation` set to `generation`, and its line made active or not (a hand edit).
+fn edit_index(data: &Path, generation: u64, active: bool) {
+    let path = data.join("ota/index.json");
+    let mut index: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    index["generation"] = generation.into();
+    index["channels"]["production"]["android"][FP]["active"] = active.into();
+    std::fs::write(&path, serde_json::to_string_pretty(&index).unwrap()).unwrap();
+}
+
+fn generation_file(data: &Path) -> u64 {
+    std::fs::read_to_string(data.join("ota/generation")).unwrap().trim().parse().unwrap()
+}
+
+/// Review of Task 14 (the reconcile): a server start writes the file `generation` again when the index's own
+/// generation is newer (a change that stopped between its two renames).
+#[test]
+fn a_server_start_reconciles_a_stale_generation_file() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    publish(&data, work.path(), "a", FP);
+    let generation = generation_file(&data);
+    std::fs::write(data.join("ota/generation"), format!("{}\n", generation - 1)).unwrap();
+    let _server = start(&data, &work.path().join("log"));
+    assert_eq!(generation_file(&data), generation);
+}
+
+/// Review of Task 14 (the reconcile): the window that is left. A change that stopped between its two renames is not
+/// seen by a running server; the next `ota` command reconciles the file, and the server then loads the index.
+#[test]
+fn a_running_server_sees_a_stopped_change_after_the_next_command() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    publish(&data, work.path(), "a", FP);
+    let server = start(&data, &work.path().join("log"));
+    let generation = generation_file(&data);
+    edit_index(&data, generation + 1, false);
+    assert_eq!(get(&server, &manifest_path("android", FP)).status, 200, "the window: the file is not written yet");
+    ota(&["status", "--data", text(&data)]);
+    assert_eq!(generation_file(&data), generation + 1);
+    refusal(&get(&server, &manifest_path("android", FP)), 426, "update_app");
+}
+
+/// Review of Task 14 (the reconcile): the server keeps the index's own generation of what it loaded, and loads again
+/// only for a generation file that is newer. A late file of an index that it already loaded does not load it again.
+#[test]
+fn a_generation_file_that_is_not_newer_than_the_loaded_index_loads_nothing() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    publish(&data, work.path(), "a", FP);
+    let server = start(&data, &work.path().join("log"));
+    let generation = generation_file(&data);
+    // The index of two changes; the file of the first one only.
+    edit_index(&data, generation + 2, false);
+    std::fs::write(data.join("ota/generation"), format!("{}\n", generation + 1)).unwrap();
+    refusal(&get(&server, &manifest_path("android", FP)), 426, "update_app");
+    // The late file of the loaded index, and a hand edit that keeps its generation: no load.
+    edit_index(&data, generation + 2, true);
+    std::fs::write(data.join("ota/generation"), format!("{}\n", generation + 2)).unwrap();
+    refusal(&get(&server, &manifest_path("android", FP)), 426, "update_app");
+    // A newer file: the server loads the index.
+    std::fs::write(data.join("ota/generation"), format!("{}\n", generation + 3)).unwrap();
+    assert_eq!(get(&server, &manifest_path("android", FP)).status, 200);
+}
+
 #[test]
 fn an_empty_store_answers_404() {
     let work = tempfile::tempdir().unwrap();
