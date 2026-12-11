@@ -1,0 +1,195 @@
+//! The auth scope and the guard of the writer and the readers (part 1c, spec 5.5, ruling R-c). `with_writer` stands
+//! for server code: its SQL runs outside the auth scope.
+#[path = "support/auth_fixture.rs"]
+mod auth_fixture;
+mod support;
+
+use auth_fixture::{GUARD, id, insert_user, open};
+use ferrobase_data::{Database, UserChange, Value, explain_denied};
+
+/// Runs `sql` with `with_writer` and gives SQLite's error through `explain_denied`, as text.
+fn raw(db: &Database, sql: &'static str) -> Result<usize, String> {
+    db.with_writer(move |conn| conn.execute(sql, []).map_err(|error| explain_denied(error).to_string())).unwrap()
+}
+
+fn with_alice(db: &Database) {
+    db.system_write(vec![insert_user("alice", &[])], |_| Ok(())).unwrap();
+}
+
+#[test]
+fn outside_the_scope_the_guarded_columns_of_users_are_refused_with_their_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open(dir.path(), true);
+    with_alice(&db);
+    for (sql, column) in [
+        ("UPDATE users SET superuser = 1", "users.superuser"),
+        ("UPDATE users SET disabled = 0", "users.disabled"),
+        ("UPDATE users SET email = 'secret-mail@x.test'", "users.email"),
+    ] {
+        let error = raw(&db, sql).expect_err(sql);
+        assert!(error.contains(column), "{sql}: {error}");
+        assert!(!error.contains("secret-mail") && !error.contains("= 1"), "{sql}: a value in {error}");
+    }
+    // The positive control: the other columns.
+    assert_eq!(raw(&db, "UPDATE users SET name = 'x'"), Ok(1));
+    assert_eq!(raw(&db, "UPDATE users SET role = 'admin'"), Ok(1));
+}
+
+#[test]
+fn an_insert_into_users_with_an_auth_column_aborts_outside_the_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open(dir.path(), true);
+    for sql in [
+        "INSERT INTO users (id, superuser) VALUES ('01JFAKE0000000000000000001', 1)",
+        "INSERT INTO users (id, disabled) VALUES ('01JFAKE0000000000000000001', 1)",
+        "INSERT INTO users (id, email) VALUES ('01JFAKE0000000000000000001', 'a@x.test')",
+    ] {
+        let error = raw(&db, sql).expect_err(sql);
+        assert!(error.contains("auth_column"), "{sql}: {error}");
+    }
+    assert_eq!(raw(&db, "INSERT INTO users (id) VALUES ('01JFAKE0000000000000000001')"), Ok(1));
+    // In the scope the same insert passes.
+    db.system_write(vec![insert_user("bob", &[("superuser", Value::Bool(true))])], |_| Ok(())).unwrap();
+}
+
+#[test]
+fn a_private_table_is_refused_outside_the_scope_and_open_inside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open(dir.path(), true);
+    for sql in [
+        "SELECT count(*) FROM _secrets",
+        "INSERT INTO _secrets (user, value) VALUES ('a', 'b')",
+        "UPDATE _secrets SET value = 'c'",
+        "DELETE FROM _secrets",
+        "DROP TABLE _secrets",
+        "INSERT INTO _changes (user, kind) VALUES ('a', 'role')",
+        "DELETE FROM _changes",
+    ] {
+        let error = db
+            .with_writer(move |conn| conn.prepare(sql).map(|_| ()).map_err(|error| explain_denied(error).to_string()))
+            .unwrap()
+            .expect_err(sql);
+        assert!(error.contains("_secrets") || error.contains("_changes"), "{sql}: {error}");
+    }
+    // A trigger of the list cannot be made outside the scope.
+    let error = raw(&db, "CREATE TRIGGER users_change_role AFTER DELETE ON users BEGIN SELECT 1; END").expect_err("a listed name");
+    assert!(error.contains("users_change_role") || error.contains("users"), "{error}");
+    // In the scope: each of the four.
+    db.system_write(Vec::new(), |tx| {
+        tx.execute("INSERT INTO _secrets (user, value) VALUES ('a', 'b')", [])?;
+        tx.execute("UPDATE _secrets SET value = 'c'", [])?;
+        let count: i64 = tx.query_row("SELECT count(*) FROM _secrets", [], |r| r.get(0))?;
+        assert_eq!(count, 1);
+        tx.execute("DELETE FROM _secrets", [])?;
+        tx.execute("INSERT INTO _secrets (user, value) VALUES ('d', 'e')", [])?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(db.auth_read(|conn| conn.query_row("SELECT value FROM _secrets", [], |r| r.get::<_, String>(0))).unwrap(), "e");
+}
+
+#[test]
+fn a_reader_outside_the_scope_cannot_read_a_private_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open(dir.path(), true);
+    with_alice(&db);
+    let error = db.reader_read(|conn| conn.query_row("SELECT count(*) FROM _secrets", [], |r| r.get::<_, i64>(0))).expect_err("refused");
+    assert!(error.to_string().contains("_secrets"), "{error}");
+    // The positive control: the same reader reads `users`, and `auth_read` reads the private table.
+    assert_eq!(db.reader_read(|conn| conn.query_row("SELECT count(*) FROM users", [], |r| r.get::<_, i64>(0))).unwrap(), 1);
+    assert_eq!(db.auth_read(|conn| conn.query_row("SELECT count(*) FROM _secrets", [], |r| r.get::<_, i64>(0))).unwrap(), 0);
+}
+
+#[test]
+fn a_delete_of_a_user_passes_and_its_cascade_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open(dir.path(), true);
+    with_alice(&db);
+    let note = auth_fixture::row(&[
+        ("id", auth_fixture::text(&id("n1"))),
+        ("title", auth_fixture::text("t")),
+        ("owner", auth_fixture::text(&id("alice"))),
+    ]);
+    db.system_write(vec![ferrobase_data::Op::Insert { collection: auth_fixture::notes(), row: note }], |_| Ok(())).unwrap();
+    assert_eq!(raw(&db, "DELETE FROM users"), Ok(1));
+    assert_eq!(db.reader_read(|conn| conn.query_row("SELECT count(*) FROM app_notes", [], |r| r.get::<_, i64>(0))).unwrap(), 0);
+}
+
+#[test]
+fn an_update_inside_a_trigger_is_refused_as_fact_b20_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open(dir.path(), true);
+    with_alice(&db);
+    // A trigger that server code made: its update of a guarded column is refused when it is compiled.
+    raw(&db, "CREATE TABLE promote (id TEXT)").unwrap();
+    raw(&db, "CREATE TRIGGER promote_user AFTER INSERT ON promote BEGIN UPDATE users SET superuser = 1 WHERE id = NEW.id; END").unwrap();
+    let error = raw(&db, "INSERT INTO promote (id) VALUES ('x')").expect_err("refused");
+    assert!(error.contains("users.superuser"), "{error}");
+    // The positive control: a trigger that changes `name` runs.
+    raw(&db, "CREATE TRIGGER rename_user AFTER DELETE ON promote BEGIN UPDATE users SET name = 'renamed'; END").unwrap();
+    raw(&db, "DROP TRIGGER promote_user").unwrap();
+    raw(&db, "INSERT INTO promote (id) VALUES ('x')").unwrap();
+    assert_eq!(raw(&db, "DELETE FROM promote"), Ok(1));
+}
+
+#[test]
+fn the_scope_is_clear_after_a_system_write_whose_closure_panics() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = open(dir.path(), true);
+    with_alice(&db);
+    let error =
+        db.system_write(Vec::new(), |_| -> Result<(), ferrobase_data::WriteError> { panic!("the closure panics") }).expect_err("panic");
+    assert!(error.to_string().contains("the closure panics"), "{error}");
+    let scope: i64 = db.with_writer(|conn| conn.query_row("SELECT ferrobase_auth_scope()", [], |r| r.get(0))).unwrap().unwrap();
+    assert_eq!(scope, 0);
+    let error = raw(&db, "UPDATE users SET superuser = 1").expect_err("outside the scope");
+    assert!(error.contains("users.superuser"), "{error}");
+    // The writer still serves a system write.
+    db.system_write(vec![insert_user("bob", &[])], |_| Ok(())).unwrap();
+}
+
+#[test]
+fn a_change_of_role_reaches_on_user_changes_on_each_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, seen) = open(dir.path(), true);
+    with_alice(&db);
+    let alice = id("alice");
+    let role = |kind: &str| UserChange { user: alice.clone(), kind: kind.into() };
+    // Raw SQL: the trigger's insert passes the guard, and the writer empties the table after the closure. Raw SQL makes
+    // no commit: the change reaches auth through the table only.
+    let commits = seen.commits().len();
+    raw(&db, "UPDATE users SET role = 'admin'").unwrap();
+    assert_eq!(seen.user_changes(), [role("role")]);
+    assert_eq!(seen.commits().len(), commits);
+    // A system write.
+    let set = auth_fixture::row(&[("role", auth_fixture::text("owner"))]);
+    db.system_write(vec![ferrobase_data::Op::Update { collection: auth_fixture::users(), id: alice.clone().into(), set }], |_| Ok(()))
+        .unwrap();
+    assert_eq!(seen.user_changes(), [role("role"), role("role")]);
+    // No change of the value: nothing.
+    raw(&db, "UPDATE users SET role = 'owner'").unwrap();
+    assert_eq!(seen.user_changes().len(), 2);
+    assert_eq!(db.auth_read(|conn| conn.query_row("SELECT count(*) FROM _changes", [], |r| r.get::<_, i64>(0))).unwrap(), 0);
+    assert_eq!(GUARD.changes_table, "_changes");
+}
+
+#[test]
+fn rows_left_in_the_changes_table_are_given_when_the_guard_is_set() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let (db, _) = open(dir.path(), false);
+        // A stop between the commit and the drain: the row stays in the table.
+        db.with_writer(|conn| conn.execute("INSERT INTO _changes (user, kind) VALUES ('u1', 'deleted')", [])).unwrap().unwrap();
+    }
+    let seen = auth_fixture::Seen::default();
+    let changes = seen.user_changes.clone();
+    let options = ferrobase_data::Options {
+        on_user_changes: Box::new(move |found| changes.lock().unwrap().extend(found)),
+        wait_for_disk: false,
+        ..ferrobase_data::Options::default()
+    };
+    let db = Database::open(&dir.path().join("db"), auth_fixture::schema(), options).unwrap();
+    assert!(seen.user_changes().is_empty());
+    db.guard_auth(GUARD).unwrap();
+    assert_eq!(seen.user_changes(), [UserChange { user: "u1".into(), kind: "deleted".into() }]);
+}

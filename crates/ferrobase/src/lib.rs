@@ -314,7 +314,8 @@ fn read_ledger(conn: &mut rusqlite::Connection) -> rusqlite::Result<Vec<(String,
 ///
 /// The order at start: take the data-directory lock; evaluate the schemas (core and packages) and
 /// build the server code; build the web app; open the database; run the pending migrations of core
-/// and the packages (one transaction); compare the tables with the schema; add the `dev_users` that
+/// and the packages (one transaction); make the private tables and the triggers of auth and set its guard
+/// (`ferrobase_auth::schema::install`); compare the tables with the schema, with the auth triggers skipped; add the `dev_users` that
 /// `users` lacks and set the roles they give ([`dev_users`]), and raise the horizon when that added or
 /// changed a row (those writes get no `_seq`); listen. Everything that can fail
 /// without the database runs before the migrations, so that such a failure leaves the database as it
@@ -434,8 +435,12 @@ pub async fn serve(
         .with_writer(move |conn| up(conn, &migrations))
         .context("the migrations did not run")?
         .with_context(|| format!("the migrations of the database in {} failed", db_dir.display()))?;
+    // The private tables and the triggers of auth, made again when a rebuild of `users` dropped them (spec 5.2), and
+    // the guard of the writer and the readers (spec 5.5): before the shape check, which skips exactly these triggers.
+    ferrobase_auth::schema::install(&database).map_err(|error| anyhow::anyhow!(error.message))?;
     let schema = app.schema.clone();
-    match database.with_writer(move |conn| check_shape(conn, &schema)).context("the tables were not checked")? {
+    let private = ferrobase_auth::schema::PRIVATE_OBJECTS;
+    match database.with_writer(move |conn| check_shape(conn, &schema, private)).context("the tables were not checked")? {
         Ok(()) => tracing::info!(collections = app.schema.collections.len(), "tables match the schema"),
         Err(ShapeCheckError::Mismatch(mismatch)) => bail!("{}", mismatch_message(&mismatch, &db_dir)),
         Err(error) => {

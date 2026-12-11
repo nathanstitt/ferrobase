@@ -37,6 +37,10 @@ nix = { version = "=0.30.1", default-features = false, features = ["fs", "user"]
 argon2.workspace = true
 # `TestClock`: a clock that only the test moves.
 ferrobase-sync = { path = "../ferrobase-sync", features = ["test-support"] }
+# The core `users` table as the generator makes it, and the shape check that skips the auth triggers (ruling R-g).
+ferrobase-migrate = { path = "../ferrobase-migrate" }
+# `test_id`: the fixed ULIDs of the test users.
+ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }
 tempfile.workspace = true
 
 [lints]

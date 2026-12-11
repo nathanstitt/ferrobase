@@ -863,3 +863,42 @@ fn parse_csp(key: &str, raw: &Raw, source: &Source) -> AuthResult<BTreeMap<Strin
     }
     Ok(out)
 }
+
+/// The org settings: rows of `_settings`, which a superuser changes while the server runs (spec 24.2).
+pub struct OrgSettings;
+
+impl OrgSettings {
+    /// The org setting `requireMfa` (spec 19.2); false with no row.
+    ///
+    /// # Errors
+    ///
+    /// `storage` on a database error, or a stored value that is not a bool.
+    pub fn require_mfa(db: &ferrobase_data::Database) -> AuthResult<bool> {
+        let stored: Option<String> = db
+            .auth_read(|conn| {
+                use rusqlite::OptionalExtension as _;
+                conn.query_row("SELECT value FROM _settings WHERE key = 'requireMfa'", [], |r| r.get(0)).optional()
+            })
+            .map_err(|error| AuthError::storage(format!("the org setting requireMfa cannot be read: {error}")))?;
+        match stored.map(|text| serde_json::from_str::<Value>(&text)) {
+            None => Ok(false),
+            Some(Ok(Value::Bool(on))) => Ok(on),
+            Some(_) => Err(AuthError::storage("the org setting requireMfa is not a bool")),
+        }
+    }
+
+    /// Writes the org setting `key` in the transaction `tx`, at the time `now` (milliseconds).
+    ///
+    /// # Errors
+    ///
+    /// `storage` on a database error.
+    pub fn set(tx: &rusqlite::Transaction<'_>, key: &str, value: &Value, now: i64) -> AuthResult<()> {
+        tx.execute(
+            "INSERT INTO _settings (key, value, updated_at, updated_by) VALUES (?1, ?2, ?3, NULL)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at, updated_by = NULL",
+            rusqlite::params![key, value.to_string(), now],
+        )
+        .map_err(|error| AuthError::storage(format!("the org setting {key} cannot be written: {error}")))?;
+        Ok(())
+    }
+}

@@ -6,7 +6,7 @@ use std::{
     panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         mpsc::{self, Sender},
     },
     thread::JoinHandle,
@@ -21,6 +21,7 @@ use crate::{
     capture::{Capture, Stored, id_in, load_columns, raw_id, table_names, to_changes},
     expand::{ExpandError, ExpandLimits, ExpandPlan, ExpandedSnapshot, Link, NodeRows},
     expr::{Expr, ExprError, MAX_NODES},
+    guard::{AuthGuard, Denied, ScopeFlag},
     keys::{KeyError, KeyField},
     names::{CollectionName, RowId},
     order::{CheckedOrder, Extent, OrderError, OrderTerm, OrderedSnapshot, Window, WindowEnd, effective_filter},
@@ -205,6 +206,21 @@ pub struct Options {
     /// loss can lose the last commits (a crash of the process loses none). For tests only, whose commit rate must
     /// not depend on the disk of the machine: the server always waits.
     pub wait_for_disk: bool,
+    /// Gets the rows that the triggers of the auth crate wrote into its changes table (ruling R-f), in their order, on the
+    /// writer thread after the commit that made them: after a write batch, after a system write, after a
+    /// [`Database::with_writer`] closure, and one time at [`Database::guard_auth`] for rows that a stop left. It must not
+    /// block. A panic in it is logged.
+    pub on_user_changes: Box<dyn Fn(Vec<UserChange>) + Send>,
+}
+
+/// One row of the changes table of the auth crate: a user, and the kind of the change (`role`, `disabled`,
+/// `superuser_removed`, `deleted`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserChange {
+    /// The id of the user.
+    pub user: String,
+    /// The kind of the change, as the trigger wrote it.
+    pub kind: String,
 }
 
 impl Default for Options {
@@ -216,6 +232,7 @@ impl Default for Options {
             write_key_retention: DEFAULT_WRITE_KEY_RETENTION,
             clock: Arc::new(SystemClock),
             wait_for_disk: true,
+            on_user_changes: Box::new(|_| {}),
         }
     }
 }
@@ -646,6 +663,9 @@ pub enum WriterError {
     /// A statement of the writer (the horizon, the trim) failed.
     #[error("a statement on the writer connection failed")]
     Storage(#[source] rusqlite::Error),
+    /// [`Database::guard_auth`] got a guard that it cannot take.
+    #[error("{0}")]
+    Guard(String),
 }
 
 /// The error and each of its sources, joined with ": ", for an error that keeps its cause as text.
@@ -658,6 +678,14 @@ fn chain_text(error: &dyn std::error::Error) -> String {
         source = cause.source();
     }
     text
+}
+
+/// A database error of the SQL of a [`Database::system_write`] closure: `storage`, with the message of the auth guard
+/// when the guard refused the statement.
+impl From<rusqlite::Error> for WriteError {
+    fn from(error: rusqlite::Error) -> WriteError {
+        write_storage(crate::guard::explain(error))
+    }
 }
 
 fn write_storage(error: impl std::fmt::Display) -> WriteError {
@@ -1162,12 +1190,12 @@ pub(crate) fn deleted_version(old: &[Stored], columns: &[String]) -> i64 {
     }
 }
 
-/// Applies one op of the batch.
+/// Applies one op of the batch. With no `user` it is an op of a system write: no row rule and no field write rule run.
 fn apply(
     conn: &Connection,
     schema: &Schema,
     hooks: &mut dyn Hooks,
-    user: &User,
+    user: Option<&User>,
     feed: &Feed<'_>,
     batch: &mut Batch,
     op: Op,
@@ -1180,10 +1208,12 @@ fn apply(
             normalize(spec, &mut row);
             // The create rule sees the new row after defaults and normalization, before the hook and before
             // it is stored: an `exists` reads the batch's earlier ops, and one on this table does not see this row.
-            allow(conn, schema, &collection, "create", spec.rules.create.as_ref(), &row, user, None)?;
-            // Then the field write rules, on the new row, for the fields that the client sent with another
-            // value than the server fills; the hook's changes below are not checked.
-            check_field_writes(&collection, spec, insert_changes(spec, &sent, &row), &row, user)?;
+            if let Some(user) = user {
+                allow(conn, schema, &collection, "create", spec.rules.create.as_ref(), &row, user, None)?;
+                // Then the field write rules, on the new row, for the fields that the client sent with another
+                // value than the server fills; the hook's changes below are not checked.
+                check_field_writes(&collection, spec, insert_changes(spec, &sent, &row), &row, user)?;
+            }
             check_types(&collection, spec, &row, true)?;
             check_new_id(&collection, &row)?;
             let id = id_text(&row);
@@ -1203,7 +1233,9 @@ fn apply(
             let old = read_row(conn, &collection, spec, &id)?
                 .ok_or_else(|| WriteError::NotFound { collection: collection.clone(), id: id.clone() })?;
             // First on the stored row: the user must be allowed to change the row as it is.
-            allow(conn, schema, &collection, "update", spec.rules.update.as_ref(), &old, user, Some(&id))?;
+            if let Some(user) = user {
+                allow(conn, schema, &collection, "update", spec.rules.update.as_ref(), &old, user, Some(&id))?;
+            }
             if set.contains_key("id") {
                 return Err(WriteError::InvalidRow { collection, message: "field \"id\" cannot be changed".into() });
             }
@@ -1214,10 +1246,12 @@ fn apply(
             // Checked on the merged row too, before the hook: otherwise a user could give a row away. The
             // table still holds the old version of this row; in both checks an `exists` on this table
             // leaves this row out, so that "no other row has my room and hour" asks about the other rows.
-            allow(conn, schema, &collection, "update", spec.rules.update.as_ref(), &new, user, Some(&id))?;
-            // The field write rules come after both row-rule checks, so that a user who cannot update the
-            // row learns nothing from them; they judge the stored row. Then the type check of `set`.
-            check_field_writes(&collection, spec, update_changes(conn, schema, &collection, spec, &set, &old, user)?, &old, user)?;
+            if let Some(user) = user {
+                allow(conn, schema, &collection, "update", spec.rules.update.as_ref(), &new, user, Some(&id))?;
+                // The field write rules come after both row-rule checks, so that a user who cannot update the
+                // row learns nothing from them; they judge the stored row. Then the type check of `set`.
+                check_field_writes(&collection, spec, update_changes(conn, schema, &collection, spec, &set, &old, user)?, &old, user)?;
+            }
             check_types(&collection, spec, &set, false)?;
             let mut new = run_hook(|| hooks.before_update(&collection, new, &old))?;
             normalize(spec, &mut new);
@@ -1233,7 +1267,9 @@ fn apply(
             let old = read_row(conn, &collection, spec, &id)?
                 .ok_or_else(|| WriteError::NotFound { collection: collection.clone(), id: id.clone() })?;
             // Only the named row's rule, on the stored row before the delete and before its cascades: see `Op::Delete`.
-            allow(conn, schema, &collection, "delete", spec.rules.delete.as_ref(), &old, user, None)?;
+            if let Some(user) = user {
+                allow(conn, schema, &collection, "delete", spec.rules.delete.as_ref(), &old, user, None)?;
+            }
             let start = feed.capture.recorded();
             // A `restrict` failure ends the batch here; its rollback undoes the statement's actions.
             delete_row(conn, &collection, &id)?;
@@ -1309,20 +1345,22 @@ fn write_batch(
     hooks: &mut dyn Hooks,
     feed: &Feed<'_>,
     run: Run<'_>,
-) -> Result<Applied, WriteError> {
+    auth: Auth<'_>,
+) -> Result<(Applied, Vec<UserChange>), WriteError> {
     let Run { user, ops, at, key } = run;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(write_storage)?;
     if let Some((key, hash)) = key
         && let Some(stored) = lookup_key(&tx, user, key)?
     {
-        return replay(stored, hash);
+        return replay(stored, hash).map(|applied| (applied, Vec::new()));
     }
     let seq: i64 = tx.query_row("SELECT value + 1 FROM _meta WHERE key = 'seq'", [], |r| r.get(0)).map_err(write_storage)?;
     let mut batch = Batch { seq, deleted: Deleted::default() };
     for op in ops {
-        apply(&tx, schema, hooks, user, feed, &mut batch, op)?;
+        apply(&tx, schema, hooks, Some(user), feed, &mut batch, op)?;
     }
     let Stamped { stamped, tombstones } = stamp(&tx, feed, seq, at)?;
+    let changes = drain_user_changes(&tx, auth).map_err(write_storage)?;
     let stored: i64 =
         tx.query_row("UPDATE _meta SET value = value + 1 WHERE key = 'seq' RETURNING value", [], |r| r.get(0)).map_err(write_storage)?;
     if stored != seq {
@@ -1337,7 +1375,92 @@ fn write_batch(
     }
     tx.commit().map_err(write_storage)?;
     tracing::debug!(seq, stamped, tombstones, "commit");
-    u64::try_from(seq).map(Applied::Committed).map_err(|e| write_storage(format!("the sequence number {seq} is out of range: {e}")))
+    let seq = u64::try_from(seq).map_err(|e| write_storage(format!("the sequence number {seq} is out of range: {e}")))?;
+    Ok((Applied::Committed(seq), changes))
+}
+
+/// What the writer knows of the auth guard: the guard once the auth crate gave it, and the scope of the writer.
+#[derive(Clone, Copy)]
+struct Auth<'a> {
+    guard: Option<&'a AuthGuard>,
+    scope: &'a ScopeFlag,
+}
+
+/// Empties the changes table of the guard (ruling R-f), in the auth scope, and gives its rows in the order of `n`. With
+/// no guard there is no table, and nothing. The statement is not cached: it is prepared in the scope.
+fn drain_user_changes(conn: &Connection, auth: Auth<'_>) -> rusqlite::Result<Vec<UserChange>> {
+    let Some(guard) = auth.guard else { return Ok(Vec::new()) };
+    let _scope = auth.scope.enter();
+    // The table name is a constant of the auth crate, checked by `guard_auth`; no value of a row is in the text.
+    let sql = format!("DELETE FROM \"{}\" RETURNING \"n\", \"user\", \"kind\"", guard.changes_table);
+    let mut rows: Vec<(i64, UserChange)> = conn
+        .prepare(&sql)?
+        .query_map([], |r| Ok((r.get(0)?, UserChange { user: r.get(1)?, kind: r.get(2)? })))?
+        .collect::<rusqlite::Result<_>>()?;
+    rows.sort_by_key(|(n, _)| *n);
+    Ok(rows.into_iter().map(|(_, change)| change).collect())
+}
+
+/// Gives the drained rows to the callback; a panic in it is logged.
+fn deliver_user_changes(on_user_changes: &dyn Fn(Vec<UserChange>), changes: Vec<UserChange>) {
+    if changes.is_empty() {
+        return;
+    }
+    let count = changes.len();
+    if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| on_user_changes(changes))) {
+        tracing::error!(count, panic = %panic_message(payload), "the on_user_changes callback panicked");
+    }
+}
+
+/// Empties the changes table in a transaction of its own, after a `with_writer` closure or at `guard_auth`, and
+/// gives the rows to the callback after the commit. A failure leaves the rows for the next write path.
+fn drain_alone(conn: &mut Connection, auth: Auth<'_>, on_user_changes: &dyn Fn(Vec<UserChange>)) -> rusqlite::Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let changes = drain_user_changes(&tx, auth)?;
+    tx.commit()?;
+    deliver_user_changes(on_user_changes, changes);
+    Ok(())
+}
+
+/// A system write's closure, with its value sent away: it runs on the writer thread.
+type AlsoJob = Box<dyn FnOnce(&rusqlite::Transaction<'_>) -> Result<(), WriteError> + Send>;
+
+/// Runs a system write in one transaction (spec 5.4): the ops with no rule, `also`, the stamping pass, the drain of the
+/// changes table, then the commit. The caller sets the auth scope. Returns the number and whether a new number
+/// committed: with no op and no change of a collection row, the current number comes back.
+fn system_batch(
+    conn: &mut Connection,
+    schema: &Schema,
+    hooks: &mut dyn Hooks,
+    feed: &Feed<'_>,
+    (ops, also, at): (Vec<Op>, AlsoJob, i64),
+    auth: Auth<'_>,
+) -> Result<(u64, bool, Vec<UserChange>), WriteError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(write_storage)?;
+    let seq: i64 = tx.query_row("SELECT value + 1 FROM _meta WHERE key = 'seq'", [], |r| r.get(0)).map_err(write_storage)?;
+    let mut batch = Batch { seq, deleted: Deleted::default() };
+    let had_ops = !ops.is_empty();
+    for op in ops {
+        apply(&tx, schema, hooks, None, feed, &mut batch, op)?;
+    }
+    also(&tx)?;
+    let number = |seq: i64| u64::try_from(seq).map_err(|e| write_storage(format!("the sequence number {seq} is out of range: {e}")));
+    if !had_ops && feed.capture.recorded() == 0 {
+        // Only private tables changed: they are not collections, so no new number and no commit event.
+        let changes = drain_user_changes(&tx, auth).map_err(write_storage)?;
+        tx.commit().map_err(write_storage)?;
+        return Ok((number(seq - 1)?, false, changes));
+    }
+    let Stamped { stamped, tombstones } = stamp(&tx, feed, seq, at)?;
+    let changes = drain_user_changes(&tx, auth).map_err(write_storage)?;
+    let stored: i64 =
+        tx.query_row("UPDATE _meta SET value = value + 1 WHERE key = 'seq' RETURNING value", [], |r| r.get(0)).map_err(write_storage)?;
+    if stored != seq {
+        return Err(WriteError::Storage(format!("the sequence number moved during the batch: it used {seq}, and stored {stored}")));
+    }
+    tx.commit().map_err(write_storage)?;
+    tracing::debug!(seq, stamped, tombstones, "system commit");
+    Ok((number(seq)?, true, changes))
 }
 
 /// Stores a decided refusal under its key, in its own small transaction: the batch's transaction is
@@ -1415,6 +1538,8 @@ enum WriterCommand {
     Write { user: User, ops: Vec<Op>, key: Option<(WriteKey, PayloadHash)>, span: tracing::Span, reply: Sender<Result<u64, WriteError>> },
     Run { job: Box<dyn FnOnce(&mut Connection) + Send>, span: tracing::Span, done: Sender<Result<(), WriterError>> },
     Trim { span: tracing::Span, reply: Sender<Result<TrimReport, WriterError>> },
+    System { ops: Vec<Op>, also: AlsoJob, span: tracing::Span, reply: Sender<Result<u64, WriteError>> },
+    Guard { guard: AuthGuard, done: Sender<Result<(), WriterError>> },
     Shutdown,
 }
 
@@ -1427,7 +1552,9 @@ pub struct Database {
     schema: Arc<Schema>,
     writer: Sender<WriterCommand>,
     writer_thread: Option<JoinHandle<()>>,
-    readers: Mutex<Vec<Connection>>,
+    readers: Mutex<Vec<Reader>>,
+    /// The guard of the auth tables, once the auth crate gave it: each reader gets it before its next use.
+    guard: OnceLock<AuthGuard>,
     /// The writer's clock (`Options::clock`).
     clock: Arc<dyn Clock>,
 }
@@ -1440,10 +1567,12 @@ fn db_path(dir: &Path) -> PathBuf {
 /// (spec 1d section 21.3): SQL on the writer cannot write, empty or drop a shadow table of a virtual table (only FTS5
 /// writes the shadow tables of a search index), nor turn on `writable_schema`. Only the writer has it, not every
 /// connection of `crate::connection`: `data reindex` drops and makes again the shadow tables on a connection of its own.
-fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
+fn open_writer_connection(dir: &Path, scope: &ScopeFlag) -> Result<Connection, OpenError> {
     std::fs::create_dir_all(dir).map_err(|source| OpenError::CreateDir { path: dir.to_path_buf(), source })?;
     let path = db_path(dir);
     let mut conn = crate::connection::open(&path).map_err(|source| OpenError::Open { path: path.clone(), source })?;
+    // Before any statement: the insert trigger of `users` that the auth crate makes calls it (spec 5.5).
+    crate::guard::register_scope_function(&conn, scope.clone()).map_err(|source| OpenError::Setup { path: path.clone(), source })?;
     // `CREATE TABLE IF NOT EXISTS` keeps a table of an older binary as it is. A table of the server whose shape
     // changed is checked first, before any write, so that an old data directory fails at open (and is left as
     // it was) and not at its first delete. A new file has no such table.
@@ -1507,11 +1636,18 @@ fn open_writer_connection(dir: &Path) -> Result<Connection, OpenError> {
     Ok(conn)
 }
 
-fn open_reader(dir: &Path) -> Result<Connection, OpenError> {
+/// A reader connection, its auth scope, and whether it has the guard yet.
+struct Reader {
+    conn: Connection,
+    scope: ScopeFlag,
+    guarded: bool,
+}
+
+fn open_reader(dir: &Path) -> Result<Reader, OpenError> {
     let path = db_path(dir);
     let conn = crate::connection::open(&path).map_err(|source| OpenError::Reader { path: path.clone(), source })?;
     conn.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON;").map_err(|source| OpenError::Reader { path, source })?;
-    Ok(conn)
+    Ok(Reader { conn, scope: ScopeFlag::default(), guarded: false })
 }
 
 /// Puts the writer connection back in the state that the write path needs, after a `with_writer`
@@ -1554,10 +1690,13 @@ fn writer_loop(
     mut columns: BTreeMap<CollectionName, Vec<String>>,
     commands: mpsc::Receiver<WriterCommand>,
     options: Options,
+    scope: ScopeFlag,
 ) {
-    let Options { hooks, on_commit, tombstone_retention, write_key_retention, clock, wait_for_disk: _ } = options;
+    let Options { hooks, on_commit, tombstone_retention, write_key_retention, clock, wait_for_disk: _, on_user_changes } = options;
     // The factory must run here, on this thread.
     let mut hooks = hooks();
+    // The guard of the auth tables, once `guard_auth` gave it.
+    let mut guard: Option<AuthGuard> = None;
     // The time of the last trim; `None` until the first, so the first write batch trims.
     let mut last_trim: Option<i64> = None;
     let capture = Capture::default();
@@ -1584,19 +1723,21 @@ fn writer_loop(
                 capture.clear();
                 let feed = Feed { capture: &capture, tables: &tables, columns: &columns };
                 let run = Run { user: &user, ops, at: now, key: key.as_ref().map(|(key, hash)| (key, hash)) };
-                let result = write_batch(&mut conn, &schema, hooks.as_mut(), &feed, run);
+                let auth = Auth { guard: guard.as_ref(), scope: &scope };
+                let result = write_batch(&mut conn, &schema, hooks.as_mut(), &feed, run, auth);
                 let answer = match result {
-                    Ok(Applied::Replayed(seq)) => {
+                    Ok((Applied::Replayed(seq), _)) => {
                         capture.clear();
                         Ok(seq)
                     }
-                    Ok(Applied::Committed(seq)) => {
+                    Ok((Applied::Committed(seq), user_changes)) => {
                         let raw = capture.take();
                         let commit = Arc::new(Commit { seq, changes: to_changes(raw, &schema, &tables, &columns) });
                         // The commit is durable: a failing listener must not turn it into an error.
                         if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| on_commit(commit))) {
                             tracing::error!(seq, panic = %panic_message(payload), "the on_commit callback panicked");
                         }
+                        deliver_user_changes(&on_user_changes, user_changes);
                         Ok(seq)
                     }
                     Err(error) => {
@@ -1662,6 +1803,15 @@ fn writer_loop(
                     }
                     (Ok(()), Err(error)) => Err(WriterError::Columns(error)),
                 };
+                if let Some(guard) = guard {
+                    // The closure may have set another authorizer, or none: the guard is set again (spec 5.5).
+                    crate::guard::install(&conn, guard, scope.clone());
+                    // Raw SQL makes no commit, so the changes of `users` that its triggers wrote go now (ruling R-f).
+                    let auth = Auth { guard: Some(&guard), scope: &scope };
+                    if let Err(error) = drain_alone(&mut conn, auth, &on_user_changes) {
+                        tracing::error!(error = %error, "the user changes of a closure were not read; the next write reads them");
+                    }
+                }
                 let _ = done.send(status);
             }
             WriterCommand::Trim { span, reply } => {
@@ -1669,6 +1819,54 @@ fn writer_loop(
                 let now = clock.now_ms();
                 last_trim = Some(now);
                 let _ = reply.send(trim(&mut conn, now, tombstone_retention, write_key_retention).map_err(WriterError::Storage));
+            }
+            WriterCommand::System { ops, also, span, reply } => {
+                let _entered = span.enter();
+                let now = clock.now_ms();
+                capture.clear();
+                let feed = Feed { capture: &capture, tables: &tables, columns: &columns };
+                let auth = Auth { guard: guard.as_ref(), scope: &scope };
+                let ran = {
+                    let _scope = scope.enter();
+                    std::panic::catch_unwind(AssertUnwindSafe(|| {
+                        system_batch(&mut conn, &schema, hooks.as_mut(), &feed, (ops, also, now), auth)
+                    }))
+                };
+                // A statement that the scope let pass must not be found again in the cache outside it.
+                conn.flush_prepared_statement_cache();
+                let answer = match ran {
+                    Ok(Ok((seq, committed, user_changes))) => {
+                        if committed {
+                            let raw = capture.take();
+                            let commit = Arc::new(Commit { seq, changes: to_changes(raw, &schema, &tables, &columns) });
+                            if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| on_commit(commit))) {
+                                tracing::error!(seq, panic = %panic_message(payload), "the on_commit callback panicked");
+                            }
+                        } else {
+                            capture.clear();
+                        }
+                        deliver_user_changes(&on_user_changes, user_changes);
+                        Ok(seq)
+                    }
+                    Ok(Err(error)) => {
+                        capture.clear();
+                        Err(error)
+                    }
+                    Err(payload) => {
+                        capture.clear();
+                        let message = panic_message(payload);
+                        tracing::error!(panic = %message, "a system write panicked; it rolled back");
+                        Err(WriteError::Storage(format!("the system write panicked: {message}")))
+                    }
+                };
+                let _ = reply.send(answer);
+            }
+            WriterCommand::Guard { guard: given, done } => {
+                crate::guard::install(&conn, given, scope.clone());
+                guard = Some(given);
+                // Rows that a stop left between a commit and its drain (ruling R-f).
+                let auth = Auth { guard: Some(&given), scope: &scope };
+                let _ = done.send(drain_alone(&mut conn, auth, &on_user_changes).map_err(WriterError::Storage));
             }
             WriterCommand::Shutdown => break,
         }
@@ -2234,7 +2432,8 @@ impl Database {
         let writer_thread = std::thread::Builder::new()
             .name("ferrobase-writer".into())
             .spawn(move || {
-                let opened = open_writer_connection(&data_dir).and_then(|conn| {
+                let scope = ScopeFlag::default();
+                let opened = open_writer_connection(&data_dir, &scope).and_then(|conn| {
                     if !wait_for_disk {
                         conn.execute_batch("PRAGMA synchronous = OFF")
                             .map_err(|source| OpenError::Setup { path: db_path(&data_dir), source })?;
@@ -2245,7 +2444,7 @@ impl Database {
                 match opened {
                     Ok((conn, columns)) => {
                         let _ = ready_tx.send(Ok(()));
-                        let run = std::panic::catch_unwind(AssertUnwindSafe(|| writer_loop(conn, writer_schema, columns, commands, options)));
+                        let run = std::panic::catch_unwind(AssertUnwindSafe(|| writer_loop(conn, writer_schema, columns, commands, options, scope)));
                         if let Err(payload) = run {
                             // The callers see a storage error: their reply channel closes.
                             tracing::error!(panic = %panic_message(payload), "the writer thread panicked; the database takes no more writes");
@@ -2259,7 +2458,15 @@ impl Database {
             .map_err(OpenError::Spawn)?;
         ready_rx.recv().map_err(|_| OpenError::WriterStopped)??;
         let readers = (0..READERS).map(|_| open_reader(dir)).collect::<Result<Vec<_>, _>>()?;
-        Ok(Database { dir: dir.to_path_buf(), schema, writer, writer_thread: Some(writer_thread), readers: Mutex::new(readers), clock })
+        Ok(Database {
+            dir: dir.to_path_buf(),
+            schema,
+            writer,
+            writer_thread: Some(writer_thread),
+            readers: Mutex::new(readers),
+            guard: OnceLock::new(),
+            clock,
+        })
     }
 
     /// The time of the writer's clock, in milliseconds since the Unix epoch: the clock that stamps a write key and that the trim reads.
@@ -2293,22 +2500,125 @@ impl Database {
         answer.recv().map_err(|_| WriterError::Stopped)
     }
 
+    /// A write batch of the server (part 1c, spec 5.4): no row rule and no field write rule run; the type and
+    /// required-field checks and the hooks run, and the change capture is on, as for [`Database::write`]. `also` runs on
+    /// the same transaction after the ops, so that its SQL on private tables commits with them or not at all. The
+    /// transaction runs in the auth scope. Returns the commit's number and the value of `also`. With no op, and no row
+    /// of a collection that `also` changed, nothing commits as a new number: the current number comes back.
+    ///
+    /// # Errors
+    ///
+    /// The errors of a write batch, the error of `also` (the batch then rolls back), and `storage` when `also` panics.
+    pub fn system_write<T: Send + 'static>(
+        &self,
+        ops: Vec<Op>,
+        also: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, WriteError> + Send + 'static,
+    ) -> Result<(u64, T), WriteError> {
+        let (value_tx, value_rx) = mpsc::channel();
+        let also: AlsoJob = Box::new(move |tx| {
+            let value = also(tx)?;
+            let _ = value_tx.send(value);
+            Ok(())
+        });
+        let (reply, answer) = mpsc::channel();
+        self.writer
+            .send(WriterCommand::System { ops, also, span: tracing::Span::current(), reply })
+            .map_err(|_| WriteError::Storage("the writer thread has stopped".into()))?;
+        let seq = answer.recv().map_err(|_| WriteError::Storage("the writer thread stopped during the write".into()))??;
+        let value = value_rx.recv().map_err(|_| WriteError::Storage("the system write gave no value".into()))?;
+        Ok((seq, value))
+    }
+
+    /// Names the tables and the `users` columns that only the auth scope can use, on the writer and on each reader.
+    /// The auth crate calls it one time, after it made its tables. Rows that a stop left in the changes table go to
+    /// [`Options::on_user_changes`] now.
+    ///
+    /// # Errors
+    ///
+    /// [`WriterError::Stopped`] when the writer has stopped, and a storage error of the first drain.
+    pub fn guard_auth(&self, guard: AuthGuard) -> Result<(), WriterError> {
+        // The changes table goes into the text of the drain statement: only a plain name is taken.
+        let plain = |name: &str| name.starts_with('_') && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        if !plain(guard.changes_table) || !guard.private_tables.contains(&guard.changes_table) {
+            return Err(WriterError::Guard(format!(
+                "the changes table {:?} must be a private table with a name of `_[a-z0-9_]*`",
+                guard.changes_table
+            )));
+        }
+        if self.guard.get_or_init(|| guard) != &guard {
+            return Err(WriterError::Guard("the database has another auth guard already".into()));
+        }
+        let (done, status) = mpsc::channel();
+        self.writer.send(WriterCommand::Guard { guard, done }).map_err(|_| WriterError::Stopped)?;
+        status.recv().map_err(|_| WriterError::Stopped)?
+    }
+
+    /// The decision of the guard for one authorizer call: `Ok` lets it pass. MERGE NOTE (ruling R-i, fact B20 note 3):
+    /// SQLite has one authorizer for each connection. The raw SQL of sub-project 3a must call this function first from
+    /// its own authorizer, and must never set `authorizer(None)`: that would remove the guard.
+    ///
+    /// # Errors
+    ///
+    /// [`Denied`] with the table and the column that the action would use outside the auth scope.
+    pub fn auth_guard(guard: &AuthGuard, in_scope: bool, context: &rusqlite::hooks::AuthContext<'_>) -> Result<(), Denied> {
+        crate::guard::decide(guard, in_scope, context)
+    }
+
+    /// Runs `work` on a reader connection inside the auth scope: it may read the private tables.
+    ///
+    /// # Errors
+    ///
+    /// A storage error of the reader, or the error of `work`.
+    pub fn auth_read<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
+    ) -> Result<T, QueryError> {
+        self.with_reader_in(true, |conn| work(conn).map_err(|error| storage(crate::guard::explain(error))))
+    }
+
+    /// Runs `work` on a reader connection outside the auth scope, as the raw reads of server code will (sub-project 3).
+    /// For tests of the guard.
+    ///
+    /// # Errors
+    ///
+    /// A storage error of the reader, or the error of `work`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reader_read<T>(&self, work: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T, QueryError> {
+        self.with_reader_in(false, |conn| work(conn).map_err(|error| storage(crate::guard::explain(error))))
+    }
+
     /// Takes a reader from the pool, or opens one more when all are in use. Afterwards the pool keeps the
     /// reader, unless it holds `MAX_IDLE_READERS` already: then the reader closes.
     fn with_reader<T>(&self, work: impl FnOnce(&Connection) -> Result<T, QueryError>) -> Result<T, QueryError> {
+        self.with_reader_in(false, work)
+    }
+
+    /// As [`Database::with_reader`], in the auth scope when `in_scope` is set. A reader gets the guard before its first
+    /// use after [`Database::guard_auth`].
+    fn with_reader_in<T>(&self, in_scope: bool, work: impl FnOnce(&Connection) -> Result<T, QueryError>) -> Result<T, QueryError> {
         let pooled = self.readers.lock().map_err(storage)?.pop();
-        let conn = match pooled {
-            Some(conn) => conn,
+        let mut reader = match pooled {
+            Some(reader) => reader,
             None => open_reader(&self.dir).map_err(|e| storage(chain_text(&e)))?,
         };
+        if let (Some(guard), false) = (self.guard.get(), reader.guarded) {
+            crate::guard::install(&reader.conn, *guard, reader.scope.clone());
+            reader.guarded = true;
+        }
+        let conn = &reader.conn;
         let result = (|| {
+            let _scope = in_scope.then(|| reader.scope.enter());
             conn.execute_batch("BEGIN DEFERRED").map_err(storage)?;
-            let out = work(&conn);
+            let out = work(conn);
             let ended = conn.execute_batch("ROLLBACK").map_err(storage);
             let out = out?;
             ended?;
             Ok(out)
         })();
+        if in_scope {
+            // A statement that the scope let pass must not be found again in the cache outside it.
+            conn.flush_prepared_statement_cache();
+        }
         // A connection that failed to end its transaction is not safe to reuse.
         if !conn.is_autocommit() {
             return result;
@@ -2316,7 +2626,7 @@ impl Database {
         let mut readers = self.readers.lock().map_err(storage)?;
         // A burst opens readers beyond the bound; they close here, so the pool does not keep them.
         if readers.len() < MAX_IDLE_READERS {
-            readers.push(conn);
+            readers.push(reader);
         }
         drop(readers);
         result
@@ -3208,8 +3518,8 @@ mod tests {
     fn the_writer_and_each_reader_enforce_foreign_keys() {
         let dir = tempfile::tempdir().unwrap();
         let pragma = |conn: &Connection| conn.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0)).unwrap();
-        assert_eq!(pragma(&open_writer_connection(dir.path()).unwrap()), 1);
-        assert_eq!(pragma(&open_reader(dir.path()).unwrap()), 1);
+        assert_eq!(pragma(&open_writer_connection(dir.path(), &ScopeFlag::default()).unwrap()), 1);
+        assert_eq!(pragma(&open_reader(dir.path()).unwrap().conn), 1);
     }
 
     /// Double-quoted text is off on each connection (the ruling in the data core spec): `"x"` is a name only.
@@ -3220,8 +3530,8 @@ mod tests {
         let quotes = |conn: &Connection| {
             (conn.db_config(DbConfig::SQLITE_DBCONFIG_DQS_DML).unwrap(), conn.db_config(DbConfig::SQLITE_DBCONFIG_DQS_DDL).unwrap())
         };
-        assert_eq!(quotes(&open_writer_connection(dir.path()).unwrap()), (false, false));
-        assert_eq!(quotes(&open_reader(dir.path()).unwrap()), (false, false));
+        assert_eq!(quotes(&open_writer_connection(dir.path(), &ScopeFlag::default()).unwrap()), (false, false));
+        assert_eq!(quotes(&open_reader(dir.path()).unwrap().conn), (false, false));
         let db = Database::open(dir.path(), Schema::default(), Options::default()).unwrap();
         let missing = db.with_reader(|conn| conn.query_row(r#"SELECT "missing""#, [], |r| r.get::<_, String>(0)).map_err(storage));
         assert!(matches!(&missing, Err(QueryError::Storage(m)) if m.starts_with(r#"no such column: "missing""#)), "{missing:?}");

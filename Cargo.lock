@@ -1139,6 +1139,7 @@ dependencies = [
  "data-encoding",
  "ed25519-dalek",
  "ferrobase-data",
+ "ferrobase-migrate",
  "ferrobase-sync",
  "getrandom 0.4.3",
  "hkdf",

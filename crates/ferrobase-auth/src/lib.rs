@@ -11,6 +11,7 @@ pub mod envfile;
 pub mod error;
 pub mod keys;
 pub mod random;
+pub mod schema;
 pub mod secrets;
 pub mod settings;
 

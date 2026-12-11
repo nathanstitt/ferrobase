@@ -15,7 +15,8 @@ license = "MIT"
 [workspace.dependencies]
 anyhow = "1"
 tokio = { version = "1", features = ["full"] }
-rusqlite = { version = "0.37", features = ["bundled", "preupdate_hook"] }
+# `hooks` and `functions`: the authorizer and the scope function of the auth guard (part 1c, fact B20).
+rusqlite = { version = "0.37", features = ["bundled", "preupdate_hook", "hooks", "functions"] }
 rquickjs = "=0.15.0"
 rolldown = "=1.3.2"
 rolldown_error = "=1.3.2"

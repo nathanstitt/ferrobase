@@ -11,6 +11,7 @@ pub mod connection;
 pub mod database;
 pub mod expand;
 pub mod expr;
+pub mod guard;
 pub mod keys;
 pub mod names;
 pub mod order;
@@ -30,13 +31,14 @@ pub use aggregate::{
 pub use database::{
     Change, Clock, Commit, DEFAULT_TOMBSTONE_RETENTION, DEFAULT_WRITE_KEY_RETENTION, Database, DatabaseIdError, Delta, HookError, Hooks,
     HooksFactory, MAX_DELTA_ENTRIES, MAX_SNAPSHOT_ROWS, NoHooks, OldRow, Op, OpenError, Options, QueryError, Resume, ResumeRefusal,
-    Snapshot, SystemClock, TRIM_INTERVAL, TrimReport, WriteError, WriterError, replace_database_id,
+    Snapshot, SystemClock, TRIM_INTERVAL, TrimReport, UserChange, WriteError, WriterError, replace_database_id,
 };
 pub use expand::{
     ExpandError, ExpandLimits, ExpandNode, ExpandPlan, ExpandedSnapshot, Link, MAX_BACK_RELATION_ROWS, MAX_EXPAND_DEPTH,
     MAX_EXPAND_PATH_BYTES, MAX_EXPAND_PATHS, MAX_EXPANDED_BYTES, NodeRows,
 };
 pub use expr::{Expr, ExprError};
+pub use guard::{AUTH_SCOPE_FUNCTION, AuthGuard, Denied, explain as explain_denied};
 pub use keys::{KeyError, KeyField};
 #[cfg(any(test, feature = "test-support"))]
 pub use names::test_id;

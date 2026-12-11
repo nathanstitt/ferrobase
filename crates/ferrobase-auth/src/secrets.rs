@@ -524,8 +524,9 @@ impl MasterKey {
     /// names `ferrobase auth reset-secrets`), or on a database error.
     pub fn check(&self, db: &Database) -> AuthResult<()> {
         let check = self.check;
+        // The keyed tables are private: the read is in the auth scope (spec 5.5).
         let outcome = db
-            .with_writer(move |conn| -> rusqlite::Result<Result<(), bool>> {
+            .auth_read(move |conn| -> rusqlite::Result<Result<(), bool>> {
                 let stored: Option<Vec<u8>> =
                     conn.query_row("SELECT value FROM _meta WHERE key = ?1", [KEY_CHECK], |row| row.get(0)).optional()?;
                 if stored.as_deref().is_some_and(|stored| bool::from(stored.ct_eq(&check))) || !has_keyed_rows(conn)? {
@@ -533,7 +534,6 @@ impl MasterKey {
                 }
                 Ok(Err(stored.is_some()))
             })
-            .map_err(|error| AuthError::storage(format!("the key check cannot run: {error}")))?
             .map_err(|error| AuthError::storage(format!("the key check cannot run: {error}")))?;
         outcome.map_err(|had_check| {
             let what = if had_check { "its key check was made with another master key" } else { "it has no key check" };

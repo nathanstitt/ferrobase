@@ -1,0 +1,193 @@
+//! The guard of the auth tables (part 1c, spec 5.5, ruling R-c): an SQLite authorizer that, outside the auth scope,
+//! refuses an update of the guarded columns of `users` and each use of a private auth table, and the SQL function
+//! `ferrobase_auth_scope()` that the insert trigger of `users` reads.
+//!
+//! The auth scope is a flag of one connection. Only [`crate::Database::system_write`] and
+//! [`crate::Database::auth_read`] set it, for the time of their work; a value of [`InScope`] clears it on drop, also
+//! when the work panics.
+use std::{
+    cell::RefCell,
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use rusqlite::{
+    Connection, ErrorCode, ffi,
+    functions::FunctionFlags,
+    hooks::{AuthAction, AuthContext, Authorization},
+};
+
+/// The name of the SQL function that gives 1 inside the auth scope and 0 outside it.
+pub const AUTH_SCOPE_FUNCTION: &str = "ferrobase_auth_scope";
+
+/// The table whose columns [`AuthGuard::users_columns`] names.
+pub const USERS_TABLE: &str = "users";
+
+/// What only the auth scope can use. The auth crate gives it one time, through [`crate::Database::guard_auth`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthGuard {
+    /// The private tables: outside the scope, no statement reads, writes, makes, changes or drops one.
+    pub private_tables: &'static [&'static str],
+    /// The columns of `users` that no `UPDATE` outside the scope sets.
+    pub users_columns: &'static [&'static str],
+    /// The private table that the triggers of [`AuthGuard::triggers`] fill, and that the writer empties after each
+    /// write path (ruling R-f).
+    pub changes_table: &'static str,
+    /// The triggers of the auth crate. A statement of one of them may insert into `changes_table`, and read and delete
+    /// rows of a private table, also outside the scope. No statement outside the scope makes a trigger of this name.
+    pub triggers: &'static [&'static str],
+}
+
+/// What the guard refused: a table, and the column for an update or a read. It holds no value. SQLite's own text
+/// (`not authorized`) names no column, so [`explain`] builds the message from this.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Denied {
+    /// The table.
+    pub table: String,
+    /// The column, for an update or a read.
+    pub column: Option<String>,
+}
+
+impl fmt::Display for Denied {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.column {
+            Some(column) => write!(f, "the auth guard refuses the use of {}.{column}: only the auth crate can use it", self.table),
+            None => write!(f, "the auth guard refuses the use of the table {}: only the auth crate can use it", self.table),
+        }
+    }
+}
+
+/// The auth scope of one connection.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ScopeFlag(Arc<AtomicBool>);
+
+impl ScopeFlag {
+    pub(crate) fn get(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    /// Sets the scope until the value is dropped; then the scope is as it was before.
+    pub(crate) fn enter(&self) -> InScope {
+        let before = self.0.swap(true, Ordering::SeqCst);
+        InScope { flag: self.0.clone(), before }
+    }
+}
+
+/// The auth scope of a connection, set while this value lives.
+#[derive(Debug)]
+pub(crate) struct InScope {
+    flag: Arc<AtomicBool>,
+    before: bool,
+}
+
+impl Drop for InScope {
+    fn drop(&mut self) {
+        self.flag.store(self.before, Ordering::SeqCst);
+    }
+}
+
+thread_local! {
+    /// The last refusal of the guard on this thread. The authorizer runs on the thread that prepares the statement,
+    /// so the caller that gets SQLite's `not authorized` takes it here (see [`explain`]).
+    static DENIED: RefCell<Option<Denied>> = const { RefCell::new(None) };
+}
+
+fn denied(table: &str, column: Option<&str>) -> Result<(), Denied> {
+    Err(Denied { table: table.to_owned(), column: column.map(str::to_owned) })
+}
+
+/// The decision of the guard for one authorizer call. `Ok` lets the action pass.
+///
+/// Outside the scope it refuses: an `UPDATE` of a column of [`AuthGuard::users_columns`]; a read, insert, update or
+/// delete of a private table, but for the statements of the listed triggers (their insert into the changes table, and
+/// their read and delete of private rows when a user goes); a schema statement on a private table; and a new trigger
+/// with a listed name, which would take over the exception. A drop of a listed trigger passes: a table rebuild of `users`
+/// drops it, and `install` makes it again at the next start (ruling R-g).
+pub(crate) fn decide(guard: &AuthGuard, in_scope: bool, context: &AuthContext<'_>) -> Result<(), Denied> {
+    if in_scope {
+        return Ok(());
+    }
+    let private = |table: &str| guard.private_tables.contains(&table);
+    let listed_trigger = context.accessor.is_some_and(|accessor| guard.triggers.contains(&accessor));
+    match context.action {
+        AuthAction::Update { table_name, column_name } if table_name == USERS_TABLE && guard.users_columns.contains(&column_name) => {
+            denied(table_name, Some(column_name))
+        }
+        AuthAction::Insert { table_name } if private(table_name) => {
+            if listed_trigger && table_name == guard.changes_table {
+                Ok(())
+            } else {
+                denied(table_name, None)
+            }
+        }
+        AuthAction::Read { table_name, column_name } if private(table_name) => {
+            if listed_trigger {
+                Ok(())
+            } else {
+                denied(table_name, Some(column_name))
+            }
+        }
+        AuthAction::Delete { table_name } if private(table_name) => {
+            if listed_trigger {
+                Ok(())
+            } else {
+                denied(table_name, None)
+            }
+        }
+        AuthAction::Update { table_name, column_name } if private(table_name) => denied(table_name, Some(column_name)),
+        AuthAction::CreateTable { table_name }
+        | AuthAction::CreateTempTable { table_name }
+        | AuthAction::DropTable { table_name }
+        | AuthAction::AlterTable { table_name, .. }
+        | AuthAction::Analyze { table_name }
+        | AuthAction::CreateIndex { table_name, .. }
+        | AuthAction::DropIndex { table_name, .. }
+        | AuthAction::DropTrigger { table_name, .. }
+        | AuthAction::CreateVtable { table_name, .. }
+        | AuthAction::DropVtable { table_name, .. }
+            if private(table_name) =>
+        {
+            denied(table_name, None)
+        }
+        AuthAction::CreateTrigger { trigger_name, table_name } | AuthAction::CreateTempTrigger { trigger_name, table_name }
+            if private(table_name) || guard.triggers.contains(&trigger_name) =>
+        {
+            denied(table_name, None)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Sets the guard as the authorizer of `conn`, with the scope `scope`. A refusal is kept on this thread for
+/// [`explain`].
+pub(crate) fn install(conn: &Connection, guard: AuthGuard, scope: ScopeFlag) {
+    conn.authorizer(Some(move |context: AuthContext<'_>| match decide(&guard, scope.get(), &context) {
+        Ok(()) => Authorization::Allow,
+        Err(refused) => {
+            DENIED.with(|last| *last.borrow_mut() = Some(refused));
+            Authorization::Deny
+        }
+    }));
+}
+
+/// Adds the function `ferrobase_auth_scope()` to `conn`: 1 while `scope` is set, else 0. It is not deterministic: the
+/// value changes with the scope.
+pub(crate) fn register_scope_function(conn: &Connection, scope: ScopeFlag) -> rusqlite::Result<()> {
+    conn.create_scalar_function(AUTH_SCOPE_FUNCTION, 0, FunctionFlags::SQLITE_UTF8, move |_| Ok(i64::from(scope.get())))
+}
+
+/// The error of a statement that the guard refused, with a message that names the table and the column and no value;
+/// any other error as it is. Call it on the thread that prepared the statement, right after the error.
+#[must_use]
+pub fn explain(error: rusqlite::Error) -> rusqlite::Error {
+    if error.sqlite_error_code() != Some(ErrorCode::AuthorizationForStatementDenied) {
+        return error;
+    }
+    match DENIED.with(|last| last.borrow_mut().take()) {
+        Some(refused) => rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_AUTH), Some(refused.to_string())),
+        None => error,
+    }
+}

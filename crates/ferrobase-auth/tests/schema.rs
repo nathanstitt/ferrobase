@@ -1,0 +1,392 @@
+//! The private tables, the triggers on `users` and the guard that `install` makes (spec 5.2, 5.5 and 6; rulings R-f,
+//! R-g and R-i).
+use std::{
+    collections::BTreeSet,
+    path::Path,
+    sync::{Arc, Mutex},
+};
+
+use ferrobase_auth::{
+    schema::{AUTH_GUARD, PRIVATE_OBJECTS, PRIVATE_TABLES, TRIGGERS, install},
+    settings::OrgSettings,
+};
+use ferrobase_data::{Database, Op, Options, PackageName, Row, Schema, UserChange, Value, WriteError, explain_denied, test_id};
+use ferrobase_migrate::{Difference, ObjectKind, ShapeCheckError, check_shape, create_statements};
+use ferrobase_sync::test_support::CORE_SCHEMA;
+
+fn schema() -> Schema {
+    let mut schema = Schema::from_compiled(&PackageName::core(), CORE_SCHEMA).expect("the core schema");
+    schema.validate().expect("valid");
+    schema
+}
+
+fn users() -> ferrobase_data::CollectionName {
+    ferrobase_data::CollectionName::parse("users").expect("users")
+}
+
+type Changes = Arc<Mutex<Vec<UserChange>>>;
+
+/// The database in `dir` with the core `users` table as the generator makes it; `install` is not run.
+fn open_bare(dir: &Path) -> (Database, Changes) {
+    let changes = Changes::default();
+    let seen = changes.clone();
+    let options = Options {
+        on_user_changes: Box::new(move |found| seen.lock().expect("lock").extend(found)),
+        wait_for_disk: false,
+        ..Options::default()
+    };
+    let schema = schema();
+    let db = Database::open(&dir.join("db"), schema.clone(), options).expect("open");
+    let statements = create_statements(&schema, "users").expect("ddl");
+    db.with_writer(move |conn| -> rusqlite::Result<()> {
+        let made: bool = conn.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'users')", [], |r| r.get(0))?;
+        if !made {
+            for statement in statements {
+                conn.execute_batch(&statement)?;
+            }
+        }
+        Ok(())
+    })
+    .expect("writer")
+    .expect("users");
+    (db, changes)
+}
+
+fn open(dir: &Path) -> (Database, Changes) {
+    let (db, changes) = open_bare(dir);
+    install(&db).expect("install");
+    (db, changes)
+}
+
+fn id(name: &str) -> String {
+    test_id(name)
+}
+
+fn user(name: &str, superuser: bool, disabled: bool) -> Op {
+    let row: Row = [
+        ("id".to_string(), Value::Text(id(name))),
+        ("superuser".to_string(), Value::Bool(superuser)),
+        ("disabled".to_string(), Value::Bool(disabled)),
+    ]
+    .into_iter()
+    .collect();
+    Op::Insert { collection: users(), row }
+}
+
+fn update(name: &str, field: &str, value: Value) -> Op {
+    Op::Update { collection: users(), id: id(name).into(), set: [(field.to_string(), value)].into_iter().collect() }
+}
+
+fn delete(name: &str) -> Op {
+    Op::Delete { collection: users(), id: id(name).into() }
+}
+
+fn system(db: &Database, ops: Vec<Op>) -> Result<u64, WriteError> {
+    db.system_write(ops, |_| Ok(())).map(|(seq, ())| seq)
+}
+
+/// `sql` with `with_writer` (server code), with the guard's message.
+fn raw(db: &Database, sql: String) -> Result<usize, String> {
+    db.with_writer(move |conn| conn.execute(&sql, []).map_err(|error| explain_denied(error).to_string())).expect("writer")
+}
+
+/// `sql` with `with_writer`, with the id of `name` bound as `?1`.
+fn raw_for(db: &Database, sql: &'static str, name: &str) -> Result<usize, String> {
+    let id = id(name);
+    db.with_writer(move |conn| conn.execute(sql, [id]).map_err(|error| explain_denied(error).to_string())).expect("writer")
+}
+
+fn count(db: &Database, sql: &'static str) -> i64 {
+    db.auth_read(move |conn| conn.query_row(sql, [], |r| r.get(0))).expect("read")
+}
+
+/// Each object of the database: (type, name, sql).
+fn objects(db: &Database) -> Vec<(String, String, Option<String>)> {
+    db.auth_read(|conn| {
+        conn.prepare("SELECT type, name, sql FROM sqlite_schema ORDER BY type, name")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+    })
+    .expect("read")
+}
+
+fn triggers(db: &Database) -> BTreeSet<String> {
+    objects(db).into_iter().filter(|(kind, _, _)| kind == "trigger").map(|(_, name, _)| name).collect()
+}
+
+/// The indexes of `table` that are not the primary key: (unique, columns).
+fn indexes(db: &Database, table: &'static str) -> BTreeSet<(bool, String)> {
+    db.auth_read(move |conn| {
+        conn.prepare(
+            "SELECT il.\"unique\", (SELECT group_concat(name, ',') FROM (SELECT name FROM pragma_index_info(il.name) ORDER BY seqno)) \
+             FROM pragma_index_list(?1) il WHERE il.origin <> 'pk'",
+        )?
+        .query_map([table], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<BTreeSet<_>>>()
+    })
+    .expect("read")
+}
+
+#[test]
+fn install_makes_each_table() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open(dir.path());
+    assert_eq!(PRIVATE_TABLES.len(), 16);
+    let tables: BTreeSet<String> = objects(&db).into_iter().filter(|(kind, _, _)| kind == "table").map(|(_, name, _)| name).collect();
+    for table in PRIVATE_TABLES {
+        assert!(tables.contains(*table), "{table} is missing: {tables:?}");
+    }
+    let strict: i64 = db
+        .auth_read(|conn| {
+            conn.query_row("SELECT count(*) FROM pragma_table_list WHERE name LIKE '\\_%' ESCAPE '\\' AND strict = 1", [], |r| r.get(0))
+        })
+        .expect("read");
+    assert!(strict >= 16, "each private table is STRICT: {strict}");
+    let expected: [(&'static str, &[(bool, &str)]); 10] = [
+        ("_credentials", &[(true, "email"), (true, "username")]),
+        (
+            "_sessions",
+            &[(true, "refresh_hash"), (false, "prev_hash"), (false, "user,ended_at"), (false, "ended_at"), (false, "actor_session")],
+        ),
+        ("_auth_tokens", &[(true, "user,kind"), (false, "expires_at")]),
+        ("_pending", &[(false, "user"), (false, "expires_at")]),
+        ("_otp", &[(true, "user"), (false, "expires_at")]),
+        ("_api_tokens", &[(false, "user")]),
+        ("_oauth_identities", &[(false, "user")]),
+        ("_oauth_flows", &[(true, "code_hash"), (false, "expires_at")]),
+        ("_auth_events", &[(false, "user,at"), (false, "at")]),
+        ("_impersonation_commits", &[(false, "session")]),
+    ];
+    for (table, wanted) in expected {
+        let wanted: BTreeSet<(bool, String)> = wanted.iter().map(|(unique, columns)| (*unique, (*columns).to_string())).collect();
+        assert_eq!(indexes(&db, table), wanted, "{table}");
+    }
+    assert_eq!(PRIVATE_OBJECTS.len(), 7);
+    assert_eq!(triggers(&db), PRIVATE_OBJECTS.iter().map(|name| (*name).to_string()).collect());
+    // A second install changes nothing: the same objects with the same text, and no new commit number.
+    let (before, seq) = (objects(&db), db.seq().expect("seq"));
+    install(&db).expect("again");
+    assert_eq!(objects(&db), before);
+    assert_eq!(db.seq().expect("seq"), seq);
+}
+
+#[test]
+fn install_repairs_its_objects() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open_bare(dir.path());
+    // Before the first install: a listed trigger with another text, and a trigger that is not in the list.
+    raw(&db, "CREATE TRIGGER users_auth_change_role AFTER UPDATE ON users BEGIN SELECT 1; END".into()).expect("a changed trigger");
+    raw(&db, "CREATE TRIGGER users_other AFTER UPDATE ON users BEGIN SELECT 2; END".into()).expect("another trigger");
+    let other = |db: &Database| objects(db).into_iter().find(|(_, name, _)| name == "users_other").and_then(|(_, _, sql)| sql);
+    let other_before = other(&db);
+    install(&db).expect("install");
+    let texts = |db: &Database| -> Vec<(String, String)> {
+        let found = objects(db);
+        TRIGGERS
+            .iter()
+            .map(|(name, _)| {
+                let sql = found.iter().find(|(_, found, _)| found == name).and_then(|(_, _, sql)| sql.clone()).unwrap_or_default();
+                ((*name).to_string(), sql)
+            })
+            .collect()
+    };
+    let wanted: Vec<(String, String)> = TRIGGERS.iter().map(|(name, sql)| ((*name).to_string(), (*sql).to_string())).collect();
+    assert_eq!(texts(&db), wanted);
+    assert_eq!(other(&db), other_before, "a trigger that is not in the list is not touched");
+    // A listed trigger that is dropped comes back at the next install.
+    raw(&db, "DROP TRIGGER users_last_superuser_delete".into()).expect("a drop passes the guard");
+    assert!(!triggers(&db).contains("users_last_superuser_delete"));
+    install(&db).expect("install");
+    assert_eq!(texts(&db), wanted);
+}
+
+#[test]
+fn auth_changes_on_each_path() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, changes) = open(dir.path());
+    let seen = || std::mem::take(&mut *changes.lock().expect("lock"));
+    let change = |name: &str, kind: &str| UserChange { user: id(name), kind: kind.into() };
+    let empty = |db: &Database| assert_eq!(count(db, "SELECT count(*) FROM _auth_changes"), 0);
+    system(&db, vec![user("root", true, false), user("bob", true, false), user("alice", false, false), user("carol", false, false)])
+        .expect("users");
+    db.system_write(Vec::new(), move |tx| {
+        tx.execute("INSERT INTO _credentials (user, email, password_at) VALUES (?1, 'carol@x.test', 1)", [id("carol")])?;
+        Ok(())
+    })
+    .expect("credentials");
+    assert_eq!(seen(), []);
+    // A system write.
+    system(&db, vec![update("alice", "role", Value::Text("admin".into()))]).expect("role");
+    assert_eq!(seen(), [change("alice", "role")]);
+    empty(&db);
+    // Raw SQL of server code, where spec 5.5 allows the statement.
+    raw_for(&db, "UPDATE users SET role = 'owner' WHERE id = ?1", "alice").expect("raw role");
+    assert_eq!(seen(), [change("alice", "role")]);
+    empty(&db);
+    // The same value again: nothing.
+    raw_for(&db, "UPDATE users SET role = 'owner' WHERE id = ?1", "alice").expect("same role");
+    system(&db, vec![update("alice", "role", Value::Text("owner".into()))]).expect("same role");
+    assert_eq!(seen(), []);
+    system(&db, vec![update("alice", "disabled", Value::Bool(true))]).expect("disabled");
+    assert_eq!(seen(), [change("alice", "disabled")]);
+    system(&db, vec![update("bob", "superuser", Value::Bool(false))]).expect("superuser");
+    assert_eq!(seen(), [change("bob", "superuser_removed")]);
+    empty(&db);
+    // A delete by raw SQL: the change, and the private rows of the user go too.
+    raw_for(&db, "DELETE FROM users WHERE id = ?1", "carol").expect("raw delete");
+    assert_eq!(seen(), [change("carol", "deleted")]);
+    assert_eq!(count(&db, "SELECT count(*) FROM _credentials"), 0);
+    // `INSERT OR REPLACE` of an existing id deletes the old row (ruling R-i).
+    raw_for(&db, "INSERT OR REPLACE INTO users (id) VALUES (?1)", "alice").expect("replace");
+    assert_eq!(seen(), [change("alice", "deleted")]);
+    system(&db, vec![delete("alice")]).expect("system delete");
+    assert_eq!(seen(), [change("alice", "deleted")]);
+    empty(&db);
+    // Raw SQL cannot write the table itself.
+    for sql in ["INSERT INTO _auth_changes (user, kind) VALUES ('x', 'role')", "DELETE FROM _auth_changes"] {
+        let error = raw(&db, sql.into()).expect_err(sql);
+        assert!(error.contains("_auth_changes"), "{sql}: {error}");
+    }
+}
+
+#[test]
+fn rows_left_in_auth_changes_are_given_at_the_next_open() {
+    let dir = tempfile::tempdir().expect("dir");
+    drop(open(dir.path()));
+    {
+        // A stop between a commit and its drain: a new process that has not installed yet holds no guard.
+        let (db, _) = open_bare(dir.path());
+        raw(&db, "INSERT INTO _auth_changes (user, kind) VALUES ('u1', 'disabled')".into()).expect("left row");
+    }
+    let (db, changes) = open_bare(dir.path());
+    assert_eq!(*changes.lock().expect("lock"), []);
+    install(&db).expect("install");
+    assert_eq!(*changes.lock().expect("lock"), [UserChange { user: "u1".into(), kind: "disabled".into() }]);
+    assert_eq!(count(&db, "SELECT count(*) FROM _auth_changes"), 0);
+}
+
+fn last_superuser(result: Result<u64, WriteError>) {
+    let error = result.expect_err("the last superuser");
+    assert!(error.to_string().contains("last_superuser"), "{error}");
+}
+
+#[test]
+fn last_superuser_trigger() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open(dir.path());
+    system(&db, vec![user("root", true, false), user("bob", true, true), user("alice", false, false)]).expect("users");
+    // One enabled superuser (bob is disabled, so he does not count).
+    last_superuser(system(&db, vec![update("root", "superuser", Value::Bool(false))]));
+    last_superuser(system(&db, vec![update("root", "disabled", Value::Bool(true))]));
+    last_superuser(system(&db, vec![delete("root")]));
+    let refused = |sql: &'static str| {
+        let error = raw_for(&db, sql, "root").expect_err(sql);
+        assert!(error.contains("last_superuser"), "{sql}: {error}");
+    };
+    refused("DELETE FROM users WHERE id = ?1");
+    refused("INSERT OR REPLACE INTO users (id) VALUES (?1)");
+    // Raw SQL cannot set the two columns at all: the guard refuses it first.
+    let error = raw_for(&db, "UPDATE users SET superuser = 0 WHERE id = ?1", "root").expect_err("guard");
+    assert!(error.contains("users.superuser"), "{error}");
+    // A delete of a user who is not a superuser passes.
+    raw_for(&db, "DELETE FROM users WHERE id = ?1", "alice").expect("not a superuser");
+    // With a second enabled superuser each passes.
+    system(&db, vec![update("bob", "disabled", Value::Bool(false))]).expect("enable bob");
+    system(&db, vec![update("root", "superuser", Value::Bool(false))]).expect("demote");
+    system(&db, vec![update("root", "superuser", Value::Bool(true))]).expect("promote");
+    system(&db, vec![update("root", "disabled", Value::Bool(true))]).expect("disable");
+    system(&db, vec![update("root", "disabled", Value::Bool(false))]).expect("enable");
+    system(&db, vec![delete("root")]).expect("delete");
+    // Bob is the last one now.
+    last_superuser(system(&db, vec![delete("bob")]));
+}
+
+#[test]
+fn guard_survives_a_table_rebuild() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open(dir.path());
+    system(&db, vec![user("root", true, false)]).expect("root");
+    // The generator's rebuild sequence for `users`: a new table, a copy, a drop and a rename. The drop takes the triggers.
+    let create: String = db
+        .auth_read(|conn| conn.query_row("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'users'", [], |r| r.get(0)))
+        .expect("users DDL");
+    let create = create.replacen("CREATE TABLE \"users\"", "CREATE TABLE \"_new_users\"", 1).replacen(
+        "CREATE TABLE users",
+        "CREATE TABLE \"_new_users\"",
+        1,
+    );
+    let rebuild = format!(
+        "{create}; INSERT INTO \"_new_users\" SELECT * FROM \"users\"; DROP TABLE \"users\"; ALTER TABLE \"_new_users\" RENAME TO \"users\"; \
+         CREATE INDEX \"ix_users:_seq\" ON \"users\" (\"_seq\");"
+    );
+    db.with_writer(move |conn| conn.execute_batch(&rebuild).map_err(|error| explain_denied(error).to_string()))
+        .expect("writer")
+        .expect("rebuild");
+    assert!(triggers(&db).is_empty(), "{:?}", triggers(&db));
+    install(&db).expect("install");
+    assert_eq!(triggers(&db), PRIVATE_OBJECTS.iter().map(|name| (*name).to_string()).collect());
+    last_superuser(system(&db, vec![delete("root")]));
+}
+
+#[test]
+fn the_shape_check_skips_the_listed_objects() {
+    let dir = tempfile::tempdir().expect("dir");
+    let check =
+        |db: &Database, skip: &'static [&'static str]| db.with_writer(move |conn| check_shape(conn, &schema(), skip)).expect("writer");
+    {
+        let (db, _) = open(dir.path());
+        check(&db, PRIVATE_OBJECTS).expect("the listed triggers are skipped");
+        // The control: with no list, each listed trigger is a difference.
+        let Err(ShapeCheckError::Mismatch(mismatch)) = check(&db, &[]) else { panic!("no mismatch with an empty list") };
+        let extra: BTreeSet<String> = mismatch
+            .differences
+            .iter()
+            .filter_map(|found| match &found.difference {
+                Difference::ObjectExtra { object } if object.kind == ObjectKind::Trigger => Some(object.name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(extra, PRIVATE_OBJECTS.iter().map(|name| (*name).to_string()).collect());
+        // A trigger on `users` that is not in the list still stops the check.
+        raw(&db, "CREATE TRIGGER users_other AFTER UPDATE ON users BEGIN SELECT 1; END".into()).expect("another trigger");
+        let error = check(&db, PRIVATE_OBJECTS).expect_err("an unlisted trigger");
+        assert!(error.to_string().contains("users_other"), "{error}");
+        raw(&db, "DROP TRIGGER users_other".into()).expect("drop");
+    }
+    // A second start.
+    let (db, _) = open(dir.path());
+    check(&db, PRIVATE_OBJECTS).expect("the second start");
+}
+
+#[test]
+fn recursive_triggers_is_on() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open(dir.path());
+    let writer: i64 =
+        db.with_writer(|conn| conn.query_row("PRAGMA recursive_triggers", [], |r| r.get(0))).expect("writer").expect("pragma");
+    assert_eq!(writer, 1);
+    let reader: i64 = db.auth_read(|conn| conn.query_row("PRAGMA recursive_triggers", [], |r| r.get(0))).expect("reader");
+    assert_eq!(reader, 0);
+}
+
+#[test]
+fn org_settings() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open(dir.path());
+    assert!(!OrgSettings::require_mfa(&db).expect("read"));
+    db.system_write(Vec::new(), |tx| {
+        OrgSettings::set(tx, "requireMfa", &serde_json::json!(true), 42).map_err(|error| WriteError::Storage(error.message))
+    })
+    .expect("set");
+    assert!(OrgSettings::require_mfa(&db).expect("read"));
+    let row: (String, i64) = db
+        .auth_read(|conn| {
+            conn.query_row("SELECT value, updated_at FROM _settings WHERE key = 'requireMfa'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        })
+        .expect("row");
+    assert_eq!(row, ("true".to_string(), 42));
+    // The guard holds the table too.
+    assert!(AUTH_GUARD.private_tables.contains(&"_settings"));
+    let error = raw(&db, "UPDATE _settings SET value = 'false'".into()).expect_err("outside the scope");
+    assert!(error.contains("_settings"), "{error}");
+}

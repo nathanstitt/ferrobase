@@ -13,7 +13,7 @@ use std::{
 
 use data_encoding::BASE64URL_NOPAD;
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
-use ferrobase_data::{Clock, Database};
+use ferrobase_data::{Clock, Database, WriteError};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -69,15 +69,20 @@ fn storage(what: &str, error: impl fmt::Display) -> AuthError {
 
 /// Each row, the newest first.
 fn read_rows(db: &Database) -> AuthResult<Vec<Row>> {
-    db.with_writer(|conn| {
+    // A private table: read in the auth scope (spec 5.5).
+    db.auth_read(|conn| {
         conn.prepare("SELECT kid, public, secret, created_at, retired_at FROM _signing_keys ORDER BY created_at DESC, kid DESC")?
             .query_map([], |row| {
                 Ok(Row { kid: row.get(0)?, public: row.get(1)?, secret: row.get(2)?, created_at: row.get(3)?, retired_at: row.get(4)? })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()
     })
-    .map_err(|error| storage("read", error))?
     .map_err(|error| storage("read", error))
+}
+
+/// A refusal of the key binding as the error of a system write: the write rolls back, and the message stays.
+fn bind_failed(error: BindError) -> WriteError {
+    WriteError::Storage(error.to_string())
 }
 
 /// A new key: its row, with the secret wrapped.
@@ -147,13 +152,10 @@ impl SigningKeys {
             let row = new_row(master, clock.now_ms())?;
             let (kid, public, secret, created_at) = (row.kid.clone(), row.public.clone(), row.secret.clone(), row.created_at);
             let binding = master.binding();
-            db.with_writer(move |conn| -> Result<(), BindError> {
-                let tx = conn.transaction()?;
-                insert(&tx, &Row { kid, public, secret, created_at, retired_at: None })?;
-                binding.write(&tx)?;
-                Ok(tx.commit()?)
+            db.system_write(Vec::new(), move |tx| {
+                insert(tx, &Row { kid, public, secret, created_at, retired_at: None })?;
+                binding.write(tx).map_err(bind_failed)
             })
-            .map_err(|error| storage("written", error))?
             .map_err(|error| storage("written", error))?;
             tracing::info!(kid = %row.kid, "made the first signing key");
             rows.insert(0, row);
@@ -204,17 +206,14 @@ impl SigningKeys {
         let row = new_row(master, now)?;
         let kid = row.kid.clone();
         let binding = master.binding();
-        db.with_writer(move |conn| -> Result<(), BindError> {
-            let tx = conn.transaction()?;
-            insert(&tx, &row)?;
+        db.system_write(Vec::new(), move |tx| {
+            insert(tx, &row)?;
             tx.execute(
                 "UPDATE _signing_keys SET retired_at = ?1, secret = NULL WHERE retired_at IS NULL AND kid <> ?2",
                 rusqlite::params![now, row.kid],
             )?;
-            binding.write(&tx)?;
-            Ok(tx.commit()?)
+            binding.write(tx).map_err(bind_failed)
         })
-        .map_err(|error| storage("rotated", error))?
         .map_err(|error| storage("rotated", error))?;
         self.reload(db, master)?;
         tracing::info!(kid = %kid, "rotated the signing key");
@@ -229,8 +228,10 @@ impl SigningKeys {
     /// `storage` on a database error.
     pub fn remove_retired(&self, db: &Database) -> AuthResult<usize> {
         let before = self.clock.now_ms().saturating_sub(RETIRED_LIFE_MS);
-        db.with_writer(move |conn| conn.execute("DELETE FROM _signing_keys WHERE retired_at IS NOT NULL AND retired_at <= ?1", [before]))
-            .map_err(|error| storage("removed", error))?
-            .map_err(|error| storage("removed", error))
+        db.system_write(Vec::new(), move |tx| {
+            Ok(tx.execute("DELETE FROM _signing_keys WHERE retired_at IS NOT NULL AND retired_at <= ?1", [before])?)
+        })
+        .map(|(_, removed)| removed)
+        .map_err(|error| storage("removed", error))
     }
 }
