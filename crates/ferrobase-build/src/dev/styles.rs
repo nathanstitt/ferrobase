@@ -106,7 +106,9 @@ impl DevStyles {
     pub async fn run(&mut self, app: &Path, css_files: &[PathBuf]) -> Result<StyleStep, BuildError> {
         let app = app.canonicalize().map_err(|source| BuildError::AppDir { path: app.to_path_buf(), source })?;
         let uniwind = Uniwind::detect(&app)?;
-        let entries = tailwind_entries(&app, css_files, uniwind.as_ref())?;
+        // Dev mode loads each route file (layouts too) when a page opens it, so before the first page the build has no
+        // CSS file: no stylesheet yet, and the entry rule of uniwind waits for the route that imports the entry.
+        let entries = tailwind_entries(&app, css_files, uniwind.as_ref().filter(|_| !css_files.is_empty()))?;
         let marks = UrlMarks::new()?;
         let uniwind_scan = match (&uniwind, entries.uniwind) {
             (Some(adapter), Some(entry)) => {
