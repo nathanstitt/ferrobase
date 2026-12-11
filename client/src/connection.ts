@@ -332,28 +332,15 @@ export function newWriteKey(): string {
     return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
 }
 
-/**
- * What `connect` takes: the URL, who the connection is (`auth`, or the dev mode's `userId`), and the options of
- * {@link ConnectBase}.
- */
-export type ConnectOptions = ConnectBase &
-    (
-        | {
-              /**
-               * The token source (1c spec section 25): an `Auth` of `@ferrobase/client/auth`, or a function for a script.
-               * With an `Auth`, the queue's user is `auth.user?.id`, else `auth.lastUserId` (the offline cold start), and
-               * `auth.signOut()` deletes the queue (`connection.signOut()`). A close 4003 stops the connection and keeps
-               * the queue.
-               */
-              auth: Auth | TokenSource
-              userId?: never
-          }
-        | {
-              /** The user id of the dev mode (`--insecure-dev-auth`). Removed in 1c Task 19. */
-              userId: string
-              auth?: never
-          }
-    )
+/** What `connect` takes: the URL, who the connection is (`auth`), and the options of {@link ConnectBase}. */
+export type ConnectOptions = ConnectBase & {
+    /**
+     * The token source (1c spec section 25): an `Auth` of `@ferrobase/client/auth`, or a function for a script. With an
+     * `Auth`, the queue's user is `auth.user?.id`, else `auth.lastUserId` (the offline cold start), and `auth.signOut()`
+     * deletes the queue (`connection.signOut()`). A close 4003 stops the connection and keeps the queue.
+     */
+    auth: Auth | TokenSource
+}
 
 /** The options of `connect` beside the identity. */
 export interface ConnectBase {
@@ -652,23 +639,27 @@ export function connect(options: ConnectOptions): Connection {
     let epoch = 0
     // The write key retention of the `ready` of the current socket (s): the age rule of the queue reads it.
     let readyRetention = 0
-    // Who the connection is: the dev mode's user id, or a token source (1c spec section 25). An `Auth` of `createAuth` has
-    // its private side (`link`); another `Auth` object gives its `accessToken()`.
-    const auth: Auth | null = options.auth !== undefined && typeof options.auth !== 'function' ? options.auth : null
+    // Who the connection is: a token source (1c spec section 25). An `Auth` of `createAuth` has its private side
+    // (`link`); another `Auth` object gives its `accessToken()`. A script in plain JavaScript can omit `auth`: with no
+    // token source there is no `hello` to send.
+    const source: Auth | TokenSource | undefined = options.auth
+    if (source === undefined || source === null) {
+        throw new FerrobaseError('signed_out', 'connect needs auth: an Auth of @ferrobase/client/auth, or a token function')
+    }
+    const auth: Auth | null = typeof source === 'function' ? null : source
     const link: AuthLink | null = auth === null ? null : (authLinkOf(auth) ?? null)
     // A connection made while a sign-out runs would keep its queue and send a write of the user who goes (review of
     // Task 17): it is refused.
     if (auth?.state === 'signingOut') {
         throw new FerrobaseError('signed_out', 'A sign-out is running: connect after it ends, with a signed-in user')
     }
-    const tokenSource: TokenSource | null =
-        typeof options.auth === 'function' ? options.auth : auth === null ? null : (link?.tokenFor ?? (() => auth.accessToken()))
-    // The user of the queue's store, fixed for the life of the connection (plan Correction 4): the dev user id, else the
-    // signed-in user, else the last one (an offline cold start). A queue with no user opens no store. While an `Auth` of
-    // `createAuth` still reads `lastUserId`, the user is a promise: the connection waits for it, with no socket (the ruling
-    // after Task 16), and stops with `signed_out` when the read gives no user.
+    const tokenSource: TokenSource = typeof source === 'function' ? source : (link?.tokenFor ?? (() => source.accessToken()))
+    // The user of the queue's store, fixed for the life of the connection (plan Correction 4): the signed-in user, else
+    // the last one (an offline cold start). A queue with no user opens no store. While an `Auth` of `createAuth` still
+    // reads `lastUserId`, the user is a promise: the connection waits for it, with no socket (the ruling after Task 16),
+    // and stops with `signed_out` when the read gives no user.
     const knownUser: string | null | Promise<string | null> =
-        options.userId ?? (options.queue === undefined || auth === null ? null : link === null ? (auth.user?.id ?? auth.lastUserId) : link.queueUser())
+        options.queue === undefined || auth === null ? null : link === null ? (auth.user?.id ?? auth.lastUserId) : link.queueUser()
     if (options.queue !== undefined && knownUser === null) {
         throw new FerrobaseError('signed_out', 'The offline queue needs a user: sign in first, or wait for auth.lastUserId')
     }
@@ -2010,15 +2001,11 @@ export function connect(options: ConnectOptions): Connection {
     }
 
 
-    // A new attempt to connect. With a token source it first gets the token of the `hello` (1c spec section 25); a token
-    // that the source gives at once (not a promise) opens the socket at once, as the dev mode's user id does.
+    // A new attempt to connect. It first gets the token of the `hello` from the token source (1c spec section 25); a
+    // token that the source gives at once (not a promise) opens the socket at once.
     function open(reason: TokenReason = 'connect') {
         state = 'connecting'
         isReady = false
-        if (tokenSource === null) {
-            openSocket(null)
-            return
-        }
         tokenAttempt += 1
         const attempt = tokenAttempt
         const take = (token: string | null) => {
@@ -2070,7 +2057,7 @@ export function connect(options: ConnectOptions): Connection {
         })
     }
 
-    function openSocket(token: string | null) {
+    function openSocket(token: string) {
         isReady = false
         epoch += 1
         refusal = null
@@ -2079,11 +2066,10 @@ export function connect(options: ConnectOptions): Connection {
         ws.addEventListener('open', () => {
             if (socket === ws) {
                 armKeepalive(ws)
-                const who = token === null ? { userId: options.userId } : { token }
                 send(
                     lastSession === null
-                        ? { t: 'hello', protocol: PROTOCOL_VERSION, ...who }
-                        : { t: 'hello', protocol: PROTOCOL_VERSION, ...who, resume: lastSession }
+                        ? { t: 'hello', protocol: PROTOCOL_VERSION, token }
+                        : { t: 'hello', protocol: PROTOCOL_VERSION, token, resume: lastSession }
                 )
             }
         })
@@ -2111,9 +2097,8 @@ export function connect(options: ConnectOptions): Connection {
 
     // The server's close codes (spec section 13, 1c spec section 9.3): 4001, the protocol is not served, stops the
     // connection for good (an `unsupported_protocol` error frame comes before it, and has stopped it already). 4002 is a
-    // refused `hello`: with a token source the connection gets a new token (`refused`) and tries one time more, and a
-    // second 4002 in sequence stops as 4003 does; in the dev mode (the user is not known, or the user id is no ULID) it
-    // stops for good, and an `invalid_message` frame before it is the error of the stop. 4003, the session ended,
+    // refused `hello`: the connection gets a new token from its token source (`refused`) and tries one time more, and a
+    // second 4002 in sequence stops as 4003 does. 4003, the session ended,
     // stops and signs out with no reconnect, and keeps the queue (ruling R-d). 4004, the role or the MFA state changed,
     // connects again after 0 to 1 s. 1009 and the frame that caused it: see `failRefusedFrame`. Every other code, 1013
     // and 4000 too, is a reconnect with the back-off.
@@ -2123,11 +2108,6 @@ export function connect(options: ConnectOptions): Connection {
         rejectTokenRequests()
         if (code === 4001) {
             failPermanently(new FerrobaseError('unsupported_protocol', 'The server closed the connection: it does not serve this protocol version'))
-            return
-        }
-        if (code === 4002 && tokenSource === null) {
-            // The refusal before the close says why; with none, the server did not know the user.
-            failPermanently(refusal ?? new FerrobaseError('unknown_user', 'The server closed the connection: it does not know this user'))
             return
         }
         if (code === 4002 && refusedOnce) {
@@ -2286,9 +2266,8 @@ export function connect(options: ConnectOptions): Connection {
                 boundUser ??= message.user.id
                 refusedOnce = false
                 // The queue of one user never goes out under the token of another (plan Correction 4): the connection
-                // stops before any queued write, and the store keeps its entries. The dev mode's user id is the user
-                // that the server takes, so only a token can name another one.
-                if (core !== null && tokenSource !== null && message.user.id !== scopeUser) {
+                // stops before any queued write, and the store keeps its entries.
+                if (core !== null && message.user.id !== scopeUser) {
                     stopEnded(
                         new FerrobaseError('other_user', 'The server gave the connection another user than the user of the offline queue; the connection stopped'),
                         'The token is of another user; the write stays in the queue of its own user'
@@ -2573,7 +2552,7 @@ export function connect(options: ConnectOptions): Connection {
 
     function handleError(message: { code: string; message: string; id?: string; n?: number; limit?: ErrorLimit }) {
         const error = new FerrobaseError(message.code, message.message, message.limit)
-        if (message.code === 'unknown_user' || message.code === 'unsupported_protocol') {
+        if (message.code === 'unsupported_protocol') {
             failPermanently(error)
             return
         }

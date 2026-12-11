@@ -187,11 +187,14 @@ queue_server_start() {
     data=$(mktemp -d "${TMPDIR:-/tmp}/ferrobase-queue-XXXXXX") || return 1
     echo "$data" > "$RUN/queue-server.data"
     mkfifo "$fifo"
-    # --allow-origin: React Native on Android sends the endpoint's own origin (`http://10.0.2.2:<relay port>`) in the
-    # upgrade, and the server lets in only localhost origins and the ones that this flag names.
-    "$FB" serve --app "$REPO/example" --data "$data" --port 0 --insecure-dev-auth \
-        --allow-origin "http://$HOST_LOOPBACK:$QUEUE_PORT" \
-        --dev-user 0616C696365000000000000000 > "$fifo" 2> "$RUN/queue-server.err" &
+    # The public URL is the relay's address that the device uses: React Native on Android sends that origin
+    # (`http://10.0.2.2:<relay port>`) in the upgrade, and the server lets in the origin of its public URL.
+    local public="http://$HOST_LOOPBACK:$QUEUE_PORT"
+    # Alice of example/lib/users.ts, with her password: the fixture's page signs in as her.
+    printf '%s\n' 'alice example password 1' | "$FB" auth create-user --data "$data" --app "$REPO/example" \
+        --public-url "$public" --id 0616C696365000000000000000 --email alice@example.test --role member --name Alice \
+        --password-stdin > /dev/null 2>> "$RUN/queue-server.err" || return 1
+    "$FB" serve --app "$REPO/example" --data "$data" --port 0 --public-url "$public" > "$fifo" 2>> "$RUN/queue-server.err" &
     QUEUE_SERVER_PID=$!
     echo "  waiting for the ready line of the server (pid $QUEUE_SERVER_PID; $RUN/queue-server.err)"
     exec 3< "$fifo"

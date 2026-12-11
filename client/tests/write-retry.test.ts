@@ -361,9 +361,9 @@ describe('a write that waits for the reconnect, on a fake socket', () => {
         at(0).fireClose()
         vi.advanceTimersByTime(FIRST_BACKOFF_MS)
         const unsent = connection.write(insert('n2'))
-        const unsentRejection = expect(unsent).rejects.toSatisfy(failure('unknown_user'))
+        const unsentRejection = expect(unsent).rejects.toSatisfy(failure('unsupported_protocol'))
         at(1).fireOpen()
-        at(1).receive({ t: 'error', code: 'unknown_user', message: 'no such user' })
+        at(1).receive({ t: 'error', code: 'unsupported_protocol', message: 'protocol 6 is not served' })
         await sentRejection
         await unsentRejection
     })

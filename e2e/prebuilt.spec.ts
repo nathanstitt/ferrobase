@@ -29,7 +29,7 @@ test.beforeAll(async () => {
     execFileSync(binary, ['build', '--app', example, '--out', web], { env, stdio: 'pipe' })
     createUsers(binary, join(work, 'data'), env, ['alice'])
     // `serve` needs the dev flag until plan Task 19; the page signs in.
-    const args = ['serve', '--app', example, '--data', join(work, 'data'), '--port', String(port), '--public-url', `http://localhost:${port}`, '--insecure-dev-auth', '--prebuilt', web]
+    const args = ['serve', '--app', example, '--data', join(work, 'data'), '--port', String(port), '--public-url', `http://localhost:${port}`, '--prebuilt', web]
     server = spawn(binary, args, { env, stdio: ['ignore', 'pipe', 'pipe'] })
     // The log goes to the error message if the server stops before it listens.
     let log = ''

@@ -57,11 +57,11 @@ fn hello_parses_from_the_json_of_the_spec() {
     let text = format!(
         r#"{{"t":"hello","protocol":6,"token":"{alice}","bundleId":null,"schemaVersion":null,"resume":"9f2c41d07a6be3184c55e0a2d7f1b936"}}"#
     );
-    let ClientMessage::Hello { protocol, token, user_id, bundle_id, schema_version, resume } = serde_json::from_str(&text).unwrap() else {
+    let ClientMessage::Hello { protocol, token, bundle_id, schema_version, resume } = serde_json::from_str(&text).unwrap() else {
         panic!("not a hello")
     };
     assert_eq!(protocol, 6);
-    assert_eq!((token.as_deref(), user_id), (Some(alice.as_str()), None));
+    assert_eq!(token, alice);
     assert_eq!((bundle_id, schema_version), (None, None));
     assert_eq!(resume.as_deref(), Some("9f2c41d07a6be3184c55e0a2d7f1b936"));
 

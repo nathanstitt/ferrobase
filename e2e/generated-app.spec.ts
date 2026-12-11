@@ -44,7 +44,7 @@ test.beforeAll(async () => {
     const buildEnv = { HOME: process.env.HOME, PATH: emptyPath, FERROBASE_PUBLIC_BUILD_TAG: TAG, BUILD_SECRET }
     execFileSync(binary, ['build', '--app', app, '--out', web], { env: buildEnv, stdio: 'pipe' })
     manifest = JSON.parse(readFileSync(join(web, 'build.json'), 'utf8'))
-    const args = ['serve', '--app', app, '--data', join(work, 'data'), '--port', String(port), '--public-url', `http://localhost:${port}`, '--insecure-dev-auth', '--prebuilt', web]
+    const args = ['serve', '--app', app, '--data', join(work, 'data'), '--port', String(port), '--public-url', `http://localhost:${port}`, '--prebuilt', web]
     server = spawn(binary, args, { env: { HOME: process.env.HOME, PATH: emptyPath, SERVER_SECRET }, stdio: ['ignore', 'pipe', 'pipe'] })
     let log = ''
     server.stderr!.on('data', (chunk) => (log += chunk))

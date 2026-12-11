@@ -119,8 +119,7 @@ function launch(dataDir: string, port: number, options: ServerOptions): Promise<
     const interval = options.aggregateIntervalMs === undefined ? [] : ['--aggregate-interval-ms', String(options.aggregateIntervalMs)]
     // The first start is on port 0, so the URL has no port. The origin is local, which the sync server lets in anyway.
     const publicUrl = ['--public-url', 'http://localhost']
-    // `serve` needs the dev flag until plan Task 19; each client test connects with a token.
-    const child = spawn(binary, ['serve', '--app', exampleApp(), '--data', dataDir, '--port', String(port), ...publicUrl, '--insecure-dev-auth', ...interval], {
+    const child = spawn(binary, ['serve', '--app', exampleApp(), '--data', dataDir, '--port', String(port), ...publicUrl, ...interval], {
         stdio: ['ignore', 'pipe', 'inherit'],
     })
     running.add(child)

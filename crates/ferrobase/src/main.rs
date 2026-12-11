@@ -9,8 +9,7 @@
 use std::{io::Write, path::PathBuf, process::ExitCode};
 
 use anyhow::bail;
-use clap::{CommandFactory, Parser, Subcommand, error::ErrorKind};
-use ferrobase::dev_users::{DevUser, conflicting_roles};
+use clap::{Parser, Subcommand};
 use ferrobase::migrate::{self, DecisionFlags, GenerateArgs, Outcome};
 use ferrobase_sync::limits::AllowedOrigin;
 
@@ -164,19 +163,10 @@ enum Command {
         /// environment, the .env file and package.json. No secret here.
         #[arg(long = "set", value_name = "KEY=VALUE", value_parser = parse_set)]
         set: Vec<(String, String)>,
-        /// Accept an unverified user id from each client.
-        #[arg(long)]
-        insecure_dev_auth: bool,
         /// Start also when the data directory, `db/` or a key file has an extended ACL (macOS), which can let other
         /// users read what the modes keep private.
         #[arg(long)]
         allow_acl: bool,
-        /// Add this user to `users` at start when it is missing. With `:ROLE`, create it with that role
-        /// or set the role of the existing user; without, a new user gets `member` and an existing one
-        /// keeps its role. The id is a ULID (26 characters, upper case); a role matches [a-z][a-z0-9_]*,
-        /// at most 32 characters. Any number of times; only with --insecure-dev-auth.
-        #[arg(long = "dev-user", value_name = "ID[:ROLE]", value_parser = DevUser::parse)]
-        dev_user: Vec<DevUser>,
         /// Serve source maps at /assets/*.map. The maps hold the source text of every bundled client module:
         /// that text becomes public to everyone who can reach the server. Off by default. Not with --prebuilt
         /// (the maps of a prebuilt directory are those that its build.json lists).
@@ -468,22 +458,6 @@ fn parse_seconds(text: &str) -> Result<f64, String> {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    if let Command::Serve { insecure_dev_auth: false, dev_user, .. } = &cli.command
-        && !dev_user.is_empty()
-    {
-        // An argument error: clap prints it with the usage and exits with code 2.
-        Cli::command()
-            .error(
-                ErrorKind::MissingRequiredArgument,
-                "--dev-user needs --insecure-dev-auth: dev users exist only for development, with unverified user ids",
-            )
-            .exit();
-    }
-    if let Command::Serve { dev_user, .. } = &cli.command
-        && let Some(message) = conflicting_roles(dev_user)
-    {
-        Cli::command().error(ErrorKind::ArgumentConflict, message).exit();
-    }
     init_tracing(cli.command.default_log_filter());
     let json = cli.command.json();
     let result = tokio::runtime::Runtime::new().map_err(Into::into).and_then(|runtime| {
@@ -568,9 +542,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             trusted_proxy,
             env_file,
             set,
-            insecure_dev_auth,
             allow_acl,
-            dev_user,
             source_maps,
             prebuilt,
             tombstone_retention_days,
@@ -583,11 +555,6 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             idle_timeout_ms,
             aggregate_interval_ms,
         } => {
-            if !insecure_dev_auth {
-                bail!(
-                    "the thin slice has no authentication. Start with --insecure-dev-auth to accept an unverified user id from each client. Do not use it outside development."
-                );
-            }
             let days = |count: u32| std::time::Duration::from_secs(u64::from(count) * 24 * 3600);
             let retention = ferrobase::Retention { tombstones: days(tombstone_retention_days), write_keys: days(write_key_retention_days) };
             let defaults = ferrobase::SyncSettings::default();
@@ -608,7 +575,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
             flags.extend(trusted_proxy.into_iter().map(|range| ("http.trustedProxy".to_string(), range)));
             flags.extend(set);
             let settings = ferrobase::Settings { retention, sync, auth: ferrobase::AuthStart { flags, env_file }, allow_acl };
-            ferrobase::serve(&app, &data, port, &dev_user, source_maps, prebuilt.as_deref(), settings).await.map(done)
+            ferrobase::serve(&app, &data, port, source_maps, prebuilt.as_deref(), settings).await.map(done)
         }
         Command::Migrate { command } => match command {
             MigrateCommand::Generate { app, package, name, rename, allow_drop, backfill, allow_cast, allow_lossy, json, dry_run } => {

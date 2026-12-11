@@ -53,7 +53,6 @@ test.beforeAll(async () => {
         String(port),
         '--public-url',
         `http://localhost:${port}`,
-        '--insecure-dev-auth',
         '--idle-timeout-ms',
         String(IDLE_MS),
         '--ping-interval-ms',

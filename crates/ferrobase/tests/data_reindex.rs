@@ -3,13 +3,11 @@
 //! virtual table, its shadow tables and its triggers) and then with its rows; the repair makes every object again
 //! from the schema and fills the index.
 mod common;
-mod dev_socket;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use common::{example_copy, exit_output, ferrobase, start_app};
-use dev_socket::dev_connect;
+use common::{connect_as, example_copy, exit_output, ferrobase, start_app};
 use ferrobase_data::{connection, engine, test_id};
 use serde_json::{Value as Json, json};
 
@@ -58,6 +56,14 @@ impl Fixture {
 fn fixture_of(app: tempfile::TempDir) -> Fixture {
     let data = tempfile::tempdir().unwrap();
     drop(start_app(app.path(), data.path()));
+    // The owner of the rows below: a plain connection cannot write `users` (its triggers need the auth scope).
+    let alice = test_id("alice");
+    let created = common::auth_json(
+        data.path(),
+        &["create-user", "--id", &alice, "--email", "alice@example.test", "--role", "member", "--password-stdin"],
+        "a long password of a test user\n",
+    );
+    assert_eq!(created["ok"], true, "{created}");
     let conn = connection::open(file(data.path())).unwrap();
     for n in 0..20 {
         conn.execute(
@@ -355,7 +361,7 @@ async fn the_command_is_refused_while_a_server_holds_the_directory() {
         assert_eq!(refused.stdout, "");
     }
     // The server still serves: a client connects.
-    drop(dev_connect(server.port(), &test_id("alice"), None).await);
+    drop(connect_as(server.port(), fixture.data(), "alice", None).await);
     drop(server);
     fixture.reindex(&["--check"]).assert(0, "ok notes_notes\n");
 }

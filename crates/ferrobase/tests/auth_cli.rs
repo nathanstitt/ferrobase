@@ -528,6 +528,45 @@ fn a_stale_control_path_is_no_server_and_a_link_is_refused() {
     assert_eq!(database_bytes(data.path()), before, "nothing was written");
 }
 
+/// The ruling after Task 18 (plan Task 19): `serve` on a data directory whose control-socket path is longer than the
+/// platform's `sun_path` (104 bytes on macOS) starts; `auth create-user` beside it goes through the socket (the lock is
+/// held, so the direct path cannot write), and so does `auth token`, whose token opens a socket; SIGTERM removes the
+/// socket and the pointer file.
+#[tokio::test]
+async fn serve_on_a_long_data_path_starts_and_the_cli_reaches_it() {
+    let base = tempfile::tempdir().expect("dir");
+    let data = base.path().join("d".repeat(60)).join("e".repeat(60));
+    assert!(data.join("control.sock.d/socket").as_os_str().len() > 108, "{}", data.display());
+    let mut child = common::serve_command(Path::new(EXAMPLE), &data).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("serve");
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(child.stdout.take().expect("stdout")), &mut line).expect("a line");
+    if !line.contains("\"ready\"") {
+        let _ = child.kill();
+        let output = child.wait_with_output().expect("the output");
+        panic!("serve did not start on a long data path: {line:?}; stderr {}", String::from_utf8_lossy(&output.stderr));
+    }
+    let created = create(&data, "alice@example.test", "member");
+    assert_eq!(created["created"], true);
+    let port: u16 = serde_json::from_str::<Value>(&line).expect("JSON")["url"]
+        .as_str()
+        .expect("url")
+        .rsplit(':')
+        .next()
+        .expect("port")
+        .parse()
+        .expect("a port");
+    let (client, ready) = common::connect_as(port, &data, "bob", None).await;
+    assert_eq!(ready["user"]["id"], ferrobase_sync::test_support::test_id("bob").as_str());
+    drop(client);
+    let pointer = data.join("control.sock.path");
+    let socket = std::path::PathBuf::from(std::fs::read_to_string(&pointer).expect("the pointer file"));
+    assert!(socket.exists(), "{}", socket.display());
+    let stopped = Command::new("/bin/kill").args(["-TERM", &child.id().to_string()]).status().expect("kill");
+    assert!(stopped.success());
+    assert!(child.wait().expect("the exit").success());
+    assert!(!socket.exists() && !pointer.exists(), "a clean exit removes the socket and the pointer");
+}
+
 /// Review 11, item 6: the direct path with no `--app` warns that it uses the default password rules; with no public
 /// URL it answers `invalid_request` with a message that names `--public-url`.
 #[test]

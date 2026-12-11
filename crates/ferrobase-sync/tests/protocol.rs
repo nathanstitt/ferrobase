@@ -819,7 +819,7 @@ async fn hello_error(client: &mut Client, token: &str) -> Value {
 }
 
 #[tokio::test]
-async fn a_hello_with_the_token_of_an_unknown_user_gets_invalid_token_and_the_socket_closes() {
+async fn a_hello_with_the_token_of_a_user_not_in_users_gets_invalid_token_and_the_socket_closes() {
     let server = serve().await;
     let mut client = Client::connect_raw(server.port).await;
     let error = hello_error(&mut client, &token("mallory")).await;
@@ -888,11 +888,9 @@ fn own_users_row(id: &str, role: &str) -> Value {
     })
 }
 
-/// The guard of `find_user` in the server: `hello` looks the user up with an empty role, which works
-/// only while the core `users` rules let a user read the own row and its `role` by `user.id`. A member
-/// and an admin must both complete `hello` and read their own `users` row whole with the stored role, and
-/// each other row with `id` and `name` only (the test server has no manager roles). Core rules that hid
-/// the own `role` would make this test fail at `hello`.
+/// The core `users` rules let a user read the own row and its `role` by `user.id`. A member and an admin must both
+/// complete `hello` and read their own `users` row whole with the stored role, and each other row with `id` and `name`
+/// only (the test server has no manager roles).
 #[tokio::test]
 async fn a_sub_to_users_gives_each_row_and_the_role_of_the_caller_only() {
     let server = serve().await;

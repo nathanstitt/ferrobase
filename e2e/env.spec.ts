@@ -26,7 +26,7 @@ test.beforeAll(async () => {
     cpSync(join(root, 'crates/ferrobase-build/tests/fixture-env'), app, { recursive: true })
     symlinkSync(join(root, 'example/node_modules'), join(app, 'node_modules'))
     const emptyPath = mkdtempSync(join(tmpdir(), 'ferrobase-path-'))
-    const args = ['serve', '--app', app, '--data', join(work, 'data'), '--port', String(port), '--public-url', `http://localhost:${port}`, '--insecure-dev-auth']
+    const args = ['serve', '--app', app, '--data', join(work, 'data'), '--port', String(port), '--public-url', `http://localhost:${port}`]
     server = spawn(join(root, 'target/release/ferrobase'), args, {
         env: { HOME: process.env.HOME, PATH: emptyPath, NOT_PUBLIC: SERVER_SECRET },
         stdio: ['ignore', 'pipe', 'pipe'],

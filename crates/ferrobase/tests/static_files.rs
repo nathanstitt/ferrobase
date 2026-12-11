@@ -2,7 +2,6 @@
 //! headers, conditional requests, the fallback, paths that try to leave the directory, and a directory
 //! that the server refuses.
 mod common;
-mod dev_socket;
 
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -11,9 +10,7 @@ use std::{
     sync::OnceLock,
 };
 
-use common::{EXAMPLE, Server, copy_dir, example_copy, exit_output, ferrobase, serve_command, start_app};
-use dev_socket::dev_connect;
-use ferrobase_sync::test_support::test_id;
+use common::{EXAMPLE, Server, connect_as, copy_dir, example_copy, exit_output, ferrobase, serve_command, start_app};
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 const WASM: &[u8] = b"\0asm\x01\0\0\0";
@@ -61,7 +58,7 @@ fn prebuilt_copy() -> tempfile::TempDir {
 struct Started {
     server: Server,
     ready: serde_json::Value,
-    _data: tempfile::TempDir,
+    data: tempfile::TempDir,
 }
 
 fn serve_prebuilt_command(app: &Path, dir: &Path, data: &Path) -> std::process::Command {
@@ -81,7 +78,7 @@ fn start_prebuilt_with(app: &Path, dir: &Path) -> Started {
         panic!("no ready line: {line:?}; stderr: {stderr}")
     });
     let url = ready["url"].as_str().unwrap().to_string();
-    Started { server: Server { child, url }, ready, _data: data }
+    Started { server: Server { child, url }, ready, data }
 }
 
 fn start_prebuilt(dir: &Path) -> Started {
@@ -416,7 +413,7 @@ fn ones_preload_requests_get_stubs_and_the_websocket_still_works() {
     assert!(plain.status >= 400, "{}", plain.status);
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
-        let _alice = dev_connect(started.server.port(), &test_id("alice"), None).await;
+        let _alice = connect_as(started.server.port(), started.data.path(), "alice", None).await;
     });
 }
 
@@ -583,7 +580,7 @@ fn start_prebuilt_args(dir: &Path, args: &[&str]) -> Started {
         panic!("no ready line: {line:?}; stderr: {stderr}")
     });
     let url = ready["url"].as_str().unwrap().to_string();
-    Started { server: Server { child, url }, ready, _data: data }
+    Started { server: Server { child, url }, ready, data }
 }
 
 /// Spec 11.2 and spec 28 `html_headers`: the policy, `X-Frame-Options` and `Referrer-Policy` on each HTML answer (the

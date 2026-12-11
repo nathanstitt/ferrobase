@@ -9,7 +9,6 @@ pub mod build_command;
 pub mod build_native_command;
 pub mod core_package;
 pub mod data_command;
-pub mod dev_users;
 pub mod fingerprint_command;
 pub mod hermesc;
 mod hooks;
@@ -30,7 +29,6 @@ use std::{
 
 use anyhow::{Context, bail};
 use app::App;
-use dev_users::DevUser;
 use ferrobase_auth::{
     Auth, AuthParts, UserChanges,
     http::HttpState,
@@ -533,9 +531,8 @@ fn read_ledger(conn: &mut rusqlite::Connection) -> rusqlite::Result<Vec<(String,
 /// The order at start: take the data-directory lock; evaluate the schemas (core and packages) and
 /// build the server code; build the web app; open the database; run the pending migrations of core
 /// and the packages (one transaction); make the private tables and the triggers of auth and set its guard
-/// (`ferrobase_auth::schema::install`); compare the tables with the schema, with the auth triggers skipped; add the `dev_users` that
-/// `users` lacks and set the roles they give ([`dev_users`]), and raise the horizon when that added or
-/// changed a row (those writes get no `_seq`); listen. Everything that can fail
+/// (`ferrobase_auth::schema::install`); compare the tables with the schema, with the auth triggers skipped; bind the
+/// control socket; listen. Everything that can fail
 /// without the database runs before the migrations, so that such a failure leaves the database as it
 /// was.
 ///
@@ -556,12 +553,11 @@ pub async fn serve(
     app_dir: &Path,
     data: &Path,
     port: u16,
-    dev_users: &[DevUser],
     source_maps: bool,
     prebuilt: Option<&Path>,
     settings: Settings,
 ) -> anyhow::Result<()> {
-    let serving = Serving { timer: Arc::new(SystemTimer), api: Box::new(ferrobase_auth::http::api), dev_users, source_maps, prebuilt };
+    let serving = Serving { timer: Arc::new(SystemTimer), api: Box::new(ferrobase_auth::http::api), source_maps, prebuilt };
     serve_with(app_dir, data, port, settings, serving).await
 }
 
@@ -576,7 +572,7 @@ pub async fn serve_for_tests(app_dir: &Path, data: &Path, port: u16, settings: S
     let clock = ferrobase_auth::test_support::ShiftedClock::default();
     let timer: Arc<dyn Timer> = Arc::new(ferrobase_sync::time::WallTimer(clock.clone()));
     let api = Box::new(move |state: HttpState| ferrobase_auth::http::api_with_clock(state, clock));
-    serve_with(app_dir, data, port, settings, Serving { timer, api, dev_users: &[], source_maps: false, prebuilt: None }).await
+    serve_with(app_dir, data, port, settings, Serving { timer, api, source_maps: false, prebuilt: None }).await
 }
 
 /// The inputs of [`serve`] that differ between the binaries (the clock and the waits of auth and the hub, and the
@@ -584,13 +580,12 @@ pub async fn serve_for_tests(app_dir: &Path, data: &Path, port: u16, settings: S
 struct Serving<'a> {
     timer: Arc<dyn Timer>,
     api: Box<dyn FnOnce(HttpState) -> axum::Router + Send>,
-    dev_users: &'a [DevUser],
     source_maps: bool,
     prebuilt: Option<&'a Path>,
 }
 
 async fn serve_with(app_dir: &Path, data: &Path, port: u16, settings: Settings, serving: Serving<'_>) -> anyhow::Result<()> {
-    let Serving { timer, api, dev_users, source_maps, prebuilt } = serving;
+    let Serving { timer, api, source_maps, prebuilt } = serving;
     let Settings { retention, mut sync, auth, allow_acl } = settings;
     // The data directory and each file in it are for this user only (review 11, item 2), from the first write on.
     secure_data_dir(data)?;
@@ -671,14 +666,7 @@ async fn serve_with(app_dir: &Path, data: &Path, port: u16, settings: Settings, 
         aggregate_interval: sync.aggregate_interval,
         ..Limits::default()
     };
-    // `main` starts `serve` only with `--insecure-dev-auth` until 1c Task 19, so a `hello` may still give `userId`
-    // (plan decision P8); a token works beside it.
-    let hub = Hub::with_config(HubConfig {
-        limits,
-        allowed_origins: sync.allowed_origins,
-        write_key_retention: retention.write_keys,
-        dev_auth: true,
-    });
+    let hub = Hub::with_config(HubConfig { limits, allowed_origins: sync.allowed_origins, write_key_retention: retention.write_keys });
     let (hooks, load_failure) = hooks::factory(bundle, HOOK_TIME_LIMIT);
     // Each `users` change, by any path, reaches the auth service (rulings R-c and R-f). The database opens before the
     // service, so the cell keeps the changes until `attach`.
@@ -725,18 +713,7 @@ async fn serve_with(app_dir: &Path, data: &Path, port: u16, settings: Settings, 
             return Err(anyhow::Error::new(error).context(format!("cannot check the tables of the database in {}", db_dir.display())));
         }
     }
-    if !dev_users.is_empty() {
-        let users = dev_users.to_vec();
-        let applied = database
-            .with_writer(move |conn| dev_users::apply(conn, &users))
-            .context("the dev users were not added")?
-            .context("cannot add the dev users")?;
-        // Counts only: an id or a role is a value of a row.
-        tracing::info!(given = dev_users.len(), added = applied.added, roles_changed = applied.changed, "dev users");
-        // These rows have no `_seq` (the writes bypass the write batch): `with_writer` raised the horizon itself.
-    }
-
-    // After the migrations and the dev users: the version covers the ledger as it is when clients connect.
+    // After the migrations: the version covers the ledger as it is when clients connect.
     let ledger =
         database.with_writer(read_ledger).context("the migration ledger was not read")?.context("cannot read the migration ledger")?;
     let version = schema_version::schema_version(&app.compiled, &ledger);

@@ -2,12 +2,10 @@
 //! on copies of the example app. Exit codes: 0 success, 1 failure, 2 a usage error (clap), 3 a change
 //! that needs a decision.
 mod common;
-mod dev_socket;
 
 use std::path::Path;
 
-use common::{EXAMPLE, example_copy, exit_output, ferrobase, start_app};
-use dev_socket::dev_connect;
+use common::{EXAMPLE, connect_as, example_copy, exit_output, ferrobase, start_app};
 use ferrobase_sync::test_support::test_id;
 use serde_json::{Value, json};
 
@@ -85,16 +83,16 @@ fn migration_files(app: &Path) -> Vec<String> {
 }
 
 /// A note of alice through the WebSocket, with the test id of `id`.
-async fn write_note(port: u16, id: &str, title: &str) {
-    let (mut alice, _) = dev_connect(port, &test_id("alice"), None).await;
+async fn write_note(port: u16, data: &Path, id: &str, title: &str) {
+    let (mut alice, _) = connect_as(port, data, "alice", None).await;
     let row = json!({"id": test_id(id), "title": title, "private": false, "owner": test_id("alice")});
     let ok = alice.write("w1", json!([{"op": "insert", "collection": "notes/notes", "row": row}])).await;
     assert_eq!(ok["ok"], true, "{ok}");
 }
 
 /// The rows of `notes/notes` that bob reads through the WebSocket.
-async fn read_notes(port: u16) -> Vec<Value> {
-    let (mut bob, _) = dev_connect(port, &test_id("bob"), None).await;
+async fn read_notes(port: u16, data: &Path) -> Vec<Value> {
+    let (mut bob, _) = connect_as(port, data, "bob", None).await;
     bob.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
     loop {
         let message = bob.next().await;
@@ -521,7 +519,7 @@ async fn status_reads_beside_a_running_server_and_down_is_refused_while_it_runs(
     let app = example_copy();
     let data = tempfile::tempdir().unwrap();
     let server = start_app(app.path(), data.path());
-    write_note(server.port(), "n1", "first").await;
+    write_note(server.port(), data.path(), "n1", "first").await;
     let status = migrate("status", app.path(), &["--data", text(data.path()), "--json"]);
     status.assert_code(0);
     let json = status.json();
@@ -539,7 +537,7 @@ async fn status_reads_beside_a_running_server_and_down_is_refused_while_it_runs(
     refused.assert_code(1);
     assert!(refused.stderr.contains(text(data.path())) && refused.stderr.contains("another ferrobase server"), "{}", refused.stderr);
     // The server still serves the note.
-    assert_eq!(read_notes(server.port()).await[0]["id"], test_id("n1"));
+    assert_eq!(read_notes(server.port(), data.path()).await[0]["id"], test_id("n1"));
 }
 
 /// The connection of `migrate down` has `recursive_triggers` on (spec section 6.2): a trigger that the test adds
@@ -615,7 +613,7 @@ async fn a_new_field_from_the_schema_to_a_running_server_and_back() {
     let app = example_copy();
     let data = tempfile::tempdir().unwrap();
     let server = start_app(app.path(), data.path());
-    write_note(server.port(), "n1", "first").await;
+    write_note(server.port(), data.path(), "n1", "first").await;
     drop(server);
 
     add_pinned(app.path());
@@ -630,7 +628,7 @@ async fn a_new_field_from_the_schema_to_a_running_server_and_back() {
     let fresh = tempfile::tempdir().unwrap();
     drop(start_app(app.path(), fresh.path()));
     let server = start_app(app.path(), data.path());
-    let notes = read_notes(server.port()).await;
+    let notes = read_notes(server.port(), data.path()).await;
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0]["id"], test_id("n1"));
     assert_eq!(notes[0]["pinned"], false);
@@ -693,7 +691,7 @@ async fn a_renamed_field_keeps_its_values_with_the_printed_rename_flag() {
     let app = example_copy();
     let data = tempfile::tempdir().unwrap();
     let server = start_app(app.path(), data.path());
-    write_note(server.port(), "n1", "keep me").await;
+    write_note(server.port(), data.path(), "n1", "keep me").await;
     drop(server);
 
     edit_schema(app.path(), "title: text({ required: true }),", "name: text({ required: true }),");
@@ -711,7 +709,7 @@ async fn a_renamed_field_keeps_its_values_with_the_printed_rename_flag() {
 
     generate(app.path(), &["--name", "rename_title", "--rename", "notes.title:notes.name"]).assert_code(0);
     let server = start_app(app.path(), data.path());
-    let notes = read_notes(server.port()).await;
+    let notes = read_notes(server.port(), data.path()).await;
     assert_eq!(notes[0]["name"], "keep me");
     assert!(notes[0].get("title").is_none(), "{}", notes[0]);
 }
@@ -727,7 +725,7 @@ async fn an_int_that_becomes_a_date_is_a_cast_and_a_value_outside_the_date_range
     generate(app.path(), &["--name", "add_n"]).assert_code(0);
     let data = tempfile::tempdir().unwrap();
     let server = start_app(app.path(), data.path());
-    let (mut alice, _) = dev_connect(server.port(), &test_id("alice"), None).await;
+    let (mut alice, _) = connect_as(server.port(), data.path(), "alice", None).await;
     for (id, n) in [("n1", 1_000_000_000_000_000_i64), ("n2", 9_000_000_000_000_000)] {
         let row = json!({"id": test_id(id), "title": id, "private": false, "owner": test_id("alice"), "n": n});
         let ok = alice.write(id, json!([{"op": "insert", "collection": "notes/notes", "row": row}])).await;
@@ -756,7 +754,7 @@ async fn an_int_that_becomes_a_date_is_a_cast_and_a_value_outside_the_date_range
     conn.execute("UPDATE notes_notes SET n = 0 WHERE id = ?1", [test_id("n2")]).unwrap();
     drop(conn);
     let server = start_app(app.path(), data.path());
-    let notes = read_notes(server.port()).await;
+    let notes = read_notes(server.port(), data.path()).await;
     let values: Vec<(&str, i64)> = notes.iter().map(|row| (row["id"].as_str().unwrap(), row["n"].as_i64().unwrap())).collect();
     assert_eq!(values, [(test_id("n1").as_str(), 1_000_000_000_000_000), (test_id("n2").as_str(), 0)]);
 }

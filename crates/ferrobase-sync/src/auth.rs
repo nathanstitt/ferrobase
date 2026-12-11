@@ -148,7 +148,7 @@ impl Sockets for NoSockets {
     fn refresh_sessions(&self, _sessions: &[String]) {}
 }
 
-/// The close code of a refused `hello` token (was `CLOSE_UNKNOWN_USER`; the hub uses it from Task 13).
+/// The close code of a refused `hello` token (1c spec section 9.3).
 pub const CLOSE_AUTH: u16 = 4002;
 /// The close code of an ended session, a disabled or a deleted user.
 pub const CLOSE_SESSION_ENDED: u16 = 4003;

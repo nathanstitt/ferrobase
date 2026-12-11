@@ -131,10 +131,8 @@ export type ClientMessage =
     | {
           t: 'hello'
           protocol: number
-          /** An access token or an API token (1c spec section 9.2). A `hello` has exactly one of `token` and `userId`. */
-          token?: string
-          /** The user id of the dev mode, which a server takes only with `--insecure-dev-auth` (until 1c Task 19). */
-          userId?: string
+          /** An access token or an API token (1c spec section 9.2). Required. */
+          token: string
           bundleId?: string | null
           schemaVersion?: string | null
           /** The `session` of the last `ready`: the server then says whether it is the same session. */
@@ -321,7 +319,6 @@ export type ServerMessage =
 export type ServerErrorCode =
     | 'invalid_message'
     | 'not_ready'
-    | 'unknown_user'
     | 'unknown_collection'
     | 'invalid_expression'
     | 'invalid_order'

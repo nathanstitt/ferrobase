@@ -68,8 +68,7 @@ interface StderrLog {
 function launch(dataDir: string, release: boolean, set: readonly string[]): Promise<{ child: ChildProcess; url: string; log: StderrLog }> {
     const settings = set.flatMap((pair) => ['--set', pair])
     const args = ['serve', '--app', exampleApp(), '--data', dataDir, '--port', '0', '--public-url', 'http://localhost', '--aggregate-interval-ms', '0', ...settings]
-    // The binary of the product takes a `hello` with a token too, but starts only with the dev flag until Task 19.
-    const child = spawn(release ? BINARY : TEST_BINARY, release ? [...args, '--insecure-dev-auth'] : args, { stdio: ['ignore', 'pipe', 'pipe'] })
+    const child = spawn(release ? BINARY : TEST_BINARY, args, { stdio: ['ignore', 'pipe', 'pipe'] })
     running.add(child)
     child.once('exit', () => running.delete(child))
     let written = ''

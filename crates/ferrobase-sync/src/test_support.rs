@@ -356,7 +356,7 @@ impl Timer for TestClock {
 }
 
 impl TestServer {
-    /// Adds users with the default role `member` to `users`, as `--dev-user <id>` does for the real server. Raw SQL on the writer: no commit goes out.
+    /// Adds users with the default role `member` to `users`. Raw SQL on the writer: no commit goes out.
     pub fn add_users(&self, ids: &[String]) {
         let ids = ids.to_vec();
         self.database
@@ -368,7 +368,7 @@ impl TestServer {
             .unwrap();
     }
 
-    /// Adds a user with a role to `users`, as `--dev-user <id>:<role>` does. Raw SQL on the writer: no commit goes out.
+    /// Adds a user with a role to `users`. Raw SQL on the writer: no commit goes out.
     pub fn add_user_with_role(&self, id: &str, role: &str) {
         let (id, role) = (id.to_string(), role.to_string());
         self.database.with_writer(move |conn| conn.execute("INSERT INTO users (id, role) VALUES (?1, ?2)", [id, role]).unwrap()).unwrap();
@@ -1077,15 +1077,14 @@ pub const PACKAGE: &str = "notes";
 /// keep the marker `$managerRoles` (no role equals it), so the test server has no manager roles.
 pub const CORE_SCHEMA: &str = r#"{"formatVersion":5,"collections":{"users":{"fields":{"name":{"type":"text","required":true,"default":""},"role":{"type":"text","required":true,"default":"member","read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"email":{"type":"text","required":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"username":{"type":"text","required":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"email_verified":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"disabled":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}},"superuser":{"type":"bool","required":true,"default":false,"read":{"_or":[{"id":{"_eq":{"_user":"id"}}},{"_user":{"role":{"_in":["$managerRoles"]}}}]}}},"indexes":[],"rules":{"read":{},"create":null,"update":null,"delete":null}}}}"#;
 
-/// The names of the users that the test server has in `users`, as `--dev-user` gives them to the real
-/// server. The id of each is [`test_id`] of its name.
+/// The names of the users that the test server has in `users`. The id of each is [`test_id`] of its name.
 pub const USERS: [&str; 2] = ["alice", "bob"];
 
 /// Serves a new database on a free port. `schema_json` is the compiled schema of the package `notes`;
 /// the server's schema is it merged with the core schema. The tables are made by the canonical DDL
 /// of `ferrobase-migrate`, and `users` holds [`USERS`].
 pub async fn start(schema_json: &str, hooks: HooksFactory) -> TestServer {
-    let hub = Hub::with_config(HubConfig { dev_auth: false, ..HubConfig::default() });
+    let hub = Hub::with_config(HubConfig::default());
     start_with_hub(schema_json, hooks, hub, TEST_SCHEMA_VERSION).await
 }
 
@@ -1288,7 +1287,7 @@ impl TestServer {
             }
             std::fs::copy(backup, data.join("data.sqlite")).unwrap();
         }
-        let hub = Hub::with_config(HubConfig { limits: reopen.limits.clone(), dev_auth: false, ..HubConfig::default() });
+        let hub = Hub::with_config(HubConfig { limits: reopen.limits.clone(), ..HubConfig::default() });
         let options = Options {
             on_commit: hub.on_commit(),
             tombstone_retention: reopen.tombstone_retention,

@@ -38,6 +38,166 @@ pub const CONTROL_SOCKET: &str = "control.sock";
 /// item 5).
 const BIND_DIR: &str = "control.sock.d";
 
+/// The pointer file in the data directory: it holds the path of a socket that the server bound outside the data
+/// directory, because the path in it is too long for the platform (the ruling after Task 18). The CLI reads it.
+pub const CONTROL_POINTER: &str = "control.sock.path";
+
+/// The longest socket path that the platform takes, in bytes: the size of `sun_path` less its NUL (104 on macOS and
+/// the BSDs, 108 on Linux).
+pub const MAX_SOCKET_PATH: usize = if cfg!(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)) {
+    103
+} else {
+    107
+};
+
+/// The base of the short directory of a long data path: `/tmp`, whose sticky bit keeps another user from removing or
+/// renaming the directory of this user.
+pub const SHORT_BASE: &str = "/tmp";
+
+/// The longest pointer file that the CLI reads.
+const MAX_POINTER: u64 = 4096;
+
+/// The socket of the data directory with the canonical path `canonical`, in the short directory `dir`: the name is
+/// the first 16 bytes of the SHA-256 of the path, in hex. One data directory has one server at a time (its lock), so
+/// the name is used by one server only.
+#[must_use]
+pub fn short_socket_path(dir: &Path, canonical: &Path) -> PathBuf {
+    use sha2::Digest as _;
+    use std::{fmt::Write as _, os::unix::ffi::OsStrExt as _};
+    let digest = sha2::Sha256::digest(canonical.as_os_str().as_bytes());
+    let mut name = String::with_capacity(37);
+    for byte in &digest[..16] {
+        let _ = write!(name, "{byte:02x}");
+    }
+    name.push_str(".sock");
+    dir.join(name)
+}
+
+/// The short private directory `<base>/ferrobase-<uid>` for the socket of a long data path. It is made with mode 0700
+/// when it does not exist. A symbolic link, a directory of another owner, and a directory with a group or other bit
+/// are refused: another user could then reach or replace the socket.
+///
+/// # Errors
+///
+/// `storage` when the directory cannot be made, or is refused.
+pub fn short_dir(base: &Path, uid: u32) -> AuthResult<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+    let dir = base.join(format!("ferrobase-{uid}"));
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(AuthError::storage(format!("cannot make {}: {error}", dir.display()))),
+    }
+    let meta = std::fs::symlink_metadata(&dir).map_err(|error| AuthError::storage(format!("cannot read {}: {error}", dir.display())))?;
+    let refused = |why: &str| AuthError::storage(format!("{} {why}: the control socket cannot be bound there", dir.display()));
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(refused("is not a directory (a symbolic link is refused)"));
+    }
+    if meta.uid() != uid {
+        return Err(refused(&format!("belongs to the user {}, not to {uid}", meta.uid())));
+    }
+    if meta.mode() & 0o077 != 0 {
+        return Err(refused("has a group or other bit; give it mode 0700"));
+    }
+    Ok(dir)
+}
+
+/// True when the platform can bind and connect `path`.
+fn fits(path: &Path) -> bool {
+    path.as_os_str().len() <= MAX_SOCKET_PATH
+}
+
+/// The socket path of the data directory `data` for the CLI: the path of the pointer file when there is one, else
+/// `<data>/control.sock`. A pointer file that is a link, or that names a socket in a directory that is not private
+/// (owned by this user or root, no group or other bit), is refused: the request can hold a password.
+///
+/// # Errors
+///
+/// `storage` when the pointer file cannot be read or is refused.
+pub fn socket_path(data: &Path) -> AuthResult<PathBuf> {
+    use std::{
+        io::Read as _,
+        os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
+    };
+    let pointer = data.join(CONTROL_POINTER);
+    let failed = |why: String| AuthError::storage(format!("the pointer file {}: {why}", pointer.display()));
+    let file = match std::fs::OpenOptions::new().read(true).custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits()).open(&pointer) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(data.join(CONTROL_SOCKET)),
+        Err(error) => return Err(failed(format!("cannot be read: {error} (a symbolic link is refused)"))),
+    };
+    let mut text = String::new();
+    file.take(MAX_POINTER).read_to_string(&mut text).map_err(|error| failed(format!("cannot be read: {error}")))?;
+    let path = PathBuf::from(text.trim_end_matches('\n'));
+    let dir = match path.parent() {
+        Some(dir) if path.is_absolute() && fits(&path) => dir,
+        _ => return Err(failed("does not name a short absolute path".into())),
+    };
+    let meta = std::fs::symlink_metadata(dir).map_err(|error| failed(format!("its directory cannot be read: {error}")))?;
+    let own = own_uid();
+    if meta.file_type().is_symlink() || !meta.is_dir() || !peer_allowed(meta.uid(), own) || meta.mode() & 0o077 != 0 {
+        return Err(failed(format!("its directory {} is not private to this user", dir.display())));
+    }
+    Ok(path)
+}
+
+/// Where the server binds the socket of `data`.
+enum Place {
+    /// In the data directory: bound in [`BIND_DIR`], then renamed to [`CONTROL_SOCKET`].
+    Data,
+    /// In the short private directory, with the pointer file in the data directory.
+    Short(PathBuf),
+}
+
+impl Place {
+    /// The place of `data`: the data directory when its bind path fits the platform, else the short directory.
+    fn of(data: &Path) -> AuthResult<Place> {
+        if fits(&data.join(BIND_DIR).join("socket")) {
+            return Ok(Place::Data);
+        }
+        let canonical = data.canonicalize().map_err(|error| AuthError::storage(format!("cannot read {}: {error}", data.display())))?;
+        let dir = short_dir(Path::new(SHORT_BASE), own_uid())?;
+        let path = short_socket_path(&dir, &canonical);
+        if !fits(&path) {
+            return Err(AuthError::storage(format!("the control socket path {} is too long", path.display())));
+        }
+        Ok(Place::Short(path))
+    }
+
+    /// The path of the bound socket.
+    fn path(&self, data: &Path) -> PathBuf {
+        match self {
+            Place::Data => data.join(CONTROL_SOCKET),
+            Place::Short(path) => path.clone(),
+        }
+    }
+}
+
+/// Writes the pointer file of `data` that names `socket`: a new file with mode 0600, then a rename over the name.
+fn write_pointer(data: &Path, socket: &Path) -> AuthResult<()> {
+    use std::{io::Write as _, os::unix::ffi::OsStrExt as _, os::unix::fs::OpenOptionsExt as _};
+    let (pointer, temporary) = (data.join(CONTROL_POINTER), data.join(format!("{CONTROL_POINTER}.new")));
+    let failed = |error: std::io::Error| AuthError::storage(format!("cannot write {}: {error}", pointer.display()));
+    remove_any(&temporary)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits())
+        .open(&temporary)
+        .map_err(failed)?;
+    file.write_all(socket.as_os_str().as_bytes()).map_err(failed)?;
+    file.sync_all().map_err(failed)?;
+    std::fs::rename(&temporary, &pointer).map_err(failed)
+}
+
 /// The longest request line, without its line feed (spec 26.2).
 pub const MAX_LINE: usize = 64 * 1024;
 
@@ -381,8 +541,7 @@ async fn refuse_busy(auth: &Auth, mut stream: UnixStream) {
 ///
 /// `storage` when the socket cannot be made.
 pub async fn serve(auth: Arc<Auth>, data: &Path, shutdown: impl Future<Output = ()>) -> AuthResult<()> {
-    let listener = bind(data)?;
-    let path = data.join(CONTROL_SOCKET);
+    let (listener, path) = bind(data)?;
     let own = own_uid();
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let demand = Arc::new(Demand::default());
@@ -465,6 +624,7 @@ pub async fn serve(auth: Arc<Auth>, data: &Path, shutdown: impl Future<Output = 
         });
     }
     remove(&path)?;
+    remove(&data.join(CONTROL_POINTER))?;
     tracing::info!("control socket closed");
     Ok(())
 }
@@ -511,23 +671,36 @@ fn remove_any(path: &Path) -> AuthResult<()> {
     }
 }
 
-/// The listener of `data`: the socket file of an earlier process goes; a new one is bound in a new directory of mode
-/// 0700 ([`BIND_DIR`]), gets the mode 0600 there, and takes the name [`CONTROL_SOCKET`]. No other user can reach the
+/// The listener of `data` and the path of its socket. The socket file, the bind directory and the pointer file of an
+/// earlier process go. When the path fits the platform, a new socket is bound in a new directory of mode 0700
+/// ([`BIND_DIR`]), gets the mode 0600 there, and takes the name [`CONTROL_SOCKET`]: no other user can reach the
 /// directory, so no link can take the place of the socket between the bind and the change of the mode (review 11,
-/// item 5).
-fn bind(data: &Path) -> AuthResult<UnixListener> {
+/// item 5). When it does not fit (the ruling after Task 18), the socket is bound in the short private directory
+/// ([`short_dir`]), which no other user can reach either, gets the mode 0600, and the pointer file names it.
+fn bind(data: &Path) -> AuthResult<(UnixListener, PathBuf)> {
     use std::os::unix::fs::DirBuilderExt as _;
-    let (path, dir): (PathBuf, PathBuf) = (data.join(CONTROL_SOCKET), data.join(BIND_DIR));
-    let temporary = dir.join("socket");
-    remove(&path)?;
+    let place = Place::of(data)?;
+    let (path, dir): (PathBuf, PathBuf) = (place.path(data), data.join(BIND_DIR));
+    remove(&data.join(CONTROL_SOCKET))?;
     remove_any(&dir)?;
+    remove(&data.join(CONTROL_POINTER))?;
     let failed = |what: &str, error: std::io::Error| AuthError::storage(format!("the control socket {}: {what}: {error}", path.display()));
+    let mode = std::fs::Permissions::from_mode(0o600);
+    if let Place::Short(socket) = &place {
+        remove(socket)?;
+        let listener = UnixListener::bind(socket).map_err(|error| failed("cannot bind", error))?;
+        std::fs::set_permissions(socket, mode).map_err(|error| failed("cannot set the mode", error))?;
+        write_pointer(data, socket)?;
+        tracing::info!(path = %socket.display(), "the data directory path is too long for a socket: the socket is in the short directory");
+        return Ok((listener, path));
+    }
+    let temporary = dir.join("socket");
     std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|error| failed("cannot make its directory", error))?;
     let listener = UnixListener::bind(&temporary).map_err(|error| failed("cannot bind", error))?;
-    std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600)).map_err(|error| failed("cannot set the mode", error))?;
+    std::fs::set_permissions(&temporary, mode).map_err(|error| failed("cannot set the mode", error))?;
     std::fs::rename(&temporary, &path).map_err(|error| failed("cannot rename", error))?;
     std::fs::remove_dir(&dir).map_err(|error| failed("cannot remove its directory", error))?;
-    Ok(listener)
+    Ok((listener, path))
 }
 
 /// Polls `future` one time: its output when it is ready at once.
@@ -657,17 +830,19 @@ pub enum Reach {
     Unreachable,
 }
 
-/// The order of spec 26.1: connect to `<data>/control.sock`; when there is no socket file or nothing listens, take the
-/// lock `<data>/lock`; when the lock is held, try the socket one more time (a server that is starting), else
-/// [`Reach::Unreachable`]. It makes the data directory when it does not exist.
+/// The order of spec 26.1: connect to `<data>/control.sock` (or to the socket that the pointer file names, for a long
+/// data path: [`socket_path`]); when there is no socket file or nothing listens, take the lock `<data>/lock`; when the
+/// lock is held, try the socket one more time (a server that is starting), else [`Reach::Unreachable`]. It makes the
+/// data directory when it does not exist.
 ///
 /// # Errors
 ///
-/// `storage` when the socket or the lock file fails in another way.
+/// `storage` when the socket, the pointer file or the lock file fails in another way.
 pub fn reach(data: &Path) -> AuthResult<Reach> {
     use std::os::unix::fs::FileTypeExt as _;
-    let socket = data.join(CONTROL_SOCKET);
     let connect = || {
+        // The pointer is read at each try: a server that is starting writes it after its bind.
+        let socket = socket_path(data)?;
         // A link is refused: the CLI must not send a request, which can hold a password, to another place. A file that
         // is not a socket is what a crash left: no server listens (review 11, item 4).
         match std::fs::symlink_metadata(&socket) {

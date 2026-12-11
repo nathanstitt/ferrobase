@@ -38,13 +38,9 @@ pub enum ClientMessage {
         /// serves: the client of the thin slice gets `unsupported_protocol`.
         #[serde(default)]
         protocol: u32,
-        /// The access token or the API token (1c spec section 9.2). A `hello` has exactly one of `token` and `userId`.
-        #[serde(default, deserialize_with = "present")]
-        token: Option<String>,
-        /// The user id of the dev mode: only a hub with `dev_auth` takes it, and trusts it (plan decision P8; it goes
-        /// in 1c Task 19).
-        #[serde(default, deserialize_with = "present")]
-        user_id: Option<UserId>,
+        /// The access token or the API token (1c spec section 9.2). Required: a `hello` with no token, a null token,
+        /// or the removed `userId` fails the strict parse (`invalid_message`).
+        token: String,
         /// The id of the client's bundle. The server only logs it.
         #[serde(default)]
         bundle_id: Option<String>,
@@ -838,12 +834,10 @@ mod tests {
     #[test]
     fn client_messages_parse_from_the_documented_json() {
         let alice = test_id("alice");
-        let hello: ClientMessage = serde_json::from_str(&format!(r#"{{"t":"hello","protocol":6,"userId":"{alice}"}}"#)).unwrap();
-        assert!(
-            matches!(hello, ClientMessage::Hello { protocol: 6, user_id: Some(user_id), token: None, .. } if user_id == alice.as_str())
-        );
+        let user_id = serde_json::from_str::<ClientMessage>(&format!(r#"{{"t":"hello","protocol":6,"userId":"{alice}"}}"#));
+        assert!(user_id.is_err(), "a hello with userId does not parse");
         let hello: ClientMessage = serde_json::from_str(r#"{"t":"hello","protocol":6,"token":"a.b.c"}"#).unwrap();
-        assert!(matches!(hello, ClientMessage::Hello { token: Some(token), user_id: None, .. } if token == "a.b.c"));
+        assert!(matches!(hello, ClientMessage::Hello { protocol: 6, token, .. } if token == "a.b.c"));
         let token: ClientMessage = serde_json::from_str(r#"{"t":"token","id":"t1"}"#).unwrap();
         assert!(matches!(token, ClientMessage::Token { id } if id == "t1"));
         let sub: ClientMessage = serde_json::from_str(r#"{"t":"sub","id":"s1","collection":"notes/notes","where":null}"#).unwrap();

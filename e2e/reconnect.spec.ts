@@ -315,7 +315,7 @@ test.describe('a sync problem after the first load', () => {
         const env = { HOME: process.env.HOME, PATH: emptyPath }
         createUsers(binary, join(work, 'data'), env, ['alice', 'bob'])
         // `serve` needs the dev flag until plan Task 19; the pages and Bob's socket sign in with tokens.
-        const args = ['serve', '--app', join(root, 'example'), '--data', join(work, 'data'), '--port', String(ownPort), '--public-url', `http://localhost:${ownPort}`, '--insecure-dev-auth']
+        const args = ['serve', '--app', join(root, 'example'), '--data', join(work, 'data'), '--port', String(ownPort), '--public-url', `http://localhost:${ownPort}`]
         server = spawn(binary, args, { env, stdio: ['ignore', 'pipe', 'pipe'] })
         let log = ''
         server.stderr!.on('data', (chunk) => (log += chunk))

@@ -10,7 +10,7 @@ import { secureStorage } from '../src/auth/native.ts'
 import { keysOf, sha256Hex } from '../src/auth/storage.ts'
 import { type Connection, connect, FerrobaseError } from '../src/index.ts'
 import { type AuthServer, memoryStorage, PASSWORD, recordingFetch, startAuthServer } from './auth-server.ts'
-import { FakeSocket } from './fake-socket.ts'
+import { FakeSocket, fakeSockets } from './fake-socket.ts'
 import { untilEvent } from './helpers.ts'
 
 // A fake `react-native-keychain`: one item for each service, and a list of the calls. The real module needs the native
@@ -357,6 +357,19 @@ describe('the tests and the dev mode (plan Task 17)', () => {
         const name = 'connect'
         const sample = `${name}({ url, userId: 'a' }); ${name}({ url, userId }); re${name}({ userId: 'b' })`
         expect(connectCalls(sample).filter((call) => /\buserId\s*:|[{,]\s*userId\s*[,}]/.test(call))).toHaveLength(2)
+    })
+
+    it('connect has no userId option (plan Task 19): tsc refuses it, and a call with no auth throws', () => {
+        // Another name for `connect`, so that the check above finds no call with `userId` in this file.
+        const open = connect
+        // @ts-expect-error `userId` (the removed dev mode) is not an option of `connect`, and `auth` is required.
+        const call = () => open({ url: 'ws://127.0.0.1:1/ws', userId: 'a' })
+        expect(call).toThrow(FerrobaseError)
+        // The positive control: the same call with a token source opens a connection.
+        const fake = fakeSockets()
+        const made = open({ url: 'ws://127.0.0.1:1/ws', auth: () => 'token', webSocketFactory: fake.factory })
+        expect(fake.sockets).toHaveLength(1)
+        made.close()
     })
 })
 

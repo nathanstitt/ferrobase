@@ -1321,7 +1321,7 @@
         {
             "kind": "compiled",
             "function": [
-                63,
+                86,
                 1
             ],
             "name": "useQueuePage",
@@ -1330,7 +1330,7 @@
         {
             "kind": "compiled",
             "function": [
-                172,
+                201,
                 16
             ],
             "name": "QueueScreen",
@@ -1411,27 +1411,36 @@
         {
             "kind": "compiled",
             "function": [
-                3,
+                18,
+                1
+            ],
+            "name": "useShownUser",
+            "memoSlots": 0
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                22,
                 16
             ],
             "name": "Layout",
-            "memoSlots": 1
+            "memoSlots": 7
         }
     ],
     "example/app/index.tsx": [
         {
             "kind": "compiled",
             "function": [
-                17,
+                18,
                 1
             ],
             "name": "useQueue",
-            "memoSlots": 11
+            "memoSlots": 16
         },
         {
             "kind": "compiled",
             "function": [
-                64,
+                59,
                 1
             ],
             "name": "RefusedRow",
@@ -1440,52 +1449,43 @@
         {
             "kind": "compiled",
             "function": [
-                84,
-                1
-            ],
-            "name": "SignedOut",
-            "memoSlots": 1
-        },
-        {
-            "kind": "compiled",
-            "function": [
-                90,
+                76,
                 1
             ],
             "name": "useCurrentUser",
-            "memoSlots": 2
-        },
-        {
-            "kind": "compiled",
-            "function": [
-                101,
-                1
-            ],
-            "name": "useAuthor",
-            "memoSlots": 12
-        },
-        {
-            "kind": "compiled",
-            "function": [
-                122,
-                1
-            ],
-            "name": "useNotes",
-            "memoSlots": 22
-        },
-        {
-            "kind": "compiled",
-            "function": [
-                204,
-                1
-            ],
-            "name": "useSearch",
             "memoSlots": 5
         },
         {
             "kind": "compiled",
             "function": [
-                234,
+                88,
+                1
+            ],
+            "name": "useAuthor",
+            "memoSlots": 19
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                110,
+                1
+            ],
+            "name": "useNotes",
+            "memoSlots": 35
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                193,
+                1
+            ],
+            "name": "useSearch",
+            "memoSlots": 9
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                224,
                 1
             ],
             "name": "SearchRefusal",
@@ -1494,7 +1494,7 @@
         {
             "kind": "compiled",
             "function": [
-                247,
+                237,
                 1
             ],
             "name": "SearchResults",
@@ -1503,16 +1503,16 @@
         {
             "kind": "compiled",
             "function": [
-                257,
+                247,
                 1
             ],
             "name": "useFirstFive",
-            "memoSlots": 0
+            "memoSlots": 2
         },
         {
             "kind": "compiled",
             "function": [
-                271,
+                262,
                 1
             ],
             "name": "FirstFive",
@@ -1521,7 +1521,7 @@
         {
             "kind": "compiled",
             "function": [
-                296,
+                287,
                 1
             ],
             "name": "NoteRow",
@@ -1530,7 +1530,7 @@
         {
             "kind": "compiled",
             "function": [
-                322,
+                314,
                 1
             ],
             "name": "AuthorName",
@@ -1539,7 +1539,7 @@
         {
             "kind": "compiled",
             "function": [
-                335,
+                327,
                 1
             ],
             "name": "ToggleButton",
@@ -1548,7 +1548,7 @@
         {
             "kind": "compiled",
             "function": [
-                351,
+                343,
                 1
             ],
             "name": "RenameButton",
@@ -1557,7 +1557,7 @@
         {
             "kind": "compiled",
             "function": [
-                366,
+                358,
                 1
             ],
             "name": "DeleteButton",
@@ -1566,7 +1566,7 @@
         {
             "kind": "compiled",
             "function": [
-                385,
+                377,
                 1
             ],
             "name": "AuthorForm",
@@ -1575,7 +1575,7 @@
         {
             "kind": "compiled",
             "function": [
-                403,
+                395,
                 1
             ],
             "name": "DeleteNameButton",
@@ -1584,7 +1584,7 @@
         {
             "kind": "compiled",
             "function": [
-                417,
+                409,
                 1
             ],
             "name": "ErrorLine",
@@ -1593,25 +1593,25 @@
         {
             "kind": "compiled",
             "function": [
-                429,
+                421,
                 1
             ],
             "name": "useSyncProblem",
-            "memoSlots": 0
+            "memoSlots": 4
         },
         {
             "kind": "compiled",
             "function": [
-                442,
+                435,
                 1
             ],
             "name": "useSearchProblem",
-            "memoSlots": 0
+            "memoSlots": 4
         },
         {
             "kind": "compiled",
             "function": [
-                457,
+                451,
                 1
             ],
             "name": "SyncProblem",
@@ -1620,7 +1620,7 @@
         {
             "kind": "compiled",
             "function": [
-                472,
+                466,
                 1
             ],
             "name": "NotesCount",
@@ -1629,25 +1629,25 @@
         {
             "kind": "compiled",
             "function": [
-                479,
+                473,
                 1
             ],
             "name": "usePublicCount",
-            "memoSlots": 3
+            "memoSlots": 5
         },
         {
             "kind": "compiled",
             "function": [
-                487,
+                482,
                 1
             ],
             "name": "useCountProblem",
-            "memoSlots": 0
+            "memoSlots": 4
         },
         {
             "kind": "compiled",
             "function": [
-                511,
+                507,
                 1
             ],
             "name": "PublicCount",
@@ -1656,11 +1656,11 @@
         {
             "kind": "compiled",
             "function": [
-                516,
+                512,
                 16
             ],
             "name": "NotesScreen",
-            "memoSlots": 104
+            "memoSlots": 101
         }
     ],
     "example/app/memo.tsx": [
@@ -1739,11 +1739,53 @@
             "memoSlots": 1
         }
     ],
-    "example/lib/db.ts": [],
+    "example/app/sign-in.tsx": [
+        {
+            "kind": "compiled",
+            "function": [
+                12,
+                1
+            ],
+            "name": "useSignIn",
+            "memoSlots": 8
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                28,
+                1
+            ],
+            "name": "Problem",
+            "memoSlots": 2
+        },
+        {
+            "kind": "compiled",
+            "function": [
+                38,
+                16
+            ],
+            "name": "SignIn",
+            "memoSlots": 18
+        }
+    ],
+    "example/lib/auth.ts": [],
+    "example/lib/db.ts": [
+        {
+            "kind": "compiled",
+            "function": [
+                90,
+                8
+            ],
+            "name": "useDb",
+            "memoSlots": 0
+        }
+    ],
     "example/lib/latest-load.ts": [],
     "example/lib/queue-storage.native.ts": [],
     "example/lib/queue-storage.web.ts": [],
     "example/lib/render-log.ts": [],
     "example/lib/settle.ts": [],
+    "example/lib/token-storage.native.ts": [],
+    "example/lib/token-storage.web.ts": [],
     "example/lib/users.ts": []
 }

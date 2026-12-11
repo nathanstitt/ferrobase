@@ -124,7 +124,7 @@ function sameRow(a: AggregateRowValue, b: AggregateRowValue): boolean {
 }
 
 // The codes of a connection that is closed by the app (`offline`) or stopped for good: the connection reports these.
-const CLOSED_CODES: ReadonlySet<string> = new Set(['offline', 'closed', 'unsupported_protocol', 'unknown_user'])
+const CLOSED_CODES: ReadonlySet<string> = new Set(['offline', 'closed', 'unsupported_protocol'])
 
 /**
  * The options of a read-only TanStack DB collection with one row for each group of a live aggregate:

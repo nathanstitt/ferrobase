@@ -1,9 +1,9 @@
-//! The quick start of README.md must work: its `serve` command line runs, with this test's port and
-//! data directory, its `--dev-user` ids are the fixed users of the example, and a `hello` as the first
-//! of them gets `ready`. Each JSON condition of the part "Filters and rules as JSON" must be read by the
-//! server, so the README cannot show a form that the server refuses.
+//! The quick start of README.md must work: its `create-user` lines make the fixed users of the example, its `serve`
+//! command line runs, with this test's port and data directory, the first user signs in with the password of its line,
+//! and a `hello` with that access token gets `ready`. Each JSON condition of the part "Filters and rules as JSON" must
+//! be read by the server, so the README cannot show a form that the server refuses. No file names the removed dev mode.
 use std::{
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Write as _},
     path::Path,
     process::{Child, Command, Stdio},
 };
@@ -27,14 +27,50 @@ impl Drop for Running {
     }
 }
 
-/// The arguments after `serve` on the `serve` line of the marked code block of README.md.
-fn quick_start_serve_args() -> Vec<String> {
+/// The lines of the marked code block of README.md.
+fn quick_start_lines() -> Vec<String> {
     let readme = std::fs::read_to_string(Path::new(ROOT).join("README.md")).unwrap();
     let (_, after) = readme.split_once(MARKER).unwrap_or_else(|| panic!("README.md has no {MARKER}"));
     let block = after.trim_start().strip_prefix("```bash\n").expect("a ```bash block follows the marker");
     let (block, _) = block.split_once("```").expect("the block ends");
-    let line = block.lines().find(|l| l.split_whitespace().any(|w| w == "serve")).expect("the block has a serve line");
-    line.split_whitespace().skip_while(|w| *w != "serve").skip(1).map(str::to_string).collect()
+    block.lines().map(str::to_string).collect()
+}
+
+/// The arguments after `command` on `line`.
+fn args_after(line: &str, command: &str) -> Vec<String> {
+    line.split_whitespace().skip_while(|w| *w != command).skip(1).map(str::to_string).collect()
+}
+
+/// The arguments after `serve` on the `serve` line of the marked code block of README.md.
+fn quick_start_serve_args() -> Vec<String> {
+    let lines = quick_start_lines();
+    let line = lines.iter().find(|l| l.split_whitespace().any(|w| w == "serve")).expect("the block has a serve line");
+    args_after(line, "serve")
+}
+
+/// One `create-user` line of the quick start: the password that `printf` gives on stdin, and the arguments after
+/// `create-user`.
+struct CreateUser {
+    password: String,
+    args: Vec<String>,
+}
+
+/// The `create-user` lines of the marked code block of README.md, in order.
+fn quick_start_create_users() -> Vec<CreateUser> {
+    quick_start_lines()
+        .iter()
+        .filter(|line| line.split_whitespace().any(|w| w == "create-user"))
+        .map(|line| {
+            let (_, after) = line.split_once("printf '%s\\n' '").unwrap_or_else(|| panic!("no printf of the password: {line}"));
+            let (password, _) = after.split_once("' |").unwrap_or_else(|| panic!("no pipe after the password: {line}"));
+            CreateUser { password: password.to_string(), args: args_after(line, "create-user") }
+        })
+        .collect()
+}
+
+/// The value after `flag` in `args`.
+fn value_of(args: &[String], flag: &str) -> String {
+    args.windows(2).find(|pair| pair[0] == flag).map_or_else(|| panic!("no {flag} in {args:?}"), |pair| pair[1].clone())
 }
 
 /// The arguments with `--data` and `--port` set to the test's own values.
@@ -65,10 +101,28 @@ fn example_user_ids() -> Vec<String> {
 }
 
 #[tokio::test]
-async fn the_quick_start_serve_line_of_the_readme_lets_its_first_dev_user_connect() {
+async fn the_quick_start_of_the_readme_signs_in_its_first_user() {
+    let data = tempfile::tempdir().unwrap();
+    let users = quick_start_create_users();
+    let ids: Vec<String> = users.iter().map(|user| value_of(&user.args, "--id")).collect();
+    assert_eq!(ids, example_user_ids(), "the quick start creates the fixed users of the example");
+    for user in &users {
+        let args = with_test_data_and_port(&user.args, data.path());
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ferrobase"))
+            .args(["auth", "create-user"])
+            .args(&args)
+            .current_dir(ROOT)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(format!("{}\n", user.password).as_bytes()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    }
     let args = quick_start_serve_args();
     assert!(args.iter().any(|a| a == "--data") && args.iter().any(|a| a == "--port"), "{args:?}");
-    let data = tempfile::tempdir().unwrap();
     let args = with_test_data_and_port(&args, data.path());
     let mut server = Running(
         Command::new(env!("CARGO_BIN_EXE_ferrobase")).arg("serve").args(&args).current_dir(ROOT).stdout(Stdio::piped()).spawn().unwrap(),
@@ -76,15 +130,62 @@ async fn the_quick_start_serve_line_of_the_readme_lets_its_first_dev_user_connec
     let mut line = String::new();
     BufReader::new(server.0.stdout.take().unwrap()).read_line(&mut line).unwrap();
     let ready: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line for {args:?}: {line:?}"));
-    let port: u16 = ready["url"].as_str().unwrap().rsplit(':').next().unwrap().parse().unwrap();
-    // The users of the `--dev-user` arguments of the quick start, without their roles.
-    let users: Vec<String> =
-        args.windows(2).filter(|pair| pair[0] == "--dev-user").map(|pair| pair[1].split(':').next().unwrap().to_string()).collect();
-    assert_eq!(users, example_user_ids(), "the quick start creates the fixed users of the example");
-    let mut client = Client::connect_raw(port).await;
-    client.send(json!({"t": "hello", "protocol": 6, "userId": users[0]})).await;
-    let answer = client.next().await;
-    assert_eq!(answer["t"], "ready", "{answer}");
+    let url = ready["url"].as_str().unwrap();
+    let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
+    let sign_in = json!({"name": value_of(&users[0].args, "--email"), "password": users[0].password});
+    let answer = ureq::post(&format!("{url}/api/auth/sign-in")).set("Content-Type", "application/json").send_string(&sign_in.to_string());
+    let body: serde_json::Value = serde_json::from_str(&answer.unwrap().into_string().unwrap()).unwrap();
+    let token = body["accessToken"].as_str().unwrap_or_else(|| panic!("no access token: {body}"));
+    let (_client, ready) = Client::connect_with_token(port, token).await;
+    assert_eq!(ready["user"]["id"], ids[0].as_str(), "{ready}");
+}
+
+/// The texts of the removed dev mode, put together so that this file holds none of them.
+fn dev_mode_texts() -> [String; 3] {
+    [["insecure", "-dev-auth"].concat(), ["dev", "-user"].concat(), ["unknown", "_user"].concat()]
+}
+
+/// The files below `dir`, without `node_modules`, the build output and the hidden directories.
+fn source_files(dir: &Path) -> Vec<std::path::PathBuf> {
+    let skipped = ["node_modules", "target", "dist", "test-results", "playwright-report"];
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap_or_else(|error| panic!("{}: {error}", dir.display())) {
+        let entry = entry.unwrap();
+        let name = entry.file_name().to_string_lossy().to_string();
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            if !name.starts_with('.') && !skipped.contains(&name.as_str()) {
+                files.extend(source_files(&entry.path()));
+            }
+        } else if kind.is_file() {
+            files.push(entry.path());
+        }
+    }
+    files
+}
+
+/// Spec 4, 9.3 and 25 (plan Task 19): no file of the crates, the client, the browser tests, the example and the README
+/// names a flag of the removed dev mode or its error code ([`dev_mode_texts`]). The positive control: the list of files
+/// is not empty, and the check finds each text in a sample.
+#[test]
+fn no_file_names_the_dev_mode() {
+    let root = Path::new(ROOT);
+    let mut files: Vec<_> =
+        ["crates", "client/src", "client/tests", "e2e", "example"].iter().flat_map(|dir| source_files(&root.join(dir))).collect();
+    files.push(root.join("README.md"));
+    assert!(files.len() > 100, "the test read few files: {}", files.len());
+    let texts = dev_mode_texts();
+    let names = |text: &str| texts.iter().filter(|needle| text.contains(needle.as_str())).cloned().collect::<Vec<_>>();
+    assert_eq!(names(&texts.join(" ")).len(), 3, "the check finds each text");
+    let found: Vec<String> = files
+        .iter()
+        .filter_map(|path| {
+            let text = String::from_utf8(std::fs::read(path).ok()?).ok()?;
+            let named = names(&text);
+            (!named.is_empty()).then(|| format!("{}: {named:?}", path.strip_prefix(root).unwrap_or(path).display()))
+        })
+        .collect();
+    assert_eq!(found, Vec::<String>::new(), "files that name the dev mode");
 }
 
 /// The heading of the README part with the JSON conditions.

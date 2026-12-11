@@ -5,7 +5,8 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'reac
 import { Pressable, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
 import { latestOnly } from '../lib/latest-load';
 import { createSettle, type Settleable } from '../lib/settle';
-import { authorsCollection, connection, type Note, notesCollection, notesSearchCollection, publicCountCollection, userId, usersCollection, writeQueue } from '../lib/db';
+import { auth } from '../lib/auth';
+import { type Note, useDb } from '../lib/db';
 
 /** The message of a failure, for the page. */
 function messageOf(cause: unknown): string {
@@ -16,7 +17,10 @@ function messageOf(cause: unknown): string {
 // which stay in the list until the user dismisses each one. With the queue, a refusal of the server never comes through
 // the transaction of a write (it settles when the write is stored): it comes through `onRefused` and `refused()`.
 function useQueue() {
-  const $ = _c(11);
+  const $ = _c(16);
+  const {
+    writeQueue
+  } = useDb();
   const status = useSyncExternalStore(writeQueue.subscribe, writeQueue.status);
   let t0;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
@@ -27,75 +31,75 @@ function useQueue() {
   }
   const [refused, setRefused] = useState(t0);
   const [problem, setProblem] = useState("");
-  const [signedOut, setSignedOut] = useState(false);
   let t1;
   if ($[1] === Symbol.for("react.memo_cache_sentinel")) {
-    const run = latestOnly(list => {
+    t1 = latestOnly(list => {
       setRefused(list);
       setProblem("");
     }, cause => setProblem(messageOf(cause)));
-    t1 = () => run(_temp);
     $[1] = t1;
   } else {
     t1 = $[1];
   }
-  const loadRefused = t1;
+  const run = t1;
   let t2;
+  if ($[2] !== writeQueue) {
+    t2 = () => run(() => writeQueue.refused());
+    $[2] = writeQueue;
+    $[3] = t2;
+  } else {
+    t2 = $[3];
+  }
+  const loadRefused = t2;
   let t3;
-  if ($[2] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = () => {
+  let t4;
+  if ($[4] !== loadRefused || $[5] !== writeQueue) {
+    t3 = () => {
       loadRefused();
       return writeQueue.onRefused(() => void loadRefused());
     };
-    t3 = [loadRefused];
-    $[2] = t2;
-    $[3] = t3;
+    t4 = [writeQueue, loadRefused];
+    $[4] = loadRefused;
+    $[5] = writeQueue;
+    $[6] = t3;
+    $[7] = t4;
   } else {
-    t2 = $[2];
-    t3 = $[3];
+    t3 = $[6];
+    t4 = $[7];
   }
-  useEffect(t2, t3);
-  let t4;
-  if ($[4] === Symbol.for("react.memo_cache_sentinel")) {
-    t4 = key => writeQueue.dismiss(key).then(() => loadRefused(), cause_0 => setProblem(messageOf(cause_0)));
-    $[4] = t4;
-  } else {
-    t4 = $[4];
-  }
-  const dismiss = t4;
+  useEffect(t3, t4);
   let t5;
-  if ($[5] === Symbol.for("react.memo_cache_sentinel")) {
-    t5 = () => connection.signOut().then(() => {
-      setSignedOut(true);
-      setProblem("");
-    }, cause_1 => setProblem(messageOf(cause_1)));
-    $[5] = t5;
+  if ($[8] !== loadRefused || $[9] !== writeQueue) {
+    t5 = key => writeQueue.dismiss(key).then(() => loadRefused(), cause_0 => setProblem(messageOf(cause_0)));
+    $[8] = loadRefused;
+    $[9] = writeQueue;
+    $[10] = t5;
   } else {
-    t5 = $[5];
+    t5 = $[10];
   }
-  const signOut = t5;
+  const dismiss = t5;
+  const signOut = _temp;
   let t6;
-  if ($[6] !== problem || $[7] !== refused || $[8] !== signedOut || $[9] !== status) {
+  if ($[11] !== dismiss || $[12] !== problem || $[13] !== refused || $[14] !== status) {
     t6 = {
       status,
       refused,
       problem,
-      signedOut,
       dismiss,
       signOut
     };
-    $[6] = problem;
-    $[7] = refused;
-    $[8] = signedOut;
-    $[9] = status;
-    $[10] = t6;
+    $[11] = dismiss;
+    $[12] = problem;
+    $[13] = refused;
+    $[14] = status;
+    $[15] = t6;
   } else {
-    t6 = $[10];
+    t6 = $[15];
   }
   return t6;
 }
 function _temp() {
-  return writeQueue.refused();
+  return void auth.signOut();
 }
 interface RefusedRowProps {
   write: RefusedWrite;
@@ -169,59 +173,48 @@ function RefusedRow(t0) {
   }
   return t10;
 }
-interface SignedOutProps {
-  isVisible: boolean;
-}
-function SignedOut(t0) {
-  const $ = _c(1);
+
+// The user's own `users` row holds the role. Until it has loaded, the user is not an admin, so no extra delete buttons show.
+function useCurrentUser() {
+  const $ = _c(5);
   const {
-    isVisible
-  } = t0;
-  if (!isVisible) {
-    return null;
-  }
-  let t1;
-  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t1 = <Text testID="signed-out">signed out</Text>;
-    $[0] = t1;
+    usersCollection,
+    userId
+  } = useDb();
+  let t0;
+  if ($[0] !== userId || $[1] !== usersCollection) {
+    t0 = query => query.from({
+      user: usersCollection
+    }).where(t1 => {
+      const {
+        user
+      } = t1;
+      return eq(user.id, userId);
+    });
+    $[0] = userId;
+    $[1] = usersCollection;
+    $[2] = t0;
   } else {
-    t1 = $[0];
+    t0 = $[2];
+  }
+  const {
+    data: users
+  } = useLiveQuery(t0);
+  const isAdmin = users[0]?.role === "admin";
+  let t1;
+  if ($[3] !== isAdmin) {
+    t1 = {
+      isAdmin
+    };
+    $[3] = isAdmin;
+    $[4] = t1;
+  } else {
+    t1 = $[4];
   }
   return t1;
 }
 
-// The user's own `users` row holds the role. Until it has loaded, the user is not an admin, so no extra delete buttons show.
-function useCurrentUser() {
-  const $ = _c(2);
-  const {
-    data: users
-  } = useLiveQuery(_temp3);
-  const isAdmin = users[0]?.role === "admin";
-  let t0;
-  if ($[0] !== isAdmin) {
-    t0 = {
-      isAdmin
-    };
-    $[0] = isAdmin;
-    $[1] = t0;
-  } else {
-    t0 = $[1];
-  }
-  return t0;
-}
-
 /** A note of the list, with the name of its author (undefined when the note has no author, or its author has no row). */
-function _temp3(query) {
-  return query.from({
-    user: usersCollection
-  }).where(_temp2);
-}
-function _temp2(t0) {
-  const {
-    user
-  } = t0;
-  return eq(user.id, userId);
-}
 type ListedNote = Note & {
   authorName: string | undefined;
 };
@@ -229,16 +222,36 @@ type ListedNote = Note & {
 // The user's own author row (its id is the user id). The name form shows only after this query has loaded, so that a
 // save never inserts a second row for a user who has one.
 function useAuthor(settle) {
-  const $ = _c(12);
+  const $ = _c(19);
+  const {
+    authorsCollection,
+    userId
+  } = useDb();
+  let t0;
+  if ($[0] !== authorsCollection || $[1] !== userId) {
+    t0 = query => query.from({
+      author: authorsCollection
+    }).where(t1 => {
+      const {
+        author
+      } = t1;
+      return eq(author.id, userId);
+    });
+    $[0] = authorsCollection;
+    $[1] = userId;
+    $[2] = t0;
+  } else {
+    t0 = $[2];
+  }
   const {
     data: authors,
     isReady
-  } = useLiveQuery(_temp5);
+  } = useLiveQuery(t0);
   const hasAuthor = authors.length > 0;
   const [name, setName] = useState("");
-  let t0;
-  if ($[0] !== hasAuthor || $[1] !== name || $[2] !== settle) {
-    t0 = () => {
+  let t1;
+  if ($[3] !== authorsCollection || $[4] !== hasAuthor || $[5] !== name || $[6] !== settle || $[7] !== userId) {
+    t1 = () => {
       if (hasAuthor) {
         return settle(authorsCollection.update(userId, draft => {
           draft.name = name;
@@ -250,26 +263,30 @@ function useAuthor(settle) {
         user: userId
       }));
     };
-    $[0] = hasAuthor;
-    $[1] = name;
-    $[2] = settle;
-    $[3] = t0;
+    $[3] = authorsCollection;
+    $[4] = hasAuthor;
+    $[5] = name;
+    $[6] = settle;
+    $[7] = userId;
+    $[8] = t1;
   } else {
-    t0 = $[3];
+    t1 = $[8];
   }
-  const saveName = t0;
-  let t1;
-  if ($[4] !== settle) {
-    t1 = () => settle(authorsCollection.delete(userId));
-    $[4] = settle;
-    $[5] = t1;
-  } else {
-    t1 = $[5];
-  }
-  const deleteName = t1;
+  const saveName = t1;
   let t2;
-  if ($[6] !== deleteName || $[7] !== hasAuthor || $[8] !== isReady || $[9] !== name || $[10] !== saveName) {
-    t2 = {
+  if ($[9] !== authorsCollection || $[10] !== settle || $[11] !== userId) {
+    t2 = () => settle(authorsCollection.delete(userId));
+    $[9] = authorsCollection;
+    $[10] = settle;
+    $[11] = userId;
+    $[12] = t2;
+  } else {
+    t2 = $[12];
+  }
+  const deleteName = t2;
+  let t3;
+  if ($[13] !== deleteName || $[14] !== hasAuthor || $[15] !== isReady || $[16] !== name || $[17] !== saveName) {
+    t3 = {
       isReady,
       hasAuthor,
       name,
@@ -277,30 +294,24 @@ function useAuthor(settle) {
       saveName,
       deleteName
     };
-    $[6] = deleteName;
-    $[7] = hasAuthor;
-    $[8] = isReady;
-    $[9] = name;
-    $[10] = saveName;
-    $[11] = t2;
+    $[13] = deleteName;
+    $[14] = hasAuthor;
+    $[15] = isReady;
+    $[16] = name;
+    $[17] = saveName;
+    $[18] = t3;
   } else {
-    t2 = $[11];
+    t3 = $[18];
   }
-  return t2;
-}
-function _temp5(query) {
-  return query.from({
-    author: authorsCollection
-  }).where(_temp4);
-}
-function _temp4(t0) {
-  const {
-    author
-  } = t0;
-  return eq(author.id, userId);
+  return t3;
 }
 function useNotes() {
-  const $ = _c(22);
+  const $ = _c(35);
+  const {
+    notesCollection,
+    authorsCollection,
+    userId
+  } = useDb();
   const {
     isAdmin
   } = useCurrentUser();
@@ -316,15 +327,28 @@ function useNotes() {
   }
   const settle = t0;
   const author = useAuthor(settle);
+  let t1;
+  if ($[1] !== authorsCollection || $[2] !== notesCollection) {
+    t1 = query => query.from({
+      note: notesCollection.fetchRelations("author")
+    }).join({
+      author: authorsCollection
+    }, _temp2, "left").orderBy(_temp3).select(_temp4);
+    $[1] = authorsCollection;
+    $[2] = notesCollection;
+    $[3] = t1;
+  } else {
+    t1 = $[3];
+  }
   const {
     data: notes,
     isReady
-  } = useLiveQuery(_temp9);
+  } = useLiveQuery(t1);
   const [title, setTitle] = useState("");
   const [isPrivate, setIsPrivate] = useState(false);
-  let t1;
-  if ($[1] !== author || $[2] !== isPrivate || $[3] !== title) {
-    t1 = async () => {
+  let t2;
+  if ($[4] !== author || $[5] !== isPrivate || $[6] !== notesCollection || $[7] !== title || $[8] !== userId) {
+    t2 = async () => {
       const noteAuthor = author.hasAuthor ? userId : null;
       const transaction = notesCollection.insert({
         id: newId(),
@@ -337,60 +361,67 @@ function useNotes() {
       setIsPrivate(false);
       await settle(transaction);
     };
-    $[1] = author;
-    $[2] = isPrivate;
-    $[3] = title;
-    $[4] = t1;
+    $[4] = author;
+    $[5] = isPrivate;
+    $[6] = notesCollection;
+    $[7] = title;
+    $[8] = userId;
+    $[9] = t2;
   } else {
-    t1 = $[4];
+    t2 = $[9];
   }
-  const addNote = t1;
-  let t2;
-  if ($[5] === Symbol.for("react.memo_cache_sentinel")) {
-    t2 = id => settle(notesCollection.delete(id));
-    $[5] = t2;
-  } else {
-    t2 = $[5];
-  }
-  const deleteNote = t2;
+  const addNote = t2;
   let t3;
-  if ($[6] === Symbol.for("react.memo_cache_sentinel")) {
-    t3 = note_2 => settle(notesCollection.update(note_2.id, draft => {
+  if ($[10] !== notesCollection) {
+    t3 = id => settle(notesCollection.delete(id));
+    $[10] = notesCollection;
+    $[11] = t3;
+  } else {
+    t3 = $[11];
+  }
+  const deleteNote = t3;
+  let t4;
+  if ($[12] !== notesCollection) {
+    t4 = note_2 => settle(notesCollection.update(note_2.id, draft => {
       draft.private = !note_2.private;
     }));
-    $[6] = t3;
+    $[12] = notesCollection;
+    $[13] = t4;
   } else {
-    t3 = $[6];
+    t4 = $[13];
   }
-  const togglePrivate = t3;
-  let t4;
-  if ($[7] === Symbol.for("react.memo_cache_sentinel")) {
-    t4 = note_3 => settle(notesCollection.update(note_3.id, draft_0 => {
+  const togglePrivate = t4;
+  let t5;
+  if ($[14] !== notesCollection || $[15] !== userId) {
+    t5 = note_3 => settle(notesCollection.update(note_3.id, draft_0 => {
       draft_0.author = note_3.author === userId ? null : userId;
     }));
-    $[7] = t4;
+    $[14] = notesCollection;
+    $[15] = userId;
+    $[16] = t5;
   } else {
-    t4 = $[7];
+    t5 = $[16];
   }
-  const toggleSigned = t4;
-  let t5;
-  if ($[8] !== title) {
-    t5 = async note_4 => {
+  const toggleSigned = t5;
+  let t6;
+  if ($[17] !== notesCollection || $[18] !== title) {
+    t6 = async note_4 => {
       const transaction_0 = notesCollection.update(note_4.id, draft_1 => {
         draft_1.title = title;
       });
       setTitle("");
       await settle(transaction_0);
     };
-    $[8] = title;
-    $[9] = t5;
+    $[17] = notesCollection;
+    $[18] = title;
+    $[19] = t6;
   } else {
-    t5 = $[9];
+    t6 = $[19];
   }
-  const renameNote = t5;
-  let t6;
-  if ($[10] !== addNote || $[11] !== author || $[12] !== error || $[13] !== hasError || $[14] !== isAdmin || $[15] !== isPrivate || $[16] !== isReady || $[17] !== notes || $[18] !== renameNote || $[19] !== saving || $[20] !== title) {
-    t6 = {
+  const renameNote = t6;
+  let t7;
+  if ($[20] !== addNote || $[21] !== author || $[22] !== deleteNote || $[23] !== error || $[24] !== hasError || $[25] !== isAdmin || $[26] !== isPrivate || $[27] !== isReady || $[28] !== notes || $[29] !== renameNote || $[30] !== saving || $[31] !== title || $[32] !== togglePrivate || $[33] !== toggleSigned) {
+    t7 = {
       notes,
       isReady,
       isAdmin,
@@ -408,35 +439,31 @@ function useNotes() {
       toggleSigned,
       renameNote
     };
-    $[10] = addNote;
-    $[11] = author;
-    $[12] = error;
-    $[13] = hasError;
-    $[14] = isAdmin;
-    $[15] = isPrivate;
-    $[16] = isReady;
-    $[17] = notes;
-    $[18] = renameNote;
-    $[19] = saving;
-    $[20] = title;
-    $[21] = t6;
+    $[20] = addNote;
+    $[21] = author;
+    $[22] = deleteNote;
+    $[23] = error;
+    $[24] = hasError;
+    $[25] = isAdmin;
+    $[26] = isPrivate;
+    $[27] = isReady;
+    $[28] = notes;
+    $[29] = renameNote;
+    $[30] = saving;
+    $[31] = title;
+    $[32] = togglePrivate;
+    $[33] = toggleSigned;
+    $[34] = t7;
   } else {
-    t6 = $[21];
+    t7 = $[34];
   }
-  return t6;
+  return t7;
 }
 
 // The search box: each change of the text asks the live search for the new text. A refused text (for example one longer
 // than 256 bytes, or a word in too many notes) shows on the search's error line; the list keeps the rows of the last
 // text. Only the answer of the newest text sets the line, so the next good text clears it.
-function _temp9(query) {
-  return query.from({
-    note: notesCollection.fetchRelations("author")
-  }).join({
-    author: authorsCollection
-  }, _temp6, "left").orderBy(_temp7).select(_temp8);
-}
-function _temp8(t0) {
+function _temp4(t0) {
   const {
     note: note_1,
     author: author_1
@@ -446,13 +473,13 @@ function _temp8(t0) {
     authorName: author_1?.name
   };
 }
-function _temp7(t0) {
+function _temp3(t0) {
   const {
     note: note_0
   } = t0;
   return note_0.title;
 }
-function _temp6(t0) {
+function _temp2(t0) {
   const {
     note,
     author: author_0
@@ -460,20 +487,33 @@ function _temp6(t0) {
   return eq(note.author, author_0.id);
 }
 function useSearch() {
-  const $ = _c(5);
+  const $ = _c(9);
+  const {
+    notesSearchCollection
+  } = useDb();
   const [text, setText] = useState("");
   const [refusal, setRefusal] = useState("");
   const newest = useRef(0);
+  let t0;
+  if ($[0] !== notesSearchCollection) {
+    t0 = query => query.from({
+      hit: notesSearchCollection
+    });
+    $[0] = notesSearchCollection;
+    $[1] = t0;
+  } else {
+    t0 = $[1];
+  }
   const {
     data: hits
-  } = useLiveQuery(_temp0);
-  let t0;
-  if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
-    t0 = function changeSearch(next) {
+  } = useLiveQuery(t0);
+  let t1;
+  if ($[2] !== notesSearchCollection) {
+    t1 = function changeSearch(next) {
       setText(next);
       newest.current = newest.current + 1;
       const call = newest.current;
-      Promise.resolve(next).then(_temp1).then(() => {
+      Promise.resolve(next).then(asked => notesSearchCollection.utils.search(asked)).then(() => {
         if (call === newest.current) {
           setRefusal("");
         }
@@ -483,35 +523,29 @@ function useSearch() {
         }
       });
     };
-    $[0] = t0;
+    $[2] = notesSearchCollection;
+    $[3] = t1;
   } else {
-    t0 = $[0];
+    t1 = $[3];
   }
-  const changeSearch = t0;
-  let t1;
-  if ($[1] !== hits || $[2] !== refusal || $[3] !== text) {
-    t1 = {
+  const changeSearch = t1;
+  let t2;
+  if ($[4] !== changeSearch || $[5] !== hits || $[6] !== refusal || $[7] !== text) {
+    t2 = {
       text,
       hits,
       refusal,
       changeSearch
     };
-    $[1] = hits;
-    $[2] = refusal;
-    $[3] = text;
-    $[4] = t1;
+    $[4] = changeSearch;
+    $[5] = hits;
+    $[6] = refusal;
+    $[7] = text;
+    $[8] = t2;
   } else {
-    t1 = $[4];
+    t2 = $[8];
   }
-  return t1;
-}
-function _temp1(asked) {
-  return notesSearchCollection.utils.search(asked);
-}
-function _temp0(query) {
-  return query.from({
-    hit: notesSearchCollection
-  });
+  return t2;
 }
 interface SearchRefusalProps {
   message: string;
@@ -544,7 +578,7 @@ function SearchResults(t0) {
   } = t0;
   let t1;
   if ($[0] !== hits) {
-    t1 = hits.map(_temp10);
+    t1 = hits.map(_temp5);
     $[0] = hits;
     $[1] = t1;
   } else {
@@ -563,21 +597,30 @@ function SearchResults(t0) {
 }
 
 // The first five notes by title: an ordered and limited live query, which the server serves as a window.
-function _temp10(hit) {
+function _temp5(hit) {
   return <Text key={hit.id} testID="search-hit">{hit.title}</Text>;
 }
 function useFirstFive() {
+  const $ = _c(2);
+  const {
+    notesCollection
+  } = useDb();
+  let t0;
+  if ($[0] !== notesCollection) {
+    t0 = query => query.from({
+      note: notesCollection
+    }).orderBy(_temp6).limit(5);
+    $[0] = notesCollection;
+    $[1] = t0;
+  } else {
+    t0 = $[1];
+  }
   const {
     data
-  } = useLiveQuery(_temp12);
+  } = useLiveQuery(t0);
   return data;
 }
-function _temp12(query) {
-  return query.from({
-    note: notesCollection
-  }).orderBy(_temp11).limit(5);
-}
-function _temp11(t0) {
+function _temp6(t0) {
   const {
     note
   } = t0;
@@ -593,7 +636,7 @@ function FirstFive(t0) {
   } = t0;
   let t1;
   if ($[0] !== notes) {
-    t1 = notes.map(_temp13);
+    t1 = notes.map(_temp7);
     $[0] = notes;
     $[1] = t1;
   } else {
@@ -617,7 +660,7 @@ function FirstFive(t0) {
   }
   return t3;
 }
-function _temp13(note) {
+function _temp7(note) {
   return <Text key={note.id} testID={`first-five-row-${note.id}`}>{note.title}</Text>;
 }
 interface NoteRowProps {
@@ -642,6 +685,9 @@ function NoteRow(t0) {
     onToggleSigned,
     onRename
   } = t0;
+  const {
+    userId
+  } = useDb();
   const isMine = note.owner === userId;
   const canDelete = isMine || isAdmin;
   const toggleLabel = note.private ? "Make public" : "Make private";
@@ -1030,33 +1076,65 @@ function ErrorLine(t0) {
 // rows stay and the collection's status stays `ready`; the problem is in `health.failureReason`, and it
 // clears when the problem ends.
 function useSyncProblem() {
-  return useSyncExternalStore(_temp14, _temp15);
+  const $ = _c(4);
+  const {
+    notesCollection
+  } = useDb();
+  let t0;
+  if ($[0] !== notesCollection) {
+    t0 = changed => notesCollection.on("health:change", changed);
+    $[0] = notesCollection;
+    $[1] = t0;
+  } else {
+    t0 = $[1];
+  }
+  let t1;
+  if ($[2] !== notesCollection.health.failureReason?.cause) {
+    t1 = () => {
+      const cause = notesCollection.health.failureReason?.cause;
+      if (cause === undefined) {
+        return "";
+      }
+      return cause instanceof Error ? cause.message : String(cause);
+    };
+    $[2] = notesCollection.health.failureReason?.cause;
+    $[3] = t1;
+  } else {
+    t1 = $[3];
+  }
+  return useSyncExternalStore(t0, t1);
 }
 
 // The same for the live search: a search that passes its budget later (`too_many_rows` with the limit `search`) ends,
 // its rows stay, and the line clears when the rows of another text come (or the box is empty).
-function _temp15() {
-  const cause = notesCollection.health.failureReason?.cause;
-  if (cause === undefined) {
-    return "";
-  }
-  return cause instanceof Error ? cause.message : String(cause);
-}
-function _temp14(changed) {
-  return notesCollection.on("health:change", changed);
-}
 function useSearchProblem() {
-  return useSyncExternalStore(_temp16, _temp17);
-}
-function _temp17() {
-  const cause = notesSearchCollection.health.failureReason?.cause;
-  if (cause === undefined) {
-    return "";
+  const $ = _c(4);
+  const {
+    notesSearchCollection
+  } = useDb();
+  let t0;
+  if ($[0] !== notesSearchCollection) {
+    t0 = changed => notesSearchCollection.on("health:change", changed);
+    $[0] = notesSearchCollection;
+    $[1] = t0;
+  } else {
+    t0 = $[1];
   }
-  return cause instanceof Error ? cause.message : String(cause);
-}
-function _temp16(changed) {
-  return notesSearchCollection.on("health:change", changed);
+  let t1;
+  if ($[2] !== notesSearchCollection.health.failureReason?.cause) {
+    t1 = () => {
+      const cause = notesSearchCollection.health.failureReason?.cause;
+      if (cause === undefined) {
+        return "";
+      }
+      return cause instanceof Error ? cause.message : String(cause);
+    };
+    $[2] = notesSearchCollection.health.failureReason?.cause;
+    $[3] = t1;
+  } else {
+    t1 = $[3];
+  }
+  return useSyncExternalStore(t0, t1);
 }
 interface SyncProblemProps {
   message: string;
@@ -1108,56 +1186,82 @@ function NotesCount(t0) {
 // The first row of the aggregate is the only one: the aggregate has no group field. It stays hidden until the first
 // answer of the server, so a test that waits for the text never reads a count that is not the server's.
 function usePublicCount() {
-  const $ = _c(3);
+  const $ = _c(5);
+  const {
+    publicCountCollection
+  } = useDb();
+  let t0;
+  if ($[0] !== publicCountCollection) {
+    t0 = query => query.from({
+      count: publicCountCollection
+    });
+    $[0] = publicCountCollection;
+    $[1] = t0;
+  } else {
+    t0 = $[1];
+  }
   const {
     data,
     isReady
-  } = useLiveQuery(_temp18);
-  const t0 = data[0]?.total ?? 0;
-  let t1;
-  if ($[0] !== isReady || $[1] !== t0) {
-    t1 = {
+  } = useLiveQuery(t0);
+  const t1 = data[0]?.total ?? 0;
+  let t2;
+  if ($[2] !== isReady || $[3] !== t1) {
+    t2 = {
       isReady,
-      total: t0
+      total: t1
     };
-    $[0] = isReady;
-    $[1] = t0;
-    $[2] = t1;
+    $[2] = isReady;
+    $[3] = t1;
+    $[4] = t2;
   } else {
-    t1 = $[2];
+    t2 = $[4];
   }
-  return t1;
+  return t2;
 }
 
 // A problem of the count: a refusal of its first answer (status `error`, the error in `health.error`), or an error that
 // ended it after its first answer (`health.failureReason`; the last count stays). Without it a count in error would
 // show nothing for ever.
-function _temp18(query) {
-  return query.from({
-    count: publicCountCollection
-  });
-}
 function useCountProblem() {
-  return useSyncExternalStore(_temp19, _temp20);
-}
-function _temp20() {
+  const $ = _c(4);
   const {
-    error,
-    failureReason
-  } = publicCountCollection.health;
-  const cause = error ?? failureReason?.cause;
-  if (cause === undefined || cause === null) {
-    return "";
+    publicCountCollection
+  } = useDb();
+  let t0;
+  if ($[0] !== publicCountCollection) {
+    t0 = changed => {
+      const offStatus = publicCountCollection.on("status:change", changed);
+      const offHealth = publicCountCollection.on("health:change", changed);
+      return () => {
+        offStatus();
+        offHealth();
+      };
+    };
+    $[0] = publicCountCollection;
+    $[1] = t0;
+  } else {
+    t0 = $[1];
   }
-  return cause instanceof Error ? cause.message : String(cause);
-}
-function _temp19(changed) {
-  const offStatus = publicCountCollection.on("status:change", changed);
-  const offHealth = publicCountCollection.on("health:change", changed);
-  return () => {
-    offStatus();
-    offHealth();
-  };
+  let t1;
+  if ($[2] !== publicCountCollection.health) {
+    t1 = () => {
+      const {
+        error,
+        failureReason
+      } = publicCountCollection.health;
+      const cause = error ?? failureReason?.cause;
+      if (cause === undefined || cause === null) {
+        return "";
+      }
+      return cause instanceof Error ? cause.message : String(cause);
+    };
+    $[2] = publicCountCollection.health;
+    $[3] = t1;
+  } else {
+    t1 = $[3];
+  }
+  return useSyncExternalStore(t0, t1);
 }
 interface PublicCountProps {
   isVisible: boolean;
@@ -1183,7 +1287,7 @@ function PublicCount(t0) {
   return t1;
 }
 export default function NotesScreen() {
-  const $ = _c(104);
+  const $ = _c(101);
   const {
     notes,
     isReady,
@@ -1445,75 +1549,66 @@ export default function NotesScreen() {
     t24 = $[70];
   }
   let t25;
-  if ($[71] !== queue.signedOut) {
-    t25 = <SignedOut isVisible={queue.signedOut} />;
-    $[71] = queue.signedOut;
-    $[72] = t25;
+  if ($[71] !== t19 || $[72] !== t20 || $[73] !== t22 || $[74] !== t24) {
+    t25 = <View style={styles.form}>{t18}{t19}{t20}{t21}{t22}{t24}</View>;
+    $[71] = t19;
+    $[72] = t20;
+    $[73] = t22;
+    $[74] = t24;
+    $[75] = t25;
   } else {
-    t25 = $[72];
+    t25 = $[75];
   }
   let t26;
-  if ($[73] !== t19 || $[74] !== t20 || $[75] !== t22 || $[76] !== t24 || $[77] !== t25) {
-    t26 = <View style={styles.form}>{t18}{t19}{t20}{t21}{t22}{t24}{t25}</View>;
-    $[73] = t19;
-    $[74] = t20;
-    $[75] = t22;
-    $[76] = t24;
-    $[77] = t25;
-    $[78] = t26;
+  if ($[76] !== firstFive) {
+    t26 = <FirstFive notes={firstFive} />;
+    $[76] = firstFive;
+    $[77] = t26;
   } else {
-    t26 = $[78];
+    t26 = $[77];
   }
   let t27;
-  if ($[79] !== firstFive) {
-    t27 = <FirstFive notes={firstFive} />;
-    $[79] = firstFive;
+  if ($[78] !== publicCount.isReady || $[79] !== publicCount.total) {
+    t27 = <PublicCount isVisible={publicCount.isReady} total={publicCount.total} />;
+    $[78] = publicCount.isReady;
+    $[79] = publicCount.total;
     $[80] = t27;
   } else {
     t27 = $[80];
   }
   let t28;
-  if ($[81] !== publicCount.isReady || $[82] !== publicCount.total) {
-    t28 = <PublicCount isVisible={publicCount.isReady} total={publicCount.total} />;
-    $[81] = publicCount.isReady;
-    $[82] = publicCount.total;
+  if ($[81] !== isReady || $[82] !== notes.length) {
+    t28 = <NotesCount isVisible={isReady} count={notes.length} />;
+    $[81] = isReady;
+    $[82] = notes.length;
     $[83] = t28;
   } else {
     t28 = $[83];
   }
   let t29;
-  if ($[84] !== isReady || $[85] !== notes.length) {
-    t29 = <NotesCount isVisible={isReady} count={notes.length} />;
-    $[84] = isReady;
-    $[85] = notes.length;
-    $[86] = t29;
-  } else {
-    t29 = $[86];
-  }
-  let t30;
-  if ($[87] !== refusedRows || $[88] !== rows || $[89] !== t10 || $[90] !== t11 || $[91] !== t12 || $[92] !== t13 || $[93] !== t14 || $[94] !== t15 || $[95] !== t16 || $[96] !== t17 || $[97] !== t26 || $[98] !== t27 || $[99] !== t28 || $[100] !== t29 || $[101] !== t3 || $[102] !== t9) {
-    t30 = <View style={styles.screen}>{t2}{t3}{t9}{t10}{t11}{t12}{t13}{t14}{t15}{t16}{t17}{t26}{refusedRows}{t27}{t28}{t29}{rows}</View>;
-    $[87] = refusedRows;
-    $[88] = rows;
-    $[89] = t10;
-    $[90] = t11;
-    $[91] = t12;
-    $[92] = t13;
-    $[93] = t14;
-    $[94] = t15;
-    $[95] = t16;
-    $[96] = t17;
-    $[97] = t26;
-    $[98] = t27;
-    $[99] = t28;
+  if ($[84] !== refusedRows || $[85] !== rows || $[86] !== t10 || $[87] !== t11 || $[88] !== t12 || $[89] !== t13 || $[90] !== t14 || $[91] !== t15 || $[92] !== t16 || $[93] !== t17 || $[94] !== t25 || $[95] !== t26 || $[96] !== t27 || $[97] !== t28 || $[98] !== t3 || $[99] !== t9) {
+    t29 = <View style={styles.screen}>{t2}{t3}{t9}{t10}{t11}{t12}{t13}{t14}{t15}{t16}{t17}{t25}{refusedRows}{t26}{t27}{t28}{rows}</View>;
+    $[84] = refusedRows;
+    $[85] = rows;
+    $[86] = t10;
+    $[87] = t11;
+    $[88] = t12;
+    $[89] = t13;
+    $[90] = t14;
+    $[91] = t15;
+    $[92] = t16;
+    $[93] = t17;
+    $[94] = t25;
+    $[95] = t26;
+    $[96] = t27;
+    $[97] = t28;
+    $[98] = t3;
+    $[99] = t9;
     $[100] = t29;
-    $[101] = t3;
-    $[102] = t9;
-    $[103] = t30;
   } else {
-    t30 = $[103];
+    t29 = $[100];
   }
-  return t30;
+  return t29;
 }
 const styles = StyleSheet.create({
   screen: {

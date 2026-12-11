@@ -89,6 +89,80 @@ async fn control_socket_file() {
     assert!(!stale.exists(), "a clean exit removes the socket file");
 }
 
+/// A data directory below `base` whose bind path (`<data>/control.sock.d/socket`) is longer than the 104 bytes of
+/// `sun_path` on macOS, and also longer than the 108 bytes of Linux.
+fn long_data_dir(base: &std::path::Path) -> std::path::PathBuf {
+    let data = base.join("d".repeat(60)).join("e".repeat(60));
+    std::fs::create_dir_all(&data).expect("the long data directory");
+    assert!(data.join("control.sock.d/socket").as_os_str().len() > 108, "{}", data.display());
+    data
+}
+
+/// The ruling after Task 18 (plan Task 19): when the socket path of the data directory is longer than the platform's
+/// limit, the server binds in `/tmp/ferrobase-<uid>/` (mode 0700) under a name made from a hash of the data
+/// directory's canonical path, and writes the pointer file `control.sock.path` in the data directory. The CLI's
+/// `reach` reads the pointer and gets the socket; a clean exit removes the socket and the pointer.
+#[tokio::test]
+async fn a_long_data_path_binds_in_a_short_private_directory() {
+    let auth = TestAuth::start(SettingsPatch::default()).await;
+    let base = tempfile::tempdir().expect("dir");
+    let data = long_data_dir(base.path());
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (bound, is_bound) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn({
+        let (auth, data) = (auth.auth().clone(), data.clone());
+        async move {
+            control::serve(auth, &data, async move {
+                let _ = bound.send(());
+                let _ = stopped.await;
+            })
+            .await
+        }
+    });
+    assert!(is_bound.await.is_ok(), "the server did not bind its socket for a long data path: {:?}", server.await);
+    let pointer = data.join(control::CONTROL_POINTER);
+    let named = std::path::PathBuf::from(std::fs::read_to_string(&pointer).expect("the pointer file"));
+    let short = std::path::PathBuf::from(format!("/tmp/ferrobase-{}", own_uid()));
+    assert_eq!(named.parent(), Some(short.as_path()), "{}", named.display());
+    assert!(named.as_os_str().len() <= control::MAX_SOCKET_PATH, "{}", named.display());
+    let canonical = data.canonicalize().expect("canonical");
+    assert_eq!(named, control::short_socket_path(&short, &canonical), "the name is the hash of the canonical path");
+    let mode = |path: &std::path::Path| std::fs::symlink_metadata(path).expect("a file").permissions().mode() & 0o777;
+    assert_eq!((mode(&short), mode(&named), mode(&pointer)), (0o700, 0o600, 0o600));
+    assert!(!data.join(CONTROL_SOCKET).exists() && !data.join("control.sock.d").exists(), "nothing is bound in the data directory");
+    let control::Reach::Socket(stream) = control::reach(&data).expect("reach") else { panic!("the CLI does not reach the server") };
+    let answer = control::call(stream, &json!({"v": 1, "op": "ping"})).await.expect("an answer");
+    assert_eq!(result(&answer)["pid"], std::process::id());
+    stop.send(()).expect("the server runs");
+    server.await.expect("the task").expect("a clean exit");
+    assert!(!named.exists() && !pointer.exists(), "a clean exit removes the socket and the pointer");
+}
+
+/// The ruling after Task 18: the short directory is made with mode 0700, and a directory that is a symbolic link, that
+/// another user owns, or that has a group or other bit is refused (`storage`). The positive control is the directory
+/// that it made, which it takes again.
+#[test]
+fn the_short_directory_is_private() {
+    let base = tempfile::tempdir().expect("dir");
+    let own = own_uid();
+    let made = control::short_dir(base.path(), own).expect("a new directory");
+    assert_eq!(made, base.path().join(format!("ferrobase-{own}")));
+    assert_eq!(std::fs::symlink_metadata(&made).expect("dir").permissions().mode() & 0o777, 0o700);
+    assert_eq!(control::short_dir(base.path(), own).expect("the same directory again"), made);
+    let refused = |base: &std::path::Path, uid: u32| control::short_dir(base, uid).expect_err("refused").code;
+    assert_eq!(refused(base.path(), own + 1), "storage", "another owner");
+    std::fs::set_permissions(&made, std::fs::Permissions::from_mode(0o750)).expect("chmod");
+    assert_eq!(refused(base.path(), own), "storage", "a group bit");
+    std::fs::set_permissions(&made, std::fs::Permissions::from_mode(0o701)).expect("chmod");
+    assert_eq!(refused(base.path(), own), "storage", "an other bit");
+    let linked = tempfile::tempdir().expect("dir");
+    let target = linked.path().join("private");
+    std::fs::create_dir(&target).expect("dir");
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+    std::os::unix::fs::symlink(&target, linked.path().join(format!("ferrobase-{own}"))).expect("a link");
+    assert_eq!(refused(linked.path(), own), "storage", "a symbolic link");
+}
+
 /// One request on the socket at `path`, and its answer.
 async fn control_at(path: &std::path::Path, line: &[u8]) -> Value {
     let mut stream = tokio::net::UnixStream::connect(path).await.expect("a connection");

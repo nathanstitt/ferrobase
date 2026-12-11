@@ -1,6 +1,6 @@
 //! The auth messages of protocol 6 (1c spec section 9; plan Task 13), with the `TestAuthenticator` of the test server:
 //! `hello.token`, `ready.user` and `ready.auth`, the refusals and their close codes, the `token` frame, the session
-//! fingerprint, and the old `userId` path behind `dev_auth`. No test waits on time.
+//! fingerprint, and the refusal of `userId` (plan Task 19). No test waits on time.
 use std::sync::Arc;
 
 use ferrobase_data::{Hooks, HooksFactory, NoHooks};
@@ -109,14 +109,16 @@ async fn hello_refusals() {
     assert_eq!(client.close_code().await, Some(4003));
 }
 
-/// Plan Task 13: a `hello` has exactly one of `token` and `userId`. Both, or none, is `invalid_message`, and the
-/// connection stays open for a right `hello`.
+/// Spec 9.2 (plan Task 19): a `hello` takes a token only. `userId` with no token, `userId` with a token, no token, and a
+/// null token are each `invalid_message`, and the connection stays open: the positive control is a `hello` with the
+/// token on the same socket.
 #[tokio::test]
-async fn hello_needs_one_of_token_and_user_id() {
+async fn hello_needs_token() {
     let server = serve().await;
     let alice = test_id("alice");
     let token = TestAuthenticator::token(&alice);
     for hello in [
+        json!({"t": "hello", "protocol": 6, "userId": alice}),
         json!({"t": "hello", "protocol": 6, "token": token, "userId": alice}),
         json!({"t": "hello", "protocol": 6}),
         json!({"t": "hello", "protocol": 6, "token": null}),
@@ -129,65 +131,6 @@ async fn hello_needs_one_of_token_and_user_id() {
         client.send(json!({"t": "hello", "protocol": 6, "token": token})).await;
         assert_eq!(client.next().await["t"], "ready", "the positive control on the same socket");
     }
-}
-
-/// Plan Task 13 (decision P8): a hub without `dev_auth` refuses `userId` with `invalid_message`; with it the old path
-/// works. A token works on both.
-#[tokio::test]
-async fn user_id_needs_dev_auth() {
-    let alice = test_id("alice");
-    let strict = serve_with(HubConfig { dev_auth: false, ..HubConfig::default() }).await;
-    let mut client = Client::connect_raw(strict.port).await;
-    client.send(json!({"t": "hello", "protocol": 6, "userId": alice})).await;
-    let answer = client.next().await;
-    assert_eq!((answer["t"].as_str(), answer["code"].as_str()), (Some("error"), Some("invalid_message")), "{answer}");
-    still_open_with_no_ready(&mut client).await;
-    let (_client, ready) = Client::connect_with_token(strict.port, &TestAuthenticator::token(&alice)).await;
-    assert_eq!(ready["user"]["id"], alice.as_str());
-    let dev = serve_with(HubConfig { dev_auth: true, ..HubConfig::default() }).await;
-    let mut client = Client::connect_raw(dev.port).await;
-    client.send(json!({"t": "hello", "protocol": 6, "userId": alice})).await;
-    let ready = client.next().await;
-    assert_eq!((ready["t"].as_str(), ready["user"]["id"].as_str()), (Some("ready"), Some(alice.as_str())), "{ready}");
-    drop(client);
-    let (_client, ready) = Client::connect_with_token(dev.port, &TestAuthenticator::token(&alice)).await;
-    assert_eq!(ready["t"], "ready");
-}
-
-/// Review 14, item 6: the dev path (`userId`, until Task 19 removes it) checks the format first, and its messages hold
-/// none of the sent text: an id that is no ULID is `invalid_message` with a fixed message and closes with 4002; an
-/// unknown ULID is `unknown_user` with a short message and no control character. The positive control is a known user.
-#[tokio::test]
-async fn the_dev_path_checks_the_ulid_and_escapes_its_message() {
-    let dev = serve_with(HubConfig { dev_auth: true, ..HubConfig::default() }).await;
-    let hello = |id: &str| json!({"t": "hello", "protocol": 6, "userId": id});
-    let long = format!("x\n\u{1b}[31m{}", "y".repeat(500));
-    let lower = test_id("alice").to_lowercase();
-    for id in
-        ["alice", lower.as_str(), long.as_str(), "01ARYZ6S41TSV4RRFFQ69G5FA", "01ARYZ6S41TSV4RRFFQ69G5FAI", "8ZZZZZZZZZZZZZZZZZZZZZZZZZ"]
-    {
-        let mut client = Client::connect_raw(dev.port).await;
-        client.send(hello(id)).await;
-        let error = client.next().await;
-        assert_eq!(
-            (error["code"].as_str(), error["message"].as_str()),
-            (Some("invalid_message"), Some("the user id must be a ULID")),
-            "{error}"
-        );
-        assert!(!error.to_string().contains(id), "the error holds the value: {error}");
-        assert_eq!(client.read_close().await.map(|(code, _)| code), Some(4002));
-    }
-    let nobody = test_id("nobody");
-    let mut client = Client::connect_raw(dev.port).await;
-    client.send(hello(&nobody)).await;
-    let error = client.next().await;
-    assert_eq!(error["code"], "unknown_user", "{error}");
-    let message = error["message"].as_str().expect("a message");
-    assert!(!message.chars().any(char::is_control) && message.chars().count() < 120, "{message:?}");
-    assert_eq!(client.read_close().await.map(|(code, _)| code), Some(4002));
-    let mut client = Client::connect_raw(dev.port).await;
-    client.send(hello(&test_id("alice"))).await;
-    assert_eq!(client.next().await["t"], "ready");
 }
 
 /// Spec 9.2: the fingerprint has the tag `ferrobase-session-2` and the kind and the MFA state after the role. A
@@ -246,13 +189,6 @@ async fn token_frame() {
         still_open(&mut client).await;
     }
     assert_eq!(authenticator(&server).issued().len(), 2, "no token for a refused frame");
-    // A connection of the old path (a hub with `dev_auth`) has no session to give a token for.
-    let dev_server = serve_with(HubConfig { dev_auth: true, ..HubConfig::default() }).await;
-    let mut dev = Client::connect_raw(dev_server.port).await;
-    dev.send(json!({"t": "hello", "protocol": 6, "userId": alice})).await;
-    assert_eq!(dev.next().await["t"], "ready");
-    dev.send(json!({"t": "token", "id": "t4"})).await;
-    assert_eq!(dev.next().await["code"], "not_allowed");
 }
 
 /// D11: the connection stays open while the session is live; the end of the `hello` token's life does not close it.
@@ -277,21 +213,17 @@ async fn connection_outlives_the_token() {
 }
 
 /// Spec 9.2: the limit of 32 connections for each user counts each identity of the user: tokens of other sessions
-/// and kinds, and the old path. The 33rd is `too_many_connections`.
+/// and kinds. The 33rd is `too_many_connections`.
 #[tokio::test]
 async fn per_user_limit_counts_identities() {
-    let server = serve_with(HubConfig { dev_auth: true, ..HubConfig::default() }).await;
+    let server = serve().await;
     let alice = test_id("alice");
     let kinds = [SessionKind::User, SessionKind::ApiToken, SessionKind::Impersonation];
     let mut held = Vec::new();
-    for n in 0..31 {
+    for n in 0..32 {
         let token = TestAuthenticator::token_with(&alice, kinds[n % 3], n % 2 == 0, &format!("p{n}"));
         held.push(Client::connect_with_token(server.port, &token).await.0);
     }
-    let mut old_path = Client::connect_raw(server.port).await;
-    old_path.send(json!({"t": "hello", "protocol": 6, "userId": alice})).await;
-    assert_eq!(old_path.next().await["t"], "ready");
-    held.push(old_path);
     assert_eq!(server.hub.user_connections(&alice.clone().into()), 32);
     let (mut refused, answer) =
         Client::hello_with_token(server.port, &TestAuthenticator::token_with(&alice, SessionKind::User, false, "p32")).await;
@@ -311,8 +243,7 @@ fn files_below(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 }
 
 /// Plan Task 14: each test of the sync crate connects with a token. Only this file sends the key `userId`: the
-/// refusals of `hello_needs_one_of_token_and_user_id`, and the dev path on a hub with `dev_auth` in
-/// `user_id_needs_dev_auth`, `token_frame` and `per_user_limit_counts_identities`.
+/// refusals of `hello_needs_token`.
 #[test]
 fn no_test_sends_user_id() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));

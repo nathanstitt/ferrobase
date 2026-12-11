@@ -36,7 +36,7 @@ test.beforeAll(async () => {
     for (const name of ['tailwindcss', 'culori']) symlinkSync(join(fixture, 'node_modules', name), join(modules, name))
     // As start-server.sh: PATH is one empty directory, so no JS runtime is in reach of the server.
     const emptyPath = mkdtempSync(join(tmpdir(), 'ferrobase-path-'))
-    const args = ['serve', '--app', app, '--data', join(work, 'data'), '--port', String(port), '--public-url', `http://localhost:${port}`, '--insecure-dev-auth']
+    const args = ['serve', '--app', app, '--data', join(work, 'data'), '--port', String(port), '--public-url', `http://localhost:${port}`]
     server = spawn(join(root, 'target/release/ferrobase'), args, {
         env: { HOME: process.env.HOME, PATH: emptyPath },
         stdio: ['ignore', 'pipe', 'pipe'],
