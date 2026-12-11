@@ -294,16 +294,26 @@ pub fn secure_data_dir_as(data: &Path, euid: u32) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Removes the group and other bits of each file and directory below `dir` that `euid` owns, and returns how many
-/// changed. A link is not followed; an entry of another user is left as it is.
-fn close_entries(dir: &Path, euid: u32) -> anyhow::Result<usize> {
+/// The secret files of the data directory that keep their mode here: their own start checks refuse a mode that lets
+/// another user read them (spec 10, spec 24.1). A secret that another user could read may have leaked, so the start
+/// stops and says so; a silent fix would hide it.
+const CHECKED_SECRET_FILES: [&str; 3] = [".env", ferrobase_auth::secrets::SECRET_KEY_FILE, ferrobase_auth::secrets::NEW_KEY_FILE];
+
+/// Removes the group and other bits of each file and directory below `data` that `euid` owns, and returns how many
+/// changed. A link is not followed; an entry of another user is left as it is, and so are the secret files of
+/// [`CHECKED_SECRET_FILES`] at the top.
+fn close_entries(data: &Path, euid: u32) -> anyhow::Result<usize> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
     let mut changed = 0;
-    let mut todo = vec![dir.to_path_buf()];
+    let mut todo = vec![data.to_path_buf()];
     while let Some(dir) = todo.pop() {
         let entries = std::fs::read_dir(&dir).with_context(|| format!("cannot read {}", dir.display()))?;
         for entry in entries {
-            let path = entry.with_context(|| format!("cannot read {}", dir.display()))?.path();
+            let entry = entry.with_context(|| format!("cannot read {}", dir.display()))?;
+            let path = entry.path();
+            if dir == data && entry.file_name().to_str().is_some_and(|name| CHECKED_SECRET_FILES.contains(&name)) {
+                continue;
+            }
             let meta = std::fs::symlink_metadata(&path).with_context(|| format!("cannot read {}", path.display()))?;
             if meta.file_type().is_symlink() || meta.uid() != euid {
                 continue;

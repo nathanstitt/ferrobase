@@ -1022,6 +1022,23 @@ fn private_data_dir() -> tempfile::TempDir {
     data
 }
 
+/// Removes the group and other bits below `dir`, as `serve` does at start (review 12, item 6), so that a test that
+/// counts the warnings of a start sees no warning of that fix for the files that the test wrote.
+fn make_private(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let meta = std::fs::symlink_metadata(&path).unwrap();
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            make_private(&path);
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(meta.permissions().mode() & 0o7700)).unwrap();
+    }
+}
+
 /// The `WARN` lines of a log, except the warning of each start that mail is captured (auth spec 15.1), which the
 /// function checks is there one time.
 fn warnings_of(log: &str) -> Vec<&str> {
@@ -1050,6 +1067,7 @@ fn serve_starts_with_no_cache_when_a_file_is_at_the_cache_place() {
     compiler_app_in(app.path());
     let data = private_data_dir();
     std::fs::write(data.path().join("cache"), "a file").unwrap();
+    make_private(data.path());
     let log = log_of_a_start(app.path(), data.path());
     assert_one_cache_warning(&log, "it is a file, not a directory");
     assert_eq!(std::fs::read_to_string(data.path().join("cache")).unwrap(), "a file");
@@ -1064,6 +1082,7 @@ fn serve_starts_with_no_cache_when_the_cache_place_is_refused() {
     let data = private_data_dir();
     let app = data.path().join("cache");
     compiler_app_in(&app);
+    make_private(data.path());
     let log = log_of_a_start(&app, data.path());
     assert_one_cache_warning(&log, "it is the app directory or around it");
     assert!(!app.join("react-compiler").exists() && !app.join("CACHEDIR.TAG").exists(), "{log}");
@@ -1172,7 +1191,8 @@ fn write_env_file(path: &Path, text: &str, mode: u32) {
 }
 
 fn start_fails(command: &mut std::process::Command, needles: &[&str]) {
-    let output = command.output().unwrap();
+    // A start that does not fail must fail the test, not wait for an exit that never comes (review 12 round).
+    let output = exit_output(command);
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     for needle in needles {
