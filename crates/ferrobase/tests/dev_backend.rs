@@ -507,6 +507,30 @@ async fn a_stop_during_the_first_start_waits_for_it_with_the_lock_held() {
     assert!(applied > 0, "the migrations of the cancelled start are committed");
 }
 
+/// Concern 3 of Task 30 (ruling): a stop during the first web build, after the backend started, gives the backend its
+/// orderly stop: the end waits for it with the lock of the data directory held. The test holds the session before its
+/// first web build (a test hook).
+#[tokio::test]
+async fn a_stop_during_the_first_build_stops_the_backend_in_order() {
+    let (_dir, app, data) = dev::copy_app(&example(), &[]);
+    let threads = BackendThreads::default();
+    let (entered, release) = threads.hold_first_build();
+    let mut options = Harness::options(&app, &data, 0);
+    options.threads = threads.clone();
+    let (_sender, source) = ChannelSource::new();
+    let start = tokio::spawn(DevSession::start(options, Box::new(source)));
+    tokio::time::timeout(HANG_GUARD, entered).await.expect("the first build was not reached").unwrap();
+    start.abort();
+    assert!(start.await.err().is_some_and(|error| error.is_cancelled()), "the start was not cancelled");
+    drop(release);
+    assert!(lock_is_held(&data).1, "the lock of the data directory is free while the backend stops");
+    tokio::time::timeout(HANG_GUARD, threads.end()).await.expect("the end did not end within the hang guard").unwrap();
+    // The end took the stop of the backend (the count is kept; the wait ends at once when it is above 0).
+    tokio::time::timeout(HANG_GUARD, threads.until_cancelled_awaited()).await.expect("the end did not wait for the stop of the backend");
+    let (_lock, held) = lock_is_held(&data);
+    assert!(!held, "the lock of the data directory is held after the end");
+}
+
 /// Review 29, item 5: the last close of a second signal also closes the database of a start that still runs (the
 /// start is held after its database opened). The start then fails, and the end waits for it.
 #[tokio::test]

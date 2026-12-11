@@ -105,12 +105,19 @@ struct ThreadHooks {
     hooked_starts: Arc<std::sync::atomic::AtomicU64>,
     /// The number of cancelled threads that an end waited for.
     awaited: tokio::sync::watch::Sender<u64>,
+    /// A hold of the session before its first web build: the test is told, and the start waits for the release.
+    first_build: Arc<std::sync::Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>>,
 }
 
 #[cfg(feature = "test-support")]
 impl Default for ThreadHooks {
     fn default() -> ThreadHooks {
-        ThreadHooks { starts: Arc::default(), hooked_starts: Arc::default(), awaited: tokio::sync::watch::Sender::new(0) }
+        ThreadHooks {
+            starts: Arc::default(),
+            hooked_starts: Arc::default(),
+            awaited: tokio::sync::watch::Sender::new(0),
+            first_build: Arc::default(),
+        }
     }
 }
 
@@ -226,6 +233,28 @@ impl BackendThreads {
         closed
     }
 
+    /// The start of the session waits before its first web build, after the backend started. The receiver ends when it
+    /// waits; it goes on when the test drops the sender.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn hold_first_build(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, on_entered) = oneshot::channel();
+        let (release, on_release) = oneshot::channel();
+        *self.hooks.first_build.lock().unwrap_or_else(PoisonError::into_inner) = Some((entered, on_release));
+        (on_entered, release)
+    }
+
+    /// The hold of [`BackendThreads::hold_first_build`], when the test asked for one.
+    #[cfg(feature = "test-support")]
+    async fn before_first_build(&self) {
+        let hold = self.hooks.first_build.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some((entered, release)) = hold {
+            // A test that is gone has no one to tell, and a dropped sender releases the start.
+            let _ = entered.send(());
+            let _ = release.await;
+        }
+    }
+
     /// Ends when an end waits for a thread of the backend that a stop cancelled.
     #[cfg(feature = "test-support")]
     pub async fn until_cancelled_awaited(&self) {
@@ -305,10 +334,15 @@ impl Limit {
         let mut limit = self.hook.subscribe();
         async move {
             let timed = *limit.borrow() == StopLimit::Time;
+            let fired = async move {
+                // A sender that is gone (the session was dropped, and its stop runs on) fires nothing.
+                if limit.wait_for(|limit| *limit == StopLimit::Fired).await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            };
             tokio::select! {
                 () = tokio::time::sleep(STOP_LIMIT), if timed => {}
-                // The sender lives as long as the hooks.
-                _ = limit.wait_for(|limit| *limit == StopLimit::Fired) => {}
+                () = fired => {}
             }
         }
     }
@@ -675,6 +709,22 @@ pub struct DevSession {
     hooks: BackendHooks,
 }
 
+impl Drop for DevSession {
+    /// A session that is dropped with a backend (a stop during the first web build of `DevSession::start`, which `dev`
+    /// cancels at the first signal) gives the backend its orderly stop on a task of its own; `BackendThreads::end` waits
+    /// for it with the lock of the data directory held. `run_until` stops the backend itself, so then there is none.
+    fn drop(&mut self) {
+        let Some(backend) = self.backend.take() else { return };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            // No runtime to stop it on: the drop of the database shuts it down.
+            return;
+        };
+        let stop = runtime.spawn(backend.stop_until(Stop::Final, self.stop_limit.start()));
+        let cancelled = Cancelled { thread: BackendThread::Stop(stop), _lock: self.lock.clone() };
+        self.threads.cancelled.lock().unwrap_or_else(PoisonError::into_inner).push_back(cancelled);
+    }
+}
+
 fn write_site(site: &RwLock<DevSite>) -> std::sync::RwLockWriteGuard<'_, DevSite> {
     site.write().unwrap_or_else(PoisonError::into_inner)
 }
@@ -855,6 +905,8 @@ impl DevSession {
             turns: Arc::default(),
         };
         dev.hooks_after_batch();
+        #[cfg(feature = "test-support")]
+        dev.threads.clone().before_first_build().await;
         match dev.first_build().await {
             Ok(()) => dev.publish(),
             Err(errors) => {
@@ -1076,8 +1128,10 @@ impl DevSession {
             Work::Client(event) => self.client_turn(event).await,
             Work::Lazy(request) => self.lazy_turn(request).await,
             Work::Batch(Some(waiting)) => {
-                self.batch(waiting).await;
+                // Recorded when the turn starts: the batch's events go out before it ends, and a test that reads the
+                // log at its `built` event must find the batch there.
                 self.record(Turn::Batch);
+                self.batch(waiting).await;
             }
             Work::Batch(None) => {}
         }
