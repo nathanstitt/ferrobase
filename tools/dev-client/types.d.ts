@@ -190,6 +190,8 @@ interface FerrobaseNativeShell {
 declare var __ferrobase_dev__: FerrobaseDevShell & Partial<FerrobaseNativeShell>
 /** The head line of a native dev bundle. */
 declare var __FERROBASE_DEV__: FerrobaseDevHead
+/** React Native's `getDevServer()` answer, kept by the native shell for `devServerUrl()` of `@ferrobase/client`. */
+declare var __ferrobase_dev_server__: { url: string; bundleLoadedFromServer: boolean } | undefined
 /** A Hermes host function that runs a script with its URL; neither device of the facts has it. */
 declare var globalEvalWithSourceUrl: ((code: string, url: string) => unknown) | undefined
 

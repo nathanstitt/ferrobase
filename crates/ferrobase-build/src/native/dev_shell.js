@@ -475,6 +475,10 @@ function start(parts) {
 }
 
 globalThis.__ferrobase_dev__.connect = start;
+const server = getDevServer();
+// What `devServerUrl()` of `@ferrobase/client` reads. The client does not import React Native: a client that an app links
+// (`link:`) resolves its imports from its own directory, which has no React Native.
+globalThis.__ferrobase_dev_server__ = { url: server.url, bundleLoadedFromServer: server.bundleLoadedFromServer };
 start({
     DevSettings,
     LogBox,
@@ -483,7 +487,7 @@ start({
     WebSocket: /** @type {FerrobaseNativeParts['WebSocket']} */ (/** @type {unknown} */ (globalThis.WebSocket)),
     fetch: /** @type {FerrobaseNativeParts['fetch']} */ (/** @type {unknown} */ (globalThis.fetch)),
     setTimeout: (run, ms) => globalThis.setTimeout(run, ms),
-    origin: getDevServer().url,
+    origin: server.url,
     console: /** @type {FerrobaseNativeParts['console']} */ (/** @type {unknown} */ (console)),
     one: /** @type {Record<string, unknown>} */ (/** @type {unknown} */ (One)),
 });

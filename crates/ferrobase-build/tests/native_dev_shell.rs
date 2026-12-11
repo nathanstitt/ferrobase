@@ -230,6 +230,17 @@ fn frames_before_the_socket_wait_in_the_queue() {
     assert_eq!(phone.json("__ferrobase_dev__.queue.length"), 0);
 }
 
+/// `devServerUrl()` of `@ferrobase/client` reads React Native's `getDevServer()` answer, which the shell keeps on
+/// `globalThis` (the client cannot import React Native when an app links it).
+#[test]
+fn the_shell_keeps_the_dev_server_answer_for_the_client() {
+    let phone = Phone::started();
+    assert_eq!(
+        phone.json("globalThis.__ferrobase_dev_server__"),
+        serde_json::json!({ "url": "http://127.0.0.1:8081/", "bundleLoadedFromServer": true })
+    );
+}
+
 #[test]
 fn hello_has_the_platform_the_secret_and_the_build() {
     let phone = Phone::started();
