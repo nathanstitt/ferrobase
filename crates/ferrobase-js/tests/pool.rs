@@ -291,7 +291,8 @@ fn a_batch_gets_a_session_only_when_a_hook_can_run() {
     assert!(before.session(&insert()).unwrap_or_else(|Busy| panic!("busy")).is_some(), "an insert with a before hook got no session");
     let committed = pool_with("hooks.beforeCommit('notes/notes', () => {})\n", pool_settings(1));
     assert!(committed.session(&update()).unwrap_or_else(|Busy| panic!("busy")).is_some(), "a beforeCommit hook gave no session");
-    let after = pool_with("hooks.after('notes/notes', 'create', () => {})\n", pool_settings(1));
+    // A bundle with an `after` hook needs a server session (review 8 of 3a, item 3): two write runtimes.
+    let after = pool_with("hooks.after('notes/notes', 'create', () => {})\n", pool_settings(2));
     assert!(after.session(&insert()).unwrap_or_else(|Busy| panic!("busy")).is_none(), "an after hook gave a session");
 }
 

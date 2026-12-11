@@ -122,8 +122,9 @@ fn place_timings(code: &str, idle_runtimes: usize, index: usize, count: usize) -
         }
     };
     let settings = PoolSettings {
-        write_runtimes: 1,
-        server_sessions: 0,
+        // A bundle with jobs needs a server session (review 8 of 3a, item 3).
+        write_runtimes: 2,
+        server_sessions: 1,
         shared_threads: 1,
         runtime: RuntimeSettings::default(),
         shared_call_memory_bytes: CALL_MEMORY,

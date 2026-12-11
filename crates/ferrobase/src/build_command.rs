@@ -360,9 +360,10 @@ async fn check_server_code(app: &App, fields: &str, app_argument: &std::path::Pa
     let module =
         ferrobase_build::build_server_module_with(&app.dir, inputs).await.map_err(|error| BuildFailure { errors: error.diagnostics() })?;
     let bundle = ferrobase_js::Bundle { code: module.code.clone(), map: Some(module.map.clone()), build_id: "build-check".to_string() };
-    // The check of the build loads the bundle and runs no write: one write runtime, so no server session.
+    // The check of the build loads the bundle and runs no write. It has one server session all the same: the pool
+    // refuses a bundle with jobs or `after` hooks and none (review 8 of 3a, item 3).
     let settings =
-        ferrobase_js::PoolSettings { write_runtimes: 1, server_sessions: 0, shared_threads: 1, ..ferrobase_js::PoolSettings::default() };
+        ferrobase_js::PoolSettings { write_runtimes: 2, server_sessions: 1, shared_threads: 1, ..ferrobase_js::PoolSettings::default() };
     let pool = crate::start_pool(bundle, app.schema.clone(), settings).await.map_err(|e| failure_of(&e, "server_code_invalid"))?;
     tokio::task::spawn_blocking(move || drop(pool)).await.map_err(|error| {
         BuildFailure::one(Diagnostic::new("build_task_failed", format!("the check of the server code stopped: {error}")))

@@ -376,6 +376,34 @@ fn server_sessions_not_below_the_write_runtimes_are_refused_and_0_starts() {
     assert_eq!(pool.counts().free_write, 1);
 }
 
+/// Review 8 of 3a, item 3 (ruling): 0 server sessions is allowed, but a bundle with a job or an `after` hook needs them
+/// (their hooked writes would all get `server_busy`): such a pool is refused at its start and at a swap, with a text
+/// that names `--write-runtimes` and `--server-sessions`. The twin: a bundle with only a `before` hook starts with 0.
+/// Red before the ruling: the pool with a job and 0 server sessions started. Mutation: the check reads only the jobs
+/// → the bundle with an `after` hook starts.
+#[test]
+fn a_bundle_with_jobs_or_after_hooks_needs_a_server_session() {
+    let job = "jobs.define('j', () => 1)\n";
+    let after = "hooks.after('notes/notes', 'create', () => {})\n";
+    let refused = |result: Result<(), ferrobase_js::PoolError>, what: &str| match result {
+        Err(ferrobase_js::PoolError::Settings(text)) => {
+            assert!(text.contains("--server-sessions") && text.contains("--write-runtimes"), "{what}: {text}");
+        }
+        Err(other) => panic!("{what}: expected a settings error, got {other}"),
+        Ok(()) => panic!("{what}: the pool took a bundle with no server session for it"),
+    };
+    for body in [job, after] {
+        let started = Pool::start(bundle(&format!("{POOL_PRELUDE}{body}")), Arc::new(pool_schema()), settings(1, 0, 10));
+        refused(started.map(|_| ()), body);
+    }
+    let pool = Pool::start(bundle(&format!("{POOL_PRELUDE}{GATED}")), Arc::new(pool_schema()), settings(1, 0, 10)).unwrap();
+    for body in [job, after] {
+        refused(pool.swap(bundle(&format!("{POOL_PRELUDE}{body}"))), body);
+    }
+    // With one server session the same bundles are taken.
+    Pool::start(bundle(&format!("{POOL_PRELUDE}{job}{after}")), Arc::new(pool_schema()), settings(2, 1, 10)).unwrap();
+}
+
 #[test]
 fn a_remade_write_runtime_of_a_server_session_ends_each_call_on_it() {
     // Hook 0 waits for its nested call; hook 1 never ends: its limit remakes the runtime (spec 7.3).

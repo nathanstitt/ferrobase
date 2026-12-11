@@ -253,6 +253,32 @@ fn one_write_runtime_starts_with_no_server_session() {
     );
 }
 
+/// Review 8 of 3a, item 3 (ruling): an app whose server code has jobs or `after` hooks (the example has both) does not
+/// start with 0 server sessions; the error names `--write-runtimes` and `--server-sessions`. The twin is
+/// `one_write_runtime_starts_with_no_server_session` (hooks only). Red before the ruling: the example started.
+#[test]
+fn jobs_with_no_server_session_refuse_the_start() {
+    let data = tempfile::tempdir().unwrap();
+    let output = ferrobase(&[
+        "serve",
+        "--app",
+        common::EXAMPLE,
+        "--data",
+        data.path().to_str().unwrap(),
+        "--port",
+        "0",
+        "--insecure-dev-auth",
+        "--write-runtimes",
+        "1",
+    ])
+    .output()
+    .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "the example started with 0 server sessions: {stderr}");
+    assert!(stderr.contains("--server-sessions") && stderr.contains("--write-runtimes"), "{stderr}");
+    assert!(stderr.contains("jobs or after hooks"), "{stderr}");
+}
+
 #[test]
 fn each_flag_sets_its_field() {
     let values = [

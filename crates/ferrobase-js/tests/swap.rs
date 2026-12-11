@@ -73,7 +73,8 @@ fn text(value: &str) -> Option<Value> {
 /// S1.
 #[test]
 fn a_held_call_ends_on_the_old_generation_while_a_new_call_runs_the_new_code() {
-    let pool = start(HELD_ONE, pool_settings(1));
+    // Two write runtimes: the bundles have jobs, which need a server session (review 8 of 3a, item 3).
+    let pool = start(HELD_ONE, pool_settings(2));
     assert_eq!(pool.generation(), (0, "b1".to_string()));
     let (seen_sender, seen_requests) = channel();
     let (tx, gate) = MemoryTx::with_gate("held");
@@ -95,7 +96,7 @@ fn a_held_call_ends_on_the_old_generation_while_a_new_call_runs_the_new_code() {
 /// new generation current before it checks the table → `generation()` is `(1, "b3")`.
 #[test]
 fn a_refused_bundle_changes_nothing() {
-    let pool = start(ONE, pool_settings(1));
+    let pool = start(ONE, pool_settings(2));
     let thrown = pool.swap(generation("throw new Error('the load fails')\n", "b2"));
     assert!(thrown.is_err(), "a bundle that throws at load was taken");
     let unknown = pool.swap(generation("hooks.before('notes/nothing', 'create', () => {})\n", "b3"));
@@ -103,7 +104,7 @@ fn a_refused_bundle_changes_nothing() {
     assert_eq!(pool.generation(), (0, "b1".to_string()));
     assert_eq!(title(&mut pool.lease().unwrap()), text("one"));
     let counts = pool.counts();
-    assert_eq!((counts.old_write, counts.old_shared, counts.free_write), (0, 0, 1), "{counts:?}");
+    assert_eq!((counts.old_write, counts.old_shared, counts.free_write), (0, 0, 2), "{counts:?}");
     // The twin: a good bundle is taken.
     pool.swap(generation(TWO, "b4")).unwrap();
     assert_eq!(pool.generation(), (1, "b4".to_string()));
@@ -115,12 +116,13 @@ fn a_refused_bundle_changes_nothing() {
 #[test]
 fn a_queued_call_starts_on_the_current_generation() {
     let runtime = tokio_runtime();
-    let settings = PoolSettings { write_runtimes: 1, ..shared_settings(1, 1) };
-    let pool = start(HELD_ONE, settings);
+    let pool = start(HELD_ONE, shared_settings(1, 1));
     let (seen_sender, seen_requests) = channel();
     let (tx, gate) = MemoryTx::with_gate("held");
     let held = call_on_thread(pool.lease().unwrap(), before_create(note("n1", "x")), tx.and_seen(seen_sender), far());
     assert_eq!(within_guard(&seen_requests, "the request of the held hook"), "wait:held");
+    // The second write runtime of generation 0 is held too: the next session waits in the queue.
+    let other = pool.lease().unwrap();
     let waiter = pool.clone();
     let queued = on_thread(move || {
         let mut lease = waiter.lease().unwrap();
@@ -135,6 +137,7 @@ fn a_queued_call_starts_on_the_current_generation() {
     assert_eq!(job_result(&queued_job, "the queued job"), Ok("\"two\"".to_string()));
     gate.send(()).unwrap();
     assert_eq!(title_of(within_guard(&held, "the held hook").0), text("one"));
+    drop(other);
     pool.open_for_tests("job");
     assert_eq!(job_result(&held_job, "the held job"), Ok("\"one\"".to_string()));
 }
@@ -145,8 +148,7 @@ fn a_queued_call_starts_on_the_current_generation() {
 #[test]
 fn an_old_thread_of_each_kind_ends_when_its_calls_end() {
     let runtime = tokio_runtime();
-    let settings = PoolSettings { write_runtimes: 1, ..shared_settings(1, 2) };
-    let pool = start(HELD_ONE, settings);
+    let pool = start(HELD_ONE, shared_settings(1, 2));
     let (seen_sender, seen_requests) = channel();
     let (tx, gate) = MemoryTx::with_gate("held");
     let held = call_on_thread(pool.lease().unwrap(), before_create(note("n1", "x")), tx.and_seen(seen_sender), far());
@@ -155,7 +157,8 @@ fn an_old_thread_of_each_kind_ends_when_its_calls_end() {
     seen(&pool, "wait:job");
     pool.swap(generation(TWO, "b2")).unwrap();
     let counts = pool.counts();
-    assert_eq!((counts.old_write, counts.old_shared, counts.free_write), (1, 1, 1), "{counts:?}");
+    // The old write runtime with no lease ended at the swap; the new generation has two free.
+    assert_eq!((counts.old_write, counts.old_shared, counts.free_write), (1, 1, 2), "{counts:?}");
     // The old thread has a free place and as few calls as the new one: a new call still takes the new thread.
     let waiting = spawn_job(&runtime, &pool, "wait-two", Duration::from_secs(3600));
     seen(&pool, "wait:two");
@@ -173,7 +176,7 @@ fn an_old_thread_of_each_kind_ends_when_its_calls_end() {
     assert_eq!(job_result(&job, "the held job"), Ok("\"one\"".to_string()));
     wait_for(&pool, |counts| counts.old_shared == 0);
     let counts = pool.counts();
-    assert_eq!((counts.free_write, counts.write_recreations, counts.shared_recreations), (1, 0, 0), "{counts:?}");
+    assert_eq!((counts.free_write, counts.write_recreations, counts.shared_recreations), (2, 0, 0), "{counts:?}");
 }
 
 /// An old shared thread that ends before its last call (a panic in a primitive) ends its started call as a current
@@ -182,10 +185,7 @@ fn an_old_thread_of_each_kind_ends_when_its_calls_end() {
 #[test]
 fn an_old_thread_that_ends_early_is_not_started_again() {
     let runtime = tokio_runtime();
-    let pool = start(
-        "jobs.define('boom', async () => { await __test.wait('boom'); __test.panic() })\n",
-        PoolSettings { write_runtimes: 1, ..shared_settings(1, 2) },
-    );
+    let pool = start("jobs.define('boom', async () => { await __test.wait('boom'); __test.panic() })\n", shared_settings(1, 2));
     let boom = spawn_job(&runtime, &pool, "boom", Duration::from_secs(3600));
     seen(&pool, "wait:boom");
     pool.swap(generation(TWO, "b2")).unwrap();
@@ -258,7 +258,7 @@ fn a_hundred_swaps_keep_no_old_slot_and_no_old_generation() {
     }
     let (generations, write, shared) = pool.kept_for_tests();
     assert!(generations <= 2, "{generations} generations are kept");
-    assert_eq!((write, shared), (1, 1), "the slots of old generations are kept");
+    assert_eq!((write, shared), (2, 1), "the slots of old generations are kept");
     assert_eq!(title(&mut pool.lease().unwrap()), text("two"));
 }
 
@@ -267,7 +267,7 @@ fn a_hundred_swaps_keep_no_old_slot_and_no_old_generation() {
 /// the fix: the drop ran on `the-writer`. Mutation: `Lease::drop` drops the thread in place → `the-writer`.
 #[test]
 fn the_runtime_of_an_old_lease_is_dropped_on_a_helper_thread() {
-    let pool = start(ONE, pool_settings(1));
+    let pool = start(ONE, pool_settings(2));
     let witness = pool.write_drop_witness_for_tests(0);
     let (go, wait) = channel::<()>();
     let (held, leased) = channel::<()>();

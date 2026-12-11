@@ -646,12 +646,13 @@ pub fn seen(pool: &Arc<Pool>, text: &str) {
 /// The memory of one call on a shared thread in the tests: 16 MiB.
 pub const CALL_MEMORY: usize = 16 * 1024 * 1024;
 
-/// The settings of the tests of the shared threads: one write runtime, `threads` shared threads of `places` places
-/// each, a turn limit of 1 h, and no cap for `after` runs.
+/// The settings of the tests of the shared threads: two write runtimes, one of them for a server session (a bundle with
+/// jobs or `after` hooks needs one, review 8 of 3a, item 3), `threads` shared threads of `places` places each, a turn
+/// limit of 1 h, and no cap for `after` runs.
 pub fn shared_settings(threads: usize, places: usize) -> PoolSettings {
     PoolSettings {
-        write_runtimes: 1,
-        server_sessions: 0,
+        write_runtimes: 2,
+        server_sessions: 1,
         shared_threads: threads,
         shared_call_memory_bytes: CALL_MEMORY,
         shared_thread_memory_bytes: places * CALL_MEMORY,

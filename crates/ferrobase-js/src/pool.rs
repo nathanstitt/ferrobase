@@ -406,9 +406,25 @@ fn load(
         return Err(LoadError::RegistrationDiffers.into());
     }
     let registrations = Arc::new(Registrations::check_mapped(table.clone(), schema, stacks.as_deref())?);
+    if let Some(refusal) = sessions_refusal(settings, &registrations) {
+        return Err(PoolError::Settings(refusal));
+    }
     let shared = threads.split_off(settings.write_runtimes);
     let generation = Arc::new(Generation { number, bundle, table, stacks, registrations, holds: AtomicUsize::new(0) });
     Ok(Loaded { write: threads, shared, generation })
+}
+
+/// The refusal of a bundle with a job or an `after` hook when the pool has no server session (review 8 of 3a, item 3):
+/// each write with hooks of such a call would get `server_busy` at once. 0 server sessions is allowed for a bundle
+/// with neither.
+fn sessions_refusal(settings: &PoolSettings, registrations: &Registrations) -> Option<String> {
+    let needs = !registrations.jobs.is_empty() || !registrations.hooks.after.is_empty();
+    (needs && settings.server_sessions == 0).then(|| {
+        format!(
+            "server_sessions is 0 (--server-sessions; the default is 0 with --write-runtimes 1, now {}), and the bundle has jobs or after hooks, whose writes with hooks need a server session: raise --write-runtimes to 2 or more, or give --server-sessions above 0",
+            settings.write_runtimes
+        )
+    })
 }
 
 /// The server code of an app: its registration table and its runtimes.
