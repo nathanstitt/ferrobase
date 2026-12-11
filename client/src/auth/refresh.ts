@@ -6,12 +6,21 @@
 export const REFRESH_LOCK = 'ferrobase-refresh'
 
 /** Runs `work` under the refresh lock when `navigator.locks` exists, else at once. */
-export function underRefreshLock<T>(work: () => Promise<T>): Promise<T> {
+export async function underRefreshLock<T>(work: () => Promise<T>): Promise<T> {
     const locks = (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks
     if (locks === undefined) {
         return work()
     }
-    return locks.request(REFRESH_LOCK, work)
+    // The result goes through a list: the DOM libraries of TypeScript do not agree on the type of `request` for a
+    // callback that gives a promise (`Promise<T>` in one, `Promise<Promise<T>>` in another).
+    const results: T[] = []
+    await locks.request(REFRESH_LOCK, async () => {
+        results.push(await work())
+    })
+    for (const value of results) {
+        return value
+    }
+    throw new Error('the refresh lock ended with no result')
 }
 
 /** A function whose calls share the run in flight: a call while one runs gets its result; a call after it starts a new one. */
