@@ -421,7 +421,8 @@ fn csp_script_src_takes_only_self_hashes_and_https_hosts() {
     }
     // The positive controls.
     let hash = "'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU='";
-    for item in ["'self'", "'SELF'", hash, "'sha384-abc'", "'sha512-abc'", "https://cdn.example.test", "https://cdn.example.test:8443/js/"] {
+    for item in ["'self'", "'SELF'", hash, "'sha384-abc'", "'sha512-abc'", "https://cdn.example.test", "https://cdn.example.test:8443/js/"]
+    {
         let settings = load(&script_src(item));
         assert_eq!(settings.csp["script-src"], [item], "{item}");
     }
@@ -463,7 +464,9 @@ fn templates_and_urls_are_stored_parsed_and_refuse_odd_text() {
         let message = refused(&sources(&[(key, bad)], &[], &[], Value::Null));
         assert!(message.contains(key), "{bad:?}: {message}");
     }
-    for bad in ["com.example.app://u@x/oauth#code={token}", "com.example.app:/o\\auth#code={token}", "com.example.app:/o\tauth#code={token}"] {
+    for bad in
+        ["com.example.app://u@x/oauth#code={token}", "com.example.app:/o\\auth#code={token}", "com.example.app:/o\tauth#code={token}"]
+    {
         let message = refused(&sources(&[(native, bad)], &[], &[], Value::Null));
         assert!(message.contains(native), "{bad:?}: {message}");
     }

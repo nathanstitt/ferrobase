@@ -515,7 +515,9 @@ fn a_keyed_write_does_not_replace_the_check_of_another_key() {
     let second_check = bound_check(&second);
     // The first signing key, with the check of another key in place.
     set_key_check(&database, second_check.clone());
-    let error = SigningKeys::load(&database, &first, clock_at(START).1).err().expect("a keyed write over the check of another key");
+    let Err(error) = SigningKeys::load(&database, &first, clock_at(START).1) else {
+        panic!("a keyed write over the check of another key");
+    };
     assert_names(&error.message, "master key", &[]);
     assert_eq!((key_check(&database), signing_key_count(&database)), (Some(second_check.clone()), 0), "the write changed the database");
     // A rotation, with the check of another key in place.
@@ -545,8 +547,10 @@ fn stale_temporary_key_files_are_removed() {
         std::fs::write(dir.path().join(name), b"x").expect("write");
     }
     assert_eq!(secrets::remove_stale_key_files(dir.path()).expect("removed"), 2);
-    let mut left: Vec<_> =
-        std::fs::read_dir(dir.path()).expect("read").map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned()).collect();
+    let mut left: Vec<_> = std::fs::read_dir(dir.path())
+        .expect("read")
+        .map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
     left.sort();
     assert_eq!(left, ["other.new-1", "secret.key", "secret.key.newer"]);
     assert_eq!(secrets::remove_stale_key_files(dir.path()).expect("none left"), 0);
