@@ -261,6 +261,9 @@ fn a_path_part_that_does_not_match_is_400() {
         format!("/ota/v1/Prod/hbc-99/android/{FP}/manifest.json"),
         format!("/ota/v1/production/hbc-123456/android/{FP}/manifest.json"),
         format!("/ota/v1/production/hbc-x/android/{FP}/manifest.json"),
+        // Review of Task 14, item 8: no leading zero.
+        format!("/ota/v1/production/hbc-099/android/{FP}/manifest.json"),
+        format!("/ota/v1/production/hbc-00/android/{FP}/manifest.json"),
         format!("/ota/v1/production/hbc-99/windows/{FP}/manifest.json"),
         "/ota/v1/production/hbc-99/android/5e9a21c0075632d9863/manifest.json".to_string(),
         format!("/ota/v1/production/hbc-99/android/{FP}/assets/{hash42}"),
@@ -335,23 +338,151 @@ fn an_asset_of_the_release_before_is_still_served() {
     assert_eq!(get(&server, &format!("/ota/v1/production/hbc-99/android/{FP}/{url}")).status, 200);
 }
 
+/// Review of Task 14, item 1 (fail closed): after a newer generation whose load fails, the server never serves the old
+/// map: each request below `/ota/v1` is 503 `ota_unavailable`, with one `ERROR` line for the generation. A good index
+/// of a later generation is served again.
 #[test]
-fn an_index_that_does_not_parse_keeps_the_old_answers_and_logs_one_error() {
+fn an_index_that_does_not_parse_closes_every_line_and_logs_one_error() {
     let work = tempfile::tempdir().unwrap();
     let data = work.path().join("data");
     let id = publish(&data, work.path(), "a", FP);
     let log = work.path().join("log");
     let server = start(&data, &log);
-    assert_eq!(manifest_id(&server), id);
+    let manifest = get(&server, &manifest_path("android", FP)).json();
+    assert_eq!(manifest["id"], id.as_str());
+    let launch = format!("/ota/v1/production/hbc-99/android/{FP}/{}", manifest["launchAsset"]["url"].as_str().unwrap());
     // A damaged index with a new generation, as a change that a hand edit broke.
+    let good = std::fs::read(data.join("ota/index.json")).unwrap();
     std::fs::write(data.join("ota/index.json"), "{").unwrap();
     std::fs::write(data.join("ota/generation"), "99\n").unwrap();
     for _ in 0..3 {
-        assert_eq!(manifest_id(&server), id);
+        refusal(&get(&server, &manifest_path("android", FP)), 503, "ota_unavailable");
+        refusal(&get(&server, &launch), 503, "ota_unavailable");
     }
     let errors = log_lines(&log, &["ERROR"]);
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors[0].contains("ota_store_invalid"), "{errors:?}");
+    // The index is good again, with a later generation.
+    let mut index: Value = serde_json::from_slice(&good).unwrap();
+    index["generation"] = 100.into();
+    std::fs::write(data.join("ota/index.json"), serde_json::to_string_pretty(&index).unwrap()).unwrap();
+    std::fs::write(data.join("ota/generation"), "100\n").unwrap();
+    assert_eq!(manifest_id(&server), id);
+}
+
+/// Review of Task 14, item 1: a retire beside a damaged release of another line is not fail-open. Item 2: the damaged
+/// line alone offers no update (503, one `ERROR` line that names it), the other lines serve, a restart works, and the
+/// damaged line can be retired.
+#[test]
+fn a_damaged_release_closes_only_its_line() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    publish(&data, work.path(), "a", FP);
+    let other = publish(&data, work.path(), "o", OTHER_FP);
+    let log = work.path().join("log");
+    let server = start(&data, &log);
+    assert_eq!(get(&server, &manifest_path("android", FP)).status, 200);
+    std::fs::remove_file(data.join("ota/updates").join(&other).join("native.json")).unwrap();
+    ota(&["retire", "--data", text(&data), "--platform", "android", "--fingerprint", FP]);
+    refusal(&get(&server, &manifest_path("android", FP)), 426, "update_app");
+    refusal(&get(&server, &manifest_path("android", OTHER_FP)), 503, "ota_unavailable");
+    let errors = log_lines(&log, &["ERROR"]);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains(OTHER_FP) && errors[0].contains(&other), "{errors:?}");
+    drop(server);
+
+    let log = work.path().join("log2");
+    let server = start(&data, &log);
+    refusal(&get(&server, &manifest_path("android", FP)), 426, "update_app");
+    refusal(&get(&server, &manifest_path("android", OTHER_FP)), 503, "ota_unavailable");
+    assert_eq!(log_lines(&log, &["ERROR", OTHER_FP]).len(), 1, "{}", std::fs::read_to_string(&log).unwrap());
+    let status = ferrobase(&["ota", "status", "--data", text(&data)]).output().unwrap();
+    assert!(String::from_utf8_lossy(&status.stdout).contains("damaged"), "{}", String::from_utf8_lossy(&status.stdout));
+    ota(&["retire", "--data", text(&data), "--platform", "android", "--fingerprint", OTHER_FP]);
+    refusal(&get(&server, &manifest_path("android", OTHER_FP)), 426, "update_app");
+}
+
+/// Review of Task 14, item 2: an index that does not read does not stop `serve`: `/ota/v1` is 503, with an `ERROR`
+/// line, and the web app and sync start.
+#[test]
+fn an_index_that_does_not_read_at_start_answers_503() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    publish(&data, work.path(), "a", FP);
+    std::fs::write(data.join("ota/index.json"), "{").unwrap();
+    let log = work.path().join("log");
+    let server = start(&data, &log);
+    refusal(&get(&server, &manifest_path("android", FP)), 503, "ota_unavailable");
+    assert_eq!(get(&server, "/").status, 200, "the web app is served");
+    let errors = log_lines(&log, &["ERROR"]);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("ota_store_invalid"), "{errors:?}");
+}
+
+/// Review of Task 14, item 2: a retired line serves only the retire directive, so its updates are not verified.
+#[test]
+fn a_retired_line_is_not_verified() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    publish(&data, work.path(), "a", FP);
+    let other = publish(&data, work.path(), "o", OTHER_FP);
+    ota(&["retire", "--data", text(&data), "--platform", "android", "--fingerprint", OTHER_FP]);
+    let launch = data.join("ota/updates").join(&other).join("bundle.hbc");
+    let mut bytes = std::fs::read(&launch).unwrap();
+    bytes[0] ^= 0xff;
+    std::fs::write(&launch, bytes).unwrap();
+    let log = work.path().join("log");
+    let server = start(&data, &log);
+    refusal(&get(&server, &manifest_path("android", OTHER_FP)), 426, "update_app");
+    assert_eq!(get(&server, &manifest_path("android", FP)).status, 200);
+    assert!(log_lines(&log, &["ERROR"]).is_empty(), "{}", std::fs::read_to_string(&log).unwrap());
+}
+
+/// Review of Task 14, item 4: a generation that goes back (a backup of the store put back beside a running server) is
+/// loaded, and the next change is seen.
+#[test]
+fn a_generation_that_goes_back_is_loaded() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    publish(&data, work.path(), "a", FP);
+    let backup_index = std::fs::read(data.join("ota/index.json")).unwrap();
+    let backup_generation = std::fs::read(data.join("ota/generation")).unwrap();
+    for label in ["b", "c", "d"] {
+        publish(&data, work.path(), label, FP);
+    }
+    let server = start(&data, &work.path().join("log"));
+    assert_eq!(get(&server, &manifest_path("android", FP)).status, 200);
+    std::fs::write(data.join("ota/index.json"), &backup_index).unwrap();
+    std::fs::write(data.join("ota/generation"), &backup_generation).unwrap();
+    ota(&["retire", "--data", text(&data), "--platform", "android", "--fingerprint", FP]);
+    refusal(&get(&server, &manifest_path("android", FP)), 426, "update_app");
+}
+
+/// Review of Task 14, item 6: an asset whose file is gone between the lookup and the open is 404, not 500.
+#[test]
+fn an_asset_whose_file_is_gone_is_404() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    let id = publish(&data, work.path(), "a", FP);
+    let server = start(&data, &work.path().join("log"));
+    let manifest = get(&server, &manifest_path("android", FP)).json();
+    std::fs::remove_file(data.join("ota/updates").join(&id).join("bundle.hbc")).unwrap();
+    let url = manifest["launchAsset"]["url"].as_str().unwrap();
+    refusal(&get(&server, &format!("/ota/v1/production/hbc-99/android/{FP}/{url}")), 404, "no_update");
+}
+
+/// Review of Task 14, item 8: `If-None-Match` is checked in each header line and each value of a list.
+#[test]
+fn if_none_match_checks_every_value() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    let id = publish(&data, work.path(), "a", FP);
+    let server = start(&data, &work.path().join("log"));
+    let etag = format!("\"{id}\"");
+    let path = manifest_path("android", FP);
+    assert_eq!(request(&server, "GET", &path, &[("If-None-Match", "\"x\""), ("If-None-Match", &etag)]).status, 304);
+    assert_eq!(request(&server, "GET", &path, &[("If-None-Match", &format!("\"x\", {etag}"))]).status, 304);
+    assert_eq!(request(&server, "GET", &path, &[("If-None-Match", "\"x\""), ("If-None-Match", "\"y\"")]).status, 200);
 }
 
 /// The ruling of Task 14: the server reads the index only after the generation changes, never for each request.
@@ -420,9 +551,10 @@ fn a_running_server_sees_a_stopped_change_after_the_next_command() {
 }
 
 /// Review of Task 14 (the reconcile): the server keeps the index's own generation of what it loaded, and loads again
-/// only for a generation file that is newer. A late file of an index that it already loaded does not load it again.
+/// only for a generation file of another value (review of Task 14, item 4: in either direction). A file equal to the
+/// loaded index's generation does not load it again.
 #[test]
-fn a_generation_file_that_is_not_newer_than_the_loaded_index_loads_nothing() {
+fn a_generation_file_equal_to_the_loaded_index_loads_nothing() {
     let work = tempfile::tempdir().unwrap();
     let data = work.path().join("data");
     publish(&data, work.path(), "a", FP);
@@ -460,10 +592,11 @@ fn each_request_is_a_debug_line() {
     let server = start(&data, &log);
     let path = manifest_path("android", FP);
     let answer = get(&server, &path);
-    let lines = log_lines(&log, &["DEBUG", &format!("path={path}"), "status=200", &format!("bytes={}", answer.body.len())]);
+    // Review of Task 14, item 6: the field is the length of the answer body (`Content-Length`), not a count of bytes sent.
+    let lines = log_lines(&log, &["DEBUG", &format!("path={path}"), "status=200", &format!("length={}", answer.body.len())]);
     assert_eq!(lines.len(), 1, "{:?}", std::fs::read_to_string(&log).unwrap());
     request(&server, "HEAD", &path, &[]);
-    assert_eq!(log_lines(&log, &["DEBUG", &format!("path={path}"), "status=200", "bytes=0"]).len(), 1);
+    assert_eq!(log_lines(&log, &["DEBUG", &format!("path={path}"), "status=200", "length=0"]).len(), 1);
 }
 
 #[test]
@@ -533,24 +666,59 @@ fn a_change_of_the_same_size_is_seen() {
     assert_eq!(manifest_id(&server), y);
 }
 
+/// Review of Task 14, item 2 (this test said "stops the start" before): an update that does not verify closes its own
+/// line at the start, with an `ERROR` line; the other lines serve.
 #[test]
-fn a_store_that_does_not_verify_stops_the_start() {
+fn an_update_that_does_not_verify_closes_its_line_at_start() {
     let work = tempfile::tempdir().unwrap();
     let data = work.path().join("data");
     let id = publish(&data, work.path(), "a", FP);
+    publish(&data, work.path(), "o", OTHER_FP);
     let launch = data.join("ota/updates").join(&id).join("bundle.hbc");
     let mut bytes = std::fs::read(&launch).unwrap();
     let last = bytes.len() - 1;
     bytes[last] ^= 0xff;
     std::fs::write(&launch, bytes).unwrap();
-    let output = serve_command(Path::new(EXAMPLE), &data).arg("--ota-allow-plain-js").output().unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty(), "no ready line");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("ota_store_invalid"), "{}", String::from_utf8_lossy(&output.stderr));
+    let log = work.path().join("log");
+    let server = start(&data, &log);
+    refusal(&get(&server, &manifest_path("android", FP)), 503, "ota_unavailable");
+    assert_eq!(get(&server, &manifest_path("android", OTHER_FP)).status, 200);
+    let errors = log_lines(&log, &["ERROR"]);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("ota_store_invalid") && errors[0].contains(FP), "{errors:?}");
+}
+
+/// Review of Task 14, item 2 (the start): `serve --prebuilt-native` beside a damaged release of another line does not
+/// stop the start: the release is not made (one `ERROR` line), and the other lines serve as the store has them.
+#[test]
+fn a_release_at_start_beside_a_damaged_store_does_not_stop_the_start() {
+    let work = tempfile::tempdir().unwrap();
+    let data = work.path().join("data");
+    let a = publish(&data, work.path(), "a", FP);
+    let other = publish(&data, work.path(), "o", OTHER_FP);
+    std::fs::remove_file(data.join("ota/updates").join(&other).join("native.json")).unwrap();
+    let dir = bundle(work.path(), "b", "android", FP);
+    let log = work.path().join("log");
+    let mut child = serve_command(Path::new(EXAMPLE), &data)
+        .args(["--ota-allow-plain-js", "--prebuilt-native", text(&dir)])
+        .stdout(Stdio::piped())
+        .stderr(std::fs::File::create(&log).unwrap())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let ready: Value =
+        serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line: {line:?}; {}", std::fs::read_to_string(&log).unwrap()));
+    let server = Server { child, url: ready["url"].as_str().unwrap().to_string() };
+    assert_eq!(ready["updates"], serde_json::json!({}), "{ready}");
+    assert_eq!(manifest_id(&server), a, "the release was not made");
+    refusal(&get(&server, &manifest_path("android", OTHER_FP)), 503, "ota_unavailable");
+    assert!(!log_lines(&log, &["ERROR", "ota_store_invalid", text(&dir)]).is_empty(), "{}", std::fs::read_to_string(&log).unwrap());
 }
 
 /// An iOS update is served only when the binary's record of its fingerprint holds each group that it uses: at the
-/// start, and at a reload (where the old index stays).
+/// start, and at a reload. Review of Task 14, items 2 and 3: a record that no longer holds a group closes the line
+/// (fail closed), and does not stop a restart.
 #[test]
 fn an_ios_update_is_served_only_with_its_record() {
     let work = tempfile::tempdir().unwrap();
@@ -566,18 +734,30 @@ fn an_ios_update_is_served_only_with_its_record() {
     let log = work.path().join("log");
     let server = start(&data, &log);
     assert_eq!(get(&server, &manifest_path("ios", FP)).status, 200);
-    // A record that no longer holds the group (a hand edit), and a new generation: the reload fails.
+    // `register --replace` with a record that the live release does not fit is refused (item 3).
+    let narrow = work.path().join("narrow.json");
+    std::fs::write(&narrow, r#"{"groups": [], "frameworks": []}"#).unwrap();
+    let output =
+        ferrobase(&["ota", "register", "--replace", "--data", text(&data), "--fingerprint", FP, "--record", text(&narrow), "--json"])
+            .output()
+            .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let error: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(error["error"]["code"], "ota_record_conflict", "{error}");
+    assert_eq!(get(&server, &manifest_path("ios", FP)).status, 200);
+    // A record that no longer holds the group (a hand edit), and a new generation: the line is closed.
     std::fs::write(data.join(format!("ota/binaries/ios/{FP}.json")), "{\"groups\": [], \"frameworks\": []}\n").unwrap();
     let generation: u64 = std::fs::read_to_string(data.join("ota/generation")).unwrap().trim().parse().unwrap();
     std::fs::write(data.join("ota/generation"), format!("{}\n", generation + 1)).unwrap();
-    assert_eq!(get(&server, &manifest_path("ios", FP)).status, 200, "the old index stays");
+    refusal(&get(&server, &manifest_path("ios", FP)), 503, "ota_unavailable");
     let errors = log_lines(&log, &["ERROR"]);
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors[0].contains("ios_group_not_linked"), "{errors:?}");
     drop(server);
-    let output = serve_command(Path::new(EXAMPLE), &data).arg("--ota-allow-plain-js").output().unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("ios_group_not_linked"), "{}", String::from_utf8_lossy(&output.stderr));
+    let log = work.path().join("log2");
+    let server = start(&data, &log);
+    refusal(&get(&server, &manifest_path("ios", FP)), 503, "ota_unavailable");
+    assert_eq!(log_lines(&log, &["ERROR", "ios_group_not_linked"]).len(), 1, "{}", std::fs::read_to_string(&log).unwrap());
 }
 
 #[test]
@@ -592,7 +772,14 @@ fn a_plain_javascript_update_needs_the_flag() {
     // Plain JavaScript has no bytecode version: it fits each `<n>`.
     assert_eq!(get(&server, &format!("/ota/v1/production/hbc-98/android/{FP}/manifest.json")).status, 200);
     drop(server);
-    let output = serve_command(Path::new(EXAMPLE), &data).output().unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("plain_js_refused"), "{}", String::from_utf8_lossy(&output.stderr));
+    // Without the flag the line is closed (review of Task 14, item 2: the start goes on).
+    let log = work.path().join("log2");
+    let mut child =
+        serve_command(Path::new(EXAMPLE), &data).stdout(Stdio::piped()).stderr(std::fs::File::create(&log).unwrap()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let ready: Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("no ready line: {line:?}"));
+    let server = Server { child, url: ready["url"].as_str().unwrap().to_string() };
+    refusal(&get(&server, &format!("/ota/v1/production/hbc-98/android/{FP}/manifest.json")), 503, "ota_unavailable");
+    assert_eq!(log_lines(&log, &["ERROR", "plain_js_refused"]).len(), 1, "{}", std::fs::read_to_string(&log).unwrap());
 }

@@ -151,7 +151,7 @@ All paths are under `/ota/v1`. The app writes `<server>/ota/v1/<channel>/hbc-<n>
 | `GET /ota/v1/<channel>/hbc-<n>/<platform>/<fingerprint>/assets/<hash>` | 200 and the bytes; or 404 |
 
 - `HEAD` works for both. Another method is 405.
-- Path parts: `<channel>` matches `[a-z][a-z0-9-]{0,31}`; `<n>` is 1 to 5 digits; `<platform>` is `ios` or `android`; `<fingerprint>` matches `[0-9a-f]{20}`; `<hash>` is 43 characters of base64url. A part that does not match is 400 `invalid_request`. The server looks each part up in memory. It never joins a part to a directory.
+- Path parts: `<channel>` matches `[a-z][a-z0-9-]{0,31}`; `<n>` is 1 to 5 digits with no leading zero (`hbc-0` is valid, `hbc-099` is not: one number has one path; review of Task 14); `<platform>` is `ios` or `android`; `<fingerprint>` matches `[0-9a-f]{20}`; `<hash>` is 43 characters of base64url. A part that does not match is 400 `invalid_request`. The server looks each part up in memory. It never joins a part to a directory.
 - No request starts a build. Each answer comes from memory or from one file of the store.
 - No auth: the launcher cannot send a header (F1). A bundle is public, as the web bundle is.
 
@@ -171,9 +171,9 @@ All paths are under `/ota/v1`. The app writes `<server>/ota/v1/<channel>/hbc-<n>
 - `runtimeVersion` is the fingerprint. `assets` holds each file of the bundle other than the launch file and `native.json`, with its path in the bundle (iOS `assets/…`, Android `drawable-<density>/…` and `raw/…`).
 - `createdAt` is a constant. Under "the server's update wins" the date has no meaning, and a constant makes the manifest a pure function of the bundle.
 - The manifest is written one time, when the bundle enters the store. Its bytes do not depend on the channel.
-- Headers: `Content-Type: application/json`, `Cache-Control: no-cache`, a strong `ETag`.
+- Headers: `Content-Type: application/json`, `Cache-Control: no-cache`, a strong `ETag`. `If-None-Match` is checked in each header line and each value of its list.
 - An asset answer has `Content-Type: application/octet-stream`, `Cache-Control: public, max-age=31536000, immutable`, a strong `ETag` and `X-Content-Type-Options: nosniff`. No `Range`.
-- An asset is served when its hash is a file of a release that the (channel, platform, fingerprint) keeps (section 8). So a download that began before a new release can end.
+- An asset is served when its hash is a file of a verified release that an active (channel, platform, fingerprint) keeps (section 8). So a download that began before a new release can end. A retired line serves only the retire directive (426): no asset (review of Task 14; a file that is open already is sent to its end). A file that is gone when the server opens it (a sweep) is 404.
 
 ### Refusals
 
@@ -184,10 +184,11 @@ A refusal is a JSON object `{"error": <code>, "message": <text>}`, at most 1024 
 | 426 | `update_app` | The channel has a release for the platform, but none for this fingerprint and bytecode version. The body also has `fingerprint` and `bytecodeVersion` of the request | Shows "Update the app". Downloads nothing, keeps its bundle |
 | 404 | `no_update` | The channel does not exist, or has no release for the platform | Shows "This server has no app for this device" |
 | 400 | `invalid_request` | A path part does not match | Logs it; shows the server error screen |
+| 503 | `ota_unavailable` | The store does not load (each request below `/ota/v1`), or the current release of this active line does not verify, is damaged, or does not fit the link-set record of its fingerprint (this line's manifest). Fail closed: the server offers no update that it cannot prove (review of Task 14) | Keeps its bundle, as for a proxy's 502: offline |
 
 - The server cannot know if the binary is older or newer than the server. The text of 426 says both: "This version of the app does not fit this server. Install the current version of the app. If the app is current, the server needs an upgrade."
 - The server logs the first 426 of each (platform, fingerprint) since its start at `warn`. The operator then sees that a binary in use needs an update.
-- The server logs each OTA request at `debug` with the path, the status and the bytes. The e2e runner reads these lines.
+- The server logs each OTA request at `debug` with the path, the status and `length`, the length of the answer body (its `Content-Length`; 0 for HEAD and 304). It is not a count of the bytes that reached the client. The e2e runner reads these lines.
 
 ## 8. The update store
 
@@ -237,11 +238,18 @@ A refusal is a JSON object `{"error": <code>, "message": <text>}`, at most 1024 
 - **Channels.** A channel exists when it has a release. At most 16 channels (`MAX_CHANNELS`). `production` is the default.
 - **A change** takes `lock`, reads `index.json`, writes the new file beside it and renames it. Each step leaves a readable store: a new update directory with no release is swept by the next change.
 - **A read** (`ota status`, the load of a server) takes the shared lock of `lock` over the read of the index and its checks (and, for a server, the verification of its updates), so no sweep deletes an update that the read names (review of Task 13). A change keeps the exclusive lock.
-- **A damaged update** (a release whose update has no `native.json`, or one of another platform, fingerprint or bundle id) stops a publish and a server load. It does not stop `ota status` (the line is marked `damaged`, with a warning line for each damaged release), `ota retire`, `ota register`, or `ota rollback` to a release whose update is intact.
+- **A damaged update** (a release whose update has no `native.json`, or one of another platform, fingerprint or bundle id) stops a publish. It does not stop `ota status` (the line is marked `damaged`, with a warning line for each damaged release), `ota retire`, `ota register`, or `ota rollback` to a release whose update is intact. A publish of the same bundle repairs it (the import above).
+- **The load of a server works line by line (review of Task 14).** One bad OTA file must not take down the web app and sync, and the server must never offer an update that it cannot prove. So:
+  - An index that does not read (or does not parse, or breaks a rule of the index) does not stop `serve`: each request below `/ota/v1` is 503 `ota_unavailable`, with one `error` line for each generation, and the web app and sync start.
+  - A retired line (`active: false`) is not verified: it serves only the retire directive (426).
+  - An active line whose current release is damaged, does not verify, is plain JavaScript without the test flag, or does not fit the link-set record of its fingerprint (or has no record) is closed: its manifest is 503 `ota_unavailable` and it serves no asset, with one `error` line at each load. Each other line serves. An earlier release of a live line that does not verify is one `error` line, and its files are not served.
+  - A `serve --native` or `--prebuilt-native` release that the damaged store refuses (`ota_store_invalid`) is one `error` line; the start goes on without that release.
+- **A record that a live release does not fit is refused (review of Task 14).** `ota register` (also `--replace`) refuses a record of an iOS fingerprint when the current release of an active line of that fingerprint, in any channel, uses a group or a framework that the record does not hold (`ota_record_conflict`, which names each such release). The operator retires those lines first. The server also checks the record of each line at each load, so a hand edit closes the line.
 - **The generation (ruling of Task 14).** Each change (`release`, `rollback`, `retire`, `register`) adds one to `generation` of the index under the lock, renames the index, and then writes the same number to the file `generation`. A call that changes nothing writes nothing else.
 - **The reconcile (review of Task 14).** Each `ota` command (also one that only reads or that fails) and each server start take the lock and compare the index's own `generation` with the file `generation`. When the index is newer (a change that stopped between the two renames) or the file does not read, they write the file again. A file that is newer than the index stays. A store that does not exist is not made. An index that does not read is not reconciled: the command or the start then reports it.
-- **The server reads a change with no restart.** At each OTA request the server reads the file `generation` (one small file; never the index, never a `native.json`). The server keeps the index's own `generation` of what it loaded. When the file is a number that it did not see at its last load and is newer than that generation, it loads the index again (with its checks), verifies each update that it did not hold, and then serves the new index. A late file of an index that it loaded already does not load the index again. An index or an update that does not verify is one `error` log line, the server keeps the old index, and it does not read the index again until the number changes. A change that does not change the size of `index.json` is seen too.
+- **The server reads a change with no restart.** At each OTA request the server reads the file `generation` (one small file; never the index, never a `native.json`). The server keeps the index's own `generation` of what it loaded, and the number of the file at its last good load. When the file is another number than both, in either direction (a store put back from a backup goes back; review of Task 14), it loads the index again (with its checks, line by line, above), verifies each update that it did not hold, and then serves the new index. A late file of an index that it loaded already does not load the index again. One load runs at a time, in a task of its own: each request that needs it waits for its end, and a request that is dropped does not stop it. **Fail closed:** a load that fails leaves no index: each request is 503 `ota_unavailable` (one `error` line for each generation) until a load succeeds; each request tries the load again. The server never serves the old index after it saw a newer generation. A generation file that does not read is 503 too. A change that does not change the size of `index.json` is seen too.
 - **The window that is left.** A change that stops after the rename of the index and before the write of the file `generation` is in the index, but a running server does not see it. The window closes at the next `ota` command, at the next server start, or at the next change, whichever comes first. A crash in this window is rare (the two renames are next to each other), and the change itself is complete: no update or release is lost.
+- **The window of a record (review of Task 14, item 7).** `ota register` writes the record file (a rename), then (`--replace` only) its audit line, and then commits the index with the next generation. A crash between the rename of the record and the commit leaves the new record in the store with no new generation: a running server keeps the lines that it loaded with the old record until the next change of the store or its next start, when it checks each line against the new record. The record and the index are two files, so one rename cannot cover both; the check of `ota register` against the live releases (above) runs before the write, so the new record never refuses a live release that the server serves.
 - The `ferrobase ota` commands do not take the lock of the data directory (`<data>/lock`), which a running server holds. They take only `<data>/ota/lock`.
 
 ## 9. The server and the commands
@@ -262,7 +270,7 @@ At start, after the web build and before the database opens:
 4. Import and release (section 8), source `serve`.
 5. Load the index. The ready line gets `"updates": {"ios": {"fingerprint", "updateId", "bundleId"}, "android": {…}}`.
 
-A failed native build stops the start, as a failed web build does. Without `--native` and `--prebuilt-native`, the server still serves the store as it is: an empty store answers 404 `no_update`.
+A failed native build stops the start, as a failed web build does. A damaged store does not (section 8). Without `--native` and `--prebuilt-native`, the server still serves the store as it is: an empty store answers 404 `no_update`.
 
 ### `ferrobase ota`
 
@@ -434,7 +442,8 @@ Update files are read from disk for each request (a bundle can be large), not he
 
 | Code | Where | Meaning |
 |---|---|---|
-| `update_app`, `no_update`, `invalid_request` | HTTP body | Section 7 |
+| `update_app`, `no_update`, `invalid_request`, `ota_unavailable` | HTTP body | Section 7 |
+| `ota_record_conflict` | `ota register` (also `--replace`) | The current release of an active iOS line of the fingerprint uses a group or a framework that the new record does not hold; the message names each such release (section 8) |
 | `ota_bundle_invalid` | `ota publish`, `serve --prebuilt-native` | The directory does not verify against its `native.json`; the message has the cause |
 | `ota_no_fingerprint` | import | The bundle was built without `--fingerprint` |
 | `plain_js_refused` | import | A plain JavaScript bundle, without the test flag |
@@ -444,7 +453,7 @@ Update files are read from disk for each request (a bundle can be large), not he
 | `ota_unknown_line` | `retire`, `rollback --fingerprint` | The index has no line of that channel, platform and fingerprint |
 | `line_retired` | `rollback` | The line (or each line of the platform, with no `--fingerprint`) is retired: publish to it first |
 | `ota_limit` | import, `publish` | A limit of section 15 |
-| `ota_store_invalid` | each command, `serve` | `index.json` does not parse or has another `formatVersion` |
+| `ota_store_invalid` | each command; the `error` lines of `serve` | `index.json` does not parse or has another `formatVersion`, or an update does not verify (`serve` does not stop: section 8) |
 | `ota_patch_missing` | `fingerprint`, `ota embed`, `ota patch --check` | The installed One does not have the patch |
 | `unsupported_version` | `ota patch` | The installed One is not the pinned version |
 | `E_UPDATES_REFUSED`, `E_UPDATES_BAD_UPDATE` | launcher to JavaScript | Section 10, changes 4 and 8 |
@@ -605,3 +614,5 @@ S0, 2026-12-07, Linux x64, the branch of this spec: `pnpm install --frozen-lockf
 | 8, 9, 16 | Readers take the shared lock; a damaged update stops only a publish and a server load; `rollback` of a retired line is `line_retired` and of an unknown fingerprint `ota_unknown_line`; `ota register --replace` with an audit line | A read raced with a sweep (2 false `ota_store_invalid` in 8,533 reads); one damaged update blocked `retire` and `status`; a rollback moved `current` of a retired line; a damaged record could not be replaced (review of Task 13) |
 | 5 (F18), 10 | The analysis of the patch has tighter safe places (an assignment only as a statement, `await` only on `import('one')`, a static read only of a step, a catalog name or a member that the member rewrite resolves, `require` only as a direct call), and the plugin counts every group for a module that the member rewrite cannot follow | More forms gave a false "equal": `(a = One)`, `await One`, `One.valueOf()`, `const r = require` (review of Task 13). A static read of catalog names only made `One.Updates` and `One.FileSystem` `all`, and the fixture's iOS build failed (ruling (b), review of Task 14) |
 | 8, 9 | Each `ota` command and each server start reconcile the file `generation` with the index's own `generation`; the server keeps the index's own generation of what it loaded and loads again only for a newer file; the window that is left is stated | A change that stopped between its two renames stayed unseen by a running server until the next change, and a call that changed nothing was the only repair (review of Task 14) |
+| 8 | `serve` sets the line of each fingerprint that it builds active again (one warning when the line was inactive) and still never moves `current` | A server that built A, then B, then A again gave its own binary of A a 426 (concern 2 of Task 12; ruling 2026-12-10) |
+| 7, 8, 9, 16 | The server fails closed: a load that fails leaves no index (503 `ota_unavailable`), never the old one; the load works line by line (a retired line is not verified; a line whose current release does not verify is closed alone); a damaged store does not stop `serve` (the start said "the store does not verify: stop" before); a generation that goes back loads; one load at a time in a task of its own; `ota register` refuses a record that a live release does not fit (`ota_record_conflict`); a gone asset is 404; the debug field is `length`; `If-None-Match` checks each value; `hbc-<n>` has no leading zero; the window of a record write is stated | A failed reload kept the old map, so a retire or a rollback had no effect; one damaged release stopped each server start and no command repaired it; a narrower record replaced a record that a live release needed; a restored backup was not seen (review of Task 14) |

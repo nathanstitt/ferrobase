@@ -826,6 +826,34 @@ fn a_second_record_of_one_fingerprint_is_refused_unless_equal() {
     assert!(leftovers(&store).is_empty(), "{:?}", leftovers(&store));
 }
 
+/// Review of Task 14, item 3: a record that a live iOS release needs a group of cannot be replaced; the refusal names
+/// each such release. After the operator retires the line, the replace is done.
+#[test]
+fn a_replace_that_a_live_release_does_not_fit_is_refused() {
+    let work = tempfile::tempdir().unwrap();
+    let store = Store::open(&work.path().join("data"));
+    store.register_ios_binary(FINGERPRINT, &groups(&["maps"])).unwrap();
+    let dir = ios_bundle(work.path(), FINGERPRINT, "maps", &["maps"]);
+    let (imported, _) = store.import_and_release(&dir, PlainJs::Refuse, &production(), Source::Publish, NOW).unwrap();
+    let staging: Channel = "staging".parse().unwrap();
+    store.release(&staging, &imported.update_id, Source::Publish, NOW).unwrap();
+    let generation = store.generation().unwrap();
+    let error = store.replace_ios_binary(FINGERPRINT, &groups(&[])).unwrap_err();
+    assert_eq!(error.code(), "ota_record_conflict", "{error}");
+    let text = error.to_string();
+    assert!(text.contains(&imported.update_id) && text.contains("production") && text.contains("staging"), "{text}");
+    assert!(text.contains("maps"), "{text}");
+    assert_eq!(store.ios_binary(FINGERPRINT).unwrap(), Some(groups(&["maps"])), "the record stays");
+    assert_eq!(store.generation().unwrap(), generation, "nothing changed");
+    // A record that the release fits is no conflict; then the lines are retired, and any record is taken.
+    store.replace_ios_binary(FINGERPRINT, &groups(&["maps", "media"])).unwrap();
+    store.retire(&production(), Platform::Ios, FINGERPRINT).unwrap();
+    assert_eq!(store.replace_ios_binary(FINGERPRINT, &groups(&[])).unwrap_err().code(), "ota_record_conflict", "staging is live");
+    store.retire(&staging, Platform::Ios, FINGERPRINT).unwrap();
+    store.replace_ios_binary(FINGERPRINT, &groups(&[])).unwrap();
+    assert_eq!(store.ios_binary(FINGERPRINT).unwrap(), Some(groups(&[])));
+}
+
 #[test]
 fn a_record_that_does_not_read_is_ios_link_set_invalid() {
     let work = tempfile::tempdir().unwrap();

@@ -378,19 +378,14 @@ pub async fn serve(
         ..Options::default()
     };
     // The native bundles of `--native` and `--prebuilt-native`: built (or read), imported and released, after the web
-    // build and before the database opens. A failure stops the start, as a failed web build does.
+    // build and before the database opens. A failed build stops the start, as a failed web build does; a store that is
+    // damaged does not (`release_at_start`).
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
     let released = ota::release_at_start(&app.dir, data, &native, now).await?;
-    // The update store: an index or an update that does not verify stops the start, before the database opens.
+    // The update store. One bad OTA file must not stop the web app and sync (review of Task 14, item 2): a store that
+    // does not load, or a line that does not verify, offers no update, with an `ERROR` line.
     let plain_js = if native.allow_plain_js { ota::PlainJs::Allow } else { ota::PlainJs::Refuse };
-    let ota_service = ota::OtaService::load(data, plain_js).map_err(|error| {
-        anyhow::anyhow!(
-            "the update store in {} does not verify ({}): {}",
-            data.join("ota").display(),
-            error.code(),
-            build_command::printable(&error.to_string())
-        )
-    })?;
+    let ota_service = ota::OtaService::load(data, plain_js);
     let updates = ready_updates(&ota_service, &native, &released)?;
     let db_dir = data.join("db");
     std::fs::create_dir_all(&db_dir).with_context(|| format!("cannot create {}", db_dir.display()))?;

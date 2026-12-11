@@ -6,7 +6,7 @@ mod http;
 mod store;
 
 pub use at_start::{StartUpdate, compiler_refusal, release_at_start};
-pub use http::{MAX_REFUSAL_LOG, NO_UPDATE_MESSAGE, OtaService, REFUSAL_BODY_LIMIT, UPDATE_APP_MESSAGE};
+pub use http::{MAX_REFUSAL_LOG, NO_UPDATE_MESSAGE, OtaService, REFUSAL_BODY_LIMIT, UNAVAILABLE_MESSAGE, UPDATE_APP_MESSAGE};
 pub use store::{
     Channel, DEFAULT_CHANNEL, Damage, INDEX_FORMAT_VERSION, Imported, Index, Line, MAX_CHANNELS, MAX_FILE_BYTES, MAX_FILES, MAX_RELEASES,
     OtaError, PlainJs, Release, Released, Source, Store, rfc3339,

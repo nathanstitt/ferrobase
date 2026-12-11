@@ -27,13 +27,15 @@ fn start_error(what: &str, error: &OtaError) -> anyhow::Error {
 /// the bundle's own link set, so the app needs no `ios/one-link-set.json`), the environment of the process, the React
 /// Compiler cache `<data>/cache`, and the bytecode of the store's updates of the platform (a bundle id that the store
 /// has runs no Hermes step). Each warning of a build is one `warn` line. Then each bundle goes through
-/// [`Store::import_and_release`], which checks an iOS update against the link-set record of its fingerprint.
+/// [`Store::import_and_release`], which checks an iOS update against the link-set record of its fingerprint. A store
+/// that is damaged (`ota_store_invalid`) is one `ERROR` line for the bundle, which is not released, and the start goes
+/// on (review of Task 14, item 2); the result then has no entry for that platform.
 ///
 /// # Errors
 ///
 /// A prebuilt directory that does not verify (`ota_bundle_invalid`, with the directory and the reason), two prebuilt
-/// directories of one platform, a binary with no compiler, a failed build (its code and message), or the error of the
-/// import or the release (`ios_link_set_missing`, `ios_group_not_linked`, `plain_js_refused`, …).
+/// directories of one platform, a binary with no compiler, a failed build (its code and message), or another error of
+/// the import or the release (`ios_link_set_missing`, `ios_group_not_linked`, `plain_js_refused`, …).
 pub async fn release_at_start(app: &Path, data: &Path, native: &NativeServe, now: u64) -> anyhow::Result<Vec<StartUpdate>> {
     let channel = native.channel.clone().unwrap_or_else(Channel::production);
     let plain_js = if native.allow_plain_js { PlainJs::Allow } else { PlainJs::Refuse };
@@ -87,9 +89,22 @@ pub async fn release_at_start(app: &Path, data: &Path, native: &NativeServe, now
     }
     let mut released = Vec::new();
     for (platform, dir) in bundles {
-        let (imported, _) = store
-            .import_and_release(&dir, plain_js, &channel, Source::Serve, now)
-            .map_err(|error| start_error(&format!("the {platform} bundle in {} was not released", dir.display()), &error))?;
+        let what = format!("the {platform} bundle in {} was not released", dir.display());
+        let imported = match store.import_and_release(&dir, plain_js, &channel, Source::Serve, now) {
+            Ok((imported, _)) => imported,
+            // A damaged store (a release that names a damaged update) does not stop the start (review of Task 14, item
+            // 2: one bad OTA file must not stop the web app and sync). The store's load closes what is damaged.
+            Err(error @ OtaError::StoreInvalid { .. }) => {
+                tracing::error!(
+                    code = error.code(),
+                    reason = %printable(&error.to_string()),
+                    "{}: the update store is damaged; the server starts without this release",
+                    printable(&what)
+                );
+                continue;
+            }
+            Err(error) => return Err(start_error(&what, &error)),
+        };
         released.push(StartUpdate {
             platform,
             fingerprint: imported.fingerprint,

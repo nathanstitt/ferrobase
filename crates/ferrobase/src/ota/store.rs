@@ -528,6 +528,18 @@ pub enum OtaError {
         /// The fingerprint.
         fingerprint: String,
     },
+    /// A new link-set record that a live iOS release does not fit (review of Task 14, item 3): the release uses a group
+    /// or a framework that the new record does not hold. Retire those lines first.
+    #[error(
+        "the link-set record of the iOS fingerprint {fingerprint} is not changed: {what}; retire these lines first \
+         (`ferrobase ota retire`)"
+    )]
+    RecordConflict {
+        /// The fingerprint.
+        fingerprint: String,
+        /// Each live release that needs more than the new record, and what it needs.
+        what: String,
+    },
     /// A link-set record cannot be read or is not the record of its fingerprint, or an update uses a group or a
     /// framework that the record does not hold: the code and the message of `ferrobase_build`.
     #[error("{0}")]
@@ -560,6 +572,7 @@ impl OtaError {
             OtaError::UnknownLine { .. } => "ota_unknown_line",
             OtaError::LineRetired { .. } => "line_retired",
             OtaError::IosRecordMissing { .. } => "ios_link_set_missing",
+            OtaError::RecordConflict { .. } => "ota_record_conflict",
             OtaError::LinkSet(error) => error.code(),
             OtaError::Io { .. } => "io_error",
         }
@@ -937,6 +950,18 @@ impl Store {
         then(self.read_index_unlocked(Strict::Yes)?.0)
     }
 
+    /// The index and its damaged releases, and then `then` on them, under one shared lock: the load of a server (review
+    /// of Task 14, item 2: a damaged release closes only its own line).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Store::read_index`] but the damaged updates, and of `then`.
+    pub fn read_index_lenient_with<R>(&self, then: impl FnOnce(Index, Vec<Damage>) -> Result<R, OtaError>) -> Result<R, OtaError> {
+        let _shared = self.lock_shared()?;
+        let (index, damaged) = self.read_index_unlocked(Strict::No)?;
+        then(index, damaged)
+    }
+
     /// The index for `ota status` (shared lock): a release that names a damaged update does not stop the read; each
     /// one is a [`Damage`].
     ///
@@ -1277,8 +1302,33 @@ impl Store {
                 ),
             }));
         }
+        self.check_live_releases(&index, fingerprint, &record)?;
         self.write_record(&path, &record)?;
         self.commit(&mut index)
+    }
+
+    /// Refuses a new record of `fingerprint` that a live release does not fit (review of Task 14, item 3): the current
+    /// release of each active iOS line of the fingerprint, in each channel, must use only what `record` holds. A
+    /// release whose `native.json` does not read is not served (the server closes its line), so it is not checked.
+    fn check_live_releases(&self, index: &Index, fingerprint: &str, record: &LinkedSet) -> Result<(), OtaError> {
+        let mut conflicts = Vec::new();
+        for (channel, platforms) in &index.channels {
+            let Some(line) = platforms.get(Platform::Ios.as_str()).and_then(|lines| lines.get(fingerprint)) else { continue };
+            if !line.active {
+                continue;
+            }
+            let path = self.update_dir(&line.current).join("native.json");
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let Ok(native) = serde_json::from_str::<NativeManifest>(&text) else { continue };
+            let Some(used) = &native.ios_link_set else { continue };
+            if let Err(error) = ferrobase_build::check_linked(record, used) {
+                conflicts.push(format!("the live release {} of the line {channel} ios {fingerprint}: {error}", line.current));
+            }
+        }
+        if conflicts.is_empty() {
+            return Ok(());
+        }
+        Err(OtaError::RecordConflict { fingerprint: fingerprint.to_string(), what: conflicts.join("; ") })
     }
 
     /// `ota register --replace` (review of Task 13): keeps `record` for `fingerprint` also when the store has another
@@ -1288,7 +1338,8 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// [`OtaError::BundleInvalid`] for a fingerprint that is not `[0-9a-f]{20}`; [`OtaError::StoreInvalid`];
+    /// [`OtaError::BundleInvalid`] for a fingerprint that is not `[0-9a-f]{20}`; [`OtaError::RecordConflict`] when the
+    /// current release of an active line of the fingerprint uses more than `record` holds; [`OtaError::StoreInvalid`];
     /// [`OtaError::Io`].
     pub fn replace_ios_binary(&self, fingerprint: &str, record: &LinkedSet) -> Result<Option<String>, OtaError> {
         let path = self.record_path(fingerprint)?;
@@ -1300,6 +1351,7 @@ impl Store {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(io("read", &path)(error)),
         };
+        self.check_live_releases(&index, fingerprint, &record)?;
         self.write_record(&path, &record)?;
         if let Some(old) = &old {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
