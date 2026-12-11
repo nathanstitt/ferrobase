@@ -1,0 +1,7 @@
+{
+    "name": "fixture-dev-styles",
+    "private": true,
+    "dependencies": {
+        "tailwindcss": "4.3.5"
+    }
+}

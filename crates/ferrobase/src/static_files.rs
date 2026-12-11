@@ -220,12 +220,12 @@ fn server_error() -> Response {
     (StatusCode::INTERNAL_SERVER_ERROR, [(header::X_CONTENT_TYPE_OPTIONS, "nosniff")]).into_response()
 }
 
-fn not_found() -> Response {
+pub(crate) fn not_found() -> Response {
     (StatusCode::NOT_FOUND, [(header::X_CONTENT_TYPE_OPTIONS, "nosniff")]).into_response()
 }
 
 /// One's preload and loader modules, which no build can write. They change with the request, so they are not cached.
-fn stub_response(stub: &'static str, head: bool) -> Response {
+pub(crate) fn stub_response(stub: &'static str, head: bool) -> Response {
     let headers = [
         (header::CONTENT_TYPE, "text/javascript; charset=utf-8".to_string()),
         (header::CACHE_CONTROL, NO_CACHE.to_string()),
@@ -239,7 +239,7 @@ fn stub_response(stub: &'static str, head: bool) -> Response {
 /// plain file name: no `..`, `.` or empty part, no backslash, no NUL, and no encoded slash, backslash or
 /// NUL after the percent-decoding of a part. `/` is `index.html`; one trailing slash is allowed (a client
 /// route may end with one).
-fn lookup_key(url_path: &str) -> Option<String> {
+pub(crate) fn lookup_key(url_path: &str) -> Option<String> {
     if url_path == "/" {
         return Some("index.html".to_string());
     }
@@ -281,7 +281,7 @@ fn percent_decode(part: &str) -> Option<String> {
 
 /// A client route: not under `assets/`, a last part whose extension is not in the content-type table, and a request that accepts HTML
 /// (`text/html`, `application/xhtml+xml`, `text/*` or `*/*`; no `Accept` header counts as `*/*`).
-fn is_page_request(key: &str, headers: &HeaderMap) -> bool {
+pub(crate) fn is_page_request(key: &str, headers: &HeaderMap) -> bool {
     if key == "assets" || key.starts_with("assets/") {
         return false;
     }

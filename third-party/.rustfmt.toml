@@ -1,0 +1,4 @@
+# rustfmt reads this file for each file below third-party/ (the nearest config wins). `cargo fmt --all` formats the
+# path dependencies of the workspace too. A crate below third-party/ is a copy of a crates.io package with a
+# recorded local fix (its PATCHED.md): rustfmt does not format it. `disable_all_formatting` is a stable option.
+disable_all_formatting = true

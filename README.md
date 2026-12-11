@@ -38,6 +38,134 @@ The server writes its log to stderr; stdout has only the JSON ready line. Set `R
 
 The server binds to 127.0.0.1. The build of the web app runs inside the binary, so the running server needs no Node. One data directory serves one server at a time: a second `serve` with the same `--data` stops with an error.
 
+## Develop: `ferrobase dev`
+
+```bash
+./target/release/ferrobase dev --app example --data /tmp/ferrobase-dev --insecure-dev-auth --dev-user 0616C696365000000000000000
+```
+
+Then open http://127.0.0.1:8080/. The dev server watches the files of the app and builds only what changed. The open page shows the change: a component change is a hot update with React Fast Refresh and the page keeps its state; a CSS change swaps the stylesheet and the page keeps its state; other changes reload the page. A build error shows in the terminal and in the page, and the next good build removes it. A change of server code or of a schema starts the backend again in the same process, on the same port.
+
+### Flags
+
+| Flag | Meaning |
+|---|---|
+| `--app <dir>` | The app directory. Required. |
+| `--data <dir>` | The data directory: the database (`<data>/db`) and the React Compiler cache (`<data>/cache`). Required. Nothing goes into `<data>/web`. |
+| `--port <n>` | The port on 127.0.0.1. 8080 by default; 0 is a free port. |
+| `--insecure-dev-auth` | Required, as for `serve`: the server accepts an unverified user id. |
+| `--dev-user <ID[:ROLE]>` | As for `serve`. Give it once for each user. |
+| `--no-fast-refresh` | No React Fast Refresh: a JavaScript change reloads the page. A style change still swaps the stylesheet. |
+| `--watch-poll` | Read the file system at an interval, for a file system that gives no change events. |
+
+There is no `--host`, `--prebuilt`, `--source-maps` or `--allow-origin`. Source maps are always on. React Compiler follows the key `"ferrobase": { "reactCompiler": false }` of `package.json`, as `serve` does. The dev server holds the lock of the data directory, as `serve` does. It writes nothing into the app directory: the web output stays in memory.
+
+Exit codes: never 0. SIGINT (Ctrl-C) and SIGTERM stop the server in order: the sockets close (each sync socket with the code 1001, "going away"; a backend restart closes them with 1012), the backend stops, and the database closes cleanly. The stop starts at once: the server takes no new connection, and a build that runs is cancelled. The exit code is then 130 (SIGINT) or 143 (SIGTERM), from the first signal. A second signal during a stop that takes long exits at once with the code of the first signal, after a last attempt (at most 1 s) to close the database. 1: a failure at start that is not a build error of the app (a locked data directory, a port in use), or a stop that did not end. 2: a usage error. A build error of the app does not stop the server.
+
+### Events
+
+Stdout has one JSON line for each event; the log goes to stderr. A test or a tool waits on these lines, never on a time.
+
+| Event | Fields | When |
+|---|---|---|
+| `ready` | `url`, `seq`, `mode: "dev"`, `session`, `build`, `state` (`ok` or `failed`) | The server listens. Once. |
+| `built` | `build`, `changed` (paths relative to the app), `action` (`none`, `css`, `refresh`, `reload`), `durationMs`, `warnings`, `reactCompiler` (the counts of the build; a build of the stylesheet only has the `state` and zero counts) | A change gave a good build. Also a first visit of a route that adds CSS: `changed` is empty, `action` is `css` (each open page gets the new stylesheet), and the counts are zero. |
+| `failed` | `changed`, `errors` (each `{code, message, file?, line?, column?}`, at most 20, and `omittedErrors`) | A change gave a build error, or a route that a page opened did not compile (then `changed` is empty). |
+| `backend` | `state` (`restarted`, `unchanged`, `pending`, `failed`), `schemaVersion`, `message?` | The backend procedure (below) ended. |
+| `applied` | `client`, `build`, `result` (`refresh`, `css`, `none`, `reload`) | A page reported what it did with a change. |
+
+`build` is the number of the last good build that a page can see: 1 after a good first build, 0 when the first build failed. A good build whose `action` is not `none` adds 1. A build error has the codes of `ferrobase build` (see "Error codes"). Each error is also one `error:` line on stderr, and each warning one `warning:` line.
+
+### What goes to the page
+
+For each change the server sends at most one message to each open page. The first rule that matches wins.
+
+| # | Condition | Message | `action` |
+|---|---|---|---|
+| 1 | The build or the styles step failed | The error overlay (it covers the page) | (event `failed`) |
+| 2 | A config file, a route file (added or removed) or a file of `public/` changed | Reload | `reload` |
+| 3 | The backend started again with another schema version | Reload | `reload` |
+| 4 | The build cannot update the page | Reload | `reload` |
+| 5 | `--no-fast-refresh` (or the warning `fast_refresh_unavailable`), and a JavaScript module of the page changed | Reload | `reload` |
+| 6 | A JavaScript module of the page changed, or the stylesheet changed | An update: the new code, the new stylesheet, or both | `refresh` when it has code, else `css` |
+| 7 | Else | Nothing | `none` |
+
+An update with both parts loads the new stylesheet first, so a new class is never on the page without its rule. The `action` of `built` is the strongest action that a page got. A module that only a route imports which the page did not open gives `none`: the page gets the new code when it opens that route. Routes compile when a page first opens them, so an error in a route that no page opened shows only then; `ferrobase build` checks each route. A page whose route did not compile shows the overlay and loads again after the fix.
+
+### React Fast Refresh
+
+The page decides what to do with the new code; the server never names a module that takes an update. From each changed module that the page ran, the page walks up through its importers until each path meets a **boundary**: a module whose exports are all React components, or a module that called `import.meta.hot.accept()`. The page then runs those modules again and React renders the changed components with their state. A path that meets the entry, an import cycle or no module that the page ran gives a reload.
+
+What you see:
+
+| Change | Result |
+|---|---|
+| The body of a component, in a file that exports only components | The component renders again; its state stays |
+| The hooks of a component (their order or their kind) | React mounts that component again (its state starts again); no reload |
+| A file with a custom hook, a constant or a helper | Each component file that imports it (directly or through other files) runs again; state stays where the hooks did not change |
+| A file that exports a component and another value | The files that import it run again. When a component file takes the update, the page keeps its state; when the walk reaches the entry (for example a route file that exports a component and another value), the page reloads |
+| The root layout (`app/_layout.tsx`) | Reload: One calls the root layout as a function and keeps its first module, so no hot update reaches it |
+| The module that opens the sync connection (it calls `connect`) | Reload: a second run would open a second connection. A component change keeps the one sync socket and each live query |
+| A module that throws while it runs again | The bar `update_threw`; the page stays as it is, and the next update runs the module again |
+
+When a reload comes while a build or backend error covers the page, the page does not reload: it waits for the next message. A next error keeps it waiting; any other message (the update or the reload of the fix) reloads the page in its place. With `--no-fast-refresh`, each JavaScript change reloads the page. Fast Refresh needs the app's `react-refresh` package (`react-native` brings it) with its development build; else the first build gives the warning `fast_refresh_unavailable` and each JavaScript change reloads the page. React Compiler stays on with Fast Refresh: React clears the memo cache of a component that changed, and the compiled component is memoized again after the update.
+
+The page runs `/__ferrobase/dev/refresh.js` before the entry: it puts React's refresh runtime into React's global hook before any chunk starts React DOM. Source maps are always on: the place of an error in new code is the line of the source file.
+
+### Error codes of dev mode
+
+A build error in `ferrobase dev` has the codes of `ferrobase build` (see "Error codes"). The page can also show these:
+
+| Code | Kind | What is wrong |
+|---|---|---|
+| `route_blocked` | `build` | The route that the page opens cannot compile while another route, which a page holds, has an error. The next errors name that file. |
+| `dev_engine` | `build` | The dev engine ended a build with no output and no error (a fault of the engine). The next change builds again. |
+| `backend_failed` | `backend` | The backend procedure failed: a `server.ts` that throws at load, a migration that fails, or tables that do not match the schemas after the migrations. The last backend runs on, or none (the sync path answers 503). |
+| `schema_pending` | `schema` | A field or a collection in `schema.ts` has no migration file. The bar names the command `ferrobase migrate generate`. |
+| `update_threw` | `update` | A module threw while an update ran it again. The page keeps its state; the next update runs the module again. |
+| `accept_threw` | `update` | An `import.meta.hot.accept` function threw. The update was applied. |
+| `reload_loop` | `update` | The server asked again for a reload for a build for which this tab already reloaded. Reload the page by hand. |
+
+The overlay of the kinds `build` and `backend` covers the page; the bar of the kinds `schema` and `update` can be closed. The warning `fast_refresh_unavailable` comes once for each new dev engine: in the log at start, and in the `built` event of a change that makes a new engine (a config file).
+
+### Server code and schemas
+
+A change of `packages/<p>/server.ts` (or of a file that it imports), of `schema.ts`, or of a migration file runs the checks of `serve` and starts the backend again in the process. The page and the port stay; each sync client connects again and resumes.
+
+| Change | Backend | Page |
+|---|---|---|
+| `server.ts` or a file that it imports | Starts again | Stays; the sync socket connects again |
+| A rule in `schema.ts` | Starts again; the schema version changes | Reload |
+| A field or a collection in `schema.ts`, with no migration file | Stays, with the old schema (`pending`) | Stays; a bar names the command `ferrobase migrate generate` |
+| A new migration file | Starts again and applies it | Reload when the schema version changed |
+| `packages/<p>/` added or removed | Starts again | Reload |
+
+The dev server never writes a migration and never changes a table outside a migration file. When a check fails (a `server.ts` that throws at load, a migration that fails), the event is `backend failed`, the page shows the error, and the last backend runs on. `ferrobase migrate generate` and `migrate check` run beside the dev server; `migrate down` needs it stopped.
+
+### Security
+
+The dev server gives the source text of the app to each client that can reach it, and it accepts an unverified user id. So:
+
+1. It listens on 127.0.0.1 only. There is no flag for another address.
+2. Each request must have a `Host` of `localhost`, `127.0.0.1` or `[::1]` with the port of the server. Else 403.
+3. A request with an `Origin` header must have the dev server's own origin (a local name and its port). Else 403.
+4. A request with a `Sec-Fetch-Site` other than `same-origin` or `none` gets 403: a link from another site, and a `<script>` on a page of another local port.
+5. Each response has `Cross-Origin-Resource-Policy: same-origin` and `X-Content-Type-Options: nosniff`, and no `Access-Control-Allow-Origin`.
+6. The server starts no program and reads no `vite.config.*`. The log says at start that the server is for development only.
+
+The dev output can hold absolute paths of your machine. It never leaves the machine: the server listens on 127.0.0.1 only.
+
+### Limits
+
+- One build at a time and one backend procedure at a time.
+- At most 32 dev sockets. The server keeps the last 64 updates; a page that asks for an older one reloads.
+- No time limit and no memory limit for a dev build; `ferrobase build` has them.
+- A change in `node_modules` that the lock file does not show, a change of a package that is a link in `node_modules`, and a change of the Ferrobase binary need a new start.
+- A page that was open during a restart of `ferrobase dev` reloads when its socket connects again.
+- Fast Refresh does not keep the state of the page through a change of the root layout, of a module that the entry imports with no component file between, of a file whose importers lead to the entry with no boundary (for example a route file that exports a component and another value), or of the module that opens the sync connection: these reload the page. A change of the hooks of a component starts the state of that component again.
+- A change of a module runs it again: a side effect at load (a timer, a global listener) runs again too, unless the module removes it in `import.meta.hot.dispose`.
+- The memory grows with the modules that the session builds. On Linux, set `MALLOC_ARENA_MAX=2` for a long session: else the glibc arenas of each thread keep much freed memory.
+
 ## Build for production
 
 ```bash
@@ -158,8 +286,8 @@ The last result: 2026-12-06, Apple M4 Pro (macOS 27, arm64), a large private app
 - Tailwind plugins and `@config`. Both are build errors.
 - `vite.config.ts` (or `.js`, `.mjs`) is not read. The build warns once (`vite_config_ignored`).
 - Server-side rendering, static generation, API routes, middleware and a custom `+html`. The output is a single-page app.
-- For React Compiler: dev mode and Fast Refresh with the compiler (part 5e), an ESLint rule, a view of the compiled code, the compiler options `compilationMode`, `sources` and `gating`, React 17 and 18, source maps of native bundles, the removal of old cache entries, and a `serve` flag.
-- OTA updates (part 5c of sub-project 5), a web dev mode with file watch (part 5d), and a native dev mode (part 5e). For native bundles, see "Build a native bundle".
+- For React Compiler: an ESLint rule, a view of the compiled code, the compiler options `compilationMode`, `sources` and `gating`, React 17 and 18, source maps of native bundles, the removal of old cache entries, and a `serve` flag.
+- OTA updates (part 5c of sub-project 5) and a native dev mode (part 5e). For native bundles, see "Build a native bundle".
 - Tailwind scans `app/`, `lib/` and `packages/` of the app for class names, and no other directory. Put shared components in `lib/`. Use `@source` to add a directory inside the app.
 
 ### Numbers
@@ -277,6 +405,7 @@ Warning codes:
 | `react_compiler_failed` | `build` and `build-native`: React Compiler cannot compile a file as a whole (its parser does not read the file, or the compiler stopped). The build uses the file as it is. |
 | `react_compiler_cache` | The React Compiler cache cannot read or write a file (a read-only directory, a full disk). The message gives the first error. The build compiles the files itself, and its output is the same. |
 | `react_compiler_restart` | A counter of React Compiler for the whole process is at half of its range, so this process does not compile more files. The files that it did not compile are built as they are. Restart the process. |
+| `fast_refresh_unavailable` | `dev`: the app has no `react-refresh` package with its development build (`react-native` brings it), so each JavaScript change reloads the page. Each new dev engine gives it once (at start, in the log). |
 | `native_app_name_default` | `build-native`: `package.json` has no `ferrobase.nativeAppName`, so the bundle registers the app under the package name. The native binary must start the same name, or it stops at start. |
 
 Any other warning code comes from the bundler (Rolldown's kind in lower case). Those codes are not stable.
@@ -1405,6 +1534,8 @@ Flags of `serve`:
 - `--write-key-retention-days <n>` (7 by default, at least 1): how long the server keeps a write key. A write sent again after this time runs again.
 
 The server has no limit for each client address. Put that limit in the reverse proxy in front of the server.
+
+The dev server (`ferrobase dev`, see "Develop: `ferrobase dev`") refuses requests from other sites and from other local servers. A link or a redirect from another site to the dev page gets 403, also as a top-level page. So does each request that the browser marks as not of the dev server itself (`Sec-Fetch-Site` other than `same-origin` or `none`, which includes a `<script>` on a page of another local port), each request with an `Origin` that is not the dev server's own (a local name and the dev server's port), and each request with a `Host` that has another port. Each response has `Cross-Origin-Resource-Policy: same-origin`, so a browser with no `Sec-Fetch-Site` also keeps the files from a page of another origin. The reason: the dev server gives the source of the app and accepts a user id with no check, so no page of another site or of another local server may open it, include its files or send it a request. Open the dev page by its URL, or by a link on a page of the dev server itself.
 
 The offline queue's limits and constants (exported by `@ferrobase/client`; see "Offline writes"):
 

@@ -1,0 +1,605 @@
+//! The backend procedure of the dev session (`docs/specs/2026-12-07-build-5d-web-dev-design.md`, section 15; Task 24)
+//! on a copy of the example app: a Server batch loads the inputs again, and the backend stays, is `unchanged`, is
+//! `pending`, starts again, or fails. Each test waits on the events of the session, the frames of a dev socket and the
+//! messages of a sync client, never on time.
+#[path = "common/dev.rs"]
+#[expect(dead_code, reason = "the harness is shared with tests/dev_session.rs, which uses the rest of it")]
+mod dev;
+
+use std::path::PathBuf;
+
+use dev::{DevSocket, Harness, repo};
+use ferrobase::dev::change::{ChangeKind, ChannelSource, FileChange};
+use ferrobase::dev::classify::classify;
+use ferrobase::dev::events::{BackendState, Event};
+use ferrobase::dev::session::{BackendThreads, DevSession};
+use ferrobase::dev_users::DevUser;
+use ferrobase_data::test_id;
+use ferrobase_sync::test_support::{Client, HANG_GUARD};
+use serde_json::{Value, json};
+
+const SERVER: &str = "packages/notes/server.ts";
+const SCHEMA: &str = "packages/notes/schema.ts";
+const PRIVATE: &str = "private: bool({ required: true }),";
+/// The return of the hook of the example; the tests change it.
+const HOOK_RETURN: &str = "return { ...row, title }";
+
+fn example() -> PathBuf {
+    repo().join("example")
+}
+
+/// A session on a copy of the example app, with the dev users alice and bob.
+async fn start() -> Harness {
+    Harness::start(&example(), &[], |options| {
+        options.dev_users = ["alice", "bob"].map(|user| DevUser::parse(&test_id(user)).unwrap()).to_vec();
+    })
+    .await
+}
+
+/// The next `backend` event (the events of the web task before it are skipped): its state, schema version and message.
+async fn backend(h: &mut Harness) -> (BackendState, String, Option<String>) {
+    loop {
+        if let Event::Backend { state, schema_version, message } = h.event().await {
+            return (state, schema_version, message);
+        }
+    }
+}
+
+/// The next `built` event: its build number and action.
+async fn built(h: &mut Harness) -> (u64, ferrobase::dev::rules::Action) {
+    loop {
+        if let Event::Built { build, action, .. } = h.event().await {
+            return (build, action);
+        }
+    }
+}
+
+/// `relative` with `from` replaced by `to`; the change of the file.
+fn replace(h: &Harness, relative: &str, from: &str, to: &str) -> FileChange {
+    let text = h.read(relative);
+    assert!(text.contains(from), "{relative} has no {from:?}");
+    h.write(relative, &text.replace(from, to))
+}
+
+/// A note of alice with the test id of `id`.
+fn note(id: &str, title: &str) -> Value {
+    json!([{"op": "insert", "collection": "notes/notes", "row": {"id": test_id(id), "title": title, "private": false, "owner": test_id("alice")}}])
+}
+
+/// A sync client of alice and its `ready`.
+async fn alice(h: &Harness) -> (Client, Value) {
+    Client::connect_resuming(h.port, &test_id("alice"), None).await
+}
+
+/// The notes that bob reads, by id: their titles.
+async fn titles(h: &Harness) -> Vec<(String, String)> {
+    let mut bob = Client::connect(h.port, &test_id("bob")).await;
+    bob.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
+    loop {
+        let message = bob.next().await;
+        if message["t"] == "snapshot" {
+            return message["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| (row["id"].as_str().unwrap().to_string(), row["title"].as_str().unwrap().to_string()))
+                .collect();
+        }
+    }
+}
+
+/// The arguments of `ferrobase migrate generate --app <app> --package <package> --name <name>` (as `tests/migrate.rs`
+/// runs it).
+fn generate_args(h: &Harness, package: &str, name: &str) -> ferrobase::migrate::GenerateArgs {
+    ferrobase::migrate::GenerateArgs {
+        app: h.app.clone(),
+        package: package.into(),
+        name: name.into(),
+        flags: ferrobase::migrate::DecisionFlags::default(),
+        json: false,
+        dry_run: false,
+    }
+}
+
+/// The HTTP status of a refused upgrade of `/ws` (`None` when it was let in). A wait for the answer is a hang, which
+/// the guard ends.
+async fn ws_refusal(h: &Harness) -> Option<u16> {
+    let answer = tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, Client::try_connect_raw(h.port, None));
+    answer.await.expect("hang guard: the upgrade of /ws got no answer").err()
+}
+
+/// A page that opened the home route.
+async fn page(h: &mut Harness) -> DevSocket {
+    let (mut socket, ready) = h.socket().await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    h.visit(&mut socket, "app/index.tsx").await;
+    socket
+}
+
+#[tokio::test]
+async fn a_server_file_change_restarts_and_a_client_resumes() {
+    let mut h = start().await;
+    let mut page = page(&mut h).await;
+    let (mut client, ready) = alice(&h).await;
+    h.send_one(replace(&h, SERVER, HOOK_RETURN, "return { ...row, title: 'NEW:' + title }"));
+    // The batch's `built` (a Server path only: no page update), then its `backend`.
+    assert_eq!(built(&mut h).await.1, ferrobase::dev::rules::Action::None);
+    assert_eq!(backend(&mut h).await.0, BackendState::Restarted);
+    assert_eq!(client.read_close().await.map(|(code, _)| code), Some(1012));
+    let (mut again, resumed) = Client::connect_resuming(h.port, &test_id("alice"), ready["session"].as_str()).await;
+    assert_eq!(resumed["resumed"], true, "{resumed}");
+    let result = again.write("w1", note("n1", "one")).await;
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(titles(&h).await, [(test_id("n1"), "NEW:one".to_string())]);
+    // No frame went to the page: its first frame is that of a later module change.
+    h.send_one(replace(&h, "app/index.tsx", "users[0]?.role === 'admin'", "users[0]?.role === 'admins'"));
+    let (build, _) = built(&mut h).await;
+    let frame = page.next().await;
+    assert_eq!(frame["build"], build, "{frame}");
+}
+
+#[tokio::test]
+async fn a_server_file_that_throws_then_its_fix() {
+    let mut h = start().await;
+    let mut page = page(&mut h).await;
+    let (mut client, _) = alice(&h).await;
+    let original = h.read(SERVER);
+    h.send_one(h.write(SERVER, &format!("throw new Error('boom')\n{original}")));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Failed);
+    assert!(message.as_deref().is_some_and(|m| m.contains("boom")), "{message:?}");
+    let (frame, _) = page.next_of("error").await;
+    assert_eq!(frame["kind"], "backend", "{frame}");
+    // The old backend runs, with the old hook: a title of spaces is refused by it.
+    let refused = client.write("w1", note("n1", "   ")).await;
+    assert!(refused["error"]["message"].as_str().is_some_and(|m| m.contains("A note needs a title")), "{refused}");
+    h.send_one(h.write(SERVER, &original.replace(HOOK_RETURN, "return { ...row, title: 'NEW:' + title }")));
+    assert_eq!(backend(&mut h).await.0, BackendState::Restarted);
+    let (clear, _) = page.next_of("clear").await;
+    assert_eq!(clear["kind"], "backend", "{clear}");
+}
+
+#[tokio::test]
+async fn a_rule_change_gives_a_new_schema_version_and_reload() {
+    let mut h = start().await;
+    let mut page = page(&mut h).await;
+    let (_client, ready) = alice(&h).await;
+    h.send_one(replace(&h, SCHEMA, "eq(user.role, 'admin')", "eq(user.role, 'owner')"));
+    let (state, version, _) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Restarted);
+    assert_ne!(version, ready["schemaVersion"].as_str().unwrap(), "a rule is part of the schema version");
+    let (frame, _) = page.next_of("reload").await;
+    assert_eq!(frame["reason"], "schema version", "{frame}");
+}
+
+#[tokio::test]
+async fn a_new_field_with_no_migration_is_pending() {
+    let mut h = start().await;
+    let mut page = page(&mut h).await;
+    let (mut client, _) = alice(&h).await;
+    h.send_one(replace(&h, SCHEMA, PRIVATE, &format!("{PRIVATE}\n            pinned: bool({{ default: false }}),")));
+    // The web build imports the schema: the batch's `built`, then its `backend`.
+    let (build, _) = built(&mut h).await;
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Pending, "{message:?}");
+    let (frame, _) = page.next_of("error").await;
+    assert_eq!(frame["kind"], "schema", "{frame}");
+    assert!(frame.to_string().contains("ferrobase migrate generate --app"), "{frame}");
+    assert!(frame.to_string().contains("pinned"), "{frame}");
+    // The page gets the frame of the module change of this batch too.
+    let (reload, _) = page.next_of("reload").await;
+    assert_eq!(reload["build"], build, "{reload}");
+    // The running backend stays: a write and a read work.
+    assert_eq!(client.write("w1", note("n1", "one")).await["ok"], true);
+    assert_eq!(titles(&h).await.len(), 1);
+    let outcome = ferrobase::migrate::generate(&generate_args(&h, "notes", "add_pinned")).await.unwrap();
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    h.send_one(FileChange { path: h.path("packages/notes/migrations/0005_add_pinned.sql"), kind: ChangeKind::Create });
+    assert_eq!(backend(&mut h).await.0, BackendState::Restarted);
+    let (frame, _) = page.next_of("reload").await;
+    assert_eq!(frame["reason"], "schema version", "{frame}");
+}
+
+#[tokio::test]
+async fn an_applied_migration_that_changed_fails_and_the_old_backend_runs() {
+    let mut h = start().await;
+    let first = "packages/notes/migrations/0001_init.sql";
+    h.send_one(h.write(first, &format!("{}\n", h.read(first))));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Failed);
+    assert!(message.as_deref().is_some_and(|m| m.contains("0001_init.sql")), "{message:?}");
+    let (mut client, _) = alice(&h).await;
+    assert_eq!(client.write("w1", note("n1", "one")).await["ok"], true);
+}
+
+#[tokio::test]
+async fn equal_inputs_are_unchanged_and_no_socket_closes() {
+    let mut h = start().await;
+    let (mut client, _) = alice(&h).await;
+    h.send_one(FileChange { path: h.path(SERVER), kind: ChangeKind::Update });
+    assert_eq!(backend(&mut h).await.0, BackendState::Unchanged);
+    let result = client.write("w1", note("n1", "one")).await;
+    assert_eq!(result["ok"], true, "the socket stayed open: {result}");
+}
+
+#[tokio::test]
+async fn after_a_shape_failure_the_sync_path_is_503_and_the_next_batch_recovers() {
+    let mut h = start().await;
+    let mut page = page(&mut h).await;
+    let migration = h.write(
+        "packages/notes/migrations/0005_tag.sql",
+        "-- ferrobase migration, format 1\n-- up\nALTER TABLE \"notes_notes\" ADD COLUMN \"tag\" TEXT;\n-- down\nALTER TABLE \"notes_notes\" DROP COLUMN \"tag\";\n",
+    );
+    h.send_one(migration);
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Failed, "{message:?}");
+    let (frame, _) = page.next_of("error").await;
+    assert_eq!(frame["kind"], "backend", "{frame}");
+    assert_eq!(ws_refusal(&h).await, Some(503));
+    // An applied migration cannot go back: the schema declares the column.
+    h.send_one(replace(&h, SCHEMA, PRIVATE, &format!("{PRIVATE}\n            tag: text(),")));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Restarted, "{message:?}");
+    let _client = Client::connect(h.port, &test_id("alice")).await;
+}
+
+#[tokio::test]
+async fn a_package_directory_that_is_added_restarts_and_reloads() {
+    let mut h = start().await;
+    let mut page = page(&mut h).await;
+    let schema = h.write(
+        "packages/tags/schema.ts",
+        "import { and, collection, defineSchema, text } from '@ferrobase/client/schema'\n\nexport default defineSchema({\n    tags: collection({\n        fields: { name: text({ required: true }) },\n        rules: { read: () => and(), create: () => and(), update: () => and(), delete: () => and() },\n    }),\n})\n",
+    );
+    std::fs::create_dir_all(h.path("packages/tags/migrations")).unwrap();
+    let outcome = ferrobase::migrate::generate(&generate_args(&h, "tags", "init")).await.unwrap();
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    let migration = FileChange { path: h.path("packages/tags/migrations/0001_init.sql"), kind: ChangeKind::Create };
+    // The watcher names the files of a new directory, not the directory.
+    h.send(vec![vec![schema, migration]]);
+    let build = built(&mut h).await.0;
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Restarted, "{message:?}");
+    let (frame, _) = page.next_of("reload").await;
+    assert_eq!(frame["build"], build, "{frame}");
+}
+
+/// Review of Task 19: a failed load, then a batch with only the Create of the file that it did not find.
+async fn a_missing_file_then_its_create(import: &str, tsconfig_alias: bool, missing: &str) {
+    let mut h = start().await;
+    let mut changes = Vec::new();
+    if tsconfig_alias {
+        changes.push(replace(&h, "tsconfig.json", "\"~/*\": [\"./*\"],", "\"~/*\": [\"./*\"], \"@h/*\": [\"./packages/notes/h/*\"],"));
+    }
+    let server = h.read(SERVER);
+    changes.push(h.write(
+        SERVER,
+        &format!("import {{ prefix }} from '{import}'\n{}", server.replace(HOOK_RETURN, "return { ...row, title: prefix + title }")),
+    ));
+    h.send(vec![changes]);
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Failed, "{message:?}");
+    let create = h.write(missing, "export const prefix = 'H:'\n");
+    let layout = h.hooks.layout();
+    assert!(classify(&layout, &create).server, "the Create of {missing} is no Server path: {layout:#?}");
+    if tsconfig_alias {
+        assert!(layout.backend_failed && !layout.server_read.contains(&create.path), "{layout:#?}");
+    } else {
+        assert!(layout.server_read.contains(&create.path), "{layout:#?}");
+    }
+    h.send_one(create);
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Restarted, "{message:?}");
+    assert!(!h.hooks.layout().backend_failed);
+}
+
+#[tokio::test]
+async fn a_failed_load_then_a_create_of_the_missing_file_restarts() {
+    a_missing_file_then_its_create("./helpers", false, "packages/notes/helpers.ts").await;
+}
+
+#[tokio::test]
+async fn a_failed_load_then_a_create_of_the_file_of_an_alias_restarts() {
+    a_missing_file_then_its_create("@h/a", true, "packages/notes/h/a.ts").await;
+}
+
+/// Review of Task 19: the files of a package that a failed load did not reach stay in the Server list.
+#[tokio::test]
+async fn a_failed_load_keeps_the_files_of_the_last_good_load() {
+    let mut h = start().await;
+    let before = h.hooks.layout().server_read;
+    assert!(before.contains(&h.path(SERVER)), "{before:#?}");
+    h.send_one(h.write(SCHEMA, "export default (\n"));
+    assert_eq!(backend(&mut h).await.0, BackendState::Failed);
+    let after = h.hooks.layout().server_read;
+    let lost: Vec<&PathBuf> = before.difference(&after).collect();
+    assert!(lost.is_empty(), "a failed load dropped {lost:#?}");
+}
+
+/// Required by the review of Task 20: a stop that fails is `failed` with its message, and the session opens no backend
+/// on the data directory again: each later Server batch gives the same failure. The test holds a write of the running
+/// database and fires the limit of the stop.
+#[tokio::test]
+async fn a_stop_that_fails_is_failed_and_opens_nothing_again() {
+    let mut h = start().await;
+    let mut page = page(&mut h).await;
+    let (mut client, _) = alice(&h).await;
+    // The stop ends only when the test fires its limit: no clock ends it.
+    h.hooks.take_stop_limit();
+    let held = h.hooks.hold_write();
+    // A new migration file: the procedure goes to the stop (step 3, a read on the writer, is for no new file).
+    h.send_one(h.write("packages/notes/migrations/0005_x.sql", "SELECT 1;\n"));
+    // The stop closed the sync socket and waits for the held write. No lock of the hub slot is held while it waits:
+    // an upgrade gets 503 at once.
+    assert_eq!(client.read_close().await.map(|(code, _)| code), Some(1012));
+    assert_eq!(ws_refusal(&h).await, Some(503));
+    h.hooks.fire_stop_limit();
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Failed);
+    let message = message.unwrap();
+    assert!(message.contains("did not stop"), "{message}");
+    let (frame, _) = page.next_of("error").await;
+    assert_eq!(frame["kind"], "backend", "{frame}");
+    assert_eq!(ws_refusal(&h).await, Some(503));
+    drop(held);
+    h.send_one(replace(&h, SERVER, HOOK_RETURN, "return { ...row, title: 'NEW:' + title }"));
+    let (state, _, again) = backend(&mut h).await;
+    assert_eq!((state, again.as_deref()), (BackendState::Failed, Some(message.as_str())));
+    assert_eq!(ws_refusal(&h).await, Some(503));
+}
+
+/// A new migration file that adds a column that `schema.ts` does not declare: step 6 fails, and no backend runs.
+async fn a_shape_failure(h: &mut Harness, page: &mut DevSocket) {
+    let migration = h.write(
+        "packages/notes/migrations/0005_tag.sql",
+        "-- ferrobase migration, format 1\n-- up\nALTER TABLE \"notes_notes\" ADD COLUMN \"tag\" TEXT;\n-- down\nALTER TABLE \"notes_notes\" DROP COLUMN \"tag\";\n",
+    );
+    h.send_one(migration);
+    let (state, _, message) = backend(h).await;
+    assert_eq!(state, BackendState::Failed, "{message:?}");
+    let (frame, _) = page.next_of("error").await;
+    assert_eq!(frame["kind"], "backend", "{frame}");
+}
+
+/// Review of Task 24, item 1 (probe p4): after a step-6 failure no backend runs, and the start that fixes it compares
+/// its schema version with the version of the last backend that ran. A new version is rule 3 of spec 10: the page's
+/// `reload` says "schema version".
+#[tokio::test]
+async fn the_fix_of_a_shape_failure_reloads_for_the_schema_version() {
+    let mut h = start().await;
+    let mut page = page(&mut h).await;
+    let (_client, ready) = alice(&h).await;
+    a_shape_failure(&mut h, &mut page).await;
+    h.send_one(replace(&h, SCHEMA, PRIVATE, &format!("{PRIVATE}\n            tag: text(),")));
+    let (build, _) = built(&mut h).await;
+    let (state, version, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Restarted, "{message:?}");
+    assert_ne!(version, ready["schemaVersion"].as_str().unwrap());
+    let (frame, _) = page.next_of("reload").await;
+    assert_eq!(frame["build"], build, "{frame}");
+    assert_eq!(frame["reason"], "schema version", "{frame}");
+}
+
+/// Review of Task 24, item 3: when the new inputs do not start (before their migrations) and the last inputs do not
+/// start again either, the `failed` message has both errors, and no backend runs (`/ws` is 503). The next Server batch
+/// starts a backend (the steps 2 and 3 are skipped with no running backend).
+#[tokio::test]
+async fn a_restart_whose_last_backend_does_not_start_again_reports_both_errors() {
+    let mut h = start().await;
+    h.hooks.fail_start();
+    h.hooks.fail_start();
+    h.send_one(replace(&h, SERVER, HOOK_RETURN, "return { ...row, title: 'NEW:' + title }"));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Failed, "{message:?}");
+    let message = message.unwrap();
+    assert!(message.contains("test hook: start 1 failed") && message.contains("test hook: start 2 failed"), "{message}");
+    assert_eq!(ws_refusal(&h).await, Some(503));
+    h.send_one(replace(&h, SERVER, "'NEW:'", "'NEWER:'"));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Restarted, "{message:?}");
+    assert_eq!(ws_refusal(&h).await, None);
+}
+
+/// Review of Task 24, item 3: a start whose thread panicked is `failed` with the panic's message. Its database can be in
+/// any state, so it is not taken as "unchanged": the last inputs do not start again, and `/ws` is 503.
+#[tokio::test]
+async fn a_start_that_panics_is_failed_with_its_message() {
+    let mut h = start().await;
+    h.hooks.panic_start();
+    h.send_one(replace(&h, SERVER, HOOK_RETURN, "return { ...row, title: 'NEW:' + title }"));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Failed, "{message:?}");
+    assert!(message.as_deref().is_some_and(|m| m.contains("test hook: the start panicked")), "{message:?}");
+    assert_eq!(ws_refusal(&h).await, Some(503));
+}
+
+/// Ruling (Task 26): a start whose thread panicked can leave its database open in the process, as a stop that failed
+/// does. So the session opens no backend on the data directory again: each later Server batch gives the same failure.
+#[tokio::test]
+async fn a_start_that_panics_opens_nothing_again() {
+    let mut h = start().await;
+    h.hooks.panic_start();
+    h.send_one(replace(&h, SERVER, HOOK_RETURN, "return { ...row, title: 'NEW:' + title }"));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Failed, "{message:?}");
+    let message = message.unwrap();
+    h.send_one(replace(&h, SERVER, "'NEW:'", "'NEWER:'"));
+    let (state, _, again) = backend(&mut h).await;
+    assert_eq!((state, again.as_deref()), (BackendState::Failed, Some(message.as_str())));
+    assert_eq!(ws_refusal(&h).await, Some(503));
+}
+
+/// Review 27: the first signal during a restart cancels the turn, but not the start on its thread. The loop keeps the
+/// lock of the data directory and waits for that start before it ends: its migration commits, and its database stops,
+/// before the caller can exit. The test holds the start (a test hook) before its migration, not a timed signal.
+#[tokio::test]
+async fn a_signal_during_a_restart_waits_for_the_start_with_the_lock_held() {
+    let mut h = start().await;
+    let (entered, release) = h.hooks.hold_start();
+    let migration = "-- ferrobase migration, format 1\n-- up\nUPDATE \"notes_notes\" SET \"title\" = \"title\";\n-- down\nSELECT 1;\n";
+    h.send_one(h.write("packages/notes/migrations/0005_probe.sql", migration));
+    tokio::time::timeout(HANG_GUARD, entered).await.expect("the start did not run").unwrap();
+    let mut run = h.signal();
+    h.until_listener_closed().await;
+    let hooks = h.hooks.clone();
+    let waits = async {
+        tokio::select! {
+            biased;
+            ended = &mut run => panic!("the loop ended while the cancelled start still ran: {ended:?}"),
+            () = hooks.until_cancelled_awaited() => {}
+        }
+    };
+    tokio::time::timeout(HANG_GUARD, waits).await.expect("the loop did not wait for the cancelled start");
+    let lock = std::fs::OpenOptions::new().write(true).open(h.data.join("lock")).unwrap();
+    assert!(matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock)), "the lock of the data directory is free");
+    drop(release);
+    tokio::time::timeout(HANG_GUARD, run).await.expect("the loop did not end within the hang guard").unwrap().unwrap();
+    // The start ran to its end: its migration is committed, and its database stopped (the lock is free).
+    lock.try_lock().expect("the lock of the data directory is free after the loop");
+    let db =
+        ferrobase_data::connection::open_with_flags(h.data.join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let applied: i64 = db.query_row("SELECT count(*) FROM _migrations WHERE name LIKE '0005_probe%'", [], |row| row.get(0)).unwrap();
+    assert_eq!(applied, 1, "the migration of the cancelled start is committed");
+}
+
+/// The lock of the data directory of `data`, and whether another holder has it.
+fn lock_is_held(data: &std::path::Path) -> (std::fs::File, bool) {
+    let lock = std::fs::OpenOptions::new().write(true).open(data.join("lock")).unwrap();
+    let held = matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock));
+    (lock, held)
+}
+
+/// Ruling 1 (after Task 29): a stop during the first start of the backend (`dev` drops the future of
+/// `DevSession::start` at the first signal) is waited for as a cancelled restart is: the start's thread runs on, and the
+/// lock of the data directory is held until `BackendThreads::end` waited for it. The test holds the start (a test hook).
+#[tokio::test]
+async fn a_stop_during_the_first_start_waits_for_it_with_the_lock_held() {
+    let (_dir, app, data) = dev::copy_app(&example(), &[]);
+    let threads = BackendThreads::default();
+    let (entered, release) = threads.hold_start();
+    let mut options = Harness::options(&app, &data, 0);
+    options.threads = threads.clone();
+    let (_sender, source) = ChannelSource::new();
+    let start = tokio::spawn(DevSession::start(options, Box::new(source)));
+    tokio::time::timeout(HANG_GUARD, entered).await.expect("the start did not run").unwrap();
+    start.abort();
+    assert!(start.await.err().is_some_and(|error| error.is_cancelled()), "the start was not cancelled");
+    assert!(lock_is_held(&data).1, "the lock of the data directory is free while the start runs");
+    let mut end = tokio::spawn({
+        let threads = threads.clone();
+        async move { threads.end().await }
+    });
+    let waits = async {
+        tokio::select! {
+            biased;
+            ended = &mut end => panic!("the end did not wait for the cancelled start: {ended:?}"),
+            () = threads.until_cancelled_awaited() => {}
+        }
+    };
+    tokio::time::timeout(HANG_GUARD, waits).await.expect("the end did not wait for the cancelled start");
+    assert!(lock_is_held(&data).1, "the lock of the data directory is free while the end waits");
+    drop(release);
+    tokio::time::timeout(HANG_GUARD, end).await.expect("the end did not end within the hang guard").unwrap().unwrap();
+    let (_lock, held) = lock_is_held(&data);
+    assert!(!held, "the lock of the data directory is held after the end");
+    let db = ferrobase_data::connection::open_with_flags(data.join("db/data.sqlite"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let applied: i64 = db.query_row("SELECT count(*) FROM _migrations", [], |row| row.get(0)).unwrap();
+    assert!(applied > 0, "the migrations of the cancelled start are committed");
+}
+
+/// Concern 3 of Task 30 (ruling): a stop during the first web build, after the backend started, gives the backend its
+/// orderly stop: the end waits for it with the lock of the data directory held. The test holds the session before its
+/// first web build (a test hook).
+#[tokio::test]
+async fn a_stop_during_the_first_build_stops_the_backend_in_order() {
+    let (_dir, app, data) = dev::copy_app(&example(), &[]);
+    let threads = BackendThreads::default();
+    let (entered, release) = threads.hold_first_build();
+    let mut options = Harness::options(&app, &data, 0);
+    options.threads = threads.clone();
+    let (_sender, source) = ChannelSource::new();
+    let start = tokio::spawn(DevSession::start(options, Box::new(source)));
+    tokio::time::timeout(HANG_GUARD, entered).await.expect("the first build was not reached").unwrap();
+    start.abort();
+    assert!(start.await.err().is_some_and(|error| error.is_cancelled()), "the start was not cancelled");
+    drop(release);
+    assert!(lock_is_held(&data).1, "the lock of the data directory is free while the backend stops");
+    tokio::time::timeout(HANG_GUARD, threads.end()).await.expect("the end did not end within the hang guard").unwrap();
+    // The end took the stop of the backend (the count is kept; the wait ends at once when it is above 0).
+    tokio::time::timeout(HANG_GUARD, threads.until_cancelled_awaited()).await.expect("the end did not wait for the stop of the backend");
+    let (_lock, held) = lock_is_held(&data);
+    assert!(!held, "the lock of the data directory is held after the end");
+}
+
+/// Review 29, item 5: the last close of a second signal also closes the database of a start that still runs (the
+/// start is held after its database opened). The start then fails, and the end waits for it.
+#[tokio::test]
+async fn the_last_close_closes_the_database_of_a_start_that_runs() {
+    let (_dir, app, data) = dev::copy_app(&example(), &[]);
+    let threads = BackendThreads::default();
+    let (entered, release) = threads.hold_start_after_open();
+    let mut options = Harness::options(&app, &data, 0);
+    options.threads = threads.clone();
+    let (_sender, source) = ChannelSource::new();
+    let start = tokio::spawn(DevSession::start(options, Box::new(source)));
+    tokio::time::timeout(HANG_GUARD, entered).await.expect("the start did not open its database").unwrap();
+    start.abort();
+    assert!(start.await.err().is_some_and(|error| error.is_cancelled()), "the start was not cancelled");
+    let closed = threads.close_starting_within(HANG_GUARD).await;
+    assert_eq!(closed, 1, "the last close did not close the database of the start");
+    drop(release);
+    tokio::time::timeout(HANG_GUARD, threads.end()).await.expect("the end did not end within the hang guard").unwrap();
+    let (_lock, held) = lock_is_held(&data);
+    assert!(!held, "the lock of the data directory is held after the end");
+}
+
+/// Ruling 2 (after Task 29): a signal during the stop of the old backend in a restart cancels the turn, but not the
+/// stop: the loop waits for it, with the lock of the data directory held. The test holds a write, so the stop waits for
+/// the writer.
+#[tokio::test]
+async fn a_signal_during_the_stop_of_a_restart_waits_for_the_stop_with_the_lock_held() {
+    let mut h = start().await;
+    h.hooks.take_stop_limit();
+    let held = h.hooks.hold_write();
+    let migration = "-- ferrobase migration, format 1\n-- up\nUPDATE \"notes_notes\" SET \"title\" = \"title\";\n-- down\nSELECT 1;\n";
+    h.send_one(h.write("packages/notes/migrations/0005_probe.sql", migration));
+    tokio::time::timeout(HANG_GUARD, h.hooks.until_stop_started()).await.expect("the stop of the restart did not start");
+    let mut run = h.signal();
+    h.until_listener_closed().await;
+    let hooks = h.hooks.clone();
+    let waits = async {
+        tokio::select! {
+            biased;
+            ended = &mut run => panic!("the loop ended while the cancelled stop still ran: {ended:?}"),
+            () = hooks.until_cancelled_awaited() => {}
+        }
+    };
+    tokio::time::timeout(HANG_GUARD, waits).await.expect("the loop did not wait for the cancelled stop");
+    assert!(lock_is_held(&h.data).1, "the lock of the data directory is free while the stop runs");
+    drop(held);
+    tokio::time::timeout(HANG_GUARD, run).await.expect("the loop did not end within the hang guard").unwrap().unwrap();
+    let (_lock, held) = lock_is_held(&h.data);
+    assert!(!held, "the lock of the data directory is held after the loop");
+}
+
+/// Review of Task 24, item 4: the check of the tables (step 3) waits for the writer, and it does not hold the loop: while
+/// it waits for a held write, a lazy request gets its answer. When the write ends, the procedure goes on.
+#[tokio::test]
+async fn the_check_of_the_tables_does_not_hold_the_loop() {
+    let mut h = start().await;
+    let socket = page(&mut h).await;
+    h.hooks.take_stop_limit();
+    let held = h.hooks.hold_write();
+    // A server file only: no new migration file, so step 3 reads the running database.
+    h.send_one(replace(&h, SERVER, HOOK_RETURN, "return { ...row, title: 'NEW:' + title }"));
+    tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, h.hooks.until_check_started())
+        .await
+        .expect("the check of the tables did not start");
+    let lazy = tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, h.lazy("app/index.tsx?rolldown-lazy=1", &socket.client))
+        .await
+        .expect("the lazy request got no answer while the check of the tables waited");
+    assert_eq!(lazy.0, 200, "{}", lazy.1);
+    drop(held);
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Restarted, "{message:?}");
+}

@@ -16,12 +16,23 @@ thiserror.workspace = true
 # The Hermes step runs the compiler as a child process that a cancel kills (`process`), and a cancel wakes
 # the step that waits on it (`sync`).
 tokio.workspace = true
-rolldown.workspace = true
+# `experimental`: the incremental build that the dev engine of web dev mode runs, and the in-process incremental
+# build of the tests (`Bundler::incremental_write`).
+rolldown = { workspace = true, features = ["experimental"] }
+rolldown_dev.workspace = true
+rolldown_utils.workspace = true
 rolldown_common.workspace = true
 rolldown_error.workspace = true
+# The key type of the engine's record of a client (`ClientSession::shipped`), to write the record of a page that runs
+# a shared lazy chunk (the version of Cargo.lock).
+arcstr = "=1.2.0"
 oxc_resolver.workspace = true
-oxc = { workspace = true, features = ["ast_visit"] }
+# `semantic`: the scope analysis of the importer search of dev mode (`dev/exports.rs`).
+oxc = { workspace = true, features = ["ast_visit", "semantic"] }
 serde_json.workspace = true
+# The comments and trailing commas of a tsconfig, for its `extends` chain (`schema_bundle::read_files`). The version
+# of `oxc_resolver`'s, which reads the same files.
+json-strip-comments = "=3.1.3"
 tempfile.workspace = true
 walkdir.workspace = true
 sha2.workspace = true
@@ -60,10 +71,12 @@ oxc_sourcemap.workspace = true
 # cache: they differ between systems, and std gives no kind for them (version of Cargo.lock).
 libc = "=0.2.191"
 
+# `F_GETPATH`: the path of an open file (`sources::read_with_target`), as a safe call. The version of `ferrobase`'s.
+[target.'cfg(target_os = "macos")'.dependencies]
+nix = { version = "=0.30.1", default-features = false, features = ["fs"] }
+
 [dev-dependencies]
 ferrobase-build = { path = ".", features = ["test-support"] }
-# The in-process incremental build of the rolldown crate (`Bundler::incremental_write`) is behind this feature.
-rolldown = { workspace = true, features = ["experimental"] }
 oxc = { workspace = true, features = ["semantic", "transformer", "codegen"] }
 # `test_id`: the fixed ULIDs of the test rows.
 ferrobase-data = { path = "../ferrobase-data", features = ["test-support"] }

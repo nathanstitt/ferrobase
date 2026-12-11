@@ -114,6 +114,14 @@ jobs:
                       *) echo "error: no packages for the part $PART" >&2; exit 1 ;;
                   esac
                   cargo test $packages 2>&1 | tee cargo-test.log
+            # The patched watcher copy of third-party/ is no member of the workspace (`--workspace` leaves it out); the
+            # tests of its patch (third-party/rolldown_fs_watcher/PATCHED.md).
+            - run: cargo test -p rolldown_fs_watcher --lib
+              if: matrix.part == 'rest'
+            # The copy of rolldown-notify has dev-dependencies, so `-p` cannot test it from the workspace: its own
+            # manifest and lock file. Its FSEvents patch is macOS code (third-party/rolldown-notify/PATCHED.md).
+            - run: cargo test --manifest-path third-party/rolldown-notify/Cargo.toml --locked --lib
+              if: matrix.part == 'rest' && runner.os == 'macOS'
             - name: No __eh_frame warning of the macOS linker
               if: runner.os == 'macOS'
               run: |
@@ -258,6 +266,13 @@ jobs:
               with:
                   name: native-ids-${{ matrix.os }}
                   path: native-ids.txt
+            # The numbers of `ferrobase dev` (docs/specs/2026-12-07-build-5d-web-dev-design.md, facts U5 and U8): the size
+            # and the time of a patch, and the resident size after many changes. They print; they fail on an error, never
+            # on a number.
+            - name: dev-build-numbers
+              run: cargo test --release -p ferrobase-build --test dev_numbers -- --ignored --nocapture
+            - name: dev-session-numbers
+              run: cargo test --release -p ferrobase --test dev_numbers -- --ignored --nocapture
     client:
         needs: release
         strategy:
@@ -294,12 +309,17 @@ jobs:
               working-directory: client
             - run: pnpm install --frozen-lockfile
               working-directory: example
+            # The TypeScript of `e2e` checks the two files of the dev client (`tools/dev-client`).
+            - run: pnpm install --frozen-lockfile
+              working-directory: e2e
             # The migration files of each package of the example must give the tables that its schema.ts wants.
             - run: ./target/release/ferrobase migrate check --app example
             - run: pnpm exec tsc --noEmit
               working-directory: client
             - run: pnpm exec tsc --noEmit
               working-directory: example
+            - run: pnpm exec tsc --noEmit -p ../tools/dev-client
+              working-directory: e2e
             - run: pnpm exec vitest run
               working-directory: client
             # The frame log of each failing seed of the keys property and of the queue property, and the junit results.
@@ -386,7 +406,8 @@ jobs:
               working-directory: example
             - run: pnpm install --frozen-lockfile
               working-directory: e2e
-            # uniwind and Tailwind for the browser test of the uniwind adapter.
+            # uniwind and Tailwind for the browser test of the uniwind adapter, and Tailwind for e2e/dev.spec.ts (its
+            # fixture links this tailwindcss).
             - run: pnpm install --frozen-lockfile
               working-directory: crates/ferrobase-build/tests/fixture-uniwind
             # The download hung once for the 90 minutes of the job limit. A hang now fails after 10 minutes.

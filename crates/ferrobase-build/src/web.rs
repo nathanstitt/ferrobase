@@ -7,8 +7,8 @@ use std::{
 };
 
 use rolldown::{
-    Bundler, BundlerOptions, BundlerTransformOptions, ChunkFilenamesOutputOption, Either, InputItem, JsxOptions, OutputFormat, Platform,
-    RawMinifyOptions, SourceMapPathTransform, SourceMapType,
+    Bundler, BundlerOptions, BundlerTransformOptions, ChunkFilenamesOutputOption, DevModeOptions, Either, ExperimentalOptions, InputItem,
+    JsxOptions, OutputFormat, Platform, RawMinifyOptions, SourceMapPathTransform, SourceMapType,
     plugin::{
         __inner::Pluginable, HookBuildEndArgs, HookLoadArgs, HookLoadOutput, HookLoadReturn, HookNoopReturn, HookResolveIdArgs,
         HookResolveIdOutput, HookResolveIdReturn, HookTransformArgs, HookTransformOutput, HookTransformOutputMap, HookTransformReturn,
@@ -23,14 +23,17 @@ use tracing::Instrument;
 use crate::assets::{AssetSink, CODE_EXTENSIONS, extension, is_asset_extension};
 use crate::css;
 use crate::depfix;
+use crate::dev::preamble::{FOOTER, jsx_options};
 use crate::diagnostic::{Diagnostic, locate_specifier};
-use crate::env::{ClientTarget, DefinedNames, EnvReport, PublicEnv, client_defines, scan_env_uses};
+use crate::env::{ClientTarget, DefinedNames, EnvMode, EnvReport, PublicEnv, client_defines, scan_env_uses};
 use crate::error::{BuildError, Collected, FailedBuild, io};
 use crate::output::{BuildManifest, BuildOptions, Destination, ManifestParts, SourceMaps, write_manifest};
 use crate::public::copy_public;
-use crate::react_compiler::{Build, CompileWatch, ReactCompilerReport, Setting, Step, cache::Cache, off_report};
+use crate::react_compiler::{
+    Build, CompileWatch, ReactCompilerReport, Setting, Step, cache::Cache, is_source, off_report, source_packages,
+};
 use crate::resolve::{Tsconfig, explain_unresolved, web_resolve_options};
-use crate::routes::{RouteScan, chunk_name, route_table_files, route_table_module, scan_routes};
+use crate::routes::{RouteKind, RouteScan, chunk_name, route_table_files, route_table_module, scan_routes};
 use crate::sources::{Refusal, check_read, check_script, display, is_hidden_without_extension, path_from};
 use crate::tailwind::{self, TAILWIND_VERSION, check_version};
 use crate::uniwind::Uniwind;
@@ -98,6 +101,21 @@ fn json_string(text: &str) -> String {
     serde_json::to_string(text).expect("a string always serializes")
 }
 
+/// The JSON text `text` as a JavaScript module, as Rolldown makes it in a production build: the value as the default
+/// export, and each non-empty key of an object as a named export (a string name when the key is no identifier).
+/// `JSON.parse` keeps a key such as `__proto__` an own property.
+fn json_module(text: &str) -> Result<String, serde_json::Error> {
+    let value: serde_json::Value = serde_json::from_str(text)?;
+    let mut code = format!("const json = JSON.parse({});\nexport default json;\n", json_string(&value.to_string()));
+    if let serde_json::Value::Object(map) = &value {
+        for (index, key) in map.keys().enumerate().filter(|(_, key)| !key.is_empty() && *key != "default") {
+            let key = json_string(key);
+            code.push_str(&format!("const key{index} = json[{key}];\nexport {{ key{index} as {key} }};\n"));
+        }
+    }
+    Ok(code)
+}
+
 /// `ONE_APP_NAME` is the `name` of `<app>/package.json`; without it, the fixed name `app`. The name of the app
 /// directory is not used: it differs from machine to machine, and the output must not.
 pub(crate) fn app_name(app: &Path) -> String {
@@ -108,21 +126,23 @@ pub(crate) fn app_name(app: &Path) -> String {
     from_package.unwrap_or_else(|| "app".to_string())
 }
 
+/// The web plugin: One's entry, the read rule, the server-code guard, the CSS stubs, the assets, the env checks and
+/// React Compiler.
 #[derive(Debug)]
-struct OneEntryPlugin {
+pub(crate) struct OneEntryPlugin {
     app: PathBuf,
     /// The canonical directories of the app's packages: a file in one of them with the stem `server` is server code.
     package_roots: BTreeSet<PathBuf>,
     /// The app's uniwind setup, when it lists uniwind: its resolver rule and its `config.js` suffix apply.
     uniwind: Option<Uniwind>,
-    /// The source of `virtual:one-entry`: One's route table and `createApp`.
-    entry_code: String,
+    /// The route table: the dev build replaces it when the routes change.
+    routes: Arc<Mutex<RouteState>>,
     /// The assets of this build, imported from code.
     assets: Arc<AssetSink>,
     /// The CSS files that code imports (ids, as Rolldown resolved them), each loaded as an empty module.
     css_files: Arc<Mutex<BTreeSet<String>>>,
-    /// The ids that the import order starts from: the entry, then each route file in route order.
-    roots: Vec<String>,
+    /// The modules that the `transform` hook saw, relative to the app.
+    transformed: Arc<Mutex<BTreeSet<String>>>,
     /// The CSS files in import order, set when the module graph is complete.
     css_order: Arc<Mutex<Vec<String>>>,
     /// The imports that this version refuses (styles, queries, file types), with the key to sort them by.
@@ -139,12 +159,75 @@ struct OneEntryPlugin {
     env_report: Arc<Mutex<EnvReport>>,
     /// The React Compiler step, when the setting is on.
     react_compiler: Option<Arc<Step>>,
+    /// The kind of the build.
+    mode: Mode,
+    /// In dev mode, what each import resolved to (see [`Resolutions`]).
+    resolved: Arc<Mutex<Resolutions>>,
+    /// In dev mode, the ids of the modules that the `load` hook saw since the dev build last took the set.
+    loaded: Arc<Mutex<BTreeSet<String>>>,
+    /// The package roots of the app, for the source test of React Compiler (`react_compiler::is_source`), which also
+    /// picks the modules that get the dev footer.
+    sources: BTreeMap<PathBuf, String>,
+    /// With Fast Refresh: the `runtime.js` of `react-refresh` (`preamble::refresh_runtime`), which the refresh script
+    /// holds. `None`: no footer.
+    refresh_runtime: Option<PathBuf>,
 }
+
+impl OneEntryPlugin {
+    /// The edits of the `transform` hook after the compiler step, for a module that the compiler did not change (`code`
+    /// is the text after One's dependency patches, `patched` those patches): uniwind's suffix, or the port of
+    /// `one:remove-server-from-client`, or the patches. `None`: the module stays as it is.
+    ///
+    /// Each edit returns `map: null`, never an omitted map: Rolldown takes an omitted map as a broken one, and the module
+    /// then has no mappings at all (fact U9, group 3 fixes).
+    fn edit(&self, id: &str, code: &str, patched: Option<&str>) -> Option<HookTransformOutput> {
+        let output = |code: String| HookTransformOutput { code: Some(code), map: HookTransformOutputMap::Null, ..Default::default() };
+        if let Some(suffix) = self.uniwind.as_ref().and_then(|u| u.config_suffix(id)) {
+            // The suffix follows the last line: no position moves.
+            return Some(output(format!("{code}{suffix}")));
+        }
+        const SERVER_IMPORT: &str = "import { AsyncLocalStorage } from \"node:async_hooks\"";
+        if !id.contains("one-server-only") || !code.contains(SERVER_IMPORT) {
+            // The patches of the web (`depfix`) change no line count: an export after the last line, or a field
+            // declaration in place, which moves the columns of that line only.
+            return patched.map(|code| output(code.to_string()));
+        }
+        // The class takes the place of the import, padded to its length, so no position moves.
+        Some(output(code.replace(SERVER_IMPORT, &format!("{:<width$}", "class AsyncLocalStorage {}", width = SERVER_IMPORT.len()))))
+    }
+
+    /// Whether Fast Refresh is on: the footer (the refresh transform is an option of the build; the refresh runtime is
+    /// in the refresh script of the dev page, not in the build).
+    fn fast_refresh(&self) -> bool {
+        self.refresh_runtime.is_some()
+    }
+
+    /// Whether `id` is a file of the root layout (see [`RouteState::root_layouts`]).
+    fn is_root_layout(&self, id: &str) -> bool {
+        self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).root_layouts.contains(id)
+    }
+}
+
+/// What each import of each module resolved to: importer id, then the specifier as written, then the module id.
+/// Only dev mode fills it: the dev build finds the importer of a missing export with it.
+pub(crate) type Resolutions = std::collections::HashMap<String, BTreeMap<String, String>>;
 
 /// The virtual module that the server build gives to the hook files.
 pub(crate) const SERVER_MODULE: &str = "ferrobase:server";
 
 impl OneEntryPlugin {
+    /// In dev mode, records that `specifier` of `importer` resolved to the module `id`.
+    fn record(&self, importer: &str, specifier: &str, id: &str) {
+        if matches!(self.mode, Mode::Dev { .. }) {
+            self.resolved
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .entry(importer.to_string())
+                .or_default()
+                .insert(specifier.to_string(), id.to_string());
+        }
+    }
+
     fn refuse(&self, importer: &str, specifier: &str) -> anyhow::Error {
         let importer = display_name(&self.app, Path::new(importer));
         let error = BuildError::ServerCodeImported { importer: importer.clone(), import: specifier.to_string() };
@@ -355,6 +438,7 @@ impl Plugin for OneEntryPlugin {
             return Err(self.refuse(importer, args.specifier));
         }
         if let Some(output) = self.uniwind_rule(ctx, importer, args).await? {
+            self.record(importer, args.specifier, &output.id);
             return Ok(Some(output));
         }
         let app_code = is_app_code(&self.app, importer);
@@ -365,6 +449,9 @@ impl Plugin for OneEntryPlugin {
         let url_form = query == "url" && (extension(path) == "css" || is_asset_extension(&extension(path)));
         let specifier = if url_form { path } else { args.specifier };
         let resolution = ctx.resolve(specifier, Some(importer), Some(options)).await?;
+        if let Ok(resolved) = &resolution {
+            self.record(importer, args.specifier, resolved.id.as_str());
+        }
         // The read rule covers every real file, scripts included: a script is no exception (an extensionless
         // file such as `.env` is valid JavaScript). The server-code guard below speaks first for a server file.
         if let Ok(resolved) = &resolution
@@ -421,6 +508,9 @@ impl Plugin for OneEntryPlugin {
     }
 
     async fn load(&self, _ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
+        if matches!(self.mode, Mode::Dev { .. }) {
+            self.loaded.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(args.id.to_string());
+        }
         // The second line of the guard: a server file is never loaded, whatever path led to it.
         if self.is_server_file(args.id) {
             return Err(self.refuse("(no importer)", args.id));
@@ -448,7 +538,7 @@ impl Plugin for OneEntryPlugin {
                     ..Default::default()
                 }));
             }
-            let name = self.assets.emit(Path::new(file))?;
+            let name = self.assets.emit_module(args.id, Path::new(file))?;
             let url = json_string(&format!("/assets/{name}"));
             return Ok(Some(HookLoadOutput {
                 code: format!("export default {url}").into(),
@@ -456,10 +546,30 @@ impl Plugin for OneEntryPlugin {
                 ..Default::default()
             }));
         }
+        // Rolldown's own JSON and text modules are empty inside a lazy chunk (spec 9, fact R13), so dev mode loads
+        // them as JavaScript.
+        if matches!(self.mode, Mode::Dev { .. }) && !args.id.starts_with('\0') && query.is_empty() && matches!(ext.as_str(), "json" | "txt")
+        {
+            let name = display(&self.app, Path::new(file));
+            let text = std::fs::read_to_string(file).map_err(|error| anyhow::anyhow!("{name}: cannot read the file: {error}"))?;
+            let code = if ext == "json" {
+                json_module(&text).map_err(|error| anyhow::anyhow!("{name}: the file is not JSON: {error}"))?
+            } else {
+                format!("export default {}\n", json_string(&text))
+            };
+            return Ok(Some(HookLoadOutput {
+                code: code.into(),
+                module_type: Some(rolldown_common::ModuleType::Js),
+                ..Default::default()
+            }));
+        }
         if args.id != ENTRY_RESOLVED {
             return Ok(None);
         }
-        Ok(Some(HookLoadOutput { code: self.entry_code.clone().into(), ..Default::default() }))
+        // No preamble: the refresh script of the dev page puts the refresh runtime into React's hook before any chunk
+        // runs (the blocker fix of Task 30, spec 22).
+        let code = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).entry_code.clone();
+        Ok(Some(HookLoadOutput { code: code.into(), ..Default::default() }))
     }
 
     /// One's dependency patches of the web build (`crate::depfix`) first, then the env checks of app code (see
@@ -468,6 +578,11 @@ impl Plugin for OneEntryPlugin {
     /// AsyncLocalStorage) or uniwind's `config.js` suffix. The patches and the last two edits are for files of
     /// `node_modules`, which the compiler never reads. Rolldown removes TypeScript and JSX after this hook.
     async fn transform(&self, _ctx: SharedTransformPluginContext, args: &HookTransformArgs<'_>) -> HookTransformReturn {
+        self.transformed.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(relative(&self.app, Path::new(args.id)));
+        // The module is read again, so its imports are resolved again after this hook: the old ones may be gone.
+        if matches!(self.mode, Mode::Dev { .. }) {
+            self.resolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(args.id);
+        }
         let patched = match depfix::apply(depfix::Target::Web, args.id, args.code) {
             Ok(patched) => patched,
             Err(error) => {
@@ -494,29 +609,45 @@ impl Plugin for OneEntryPlugin {
                 return Err(anyhow::anyhow!(message));
             }
         };
-        if let Some(module) = compiled {
-            let map = module.map.map_or(HookTransformOutputMap::Null, Into::into);
-            return Ok(Some(HookTransformOutput { code: Some(module.code), map, ..Default::default() }));
+        let output = match compiled {
+            Some(module) => {
+                let map = module.map.map_or(HookTransformOutputMap::Null, Into::into);
+                Some(HookTransformOutput { code: Some(module.code), map, ..Default::default() })
+            }
+            None => self.edit(args.id, code, patched.as_deref()),
+        };
+        // The dev footer goes last: after the compiler step, so the compiler's cache key does not change, and after
+        // uniwind's suffix and each other edit, so that it is the last statement before the registrations of the
+        // refresh transform (fact F3). It follows the last line, so no position moves (spec 9).
+        if !(self.fast_refresh() && is_source(&self.app, &self.sources, args.id)) || self.is_root_layout(args.id) {
+            return Ok(output);
         }
-        if let Some(suffix) = self.uniwind.as_ref().and_then(|u| u.config_suffix(args.id)) {
-            return Ok(Some(HookTransformOutput { code: Some(format!("{code}{suffix}")), ..Default::default() }));
-        }
-        const SERVER_IMPORT: &str = "import { AsyncLocalStorage } from \"node:async_hooks\"";
-        if !args.id.contains("one-server-only") || !code.contains(SERVER_IMPORT) {
-            return Ok(patched.map(|code| HookTransformOutput { code: Some(code), ..Default::default() }));
-        }
-        let code = code.replace(SERVER_IMPORT, "class AsyncLocalStorage {}");
-        Ok(Some(HookTransformOutput { code: Some(code), ..Default::default() }))
+        Ok(Some(match output {
+            Some(mut output) => {
+                let code = output.code.take().unwrap_or_else(|| args.code.to_string());
+                output.code = Some(format!("{code}{FOOTER}"));
+                output
+            }
+            // `map: null` (not an omitted map): the module keeps its mappings (fact U9). An omitted map breaks the chain,
+            // and the module has no mappings at all.
+            None => HookTransformOutput {
+                code: Some(format!("{}{FOOTER}", args.code)),
+                map: HookTransformOutputMap::Null,
+                ..Default::default()
+            },
+        }))
     }
 
     /// The CSS files in import order: depth-first through the static imports, from the entry, then from
     /// each route file in route order, each file once, at its first place. A file that no walk reached
-    /// (a dynamic import of a module that is no route) follows, sorted by path.
+    /// (a dynamic import of a module that is no route) follows, sorted by path. A file that no static or dynamic
+    /// import reaches is not in the list: in an incremental build of dev mode, a file whose import was removed.
     async fn build_end(&self, ctx: &PluginContext, _args: Option<&HookBuildEndArgs<'_>>) -> HookNoopReturn {
         let css = self.css_files.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let roots = self.routes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).roots.clone();
         let mut order: Vec<String> = Vec::new();
         let mut seen: BTreeSet<String> = BTreeSet::new();
-        for root in &self.roots {
+        for root in &roots {
             let mut stack = vec![root.clone()];
             while let Some(id) = stack.pop() {
                 if !seen.insert(id.clone()) {
@@ -529,7 +660,17 @@ impl Plugin for OneEntryPlugin {
                 }
             }
         }
-        order.extend(css.into_iter().filter(|id| !seen.contains(id)));
+        let mut reachable: BTreeSet<String> = BTreeSet::new();
+        let mut stack = roots;
+        while let Some(id) = stack.pop() {
+            if !reachable.insert(id.clone()) {
+                continue;
+            }
+            if let Some(info) = ctx.get_module_info(&id) {
+                stack.extend(info.imported_ids.iter().chain(&info.dynamically_imported_ids).map(ToString::to_string));
+            }
+        }
+        order.extend(css.into_iter().filter(|id| !seen.contains(id) && reachable.contains(id)));
         *self.css_order.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = order;
         Ok(())
     }
@@ -539,7 +680,8 @@ impl Plugin for OneEntryPlugin {
     }
 }
 
-const HTML_HEAD: &str = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+/// The start of One's SPA `index.html`, to the end of the globals that One's client expects (also the dev page's).
+pub(crate) const HTML_HEAD: &str = r#"<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <script>globalThis['global'] = globalThis</script>
 <script>globalThis['__vxrnIsSPA'] = true</script>
 <script>globalThis["__one_server_context__"] = {"loaderProps":{"path":location.pathname,"params":{}},"loaderData":{}}</script>
@@ -600,7 +742,44 @@ fn map_path_transform(app: &Path) -> SourceMapPathTransform {
 /// The Rolldown options of the web build: One's entry, web platform extensions, the
 /// `react-native-web` alias and the defines. `shim` turns a missing export into `undefined`
 /// instead of an error; see `build_web` for when it is on.
-fn options(
+///
+/// In dev mode: shims always (the dev build reads the shims of app code as errors, see `crate::dev`), no minify,
+/// served source maps, fixed file names, Rolldown's dev mode with its runtime and lazy routes, and the incremental build. The output
+/// directory is a name only: the dev engine writes nothing.
+pub(crate) fn options(
+    inputs: &BuildInputs<'_>,
+    shim: bool,
+    route_chunks: Arc<BTreeMap<String, String>>,
+    defines: Vec<(String, String)>,
+) -> BundlerOptions {
+    let production = production_options(inputs, shim, route_chunks, defines);
+    match inputs.mode {
+        Mode::Production => production,
+        Mode::Dev { fast_refresh } => BundlerOptions {
+            transform: Some(BundlerTransformOptions { jsx: Some(Either::Right(jsx_options(fast_refresh))), ..Default::default() }),
+            shim_missing_exports: Some(true),
+            minify: Some(RawMinifyOptions::Bool(false)),
+            sourcemap: Some(SourceMapType::File),
+            sourcemap_path_transform: Some(map_path_transform(inputs.app)),
+            entry_filenames: Some("entry.js".to_string().into()),
+            chunk_filenames: Some("chunk-[name].js".to_string().into()),
+            dir: Some(inputs.app.join(".ferrobase-dev").join("assets").display().to_string()),
+            experimental: Some(ExperimentalOptions {
+                incremental_build: Some(true),
+                // Each route file is a lazy compile for one page (spec 9, "Routes").
+                dev_mode: Some(DevModeOptions {
+                    implement: Some(crate::dev::DEV_RUNTIME.to_string()),
+                    lazy: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..production
+        },
+    }
+}
+
+fn production_options(
     inputs: &BuildInputs<'_>,
     shim: bool,
     route_chunks: Arc<BTreeMap<String, String>>,
@@ -711,21 +890,196 @@ fn route_chunk_names(app: &Path, scan: &RouteScan) -> BTreeMap<String, String> {
     names
 }
 
+/// The kind of a web build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// `ferrobase build` and `serve`: a product in a directory.
+    Production,
+    /// `ferrobase dev`: the output in memory, for the dev engine.
+    Dev {
+        /// Whether the build prepares React Fast Refresh: the refresh transform and the dev footer (the refresh runtime
+        /// is in the refresh script of the dev page).
+        fast_refresh: bool,
+    },
+}
+
+impl Mode {
+    /// The env files and the fixed defines of the build (`env::EnvMode`).
+    pub(crate) fn env_mode(self) -> EnvMode {
+        match self {
+            Mode::Production => EnvMode::Production,
+            Mode::Dev { .. } => EnvMode::Development,
+        }
+    }
+
+    /// The build of the React Compiler step.
+    pub(crate) fn compiler_build(self) -> Build {
+        match self {
+            Mode::Production => Build::Web,
+            Mode::Dev { .. } => Build::WebDev,
+        }
+    }
+}
+
 /// What one web build reads, the same for both bundle runs (with and without shimmed exports).
-struct BuildInputs<'a> {
-    app: &'a Path,
-    out: &'a Path,
-    minify: bool,
-    source_maps: &'a SourceMaps,
-    scan: &'a RouteScan,
-    tsconfig: Option<&'a Tsconfig>,
-    public: &'a PublicEnv,
-    uniwind: Option<&'a Uniwind>,
-    react_compiler: Setting,
+pub(crate) struct BuildInputs<'a> {
+    pub(crate) app: &'a Path,
+    pub(crate) out: &'a Path,
+    pub(crate) minify: bool,
+    pub(crate) source_maps: &'a SourceMaps,
+    pub(crate) scan: &'a RouteScan,
+    pub(crate) tsconfig: Option<&'a Tsconfig>,
+    pub(crate) public: &'a PublicEnv,
+    pub(crate) uniwind: Option<&'a Uniwind>,
+    pub(crate) react_compiler: Setting,
     /// The React Compiler cache of the build, for both bundle runs.
-    cache: Option<&'a Arc<Cache>>,
+    pub(crate) cache: Option<&'a Arc<Cache>>,
     /// The React Compiler compiles that run now, for both bundle runs.
-    watch: &'a CompileWatch,
+    pub(crate) watch: &'a CompileWatch,
+    pub(crate) mode: Mode,
+    /// With `Mode::Dev { fast_refresh: true }`: the `runtime.js` of `react-refresh`, which the refresh script holds. The
+    /// dev build gives it only when it found one (`preamble::refresh_runtime`); else Fast Refresh is off.
+    pub(crate) refresh_runtime: Option<&'a Path>,
+}
+
+/// The route table that the plugin gives: the dev build replaces it when it reads the routes again.
+#[derive(Debug, Clone)]
+pub(crate) struct RouteState {
+    /// The source of `virtual:one-entry`: One's route table and `createApp`.
+    pub(crate) entry_code: String,
+    /// The ids that the import order of the CSS starts from: the entry, then each route file in route order.
+    pub(crate) roots: Vec<String>,
+    /// The files of the route table, relative to the app, sorted: the lazy routes of dev mode.
+    pub(crate) files: Vec<String>,
+    /// The ids of the root layout (its file and the file without a platform suffix): no dev footer. One calls the root
+    /// layout as a function and keeps its first module, so a hot update cannot reach it; with no footer it is no
+    /// component module, and its change reloads the page (spec 11, the table).
+    pub(crate) root_layouts: BTreeSet<String>,
+}
+
+impl RouteState {
+    /// The route table of the routes of `scan`, in the app `app`.
+    pub(crate) fn of(app: &Path, scan: &RouteScan) -> Self {
+        Self {
+            root_layouts: scan
+                .routes
+                .iter()
+                .filter(|r| r.kind == RouteKind::Layout && r.pattern == "/")
+                .flat_map(|r| std::iter::once(&r.file).chain(&r.fallback))
+                .map(|f| app.join(f).display().to_string())
+                .collect(),
+            files: route_table_files(&scan.routes),
+            entry_code: route_table_module(&scan.routes),
+            roots: std::iter::once(ENTRY_RESOLVED.to_string())
+                .chain(
+                    scan.routes.iter().flat_map(|r| std::iter::once(&r.file).chain(&r.fallback)).map(|f| app.join(f).display().to_string()),
+                )
+                .collect(),
+        }
+    }
+}
+
+/// What the plugin finds while Rolldown runs, shared with the code that made the plugin: a bundle run reads it when
+/// Rolldown has ended, and the dev build after each task of its engine.
+pub(crate) struct PluginState {
+    /// The assets that code imported.
+    pub(crate) assets: Arc<AssetSink>,
+    pub(crate) css_files: Arc<Mutex<BTreeSet<String>>>,
+    pub(crate) css_order: Arc<Mutex<Vec<String>>>,
+    pub(crate) unsupported: Arc<Mutex<Vec<(String, BuildError)>>>,
+    pub(crate) refused: Arc<Mutex<Vec<(String, String)>>>,
+    pub(crate) unresolved: Arc<Mutex<Vec<Diagnostic>>>,
+    pub(crate) env_report: Arc<Mutex<EnvReport>>,
+    pub(crate) routes: Arc<Mutex<RouteState>>,
+    pub(crate) transformed: Arc<Mutex<BTreeSet<String>>>,
+    pub(crate) resolved: Arc<Mutex<Resolutions>>,
+    pub(crate) loaded: Arc<Mutex<BTreeSet<String>>>,
+}
+
+impl PluginState {
+    /// An empty state, with the sink `assets` and the route table `routes`.
+    pub(crate) fn new(assets: AssetSink, routes: RouteState) -> Self {
+        Self {
+            assets: Arc::new(assets),
+            css_files: Arc::default(),
+            css_order: Arc::default(),
+            unsupported: Arc::default(),
+            refused: Arc::default(),
+            unresolved: Arc::default(),
+            env_report: Arc::default(),
+            routes: Arc::new(Mutex::new(routes)),
+            transformed: Arc::default(),
+            resolved: Arc::default(),
+            loaded: Arc::default(),
+        }
+    }
+
+    /// The first error that the plugin found, in the order of a bundle run: server code, an import that this version
+    /// refuses, a whole-object use of the env, an import of app code that did not resolve. Each list is emptied.
+    pub(crate) fn take_error(&self) -> Option<BuildError> {
+        let mut refused = std::mem::take(&mut *self.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        refused.sort();
+        if let Some((importer, import)) = refused.into_iter().next() {
+            return Some(BuildError::ServerCodeImported { importer, import });
+        }
+        let mut unsupported = std::mem::take(&mut *self.unsupported.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        unsupported.sort_by(|a, b| a.0.cmp(&b.0));
+        if let Some((_, error)) = unsupported.into_iter().next() {
+            return Some(error);
+        }
+        if let Some(error) = self.env_report.lock().unwrap_or_else(std::sync::PoisonError::into_inner).error() {
+            return Some(error);
+        }
+        let mut unresolved = std::mem::take(&mut *self.unresolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        if !unresolved.is_empty() {
+            unresolved.sort_by(|a, b| (&a.file, a.line, a.column, &a.message).cmp(&(&b.file, b.line, b.column, &b.message)));
+            unresolved.dedup();
+            return Some(BuildError::Web(unresolved));
+        }
+        None
+    }
+}
+
+/// The React Compiler step of a build, or the state of its report when the setting is off.
+pub(crate) fn react_compiler_step(inputs: &BuildInputs<'_>) -> Result<Result<Arc<Step>, &'static str>, BuildError> {
+    Ok(match inputs.react_compiler {
+        Setting::On => Ok(Arc::new(
+            Step::new(inputs.app, !matches!(inputs.source_maps, SourceMaps::None), inputs.mode.compiler_build(), inputs.cache.cloned())?
+                .watched(inputs.watch),
+        )),
+        Setting::Off(state) => Err(state),
+    })
+}
+
+/// The web plugin of a build of `inputs`, which records what it finds in `state`. `step` is the React Compiler step.
+///
+/// # Errors
+///
+/// A `BuildError::Io` when `<app>/packages` cannot be read.
+pub(crate) fn plugin(inputs: &BuildInputs<'_>, state: &PluginState, step: Option<Arc<Step>>) -> Result<OneEntryPlugin, BuildError> {
+    let BuildInputs { app, tsconfig, public, uniwind, .. } = *inputs;
+    Ok(OneEntryPlugin {
+        app: app.to_path_buf(),
+        package_roots: crate::server_bundle::package_roots(app)?,
+        uniwind: uniwind.cloned(),
+        routes: state.routes.clone(),
+        assets: state.assets.clone(),
+        css_files: state.css_files.clone(),
+        transformed: state.transformed.clone(),
+        css_order: state.css_order.clone(),
+        unsupported: state.unsupported.clone(),
+        refused: state.refused.clone(),
+        tsconfig: tsconfig.cloned(),
+        unresolved: state.unresolved.clone(),
+        defined: DefinedNames::of(&client_defines(ClientTarget::Web, &app_name(app), public, inputs.mode.env_mode())),
+        env_report: state.env_report.clone(),
+        react_compiler: step,
+        mode: inputs.mode,
+        resolved: state.resolved.clone(),
+        loaded: state.loaded.clone(),
+        sources: source_packages(app)?,
+        refresh_runtime: inputs.refresh_runtime.filter(|_| matches!(inputs.mode, Mode::Dev { fast_refresh: true })).map(Path::to_path_buf),
+    })
 }
 
 /// One bundle run. Each run has its own React Compiler step, so the report is of the run whose output the
@@ -736,42 +1090,12 @@ async fn bundle(
     shim: bool,
     collected: &mut Collected,
 ) -> Result<Result<Bundled, Vec<BuildDiagnostic>>, BuildError> {
-    let BuildInputs { app, out, scan, tsconfig, public, uniwind, react_compiler, cache, watch, .. } = *inputs;
+    let BuildInputs { app, out, scan, public, .. } = *inputs;
     clear_output(out)?;
-    // The step, or the state of the report when the setting is off.
-    let step = match react_compiler {
-        Setting::On => {
-            Ok(Arc::new(Step::new(app, !matches!(inputs.source_maps, SourceMaps::None), Build::Web, cache.cloned())?.watched(watch)))
-        }
-        Setting::Off(state) => Err(state),
-    };
-    let assets = Arc::new(AssetSink::new(out));
-    let css_files = Arc::new(Mutex::new(BTreeSet::new()));
-    let css_order = Arc::new(Mutex::new(Vec::new()));
-    let unsupported = Arc::new(Mutex::new(Vec::new()));
-    let refused = Arc::new(Mutex::new(Vec::new()));
-    let unresolved = Arc::new(Mutex::new(Vec::new()));
-    let env_report = Arc::new(Mutex::new(EnvReport::default()));
-    let defines = client_defines(ClientTarget::Web, &app_name(app), public);
-    let plugin = Pluginable::new(OneEntryPlugin {
-        app: app.to_path_buf(),
-        package_roots: crate::server_bundle::package_roots(app)?,
-        uniwind: uniwind.cloned(),
-        entry_code: route_table_module(&scan.routes),
-        assets: assets.clone(),
-        css_files: css_files.clone(),
-        roots: std::iter::once(ENTRY_RESOLVED.to_string())
-            .chain(scan.routes.iter().flat_map(|r| std::iter::once(&r.file).chain(&r.fallback)).map(|f| app.join(f).display().to_string()))
-            .collect(),
-        css_order: css_order.clone(),
-        unsupported: unsupported.clone(),
-        refused: refused.clone(),
-        tsconfig: tsconfig.cloned(),
-        unresolved: unresolved.clone(),
-        defined: DefinedNames::of(&defines),
-        env_report: env_report.clone(),
-        react_compiler: step.as_ref().ok().cloned(),
-    });
+    let step = react_compiler_step(inputs)?;
+    let state = PluginState::new(AssetSink::new(out), RouteState::of(app, scan));
+    let defines = client_defines(ClientTarget::Web, &app_name(app), public, inputs.mode.env_mode());
+    let plugin = Pluginable::new(plugin(inputs, &state, step.as_ref().ok().cloned())?);
     let route_chunks = Arc::new(route_chunk_names(app, scan));
     let plugins = vec![Arc::new(plugin)];
     #[cfg(feature = "test-support")]
@@ -784,32 +1108,15 @@ async fn bundle(
         Err(state) => (off_report(state), Vec::new()),
     };
     collected.bundle_run(report.clone(), react_compiler_warnings);
-    let mut refused = refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-    refused.sort();
-    if let Some((importer, import)) = refused.into_iter().next() {
-        return Err(BuildError::ServerCodeImported { importer, import });
-    }
-    let mut unsupported = std::mem::take(&mut *unsupported.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-    unsupported.sort_by(|a, b| a.0.cmp(&b.0));
-    if let Some((_, error)) = unsupported.into_iter().next() {
+    if let Some(error) = state.take_error() {
         return Err(error);
-    }
-    let env_report = env_report.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(error) = env_report.error() {
-        return Err(error);
-    }
-    let mut unresolved = unresolved.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-    if !unresolved.is_empty() {
-        unresolved.sort_by(|a, b| (&a.file, a.line, a.column, &a.message).cmp(&(&b.file, b.line, b.column, &b.message)));
-        unresolved.dedup();
-        return Err(BuildError::Web(unresolved));
     }
     Ok(match result {
         Ok(output) => Ok(Bundled {
             output,
-            assets: assets.clone(),
-            css_files: css_order.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone(),
-            env_warnings: env_report.warnings(ClientTarget::Web),
+            assets: state.assets.clone(),
+            css_files: state.css_order.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone(),
+            env_warnings: state.env_report.lock().unwrap_or_else(std::sync::PoisonError::into_inner).warnings(ClientTarget::Web),
             react_compiler: report,
         }),
         Err(errors) => Err(errors.into_vec()),
@@ -936,7 +1243,7 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
     let cache = Cache::open(react_compiler, cache.as_deref(), &outputs, app)?;
     let scan = scan_routes(app)?;
     let tsconfig = Tsconfig::load(app)?;
-    let public = PublicEnv::load(app, env)?;
+    let public = PublicEnv::load(app, env, EnvMode::Production)?;
     tracing::debug!(routes = scan.routes.len(), files = route_table_files(&scan.routes).len(), "routes");
     collected.warnings.extend(scan.warnings.iter().map(|w| Diagnostic::new("route_warning", w.clone())));
     collected.warnings.extend(vite_config_warning(app));
@@ -963,6 +1270,8 @@ async fn build_web_in_span(app: &Path, out: &Path, options: &BuildOptions, colle
         react_compiler,
         cache: cache.as_ref(),
         watch,
+        mode: Mode::Production,
+        refresh_runtime: None,
     };
     let bundled = match bundle(&inputs, false, collected).await? {
         Ok(bundled) => bundled,
@@ -1149,35 +1458,57 @@ async fn tailwind_styles(
     minify: bool,
     marks: &css::UrlMarks,
 ) -> Result<(BTreeMap<PathBuf, String>, Vec<String>), BuildError> {
+    let entries = tailwind_entries(app, css_files, uniwind)?;
+    let mut compiled = BTreeMap::new();
+    let mut warnings = Vec::new();
+    if let (Some(adapter), Some(entry)) = (uniwind, entries.uniwind) {
+        let started = std::time::Instant::now();
+        let css = adapter.web_css(app, &entry, minify, marks).await?;
+        let file = display(app, &entry);
+        tracing::debug!(file, ms = started.elapsed().as_millis(), "uniwind and Tailwind");
+        warnings.extend(css.warnings);
+        compiled.insert(entry, css.css);
+    }
+    if !entries.plain.is_empty() {
+        check_version(app, "tailwindcss", TAILWIND_VERSION)?;
+    }
+    for entry in entries.plain {
+        let css = tailwind::plain_css(app, &entry, minify, marks)?;
+        compiled.insert(entry, css);
+    }
+    Ok((compiled, warnings))
+}
+
+/// The Tailwind entries among the CSS files of a build.
+pub(crate) struct TailwindEntries {
+    /// uniwind's CSS entry, when the app lists uniwind.
+    pub(crate) uniwind: Option<PathBuf>,
+    /// Each other file with `@import "tailwindcss"`, in import order.
+    pub(crate) plain: Vec<PathBuf>,
+}
+
+/// The Tailwind entries among `css_files` (canonical, in import order), by the rules of [`tailwind_styles`]: the
+/// file with `@import "uniwind"` (see [`uniwind_entry`]), and each other file with `@import "tailwindcss"`.
+///
+/// The caller checks the version of `tailwindcss` (`check_version`) when there is a plain entry.
+///
+/// # Errors
+///
+/// As [`uniwind_entry`].
+pub(crate) fn tailwind_entries(app: &Path, css_files: &[PathBuf], uniwind: Option<&Uniwind>) -> Result<TailwindEntries, BuildError> {
     let mut uniwind_entries = Vec::new();
-    let mut plain_entries = Vec::new();
+    let mut plain = Vec::new();
     for file in css_files {
         // A file that cannot be read is the CSS step's error, with its message.
         let Ok(text) = std::fs::read_to_string(file) else { continue };
         if tailwind::imports_package(&text, "uniwind") {
             uniwind_entries.push(file.clone());
         } else if tailwind::imports_package(&text, "tailwindcss") {
-            plain_entries.push(file.clone());
+            plain.push(file.clone());
         }
     }
-    let mut compiled = BTreeMap::new();
-    let mut warnings = Vec::new();
-    if let (Some(adapter), Some(entry)) = (uniwind, uniwind_entry(app, uniwind.is_some(), &uniwind_entries)?) {
-        let started = std::time::Instant::now();
-        let css = adapter.web_css(app, entry, minify, marks).await?;
-        let file = display(app, entry);
-        tracing::debug!(file, ms = started.elapsed().as_millis(), "uniwind and Tailwind");
-        warnings.extend(css.warnings);
-        compiled.insert(entry.clone(), css.css);
-    }
-    if !plain_entries.is_empty() {
-        check_version(app, "tailwindcss", TAILWIND_VERSION)?;
-    }
-    for entry in plain_entries {
-        let css = tailwind::plain_css(app, &entry, minify, marks)?;
-        compiled.insert(entry, css);
-    }
-    Ok((compiled, warnings))
+    let uniwind = uniwind_entry(app, uniwind.is_some(), &uniwind_entries)?.cloned();
+    Ok(TailwindEntries { uniwind, plain })
 }
 
 /// Whether the CSS file `file` is a uniwind CSS entry: it has `@import "uniwind"`. A file that cannot be read is not.
@@ -1288,6 +1619,8 @@ mod tests {
         let html = std::fs::read_to_string(dir.path().join("index.html")).unwrap();
         assert!(html.contains("<script type=\"module\" src=\"/assets/entry-abc.js\"></script>"));
         assert!(!html.contains("rel=\"stylesheet\""));
+        // The refresh script of dev mode is never in the production page (the blocker of Task 30).
+        assert!(!html.contains(crate::dev::REFRESH_PATH) && !html.contains("__ferrobase"), "{html}");
         write_html(dir.path(), &["entry-abc.js".into()], &["/assets/a.css".into()]).unwrap();
         let html = std::fs::read_to_string(dir.path().join("index.html")).unwrap();
         assert!(html.contains("<link rel=\"stylesheet\" href=\"/assets/a.css\">"));

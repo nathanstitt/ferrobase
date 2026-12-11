@@ -1,0 +1,546 @@
+//! `ferrobase dev` (`docs/specs/2026-12-07-build-5d-web-dev-design.md`, sections 5, 14 and 17): the real binary on a
+//! copy of `e2e/fixture-dev`, with the real file watcher. Each wait is on a line of stdout or stderr, an HTTP answer or
+//! a frame of a dev socket; `HANG_GUARD` is a failure, not a wait.
+#[expect(dead_code, reason = "the helpers of `serve` are shared with the other tests of the binary")]
+mod common;
+#[path = "common/dev_server.rs"]
+mod dev_server;
+
+use std::{
+    io::{Read, Write},
+    net::{TcpStream, UdpSocket},
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+};
+
+use common::ferrobase;
+use dev_server::{DevServer, dev_command, dev_copy, spawn_dev_command, start_dev, start_dev_command};
+use ferrobase_sync::test_support::HANG_GUARD;
+use serde_json::{Value, json};
+
+/// The text of `app/index.tsx` after the change of a test.
+const CHANGED_INDEX: &str =
+    "import { Counter } from './Counter'\n\nexport default function Home() {\n    return <div data-changed=\"1\"><Counter /></div>\n}\n";
+
+/// The text with which `serve` refuses to start with no `--insecure-dev-auth`.
+const NO_AUTH: &str = "the thin slice has no authentication. Start with --insecure-dev-auth";
+
+/// The status and the body of a request of the text `head` (the request line and the headers, with no end line).
+fn raw(port: u16, head: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+    stream.write_all(format!("{head}\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+    let mut answer = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => answer.extend_from_slice(&buffer[..count]),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock || error.kind() == std::io::ErrorKind::TimedOut => {
+                panic!("no answer to {head:?} within the hang guard")
+            }
+            Err(_) => break,
+        }
+        // An upgrade answer has no body and keeps the connection.
+        if answer.starts_with(b"HTTP/1.1 101") && answer.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    let text = String::from_utf8_lossy(&answer).to_string();
+    let status = text.split(' ').nth(1).unwrap_or_else(|| panic!("no status: {text:?}")).parse().unwrap();
+    let body = text.split_once("\r\n\r\n").map(|(_, body)| body.to_string()).unwrap_or_default();
+    (status, body)
+}
+
+/// The request line and `Host` of a GET of `path`.
+fn get_head(port: u16, path: &str) -> String {
+    format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}")
+}
+
+/// The headers of a WebSocket upgrade of the dev socket.
+fn upgrade_head(port: u16, origin: &str) -> String {
+    format!(
+        "{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: {origin}",
+        get_head(port, "/__ferrobase/dev/ws")
+    )
+}
+
+/// The output of `command`, which must end; `HANG_GUARD` is a failure.
+fn finished(mut command: Command) -> Output {
+    let child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let pid = child.id().to_string();
+    let (ended, end) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = ended.send(child.wait_with_output());
+    });
+    end.recv_timeout(HANG_GUARD)
+        .unwrap_or_else(|_| {
+            let _ = Command::new("kill").args(["-KILL", &pid]).status();
+            panic!("the command did not end within the hang guard")
+        })
+        .unwrap()
+}
+
+/// Each path below `app` but `node_modules`, sorted.
+fn paths_of(app: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = walkdir::WalkDir::new(app)
+        .into_iter()
+        .filter_entry(|entry| entry.file_name() != "node_modules")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path().strip_prefix(app).unwrap().to_path_buf())
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// Writes `CHANGED_INDEX` to the app's `app/index.tsx` and gives the next event, which must be `built` of that file.
+fn write_and_build(server: &mut DevServer, app: &Path) -> Value {
+    std::fs::write(app.join("app/index.tsx"), CHANGED_INDEX).unwrap();
+    let built = server.next_event();
+    assert_eq!(built["event"], "built", "{built}");
+    assert_eq!(built["changed"], json!(["app/index.tsx"]), "{built}");
+    built
+}
+
+#[test]
+fn the_ready_line_has_the_fields_of_the_spec() {
+    let (_dir, app, data) = dev_copy();
+    let server = start_dev(&app, &data, &[]);
+    let ready = &server.ready;
+    assert_eq!(ready["event"], "ready", "{ready}");
+    assert_eq!(ready["mode"], "dev", "{ready}");
+    assert_eq!(ready["state"], "ok", "{ready}");
+    assert_eq!(ready["build"], 1, "{ready}");
+    let session = ready["session"].as_str().unwrap_or_else(|| panic!("no session: {ready}"));
+    assert!(session.len() == 32 && session.bytes().all(|b| b.is_ascii_hexdigit()), "{ready}");
+    assert!(ready["url"].as_str().is_some_and(|url| url.starts_with("http://127.0.0.1:")), "{ready}");
+    assert!(ready["seq"].is_u64(), "{ready}");
+}
+
+#[test]
+fn a_file_write_gives_a_built_line() {
+    let (_dir, app, data) = dev_copy();
+    let mut server = start_dev(&app, &data, &[]);
+    write_and_build(&mut server, &app);
+}
+
+#[test]
+fn watch_poll_gives_a_built_line() {
+    let (_dir, app, data) = dev_copy();
+    let mut server = start_dev(&app, &data, &["--watch-poll"]);
+    write_and_build(&mut server, &app);
+}
+
+/// The first build reads no route (lazy routes, fact U3): a syntax error in `app/index.tsx` or in the root layout shows
+/// only when a page opens a route, and the first build is `ok`. So the broken input here is one that the first build
+/// reads, the env file of development: an invalid line is a build error of the app.
+#[test]
+fn a_broken_app_at_start_gives_ready_with_failed_and_the_shell_page() {
+    let (_dir, app, data) = dev_copy();
+    std::fs::write(app.join(".env.development"), "FERROBASE_PUBLIC_X='one'trailing\n").unwrap();
+    let mut server = start_dev(&app, &data, &[]);
+    assert_eq!(server.ready["state"], "failed", "{}", server.ready);
+    assert_eq!(server.ready["build"], 0, "{}", server.ready);
+    let failed = server.next_event();
+    assert_eq!(failed["event"], "failed", "{failed}");
+    assert_eq!(failed["errors"][0]["file"], ".env.development", "{failed}");
+    let is_error_line = |line: &str| line.contains(".env.development:1") && line.contains("env_file_invalid");
+    server.wait_stderr(is_error_line);
+    let (status, page) = raw(server.port(), &get_head(server.port(), "/"));
+    assert_eq!(status, 200, "{page}");
+    assert!(page.contains("/__ferrobase/dev/client.js"), "{page}");
+    assert!(!page.contains("/assets/entry.js"), "{page}");
+    std::fs::write(app.join(".env.development"), "FERROBASE_PUBLIC_X='one'\n").unwrap();
+    let built = server.next_event();
+    assert_eq!(built["event"], "built", "{built}");
+    assert_eq!(built["changed"], json!([".env.development"]), "{built}");
+    let (_, page) = raw(server.port(), &get_head(server.port(), "/"));
+    assert!(page.contains("/assets/entry.js"), "{page}");
+    // The reader of stderr reads to the end of the pipe: each line of the process is in the buffer.
+    let stderr = server.stop();
+    let errors: Vec<&String> = stderr.iter().filter(|line| is_error_line(line)).collect();
+    assert_eq!(errors.len(), 1, "{}", stderr.join("\n"));
+}
+
+/// The last line of stdout of `ferrobase build --json` of `app`, as JSON.
+fn production_build(app: &Path) -> Value {
+    let out = tempfile::tempdir().unwrap();
+    let output = finished(ferrobase(&["build", "--app", app.to_str().unwrap(), "--out", out.path().to_str().unwrap(), "--json"]));
+    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+    let line = stdout.lines().last().unwrap_or_else(|| panic!("no stdout: {output:?}"));
+    serde_json::from_str(line).unwrap_or_else(|_| panic!("not a JSON line: {output:?}"))
+}
+
+/// Ruling (Task 26): a route conflict at the start of `ferrobase dev` is refused with `route_conflict`, as production
+/// refuses it: `ready` with `failed`, then `failed` with the code, the file and the message of `ferrobase build`.
+#[test]
+fn a_route_conflict_at_start_is_the_error_of_production() {
+    let (_dir, app, data) = dev_copy();
+    std::fs::write(app.join("app/notes.tsx"), "export default function A() { return null }\n").unwrap();
+    std::fs::create_dir(app.join("app/notes")).unwrap();
+    std::fs::write(app.join("app/notes/index.tsx"), "export default function B() { return null }\n").unwrap();
+    let production = production_build(&app)["error"].clone();
+    assert_eq!(production["code"], "route_conflict", "{production}");
+    let mut server = start_dev(&app, &data, &[]);
+    assert_eq!(server.ready["state"], "failed", "{}", server.ready);
+    let failed = server.next_event();
+    assert_eq!(failed["event"], "failed", "{failed}");
+    let error = &failed["errors"][0];
+    assert_eq!((&error["code"], &error["file"], &error["message"]), (&production["code"], &production["file"], &production["message"]));
+}
+
+/// `app/index.tsx` and `app/(home)/index.tsx` are both the URL `/`. Production builds them with the warning
+/// `route_warning` (One accepts both, and a URL opens one of them), and dev mode does the same: `ready` with `ok`, and
+/// the warning in the log (spec 14: a warning is in the `built` event and in the log), at start and after a batch.
+#[test]
+fn two_pages_of_one_url_at_start_are_the_warning_of_production() {
+    let (_dir, app, data) = dev_copy();
+    std::fs::create_dir(app.join("app/(home)")).unwrap();
+    std::fs::write(app.join("app/(home)/index.tsx"), "export default function Home() {\n    return null\n}\n").unwrap();
+    let production = production_build(&app);
+    assert!(production["error"].is_null(), "{production}");
+    let warning = &production["warnings"][0];
+    assert_eq!(warning["code"], "route_warning", "{production}");
+    let message = warning["message"].as_str().unwrap().to_string();
+    let mut server = start_dev(&app, &data, &[]);
+    assert_eq!(server.ready["state"], "ok", "{}", server.ready);
+    server.wait_stderr(|line| line.contains("route_warning") && line.contains(&message));
+    // A batch with a third page of `/`: its warning is in the `built` event and in the log.
+    std::fs::create_dir(app.join("app/(more)")).unwrap();
+    std::fs::write(app.join("app/(more)/index.tsx"), "export default function More() {\n    return null\n}\n").unwrap();
+    let built = server.next_event();
+    assert_eq!(built["event"], "built", "{built}");
+    let third = built["warnings"]
+        .as_array()
+        .and_then(|warnings| {
+            warnings.iter().find_map(|warning| warning["message"].as_str().filter(|text| text.contains("app/(more)/index.tsx")))
+        })
+        .unwrap_or_else(|| panic!("no warning of app/(more)/index.tsx: {built}"))
+        .to_string();
+    server.wait_stderr(|line| line.contains("route_warning") && line.contains(&third));
+}
+
+#[test]
+fn another_host_another_origin_and_a_cross_site_request_get_403() {
+    let (_dir, app, data) = dev_copy();
+    let server = start_dev(&app, &data, &[]);
+    let port = server.port();
+    // The same requests with good headers pass: the 403s come from the checks.
+    assert_eq!(raw(port, &get_head(port, "/")).0, 200);
+    assert_eq!(raw(port, &upgrade_head(port, &format!("http://127.0.0.1:{port}"))).0, 101);
+    let url = format!("{}/", server.url);
+    let status = match ureq::get(&url).set("Host", "evil.com").call() {
+        Ok(response) => response.status(),
+        Err(ureq::Error::Status(status, _)) => status,
+        Err(error) => panic!("GET {url}: {error}"),
+    };
+    assert_eq!(status, 403, "another Host");
+    assert_eq!(raw(port, &upgrade_head(port, "http://evil.com")).0, 403, "another Origin");
+    assert_eq!(raw(port, &format!("{}\r\nSec-Fetch-Site: cross-site", get_head(port, "/"))).0, 403, "a cross-site request");
+}
+
+#[tokio::test]
+async fn an_unknown_lazy_id_gets_404() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+    let (_dir, app, data) = dev_copy();
+    let server = start_dev(&app, &data, &[]);
+    let port = server.port();
+    let client = "00000001-0000-4000-8000-000000000001";
+    // A page that said `hello` and got `ready`: its lazy requests reach the engine.
+    let (mut socket, _) = connect_async(format!("ws://127.0.0.1:{port}/__ferrobase/dev/ws")).await.unwrap();
+    let hello = json!({"t": "hello", "client": client, "session": server.ready["session"], "build": server.ready["build"]});
+    socket.send(Message::text(hello.to_string())).await.unwrap();
+    let first = tokio::time::timeout(HANG_GUARD, socket.next()).await.expect("no frame within the hang guard").unwrap().unwrap();
+    let first: Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
+    assert_eq!(first["t"], "ready", "{first}");
+    let lazy = |id: &str| raw(port, &get_head(port, &format!("/__ferrobase/dev/lazy?id={id}&client={client}")));
+    let (status, code) = lazy("app%2Findex.tsx%3Frolldown-lazy%3D1");
+    assert_eq!(status, 200, "a lazy route of the app: {code}");
+    assert_eq!(lazy("%2Fetc%2Fpasswd%3Frolldown-lazy%3D1").0, 404);
+    assert_eq!(lazy("app%2Fnothing.tsx%3Frolldown-lazy%3D1").0, 404);
+}
+
+/// The entry and the lazy chunk of `/` (`app/index.tsx`) that a page of `server` gets.
+async fn entry_and_home_chunk(server: &DevServer, client: &str) -> (String, String) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+    let port = server.port();
+    let (mut socket, _) = connect_async(format!("ws://127.0.0.1:{port}/__ferrobase/dev/ws")).await.unwrap();
+    let hello = json!({"t": "hello", "client": client, "session": server.ready["session"], "build": server.ready["build"]});
+    socket.send(Message::text(hello.to_string())).await.unwrap();
+    let first = tokio::time::timeout(HANG_GUARD, socket.next()).await.expect("no frame within the hang guard").unwrap().unwrap();
+    assert!(first.to_text().unwrap().contains("\"ready\""), "{first:?}");
+    let (status, entry) = raw(port, &get_head(port, "/assets/entry.js"));
+    assert_eq!(status, 200);
+    let (status, chunk) =
+        raw(port, &get_head(port, &format!("/__ferrobase/dev/lazy?id=app%2Findex.tsx%3Frolldown-lazy%3D1&client={client}")));
+    assert_eq!(status, 200, "{chunk}");
+    (entry, chunk)
+}
+
+/// Task 30: `dev` gives the value of `--no-fast-refresh` to the session. With Fast Refresh the page runs the refresh
+/// script (the blocker fix: it puts the runtime into React's hook) and the chunk of a route registers its components;
+/// with the flag the page has no refresh script and no output has refresh code.
+#[tokio::test]
+async fn no_fast_refresh_is_a_flag() {
+    let (_dir, app, data) = dev_copy();
+    let server = start_dev(&app, &data, &[]);
+    let port = server.port();
+    let (entry, chunk) = entry_and_home_chunk(&server, "00000001-0000-4000-8000-000000000004").await;
+    assert!(raw(port, &get_head(port, "/")).1.contains("/__ferrobase/dev/refresh.js"), "the page has no refresh script");
+    let (status, script) = raw(port, &get_head(port, "/__ferrobase/dev/refresh.js"));
+    assert_eq!(status, 200);
+    assert!(script.contains("injectIntoGlobalHook"), "the refresh script puts no runtime into the hook");
+    assert!(!entry.contains("injectIntoGlobalHook"), "the entry has the refresh runtime");
+    assert!(chunk.contains("$RefreshReg$"), "the chunk of the home page registers no component");
+    drop(server);
+    let (_dir, app, data) = dev_copy();
+    let server = start_dev(&app, &data, &["--no-fast-refresh"]);
+    let port = server.port();
+    let (entry, chunk) = entry_and_home_chunk(&server, "00000001-0000-4000-8000-000000000005").await;
+    for (name, code) in [("entry", &entry), ("chunk", &chunk)] {
+        assert!(!code.contains("$RefreshReg$") && !code.contains("injectIntoGlobalHook"), "the {name} has refresh code");
+    }
+    assert!(!raw(port, &get_head(port, "/")).1.contains("refresh.js"), "the page has a refresh script");
+    assert_eq!(raw(port, &get_head(port, "/__ferrobase/dev/refresh.js")).0, 404);
+}
+
+/// Review 26, item 2: a route that does not compile gives the `failed` event on stdout and an `error:` line on stderr
+/// (README, "Develop"), and the page still gets 200 with the module that waits.
+#[tokio::test]
+async fn a_route_that_does_not_compile_gives_the_failed_event_and_an_error_line() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+    let (_dir, app, data) = dev_copy();
+    std::fs::write(app.join("app/about.tsx"), "export default function About( {\n").unwrap();
+    let mut server = start_dev(&app, &data, &[]);
+    let port = server.port();
+    let client = "00000001-0000-4000-8000-000000000003";
+    let (mut socket, _) = connect_async(format!("ws://127.0.0.1:{port}/__ferrobase/dev/ws")).await.unwrap();
+    let hello = json!({"t": "hello", "client": client, "session": server.ready["session"], "build": server.ready["build"]});
+    socket.send(Message::text(hello.to_string())).await.unwrap();
+    let first = tokio::time::timeout(HANG_GUARD, socket.next()).await.expect("no frame within the hang guard").unwrap().unwrap();
+    assert!(first.to_text().unwrap().contains("\"ready\""), "{first:?}");
+    let (status, _) = raw(port, &get_head(port, &format!("/__ferrobase/dev/lazy?id=app%2Fabout.tsx%3Frolldown-lazy%3D1&client={client}")));
+    assert_eq!(status, 200);
+    let failed = loop {
+        let event = server.next_event();
+        if event["event"] == "failed" {
+            break event;
+        }
+    };
+    assert_eq!(failed["changed"], json!([]), "{failed}");
+    assert_eq!(failed["errors"][0]["file"], "app/about.tsx", "{failed}");
+    server.wait_stderr(|line| line.contains("error: app/about.tsx:") && line.contains("code=syntax_error"));
+}
+
+#[test]
+fn the_listener_is_on_the_loopback_address() {
+    let (_dir, app, data) = dev_copy();
+    let server = start_dev(&app, &data, &[]);
+    let port = server.port();
+    // A UDP connect sends no packet: it only picks the address of the interface of the route.
+    let probe = UdpSocket::bind("0.0.0.0:0").unwrap();
+    let address = probe.connect("192.0.2.1:9").and_then(|()| probe.local_addr()).map(|addr| addr.ip());
+    let address = match address {
+        Ok(ip) if !ip.is_loopback() && !ip.is_unspecified() => ip,
+        _ => panic!("this test needs a network interface"),
+    };
+    let refused = TcpStream::connect((address, port)).expect_err("the server answers on another address than the loopback");
+    assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused, "{address}: {refused}");
+    TcpStream::connect(("127.0.0.1", port)).unwrap();
+}
+
+#[test]
+fn no_file_appears_in_the_app_directory() {
+    let (_dir, app, data) = dev_copy();
+    let before = paths_of(&app);
+    let mut server = start_dev(&app, &data, &[]);
+    write_and_build(&mut server, &app);
+    assert_eq!(paths_of(&app), before);
+}
+
+#[test]
+fn a_locked_data_directory_is_exit_1_and_no_flag_is_exit_1_with_the_text_and_a_bad_flag_is_exit_2() {
+    let (_dir, app, data) = dev_copy();
+    let _server = start_dev(&app, &data, &[]);
+    let second = finished(dev_command(&app, &data));
+    assert_eq!(second.status.code(), Some(1), "{second:?}");
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(stderr.contains("in use by another ferrobase server"), "{stderr}");
+
+    let (_other, app, data) = dev_copy();
+    let (app, data) = (app.to_str().unwrap(), data.to_str().unwrap());
+    let no_flag = finished(ferrobase(&["dev", "--app", app, "--data", data, "--port", "0"]));
+    assert_eq!(no_flag.status.code(), Some(1), "{no_flag:?}");
+    let stderr = String::from_utf8_lossy(&no_flag.stderr);
+    assert!(stderr.contains(NO_AUTH), "{stderr}");
+
+    let host = finished(ferrobase(&["dev", "--app", app, "--data", data, "--insecure-dev-auth", "--host", "0.0.0.0"]));
+    assert_eq!(host.status.code(), Some(2), "{host:?}");
+}
+
+/// The files of the database directory whose name ends with `-wal`: SQLite deletes the write-ahead log when the last
+/// connection closes, so a log that stays after the process ended is the mark of a stop that did not close the
+/// database.
+fn write_ahead_logs(data: &Path) -> Vec<PathBuf> {
+    walkdir::WalkDir::new(data)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with("-wal"))
+        .map(walkdir::DirEntry::into_path)
+        .collect()
+}
+
+/// Ruling (Task 26): `ferrobase dev` stops in order on SIGINT and SIGTERM. The dev socket and the sync socket get a
+/// close frame (the sync socket 1001, ruling before Task 27), the backend stops (the database closes: no write-ahead log stays), and the exit code is that of the
+/// signal (128 + its number), never 0 (spec 5). The child process gets the signal from `kill`.
+async fn a_signal_stops_the_server_in_order(signal: &str, code: i32) {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+    let (_dir, app, data) = dev_copy();
+    let mut server = start_dev(&app, &data, &[]);
+    let port = server.port();
+    let (mut page, _) = connect_async(format!("ws://127.0.0.1:{port}/__ferrobase/dev/ws")).await.unwrap();
+    let hello = json!({"t": "hello", "client": "00000001-0000-4000-8000-000000000002", "session": server.ready["session"], "build": server.ready["build"]});
+    page.send(Message::text(hello.to_string())).await.unwrap();
+    let first = tokio::time::timeout(HANG_GUARD, page.next()).await.expect("no frame within the hang guard").unwrap().unwrap();
+    assert!(first.to_text().unwrap().contains("\"ready\""), "{first:?}");
+    let (mut sync, _) = connect_async(format!("ws://127.0.0.1:{port}/ws")).await.unwrap();
+    assert!(!write_ahead_logs(&data).is_empty(), "the running database has a write-ahead log");
+    let killed = Command::new("kill").args([&format!("-{signal}"), &server.child.id().to_string()]).status().unwrap();
+    assert!(killed.success());
+    // Each socket gets a close frame before the process ends (an end of the process alone gives no frame).
+    let mut codes = Vec::new();
+    for (name, socket) in [("the dev socket", &mut page), ("the sync socket", &mut sync)] {
+        let mut closed = None;
+        while let Ok(Some(Ok(message))) = tokio::time::timeout(HANG_GUARD, socket.next()).await {
+            if let Message::Close(frame) = message {
+                closed = Some(frame.map(|frame| u16::from(frame.code)));
+                break;
+            }
+        }
+        codes.push(closed.unwrap_or_else(|| panic!("{name} got no close frame")));
+    }
+    // A final stop is no restart (ruling before Task 27): the sync socket closes with 1001 ("going away"), not 1012.
+    assert_eq!(codes[1], Some(1001), "the close code of the sync socket");
+    let status = server.wait_exit();
+    let stderr = server.stop();
+    assert_eq!(status.code(), Some(code), "{status:?}\n{}", stderr.join("\n"));
+    assert_eq!(write_ahead_logs(&data), Vec::<PathBuf>::new(), "{}", stderr.join("\n"));
+    // Review of Task 25: the stop of the macOS watcher logs no error (its stream has no device to purge).
+    let purge: Vec<&String> = stderr.iter().filter(|line| line.contains("FSEventsPurgeEventsForDeviceUpToEventId")).collect();
+    assert!(purge.is_empty(), "{purge:?}");
+}
+
+#[tokio::test]
+async fn sigterm_stops_the_server_in_order() {
+    a_signal_stops_the_server_in_order("TERM", 143).await;
+}
+
+#[tokio::test]
+async fn sigint_stops_the_server_in_order() {
+    a_signal_stops_the_server_in_order("INT", 130).await;
+}
+
+/// Sends the signal `signal` (`INT` or `TERM`) to the process of `server`.
+fn signal(server: &DevServer, signal: &str) {
+    let killed = Command::new("kill").args([&format!("-{signal}"), &server.child.id().to_string()]).status().unwrap();
+    assert!(killed.success());
+}
+
+/// Review 26, item 3 (ruling): a signal during the first build stops the command at once. The hook holds the schema
+/// evaluation of the start for ever; with no cancel, the process would never end.
+#[test]
+fn a_signal_during_the_first_build_stops_at_once() {
+    let (_dir, app, data) = dev_copy();
+    let mut command = dev_command(&app, &data);
+    command.env("FERROBASE_TEST_HOLD_SCHEMA_EVALUATION", "1");
+    let mut server = spawn_dev_command(command);
+    server.wait_stderr(|line| line.contains("test hook: the schema evaluation is held"));
+    signal(&server, "TERM");
+    let status = server.wait_exit();
+    assert_eq!(status.code(), Some(143), "{status:?}\n{}", server.stderr_now().join("\n"));
+}
+
+/// Review 26, items 3 and 4 (ruling): a signal during a batch that does not end cancels the batch and stops in order:
+/// the sync socket closes with 1001, the database closes cleanly, and the exit code is that of the signal. The hook
+/// holds the schema evaluation of the batch for ever (the schema has the mark of the hook).
+#[tokio::test]
+async fn a_signal_during_a_held_batch_stops_in_order() {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+    let (_dir, app, data) = dev_copy();
+    let mut command = dev_command(&app, &data);
+    command.env("FERROBASE_TEST_HOLD_SCHEMA_EVALUATION", "marked");
+    let server = start_dev_command(command);
+    let port = server.port();
+    let (mut sync, _) = connect_async(format!("ws://127.0.0.1:{port}/ws")).await.unwrap();
+    let schema = app.join("packages/notes/schema.ts");
+    let text = std::fs::read_to_string(&schema).unwrap();
+    std::fs::write(&schema, format!("globalThis.ferrobase_test_hold = 1\n{text}")).unwrap();
+    server.wait_stderr(|line| line.contains("test hook: the schema evaluation is held"));
+    signal(&server, "INT");
+    let mut code = None;
+    while let Ok(Some(Ok(message))) = tokio::time::timeout(HANG_GUARD, sync.next()).await {
+        if let Message::Close(frame) = message {
+            code = Some(frame.map(|frame| u16::from(frame.code)));
+            break;
+        }
+    }
+    assert_eq!(code, Some(Some(1001)), "the close of the sync socket");
+    let mut server = server;
+    let status = server.wait_exit();
+    let stderr = server.stop();
+    assert_eq!(status.code(), Some(130), "{status:?}\n{}", stderr.join("\n"));
+    assert_eq!(write_ahead_logs(&data), Vec::<PathBuf>::new(), "{}", stderr.join("\n"));
+}
+
+/// Review 26, items 3 and 4 (ruling): the stop closes the listener first (no client gets in after the sockets
+/// closed), and a second signal during a stop that cannot end exits at once with the code of the signal. The hook holds
+/// a write of the running database, so the stop of the backend waits (up to its limit of 30 s, after which the exit
+/// code would be 1).
+#[test]
+fn a_second_signal_exits_at_once_and_the_stop_closes_the_listener_first() {
+    let (_dir, app, data) = dev_copy();
+    let mut command = dev_command(&app, &data);
+    command.env("FERROBASE_TEST_DEV_HOLD_WRITE_ON_STDIN", "1").stdin(Stdio::piped());
+    let mut server = start_dev_command(command);
+    let port = server.port();
+    server.child.stdin.take().unwrap().write_all(b"hold\n").unwrap();
+    server.wait_stderr(|line| line.contains("test hook: a write is held"));
+    signal(&server, "INT");
+    server.wait_stderr(|line| line.contains("stopping: the listener is closed"));
+    let refused = TcpStream::connect(("127.0.0.1", port)).map_err(|error| error.kind());
+    assert_eq!(refused.err(), Some(std::io::ErrorKind::ConnectionRefused), "a connection after the stop started");
+    signal(&server, "INT");
+    let status = server.wait_exit();
+    let stderr = server.stop();
+    assert_eq!(status.code(), Some(130), "{status:?}\n{}", stderr.join("\n"));
+    assert!(stderr.iter().any(|line| line.contains("a second signal")), "{}", stderr.join("\n"));
+}
+
+/// The plan's corrections after the review of Task 21: a stop of the backend that cannot end must not hold the exit of
+/// the process (the runtime's drop would wait for the blocking task that waits for the database). The proof is by
+/// events, with the test hook `FERROBASE_TEST_DEV_END_ON_STDIN` of the binary (feature `test-support`): at a line on
+/// stdin, the binary holds a write of the running database, fires the limit of the stop, and ends the change source;
+/// the loop then stops the backend, which fails. The process must end with exit 1 and the failure on stderr; a process
+/// that waited for the held write would never end (`HANG_GUARD` is a failure, not a wait).
+#[test]
+fn a_stop_that_cannot_end_does_not_hold_the_exit() {
+    let (_dir, app, data) = dev_copy();
+    let mut command = dev_command(&app, &data);
+    command.env("FERROBASE_TEST_DEV_END_ON_STDIN", "1").stdin(Stdio::piped());
+    let mut server = start_dev_command(command);
+    server.child.stdin.take().unwrap().write_all(b"end\n").unwrap();
+    let status = server.wait_exit();
+    assert_eq!(status.code(), Some(1), "{status:?}");
+    let stderr = server.stop();
+    assert!(stderr.iter().any(|line| line.contains("did not stop")), "{}", stderr.join("\n"));
+}

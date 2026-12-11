@@ -214,6 +214,8 @@ pub(crate) struct Limits {
 pub(crate) struct Interrupt {
     /// The name of the first signal that came (`SIGINT` or `SIGTERM`).
     received: tokio::sync::watch::Receiver<Option<&'static str>>,
+    /// The number of signals that came.
+    count: tokio::sync::watch::Receiver<u32>,
 }
 
 impl Interrupt {
@@ -228,16 +230,19 @@ impl Interrupt {
         let mut int = signal(SignalKind::interrupt())?;
         let mut term = signal(SignalKind::terminate())?;
         let (sender, received) = tokio::sync::watch::channel(None);
+        let (counter, count) = tokio::sync::watch::channel(0_u32);
         tokio::spawn(async move {
-            let name = tokio::select! {
-                _ = int.recv() => "SIGINT",
-                _ = term.recv() => "SIGTERM",
-            };
-            let _ = sender.send(Some(name));
-            // The process keeps the handlers; later signals are caught and do nothing.
-            std::future::pending::<()>().await;
+            // The process keeps the handlers: each later signal is counted, and a command can act on it.
+            loop {
+                let name = tokio::select! {
+                    _ = int.recv() => "SIGINT",
+                    _ = term.recv() => "SIGTERM",
+                };
+                sender.send_if_modified(|first| first.is_none() && first.replace(name).is_none());
+                counter.send_modify(|count| *count = count.saturating_add(1));
+            }
         });
-        Ok(Self { received })
+        Ok(Self { received, count })
     }
 
     /// No signal is caught on this platform.
@@ -255,14 +260,30 @@ impl Interrupt {
     pub(crate) fn never() -> Self {
         // With no sender, `wait` never ends.
         let (_, received) = tokio::sync::watch::channel(None);
-        Self { received }
+        let (_, count) = tokio::sync::watch::channel(0);
+        Self { received, count }
+    }
+
+    /// Ends when the second signal comes (a stop in order that takes too long: `ferrobase dev` then exits at once).
+    pub(crate) async fn second(&mut self) {
+        if self.count.wait_for(|count| *count >= 2).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// The name of the first signal that came, if one came.
+    pub(crate) fn received(&self) -> Option<&'static str> {
+        *self.received.borrow()
     }
 
     /// The name of the first signal, when it comes.
-    async fn wait(&mut self) -> &'static str {
-        match self.received.wait_for(Option::is_some).await {
-            Ok(name) => name.unwrap_or("a signal"),
-            Err(_) => std::future::pending().await,
+    pub(crate) async fn wait(&mut self) -> &'static str {
+        // The name is copied out of the guard first: the guard of the channel must not live across the next await (the
+        // future of `dev`'s change source is `Send`).
+        let name = self.received.wait_for(Option::is_some).await.ok().map(|name| name.unwrap_or("a signal"));
+        match name {
+            Some(name) => name,
+            None => std::future::pending().await,
         }
     }
 }
@@ -335,6 +356,14 @@ pub(crate) async fn run_limited<T: Send + 'static>(
     let mut interrupt = limits.interrupt.clone();
     let outcome = {
         let deadline = async {
+            // A test fires the limit itself (`test_hooks`).
+            #[cfg(feature = "test-support")]
+            if time_limit.is_some()
+                && let Some(fired) = crate::test_hooks::time_limit_on_stdin()
+            {
+                fired.await;
+                return;
+            }
             match time_limit {
                 Some(limit) => tokio::time::sleep(limit).await,
                 None => std::future::pending().await,
@@ -415,7 +444,7 @@ async fn steps(args: BuildArgs, step: Step, cancel: Cancel, watch: CompileWatch)
     set_step(&step, "building the server code");
     tracing::info!("building the server code");
     // The bundle is built and loaded to check it; `serve` builds its own, so it is not written.
-    crate::build_server(&app).await.map_err(|e| failure_of(&e, "server_code_invalid"))?;
+    crate::backend::build_server(&app, &mut std::collections::BTreeSet::new()).await.map_err(|e| failure_of(&e, "server_code_invalid"))?;
     set_step(&step, "building the web app");
     tracing::info!("building the web app");
     let options = BuildOptions {

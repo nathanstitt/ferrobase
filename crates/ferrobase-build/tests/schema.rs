@@ -272,3 +272,384 @@ async fn the_example_schema_compiles_to_the_expected_json_and_gives_the_same_byt
     let expected: serde_json::Value = serde_json::from_str(EXAMPLE_COMPILED).unwrap();
     assert_eq!(compiled, expected);
 }
+
+/// Each file of a list is absolute, canonical and exists; the list is sorted and has each file once.
+fn assert_files(files: &[PathBuf]) {
+    for file in files {
+        assert!(file.is_absolute() && *file == file.canonicalize().unwrap() && !file.to_string_lossy().contains('\0'), "{file:?}");
+    }
+    let mut sorted = files.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted, files);
+}
+
+/// The files that the dev session watches for a schema (spec 7, the class Server): `schema.ts`, each file of the
+/// package that it imports (also a module that the bundle leaves out, because nothing of it is used: a change can give
+/// it a side effect), and the builder's files; no virtual module.
+#[tokio::test]
+async fn the_schema_bundle_names_each_file_that_it_read() {
+    let app = app();
+    let source = format!("{BUILDER}import {{ name }} from './rules'\nimport './pure'\n{}", EMPTY.replace("text()", "name()"));
+    write(app.path(), "packages/notes/schema.ts", &source);
+    write(app.path(), "packages/notes/rules.ts", "import { text } from '@ferrobase/client/schema'\nexport const name = () => text()\n");
+    write(app.path(), "packages/notes/pure.ts", "export const unused = 1\n");
+    let (bundle, files) = ferrobase_build::build_schema_bundle_with_files(app.path(), "notes").await;
+    assert_eq!(bundle.unwrap(), build_schema_bundle(app.path(), "notes").await.unwrap());
+    assert_files(&files);
+    let package = app.path().canonicalize().unwrap().join("packages/notes");
+    let own: Vec<&PathBuf> = files.iter().filter(|file| file.starts_with(&package)).collect();
+    assert_eq!(own, [package.join("pure.ts"), package.join("rules.ts"), package.join("schema.ts")].iter().collect::<Vec<_>>());
+    // The builder: the files of the client package that the bundle read.
+    let client = repo().join("client");
+    assert!(files.iter().any(|file| file.starts_with(&client)), "{files:#?}");
+    assert!(files.iter().all(|file| file.starts_with(&package) || file.starts_with(&client)), "{files:#?}");
+}
+
+/// The same for the server bundle: each `server.ts` and what it imports; no virtual module.
+#[tokio::test]
+async fn the_server_bundle_names_each_file_that_it_read() {
+    let app = app();
+    write(app.path(), "packages/notes/server.ts", "import { help } from './helper'\nexport default { help }\n");
+    write(app.path(), "packages/notes/helper.ts", "export const help = 1\n");
+    write(app.path(), "packages/todo/server.ts", "export default {}\n");
+    let (bundle, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    assert_eq!(bundle.unwrap(), ferrobase_build::build_server_bundle(app.path()).await.unwrap());
+    assert_files(&files);
+    let packages = app.path().canonicalize().unwrap().join("packages");
+    assert_eq!(files, [packages.join("notes/helper.ts"), packages.join("notes/server.ts"), packages.join("todo/server.ts")]);
+}
+
+/// A bundle that fails names the files that it read all the same: a new import of a file with a syntax error must be
+/// watched, or the fix of that file never builds the backend again (review of Task 17, probe r5).
+#[tokio::test]
+async fn a_failed_server_bundle_names_the_files_that_it_read() {
+    let app = app();
+    write(app.path(), "packages/notes/server.ts", "import { x } from './h2'\nexport default { x }\n");
+    write(app.path(), "packages/notes/h2.ts", "export const x = ;\n");
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("packages/notes/h2.ts:1:18"), "{error}");
+    assert_files(&files);
+    let package = app.path().canonicalize().unwrap().join("packages/notes");
+    assert_eq!(files, [package.join("h2.ts"), package.join("server.ts")]);
+}
+
+/// The same for a schema bundle.
+#[tokio::test]
+async fn a_failed_schema_bundle_names_the_files_that_it_read() {
+    let app = app();
+    write(app.path(), "packages/notes/schema.ts", &format!("{BUILDER}import {{ x }} from './h2'\n{EMPTY}"));
+    write(app.path(), "packages/notes/h2.ts", "export const x = ;\n");
+    let (result, files) = ferrobase_build::build_schema_bundle_with_files(app.path(), "notes").await;
+    let error = format!("{:#}", result.unwrap_err());
+    assert!(error.contains("h2.ts"), "{error}");
+    assert_files(&files);
+    let package = app.path().canonicalize().unwrap().join("packages/notes");
+    let own: Vec<&PathBuf> = files.iter().filter(|file| file.starts_with(&package)).collect();
+    assert_eq!(own, [package.join("h2.ts"), package.join("schema.ts")].iter().collect::<Vec<_>>());
+}
+
+/// The files that resolve an import are read too, outside the `load` hook: a tsconfig with a path alias and a
+/// `package.json` with an `imports` map. A JSON import is a module (review of Task 17, probe r3).
+#[tokio::test]
+async fn the_server_bundle_names_the_config_files_that_resolve_its_imports() {
+    let app = app();
+    write(app.path(), "packages/notes/tsconfig.json", r#"{ "compilerOptions": { "baseUrl": ".", "paths": { "@h/*": ["./helpers/*"] } } }"#);
+    write(app.path(), "packages/notes/helpers/a.ts", "export const a = 1\n");
+    write(app.path(), "packages/notes/package.json", r##"{ "name": "notes", "imports": { "#b": "./b.ts" } }"##);
+    write(app.path(), "packages/notes/b.ts", "export const b = 2\n");
+    write(app.path(), "packages/notes/data.json", r#"{ "c": 3 }"#);
+    write(
+        app.path(),
+        "packages/notes/server.ts",
+        "import { a } from '@h/a'\nimport { b } from '#b'\nimport data from './data.json'\nexport default { x: a + b + data.c }\n",
+    );
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    result.unwrap();
+    assert_files(&files);
+    let package = app.path().canonicalize().unwrap().join("packages/notes");
+    let expected: Vec<PathBuf> =
+        ["b.ts", "data.json", "helpers/a.ts", "package.json", "server.ts", "tsconfig.json"].iter().map(|file| package.join(file)).collect();
+    assert_eq!(files, expected);
+}
+
+/// A `?raw` import is no file of the server bundle: the bundle fails and names the import. The list has the importer,
+/// and the file of the import without its query (review of Task 17, probe r4).
+#[tokio::test]
+async fn a_raw_import_in_server_code_fails_and_names_the_importer() {
+    let app = app();
+    write(app.path(), "packages/notes/a.txt", "hello\n");
+    write(app.path(), "packages/notes/server.ts", "import t from './a.txt?raw'\nexport default { t }\n");
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("packages/notes/server.ts:1:15") && error.contains("a.txt?raw"), "{error}");
+    let package = app.path().canonicalize().unwrap().join("packages/notes");
+    assert_eq!(files, [package.join("a.txt"), package.join("server.ts")]);
+}
+
+/// The files of a bundle relative to the app (`OUT:` before a path outside it).
+fn relative_files(app: &Path, files: &[PathBuf]) -> Vec<String> {
+    let root = app.canonicalize().unwrap();
+    files
+        .iter()
+        .map(|file| file.strip_prefix(&root).map_or_else(|_| format!("OUT:{}", file.display()), |path| path.display().to_string()))
+        .collect()
+}
+
+/// The paths that a relative import of `specifier` (with no extension) from `packages/notes` would have read: the
+/// path, with each extension, its `package.json`, and its `index` file with each extension.
+fn candidates(specifier: &str, extensions: &[&str]) -> Vec<String> {
+    let base = format!("packages/notes/{specifier}");
+    let mut paths = vec![base.clone(), format!("{base}/package.json")];
+    paths.extend(extensions.iter().map(|ext| format!("{base}{ext}")));
+    paths.extend(extensions.iter().map(|ext| format!("{base}/index{ext}")));
+    paths
+}
+
+/// Review of Task 19 (probes c1, c3, c4): the paths come from the resolver's own options: the extension aliases of
+/// Rolldown (`./h.js` is also `h.ts` and `h.tsx`), and a directory's `package.json` (its `main` too). A Create of the
+/// file that the resolver then finds builds the bundle.
+#[tokio::test]
+async fn the_paths_of_a_missing_import_follow_the_options_of_the_resolver() {
+    let app = app();
+    let package = app.path().canonicalize().unwrap().join("packages/notes");
+    write(app.path(), "packages/notes/server.ts", "import { x } from './helpers.js'\nexport default { x }\n");
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    assert!(result.is_err());
+    for path in ["helpers.js", "helpers.ts", "helpers.tsx"] {
+        assert!(files.contains(&package.join(path)), "{path}: {files:#?}");
+    }
+    write(app.path(), "packages/notes/helpers.ts", "export const x = 1\n");
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    result.unwrap();
+    assert_eq!(files, [package.join("helpers.ts"), package.join("server.ts")]);
+
+    let app = self::app();
+    let package = app.path().canonicalize().unwrap().join("packages/notes");
+    write(app.path(), "packages/notes/server.ts", "import { x } from './dir'\nexport default { x }\n");
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    assert!(result.is_err());
+    assert!(files.contains(&package.join("dir/package.json")) && files.contains(&package.join("dir/index.ts")), "{files:#?}");
+    write(app.path(), "packages/notes/dir/package.json", r#"{ "main": "main.ts" }"#);
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    assert!(result.is_err(), "the main file is missing");
+    assert!(files.contains(&package.join("dir/main.ts")), "the main of the package.json: {files:#?}");
+    write(app.path(), "packages/notes/dir/main.ts", "export const x = 1\n");
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    result.unwrap();
+    assert!(files.contains(&package.join("dir/main.ts")), "{files:#?}");
+
+    let app = self::app();
+    let package = app.path().canonicalize().unwrap().join("packages/notes");
+    write(app.path(), "packages/notes/schema.ts", "import { x } from './h.js'\nexport default x\n");
+    let (result, files) = ferrobase_build::build_schema_bundle_with_files(app.path(), "notes").await;
+    assert!(result.is_err());
+    assert!(files.contains(&package.join("h.ts")), "{files:#?}");
+}
+
+/// Review of Task 20 (probes c2 and c5 to c8): more forms of a relative import that found no file. Each list has the
+/// path that a Create then gives, so that the Create builds the server bundle again.
+#[tokio::test]
+async fn the_paths_of_a_missing_import_of_the_review_of_task_20() {
+    let has = |files: &[std::path::PathBuf], path: &Path| assert!(files.contains(&path.to_path_buf()), "{}: {files:#?}", path.display());
+
+    // c2: a path outside the packages.
+    let app = self::app();
+    let root = app.path().canonicalize().unwrap();
+    write(app.path(), "packages/notes/server.ts", "import { x } from '../../lib/shared/h'\nexport default { x }\n");
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    assert!(result.is_err());
+    has(&files, &root.join("lib/shared/h.ts"));
+    has(&files, &root.join("lib/shared/h/index.ts"));
+
+    // c5: the `main` of a directory's package.json names a directory: the resolver reads its index file.
+    let app = self::app();
+    let package = app.path().canonicalize().unwrap().join("packages/notes");
+    write(app.path(), "packages/notes/server.ts", "import { x } from './dir'\nexport default { x }\n");
+    write(app.path(), "packages/notes/dir/package.json", r#"{ "main": "lib" }"#);
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    assert!(result.is_err());
+    has(&files, &package.join("dir/lib/index.ts"));
+    write(app.path(), "packages/notes/dir/lib/index.ts", "export const x = 1\n");
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    result.unwrap();
+    has(&files, &package.join("dir/lib/index.ts"));
+
+    // c6: `module` and `main`, both missing.
+    let app = self::app();
+    let package = app.path().canonicalize().unwrap().join("packages/notes");
+    write(app.path(), "packages/notes/server.ts", "import { x } from './dir'\nexport default { x }\n");
+    write(app.path(), "packages/notes/dir/package.json", r#"{ "main": "m.ts", "module": "esm.ts" }"#);
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    assert!(result.is_err());
+    has(&files, &package.join("dir/m.ts"));
+    has(&files, &package.join("dir/esm.ts"));
+
+    // c7: `.mjs` is also `.mts`.
+    let app = self::app();
+    let package = app.path().canonicalize().unwrap().join("packages/notes");
+    write(app.path(), "packages/notes/server.ts", "import { x } from './q.mjs'\nexport default { x }\n");
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    assert!(result.is_err());
+    has(&files, &package.join("q.mts"));
+    write(app.path(), "packages/notes/q.mts", "export const x = 1\n");
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    result.unwrap();
+    assert_eq!(files, [package.join("q.mts"), package.join("server.ts")]);
+
+    // c8: a directory with no index file.
+    let app = self::app();
+    let package = app.path().canonicalize().unwrap().join("packages/notes");
+    write(app.path(), "packages/notes/server.ts", "import { x } from './d2'\nexport default { x }\n");
+    write(app.path(), "packages/notes/d2/other.ts", "export const y = 1\n");
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    assert!(result.is_err());
+    has(&files, &package.join("d2/index.ts"));
+    has(&files, &package.join("d2.ts"));
+}
+
+const SERVER_EXTENSIONS: [&str; 5] = [".ts", ".tsx", ".mjs", ".js", ".json"];
+const SCHEMA_EXTENSIONS: [&str; 4] = [".ts", ".mjs", ".js", ".json"];
+
+/// One case of a failed bundle: its name, the files that it writes (path, text), a part of the error, and the
+/// expected list (relative to the app).
+type FailedCase = (&'static str, &'static [(&'static str, &'static str)], &'static str, Vec<String>);
+
+/// Review of Task 18 (probes s1 to s4, s6): a failed server bundle names each file that it read, and, for a relative
+/// import that found no file, each path that would have resolved it: a Create of one of them builds it again.
+#[tokio::test]
+async fn a_failed_server_bundle_names_the_paths_of_a_missing_import() {
+    let cases: [FailedCase; 6] = [
+        ("s1", &[("packages/notes/server.ts", "export default {\n")], "server.ts:2:1", vec!["packages/notes/server.ts".into()]),
+        (
+            "s2",
+            &[("packages/notes/server.ts", "import { x } from './missing'\nexport default { x }\n")],
+            "Could not resolve './missing'",
+            [candidates("missing", &SERVER_EXTENSIONS), vec!["packages/notes/server.ts".into()]].concat(),
+        ),
+        (
+            "s3",
+            &[
+                ("packages/notes/server.ts", "import { x } from './a'\nexport default { x }\n"),
+                ("packages/notes/a.ts", "import { y } from './nope'\nexport const x = y\n"),
+            ],
+            "Could not resolve './nope'",
+            [vec!["packages/notes/a.ts".to_string()], candidates("nope", &SERVER_EXTENSIONS), vec!["packages/notes/server.ts".into()]]
+                .concat(),
+        ),
+        (
+            // A bare specifier gives no paths: the session builds again for each Create under `packages/` while the
+            // last load failed (`Layout::backend_failed`).
+            "s4",
+            &[
+                ("packages/notes/tsconfig.json", r#"{ "compilerOptions": { "baseUrl": ".", "paths": { "@h/*": ["./wrong/*"] } } }"#),
+                ("packages/notes/helpers/a.ts", "export const a = 1\n"),
+                ("packages/notes/server.ts", "import { a } from '@h/a'\nexport default { a }\n"),
+            ],
+            "Could not resolve '@h/a'",
+            vec!["packages/notes/server.ts".into(), "packages/notes/tsconfig.json".into()],
+        ),
+        (
+            "s6",
+            &[
+                ("packages/notes/server.ts", "import t from './data.json'\nexport default { t }\n"),
+                ("packages/notes/data.json", "{ bad json"),
+            ],
+            "data.json:1:3",
+            vec!["packages/notes/data.json".into(), "packages/notes/server.ts".into()],
+        ),
+        (
+            "s2 through a parent directory",
+            &[("packages/notes/server.ts", "import { x } from '../notes/lib'\nexport default { x }\n")],
+            "Could not resolve '../notes/lib'",
+            [candidates("lib", &SERVER_EXTENSIONS), vec!["packages/notes/server.ts".into()]].concat(),
+        ),
+    ];
+    for (name, writes, error, expected) in cases {
+        let app = app();
+        for (file, text) in writes {
+            write(app.path(), file, text);
+        }
+        let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains(error), "{name}: {message}");
+        let mut expected = expected;
+        expected.sort_by(|a, b| Path::new(a).cmp(Path::new(b)));
+        assert_eq!(relative_files(app.path(), &files), expected, "{name}");
+    }
+}
+
+/// Review of Task 18 (probe s5): a tsconfig that the bundle read names the files of its `extends` chain (a JSON file
+/// with comments and trailing commas, an `extends` with no `.json`, an `extends` list).
+#[tokio::test]
+async fn the_server_bundle_names_the_tsconfig_files_that_a_tsconfig_extends() {
+    let app = app();
+    write(
+        app.path(),
+        "tsconfig.base.json",
+        "{\n  // The paths of the notes package.\n  \"extends\": \"./tsconfig.paths\",\n  \"compilerOptions\": { \"baseUrl\": \"packages/notes\", },\n}\n",
+    );
+    write(app.path(), "tsconfig.paths.json", r#"{ "compilerOptions": { "paths": { "@h/*": ["./helpers/*"] } } }"#);
+    write(app.path(), "packages/notes/tsconfig.json", r#"{ "extends": ["../../tsconfig.base.json"] }"#);
+    write(app.path(), "packages/notes/helpers/a.ts", "export const a = 1\n");
+    write(app.path(), "packages/notes/server.ts", "import { a } from '@h/a'\nexport default { a }\n");
+    let (result, files) = ferrobase_build::build_server_bundle_with_files(app.path()).await;
+    result.unwrap();
+    assert_files(&files);
+    assert_eq!(
+        relative_files(app.path(), &files),
+        [
+            "packages/notes/helpers/a.ts",
+            "packages/notes/server.ts",
+            "packages/notes/tsconfig.json",
+            "tsconfig.base.json",
+            "tsconfig.paths.json"
+        ]
+    );
+}
+
+/// Review of Task 18 (probes s7 to s10): the same for a schema bundle; a refused import gives no paths.
+#[tokio::test]
+async fn a_failed_schema_bundle_names_the_paths_of_a_missing_import() {
+    let cases: [FailedCase; 4] = [
+        ("s7", &[("packages/notes/schema.ts", "export default {\n")], "schema.ts:2:1", vec!["packages/notes/schema.ts".into()]),
+        (
+            "s8",
+            &[
+                ("packages/notes/schema.ts", "import { x } from './h'\nexport default x\n"),
+                ("packages/notes/h.ts", "import _ from 'lodash'\nexport const x = _\n"),
+            ],
+            "imports \"lodash\"",
+            vec!["packages/notes/h.ts".into(), "packages/notes/schema.ts".into()],
+        ),
+        (
+            "s9",
+            &[("packages/notes/schema.ts", "import { x } from './nope'\nexport default x\n")],
+            "Could not resolve './nope'",
+            [candidates("nope", &SCHEMA_EXTENSIONS), vec!["packages/notes/schema.ts".into()]].concat(),
+        ),
+        (
+            "s10",
+            &[
+                ("packages/notes/schema.ts", "import { x } from '../other/h'\nexport default x\n"),
+                ("packages/other/h.ts", "export const x = 1\n"),
+            ],
+            "imports \"../other/h\"",
+            vec!["packages/notes/schema.ts".into()],
+        ),
+    ];
+    for (name, writes, error, expected) in cases {
+        let app = app();
+        for (file, text) in writes {
+            write(app.path(), file, text);
+        }
+        let (result, files) = ferrobase_build::build_schema_bundle_with_files(app.path(), "notes").await;
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(message.contains(error), "{name}: {message}");
+        let own: Vec<String> = relative_files(app.path(), &files).into_iter().filter(|file| !file.starts_with("OUT:")).collect();
+        let mut expected = expected;
+        expected.sort_by(|a, b| Path::new(a).cmp(Path::new(b)));
+        assert_eq!(own, expected, "{name}");
+    }
+}

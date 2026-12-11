@@ -1,0 +1,16 @@
+{
+    "compilerOptions": {
+        "baseUrl": ".",
+        "paths": { "@tanstack/db": ["./node_modules/@tanstack/db"] },
+        "noEmit": true,
+        "strict": true,
+        "target": "es2022",
+        "module": "Preserve",
+        "moduleResolution": "Bundler",
+        "preserveSymlinks": true,
+        "skipLibCheck": true,
+        "jsx": "react-jsx",
+        "lib": ["dom", "esnext"]
+    },
+    "exclude": ["node_modules"]
+}

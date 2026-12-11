@@ -447,35 +447,86 @@ fn the_time_limit_stops_the_build_and_leaves_the_output_as_it_was() {
     assert_eq!(build(app.path(), &target, &["--time-limit", "0"]).status.code(), Some(0));
 }
 
-/// After a limit the process exits at once: a blocking task that still runs does not hold the exit. The
-/// blocking task is the evaluation of a `schema.ts` that loops: QuickJS runs it on a blocking thread until its own
-/// load limit (5 s), and the `schema_evaluation` span closes on that thread when the evaluation ends. The proof is
-/// by events, not by a clock: the limit stopped the build while the evaluation ran (the bundle of the schema was
-/// done, and the result is `time_limit`, not the schema's own timeout), and the process ended before the
-/// evaluation did (no `schema_evaluation` line). The limit sweeps from short to long until it fires after the
-/// bundle: a limit that fires before it proves nothing, because then no blocking task runs.
+/// After a limit the process exits at once: a blocking task that still runs does not hold the exit. The proof is by
+/// events, with two test hooks of the binary (feature `test-support`):
+/// - `FERROBASE_TEST_HOLD_SCHEMA_EVALUATION`: the evaluation of a `schema.ts` is held on its blocking thread, after
+///   its bundle, until the process ends; the hook logs `test hook: the schema evaluation is held` first.
+/// - `FERROBASE_TEST_TIME_LIMIT_ON_STDIN`: the time limit fires when a line comes on stdin, not after its time.
+///
+/// The test waits for the line of the held evaluation, then fires the limit, then waits for the end of the process
+/// (`HANG_GUARD` is a failure, not a wait). A process that waited for the blocking task would never end.
 #[test]
 fn a_limit_ends_the_process_promptly() {
+    use std::io::{BufRead, Write};
+    use std::process::Stdio;
+    use std::sync::mpsc;
+
+    use ferrobase_sync::test_support::HANG_GUARD;
+
     let app = example_copy();
-    write(app.path(), "packages/notes/schema.ts", "let n = 0\nwhile (n >= 0) {\n    n++\n}\nexport default n\n");
     let parent = tempfile::tempdir().unwrap();
     let target = parent.path().join("web");
-    for limit in ["0.25", "1", "3"] {
-        let output = build(app.path(), &target, &["--json", "--time-limit", limit]);
-        let log = stderr(&output);
-        assert_eq!(output.status.code(), Some(1), "{log}");
-        let error = json(&output)["error"].clone();
-        assert_eq!(error["code"], "time_limit", "the limit of {limit} s did not stop the build: {error}\n{log}");
-        assert!(error["message"].as_str().unwrap().contains("loading the app"), "{error}");
-        let bundled = log.lines().any(|line| line.contains("schema_bundle{package=\"notes\" ") && line.contains("schema_bundle: close"));
-        if !bundled {
-            continue;
+    let mut child = ferrobase(&["build", "--app", app.path().to_str().unwrap(), "--out", target.to_str().unwrap()])
+        .args(["--json", "--time-limit", "1000"])
+        .env("FERROBASE_TEST_HOLD_SCHEMA_EVALUATION", "1")
+        .env("FERROBASE_TEST_TIME_LIMIT_ON_STDIN", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (lines, log) = mpsc::channel();
+    let stderr = child.stderr.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr).lines().map_while(Result::ok) {
+            let _ = lines.send(line);
         }
-        assert!(!log.contains("schema_evaluation"), "the process waited for the evaluation to end:\n{log}");
-        assert!(!target.exists());
-        return;
+    });
+    let mut seen = Vec::new();
+    loop {
+        let line = log.recv_timeout(HANG_GUARD).unwrap_or_else(|_| {
+            let _ = child.kill();
+            panic!("the schema evaluation was never held:\n{}", seen.join("\n"))
+        });
+        let held = line.contains("test hook: the schema evaluation is held");
+        seen.push(line);
+        if held {
+            break;
+        }
     }
-    panic!("no limit fired after the bundle of the schema was done");
+    assert!(
+        seen.iter().any(|line| line.contains("schema_bundle{package=\"notes\" ") && line.contains("schema_bundle: close")),
+        "the bundle of the schema ended before the hold:\n{}",
+        seen.join("\n")
+    );
+    // The limit fires now, while the evaluation is held on its blocking thread.
+    child.stdin.take().unwrap().write_all(b"limit\n").unwrap();
+    // The waiter thread owns the child; a failed guard kills the process by its id, so no held process stays.
+    let pid = child.id().to_string();
+    let (ended, end) = mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let status = child.wait();
+        let mut stdout = String::new();
+        if let Some(mut out) = child.stdout.take() {
+            let _ = std::io::Read::read_to_string(&mut out, &mut stdout);
+        }
+        let _ = ended.send((status, stdout));
+        child
+    });
+    let (status, stdout) = end.recv_timeout(HANG_GUARD).unwrap_or_else(|_| {
+        let _ = std::process::Command::new("kill").args(["-KILL", &pid]).status();
+        panic!("the process did not end after the limit: it waits for the held schema evaluation")
+    });
+    let _ = waiter.join();
+    reader.join().unwrap();
+    seen.extend(log.try_iter());
+    let log = seen.join("\n");
+    assert_eq!(status.unwrap().code(), Some(1), "{log}");
+    let result: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("stdout is not JSON ({e}): {stdout:?}"));
+    assert_eq!(result["error"]["code"], "time_limit", "{result}\n{log}");
+    assert!(result["error"]["message"].as_str().unwrap().contains("loading the app"), "{result}");
+    assert!(!log.contains("schema_evaluation"), "the evaluation ended before the process:\n{log}");
+    assert!(!target.exists());
 }
 
 #[test]
