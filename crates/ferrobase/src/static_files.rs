@@ -12,6 +12,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
 };
 
 use axum::{
@@ -128,6 +129,21 @@ impl Site {
 /// The files of one build, by their manifest path, ready to serve.
 pub struct StaticSite {
     entries: HashMap<String, Entry>,
+    /// The directory of a reload build that this site owns: its drop deletes it (`own_dir`).
+    owned_dir: Mutex<Option<PathBuf>>,
+}
+
+impl Drop for StaticSite {
+    /// Deletes the directory that the site owns. The last holder of the site drops it: after a reload replaced it, the
+    /// last request that served from it. A failure is a `warn` event.
+    fn drop(&mut self) {
+        let Some(dir) = self.owned_dir.get_mut().unwrap_or_else(PoisonError::into_inner).take() else { return };
+        if let Err(error) = std::fs::remove_dir_all(&dir)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(dir = %dir.display(), error = %error, "the directory of an old reload build was not deleted");
+        }
+    }
 }
 
 impl StaticSite {
@@ -164,7 +180,19 @@ impl StaticSite {
                 Entry { content, bytes: file.bytes, sha256: file.sha256.clone(), etag, content_type: content_type(path), cache_control },
             );
         }
-        Ok(Self { entries })
+        Ok(Self { entries, owned_dir: Mutex::new(None) })
+    }
+
+    /// A site with no file.
+    #[cfg(test)]
+    pub(crate) fn empty() -> StaticSite {
+        StaticSite { entries: HashMap::new(), owned_dir: Mutex::new(None) }
+    }
+
+    /// Makes the site the owner of the directory `dir` of its build: the drop of the site (the last request that holds
+    /// it, after a reload replaced it) deletes the directory (review 7 of 3a, item 4).
+    pub(crate) fn own_dir(&self, dir: PathBuf) {
+        *self.owned_dir.lock().unwrap_or_else(PoisonError::into_inner) = Some(dir);
     }
 
     /// The number of files.

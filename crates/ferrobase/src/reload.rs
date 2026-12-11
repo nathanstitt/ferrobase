@@ -28,7 +28,8 @@ pub(crate) struct Candidate {
     pub(crate) site: Arc<StaticSite>,
     /// Its server bundle.
     pub(crate) server: Bundle,
-    /// The directory of a build of a reload, which the reloader deletes when it no longer serves.
+    /// The directory of a build of a reload. The reloader gives it to the site (`StaticSite::own_dir`): the drop of
+    /// the site deletes it.
     pub(crate) dir: Option<PathBuf>,
 }
 
@@ -88,8 +89,6 @@ pub(crate) struct Reloader {
     idle: tokio::sync::watch::Sender<bool>,
     /// One counter for the start and the end of each reload: the log shows that no two reloads overlap.
     seq: AtomicU64,
-    /// The directory of the reload build that serves now; `None` for the build of the start.
-    served_dir: Mutex<Option<PathBuf>>,
 }
 
 impl Reloader {
@@ -101,7 +100,6 @@ impl Reloader {
             requests: Mutex::new(Requests::default()),
             idle: tokio::sync::watch::Sender::new(true),
             seq: AtomicU64::new(0),
-            served_dir: Mutex::new(None),
         }
     }
 
@@ -111,31 +109,26 @@ impl Reloader {
         let started_seq = self.seq.fetch_add(1, Ordering::SeqCst);
         let result = match self.source.next().await {
             Err(refusal) => Err(refusal),
-            Ok(candidate) if candidate.schema_version != self.schema_version => {
-                let detail = format!(
-                    "the build has the schema version {}, and the running server has {}: a schema change needs a start with its migrations",
-                    candidate.schema_version, self.schema_version
-                );
-                remove_dir(candidate.dir.as_ref());
-                Err(Refusal { code: "schema_changed", detail })
-            }
-            Ok(candidate) => {
-                let (build_id, dir) = (candidate.build_id.clone(), candidate.dir.clone());
-                let target = self.target.clone();
-                let installed = match tokio::task::spawn_blocking(move || target.install(candidate)).await {
-                    Ok(installed) => installed,
-                    Err(error) => Err(Refusal { code: "install", detail: format!("the swap did not end: {error}") }),
-                };
-                match installed {
-                    Ok(()) => {
-                        let before = std::mem::replace(&mut *self.served_dir.lock().unwrap_or_else(PoisonError::into_inner), dir);
-                        remove_dir(before.as_ref());
-                        Ok(build_id)
+            Ok(mut candidate) => {
+                // The site of the build owns its directory: the directory goes with the last holder of the site — the
+                // candidate when the reload is refused, or the last request that serves from it after a later reload
+                // replaced it (review 7 of 3a, item 4).
+                if let Some(dir) = candidate.dir.take() {
+                    candidate.site.own_dir(dir);
+                }
+                if candidate.schema_version == self.schema_version {
+                    let build_id = candidate.build_id.clone();
+                    let target = self.target.clone();
+                    match tokio::task::spawn_blocking(move || target.install(candidate)).await {
+                        Ok(installed) => installed.map(|()| build_id),
+                        Err(error) => Err(Refusal { code: "install", detail: format!("the swap did not end: {error}") }),
                     }
-                    Err(refusal) => {
-                        remove_dir(dir.as_ref());
-                        Err(refusal)
-                    }
+                } else {
+                    let detail = format!(
+                        "the build has the schema version {}, and the running server has {}: a schema change needs a start with its migrations",
+                        candidate.schema_version, self.schema_version
+                    );
+                    Err(Refusal { code: "schema_changed", detail })
                 }
             }
         };
@@ -312,6 +305,58 @@ mod tests {
         fn install(&self, _candidate: Candidate) -> Result<(), Refusal> {
             Err(Refusal { code: "test", detail: String::new() })
         }
+    }
+
+    /// Each call gives a build in a new directory `<root>/<n>`, with no files.
+    struct Dirs {
+        root: PathBuf,
+        calls: AtomicUsize,
+    }
+
+    impl Source for Arc<Dirs> {
+        fn next(&self) -> StepFuture {
+            let number = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            let dir = self.root.join(number.to_string());
+            Box::pin(async move {
+                std::fs::create_dir_all(&dir).unwrap();
+                let server = Bundle { code: String::new(), map: None, build_id: number.to_string() };
+                Ok(Candidate {
+                    build_id: number.to_string(),
+                    schema_version: "v".to_string(),
+                    site: Arc::new(StaticSite::empty()),
+                    server,
+                    dir: Some(dir),
+                })
+            })
+        }
+    }
+
+    /// The web files of a reload, with no pool.
+    struct SiteOnly(Arc<Site>);
+
+    impl Target for SiteOnly {
+        fn install(&self, candidate: Candidate) -> Result<(), Refusal> {
+            self.0.replace(candidate.site);
+            Ok(())
+        }
+    }
+
+    /// Review 7 of 3a, item 4: the directory of a reload build that no longer serves is deleted only when no request
+    /// holds its site. Red before the fix: the second reload deleted the first directory while a request held its
+    /// site. Mutation: the reloader deletes the directory of the build before at once → the same red.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reload_directory_stays_while_a_request_holds_its_site() {
+        let root = tempfile::tempdir().unwrap();
+        let source = Arc::new(Dirs { root: root.path().to_path_buf(), calls: AtomicUsize::new(0) });
+        let site = Arc::new(Site::new(Arc::new(StaticSite::empty())));
+        let reloader = Reloader::new(Box::new(source), Arc::new(SiteOnly(site.clone())), "v".to_string());
+        assert_eq!(reloader.reload().await, ReloadOutcome::Reloaded { build_id: "1".to_string() });
+        let request = site.current();
+        assert_eq!(reloader.reload().await, ReloadOutcome::Reloaded { build_id: "2".to_string() });
+        assert!(root.path().join("1").is_dir(), "the directory of the site that a request holds was deleted");
+        drop(request);
+        assert!(!root.path().join("1").exists(), "the directory of a site that nothing holds was kept");
+        assert!(root.path().join("2").is_dir(), "the directory of the build that serves was deleted");
     }
 
     /// E6 with no build: five requests while the first reload is held run exactly two reloads, one after the other.
