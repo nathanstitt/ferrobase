@@ -16,6 +16,10 @@ use ferrobase_data::{Busy, HookTimer};
 
 use crate::RuntimeThread;
 
+/// The period of the event `runtime_queue_full`, on the pool's timer: a full queue logs at most one event in it, with
+/// the count of the writes that it refused since the event before (review 4 of 3a, item 5).
+pub const QUEUE_FULL_LOG_PERIOD: Duration = Duration::from_secs(10);
+
 /// The runtime thread of a slot. The queue holds the one strong reference: a lease holds a weak one, so that the drop
 /// of the pool ends the thread also while a lease lives.
 pub(crate) type Runtime = Arc<Mutex<RuntimeThread>>;
@@ -74,6 +78,17 @@ struct State {
     closed: bool,
     /// The recreations of the threads that are gone, and the restarts of dead slots.
     retired: u64,
+    /// The log of a full queue.
+    full: FullLog,
+}
+
+/// The rate of the event `runtime_queue_full`.
+#[derive(Default)]
+struct FullLog {
+    /// The time of the last event, on the pool's timer.
+    logged: Option<Instant>,
+    /// The refusals since the last event.
+    refused: u64,
 }
 
 impl State {
@@ -192,6 +207,7 @@ impl Queue {
                 next_ticket: 0,
                 closed: false,
                 retired: 0,
+                full: FullLog::default(),
             }),
             changed: Condvar::new(),
             changes,
@@ -263,9 +279,25 @@ impl Queue {
             return Ok(grant);
         }
         if kind == Kind::Client && state.clients_waiting() >= limit {
+            // A full queue is a `warn` event (spec 12.2, item 5), at most one in each `QUEUE_FULL_LOG_PERIOD` with the
+            // count of the refusals since the event before; the client gets `server_busy`.
+            let now = timer.now();
+            state.full.refused += 1;
+            let due = state.full.logged.is_none_or(|logged| now.saturating_duration_since(logged) >= QUEUE_FULL_LOG_PERIOD);
+            let refused = std::mem::take(&mut state.full.refused);
+            if due {
+                state.full.logged = Some(now);
+            } else {
+                state.full.refused = refused;
+            }
             drop(state);
-            // A full queue is a `warn` event (spec 12.2, item 5); the client gets `server_busy`.
-            tracing::warn!(limit, "runtime_queue_full: the queue of client sessions for a write runtime is full; the write is refused");
+            if due {
+                tracing::warn!(
+                    limit,
+                    refused,
+                    "runtime_queue_full: the queue of client sessions for a write runtime is full; the writes are refused"
+                );
+            }
             return Err(Busy);
         }
         let ticket = state.next_ticket;

@@ -91,6 +91,32 @@ fn a_write_session_beyond_the_queue_limit_is_busy_at_once() {
     assert_eq!(count_on(&mut granted), "1");
 }
 
+/// Review 4 of 3a, item 5: a full queue logs one `runtime_queue_full` for each period of the pool's timer, with the
+/// count of the writes that it refused since the event before. The held timer moves only when the test moves it: the
+/// count, not the time, decides what the test sees. Mutation: one event for each refusal (the code before the fix) →
+/// 5 events in the first period.
+#[test]
+fn a_full_queue_logs_one_event_for_each_period_with_the_count_of_refused_writes() {
+    let events = collect_events();
+    let (pool, timer) = pool_timed(COUNTER, queued(2, 0, Duration::from_secs(3600)));
+    let _held = [lease(&pool), lease(&pool)];
+    for _ in 0..5 {
+        assert!(matches!(pool.lease(), Err(Busy)));
+    }
+    let full = || events.named("runtime_queue_full");
+    assert_eq!(full().len(), 1, "{:?}", full());
+    assert_eq!(full()[0].field("refused"), Some("1"), "the first refusal logs at once");
+    // Within the period: counted, not logged.
+    timer.advance(ferrobase_js::QUEUE_FULL_LOG_PERIOD - Duration::from_millis(1));
+    assert!(matches!(pool.lease(), Err(Busy)));
+    assert_eq!(full().len(), 1, "{:?}", full());
+    // At the end of the period: one event with the refusals since the first event (4, then 1, then this one).
+    timer.advance(Duration::from_millis(1));
+    assert!(matches!(pool.lease(), Err(Busy)));
+    assert_eq!(full().len(), 2, "{:?}", full());
+    assert_eq!(full()[1].field("refused"), Some("6"), "{:?}", full());
+}
+
 #[test]
 fn waiting_sessions_get_a_runtime_in_arrival_order() {
     let pool = pool_with(COUNTER, queued(2, 10, Duration::from_secs(3600)));
