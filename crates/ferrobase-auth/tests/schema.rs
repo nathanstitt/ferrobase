@@ -358,6 +358,85 @@ fn the_shape_check_skips_the_listed_objects() {
     check(&db, PRIVATE_OBJECTS).expect("the second start");
 }
 
+/// The private tables whose rows of a user go with the user: the "cascade" of spec 5.2. The trigger
+/// `users_auth_change_delete` deletes them, because the private tables have no foreign key (see `schema.rs`).
+const USER_ROWS_DELETED: &[&str] =
+    &["_credentials", "_auth_tokens", "_pending", "_otp", "_totp", "_recovery_codes", "_api_tokens", "_oauth_identities"];
+
+/// The private tables with a `user` column whose rows stay after the user goes, by spec 5.2: ended sessions (the
+/// ended-session set after a restart), history, a flow that ends by its own expiry, and the change itself.
+const USER_ROWS_KEPT: &[&str] = &["_sessions", "_auth_events", "_oauth_flows", "_impersonation_commits", "_auth_changes"];
+
+/// The columns of `table`: (name, declared type, not null).
+fn columns(db: &Database, table: &'static str) -> Vec<(String, String, bool)> {
+    db.auth_read(move |conn| {
+        conn.prepare("SELECT name, type, \"notnull\" FROM pragma_table_info(?1) ORDER BY cid")?
+            .query_map([table], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+    })
+    .expect("read")
+}
+
+#[test]
+fn the_delete_trigger_covers_each_private_table_with_a_user_column() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (db, _) = open(dir.path());
+    let with_user: Vec<&'static str> =
+        PRIVATE_TABLES.iter().copied().filter(|table| columns(&db, table).iter().any(|(name, _, _)| name == "user")).collect();
+    assert!(!with_user.is_empty());
+    for table in &with_user {
+        assert!(
+            USER_ROWS_DELETED.contains(table) || USER_ROWS_KEPT.contains(table),
+            "{table} has a user column: add it to users_auth_change_delete, or to the kept list with the reason of spec 5.2"
+        );
+    }
+    for table in USER_ROWS_DELETED.iter().chain(USER_ROWS_KEPT) {
+        assert!(with_user.contains(table), "{table} is listed but has no user column");
+    }
+    // One row of each table for each of two users. Each value is a fixed text, number or blob; the table name and the
+    // column names come from the database's own list of the private tables.
+    system(&db, vec![user("gone", false, false), user("stays", false, false)]).expect("users");
+    // The writer empties `_auth_changes` after each write, so it has no rows to count.
+    let tables: Vec<&'static str> = with_user.iter().copied().filter(|table| *table != "_auth_changes").collect();
+    let shapes: Vec<(&'static str, Vec<(String, String, bool)>)> = tables.iter().map(|table| (*table, columns(&db, table))).collect();
+    db.system_write(Vec::new(), move |tx| {
+        for (table, columns) in &shapes {
+            for (n, who) in ["gone", "stays"].into_iter().enumerate() {
+                let names: Vec<String> = columns.iter().map(|(name, _, _)| format!("\"{name}\"")).collect();
+                let marks: Vec<String> = (1..=columns.len()).map(|i| format!("?{i}")).collect();
+                let values: Vec<rusqlite::types::Value> = columns
+                    .iter()
+                    .map(|(name, kind, _)| match (name.as_str(), kind.as_str()) {
+                        ("user", _) => rusqlite::types::Value::Text(id(who)),
+                        (_, "INTEGER") => rusqlite::types::Value::Integer(i64::try_from(n).unwrap_or(0)),
+                        (_, "BLOB") => rusqlite::types::Value::Blob(vec![u8::try_from(n).unwrap_or(0)]),
+                        _ => rusqlite::types::Value::Text(format!("{who}-{name}")),
+                    })
+                    .collect();
+                let sql = format!("INSERT INTO \"{table}\" ({}) VALUES ({})", names.join(", "), marks.join(", "));
+                tx.execute(&sql, rusqlite::params_from_iter(values))?;
+            }
+        }
+        Ok::<(), WriteError>(())
+    })
+    .expect("a row of each table");
+    // Server code deletes the user by raw SQL.
+    raw_for(&db, "DELETE FROM users WHERE id = ?1", "gone").expect("raw delete");
+    for table in tables {
+        let rows = |who: &str| -> i64 {
+            let sql = format!("SELECT count(*) FROM \"{table}\" WHERE \"user\" = ?1");
+            let who = id(who);
+            db.auth_read(move |conn| conn.query_row(&sql, [who], |r| r.get(0))).expect("count")
+        };
+        assert_eq!(rows("stays"), 1, "{table}: the rows of another user stay");
+        if USER_ROWS_DELETED.contains(&table) {
+            assert_eq!(rows("gone"), 0, "{table}: users_auth_change_delete does not delete the rows of the user");
+        } else {
+            assert!(rows("gone") >= 1, "{table}: the rows of the user stay");
+        }
+    }
+}
+
 #[test]
 fn recursive_triggers_is_on() {
     let dir = tempfile::tempdir().expect("dir");

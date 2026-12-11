@@ -93,7 +93,7 @@ The auth crate makes these tables at each start, after the migrations, with `CRE
 
 Ruling R-g: `install` checks each of its objects at each start. A trigger that is missing, or whose SQL text is not the expected text, is made again. The shape check of the migration tools reads each trigger and stops the start for one that the schema does not declare. So the auth crate exports an explicit list of the names of its triggers on `users` (`PRIVATE_OBJECTS`), the binary gives the list to the shape check, and the check skips exactly these names. There is no skip by a name prefix: another trigger on `users` still stops the start.
 
- Each name starts with `_`, so the table is not a collection, the shape reader skips it and the change capture ignores it (as `_writes`, part 2a). Each table is `STRICT`. Times are milliseconds. "Cascade" means `REFERENCES users(id) ON DELETE CASCADE`.
+ Each name starts with `_`, so the table is not a collection, the shape reader skips it and the change capture ignores it (as `_writes`, part 2a). Each table is `STRICT`. Times are milliseconds. "Cascade" means: when a `users` row is deleted, by any path, the user's rows in the table are deleted in the same statement. A private table has no foreign key to `users`: the trigger `users_auth_change_delete` (section 9.4) deletes the user's rows in each of the eight "cascade" tables.
 
 | Table | Columns | Keys and indexes |
 |---|---|---|
@@ -114,7 +114,8 @@ Ruling R-g: `install` checks each of its objects at each start. A trigger that i
 | `_settings` | `key`, `value` (JSON), `updated_at`, `updated_by` | PK `key` |
 | `_auth_changes` | `n` (integer, the row id), `user`, `kind` (`role`, `disabled`, `superuser_removed`, `deleted`) | PK `n`. Triggers on `users` fill it, and the writer empties it (section 9.4) |
 
-- `_sessions.user` and `_auth_events.user` have no foreign key. The session rows of a deleted user stay as ended rows, so the ended-session set is correct after a restart (section 9.4), and the events stay as history.
+- **Why no foreign key (ruling after Task 6; the owner can veto).** A foreign key makes SQLite read each child table when it prepares a `DELETE FROM users` (the foreign key check), and a cascade adds a delete of the child table. SQLite gives these reads and deletes to the authorizer with no trigger name. The guard of section 5.5 must refuse each read of a private table outside the auth scope, so with a foreign key a delete of a user by server code would fail, and section 5.5 allows that delete. The statements of a listed trigger pass the guard. The test `the_delete_trigger_covers_each_private_table_with_a_user_column` lists each private table that has a `user` column, and fails when the trigger does not delete its rows and this section does not keep them. A new private table with a `user` column goes into the trigger or into the list below.
+- `_sessions.user`, `_auth_events.user`, `_oauth_flows.user` and `_impersonation_commits.user` are not "cascade". The session rows of a deleted user stay as ended rows, so the ended-session set is correct after a restart (section 9.4); the events and the impersonation commits stay as history; a provider flow ends at its `expires_at`.
 - Each hash column holds SHA-256 of the full token text. The `code_mac` column of `_otp` holds HMAC-SHA-256 with the code key (section 10).
 
 ### 5.3 Sign-in names
