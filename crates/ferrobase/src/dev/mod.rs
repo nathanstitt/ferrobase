@@ -8,6 +8,8 @@ pub mod clients;
 pub mod events;
 pub mod frames;
 pub mod guard;
+pub mod multipart;
+pub mod native;
 pub mod native_log;
 pub mod rules;
 pub mod secret;
