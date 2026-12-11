@@ -10,7 +10,7 @@ use ferrobase::Settings;
 use ferrobase::dev::change::{ChangeKind, ChannelSource, FileChange, Waiting};
 use ferrobase::dev::clients::Clients;
 use ferrobase::dev::events::Event;
-use ferrobase::dev::session::{DevSession, SessionOptions, Turn};
+use ferrobase::dev::session::{BackendHooks, DevSession, SessionOptions, Turn};
 use ferrobase_sync::test_support::HANG_GUARD;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -36,6 +36,10 @@ pub struct Harness {
     pub clients: Arc<Clients>,
     /// The turns of the loop, in order (a test hook of the session).
     pub turns: Arc<std::sync::Mutex<Vec<Turn>>>,
+    /// The test hooks of the backend procedure.
+    pub hooks: BackendHooks,
+    /// `event` skips the `backend` events (the tests of the web steps; a config file is a Server path too).
+    pub web_only: bool,
     dirs: Vec<tempfile::TempDir>,
     sender: Option<UnboundedSender<Waiting>>,
     events: broadcast::Receiver<Event>,
@@ -115,6 +119,7 @@ impl Harness {
         let events = session.events();
         let clients = session.clients();
         let turns = session.turns();
+        let hooks = session.backend_hooks();
         let ready = session.ready(&format!("http://127.0.0.1:{port}"));
         let router = session.router();
         let server = tokio::spawn(async move {
@@ -128,6 +133,8 @@ impl Harness {
             ready,
             clients,
             turns,
+            hooks,
+            web_only: false,
             dirs,
             sender: Some(sender),
             events,
@@ -188,7 +195,15 @@ impl Harness {
 
     /// The next event of the session.
     pub async fn event(&mut self) -> Event {
-        tokio::time::timeout(HANG_GUARD, self.events.recv()).await.expect("no event within the hang guard").expect("the events ended")
+        loop {
+            let event = tokio::time::timeout(HANG_GUARD, self.events.recv())
+                .await
+                .expect("no event within the hang guard")
+                .expect("the events ended");
+            if !(self.web_only && matches!(event, Event::Backend { .. })) {
+                return event;
+            }
+        }
     }
 
     /// The status and the body of a GET of `path`.

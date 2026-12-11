@@ -1387,6 +1387,14 @@ The procedure (spec 15), with the names of this plan:
 - [ ] **Step 4: Run.** `$BURI cargo test -p ferrobase --test dev_backend --test dev_session`. Expected: all pass.
 - [ ] **Step 5: All checks, then commit.** `git commit -m "Dev: server code and schema changes start the backend again in the process"`.
 
+**Corrections after Task 24 (as built; later tasks use these):**
+- The procedure runs after the web task and before the frames of the batch (the schema version is rule 3). The `backend` event goes out after the batch's `built` or `failed`.
+- `Backend::stop` is gone: the session calls `Backend::stop_until(limit)`, with the end of `STOP_LIMIT`. The step 3 check (`backend::schema_pending`, on the writer thread) waits at most the same limit: a write that does not end gives `failed`, not a loop that hangs.
+- A failed load adds its files to `server_read` (a union: the files of the packages that it did not reach stay). The message of an event or a frame has no absolute path: the app directory is left out and the data directory is `<data>`. The command of `pending` is `ferrobase migrate generate --app <app> --package <p> --name <name>` (the app and the name as placeholders).
+- `ready` carries the build error, else the error of the backend procedure (kind `backend` or `schema`).
+- Test hooks (feature `test-support`): `DevSession::backend_hooks()` gives `BackendHooks` (`hold_write`, `take_stop_limit`, `fire_stop_limit`, `layout`). The harness's `web_only` skips the `backend` events for the tests of the web steps.
+- The exit after a stop that is stuck: `main` already ends its runtime with `shutdown_timeout(200 ms)`; Task 25 has the test of the binary.
+
 ### Task 25: The command `ferrobase dev`
 
 **Files:**

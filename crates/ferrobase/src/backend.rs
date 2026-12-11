@@ -62,16 +62,23 @@ impl BackendInputs {
 
     /// True when the compiled schemas, the server bundle and the list of migration files (package, name, text) are
     /// equal.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the backend procedure of the dev session uses it (Task 24)"))]
     pub(crate) fn same_as(&self, other: &BackendInputs) -> bool {
         self.app.compiled == other.app.compiled
             && self.bundle == other.bundle
             && migration_files(&self.migrations) == migration_files(&other.migrations)
     }
+
+    /// True when both have the same migration files by (package, name): no migration file is new or gone (the bytes
+    /// can differ).
+    pub(crate) fn same_migration_names(&self, other: &BackendInputs) -> bool {
+        let names = |inputs: &BackendInputs| -> Vec<(String, String)> {
+            migration_files(&inputs.migrations).into_iter().map(|(package, name, _)| (package, name.to_string())).collect()
+        };
+        names(self) == names(other)
+    }
 }
 
 /// Each migration file as (package, name, bytes), sorted.
-#[cfg_attr(not(test), expect(dead_code, reason = "`same_as` uses it (Task 24)"))]
 fn migration_files(migrations: &[PackageMigrations]) -> Vec<(String, &str, &[u8])> {
     let mut files: Vec<(String, &str, &[u8])> = migrations
         .iter()
@@ -88,16 +95,15 @@ pub(crate) struct Backend {
     /// The database.
     pub database: Arc<Database>,
     /// The schema version that the hub gives its clients.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the dev session reports it (Tasks 23 and 24)"))]
     pub schema_version: String,
     /// The `seq` of the database when the backend started.
     pub seq: u64,
 }
 
-/// The longest time that [`Backend::stop`] waits for the sync sockets and the database.
+/// The longest time that the stop of a backend ([`Backend::stop_until`]) waits for the sync sockets and the database.
 pub(crate) const STOP_LIMIT: Duration = Duration::from_secs(30);
 
-/// Why [`Backend::stop`] did not stop the backend. After it the data directory must not open again in the process: the
+/// Why [`Backend::stop_until`] did not stop the backend. After it the data directory must not open again in the process: the
 /// old database can still commit.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum StopError {
@@ -114,17 +120,13 @@ pub(crate) enum StopError {
 
 impl Backend {
     /// Closes each sync socket with 1012 and stops the database (its writer thread and its readers), so that the same
-    /// data directory can open again in the process. It waits at most [`STOP_LIMIT`].
+    /// data directory can open again in the process. It waits until `limit` ends: the dev session gives the end of
+    /// [`STOP_LIMIT`] (and a test hook that fires it), a test of this file gives a limit that it fires.
     ///
     /// # Errors
     ///
     /// [`StopError`]: the backend did not stop, and its data directory must not open again in the process.
-    pub(crate) async fn stop(self) -> Result<(), StopError> {
-        self.stop_until(tokio::time::sleep(STOP_LIMIT)).await
-    }
-
-    /// As [`Backend::stop`], with the limit `limit` (a test gives one that it fires).
-    async fn stop_until(self, limit: impl Future<Output = ()>) -> Result<(), StopError> {
+    pub(crate) async fn stop_until(self, limit: impl Future<Output = ()>) -> Result<(), StopError> {
         tokio::pin!(limit);
         tokio::select! {
             biased;
@@ -353,6 +355,30 @@ fn migrations_of(app: &App) -> anyhow::Result<Vec<PackageMigrations>> {
         );
     }
     Ok(all)
+}
+
+/// Compares the tables of the running `database` with the schemas of `inputs` (`check_shape`, a read on the writer
+/// thread; it blocks): `Some` with each difference and the command that writes the migration when they differ (the
+/// state `pending` of the dev session, spec 15 step 3).
+///
+/// # Errors
+///
+/// The writer did not run the check, or the check failed for another reason than a difference.
+pub(crate) fn schema_pending(inputs: &BackendInputs, database: &Database) -> anyhow::Result<Option<String>> {
+    let schema = inputs.app.schema.clone();
+    match database.with_writer(move |conn| check_shape(conn, &schema)).context("the tables were not checked")? {
+        Ok(()) => Ok(None),
+        Err(ShapeCheckError::Mismatch(mismatch)) => {
+            let mut text = format!("the schemas have a change with no migration file: {mismatch}");
+            for package in mismatch.packages() {
+                if !package.is_core() {
+                    text.push_str(&format!("\nrun: ferrobase migrate generate --app <app> --package {package} --name <name>"));
+                }
+            }
+            Ok(Some(text))
+        }
+        Err(error) => Err(anyhow::Error::new(error).context("cannot check the tables")),
+    }
 }
 
 /// The message of a start-up shape check that failed: each difference on its own line, then for each

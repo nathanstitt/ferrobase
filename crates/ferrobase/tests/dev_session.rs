@@ -8,6 +8,7 @@
 //! - `app/about.tsx`: a second route;
 //! - `lib/env.ts`: a public env value, imported by `app/index.tsx` (which the copy writes again with the import).
 #[path = "common/dev.rs"]
+#[expect(dead_code, reason = "the harness is shared with tests/dev_backend.rs, which uses the hooks of the backend")]
 mod dev;
 
 use std::path::{Path, PathBuf};
@@ -38,12 +39,19 @@ fn fixture() -> PathBuf {
     repo().join("e2e/fixture-dev")
 }
 
+/// A session whose `event` skips the `backend` events: these tests are of the web steps (`tests/dev_backend.rs` has the
+/// backend procedure), and a config file is a Server path too.
+fn web_only(mut h: Harness) -> Harness {
+    h.web_only = true;
+    h
+}
+
 async fn start() -> Harness {
-    Harness::start(&fixture(), &ADDED, |_| {}).await
+    web_only(Harness::start(&fixture(), &ADDED, |_| {}).await)
 }
 
 async fn start_with_fast_refresh() -> Harness {
-    Harness::start(&fixture(), &ADDED, |options| options.fast_refresh = true).await
+    web_only(Harness::start(&fixture(), &ADDED, |options| options.fast_refresh = true).await)
 }
 
 /// The `built` event, or a panic with the event that came.
@@ -519,7 +527,7 @@ async fn react_compiler_has_cache_hits_in_a_second_session_on_the_same_data() {
     let count = |dir: &Path| walkdir::WalkDir::new(dir).into_iter().filter_map(Result::ok).filter(|e| e.file_type().is_file()).count();
     let before = count(&cache);
     assert!(before > 0, "the first session wrote no cache entry");
-    let mut second = Harness::start_on(&app, &data, dirs, |_| {}).await;
+    let mut second = web_only(Harness::start_on(&app, &data, dirs, |_| {}).await);
     let _socket = page_on_home(&mut second).await;
     assert_eq!(count(&cache), before, "each file of the second session was a hit");
 }
@@ -648,7 +656,7 @@ async fn a_batch_whose_styles_fail_keeps_the_last_good_output() {
 async fn a_page_whose_route_failed_reloads_with_a_new_build_number() {
     let mut added = ADDED;
     added[3] = ("app/about.tsx", "export default function About( {\n");
-    let mut h = Harness::start(&fixture(), &added, |_| {}).await;
+    let mut h = web_only(Harness::start(&fixture(), &added, |_| {}).await);
     let (mut page, ready) = h.socket().await;
     let (status, _) = h.lazy("app/about.tsx?rolldown-lazy=1", &page.client).await;
     assert_eq!(status, 500);

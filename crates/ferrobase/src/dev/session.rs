@@ -36,13 +36,18 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use super::change::{ChangeKind, ChangeSource, FileChange, Waiting, merge};
 use super::classify::{Classes, Layout, app_path, classify};
 use super::clients::{ClientEvent, Clients, DEV_SHELL, PageState, is_client_id};
-use super::events::{BuildState, CompilerCounts, Event};
+use super::events::{BackendState, BuildState, CompilerCounts, Event};
 use super::frames::{CssUpdate, ErrorBody, ErrorKind, JsUpdate, ServerFrame, page_errors};
 use super::guard;
 use super::rules::{Action, Decision, Facts, PageUpdate, decide};
 use super::site::DevSite;
-use crate::backend::{Backend, BackendInputs, StartFailure, start_backend};
-use crate::{Settings, build_command::printable, dev_users::DevUser, lock_data_dir};
+use crate::backend::{Backend, BackendInputs, STOP_LIMIT, StartFailure, StopError, schema_pending, start_backend};
+use crate::{
+    Settings,
+    build_command::{printable, printable_lines},
+    dev_users::DevUser,
+    lock_data_dir,
+};
 
 /// What a dev session is made from.
 pub struct SessionOptions {
@@ -85,6 +90,84 @@ pub enum Turn {
     Lazy,
     /// A lazy request whose connection had closed: the loop dropped it.
     LazyDropped,
+}
+
+/// The test hooks of the backend procedure (feature `test-support`): the running database, the limit of a stop, and
+/// the layout of the classes after each batch.
+#[cfg(feature = "test-support")]
+#[derive(Clone)]
+pub struct BackendHooks {
+    database: Arc<std::sync::Mutex<Option<Arc<ferrobase_data::Database>>>>,
+    stop_limit: tokio::sync::watch::Sender<StopLimit>,
+    layout: Arc<std::sync::Mutex<Layout>>,
+}
+
+/// The limit of a stop under the test hooks.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopLimit {
+    /// The product's limit: [`STOP_LIMIT`].
+    Time,
+    /// The test took the limit: a stop waits until the test fires it, with no time limit.
+    Taken,
+    /// The test fired the limit: each stop that cannot end fails at once.
+    Fired,
+}
+
+#[cfg(feature = "test-support")]
+impl BackendHooks {
+    fn new(layout: Layout) -> BackendHooks {
+        BackendHooks {
+            database: Arc::default(),
+            stop_limit: tokio::sync::watch::Sender::new(StopLimit::Time),
+            layout: Arc::new(std::sync::Mutex::new(layout)),
+        }
+    }
+
+    /// Holds a write of the running database: the writer runs a job that ends when the returned sender is dropped.
+    /// Returns when the writer has taken the job.
+    ///
+    /// # Panics
+    ///
+    /// When no backend runs, or the writer does not take the job.
+    #[must_use]
+    pub fn hold_write(&self) -> std::sync::mpsc::Sender<()> {
+        let database = self.database.lock().unwrap_or_else(PoisonError::into_inner).clone().expect("a backend runs");
+        let (entered, on_entered) = std::sync::mpsc::channel();
+        let (release, on_release) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            database.with_writer(move |_| {
+                let _ = entered.send(());
+                // The job ends when the test drops the sender.
+                let _ = on_release.recv();
+            })
+        });
+        on_entered.recv().expect("the writer took the held job");
+        release
+    }
+
+    /// Takes the limit of each stop of a backend from the clock: a stop that cannot end waits until
+    /// [`BackendHooks::fire_stop_limit`], with no time limit.
+    pub fn take_stop_limit(&self) {
+        self.stop_limit.send_if_modified(|limit| {
+            let take = *limit == StopLimit::Time;
+            if take {
+                *limit = StopLimit::Taken;
+            }
+            take
+        });
+    }
+
+    /// Fires the limit of each stop of a backend, now and later: a stop that cannot end fails at once.
+    pub fn fire_stop_limit(&self) {
+        self.stop_limit.send_replace(StopLimit::Fired);
+    }
+
+    /// The layout of the classes after the last batch.
+    #[must_use]
+    pub fn layout(&self) -> Layout {
+        self.layout.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
 }
 
 /// What the loop takes next.
@@ -144,10 +227,22 @@ pub struct DevSession {
     shared: Shared,
     client_events: mpsc::Receiver<ClientEvent>,
     lazy_requests: mpsc::Receiver<LazyRequest>,
+    /// The backend that runs; `None` after a start that failed (spec 15 step 6) or a stop that failed.
     backend: Option<Backend>,
-    /// The inputs of the backend that runs (the backend procedure of Task 24 compares them).
-    #[expect(dead_code, reason = "the backend procedure (Task 24) compares the inputs of a new load with these")]
-    inputs: BackendInputs,
+    /// The inputs of the last backend that started (the backend procedure compares a new load with them, and starts
+    /// them again when a new start fails before its migrations).
+    inputs: Arc<BackendInputs>,
+    /// The users and the settings of each start of a backend.
+    dev_users: Vec<DevUser>,
+    settings: Settings,
+    /// The error of the backend procedure that the pages show (the kind `backend` or `schema`), until a procedure
+    /// clears it.
+    backend_error: Option<ErrorBody>,
+    /// The failure of a stop: the old database can still commit, so the session opens no backend on the data directory
+    /// again; each later Server batch gives this failure.
+    stop_failed: Option<String>,
+    /// The `backend` event of the procedure of the batch that runs; it goes out after the batch's `built` or `failed`.
+    backend_event: Option<Event>,
     /// The `seq` of the database at the start.
     seq: u64,
     web: Option<DevWeb>,
@@ -178,6 +273,9 @@ pub struct DevSession {
     /// Each turn of the loop, in order (a test hook).
     #[cfg(feature = "test-support")]
     turns: Arc<std::sync::Mutex<Vec<Turn>>>,
+    /// The test hooks of the backend procedure.
+    #[cfg(feature = "test-support")]
+    hooks: BackendHooks,
 }
 
 fn write_site(site: &RwLock<DevSite>) -> std::sync::RwLockWriteGuard<'_, DevSite> {
@@ -193,6 +291,22 @@ fn session_id() -> anyhow::Result<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("cannot make a session id: {e}"))?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// `start_backend` on a blocking thread (it opens the database, runs the migrations and waits for the writer).
+///
+/// # Errors
+///
+/// The blocking task did not end (it panicked, or the runtime ends).
+fn start_on_blocking_thread(
+    inputs: Arc<BackendInputs>,
+    data: &Path,
+    dev_users: &[DevUser],
+    settings: &Settings,
+) -> impl Future<Output = anyhow::Result<Result<Backend, StartFailure>>> + Send + 'static {
+    let (data, dev_users, settings) = (data.to_path_buf(), dev_users.to_vec(), settings.clone());
+    let started = tokio::task::spawn_blocking(move || start_backend(&inputs, &data, &dev_users, &settings));
+    async move { started.await.context("the start of the backend did not end") }
 }
 
 /// The layout of `app` for the classes: its linked packages, and the files of the last loads.
@@ -227,17 +341,8 @@ impl DevSession {
         let lock = lock_data_dir(&data)?;
         tracing::info!(data = %data.display(), "data directory locked");
         tracing::warn!("ferrobase dev is a server for development only: it gives the source of the app to each local page");
-        let inputs = BackendInputs::load(&app).await?;
-        let (inputs, started) = {
-            let data = data.clone();
-            tokio::task::spawn_blocking(move || {
-                let started = start_backend(&inputs, &data, &dev_users, &settings);
-                (inputs, started)
-            })
-            .await
-            .context("the start of the backend did not end")?
-        };
-        let backend = started.map_err(StartFailure::into_error)?;
+        let inputs = Arc::new(BackendInputs::load(&app).await?);
+        let backend = start_on_blocking_thread(inputs.clone(), &data, &dev_users, &settings).await?.map_err(StartFailure::into_error)?;
         let session = session_id()?;
         let (clients, client_events) = Clients::new(session.clone(), port);
         let (lazy, lazy_requests) = mpsc::channel(LAZY_QUEUE);
@@ -263,6 +368,11 @@ impl DevSession {
             seq: backend.seq,
             backend: Some(backend),
             inputs,
+            dev_users,
+            settings,
+            backend_error: None,
+            stop_failed: None,
+            backend_event: None,
             web: None,
             engine: 0,
             external: ExternalIds::default(),
@@ -280,7 +390,10 @@ impl DevSession {
             lazy_failed: BTreeSet::new(),
             #[cfg(feature = "test-support")]
             turns: Arc::default(),
+            #[cfg(feature = "test-support")]
+            hooks: BackendHooks::new(Layout::default()),
         };
+        dev.hooks_after_batch();
         match dev.first_build().await {
             Ok(()) => dev.publish(),
             Err(errors) => {
@@ -309,6 +422,23 @@ impl DevSession {
     #[must_use]
     pub fn turns(&self) -> Arc<std::sync::Mutex<Vec<Turn>>> {
         self.turns.clone()
+    }
+
+    /// The test hooks of the backend procedure.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn backend_hooks(&self) -> BackendHooks {
+        self.hooks.clone()
+    }
+
+    /// Gives the test hooks the running database and the layout (nothing in the product).
+    fn hooks_after_batch(&self) {
+        #[cfg(feature = "test-support")]
+        {
+            *self.hooks.database.lock().unwrap_or_else(PoisonError::into_inner) =
+                self.backend.as_ref().map(|backend| backend.database.clone());
+            self.hooks.layout.lock().unwrap_or_else(PoisonError::into_inner).clone_from(&self.layout);
+        }
     }
 
     /// Records one turn of the loop (a test hook; nothing in the product).
@@ -445,7 +575,7 @@ impl DevSession {
         // No upgrade reaches the old hub after this; the lock is not held while the backend stops.
         *self.shared.hub.write().await = None;
         if let Some(backend) = self.backend.take() {
-            backend.stop().await.with_context(|| format!("the backend on {} did not stop", self.data.display()))?;
+            self.stop_backend(backend).await.with_context(|| format!("the backend on {} did not stop", self.data.display()))?;
         }
         Ok(())
     }
@@ -554,7 +684,12 @@ impl DevSession {
             Some(output) => site.set_build(output, self.sheet.as_ref(), self.build),
             None => site.set_stylesheet(self.sheet.as_ref(), self.build),
         }
-        let error = self.error.as_ref().map(|errors| ErrorBody { kind: ErrorKind::Build, errors: page_errors(&self.app, errors) });
+        // A build error covers the page first; else the error of the backend procedure shows.
+        let error = self
+            .error
+            .as_ref()
+            .map(|errors| ErrorBody { kind: ErrorKind::Build, errors: page_errors(&self.app, errors) })
+            .or_else(|| self.backend_error.clone());
         self.shared.clients.set_state(PageState { build: site.build(), error });
     }
 
@@ -597,11 +732,241 @@ impl DevSession {
         }
         let classes = classified.iter().fold(Classes::default(), |all, (_, classes)| all.union(*classes));
         let changed: Vec<String> = classified.iter().filter_map(|(change, _)| app_path(&self.layout, &change.path)).collect();
-        match self.work(&classified, classes).await {
-            Ok((task, css_changed)) => self.good(changed, classes, task.as_ref(), css_changed, started).await,
+        let web = self.work(&classified, classes).await;
+        // Step 9, the backend procedure (spec 15), runs after the web task and before the frames of the pages: a new
+        // schema version is rule 3 of spec 10.
+        let schema_changed = if classes.server { self.backend_procedure().await } else { false };
+        match web {
+            Ok((task, css_changed)) => self.good(changed, classes, task.as_ref(), css_changed, schema_changed, started).await,
             Err(errors) => self.fail(changed, errors),
         }
-        // Step 9, the backend procedure, is Task 24's.
+        // The event of the web task first, then that of the backend procedure (the order of the steps of spec 15).
+        if let Some(event) = self.backend_event.take() {
+            self.emit(event);
+        }
+        self.hooks_after_batch();
+    }
+
+    /// The backend procedure of spec 15 for a batch with a Server path: `true` when a new backend started with another
+    /// schema version. It sends the `backend` event, and the frames `error` and `clear` of the kinds `backend` and
+    /// `schema`.
+    async fn backend_procedure(&mut self) -> bool {
+        if let Some(message) = self.stop_failed.clone() {
+            self.backend_failed_with(message);
+            return false;
+        }
+        // Step 1: the schemas, the server bundle (built and loaded once), the migration files.
+        let mut read = BTreeSet::new();
+        let loaded = BackendInputs::load_reading(&self.app, &mut read).await;
+        let new = match loaded {
+            Ok(new) => new,
+            Err(error) => {
+                // The files of the failed load are added: the load stops at the first package that fails, so the
+                // files of the last good load stay for the packages after it (and for the fix of a missing import).
+                self.layout.server_read.extend(read);
+                self.layout.backend_failed = true;
+                self.backend_failed_with(format!("{error:#}"));
+                return false;
+            }
+        };
+        self.layout.server_read.clone_from(&new.read);
+        self.layout.backend_failed = false;
+        let new = Arc::new(new);
+        if let Some(running) = &self.backend {
+            // Step 2.
+            if new.same_as(&self.inputs) {
+                let schema_version = running.schema_version.clone();
+                self.clear_backend_error();
+                self.backend_event = Some(Event::Backend { state: BackendState::Unchanged, schema_version, message: None });
+                return false;
+            }
+            // Step 3: no new migration file, and tables that do not match the new schemas (a read of the running
+            // database, on a blocking thread: it waits for the writer, at most until the limit of a stop).
+            if new.same_migration_names(&self.inputs) {
+                let (inputs, database) = (new.clone(), running.database.clone());
+                let checked = tokio::task::spawn_blocking(move || schema_pending(&inputs, &database));
+                let limit = self.limit();
+                let checked = tokio::select! {
+                    biased;
+                    checked = checked => checked,
+                    () = limit => {
+                        self.backend_failed_with(format!("the check of the tables did not end in {} s: a write still runs", STOP_LIMIT.as_secs()));
+                        return false;
+                    }
+                };
+                match checked {
+                    Ok(Ok(Some(text))) => {
+                        self.backend_pending(text);
+                        return false;
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(error)) => {
+                        self.backend_failed_with(format!("{error:#}"));
+                        return false;
+                    }
+                    Err(error) => {
+                        self.backend_failed_with(format!("the check of the tables did not end: {error}"));
+                        return false;
+                    }
+                }
+            }
+        }
+        // Step 4 (steps 2 and 3 are skipped when no backend runs).
+        self.restart(new).await
+    }
+
+    /// Steps 4 to 7: stop the running backend, start one with `new`. `true` when it started with another schema
+    /// version.
+    async fn restart(&mut self, new: Arc<BackendInputs>) -> bool {
+        let old_version = self.backend.as_ref().map(|backend| backend.schema_version.clone());
+        if let Some(running) = self.backend.take() {
+            // New upgrades get 503 from now on (review of Task 20): the slot is `None`, and the guard is dropped at the
+            // end of the statement, so the stop does not wait with the lock held.
+            *self.shared.hub.write().await = None;
+            self.hooks_after_batch();
+            if let Err(stop) = self.stop_backend(running).await {
+                let message = format!("the backend did not stop: {stop}");
+                self.stop_failed = Some(message.clone());
+                self.backend_failed_with(message);
+                return false;
+            }
+        }
+        let failure = match self.start_with(new.clone()).await {
+            Ok(backend) => {
+                let schema_changed = old_version.is_some_and(|old| old != backend.schema_version);
+                let schema_version = backend.schema_version.clone();
+                self.run_backend(new, backend).await;
+                self.clear_backend_error();
+                self.backend_event = Some(Event::Backend { state: BackendState::Restarted, schema_version, message: None });
+                return schema_changed;
+            }
+            Err(failure) => failure,
+        };
+        match failure {
+            // Step 5: the database is as it was; the last backend starts again (when this fails too, the slot stays
+            // `None`).
+            StartFailure::Unchanged(error) => {
+                let message = format!("{error:#}");
+                match self.start_with(self.inputs.clone()).await {
+                    Ok(backend) => self.run_backend(self.inputs.clone(), backend).await,
+                    Err(StartFailure::NotStopped(_, stop)) => self.stop_failed = Some(format!("the backend did not stop: {stop}")),
+                    Err(_) => {}
+                }
+                self.backend_failed_with(message);
+            }
+            // A database that opened did not stop: it must not open again in the process.
+            StartFailure::NotStopped(failure, stop) => {
+                let message = format!("{:#}", failure.into_error().context(stop.to_string()));
+                self.stop_failed = Some(message.clone());
+                self.backend_failed_with(message);
+            }
+            // Step 6: the migrations were committed, and no backend can start. The next Server batch runs the
+            // procedure again with no running backend.
+            StartFailure::Shape(text) => self.backend_failed_with(text),
+            StartFailure::After(error) => self.backend_failed_with(format!("{error:#}")),
+        }
+        false
+    }
+
+    /// `start_backend` with `inputs` on a blocking thread; a blocking task that did not end is `Unchanged` (it never
+    /// returned a database).
+    fn start_with(&self, inputs: Arc<BackendInputs>) -> impl Future<Output = Result<Backend, StartFailure>> + Send + 'static {
+        // The future holds no borrow of the session: the loop's future must be `Send`, and the session is not `Sync`.
+        let start = start_on_blocking_thread(inputs, &self.data, &self.dev_users, &self.settings);
+        async move { start.await.unwrap_or_else(|error| Err(StartFailure::Unchanged(error))) }
+    }
+
+    /// Puts `backend` (started with `inputs`) into the slot of the router.
+    async fn run_backend(&mut self, inputs: Arc<BackendInputs>, backend: Backend) {
+        *self.shared.hub.write().await = Some(backend.hub.clone());
+        self.inputs = inputs;
+        self.backend = Some(backend);
+    }
+
+    /// Stops `backend` with the limit [`STOP_LIMIT`] (a test fires it through [`BackendHooks::fire_stop_limit`]).
+    fn stop_backend(&self, backend: Backend) -> impl Future<Output = Result<(), StopError>> + Send + 'static {
+        backend.stop_until(self.limit())
+    }
+
+    /// The end of [`STOP_LIMIT`] from now, or the test hook [`BackendHooks::fire_stop_limit`]. The future holds no
+    /// borrow of the session (see `start_with`).
+    #[cfg(feature = "test-support")]
+    fn limit(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut limit = self.hooks.stop_limit.subscribe();
+        async move {
+            let timed = *limit.borrow() == StopLimit::Time;
+            tokio::select! {
+                () = tokio::time::sleep(STOP_LIMIT), if timed => {}
+                // The sender lives as long as the hooks.
+                _ = limit.wait_for(|limit| *limit == StopLimit::Fired) => {}
+            }
+        }
+    }
+
+    /// The end of [`STOP_LIMIT`] from now.
+    #[cfg(not(feature = "test-support"))]
+    fn limit(&self) -> impl Future<Output = ()> + Send + 'static {
+        tokio::time::sleep(STOP_LIMIT)
+    }
+
+    /// `backend failed` with `message`: the event, an `error` of the kind `backend` to each page and in `ready`.
+    fn backend_failed_with(&mut self, message: String) {
+        let message = self.printable_message(&message);
+        tracing::error!("error: the backend: {message}");
+        let schema_version = self.backend.as_ref().map(|backend| backend.schema_version.clone()).unwrap_or_default();
+        self.show_backend_error(ErrorKind::Backend, "backend_failed", &message);
+        self.backend_event = Some(Event::Backend { state: BackendState::Failed, schema_version, message: Some(message) });
+    }
+
+    /// `backend pending` with `text` (the differences and the command): the event, an `error` of the kind `schema`.
+    fn backend_pending(&mut self, text: String) {
+        let message = self.printable_message(&text);
+        tracing::warn!("the schemas have a change with no migration file: {message}");
+        let schema_version = self.backend.as_ref().map(|backend| backend.schema_version.clone()).unwrap_or_default();
+        self.show_backend_error(ErrorKind::Schema, "schema_pending", &message);
+        self.backend_event = Some(Event::Backend { state: BackendState::Pending, schema_version, message: Some(message) });
+    }
+
+    /// Sends the error of the kind `kind` to each page, and keeps it for the `ready` of a page that connects later.
+    fn show_backend_error(&mut self, kind: ErrorKind, code: &str, message: &str) {
+        let body = ErrorBody { kind, errors: page_errors(&self.app, &[Diagnostic::new(code, message)]) };
+        if let Some(shown) = self.backend_error.take()
+            && shown.kind != kind
+        {
+            // The overlay of the old kind goes: one error of the backend shows at a time.
+            for client in self.shared.clients.ids() {
+                self.shared.clients.send(&client, ServerFrame::Clear { kind: shown.kind });
+            }
+        }
+        for client in self.shared.clients.ids() {
+            self.shared.clients.send(&client, ServerFrame::Error(body.clone()));
+        }
+        self.backend_error = Some(body);
+        self.publish();
+    }
+
+    /// Clears the error of the backend procedure that the pages show, when one shows.
+    fn clear_backend_error(&mut self) {
+        if let Some(shown) = self.backend_error.take() {
+            for client in self.shared.clients.ids() {
+                self.shared.clients.send(&client, ServerFrame::Clear { kind: shown.kind });
+            }
+            self.publish();
+        }
+    }
+
+    /// `text` with no absolute path of the machine: the app directory is left out (a file is named relative to it),
+    /// and the data directory is `<data>`. Control characters are escaped.
+    fn printable_message(&self, text: &str) -> String {
+        let mut text = text.to_string();
+        // The data directory first: it can be inside the app.
+        let data = self.data.canonicalize().unwrap_or_else(|_| self.data.clone());
+        for path in [data, self.data.clone()] {
+            text = text.replace(path.to_string_lossy().as_ref(), "<data>");
+        }
+        let app = self.app.to_string_lossy().into_owned();
+        text = text.replace(&format!("{app}/"), "").replace(&app, ".");
+        printable_lines(&text)
     }
 
     /// Steps 2 to 5: the web task, `public/` and the styles step. The task, and whether the stylesheet changed.
@@ -673,12 +1038,20 @@ impl DevSession {
     }
 
     /// Steps 7 and 8: a good batch.
-    async fn good(&mut self, changed: Vec<String>, classes: Classes, task: Option<&Task>, css_changed: bool, started: Instant) {
+    async fn good(
+        &mut self,
+        changed: Vec<String>,
+        classes: Classes,
+        task: Option<&Task>,
+        css_changed: bool,
+        schema_changed: bool,
+        started: Instant,
+    ) {
         let was_error = self.error.take().is_some();
         let facts = Facts {
             failed: false,
             reload_class: classes.config || classes.routes || classes.public,
-            schema_changed: false,
+            schema_changed,
             fast_refresh: self.web.as_ref().is_some_and(DevWeb::fast_refresh),
             css_changed,
         };
@@ -861,7 +1234,7 @@ impl DevSession {
                 let css_files = self.css_files.clone();
                 let step = self.styles.run(&self.app, &css_files).await;
                 match self.styles_result(step) {
-                    Ok(css_changed) => self.good(Vec::new(), Classes::default(), None, css_changed, started).await,
+                    Ok(css_changed) => self.good(Vec::new(), Classes::default(), None, css_changed, false, started).await,
                     Err(errors) => self.fail(Vec::new(), errors),
                 }
             } else {

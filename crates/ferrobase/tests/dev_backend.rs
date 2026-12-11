@@ -1,0 +1,348 @@
+//! The backend procedure of the dev session (`docs/specs/2026-12-07-build-5d-web-dev-design.md`, section 15; Task 24)
+//! on a copy of the example app: a Server batch loads the inputs again, and the backend stays, is `unchanged`, is
+//! `pending`, starts again, or fails. Each test waits on the events of the session, the frames of a dev socket and the
+//! messages of a sync client, never on time.
+#[path = "common/dev.rs"]
+#[expect(dead_code, reason = "the harness is shared with tests/dev_session.rs, which uses the rest of it")]
+mod dev;
+
+use std::path::PathBuf;
+
+use dev::{DevSocket, Harness, repo};
+use ferrobase::dev::change::{ChangeKind, FileChange};
+use ferrobase::dev::classify::classify;
+use ferrobase::dev::events::{BackendState, Event};
+use ferrobase::dev_users::DevUser;
+use ferrobase_data::test_id;
+use ferrobase_sync::test_support::Client;
+use serde_json::{Value, json};
+
+const SERVER: &str = "packages/notes/server.ts";
+const SCHEMA: &str = "packages/notes/schema.ts";
+const PRIVATE: &str = "private: bool({ required: true }),";
+/// The return of the hook of the example; the tests change it.
+const HOOK_RETURN: &str = "return { ...row, title }";
+
+fn example() -> PathBuf {
+    repo().join("example")
+}
+
+/// A session on a copy of the example app, with the dev users alice and bob.
+async fn start() -> Harness {
+    Harness::start(&example(), &[], |options| {
+        options.dev_users = ["alice", "bob"].map(|user| DevUser::parse(&test_id(user)).unwrap()).to_vec();
+    })
+    .await
+}
+
+/// The next `backend` event (the events of the web task before it are skipped): its state, schema version and message.
+async fn backend(h: &mut Harness) -> (BackendState, String, Option<String>) {
+    loop {
+        if let Event::Backend { state, schema_version, message } = h.event().await {
+            return (state, schema_version, message);
+        }
+    }
+}
+
+/// The next `built` event: its build number and action.
+async fn built(h: &mut Harness) -> (u64, ferrobase::dev::rules::Action) {
+    loop {
+        if let Event::Built { build, action, .. } = h.event().await {
+            return (build, action);
+        }
+    }
+}
+
+/// `relative` with `from` replaced by `to`; the change of the file.
+fn replace(h: &Harness, relative: &str, from: &str, to: &str) -> FileChange {
+    let text = h.read(relative);
+    assert!(text.contains(from), "{relative} has no {from:?}");
+    h.write(relative, &text.replace(from, to))
+}
+
+/// A note of alice with the test id of `id`.
+fn note(id: &str, title: &str) -> Value {
+    json!([{"op": "insert", "collection": "notes/notes", "row": {"id": test_id(id), "title": title, "private": false, "owner": test_id("alice")}}])
+}
+
+/// A sync client of alice and its `ready`.
+async fn alice(h: &Harness) -> (Client, Value) {
+    Client::connect_resuming(h.port, &test_id("alice"), None).await
+}
+
+/// The notes that bob reads, by id: their titles.
+async fn titles(h: &Harness) -> Vec<(String, String)> {
+    let mut bob = Client::connect(h.port, &test_id("bob")).await;
+    bob.send(json!({"t": "sub", "id": "s1", "collection": "notes/notes", "where": null})).await;
+    loop {
+        let message = bob.next().await;
+        if message["t"] == "snapshot" {
+            return message["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| (row["id"].as_str().unwrap().to_string(), row["title"].as_str().unwrap().to_string()))
+                .collect();
+        }
+    }
+}
+
+/// The arguments of `ferrobase migrate generate --app <app> --package <package> --name <name>` (as `tests/migrate.rs`
+/// runs it).
+fn generate_args(h: &Harness, package: &str, name: &str) -> ferrobase::migrate::GenerateArgs {
+    ferrobase::migrate::GenerateArgs {
+        app: h.app.clone(),
+        package: package.into(),
+        name: name.into(),
+        flags: ferrobase::migrate::DecisionFlags::default(),
+        json: false,
+        dry_run: false,
+    }
+}
+
+/// The HTTP status of a refused upgrade of `/ws` (`None` when it was let in). A wait for the answer is a hang, which
+/// the guard ends.
+async fn ws_refusal(h: &Harness) -> Option<u16> {
+    let answer = tokio::time::timeout(ferrobase_sync::test_support::HANG_GUARD, Client::try_connect_raw(h.port, None));
+    answer.await.expect("hang guard: the upgrade of /ws got no answer").err()
+}
+
+/// A page that opened the home route.
+async fn page(h: &mut Harness) -> DevSocket {
+    let (mut socket, ready) = h.socket().await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    h.visit(&mut socket, "app/index.tsx").await;
+    socket
+}
+
+#[tokio::test]
+async fn a_server_file_change_restarts_and_a_client_resumes() {
+    let mut h = start().await;
+    let mut page = page(&mut h).await;
+    let (mut client, ready) = alice(&h).await;
+    h.send_one(replace(&h, SERVER, HOOK_RETURN, "return { ...row, title: 'NEW:' + title }"));
+    // The batch's `built` (a Server path only: no page update), then its `backend`.
+    assert_eq!(built(&mut h).await.1, ferrobase::dev::rules::Action::None);
+    assert_eq!(backend(&mut h).await.0, BackendState::Restarted);
+    assert_eq!(client.read_close().await.map(|(code, _)| code), Some(1012));
+    let (mut again, resumed) = Client::connect_resuming(h.port, &test_id("alice"), ready["session"].as_str()).await;
+    assert_eq!(resumed["resumed"], true, "{resumed}");
+    let result = again.write("w1", note("n1", "one")).await;
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(titles(&h).await, [(test_id("n1"), "NEW:one".to_string())]);
+    // No frame went to the page: its first frame is that of a later module change.
+    h.send_one(replace(&h, "app/index.tsx", "users[0]?.role === 'admin'", "users[0]?.role === 'admins'"));
+    let (build, _) = built(&mut h).await;
+    let frame = page.next().await;
+    assert_eq!(frame["build"], build, "{frame}");
+}
+
+#[tokio::test]
+async fn a_server_file_that_throws_then_its_fix() {
+    let mut h = start().await;
+    let mut page = page(&mut h).await;
+    let (mut client, _) = alice(&h).await;
+    let original = h.read(SERVER);
+    h.send_one(h.write(SERVER, &format!("throw new Error('boom')\n{original}")));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Failed);
+    assert!(message.as_deref().is_some_and(|m| m.contains("boom")), "{message:?}");
+    let (frame, _) = page.next_of("error").await;
+    assert_eq!(frame["kind"], "backend", "{frame}");
+    // The old backend runs, with the old hook: a title of spaces is refused by it.
+    let refused = client.write("w1", note("n1", "   ")).await;
+    assert!(refused["error"]["message"].as_str().is_some_and(|m| m.contains("A note needs a title")), "{refused}");
+    h.send_one(h.write(SERVER, &original.replace(HOOK_RETURN, "return { ...row, title: 'NEW:' + title }")));
+    assert_eq!(backend(&mut h).await.0, BackendState::Restarted);
+    let (clear, _) = page.next_of("clear").await;
+    assert_eq!(clear["kind"], "backend", "{clear}");
+}
+
+#[tokio::test]
+async fn a_rule_change_gives_a_new_schema_version_and_reload() {
+    let mut h = start().await;
+    let mut page = page(&mut h).await;
+    let (_client, ready) = alice(&h).await;
+    h.send_one(replace(&h, SCHEMA, "eq(user.role, 'admin')", "eq(user.role, 'owner')"));
+    let (state, version, _) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Restarted);
+    assert_ne!(version, ready["schemaVersion"].as_str().unwrap(), "a rule is part of the schema version");
+    let (frame, _) = page.next_of("reload").await;
+    assert_eq!(frame["reason"], "schema version", "{frame}");
+}
+
+#[tokio::test]
+async fn a_new_field_with_no_migration_is_pending() {
+    let mut h = start().await;
+    let mut page = page(&mut h).await;
+    let (mut client, _) = alice(&h).await;
+    h.send_one(replace(&h, SCHEMA, PRIVATE, &format!("{PRIVATE}\n            pinned: bool({{ default: false }}),")));
+    // The web build imports the schema: the batch's `built`, then its `backend`.
+    let (build, _) = built(&mut h).await;
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Pending, "{message:?}");
+    let (frame, _) = page.next_of("error").await;
+    assert_eq!(frame["kind"], "schema", "{frame}");
+    assert!(frame.to_string().contains("ferrobase migrate generate --app"), "{frame}");
+    assert!(frame.to_string().contains("pinned"), "{frame}");
+    // The page gets the frame of the module change of this batch too.
+    let (reload, _) = page.next_of("reload").await;
+    assert_eq!(reload["build"], build, "{reload}");
+    // The running backend stays: a write and a read work.
+    assert_eq!(client.write("w1", note("n1", "one")).await["ok"], true);
+    assert_eq!(titles(&h).await.len(), 1);
+    let outcome = ferrobase::migrate::generate(&generate_args(&h, "notes", "add_pinned")).await.unwrap();
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    h.send_one(FileChange { path: h.path("packages/notes/migrations/0004_add_pinned.sql"), kind: ChangeKind::Create });
+    assert_eq!(backend(&mut h).await.0, BackendState::Restarted);
+    let (frame, _) = page.next_of("reload").await;
+    assert_eq!(frame["reason"], "schema version", "{frame}");
+}
+
+#[tokio::test]
+async fn an_applied_migration_that_changed_fails_and_the_old_backend_runs() {
+    let mut h = start().await;
+    let first = "packages/notes/migrations/0001_init.sql";
+    h.send_one(h.write(first, &format!("{}\n", h.read(first))));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Failed);
+    assert!(message.as_deref().is_some_and(|m| m.contains("0001_init.sql")), "{message:?}");
+    let (mut client, _) = alice(&h).await;
+    assert_eq!(client.write("w1", note("n1", "one")).await["ok"], true);
+}
+
+#[tokio::test]
+async fn equal_inputs_are_unchanged_and_no_socket_closes() {
+    let mut h = start().await;
+    let (mut client, _) = alice(&h).await;
+    h.send_one(FileChange { path: h.path(SERVER), kind: ChangeKind::Update });
+    assert_eq!(backend(&mut h).await.0, BackendState::Unchanged);
+    let result = client.write("w1", note("n1", "one")).await;
+    assert_eq!(result["ok"], true, "the socket stayed open: {result}");
+}
+
+#[tokio::test]
+async fn after_a_shape_failure_the_sync_path_is_503_and_the_next_batch_recovers() {
+    let mut h = start().await;
+    let mut page = page(&mut h).await;
+    let migration = h.write(
+        "packages/notes/migrations/0004_tag.sql",
+        "-- ferrobase migration, format 1\n-- up\nALTER TABLE \"notes_notes\" ADD COLUMN \"tag\" TEXT;\n-- down\nALTER TABLE \"notes_notes\" DROP COLUMN \"tag\";\n",
+    );
+    h.send_one(migration);
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Failed, "{message:?}");
+    let (frame, _) = page.next_of("error").await;
+    assert_eq!(frame["kind"], "backend", "{frame}");
+    assert_eq!(ws_refusal(&h).await, Some(503));
+    // An applied migration cannot go back: the schema declares the column.
+    h.send_one(replace(&h, SCHEMA, PRIVATE, &format!("{PRIVATE}\n            tag: text(),")));
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Restarted, "{message:?}");
+    let _client = Client::connect(h.port, &test_id("alice")).await;
+}
+
+#[tokio::test]
+async fn a_package_directory_that_is_added_restarts_and_reloads() {
+    let mut h = start().await;
+    let mut page = page(&mut h).await;
+    let schema = h.write(
+        "packages/tags/schema.ts",
+        "import { and, collection, defineSchema, text } from '@ferrobase/client/schema'\n\nexport default defineSchema({\n    tags: collection({\n        fields: { name: text({ required: true }) },\n        rules: { read: () => and(), create: () => and(), update: () => and(), delete: () => and() },\n    }),\n})\n",
+    );
+    std::fs::create_dir_all(h.path("packages/tags/migrations")).unwrap();
+    let outcome = ferrobase::migrate::generate(&generate_args(&h, "tags", "init")).await.unwrap();
+    assert_eq!(outcome.code, 0, "{}", outcome.stderr);
+    let migration = FileChange { path: h.path("packages/tags/migrations/0001_init.sql"), kind: ChangeKind::Create };
+    // The watcher names the files of a new directory, not the directory.
+    h.send(vec![vec![schema, migration]]);
+    let build = built(&mut h).await.0;
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Restarted, "{message:?}");
+    let (frame, _) = page.next_of("reload").await;
+    assert_eq!(frame["build"], build, "{frame}");
+}
+
+/// Review of Task 19: a failed load, then a batch with only the Create of the file that it did not find.
+async fn a_missing_file_then_its_create(import: &str, tsconfig_alias: bool, missing: &str) {
+    let mut h = start().await;
+    let mut changes = Vec::new();
+    if tsconfig_alias {
+        changes.push(replace(&h, "tsconfig.json", "\"~/*\": [\"./*\"],", "\"~/*\": [\"./*\"], \"@h/*\": [\"./packages/notes/h/*\"],"));
+    }
+    let server = h.read(SERVER);
+    changes.push(h.write(
+        SERVER,
+        &format!("import {{ prefix }} from '{import}'\n{}", server.replace(HOOK_RETURN, "return { ...row, title: prefix + title }")),
+    ));
+    h.send(vec![changes]);
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Failed, "{message:?}");
+    let create = h.write(missing, "export const prefix = 'H:'\n");
+    let layout = h.hooks.layout();
+    assert!(classify(&layout, &create).server, "the Create of {missing} is no Server path: {layout:#?}");
+    if tsconfig_alias {
+        assert!(layout.backend_failed && !layout.server_read.contains(&create.path), "{layout:#?}");
+    } else {
+        assert!(layout.server_read.contains(&create.path), "{layout:#?}");
+    }
+    h.send_one(create);
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Restarted, "{message:?}");
+    assert!(!h.hooks.layout().backend_failed);
+}
+
+#[tokio::test]
+async fn a_failed_load_then_a_create_of_the_missing_file_restarts() {
+    a_missing_file_then_its_create("./helpers", false, "packages/notes/helpers.ts").await;
+}
+
+#[tokio::test]
+async fn a_failed_load_then_a_create_of_the_file_of_an_alias_restarts() {
+    a_missing_file_then_its_create("@h/a", true, "packages/notes/h/a.ts").await;
+}
+
+/// Review of Task 19: the files of a package that a failed load did not reach stay in the Server list.
+#[tokio::test]
+async fn a_failed_load_keeps_the_files_of_the_last_good_load() {
+    let mut h = start().await;
+    let before = h.hooks.layout().server_read;
+    assert!(before.contains(&h.path(SERVER)), "{before:#?}");
+    h.send_one(h.write(SCHEMA, "export default (\n"));
+    assert_eq!(backend(&mut h).await.0, BackendState::Failed);
+    let after = h.hooks.layout().server_read;
+    let lost: Vec<&PathBuf> = before.difference(&after).collect();
+    assert!(lost.is_empty(), "a failed load dropped {lost:#?}");
+}
+
+/// Required by the review of Task 20: a stop that fails is `failed` with its message, and the session opens no backend
+/// on the data directory again: each later Server batch gives the same failure. The test holds a write of the running
+/// database and fires the limit of the stop.
+#[tokio::test]
+async fn a_stop_that_fails_is_failed_and_opens_nothing_again() {
+    let mut h = start().await;
+    let mut page = page(&mut h).await;
+    let (mut client, _) = alice(&h).await;
+    // The stop ends only when the test fires its limit: no clock ends it.
+    h.hooks.take_stop_limit();
+    let held = h.hooks.hold_write();
+    // A new migration file: the procedure goes to the stop (step 3, a read on the writer, is for no new file).
+    h.send_one(h.write("packages/notes/migrations/0004_x.sql", "SELECT 1;\n"));
+    // The stop closed the sync socket and waits for the held write. No lock of the hub slot is held while it waits:
+    // an upgrade gets 503 at once.
+    assert_eq!(client.read_close().await.map(|(code, _)| code), Some(1012));
+    assert_eq!(ws_refusal(&h).await, Some(503));
+    h.hooks.fire_stop_limit();
+    let (state, _, message) = backend(&mut h).await;
+    assert_eq!(state, BackendState::Failed);
+    let message = message.unwrap();
+    assert!(message.contains("did not stop"), "{message}");
+    let (frame, _) = page.next_of("error").await;
+    assert_eq!(frame["kind"], "backend", "{frame}");
+    assert_eq!(ws_refusal(&h).await, Some(503));
+    drop(held);
+    h.send_one(replace(&h, SERVER, HOOK_RETURN, "return { ...row, title: 'NEW:' + title }"));
+    let (state, _, again) = backend(&mut h).await;
+    assert_eq!((state, again.as_deref()), (BackendState::Failed, Some(message.as_str())));
+    assert_eq!(ws_refusal(&h).await, Some(503));
+}
