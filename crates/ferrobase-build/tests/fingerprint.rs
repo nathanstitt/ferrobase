@@ -284,26 +284,178 @@ fn build_directories_are_not_inputs() {
     assert_ne!(android.value, before.1.value);
 }
 
+/// The native file that One 2.24.0's prebuild patches in place (its built-in dependency patch of `react-native`).
+const TURBO_MODULE: &str = "ReactCommon/react/nativemodule/core/platform/ios/ReactCommon/RCTTurboModule.mm";
+
+/// The table of published files that the fingerprint trusts (`src/depfix/one-dep-patches-published.lock`).
+const PUBLISHED: &str = include_str!("../src/depfix/one-dep-patches-published.lock");
+
+/// The bytes of `RCTTurboModule.mm` as react-native 0.88.0 publishes it: from the clean install of the native
+/// fixture, under the lock of its `node_modules`.
+fn published_turbo_module() -> Vec<u8> {
+    let fixture = ferrobase_build::fixture_lock::native_fixture();
+    std::fs::read(fixture.join("node_modules/react-native").join(TURBO_MODULE)).unwrap()
+}
+
+/// The path of the `.vxrn.original` copy of `file`.
+fn original_of(file: &Path) -> PathBuf {
+    let mut original = file.as_os_str().to_owned();
+    original.push(".vxrn.original");
+    PathBuf::from(original)
+}
+
+/// The stand-in app with One 2.24.0 and react-native's `RCTTurboModule.mm` as published; returns the path of that
+/// file.
+fn with_turbo_module(app: &Path) -> PathBuf {
+    one_version(app, "2.24.0");
+    let file = app.join("node_modules/react-native").join(TURBO_MODULE);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, published_turbo_module()).unwrap();
+    file
+}
+
+/// A stand-in One of this version in the app's `node_modules`, with no bundled native package.
+fn one_version(app: &Path, version: &str) {
+    package(app, "one", version, &[("react-native-config.cjs", "const bundledNativePackages = []\nmodule.exports = {}\n")]);
+}
+
+/// vxrn's built-in patch of `RCTTurboModule.mm` in One 2.24.0 (`vxrn/src/patches/builtInDepPatches.ts`, the entry
+/// of `react-native`): the same replacement, so that the test has the bytes that One's prebuild writes.
+fn vxrn_patch(original: &[u8]) -> Vec<u8> {
+    let text = std::str::from_utf8(original).unwrap();
+    let from = "    @try {
+      [inv invokeWithTarget:strongModule];
+    } @catch (NSException *exception) {
+      // Void methods are always async, re-throw instead of converting to
+      // JSError, same as the async branch in performMethodInvocation.
+      @throw addModuleIdentityToException(exception, std::string{moduleName}, methodNameStr);
+    } @finally {";
+    let to = "    @try {
+      [inv invokeWithTarget:strongModule];
+    } @catch (NSException *exception) {
+      RCTLogError(@\"Exception in %s.%s: %@\", moduleName, methodNameStr.c_str(), exception.reason);
+    } @finally {";
+    assert!(text.contains(from), "the published file has the text that vxrn replaces");
+    text.replace(from, to).into_bytes()
+}
+
+/// The SHA-256 of `bytes`, in lower-case hex.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// One's prebuild patches native files of the installed packages in place and keeps each original as
-/// `<file>.vxrn.original` (React Native's `RCTTurboModule.mm` in One 2.24.0). The value is that of the clean install,
-/// so a fingerprint after the prebuild (`ota embed`, after the binary build) equals the binary's runtimeVersion,
-/// which the build computed before the prebuild.
+/// `<file>.vxrn.original` (React Native's `RCTTurboModule.mm` in One 2.24.0). When the original has the bytes of the
+/// published file and the file has the bytes of vxrn's patch of it (the table of `one-dep-patches-published.lock`),
+/// the value is that of the clean install, so a fingerprint after the prebuild (`ota embed`, after the binary build)
+/// equals the binary's runtimeVersion, which the build computed before the prebuild.
 #[test]
-fn a_prebuild_patch_of_a_native_file_does_not_change_it() {
+fn a_prebuild_patch_of_a_published_native_file_does_not_change_it() {
     let work = tempfile::tempdir().unwrap();
     let app = app(&work.path().join("app"));
+    let file = with_turbo_module(&app);
     let before = both(&app);
+    let published = published_turbo_module();
+    std::fs::write(original_of(&file), &published).unwrap();
+    std::fs::write(&file, vxrn_patch(&published)).unwrap();
+    assert_eq!(both(&app), before, "the patched file with its published original gives the value of the clean install");
+}
+
+/// Review 20, item 1, probe V1: a published original next to a file that is not vxrn's patch of it (an edit by hand)
+/// is not trusted: the file counts with its own bytes.
+#[test]
+fn a_published_original_does_not_hide_an_edit_that_is_not_the_patch() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let file = with_turbo_module(&app);
+    let clean = both(&app);
+    std::fs::write(&file, "int evil(void) { return 1; }\n").unwrap();
+    let edited = both(&app);
+    assert_ne!(edited.0.value, clean.0.value);
+    std::fs::write(original_of(&file), published_turbo_module()).unwrap();
+    assert_eq!(both(&app), edited, "the file is not vxrn's patch: the original is not trusted");
+}
+
+/// Review 20, item 1, probe V2: an original that is a symlink (here to a file outside the package with the published
+/// bytes) is not trusted, also when the file is vxrn's patch.
+#[test]
+fn a_symlink_original_is_not_trusted() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let file = with_turbo_module(&app);
+    let clean = both(&app);
+    let published = published_turbo_module();
+    std::fs::write(&file, vxrn_patch(&published)).unwrap();
+    let patched = both(&app);
+    assert_ne!(patched.0.value, clean.0.value);
+    let outside = work.path().join("outside/RCTTurboModule.mm");
+    std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+    std::fs::write(&outside, &published).unwrap();
+    std::os::unix::fs::symlink(&outside, original_of(&file)).unwrap();
+    let found = fingerprint(&app, Platform::Ios, BYTECODE_VERSION).unwrap();
+    assert_eq!(found.value, patched.0.value, "a symlink original is not trusted: the file counts with its own bytes");
+}
+
+/// A published original and vxrn's patch, but another One version than the table's: not trusted.
+#[test]
+fn an_original_of_another_one_version_is_not_trusted() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let file = with_turbo_module(&app);
+    one_version(&app, "2.25.0");
+    let published = published_turbo_module();
+    std::fs::write(&file, vxrn_patch(&published)).unwrap();
+    let patched = both(&app);
+    std::fs::write(original_of(&file), &published).unwrap();
+    assert_eq!(both(&app), patched, "the table has no line for One 2.25.0");
+}
+
+/// Review of Task 20, ruling 1: a `.vxrn.original` is trusted only when its bytes equal the published file. A package
+/// with no entry in the table has no known published bytes, so a hand-made original next to an edited native file
+/// does not hide the edit: the value is that of the edited file, as if no original were there.
+#[test]
+fn a_hand_made_original_does_not_hide_an_edit() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let clean = both(&app);
     let pkg = app.join("node_modules/pkg-a");
+    write(&pkg, "ios/A.m", "// ios, edited by hand\n");
+    let edited = both(&app);
+    assert_ne!(edited.0.value, clean.0.value);
+    // The original has the bytes of the clean install, but pkg-a has no published entry.
     write(&pkg, "ios/A.m.vxrn.original", "// ios\n");
-    write(&pkg, "ios/A.m", "// ios, patched by one prebuild\n");
-    write(&pkg, "android/src/A.kt.vxrn.original", "// android\n");
-    write(&pkg, "android/src/A.kt", "// android, patched by one prebuild\n");
-    assert_eq!(both(&app), before, "the patched files with their originals give the value of the clean install");
-    // The original is the input: another original (another installed source) changes the value.
-    write(&pkg, "ios/A.m.vxrn.original", "// ios, another source\n");
-    let (ios, android) = both(&app);
-    assert_ne!(ios.value, before.0.value);
-    assert_eq!(android.value, before.1.value);
+    assert_eq!(both(&app), edited, "the original of a package with no published entry is not trusted");
+}
+
+/// Review of Task 20, ruling 1: an original with other bytes than the published file is not trusted; the native file
+/// counts as edited, so the value is that of the file as it is.
+#[test]
+fn a_hand_made_original_with_other_bytes_changes_the_fingerprint() {
+    let work = tempfile::tempdir().unwrap();
+    let app = app(&work.path().join("app"));
+    let file = with_turbo_module(&app);
+    let clean = both(&app);
+    std::fs::write(&file, "// edited by hand\n").unwrap();
+    let edited = both(&app);
+    assert_ne!(edited.0.value, clean.0.value);
+    std::fs::write(original_of(&file), "// a hand-made original\n").unwrap();
+    let found = both(&app);
+    assert_ne!(found.0.value, clean.0.value, "a hand-made original must change the value");
+    assert_eq!(found, edited, "the native file counts as edited: its own bytes are the input");
+}
+
+/// The table: a line `one <version>`, then for each patched file of that One version its package, version, path, the
+/// SHA-256 of the published file and the SHA-256 of vxrn's patch of it. The react-native line must have the bytes of
+/// the fixture's clean install (pnpm checked the tarball against the integrity of the lockfile) and of the patch.
+#[test]
+fn the_published_table_has_the_bytes_of_the_clean_install_and_of_the_patch() {
+    let lines: Vec<&str> = PUBLISHED.lines().filter(|line| !line.starts_with('#') && !line.is_empty()).collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert_eq!(lines[0], "one 2.24.0");
+    let fields: Vec<&str> = lines[1].split('\t').collect();
+    let published = published_turbo_module();
+    assert_eq!(fields, ["react-native", "0.88.0", TURBO_MODULE, &sha256_hex(&published), &sha256_hex(&vxrn_patch(&published))]);
 }
 
 #[test]

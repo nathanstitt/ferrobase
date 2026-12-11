@@ -409,12 +409,16 @@ fn fingerprint_of(app: &Path, platform: Platform, bytecode_version: u32, source:
     let mut packages = vec![];
     // A symlink in a package may point anywhere inside the workspace (pnpm's store is there), not outside it.
     let workspace = workspace_root(app)?.unwrap_or_else(|| app.to_path_buf());
+    // The files that One's prebuild of the installed One version patches in place (`<file>.vxrn.original`).
+    let one = package_root(app, app, "one")?.map(|root| version(app, &root)).transpose()?;
+    let originals = PrebuildOriginals::of_one(one.as_deref());
     for (name, root) in candidates(app, &package)? {
         if !has_native_code(app, &root, platform)? {
             continue;
         }
         let version = version(app, &root)?;
-        let (hash, native_files) = native_hash(app, &workspace, &name, &root, platform)?;
+        let installed = Installed { package: &name, version: &version, originals: &originals };
+        let (hash, native_files) = native_hash(app, &workspace, &installed, &root, platform)?;
         inputs.insert(format!("native {name} {version} {hash}"));
         packages.push(NativePackage { name, version, native_files });
     }
@@ -1094,22 +1098,87 @@ impl Walk<'_> {
     }
 }
 
-/// The SHA-256 over the input files of a package for the platform, in the order of their paths in the package (each:
-/// the path, a zero byte, the SHA-256 of the contents), and the number of files.
+/// The table of the native files that One's prebuild patches in place, for each One version: `one <version>`, then a
+/// line `<package>\t<version>\t<path>\t<SHA-256 of the published file>\t<SHA-256 of vxrn's patch of it>` for each.
+const PREBUILD_ORIGINALS: &str = include_str!("depfix/one-dep-patches-published.lock");
+
+/// One file of [`PREBUILD_ORIGINALS`]: the SHA-256 of the published file and of the patched one.
+#[derive(Debug, Clone, Copy)]
+struct PatchedFile<'a> {
+    published: &'a str,
+    patched: &'a str,
+}
+
+/// The files of [`PREBUILD_ORIGINALS`] for the installed One version, by (package, version, path in the package).
+#[derive(Debug, Default)]
+struct PrebuildOriginals<'a>(BTreeMap<(&'a str, &'a str, &'a str), PatchedFile<'a>>);
+
+impl PrebuildOriginals<'static> {
+    /// The table of `one` (the installed One version); empty with no One, or for a version that the table has not.
+    fn of_one(one: Option<&str>) -> Self {
+        let mut files = BTreeMap::new();
+        let Some(one) = one else { return PrebuildOriginals(files) };
+        let mut section = None;
+        for line in PREBUILD_ORIGINALS.lines().filter(|line| !line.starts_with('#') && !line.is_empty()) {
+            if let Some(version) = line.strip_prefix("one ") {
+                section = Some(version);
+                continue;
+            }
+            if section != Some(one) {
+                continue;
+            }
+            if let [package, version, path, published, patched] = line.split('\t').collect::<Vec<_>>()[..] {
+                files.insert((package, version, path), PatchedFile { published, patched });
+            }
+        }
+        PrebuildOriginals(files)
+    }
+}
+
+/// The package whose files a walk reads, and the table of prebuild originals.
+struct Installed<'a> {
+    package: &'a str,
+    version: &'a str,
+    originals: &'a PrebuildOriginals<'a>,
+}
+
 /// The bytes of a native file as pnpm installed it. One's prebuild (vxrn's built-in dependency patches) changes some
 /// native files of installed packages in place, and keeps the installed bytes as `<file>.vxrn.original` (React
-/// Native's `RCTTurboModule.mm` in One 2.24.0). The original is then the input: the value is that of the clean
-/// install whether the prebuild ran or not, so `ota embed` after the binary build computes the binary's
-/// runtimeVersion, which the build computed before the prebuild. The prebuild's change is a function of One's
-/// version, which is an input already.
-fn installed_bytes(app: &Path, path: &Path) -> Result<Vec<u8>, BuildError> {
+/// Native's `RCTTurboModule.mm` in One 2.24.0). The original is the input only when all of these hold (review of
+/// Task 20, ruling 1; review 20, item 1): the installed One version's table has the file (`name`, its path in the
+/// package `own`), the original is a regular file (not a link) in the directory of the file inside the package, its
+/// SHA-256 is the published file's, and the file's SHA-256 is that of vxrn's patch of it. Then the value is that of
+/// the clean install whether the prebuild ran or not, so `ota embed` after the binary build computes the binary's
+/// runtimeVersion, which the build computed before the prebuild. Else the file counts with its own bytes: an edit by
+/// hand, with or without a hand-made original, changes the value.
+fn installed_bytes(app: &Path, own: &Path, installed: &Installed<'_>, name: &str, path: &Path) -> Result<Vec<u8>, BuildError> {
+    let bytes = read(app, path)?;
+    let Some(file) = installed.originals.0.get(&(installed.package, installed.version, name)) else { return Ok(bytes) };
+    if sha(&bytes) != file.patched {
+        return Ok(bytes);
+    }
     let mut original = path.as_os_str().to_owned();
     original.push(".vxrn.original");
     let original = PathBuf::from(original);
-    if original.is_file() { read(app, &original) } else { read(app, path) }
+    let regular = std::fs::symlink_metadata(&original).is_ok_and(|meta| meta.file_type().is_file());
+    let inside = original.parent().and_then(|dir| dir.canonicalize().ok()).is_some_and(|dir| dir.starts_with(own));
+    if !regular || !inside {
+        return Ok(bytes);
+    }
+    let original = read(app, &original)?;
+    Ok(if sha(&original) == file.published { original } else { bytes })
 }
 
-fn native_hash(app: &Path, workspace: &Path, package: &str, root: &Path, platform: Platform) -> Result<(String, usize), BuildError> {
+/// The SHA-256 over the input files of a package for the platform, in the order of their paths in the package (each:
+/// the path, a zero byte, the SHA-256 of the contents), and the number of files.
+fn native_hash(
+    app: &Path,
+    workspace: &Path,
+    installed: &Installed<'_>,
+    root: &Path,
+    platform: Platform,
+) -> Result<(String, usize), BuildError> {
+    let package = installed.package;
     let own = root.canonicalize().map_err(|error| fail(format!("cannot read {}: {error}", sources::display(app, root))))?;
     // op-sqlite's Gradle build copies the app's `c_sources/` here when tokenizers are on
     // (`android/build.gradle` 199-205: `destDir = file("$buildscript.sourceFile.parentFile/c_sources")`). The
@@ -1138,7 +1207,7 @@ fn native_hash(app: &Path, workspace: &Path, package: &str, root: &Path, platfor
     for (name, path) in &named {
         hasher.update(name.as_bytes());
         hasher.update([0]);
-        hasher.update(Sha256::digest(installed_bytes(app, path)?));
+        hasher.update(Sha256::digest(installed_bytes(app, &own, installed, name, path)?));
     }
     let files = named.len();
     // The `codegenConfig` object of `package.json` (codegen reads its name, type and options): not a file of its own.
