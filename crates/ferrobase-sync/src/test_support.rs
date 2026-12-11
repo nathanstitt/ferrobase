@@ -982,34 +982,55 @@ impl TestServer {
         self.restart_after(schema_version, None, false).await
     }
 
+    /// An orderly stop of a server that has server code, and a start of the same data directory with a new pool of
+    /// `bundle` (the settings `settings`, the clock of limits `timer`): the new pool is the server code of the new
+    /// hub, gets the commits of the database for its `after` runs, and is attached to it. The caller drops each
+    /// other holder of the old pool and of the database first (its `Arc<Pool>`, its job runner): the database
+    /// closes in order only when the last one is gone, and then it keeps its id.
+    ///
+    /// # Panics
+    ///
+    /// As `restart`, or when the pool does not start.
+    pub async fn restart_with_bundle(
+        self,
+        schema_version: &str,
+        bundle: Bundle,
+        settings: PoolSettings,
+        timer: Arc<dyn HookTimer>,
+    ) -> (TestServer, Arc<Pool>) {
+        let TestServer { hub, database, serve, reopen, _dir: dir, .. } = self;
+        let mut reopen = reopen.expect("restart a server of start, not of serve_again");
+        // The old pool: the hub and the kept code held it.
+        reopen.code = None;
+        stop_database(hub, database, serve, true).await;
+        let schema = Arc::new(test_schema(&reopen.schema_json));
+        let pool_timer = timer.clone();
+        let pool = match tokio::task::spawn_blocking(move || Pool::start_with_timer(bundle, schema, settings, pool_timer)).await.unwrap() {
+            Ok(pool) => pool,
+            Err(error) => panic!("the pool did not start: {error}"),
+        };
+        let hub = Hub::with_config(HubConfig { limits: reopen.limits.clone(), ..HubConfig::default() });
+        let options = Options {
+            on_commit: on_commit(&hub, Some(&pool)),
+            tombstone_retention: reopen.tombstone_retention,
+            clock: reopen.clock.clone(),
+            hook_timer: timer,
+            durability: ferrobase_data::Durability::Off,
+            ..Options::default()
+        };
+        let database = Arc::new(Database::open(&dir.path().join("data"), test_schema(&reopen.schema_json), options).unwrap());
+        hub.attach(database.clone(), schema_version.to_string());
+        pool.attach(database.clone());
+        hub.attach_server_code(pool.clone());
+        reopen.code = Some(pool.clone());
+        let (port, serve) = listen(&hub).await;
+        (TestServer { port, hub, database, serve, reopen: Some(reopen), _dir: dir }, pool)
+    }
+
     async fn restart_after(self, schema_version: &str, restore: Option<PathBuf>, clean: bool) -> TestServer {
-        let TestServer { hub, database, mut serve, reopen, _dir: dir, .. } = self;
+        let TestServer { hub, database, serve, reopen, _dir: dir, .. } = self;
         let reopen = reopen.expect("restart a server of start, not of serve_again");
-        serve.0.abort();
-        // A cancelled task gives a JoinError; nothing else is left to read from it.
-        let _ = (&mut serve.0).await;
-        drop(hub);
-        // The tasks of the connections end when their clients have gone; the last one drops the database.
-        // Nothing signals the last drop, so the loop gives the runtime its turn until it comes.
-        let mut database = Some(database);
-        let database = tokio::time::timeout(HANG_GUARD, async {
-            loop {
-                match Arc::try_unwrap(database.take().expect("the loop keeps the database")) {
-                    Ok(database) => break database,
-                    Err(shared) => {
-                        database = Some(shared);
-                        tokio::task::yield_now().await;
-                    }
-                }
-            }
-        })
-        .await
-        .expect("every connection ends after its client has gone");
-        if clean {
-            drop(database);
-        } else {
-            database.stop_unclean_for_tests();
-        }
+        stop_database(hub, database, serve, clean).await;
         let data = dir.path().join("data");
         if let Some(backup) = restore {
             for name in ["data.sqlite-wal", "data.sqlite-shm"] {
@@ -1032,6 +1053,36 @@ impl TestServer {
         }
         let (port, serve) = listen(&hub).await;
         TestServer { port, hub, database, serve, reopen: Some(reopen), _dir: dir }
+    }
+}
+
+/// Stops the listener and the hub of a test server and waits until the database has no other holder, then closes it in
+/// order (`clean`) or leaves its mark (`stop_unclean_for_tests`).
+async fn stop_database(hub: Arc<Hub>, database: Arc<Database>, mut serve: Listening, clean: bool) {
+    serve.0.abort();
+    // A cancelled task gives a JoinError; nothing else is left to read from it.
+    let _ = (&mut serve.0).await;
+    drop(hub);
+    // The tasks of the connections end when their clients have gone; the last one drops the database.
+    // Nothing signals the last drop, so the loop gives the runtime its turn until it comes.
+    let mut database = Some(database);
+    let database = tokio::time::timeout(HANG_GUARD, async {
+        loop {
+            match Arc::try_unwrap(database.take().expect("the loop keeps the database")) {
+                Ok(database) => break database,
+                Err(shared) => {
+                    database = Some(shared);
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+    })
+    .await
+    .expect("every connection ends after its client has gone");
+    if clean {
+        drop(database);
+    } else {
+        database.stop_unclean_for_tests();
     }
 }
 

@@ -2,12 +2,40 @@
 //! map), the compiled schema of its package `notes`, a pool on held limits, its `after` listener and its job runner.
 use std::{path::Path, sync::Arc};
 
-use ferrobase_data::{FrozenTimer, TestClock};
+use ferrobase_data::{HookTimer, TestClock};
 use ferrobase_js::{Bundle, JobSettings, Jobs, Pool, PoolSettings};
 use ferrobase_sync::test_support::{TestServer, start_with_bundle};
 
 /// The time of the job clock at the start: 2026-01-01, in ms.
 pub const START_MS: i64 = 1_767_225_600_000;
+
+/// The clock of the limits of the pool and of the hooks. It holds each limit (`HookTimer::held`): no limit comes by
+/// real time, and a test that wants one moves the clock with `advance`.
+pub struct LimitTimer {
+    base: std::time::Instant,
+    offset: std::sync::Mutex<std::time::Duration>,
+}
+
+impl LimitTimer {
+    fn new() -> Arc<LimitTimer> {
+        Arc::new(LimitTimer { base: std::time::Instant::now(), offset: std::sync::Mutex::default() })
+    }
+
+    /// Moves the time forward by `by`.
+    pub fn advance(&self, by: std::time::Duration) {
+        *self.offset.lock().unwrap() += by;
+    }
+}
+
+impl HookTimer for LimitTimer {
+    fn now(&self) -> std::time::Instant {
+        self.base + *self.offset.lock().unwrap()
+    }
+
+    fn held(&self) -> bool {
+        true
+    }
+}
 
 /// A server of a built fixture app.
 pub struct Built {
@@ -16,8 +44,32 @@ pub struct Built {
     pub jobs: Arc<Jobs>,
     /// The clock of the writer and of the jobs; only the test moves it.
     pub clock: Arc<TestClock>,
+    /// The clock of the limits of the hooks and of the calls; only the test moves it.
+    pub timer: Arc<LimitTimer>,
     /// The copy of the fixture that was built (with a link to the example's `node_modules`).
     pub app: tempfile::TempDir,
+    /// What `restart` needs to start the same app again.
+    bundle: Bundle,
+    pool_settings: PoolSettings,
+    job_settings: JobSettings,
+}
+
+impl Built {
+    /// An orderly stop and a start of the same data directory with the same bundle: the job runner, the pool and the
+    /// server go, and the database closes in order, so it keeps its id. A client must have dropped its socket first.
+    /// The clock of the jobs and the clock of the limits go on. The gates and the counts of the pool start again.
+    pub async fn restart(self) -> Built {
+        let Built { server, pool, jobs, clock, timer, app, bundle, pool_settings, job_settings } = self;
+        // The runner and the pool each hold the database and each other: the runner goes first.
+        drop(jobs);
+        drop(pool);
+        let (server, pool) = server
+            .restart_with_bundle(ferrobase_sync::test_support::TEST_SCHEMA_VERSION, bundle.clone(), pool_settings.clone(), timer.clone())
+            .await;
+        pool.hold_limits_for_tests();
+        let jobs = Jobs::start(pool.clone(), server.database.clone(), job_settings).unwrap_or_else(|error| panic!("{error}"));
+        Built { server, pool, jobs, clock, timer, app, bundle, pool_settings, job_settings }
+    }
 }
 
 /// The directory of the fixture `name` (`tests/fixtures/<name>`).
@@ -76,14 +128,25 @@ pub async fn start_built(fixture: &str, pool: PoolSettings, jobs: JobSettings) -
 }
 
 /// As `start_built`, for the fixture app in the directory `dir` (a fixture of another crate).
-pub async fn start_built_at(dir: &Path, pool: PoolSettings, jobs: JobSettings) -> Built {
+pub async fn start_built_at(dir: &Path, pool_settings: PoolSettings, job_settings: JobSettings) -> Built {
     let app = fixture_copy_of(dir);
     let bundle = built_bundle(app.path()).await;
     let schema_json = compiled_schema(app.path()).await;
+    start_built_with(app, &schema_json, bundle, pool_settings, job_settings).await
+}
+
+/// As `start_built_at`, for a fixture copy `app` that the test changed after the copy, and its `bundle`.
+pub async fn start_built_with(
+    app: tempfile::TempDir,
+    schema_json: &str,
+    bundle: Bundle,
+    pool_settings: PoolSettings,
+    job_settings: JobSettings,
+) -> Built {
     let clock = Arc::new(TestClock::at(START_MS));
-    let timer = Arc::new(FrozenTimer::new());
-    let (server, pool) = start_with_bundle(&schema_json, bundle, pool, clock.clone(), timer).await;
+    let timer = LimitTimer::new();
+    let (server, pool) = start_with_bundle(schema_json, bundle.clone(), pool_settings.clone(), clock.clone(), timer.clone()).await;
     pool.hold_limits_for_tests();
-    let jobs = Jobs::start(pool.clone(), server.database.clone(), jobs).unwrap_or_else(|error| panic!("{error}"));
-    Built { server, pool, jobs, clock, app }
+    let jobs = Jobs::start(pool.clone(), server.database.clone(), job_settings).unwrap_or_else(|error| panic!("{error}"));
+    Built { server, pool, jobs, clock, timer, app, bundle, pool_settings, job_settings }
 }
