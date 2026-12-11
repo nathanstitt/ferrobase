@@ -29,6 +29,17 @@ pub enum ClientPlatform {
 }
 
 impl ClientPlatform {
+    /// The client platform of a native platform of the build crate; `None` for a platform that this crate does not
+    /// know.
+    #[must_use]
+    pub fn of(platform: Platform) -> Option<ClientPlatform> {
+        match platform {
+            Platform::Ios => Some(ClientPlatform::Ios),
+            Platform::Android => Some(ClientPlatform::Android),
+            _ => None,
+        }
+    }
+
     /// The native platform of the build crate. `None` for `Web`.
     #[must_use]
     pub fn native(self) -> Option<Platform> {
@@ -318,7 +329,7 @@ fn app_file_text(app: &Path, file: &Path) -> Option<String> {
     if !plain_relative(real.strip_prefix(&app).ok()?) {
         return None;
     }
-    std::fs::read_to_string(real).ok()
+    String::from_utf8(super::read_for_request(&real).ok()?).ok()
 }
 
 /// Whether `path` is relative, has only plain parts, and no part is hidden (starts with `.`).

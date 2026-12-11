@@ -66,6 +66,9 @@ tempfile = "3"
 tokio-tungstenite = "0.29"
 futures-util = "0.3"
 hyper = "1"
+# `ServiceExt::oneshot`: the tests of `ferrobase dev` send a request to the router with no listener (the version that
+# axum uses already).
+tower = { version = "=0.5.3", features = ["util"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 walkdir = "2"
 clap = { version = "4", features = ["derive"] }

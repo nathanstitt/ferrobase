@@ -1,0 +1,649 @@
+//! The dev session with native engines (`docs/specs/2026-12-10-native-dev-5e-design.md`, sections 6 to 9 and 22): the
+//! stock React Native paths on the router of the session, one engine for each platform beside the web engine, and the
+//! secret. The app is a copy of `e2e-native/fixture`. Each test drives a `ChannelSource` and waits on the events of the
+//! session, the hooks of `ferrobase::test_hooks`, frames and HTTP answers, never on time.
+#[path = "common/dev.rs"]
+#[expect(dead_code, reason = "the harness is shared with the other tests of the dev session")]
+mod dev;
+
+use std::sync::{Arc, Mutex};
+
+use axum::{
+    body::Body,
+    http::{Request, StatusCode},
+    response::Response,
+};
+use dev::{Harness, body, head_of};
+use ferrobase::dev::events::{BuildState, Event};
+use ferrobase::dev::frames::ClientPlatform;
+use ferrobase::dev::rules::Action;
+use ferrobase::test_hooks::file_reads;
+use ferrobase_build::Platform;
+use ferrobase_sync::test_support::HANG_GUARD;
+use futures_util::StreamExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+/// The marker of the home page of the fixture.
+const MARKER: &str = "MARKER_HOME";
+
+/// A session on the native fixture with both native engines.
+async fn native() -> Harness {
+    let mut h = Harness::start_native(&[Platform::Ios, Platform::Android], &[], |_| {}).await;
+    h.web_only = true;
+    h
+}
+
+/// A session on the native fixture with the iOS engine only: the test of one platform starts one native engine (each
+/// first build of the debug binary of the tests costs about 7 s of one core).
+async fn ios() -> Harness {
+    let mut h = Harness::start_native(&[Platform::Ios], &[], |_| {}).await;
+    h.web_only = true;
+    h
+}
+
+/// The home page with `marker` in place of [`MARKER`], as one change.
+fn change_home(h: &Harness, marker: &str) -> ferrobase::dev::change::FileChange {
+    let text = h.read("app/index.tsx");
+    assert!(text.contains(MARKER), "the fixture's home page changed");
+    h.write("app/index.tsx", &text.replace(MARKER, marker))
+}
+
+/// The header `name` of `response`, as text.
+fn header(response: &Response, name: &str) -> String {
+    response.headers().get(name).and_then(|value| value.to_str().ok()).unwrap_or_default().to_string()
+}
+
+/// The platform and the build number of an engine event.
+fn engine_of(event: &Event) -> (ClientPlatform, Option<u64>) {
+    match event {
+        Event::Built { platform, build, .. } => (*platform, Some(*build)),
+        Event::Failed { platform, .. } => (*platform, None),
+        other => panic!("not an engine event: {other:?}"),
+    }
+}
+
+/// The next `bundle` event; the events before it are skipped.
+async fn bundle_event(h: &mut Harness) -> Event {
+    loop {
+        let event = h.event().await;
+        if matches!(event, Event::Bundle { .. }) {
+            return event;
+        }
+    }
+}
+
+/// A stream of the text chunks of a body, one at a time.
+struct Chunks(axum::body::BodyDataStream);
+
+impl Chunks {
+    fn of(response: Response) -> Chunks {
+        Chunks(response.into_body().into_data_stream())
+    }
+
+    /// Reads until the text read holds `end`; the text read.
+    async fn until(&mut self, read: &mut String, end: &str) {
+        while !read.contains(end) {
+            let chunk = tokio::time::timeout(HANG_GUARD, self.0.next()).await.expect("no chunk within the hang guard");
+            let chunk = chunk.expect("the body ended").unwrap();
+            read.push_str(std::str::from_utf8(&chunk).unwrap());
+        }
+    }
+}
+
+/// The boundary of a multipart answer.
+fn boundary_of(response: &Response) -> String {
+    let content_type = header(response, "content-type");
+    content_type.split("boundary=\"").nth(1).and_then(|rest| rest.strip_suffix('"')).unwrap_or_else(|| panic!("{content_type}")).to_string()
+}
+
+/// A multipart bundle request of iOS whose ticks come from the test: the answer, and the sender of its ticks.
+async fn multipart_request(h: &Harness) -> (Response, tokio::sync::mpsc::Sender<()>) {
+    let ticks = h.native_hooks.bundle_ticks();
+    let response = h.get_with("/index.bundle?platform=ios&dev=true", Some("multipart/mixed")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    (response, ticks)
+}
+
+/// The text of the progress part of spec 7.
+fn progress(boundary: &str) -> String {
+    format!("\r\n--{boundary}\r\nContent-Type: application/json\r\n\r\n{{\"done\":0,\"total\":1}}")
+}
+
+#[tokio::test]
+async fn status_answers_the_packager_text() {
+    let h = ios().await;
+    let response = h.get_with("/status", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(header(&response, "content-type").starts_with("text/plain"), "{}", header(&response, "content-type"));
+    assert_eq!(header(&response, "cache-control"), "no-store");
+    assert_eq!(body(response).await, "packager-status:running");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn with_no_native_engine_status_is_404_and_a_bundle_names_the_flag() {
+    let h = Harness::start_native(&[], &[], |_| {}).await;
+    assert_eq!(h.get_with("/status", None).await.status(), StatusCode::NOT_FOUND);
+    for platform in ["ios", "android"] {
+        let response = h.get_with(&format!("/index.bundle?platform={platform}"), None).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let error: Value = serde_json::from_str(&body(response).await).unwrap();
+        assert_eq!(error["type"], "native_dev_disabled");
+        assert!(error["message"].as_str().unwrap().contains(&format!("--native {platform}")), "{error}");
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn the_plain_bundle_has_the_head_line_and_the_lowered_text() {
+    let mut h = native().await;
+    let session = match &h.ready {
+        Event::Ready { session, native, .. } => {
+            assert_eq!(native.len(), 2, "{native:?}");
+            assert!(native.iter().all(|engine| engine.build == 1 && engine.state == BuildState::Ok), "{native:?}");
+            session.clone()
+        }
+        other => panic!("{other:?}"),
+    };
+    for platform in ["android", "ios"] {
+        let response = h.get_with(&format!("/.expo/.virtual-metro-entry.bundle?platform={platform}&dev=true"), None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(header(&response, "content-type"), "application/javascript; charset=utf-8");
+        assert_eq!(header(&response, "cache-control"), "no-store");
+        let text = body(response).await;
+        let head = head_of(&text);
+        assert_eq!(head["platform"], platform);
+        assert_eq!(head["session"], session.as_str());
+        assert_eq!(head["build"], 1);
+        assert!(text.contains(MARKER), "the bundle has not the home page");
+        assert!(!text.contains("export default"), "the text is not lowered");
+        match bundle_event(&mut h).await {
+            Event::Bundle { platform: of, build, bytes, multipart, .. } => {
+                assert_eq!((of.as_str(), build, bytes, multipart), (platform, 1, text.len() as u64, false));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn the_multipart_bundle_has_one_progress_part_per_tick() {
+    let mut h = ios().await;
+    let (held, release) = h.native_hooks.hold_native_task(Platform::Ios);
+    h.send_one(change_home(&h, "MARKER_MULTIPART"));
+    tokio::time::timeout(HANG_GUARD, held).await.expect("the task was not held").unwrap();
+    let (response, ticks) = multipart_request(&h).await;
+    let boundary = boundary_of(&response);
+    let mut chunks = Chunks::of(response);
+    let mut read = String::new();
+    chunks.until(&mut read, "multipart response").await;
+    ticks.send(()).await.unwrap();
+    chunks.until(&mut read, &progress(&boundary)).await;
+    let _ = release.send(());
+    chunks.until(&mut read, &format!("\r\n--{boundary}--\r\n")).await;
+    assert_eq!(read.matches(&progress(&boundary)).count(), 1, "{read:.300}");
+    let last = read.split(&format!("\r\n--{boundary}\r\nContent-Type: application/javascript\r\nX-Http-Status: 200\r\n\r\n")).nth(1);
+    let last = last.unwrap_or_else(|| panic!("no last part: {read:.500}"));
+    assert_eq!(head_of(last)["build"], 2);
+    assert!(last.contains("MARKER_MULTIPART"), "the last part is not of the held task");
+    let events = h.engine_events(2).await;
+    assert_eq!(events.iter().map(engine_of).map(|(platform, _)| platform).collect::<Vec<_>>(), [ClientPlatform::Web, ClientPlatform::Ios]);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_bundle_request_during_a_task_gets_the_build_of_that_task() {
+    let mut h = ios().await;
+    let (held, release) = h.native_hooks.hold_native_task(Platform::Ios);
+    h.send_one(change_home(&h, "MARKER_DURING"));
+    tokio::time::timeout(HANG_GUARD, held).await.expect("the task was not held").unwrap();
+    let (response, ticks) = multipart_request(&h).await;
+    let boundary = boundary_of(&response);
+    let mut chunks = Chunks::of(response);
+    let mut read = String::new();
+    // A progress part comes only while the request waits: the request waits for the task.
+    ticks.send(()).await.unwrap();
+    chunks.until(&mut read, &progress(&boundary)).await;
+    let _ = release.send(());
+    chunks.until(&mut read, &format!("\r\n--{boundary}--\r\n")).await;
+    assert!(read.contains("MARKER_DURING"), "the bundle is not of the task that ran");
+    assert!(!read.contains(MARKER), "the bundle is of the build before the task");
+    h.engine_events(2).await;
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn two_bundle_requests_get_one_lowering() {
+    let h = ios().await;
+    let (first, second) = tokio::join!(h.bundle("ios"), h.bundle("ios"));
+    assert_eq!(h.native_hooks.lowerings(Platform::Ios).await, 1);
+    assert_eq!(first.1.split_once('\n').unwrap().1, second.1.split_once('\n').unwrap().1, "two texts of one build");
+    assert_ne!(first.0["client"], second.0["client"], "two answers with one client id");
+    for head in [&first.0, &second.0] {
+        assert!(ferrobase::dev::clients::is_client_id(head["client"].as_str().unwrap()), "{head}");
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_dropped_bundle_request_does_not_stop_the_loop() {
+    let mut h = ios().await;
+    let (held, release) = h.native_hooks.hold_native_task(Platform::Ios);
+    h.send_one(change_home(&h, "MARKER_DROPPED"));
+    tokio::time::timeout(HANG_GUARD, held).await.expect("the task was not held").unwrap();
+    let (response, ticks) = multipart_request(&h).await;
+    let boundary = boundary_of(&response);
+    let mut chunks = Chunks::of(response);
+    let mut read = String::new();
+    ticks.send(()).await.unwrap();
+    chunks.until(&mut read, &progress(&boundary)).await;
+    drop(chunks);
+    let _ = release.send(());
+    let first = h.engine_events(2).await;
+    assert!(first.iter().all(|event| matches!(event, Event::Built { .. })), "{first:?}");
+    let home = h.read("app/index.tsx");
+    h.send_one(h.write("app/index.tsx", &home.replace("MARKER_DROPPED", "MARKER_NEXT")));
+    let next = h.engine_events(2).await;
+    assert_eq!(next.iter().map(engine_of).next_back(), Some((ClientPlatform::Ios, Some(3))), "{next:?}");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_failed_first_build_answers_the_json_error_with_500() {
+    let broken = "export default function Home() {\n    return <View nativeID=\"MARKER_BROKEN\"\n}\n";
+    let h = Harness::start_native(&[Platform::Ios], &[("app/index.tsx", broken)], |_| {}).await;
+    match &h.ready {
+        Event::Ready { native, .. } => {
+            assert!(native.iter().all(|engine| engine.state == BuildState::Failed && engine.build == 0), "{native:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let response = h.get_with("/index.bundle?platform=ios", None).await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(header(&response, "content-type"), "application/json");
+    let error: Value = serde_json::from_str(&body(response).await).unwrap();
+    assert!(error["message"].as_str().unwrap().contains("app/index.tsx"), "{error}");
+    let response = h.get_with("/index.bundle?platform=ios", Some("multipart/mixed")).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let boundary = boundary_of(&response);
+    let text = body(response).await;
+    let last = format!("\r\n--{boundary}\r\nContent-Type: application/json\r\nX-Http-Status: 500\r\n\r\n");
+    let json = text.split(&last).nth(1).unwrap_or_else(|| panic!("{text}"));
+    let json = json.strip_suffix(&format!("\r\n--{boundary}--\r\n")).unwrap();
+    let error: Value = serde_json::from_str(json).unwrap();
+    assert!(error["message"].as_str().unwrap().contains("app/index.tsx"), "{error}");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_bad_platform_is_400() {
+    let h = ios().await;
+    for query in ["platform=web", "dev=true", "platform=../ios", "platform=ios&platform=android"] {
+        let response = h.get_with(&format!("/index.bundle?{query}"), None).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+        let error: Value = serde_json::from_str(&body(response).await).unwrap();
+        assert_eq!(error["type"], "bad_platform", "{query}");
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_change_gives_one_built_for_each_engine() {
+    let mut h = native().await;
+    h.send_one(change_home(&h, "MARKER_CHANGED"));
+    let events = h.engine_events(3).await;
+    // No page holds the home route of the web engine, so its build stays (the rule of 5d); each native engine has
+    // its own number.
+    assert_eq!(
+        events.iter().map(engine_of).collect::<Vec<_>>(),
+        [(ClientPlatform::Web, Some(1)), (ClientPlatform::Android, Some(2)), (ClientPlatform::Ios, Some(2))]
+    );
+    for event in &events {
+        if let Event::Built { changed, .. } = event {
+            assert_eq!(changed, &["app/index.tsx"]);
+        }
+    }
+    let (head, text) = h.bundle("android").await;
+    assert_eq!(head["build"], 2);
+    assert!(text.contains("MARKER_CHANGED"));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_new_route_file_is_a_full_build_of_each_engine_and_reload() {
+    let mut h = ios().await;
+    let (mut phone, head, ready) = h.phone("ios").await;
+    assert_eq!(ready, json!({"t": "ready", "build": 1}));
+    assert_eq!(head["build"], 1);
+    h.send_one(h.write("app/fresh.tsx", "export default function Fresh() {\n    return 'MARKER_FRESH'\n}\n"));
+    let events = h.engine_events(2).await;
+    for event in &events {
+        match event {
+            Event::Built { action, .. } => assert_eq!(*action, Action::Reload, "{event:?}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    let (reload, _) = phone.next_of("reload").await;
+    assert_eq!(reload["build"], 2);
+    let (head, text) = h.bundle("ios").await;
+    assert_eq!(head["build"], 2);
+    assert!(text.contains("MARKER_FRESH"), "the new route is not in the bundle");
+    h.stop().await;
+}
+
+/// Carried item 5 of Task 14: the build number of a new engine follows the number of the engine that it replaces.
+#[tokio::test]
+async fn a_config_change_makes_each_engine_new() {
+    let mut h = ios().await;
+    let (mut phone, _, _) = h.phone("ios").await;
+    assert_eq!(h.native_hooks.lowerings(Platform::Ios).await, 1);
+    let tsconfig = h.read("tsconfig.json");
+    h.send_one(h.write("tsconfig.json", &format!("{tsconfig}\n")));
+    let events = h.engine_events(2).await;
+    assert_eq!(events.iter().map(engine_of).collect::<Vec<_>>(), [(ClientPlatform::Web, Some(2)), (ClientPlatform::Ios, Some(2))]);
+    let (reload, _) = phone.next_of("reload").await;
+    assert_eq!(reload["build"], 2);
+    let (head, _) = h.bundle("ios").await;
+    assert_eq!(head["build"], 2, "the new engine did not take the number after the old one");
+    // A new engine lowers its first build: the count of the old engine is gone with it.
+    assert_eq!(h.native_hooks.lowerings(Platform::Ios).await, 1, "the engine is not new");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_style_path_makes_the_native_style_module_again() {
+    let mut h = ios().await;
+    let (_, before) = h.bundle("ios").await;
+    assert!(!before.contains("#13579b"));
+    let css = h.read("global.css");
+    assert!(css.contains("--color-ink: #111827;"), "the fixture's CSS entry changed");
+    h.send_one(h.write("global.css", &css.replacen("--color-ink: #111827;", "--color-ink: #13579b;", 1)));
+    h.engine_events(2).await;
+    let (_, after) = h.bundle("ios").await;
+    assert!(after.contains("#13579b"), "the bundle has not the new theme value");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_asset_is_served_by_its_path_with_a_platform_query() {
+    let mut h = ios().await;
+    let logo = std::fs::read(h.path("assets/logo.png")).unwrap();
+    let response = h.get_with("/assets/assets/logo.png?platform=ios&hash=0123", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(header(&response, "content-type"), "image/png");
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(bytes.to_vec(), logo);
+    // Correction 10: the path is percent-decoded before the match (a name with a space).
+    std::fs::copy(h.path("assets/pixel.png"), h.path("assets/my pixel.png")).unwrap();
+    let second = h.read("app/second.tsx");
+    h.send_one(
+        h.write("app/second.tsx", &format!("import spaced from '../assets/my pixel.png'\n{second}\nexport const spacedAsset = spaced\n")),
+    );
+    h.engine_events(2).await;
+    let response = h.get_with("/assets/assets/my%20pixel.png?platform=ios&hash=1", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    h.stop().await;
+}
+
+/// S13.
+#[tokio::test]
+async fn a_bundle_or_asset_request_cannot_read_a_file() {
+    let h = ios().await;
+    let reads = file_reads(&h.app);
+    for (path, status) in [
+        ("/assets/../package.json?platform=ios", StatusCode::NOT_FOUND),
+        ("/assets/%2e%2e/package.json?platform=ios", StatusCode::NOT_FOUND),
+        ("/assets/assets/not-made.png?platform=ios", StatusCode::NOT_FOUND),
+        ("/assets/package.json?platform=ios", StatusCode::NOT_FOUND),
+        ("/x.bundle?platform=../ios", StatusCode::BAD_REQUEST),
+        ("/assets/assets/logo.png?platform=../ios", StatusCode::BAD_REQUEST),
+    ] {
+        let request = Request::get("/").uri(path).body(Body::empty()).unwrap();
+        assert_eq!(h.request(request).await.status(), status, "{path}");
+    }
+    assert_eq!(file_reads(&h.app), reads, "a request read a file");
+    h.stop().await;
+}
+
+/// S21.
+#[tokio::test]
+async fn no_ota_path_is_served() {
+    let h = ios().await;
+    for path in ["/ota/v1", "/ota/v1/manifest", "/ota/v1/assets/x"] {
+        for accept in [None, Some("text/html")] {
+            assert_eq!(h.get_with(path, accept).await.status(), StatusCode::NOT_FOUND, "{path} {accept:?}");
+        }
+    }
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn the_refused_paths_are_404_not_the_page() {
+    let h = ios().await;
+    for path in [
+        "/open-stack-frame",
+        "/open-url",
+        "/open-debugger",
+        "/inspector/device?name=x&app=y&device=z&profiling=false",
+        "/json/list",
+        "/debugger-frontend/index.html",
+        "/message",
+        "/hot",
+        "/symbolicate",
+    ] {
+        let response = h.get_with(path, Some("text/html")).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        assert!(!body(response).await.contains("<html"), "{path} is the page");
+    }
+    h.stop().await;
+}
+
+/// A tracing subscriber that writes into memory, for the warnings of the session.
+#[derive(Clone, Default)]
+struct Capture(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Capture {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+    type Writer = Capture;
+
+    fn make_writer(&'a self) -> Capture {
+        self.clone()
+    }
+}
+
+impl Capture {
+    /// The log lines of the tasks of this thread from now on, until the guard is dropped.
+    fn start() -> (Capture, tracing::subscriber::DefaultGuard) {
+        let capture = Capture::default();
+        let subscriber =
+            tracing_subscriber::fmt().with_writer(capture.clone()).with_ansi(false).with_max_level(tracing::Level::TRACE).finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        (capture, guard)
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+/// S7: every event line, every frame of a web socket and of a native socket, each web file of the site, each error
+/// answer and the log lines have no secret; only the head line has it.
+#[tokio::test]
+async fn the_secret_is_only_in_the_head_line() {
+    /// Reads the events up to the next `native` event of the state `state`, or up to `engines` engine events, into
+    /// `lines`.
+    async fn record(h: &mut Harness, lines: &mut Vec<String>, engines: usize, gone: bool) {
+        let mut seen = 0;
+        loop {
+            let event = h.event().await;
+            lines.push(event.line());
+            match event {
+                Event::Built { .. } | Event::Failed { .. } => seen += 1,
+                Event::Native { state: ferrobase::dev::events::NativeState::Gone, .. } if gone => return,
+                _ => {}
+            }
+            if !gone && seen == engines {
+                return;
+            }
+        }
+    }
+    let (capture, _guard) = Capture::start();
+    let mut h = ios().await;
+    let mut lines = vec![h.ready.line()];
+    let (mut web, web_ready) = h.socket().await;
+    let (mut phone, head, phone_ready) = h.phone("ios").await;
+    let secret = head["secret"].as_str().unwrap().to_string();
+    assert_eq!(secret.len(), 43);
+    let mut frames = vec![web_ready, phone_ready];
+    phone.send(json!({"t": "log", "level": "warn", "message": "from the phone"})).await;
+    h.send_one(change_home(&h, "MARKER_SECRET"));
+    record(&mut h, &mut lines, 2, false).await;
+    h.send_one(h.write("app/second.tsx", "export default function Broken( {\n"));
+    record(&mut h, &mut lines, 2, false).await;
+    for socket in [&mut web, &mut phone] {
+        let (error, before) = socket.next_of("error").await;
+        frames.push(error);
+        frames.extend(before);
+    }
+    // The phone reloads: a new bundle and a new socket; it gets the error in `ready`.
+    let (again, _, ready) = h.phone("ios").await;
+    assert_eq!(ready["error"]["kind"], "build", "{ready}");
+    frames.push(ready);
+    let mut answers = Vec::new();
+    let page = body(h.get_with("/", Some("text/html")).await).await;
+    for src in page.split("src=\"").skip(1).chain(page.split("href=\"").skip(1)) {
+        let path = &src[..src.find('"').unwrap()];
+        if path.starts_with('/') {
+            answers.push(body(h.get_with(path, None).await).await);
+        }
+    }
+    answers.push(page);
+    for path in [
+        "/index.bundle?platform=web",
+        "/assets/x.png?platform=ios",
+        "/inspector/device",
+        "/__ferrobase/dev/payload/3/x.js",
+        "/__ferrobase/dev/payload/2/x.js",
+    ] {
+        answers.push(body(h.get_with(path, None).await).await);
+    }
+    for socket in [phone, again] {
+        socket.close().await;
+        record(&mut h, &mut lines, 0, true).await;
+    }
+    web.close().await;
+    assert!(lines.iter().any(|line| line.contains("\"event\":\"log\"")), "no log event");
+    assert!(lines.iter().any(|line| line.contains("\"event\":\"bundle\"")), "no bundle event");
+    for (what, texts) in [
+        ("an event", lines),
+        ("a frame", frames.iter().map(Value::to_string).collect()),
+        ("an answer", answers),
+        ("the log", vec![capture.text()]),
+    ] {
+        for text in texts {
+            assert!(!text.contains(&secret), "{what} has the secret: {text:.300}");
+        }
+    }
+    h.stop().await;
+}
+
+/// The bundle text must not hold the boundary of its multipart answer: React Native's reader would end the part at it.
+#[tokio::test]
+async fn the_boundary_is_not_in_the_bundle_text() {
+    let h = ios().await;
+    h.native_hooks.next_boundary(MARKER);
+    let response = h.get_with("/index.bundle?platform=ios", Some("multipart/mixed")).await;
+    assert_eq!(boundary_of(&response), MARKER);
+    let text = body(response).await;
+    let last = format!("\r\n--{MARKER}\r\nContent-Type: application/json\r\nX-Http-Status: 500\r\n\r\n");
+    let json = text.split(&last).nth(1).unwrap_or_else(|| panic!("{text:.500}"));
+    assert_eq!(json.matches(MARKER).count(), 1, "the error repeats the boundary or the bundle went out: {json:.500}");
+    let response = h.get_with("/index.bundle?platform=ios", Some("multipart/mixed")).await;
+    let boundary = boundary_of(&response);
+    let text = body(response).await;
+    let bundle = text.split("X-Http-Status: 200\r\n\r\n").nth(1).unwrap();
+    assert_eq!(bundle.matches(&boundary).count(), 1, "only the closing boundary");
+    h.stop().await;
+}
+
+/// Spec 16.
+#[tokio::test]
+async fn after_a_failed_later_build_a_phone_gets_the_last_good_bundle_and_ready_has_the_error() {
+    let mut h = ios().await;
+    h.send_one(h.write("app/second.tsx", "export default function Broken( {\n"));
+    let events = h.engine_events(2).await;
+    assert!(events.iter().all(|event| matches!(event, Event::Failed { .. })), "{events:?}");
+    let (head, text) = h.bundle("ios").await;
+    assert_eq!(head["build"], 1);
+    assert!(text.contains(MARKER));
+    let (_phone, ready) = h.phone_hello(&head, 1).await;
+    assert_eq!(ready["t"], "ready", "{ready}");
+    assert_eq!(ready["build"], 1);
+    assert_eq!(ready["error"]["kind"], "build", "{ready}");
+    assert_eq!(ready["error"]["errors"][0]["file"], "app/second.tsx", "{ready}");
+    h.stop().await;
+}
+
+/// Spec 7. Conflict with the brief (the spec wins): the warning for `bytecode=hermes` from iOS is noise, so iOS gets two
+/// warnings (`dev=false`, `minify=true`), and Android one for `bytecode=hermes`.
+#[tokio::test]
+async fn a_production_form_query_gives_one_warning_for_each_platform_and_value() {
+    let (capture, _guard) = Capture::start();
+    let h = native().await;
+    let plain = h.bundle("ios").await.1;
+    let plain = plain.split_once('\n').unwrap().1.to_string();
+    for _ in 0..2 {
+        for value in ["dev=false", "minify=true", "bytecode=hermes"] {
+            let response = h.get_with(&format!("/index.bundle?platform=ios&{value}"), None).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(body(response).await.split_once('\n').unwrap().1, plain, "{value}: not the plain development bundle");
+        }
+    }
+    let response = h.get_with("/index.bundle?platform=android&bytecode=hermes", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let log = capture.text();
+    let warnings = |platform: &str, value: &str| {
+        log.lines().filter(|line| line.contains("WARN") && line.contains(&format!("{platform} ")) && line.contains(value)).count()
+    };
+    assert_eq!((warnings("ios", "dev=false"), warnings("ios", "minify=true"), warnings("ios", "bytecode=hermes")), (1, 1, 0), "{log}");
+    assert_eq!(warnings("android", "bytecode=hermes"), 1, "{log}");
+    h.stop().await;
+}
+
+/// Spec 7: `/assets` with no `platform` is the web site's.
+#[tokio::test]
+async fn an_asset_request_with_no_platform_goes_to_the_web_site() {
+    let h = ios().await;
+    let page = body(h.get_with("/", Some("text/html")).await).await;
+    let at = page.find("src=\"/assets/").unwrap_or_else(|| panic!("{page:.1000}")) + "src=\"".len();
+    let path = &page[at..at + page[at..].find('"').unwrap()];
+    let response = h.get_with(path, None).await;
+    assert_eq!(response.status(), StatusCode::OK, "{path}");
+    assert!(body(response).await.len() > 100);
+    let response = h.get_with(&format!("{path}?platform=ios"), None).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path} of the iOS engine");
+    h.stop().await;
+}
+
+/// Carried item 3 of Task 14: a router that is served with no peer address refuses each request with 500.
+#[tokio::test]
+async fn a_request_with_no_peer_is_refused_with_500() {
+    let h = Harness::start_native(&[], &[], |_| {}).await;
+    let request = Request::get("/status").header("host", format!("localhost:{}", h.port)).body(Body::empty()).unwrap();
+    let response = tokio::time::timeout(HANG_GUARD, h.router.clone().oneshot(request)).await.unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(header(&response, "x-content-type-options"), "nosniff");
+    h.stop().await;
+}

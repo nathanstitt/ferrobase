@@ -6,16 +6,20 @@ use std::{
     sync::Arc,
 };
 
+use axum::{body::Body, http::Request, response::Response};
 use ferrobase::Settings;
 use ferrobase::dev::change::{ChangeKind, ChannelSource, FileChange, Waiting};
 use ferrobase::dev::clients::Clients;
 use ferrobase::dev::events::Event;
 use ferrobase::dev::session::{BackendHooks, BackendThreads, DevSession, SessionOptions, Turn};
+use ferrobase::test_hooks::NativeHooks;
+use ferrobase_build::Platform;
 use ferrobase_sync::test_support::HANG_GUARD;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::{net::TcpStream, sync::broadcast, sync::mpsc::UnboundedSender, sync::oneshot, task::JoinHandle};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message};
+use tower::ServiceExt;
 
 /// The repository root.
 pub fn repo() -> PathBuf {
@@ -40,6 +44,10 @@ pub struct Harness {
     pub hooks: BackendHooks,
     /// `event` skips the `backend` events (the tests of the web steps; a config file is a Server path too).
     pub web_only: bool,
+    /// The router of the session, for a request with no listener ([`Harness::request`]).
+    pub router: axum::Router,
+    /// The test hooks of the native engines (5e).
+    pub native_hooks: NativeHooks,
     dirs: Vec<tempfile::TempDir>,
     sender: Option<UnboundedSender<Waiting>>,
     events: broadcast::Receiver<Event>,
@@ -97,6 +105,74 @@ pub fn copy_app(fixture: &Path, added: &[(&str, &str)]) -> (tempfile::TempDir, P
     (dir, app, data)
 }
 
+/// A copy of `e2e-native/fixture` (no `node_modules`, no native projects) with the files `added` written into it, and a
+/// `node_modules` with a link to each package of the fixture's own, with `uniwind` copied (uniwind's build code reads
+/// `uniwind/uniwind.css`, and the read rule grants only a file inside the app): the directory, the app and the path of
+/// a data directory (not made).
+pub fn copy_native_app(added: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let fixture = repo().join("e2e-native/fixture");
+    assert!(fixture.join("node_modules").is_dir(), "the native fixture has no node_modules; run `pnpm install --frozen-lockfile` in it");
+    let dir = tempfile::tempdir().unwrap();
+    let app = dir.path().join("app");
+    for entry in walkdir::WalkDir::new(&fixture).into_iter().filter_entry(|entry| {
+        let relative = entry.path().strip_prefix(&fixture).unwrap();
+        !matches!(
+            relative.components().next().map(|c| c.as_os_str().to_string_lossy()).as_deref(),
+            Some("node_modules" | "ios" | "android")
+        )
+    }) {
+        let entry = entry.unwrap();
+        let target = app.join(entry.path().strip_prefix(&fixture).unwrap());
+        if entry.file_type().is_dir() {
+            std::fs::create_dir_all(&target).unwrap();
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+    let modules = app.join("node_modules");
+    std::fs::create_dir(&modules).unwrap();
+    for entry in std::fs::read_dir(fixture.join("node_modules")).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_name() != "uniwind" {
+            std::os::unix::fs::symlink(entry.path(), modules.join(entry.file_name())).unwrap();
+        }
+    }
+    let uniwind = fixture.join("node_modules/uniwind");
+    for entry in walkdir::WalkDir::new(&uniwind).into_iter().filter_entry(|entry| entry.path() != uniwind.join("node_modules")) {
+        let entry = entry.unwrap();
+        let target = modules.join("uniwind").join(entry.path().strip_prefix(&uniwind).unwrap());
+        if entry.file_type().is_dir() {
+            std::fs::create_dir_all(&target).unwrap();
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+    std::os::unix::fs::symlink(uniwind.join("node_modules"), modules.join("uniwind/node_modules")).unwrap();
+    for (path, text) in added {
+        let path = app.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let data = dir.path().join("data");
+    (dir, app, data)
+}
+
+/// The whole body of `response` as text.
+pub async fn body(response: Response) -> String {
+    let bytes = tokio::time::timeout(HANG_GUARD, axum::body::to_bytes(response.into_body(), usize::MAX))
+        .await
+        .expect("no body within the hang guard")
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+/// The value of the head line of a bundle text (`var __FERROBASE_DEV__={…};`, its first line).
+pub fn head_of(text: &str) -> Value {
+    let line = text.lines().next().unwrap();
+    let json = line.strip_prefix("var __FERROBASE_DEV__=").and_then(|rest| rest.strip_suffix(';')).unwrap_or_else(|| panic!("{line}"));
+    serde_json::from_str(json).unwrap()
+}
+
 /// Percent-encodes `text` for a query value.
 pub fn encode(text: &str) -> String {
     let plain = |byte: u8| byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte);
@@ -121,7 +197,84 @@ impl Harness {
             settings: Settings::default(),
             port,
             threads: BackendThreads::default(),
+            native: Vec::new(),
         }
+    }
+
+    /// A session on a copy of `e2e-native/fixture` with the files `added`, a native engine for each of `native`, and the
+    /// options that `edit` changes.
+    pub async fn start_native(native: &[Platform], added: &[(&str, &str)], edit: impl FnOnce(&mut SessionOptions)) -> Harness {
+        let (dir, app, data) = copy_native_app(added);
+        let native = native.to_vec();
+        Harness::start_on(&app, &data, vec![dir], move |options| {
+            options.native = native;
+            edit(options);
+        })
+        .await
+    }
+
+    /// The answer of the router to `request`, with no listener: the request gets the loopback peer and, when it has
+    /// none, the `Host` of the listener.
+    pub async fn request(&self, mut request: Request<Body>) -> Response {
+        request.extensions_mut().insert(axum::extract::ConnectInfo(std::net::SocketAddr::from(([127, 0, 0, 1], 50_000))));
+        if !request.headers().contains_key("host") {
+            request.headers_mut().insert("host", format!("localhost:{}", self.port).parse().unwrap());
+        }
+        tokio::time::timeout(HANG_GUARD, self.router.clone().oneshot(request)).await.expect("no answer within the hang guard").unwrap()
+    }
+
+    /// The head line of a plain bundle answer of `platform` (as JSON) and the whole body.
+    pub async fn bundle(&self, platform: &str) -> (Value, String) {
+        let response = self.get_with(&format!("/index.bundle?platform={platform}&dev=true&minify=false"), None).await;
+        let status = response.status().as_u16();
+        let text = body(response).await;
+        assert_eq!(status, 200, "{text}");
+        (head_of(&text), text)
+    }
+
+    /// A phone of `platform`: a bundle request, then a dev socket that says `hello` with the values of the head line.
+    /// The socket, the head line, and the first frame of the server.
+    pub async fn phone(&self, platform: &str) -> (DevSocket, Value, Value) {
+        let (head, _) = self.bundle(platform).await;
+        let (socket, first) = self.phone_hello(&head, head["build"].as_u64().unwrap()).await;
+        (socket, head, first)
+    }
+
+    /// A dev socket that says the `hello` of the head line `head`, with the build `build`, and the first frame.
+    pub async fn phone_hello(&self, head: &Value, build: u64) -> (DevSocket, Value) {
+        let client = head["client"].as_str().unwrap();
+        let mut socket = self.connect(client).await;
+        socket.build = build;
+        socket
+            .send(json!({
+                "t": "hello", "client": client, "session": head["session"], "build": build,
+                "platform": head["platform"], "secret": head["secret"],
+            }))
+            .await;
+        let first = socket.next().await;
+        (socket, first)
+    }
+
+    /// The `built` and `failed` events of the next batch: one for each of `engines` engines; the other events before
+    /// and between them are skipped.
+    pub async fn engine_events(&mut self, engines: usize) -> Vec<Event> {
+        let mut found = Vec::new();
+        while found.len() < engines {
+            let event = self.event().await;
+            if matches!(event, Event::Built { .. } | Event::Failed { .. }) {
+                found.push(event);
+            }
+        }
+        found
+    }
+
+    /// A GET of `path` with the header `accept` when given, through [`Harness::request`].
+    pub async fn get_with(&self, path: &str, accept: Option<&str>) -> Response {
+        let mut request = Request::get(path);
+        if let Some(accept) = accept {
+            request = request.header("accept", accept);
+        }
+        self.request(request.body(Body::empty()).unwrap()).await
     }
 
     /// A session on the app `app` (made already) and the data directory `data`.
@@ -137,10 +290,12 @@ impl Harness {
         let clients = session.clients();
         let turns = session.turns();
         let hooks = session.backend_hooks();
+        let native_hooks = session.native_hooks();
         let ready = session.ready(&format!("http://127.0.0.1:{port}"));
         let router = session.router();
+        let served = router.clone();
         let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
+            let _ = axum::serve(listener, served.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
         });
         let (signal, on_signal) = oneshot::channel::<()>();
         let (close, listener_closed) = oneshot::channel();
@@ -162,6 +317,8 @@ impl Harness {
             turns,
             hooks,
             web_only: false,
+            router,
+            native_hooks,
             dirs,
             sender: Some(sender),
             events,
@@ -319,6 +476,13 @@ impl Harness {
         self.socket_hello(client, &session, build).await
     }
 
+    /// A dev socket that is open and has said nothing, for the client `client`.
+    pub async fn connect(&self, client: &str) -> DevSocket {
+        let url = format!("ws://127.0.0.1:{}/__ferrobase/dev/ws", self.port);
+        let (stream, _) = connect_async(url).await.unwrap();
+        DevSocket { stream, client: client.to_string(), build: 0 }
+    }
+
     /// A dev socket that says `hello` with these values, and the first frame of the server.
     pub async fn socket_hello(&self, client: &str, session: &str, build: u64) -> (DevSocket, Value) {
         let url = format!("ws://127.0.0.1:{}/__ferrobase/dev/ws", self.port);
@@ -408,6 +572,26 @@ impl DevSocket {
                 return (frame, before);
             }
             before.push(frame);
+        }
+    }
+
+    /// Sends one text frame as it is.
+    pub async fn send_text(&mut self, text: String) {
+        self.stream.send(Message::text(text)).await.unwrap();
+    }
+
+    /// Waits for the end of the socket: the code of the close frame (`None` with no close frame), and the text frames
+    /// before it.
+    pub async fn close_code(&mut self) -> (Option<u16>, Vec<Value>) {
+        let mut before = Vec::new();
+        loop {
+            let frame = tokio::time::timeout(HANG_GUARD, self.stream.next()).await.expect("no close within the hang guard");
+            match frame {
+                Some(Ok(Message::Close(close))) => return (close.map(|close| u16::from(close.code)), before),
+                None | Some(Err(_)) => return (None, before),
+                Some(Ok(Message::Text(text))) => before.push(serde_json::from_str(text.as_str()).unwrap()),
+                Some(Ok(_)) => {}
+            }
         }
     }
 

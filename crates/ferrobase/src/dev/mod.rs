@@ -55,6 +55,19 @@ pub struct DevArgs {
     pub settings: Settings,
 }
 
+/// Reads a file from the disk for an answer of the dev server: the only read site of the dev server for a request (a
+/// public file of the site, the source lines of an error). The test hook `test_hooks::file_reads` counts each read, so
+/// a test can prove that a request read no file.
+///
+/// # Errors
+///
+/// The errors of [`std::fs::read`].
+pub fn read_for_request(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    #[cfg(feature = "test-support")]
+    crate::test_hooks::record_read(path);
+    std::fs::read(path)
+}
+
 /// How `ferrobase dev` stopped in order: a signal came (SIGINT or SIGTERM).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Stopped {
@@ -196,7 +209,7 @@ pub async fn dev(args: DevArgs) -> anyhow::Result<Stopped> {
     let addr = tcp.local_addr().context("the address of the listener")?;
     let port = addr.port();
     let url = format!("http://127.0.0.1:{port}");
-    let options = SessionOptions { app, data, dev_users, fast_refresh, settings, port, threads: threads.clone() };
+    let options = SessionOptions { app, data, dev_users, fast_refresh, settings, port, threads: threads.clone(), native: Vec::new() };
     let session = tokio::select! {
         biased;
         signal = interrupt.wait() => {

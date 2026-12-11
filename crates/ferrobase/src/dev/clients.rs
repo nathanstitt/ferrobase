@@ -16,11 +16,12 @@ use axum::{
 use tokio::sync::{mpsc, watch};
 
 use super::frames::{
-    ClientFrame, ClientPlatform, ErrorBody, MAX_CLIENT_FRAME, MAX_DEV_SOCKETS, ServerFrame, is_log_frame, parse_client_frame,
+    ClientFrame, ClientPlatform, ErrorBody, LogLevel, MAX_CLIENT_FRAME, MAX_DEV_SOCKETS, ServerFrame, is_log_frame, parse_client_frame,
 };
 use super::guard;
 use super::native_log::{LogLimit, dropped_line, terminal_line};
 use super::rules::Action;
+use super::secret::SessionSecret;
 use crate::build_command::printable;
 
 /// The shell part of the dev client, served at `/__ferrobase/dev/client.js`.
@@ -33,6 +34,19 @@ pub const PAGE_QUEUE: usize = 256;
 /// The close code of the socket of a page that fell behind ([`PAGE_QUEUE`]): the shell reloads the page.
 pub const CLOSE_BEHIND: u16 = 4001;
 
+/// The close code of a native `hello` with no secret or a wrong one, or of a platform with no engine (spec 9 of 5e):
+/// the bundle of the phone is of an earlier start of the dev server, and the shell reloads it one time.
+pub const CLOSE_SECRET: u16 = 4003;
+
+/// Why a `hello` gets no `ready` ([`Clients::hello_build`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelloRefused {
+    /// The build of the client is not the build of the engine of its platform: `reload` with this build.
+    Reload(u64),
+    /// The session has no engine of the platform of the client: close with [`CLOSE_SECRET`].
+    NoEngine,
+}
+
 /// What the sockets tell the loop.
 #[derive(Debug)]
 pub enum ClientEvent {
@@ -40,26 +54,47 @@ pub enum ClientEvent {
     Joined {
         /// The client id of the page.
         client: String,
+        /// The platform of the client.
+        platform: ClientPlatform,
+        /// The runtime version of a native binary, when its `hello` gave one.
+        fingerprint: Option<String>,
     },
     /// The socket of a page that joined closed. The page can connect again with its id (spec D34): the loop keeps its
     /// state in the engine until the next build, and removes it then (`remove_client`).
     Gone {
         /// The client id of the page.
         client: String,
+        /// The platform of the client.
+        platform: ClientPlatform,
     },
     /// A patch or a lazy chunk ran in a page.
     Delivered {
         /// The file name of the payload.
         file: String,
+        /// The platform of the client.
+        platform: ClientPlatform,
     },
     /// What a page did with an update.
     Applied {
         /// The client id of the page.
         client: String,
+        /// The platform of the client.
+        platform: ClientPlatform,
         /// The build number of the page after the update.
         build: u64,
         /// What the page did.
         result: Action,
+    },
+    /// A phone sent a `log` frame, and the rate limit let its line out (spec 9 of 5e).
+    Log {
+        /// The client id of the phone.
+        client: String,
+        /// The platform of the client.
+        platform: ClientPlatform,
+        /// The `console` function.
+        level: LogLevel,
+        /// The text.
+        message: String,
     },
 }
 
@@ -92,7 +127,11 @@ pub struct Clients {
     session: String,
     /// What the listener accepts, for the checks of an upgrade (`guard::check`).
     lists: guard::Lists,
-    state: watch::Sender<PageState>,
+    /// The session secret, which a native `hello` must give (spec 9 of 5e).
+    secret: Arc<SessionSecret>,
+    /// The state of the engine of each platform that has one: a `hello` is checked against the state of its own
+    /// platform (ruling H3 of the pre-flight review).
+    state: watch::Sender<BTreeMap<ClientPlatform, PageState>>,
     /// The pages after `hello`, by client id.
     pages: Mutex<BTreeMap<String, Page>>,
     /// The events for the loop, at most [`CLIENT_EVENTS`] waiting: a socket waits for a place (review of Task 23).
@@ -120,6 +159,7 @@ pub const HELLO_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 struct Page {
     sender: mpsc::Sender<ServerFrame>,
     behind: Arc<tokio::sync::Notify>,
+    platform: ClientPlatform,
 }
 
 /// One place of the socket limit, given back when the socket ends.
@@ -145,15 +185,17 @@ impl Drop for Slot {
 }
 
 impl Clients {
-    /// The sockets of the session `session` on the listener of `lists`, with build 1 and no error, and the receiver of
-    /// their events.
+    /// The sockets of the session `session` with the secret `secret` on the listener of `lists`, with web build 1 and
+    /// no error (and no native engine until [`Clients::set_state`] gives one), and the receiver of their events.
     #[must_use]
-    pub fn new(session: String, lists: guard::Lists) -> (Arc<Clients>, mpsc::Receiver<ClientEvent>) {
+    pub fn new(session: String, lists: guard::Lists, secret: Arc<SessionSecret>) -> (Arc<Clients>, mpsc::Receiver<ClientEvent>) {
         let (events, receiver) = mpsc::channel(CLIENT_EVENTS);
+        let web = PageState { build: 1, error: None, route_errors: BTreeMap::new() };
         let clients = Clients {
             session,
             lists,
-            state: watch::Sender::new(PageState { build: 1, error: None, route_errors: BTreeMap::new() }),
+            secret,
+            state: watch::Sender::new(BTreeMap::from([(ClientPlatform::Web, web)])),
             pages: Mutex::default(),
             events,
             closing: watch::Sender::new(false),
@@ -172,14 +214,39 @@ impl Clients {
         &self.session
     }
 
-    /// The build and the error that a page that says `hello` gets.
-    pub fn set_state(&self, state: PageState) {
-        self.state.send_replace(state);
+    /// The build and the error that a client of `platform` that says `hello` gets.
+    pub fn set_state(&self, platform: ClientPlatform, state: PageState) {
+        self.state.send_modify(|states| {
+            states.insert(platform, state);
+        });
     }
 
-    /// The errors of the routes that pages could not open ([`PageState::route_errors`]); the rest of the state stays.
+    /// The errors of the routes that pages could not open ([`PageState::route_errors`]); the rest of the web state
+    /// stays.
     pub fn set_route_errors(&self, route_errors: BTreeMap<String, ErrorBody>) {
-        self.state.send_modify(|state| state.route_errors = route_errors);
+        self.state.send_modify(|states| {
+            if let Some(web) = states.get_mut(&ClientPlatform::Web) {
+                web.route_errors = route_errors;
+            }
+        });
+    }
+
+    /// The state that a `hello` of `platform` with the build `build` gets in `ready`; else why it gets none. The build
+    /// is compared with the build of the engine of `platform` only.
+    ///
+    /// # Errors
+    ///
+    /// [`HelloRefused::Reload`] for another build, [`HelloRefused::NoEngine`] for a platform with no engine.
+    pub fn hello_build(&self, platform: ClientPlatform, build: u64) -> Result<PageState, HelloRefused> {
+        let states = self.state.borrow();
+        let Some(state) = states.get(&platform) else { return Err(HelloRefused::NoEngine) };
+        if state.build == build { Ok(state.clone()) } else { Err(HelloRefused::Reload(state.build)) }
+    }
+
+    /// The ids of the clients of `platform` after `hello`, sorted.
+    #[must_use]
+    pub fn ids_of(&self, platform: ClientPlatform) -> Vec<String> {
+        self.lock_pages().iter().filter(|(_, page)| page.platform == platform).map(|(id, _)| id.clone()).collect()
     }
 
     /// The ids of the pages after `hello`, sorted.
@@ -301,12 +368,28 @@ impl Clients {
             () = self.hello_limit(mark) => None,
             () = self.closed() => None,
         };
-        // The native fields of `hello` (`platform`, `secret`, `fingerprint`) are checked in 5e Task 15.
-        let Some(Ok(ClientFrame::Hello { client, session, build, platform, .. })) = hello.map(|text| parse_client_frame(&text)) else {
+        let Some(Ok(ClientFrame::Hello { client, session, build, platform, secret, fingerprint })) =
+            hello.map(|text| parse_client_frame(&text))
+        else {
             close(socket).await;
             return;
         };
-        let state = self.state.borrow().clone();
+        // Spec 9 of 5e: a native `hello` gives the secret of the head line, checked before the session and the build
+        // (in the same time for each wrong value); else the socket closes with 4003 and no frame, and nothing is
+        // registered. A platform with no engine cannot come from a bundle of this session either.
+        let native = platform != ClientPlatform::Web;
+        if native && !secret.is_some_and(|secret| self.secret.matches(secret.expose())) {
+            close_with(socket, CLOSE_SECRET, "no session secret").await;
+            return;
+        }
+        let state = match self.hello_build(platform, build) {
+            Ok(state) => state,
+            Err(HelloRefused::Reload(current)) => PageState { build: current, error: None, route_errors: BTreeMap::new() },
+            Err(HelloRefused::NoEngine) => {
+                close_with(socket, CLOSE_SECRET, "no engine of the platform").await;
+                return;
+            }
+        };
         let refused = if !is_client_id(&client) {
             Some(None)
         } else if session != self.session {
@@ -336,8 +419,8 @@ impl Clients {
         let added = match self.lock_pages().entry(client.clone()) {
             std::collections::btree_map::Entry::Occupied(_) => false,
             std::collections::btree_map::Entry::Vacant(place) => {
-                place.insert(Page { sender, behind: behind.clone() });
-                permit.send(ClientEvent::Joined { client: client.clone() });
+                place.insert(Page { sender, behind: behind.clone(), platform });
+                permit.send(ClientEvent::Joined { client: client.clone(), platform, fingerprint });
                 true
             }
         };
@@ -358,11 +441,11 @@ impl Clients {
             let mut pages = self.lock_pages();
             pages.remove(&client);
             if let Ok(permit) = permit {
-                permit.send(ClientEvent::Gone { client });
+                permit.send(ClientEvent::Gone { client, platform });
             }
         }
         match code {
-            Some(code) => close_with(socket, code).await,
+            Some(code) => close_with(socket, code, "the page fell behind").await,
             None => close(socket).await,
         }
     }
@@ -386,22 +469,29 @@ impl Clients {
                 text = next_text(socket) => {
                     let Some(text) = text else { break None };
                     let event = match parse_client_frame(&text) {
-                        Ok(ClientFrame::Delivered { file }) => ClientEvent::Delivered { file },
-                        Ok(ClientFrame::Applied { build, result }) => ClientEvent::Applied { client: client.to_string(), build, result },
+                        Ok(ClientFrame::Delivered { file }) => ClientEvent::Delivered { file, platform },
+                        Ok(ClientFrame::Applied { build, result }) => {
+                            ClientEvent::Applied { client: client.to_string(), platform, build, result }
+                        }
                         Ok(ClientFrame::Log { level, message }) => {
-                            let (dropped, line) = logs.admit(std::time::Instant::now());
-                            if let Some(count) = dropped {
-                                write_line(&dropped_line(platform, client, count));
+                            if !admit(&mut logs, platform, client) {
+                                continue;
                             }
-                            if line {
-                                write_line(&terminal_line(platform, client, level, &message));
-                            }
-                            continue;
+                            write_line(&terminal_line(platform, client, level, &message));
+                            ClientEvent::Log { client: client.to_string(), platform, level, message }
                         }
                         // Review 13, item 2: a `log` frame is text of the app (a lone surrogate, a cut message); one that
-                        // does not parse is dropped, and the socket stays open.
-                        Err(error) if is_log_frame(&text) => {
-                            tracing::warn!(client = %printable(client), %error, "a log frame of a client does not parse: it is dropped");
+                        // does not parse is dropped, and the socket stays open. Review 14, item 1: its line is a fixed
+                        // text (no text of the frame or of the parser), and the rate limit counts it.
+                        Err(_) if is_log_frame(&text) => {
+                            if admit(&mut logs, platform, client) {
+                                tracing::warn!(
+                                    platform = platform.as_str(),
+                                    client = %printable(client),
+                                    kind = "log",
+                                    "a frame of a client does not parse: it is dropped"
+                                );
+                            }
                             continue;
                         }
                         // A second `hello`, or a frame that is refused.
@@ -427,6 +517,16 @@ impl Clients {
         }
         code
     }
+}
+
+/// Whether the rate limit lets the line of one more `log` frame out; writes the line of the lines that it dropped
+/// before, when a window with drops ended.
+fn admit(logs: &mut LogLimit, platform: ClientPlatform, client: &str) -> bool {
+    let (dropped, line) = logs.admit(std::time::Instant::now());
+    if let Some(count) = dropped {
+        write_line(&dropped_line(platform, client, count));
+    }
+    line
 }
 
 /// One line on stderr for a `log` frame (spec 9). The line is escaped already ([`terminal_line`]).
@@ -461,15 +561,35 @@ async fn close(mut socket: WebSocket) {
     let _ = socket.send(Message::Close(None)).await;
 }
 
-/// Closes the socket with `code`.
-async fn close_with(mut socket: WebSocket, code: u16) {
-    let frame = axum::extract::ws::CloseFrame { code, reason: "the page fell behind".into() };
+/// Closes the socket with `code` and the reason `reason`.
+async fn close_with(mut socket: WebSocket, code: u16, reason: &'static str) {
+    let frame = axum::extract::ws::CloseFrame { code, reason: reason.into() };
     let _ = socket.send(Message::Close(Some(frame))).await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn state(build: u64) -> PageState {
+        PageState { build, error: None, route_errors: BTreeMap::new() }
+    }
+
+    /// Ruling H3 of the pre-flight review: a `hello` is checked against the build of the engine of its own platform.
+    #[test]
+    fn a_native_hello_with_the_build_of_its_engine_gets_ready_when_the_web_build_differs() {
+        let secret = Arc::new(SessionSecret::new().unwrap());
+        let (clients, _events) = Clients::new("s".into(), guard::Lists::loopback(1, false), secret);
+        clients.set_state(ClientPlatform::Web, state(5));
+        clients.set_state(ClientPlatform::Ios, state(3));
+        let answer = |platform, build| clients.hello_build(platform, build).map(|state| state.build);
+        assert_eq!(answer(ClientPlatform::Ios, 3), Ok(3));
+        assert_eq!(answer(ClientPlatform::Web, 5), Ok(5));
+        assert_eq!(answer(ClientPlatform::Ios, 5), Err(HelloRefused::Reload(3)));
+        assert_eq!(answer(ClientPlatform::Web, 3), Err(HelloRefused::Reload(5)));
+        // No engine of the platform: no bundle of this session can name it.
+        assert_eq!(answer(ClientPlatform::Android, 3), Err(HelloRefused::NoEngine));
+    }
 
     #[test]
     fn a_client_id_is_a_uuid_in_lower_case() {

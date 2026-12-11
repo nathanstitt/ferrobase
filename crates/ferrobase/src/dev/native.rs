@@ -133,8 +133,14 @@ impl BundleErrorBody {
 /// rule ([`without_paths`]).
 fn item(diagnostic: &Diagnostic, app: &Path) -> BundleErrorItem {
     let filename = diagnostic.file.as_deref().and_then(|file| {
-        let path = Path::new(file);
-        let relative = if path.is_absolute() { path.strip_prefix(app).ok()? } else { path };
+        let root = app.display().to_string();
+        // A Windows form (a drive letter, a UNC path) is absolute too, on each host.
+        let file = if path_start(file) || Path::new(file).is_absolute() {
+            ['/', '\\'].iter().find_map(|separator| file.strip_prefix(&format!("{root}{separator}")))?
+        } else {
+            file
+        };
+        let relative = Path::new(file);
         let inside = relative.components().all(|part| matches!(part, std::path::Component::Normal(_)));
         (inside && relative.components().next().is_some()).then(|| relative.to_string_lossy().into_owned())
     });
@@ -147,29 +153,54 @@ fn item(diagnostic: &Diagnostic, app: &Path) -> BundleErrorItem {
     }
 }
 
-/// `text` with each path in `app` relative to the app, and each other absolute path as `<path>`. An absolute path is a
-/// word that starts with `/` after the start of the text, a space, or one of ``( [ { " ' ` = :``, and ends before a
-/// space or one of ``) ] } " ' ` , ;``.
+/// The characters that end a path in the text of an error.
+const PATH_END: &str = ")]}\"'`,;<>|";
+
+/// Whether `rest` starts with an absolute path: `/` and one more character of a path, `\\` (a UNC path), a drive
+/// letter with `:\` or `:/`, or `~/` (the home directory).
+fn path_start(rest: &str) -> bool {
+    let is_part = |byte: &u8| !byte.is_ascii_whitespace() && !PATH_END.as_bytes().contains(byte);
+    match rest.as_bytes() {
+        [b'/' | b'~', b'/', ..] => true,
+        [b'/', next, ..] => is_part(next),
+        [b'\\', b'\\', next, ..] => is_part(next),
+        [drive, b':', b'/' | b'\\', ..] => drive.is_ascii_alphabetic(),
+        _ => false,
+    }
+}
+
+/// `text` with each path in `app` relative to the app, and each other absolute path as `<path>` (Review 14, item 3).
+/// An absolute path is one of [`path_start`] where no letter, digit or one of `._-~/\` is before it (so `a/b` and `1/2`
+/// stay), up to a space or one of [`PATH_END`]. Then each place of the home directory that is left (a path in a word)
+/// becomes `<path>` too.
 fn without_paths(text: &str, app: &Path) -> String {
-    let inside = format!("{}/", app.display());
-    let text = text.replace(&inside, "");
+    let root = app.display().to_string();
+    let mut text = text.to_string();
+    for separator in ['/', '\\'] {
+        text = text.replace(&format!("{root}{separator}"), "");
+    }
     let mut out = String::with_capacity(text.len());
     let mut rest = text.as_str();
     let mut before: Option<char> = None;
     while let Some(c) = rest.chars().next() {
-        let starts_word = before.is_none_or(|b| b.is_whitespace() || "([{\"'`=:".contains(b));
-        if c == '/' && starts_word {
-            let end = rest.find(|c: char| c.is_whitespace() || ")]}\"'`,;".contains(c)).unwrap_or(rest.len());
-            if end > 1 {
-                out.push_str("<path>");
-                before = rest[..end].chars().last();
-                rest = &rest[end..];
-                continue;
-            }
+        let starts_word = before.is_none_or(|b| !(b.is_alphanumeric() || "._-~/\\".contains(b)));
+        if starts_word && path_start(rest) {
+            let end = rest.find(|c: char| c.is_whitespace() || PATH_END.contains(c)).unwrap_or(rest.len());
+            out.push_str("<path>");
+            before = rest[..end].chars().last();
+            rest = &rest[end..];
+            continue;
         }
         out.push(c);
         before = Some(c);
         rest = &rest[c.len_utf8()..];
+    }
+    for home in ["HOME", "USERPROFILE"].iter().filter_map(std::env::var_os) {
+        let home = home.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
+        // A home of one part (`/`, `C:`) would match each path.
+        if home.len() > 3 {
+            out = out.replace(&home, "<path>");
+        }
     }
     out
 }
@@ -368,6 +399,50 @@ mod tests {
         assert_eq!(body.errors[1].description, "from '<path>', and (<path>) and a/b and 1/2");
         assert_eq!(body.errors[2].filename, None);
         assert_eq!(body.errors[2].description, "<path> and <path>");
+    }
+
+    /// Carried item 6 of Task 14: a Windows path (a drive letter with `\` or `/`, a UNC path) is a path of the machine
+    /// too; a path in a Windows app directory becomes relative to it.
+    #[test]
+    fn a_windows_path_in_an_error_is_removed() {
+        let app = Path::new(r"C:\Users\someone\app");
+        let errors = [Diagnostic::new(
+            "x",
+            r"C:\Users\someone\app\lib\a.ts: cannot read C:\Users\someone\.ssh\id and (d:/secret/x.txt) and '\\server\share\f' and C:relative",
+        )];
+        let body = BundleErrorBody::build_failed(&errors, app);
+        assert_eq!(body.errors[0].description, r"lib\a.ts: cannot read <path> and (<path>) and '<path>' and C:relative");
+        for path in ["Users", "secret", "server"] {
+            assert!(!body.message.contains(path), "{path} in {}", body.message);
+        }
+    }
+
+    /// Review 14, item 3: the reviewer's texts. A path after `,`, `>`, `:` and in a URL is removed, a Windows file name
+    /// outside the app is left out, and a relative path stays.
+    #[test]
+    fn a_path_anywhere_in_the_text_is_removed() {
+        let app = Path::new(APP);
+        let rows = [
+            ("Could not resolve 'x' in /Users/someone/app/app/index.tsx", "Could not resolve 'x' in app/index.tsx"),
+            ("a,/Users/other/secret.ts b", "a,<path> b"),
+            ("at <anonymous>/Users/other/s.ts and file:///Users/other/t.ts and ~/x", "at <anonymous><path> and file:<path> and <path>"),
+            ("x=/Users/other/a:2 and a/b and 1/2 and / and C:\\Users\\other\\s.ts", "x=<path> and a/b and 1/2 and / and <path>"),
+        ];
+        for (text, expected) in rows {
+            let body = BundleErrorBody::build_failed(&[Diagnostic::new("x", text)], app);
+            assert_eq!(body.errors[0].description, expected, "{text}");
+        }
+        let files = [
+            ("C:\\Users\\other\\s.ts", None),
+            ("\\\\server\\share\\s.ts", None),
+            ("/Users/someone/application/x.ts", None),
+            ("/Users/someone/app/lib/a.ts", Some("lib/a.ts")),
+            ("./lib/../../out.ts", None),
+        ];
+        for (file, expected) in files {
+            let body = BundleErrorBody::build_failed(&[Diagnostic::new("x", "m").in_file(file)], app);
+            assert_eq!(body.errors[0].filename.as_deref(), expected, "{file}");
+        }
     }
 
     #[test]

@@ -50,6 +50,8 @@ rquickjs.workspace = true
 # The tests of the dev socket connect as a page does.
 tokio-tungstenite.workspace = true
 futures-util.workspace = true
+# A request to the router of the dev session with no listener (a request with no peer, a body read part by part).
+tower.workspace = true
 rolldown.workspace = true
 # Plain HTTP to the test server only. Its default features (TLS, gzip) would turn on other features of flate2,
 # which the build of Rolldown's resolver depends on: then a test build and a release build of `ferrobase` share no

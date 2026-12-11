@@ -6,6 +6,11 @@
 //! `public/` again, runs the styles step, and then sends one frame to each page by the table of spec 10, and one event.
 //! The router of the session reads the site, the current backend and the sockets; it sends each lazy request to the
 //! loop, which owns the engine.
+mod native;
+
+pub(crate) use native::NativeGates;
+use native::{NativeEngine, NativeRoutes};
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
@@ -24,26 +29,29 @@ use axum::{
     routing::{any, get},
 };
 use ferrobase_build::{
-    Diagnostic, ReactCompilerReport,
+    Diagnostic, Platform, ReactCompilerReport,
     dev::{
         ClientUpdate, DevOptions, DevOutput, DevStyles, DevStylesheet, DevWeb, ExternalIds, LazyError, PageChange, StyleStep, Task,
         payload_url,
     },
     process_environment,
 };
+use ferrobase_sync::limits::AllowedOrigin;
 use ferrobase_sync::server::{Hub, upgrade_on};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use super::change::{ChangeKind, ChangeSource, FileChange, Waiting, merge};
 use super::classify::{Classes, Layout, app_path, classify};
 use super::clients::{ClientEvent, Clients, DEV_SHELL, PageState, is_client_id};
-use super::events::{BackendState, BuildState, CompilerCounts, Event};
+use super::events::{BackendState, BuildState, CompilerCounts, Event, NativeState};
 use super::frames::{ClientPlatform, CssUpdate, ErrorBody, ErrorKind, JsUpdate, ServerFrame, page_errors};
 use super::guard::{self, Lists};
 use super::rules::{Action, Decision, Facts, PageUpdate, decide};
 use super::secret::SessionSecret;
 use super::site::DevSite;
 use crate::backend::{Backend, BackendInputs, STOP_LIMIT, StartFailure, Stop, StopError, schema_pending, start_backend_with};
+#[cfg(feature = "test-support")]
+use crate::test_hooks::NativeHooks;
 use crate::{
     Settings,
     build_command::{printable, printable_lines},
@@ -69,6 +77,8 @@ pub struct SessionOptions {
     /// The threads of the backend that a stop cancelled. A caller that cancels [`DevSession::start`] waits for them with
     /// [`BackendThreads::end`]; [`DevSession::run_until`] waits for them itself.
     pub threads: BackendThreads,
+    /// The platforms that get a native engine (`--native`, spec 6 of 5e), sorted, with no duplicate.
+    pub native: Vec<Platform>,
 }
 
 /// The threads of the backend of one session (rulings after Task 29): a start or a stop of a backend whose future a stop
@@ -615,6 +625,8 @@ struct Shared {
     /// The hub of the backend that runs; `None` while no backend runs (`/ws` is 503).
     hub: Arc<tokio::sync::RwLock<Option<Arc<Hub>>>>,
     lazy: mpsc::Sender<LazyRequest>,
+    /// The native engines and the stock React Native paths (5e).
+    native: NativeRoutes,
 }
 
 /// The database of the backend that runs, as a weak reference: it keeps no stopped database alive. A clone shares it.
@@ -710,12 +722,17 @@ pub struct DevSession {
     /// The pages whose route did not open, with the error of the route: they reload after the next good build. The entry
     /// stays when the socket of the page closes, so a page that connects again shows the error again (D34, review 26).
     lazy_failed: BTreeMap<String, ErrorBody>,
+    /// The native engine of each `--native` platform (5e).
+    natives: BTreeMap<ClientPlatform, NativeEngine>,
     /// Each turn of the loop, in order (a test hook).
     #[cfg(feature = "test-support")]
     turns: Arc<std::sync::Mutex<Vec<Turn>>>,
     /// The test hooks of the backend procedure.
     #[cfg(feature = "test-support")]
     hooks: BackendHooks,
+    /// The test hooks of the native engines.
+    #[cfg(feature = "test-support")]
+    native_hooks: NativeHooks,
 }
 
 impl Drop for DevSession {
@@ -849,8 +866,9 @@ impl DevSession {
     /// The app directory or the data directory cannot be used, the data directory is locked, the backend does not
     /// load or start, or no session id can be made.
     pub async fn start(options: SessionOptions, source: Box<dyn ChangeSource>) -> anyhow::Result<DevSession> {
-        let SessionOptions { app, data, dev_users, fast_refresh, settings, port, threads } = options;
+        let SessionOptions { app, data, dev_users, fast_refresh, mut settings, port, threads, native } = options;
         let app = app.canonicalize().with_context(|| format!("the app directory {}", app.display()))?;
+        let platforms = native::platforms(&native)?;
         let lock = Arc::new(lock_data_dir(&data)?);
         tracing::info!(data = %data.display(), "data directory locked");
         let inputs = Arc::new(BackendInputs::load(&app).await?);
@@ -860,21 +878,41 @@ impl DevSession {
         let secret = SessionSecret::new().context("cannot make the session secret")?;
         let mut layout = layout_of(&app)?;
         layout.server_read.clone_from(&inputs.read);
+        let lists = Lists::loopback(port, platforms.iter().any(|(platform, _)| *platform == ClientPlatform::Android));
+        // The sync socket accepts the origins of the listener only (spec 13 of 5e): no loopback name with another port.
+        settings.sync.allowed_origins = lists.sync_origins().iter().filter_map(|origin| AllowedOrigin::parse(origin).ok()).collect();
+        settings.sync.local_origins = false;
         // A caller that drops this future during the start waits for the start's thread with `threads` (ruling 1 after
         // Task 29): the thread keeps the lock.
         let backend = spawn_start(inputs.clone(), &data, &dev_users, &settings, &threads, &lock).await.map_err(StartFailure::into_error)?;
         let stop_limit = Limit::default();
-        // Task 15 sets `android` from the native engines of the session; until then the session has none.
-        let lists = Lists::loopback(port, false);
-        let (clients, client_events) = Clients::new(session.clone(), lists.clone());
+        let secret = Arc::new(secret);
+        let (clients, client_events) = Clients::new(session.clone(), lists.clone(), secret.clone());
         let (lazy, lazy_requests) = mpsc::channel(LAZY_QUEUE);
+        let events = broadcast::channel(EVENTS).0;
+        #[cfg(feature = "test-support")]
+        let native_hooks = NativeHooks::default();
+        let gates = native::gates(&platforms);
+        #[cfg(feature = "test-support")]
+        native_hooks.set_gates(gates.clone());
+        let native = NativeRoutes {
+            gates,
+            session: session.clone(),
+            secret: secret.clone(),
+            app: Arc::new(app.clone()),
+            events: events.clone(),
+            warned: Arc::default(),
+            #[cfg(feature = "test-support")]
+            hooks: native_hooks.clone(),
+        };
         let shared = Shared {
             lists: Arc::new(lists),
-            secret: Arc::new(secret),
+            secret,
             clients,
             site: Arc::new(RwLock::new(DevSite::new(&session))),
             hub: Arc::new(tokio::sync::RwLock::new(Some(backend.hub.clone()))),
             lazy,
+            native,
         };
         let mut dev = DevSession {
             app,
@@ -887,7 +925,7 @@ impl DevSession {
             threads,
             stop_limit,
             running_database: RunningDatabase::default(),
-            events: broadcast::channel(EVENTS).0,
+            events,
             shared,
             client_events,
             lazy_requests,
@@ -916,8 +954,11 @@ impl DevSession {
             pages: BTreeMap::new(),
             stale: BTreeSet::new(),
             lazy_failed: BTreeMap::new(),
+            natives: BTreeMap::new(),
             #[cfg(feature = "test-support")]
             turns: Arc::default(),
+            #[cfg(feature = "test-support")]
+            native_hooks,
         };
         dev.hooks_after_batch();
         #[cfg(feature = "test-support")]
@@ -930,6 +971,7 @@ impl DevSession {
                 dev.fail(Vec::new(), errors);
             }
         }
+        dev.start_native(&platforms).await?;
         Ok(dev)
     }
 
@@ -957,6 +999,13 @@ impl DevSession {
     #[must_use]
     pub fn backend_hooks(&self) -> BackendHooks {
         self.hooks.clone()
+    }
+
+    /// The test hooks of the native engines.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn native_hooks(&self) -> NativeHooks {
+        self.native_hooks.clone()
     }
 
     /// The database of the backend that runs, for a last close when the process exits at once (a second signal).
@@ -1028,10 +1077,18 @@ impl DevSession {
             .fallback({
                 let site = shared.site.clone();
                 let secret = shared.secret.clone();
+                let native = shared.native.clone();
                 move |method: Method, uri: Uri, headers: HeaderMap| {
                     let site = site.clone();
                     let secret = secret.clone();
-                    async move { read_site(&site).respond(&method, &uri, &headers, &secret) }
+                    let native = native.clone();
+                    async move {
+                        // The stock React Native paths first (spec 7 of 5e), then the site.
+                        if let Some(answer) = native.answer(&method, &uri, &headers).await {
+                            return answer;
+                        }
+                        read_site(&site).respond(&method, &uri, &headers, &secret)
+                    }
                 }
             })
             .layer(middleware::from_fn(move |request: Request, next: Next| {
@@ -1064,7 +1121,7 @@ impl DevSession {
             session: self.shared.clients.session().to_string(),
             build: self.build,
             state: self.first,
-            native: Vec::new(),
+            native: self.native_ready(),
             addresses: Vec::new(),
             lan_url: None,
             tls_url: None,
@@ -1101,6 +1158,7 @@ impl DevSession {
             // The `failed` event of the first build, after `ready`.
             self.emit(Event::failed(ClientPlatform::Web, Vec::new(), errors));
         }
+        self.native_first_failures();
         // A batch that waits goes next after each turn that was no batch (review of Task 23): the events of the sockets
         // and the lazy requests go first otherwise, but they cannot hold off the batches.
         let mut batch_first = false;
@@ -1143,6 +1201,7 @@ impl DevSession {
         {
             tracing::warn!(error = %printable(&error.to_string()), "the web engine did not close cleanly");
         }
+        self.close_native().await;
         // No upgrade reaches the old hub after this; the lock is not held while the backend stops.
         *self.shared.hub.write().await = None;
         let stopped = match self.backend.take() {
@@ -1311,7 +1370,9 @@ impl DevSession {
             .as_ref()
             .map(|errors| ErrorBody { kind: ErrorKind::Build, errors: page_errors(&self.app, errors) })
             .or_else(|| self.backend_error.clone());
-        self.shared.clients.set_state(PageState { build: site.build(), error, route_errors: self.lazy_failed.clone() });
+        self.shared
+            .clients
+            .set_state(ClientPlatform::Web, PageState { build: site.build(), error, route_errors: self.lazy_failed.clone() });
     }
 
     /// A failed batch (rule 1 of spec 10): the site keeps its files, each page gets the error, and the `failed` event.
@@ -1320,7 +1381,7 @@ impl DevSession {
         self.error = Some(errors.clone());
         self.publish();
         let body = ErrorBody { kind: ErrorKind::Build, errors: page_errors(&self.app, &errors) };
-        for client in self.shared.clients.ids() {
+        for client in self.shared.clients.ids_of(ClientPlatform::Web) {
             self.shared.clients.send(&client, ServerFrame::Error(body.clone()));
         }
         self.emit(Event::failed(ClientPlatform::Web, changed, errors));
@@ -1331,6 +1392,7 @@ impl DevSession {
         let mut known = self.web.as_ref().map(DevWeb::module_files).unwrap_or_default();
         known.extend(self.layout.server_read.iter().cloned());
         known.extend(self.layout.style_read.iter().cloned());
+        known.extend(self.native_modules().cloned());
         known
     }
 
@@ -1357,14 +1419,17 @@ impl DevSession {
         // version is rule 3 of spec 10.
         let restart = if classes.server { self.backend_procedure().await } else { None };
         let web = self.work(&classified, classes).await;
+        // The tasks of the native engines (5e) after the web task, each with the lock of its engine held.
+        let native = self.native_work(&classified, classes).await;
         let schema_changed = match restart {
             Some(new) => self.restart(new).await,
             None => false,
         };
         match web {
-            Ok((task, css_changed)) => self.good(changed, classes, task.as_ref(), css_changed, schema_changed, started).await,
-            Err(errors) => self.fail(changed, errors),
+            Ok((task, css_changed)) => self.good(changed.clone(), classes, task.as_ref(), css_changed, schema_changed, started).await,
+            Err(errors) => self.fail(changed.clone(), errors),
         }
+        self.native_results(&changed, classes, native, schema_changed, started).await;
         // The event of the web task first, then that of the backend procedure (the order of the steps of spec 15).
         if let Some(event) = self.backend_event.take() {
             self.emit(event);
@@ -1727,7 +1792,7 @@ impl DevSession {
             css_changed,
         };
         let page_change = task.map_or(PageChange::None, |task| task.page_change.clone());
-        let ids = self.shared.clients.ids();
+        let ids = self.shared.clients.ids_of(ClientPlatform::Web);
         let decisions: Vec<(String, Decision, Option<&ClientUpdate>)> = ids
             .into_iter()
             .map(|client| {
@@ -1862,7 +1927,16 @@ impl DevSession {
     /// Step 10: an event of a dev socket.
     async fn client_event(&mut self, event: ClientEvent) {
         match event {
-            ClientEvent::Joined { client } => {
+            // A native client is registered with its engine by its bundle request (`DevNative::bundle_for`).
+            ClientEvent::Joined { client, platform, fingerprint } if platform != ClientPlatform::Web => {
+                self.native_client(client, platform, NativeState::Connected, fingerprint);
+            }
+            ClientEvent::Gone { client, platform } if platform != ClientPlatform::Web => {
+                self.native_client(client, platform, NativeState::Gone, None);
+            }
+            ClientEvent::Delivered { file, platform } if platform != ClientPlatform::Web => self.native_delivered(platform, &file).await,
+            ClientEvent::Log { client, platform, level, message } => self.emit(Event::Log { client, platform, level, message }),
+            ClientEvent::Joined { client, .. } => {
                 if self.stale.remove(&client) {
                     self.shared.clients.send(&client, ServerFrame::Reload { build: self.build, reason: AWAY_DURING_A_BUILD.to_string() });
                     return;
@@ -1876,21 +1950,20 @@ impl DevSession {
                 }
                 self.pages.insert(client, true);
             }
-            ClientEvent::Gone { client } => {
+            ClientEvent::Gone { client, .. } => {
                 if let Some(connected) = self.pages.get_mut(&client) {
                     *connected = false;
                 }
                 // The error of a route that did not open stays with the page until the next good build (D34, review
                 // 26): the page can connect again with its id, and `ready` then carries the error.
             }
-            ClientEvent::Delivered { file } => {
+            ClientEvent::Delivered { file, .. } => {
                 if let Some(web) = &self.web {
                     web.delivered(&file).await;
                 }
             }
-            // Each client is a web page until 5e Task 15 registers native clients.
-            ClientEvent::Applied { client, build, result } => {
-                self.emit(Event::Applied { client, platform: ClientPlatform::Web, build, result });
+            ClientEvent::Applied { client, platform, build, result } => {
+                self.emit(Event::Applied { client, platform, build, result });
             }
         }
     }

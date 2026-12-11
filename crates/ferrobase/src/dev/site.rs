@@ -173,7 +173,7 @@ impl DevSite {
     pub fn read_public(&mut self, app: &Path) -> Result<(), BuildError> {
         let mut public = HashMap::new();
         for (path, source) in public_files(app)? {
-            let bytes = std::fs::read(&source)
+            let bytes = super::read_for_request(&source)
                 .map_err(|e| BuildError::Public { path: path.clone(), reason: format!("cannot read the file: {e}") })?;
             let content_type = content_type(&path);
             public.insert(path, (Bytes::from(bytes), content_type));
@@ -185,10 +185,15 @@ impl DevSite {
     /// A new engine of `platform` (`DevOptions::engine`, or the number that the session gives a native engine): only
     /// the payloads of the old engine of that platform go, and only the URLs of `engine` ([`payload_url`]) are served
     /// for it. The payloads of each other platform stay (spec 9 of 5e). A page of the old engine that asks for a patch
-    /// gets 404 and reloads. The session gives each engine its own number.
+    /// gets 404 and reloads. The session gives each engine its own number from one counter; a number that another
+    /// platform holds is refused (Review 14, item 2), so a payload URL names the payload of one engine only.
     pub fn set_engine(&mut self, platform: ClientPlatform, engine: u64) {
         // The engine that runs is no new engine: its payloads stay (review of Task 22 of 5d).
         if self.engines.get(&platform).is_some_and(|slot| slot.number == engine) {
+            return;
+        }
+        if self.engines.iter().any(|(other, slot)| *other != platform && slot.number == engine) {
+            tracing::error!(engine, platform = platform.as_str(), "an engine number of another platform is refused");
             return;
         }
         let build = self.engines.get(&platform).map_or(0, |slot| slot.build);
@@ -292,24 +297,22 @@ impl DevSite {
     /// one, before the name is read (a wrong secret cannot learn which files exist); `Err(NOT_FOUND)` for any other
     /// path that names no kept file.
     fn payload(&self, path: &str, headers: &HeaderMap, secret: &SessionSecret) -> Result<File, StatusCode> {
-        let found: Vec<(ClientPlatform, &EngineSlot, &str)> = self
-            .engines
-            .iter()
-            .filter_map(|(platform, slot)| Some((*platform, slot, path.strip_prefix(&payload_url(slot.number, ""))?)))
-            .collect();
-        let Some((_, _, name)) = found.first() else { return Err(StatusCode::NOT_FOUND) };
-        // Two platforms with one engine number would be a fault of the session: a payload of either then needs the
-        // secret.
-        if found.iter().any(|(platform, ..)| platform.native().is_some()) && !has_secret(headers, secret) {
+        // `set_engine` gives each number to one platform only: one slot owns the path.
+        let Some((platform, slot, name)) =
+            self.engines.iter().find_map(|(platform, slot)| Some((*platform, slot, path.strip_prefix(&payload_url(slot.number, ""))?)))
+        else {
+            return Err(StatusCode::NOT_FOUND);
+        };
+        if platform.native().is_some() && !has_secret(headers, secret) {
             return Err(StatusCode::FORBIDDEN);
         }
         if name.is_empty() || name.ends_with('/') {
             return Err(StatusCode::NOT_FOUND);
         }
         let name = lookup_key(&format!("/{name}")).filter(|name| !name.contains('/')).ok_or(StatusCode::NOT_FOUND)?;
-        found
+        slot.patches
             .iter()
-            .flat_map(|(_, slot, _)| slot.patches.iter().chain(slot.lazy.values()))
+            .chain(slot.lazy.values())
             .find_map(|payload| {
                 if payload.file == name {
                     return Some((payload.code.clone(), content_type(&name)));
@@ -505,6 +508,21 @@ mod tests {
         assert_eq!(ok_text(&site, &at(1, "hmr_patch_1.js")).await, "web patch");
         assert_eq!(text(get_native(&site, &at(2, "hmr_patch_1.js"))).await, "ios patch");
         assert_eq!(text(get_native(&site, &at(3, "hmr_patch_1.js"))).await, "android patch");
+    }
+
+    /// Review 14, item 2: an engine number that another platform holds is refused, so a payload URL reaches only the slot
+    /// that owns its number (the session gives the numbers from one counter, so they never collide).
+    #[tokio::test]
+    async fn an_engine_number_of_another_platform_is_refused() {
+        let mut site = three_engines();
+        site.set_engine(ClientPlatform::Android, 1);
+        site.add_patch(ClientPlatform::Android, "hmr_patch_9.js", "android 9", None);
+        // Android keeps its own number and payloads; payload 1 is the web engine's, which needs no secret.
+        assert_eq!(text(get_native(&site, &at(3, "hmr_patch_1.js"))).await, "android patch");
+        assert_eq!(text(get_native(&site, &at(3, "hmr_patch_9.js"))).await, "android 9");
+        assert_eq!(ok_text(&site, &at(1, "hmr_patch_1.js")).await, "web patch");
+        assert_eq!(status(&site, &at(1, "hmr_patch_9.js")), StatusCode::NOT_FOUND);
+        assert_eq!(site.build_of(ClientPlatform::Android), Some(0));
     }
 
     /// Spec 9: a new engine of a platform (a Config change) replaces only the payloads of that platform.

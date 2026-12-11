@@ -356,6 +356,8 @@ pub struct Hub {
     connections: Connections,
     pub(crate) limits: Limits,
     allowed_origins: Vec<AllowedOrigin>,
+    /// `HubConfig::local_origins`.
+    local_origins: bool,
     write_key_retention: std::time::Duration,
     next_id: AtomicU64,
     pub(crate) database: OnceLock<Arc<Database>>,
@@ -554,7 +556,7 @@ impl Hub {
     /// When `commit_buffer` is 0, at the first `hello`. When `feed_queries`, `sub_queries` or
     /// `aggregate_queries` is 0, no query of that kind ever runs: give at least 1.
     pub fn with_config(config: HubConfig) -> Arc<Hub> {
-        let HubConfig { limits, allowed_origins, write_key_retention } = config;
+        let HubConfig { limits, allowed_origins, local_origins, write_key_retention } = config;
         Arc::new(Hub {
             connections: Connections::default(),
             feed_permits: Arc::new(Semaphore::new(limits.feed_queries)),
@@ -563,6 +565,7 @@ impl Hub {
             close_places: Arc::new(Semaphore::new(limits.max_closing_sockets)),
             limits,
             allowed_origins,
+            local_origins,
             write_key_retention,
             next_id: AtomicU64::new(1),
             database: OnceLock::new(),
@@ -908,7 +911,9 @@ pub async fn upgrade_on(hub: Arc<Hub>, mut request: Request) -> Response {
         return StatusCode::BAD_REQUEST.into_response();
     };
     if let Some(origin) = headers.get(header::ORIGIN)
-        && !origin.to_str().is_ok_and(|origin| origin_allowed(origin) || hub.allowed_origins.iter().any(|allowed| allowed.matches(origin)))
+        && !origin.to_str().is_ok_and(|origin| {
+            (hub.local_origins && origin_allowed(origin)) || hub.allowed_origins.iter().any(|allowed| allowed.matches(origin))
+        })
     {
         tracing::debug!(code = "origin_refused", "an upgrade is refused");
         return StatusCode::FORBIDDEN.into_response();

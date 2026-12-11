@@ -10,9 +10,12 @@ use axum::{
     routing::get,
 };
 use ferrobase::dev::clients::{CLOSE_BEHIND, ClientEvent, Clients, PAGE_QUEUE, PageState};
-use ferrobase::dev::frames::{ErrorBody, ErrorKind, MAX_CLIENT_FRAME, MAX_DEV_SOCKETS, MAX_LOG_MESSAGE, PageError, ServerFrame};
+use ferrobase::dev::frames::{
+    ClientPlatform, ErrorBody, ErrorKind, MAX_CLIENT_FRAME, MAX_DEV_SOCKETS, MAX_LOG_MESSAGE, PageError, ServerFrame,
+};
 use ferrobase::dev::guard::Lists;
 use ferrobase::dev::rules::Action;
+use ferrobase::dev::secret::SessionSecret;
 use ferrobase_build::Diagnostic;
 use ferrobase_sync::test_support::HANG_GUARD;
 use futures_util::{SinkExt, StreamExt};
@@ -38,7 +41,8 @@ impl Server {
     async fn start() -> Server {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let (clients, events) = Clients::new(SESSION.to_string(), Lists::loopback(port, false));
+        let secret = Arc::new(SessionSecret::new().unwrap());
+        let (clients, events) = Clients::new(SESSION.to_string(), Lists::loopback(port, false), secret);
         let handler = clients.clone();
         let router = Router::new().route(
             "/__ferrobase/dev/ws",
@@ -78,7 +82,7 @@ impl Server {
         socket.hello(client, SESSION, 1).await;
         assert_eq!(socket.next().await, json!({"t": "ready", "build": 1}));
         match self.event().await {
-            ClientEvent::Joined { client: joined } => assert_eq!(joined, client),
+            ClientEvent::Joined { client: joined, .. } => assert_eq!(joined, client),
             other => panic!("not Joined: {other:?}"),
         }
         socket
@@ -147,7 +151,7 @@ async fn a_hello_of_the_current_build_is_registered_and_gets_ready() {
     // A closed socket is a page that is gone: the loop removes it from the engine (`remove_client`).
     drop(socket);
     match server.event().await {
-        ClientEvent::Gone { client } => assert_eq!(client, PAGE_A),
+        ClientEvent::Gone { client, .. } => assert_eq!(client, PAGE_A),
         other => panic!("not Gone: {other:?}"),
     }
     assert!(server.clients.ids().is_empty());
@@ -156,7 +160,7 @@ async fn a_hello_of_the_current_build_is_registered_and_gets_ready() {
 #[tokio::test]
 async fn a_ready_frame_has_the_current_error() {
     let server = Server::start().await;
-    server.clients.set_state(PageState { build: 1, error: Some(build_error()), route_errors: Default::default() });
+    server.clients.set_state(ClientPlatform::Web, PageState { build: 1, error: Some(build_error()), route_errors: Default::default() });
     let mut socket = server.socket().await;
     socket.hello(PAGE_A, SESSION, 1).await;
     let ready = socket.next().await;
@@ -168,7 +172,7 @@ async fn a_ready_frame_has_the_current_error() {
 #[tokio::test]
 async fn a_hello_with_an_old_build_gets_reload() {
     let mut server = Server::start().await;
-    server.clients.set_state(PageState { build: 5, error: None, route_errors: Default::default() });
+    server.clients.set_state(ClientPlatform::Web, PageState { build: 5, error: None, route_errors: Default::default() });
     let mut old = server.socket().await;
     old.hello(PAGE_A, SESSION, 3).await;
     assert_eq!(old.next().await, json!({"t": "reload", "build": 5, "reason": "another build"}));
@@ -177,7 +181,7 @@ async fn a_hello_with_an_old_build_gets_reload() {
     good.hello(PAGE_B, SESSION, 5).await;
     assert_eq!(good.next().await, json!({"t": "ready", "build": 5}));
     match server.event().await {
-        ClientEvent::Joined { client } => assert_eq!(client, PAGE_B),
+        ClientEvent::Joined { client, .. } => assert_eq!(client, PAGE_B),
         other => panic!("not the Joined of the good page: {other:?}"),
     }
     assert_eq!(server.clients.ids(), [PAGE_B]);
@@ -199,12 +203,12 @@ async fn delivered_and_applied_reach_the_loop() {
     let mut socket = server.joined(PAGE_A).await;
     socket.send(json!({"t": "delivered", "file": "hmr_patch_1.js"})).await;
     match server.event().await {
-        ClientEvent::Delivered { file } => assert_eq!(file, "hmr_patch_1.js"),
+        ClientEvent::Delivered { file, .. } => assert_eq!(file, "hmr_patch_1.js"),
         other => panic!("not Delivered: {other:?}"),
     }
     socket.send(json!({"t": "applied", "build": 2, "result": "refresh"})).await;
     match server.event().await {
-        ClientEvent::Applied { client, build, result } => assert_eq!((client.as_str(), build, result), (PAGE_A, 2, Action::Refresh)),
+        ClientEvent::Applied { client, build, result, .. } => assert_eq!((client.as_str(), build, result), (PAGE_A, 2, Action::Refresh)),
         other => panic!("not Applied: {other:?}"),
     }
 }
@@ -226,10 +230,68 @@ async fn a_log_frame_that_does_not_parse_is_dropped_and_the_socket_stays_open() 
     }
     socket.send(json!({"t": "delivered", "file": "hmr_patch_1.js"})).await;
     match server.event().await {
-        ClientEvent::Delivered { file } => assert_eq!(file, "hmr_patch_1.js"),
+        ClientEvent::Log { message, .. } => assert_eq!(message, "good"),
+        other => panic!("not the Log of the good frame: {other:?}"),
+    }
+    match server.event().await {
+        ClientEvent::Delivered { file, .. } => assert_eq!(file, "hmr_patch_1.js"),
         other => panic!("not Delivered: {other:?}"),
     }
     assert_eq!(server.clients.ids(), [PAGE_A]);
+}
+
+/// A tracing subscriber that writes into memory.
+#[derive(Clone, Default)]
+struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Capture {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+    type Writer = Capture;
+
+    fn make_writer(&'a self) -> Capture {
+        self.clone()
+    }
+}
+
+/// Review 14, item 1: the line of a `log` frame that does not parse is a fixed text, with no text of the frame or of the
+/// parser: a frame cannot put a line end, an escape or a bidi control on stderr (the reviewer's frames).
+#[tokio::test]
+async fn the_line_of_a_log_frame_that_does_not_parse_has_no_text_of_the_frame() {
+    let capture = Capture::default();
+    let subscriber = tracing_subscriber::fmt().with_writer(capture.clone()).with_ansi(false).finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let mut server = Server::start().await;
+    let mut socket = server.joined(PAGE_A).await;
+    for text in [
+        "{\"t\":\"log\",\"level\":\"x\\nFAKE: second line \\u001b[31mred\",\"message\":\"m\"}",
+        "{\"t\":\"log\",\"level\":\"log\",\"message\":\"m\",\"x\\u001b]0;title\\u0007\\n\\u202eevil\":1}",
+        "{\"t\":\"log\",\"level\":\"log\",\"message\":\"\\ud800\"}",
+        "{\"t\":\"log\",\"level\":\"log\"}",
+        "{\"t\":\"log\",\"level\":\"log\",\"message\":7}",
+    ] {
+        socket.send_text(text.to_string()).await;
+    }
+    socket.send(json!({"t": "delivered", "file": "hmr_patch_1.js"})).await;
+    match server.event().await {
+        ClientEvent::Delivered { file, .. } => assert_eq!(file, "hmr_patch_1.js"),
+        other => panic!("not Delivered: {other:?}"),
+    }
+    let log = String::from_utf8_lossy(&capture.0.lock().unwrap()).into_owned();
+    let lines: Vec<&str> = log.lines().filter(|line| line.contains("does not parse")).collect();
+    assert_eq!(lines.len(), 5, "{log}");
+    for forbidden in ["FAKE", "\u{1b}", "\u{202e}", "evil", "title", "unknown", "expected"] {
+        assert!(!log.contains(forbidden), "{forbidden:?} in {log}");
+    }
 }
 
 /// A socket that `refused` closes, and the page that it had joined is gone.
@@ -239,7 +301,7 @@ async fn closes_after_join(text: String) {
     socket.send_text(text).await;
     assert!(socket.closed().await);
     match server.event().await {
-        ClientEvent::Gone { client } => assert_eq!(client, PAGE_A),
+        ClientEvent::Gone { client, .. } => assert_eq!(client, PAGE_A),
         other => panic!("not Gone: {other:?}"),
     }
 }
@@ -368,7 +430,7 @@ async fn a_page_that_falls_behind_closes_with_the_reload_code() {
     };
     assert_eq!(code, CLOSE_BEHIND);
     match server.event().await {
-        ClientEvent::Gone { client } => assert_eq!(client, PAGE_A),
+        ClientEvent::Gone { client, .. } => assert_eq!(client, PAGE_A),
         other => panic!("not Gone: {other:?}"),
     }
 }
@@ -381,7 +443,7 @@ async fn a_page_connects_again_with_its_own_id() {
     let first = server.joined(PAGE_A).await;
     drop(first);
     match server.event().await {
-        ClientEvent::Gone { client } => assert_eq!(client, PAGE_A),
+        ClientEvent::Gone { client, .. } => assert_eq!(client, PAGE_A),
         other => panic!("not Gone: {other:?}"),
     }
     let _again = server.joined(PAGE_A).await;

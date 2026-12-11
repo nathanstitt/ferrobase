@@ -602,6 +602,7 @@ async fn run(command: Command) -> anyhow::Result<Outcome> {
                 max_connections_per_user: usize::try_from(max_connections_per_user)?,
                 max_closing_sockets: usize::try_from(max_closing_sockets)?,
                 allowed_origins: allow_origin,
+                local_origins: true,
                 ping_interval,
                 idle_timeout,
                 aggregate_interval: aggregate_interval_ms.map_or(defaults.aggregate_interval, std::time::Duration::from_millis),

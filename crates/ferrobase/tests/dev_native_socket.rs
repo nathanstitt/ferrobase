@@ -1,0 +1,330 @@
+//! The dev socket with native clients (`docs/specs/2026-12-10-native-dev-5e-design.md`, section 9 and S5, S6): the
+//! secret of a native `hello`, the state of each engine, the `log` frames, and the socket limit. The app is a copy of
+//! `e2e-native/fixture`; each test waits on frames, events and HTTP answers, never on time.
+#[path = "common/dev.rs"]
+#[expect(dead_code, reason = "the harness is shared with the other tests of the dev session")]
+mod dev;
+
+use axum::http::StatusCode;
+use dev::{DevSocket, Harness};
+use ferrobase::dev::clients::CLOSE_SECRET;
+use ferrobase::dev::events::{Event, NativeState};
+use ferrobase::dev::frames::{ClientPlatform, LogLevel, MAX_CLIENT_FRAME, MAX_DEV_SOCKETS, MAX_LOG_MESSAGE};
+use ferrobase::dev::rules::Action;
+use ferrobase_build::Platform;
+use serde_json::{Value, json};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Error, client::IntoClientRequest, http::HeaderValue},
+};
+
+/// A session on the native fixture with the native engine of `platform` only (each first build of the debug binary of
+/// the tests costs about 7 s of one core).
+async fn native(platform: Platform) -> Harness {
+    let mut h = Harness::start_native(&[platform], &[], |_| {}).await;
+    h.web_only = true;
+    h
+}
+
+/// A session with the iOS engine only.
+async fn ios() -> Harness {
+    native(Platform::Ios).await
+}
+
+/// The home page with `marker` in place of `MARKER_HOME`, as one change.
+fn change_home(h: &Harness, marker: &str) -> ferrobase::dev::change::FileChange {
+    let text = h.read("app/index.tsx");
+    h.write("app/index.tsx", &text.replace("MARKER_HOME", marker))
+}
+
+/// The next event that `pick` takes; the events before it are skipped.
+async fn next_event<T>(h: &mut Harness, mut pick: impl FnMut(Event) -> Option<T>) -> T {
+    loop {
+        if let Some(found) = pick(h.event().await) {
+            return found;
+        }
+    }
+}
+
+/// A native `hello` of the head line `head` with the secret `secret` (none: no `secret` field).
+async fn hello_with_secret(h: &Harness, head: &Value, secret: Option<&str>) -> DevSocket {
+    let client = head["client"].as_str().unwrap();
+    let mut socket = h.connect(client).await;
+    let mut hello =
+        json!({"t": "hello", "client": client, "session": head["session"], "build": head["build"], "platform": head["platform"]});
+    if let Some(secret) = secret {
+        hello["secret"] = json!(secret);
+    }
+    socket.send(hello).await;
+    socket
+}
+
+/// S5.
+#[tokio::test]
+async fn a_native_hello_with_a_wrong_secret_is_closed() {
+    let mut h = ios().await;
+    let other = Harness::start_native(&[Platform::Ios], &[], |_| {}).await;
+    let (other_head, _) = other.bundle("ios").await;
+    let other_secret = other_head["secret"].as_str().unwrap().to_string();
+    other.stop().await;
+    let (head, _) = h.bundle("ios").await;
+    let secret = head["secret"].as_str().unwrap().to_string();
+    let mut wrong = secret.clone().into_bytes();
+    wrong[42] = if wrong[42] == b'A' { b'B' } else { b'A' };
+    let wrong = String::from_utf8(wrong).unwrap();
+    for given in [None, Some(wrong.as_str()), Some(other_secret.as_str()), Some("")] {
+        let mut socket = hello_with_secret(&h, &head, given).await;
+        let (code, before) = socket.close_code().await;
+        assert_eq!(code, Some(CLOSE_SECRET), "{given:?}");
+        assert!(before.is_empty(), "a frame before the close: {before:?}");
+        assert!(h.clients.ids().is_empty(), "the client is registered: {:?}", h.clients.ids());
+    }
+    // A native platform with no engine (this session has iOS only): no bundle of this session can name it.
+    let mut socket = h.connect(head["client"].as_str().unwrap()).await;
+    socket
+        .send(json!({
+            "t": "hello", "client": head["client"], "session": head["session"], "build": head["build"],
+            "platform": "android", "secret": secret,
+        }))
+        .await;
+    assert_eq!(socket.close_code().await, (Some(CLOSE_SECRET), Vec::new()));
+    assert!(h.clients.ids().is_empty());
+    // The good secret is let in; it is the first `native` event of the test.
+    let mut good = hello_with_secret(&h, &head, Some(&secret)).await;
+    assert_eq!(good.next().await, json!({"t": "ready", "build": 1}));
+    let (client, state) = next_event(&mut h, |event| match event {
+        Event::Native { client, state, .. } => Some((client, state)),
+        _ => None,
+    })
+    .await;
+    assert_eq!((client.as_str(), state), (head["client"].as_str().unwrap(), NativeState::Connected));
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_native_hello_registers_with_the_engine_of_its_platform() {
+    let mut h = ios().await;
+    let (mut phone, head, ready) = h.phone("ios").await;
+    assert_eq!(ready, json!({"t": "ready", "build": 1}));
+    let client = head["client"].as_str().unwrap().to_string();
+    let connected = next_event(&mut h, |event| match event {
+        Event::Native { client, platform, state, .. } => Some((client, platform, state)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(connected, (client.clone(), ClientPlatform::Ios, NativeState::Connected));
+    assert_eq!(h.clients.ids(), std::slice::from_ref(&client));
+    h.send_one(change_home(&h, "MARKER_REGISTERED"));
+    let (reload, _) = phone.next_of("reload").await;
+    assert_eq!(reload["build"], 2, "{reload}");
+    phone.send(json!({"t": "applied", "build": 2, "result": "reload"})).await;
+    let applied = next_event(&mut h, |event| match event {
+        Event::Applied { client, platform, build, result } => Some((client, platform, build, result)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(applied, (client.clone(), ClientPlatform::Ios, 2, Action::Reload));
+    phone.close().await;
+    let gone = next_event(&mut h, |event| match event {
+        Event::Native { client, state: NativeState::Gone, .. } => Some(client),
+        _ => None,
+    })
+    .await;
+    assert_eq!(gone, client);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn two_clients_of_one_platform_have_their_own_ids_and_seq() {
+    let mut h = ios().await;
+    let (mut first, first_head, _) = h.phone("ios").await;
+    let (mut second, second_head, _) = h.phone("ios").await;
+    assert_ne!(first_head["client"], second_head["client"]);
+    let mut ids = vec![first_head["client"].as_str().unwrap().to_string(), second_head["client"].as_str().unwrap().to_string()];
+    ids.sort();
+    assert_eq!(h.clients.ids(), ids);
+    h.send_one(change_home(&h, "MARKER_TWO_PHONES"));
+    h.engine_events(2).await;
+    for phone in [&mut first, &mut second] {
+        let (reload, before) = phone.next_of("reload").await;
+        assert_eq!((reload["build"].as_u64(), before.len()), (Some(2), 0), "{reload}");
+    }
+    // Each phone reloads: a new bundle and a new socket, with a new id.
+    first.close().await;
+    second.close().await;
+    let (first, again_head, ready) = h.phone("ios").await;
+    assert_eq!(ready, json!({"t": "ready", "build": 2}));
+    assert_ne!(again_head["client"], first_head["client"]);
+    let (mut second, _, ready) = h.phone("ios").await;
+    assert_eq!(ready, json!({"t": "ready", "build": 2}));
+    // A reload of one gives the other no frame: its next frame is the reload of the next change.
+    first.close().await;
+    let (_first, _, ready) = h.phone("ios").await;
+    assert_eq!(ready, json!({"t": "ready", "build": 2}));
+    let home = h.read("app/index.tsx");
+    h.send_one(h.write("app/index.tsx", &home.replace("MARKER_TWO_PHONES", "MARKER_THIRD")));
+    let (reload, before) = second.next_of("reload").await;
+    assert_eq!((reload["build"].as_u64(), before.len()), (Some(3), 0), "{reload} {before:?}");
+    h.stop().await;
+}
+
+/// S6, on the router of the session: the engines are numbered in the order of their start (web 1, then the native
+/// engine 2).
+#[tokio::test]
+async fn a_native_payload_needs_the_secret() {
+    let h = ios().await;
+    let (head, _) = h.bundle("ios").await;
+    let secret = head["secret"].as_str().unwrap();
+    let path = "/__ferrobase/dev/payload/2/hmr_patch_1.js";
+    assert_eq!(h.get_with(path, None).await.status(), StatusCode::FORBIDDEN);
+    let request = axum::http::Request::get(path).header("x-ferrobase-dev-secret", secret).body(axum::body::Body::empty()).unwrap();
+    assert_eq!(h.request(request).await.status(), StatusCode::NOT_FOUND, "with the secret");
+    assert_eq!(h.get_with("/__ferrobase/dev/payload/1/hmr_patch_1.js", None).await.status(), StatusCode::NOT_FOUND);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_log_frame_is_an_event_and_a_safe_line() {
+    let mut h = native(Platform::Android).await;
+    let (mut phone, head, _) = h.phone("android").await;
+    phone.send(json!({"t": "log", "level": "error", "message": "bad \u{1b}[2J thing"})).await;
+    let log = next_event(&mut h, |event| match event {
+        Event::Log { client, platform, level, message } => Some((client, platform, level, message)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(log, (head["client"].as_str().unwrap().to_string(), ClientPlatform::Android, LogLevel::Error, "bad \u{1b}[2J thing".into()));
+    // The event line escapes the control character.
+    let line = Event::Log { client: "c".into(), platform: ClientPlatform::Android, level: LogLevel::Error, message: log.3 }.line();
+    assert!(!line.contains('\u{1b}'), "{line}");
+    h.stop().await;
+}
+
+/// Review 13, item 2 (the plan's `a_log_frame_over_the_limit_closes_the_socket`, changed): a `log` frame over 16 KiB is
+/// dropped and the socket stays; a frame over 64 KiB closes the socket.
+#[tokio::test]
+async fn a_log_frame_over_16_kib_is_dropped_and_one_over_64_kib_closes_the_socket() {
+    let mut h = ios().await;
+    let (mut phone, _, _) = h.phone("ios").await;
+    phone.send(json!({"t": "log", "level": "log", "message": "x".repeat(MAX_LOG_MESSAGE + 1)})).await;
+    phone.send(json!({"t": "log", "level": "log", "message": "after the long one"})).await;
+    let message = next_event(&mut h, |event| match event {
+        Event::Log { message, .. } => Some(message),
+        _ => None,
+    })
+    .await;
+    assert_eq!(message, "after the long one", "the long frame made an event, or the socket closed");
+    phone.send_text(json!({"t": "log", "level": "log", "message": "y".repeat(MAX_CLIENT_FRAME)}).to_string()).await;
+    let (_, before) = phone.close_code().await;
+    assert!(before.is_empty(), "{before:?}");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_web_page_is_not_changed_by_a_native_engine() {
+    let mut h = ios().await;
+    let (mut web, ready) = h.socket().await;
+    assert_eq!(ready, json!({"t": "ready", "build": 1}));
+    // The page opens the home route, so the web engine gives it the change.
+    h.visit(&mut web, "app/index.tsx").await;
+    let (_phone, _, _) = h.phone("ios").await;
+    h.send_one(change_home(&h, "MARKER_WEB"));
+    let events = h.engine_events(2).await;
+    match &events[0] {
+        Event::Built { platform, build, action, .. } => assert_eq!((*platform, *build, *action), (ClientPlatform::Web, 2, Action::Reload)),
+        other => panic!("{other:?}"),
+    }
+    let (reload, before) = web.next_of("reload").await;
+    assert_eq!((reload["build"].as_u64(), before.len()), (Some(2), 0), "{reload} {before:?}");
+    assert_eq!(reload["reason"], "no fast refresh");
+    // One frame for the batch: the next frame is of the next batch.
+    h.send_one(h.write("public/probe.txt", "probe\n"));
+    let (next, before) = web.next_of("reload").await;
+    assert_eq!((next["build"].as_u64(), before.len()), (Some(3), 0), "{next} {before:?}");
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn a_phone_on_another_engine_build_gets_no_reload_loop() {
+    let mut h = ios().await;
+    // A Public file: only the web engine works, and its build goes ahead of the iOS build.
+    h.send_one(h.write("public/probe.txt", "probe\n"));
+    let web_build = next_event(&mut h, |event| match event {
+        Event::Built { platform: ClientPlatform::Web, build, .. } => Some(build),
+        _ => None,
+    })
+    .await;
+    assert_eq!(web_build, 2);
+    for _ in 0..3 {
+        let (phone, head, first) = h.phone("ios").await;
+        assert_eq!(head["build"], 1);
+        assert_eq!(first, json!({"t": "ready", "build": 1}), "a phone of the iOS build got no ready");
+        phone.close().await;
+    }
+    // One iOS change while the phone is away: its `hello` with the old build gets exactly one reload.
+    let (head, _) = h.bundle("ios").await;
+    h.send_one(
+        h.write("lib/platform.native.ts", &format!("{}\nexport const probe = 'MARKER_NATIVE_ONLY'\n", h.read("lib/platform.native.ts"))),
+    );
+    let ios_build = next_event(&mut h, |event| match event {
+        Event::Built { platform: ClientPlatform::Ios, build, .. } => Some(build),
+        _ => None,
+    })
+    .await;
+    assert_eq!(ios_build, 2);
+    let (mut away, first) = h.phone_hello(&head, 1).await;
+    assert_eq!(first["t"], "reload", "{first}");
+    assert_eq!(first["build"], 2);
+    assert_eq!(away.close_code().await.1, Vec::<Value>::new(), "more than one frame");
+    let (phone, head, first) = h.phone("ios").await;
+    assert_eq!(head["build"], 2);
+    assert_eq!(first, json!({"t": "ready", "build": 2}));
+    phone.close().await;
+    h.stop().await;
+}
+
+/// Spec 9: a native client is one of the 32 dev sockets.
+#[tokio::test]
+async fn a_native_client_counts_in_the_limit_of_32_dev_sockets() {
+    let h = ios().await;
+    // Pages after `hello`: a socket that says nothing would close at the hello limit.
+    let mut open = Vec::new();
+    for _ in 0..MAX_DEV_SOCKETS - 1 {
+        open.push(h.socket().await.0);
+    }
+    let (phone, _, ready) = h.phone("ios").await;
+    assert_eq!(ready["t"], "ready");
+    let url = format!("ws://127.0.0.1:{}/__ferrobase/dev/ws", h.port);
+    match connect_async(url.into_client_request().unwrap()).await {
+        Err(Error::Http(response)) => assert_eq!(response.status().as_u16(), 503),
+        other => panic!("the 33rd socket was let in: {:?}", other.map(|_| ())),
+    }
+    drop(phone);
+    drop(open);
+    h.stop().await;
+}
+
+/// Carried item 2 of Task 14: the sync socket of `dev` takes the origins of the listener (spec 13): the Android
+/// emulator's host with the port is let in, and a loopback name with another port is not.
+#[tokio::test]
+async fn the_sync_socket_takes_the_origins_of_the_listener() {
+    let h = native(Platform::Android).await;
+    let upgrade = |host: String, origin: String| {
+        let port = h.port;
+        async move {
+            let mut request = format!("ws://127.0.0.1:{port}/ws").into_client_request().unwrap();
+            request.headers_mut().insert("host", HeaderValue::from_str(&host).unwrap());
+            request.headers_mut().insert("origin", HeaderValue::from_str(&origin).unwrap());
+            match connect_async(request).await {
+                Ok(_) => Ok(()),
+                Err(Error::Http(response)) => Err(response.status().as_u16()),
+                Err(other) => panic!("{other}"),
+            }
+        }
+    };
+    let port = h.port;
+    assert_eq!(upgrade(format!("10.0.2.2:{port}"), format!("http://10.0.2.2:{port}")).await, Ok(()));
+    assert_eq!(upgrade(format!("localhost:{port}"), format!("http://localhost:{port}")).await, Ok(()));
+    assert_eq!(upgrade(format!("localhost:{port}"), format!("http://localhost:{}", port.wrapping_add(1))).await, Err(403));
+    h.stop().await;
+}
